@@ -30,7 +30,7 @@ def feature_blocks(part, h):
 
 
 def check_tensors(src, draft=False):
-    """Reject incomplete or differently quantized packs before opening the output."""
+    """Validate the tensor table and return the shapes to write to the pack."""
     h, f, vocab = 6656, 19968, 202048
     # GGML types per matrix, independent of the file name. The drafter remains Q4_K.
     kv = 1024 if draft else 256
@@ -58,19 +58,20 @@ def check_tensors(src, draft=False):
                        "post_ffw_norm.weight": (0, h)})
     for i in range(5 if draft else 52):
         expected.update({f"blk.{i}.{key}": value for key, value in layers.items()})
+    shapes = {}
     for t in src.tensors:
-        dims = list(t.shape)
-        while dims and dims[-1] == 1:
-            dims.pop()
         spec = expected.pop(t.name, None)
         if spec is None:
             raise ValueError(f"unexpected or duplicate tensor {t.name}")
         types, *shape = spec
         allowed = types if isinstance(types, tuple) else (types,)
-        if t.type_id not in allowed or dims != shape:
+        dims = list(t.shape)
+        if t.type_id not in allowed or dims[:len(shape)] != shape or any(n != 1 for n in dims[len(shape):]):
             raise ValueError(f"unexpected tensor {t.name} (type {t.type_id}, shape {dims}), expected {allowed} and {shape}")
+        shapes[t.name] = shape
     if expected:
         raise ValueError(f"missing tensor {next(iter(expected))}")
+    return shapes
 
 
 def rotary_chunks(part, rows):
@@ -130,7 +131,7 @@ def build(a):
     src = GGUFFile(a.gguf[0])
     if src.metadata["general.architecture"] != "muse-glimmer":
         raise ValueError("expected a muse-glimmer GGUF")
-    check_tensors(src)
+    shapes = check_tensors(src)
     table, parts = {}, []
     kv = {k.replace("muse-glimmer.", "museglimmer."): v for k, v in src.metadata.items()}
     name = a.name or src.path.stem
@@ -177,14 +178,14 @@ def build(a):
             continue
         if t.name.endswith(("attn_q.weight", "attn_k.weight")):
             part = Stream(part[2], rotary_chunks(part, t.shape[1]))
-        add(t.name, t.type_id, t.shape[:1 if t.type_id == 0 else 2], part)
+        add(t.name, t.type_id, shapes[t.name], part)
     if not q_scale or not np.isfinite(q_scale) or q_scale < 0:
         raise ValueError("no query scale")
     kv["museglimmer.attention.q_scale"] = q_scale
 
     if a.drafter:
         draft = GGUFFile(a.drafter)
-        check_tensors(draft, draft=True)
+        draft_shapes = check_tensors(draft, draft=True)
         md = draft.metadata
         if (md["general.architecture"] != "dflash" or md["dflash.target_layers"] != [2, 14, 26, 38, 50]
                 or md["tokenizer.ggml.tokens"] != kv["tokenizer.ggml.tokens"]):
@@ -212,7 +213,7 @@ def build(a):
                 continue
             key = aliases.get(t.name, t.name).replace("ffn_norm.", "post_attention_norm.")
             key = key.replace("_conv_proj.weight", "_conv.weight").replace("_conv_base", "_conv.base")
-            add("dflash." + key, t.type_id, t.shape, part)
+            add("dflash." + key, t.type_id, draft_shapes[t.name], part)
     if a.dry_run:
         print(f"payload: {sum(t['bytes'] for t in table.values()) / 2**30:.3f} GiB")
         return

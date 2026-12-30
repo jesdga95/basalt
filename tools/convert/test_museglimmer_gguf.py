@@ -90,6 +90,29 @@ class NativeLayouts(unittest.TestCase):
                 mg.check_tensors(src)
             t.type_id = old
 
+    def test_drafter_shapes_drop_only_padding(self):
+        h, f, vocab = 6656, 19968, 202048
+        entries = {"fc.weight": (12, 5 * h, h), "output_norm.weight": (0, h),
+                   "enc.output_norm.weight": (0, h), "selector_hidden.weight": (30, h, 256),
+                   "selector_predecessor.weight": (30, 256, vocab), "selector_successor.weight": (30, 256, vocab)}
+        layer = {"attn_q.weight": (12, h, 4096), "attn_k.weight": (12, h, 1024),
+                 "attn_v.weight": (12, h, 1024), "attn_output.weight": (12, 4096, h),
+                 "ffn_gate.weight": (12, h, f), "ffn_up.weight": (12, h, f), "ffn_down.weight": (12, f, h),
+                 "attn_norm.weight": (0, h), "ffn_norm.weight": (0, h),
+                 "attn_q_norm.weight": (0, 128), "attn_k_norm.weight": (0, 128)}
+        for path in ("attn", "ffn"):
+            layer[f"{path}_conv_base"] = (0, h, 2, 2)
+            layer[f"{path}_conv_proj.weight"] = (30, h, h // 4)
+        for i in range(5):
+            entries.update({f"blk.{i}.{name}": spec for name, spec in layer.items()})
+        tensors = {name: SimpleNamespace(name=name, type_id=spec[0], shape=spec[1:] + (1,) * (5 - len(spec)))
+                   for name, spec in entries.items()}
+        draft = SimpleNamespace(tensors=list(tensors.values()))
+        self.assertEqual(mg.check_tensors(draft, draft=True), {name: list(spec[1:]) for name, spec in entries.items()})
+        tensors["selector_hidden.weight"].shape = (h, 256, 1, 2)
+        with self.assertRaisesRegex(ValueError, "selector_hidden.weight"):
+            mg.check_tensors(draft, draft=True)
+
     def test_verify(self):
         path = str(self.path.with_suffix(".basalt"))
         part = self.part(np.arange(8, dtype=np.uint8))
