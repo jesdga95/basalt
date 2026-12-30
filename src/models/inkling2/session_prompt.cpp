@@ -1,5 +1,6 @@
 // src/models/inkling2/session_prompt.cpp - a session's reads: prefill chunks, windows, images and embeddings.
 #include "models/inkling2/session_internal.hpp"
+#include "basalt/core/cuda_error.hpp"
 
 namespace basalt::models::inkling2 {
 
@@ -96,8 +97,9 @@ model::Result Session::read_windows(const model::PrefillRequest& r, int t0, int 
         if (heat_tally_) fold_rows(k);
         for (int i = 0; i < k; ++i) hist_.push_back(r.tokens[t + i]);
         if (r.progress && (((t - t0) / kWindowRows) % 64 == 63 || t + k == t0 + n)) {
-            if (cudaStreamSynchronize(stream_) != cudaSuccess)
-                return {model::Status::Error, "inkling2: the prompt failed"};
+            if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
+                return {model::Status::Error,
+                        core::cuda_error_message("inkling2", "the prompt failed before reporting progress", e)};
             r.progress(t + k);
         }
     }

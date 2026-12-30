@@ -215,11 +215,14 @@ class ImageContractOverHttp(unittest.TestCase):
         self.assertEqual(echoed, session)
         self.assertIn(b"response.completed", data)
         self.assertEqual(self.seen[-1][-1]["content"], first)
-        for kind in ("function_call", "custom_tool_call"):
+        with urllib.request.urlopen(self.base + "/openapi.json", timeout=10) as response:
+            check = validator(json.load(response), "ResponsesRequest")
+        for kind, args in (("function_call", {"arguments": "{}"}), ("custom_tool_call", {"input": "read"})):
             for output in (ref, [ref]):
                 body["input"] = [{"role": "user", "content": "read"},
-                                 {"type": kind, "name": "screen", "call_id": "c", "arguments": "{}", "input": ""},
+                                 {"type": kind, "name": "screen", "call_id": "c", **args},
                                  {"type": kind + "_output", "call_id": "c", "output": output}]
+                check.validate(body)
                 self._post("/v1/responses", body, session)
                 self.assertEqual(self.seen[-1][-1]["content"], first)
         counted = []

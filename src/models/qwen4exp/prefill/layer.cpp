@@ -3,6 +3,7 @@
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/dflash2_tap.hpp"
@@ -11,6 +12,7 @@
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cuda_runtime.h>
 #include <string>
 
@@ -27,46 +29,64 @@ static bool hc_read_ok(const core::WeightRef* wn, const core::WeightRef* wi, con
 }
 
 static int64_t hc_slice_tokens(int64_t D, int64_t LR, bool bf) {
-    static std::atomic<int> l2_bytes[64];
+    constexpr int64_t kMinSlice = 256, kMaxSlice = 3072;
+    static std::atomic<int> l2_bytes[64];   // 0 = not asked yet, -1 = a discrete GPU or no answer
     int dev = 0;
     cudaGetDevice(&dev);
-    int l2 = 0;
+    int l2 = -1;
     if (dev >= 0 && dev < 64) {
         l2 = l2_bytes[dev].load(std::memory_order_relaxed);
         if (!l2) {
-            cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+            int integrated = 0;
+            cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
+            if (integrated) cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+            if (l2 <= 0) l2 = -1;
             l2_bytes[dev].store(l2, std::memory_order_relaxed);
         }
     }
+    // A discrete GPU takes the largest slice: small ones cost it more time than the DRAM traffic they save.
+    if (l2 <= 0) return kMaxSlice;
     // Keep R, xq/xn16, lo, lq/lo16, and the hc_down/hc_up weights resident in L2 across
     // hc_read -> hc_down -> gr_up_mix so intermediates do not round-trip through DRAM.
     const int64_t bytes_per_tok = D * (bf ? 4 : 3) + LR * (bf ? 6 : 5);
     const int64_t weight_bytes = 2 * D * LR * (bf ? 2 : 1);
-    int64_t target = l2 > 0 ? ((int64_t) l2 * 17 / 20 - weight_bytes) / bytes_per_tok : 640;
+    int64_t target = ((int64_t) l2 * 17 / 20 - weight_bytes) / bytes_per_tok;
     target = (target / 128) * 128;   // align to gr_up_mix's 128-token tile
-    if (target < 256) target = 256;
-    if (target > 3072) target = 3072;
+    if (target < kMinSlice) target = kMinSlice;
+    if (target > kMaxSlice) target = kMaxSlice;
     return target;
 }
 
-// a QSA layer's attention half reads only the FP16 rows when its five projections all run int8 (qsa.cpp's dense_proj)
+// a QSA layer's attention half reads only the FP16 rows when its five projections all run int8 (qsa.cpp's dense_proj);
+// one holding the dense STQ-Trellis form reads the BF16 image's rows, so the half writes them
 static bool qsa_reads_fp16_only(const core::LayerView& v) {
     std::string e;
     for (const char* n : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "indexer.q_proj.weight", "indexer.k_proj.weight"}) {
         const core::WeightRef* w = need(v, n, e);
-        if (w == nullptr || w->i8 == nullptr || w->ne0 != N) return false;
+        if (w == nullptr || w->has_stq() || w->i8 == nullptr || w->ne0 != N) return false;
     }
     return true;
 }
 
 // The norm or attention epilogue already wrote the int8 plane. Finish every output
 // slice before the next hc read reuses those bytes, so the whole chunk must fit.
+// A dense STQ-Trellis out projection reads the FP16 rows, never the plane: never deferred.
 bool Prefill::Run::Chunk::defer_output(const core::WeightRef* wo) {
-    if (!m.tp_sync || !wo->i8 || wo->ne1 != N || wo->ne0 != ZV ||
+    if (!m.tp_sync || !wo->i8 || wo->has_stq() || wo->ne1 != N || wo->ne0 != ZV ||
         !basalt::kernels::tp_packed_fits(*m.tp_sync, (int) T, (int) N) ||
         basalt::kernels::tp_sliced_count((int) T) < 2) return false;
     sliced_out = wo;
     return true;
+}
+
+bool Prefill::Run::Chunk::skip_last_layer_tail(int64_t l) const {
+    if (std::getenv("BASALT_QSA_DUMP") != nullptr) return false;
+    static const bool tp_check = basalt::core::exp_flag("qsa_select_3x", 0) == 0 &&
+                                 basalt::core::exp_flag("qsa_two_pass_check", 0) != 0;
+    if (tp_check) return false;
+    return last_layer_tail_dead(l, g.n_layers, owner.next_ != nullptr, owner.keep_last_, m.tp_sync != nullptr,
+                                needs_final_rows(), m.hist_on, owner.df_taps_ != nullptr, owner.df_hc_mean_,
+                                owner.df_layers_);
 }
 
 bool Prefill::Run::Chunk::layer(int64_t l) {
@@ -90,6 +110,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
     if (!ple_layer(l)) return false;
     const bool block_input = owner.df_taps_ != nullptr && !owner.df_hc_mean_;   // what the block drafter's taps read
+    const bool dead_tail = skip_last_layer_tail(l);
     for (int half = 0; half < 2; ++half) {
         // ---- the hyper-connection read of this half
         const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
@@ -237,9 +258,16 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         if (half == 0 && !core::is_qsa_layer(g, l)) {
             if (!gdn(v)) return false;
         } else if (half == 0) {
-            if (!qsa(v)) return false;
+            if (!qsa(v, dead_tail)) return false;
         } else {
             if (!moe(l, v)) return false;
+        }
+        // Final layer with no downstream consumer of `R`: session KV/indexer or GDN state is already updated.
+        if (dead_tail) {
+            m.comb = HcCombine{};
+            m.tp_comb = Impl::TpComb{};
+            sliced_out = nullptr;
+            return true;
         }
         // ---- the hyper-connection write of this half; fused with the next half's read when nothing else touches R
         // in between (not the stage's last half, not before the PLE block of layer 1, not under a steered layer)
