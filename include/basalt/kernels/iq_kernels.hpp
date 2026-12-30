@@ -50,6 +50,12 @@ void iq_embed_rows(int ggml_type, const void* table, size_t row_bytes, const int
 /// `up_type`: the up rows' type (-1: ggml_type).
 void iq_dequant_gu_f16(int ggml_type, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst,
                        void* stream, const float* scale = nullptr, int up_type = -1);
+/// Dequantize expert matrices [0, n_exp) from raw GGUF blobs into packed block_mxfp8 rows
+/// [n_exp][n_rows][n_cols / 128] (132 bytes per 128 values, dst_stride bytes per expert).
+/// `ptrs`: device array of `n_exp` blob pointers; `mat_off`: byte offset of the matrix inside each blob.
+/// `n_cols` must be a multiple of 256; `dst` and `dst_stride` must be 4-byte aligned (16-byte for MXFP8 MMA).
+void iq_dequant_experts_mxfp8(int ggml_type, const unsigned long long* ptrs, size_t mat_off, int n_exp,
+                              int64_t n_rows, int64_t n_cols, void* dst, size_t dst_stride, void* stream);
 
 /// The layout of one native expert blob: [gate rows | up rows | down rows], raw GGUF blocks.  Up rows usually have the
 /// gate's type; a layer that mixes two (up_type != gu_type) runs the gate rows on gu_type's code and the up rows on

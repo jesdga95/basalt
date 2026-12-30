@@ -145,6 +145,8 @@ const char* PromptPath::routed_unfit() const {
     const core::ExpertTier* tier = m_.tier();
     if (core::current_device_unified_memory()) return "the card shares the host's memory";
     if (!tier || !tier->pool()) return "no CPU pool";
+    for (const ExpertLayer& el : m_.pack().experts)
+        if (el.gu_type != 39 || el.d_type != 39) return "non-MXFP4 experts";
     if (!tier->peers().empty()) return "a second card holds experts";
     if (tier->visit_reads()) return "decode windows read experts from the file";   // they move the RAM copies
     if (m_.flags().reproducible || m_.flags().diag_tier_frozen) return "the text has to repeat";
