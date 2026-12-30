@@ -789,9 +789,11 @@ bool ImageEncoder::run_batch(std::span<const Frame> frames, int pool, std::vecto
     // Y[rows][outn] = alpha X[rows][in] . Wt[outn][in]^T
     auto linear = [&](const void* X, const void* Wt, void* Y, int rows, int in, int outn, cudaDataType in_t, cudaDataType w_t,
                       float alpha) {
-        return ok && blas_ok(cublasGemmEx(m.blas, CUBLAS_OP_T, CUBLAS_OP_N, outn, rows, in, &alpha, Wt, w_t, in, X, in_t, in,
-                                          &zero, Y, CUDA_R_32F, outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-                             "an encoder product", err);
+        // a failed product stops the encoder: no caller has to carry the answer into `ok`
+        ok = ok && blas_ok(cublasGemmEx(m.blas, CUBLAS_OP_T, CUBLAS_OP_N, outn, rows, in, &alpha, Wt, w_t, in, X, in_t, in,
+                                        &zero, Y, CUDA_R_32F, outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                           "an encoder product", err);
+        return ok;
     };
     int planned = -1;
     auto plan_rows = [&](int rows) {
@@ -854,9 +856,8 @@ bool ImageEncoder::run_batch(std::span<const Frame> frames, int pool, std::vecto
     // a BF16 tower: r.cbuf[rows][outn] = r.hb[rows][in] . w[outn][in]^T, a picture at a time as the fc1 product
     auto bf16_rows = [&](const Chunk& c, const uint8_t* w, int in, int outn) {
         for (const Piece& p : c.pieces)
-            if (!linear(r.hb + (size_t) (p.r0 - c.r0) * in, w, r.cbuf + (size_t) (p.r0 - c.r0) * outn, p.rows, in, outn,
-                        CUDA_R_16BF, CUDA_R_16BF, 1.f))
-                ok = false;
+            linear(r.hb + (size_t) (p.r0 - c.r0) * in, w, r.cbuf + (size_t) (p.r0 - c.r0) * outn, p.rows, in, outn,
+                   CUDA_R_16BF, CUDA_R_16BF, 1.f);
     };
     uint16_t* q = (uint16_t*) r.big1;
     uint16_t* k = q + (size_t) n * W;
