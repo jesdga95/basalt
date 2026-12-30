@@ -36,6 +36,14 @@ def writers(meta: dict) -> tuple[str, list[dict[str, list[str]]]]:
                              for layer in re.findall(r"[M*][-E]?", meta["gguf_kv"]["mistral5.layer_pattern"])]
     if meta["arch"] == "deepseek41":
         return "deepseek41", [{"mix": ["attn_output_b"], "ffn": ["ffn_down_shexp"]}] * int(meta["gguf_kv"]["deepseek41.block_count"])
+    if meta["arch"] == "glm5next":
+        g = meta["geometry"]
+        n = int(g["block_count"]) - int(g.get("nextn_predict_layers", 0))
+        dense = int(g.get("leading_dense_block_count", 0))
+        shared = int(g.get("expert_shared_count", 0))
+        return "glm5-next", [{"mix": ["attn_output"],
+                              "ffn": ["ffn_down"] if l < dense else (["ffn_down_shexp"] if shared > 0 else [])}
+                             for l in range(n)]
     raise SystemExit(f"{meta['arch']}: this model takes no such edit")
 
 

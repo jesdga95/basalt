@@ -38,6 +38,7 @@ struct Geometry {
     bool index_share_mtp = true;
     int64_t context_length = 0;
     std::vector<int> kinds;            ///< per block: 0 linear attention (KDA), 1 sparse MLA
+    int adapter_rank = 0;              ///< > 0 when adapters are loaded; max rank, at least 1
 
     int n_model_layers() const { return n_layers - nextn; }
     bool is_mla(int layer) const { return layer >= 0 && layer < (int) kinds.size() && kinds[layer] != 0; }

@@ -79,8 +79,12 @@ bool GlmForward::kda_attention(int layer, int kda_layer, float* normed, int T, s
     if (!proj(model_.tensor(layer, "ssm_f_a.weight"), normed, s->a_mid, T, HD, E, err, q8)) return false;
     if (!proj(model_.tensor(layer, "ssm_g_a.weight"), normed, s->z_mid, T, HD, E, err, q8)) return false;
     if (!proj(model_.tensor(layer, "ssm_beta.weight"), normed, s->b_raw, T, nH, E, err, q8)) return false;
+    adapt(layer, {{At::Q, s->qkv, D}, {At::K, s->qkv + TD, D}, {At::V, s->qkv + 2 * TD, D}}, normed, T);
+    adapt(layer, {{At::Fa, s->a_mid, HD}, {At::Ga, s->z_mid, HD}, {At::Beta, s->b_raw, nH}}, normed, T);
     if (!proj(model_.tensor(layer, "ssm_f_b.weight"), s->a_mid, s->a, T, D, HD, err)) return false;
+    adapt(layer, {{At::Fb, s->a, D}}, s->a_mid, T);
     if (!proj(model_.tensor(layer, "ssm_g_b.weight"), s->z_mid, s->z, T, D, HD, err)) return false;
+    adapt(layer, {{At::Gb, s->z, D}}, s->z_mid, T);
 
     float* state = session_.caches().kda_state(0, kda_layer);
     // The cache's conv window is the window the front reads: it shifts and takes each arriving row in place.
@@ -139,7 +143,10 @@ bool GlmForward::kda_attention(int layer, int kda_layer, float* normed, int T, s
     }
     // the gated norm: z is the raw out gate (ssm_g_b's output), the weights are per head channel
     kda_norm(s->kda_o, s->z, wnorm, s->kda_n, T * nH, HD, geo_.rms_eps, session_.stream());
-    return proj(model_.tensor(layer, "attn_output.weight"), s->kda_n, s->attn_out, T, E, D, err);
+    if (!proj(model_.tensor(layer, "attn_output.weight"), s->kda_n, s->attn_out, T, E, D, err)) return false;
+    adapt(layer, {{At::Out, s->attn_out, E}}, s->kda_n, T);
+    adapt(layer, {{At::OutAfter, s->attn_out, E}}, s->attn_out, T);
+    return true;
 }
 
 /// The indexer's pool bookkeeping and the cells this window attends.
@@ -230,10 +237,12 @@ bool GlmForward::mla_latents(int layer, float* normed, int T, int64_t first_pos,
     if (q8 && !quantize_act(normed, T, E, err)) return false;
     if (!proj(model_.tensor(layer, "attn_q_a.weight"), normed, s->q_lat, T, QL, E, err, q8)) return false;
     if (!proj(model_.tensor(layer, "attn_kv_a_mqa.weight"), normed, s->latent_row, T, KV, E, err, q8)) return false;
+    adapt(layer, {{At::Qa, s->q_lat, QL}, {At::Kv, s->latent_row, KV}}, normed, T);
     kernels::rms_norm_rows(s->q_lat, weight(layer, "attn_q_a_norm.weight", err), T, QL, geo_.rms_eps, s->q_norm,
                            session_.stream());
     if (err.size()) return false;
     if (!proj(model_.tensor(layer, "attn_q_b.weight"), s->q_norm, s->q, T, nH * QK, QL, err)) return false;
+    adapt(layer, {{At::Qb, s->q, nH * QK}}, s->q_norm, T);
     kernels::rms_norm_rows(s->latent_row, weight(layer, "attn_kv_a_norm.weight", err), T, KV, geo_.rms_eps,
                            s->lat_norm, session_.stream());
     if (err.size()) return false;
@@ -266,7 +275,10 @@ bool GlmForward::mla_read(int layer, int T, float* latent, const int32_t* ids, i
     // the output projection reads. `attn_h` is [T][n_head][kv_lora], so this is the same per-head product as the key
     // absorb above; multiplying it as one [n_head*kv_lora] row would give every head but the first the wrong slice.
     if (!proj_heads(model_.tensor(layer, "attn_v_b.weight"), s->attn_h, s->tmp, T, nH, V, KV, err)) return false;
-    return proj(model_.tensor(layer, "attn_output.weight"), s->tmp, s->attn_out, T, E, nH * V, err);
+    if (!proj(model_.tensor(layer, "attn_output.weight"), s->tmp, s->attn_out, T, E, nH * V, err)) return false;
+    adapt(layer, {{At::Out, s->attn_out, E}}, s->tmp, T);
+    adapt(layer, {{At::OutAfter, s->attn_out, E}}, s->attn_out, T);
+    return true;
 }
 
 bool GlmForward::mla_attention(int layer, int mla_layer, float* normed, int T, int64_t pos, std::string& err) {

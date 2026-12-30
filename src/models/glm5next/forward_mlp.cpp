@@ -67,11 +67,15 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
         if (q8 && !quantize_act(normed, T, E, err)) return false;
         if (!proj(model_.tensor(layer, "ffn_gate.weight"), normed, s->g_d, T, geo_.n_ff, E, err, q8)) return false;
         if (!proj(model_.tensor(layer, "ffn_up.weight"), normed, s->u_d, T, geo_.n_ff, E, err, q8)) return false;
+        adapt(layer, {{At::Gate, s->g_d, geo_.n_ff}, {At::Up, s->u_d, geo_.n_ff}}, normed, T);
         if (clamp_exp > 0.f)
             kernels::swiglu_clamped(s->g_d, s->u_d, clamp_exp, s->h_d, T, geo_.n_ff, geo_.n_ff, session_.stream());
         else
             kernels::swiglu_scaled(s->g_d, s->u_d, nullptr, nullptr, s->h_d, T, geo_.n_ff, geo_.n_ff, session_.stream());
-        return proj(model_.tensor(layer, "ffn_down.weight"), s->h_d, s->ffn_out, T, E, geo_.n_ff, err);
+        if (!proj(model_.tensor(layer, "ffn_down.weight"), s->h_d, s->ffn_out, T, E, geo_.n_ff, err)) return false;
+        adapt(layer, {{At::Down, s->ffn_out, E}}, s->h_d, T);
+        adapt(layer, {{At::DownAfter, s->ffn_out, E}}, s->ffn_out, T);
+        return true;
     }
     core::ExpertTier* tier = layer == mtp_layer() ? model_.draft_tier() : model_.tier();
     // The drafter's block has a tier of its own because its experts are a section of their own, in formats of their
@@ -283,11 +287,14 @@ bool GlmForward::shared_rows(int layer, const float* normed, int T, float clamp_
         if (q8 && !quantize_act(normed, T, E, err)) return false;
         if (!proj(model_.tensor(layer, "ffn_gate_shexp.weight"), normed, s->sh_g, T, sh, E, err, q8)) return false;
         if (!proj(model_.tensor(layer, "ffn_up_shexp.weight"), normed, s->sh_u, T, sh, E, err, q8)) return false;
+        adapt(layer, {{At::Gate, s->sh_g, sh}, {At::Up, s->sh_u, sh}}, normed, T);
         if (clamp_shexp > 0.f)
             kernels::swiglu_clamped(s->sh_g, s->sh_u, clamp_shexp, s->sh_h, T, sh, sh, session_.stream());
         else
             kernels::swiglu_scaled(s->sh_g, s->sh_u, nullptr, nullptr, s->sh_h, T, sh, sh, session_.stream());
         if (!proj(model_.tensor(layer, "ffn_down_shexp.weight"), s->sh_h, s->g_d, T, E, sh, err)) return false;
+        adapt(layer, {{At::Down, s->g_d, E}}, s->sh_h, T);
+        adapt(layer, {{At::DownAfter, s->g_d, E}}, s->g_d, T);
     }
     return true;
 }
