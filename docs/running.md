@@ -103,6 +103,7 @@ If a parallel agent shares only a short prefix with a long conversation, it can 
 When all slots are idle and owned, a new session may take an older session's slot if its shared start covers less than half of both its prompt and the matching conversation. The older slot may hold up to the length of the shared start more tokens than the matching conversation.
 With `--max-running` above 1, agents cycling through more conversations than slots may have to read most of a displaced conversation again.
 If RAM permits, give displaced conversations a [RAM budget](configuration/index.md#conversation-cache) with `--conversation-cache-mib` (default 0, off).
+The server warns at startup when more than one conversation runs and the cache is off.
 
 ### Prompts beside decoding slots
 
