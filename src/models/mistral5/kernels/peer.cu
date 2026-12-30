@@ -97,7 +97,7 @@ __global__ void __launch_bounds__(kRingThreads) peer_return_kernel(PeerChain c, 
         if (atomicAdd(c.arrive, 1u) != (unsigned) blocks - 1) return;
         atomicExch(c.arrive, 0u);
     }
-    const int32_t gone = *c.lost;   // local timeout word: write-only mode never reads it across the link
+    const int32_t gone = *c.lost;   // the mapped word is read once, by this thread: every thread reading it is a read across the link each
     __threadfence_system();
     if (gone) return;
     store_flag(c.done, load_flag(c.last));

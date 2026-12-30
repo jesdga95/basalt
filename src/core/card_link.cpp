@@ -390,31 +390,18 @@ bool peer_write_verified(int from, int to) {
     if (from < 0 || to < 0 || from == to) return false;
     std::lock_guard<std::mutex> lk(g_p2p_mu);
 
-    bool full_verified = false;
     const auto full = g_pair_state.find({from, to});
-    if (full == g_pair_state.end()) {
-        full_verified = enable_pair_locked(from, to, nullptr);
-        if (!full_verified && g_pair_state[{from, to}] == PairState::Unavailable) {
-            g_write_state[{from, to}] = WriteState::Unavailable;
-            return false;
-        }
-    } else {
-        full_verified = full->second == PairState::Verified;
-        if (full->second == PairState::Unavailable) {
-            g_write_state[{from, to}] = WriteState::Unavailable;
-            return false;
-        }
-    }
-
+    if (full != g_pair_state.end() && full->second == PairState::Verified) return true;
     const auto cached = g_write_state.find({from, to});
     if (cached != g_write_state.end()) return cached->second == WriteState::Verified;
+    if (full != g_pair_state.end() && full->second == PairState::Unavailable) {
+        g_write_state[{from, to}] = WriteState::Unavailable;
+        return false;
+    }
 
-    // The full probe failed a read/DMA check (or was never run because peer_read is broken). Re-enable only the
-    // write direction and verify a kernel store into the destination's own memory.
     int can = 0;
     if (cudaDeviceCanAccessPeer(&can, from, to) != cudaSuccess || !can) {
         (void) cudaGetLastError();
-        disable_pair_both_ways_locked(from, to);
         g_write_state[{from, to}] = WriteState::Unavailable;
         return false;
     }
@@ -423,7 +410,6 @@ bool peer_write_verified(int from, int to) {
         const cudaError_t e = cudaDeviceEnablePeerAccess(to, 0);
         if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {
             (void) cudaGetLastError();
-            disable_pair_both_ways_locked(from, to);
             g_write_state[{from, to}] = WriteState::Unavailable;
             return false;
         }
@@ -437,7 +423,7 @@ bool peer_write_verified(int from, int to) {
         return false;
     }
     g_write_state[{from, to}] = WriteState::Verified;
-    if (!full_verified)
+    if (full != g_pair_state.end() && full->second == PairState::Corrupt)
         basalt::log::info("basalt", "GPU %d -> GPU %d: kernel peer write verified; read paths remain disabled", from, to);
     return true;
 }

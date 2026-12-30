@@ -263,8 +263,7 @@ both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, 
 peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
 
 When the full peer integrity probe fails but kernel stores are verified, the single-peer, non-shared-layer decode exchange can
-use write-only card-to-card transfers. Each card polls its own flags and owns its timeout word; read-dependent prompt and
-other layouts retain the full check and host fallback.
+use write-only card-to-card transfers; read-dependent prompt and other layouts retain the full check and host fallback.
 
 `--gpu 0,1 --gpu-mode tensor` splits every layer between two cards ([tensor mode](../configuration/gpus.md#tensor-mode)): half
 the DeltaProduct heads and half the sparse attention's query heads on each (the KV and indexer rows whole on both), half the
