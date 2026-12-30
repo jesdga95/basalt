@@ -73,8 +73,10 @@ uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t, bool exac
     return t.bytes;
 }
 
-bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes, std::string& err) {
+bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes,
+                         std::string& err, uint64_t* host_pinned) {
     bytes = 0;
+    if (host_pinned) *host_pinned = 0;
     if (pack.dspark.empty() || pack.dspark.bytes == 0) return true;   // the pack carries none
     const std::string ranking = dspark_ranking_path(profile_dir);
     uint64_t rbytes = 0;
@@ -82,6 +84,10 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
     try {
         GgufFile g(pack.dspark.path, pack.dspark.offset, pack.dspark.bytes);
         for (const TensorInfo& t : g.tensors()) {
+            if (t.name == "markov_w1.weight" && t.type == 30) {
+                if (host_pinned) *host_pinned += tensor_payload_bytes(t);
+                continue;
+            }
             uint64_t b = t.type == kMxfp4 ? t.elements() / (uint64_t) kMxfp4BlockElems * (uint64_t) kMxfp4BlockBytes : tensor_payload_bytes(t);
             if (keep > 0 && t.name.find("_exps.") != std::string::npos && !t.shape.empty() && t.shape.back() > (uint64_t) keep)
                 b = b / t.shape.back() * (uint64_t) keep;
