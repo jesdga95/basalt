@@ -145,6 +145,11 @@ Flow Request::read_prompt() {
     stops.insert(stops.end(), shared_at.begin(), shared_at.end());
     std::sort(stops.begin(), stops.end());
     stops.erase(std::unique(stops.begin(), stops.end()), stops.end());
+    // Going on with a read given up part-way: no stop before the one it was read toward (another prompt's cut may be new).
+    const int read_slot = std::max(slot_b, 0);
+    stops.erase(std::remove_if(stops.begin(), stops.end(), [&](int64_t s) {
+                    return s > at && s < n - 1 && !runtime_.slot_session(read_slot).can_resume(at, s);
+                }), stops.end());
     // A TP model can approve a cut on its fixed native chunk grid before changed media. Use the span that the
     // existing stops will actually read: an earlier turn or shared-prefix stop starts a new native chunk sequence.
     if (!from_live && !resumed_from0 && runtime_.o.prompt_cache > 0 &&

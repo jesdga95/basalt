@@ -181,6 +181,21 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     uint64_t entry_id = 0;
     Header head{};
     std::vector<Section> table;
+    // The entry stays while its files are read: an eviction meanwhile passes over it, and a removal waits.
+    struct Hold {
+        ConversationStore& store;
+        std::string name;
+        ~Hold() {
+            if (name.empty()) return;
+            std::lock_guard<std::mutex> lk(store.mu_);
+            auto it = store.reading_.find(name);
+            if (it != store.reading_.end() && --it->second <= 0) store.reading_.erase(it);
+            try {
+                if (store.unlinked_.count(name)) store.unlink_unread_locked();
+            } catch (const std::bad_alloc&) {   // the file stays to a later pass
+            }
+        }
+    } hold{*this, {}};
     std::vector<int32_t> all_ids, ids;
     std::vector<ConversationImageKey> all_imgs, imgs;
     std::vector<int64_t> checks;
@@ -203,6 +218,10 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         check_keys = e.check_keys;
         kinds = e.sources;
         blocks = e.blocks;
+        if (!job) {
+            hold.name = name;   // first: a copy that throws leaves nothing counted
+            ++reading_[name];
+        }
     }
     ids.assign(all_ids.begin(), all_ids.begin() + std::min<size_t>(all_ids.size(), (size_t) m.tokens));
     imgs = imgs_below(all_imgs, m.tokens);
@@ -513,7 +532,8 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     size_t bad = SIZE_MAX;
     std::vector<Source> sources;
     for (const auto& f : opened) sources.push_back({f.rf->fd, &f.hashes});
-    const Read end = read_parts(sources, parts, read, error, bad, read_bufs_);
+    publication.unlock();   // the files are open and held: a write() of another conversation need not wait for the read
+    const Read end = read_parts(sources, parts, read, error, bad, read_bufs_, &landed_);
     if (end == Read::kStopped) {   // no read buffer: the files are as good as they were and stay
         for (auto& f : opened) f.rf->close();
         error = "conversation store: " + name + ": " + error;

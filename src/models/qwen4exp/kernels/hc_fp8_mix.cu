@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <type_traits>
 #include <unordered_map>
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
@@ -70,12 +71,25 @@ std::unordered_map<int, char*> g_scratch;   // by device
 int g_slot = 0;
 
 // the current device's scratch, allocated with its first copy (the reads may run inside a graph capture)
-char* scratch_base(bool allocate) {
+char* try_scratch_base(bool allocate, int* dev_out = nullptr) {
     int dev = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    if (dev_out != nullptr) *dev_out = dev;
     std::lock_guard<std::mutex> lock(g_mu);
     char*& base = g_scratch[dev];
-    if (base == nullptr && allocate && cudaMalloc(&base, kSlots * kSlotBytes) != cudaSuccess) base = nullptr;
+    if (base == nullptr && allocate && cudaMalloc(&base, kSlots * kSlotBytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        base = nullptr;
+    }
+    return base;
+}
+
+char* scratch_base() {
+    int dev = 0;
+    char* base = try_scratch_base(false, &dev);
     if (base == nullptr) {
         basalt::log::error("basalt", "hc read: no VRAM for the reads' scratch on CUDA%d", dev);
         std::abort();
@@ -84,7 +98,7 @@ char* scratch_base(bool allocate) {
 }
 
 Scratch scratch_at(int slot) {
-    char* p = scratch_base(false) + (std::size_t) slot * kSlotBytes;
+    char* p = scratch_base() + (std::size_t) slot * kSlotBytes;
     Scratch s;
     s.codes = reinterpret_cast<std::uint8_t*>(p);
     s.controls = reinterpret_cast<float*>(p + kCodesBytes);
@@ -192,19 +206,22 @@ void launch_stream(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
 template <class Sg, int T, int Stages, bool Inject>
 void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream, bool dependent) {
     const int m = r.in.columns;
-    using D = SmallDownSchedule<Sg, T, Stages>;
     const auto launch_down = [&]<bool CompactX>() {
-        constexpr int ActRows = CompactX ? 8 : D::kBlockTokens;
-        const Fp8TmaDescriptors maps{fp8_tma_map(s.codes, m, G::kTotal, ActRows, D::kBlockK),
-                                     fp8_tma_map(r.down.codes, G::kRank, G::kTotal, D::kBlockRows, D::kBlockK)};
-        constexpr auto kernel = down_small<Sg, T, Stages, CompactX>;
-        const int bytes = prepare_shared<down_small_shared_bytes<Sg, T, Stages, CompactX>(), kernel, true>();
+        // Two decode warps stage eight activation rows together. Only the weight tile needs a tensor map.
+        using Shape = std::conditional_t<CompactX, Segment<Sg::kSegmentPartitions, 32>, Sg>;
+        using D = SmallDownSchedule<Shape, T, Stages>;
+        constexpr int threads = down_threads<D, CompactX>();
+        Fp8TmaDescriptors maps{};
+        if constexpr (!CompactX) maps.activation = fp8_tma_map(s.codes, m, G::kTotal, D::kBlockTokens, D::kBlockK);
+        maps.weight = fp8_tma_map(r.down.codes, G::kRank, G::kTotal, D::kBlockRows, D::kBlockK);
+        constexpr auto kernel = down_small<Shape, T, Stages, CompactX>;
+        const int bytes = prepare_shared<down_small_shared_bytes<Shape, T, Stages, CompactX>(), kernel, true>();
         const dim3 grid(G::kRank / D::kBlockRows * Sg::kSegmentPartitions, div_up(m, T));
         if (dependent)
             FP8_TMA_CUDA_CHECK(
-                launch_dependent({grid, dim3(D::kThreads), std::size_t(bytes), stream}, kernel, maps, s.partials, m));
+                launch_dependent({grid, dim3(threads), std::size_t(bytes), stream}, kernel, maps, s.partials, m, s.codes));
         else
-            kernel<<<grid, D::kThreads, bytes, stream>>>(maps, s.partials, m);
+            kernel<<<grid, threads, bytes, stream>>>(maps, s.partials, m, s.codes);
     };
     if constexpr (T == 16 && Stages == 4) {
         if (m <= 8)
@@ -217,7 +234,8 @@ void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream, bool
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     // The reduction consumes only partials and controls: its output replaces down's codes.
     const int controls = down_control_elements<Sg>(m, Inject);
-    FP8_TMA_CUDA_CHECK(launch_dependent({dim3(G::kRank / Sg::kUpGroup, m), dim3(Sg::kUpGroup), 0, stream},
+    const int blocks = G::kRank / Sg::kUpGroup + (Inject ? 1 : 0);
+    FP8_TMA_CUDA_CHECK(launch_dependent({dim3(blocks, m), dim3(Sg::kUpGroup), 0, stream},
                                         finish_small_down<Sg, Inject, T>, (const float*) s.partials,
                                         reinterpret_cast<const Bf*>(r.down.scales), (const float*) s.controls, s.codes,
                                         s.controls + controls, r.inject_out, m));
@@ -310,10 +328,11 @@ bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
 
 std::uint64_t hc_fp8_mix_scratch_bytes() { return kSlots * kSlotBytes; }
 
-void hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
-    scratch_base(true);
+bool hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
+    if (try_scratch_base(true) == nullptr) return false;
     std::lock_guard<std::mutex> lock(g_mu);
     g_copies[w] = Fp8Copy{codes, scales};
+    return true;
 }
 
 bool hc_fp8_mix_has(const void* w) {

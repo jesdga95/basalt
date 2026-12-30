@@ -144,7 +144,8 @@ std::string Session::info_words() const {
     // the caches grow with the conversation: a whole context's bytes beyond what the load reported
     const std::string room = m_.context_room() > 0
         ? " " + core::kv_room_word(core::LoadProgress::cuda(0), m_.context_room(), m_.context()) : std::string();
-    return (words.empty() ? kv : words) + room;
+    const std::string ple = m_.ple_io()[0] ? std::string(" ple_io=") + m_.ple_io() : std::string();
+    return (words.empty() ? kv : words) + ple + room;
 }
 
 size_t Session::cells_bytes(int64_t positions) const {
@@ -241,7 +242,7 @@ void Session::kv_trim(int64_t positions) {
     kv_valid_ = std::min(kv_valid_, keep);
     if ((int64_t) hist_.size() > keep) {
         hist_.resize((size_t) keep);
-        if (keep < whole_from_) whole_from_ = 0;
+        if (keep == 0) whole_from_ = 0;
         feat_n_ = 0;
         staged_ = false;
         last_drawn_.drawn = false;

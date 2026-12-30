@@ -49,6 +49,7 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
         }
         if (auto fn = basalt::core::diag_pool_fn().load()) fn(f);
         if (auto fn = basalt::core::diag_verify_fn().load()) fn(f);
+        if (auto fn = basalt::core::diag_reads_fn().load()) fn(f);
         disk_wait_threads(f);
         const auto m = basalt::platform::process_memory();
         std::fputs(m.stall_line().c_str(), f);
@@ -137,7 +138,7 @@ bool Runtime::capture_admit(uint64_t need, basalt::core::ConversationFloor floor
     const std::optional<uint64_t> avail = reading ? std::optional<uint64_t>(reading->available) : std::nullopt;
     const uint64_t eff_floor = reading ? reading->floor : floor.host;
     basalt::core::Admission a =
-        basalt::core::conversation_admission(guard_ok, eff_guard_floor, avail, need, eff_floor);
+        basalt::core::conversation_admission(guard_ok, eff_guard_floor, avail, need + restore_reserved, eff_floor);
     a.commit = reading && reading->commit;
     if (verdict) *verdict = a;
     return (bool) a;
@@ -609,8 +610,9 @@ int Runtime::announce() {
                 for (;;) {
                     std::this_thread::sleep_for(std::chrono::seconds(1));
                     const auto now = std::chrono::steady_clock::now();
+                    const bool busy = p.busy.load();   // BusyScope publishes the entry beat before setting busy
                     const uint64_t b = p.beats.load();
-                    if (!p.busy.load() || b != last) { last = b; ticks_at = p.ticks.load(); since = now; continue; }
+                    if (!busy || b != last) { last = b; ticks_at = p.ticks.load(); since = now; continue; }
                     if (now - since < std::chrono::seconds(limit)) continue;
                     basalt::platform::arm_hard_exit_deadline(basalt::core::kStallExit,
                                                              basalt::core::kStallHardDeadlineMs);

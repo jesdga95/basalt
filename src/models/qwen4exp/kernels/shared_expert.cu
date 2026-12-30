@@ -221,6 +221,24 @@ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* g
     if (e != cudaSuccess) basalt::throw_runtime("shared_expert_multi_rows: %s", cudaGetErrorString(e));
 }
 
+// shared_expert_multi's gate step on its own (shared_expert_apply_gate's contract): the same launches, the same bits.
+void shared_expert_apply_gate(const float* x, const uint16_t* gate_inp_bf16, float* g, float* out, int64_t n_embd,
+                              int n_tok, void* stream, void* g_ready) {
+    cudaStream_t cs = (cudaStream_t) stream;
+    if (gate_inp_bf16 == nullptr && g_ready != nullptr) cudaStreamWaitEvent(cs, (cudaEvent_t) g_ready, 0);
+    if (n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
+        if (gate_inp_bf16 != nullptr) bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
+        launch_pdl(sigmoid_scale_rows_kernel, dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok),
+                   dim3(THREADS), 0, cs, out, g, (int) n_embd);
+    } else {
+        if (gate_inp_bf16 != nullptr) bf16_gemv_fp32_mmvf(x, gate_inp_bf16, g, n_embd, 1, stream);
+        sigmoid_scale_rows_kernel<<<dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), 1u), THREADS, 0, cs>>>(
+            out, g, (int) n_embd);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) basalt::throw_runtime("shared_expert_apply_gate: %s", cudaGetErrorString(e));
+}
+
 uint64_t shared_expert_scratch_bytes(int64_t n_ff) {
     // gate (n_ff f32) | up (n_ff f32) | q8_0 (n_ff/32*34) | q8k (n_ff/256*292) | g (1 f32), 16-byte aligned
     const uint64_t a = ((uint64_t) n_ff * 4 + 15) & ~15ull;

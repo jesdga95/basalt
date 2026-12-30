@@ -32,6 +32,11 @@ inline bool valid_request(const ReadRequest& r) {
     return valid_aligned_io(r.offset, r.buffer, r.length);
 }
 
+/// For a file that needs no alignment. The range may pass the end of the file, but must fit a signed file offset.
+inline bool valid_unaligned_request(const ReadRequest& r) {
+    return r.buffer != nullptr && r.length != 0 && r.offset <= (uint64_t) INT64_MAX - r.length;
+}
+
 inline void update_size(std::atomic<uint64_t>& sz, uint64_t end_off) {
     uint64_t cur = sz.load(std::memory_order_acquire);
     while (cur < end_off && !sz.compare_exchange_weak(cur, end_off, std::memory_order_acq_rel)) {
