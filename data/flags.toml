@@ -45,7 +45,7 @@ model.flag = {value = "FILE", type = "string", by_hand = false}
 model.help = "the .basalt model file (required): the dense weights, experts, source tensors\n(embedding, PLE table, native projections, head), draft layer and 8-bit\nhyper-connection copies all come from it; the expert profile from\n--expert-profile, else data/profiles"
 expert-profile.flag = {value = "P", type = "string", by_hand = false}
 expert-profile.help = "the expert profile to place at start (the format of data/profiles)\ninstead of the engine's own for the model"
-expert-profile.doc = {type = "file", default = "`data/profiles/<arch>-<layers>x<experts>.prof`", text = "Which experts start in VRAM."}
+expert-profile.doc = {type = "file", default = "`data/profiles/<arch>-<layers>x<experts>.prof`", text = "Which experts start in VRAM. On one card, Flash-Next packs whose layers differ in expert size use `qwen4exp-48x512-mixed.prof`."}
 tokens.flag = {value = "LIST", type = "custom", by_hand = true}
 tokens.help = "the prompt as comma-separated token IDS (required)"
 tokens.doc = {binary = "CLI", default = "required", text = "The prompt as token ids."}
