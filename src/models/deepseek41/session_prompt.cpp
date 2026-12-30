@@ -539,6 +539,7 @@ void Session::close_prompt_path(bool reset_prompt) {
 // taps into its own feature rows; the flush assembles the slots across cards (with a split the callback runs on
 // the card whose layer tapped, where the resolver stands for that card's rows).
 void Session::tap_features() {
+    if (dspine2_) return dspine2_prompt_taps();
     if (!drafter_) return;
     prefill_->layer_tap = [this](int il, const float* x, int T, void* st) {
         const int card = m_.card_of(il);
@@ -562,6 +563,7 @@ void Session::tap_features() {
 // The features of the last rows before `upto` (the accepted ones) go to the drafter: on a single card holding the
 // drafter, project directly from device memory without a host roundtrip; otherwise read each card's slots to host.
 bool Session::flush_features(int64_t upto, std::string& err) {
+    if (dspine2_) return dspine2_flush(upto, err);
     if (!drafter_ || !feat_n_) return true;
     const int q = (int) std::clamp<int64_t>(upto - feat_pos0_, 0, feat_n_);
     feat_n_ = 0;

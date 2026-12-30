@@ -4,6 +4,7 @@
 namespace basalt::models::deepseek41 {
 
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
+    if (dspine2_) return dspine2_draft_begin(anchor, pos, n);
     if (!drafter_) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
     holding_ = false;   // drafts a batch left unread are another round's
     last_drawn_.drawn = false;
@@ -39,6 +40,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 model::Result Session::draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
     if (count <= 0) return {};
     if (count == 1) return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
+    if (dspine2_) return dspine2_draft_batch(peers, anchors, pos, n, count);
     std::vector<Session*> ss((size_t) count);
     DsparkDrafter* d0 = nullptr;
     for (int i = 0; i < count; ++i) {
@@ -108,13 +110,13 @@ model::Result Session::draft_batch(ModelSession* const* peers, const int32_t* an
 }
 
 model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
-    if (!drafter_) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
+    if (!drafter_ && !dspine2_) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
     std::string err;
     DsparkDraft d;
     if (holding_) {
         d = held_;
         holding_ = false;
-    } else if (!drafter_->draft_end(d, err)) {
+    } else if (!(dspine2_ ? dspine2_->draft_end(d, err) : drafter_->draft_end(d, err))) {
         return {model::Status::Error, err};
     }
     last_drawn_ = d;
@@ -254,7 +256,7 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
     last_drawn_.drawn = false;   // single-use: never pair an older proposal with a later window
     if (r.drawn_drafts && r.row_tokens && r.n_tokens > 1 && !sampling_.greedy &&
         sampling_.temperature > 0.0f && sampling_.draw_drafts && have_drawn) {
-        const int lim = std::min(r.n_tokens - 1, std::min(last_drawn_.n, kDsparkBlock));
+        const int lim = std::min(r.n_tokens - 1, std::min(last_drawn_.n, kMaxDrafts));
         while (drawn_n < lim && last_drawn_.token[drawn_n] == r.tokens[1 + drawn_n]) ++drawn_n;
     }
     if (drawn_n > 0) {

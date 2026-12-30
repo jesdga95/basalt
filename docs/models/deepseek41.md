@@ -222,6 +222,25 @@ size (`include/basalt/spec/draft_policy.hpp`). The block drafts at most one toke
 basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, windows of at most 6 tokens (--spec 0: off)
 ```
 
+### DSpine2
+
+[Tencent's DSpine2 drafter](https://huggingface.co/tencent/DeepSeek-V4.1-Flash-1214-DSpine2-b8) for the 1214 release (Apache-2.0)
+joins a pack whose embedding and output head are BF16, as native packs' are, without copying its weights:
+
+```sh
+python3 tools/convert/dspine2_attach.py --drafter DeepSeek-V4.1-Flash-1214-DSpine2-b8 --into PACK.basalt --undo-dir DIR \
+    --keep-experts 64
+```
+
+Its three stages attend to the target's own rows: the windows of layers 37 to 39 and the layer 20 rows that layers 32 and 36
+selected. Each draft is then chosen from 1,024 tokens given the draft before it. The release's two-hop token spine is left out.
+A pack with the section drafts with it: windows of up to 8 tokens, at least 5 drafts a block, drawn at 0.8 of the request's
+temperature and verified as DSpark's are, so the output distribution is the target's. `--drafter dspark` picks DSpark instead.
+
+It takes the section's size in VRAM (4.5 GiB with 64 MXFP4 experts per stage, 7.8 GiB with all 128, 2.9 GiB with
+64 as `--expert-type q2_0`) and 1.3 GB of pinned RAM for the token table. `--draft-experts` does not apply: `--keep-experts`
+chose them. It needs `--kv fp8` and the main card, and does not run with `--gpu-mode split`; such a start says so and drafts with DSpark.
+
 ### What it costs
 
 Measured on the UD-IQ1_M pack, 400 W + 180 W, 121 GiB of RAM, `--pool-workers 8`:

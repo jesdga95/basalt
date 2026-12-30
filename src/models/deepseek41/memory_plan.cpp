@@ -58,6 +58,10 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     m.cache_format_ = fmt;
     m.tiers_ = req;
+    if (std::string note; req.draft && !m.keep_drafter(req, note)) {
+        p.reason = "deepseek41: " + note;
+        return;
+    }
     m.path_ = req.paths.front();
     m.gpus_ = req.gpus;
     m.tier_lo_ = {0, 0};
@@ -116,7 +120,11 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // the session's own buffers before the tier opens: its expert staging and the drafter's weights beside it (its
     // scratch comes later, within the tier's reserve)
     c.workspace = m.session_bytes();
-    if (req.draft && !m.pack_.dspark.empty()) {
+    uint64_t token_table = 0;   // the DSpine2 drafter's, pinned in host memory
+    if (req.draft && !m.pack_.dspine2.empty()) {
+        c.weights += m.pack_.dspine2.bytes;
+        token_table = m.pack_.find("token_embd.weight")->bytes;
+    } else if (req.draft && !m.pack_.dspark.empty()) {
         uint64_t dsp = 0;
         if (dspark_weight_bytes(m.pack_, req.draft_experts, req.profile_dir, dsp, err)) c.weights += dsp;
     }
@@ -159,15 +167,15 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     } else {
         t.host_available = ask.host_available;
     }
-    if (p.host.ple_mode == "direct") {
-        // The row cache still has to be allocated within each live limit.
-        t.host_available -= std::min(t.host_available, p.host.ple);
-        t.host_physical -= std::min(t.host_physical, p.host.ple);
-        if (t.cgroup_available != ~uint64_t{0}) t.cgroup_available -= std::min(t.cgroup_available, p.host.ple);
+    // The row cache and the drafter's token table still have to be allocated within each live limit.
+    if (const uint64_t takes = (p.host.ple_mode == "direct" ? p.host.ple : 0) + token_table; takes > 0) {
+        t.host_available -= std::min(t.host_available, takes);
+        t.host_physical -= std::min(t.host_physical, takes);
+        if (t.cgroup_available != ~uint64_t{0}) t.cgroup_available -= std::min(t.cgroup_available, takes);
     }
     const uint64_t phys = platform::total_physical_memory();
     t.host_total = hm.capacity(phys).shared_room(true);
-    t.host_buffers = p.host.ple;
+    t.host_buffers = p.host.ple + token_table;
     t.ram_reserve = platform::ram_reserve();
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first
     peers.cards = &req.gpus;

@@ -21,6 +21,12 @@ public:
     std::function<void(int layer, const float* x, int T, void* stream)> layer_tap;
     /// Optional: a chunk of T tokens at pos0 has run; false with `err` fails the read.
     std::function<bool(int T, int64_t pos0, std::string& err)> chunk_done;
+    /// The last rows of the running chunk that tail_tap gets (at most kWindow); set before its layers run.
+    int tail_rows = 0;
+    /// Optional (the DSpine2 drafter): after a layer's attention over the chunk's last `rows` rows, and the last layers'
+    /// final hidden states of its last tail_rows rows [rows][n_embd]; false fails the read.
+    std::function<bool(int layer, int rows, void* stream)> index_tap;
+    std::function<bool(const float* h, int rows, void* stream)> tail_tap;
     /// Runs tokens[0..n) at positions pos0.. through the layers, chunk by chunk, leaving the layer state exactly as
     /// n single-token steps would for what any token from the read's stop on reads. `rows_after`: positions between these
     /// tokens and the stop (-1 unknown): rows further from it than the layers past the first ratio-1 layer can see stop at

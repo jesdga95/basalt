@@ -158,6 +158,7 @@ public:
     }
 
     float* adapter_scratch() const override { return ad_z_; }
+    const int32_t* index_rows() const override { return ids_; }
 
     void rebind(const AttnCaches& caches) override {
         detach();
