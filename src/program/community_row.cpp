@@ -114,6 +114,7 @@ std::string community_row_text(const CommunityRow& r) {
     t += "  \"os\": " + json_quote(r.os) + ",\n";
     t += "  \"quant\": " + json_quote(r.quant) + ",\n";
     t += "  \"kv\": " + json_quote(r.kv) + ",\n";
+    if (!r.ple_io.empty()) t += "  \"ple_io\": " + json_quote(r.ple_io) + ",\n";
     t += "  \"prefill_16k_tps\": " + num(r.prefill_16k_tps, 1) + ",\n";
     t += "  \"prefill_64k_tps\": " + num(r.prefill_64k_tps, 1) + ",\n";
     t += "  \"decode_tps\": " + num(r.decode_tps, 1);
@@ -290,6 +291,7 @@ bool community_parse_row(const std::string& text, CommunityRow& row, std::string
             else if (key == "engine_args") row.engine_args = s;
             else if (key == "model") row.model = s;
             else if (key == "quant") row.quant = s;
+            else if (key == "ple_io") row.ple_io = s;
             else if (key == "os") row.os = s;
             else if (key == "cpu") row.cpu = s;
             else if (key == "notes") row.notes = s;

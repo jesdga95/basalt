@@ -30,6 +30,46 @@ namespace k = basalt::kernels;
 
 namespace basalt::core {
 struct VerifierDiskTestAccess {   // the verifier's test friend
+    static bool fork_staging() {
+        static_assert(Verifier::token_words(8) == 16 && Verifier::token_words(32) == 32);
+        int32_t tokens[Verifier::token_words(8)] = {};
+        uint16_t tap = 0;
+        Verifier v;
+        v.max_t_ = k::verify_window_rows(1, 8);
+        v.tok_ = tokens;
+        v.df_taps_ = &tap;
+        v.all_resident_ = true;
+        for (int t = 3; t <= 8; ++t)
+            if (v.fork_offsets(t) != tokens + t) return false;
+        if (v.fork_offsets(2) || v.fork_offsets(9)) return false;
+        v.max_t_ = 4;
+        if (v.fork_offsets(5)) return false;
+        v.batch_rec_ = true;
+        return !v.fork_offsets(4);
+    }
+    static bool fork_sessions() {
+        SessionState home{}, slot{}, next{};
+        Verifier v;
+        v.device_ = 0;
+        v.ss_ = v.home_ss_ = &home;
+        // An empty graph exercises the real cache without a loaded model.
+        const auto capture = [&] {
+            cudaGraph_t graph = nullptr;
+            cudaGraphNode_t node = nullptr;
+            if (cudaGraphCreate(&graph, 0) != cudaSuccess) return false;
+            const bool ok = cudaGraphAddEmptyNode(&node, graph, nullptr, 0) == cudaSuccess &&
+                            cudaGraphInstantiate(&v.exec_[8], graph, 0) == cudaSuccess;
+            cudaGraphDestroy(graph);
+            return ok;
+        };
+        std::string err;
+        if (!capture() || !v.bind_session(&slot, err, true) || !capture()) return false;
+        v.fork_ready_[8] = true;
+        if (!v.bind_session(&home, err) || v.fork_ready_[8]) return false;
+        if (!v.bind_session(&slot, err) || !v.fork_ready_[8]) return false;
+        // A cache entry reassigned to a new session must be captured again.
+        return v.bind_session(&next, err) && v.exec_[8] && v.stale_[8] && !v.fork_ready_[8];
+    }
     static bool release_selector() {
         Dflash2Drafter d;
         d.sel_rows_ = 2;
@@ -233,6 +273,8 @@ int main(int argc, char** argv) {
     const auto failed = released_note(cudaErrorLaunchFailure);
     check(failed.find(cudaGetErrorString(cudaErrorLaunchFailure)) != std::string::npos &&
           failed.find("GPU finished") == std::string::npos, "stream query error is not completion");
+    check(Access::fork_staging(), "short solo windows have room for every logical row");
+    check(Access::fork_sessions(), "fork eligibility follows the cached graph and clears on reassignment");
     check(Access::release_selector(), "verifier can reclaim selector pins once and both tables survive on device");
     for (const bool device_plan : {false, true}) {
         const std::string name = device_plan ? "device-planned" : "host-planned";
