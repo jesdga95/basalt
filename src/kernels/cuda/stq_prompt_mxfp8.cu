@@ -534,13 +534,11 @@ int max_strip_rows_for(size_t free_bytes, int K, int n_mat, int cap_rows) {
     return std::min(cap_rows, aligned);
 }
 
-// The strip width of a [total][K] matrix for M tokens: of those that fit, the one whose launches take the fewest rounds of
-// one tile per SM (a strip of 8 tiles x 16 token tiles on 70 SMs is two rounds, the second 58 tiles full).
-int pick_strip_rows(size_t free_bytes, int K, int total, int M) {
-    const int fit = max_strip_rows_for(free_bytes, K, 1, total);
-    if (fit < 2 * kTmBR) return std::min(fit, StqPromptScratch::kStripRows);
+// The rows of a strip, of the `fit` that its buffers hold, whose launches over `total` rows of n_mat matrices take the fewest
+// rounds of one tile per SM for M tokens (a strip of 8 tiles x 16 token tiles on 70 SMs is two rounds, the second 58 tiles full).
+int fewest_rounds_rows(int fit, int total, int M, int n_mat) {
     const int sms = current_device_sm_count();
-    const int tok = (M + kTmBT - 1) / kTmBT, all = (total + kTmBR - 1) / kTmBR;
+    const int tok = n_mat * ((M + kTmBT - 1) / kTmBT), all = (total + kTmBR - 1) / kTmBR;
     const auto rounds = [&](int t) { return (t * tok + sms - 1) / sms; };
     int best = 1, best_rounds = all * rounds(1);
     for (int t = 2; t <= std::min(fit / kTmBR, all); ++t) {
@@ -548,6 +546,11 @@ int pick_strip_rows(size_t free_bytes, int K, int total, int M) {
         if (n <= best_rounds) best = t, best_rounds = n;
     }
     return best * kTmBR;
+}
+
+int pick_strip_rows(size_t free_bytes, int K, int total, int M) {
+    const int fit = max_strip_rows_for(free_bytes, K, 1, total);
+    return fit >= 2 * kTmBR ? fewest_rounds_rows(fit, total, M, 1) : std::min(fit, StqPromptScratch::kStripRows);
 }
 
 int max_gate_up_rows(const StqPromptScratch& sc, int M) {
@@ -618,6 +621,7 @@ void run_swiglu_mxfp8_impl(const StqDenseMat& gate, const StqDenseMat& up, const
     }
     if (strip_max < 128) basalt::throw_runtime("stq_prompt_mxfp8: gate/up weight strip pool too small");
     const bool fused = gate.rate_n == up.rate_n;
+    if (strip_max >= 2 * kTmBR) strip_max = fewest_rounds_rows(strip_max, F, M, n_mat);
     const size_t codes_max = align256((size_t) n_mat * (size_t) strip_max * (size_t) K);
     uint8_t* w_codes = w_pool;
     uint8_t* w_scales = w_pool + codes_max;
