@@ -264,6 +264,12 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
         mx8(w, s.idx_q, w.xln, rows, w.iq);
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
+    if (!segs_.empty() && state >= 0) {
+        auto* table = m_.batch().row_kv + (size_t) (2 * state) * kBatchCap;
+        sdsa_store_batch(w.proj + k_off, ld, w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H,
+                         head_scale, c, table, table + kBatchCap, w.qf, w.qw, stream_);
+        return;
+    }
     const auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
         const float* key = w.proj + (size_t) r0 * ld + k_off;
         kv_store(key, key + g_.head_dim, ld, pos + r0, n, sc, stream_);
@@ -461,8 +467,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     if (segs_.empty() || state == -1) {
         attend(c, 0, rows, keys);
     } else {
-        // The graph key already includes the ordered sessions, widths and key buckets. Positions remain staged
-        // device data, including each step of a batched MTP chain. Only the indexer tiles; attention stays whole.
+        // Index selection skips short segments. Only the indexer tiles; attention stays whole.
         IdxSeg index[kBatchCap];
         int count = 0;
         int64_t most = 1;
@@ -472,7 +477,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         }
         idx_select_segs(w.qf, w.qw, pos, index, count, H, g_.top_k, w.scores, w.score_cap, w.sel, w.top_scr, stream_);
         const SdsaCache& c0 = seg_cache(segs_[0], state);
-        window_attend(0, rows, c0, most, m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
+        const int layer = state == kMtpState ? g_.sdsa_layers() : state;
+        window_attend(0, rows, c0, most, m_.batch().row_kv + (size_t) (2 * layer) * kBatchCap);
     }
     mx8(w, s.out, rows_f32 ? att : nullptr, rows, out);
     adapt(w, {{At::Out, out}}, g_.n_embd, att, rows, w.ad_z);
