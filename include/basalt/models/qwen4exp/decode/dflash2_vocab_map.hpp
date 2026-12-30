@@ -42,7 +42,8 @@ public:
     void note_prompt(const int32_t* ids, int64_t n);
 
     /// Notes `anchors` (n >= 0) and uploads any newly noted context rows into `map_` (and `screen_`) on `s`, ahead of the draft.
-    bool send(const int32_t* anchors, int n, cudaStream_t s, const char* tag, std::string& err);
+    bool send(const int32_t* anchors, int n, cudaStream_t s, const char* tag, std::string& err,
+              Dflash2CtxRows::Upload* updated = nullptr);
 
     bool on() const { return map_ != nullptr; }
     const int32_t* map() const { return map_; }

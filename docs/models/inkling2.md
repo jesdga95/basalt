@@ -183,6 +183,8 @@ small or held back (a desktop, another process).
   - **Exact:** the crossings change no bit: the same tokens and logit rows as one card (a diagnostic with both halves on one card,
     drafting on or off). A second card of another model can round differently, so greedy tokens may part: layers 12 to 23 on an
     RTX 5060 Ti score 0.00304 KLD and 97.70 % top-1 over 100 chunks, level with one card ([precision](../precision/inkling2.md)).
+  A conversation on disk belongs to the cut that saved it (one card is a cut too): under another one its rings would lie in another
+  order, so it is not used there and the prompt is read again.
 - `--diag-gpu-cut L` (diagnostic) forces the cut at layer L.
 - **Pictures and sleep:** a picture borrows its room from the first card's experts; a sleep moves both cards' state.
 
@@ -223,7 +225,7 @@ On when the pack has the DSpark drafter. One block pass drafts up to seven token
 mask rows, reading keys and values made from the target's visits 5, 23 and 41 and its final state, then a recurrent Markov
 head over the target's head (screened through 2-bit copies of its rows). The draft policy picks each window by expected
 tokens per millisecond (`include/basalt/spec/draft_policy.hpp`). `--spec N` caps the window (default 16; 8, the last accepted
-token plus the block, with `--suffix-draft 0`); `--spec 1` turns it off. The target checks every draft: output is plain decoding's.
+token plus the block, with `--suffix-draft 0`). The target checks every draft. Turning drafting off with `--spec 1` frees VRAM and can [change expert placement and greedy output](../precision/inkling2.md#drafting).
 A window also takes a draft copied from an earlier repeat of at least `--suffix-draft` tokens (default 3) of the context when
 the policy expects more from it than from the block: a 2,405-token copy prompt decodes 13 % faster.
 

@@ -55,6 +55,7 @@ void ExpertTier::apply(const PeerMove& m) {
     p->admit(m.layer, m.out, -1);
     p->admit(m.layer, m.in, m.slot);
     ram_idx_[base + m.out] = m.place;
+    if (m.upgrade_hint) last_miss_[base + m.out] = token_ + 1;
     if (ram_idx_[base + m.in] >= 0) free_places_[(size_t) m.layer].push_back(ram_idx_[base + m.in]);
     ram_idx_[base + m.in] = -1;
     // A rebalanced expert moving from a main-card copy into the peer clears its main copy once resident on the peer.
@@ -72,6 +73,22 @@ void ExpertTier::land(int layer) {
     if (tier_failed_) return;
     issue(layer, 0);
     if (tier_failed_) return;
+    // Every copy is waited for before any expert takes its place: after a failed wait, land_all() drops them all.
+    for (const Pending& p : pending_) {
+        if (p.layer != layer) continue;
+        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess) {
+            basalt::log::error(s_.area.c_str(), "tier land layer %d sync: %s", layer, cudaGetErrorString(ce));
+            tier_failed_ = true;
+            return;
+        }
+    }
+    for (const PeerMove& m : peer_moves_) {
+        std::string err;
+        if (m.layer != layer || peers_[(size_t) m.card]->read_until(m.in_mark, err)) continue;
+        basalt::log::error(s_.area.c_str(), "tier land layer %d second card %d: %s", layer, m.card, err.c_str());
+        tier_failed_ = true;
+        return;
+    }
     size_t keep = 0;
     for (size_t i = 0; i < pending_.size(); ++i) {
         const Pending p = pending_[i];
@@ -79,13 +96,10 @@ void ExpertTier::land(int layer) {
             pending_[keep++] = p;
             continue;
         }
-        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess)
-            basalt::log::error(s_.area.c_str(), "tier land layer %d sync: %s", layer, cudaGetErrorString(ce));
         apply(p);
     }
     pending_.resize(keep);
     if (peer_moves_.empty()) return;
-    std::string err;
     keep = 0;
     for (size_t i = 0; i < peer_moves_.size(); ++i) {
         const PeerMove m = peer_moves_[i];
@@ -93,7 +107,6 @@ void ExpertTier::land(int layer) {
             peer_moves_[keep++] = m;
             continue;
         }
-        peers_[(size_t) m.card]->read_until(m.in_mark, err);
         apply(m);
     }
     peer_moves_.resize(keep);
@@ -167,11 +180,13 @@ void ExpertTier::settle(bool drain_restore) {
 void ExpertTier::begin_token(int n_tokens) {
     if (!uses_.empty() && core::policy::use_half_life(token_, (uint64_t) n_tokens))
         for (uint16_t& u : uses_) u >>= 1;
-    if (!looks_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) s_.victim_half_life))
+    const int half_life = core::policy::look_half_life(s_.victim_half_life, homes_, frozen());
+    if (!looks_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) half_life))
         for (uint16_t& u : looks_) u >>= 1;
     token_ += (uint64_t) n_tokens;
     claims_ = 0;
     claim_cap_ = s_.claims_per_row > 0 ? s_.claims_per_row * std::max(n_tokens, 1) : (int) kMaxPending;
+    peer_gate_.next_window();
     window_tokens_.store(std::max(n_tokens, 1), std::memory_order_relaxed);
 }
 
@@ -182,6 +197,7 @@ void ExpertTier::forget_use() {
     std::fill(ema_main_.begin(), ema_main_.end(), 0.0f);
     std::fill(ema_peer_.begin(), ema_peer_.end(), 0.0f);
     std::fill(ema_obs_.begin(), ema_obs_.end(), 0u);
+    peer_gate_.reset();
 }
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
@@ -246,6 +262,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         ema_main_[(size_t) layer] += alpha * ((float) n_main_hits - ema_main_[(size_t) layer]);
         ema_peer_[(size_t) layer] += alpha * ((float) n_peer_hits - ema_peer_[(size_t) layer]);
         rebalance_peer(layer, ids, k);
+        upgrade_peer_to_main(layer, ids, k);
     }
     return true;
 }
@@ -499,8 +516,10 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     if (!finish_reads(err)) return false;
     const size_t base = (size_t) layer * n_expert_;
     const std::vector<uint64_t>& used = visit_reads_ ? visited_ : stamp_;
+    const uint16_t* looks = ram_looks(base);
+    const uint64_t recent_span = core::policy::recent_look_span(n_layers_);
     // With size classes: a place that holds the blob, from a failed read, from the free ones past the spare the homes
-    // leave to, from the least recently used expert, or the spare itself. -1: the CPU reads the blob from the mapped file.
+    // leave to, from a fitting victim, or the spare itself. -1: the CPU reads the blob from the mapped file.
     const auto class_place = [&](int e) -> int32_t {
         const uint64_t need = blob_bytes_at(layer, e);
         const auto cap_of = [&](int32_t s) { return place_cap(layer, s); };
@@ -515,7 +534,10 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         int32_t s = (size_t) layer < vacant_ram_.size() ? take(vacant_ram_[(size_t) layer]) : -1;
         if (s < 0 && free.size() > 1) s = take(free);
         if (s >= 0) return s;
-        const int v = core::policy::pick_fitting_victim(&ram_idx_[base], &used[base], n_expert_, ids, k, need, cap_of);
+        const int v = looks
+            ? core::policy::pick_fitting_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k,
+                                                       tick_, recent_span, need, cap_of)
+            : core::policy::pick_fitting_victim(&ram_idx_[base], &used[base], n_expert_, ids, k, need, cap_of);
         return v >= 0 ? std::exchange(ram_idx_[base + v], -1) : take(free);
     };
     read_layer_ = layer;
@@ -540,7 +562,9 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             slot = vacant_ram_[(size_t) layer].back();
             vacant_ram_[(size_t) layer].pop_back();
         } else {
-            const int v = core::policy::pick_victim(&ram_idx_[base], &used[base], n_expert_, ids, k);
+            const int v = looks
+                ? core::policy::pick_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k, tick_, recent_span)
+                : core::policy::pick_victim(&ram_idx_[base], &used[base], n_expert_, ids, k);
             if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
             slot = ram_idx_[base + v];
             ram_idx_[base + v] = -1;

@@ -259,6 +259,23 @@ void index_before_name(const std::string& dir, uint64_t id) {
     holds(st, x);
     CHECK(st.write(source(y), err));
     holds(st, y);
+    // A queued replacement must still belong to the caller if preparing its index entry fails.
+    auto retry = x;
+    fail_new_of = ids.size() * sizeof(int32_t);
+    bool failed = false;
+    try {
+        st.put(std::move(retry), 1ull << 30);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    fail_new_of = 0;
+    CHECK(failed && st.queued_bytes() == 0 && retry.live.ids == ids);
+    holds(st, y);
+    if (failed && retry.live.ids == ids) {
+        CHECK(st.put(std::move(retry), 1ull << 30));
+        st.flush();
+        holds(st, x);
+    }
     remove_dir(dir);
 }
 
@@ -580,7 +597,7 @@ void refusal_releases_after_lru_trim(const std::string& dir, uint64_t id) {
     std::string err;
     std::vector<int32_t> ids, other(13001);
     for (size_t i = 0; i < other.size(); ++i) other[i] = (int32_t) (i * 5 + 2);
-    const SavedConversation a = shaped(kShapes[1], ids);   // the largest shape: its write takes milliseconds
+    const SavedConversation a = shaped({13001, {1000}, 0}, ids);
     const SavedConversation b = image(other, {1000});
     uint64_t files_bytes = 0;
     {   // measure what a's files hold once written: the budget holds them, and not a and b together
@@ -603,10 +620,37 @@ void refusal_releases_after_lru_trim(const std::string& dir, uint64_t id) {
     // a is on disk and jobless now: the second put(b) is over the projected boundary, makes room by evicting a
     // (LRU trim), and is queued — race-free
     CHECK(st.fits(b.bytes(), 1ull << 30));   // reclaimable blocks are part of the LRU room, not only metadata
-    CHECK(st.put(SavedConversation(b), 1ull << 30));
-    CHECK(st.stats().evicted >= 1);
+    const auto before = st.stats();
+    const auto manifests = files_of(dir, 0), blocks = files_of(dir, 'b'), states = files_of(dir, 's');
+    auto retry = b;
+    bool failed = false;
+    {
+        auto held = ConversationStoreFixture::hold_writer(st);
+        fail_new_of = other.size() * sizeof(int32_t);
+        try {
+            st.put(std::move(retry), 1ull << 30);
+        } catch (const std::bad_alloc&) {
+            failed = true;
+        }
+        CHECK(failed && fail_new_of == 0 && st.queued_bytes() == 0);
+        fail_new_of = 0;
+        CHECK(retry.live.ids == other && same_state(retry.live, b.live) && same_kv(retry.kv, b.kv));
+        CHECK(st.stats().evicted == before.evicted && st.stats().counted == before.counted);
+        CHECK(files_of(dir, 0) == manifests && files_of(dir, 'b') == blocks && files_of(dir, 's') == states);
+        CHECK(st.holds(ids, {}, 0) && !st.holds(other, {}, 0));
+        const auto old_prompt = prompt_at(ids, ids.size());
+        const auto old_match = st.best(old_prompt.data(), old_prompt.size(), {}, 0);
+        SavedConversation old;
+        CHECK(st.load(old_match, old, err) && old.live.ids == ids && same_state(old.live, a.live) && same_kv(old.kv, a.kv));
+    }
+    CHECK(st.put(std::move(retry), 1ull << 30));
+    CHECK(st.stats().evicted == before.evicted + 1);
     st.flush();
-    CHECK(st.stats().files == 1 && st.holds(b.live.ids, b.live.imgs, b.adapter));
+    const auto new_prompt = prompt_at(other, other.size());
+    const auto new_match = st.best(new_prompt.data(), new_prompt.size(), {}, 0);
+    SavedConversation landed;
+    CHECK(st.stats().files == 1 && st.queued_bytes() == 0 && !st.holds(ids, {}, 0));
+    CHECK(st.load(new_match, landed, err) && landed.live.ids == other && same_state(landed.live, b.live) && same_kv(landed.kv, b.kv));
     remove_dir(dir);
 
 }
