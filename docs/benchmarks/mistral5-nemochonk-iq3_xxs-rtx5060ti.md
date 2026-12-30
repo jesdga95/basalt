@@ -9,7 +9,7 @@ Benchmark results for `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.basalt` on
 - **CPU:** 12th Gen Intel Core i5-12400F (6 physical cores / 12 threads, 18 MiB L3 cache, 1 NUMA node)
 - **System RAM:** 31 GiB (~27.1 GiB available before load)
 - **OS / CUDA:** Linux, CUDA driver 13.5 / runtime 13.5
-- **Base commit:** `424927d03` (`main`)
+- **Base commit:** `424927d03` (`main`); MMQ prefill commits: `70ee6f753`, `4764f5cf6`
 
 ## Model & Configuration
 
@@ -38,14 +38,29 @@ All decode numbers are `tok/s` with draft length (`dl`) in parentheses where the
 - `tg conv`: **139 tok/s**, 82.3% accept, draft len 3.94 (1,200 tokens)
 - `tg struct`: **249 tok/s**, 93.4% accept, draft len 13.77 (8,192 tokens)
 - `tg prose`: **85 tok/s**, 60.0% accept, draft len 1.08 (873 tokens)
-- `pp16384`: **729 tok/s** engine / 728 tok/s wall (14,856 tokens)
-- `pp65536`: **752 tok/s** engine / 751 tok/s wall (59,331 tokens)
+- `pp16384` (initial FP16-dequant / `q8_1`): **729 tok/s** engine / 728 tok/s wall (14,856 tokens)
+- `pp65536` (initial FP16-dequant / `q8_1`): **752 tok/s** engine / 751 tok/s wall (59,331 tokens)
+
+## MMQ INT8 Tensor-Core Prefill Progression
+
+Same configuration (`--max-context 204800 --kv int8 --ram-reserve-mib 2048 --vram-reserve-mib 320 --gpu 0 --seed 1`, **180 W**):
+
+| Stage | `pp16384` | `pp65536` | `tg conv` | `tg struct` | `tg prose` | vs Initial Prefill |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Initial FP16-dequant + `native_expert_grouped` (`b6ee8dff6`) | 729 | 752 | 139 (dl 3.94) | 249 (dl 13.77) | 85 (dl 1.08) | — |
+| MMQ INT8 (`70ee6f753`, 64 MiB tile + per-layer `down_off` fix) | 1,043 | 1,237 | 103 (dl 2.31) | 242 (dl 12.85) | 82 (dl 1.12) | +43% / +64% |
+| **Hoisted MMQ + pinned bounds (`4764f5cf6`, 96 MiB tile)** | **1,172** | **1,400** | — | — | — | **+61% / +86%** |
+| Tested & reverted (`192 MiB` tile + `opt_rows = ceil(pairs / NE)`) | 1,042 | 1,211 | — | — | — | -11% / -14% vs `4764f5cf6` |
+
+- `pp16384` (`4764f5cf6`): **1,172 tok/s** engine / 1,169 tok/s wall (14,856 tokens)
+- `pp65536` (`4764f5cf6`): **1,400 tok/s** engine / 1,399 tok/s wall (59,331 tokens)
+- **Correctness:** layer-0 tile-0 output matched `native_expert_grouped` (`0.0899 -0.1205 0.1815 0.0454`); 1024-token greedy test matched `T 1035`.
 
 ## Notes
 
 - **GPU-resident `int8` KV** outperformed `--kv-resident host` on structured output (249–257 vs 196 tok/s) at 200K context.
 - **MTP drafter (`--spec 4`)** increased structured decode by ~2.3× (249 vs 108 tok/s) and conversation decode by ~34–51% (123–139 vs 92 tok/s).
-- **Prefill speed:** Non-MXFP8 prompt matrices use tiled FP16 dequant + cuBLAS, and IQ/K-quant routed experts run through `native_expert_grouped` (q8_1, tiled to keep scratch within 96 MiB and `<= 320` rows), giving ~730–752 tok/s on this card.
+- **Prefill speed:** With `libmmq.a` enabled (`4764f5cf6`), non-MXFP8 prompt matrices and gateless IQ/K-quant routed experts run directly on INT8 tensor cores in bounded 96 MiB hidden tiles with hoisted scratch and pinned bounds readback, lifting prefill from **729 / 752 tok/s** to **1,172 / 1,400 tok/s** on this card. Unsupported types/shapes still fall back to tiled FP16 dequant + cuBLAS and tiled `native_expert_grouped` (`q8_1`, `<= 320` rows).
 - **SSD spill:** The pack's 32.1 GiB of routed experts exceed usable VRAM + RAM once the GPU prompt staging reserve (~5.7 GiB) and RAM floor (~8.5 GiB, including the 2 GiB reserve, host buffers, 1.50 GiB embedding, and pin-tracking overhead) are accounted for, leaving ~9.3–9.4 GiB of experts on SSD.
 
 ## Reproduce
