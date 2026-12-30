@@ -245,9 +245,10 @@ split). On `414`, `415`, and `416` (`prefill_n` `24,539`, `28,505`, and `31,051`
 and spare owned VRAM above `free_floor() + kMargin` was below the `62.3 MiB` (`128`-chunk) strip requirement, so
 `414..416` fell back cleanly to the FP32 scan and stayed byte-identical. Since then the strip also comes from the unused
 end of an unprotected loan, so such reads, and long reads on a card that is filled with experts, take the tensor-core
-scan as well. Merge `3506daee6` of `main` `769c099dd`
-leaves the kernels, planner, headers, and tests identical (moving `PromptPath::gdp_input()` into `prompt_gdp_tc.cpp`
-and masking `loan_pool` inside `alloc_gdp_tc_buf()`), merge `0dabb3534` of `7700800c5` only trims one blank line
+scan as well. FP32 scan (A) against this one (B) on one card, all `417` conversations, frozen homes (`205` of `512`), `410..416`
+all dispatched: KLD `0.006015` and `0.006005` (paired `A - B` `+0.000010 ± 0.000012`), top-1 `97.305%` and `97.313%`, PPL/ref
+`1.005077` and `1.005140`. Merge `3506daee6` of `main` `769c099dd` leaves the kernels, planner, headers, and tests identical (moving
+`PromptPath::gdp_input()` into `prompt_gdp_tc.cpp` and masking `loan_pool` inside `alloc_gdp_tc_buf()`), merge `0dabb3534` of `7700800c5` only trims one blank line
 and tightens one comment line in `prompt.cpp`, and merging `main` `2f74f9bdb` moves `PromptPath::gdp_input()` into
 `prompt_products.cpp` (removing the duplicate copy from `prompt_gdp_tc.cpp`); the routed-read path from `769c099dd`
 stays disabled under both `--gpu-mode peer` and `--diag-tier-frozen`.
