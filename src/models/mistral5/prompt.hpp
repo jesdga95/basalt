@@ -165,13 +165,12 @@ public:
     /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes (skipped when `lat_ready` is true) and run MoE
     /// layer `l` for choices `ids` [rows][k] into `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging
     /// is free for the next layer using that bank.
-    void experts(int l, const float* lat, const int32_t* ids, const float* rw, int rows, float* out, cudaStream_t st,
-                 bool lat_ready = false);
-    /// Combines local expert outputs with any peer-side partial sum and applies latent RMSNorm.
-    void combine(int l, const float* ex_rows, const float* rw, int rows, const float* norm, float eps, float* latn,
+    void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready = false);
+    /// Restores peer slots before the usual weighted sum and latent RMSNorm.
+    void combine(int l, float* ex_rows, const float* rw, int rows, const float* norm, float eps, float* latn,
                  cudaStream_t st);
     /// The late form of combine + the projection back (`lat_up`): hold frees the expert rows for the mixer, finish_held
-    /// merges the peer's partial after the shared MLP into `out`. Only the peer path's own buffers are used in between.
+    /// merges the peer rows after the shared MLP into `out`. Only the peer path's own buffers are used in between.
     bool hold(int l, const float* ex_rows, const float* rw, int rows, cudaStream_t st);
     void finish_held(const uint16_t* lat_up, int rows, const float* norm, float eps, float* out, cudaStream_t st);
     /// The CPU's rows of a routed read into `out` (after experts(), before the rows are combined). Nothing otherwise.

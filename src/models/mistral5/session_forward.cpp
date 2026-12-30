@@ -503,7 +503,7 @@ void Session::experts_beside(Work& w, int rows) {
     cudaEventRecord(fork_ev_, stream_);
     cudaStreamWaitEvent(side_, fork_ev_, 0);
     join_pending_ = true;
-    prompt_->experts(scan_fork_, nullptr, w.ids, w.rw, rows, w.ex_rows, side_, true);
+    prompt_->experts(scan_fork_, nullptr, w.ids, rows, w.ex_rows, side_, true);
     cudaEventRecord(join_ev_, side_);
     scan_fork_ = -1;
 }
@@ -521,7 +521,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
             prompt_->quantize_latent(w.lat, rows, stream_);
             scan_fork_ = mw.layer;
         } else {
-            prompt_->experts(mw.layer, w.lat, w.ids, w.rw, rows, w.ex_rows, stream_);
+            prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
         }
     } else {
         const int32_t* ids = moe_route(w, mw, x, rows, ring);
@@ -773,8 +773,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             } else if (scan_beside) {
                 moe_start(w, b.moe, w.xr, rows, true, true);
             } else {
-                // Release the expert rows for the mixer. With experts on a second card only this card's share is summed
-                // now, and the other's joins after the shared MLP: its trip back over the bus runs beside the mixer.
+                // Hold the main rows while the peer copies its rows back alongside the mixer and shared MLP.
+                // Merge in router order once both cards have finished.
                 moe_start(w, b.moe, w.xr, rows, true);
                 held = !m_.adapters() && prompt_->hold(b.moe.layer, w.ex_rows, w.rw, rows, stream_);
                 if (!held) moe_finish(w, b.moe, rows, true, w.routed);

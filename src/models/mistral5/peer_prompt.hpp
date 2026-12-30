@@ -1,6 +1,6 @@
 // src/models/mistral5/peer_prompt.hpp - peer-side routed-expert MoE prefill for Mistral 5:
 // executes peer-resident experts directly on their owning peer GPUs and returns only the
-// weighted latent partial sum [rows][n_latent] to the main GPU, avoiding copying tens of GiB
+// expert rows to the main GPU in router order, avoiding copies
 // of expert weights across PCIe per chunk.
 #pragma once
 
@@ -33,19 +33,19 @@ public:
     /// Releases all per-read device buffers and synchronizes peer streams.
     void end(cudaStream_t main_st);
 
-    /// Launches peer-side MoE + partial weighted sum for MoE layer `l` asynchronously on its peer card.
+    /// Launches peer-side MoE for MoE layer `l` asynchronously on its peer card.
     /// Returns the masked ids pointer for the main card (negative for peer-owned experts), or `ids`
     /// unchanged when layer `l` has no peer-owned experts.
-    const int32_t* launch(int l, const void* xq_lat, const int32_t* ids, const float* rw, int rows, cudaStream_t main_st);
+    const int32_t* launch(int l, const void* xq_lat, const int32_t* ids, int rows, cudaStream_t main_st);
 
-    /// Waits for layer `l` peer partial (if launched) and runs latent_combine(_add).
-    void combine(int l, const float* ex_rows, const float* rw, int rows, const float* norm, float eps, float* latn,
+    /// Waits for layer `l` peer rows (if launched) and runs latent_combine.
+    void combine(int l, float* ex_rows, const float* rw, int rows, const float* norm, float eps, float* latn,
                  cudaStream_t main_st);
 
-    /// Sums the main card's own experts of layer `l` into a private buffer, so the expert rows can be reused before the
-    /// peer's partial arrives. False (nothing done) when the layer has no peer launch or there was no room for the buffer.
+    /// Copies the main card's own experts of layer `l` into a private buffer, so the expert rows can be reused before the
+    /// peer rows arrive. False when the layer has no peer launch or there was no room for the buffer.
     bool hold_main(int l, const float* ex_rows, const float* rw, int rows, cudaStream_t main_st);
-    /// After hold_main: waits for the peer's partial and returns the normed latent rows. late_scratch() is free then.
+    /// After hold_main: waits for the peer rows and returns the normed latent rows. late_scratch() is free then.
     const float* merge_held(int rows, const float* norm, float eps, cudaStream_t main_st);
     uint16_t* late_scratch() const { return reinterpret_cast<uint16_t*>(local_sum_); }
 
@@ -70,25 +70,12 @@ private:
         void* xq_lat = nullptr;
         void* xq_slice = nullptr;
         int32_t* ids = nullptr;
-        float* rw = nullptr;
         ExpertBufs eb;
         float* ex_rows = nullptr;
-        uint8_t* out_slab = nullptr;   // [partial | packed_count | packed_pos | packed_out]
-        float* partial = nullptr;
-        int32_t* packed_count = nullptr;
-        int32_t* packed_pos = nullptr;
-        float* packed_out = nullptr;
     };
 
-    struct OutLayout {
-        size_t off_cnt = 0;
-        size_t off_pos = 0;
-        size_t off_out = 0;
-        size_t total = 0;
-    };
-    OutLayout out_layout(int rows, int cap) const;
     void free_read_bufs();
-    uint64_t peer_bytes(int rows, int sub_rows, int cap) const;
+    uint64_t peer_bytes(int rows, int sub_rows) const;
 
     Mistral5Model& m_;
     int main_sms_ = 0;
@@ -96,7 +83,6 @@ private:
     bool all_p2p_ = true;
     bool active_ = false;
     int rows_ = 0;
-    int compact_cap_ = 0;
     int last_layer_ = -1;
     int last_card_ = -1;
 
@@ -106,11 +92,7 @@ private:
     uint8_t* is_peer_dev_ = nullptr;
     int32_t* ids_local_ = nullptr;
     int32_t* ids_peer_ = nullptr;
-    uint8_t* out_slab_main_ = nullptr;
-    float* partial_main_ = nullptr;
-    int32_t* packed_count_main_ = nullptr;
-    int32_t* packed_pos_main_ = nullptr;
-    float* packed_out_main_ = nullptr;
+    float* peer_rows_ = nullptr;
     float* local_sum_ = nullptr;   // late_scratch BF16 workspace [rows][LT]
     float* held_ex_ = nullptr;     // hold_main's exact-order [rows * k][LT] copy
     float* held_rw_ = nullptr;     // hold_main's [rows][k] weights copy

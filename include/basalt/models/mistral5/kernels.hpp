@@ -76,24 +76,8 @@ void latent_peer_sum(const float* e, const float* w, const int32_t* ids_peer, in
 void split_peer_ids(const int32_t* ids, const uint8_t* on_peer, int32_t* ids_main, int32_t* ids_peer, int n, void* stream);
 /// y = a + b over n values.
 void add(const float* a, const float* b, float* y, int64_t n, void* stream);
-/// out[r] = rms(sum_{j: ids_local[r*k+j] >= 0} w[r][j] * e[r * k + j] + partial[r]) * norm.
-void latent_combine_add(const float* e, const int32_t* ids_local, const float* w, const float* partial, int rows, int k,
-                        int width, const float* norm, float eps, float* out, void* stream);
-/// out[r] = rms(a[r] + b[r]) * norm; out may alias a or b.
-void latent_sum_norm(const float* a, const float* b, int rows, int width, const float* norm, float eps, float* out,
-                     void* stream);
-/// Packs active peer expert outputs (`ids_peer[p] >= 0`) into contiguous `packed_out[0..cap-1][width]`
-/// with flat pair indices `packed_pos[idx] = row_off * k + p` and atomic total in `*packed_count`.
-void peer_pack_active(const float* ex_rows, const int32_t* ids_peer, int row_off, int rows, int k, int width,
-                      float* packed_out, int32_t* packed_pos, int32_t* packed_count, int cap, void* stream);
-/// Scatters packed peer expert outputs back into `ex_rows[packed_pos[idx] * width]` when `*packed_count <= cap`.
-void peer_scatter_active(const float* packed_out, const int32_t* packed_pos, const int32_t* packed_count, int cap,
-                         int width, float* ex_rows, void* stream);
-/// Exact `0..k-1` slot-order latent_combine when `*packed_count <= cap` (after peer_scatter_active),
-/// otherwise falls back to `partial + sum_{active local j} w[j] * e[j]`.
-void latent_combine_exact_or_add(const float* e, const int32_t* ids_local, const float* w, const float* partial,
-                                 const int32_t* packed_count, int cap, int rows, int k, int width, const float* norm,
-                                 float eps, float* out, void* stream);
+/// Copy peer-owned expert rows into their original router slots before latent_combine.
+void peer_scatter_active(const float* peer, const int32_t* ids_peer, int pairs, int width, float* ex_rows, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
 /// products of FP32 rows on the BF16 tensor cores at near-FP32 precision.
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);

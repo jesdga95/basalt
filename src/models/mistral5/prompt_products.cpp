@@ -196,13 +196,12 @@ void PromptPath::quantize_latent(const float* lat, int rows, cudaStream_t st) {
     mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
 }
 
-void PromptPath::experts(int l, const float* lat, const int32_t* ids, const float* rw, int rows, float* out,
-                         cudaStream_t st, bool lat_ready) {
+void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert;
     if (!lat_ready) quantize_latent(lat, rows, st);
     if (staging_ && routed_) return experts_routed(l, lat, ids, rows, out, st);   // (no second card)
-    const int32_t* local_ids = peer_ ? peer_->launch(l, route_act_, ids, rw, rows, st) : ids;
+    const int32_t* local_ids = peer_ ? peer_->launch(l, route_act_, ids, rows, st) : ids;
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
     const bool colmajor_dn = m_.tier() && m_.tier()->fmt(l).sparse_down;
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
