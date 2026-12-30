@@ -32,7 +32,6 @@ constexpr int kQ4_K = 12;
 constexpr int kQ5_K = 13;
 constexpr int kQ6_K = 14;
 constexpr int kBF16 = 30;
-constexpr int kMmvqCols = 8;
 constexpr size_t kQ8Slack = 256;
 constexpr size_t kCublasWorkspace = 4ull << 20;
 
@@ -543,7 +542,7 @@ bool XingForward::quantize_act(const float* x, int T, int K, int w_type, std::st
 }
 
 bool XingForward::proj(const DevTensor* w, const float* x, float* y, int T, int N, int K, std::string& err,
-                       bool q8_ready) {
+                       bool q8_ready, const void* q8_override) {
     if (!w || !w->ptr) {
         err = "xing41 forward: missing dense projection tensor";
         return false;
@@ -567,13 +566,14 @@ bool XingForward::proj(const DevTensor* w, const float* x, float* y, int T, int 
         kernels::bf16_gemv_fp32_mmvf_multi(x, K, static_cast<const uint16_t*>(w->ptr), y, N, K, N, T, st);
         return true;
     }
-    if (!dq8_) {
+    if (!dq8_ && !q8_override) {
         err = "xing41 forward: missing q8_1 activation buffer for '" + w->name + "'";
         return false;
     }
     if (T <= kMmvqCols) {
-        if (!q8_ready) kernels::native_quantize_q8_1(x, dq8_, K, T, st);
-        kernels::native_mmvq(w->type, w->ptr, dq8_, y, K, N, T, st);
+        const void* q8 = q8_override ? q8_override : dq8_;
+        if (!q8_ready && !q8_override) kernels::native_quantize_q8_1(x, dq8_, K, T, st);
+        kernels::native_mmvq(w->type, w->ptr, q8, y, K, N, T, st);
         return true;
     }
     if (mmq_ && prefill::mmq::supported(w->type) && prefill::mmq::fits(w->type, N)) {

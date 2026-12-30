@@ -86,6 +86,9 @@ int main() {
     check(rf.think_open == "<think>" && rf.think_close == "</think>", "reply_form uses <think>/<\\/think>");
     const auto gm = a->gpu_modes();
     check(gm.peer == 6 && gm.split == 2 && gm.tensor == 0 && gm.peer_ada, "gpu_modes: up to 6 peer or 2 split");
+    const auto sp = a->shipped_profiles("xing41-45x256");
+    check(sp.size() == 1 && sp[0] == "xing41-45x256.prof", "shipped_profiles names xing41-45x256.prof");
+    check(a->shipped_profiles("xing41-6x16").empty(), "synthetic tiny pack requires no shipped profile");
 
     test_grammar(*a);
 

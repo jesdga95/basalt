@@ -35,6 +35,11 @@ public:
 
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", kArch}; }
 
+    std::vector<std::string> shipped_profiles(const std::string& key) const override {
+        if (key != "xing41-45x256") return {};
+        return {key + ".prof"};
+    }
+
     program::GpuModes gpu_modes() const override { return {6, 2, 0, true}; }
 
     PreTokenizer pretokenizer() const override { return {kArch, program::tokenizer::pretok_glm4, false}; }

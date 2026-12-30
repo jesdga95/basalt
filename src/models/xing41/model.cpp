@@ -32,6 +32,9 @@ constexpr uint64_t kModuleRoom = 1ull << 28;        // 256 MiB for CUDA modules 
 constexpr int kScratchReserveMib = 256;             // base reserve beside forward footprint
 constexpr uint64_t kExpertLendSegment = 256ull << 20;
 constexpr uint64_t kWindowMargin = 64ull << 20;
+constexpr int kFetchScratchBlobs = 12;              // non-evicting PCIe fetch scratch (auto-scales to 1-2 banks)
+constexpr uint64_t kFetchScratchReserve = 256ull << 20;
+constexpr int kAdmitUses = 2;
 constexpr int kClaimsPerRow = 128;
 constexpr int kVictimHalfLife = 256;
 constexpr int kAdmitMargin = 2;
@@ -372,6 +375,7 @@ core::ExpertTierSpec XingModel::tier_spec(int card) const {
     s.pool_affinity = req_.pool_affinity;
     s.pool_affinity_given = req_.pool_affinity_given;
     s.expert_profile = req_.expert_profile;
+    s.learn_profile = !req_.expert_profile_save.empty();
     if (split()) {
         int total_moe = 0, moe_before = 0;
         for (int l = 0; l < g.n_layers; ++l) {
@@ -383,6 +387,9 @@ core::ExpertTierSpec XingModel::tier_spec(int card) const {
         s.profile_layer_lo = moe_before;
     }
     s.lend_segment = kExpertLendSegment;
+    s.fetch_scratch = kFetchScratchBlobs;
+    s.fetch_spill_hits = (!split() && req_.gpus.cards.size() <= 1);
+    s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
@@ -406,6 +413,10 @@ bool XingModel::ensure_tiers(core::LoadPlan& reads, std::string& err) {
     const int win_short = (int) std::min<int64_t>(kShortPrefillChunk, std::max<int64_t>(ctx, 1));
 
     tier_idx_.assign((size_t) g.n_layers, -1);
+    total_moe_layers_ = 0;
+    for (int l = 0; l < g.n_layers; ++l) {
+        if (has_experts(l)) ++total_moe_layers_;
+    }
     for (int c = 0; c < cards(); ++c) {
         int next = 0;
         for (int l = layer_begin(c); l < layer_end(c); ++l) {
@@ -431,7 +442,7 @@ bool XingModel::ensure_tiers(core::LoadPlan& reads, std::string& err) {
         core::ExpertTier::Reserve r;
         r.copies = cache_bytes_[c] + kModuleRoom;
         r.homes = cache_bytes_[c] + xing41_window_bytes(pack_, (uint64_t) ctx, win_full) + kWindowMargin + kModuleRoom;
-        r.beside_homes = xing41_window_bytes(pack_, (uint64_t) ctx, win_short) + kWindowMargin;
+        r.beside_homes = xing41_window_bytes(pack_, (uint64_t) ctx, win_short) + kWindowMargin + kFetchScratchReserve;
         r.modules = kModuleRoom;
         if (!tier_[c]->open(r, h_rows_[c], reads, err)) {
             tier_[c].reset();

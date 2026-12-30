@@ -66,6 +66,9 @@ public:
 
     int read_fd() const { return read_fd_; }
     const std::string& path() const { return path_; }
+    const std::string& profile_save_path() const { return req_.expert_profile_save; }
+    int profile_save_min() const { return req_.expert_profile_save_min; }
+    int total_moe_layers() const { return total_moe_layers_; }
     bool kv_fp8() const { return kv_fp8_; }
     uint64_t footprint_bytes(int card = 0) const { return footprint_[card]; }
     const float* rope_step_dev(int card = 0) const { return d_rope_step_[card]; }
@@ -114,6 +117,7 @@ private:
     float* h_act_[2] = {nullptr, nullptr};
     std::vector<kernels::NativeExpertLayout> elayouts_;
     std::vector<int> tier_idx_;
+    int total_moe_layers_ = 0;
 
     mutable model::SplitSpec split_spec_;
     mutable std::vector<uint64_t> split_room_;

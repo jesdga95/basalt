@@ -2,9 +2,11 @@
 #include "models/xing41/session.hpp"
 
 #include "basalt/core/card_link.hpp"
+#include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/profile_learning.hpp"
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -85,6 +87,7 @@ XingSession::XingSession(XingModel& model, uint64_t context, bool fp8, std::stri
 }
 
 XingSession::~XingSession() {
+    if (!model_.profile_save_path().empty()) save_profile("exit");
     for (int c = 0; c < cards_; ++c) {
         if (stream_[c]) {
             const core::OnDevice here(card_dev_[c]);
@@ -533,6 +536,44 @@ void XingSession::end_prompt() {
             lent_[c] = false;
         }
         t->grow();
+    }
+}
+
+void XingSession::between_requests() {
+    if (core::profile_save_due(!model_.profile_save_path().empty(), model_.profile_save_min(), profile_saved_at_,
+                               std::chrono::steady_clock::now())) {
+        save_profile("periodic");
+    }
+}
+
+void XingSession::end_serving() {
+    if (!model_.profile_save_path().empty()) save_profile("exit");
+}
+
+void XingSession::save_profile(const char* why) {
+    const std::string& path = model_.profile_save_path();
+    if (path.empty()) return;
+    int64_t lookups = 0;
+    for (int c = 0; c < cards_; ++c) {
+        core::ExpertTier* t = model_.tier(c);
+        if (!t) return;
+        lookups += t->lookups() + t->offloaded();
+    }
+    if (lookups == saved_lookups_) return;
+    profile_saved_at_ = std::chrono::steady_clock::now();
+    std::vector<std::pair<int32_t, int32_t>> pairs;
+    for (int c = 0; c < cards_; ++c) model_.tier(c)->append_profile(pairs);
+    const int n_moe = model_.total_moe_layers();
+    const int n_exp = model_.geo().n_expert;
+    std::string err;
+    if (pairs.size() != (size_t) n_moe * (size_t) n_exp) {
+        basalt::log::warn("basalt xing41", "expert profile was not saved: incomplete layer coverage (%zu vs %d x %d)",
+                          pairs.size(), n_moe, n_exp);
+    } else if (core::write_expert_profile(path, model_.path(), n_moe, n_exp, pairs, err)) {
+        saved_lookups_ = lookups;
+        basalt::log::info("basalt xing41", "expert profile saved to %s (%s)", path.c_str(), why);
+    } else {
+        basalt::log::warn("basalt xing41", "expert profile was not saved: %s", err.c_str());
     }
 }
 

@@ -23,6 +23,7 @@ struct DevTensor;
 inline constexpr int kMaxPrefillChunk = 512;
 inline constexpr int kShortPrefillChunk = 128;
 inline constexpr int kIdxScoreRows = 16;
+inline constexpr int kMmvqCols = 8;
 
 /// Fixed device bytes held by XingForward outside a per-window scratch allocation.
 uint64_t xing41_forward_footprint_bytes(const Geometry& g, const Pack& pack);
@@ -108,7 +109,7 @@ private:
 
     bool embed(const int32_t* tokens, int T, float* out, std::string& err);
     bool proj(const DevTensor* w, const float* x, float* y, int T, int N, int K, std::string& err,
-              bool q8_ready = false);
+              bool q8_ready = false, const void* q8_override = nullptr);
     bool proj_mmq(const DevTensor& w, const float* x, float* y, int T, int N, int K, std::string& err,
                   bool xq_ready = false);
     bool quantize_act(const float* x, int T, int K, int w_type, std::string& err);
@@ -116,7 +117,7 @@ private:
 
     bool attention(int layer, const float* normed, int T, int64_t max_pos, std::string& err);
     bool mlp(int layer, const float* normed, int T, std::string& err);
-    bool shared_experts(int layer, const float* normed, int T, std::string& err);
+    bool shared_experts(int layer, const float* normed, int T, std::string& err, const void* q8_override = nullptr);
     bool swiglu_down(const DevTensor* w_d, int T, int ff_dim, float* out, std::string& err);
     bool run_layer_range(int n_tokens, int64_t pos0, bool want_logits, std::string& err);
 

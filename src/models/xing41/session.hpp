@@ -6,6 +6,7 @@
 #include "models/xing41/cache.hpp"
 
 #include <cuda_runtime.h>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -42,6 +43,8 @@ public:
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     int max_window() const override { return 1; }
     void end_prompt() override;
+    void between_requests() override;
+    void end_serving() override;
 
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
@@ -49,6 +52,7 @@ public:
     std::string info_words() const override;
 
 private:
+    void save_profile(const char* why);
     int window_cap(int want_tokens);
     int window_cap_card(int card, int want_tokens);
     bool ensure_handoff_host(int tokens, std::string& err);
@@ -85,6 +89,9 @@ private:
     float* h_handoff_x_ = nullptr;
     int32_t* h_handoff_sel_ = nullptr;
     int handoff_cap_ = 0;
+
+    std::chrono::steady_clock::time_point profile_saved_at_ = std::chrono::steady_clock::now();
+    int64_t saved_lookups_ = 0;
 };
 
 std::unique_ptr<model::ModelSession> make_session_impl(XingModel& model, uint64_t context, bool fp8, std::string& err);
