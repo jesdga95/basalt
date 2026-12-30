@@ -290,6 +290,17 @@ bool XingForward::attention_batch(int layer, const float* normed, const BatchSeg
         if (!kn_w || !kn_b) return false;
     }
 
+    bool any_long_idx = false;
+    if (full_idx) {
+        for (int i = 0; i < n_segs; ++i) {
+            if (segs[i].pos0 + segs[i].n_tokens > (int64_t) top_k) {
+                any_long_idx = true;
+                break;
+            }
+        }
+    }
+    const bool need_idx_q = full_idx && any_long_idx;
+
     // 1. Fused input projections across all slots' rows (read each weight once).
     const int norm_wtype = w_qa ? w_qa->type : -1;
     if (!quantize_act(normed, total_rows, E, norm_wtype, err)) return false;
@@ -302,27 +313,27 @@ bool XingForward::attention_batch(int layer, const float* normed, const BatchSeg
         mats[nm++] = {w_kva->ptr, dq8_, s_.kv_a, kv_lora + qk_rope};
         if (full_idx) mats[nm++] = {w_ik->ptr, dq8_, s_.ik, idim};
         q8x_mmvq(mats, nm, E, total_rows, st);
-        if (full_idx && !proj(w_iw, normed, s_.iw, total_rows, ih, E, err)) return false;
+        if (need_idx_q && !proj(w_iw, normed, s_.iw, total_rows, ih, E, err)) return false;
     } else {
         if (!proj(w_qa, normed, s_.q_a, total_rows, q_lora, E, err, /*q8_ready=*/true)) return false;
         if (!proj(w_kva, normed, s_.kv_a, total_rows, kv_lora + qk_rope, E, err, /*q8_ready=*/true)) return false;
         if (full_idx) {
             if (!proj(w_ik, normed, s_.ik, total_rows, idim, E, err, /*q8_ready=*/true)) return false;
-            if (!proj(w_iw, normed, s_.iw, total_rows, ih, E, err)) return false;
+            if (need_idx_q && !proj(w_iw, normed, s_.iw, total_rows, ih, E, err)) return false;
         }
     }
 
-    // 2. Fused Q_a RMSNorm -> Q_b (and indexer.wq_b on full layers) across all slots' rows.
+    // 2. Fused Q_a RMSNorm -> Q_b (and indexer.wq_b on full layers when any slot exceeds top_k).
     kernels::rms_norm_rows(s_.q_a, q_a_norm, s_.q_resid, total_rows, q_lora, geo_.lora_rms_eps, st);
     const int qb_wtype = w_qb ? w_qb->type : -1;
-    if (full_idx && !quantize_act(s_.q_resid, total_rows, q_lora, qb_wtype, err)) return false;
-    if (!proj(w_qb, s_.q_resid, s_.q, total_rows, H * qk_hd, q_lora, err, full_idx)) return false;
-    if (full_idx && !proj(w_iqb, s_.q_resid, s_.iq, total_rows, ih * idim, q_lora, err, /*q8_ready=*/true)) {
+    if (need_idx_q && !quantize_act(s_.q_resid, total_rows, q_lora, qb_wtype, err)) return false;
+    if (!proj(w_qb, s_.q_resid, s_.q, total_rows, H * qk_hd, q_lora, err, need_idx_q)) return false;
+    if (need_idx_q && !proj(w_iqb, s_.q_resid, s_.iq, total_rows, ih * idim, q_lora, err, /*q8_ready=*/true)) {
         return false;
     }
 
     // 3. Per-slot KV RoPE/store and (on full layers) Lightning Indexer prepare + causal top-k.
-    if (full_idx) {
+    if (need_idx_q) {
         int max_nt = 1;
         int64_t max_len = 1;
         for (int i = 0; i < n_segs; ++i) {
@@ -343,19 +354,25 @@ bool XingForward::attention_batch(int layer, const float* normed, const BatchSeg
                                qk_nope, qk_rope, kv_lora, geo_.lora_rms_eps, model_.rope_step_dev(card_),
                                segs[i].caches->kv(layer), fp8, st);
         if (full_idx) {
+            const bool seg_long = (segs[i].pos0 + nt > (int64_t) top_k);
             uint8_t* idx_cache = segs[i].caches->idx_k(idx_slot);
-            dsa_indexer_prepare(s_.iq + (size_t) r0 * (size_t) ih * (size_t) idim,
-                                s_.ik + (size_t) r0 * (size_t) idim, kn_w, kn_b, s_.pos + r0, nt, ih, idim, qk_rope,
-                                geo_.idx_ln_eps, model_.rope_step_dev(card_), idx_cache, fp8, st);
-            const uint8_t* idx_read = idx_cache;
-            if (layer_hv && idx_stage_ && segs[i].pos0 + nt <= idx_stage_rows_) {
-                dsa_stage_idx_k(idx_cache, s_.pos + r0, nt, idx_row_b, idx_stage_rows_, idx_stage_, st);
-                idx_read = idx_stage_;
+            dsa_indexer_prepare(seg_long ? (s_.iq + (size_t) r0 * (size_t) ih * (size_t) idim) : nullptr,
+                                s_.ik + (size_t) r0 * (size_t) idim, kn_w, kn_b, s_.pos + r0, nt, seg_long ? ih : 0,
+                                idim, qk_rope, geo_.idx_ln_eps, model_.rope_step_dev(card_), idx_cache, fp8, st);
+            if (!seg_long) {
+                dsa_indexer_select_cached(nullptr, 0, s_.pos + r0, nt, top_k,
+                                          s_.sel_idx + (size_t) r0 * (size_t) top_k, st);
+            } else {
+                const uint8_t* idx_read = idx_cache;
+                if (layer_hv && idx_stage_ && segs[i].pos0 + nt <= idx_stage_rows_) {
+                    dsa_stage_idx_k(idx_cache, s_.pos + r0, nt, idx_row_b, idx_stage_rows_, idx_stage_, st);
+                    idx_read = idx_stage_;
+                }
+                const int stride = (int) std::max<int64_t>(segs[i].pos0 + nt, 1);
+                dsa_indexer_topk(s_.iq + (size_t) r0 * (size_t) ih * (size_t) idim, s_.iw + (size_t) r0 * (size_t) ih,
+                                 idx_read, s_.pos + r0, nt, ih, idim, top_k, fp8, idx_scores_, stride,
+                                 s_.sel_idx + (size_t) r0 * (size_t) top_k, st);
             }
-            const int stride = (int) std::max<int64_t>(segs[i].pos0 + nt, 1);
-            dsa_indexer_topk(s_.iq + (size_t) r0 * (size_t) ih * (size_t) idim, s_.iw + (size_t) r0 * (size_t) ih,
-                             idx_read, s_.pos + r0, nt, ih, idim, top_k, fp8, idx_scores_, stride,
-                             s_.sel_idx + (size_t) r0 * (size_t) top_k, st);
         }
     }
 

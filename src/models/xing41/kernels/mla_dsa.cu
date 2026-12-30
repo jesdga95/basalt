@@ -694,12 +694,14 @@ void dsa_indexer_prepare(float* iq, float* ik, const float* k_norm_w, const floa
     if (n_tokens <= 0) return;
     cudaStream_t st = (cudaStream_t) stream;
     layernorm_f32(ik, k_norm_w, k_norm_b, n_tokens, idx_dim, ln_eps, ik, stream);
-    neox_partial_rope_kernel<<<dim3((unsigned) idx_heads, (unsigned) n_tokens), 32, 0, st>>>(iq, pos, idx_heads,
-                                                                                             idx_dim, rope_dim,
-                                                                                             d_rope_step);
+    const bool do_q = (iq != nullptr && idx_heads > 0);
+    if (do_q) {
+        neox_partial_rope_kernel<<<dim3((unsigned) idx_heads, (unsigned) n_tokens), 32, 0, st>>>(
+            iq, pos, idx_heads, idx_dim, rope_dim, d_rope_step);
+    }
     neox_partial_rope_kernel<<<dim3(1u, (unsigned) n_tokens), 32, 0, st>>>(ik, pos, 1, idx_dim, rope_dim, d_rope_step);
     if (fp8 && idx_dim == 128) {
-        hadamard_128_f32(iq, n_tokens * idx_heads, stream);
+        if (do_q) hadamard_128_f32(iq, n_tokens * idx_heads, stream);
         hadamard_128_f32(ik, n_tokens, stream);
     }
     store_idx_k_kernel<<<(unsigned) n_tokens, 128, 0, st>>>(ik, pos, idx_dim, idx_k_cache, fp8);

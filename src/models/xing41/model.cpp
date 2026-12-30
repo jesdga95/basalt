@@ -39,8 +39,9 @@ constexpr uint64_t kWindowMargin = 64ull << 20;
 constexpr int kFetchScratchBlobs = 12;              // non-evicting PCIe fetch scratch (auto-scales to 1-2 banks)
 constexpr uint64_t kFetchScratchReserve = 256ull << 20;
 constexpr uint64_t kSplitFetchReserve = 256ull << 20;
-constexpr int kMtpExpertsSplit = 16;                // ~216 MiB for hot Layer-45 MTP experts on split head card
-constexpr int kMtpExpertsRoomy = 32;                // ~432 MiB on >= 24 GB single/peer GPUs
+constexpr uint64_t kMtpVramSplit = 216ull << 20;    // ~216 MiB on split head card (16 NVFP4 or ~36 STQ 2.0 bpw MTP experts)
+constexpr uint64_t kMtpVramRoomy = 432ull << 20;    // ~432 MiB on >= 24 GB single/peer GPUs
+constexpr int kMtpMaxAutoExperts = 64;
 constexpr int kAdmitUses = 2;
 constexpr int kClaimsPerRow = 128;
 constexpr int kVictimHalfLife = 256;
@@ -119,6 +120,16 @@ int XingModel::host_vmm_layer_count() const {
         if (v) ++n;
     }
     return n;
+}
+
+double XingModel::vram_expert_coverage() const {
+    const int64_t total = (int64_t) total_moe_layers_ * (int64_t) pack_.geo.n_expert;
+    if (total <= 0) return 1.0;
+    int64_t open_slots = 0;
+    for (int c = 0; c < cards(); ++c) {
+        if (tier_[c]) open_slots += tier_[c]->gpu_slots();
+    }
+    return std::min(1.0, (double) open_slots / (double) total);
 }
 
 XingForward* XingModel::forward(int card, std::string& err) {
@@ -211,7 +222,9 @@ model::SplitSpec XingModel::split_spec(const model::GpuCards& c) const {
     }
     if (mtp_enabled()) {
         for (const auto& [name, t] : pack_.mtp.tensors) head_side += t.bytes;
-        head_side += (kv_on_host ? 0 : cl.mtp_bytes(ctx)) + (uint64_t) kMtpExpertsSplit * pack_.mtp.experts.blob_bytes;
+        const uint64_t mtp_budget =
+            std::min(kMtpVramSplit, (uint64_t) std::min(g.n_expert, kMtpMaxAutoExperts) * pack_.mtp.experts.blob_bytes);
+        head_side += (kv_on_host ? 0 : cl.mtp_bytes(ctx)) + mtp_budget;
     }
     const uint64_t fp = xing41_forward_footprint_bytes(g, pack_);
     const uint64_t short_win = xing41_window_bytes(pack_, ctx, (int) std::min<uint64_t>(kShortPrefillChunk, ctx));
@@ -624,19 +637,24 @@ bool XingModel::ensure_tiers(core::LoadPlan& reads, std::string& err) {
 
         tier_[c] = std::make_shared<core::ExpertTier>(tier_spec(c));
         const uint64_t split_fetch = (split() && wide_windows_asked()) ? kSplitFetchReserve : 0;
-        // Pick a modest MTP expert VRAM cap based on head-card free VRAM so 16 GB peer/1-GPU cards never OOM.
+        // Pick a byte-budgeted MTP expert VRAM cap based on head-card free VRAM so 16 GB cards never OOM while
+        // smaller STQ MTP blobs automatically pack 2-3x more resident drafter experts in the same 216/432 MiB budget.
         int mtp_vram_exp = 0;
         if (mtp_enabled() && c == head_card()) {
             size_t fb = 0, tb = 0;
             const uint64_t free_head = (core::gpu_mem_info(&fb, &tb) == cudaSuccess) ? (uint64_t) fb : 0;
+            const uint64_t mb = std::max<uint64_t>(pack_.mtp.experts.blob_bytes, 1ull);
+            const int cap_max = std::min(g.n_expert, kMtpMaxAutoExperts);
+            uint64_t budget = 0;
             if (split()) {
-                mtp_vram_exp = (free_head >= (8ull << 30)) ? kMtpExpertsSplit : 0;
+                budget = (free_head >= (8ull << 30)) ? kMtpVramSplit : 0;
             } else if (free_head >= (12ull << 30)) {
-                mtp_vram_exp = kMtpExpertsRoomy;
+                budget = kMtpVramRoomy;
             } else if (free_head >= (8ull << 30)) {
-                mtp_vram_exp = kMtpExpertsSplit;
-            } else {
-                mtp_vram_exp = 0;  // tight 16 GB peer/1-GPU: keep all VRAM for main tier, run Layer 45 on CPU
+                budget = kMtpVramSplit;
+            }
+            if (budget > 0) {
+                mtp_vram_exp = (int) std::clamp<uint64_t>(budget / mb, 1ull, (uint64_t) cap_max);
             }
         }
         const uint64_t mtp_room = (uint64_t) mtp_vram_exp * pack_.mtp.experts.blob_bytes;

@@ -73,6 +73,9 @@ public:
     int layer_end(int card) const { return (cut_ > 0 && card == 0) ? cut_ : pack_.geo.n_layers; }
     int64_t context() const override { return (int64_t) context_; }
     int num_slots() const { return num_slots_; }
+    int active_batch_slots() const { return active_batch_slots_; }
+    void set_active_batch_slots(int n) { active_batch_slots_ = n > 0 ? n : 1; }
+    double vram_expert_coverage() const;
 
     int read_fd() const { return read_fd_; }
     const std::string& path() const { return path_; }
@@ -184,6 +187,7 @@ private:
     bool mtp_is_stq_ = false;
     bool mtp_active_ = false;
     int mtp_vram_experts_ = 0;
+    int active_batch_slots_ = 1;
 
     mutable model::SplitSpec split_spec_;
     mutable std::vector<uint64_t> split_room_;

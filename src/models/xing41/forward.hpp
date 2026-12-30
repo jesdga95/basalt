@@ -39,6 +39,7 @@ struct XingGraphCache {
     std::vector<cudaGraphExec_t> layer;  // [n_layers * kExpertRows]
     cudaGraphExec_t head[kExpertRows]{};
     uint64_t gen = 0;
+    bool short_ctx = true;               // true when captured for pos + T <= idx_top_k (skips indexer queries)
 
     void clear(int device);
 };

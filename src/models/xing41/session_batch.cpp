@@ -427,6 +427,7 @@ model::Result XingSession::decode_batch(model::ModelSession* const* sessions, co
     if (n > kExpertRows) {
         return {model::Status::Refused, "xing41: decode_batch group exceeds " + std::to_string(kExpertRows)};
     }
+    model_.set_active_batch_slots(n);
 
     XingSession* slots[kExpertRows]{};
     int want_rows[kExpertRows]{};

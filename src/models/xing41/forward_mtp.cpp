@@ -162,10 +162,10 @@ bool XingForward::mtp_kv_store_slice(const float* h_prev, const int32_t* next_to
 
     uint8_t* mtp_kv = active_caches_->mtp_kv();
     uint8_t* mtp_idx = active_caches_->mtp_idx_k();
-    // Pass 1 dummy head for Q/IQ RoPE while storing exact KV and Indexer K rows into Layer-45 caches.
+    // Pass 1 dummy head for Q RoPE while storing exact KV; pass 0 indexer heads (K-only) for Layer-45 indexer cache.
     dsa_qkv_rope_and_store(s_.q, s_.kv_a, kv_a_norm, mtp_pos_, n, 1, qk_nope, qk_rope, kv_lora, geo_.lora_rms_eps,
                            model_.rope_step_dev(card_), mtp_kv, fp8, st);
-    dsa_indexer_prepare(s_.iq, s_.ik, kn_w, kn_b, mtp_pos_, n, 1, idim, qk_rope, geo_.idx_ln_eps,
+    dsa_indexer_prepare(nullptr, s_.ik, kn_w, kn_b, mtp_pos_, n, 0, idim, qk_rope, geo_.idx_ln_eps,
                         model_.rope_step_dev(card_), mtp_idx, fp8, st);
     return true;
 }
@@ -258,6 +258,7 @@ bool XingForward::mtp_step_one(int32_t tok, int64_t cache_pos, int32_t& out_id, 
     if (!proj(model_.tensor("mtp.eh_proj.weight"), mtp_cat_, mtp_cur_, 1, E, 2 * E, err)) return false;
 
     // 2. Layer-45 MLA + Full Lightning Indexer Attention (T = 1)
+    const bool need_idx_q = (cache_pos + 1 > (int64_t) top_k);
     kernels::rms_norm_rows(mtp_cur_, aw, s_.normed, 1, E, geo_.rms_eps, st);
     const DevTensor* w_qa = model_.tensor("mtp.attn_q_a.weight");
     const DevTensor* w_kva = model_.tensor("mtp.attn_kv_a_mqa.weight");
@@ -276,33 +277,39 @@ bool XingForward::mtp_step_one(int32_t tok, int64_t cache_pos, int32_t& out_id, 
         if (!proj(w_kva, s_.normed, s_.kv_a, 1, kv_lora + qk_rope, E, err, /*q8_ready=*/true)) return false;
         if (!proj(w_ik, s_.normed, s_.ik, 1, idim, E, err, /*q8_ready=*/true)) return false;
     }
-    if (!proj(model_.tensor("mtp.indexer.weights_proj.weight"), s_.normed, s_.iw, 1, ih, E, err)) return false;
+    if (need_idx_q && !proj(model_.tensor("mtp.indexer.weights_proj.weight"), s_.normed, s_.iw, 1, ih, E, err))
+        return false;
 
     kernels::rms_norm_rows(s_.q_a, q_a_norm, s_.q_resid, 1, q_lora, geo_.lora_rms_eps, st);
     const DevTensor* w_qb = model_.tensor("mtp.attn_q_b.weight");
-    if (!quantize_act(s_.q_resid, 1, q_lora, w_qb ? w_qb->type : -1, err)) return false;
-    if (!proj(w_qb, s_.q_resid, s_.q, 1, H * qk_hd, q_lora, err, /*q8_ready=*/true)) return false;
-    if (!proj(model_.tensor("mtp.indexer.wq_b.weight"), s_.q_resid, s_.iq, 1, ih * idim, q_lora, err,
-              /*q8_ready=*/true))
+    if (need_idx_q && !quantize_act(s_.q_resid, 1, q_lora, w_qb ? w_qb->type : -1, err)) return false;
+    if (!proj(w_qb, s_.q_resid, s_.q, 1, H * qk_hd, q_lora, err, need_idx_q)) return false;
+    if (need_idx_q && !proj(model_.tensor("mtp.indexer.wq_b.weight"), s_.q_resid, s_.iq, 1, ih * idim, q_lora, err,
+                            /*q8_ready=*/true))
         return false;
 
     uint8_t* mtp_kv = active_caches_->mtp_kv();
     uint8_t* mtp_idx = active_caches_->mtp_idx_k();
     dsa_qkv_rope_and_store(s_.q, s_.kv_a, kv_a_norm, mtp_pos_, 1, H, qk_nope, qk_rope, kv_lora, geo_.lora_rms_eps,
                            model_.rope_step_dev(card_), mtp_kv, fp8, st);
-    dsa_indexer_prepare(s_.iq, s_.ik, kn_w, kn_b, mtp_pos_, 1, ih, idim, qk_rope, geo_.idx_ln_eps,
-                        model_.rope_step_dev(card_), mtp_idx, fp8, st);
+    dsa_indexer_prepare(need_idx_q ? s_.iq : nullptr, s_.ik, kn_w, kn_b, mtp_pos_, 1, need_idx_q ? ih : 0, idim,
+                        qk_rope, geo_.idx_ln_eps, model_.rope_step_dev(card_), mtp_idx, fp8, st);
 
-    const int stride = (int) std::max<int64_t>(cache_pos + 1, 1);
-    if (!ensure_scores_buf(1, stride, err)) return false;
     const bool mtp_hv = model_.mtp_host_vmm();
-    const uint8_t* mtp_idx_read = mtp_idx;
-    if (mtp_hv && idx_stage_ && (cache_pos + 1 <= idx_stage_rows_)) {
-        dsa_stage_idx_k(mtp_idx, mtp_pos_, 1, (int) active_caches_->layout().idx_row_bytes(), idx_stage_rows_,
-                        idx_stage_, st);
-        mtp_idx_read = idx_stage_;
+    if (!need_idx_q) {
+        dsa_indexer_select_cached(nullptr, 0, mtp_pos_, 1, top_k, s_.sel_idx, st);
+    } else {
+        const int stride = (int) std::max<int64_t>(cache_pos + 1, 1);
+        if (!ensure_scores_buf(1, stride, err)) return false;
+        const uint8_t* mtp_idx_read = mtp_idx;
+        if (mtp_hv && idx_stage_ && (cache_pos + 1 <= idx_stage_rows_)) {
+            dsa_stage_idx_k(mtp_idx, mtp_pos_, 1, (int) active_caches_->layout().idx_row_bytes(), idx_stage_rows_,
+                            idx_stage_, st);
+            mtp_idx_read = idx_stage_;
+        }
+        dsa_indexer_topk(s_.iq, s_.iw, mtp_idx_read, mtp_pos_, 1, ih, idim, top_k, fp8, idx_scores_, stride,
+                         s_.sel_idx, st);
     }
-    dsa_indexer_topk(s_.iq, s_.iw, mtp_idx_read, mtp_pos_, 1, ih, idim, top_k, fp8, idx_scores_, stride, s_.sel_idx, st);
 
     const DevTensor* kv_b = model_.tensor("mtp.attn_kv_b.weight");
     if (!kv_b || !kv_b->ptr) {

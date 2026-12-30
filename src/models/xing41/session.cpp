@@ -251,6 +251,9 @@ double XingSession::window_capture_ms() const {
 model::Result XingSession::draft_begin(int32_t anchor, int64_t pos, int n) {
     draft_armed_ = false;
     if (!model_.mtp_enabled() || max_window() < 2 || n < 1) return {};
+    // On DDR5-bound packs (< 30% routed experts in VRAM), multi-slot speculative verify windows flood DDR5
+    // (~35 unique experts/layer); throttle MTP drafting during concurrent multi-slot batches.
+    if (model_.active_batch_slots() >= 2 && model_.vram_expert_coverage() < 0.30) return {};
     std::string err;
     XingForward* fh = forward(head_card_, err);
     if (!fh) return {model::Status::Error, err};
@@ -434,6 +437,7 @@ model::Result XingSession::finish_sample(const model::DecodeRequest& r, int rows
 }
 
 model::Result XingSession::decode_window(const model::DecodeRequest& r) {
+    model_.set_active_batch_slots(1);
     if (r.n_tokens <= 0) return {model::Status::Refused, "xing41: empty decode window"};
     const int rows = r.row_tokens ? r.n_tokens : 1;
     if (rows > kExpertRows) {

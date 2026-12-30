@@ -788,9 +788,11 @@ bool XingForward::run_layer_range(const int32_t* tokens, int n_tokens, int64_t p
     const bool use_graph = graphs_on_ && active_graphs_ && n_tokens <= kExpertRows && (geo_.kv_lora % 128 == 0);
     if (use_graph) {
         if (!prepare_graph_scores(n_tokens, pos0 + n_tokens - 1, err)) return false;
-        if (active_graphs_->gen != graph_gen_) {
+        const bool cur_short = (pos0 + n_tokens <= (int64_t) geo_.idx_top_k);
+        if (active_graphs_->gen != graph_gen_ || active_graphs_->short_ctx != cur_short) {
             active_graphs_->clear(device_);
             active_graphs_->gen = graph_gen_;
+            active_graphs_->short_ctx = cur_short;
         }
         const size_t need_g = (size_t) geo_.n_layers * (size_t) kExpertRows;
         if (active_graphs_->layer.size() != need_g) active_graphs_->layer.assign(need_g, nullptr);
