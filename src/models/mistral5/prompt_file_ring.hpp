@@ -54,6 +54,9 @@ public:
     /// `path` is the pack, `fd` a descriptor of it, `end` where its experts end. `host` holds bytes(largest, banks) on a kAlign
     /// boundary and stays the caller's: it may go once the ring is closed.
     bool open(const std::string& path, int fd, uint64_t end, uint8_t* host, int banks, uint64_t largest, std::string& err);
+    bool open(const std::string& path, int fd, const std::vector<std::string>& spill_paths, uint64_t section_offset,
+              uint64_t section_bytes, const uint8_t* section_sha256, uint8_t* host, int banks, uint64_t largest,
+              std::string& err);
     bool is_open() const { return reads_ != nullptr; }
     /// Whether an open ring's reads go around the file cache.
     bool unbuffered() const { return reads_->unbuffered(); }

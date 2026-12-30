@@ -2,6 +2,7 @@
 // ahead of their layers and never from a bank read into again too early (no GPU).
 #include "models/mistral5/prompt_file_ring.hpp"
 
+#include "basalt/core/sidecar.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -323,6 +324,64 @@ void test_failures(const std::string& path, int fd) {
     whole_pass(ring, card, good);
 }
 
+void test_spill_sidecar(const std::string& path, int fd) {
+    using basalt::core::ExpertSidecarExtent;
+    using basalt::core::ExpertSidecarHeader;
+    using basalt::core::kExpertSidecarMagic;
+    using basalt::core::kSidecarAlign;
+    using basalt::core::kSidecarVersion;
+
+    const std::string sc_path = std::string(BASALT_TEST_TMPDIR) + "/mistral5_prompt_file_ring_test.basaltxs";
+    const uint64_t aligned = g_file.size() / kSidecarAlign * kSidecarAlign;
+    const uint64_t half = (aligned / 2) / kSidecarAlign * kSidecarAlign;
+    const std::vector<ExpertSidecarExtent> exts = {
+        {0, half / 2 / kSidecarAlign * kSidecarAlign, kSidecarAlign},
+        {half, half / 2 / kSidecarAlign * kSidecarAlign, kSidecarAlign + half / 2 / kSidecarAlign * kSidecarAlign},
+    };
+    std::vector<uint8_t> buf(kSidecarAlign, 0);
+    ExpertSidecarHeader hdr{};
+    std::memcpy(hdr.magic, kExpertSidecarMagic, sizeof hdr.magic);
+    hdr.version = kSidecarVersion;
+    hdr.n_extents = (uint32_t) exts.size();
+    hdr.source_bytes = g_file.size();
+    hdr.data_offset = kSidecarAlign;
+    std::memcpy(buf.data(), &hdr, sizeof hdr);
+    std::memcpy(buf.data() + sizeof hdr, exts.data(), exts.size() * sizeof(ExpertSidecarExtent));
+    for (const ExpertSidecarExtent& e : exts)
+        buf.insert(buf.end(), g_file.begin() + (ptrdiff_t) e.section_offset,
+                   g_file.begin() + (ptrdiff_t) (e.section_offset + e.length));
+
+    std::FILE* f = std::fopen(sc_path.c_str(), "wb");
+    const bool written = f && std::fwrite(buf.data(), 1, buf.size(), f) == buf.size();
+    if (f) std::fclose(f);
+    CHECK(written);
+    if (written) {
+        const Banks host(PromptFileRing::kBanks);
+        PromptFileRing ring;
+        std::string err;
+        CHECK(ring.open(path, fd, {sc_path}, 0, g_file.size(), nullptr, host.host, PromptFileRing::kBanks, kLargest, err));
+        if (ring.is_open()) {
+            std::mt19937 rng(12);
+            Card card(Lag::Random);
+            whole_pass(ring, card, make_plan(rng, {20, 8, 12, 24, 9, 6}));
+            whole_pass(ring, card, make_plan(rng, {24, 24, 24, 24, 24, 24}));
+        }
+        ring.close();
+
+        // A stale byte in the sidecar must be rejected on open.
+        buf[kSidecarAlign + 17] ^= 0xff;
+        std::FILE* fb = std::fopen(sc_path.c_str(), "wb");
+        if (fb) {
+            (void) std::fwrite(buf.data(), 1, buf.size(), fb);
+            std::fclose(fb);
+        }
+        err.clear();
+        CHECK(!ring.open(path, fd, {sc_path}, 0, g_file.size(), nullptr, host.host, PromptFileRing::kBanks, kLargest, err));
+        CHECK(!err.empty());
+    }
+    std::remove(sc_path.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -341,6 +400,7 @@ int main() {
         test_read_ahead(path, fd);
         test_left_pass(path, fd);
         test_failures(path, fd);
+        test_spill_sidecar(path, fd);
     }
     if (fd >= 0) basalt::platform::close_fd(fd);
     std::remove(path.c_str());
