@@ -755,6 +755,45 @@ void tp_batch_excludes_a_failed_peer_and_window() {
     });
     t.join();
 }
+
+void layer_split_stages_commit_one_logical_window() {
+    // The layer-split batch path (run_slot_segs_one in batch_execution.cpp), serial (unpiped) variant: one
+    // window split across two stages on one host thread - stage 0 covers layers [0,20), stage 1 [20,40).
+    // Each stage begins with exec_begin - only the first stage (the one starting at layer 0) resets staging,
+    // so stage 0's samples survive until stage 1's exec_begin - and resolves its own exec sample, but
+    // window_end runs only once, at the last stage.  The window counter therefore counts the logical window
+    // once, not once per stage, and both stages' feed/expert samples commit together.  40 host-planned
+    // layers, 10 entries per layer, two stages (20+20).
+    std::thread t([] {
+        constexpr int kLayers = 20;     // layers per stage
+        constexpr int64_t kEntries = 10;   // expert entries per layer
+        ss::ExecEvents stage0, stage1;
+        for (int64_t w = 0; w < 3; ++w) {
+            ss::exec_begin(stage0, nullptr, true);   // first stage: starts the window's staging
+            for (int i = 0; i < kLayers; ++i) {
+                ss::feed_layer(30000);
+                ss::expert_plan(2, kEntries, 1);
+            }
+            ss::exec_end(stage0, nullptr);
+            ss::exec_resolve(stage0);
+            ss::exec_begin(stage1, nullptr, false);  // last stage: keeps what stage 0 staged
+            for (int i = 0; i < kLayers; ++i) {
+                ss::feed_layer(30000);
+                ss::expert_plan(2, kEntries, 1);
+            }
+            ss::exec_end(stage1, nullptr);
+            ss::exec_resolve(stage1);
+            ss::window_end();                     // once per logical window, not once per stage
+        }
+        CHECK(ssd::windows == 3);                     // 3 logical windows, not 6 (one per stage)
+        CHECK(ssd::feed_recorded == 3 * 2 * kLayers);     // both stages' layers: stage 1 did not reset stage 0's
+        CHECK(ssd::expert_layers == 3 * 2 * kLayers);
+        CHECK(ssd::expert_entries_sum == 3 * 2 * kLayers * kEntries);
+        CHECK(ssd::exec_recorded == 3 * 2);             // both stages resolved every window
+        CHECK(ssd::exec_dropped == 0);
+    });
+    t.join();
+}
 #endif
 
 }  // namespace
@@ -784,6 +823,7 @@ int main() {
     teardown_with_an_open_measurement_counts_it_dropped();
     tp_batch_peers_commit_one_logical_window();
     tp_batch_excludes_a_failed_peer_and_window();
+    layer_split_stages_commit_one_logical_window();
 #endif
     if (g_fail) return 1;
     std::printf("send_stats_test: all passed\n");
