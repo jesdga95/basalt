@@ -230,7 +230,9 @@ private:
     int32_t* arena_main_dev_ = nullptr;   // main card: the take-aware main table, uploaded for an interior take
     int32_t* arena_peer_dev_ = nullptr;   // second card: the take-aware peer table, uploaded for an interior take
     float* hand_ = nullptr;       // the layer split: page-locked slots of a chunk's rows crossing between the cards
-    int tap_slot0_ = 0;           // the first drafter tap's slot
+    int tap_slot0_ = 0;           // the first drafter tap's slot (fallback when peer is off)
+    bool peer_ = false;           // verified peer access between card 0 and card 1
+    bool same_dev_ = false;       // both cards of the split share one CUDA device
     cudaEvent_t done_[2] = {};
     cudaEvent_t pace_[2] = {};        // a paced chunk's last two slices
     cudaStream_t beside_stream_ = nullptr;   // lowest-priority stream for reads beside decode windows
