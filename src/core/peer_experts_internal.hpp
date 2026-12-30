@@ -1,6 +1,7 @@
 // src/core/peer_experts_internal.hpp - helpers and plan block shared by the peer experts translation units.
 #pragma once
 
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/peer_experts.hpp"
 
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -58,8 +59,11 @@ inline bool ck(cudaError_t e, const char* what, std::string& err) {
     // from the host-pin phase that ran before it, and which card refused is the first fact in a multi-peer report.
     int at = -1;
     if (cudaGetDevice(&at) != cudaSuccess) at = -1;   // unknown if the query itself failed on a poisoned context
-    err = std::string("peer experts: ") + what + ": " + cudaGetErrorString(e) + " (code " +
+    err = std::string("peer experts: ") + what + ": " + cuda_error_text(e) + " (code " +
           std::to_string((int) e) + "), device " + std::to_string(at);
+    // Drain the thread-local sticky error once it has been captured into `err` so failed peer setup does not
+    // poison subsequent CUDA calls on other devices.
+    (void) cudaGetLastError();
     return false;
 }
 
