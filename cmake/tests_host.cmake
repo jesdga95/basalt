@@ -11,6 +11,14 @@ target_link_libraries(platform_memory_test PRIVATE core ${_gpu_runtime_target})
 basalt_embed_manifest(platform_memory_test)
 basalt_cpu_test(NAME platform_memory_test COMMAND platform_memory_test)
 
+# a process that started the RAM guard ends with its own exit code, the guard sampling or paused (CPU only).
+add_executable(ram_guard_exit_test tests/platform/ram_guard_exit_test.cpp)
+target_link_libraries(ram_guard_exit_test PRIVATE platform warnings)
+basalt_embed_manifest(ram_guard_exit_test)
+basalt_cpu_test(NAME ram_guard_exit_test COMMAND ram_guard_exit_test)
+basalt_cpu_test(NAME ram_guard_exit_paused_test COMMAND ram_guard_exit_test paused)
+set_tests_properties(ram_guard_exit_test ram_guard_exit_paused_test PROPERTIES TIMEOUT 30)
+
 add_executable(ram_table_shared_processes_test
   tests/platform/ram_table_shared_processes_test.cpp)
 target_link_libraries(ram_table_shared_processes_test PRIVATE core ${_gpu_runtime_target})

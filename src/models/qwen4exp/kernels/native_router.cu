@@ -22,10 +22,12 @@
 // SOFTWARE.
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/throw.hpp"
 #include "resident_plan.cuh"
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
@@ -152,8 +154,8 @@ __device__ __forceinline__ float mmvf_reduce_scatter(float (&v)[P], int lane) {
     for (; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
     return x;
 }
-// Register-light bit-identical variant of route_row: replaces the 64-bit key sort with an alive bitmask and
-// __reduce_max_sync / __reduce_min_sync, keeping exact tie-break (lowest expert id) and winning-lane sum order.
+// Keep the ordered keys in registers. Find the lowest index of the local maximum alongside
+// the warp maximum, then resolve ties by expert id. Preserve the winning lanes' sum order.
 template <int REG, int KT, bool NORM, bool L2_LOAD = false>
 __device__ __forceinline__ int route_row_fast(const float* logits, int32_t* __restrict__ ids,
                                               float* __restrict__ weights, int lane, int32_t* s_ids_row = nullptr) {
@@ -179,30 +181,31 @@ __device__ __forceinline__ int route_row_fast(const float* logits, int32_t* __re
         values[i] *= reciprocal;
         if (__isnanf(values[i])) values[i] = -FLT_MAX;
     }
-    uint32_t alive = (1u << REG) - 1u;
+    uint32_t key[REG];
+#pragma unroll
+    for (int i = 0; i < REG; ++i) key[i] = ordered_bits(values[i]);
     float selected = 0.0f, selected_sum = 0.0f;
     int mine = 0;
+#pragma unroll
     for (int rank = 0; rank < KT; ++rank) {
         uint32_t lbest = 0u;
-        int lidx = REG;
 #pragma unroll
-        for (int i = 0; i < REG; ++i) {
-            if ((alive >> i) & 1u) {
-                const uint32_t k = ordered_bits(values[i]);
-                if (k > lbest) { lbest = k; lidx = i; }
-            }
-        }
+        for (int i = 0; i < REG; ++i) lbest = max(lbest, key[i]);
+        unsigned same = 0;
+#pragma unroll
+        for (int i = 0; i < REG; ++i) same |= key[i] == lbest ? 1u << (31 - i) : 0u;
+        const int local = lane + 32 * __clz(same);
         const uint32_t top = __reduce_max_sync(0xffffffffu, lbest);
-        const int expert = (int) __reduce_min_sync(0xffffffffu,
-                                                   (lbest == top && lidx < REG) ? (lane + lidx * 32) : 0x7fffffff);
+        const int expert = __reduce_min_sync(0xffffffffu, top == lbest ? local : 0x7fffffff);
         const float best = ordered_float(top);
-        if ((expert & 31) == lane) {
-            alive &= ~(1u << (expert >> 5));
-            ids[rank] = expert;
-            selected_sum += best;
-            if (s_ids_row != nullptr) s_ids_row[rank] = expert;
-        }
+#pragma unroll
+        for (int i = 0; i < REG; ++i) if (lane + i * 32 == expert) key[i] = 0;
+        if ((expert & 31) == lane) selected_sum += best;
         if (rank == lane) { selected = best; mine = expert; }
+    }
+    if (lane < KT) {
+        ids[lane] = mine;
+        if (s_ids_row != nullptr) s_ids_row[lane] = mine;
     }
     selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
     const float inverse_selected_sum = 1.0f / selected_sum;
@@ -356,6 +359,17 @@ __global__ void router_pair_plan_2048_kernel(const float* x, int64_t ldx,
     static_assert(R == 4, "256 router rows in 64 blocks plus 1 shared-gate block");
     static_assert(NT == 1 || NT == 4 || NT == 8, "instantiated for NT in {1, 4, 8}");
     const int t = (int) threadIdx.x, lane = t & 31, warp = t >> 5;
+    // The extra blocks pack one quarter row each beside the router. Only the projection blocks
+    // contribute to the last-block counter. The following tile launch waits for both.
+    if ((int) blockIdx.x > NE / R) {
+        pdl_wait();
+        pdl_launch_dependents();
+        const int block = (int) blockIdx.x - (NE / R + 1);
+        const int col = xt::xh_pair_first((block % 4) * 256 + t);
+        const float* row = x + (size_t) (block / 4) * ldx;
+        reinterpret_cast<__half2*>(p.xh)[block * 256 + t] = __floats2half2_rn(row[col], row[col + 8]);
+        return;
+    }
     const bool is_sh = (int) blockIdx.x == NE / R;
     const uint32_t* wb = reinterpret_cast<const uint32_t*>(is_sh ? w_sh : w_router + (size_t) blockIdx.x * R * N_IN);
     const size_t rstride = is_sh ? 0u : (size_t) (N_IN / 2);
@@ -437,7 +451,7 @@ __global__ void router_pair_plan_2048_kernel(const float* x, int64_t ldx,
         if (lane == 0) {
             uint32_t prior;
             asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(prior) : "l"(done_ctr) : "memory");
-            is_last = (prior == gridDim.x - 1u);
+            is_last = (prior == NE / R);
         }
     }
     __syncthreads();
@@ -856,6 +870,7 @@ void native_router_pair_plan_2048(const float* x, int64_t ldx, const uint16_t* w
                                   uint32_t* done_ctr, void* stream) {
     if (!stream || n_tok < 1 || n_tok > 8 || (ldx & 1) != 0 || !x || !w_router || !w_sh || !logits || !sh_g ||
         !ids || !weights || !plan.plan || !plan.res || !done_ctr || plan.n_expert != 256 ||
+        (reinterpret_cast<uintptr_t>(plan.xh) & 3u) != 0 ||
         (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w_router) & 3u) != 0 ||
         (reinterpret_cast<uintptr_t>(w_sh) & 3u) != 0)
         basalt::throw_invalid("native_router_pair_plan_2048: invalid geometry, pointer, or alignment");
@@ -864,8 +879,8 @@ void native_router_pair_plan_2048(const float* x, int64_t ldx, const uint16_t* w
               : (n_tok <= 4)
                   ? (norm ? router_pair_plan_2048_kernel<4, 4, true, 4> : router_pair_plan_2048_kernel<4, 4, false, 4>)
                   : (norm ? router_pair_plan_2048_kernel<4, 8, true, 2> : router_pair_plan_2048_kernel<4, 8, false, 2>);
-    launch_pdl(fn, dim3(65), dim3(256), 0, static_cast<cudaStream_t>(stream), x, ldx, w_router, logits, w_sh, sh_g,
-               ids, weights, n_tok, plan, done_ctr);
+    launch_pdl(fn, dim3(65 + (plan.xh ? n_tok * 4 : 0)), dim3(256), 0, static_cast<cudaStream_t>(stream), x, ldx,
+               w_router, logits, w_sh, sh_g, ids, weights, n_tok, plan, done_ctr);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) basalt::throw_runtime("%s", cudaGetErrorString(error));
 }
