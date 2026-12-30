@@ -392,7 +392,7 @@ class BackgroundChecks(unittest.TestCase):
         return mock.Mock(**{**base, **kw})
 
     def test_a_failed_engine_plan_is_a_model_error_not_an_exit(self):
-        with mock.patch.object(server, "model_plan", side_effect=ValueError("no card")):
+        with mock.patch("serve.start_models.model_plan", side_effect=ValueError("no card")):
             plan = server.plan_of(self.a(), [], [])
         self.assertIsInstance(plan, ValueError)
         with mock.patch("serve.engine.modelfile.model_config", return_value={"args": [], "engine_bin": "/e/basalt"}):
