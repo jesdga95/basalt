@@ -18,6 +18,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
@@ -636,9 +637,6 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows%s (the experts off the card copied in once a "
                           "pass)", pass_cap(), rows_, tail.c_str());
     }
-    const ExpertLayer& el0 = m_.pack().experts.empty() ? ExpertLayer{kTypeMxfp4, kTypeMxfp4, 0, 0} : m_.pack().experts[0];
-    bk::NativeExpertLayout L = bk::native_expert_layout(el0.gu_type, el0.d_type, g.n_latent, g.n_ff_exp);
-    bk::native_expert_gateless(L, g.clamp);
     // A direct host KV read can stall an entire pass. Give one layer priority over the optional
     // scan buffers, before lent_copy assigns the remaining prefix to displaced experts.
     if (m_.kv_host_vmm() && !protect && boundary_ < 0 && bufs_.base && bufs_.left && m_.context() > 0) {
@@ -667,6 +665,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     for (int l = 0; l < NL; ++l) {
+        const ExpertLayer& el = m_.pack().experts.empty() ? ExpertLayer{kTypeMxfp4, kTypeMxfp4, 0, 0} : m_.pack().experts[(size_t) l];
+        bk::NativeExpertLayout L = bk::native_expert_layout(el.gu_type, el.d_type, g.n_latent, g.n_ff_exp);
+        bk::native_expert_gateless(L, g.clamp);
         int k = 0, nb = 0, tail = stage_n_;
         const int occupied = l < banks_ ? 0 : (int) ram_[(size_t) l - banks_].size();
         for (int e = 0; e < NE; ++e) {

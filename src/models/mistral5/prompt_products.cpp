@@ -14,6 +14,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
@@ -24,10 +25,12 @@
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <numeric>
 #include <stdexcept>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
+namespace mmq = basalt::prefill::mmq;
 namespace mx = basalt::prefill::mxfp8;
 
 mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
@@ -82,6 +85,46 @@ void gemm_iq_f16(void* blas, void* blas_ws, size_t blas_ws_bytes, int type, cons
     cudaFreeAsync(x16, st);
 }
 
+// INT8 tensor-core MMQ GEMM for non-MXFP8 prompt matrices: y[rows][ld_y] = x[rows][K] . w^T.
+// Returns false if MMQ cannot run this type/shape so the caller falls back to gemm_iq_f16.
+bool gemm_iq_mmq(mmq::Context& ctx, int type, const void* w, int64_t n_out, int64_t K, const float* x, int rows,
+                 const int32_t* bounds1, float* y, int64_t ld_y, cudaStream_t st) {
+    if (rows <= 0 || !mmq::built() || !mmq::supported(type) || !mmq::fits(type, n_out) ||
+        mmq::read_past_bytes(type, K) != 0)
+        return false;
+    const size_t xq_b = mmq::q8_bytes(rows, K);
+    const size_t id_b = (size_t) rows * sizeof(int32_t);
+    void* xq = nullptr;
+    int32_t* id_tab = nullptr;
+    if (cudaMallocAsync(&xq, xq_b, st) != cudaSuccess || cudaMallocAsync(&id_tab, id_b, st) != cudaSuccess) {
+        if (xq) cudaFreeAsync(xq, st);
+        if (id_tab) cudaFreeAsync(id_tab, st);
+        throw std::runtime_error("mistral5 prompt mmq: out of device memory for q8_1 activations");
+    }
+    std::vector<int32_t> id_h((size_t) rows);
+    std::iota(id_h.begin(), id_h.end(), 0);
+    cudaMemcpyAsync(id_tab, id_h.data(), id_b, cudaMemcpyHostToDevice, st);
+    mmq::quantize(x, nullptr, xq, type, K, K, rows, st);
+    mmq::Product p;
+    p.w = w;
+    p.type = type;
+    p.w_rows = n_out;
+    p.w_cols = K;
+    p.expert_bytes = mmq::matrix_bytes(type, n_out, K);
+    p.n = 1;
+    p.xq = xq;
+    p.bounds = bounds1;
+    p.ids = id_tab;
+    p.total_rows = rows;
+    p.max_rows = rows;
+    p.dst = y;
+    p.ld_dst = ld_y;
+    ctx.run(p, st);
+    cudaFreeAsync(id_tab, st);
+    cudaFreeAsync(xq, st);
+    return true;
+}
+
 }  // namespace
 
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st, void* planes) {
@@ -103,7 +146,10 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
                     mx::run(pr, st);
                 }
             } else {
-                gemm_iq_f16(blas_, blas_ws_, kBlasWorkspace, pt.type, pt.w, pt.rows, m.K, x, rows, y + pt.row0, m.rows, st);
+                if (!mmq_) mmq_ = std::make_unique<mmq::Context>();
+                plan_rows(rows, st);
+                if (!gemm_iq_mmq(*mmq_, pt.type, pt.w, pt.rows, m.K, x, rows, bounds1_, y + pt.row0, m.rows, st))
+                    gemm_iq_f16(blas_, blas_ws_, kBlasWorkspace, pt.type, pt.w, pt.rows, m.K, x, rows, y + pt.row0, m.rows, st);
             }
         }
         return;
@@ -115,7 +161,10 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
     }
     if (m.type != kTypeMxfp8) {
         if (!x) throw std::runtime_error("mistral5 prompt: IQ/K-quant matrix requires FP32 input");
-        gemm_iq_f16(blas_, blas_ws_, kBlasWorkspace, m.type, m.w, m.rows, m.K, x, rows, y, m.rows, st);
+        if (!mmq_) mmq_ = std::make_unique<mmq::Context>();
+        plan_rows(rows, st);
+        if (!gemm_iq_mmq(*mmq_, m.type, m.w, m.rows, m.K, x, rows, bounds1_, y, m.rows, st))
+            gemm_iq_f16(blas_, blas_ws_, kBlasWorkspace, m.type, m.w, m.rows, m.K, x, rows, y, m.rows, st);
         return;
     }
     if (!planes) planes = y == w_->upd ? out_act_ : act_;
@@ -279,48 +328,127 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     if (mxfp4 && staging_ && routed_) return experts_routed(l, lat, ids, rows, out, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
     if (!mxfp4) {
-        // Native IQ/K-quant gateless experts: run directly via native_expert_grouped in bounded row tiles
-        // so scratch memory stays inside the card's reserve even on full prompt chunks.
-        const int LT = g.n_latent, k = g.n_used;
-        bk::NativeExpertLayout L = bk::native_expert_layout(el.gu_type, el.d_type, LT, g.n_ff_exp);
-        bk::native_expert_gateless(L, g.clamp);
-        const size_t per_pair = std::max<size_t>(1, bk::native_expert_scratch_bytes(L, 1));
-        constexpr size_t kScratchBudget = 96ull << 20;
-        const int tile = std::max(1, std::min({rows, 320, (int) (kScratchBudget / (per_pair * (size_t) k))}));
-        const int max_pairs = tile * k;
-        const size_t xq_b = (size_t) tile * (size_t) (LT / 32) * 36;
-        const size_t ptr_b = (size_t) NE * sizeof(unsigned long long);
-        const size_t st_b = (size_t) (NE + 2) * sizeof(int32_t);
-        const size_t dst_b = (size_t) max_pairs * sizeof(int32_t);
-        const size_t scr_b = bk::native_expert_scratch_bytes(L, max_pairs);
-        void *xq = nullptr, *scr = nullptr;
-        unsigned long long* grp_ptr = nullptr;
-        int32_t *grp_start = nullptr, *n_groups = nullptr, *ent_dst = nullptr, *ent_tok = nullptr;
-        if (cudaMallocAsync(&xq, xq_b, st) != cudaSuccess ||
-            cudaMallocAsync(&grp_ptr, ptr_b, st) != cudaSuccess ||
-            cudaMallocAsync(&grp_start, st_b, st) != cudaSuccess ||
-            cudaMallocAsync(&n_groups, sizeof(int32_t), st) != cudaSuccess ||
-            cudaMallocAsync(&ent_dst, dst_b, st) != cudaSuccess ||
-            cudaMallocAsync(&ent_tok, dst_b, st) != cudaSuccess ||
-            cudaMallocAsync(&scr, scr_b, st) != cudaSuccess) {
+        const int LT = g.n_latent, k = g.n_used, F = g.n_ff_exp;
+        const bool use_mmq = mmq::built() && mmq::supported(el.gu_type) && mmq::fits(el.gu_type, F) &&
+                             mmq::supported(el.d_type) && mmq::fits(el.d_type, LT) &&
+                             mmq::read_past_bytes(el.gu_type, LT) == 0 && mmq::read_past_bytes(el.d_type, F) == 0;
+        if (use_mmq) {
+            // Native IQ/K-quant gateless experts on INT8 tensor cores via MMQ in bounded row tiles.
+            if (!mmq_) mmq_ = std::make_unique<mmq::Context>();
+            constexpr size_t kHiddenBudget = 64ull << 20;
+            const int tile = std::max(1, std::min(rows, (int) (kHiddenBudget / ((size_t) k * (size_t) F * sizeof(float)))));
+            const int max_pairs = tile * k;
+            const size_t xql_b = mmq::q8_bytes(max_pairs, LT);
+            const size_t xqh_b = mmq::q8_bytes(max_pairs, F);
+            const size_t h_b = (size_t) max_pairs * (size_t) F * sizeof(float);
+            const size_t id_b = (size_t) max_pairs * sizeof(int32_t);
+            void *xq_lat = nullptr, *xq_h = nullptr;
+            float* h = nullptr;
+            int32_t* id_tab = nullptr;
+            if (cudaMallocAsync(&xq_lat, xql_b, st) != cudaSuccess ||
+                cudaMallocAsync(&xq_h, xqh_b, st) != cudaSuccess ||
+                cudaMallocAsync(&h, h_b, st) != cudaSuccess ||
+                cudaMallocAsync(&id_tab, id_b, st) != cudaSuccess) {
+                if (xq_lat) cudaFreeAsync(xq_lat, st);
+                if (xq_h) cudaFreeAsync(xq_h, st);
+                if (h) cudaFreeAsync(h, st);
+                if (id_tab) cudaFreeAsync(id_tab, st);
+                throw std::runtime_error("mistral5 prompt mmq experts: out of device memory");
+            }
+            // mmq.cuh only reads expert_bounds when ids_dst != nullptr; pass an identity table for up.
+            std::vector<int32_t> id_h((size_t) max_pairs);
+            std::iota(id_h.begin(), id_h.end(), 0);
+            cudaMemcpyAsync(id_tab, id_h.data(), id_b, cudaMemcpyHostToDevice, st);
+            std::vector<int32_t> b_h((size_t) NE + 1);
+            for (int r0 = 0; r0 < rows; r0 += tile) {
+                const int n = std::min(tile, rows - r0);
+                const int pairs = n * k;
+                bk::moe_sort(ids + (size_t) r0 * k, n, k, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, nullptr, st);
+                cudaMemcpyAsync(b_h.data(), eb_.bounds, b_h.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+                cudaStreamSynchronize(st);
+                int maxr = 0;
+                for (int e = 0; e < NE; ++e) maxr = std::max(maxr, b_h[(size_t) e + 1] - b_h[(size_t) e]);
+                if (maxr <= 0) continue;
+                mmq::quantize(lat + (size_t) r0 * LT, eb_.tok, xq_lat, el.gu_type, LT, LT, pairs, st);
+                mmq::Product up;
+                up.w_ptrs = up_ptrs_ + (size_t) l * NE;
+                up.type = el.gu_type;
+                up.w_rows = F;
+                up.w_cols = LT;
+                up.expert_bytes = mmq::matrix_bytes(el.gu_type, F, LT);
+                up.n = NE;
+                up.xq = xq_lat;
+                up.bounds = eb_.bounds;
+                up.ids = id_tab;
+                up.total_rows = pairs;
+                up.max_rows = maxr;
+                up.dst = h;
+                up.ld_dst = F;
+                mmq_->run(up, st);
+                relu2(h, h, (int64_t) pairs * F, g.clamp, st);
+                mmq::quantize(h, nullptr, xq_h, el.d_type, F, F, pairs, st);
+                mmq::Product dn;
+                dn.w_ptrs = dn_ptrs_ + (size_t) l * NE;
+                dn.type = el.d_type;
+                dn.w_rows = LT;
+                dn.w_cols = F;
+                dn.expert_bytes = mmq::matrix_bytes(el.d_type, LT, F);
+                dn.n = NE;
+                dn.xq = xq_h;
+                dn.bounds = eb_.bounds;
+                dn.ids = eb_.dst;
+                dn.total_rows = pairs;
+                dn.max_rows = maxr;
+                dn.dst = out + (size_t) r0 * k * LT;
+                dn.ld_dst = LT;
+                mmq_->run(dn, st);
+            }
+            cudaFreeAsync(id_tab, st);
+            cudaFreeAsync(h, st);
+            cudaFreeAsync(xq_h, st);
+            cudaFreeAsync(xq_lat, st);
+        } else {
+            // Fallback for types/shapes outside MMQ: native_expert_grouped in bounded row tiles.
+            bk::NativeExpertLayout L = bk::native_expert_layout(el.gu_type, el.d_type, LT, F);
+            bk::native_expert_gateless(L, g.clamp);
+            const size_t per_pair = std::max<size_t>(1, bk::native_expert_scratch_bytes(L, 1));
+            constexpr size_t kScratchBudget = 96ull << 20;
+            const int tile = std::max(1, std::min({rows, 320, (int) (kScratchBudget / (per_pair * (size_t) k))}));
+            const int max_pairs = tile * k;
+            const size_t xq_b = (size_t) tile * (size_t) (LT / 32) * 36;
+            const size_t ptr_b = (size_t) NE * sizeof(unsigned long long);
+            const size_t st_b = (size_t) (NE + 2) * sizeof(int32_t);
+            const size_t dst_b = (size_t) max_pairs * sizeof(int32_t);
+            const size_t scr_b = bk::native_expert_scratch_bytes(L, max_pairs);
+            void *xq = nullptr, *scr = nullptr;
+            unsigned long long* grp_ptr = nullptr;
+            int32_t *grp_start = nullptr, *n_groups = nullptr, *ent_dst = nullptr, *ent_tok = nullptr;
+            if (cudaMallocAsync(&xq, xq_b, st) != cudaSuccess ||
+                cudaMallocAsync(&grp_ptr, ptr_b, st) != cudaSuccess ||
+                cudaMallocAsync(&grp_start, st_b, st) != cudaSuccess ||
+                cudaMallocAsync(&n_groups, sizeof(int32_t), st) != cudaSuccess ||
+                cudaMallocAsync(&ent_dst, dst_b, st) != cudaSuccess ||
+                cudaMallocAsync(&ent_tok, dst_b, st) != cudaSuccess ||
+                cudaMallocAsync(&scr, scr_b, st) != cudaSuccess) {
+                for (void* p : {(void*) xq, (void*) grp_ptr, (void*) grp_start, (void*) n_groups, (void*) ent_dst,
+                                (void*) ent_tok, (void*) scr})
+                    if (p) cudaFreeAsync(p, st);
+                throw std::runtime_error("mistral5 prompt iq experts: out of device memory");
+            }
+            const auto* tab = reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE);
+            for (int r0 = 0; r0 < rows; r0 += tile) {
+                const int n = std::min(tile, rows - r0);
+                const int pairs = n * k;
+                const int cap_groups = std::min(pairs, NE);
+                bk::native_quantize_q8_1(lat + (size_t) r0 * LT, xq, LT, n, st);
+                bk::moe_plan(ids + (size_t) r0 * k, n, k, NE, tab, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, st);
+                bk::native_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, pairs, xq, scr,
+                                          out + (size_t) r0 * k * LT, st);
+            }
             for (void* p : {(void*) xq, (void*) grp_ptr, (void*) grp_start, (void*) n_groups, (void*) ent_dst,
                             (void*) ent_tok, (void*) scr})
-                if (p) cudaFreeAsync(p, st);
-            throw std::runtime_error("mistral5 prompt iq experts: out of device memory");
+                cudaFreeAsync(p, st);
         }
-        const auto* tab = reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE);
-        for (int r0 = 0; r0 < rows; r0 += tile) {
-            const int n = std::min(tile, rows - r0);
-            const int pairs = n * k;
-            const int cap_groups = std::min(pairs, NE);
-            bk::native_quantize_q8_1(lat + (size_t) r0 * LT, xq, LT, n, st);
-            bk::moe_plan(ids + (size_t) r0 * k, n, k, NE, tab, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, st);
-            bk::native_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, pairs, xq, scr,
-                                      out + (size_t) r0 * k * LT, st);
-        }
-        for (void* p : {(void*) xq, (void*) grp_ptr, (void*) grp_start, (void*) n_groups, (void*) ent_dst,
-                        (void*) ent_tok, (void*) scr})
-            cudaFreeAsync(p, st);
     } else {
         const bool colmajor_dn = m_.tier() && m_.tier()->fmt(l).sparse_down;
         expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
