@@ -147,7 +147,7 @@ def decide(gate, review_fn):
     if gate["status"] != "pass":
         return {"outcome": "needs_human", "reviewed": False, "label": "community-needs-review",
                 "reason": "; ".join(gate["reasons"]),
-"comment": "The submission needs a maintainer's look:\n\n"
+                "comment": "The submission needs a maintainer's look:\n\n"
                            + "\n".join("- " + plain(r) for r in gate["reasons"]) + "\n\nA maintainer will review it."}
     v = review_fn(gate["new_rows"], gate["notes"])   # may only downgrade: a pass gate plus auto_merge is the one merge
     reviewed = bool(v.get("reviewed", True))
