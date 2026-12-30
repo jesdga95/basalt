@@ -44,6 +44,7 @@ from serve.engine.mock import MockEngine  # noqa: E402
 from serve.config_edit import ConfigEditor  # noqa: E402
 from serve.config_text import ConfigText
 from serve.engine.process import ProcessEngine  # noqa: E402
+from serve.engine.slots import held_slots  # noqa: E402
 from serve.engine.vision import (EngineVision, Vision, child_env, engine_args, flag_refused,  # noqa: E402
                                  VIDEO_MAX_TOKENS, gpus_in_play, vision_card, vision_env, vision_item)
 from serve.start_models import (ModelError, check_model, check_models, co_resident_conflicts, co_resident_refusal,  # noqa: E402
@@ -323,6 +324,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     # the model's exported template, else the bundled one
     template = files["chat_template.jinja"].decode("utf-8") if "chat_template.jinja" in files else \
         (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8")
+    engine.priority_slots = a.priority_slots
     dialect = dialect_for(cfg.get("arch"), template, cfg.get("chat_protocol"))
     if cfg.get("tokenizer") is not None and "chat_template.jinja" not in files and dialect.uses_template_source:
         print(tagged("model", f"{cfg.get('model_name', 'basalt')}: no chat template in pack; using bundled template"), flush=True)
@@ -546,8 +548,8 @@ def main() -> int:
                     warn_tight_ram(engine.info.get("arena_mib"))
                 if getattr(engine, "batch", 0):
                     requested = None if m.max_running_cards else m.max_running
-                    print(tagged("slots", slots_text(engine.batch, engine.max_context, m.kv_pool, requested) + ", others queue"),
-                          flush=True)
+                    print(tagged("slots", slots_text(engine.batch, engine.max_context, m.kv_pool, requested,
+                                                     held_slots(engine.priority_slots, engine.batch)) + ", others queue"), flush=True)
             print(tagged("weights", f"loaded{f' {s.model}' if multi else ''}, ctx={engine.max_context} "
                                     f"images={'on' if s.vision else 'off'}"), flush=True)
             # with image input on, whether video works too: the encoder's own word (FFmpeg found or not), once

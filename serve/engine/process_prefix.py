@@ -4,9 +4,11 @@ from __future__ import annotations
 import hashlib
 import threading
 import time
+from bisect import insort
 from dataclasses import dataclass, field
 
 from serve.engine.errors import EngineDied, EngineError
+from serve.engine.slots import held_slots, priority_of
 from serve.prompt import ADAPTER_KEY, REPLY_KEY
 
 
@@ -21,6 +23,7 @@ class PrefixFlight:
     ready: bool = False
     available: int = 0
     read: int = 0                 # how far its own read has come
+    priority: int = 0
 
 
 def prefix_key(sampling, embeddings, session, pin_session):
@@ -46,16 +49,16 @@ class EnginePrefixes:
 
     PREFIX_BEAT_S = 10.0
 
-    def _reserve_prompt(self, cancel, permit=None):
+    def _reserve_prompt(self, cancel, permit=None, priority=0):
         """Bound live handles to the engine's held-prompt table, including requests waiting on a prefix."""
         permit = object() if permit is None else permit
-        entry = permit
+        entry = (priority, permit)
         with self.slot_cv:
             permits = self.__dict__.setdefault("prompt_permits", {})
             waiters = self.__dict__.setdefault("prompt_waiters", [])
             if permits.get(permit) == self.gen and not getattr(self, "starting", False):
                 return permit
-            waiters.append(entry)
+            insort(waiters, entry, key=lambda w: w[0])
             self.prompt_waiting = len(waiters)
 
         def wake():
@@ -73,10 +76,10 @@ class EnginePrefixes:
                         return None
                     if not self.alive() and not getattr(self, "starting", False):
                         raise EngineDied("the engine stopped while this request waited; it was not sent")
-                    cap = 64 + 4 * self.batch
+                    cap = 64 + 4 * self.batch - (held_slots(self.priority_slots, self.batch) if priority >= 0 else 0)
                     used = sum(born == self.gen for born in permits.values())
                     room = used < cap and (permit in permits or len(permits) < cap)
-                    first = next((w for w in waiters if w in permits or len(permits) < cap), None)
+                    first = next((w for w in waiters if w[1] in permits or len(permits) < cap), None)
                     if not getattr(self, "starting", False) and first is entry and room:
                         permits[permit] = self.gen
                         return permit
@@ -94,7 +97,7 @@ class EnginePrefixes:
 
     def _release_prompt(self, permit):
         with self.slot_cv:
-            self.prompt_permits.pop(permit, None)
+            self.__dict__.get("prompt_permits", {}).pop(permit, None)
             self.slot_cv.notify_all()
 
     def _free_prompt(self, held):
@@ -147,7 +150,7 @@ class EnginePrefixes:
                     peers = [f for f in flights if f.born == held["gen"] and f.key == key and (f.pending or f.ready)]
                 candidates = [f.handle for f in peers[-(64 + 4 * self.batch):]]
                 heads = self._head(handle, candidates, held["gen"])
-                flight = PrefixFlight(handle, held["gen"], size, key, heads)
+                flight = PrefixFlight(handle, held["gen"], size, key, heads, priority=priority_of(sampling))
                 with self.slot_cv:
                     flight.available = max((min(f.size - 1, size - 1, heads.get(f.handle, 0))
                                             for f in peers if f.ready or f.read >= min(f.size - 1, size - 1, heads.get(f.handle, 0))),
@@ -170,19 +173,22 @@ class EnginePrefixes:
         ready = max((min(f.size - 1, flight.size - 1, flight.heads.get(f.handle, 0))
                      for f in peers if f.ready), default=flight.available)
         ready = max(ready, flight.available)
-        # Keep the existing half-length priority: a much shorter read can ask the leader to yield.
-        return any(f.pending and flight.size * 2 > f.size and
+        # A much shorter read does not follow: it can ask the leader to yield.
+        # A less urgent leader may wait long for its turn, so the follower then reads the start on its own.
+        return any(f.pending and f.priority <= flight.priority and flight.size * 2 > f.size and
                    min(f.size - 1, flight.size - 1, flight.heads.get(f.handle, 0)) >= minimum and
                    min(f.size - 1, flight.size - 1, flight.heads.get(f.handle, 0)) > ready for f in peers)
 
     def _take_prefix_control(self, cancel, size, whole, held, ids, embeddings, sampling, session, pin_session,
-                             after_epoch=None, on_restart=None):
+                             after_epoch=None, on_restart=None, seated=False, goes_on=False):
         """Re-elect on a fresh engine before reserving a slot or entering the admission queue."""
+        priority = priority_of(sampling)
         while True:
             turn = after_epoch if held["gen"] == self.gen else None
             key = (held["gen"], held["handle"])
             asked = {"asked": key} if whole and key in getattr(self, "held_tokens", {}) else {}
-            if not (yield from self._take_control(cancel, size, after_epoch=turn, **asked)):
+            if not (yield from self._take_control(cancel, size, after_epoch=turn, priority=priority, seated=seated,
+                                                  goes_on=goes_on, **asked)):
                 return False
             if held["gen"] == self.gen and not getattr(self, "starting", False):
                 return True
@@ -191,7 +197,7 @@ class EnginePrefixes:
             self._release_control()
             self._prefix_release(held)
             permit = held.get("permit")
-            if permit is not None and not (yield from self._reserve_prompt(cancel, permit)):
+            if permit is not None and not (yield from self._reserve_prompt(cancel, permit, priority)):
                 return False
             expected_gen = self.prompt_permits[permit] if permit is not None else None
             current, _ = self._begin_prefix(ids, embeddings, sampling, session, pin_session, expected_gen=expected_gen)

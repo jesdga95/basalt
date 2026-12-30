@@ -5,6 +5,7 @@ import time
 import unittest
 import urllib.request
 
+from serve.engine.process import ReadWaiter
 from serve.tests.test_parallel import ParallelCase
 
 
@@ -13,14 +14,14 @@ class LeftToReadTest(ParallelCase):
         self.start(3)
         e, key = self.engine, (self.engine.gen, 7)
         e.held_tokens = {key: None}
-        e.wait_lens.append([10000, 0, key, 10000])
+        e.wait_lens.append(ReadWaiter(10000, key=key))
         try:
             e._note_left(e.gen, "LEFT 8 9000")                  # another prompt's
             e._note_left(e.gen - 1, "LEFT 7 9000")              # an engine that is gone
             e._note_left(e.gen, "LEFT 7 x")
-            self.assertEqual(e.wait_lens[0][0], 10000, "in full until the engine says")
+            self.assertEqual(e.wait_lens[0].left, 10000, "in full until the engine says")
             e._note_left(e.gen, "LEFT 7 9900")
-            self.assertEqual(e.wait_lens[0][0], 100)
+            self.assertEqual(e.wait_lens[0].left, 100)
             self.assertEqual(e._held_of({"gen": e.gen, "handle": 7}), 9900)
         finally:
             e.wait_lens.clear()
@@ -28,7 +29,7 @@ class LeftToReadTest(ParallelCase):
     def test_reads_pass_only_within_the_reads_own_length(self):
         self.start(3)
         e = self.engine
-        e.wait_lens.append([100, 0, None, 100])
+        e.wait_lens.append(ReadWaiter(100))
         try:
             self.assertEqual(e._shorter_waiting(6000), 100)
             self.assertEqual(e._shorter_waiting(6000, e.PASS_MIN), 100)
@@ -40,7 +41,7 @@ class LeftToReadTest(ParallelCase):
     def test_a_waiting_prompt_is_weighed_against_what_is_left_of_the_read(self):
         self.start(3)
         e = self.engine
-        e.wait_lens.append([49408, 0, None, 49408])
+        e.wait_lens.append(ReadWaiter(49408))
         try:
             for read, passes in ((0, True), (20000, True), (30000, False), (100000, False)):
                 e.progress = (read, 121550)

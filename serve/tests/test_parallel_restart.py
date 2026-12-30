@@ -83,7 +83,7 @@ class RestartRaces(unittest.TestCase):
 
         calls = [0]
 
-        def fake_take_control(cancel, prompt_size, after_epoch=None):
+        def fake_take_control(cancel, prompt_size, after_epoch=None, **_kw):
             calls[0] += 1
             if calls[0] == 2:
                 # engine restarts to gen 2 while waiting for control; another request claims slot 0 on gen 2
@@ -106,7 +106,7 @@ class RestartRaces(unittest.TestCase):
         # force first pick_slot to wait once (releasing ctl -> holding=False), then pick slot 0 on gen 1
         picks = [None, 0, 1]
 
-        def fake_pick(meet, size, session=None, pin_session=False, turns=(), prefer=None):
+        def fake_pick(meet, size, session=None, pin_session=False, turns=(), prefer=None, **_kw):
             if picks:
                 val = picks.pop(0)
                 if val is None:
@@ -162,7 +162,7 @@ class RestartRaces(unittest.TestCase):
             meet_calls[0] += 1
             return ([0, 0] if meet_calls[0] == 1 else [0, 50]), set()
 
-        def fake_take_control(cancel, prompt_size, after_epoch=None):
+        def fake_take_control(cancel, prompt_size, after_epoch=None, **_kw):
             e.ctl.acquire()
             if False:
                 yield None
@@ -562,7 +562,7 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
         e.eos_ids = lambda: set()
         e._meet = lambda handle, born: ([0, 0], set())
 
-        def fake_take_control(cancel, prompt_size, after_epoch=None):
+        def fake_take_control(cancel, prompt_size, after_epoch=None, **_kw):
             e.ctl.acquire()
             if False:
                 yield None

@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import time
+from bisect import insort
 
 from serve.engine.errors import EngineDied, EngineStartError, EngineStuck, GpuBusy
+from serve.engine.slots import has_room, held_slots
 
 WAITING, GRANTED, FAILED, LEFT = "waiting", "granted", "failed", "left"
 
@@ -30,14 +32,14 @@ def prefix_length(prompt: str, previous: str) -> int:
 
 class Turn:
     """A request's place: waiting in the queue, then granted until it leaves. A preload holds nothing once granted."""
-    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "forced", "session", "prefix")
+    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "forced", "session", "prefix", "priority")
 
     def __init__(self, svc, holds: bool = True, *, generation: bool = False, session: bytes | None = None, prefix: str = "",
-                 forced: bool = False, at: float | None = None):
+                 forced: bool = False, at: float | None = None, priority: int = 0):
         self.svc, self.holds, self.state, self.error = svc, holds, WAITING, None
         self.at = time.time() if at is None else at
         self.replica, self.generation, self.session = svc, generation, session
-        self.forced = forced
+        self.forced, self.priority = forced, priority
         self.prefix = prefix[:POOL_PREFIX_CHARS]
 
 
@@ -50,6 +52,14 @@ def load_failure(name: str, e: Exception) -> Exception:
 
 
 class RouterQueue:
+    def _enqueue(self, turn: Turn) -> None:
+        """Queue `turn` after every turn with the same or a lower number. Caller holds the lock."""
+        insort(self.queue, turn, key=lambda t: t.priority)
+
+    def _ahead(self, turn: Turn) -> list[Turn]:
+        """The queued turns that go before `turn`, which is not queued yet. Caller holds the lock."""
+        return [t for t in self.queue if t.priority <= turn.priority]
+
     def _grant(self, turn: Turn) -> None:
         replicas = self.pools.get(turn.svc)
         if replicas and turn.generation:
@@ -64,7 +74,7 @@ class RouterQueue:
             # full it is (requests over its slots), so a card with fewer slots ("max-running": "16,8") gets its share
             # and not half; ties go to the one with more slots.
             reading = {r: self._reading(r) for r in replicas}
-            least = min(replicas, key=lambda r: (self.in_flight[r] >= self._replica_slots(r), reading[r] > 0,
+            least = min(replicas, key=lambda r: (not self._room(r, turn.priority), reading[r] > 0,
                                                  self.in_flight[r] / self._replica_slots(r), -self._replica_slots(r)))
             preferred = None
             if turn.session:
@@ -74,7 +84,7 @@ class RouterQueue:
                 def affinity(replica):
                     length = max((prefix_length(turn.prefix, p) for p in self.pool_prefixes[replica]), default=0)
                     busy, idle = self.in_flight[replica], not reading[replica]
-                    room = busy < self._replica_slots(replica)
+                    room = self._room(replica, turn.priority)
                     return (room, idle, -busy, length) if self.pool_spread else (length, idle, -busy)
 
                 best, candidate = max(((affinity(r), r) for r in replicas), key=lambda item: item[0])
@@ -85,7 +95,7 @@ class RouterQueue:
                     # while a card that reads nothing has room
                     preferred = candidate
             turn.replica = least
-            if preferred is not None and self._affinity_takes(preferred, least):
+            if preferred is not None and self._affinity_takes(preferred, least, turn.priority):
                 turn.replica = preferred
             if turn.session:
                 if new_session:
@@ -102,6 +112,7 @@ class RouterQueue:
                 recent.append(turn.prefix)
         if turn.generation and turn.holds:
             self.in_flight[turn.replica] += 1
+            self.urgent_in_flight[turn.replica] += turn.priority < 0
             if turn.forced:
                 self.forced_in_flight[turn.svc] += 1
         turn.state = GRANTED
@@ -110,13 +121,11 @@ class RouterQueue:
         if turn.svc in self.active:
             self.active.move_to_end(turn.svc)          # the most recently used
 
-    def _affinity_takes(self, preferred, least) -> bool:
+    def _affinity_takes(self, preferred, least, priority: int = 0) -> bool:
         """Whether the replica a session or a prompt head prefers takes the turn from the least loaded one. It does
         while it has a free slot; once it is full the turn goes to a sibling with room. A turn is granted only while
         some replica has room (`_has_slot`), so it is never bound to a full card while another one idles."""
-        if self.in_flight[preferred] < self._replica_slots(preferred):
-            return True
-        return self.in_flight[least] >= self._replica_slots(least)
+        return self._room(preferred, priority) or not self._room(least, priority)
 
     @staticmethod
     def _reading(replica) -> int:
@@ -134,16 +143,22 @@ class RouterQueue:
         slots = getattr(engine, "expected_slots", None) or getattr(engine, "batch", 0)
         return slots if isinstance(slots, int) and slots > 0 else 1
 
+    def _room(self, replica, priority: int) -> bool:
+        """Whether a request of `priority` finds a free slot on `replica`. Caller holds the lock."""
+        slots, urgent = self._replica_slots(replica), self.urgent_in_flight[replica]
+        held = held_slots(getattr(getattr(replica, "engine", None), "priority_slots", 0), slots)
+        return has_room(priority, slots, held, self.in_flight[replica] - urgent, urgent)
+
     def _has_slot(self, turn: Turn) -> bool:
         """Whether `turn` finds a free slot for it on its model: a generation needs one on some replica, anything else
         none. Pools, queue limits and forced calls wait here for a slot. Otherwise a request goes at once and
-        waits for its slot in its model (the engine's own first-come admission). Caller holds the lock."""
+        waits for its slot in its model (the engine's own admission). Caller holds the lock."""
         # A forced call can release its engine slot between thinking and the tool pass. Keep later generations
         # here too until the whole turn ends, so they cannot take that slot between passes.
         wait_here = (turn.svc in self.pools or self.max_queue or self.queue_timeout
                      or turn.forced or self.forced_in_flight[turn.svc])
         return not (turn.generation and turn.holds and wait_here) or any(
-            self.in_flight[r] < self._replica_slots(r) for r in self.replicas_for(turn.svc))
+            self._room(r, turn.priority) for r in self.replicas_for(turn.svc))
 
     def _grant_batch(self, svc) -> None:
         """The queued requests for `svc` go now, in order, while each finds a slot. Caller holds the lock."""

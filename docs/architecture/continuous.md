@@ -34,9 +34,10 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
   and keeps lazy loading.
 - **Admission by pages.** A request is admitted when the pool backs its whole prompt and first window (`admit_room`, vLLM's
   full-prompt check); otherwise it waits (`BWAIT`), as does one whose prompt read finds no room beside the running slots (a
-  refused chunk: its prompt workspaces). The server's lines are first come, first served (vLLM's FCFS): once a
-  request waits for room only the oldest asks again, and no request passes an older one for a slot. Idle conversations
-  leave VRAM for it first, to RAM or disk.
+  refused chunk: its prompt workspaces). The server's lines go by [`priority`](../running.md#request-priority).
+  Requests of the same priority are first come, first served (vLLM's FCFS). Once a request waits for room, only the first in
+  line asks again. A free slot goes to the first in line that may take it. Idle conversations leave VRAM for it first, to RAM
+  or disk.
 - **Swap preemption.** When the pool cannot back a running slot's next window, the newest running slot is preempted: its
   cells (`save_cells`) and its running state (`running_state`) go to RAM and its pages back. A new request that the pool
   cannot back waits for a running slot's end when the pool's free room plus that slot's backing would cover it
@@ -59,8 +60,8 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
 
 ## Where it differs from vLLM
 
-The scheduler follows vLLM's v1 scheduler (FCFS, whole-prompt admission, a 2048-token step with running requests first,
-newest-first preemption with preempted requests resuming before new ones) with three exceptions:
+The scheduler follows vLLM's v1 scheduler (FCFS within one priority, whole-prompt admission, a 2048-token step with running
+requests first, newest-first preemption with preempted requests resuming before new ones) with three exceptions:
 
 - **Bitwise batch invariance.** A request's tokens are the same alone, batched, drafted or not: row classes (below), the
   canonical prompt grid and row-invariant kernels. vLLM's batch-shape-dependent kernels give no such guarantee. It holds when
@@ -71,16 +72,17 @@ newest-first preemption with preempted requests resuming before new ones) with t
 - **Single-stream full context.** The pool always holds one conversation of `--max-context`; slots are only made beside it,
   and their memory gives way to a request the pool cannot otherwise hold (preemption), never the reverse.
 - **Skip-ahead.** A long prompt read can give way at a chunk boundary (`BYIELD`) when its
-  [model and placement use a chunked read](#what-a-model-keeps-behind-the-hooks) and a slot is free for a waiting
-  request with at most half as much to read as the read has left. A waiting prompt counts with the tokens it still has to
-  read: the server asks the engine what an idle slot or a conversation in RAM holds of it (`LEFT`), also between two
-  chunks of a read, and counts it in full until the answer comes. A read gives way until the reads that passed it, each
-  counted as at least 2048 tokens, add up to its own length, and not in its last two chunks. Longer requests wait for a
-  read that gave way to finish, leaving free slots available to shorter requests.
-  Short requests that keep coming do not hold up a longer one for ever: those that came after it pass it until their
-  tokens, at least 256 each, add up to its own length, or to 2048 when its read gave way; then it is next. Each counts
-  for only one of those it passes: the oldest of the shortest, up to twice the length of the shortest one, without those
-  that wait for a read that gave way.
+  [model and placement use a chunked read](#what-a-model-keeps-behind-the-hooks) and a slot is free for the waiting
+  request that would pass it. That request is more urgent, or has the same priority and at most half as much to read as the
+  read has left. A waiting prompt counts with the tokens it still has to read: the server asks the engine what an idle slot or a
+  conversation in RAM holds of it (`LEFT`), also between two chunks of a read, and counts it in full until the answer comes.
+  To requests of the same priority, a read gives way until the reads that passed it, each counted as at least 2048 tokens, add up
+  to its own length, and not in its last two chunks. Longer requests of that priority wait for a read that gave way to finish,
+  leaving free slots available to shorter requests.
+  Short requests that keep coming do not hold up a longer one of their priority for ever: those that came after it pass it
+  until their tokens, at least 256 each, add up to its own length, or to 2048 when its read gave way; then it is next of its
+  priority. Each counts for only one of those it passes: the oldest of the shortest, up to twice the length of the shortest one,
+  without those that wait for a read that gave way.
   When the pool cannot hold the shorter request beside it, the read keeps the cells of the part it read and backs the rest
   again when it goes on; with no slot running that part too can leave VRAM, as an idle conversation does.
   When its request ends before the read goes on (the client left), the part read stays in the slot as an idle
@@ -177,7 +179,7 @@ round of `rows` rows the chunk may read the model's `beside_step_tokens` (2048 b
 256) less those rows (with a positive floor so wide batches never stall prefill) of prompt tokens' worth of its layers
 (`model/beside.hpp`), then the next round runs; slice cost scales with prefix depth (`model::beside_slice_cost`), credit
 refills are capped per step, and the serving thread caps its wait between decode rounds relative to its measured round time.
-A read gives way at a chunk boundary to a much shorter waiting
+A read gives way at a chunk boundary to a much shorter or more urgent waiting
 request when the server asks (`BYIELD`): its slot keeps the part read, and the same request goes on from there. The windows
 run at the greatest stream priority and the chunk at the lowest; the chunk holds its next layers
 while a round's drafts run (`beside_yield`), so short launches never queue behind its long blocks. The rounds go on whatever
@@ -203,7 +205,8 @@ later prompts read more slowly, and the last reply ends later. At most 65536 row
 before a window runs, and a reply past its first window is never held for it (`prompt_burst_whole`). A request in slot 0 can
 send its first token from its own prompt read; it then waits with the others for its second.
 
-With no slot running, an admission reads in parts of `prefill_alone_rows`, and can give way to a shorter request between two.
+With no slot running, an admission reads in parts of `prefill_alone_rows`, and can give way to a shorter or more
+urgent request between two.
 A first or last part shorter than `prefill_alone_min_rows` (0 by default) is read with its neighbor: Qwen3.8-Flash-Next and
 Qwen4-35B-A3B compute a chunk of fewer than 2048 rows on another expert path, with other rounding, so a short part would
 change the read's bits. They only advertise the alone grid on one card when the current residency table and verifier

@@ -264,7 +264,7 @@ class SlotRows(Slots):
         q = live["queue"]
         self.assertEqual([(w["api"], w["model"]) for w in q], [("openai", "basalt"), ("anthropic", "basalt")])
         for w in q:
-            self.assertEqual(set(w), {"api", "model", "prompt_tokens", "waited_s"})
+            self.assertEqual(set(w), {"api", "model", "priority", "prompt_tokens", "waited_s"})
             self.assertGreater(w["prompt_tokens"], 0)
             self.assertGreaterEqual(w["waited_s"], 0.0)
         self.assertGreaterEqual(q[0]["waited_s"], q[1]["waited_s"])

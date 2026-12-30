@@ -430,7 +430,8 @@ class EngineControl:
     ENC_TIMEOUT_S = 300.0
     ENC_PIXELS = 32 << 20   # the most in one command of several pictures: three A4 pages at 300 dpi
     ENC_IMAGES = 64         # and of small ones
-    # What an encode weighs in the line for the control lines, in tokens to read: requests under half of it pass.
+    # What an encode weighs in the line for the control lines, in tokens to read: requests under half of it pass,
+    # and so do those with a priority below 0.
     IMAGE_WEIGHT = 2048     # a picture of unknown size
     VIDEO_WEIGHT = 32768
 
@@ -438,9 +439,10 @@ class EngineControl:
                       enough=None) -> list[str]:
         """ENC: the engine's in-process image encoder reads each (image file, output file) of `jobs` and answers one
         `OK <n> <nx> <ny> <ms>` line per image. With batch slots the control lines are taken here, and given up between
-        images for much shorter requests that wait; without them the caller holds the service FIFO. With the images'
-        `pixels` a command takes ENC_PIXELS of them and ENC_IMAGES images, and has the time limit for itself. `enough(lines)` is asked before
-        each command, with the lines so far: when it is true, no more are encoded. ValueError carries the engine's refusal."""
+        images for much shorter or more urgent requests that wait; without them the caller holds the service FIFO. With the
+        images' `pixels` a command takes ENC_PIXELS of them and ENC_IMAGES images, and has the time limit for itself.
+        `enough(lines)` is asked before each command, with the lines so far: when it is true, no more are encoded.
+        ValueError carries the engine's refusal."""
         got: list[str] = []
         rate, most = (int((self.info or {}).get(k) or 0) for k in ("image_tokens_mp", "image_tokens_most"))
         weights = [min(most, max(1, n * rate >> 20)) if n and rate else self.IMAGE_WEIGHT for n in pixels or [0] * len(jobs)]

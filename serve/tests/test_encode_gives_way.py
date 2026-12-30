@@ -16,7 +16,7 @@ class GivesWay(unittest.TestCase):
     def engine(self, answer, yields=1):
         """`answer(command)` gives the reply lines of one command, or None to hold them back until EYIELD."""
         e = ProcessEngine("missing-executable", [], lazy=True)
-        e.batch, e.slot_busy, e.info = 2, [False, True], {"encode_yields": yields}
+        e.batch, e.slot_busy, e.slot_order, e.info = 2, [False, True], [0, 1], {"encode_yields": yields}
         e.alive = lambda: True
         e.lines, e.sent = queue.Queue(), []
 

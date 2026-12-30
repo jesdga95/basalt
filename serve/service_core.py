@@ -6,6 +6,7 @@ import threading
 import time
 
 from serve.engine.mock import Engine
+from serve.engine.slots import AdmissionQueue
 from serve.frontend import ChatTemplate
 from serve.prompt import CTX_SLACK
 from serve.util.logbuf import LogBuffer
@@ -335,6 +336,8 @@ class ServiceCore:
         self.adapter_routes = []
         self.sampling_defaults = dict(sampling_defaults or {})   # the model file's sampling defaults
         self.fifo = threading.Lock()
+        self.turn_cv = threading.Condition()            # guards `turns`
+        self.turns = AdmissionQueue()                   # single stream: the requests waiting for the fifo
         self.vram_cv = threading.Condition()            # guards the queued resize; new requests wait while one is queued
         self.vram_queued: dict | None = None            # POST /v1/vram not yet applied: {"reserve_mib": N | None}
         self.vram_applied: dict | None = None           # the last one applied: {"reserve_mib": ..., "at": ...}

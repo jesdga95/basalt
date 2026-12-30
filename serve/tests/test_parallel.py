@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.frontend import ChatTemplate
-from serve.engine.process import ProcessEngine
+from serve.engine.process import ProcessEngine, ReadWaiter
 from serve.handler import serve
 from serve.service import Service
 from serve.util.text import ByteTokenizer
@@ -245,7 +245,7 @@ class GiveWayCancel(unittest.TestCase):
         e._hold_prompt = lambda ids, emb, expected_gen=None: (1, len(ids), e.gen)
         e._meet = lambda handle, born: ([0, 0], set())
 
-        def take_control(cancel, prompt_size, after_epoch=None):
+        def take_control(cancel, prompt_size, after_epoch=None, **_kw):
             e.ctl.acquire()
             if False:
                 yield None
@@ -260,7 +260,7 @@ class GiveWayCancel(unittest.TestCase):
 
         e._take_control = take_control
         e._control = control
-        e.pick_slot = lambda meet, size, session=None, pin_session=False, turns=None, prefer=None: picked
+        e.pick_slot = lambda meet, size, session=None, pin_session=False, turns=None, prefer=None, **_kw: picked
         return e
 
     def test_media_prompt_yields_only_when_advertised(self):
@@ -269,7 +269,7 @@ class GiveWayCancel(unittest.TestCase):
                 e = self.engine([False, False], 1, None)
                 if advertised:
                     e.info["prefill_yield_media"] = 1
-                e.wait_lens = [(100, False)]
+                e.wait_lens = [ReadWaiter(100)]
 
                 def control(cancel, on_tok, idle=None, **kw):
                     if idle is not None:
@@ -296,8 +296,9 @@ class GiveWayCancel(unittest.TestCase):
                 self.assertEqual(" more=1" in command, bool(waiting or (incoming and not busy)))
 
     def test_a_read_that_gave_way_does_not_hold_the_next_first_token(self):
-        for waiters, more in [([(8000, 1)], False), ([(8000, 1), (300, 0)], True), ([(300, 0)], True)]:
-            with self.subTest(waiters=waiters):
+        gave_way, short = ReadWaiter(8000, gave_way=True), ReadWaiter(300)
+        for waiters, more in [([gave_way], False), ([gave_way, short], True), ([short], True)]:
+            with self.subTest(waiters=[(w.left, w.gave_way) for w in waiters]):
                 e = self.engine([True, False], 1, None)
                 e.waiting, e.wait_lens = len(waiters), waiters
                 list(e._generate_batched([1, 2], {"handle": 1, "gen": 1}, 2, 4, {}, threading.Event(), None, None, None))
@@ -325,7 +326,7 @@ class GiveWayCancel(unittest.TestCase):
                 runs = iter(((100, 400, (1, 500)), (resume, read, (1, seen) if waiting else None), (0, 0, None)))
                 take = e._take_control
 
-                def take_control(cancel, plen, after_epoch=None):
+                def take_control(cancel, plen, after_epoch=None, **_kw):
                     if waiting == "close" and e.slot_held[1] == seen:
                         yield None  # the client leaves during a queue heartbeat
                     if waiting == "control" and e.slot_held[1] == seen:

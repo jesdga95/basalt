@@ -16,6 +16,8 @@ OPENAPI = "3.1.0"
 # Why the server closed the thinking itself; absent when it ended on its own
 _WRAP_UP = {"type": "string", "enum": ["budget", "loop"],
             "description": "first thinking stop: the token budget, or a loop (repetition, code-block limit or reopening after a forced close)"}
+_PRIORITY = {"type": "integer", "default": 0, "description": "Same field as vLLM's: waiting requests with a lower "
+             "number go first. Those with the same number mostly go in arrival order"}
 
 
 def _ref(name: str) -> dict:
@@ -147,6 +149,7 @@ def _schemas() -> dict:
             "min_p": {"type": "number"}, "seed": {"type": "integer"},
             "presence_penalty": {"type": "number"}, "frequency_penalty": {"type": "number"},
             "repetition_penalty": {"type": "number"}, "penalty_last_n": {"type": "integer"},
+            "priority": _PRIORITY,
             "grammar": {"type": "string"}, "grammar_schema": {"type": "object"}},
             "description": "Raw completions ignore `logprobs`, `top_logprobs` and `stream_options`. "
                            "Use `/v1/chat/completions` for these options.",
@@ -162,6 +165,7 @@ def _schemas() -> dict:
             "stop": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],
                      "description": "string stops; a token-id session (prompt_tokens) takes none - a stop can "
                                     "cut a token, which the session's token-id continuation cannot represent exactly"},
+            "priority": _PRIORITY,
             "grammar": {"type": "string"}, "grammar_schema": {"type": "object"}},
             "additionalProperties": True},
         "ChatRequest": {"type": "object", "properties": {
@@ -190,6 +194,7 @@ def _schemas() -> dict:
             "thinking": {"type": "boolean", "description": "Basalt's own: the thinking switch a request names"},
             "thinking_temperature": {"type": "number", "description": "Basalt's own: the thinking block's sampling"},
             "session_id": {"type": "string", "description": "Basalt's own: the conversation the request continues"},
+            "priority": _PRIORITY,
             "enable_thinking": {"type": "boolean", "description": "llama.cpp's name for `thinking`"}},
             "required": ["messages"], "additionalProperties": True},
         "ChatCompletion": {"type": "object", "properties": {
@@ -261,6 +266,7 @@ def _schemas() -> dict:
                         "description": "`message.output_text.logprobs` and `reasoning.encrypted_content`"},
             "temperature": {"type": "number"}, "top_p": {"type": "number"}, "top_k": {"type": "integer"},
             "seed": {"type": "integer"},
+            "priority": _PRIORITY,
             "store": {"type": "boolean", "description": "the server keeps nothing: a `store: true` is answered and not retrievable"},
             "parallel_tool_calls": {"type": "boolean"},
             "previous_response_id": {"type": "string", "description": "refused: the server is stateless, send the whole conversation"},
@@ -306,6 +312,7 @@ def _schemas() -> dict:
             "thinking": {"type": "object", "properties": {"type": {"type": "string", "enum": ["enabled", "disabled"]},
                                                           "budget_tokens": {"type": "integer"}}},
             "temperature": {"type": "number"}, "top_p": {"type": "number"}, "top_k": {"type": "integer"},
+            "priority": _PRIORITY,
             "stop_sequences": {"type": "array", "items": {"type": "string"}}},
             "required": ["model", "messages", "max_tokens"], "additionalProperties": True},
         "CountTokensRequest": {"type": "object", "properties": {
@@ -371,6 +378,7 @@ def _schemas() -> dict:
             "tokens": {"type": "array", "items": {"type": "integer"}}}, "required": ["tokens"]},
         "KoboldRequest": {"type": "object", "properties": {
             "prompt": {"type": "string"}, "token_count": {"type": "integer"}, "template": {"type": "string"},
+            "priority": _PRIORITY,
             "stop": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}},
             "additionalProperties": True},
         "ControlRequest": {"type": "object", "properties": {

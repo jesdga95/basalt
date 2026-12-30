@@ -3,6 +3,7 @@
 The router's clock is a fake one here: a request times out when the test moves the clock, never by the wall clock."""
 from __future__ import annotations
 
+import contextlib
 import http.client
 import io
 import json
@@ -13,7 +14,7 @@ from unittest import mock
 
 from serve import handler
 from serve.router import Router
-from serve.tests.test_router import ROUTES, Base
+from serve.tests.test_router import ROUTES, Base, SwapEngine
 
 
 class FakeClock:
@@ -44,7 +45,8 @@ class SlotLimits(Base):
         self.clock = FakeClock()
         self.out = io.StringIO()
         patches = [mock.patch("builtins.print", lambda *a, **k: self.out.write(" ".join(map(str, a)) + "\n")),
-                   mock.patch.object(handler, "TURN_POLL_S", 0.02)]
+                   mock.patch.object(handler, "TURN_POLL_S", 0.02),
+                   mock.patch.object(SwapEngine, "reply_place", lambda *_a: contextlib.nullcontext())]     # it has no slots
         for p in patches:
             p.start()
             self.addCleanup(p.stop)

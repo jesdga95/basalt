@@ -388,7 +388,7 @@ function draw() {
   if (!none) drawExperts(M, eng, reqs[0], pool ? 0 : Math.max(0, gpus.length - 1));
   drawTabs(live, listed, slots, total, gpus);
   // only the open pane is drawn; the others are drawn when opened
-  if (tab === "req") drawReq(live, listed, total);
+  if (tab === "req") drawReq(live, listed, total, slots);
   else if (tab === "stats") drawStats(live, reqs);
   else if (tab === "slots") drawSlots(slots, slots.map(s => tail((hist.slot_tok_s || [])[s.id])), reqs, total, pool, M.replicas || []);
   else if (tab === "hw") drawHw(M.hardware || {}, M.hardware_static || {}, hist, eng);

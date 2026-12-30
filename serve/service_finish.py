@@ -13,7 +13,7 @@ _COUNTER_GROUPS = (("drafts_offered", "drafts_accepted"), ("hits", "lookups"), (
 class ServiceFinish:
     """Service's request accounting: what a request writes to the status, the totals, the history and the log."""
 
-    def _start_request(self, st, rate, par, wait_key, path, ids, max_new) -> None:
+    def _start_request(self, st, rate, par, wait_key, path, ids, max_new, priority: int) -> None:
         """The request leaves the queue and the engine starts reading its prompt."""
         with self.status_lock:
             self.status["queued"] -= 1
@@ -24,7 +24,7 @@ class ServiceFinish:
                       window_tokens=None, pass_counts={},
                       max_tokens=max_new, slot=None, reused=None, thread=threading.get_ident(),
                       api="anthropic" if path == "/v1/messages" else "openai",
-                      model=getattr(self.request_ctx, "model", None) or self.model)
+                      model=getattr(self.request_ctx, "model", None) or self.model, priority=priority)
             if par:
                 self.live_reqs[id(st)] = (st, rate)
                 self.status.update(st)

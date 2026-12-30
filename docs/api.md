@@ -115,7 +115,8 @@ check that both pages still render.
   Eviction or a server restart makes a reference return HTTP 400 with `Cache miss for image at index N but data
   is not provided.` Resend the image data in that case. Image file and URL access checks apply on upload.
 - Basalt's fields beyond OpenAI's (the reasoning effort tiers, `thinking`, `repetition_penalty`,
-  `penalty_last_n`, `session_id`) are named in each request's schema and kept where the model takes them.
+  `penalty_last_n`, `session_id`, [`priority`](running.md#request-priority)) are named in each request's schema and kept where the
+  model takes them.
 - The three routes answer on both listeners of `--web-port`, as `/health` does: the API's documentation belongs
   to the API's port.
 

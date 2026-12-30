@@ -7,7 +7,7 @@ from typing import Iterator, Protocol
 
 from serve.engine.errors import KvRoomRefused
 from serve.engine.process_lines import PreemptClock
-from serve.engine.slots import AdmissionQueue
+from serve.engine.slots import AdmissionQueue, has_room, held_slots, priority_of
 from serve.prompt import PromptText
 from serve.util.text import IM_END
 
@@ -27,9 +27,10 @@ class MockEngine:
     def __init__(self, tokenizer, script: str | list[str], max_context: int = 32768, delay_s: float = 0.0,
                  batch: int = 0, route=None, kv_room=None):
         self.tok, self.max_context, self.delay = tokenizer, max_context, delay_s
-        # batch >= 2: that many requests generate at once, the rest wait their turn (first come, first served)
+        # batch >= 2: that many requests generate at once, the rest wait their turn (by priority, then arrival)
         self.batch = batch if batch >= 2 else 0
         self.cv, self.admission, self.busy = threading.Condition(), AdmissionQueue(), 0
+        self.priority_slots, self.urgent = 0, 0         # slots kept for, and requests running with, a priority below 0
         self.route = route                              # prompt ids -> index of the script to answer with
         self.kv_room = kv_room
         self.preempts = PreemptClock()
@@ -59,14 +60,17 @@ class MockEngine:
                 stamps.setdefault("admitted", time.time())
             yield from self._run(ids, max_new, sampling, cancel, embeddings)
             return
+        priority = priority_of(sampling)
+        held = held_slots(self.priority_slots, self.batch)
         with self.cv:
-            ticket = self.admission.join()
+            ticket = self.admission.join(priority=priority)
             try:
-                while not (self.busy < self.batch and self.admission.may_go(ticket)):
+                while not (has_room(priority, self.batch, held, self.busy - self.urgent, self.urgent) and self.admission.may_go(ticket)):
                     self.cv.wait(timeout=0.05)
                     if cancel.is_set():
                         return
                 self.busy += 1
+                self.urgent += priority < 0
                 self.peak = max(self.peak, self.busy)
                 if stamps is not None:
                     stamps.setdefault("admitted", time.time())
@@ -78,6 +82,7 @@ class MockEngine:
         finally:
             with self.cv:
                 self.busy -= 1
+                self.urgent -= priority < 0
                 self.cv.notify_all()
 
     def _run(self, ids, max_new, sampling, cancel, embeddings=None):

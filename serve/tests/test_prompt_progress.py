@@ -279,8 +279,8 @@ class EngineLines(unittest.TestCase):
         eng._send = lambda cmd, target=None: sent.append(cmd)
         real_reserve = eng._reserve_prompt
 
-        def reserve_then_restart(cancel):
-            permit = yield from real_reserve(cancel)
+        def reserve_then_restart(cancel, **kw):
+            permit = yield from real_reserve(cancel, **kw)
             eng.gen += 1
             return permit
 
@@ -335,7 +335,7 @@ class EngineLines(unittest.TestCase):
             eng.lines.put(line)
         prefix_reads = []
         eng._prefix_read = lambda held, at: prefix_reads.append(at)
-        eng._shorter_waiting = lambda *args: True
+        eng._shorter_waiting = lambda *args, **_kw: True
         req = {"stream": True, "return_progress": True}
         chunks = list(openai_chunks(svc, req, [84] * 800, False, [], 4, threading.Event(), include_usage=True))
         progress = [c["prompt_progress"] for c in chunks if c and "prompt_progress" in c]

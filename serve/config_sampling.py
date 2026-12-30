@@ -87,6 +87,9 @@ def checked_sampling(req: dict) -> None:
     tcs = req.get("think_close_seq")
     if tcs is not None and not valid_think_close_seq(tcs):
         raise ValueError(f"think_close_seq: expected 1 to 4 comma-separated token ids 0..{THINK_CLOSE_MAX}, not {tcs!r}")
+    priority = req.get("priority")
+    if priority is not None and not _whole(priority):
+        raise ValueError(f"priority: expected an integer (a lower number runs first, 0 by default), not {priority!r}")
     rd = req.get("relaxed_drafting")
     if rd is not None and rd is not False and not (_num(rd) and 0 <= rd <= 1):
         raise ValueError(f"relaxed_drafting: expected false or a number 0..1, not {rd!r}")

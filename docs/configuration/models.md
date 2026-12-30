@@ -27,7 +27,7 @@ Several models share one server. A request's `model` field picks one, and one is
 - `server`: shared by the whole server: `host`, `port`, `listen-fd`, `web-host`, `web-port`, `allowed-host`, `cors-origin`,
   `image-url-host`, `image-dir`, `image-remote-only`, `max-payload-mib`, `model-cache-mib`, `max-loaded-models`, `max-queue`,
   `queue-timeout`, `lazy`, `open`, `debug`, `request-lines`.
-- An entry takes engine flags and these server options: `gpu`, `vision`, `max-running`, `kv-pool`, `idle-sleep`,
+- An entry takes engine flags and these server options: `gpu`, `vision`, `max-running`, `priority-slots`, `kv-pool`, `idle-sleep`,
   `idle-unload`, `min-free-vram-mib`, `max-output-tokens`, `fit-max-tokens`, `grammar`, `video-max-tokens`, the reasoning settings and the sampling
   defaults.
 - `version` is `2`. A file in the old shape (no `models`) is refused.
@@ -136,10 +136,11 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
 
 Requests that wait for their model's turn queue without a limit by default: for a swap, for a model that must finish first,
 or for a free slot of a model that already runs its `max-running` requests (one, by default). With either limit set, all three
-waits are in one queue, first come first served:
+waits are in one queue, by [priority](../running.md#request-priority), then first come first served:
 
 - `max-queue` (server section or command line) is the most requests waiting. One more is answered at once with a `429` and
-  `Retry-After`.
+  `Retry-After`. The limit counts only the requests ahead of the new one, so a more urgent request can
+  still join a full queue.
 - `queue-timeout` is the most seconds a request waits. Then it leaves the queue and is answered with a `503` and `Retry-After`. A
   streamed request that already got keep-alive comments ends with an error event instead.
 - A request that waits for a swap and then for a slot waits once: it holds one place in the queue, and its seconds count from
