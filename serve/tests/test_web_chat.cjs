@@ -49,14 +49,26 @@ const withTools = [{ role: "user", content: "speed?" },
   { role: "assistant", content: "", tool_calls: [call("c1", "live_state", {}), call("c2", "read_doc", { path: "running.md" })], stats: { tokens: 3 } },
   { role: "tool", tool_call_id: "c1", content: "state" }, { role: "tool", tool_call_id: "c2", content: "doc" },
   { role: "assistant", content: "It is fast." }, { role: "user", content: "and kv?" }];
-// off: no tools field, no system message, user and assistant text only
+// off: no tools field, no system message; captured reasoning is replayed as reasoning_content, UI fields stay out
 assert.equal(chatTools(false), undefined);
 const off = chatMessages(conv, false);
-assert.deepEqual(off, [{ role: "user", content: "hi" }, { role: "assistant", content: "yo" }, { role: "user", content: "q" }]);
+assert.deepEqual(off, [{ role: "user", content: "hi" }, { role: "assistant", content: "yo", reasoning_content: "r" }, { role: "user", content: "q" }]);
+assert.deepEqual(chatMessages([{ role: "user", content: "hi" }, { role: "assistant", content: "yo", reasoning: "" }], false),
+  [{ role: "user", content: "hi" }, { role: "assistant", content: "yo" }], "empty reasoning is omitted");
 const offTools = chatMessages(withTools, false);
 assert.deepEqual(offTools.map(m => m.role), ["user", "assistant", "user"], "tool turns are stripped when Salty is off");
 assert.ok(offTools.every(m => !m.tool_calls && !m.tool_call_id) && offTools[1].content === "It is fast.");
-// on: the tools, and exactly one system message, first
+// a stripped tool-only turn with reasoning must not turn into a dangling empty-content message
+assert.deepEqual(chatMessages([
+  { role: "user", content: "q" },
+  { role: "assistant", content: "", reasoning: "check state", tool_calls: [call("c1", "live_state", {})] },
+  { role: "tool", tool_call_id: "c1", content: "ok" },
+  { role: "assistant", content: "done", reasoning: "summarize" },
+], false), [
+  { role: "user", content: "q" },
+  { role: "assistant", content: "done", reasoning_content: "summarize" },
+]);
+// on: the tools, and exactly one system message, first; tool rounds keep their reasoning_content too
 assert.equal(chatTools(true), SALTY_TOOLS);
 const on = chatMessages(withTools, true);
 assert.equal(on.filter(m => m.role === "system").length, 1);
@@ -64,7 +76,15 @@ assert.deepEqual(on[0], { role: "system", content: SALTY_PROMPT });
 assert.deepEqual(on.slice(1).map(m => m.role), ["user", "assistant", "tool", "tool", "assistant", "user"]);
 assert.deepEqual(on[2].tool_calls.map(c => c.id), ["c1", "c2"]);
 assert.deepEqual(on[3], { role: "tool", tool_call_id: "c1", content: "state" });
-assert.ok(!("stats" in on[2]) && on[2].content === "");
+assert.ok(!("stats" in on[2]) && !("reasoning_content" in on[2]) && on[2].content === "");
+const onThink = chatMessages([
+  { role: "user", content: "speed?" },
+  { role: "assistant", content: "", reasoning: "inspect live state", tool_calls: [call("c1", "live_state", {})] },
+  { role: "tool", tool_call_id: "c1", content: "state" },
+  { role: "assistant", content: "It is fast.", reasoning: "report speed" },
+], true);
+assert.equal(onThink[2].reasoning_content, "inspect live state");
+assert.equal(onThink[4].reasoning_content, "report speed");
 // a round that lost a result is sent as text, never as an orphan
 const half = chatMessages(withTools.slice(0, 3).concat({ role: "user", content: "next" }), true);
 assert.deepEqual(half.map(m => m.role), ["system", "user", "user"]);
@@ -133,15 +153,16 @@ assert.equal(chatCalls([{ function: { name: "n", arguments: "" } }])[0].id, "cal
 const run = async (script, opts = {}) => {
   const msgs = [{ role: "user", content: "q" }], sent = [], ran = [], lasts = [];
   const out = await chatRun({ msgs, on: opts.on !== false, capText: "CAP", max: opts.max,
-    stream: async (m, messages, last) => { sent.push(messages); lasts.push(!!last); const r = script(sent.length - 1, m); if (r.throw) throw r.throw; m.content += r.text || ""; return r; },
+    stream: async (m, messages, last) => { sent.push(messages); lasts.push(!!last); const r = script(sent.length - 1, m); if (r.throw) throw r.throw; m.reasoning += r.reasoning || ""; m.content += r.text || ""; return r; },
     exec: async c => { ran.push(c.function.name); if (opts.abortIn) throw Object.assign(new Error("x"), { name: "AbortError" }); return opts.result || `result of ${c.function.name}`; } });
   return { out, msgs, sent, ran, lasts };
 };
-let lp = await run(i => i === 0 ? { finish: "tool_calls", calls: [call("c1", "live_state", {}), call("c2", "search_docs", { query: "peer" })] } : { finish: "stop", text: "done" });
+let lp = await run(i => i === 0 ? { finish: "tool_calls", reasoning: "check first", calls: [call("c1", "live_state", {}), call("c2", "search_docs", { query: "peer" })] } : { finish: "stop", text: "done" });
 assert.equal(lp.out, "done");
 assert.deepEqual(lp.msgs.map(m => m.role), ["user", "assistant", "tool", "tool", "assistant"]);
 assert.deepEqual(lp.msgs.slice(2, 4).map(m => [m.tool_call_id, m.content]), [["c1", "result of live_state"], ["c2", "result of search_docs"]]);
 assert.deepEqual(lp.sent[1].map(m => m.role), ["system", "user", "assistant", "tool", "tool"], "round two carries the call and its results");
+assert.equal(lp.sent[1][2].reasoning_content, "check first", "round two replays round one's reasoning_content");
 assert.equal(lp.msgs[4].content, "done");
 // the cap: six rounds of tools are run, the seventh request that asks for more stops
 lp = await run(i => ({ finish: "tool_calls", calls: [call(`c${i}`, "live_state", {})] }));
@@ -836,6 +857,36 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     h.log.scrollTop = 15; assert.equal(await grow(), 15, "5 px up is enough to stay there");
     h.log.scrollTop = 10; assert.equal(await grow(), 10, "slowly further up");
     h.log.scrollTop = 30; assert.equal(await grow(), 80, "down near the end: it follows again");
+  }
+
+  // streamed reasoning_content from turn 1 is replayed on turn 2's request
+  {
+    const enc = new TextEncoder();
+    const bodies = [];
+    const h = bootChat({
+      btLock: { key: () => "" },
+      onFetch: async (url, opts) => {
+        if (url.startsWith("api/docs/search")) return { ok: true, status: 200, json: async () => ({ results: [] }) };
+        bodies.push(JSON.parse(opts.body));
+        const chunks = bodies.length === 1
+          ? ['data: {"choices":[{"delta":{"reasoning_content":"step 1"}}]}\n\n',
+             'data: {"choices":[{"delta":{"content":"ans 1"},"finish_reason":"stop"}]}\n\n',
+             'data: [DONE]\n\n']
+          : ['data: {"choices":[{"delta":{"content":"ans 2"},"finish_reason":"stop"}]}\n\n',
+             'data: [DONE]\n\n'];
+        return { ok: true, status: 200, body: { getReader: () => ({ read: async () => chunks.length ? { value: enc.encode(chunks.shift()), done: false } : { value: undefined, done: true } }) } };
+      },
+    });
+    const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r)); h.flushRaf(); };
+    h.ctx.BTChat.toggle();
+    h.ta.value = "first"; h.click(["data-send"]); await settle();
+    h.ta.value = "second"; h.click(["data-send"]); await settle();
+    assert.equal(bodies.length, 2);
+    assert.deepEqual(bodies[1].messages, [
+      { role: "user", content: "first" },
+      { role: "assistant", content: "ans 1", reasoning_content: "step 1" },
+      { role: "user", content: "second" },
+    ]);
   }
 
   // what Salty is told to show: the reply from the first wait to its end, then what outweighs a finished one

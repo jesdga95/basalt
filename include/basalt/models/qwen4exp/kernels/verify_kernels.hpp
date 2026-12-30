@@ -238,4 +238,25 @@ void copy_bytes_from_mapped(void* dst, const void* src, size_t n, void* stream);
 void draft_finish_signal(const int32_t* ids_src, const float* conf_src, int32_t* ids_dst, float* conf_dst, int n, uint32_t* done,
                          const uint32_t* seq_src, void* stream);
 
+/// Stage the two selector rows of each new token in the draft vocabulary ring.
+void stage_selector(const int32_t* ids, int32_t* old_ids, int32_t* col_of, int base, int first, int n, int rank,
+                    const uint16_t* pred_all, const uint16_t* succ_all, uint16_t* pred, uint16_t* succ, void* stream);
+
+/// An accepted final sibling replaces one speculative row before the normal prefix commit.
+/// GDN and the indexer keep replay inputs. K/V, the head, history and draft taps hold outputs.
+struct ForkRows {
+    float *qkv, *h, *gate, *beta, *index, *history;
+    uint16_t* taps;
+    float *mixed, *logits;
+    int dim, vocab;
+    int channels, heads, index_dim, history_dim, tap_dim;
+    int layers, qsa, mt, first, from, to, page, kv_heads, width;
+    struct Pools {
+        int8_t *k, *v;
+        uint16_t *ks, *vs;
+        const int32_t* table;
+    } pool[16];
+};
+void compact_fork(ForkRows rows, void* stream);
+
 }  // namespace basalt::kernels
