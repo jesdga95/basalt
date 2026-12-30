@@ -593,10 +593,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     program::log_vram_reserve("basalt mistral5", reserve);
     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
     if (req.kv_floor != 0) return fail("--kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor");
-    // the KV pool: one conversation of the whole context's cells and every slot's own state (a few allocation granules
-    // each beside). The start's placement leaves room for one slot's (continuous.md): the others' map as they run, out of
-    // the expert tier's slots when the card is short (Session::ensure), unless the tier is frozen and cannot give any up:
-    // then every slot's state is left free at the start.
+    // the KV pool: the startup reserve covers one conversation of the whole context's cells and every slot's own state
+    // (a few allocation granules each beside). On non-TP2 VMM starts, the pool cap grows lazily across all slots up to
+    // slots x context without displacing experts at start (Session::ensure). Unless the tier is frozen and cannot give
+    // slots up, extra pages map as conversations grow.
     const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req, pack_.experts, free_b);
     slots_ = sz.slots;
     batch_rows_ = sz.batch_rows;

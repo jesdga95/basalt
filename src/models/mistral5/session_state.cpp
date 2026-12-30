@@ -48,8 +48,9 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err, bool* h
     } idle_guard{*this, m_.claim_idle_kv(this)};
     if (m_.kv_host_vmm()) {
         const auto host_fits = [&] {
-            bool known = false;
             const uint64_t need = pk_.host_growth(positions);
+            if (need == 0) return true;
+            bool known = false;
             const uint64_t avail = platform::ram_budget(&known, true);
             return !known || need <= avail;
         };
