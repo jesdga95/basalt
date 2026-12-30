@@ -308,7 +308,12 @@ struct LaneWin {
         }
     }
     // the W bits at offset o of v, zero-extended
-    static __device__ __forceinline__ uint32_t field(uint32_t v, int o) { return (v >> o) & kMask; }
+    static __device__ __forceinline__ uint32_t field(uint32_t v, int o) {
+        // 16 bits as a byte permute after a shift by o % 8: states that share the residue share the shift, and at a
+        // whole byte offset (every one at N 64) no shift is left
+        if constexpr (W == 16) return __byte_perm(v >> (o & 7), 0u, (o >> 3) == 0 ? 0x4410 : (o >> 3) == 1 ? 0x4421 : 0x4432);
+        else return (v >> o) & kMask;
+    }
     __device__ __forceinline__ void states(const uint32_t (&w)[NW], uint32_t (&st)[8]) const {
         if constexpr (kind == 1) {
             const uint32_t v = __funnelshift_r(w[0], w[1], sh[0]);
