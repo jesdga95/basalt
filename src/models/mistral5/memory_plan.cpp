@@ -456,6 +456,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.copies = r.copies;
     t.homes = r.homes;
     t.per_off = r.per_off;
+    t.off_most = r.off_most;
     t.beside_homes = r.beside_homes;
     t.modules = r.modules;
     t.caches = r.caches;

@@ -84,7 +84,20 @@ struct ExpertLayer {
     int gu_type = 0, d_type = 0;
     uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section
     kernels::NativeExpertLayout layout;
+    bool mxfp4() const { return gu_type == kTypeMxfp4 && d_type == kTypeMxfp4; }
 };
+
+/// Whether the first `n` layers (the model's own, the drafter's comes after them) are all MXFP4.
+inline bool all_mxfp4(const std::vector<ExpertLayer>& layers, int n) {
+    return std::all_of(layers.begin(), layers.begin() + std::min<size_t>((size_t) n, layers.size()),
+                       [](const ExpertLayer& x) { return x.mxfp4(); });
+}
+
+/// Whether none of them is: a prompt on one card then reads only the experts its rows chose (PromptPath::native_experts).
+inline bool none_mxfp4(const std::vector<ExpertLayer>& layers, int n) {
+    return n > 0 && (size_t) n <= layers.size() &&
+           std::none_of(layers.begin(), layers.begin() + n, [](const ExpertLayer& x) { return x.mxfp4(); });
+}
 
 struct Pack {
     core::ModelFile file;

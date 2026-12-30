@@ -507,10 +507,12 @@ inline bool staging_possible(uint64_t free_bytes, uint64_t one_each, uint64_t pe
 
 /// Homes per layer that fit in `free_bytes` with `keep` left free and `per_off` more for each of the `most` experts a layer
 /// leaves off the card (a prompt's staging of it): h one_each + (most - h) per_off + keep <= free_bytes. A home that
-/// takes no more than the staging it spares fits none, as with no room.
-inline int64_t homes_beside(uint64_t free_bytes, uint64_t keep, uint64_t one_each, uint64_t per_off, int64_t most) {
-    if (most <= 0 || (per_off > 0 && per_off >= one_each)) return 0;
-    return slots_beside(free_bytes, keep + (uint64_t) most * per_off, one_each - per_off, most);
+/// takes no more than the staging it spares fits none, as with no room. The staging holds at most `off_most` of them.
+inline int64_t homes_beside(uint64_t free_bytes, uint64_t keep, uint64_t one_each, uint64_t per_off, int64_t most, int64_t off_most = INT64_MAX) {
+    if (most <= 0) return 0;
+    const int64_t each = per_off < one_each ? slots_beside(free_bytes, keep + (uint64_t) most * per_off, one_each - per_off, most) : 0;
+    if (off_most >= most) return each;
+    return std::max(each, slots_beside(free_bytes, keep + (uint64_t) off_most * per_off, one_each, most - off_most));
 }
 
 /// Extra slots per layer beside `per_layer` open ones: what `free_bytes` holds above the tier's own room (`room`) and the

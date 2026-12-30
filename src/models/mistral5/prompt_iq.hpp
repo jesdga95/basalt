@@ -28,8 +28,8 @@ struct Plan {
 };
 
 template <class Locate>
-Plan group_routes(const std::vector<int32_t>& choices, int experts, int k, int slots, Locate home_of) {
-    if (k <= 0 || experts < 1 || slots < 0 || slots > kGroup) throw std::invalid_argument("invalid prompt geometry");
+Plan group_routes(const std::vector<int32_t>& choices, int experts, int k, int slots, Locate home_of, int entries = kEntries) {
+    if (k <= 0 || entries < 1 || experts < 1 || slots < 0 || slots > kGroup) throw std::invalid_argument("invalid prompt geometry");
     Plan plan;
     auto& [groups, dst, tok, used] = plan;
     const int pairs = (int) choices.size();
@@ -54,9 +54,9 @@ Plan group_routes(const std::vector<int32_t>& choices, int experts, int k, int s
         if (cap == 0 && !order[home].empty()) throw std::runtime_error("missing prompt staging slots");
         for (int e : order[home]) {
             for (int i = 0; i < (int) routes[e].size();) {
-                const int take = std::min(kEntries, (int) routes[e].size() - i);
+                const int take = std::min(entries, (int) routes[e].size() - i);
                 if (groups.empty() || groups.back().home != home || groups.back().n == cap ||
-                    (int) dst.size() - groups.back().first + take > kEntries)
+                    (int) dst.size() - groups.back().first + take > entries)
                     groups.push_back({home, (int) dst.size()});
                 Group& h = groups.back();
                 h.id[h.n++] = e;

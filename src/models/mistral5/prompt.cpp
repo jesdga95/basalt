@@ -173,6 +173,7 @@ bool PromptPath::init(std::string& err) {
     }
     blas_ = h;
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+    selective_ = m_.tier() && !m_.tier()->peer() && none_mxfp4(m_.pack().experts, m_.geo().n_moe);
     routed_measure();
     return open_bounce(err);
 }
@@ -286,6 +287,7 @@ void PromptPath::free_all() {
     file_on_ = false;
     for (void* p : bufs_.owned) cudaFree(p);
     bufs_.owned.clear();
+    batch_dst_.clear(), batch_src_.clear(), batch_len_.clear();   // what an error left unsent
     bufs_.base = nullptr;
     bufs_.left = 0;
     staging_ = nullptr;
@@ -408,7 +410,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     uint64_t own = work_bytes(rows_) + kMargin;
     const auto savings = [&] { return layout_savings(rows_); };
     // An external loan unmaps whole segments. Only the ordinary scratch loan can retain displaced copies.
-    const int staged_layers = boundary_ >= 0 ? 0 : (tier->peers().empty() ? 4 : 2);
+    const int staged_layers = boundary_ >= 0 || selective_ ? 0 : (tier->peers().empty() ? 4 : 2);
     const bool direct_staging = boundary_ < 0 && std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
     int most = most_off();
     off_host_.assign((size_t) NL * NE, nullptr);
@@ -417,7 +419,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // stream of the short last piece when the read has one to ride (ride()): that piece is not one of the pass limit's chunks.
     // The piece's stream is sized in steps of kMinChunk like every other buffer, so a kernel that reads the padding of its last
     // tile stays inside it.
-    const bool shared = boundary_ < 0 && most > 0;
+    const bool shared = boundary_ < 0 && most > 0 && !selective_;
     int tail_rows = shared && !routed_ && ride_ > 0 ? (ride_ + kMinChunk - 1) / kMinChunk * kMinChunk : 0;
     rode_ = ride_ > 0;
     const auto whole = [&] {   // the chunks of the read that are not its riding piece, at the buffers' present width
@@ -459,7 +461,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 const uint64_t stream_b = (uint64_t) rows_ * pass_row_bytes(g);
                 const uint64_t tail_b = (uint64_t) tail_rows * pass_row_bytes(g);
                 int target_pass = 1;
-                if (most_full > 0 && !routed_ && rows > rows_) {
+                if (most_full > 0 && !routed_ && !selective_ && rows > rows_) {
                     const uint64_t held_full = tier->free_floor() + (own > sav ? own - sav : 0) + staging_full + tail_b;
                     target_pass = room_chunks(full_free, held_full, stream_b, whole(), kMaxPass);
                 }
@@ -477,7 +479,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // without partial_lend (homes on the card, or non-VMM copies), borrow only the needed tail of ext_ as
         // temporary scratch first; fall back to shrinking all ext_ slots if even the full ext_ tail is not enough.
         if (ext_eligible && !skip_shrink) {
-            if (tier->lend_ext(own + loan_extra, NL, slot, routed_ ? kRoutedStage : 0)) {
+            if (tier->lend_ext(own + loan_extra, NL, slot, routed_ ? kRoutedStage : selective_ ? iq::kGroup : 0)) {
                 ext_lent = true;
                 ext_guard.active = true;
                 extra = loan_extra;
@@ -564,8 +566,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // several reads the same numbers. Their streams were lent room above where the tier could give it; else the room left.
     int pass = 1;
     asked_ = 1;
-    if (boundary_ < 0 && most > 0 && total_rows > rows_) {
-        asked_ = whole();
+    if (boundary_ < 0 && most > 0 && total_rows > rows_) asked_ = whole();
+    if (boundary_ < 0 && !selective_ && most > 0 && total_rows > rows_) {
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
             err = "cannot query free memory for prompt passes";
@@ -635,8 +637,6 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows%s (the experts off the card copied in once a "
                           "pass)", pass_cap(), rows_, tail.c_str());
     }
-    bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
-    bk::native_expert_gateless(L, g.clamp);
     // A direct host KV read can stall an entire pass. Give one layer priority over the optional
     // scan buffers, before lent_copy assigns the remaining prefix to displaced experts.
     if (m_.kv_host_vmm() && !protect && boundary_ < 0 && bufs_.base && bufs_.left && m_.context() > 0) {
@@ -674,12 +674,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 dev = tier->lent_copy(l, e, untouched);
                 if (dev) ++reused;
             }
-            if (!dev) {
+            if (!dev && !selective_) {
                 off_host_[(size_t) l * NE + e] = tier->host_blob(l, e);
                 // no pair reads a routed read's entry before the layer that stages it writes it
                 if (routed_ && off_host_[(size_t) l * NE + e]) dev = staging_;
             }
-            if (!dev) {
+            if (!dev && !selective_) {
                 Staged x{0, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
                 x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
                 if (x.host && !src.peer && !tier->ram_blob(l, e)) {
@@ -718,7 +718,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 ram_[(size_t) l].push_back(x);
             }
             up[(size_t) l * NE + e] = dev;
-            dn[(size_t) l * NE + e] = dev + L.down_off;
+            if (dev) dn[(size_t) l * NE + e] = dev + m_.pack().experts[(size_t) l].layout.down_off;
         }
     }
     if (ready) {
@@ -732,6 +732,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (reused)
         basalt::log::info("basalt mistral5", "prompt path: reading %d experts from the unused %llu MiB of the loan", reused,
                           (unsigned long long) (untouched >> 20));
+    if (selective_ && stage_n_ > 0 && tier->reads_open()) open_chosen();
     if (files) open_files();
     file_on_ = files > 0 && file_ring_.is_open();
     up_h_ = std::move(up), dn_h_ = std::move(dn);
@@ -757,6 +758,10 @@ bool PromptPath::end(cudaStream_t st, std::string& err, bool defer_peer) {
     began_ = aged_ = false;
     tier_epoch_ = 0;
     routed_end();
+    if (chosen_n_)
+        basalt::log::info("basalt mistral5", "prompt experts: %lld chosen, %lld copied in, %lld of them from the file", (long long) chosen_n_,
+                          (long long) chosen_copied_, (long long) chosen_file_);
+    chosen_n_ = chosen_copied_ = chosen_file_ = 0;
     const cudaError_t se = cudaStreamSynchronize(st);
     const cudaError_t ce = copy_ ? cudaStreamSynchronize(copy_) : cudaSuccess;
     free_all();
@@ -929,7 +934,7 @@ bool PromptPath::issue(int l, int rows, cudaStream_t st, std::string& err) {
 }
 
 void PromptPath::start(cudaStream_t st) {
-    first_pending_ = staging_ && m_.geo().n_moe > 0 && !routed_;
+    first_pending_ = staging_ && m_.geo().n_moe > 0 && !routed_ && !selective_;
     pass_rows_ = 0;
     if (!first_pending_) return;
     cudaEventRecord(done_[0], st);   // the previous pass has finished reading both buffers

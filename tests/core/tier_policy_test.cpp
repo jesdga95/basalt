@@ -422,6 +422,12 @@ int main() {
             if (h > 0) CHECK(h * one + ((uint64_t) n - h) * per_off + keep <= free_b);
             if (h < (uint64_t) n) CHECK((h + 1) * one + ((uint64_t) n - h - 1) * per_off + keep > free_b);
         }
+        // Staging of at most 32 of a layer's experts: the most homes for which both fit, all of them where none is staged
+        for (uint64_t free_b = 0; free_b < keep + (uint64_t) n * one + 10000; free_b += 37) {
+            int64_t fit = n;
+            while (fit > 0 && (uint64_t) fit * one + (uint64_t) std::min<int64_t>(n - fit, 32) * per_off + keep > free_b) --fit;
+            CHECK(homes_beside(free_b, keep, one, per_off, n, 32) == fit);
+        }
         // #2120: the plan reads 64 more free than the tier. With the plan's staging as a fixed reserve the tier places a
         // home fewer than that staging assumes; sized from the tier's reading, the staging holds what its homes leave off
         const uint64_t plan_free = keep + (uint64_t) n * per_off + 50 * (one - per_off) + 10, tier_free = plan_free - 64;

@@ -18,6 +18,7 @@
 #include "models/mistral5/tp_worker.hpp"
 #include "models/mistral5/vision.hpp"
 
+#include <climits>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -379,6 +380,7 @@ struct Sizing {
     uint64_t cells = 0, pool = 0, need = 0, lendable = 0;
     uint64_t kv_per_token = 0, kv_host_bytes = 0;
     uint64_t slot = 0, prompt_room = 0;
+    int off_most = INT_MAX;          // the experts off the card a prompt stages of a layer at a time
     bool fill_prompt_room = false;   // copies beside the homes fill the idle prompt room
 };
 int verify_window_rows(const model::LoadRequest& req, int drafts);

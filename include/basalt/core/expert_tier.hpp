@@ -29,6 +29,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <climits>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -101,6 +102,7 @@ public:
         /// ... and this much more for each expert a layer leaves off the main card (a keep_homes prompt's staging of it), so
         /// the homes and the staging's room come from one reading of the free memory
         uint64_t per_off = 0;
+        int off_most = INT_MAX;   ///< ... for at most this many of them
         uint64_t beside_homes = 0; ///< beside homes and the copies next to them, where a short prompt's workspaces fit
         uint64_t modules = 0;      ///< ... until a first token has loaded the kernel modules
         /// Of `copies` and `homes`, the caches of one whole-context conversation, which grow into that room: what a KV floor

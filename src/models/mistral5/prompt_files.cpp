@@ -52,24 +52,48 @@ private:
     }
 };
 
+// As for the routed reads' room: what the driver still backs or, where it does not tell, no limit but only beside a RAM tier it
+// page-locked whole.
+uint64_t PromptPath::file_pins_left() const {
+    uint64_t left = 0;
+    if (routed_pins_left(left)) return left;
+    const Geometry& g = m_.geo();
+    const core::ExpertTier* tier = m_.tier();
+    bool locked = true;
+    for (int l = 0; l < g.n_moe && locked; ++l)
+        for (int e = 0; e < g.n_expert && locked; ++e) locked = !tier->ram_blob(l, e) || tier->pinned_blob(l, e);
+    return locked ? UINT64_MAX : 0;
+}
+
+// The same for native_experts(): a group's slots for each half of the staging.
+void PromptPath::open_chosen() {
+    if (file_asked_) return;
+    file_asked_ = true;
+    const uint64_t bytes = 2 * iq::kGroup * m_.stage_slot();
+    const uint64_t left = file_pins_left();
+    std::string why = "no room is left to page-lock for their reads";
+    if (left >= bytes) {
+        if (cudaHostAlloc((void**) &chosen_pin_, bytes, cudaHostAllocDefault) != cudaSuccess) {
+            (void) cudaGetLastError();
+            chosen_pin_ = nullptr;
+        } else if (!core::devices_allocate({-1}, why)) {   // past what the driver backs a card stops answering
+            close_files();
+        }
+    }
+    if (!chosen_pin_)
+        basalt::log::warn("basalt mistral5", "prompt path: experts only the pack file holds are copied in from its mapping, not read ahead (%s)",
+                          why.c_str());
+}
+
 // Asked for once, by the first staging with such experts, and kept while the model is loaded. Without it they are copied from the mapped file.
 void PromptPath::open_files() {
     if (file_asked_) return;
     file_asked_ = true;
-    const Geometry& g = m_.geo();
-    const core::ExpertTier* tier = m_.tier();
     const core::FileRange& experts = m_.pack().experts_range;
     uint64_t largest = 0;
     for (const ExpertLayer& e : m_.pack().experts) largest = std::max(largest, e.blob_bytes);
-    // as for the routed reads' room: what the driver still backs or, where it does not tell, only beside a RAM tier it page-locked whole
-    bool locked = true;
-    for (int l = 0; l < g.n_moe && locked; ++l)
-        for (int e = 0; e < g.n_expert && locked; ++e) locked = !tier->ram_blob(l, e) || tier->pinned_blob(l, e);
-    uint64_t left = 0;
-    const bool known = routed_pins_left(left);
-    int banks = PromptFileRing::kBanks;
-    if (known) banks = PromptFileRing::banks_in(left - std::min(left, PromptFileRing::kAlign), largest);
-    else if (!locked) banks = 0;
+    const uint64_t left = file_pins_left();
+    int banks = PromptFileRing::banks_in(left - std::min(left, PromptFileRing::kAlign), largest);
     std::string why = "no room is left to page-lock for their reads";
     for (; banks > 0; banks /= 2) {
         if (cudaHostAlloc(&file_pin_, PromptFileRing::bytes(largest, banks) + PromptFileRing::kAlign, cudaHostAllocDefault) == cudaSuccess) break;
@@ -117,6 +141,8 @@ void PromptPath::close_files() {
     file_done_.clear();
     if (file_pin_) cudaFreeHost(file_pin_);
     file_pin_ = nullptr;
+    if (chosen_pin_) cudaFreeHost(chosen_pin_);
+    chosen_pin_ = nullptr;
 }
 
 // The reads of layer `l` on their way, as far as banks are free. A pass begins with layer 0; a copy that begin() staged from a displaced one

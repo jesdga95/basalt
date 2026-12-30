@@ -221,6 +221,7 @@ uint64_t PromptPath::room_shortfall(int64_t tokens, uint64_t free_bytes, uint64_
         for (int e = 0; e < g.n_expert; ++e) off += tier->locate(l, e).dev == nullptr;
         most = std::max(most, off);
     }
+    if (selective_) most = std::min(most, iq::kGroup);
     const uint64_t staging = 2ull * (uint64_t) most * m_.stage_slot();
     const uint64_t floor = tier->free_floor();
     const uint64_t lent_b = tier->lent_bytes();

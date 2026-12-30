@@ -420,8 +420,8 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     }
 
     for (const ExpertLayer& el : pack_.experts)
-        if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
-            return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
+        if (!el.mxfp4() || el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
+            return fail("--gpu-mode tensor needs a pack whose experts are all MXFP4 (experts.layout)");
 
     size_t free0 = 0, total0 = 0, free1 = 0, total1 = 0;
     core::gpu_mem_info(&free0, &total0);

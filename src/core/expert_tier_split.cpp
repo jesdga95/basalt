@@ -36,7 +36,7 @@ ExpertTier::OpenProbe::~OpenProbe() {
 }
 
 uint64_t ExpertTier::homes_room(const OpenProbe& p, int homes) const {
-    return p.reserve.homes + (uint64_t) std::max(n_expert_ - homes, 0) * p.reserve.per_off;
+    return p.reserve.homes + (uint64_t) std::clamp(n_expert_ - homes, 0, p.reserve.off_most) * p.reserve.per_off;
 }
 
 uint64_t ExpertTier::main_homes_bytes(const OpenProbe& p, int homes) const {
@@ -62,7 +62,7 @@ int ExpertTier::copies_in(const OpenProbe& p, uint64_t room) const {
 
 int ExpertTier::main_homes_in(const OpenProbe& p, uint64_t room) const {
     int n = (int) core::policy::homes_beside(room, p.reserve.homes + p.vram_floor, p.one_each, p.reserve.per_off,
-                                             n_expert_);
+                                             n_expert_, p.reserve.off_most);
     if (p.any_per_expert)
         n = (int) std::max<int64_t>(
             n, fit_tiered_slots(room, homes_room(p, 0), p.vram_floor, n_expert_, /*allow_weighted=*/false));

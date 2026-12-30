@@ -6,18 +6,18 @@
 
 using namespace basalt::models::mistral5::iq;
 
-static bool check(int rows, int slots) {
+static bool check(int rows, int slots, int entries) {
     constexpr int k = 10, experts = 512;
     std::mt19937 rng(123);
     std::vector<int32_t> choices(rows * k);
     for (int i = 0; i < rows * k; ++i) choices[i] = i % k == 0 ? 2 : 3 + (int) (rng() % (experts - 3));
     const auto home = [slots](int e) { return slots ? (Home) (e % 3) : Card; };
-    auto plan = group_routes(choices, experts, k, slots, home);
+    auto plan = group_routes(choices, experts, k, slots, home, entries);
     std::vector<int> seen(rows * k), last(experts, -1);
     Home previous = Card;
     for (auto& g : plan.groups) {
         if (g.home < previous || g.n < 1 || g.n > (g.home == Card ? kGroup : slots) ||
-            g.start[0] || g.start[g.n] > kEntries || g.start[g.n + 1] != g.start[g.n]) return false;
+            g.start[0] || g.start[g.n] > entries || g.start[g.n + 1] != g.start[g.n]) return false;
         previous = g.home;
         for (int j = 0; j < g.n; ++j) {
             int e = g.id[j];
@@ -36,7 +36,8 @@ static bool check(int rows, int slots) {
 int main() {
     for (int slots : {0, 1, 31, kGroup})
         for (int rows : {1, 16, 320, 321, 512, 2048, 16384})
-            if (!check(rows, slots)) return 1;
+            for (int entries : {kEntries, 256})
+                if (!check(rows, slots, entries)) return 1;
     try {
         group_routes({0, 512}, 512, 1, 0, [](int) { return Card; });
         return 1;

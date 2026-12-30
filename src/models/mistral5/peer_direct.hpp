@@ -19,7 +19,7 @@ class PeerDirect {
 public:
     /// Null (with `why`) when the cards cannot do it: the host's doorbell then carries the peers' pairs. `rows_cap` is the
     /// widest window the model runs; the buffers take kPeerRowsBase rows at least and kPeerRows at most.
-    static std::unique_ptr<PeerDirect> make(core::ExpertTier& tier, const Geometry& g, int rows_cap, std::string& why);
+    static std::unique_ptr<PeerDirect> make(core::ExpertTier& tier, const Pack& pack, int rows_cap, std::string& why);
     ~PeerDirect();
     /// The layers 0 .. layers() - 1 go card to card.
     int layers() const;
