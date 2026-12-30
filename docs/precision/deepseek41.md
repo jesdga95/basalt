@@ -226,21 +226,26 @@ Longer prompts are scored against rows from the released `DeepSeek-V4.1-Flash-12
 inference code: 20 WikiText-2 validation windows, each 8,192 prompt tokens followed by 511 teacher-forced rows of 129,280 log
 probabilities (UD-IQ1_M, `--gpu 0,1 --gpu-mode peer --kv fp8 --max-context 262144 --spec 6 --peer-reserve-mib 600`). With
 frozen placement the split differs from main's in 702 of 780 layer steps, and 1,157 expert placements move between `moe_iq`
-and MMQ. Changes against main, paired over the windows with bootstrap 95% intervals; with moving placement each build ran
-twice and the two runs are averaged:
+and MMQ. Changes against main's first run, paired over the windows with bootstrap 95% intervals; with moving placement
+each build ran twice:
 
-| Placement | Decode window | Mean KLD | Top-1, points | PPL ratio |
-|---|---:|---|---|---|
-| moving | 3 | +0.000084 (-0.001419 to +0.001754) | +0.093 (-0.127 to +0.308) | 1.00017 (0.99744 to 1.00290) |
-| moving | 6 | +0.000409 (-0.001403 to +0.002186) | +0.181 (-0.054 to +0.440) | 0.99968 (0.99698 to 1.00232) |
-| frozen | 16 requested | +0.000799 (-0.000961 to +0.002844) | -0.235 (-0.519 to +0.039) | 1.00023 (0.99559 to 1.00536) |
+| Placement | Decode window | Run | Mean KLD | Top-1, points | PPL ratio |
+|---|---:|---|---|---|---|
+| moving | 3 | PR 1 | -0.000818 (-0.002883 to +0.001304) | -0.088 (-0.382 to +0.176) | 0.99777 (0.99418 to 1.00139) |
+| moving | 3 | PR 2 | -0.000427 (-0.002098 to +0.001275) | -0.059 (-0.352 to +0.235) | 0.99834 (0.99445 to 1.00235) |
+| moving | 6 | PR 1 | +0.000083 (-0.002260 to +0.002345) | +0.010 (-0.313 to +0.391) | 0.99931 (0.99518 to 1.00317) |
+| moving | 6 | PR 2 | +0.000317 (-0.001800 to +0.002414) | +0.068 (-0.196 to +0.362) | 1.00278 (0.99920 to 1.00633) |
+| moving | 3 | main 2 | -0.001413 (-0.003443 to +0.000668) | -0.333 (-0.597 to -0.078) | 0.99578 (0.99271 to 0.99906) |
+| moving | 6 | main 2 | -0.000419 (-0.002366 to +0.001609) | -0.284 (-0.597 to 0.000) | 1.00273 (0.99940 to 1.00605) |
+| frozen | 16 requested | PR | +0.000799 (-0.000961 to +0.002844) | -0.235 (-0.519 to +0.039) | 1.00023 (0.99559 to 1.00536) |
 
-Main's second run against its first moved top-1 by -0.333 points (-0.597 to -0.078) at width 3 and -0.284 (-0.597 to
-0.000) at width 6. Single pairs of runs passed or held depending on which main run they were paired with. The rule for
-these runs, fixed before the first comparison: pass if the mean KLD upper bound is at most +0.003, the top-1 lower bound
-is at least -0.50 points, the PPL ratio upper bound is at most 1.010, and neither KLD nor top-1 is worse than main by more
-than one standard error. Both moving rows pass. The frozen row is held: its top-1 lower bound is below -0.50, and its
-top-1 mean is more than one standard error below main's. In the frozen pair one main-card copy in layer 19 also differed.
+The rule for these runs, fixed before the first comparison: pass if the mean KLD upper bound is at most +0.003, the top-1
+lower bound is at least -0.50 points, the PPL ratio upper bound is at most 1.010, and neither KLD nor top-1 is worse than
+main by more than one standard error. The four PR runs pass. Main's second run does not, so single pairs vary from run to
+run: against main's second run the two width-3 PR runs are held, and the averages of both builds' two runs pass at both
+widths (chosen after the planned results). The frozen row is held: its top-1 lower bound is below -0.50, and its top-1
+mean is more than one standard error below main's. In that pair, `keep_hottest_ext` dropped a different layer-19 copy
+after the first window, likely because routing decides which copy was used last.
 
 ### 1214 STQ packs
 
