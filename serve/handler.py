@@ -371,7 +371,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             """An error after the stream's headers went out, in the API's own form."""
             path = request_path(self.path)
             err = obj.get("error") if isinstance(obj.get("error"), dict) else {"message": str(obj)}
-            if path == "/v1/messages":
+            if path in ("/v1/messages", audio_input.PATH):
                 data = b"event: error\ndata: " + json_bytes({"type": "error", "error": err}) + b"\n\n"
             elif path == "/v1/responses":
                 event = {"type": "error", "code": err.get("code"), "message": err.get("message")}

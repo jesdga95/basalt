@@ -416,19 +416,31 @@ def _paths() -> dict:
 
     def transcriptions():
         fields = {"model": {"type": "string", "description": "Served model name with embedded audio"},
-                  "response_format": {"enum": ["json", "text"], "default": "json"}}
+                  "response_format": {"enum": ["json", "text", "verbose_json"], "default": "json"},
+                  "stream": {"type": "boolean", "default": False, "description": "SSE for json only"},
+                  "temperature": {"const": 0}, "chunking_strategy": {"const": "auto"},
+                  "language": {"type": "string", "description": "Advisory; language detection is automatic"}}
+        clip = {"type": "object", "required": ["data", "format"], "additionalProperties": False,
+                "properties": {"data": {"type": "string", "contentEncoding": "base64"},
+                               "format": {"enum": ["wav", "mp3", "flac", "ogg"]}}}
         content = {}
         for media, key, schema in (("multipart/form-data", "file", {"type": "string", "format": "binary"}),
-                                   ("application/json", "input_audio", _ref("InputAudio"))):
+                                   ("application/json", "input_audio", clip)):
+            timing = ({"timestamp_granularities[]": {"const": "segment"}} if key == "file" else
+                      {"timestamp_granularities": {"const": ["segment"]}})
             content[media] = {"schema": {"type": "object", "required": ["model", key], "additionalProperties": False,
-                                         "properties": {**fields, key: schema}}}
+                                         "properties": {**fields, **timing, key: schema}}}
         success = {"description": "the transcript", "content": {
             "application/json": {"schema": {"type": "object", "required": ["text"],
-                                              "properties": {"text": {"type": "string"}}}},
+                                              "properties": {"text": {"type": "string"}, "task": {"const": "transcribe"},
+                                                             "duration": {"type": "number"},
+                                                             "segments": {"type": "array", "items": {"type": "object"}}}}},
+            "text/event-stream": {"schema": {"type": "string"}},
             "text/plain": {"schema": {"type": "string"}}}}
         return {"post": {"tags": ["Audio"], "operationId": "createTranscription",
                          "summary": "Transcribe speech with the served model",
-                         "description": "Upload PCM WAV (optional soundfile: MP3, FLAC, Ogg) or inline WAV/MP3. Up to 25 MiB and 30 seconds.",
+                         "description": "Upload WAV, MP3, FLAC or Ogg Vorbis. Up to 25 MiB and 30 minutes. "
+                                        "Use verbose_json for segment timestamps, or stream=true for finalized windows.",
                          "requestBody": {"required": True, "content": content},
                          "responses": {"200": success, **{str(code): _err() for code in
                                                           (400, 401, 403, 404, 413, 415, 429, 501, 503, 504)}}}}

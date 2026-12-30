@@ -5,6 +5,7 @@ import base64
 import json
 import re
 import secrets
+from contextlib import closing
 from email.parser import BytesHeaderParser
 
 from serve.engine.audio import AUDIO_BYTES, AudioError
@@ -14,9 +15,12 @@ CLIPS_MAX = 4
 MEDIA = {"audio/wav": "wav", "audio/x-wav": "wav", "audio/wave": "wav",
          "audio/mpeg": "mp3", "audio/mp3": "mp3"}
 PART_TYPES = ("input_audio", "audio", "audio_url")
+UPLOAD_FIELDS = {"model", "response_format", "stream", "language", "chunking_strategy", "temperature"}
+FORM_FIELDS = UPLOAD_FIELDS | {"file", "timestamp_granularities[]"}
+JSON_FIELDS = UPLOAD_FIELDS | {"input_audio", "timestamp_granularities"}
 
 
-def _clip(source, remaining, *, messages=False):
+def _clip(source, remaining, *, messages=False, formats=("wav", "mp3")):
     if not isinstance(source, dict):
         raise AudioError(400, "invalid audio source")
     if messages:
@@ -29,8 +33,8 @@ def _clip(source, remaining, *, messages=False):
             raise AudioError(400, "input_audio requires data and format")
         fmt = source["format"]
     data = source["data"]
-    if fmt not in ("wav", "mp3") or not isinstance(data, str) or not data:
-        raise AudioError(400, "audio needs base64 data and format wav or mp3")
+    if fmt not in formats or not isinstance(data, str) or not data:
+        raise AudioError(400, "audio needs base64 data and a format: " + ", ".join(formats))
     if len(data) > 4 * ((remaining + 2) // 3):
         raise AudioError(413, "audio exceeds the request limit")
     try:
@@ -133,9 +137,56 @@ def encode_projected(tok, prompt, plain, spans, cuts=()):
     return ids
 
 
+def _join_fragment(previous, fragment):
+    """Add a word boundary only where independent CTC windows need one."""
+    import unicodedata
+
+    if not previous or not fragment or previous[-1].isspace() or not fragment[0].isalnum():
+        return fragment
+    if any(unicodedata.east_asian_width(c) in ("W", "F") for c in (previous[-1], fragment[0])):
+        return fragment
+    return " " + fragment
+
+
+def transcription(audio, data, check, *, verbose=False, emit=None):
+    """One transcript across buffered responses and SSE deltas."""
+    parts, segments, end = [], [], 0.
+    with closing(audio.segments(data, check, timed=verbose)) as chunks:
+        for end, spans in chunks:
+            for index, (start, stop, fragment) in enumerate(spans):
+                if not fragment:
+                    continue
+                delta = _join_fragment(parts[-1], fragment) if parts and index == 0 else fragment
+                parts.append(delta)
+                if verbose:
+                    segments.append({"id": len(segments), "start": start, "end": stop, "text": delta})
+                if emit:
+                    emit({"type": "transcript.text.delta", "delta": delta})
+    text = "".join(parts)
+    if emit:
+        emit({"type": "transcript.text.done", "text": text})
+    if verbose:
+        return {"task": "transcribe", "duration": end, "text": text, "segments": segments}
+    return {"text": text}
+
+
 def body_limit(headers):
     size = AUDIO_BYTES if headers.get_content_type() == "multipart/form-data" else 4 * ((AUDIO_BYTES + 2) // 3)
     return size + (64 << 10)
+
+
+def _check_field(name, allowed):
+    if name not in allowed:
+        if re.fullmatch(r"[a-z_]{1,64}(?:\[\])?", name):
+            raise AudioError(400, f"unsupported transcription field: {name}")
+        raise AudioError(400, "invalid transcription field")
+
+
+def _unique(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise AudioError(400, "duplicate transcription field")
+    return fields
 
 
 def _multipart(body, headers):
@@ -150,14 +201,15 @@ def _multipart(body, headers):
     fields = {}
     for match in marker.finditer(body, start):
         end = body.find(b"\r\n\r\n", start, min(start + 16384, match.start()))
-        if end <= start or len(fields) == 3:
+        if end <= start:
             raise AudioError(400, "invalid multipart headers")
         meta = BytesHeaderParser().parsebytes(body[start:end])
         name = meta.get_param("name", header="Content-Disposition")
         if (meta.defects or meta.get_content_disposition() != "form-data" or "Content-Transfer-Encoding" in meta
                 or len(meta.get_all("Content-Disposition", [])) != 1 or len(meta.get_all("Content-Type", [])) > 1
-                or name not in ("file", "model", "response_format") or name in fields):
+                or not isinstance(name, str) or name in fields):
             raise AudioError(400, "invalid or duplicate transcription field")
+        _check_field(name, FORM_FIELDS)
         size = match.start() - end - 4
         if name == "file":
             if size > AUDIO_BYTES:
@@ -177,23 +229,47 @@ def _multipart(body, headers):
 
 
 def upload(body, headers):
-    """Return the requested model, audio bytes and response format."""
+    """Return the requested model, audio bytes, response format and streaming flag."""
     if headers.get_content_type() == "multipart/form-data":
         fields = _multipart(body, headers)
+        if "timestamp_granularities[]" in fields:
+            fields["timestamp_granularities"] = [fields.pop("timestamp_granularities[]")]
+        if fields.get("stream") in ("true", "false"):
+            fields["stream"] = fields["stream"] == "true"
+        if "temperature" in fields and re.fullmatch(r"0(?:\.0+)?", fields["temperature"]):
+            fields["temperature"] = 0
     elif headers.get_content_type() == "application/json":
         try:
-            fields = json.loads(body)
+            fields = json.loads(body, object_pairs_hook=_unique)
         except (ValueError, RecursionError):
             raise AudioError(400, "invalid transcription JSON") from None
-        if not isinstance(fields, dict) or fields.keys() - {"model", "input_audio", "response_format"}:
+        if not isinstance(fields, dict):
             raise AudioError(400, "invalid transcription fields")
-        fields["file"] = _clip(fields.get("input_audio"), AUDIO_BYTES)
+        for name in fields:
+            _check_field(name, JSON_FIELDS)
+        fields["file"] = _clip(fields.get("input_audio"), AUDIO_BYTES, formats=("wav", "mp3", "flac", "ogg"))
     else:
         raise AudioError(415, "send multipart/form-data or application/json")
     model, data = fields.get("model"), fields.get("file")
     fmt = fields.get("response_format", "json")
     if not isinstance(model, str) or not model.strip() or len(model) > 1024 or not data:
         raise AudioError(400, "a model and nonempty audio file are required")
-    if fmt not in ("json", "text"):
-        raise AudioError(400, "audio response_format must be json or text")
-    return model, data, fmt
+    if fmt not in ("json", "text", "verbose_json"):
+        raise AudioError(400, "audio response_format must be json, text or verbose_json")
+    stream = fields.get("stream", False)
+    if not isinstance(stream, bool) or (stream and fmt != "json"):
+        raise AudioError(400, "stream must be a boolean; streaming requires response_format=json")
+    if "timestamp_granularities" in fields and (
+            fields["timestamp_granularities"] != ["segment"] or fmt != "verbose_json"):
+        raise AudioError(400, "only segment timestamps with response_format=verbose_json are supported")
+    # Language hints are advisory: the acoustic model detects the language automatically.
+    language = fields.get("language", "")
+    if not isinstance(language, str) or len(language) > 63 or (
+            language not in ("", "auto") and not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*", language)):
+        raise AudioError(400, "invalid transcription language")
+    if fields.get("chunking_strategy", "auto") != "auto":
+        raise AudioError(400, "only chunking_strategy=auto is supported")
+    temperature = fields.get("temperature", 0)
+    if isinstance(temperature, bool) or temperature != 0:
+        raise AudioError(400, "only temperature=0 is supported")
+    return model, data, fmt, stream

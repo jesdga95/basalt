@@ -98,6 +98,58 @@ curl http://127.0.0.1:8080/v1/audio/transcriptions -F model=NAME -F file=@speech
 The response is `{"text":"..."}`. Add `-F response_format=text` for plain text. For JSON, send
 `model`, `input_audio` as below and optionally `response_format`. Language detection is automatic.
 
+### Long recordings and dictation
+
+`POST /v1/audio/transcriptions` takes a completed recording up to **30 minutes and 25 MiB**
+(subject to the server payload limit). Multipart accepts a file. JSON accepts
+`input_audio: {"format":"wav","data":"BASE64"}` with `wav`, `mp3`, `flac` or `ogg` (Vorbis).
+For a video, extract the audio first. An 11-minute mono 16 kHz PCM16 WAV is about 20 MiB.
+Use FLAC or MP3 for longer recordings. The server runs the embedded tower only.
+
+```sh
+ffmpeg -i video.mp4 -map 0:a:0 -vn -ac 1 -ar 16000 -c:a pcm_s16le speech.wav
+curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F model=NAME -F file=@speech.wav -F response_format=verbose_json -o transcript.json
+```
+
+The result has `task`, full `text`, `duration` in seconds and `segments` with `id`, `start`,
+`end` and `text`. Times are approximate, relative to the start of the uploaded audio.
+Account for any offset between the first audio sample and the video timeline before seeking.
+Concatenating segment text gives the full transcript.
+
+For completed-file streaming, use JSON output and `stream=true`:
+
+```sh
+curl -fsSN http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F model=NAME -F file=@speech.wav -F stream=true
+```
+
+Each completed nonempty window emits a `transcript.text.delta` SSE event with `delta`.
+The final `transcript.text.done` carries the entire `text`. Treat an error event or a
+disconnect before `done` as an incomplete transcript. A short clip can produce just one
+delta. The upload completes before processing starts; this is file streaming, separate
+from a live microphone protocol.
+
+- For **Voxtype** remote dictation, use the server root, the actual served model name,
+  WAV and automatic language. Leave translation, initial prompts and vocabulary prompts off.
+- For **OMP** use a dictation model of kind `stt`, API `openai-transcriptions`, base URL ending
+  in `/v1` and the served ID. Select it in `modelRoles.dictation` and enable `stt.enabled`.
+- `language` is an advisory hint. Recognition is automatic; no detected language is reported.
+  The deterministic decoder accepts `temperature=0`, `chunking_strategy=auto`, and segment
+  timestamps with `verbose_json`. Prompts, word timestamps and speaker labels require other
+  capabilities and return a request error.
+
+The reader limits decoded memory by resampling in blocks. For long inputs the server prefers
+quiet cuts near 24 seconds. During continuous speech, adjacent windows share a second of
+context on either side of the cut and discard emissions outside their own range. Only
+`verbose_json` aligns the winning CTC sequence to frames, grouping emissions at pauses
+and word boundaries. This is an estimate of speech timing, separate from trained voice
+activity detection, speaker diarization or recognition of non-speech sounds.
+
+### Inline chat audio
+
+Use short recordings in user messages:
+
 ```json
 {
   "model": "NAME",

@@ -72,6 +72,18 @@ class Spec(unittest.TestCase):
         self.assertIn("post", s["paths"]["/v1/chat/completions"])
         self.assertIn("get", s["paths"]["/v1/models"])
 
+    def test_recording_formats_do_not_widen_inline_chat_audio(self):
+        spec = openapi.spec()
+        paths = spec["paths"]
+        route = paths["/v1/audio/transcriptions"]["post"]
+        self.assertIn("text/event-stream", route["responses"]["200"]["content"])
+        body = route["requestBody"]["content"]["application/json"]["schema"]
+        clip = {"format": "flac", "data": "AA=="}
+        Draft202012Validator(body).validate({"model": "local", "input_audio": clip,
+                                            "response_format": "verbose_json", "timestamp_granularities": ["segment"]})
+        with self.assertRaises(ValidationError):
+            Draft202012Validator(spec["components"]["schemas"]["InputAudio"]).validate(clip)
+
     def test_the_pages_render_the_spec_by_a_relative_url(self):
         for kind, marker in (("/docs", "swagger-ui-bundle"), ("/redoc", "redoc.standalone")):
             html = openapi.docs_page(kind)

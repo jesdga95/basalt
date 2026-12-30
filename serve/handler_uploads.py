@@ -1,11 +1,11 @@
 """Authenticated upload routes and their connection-specific media permissions."""
 from __future__ import annotations
 
-import json
 from dataclasses import replace
 
 from serve import audio_input
 from serve.engine.errors import ClientGone, ServerPaused
+from serve.handler_chat import json_bytes
 from serve.security import origin_allowed, peer_of, remote_reason
 
 
@@ -52,7 +52,7 @@ def upload_routes(router, shared):
                 self._drain_body()
                 return self._unsupported("/v1/audio")
             limit = audio_input.body_limit(self.headers)
-            model, data, fmt = audio_input.upload(self._body(limit), self.headers)
+            model, data, fmt, stream = audio_input.upload(self._body(limit), self.headers)
             router.await_model(model)
             svc = router.service_for(model)
             if svc is None:
@@ -60,10 +60,19 @@ def upload_routes(router, shared):
             if getattr(svc, "audio", None) is None:
                 raise audio_input.AudioError(400, "this model has no speech projector")
             self._check_audio()
-            text = svc.audio.transcribe(data)
-            if fmt == "json":
-                return self._json(200, {"text": text})
-            body = text.encode()
+
+            def send(event):
+                self._sse(cache="no-store")
+                self.wfile.write(b"data: " + json_bytes(event) + b"\n\n")
+                self.wfile.flush()
+
+            result = audio_input.transcription(svc.audio, data, self._check_audio, verbose=fmt == "verbose_json",
+                                               emit=send if stream else None)
+            if stream:
+                return
+            if fmt != "text":
+                return self._json(200, result)
+            body = result["text"].encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Cache-Control", "no-store")

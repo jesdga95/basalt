@@ -192,13 +192,13 @@ def page_routes(router, shared):
             lines, last = shared.logs.since(after or 0, limit)
             self._json(200, {"lines": lines, "last": last})
 
-        def _sse(self):
+        def _sse(self, *, cache="no-cache"):
             if self.sse_open:
                 return
             self.sse_open = True
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Cache-Control", cache)
             self.send_header("X-Accel-Buffering", "no")   # proxies pass each event at once
             self._cors()
             self.end_headers()

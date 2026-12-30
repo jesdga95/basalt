@@ -32,6 +32,13 @@ def multipart(*fields):
     return b"".join(body) + b"--recording--\r\n"
 
 
+def mock_segments(audio):
+    def segments(data, check, *, timed):
+        check()
+        yield 1., [(0., 1., audio.transcribe(data))]
+    return segments
+
+
 class AudioInput(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -52,6 +59,7 @@ class AudioInput(unittest.TestCase):
         self.audio = self.svc.audio = mock.Mock()
         self.audio.project.return_value = tuple(b"spoken")
         self.audio.transcribe.return_value = "spoken"
+        self.audio.segments.side_effect = mock_segments(self.audio)
 
     def post(self, path, data, content_type="application/json", **headers):
         body = json.dumps(data).encode() if isinstance(data, dict) else data
@@ -271,8 +279,51 @@ class AudioInput(unittest.TestCase):
             self.assertEqual((status, json.loads(body)), (200, {"text": "voix écoutée"}))
             self.assertEqual(headers["Cache-Control"], "no-store")
 
+    def test_verbose_and_streamed_text_match(self):
+        def chunks(data, check, *, timed):
+            yield 20., [(1., 3., "un café"), (4., 5., " noir")]
+            yield 31., [(23., 24., "please")]
+        self.audio.segments.side_effect = chunks
+        request = {"model": "local", "input_audio": OPENAI["input_audio"], "language": "en"}
+        path = audio_input.PATH
+        status, _, body = self.post(path, dict(request, response_format="verbose_json"))
+        self.assertEqual(status, 200, body)
+        result = json.loads(body)
+        self.assertEqual(result["duration"], 31.)
+        self.assertEqual(result["segments"][-1], {"id": 2, "start": 23., "end": 24., "text": " please"})
+        self.assertEqual(result["text"], "un café noir please")
+        self.assertEqual(result["text"], json.loads(self.post(path, request)[2])["text"])
+        status, headers, body = self.post(path, dict(request, stream=True))
+        self.assertEqual((status, headers.get_content_type()), (200, "text/event-stream"))
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        events = [json.loads(line[6:]) for line in body.splitlines() if line.startswith("data: ")]
+        self.assertEqual(events[-1], {"type": "transcript.text.done", "text": result["text"]})
+        self.assertEqual("".join(e["delta"] for e in events[:-1]), result["text"])
+        self.assertEqual(audio_input._join_fragment("请", "问"), "问")
+        self.assertEqual(audio_input._join_fragment("word", " next"), " next")
+
+    def test_stream_errors_respect_response_boundary(self):
+        def broken(data, check, *, timed):
+            if sent:
+                yield 1., [(0., 1., "first")]
+            raise AudioError(400, "truncated audio file")
+
+        self.audio.segments.side_effect = broken
+        req = {"model": "local", "input_audio": OPENAI["input_audio"], "stream": True}
+        for sent in (False, True):
+            status, headers, body = self.post(audio_input.PATH, req)
+            if sent:
+                self.assertEqual((status, headers.get_content_type()), (200, "text/event-stream"))
+                self.assertIn("transcript.text.delta", body)
+                self.assertIn("event: error", body)
+                self.assertNotIn("transcript.text.done", body)
+                self.assertNotIn("HTTP/", body)
+            else:
+                self.assertEqual((status, headers.get_content_type()), (400, "application/json"))
+            self.assertIn("truncated audio file", body)
+
     def test_rejected_uploads(self):
-        bad = {"model": "local", "input_audio": OPENAI["input_audio"], "language": "fr"}
+        bad = {"model": "local", "input_audio": OPENAI["input_audio"], "language": "fr--CA"}
         self.assertEqual(self.post(audio_input.PATH, bad)[0], 400)
         fields = (("file", WAV), ("model", b"local"))
         for data in (multipart(*fields)[:-5], multipart(*fields, fields[0]), multipart(("file", b""), fields[1]),

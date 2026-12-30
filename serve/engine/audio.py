@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 from serve.util.lazy import Lazy
@@ -109,11 +110,8 @@ class Audio:
     def tok(self):
         return self._tok.get() if isinstance(self._tok, Lazy) else self._tok
 
-    def project(self, data: bytes) -> tuple[int, ...]:
-        from serve.engine.acoustic import is_glm, logits
-        from serve.engine.waveform import waveform
-        from tools.audio_pack import load_audio
-
+    @contextmanager
+    def _turn(self, data):
         if not data:
             raise AudioError(400, "empty audio file")
         if len(data) > AUDIO_BYTES:
@@ -121,23 +119,65 @@ class Audio:
         if not self.turn.acquire(blocking=False):
             raise AudioError(429, "speech encoder busy; retry later")
         try:
-            samples = waveform(data)
-            if self.weights is None:
-                tensors, pieces = load_audio(self.path)
-                self.rows = codebook(self.tok, pieces)
-                self.weights = tensors
-            scores = logits(samples, self.weights)
-            if scores.shape[1] != len(self.rows) + (1 if is_glm(self.weights) else 2):
-                raise ValueError("CTC vocabulary and head disagree")
-            return project_rows(prefix_beam(scores, len(self.rows)), self.rows)
+            yield
         except (OSError, KeyError, ValueError, MemoryError) as e:
             raise AudioError(500, "cannot project audio with this model") from e
         finally:
             self.turn.release()
 
+    def _scores(self, samples, left=0, right=0):
+        from serve.engine.acoustic import is_glm, logits
+        from tools.audio_pack import load_audio
+
+        if self.weights is None:
+            tensors, pieces = load_audio(self.path)
+            self.rows = codebook(self.tok, pieces)
+            self.weights = tensors
+        scores = logits(samples, self.weights)
+        glm = is_glm(self.weights)
+        if scores.shape[1] != len(self.rows) + (1 if glm else 2):
+            raise ValueError("CTC vocabulary and head disagree")
+        # Only the centre owns emissions. Context is exactly one whole frontend second.
+        fps = 50 if glm else 13
+        scores = scores[fps if left else 0:len(scores) - (fps if right else 0)]
+        return scores
+
+    def project(self, data: bytes) -> tuple[int, ...]:
+        from serve.engine.waveform import waveform
+
+        with self._turn(data):
+            scores = self._scores(waveform(data))
+            return project_rows(prefix_beam(scores, len(self.rows)), self.rows)
+
+    def _text(self, labels):
+        return self.tok.decode([t for i in labels if i < len(self.rows) for t in self.rows[i]])
+
+    def _recognize(self, samples, left, right, start, end, timed):
+        scores = self._scores(samples, left, right)
+        labels = next(iter(prefix_beam(scores, len(self.rows))))
+        if timed:
+            from serve.engine.acoustic import is_glm
+            from serve.engine.audio_timing import timed_text
+            return timed_text(scores, labels, len(self.rows), self._text, is_glm(self.weights), start, end)
+        return [(start, end, self._text(labels))]
+
     def transcribe(self, data: bytes) -> str:
-        ids = self.project(data)
-        return self.tok.decode(list(ids))
+        from serve.engine.waveform import waveform
+
+        with self._turn(data):
+            scores = self._scores(waveform(data))
+            return self._text(next(iter(prefix_beam(scores, len(self.rows)))))
+
+    def segments(self, data: bytes, check, *, timed=False):
+        """Yield elapsed seconds and final spans. Close this iterator on disconnect."""
+        from serve.engine.waveform import RATE, windows
+
+        with self._turn(data):
+            for start, end, samples, left, right in windows(data, check):
+                check()
+                spans = self._recognize(samples, left, right, start / RATE, end / RATE, timed)
+                check()
+                yield end / RATE, spans
 
 
 def attach_rows(ids, embeddings):
