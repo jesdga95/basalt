@@ -494,5 +494,101 @@ void guard_drafts_cases(const PackVocab& pv, const std::string& jo, std::string&
         set_tool_form(saved_tf);
         set_reply_form(saved_rf);
     }
+    {   // A sampled neural draft refused by Guard stays in the verify window so p/q and redraw stay unbiased.
+        const ToolForm saved_tf = tool_form();
+        const ReplyForm saved_rf = reply_form();
+        ToolForm tf;
+        tf.call_open = "<tool_call>\n";
+        tf.call_close = "</tool_call>";
+        tf.fn_open = "<function=";
+        tf.fn_mid = ">\n";
+        tf.fn_close = "</function>\n";
+        tf.param_open = "<parameter=";
+        tf.param_mid_text = ">\n";
+        tf.param_mid_value = ">\n";
+        tf.param_close = "\n</parameter>\n";
+        tf.text_end = "\n</parameter>";
+        tf.trigger = "<tool_call>";
+        set_tool_form(tf);
+        set_reply_form(ReplyForm());
+
+        std::vector<std::string> vbytes = {
+            "<tool_call>", "</tool_call>", "\n", "<function=", "get_",
+            "weather", "time", ">\n", "<parameter=", "city",
+            "unit", "Paris", "celsius", "\n</parameter>\n",
+            "</function>\n", "hello", "<think>", "</think>", ""
+        };
+        PackVocab dpv;
+        dpv.vocab = std::make_shared<const Vocab>(vbytes, std::vector<int32_t>{18});
+        dpv.think_open = 16;
+        dpv.think_close = 17;
+        const std::string two_tools =
+            R"({"kind":"tools","tools":[)"
+            R"({"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}}},)"
+            R"({"type":"function","function":{"name":"get_time","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}}})"
+            R"(],"tool_choice":"auto"})";
+        Guard g(dpv);
+        std::string gerr;
+        CHECK(g.begin(two_tools, nullptr, 0, gerr));
+        const int32_t opened[] = {0, 2, 3, 4};  // <tool_call>\n<function=get_
+        CHECK(g.scan(opened, 4, 0) == -1);      // allows weather(5) and time(6), refuses hello(15)
+
+        int32_t dr_ref[4] = {15, 5};
+        const auto gr = g.refine_drafts(dr_ref, 2, 8, true, false, false, 0);
+        CHECK(gr.pruned && !gr.added && gr.kept == 0 && gr.n == 0);
+        CHECK(dr_ref[0] == 15);
+        CHECK(Guard::window_drafts(gr, 7, true) == 1);
+        CHECK(Guard::window_drafts(gr, 7, false) == 0);
+        const int32_t allowed_seq[1] = {5};
+        CHECK(g.scan(allowed_seq, 1, 0, true) == -1);
+
+        // Exact enumeration over p=(0.5, 0.3, 0.2), q=(0.2, 0.3, 0.5) on {weather(5), time(6), hello(15)}.
+        const double p[3] = {0.5, 0.3, 0.2};
+        const double q[3] = {0.2, 0.3, 0.5};
+        const int32_t tok_id[3] = {5, 6, 15};
+        const double msum = p[0] + p[1];
+        const double pm[3] = {p[0] / msum, p[1] / msum, 0.0};
+        double rsum = 0.0;
+        for (int i = 0; i < 3; ++i) rsum += std::max(0.0, p[i] - q[i]);
+        auto eval_mode = [&](bool sampled_neural, double (&out_p)[3]) {
+            out_p[0] = out_p[1] = out_p[2] = 0.0;
+            for (int d = 0; d < 3; ++d) {
+                Guard gc(dpv);
+                std::string cerr;
+                CHECK(gc.begin(two_tools, nullptr, 0, cerr));
+                CHECK(gc.scan(opened, 4, 0) == -1);
+                int32_t darr[2] = {tok_id[d]};
+                const auto r = gc.refine_drafts(darr, 1, 8, true, false, false, 0);
+                const bool tested = Guard::window_drafts(r, 7, sampled_neural) >= 1;
+                double row_p[3] = {};
+                if (tested) {
+                    const double alpha = std::min(1.0, p[d] / q[d]);
+                    row_p[d] += alpha;
+                    for (int i = 0; i < 3; ++i)
+                        row_p[i] += (1.0 - alpha) * std::max(0.0, p[i] - q[i]) / rsum;
+                } else {
+                    for (int i = 0; i < 3; ++i) row_p[i] = p[i];
+                }
+                for (int i = 0; i < 3; ++i) {
+                    if (row_p[i] == 0.0) continue;
+                    const int32_t pick[1] = {tok_id[i]};
+                    Guard gs = gc;
+                    if (gs.scan(pick, 1, 0, true) == 0) {
+                        for (int j = 0; j < 3; ++j) out_p[j] += q[d] * row_p[i] * pm[j];
+                    } else {
+                        out_p[i] += q[d] * row_p[i];
+                    }
+                }
+            }
+        };
+        double dropped_p[3] = {}, kept_p[3] = {};
+        eval_mode(false, dropped_p);
+        eval_mode(true, kept_p);
+        CHECK(std::fabs(dropped_p[0] - 0.5125) < 1e-12 && dropped_p[2] == 0.0);
+        CHECK(std::fabs(kept_p[0] - 0.625) < 1e-12 && std::fabs(kept_p[1] - 0.375) < 1e-12 && kept_p[2] == 0.0);
+
+        set_tool_form(saved_tf);
+        set_reply_form(saved_rf);
+    }
 }
 }  // namespace grammar_guard_test

@@ -7,6 +7,7 @@
 
 #include "basalt/log.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "basalt/throw.hpp"
 #include "slices.hpp"
 #include "window_plan.hpp"
 
@@ -17,7 +18,6 @@
 #include <cmath>
 #include <cstdint>
 #include <mutex>
-#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -44,7 +44,7 @@ struct MmaDevice {
 };
 
 void check_mma_probe(cudaError_t error) {
-    if (error != cudaSuccess) throw std::runtime_error(std::string("inkling2 attention device probe: ") + cudaGetErrorString(error));
+    if (error != cudaSuccess) basalt::throw_runtime("inkling2 attention device probe: %s", cudaGetErrorString(error));
 }
 
 int mma_attribute(int dev, cudaDeviceAttr attr) {
@@ -88,7 +88,7 @@ void mma_probe_plans(MmaDevice& device, int per_block, int per_sm, int reserved)
         }
     }
     if (plans[0].resident == 0 || plans[1].resident == 0)
-        throw std::runtime_error("inkling2: no resident attention MMA block");
+        basalt::throw_runtime("inkling2: no resident attention MMA block");
 }
 
 MmaDevice mma_devices[kOptInDevices];

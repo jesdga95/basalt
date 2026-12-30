@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from contextlib import closing
 
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, logprobs_part
 from serve.frontend import Event
@@ -51,96 +52,97 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         return "content_block_delta", e
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came
-    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, session=session, live=live,
-                           pin_session=pin_session, on_taken=on_taken,
-                           stream_tools=bool(req.get("stream"))):
-        if not started and (kind != "ping" or tokens_known(ids)):
-            started = True
-            yield start()
-        if kind == "event":
-            ev: Event = x
-            ev_kind = ev.kind
-            if ev_kind == "tool_args":
-                d = {"type": "input_json_delta", "partial_json": ev.text}
-                if want_lp:
-                    yield delta(d, "tool")
-                else:
-                    yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": d}
-                continue
-            if ev_kind == "tool_call" and ev.call.id in streamed:
-                finished.add(ev.call.id)
-                continue
-            want = _EVENT_BLOCK_KIND[ev_kind]
-            if want != "tool_use":
-                text = ev.text
-                if not text:
+    with closing(svc.run(ids, thinking, tools, max_new, req, cancel, force=force, session=session, live=live,
+                         pin_session=pin_session, on_taken=on_taken,
+                         stream_tools=bool(req.get("stream")))) as inference:
+        for kind, x in inference:
+            if not started and (kind != "ping" or tokens_known(ids)):
+                started = True
+                yield start()
+            if kind == "event":
+                ev: Event = x
+                ev_kind = ev.kind
+                if ev_kind == "tool_args":
+                    d = {"type": "input_json_delta", "partial_json": ev.text}
+                    if want_lp:
+                        yield delta(d, "tool")
+                    else:
+                        yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": d}
                     continue
-                if open_kind != want:
-                    if open_kind is not None:
-                        yield close()
-                    index += 1
-                    open_kind = want
+                if ev_kind == "tool_call" and ev.call.id in streamed:
+                    finished.add(ev.call.id)
+                    continue
+                want = _EVENT_BLOCK_KIND[ev_kind]
+                if want != "tool_use":
+                    text = ev.text
+                    if not text:
+                        continue
+                    if open_kind != want:
+                        if open_kind is not None:
+                            yield close()
+                        index += 1
+                        open_kind = want
+                        if want == "thinking":
+                            block = {"type": "thinking", "thinking": "", "signature": ""}
+                        else:
+                            block = {"type": "text", "text": ""}
+                        yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
                     if want == "thinking":
-                        block = {"type": "thinking", "thinking": "", "signature": ""}
+                        d = {"type": "thinking_delta", "thinking": text}
+                        if want_lp:
+                            yield delta(d, "reasoning")
+                        else:
+                            yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": d}
                     else:
-                        block = {"type": "text", "text": ""}
-                    yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
-                if want == "thinking":
-                    d = {"type": "thinking_delta", "thinking": text}
+                        d = {"type": "text_delta", "text": text}
+                        if want_lp:
+                            yield delta(d, "content")
+                        else:
+                            yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": d}
+                    continue
+                if ev_kind == "tool_start":
+                    streamed.add(ev.call.id)
+                    used_tool = True
+                if open_kind is not None:
+                    yield close()
+                index += 1
+                open_kind = "tool_use"
+                call = ev.call
+                block = {"type": "tool_use", "id": call.id if call else "",
+                         "name": call.name if call else "", "input": {}}
+                calls += 1
+                yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
+                if ev_kind != "tool_start":            # tool_start's input follows as tool_args pieces
+                    used_tool = True
+                    d = {"type": "input_json_delta", "partial_json": json.dumps(call.arguments, ensure_ascii=False)}
                     if want_lp:
-                        yield delta(d, "reasoning")
+                        yield delta(d, "tool")
                     else:
                         yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": d}
-                else:
-                    d = {"type": "text_delta", "text": text}
-                    if want_lp:
-                        yield delta(d, "content")
-                    else:
-                        yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": d}
-                continue
-            if ev_kind == "tool_start":
-                streamed.add(ev.call.id)
-                used_tool = True
-            if open_kind is not None:
-                yield close()
-            index += 1
-            open_kind = "tool_use"
-            call = ev.call
-            block = {"type": "tool_use", "id": call.id if call else "",
-                     "name": call.name if call else "", "input": {}}
-            calls += 1
-            yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
-            if ev_kind != "tool_start":            # tool_start's input follows as tool_args pieces
-                used_tool = True
-                d = {"type": "input_json_delta", "partial_json": json.dumps(call.arguments, ensure_ascii=False)}
-                if want_lp:
-                    yield delta(d, "tool")
-                else:
-                    yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": d}
-        elif kind == "ping":
-            yield ("ping", {"type": "ping"}) if started and req.get("stream") else None
-        elif kind == "logprobs":
-            channel, entry, call = x
-            (lps["tool"].setdefault(call, []) if channel == "tool" else lps[channel]).append(entry)
-        else:
-            if open_kind is not None:
-                yield close()
-            stop = "stop_sequence" if x.get("stop_sequence") is not None else \
-                "tool_use" if used_tool and streamed <= finished and x["finish"] == "stop" else \
-                _STOP_REASON.get(x["finish"], "end_turn")   # cancel, error, disconnect
-            # input_tokens excludes the cached part, which is cache_read_input_tokens
-            reused = min(x.get("reused") or 0, len(ids))
-            last = {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": x.get("stop_sequence")},
-                    "usage": {"input_tokens": len(ids) - reused, "cache_read_input_tokens": reused,
-                              "output_tokens": x["completion_tokens"]}}
-            if x.get("reasoning_wrap_up"):              # the server closed the thinking: the budget or a loop
-                last["usage"]["reasoning_wrap_up"] = x["reasoning_wrap_up"]
-            if x.get("timings"):
-                last["timings"] = x["timings"]         # llama.cpp's field: the speed its clients show
-            if want_lp:                             # entries no delta took (a call's closing markup)
-                last["logprobs"] = logprobs_part(lps["content"], lps["reasoning"], lps["tool"])
-            yield "message_delta", last
-            yield "message_stop", {"type": "message_stop"}
+            elif kind == "ping":
+                yield ("ping", {"type": "ping"}) if started and req.get("stream") else None
+            elif kind == "logprobs":
+                channel, entry, call = x
+                (lps["tool"].setdefault(call, []) if channel == "tool" else lps[channel]).append(entry)
+            else:
+                if open_kind is not None:
+                    yield close()
+                stop = "stop_sequence" if x.get("stop_sequence") is not None else \
+                    "tool_use" if used_tool and streamed <= finished and x["finish"] == "stop" else \
+                    _STOP_REASON.get(x["finish"], "end_turn")   # cancel, error, disconnect
+                # input_tokens excludes the cached part, which is cache_read_input_tokens
+                reused = min(x.get("reused") or 0, len(ids))
+                last = {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": x.get("stop_sequence")},
+                        "usage": {"input_tokens": len(ids) - reused, "cache_read_input_tokens": reused,
+                                  "output_tokens": x["completion_tokens"]}}
+                if x.get("reasoning_wrap_up"):              # the server closed the thinking: the budget or a loop
+                    last["usage"]["reasoning_wrap_up"] = x["reasoning_wrap_up"]
+                if x.get("timings"):
+                    last["timings"] = x["timings"]         # llama.cpp's field: the speed its clients show
+                if want_lp:                             # entries no delta took (a call's closing markup)
+                    last["logprobs"] = logprobs_part(lps["content"], lps["reasoning"], lps["tool"])
+                yield "message_delta", last
+                yield "message_stop", {"type": "message_stop"}
 
 
 def anthropic_collect(events) -> dict:

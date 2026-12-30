@@ -786,6 +786,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         admitted=stamps.get("admitted"), kv_refused=kv_refused,
                         cut_thinking=finish == "length" and parser.state == "reasoning",
                         raw_ids=raw_ids if DEBUG else None)
+                    self.monitor.note_timings(timings)
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)

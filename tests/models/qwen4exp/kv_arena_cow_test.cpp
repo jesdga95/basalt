@@ -1,16 +1,20 @@
 // tests/models/qwen4exp/kv_arena_cow_test.cpp - KvArena copy-on-write prefix sharing and non-page-aligned rewinds
 // (pos % page_cells != 0). Needs a CUDA device with VMM; skips (77) without one.
 #include "basalt/core/elastic_array.hpp"
+#include "basalt/core/expert_cache.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/kv_reservoir.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "models/qwen4exp/serve/regrow_refill.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -189,6 +193,217 @@ int main() {
               "all stale read-only pages are unmapped when new prefix shares 0 granules");
         check(long_src.mapped_bytes() > 0 && long_src.shared_bytes() == 0,
               "long_src stays backed with zero shared bytes after reused_dst unmaps");
+    }
+
+    // Two slots sharing a read-only prefix alongside a segmented open_sized ExpertCache:
+    // share prefix -> lend part of segmented arena (verifying multi-granule segment snapping) ->
+    // privatize slot1 while slot0 still owns the prefix -> constrained/failed regrow (including
+    // stopping at full_bytes < full_mapped_bytes and a failed refill sync) -> retry to full ->
+    // verify mapped_bytes, usable slots, expert bytes, and both slots' KV against isolated references.
+    {
+        using namespace basalt::models::qwen4exp::serve;
+        constexpr int64_t kBlob = 1 << 20, kSlots = 96, kSeg = 8ll << 20;
+        constexpr int64_t kLayers = 4, kExperts = 32;
+        basalt::core::ExpertCache xc;
+        xc.set_segment_bytes(kSeg);
+        check(xc.open_sized(std::vector<int64_t>(kSlots, kBlob), kLayers, kExperts, err),
+              "open segmented open_sized ExpertCache alongside COW slots");
+        const int64_t full_bytes = kSlots * kBlob;
+        const int64_t full_mapped = xc.full_mapped_bytes();
+        check(xc.segmented() && xc.slots() == kSlots && xc.mapped_bytes() == full_mapped && full_mapped > full_bytes,
+              "initial segmented arena mapped_bytes and usable slots include kReadPast tail");
+
+        std::vector<std::vector<uint8_t>> blobs((size_t) kSlots, std::vector<uint8_t>((size_t) kBlob));
+        std::vector<int32_t> host_res((size_t) (kLayers * kExperts), basalt::core::kNotResident);
+        for (int64_t s = 0; s < kSlots; ++s) {
+            std::fill(blobs[(size_t) s].begin(), blobs[(size_t) s].end(), (uint8_t) ((s * 13 + 5) & 0xff));
+            const int64_t l = s / kExperts, ex = s % kExperts;
+            check(xc.admit(l, ex) == (int32_t) s, "admit expert slot");
+            check(xc.fill_slot_blocking((int32_t) s, blobs[(size_t) s].data(), err), "seed expert slot");
+            host_res[(size_t) s] = (int32_t) s;
+        }
+        std::vector<std::pair<int32_t, int32_t>> evicted;
+        auto record_evicted = [&] {
+            const int64_t live = xc.slots();
+            for (size_t i = 0; i < host_res.size(); ++i)
+                if (host_res[i] >= live) {
+                    evicted.emplace_back((int32_t) i, host_res[i]);
+                    host_res[i] = basalt::core::kNotResident;
+                }
+        };
+        auto verify_live_experts = [&] {
+            for (int64_t s = 0; s < xc.slots(); ++s)
+                if (host_res[(size_t) s] == (int32_t) s && !xc.verify_slot((int32_t) s, blobs[(size_t) s].data(), err))
+                    return false;
+            return true;
+        };
+
+        // Step 1: start two slots sharing a 16,000-cell read-only prefix, with two isolated reference arenas.
+        KvArena slot0, slot1, ref0, ref1;
+        check(slot0.open(page_bytes, kPages, kPageCells, err, tail_bytes) &&
+                  slot1.open(page_bytes, kPages, kPageCells, err, tail_bytes) &&
+                  ref0.open(page_bytes, kPages, kPageCells, err, tail_bytes) &&
+                  ref1.open(page_bytes, kPages, kPageCells, err, tail_bytes),
+              "open two COW slots and two isolated reference arenas");
+        slot0.set_extent_cells(4096);
+        slot1.set_extent_cells(4096);
+        ref0.set_extent_cells(4096);
+        ref1.set_extent_cells(4096);
+        check(slot0.map(16000, err) && ref0.map(16000, err) && ref1.map(16000, err),
+              "map 16,000-cell prefix on slot0 and references");
+        for (size_t i = 0; i < page_bytes.size(); ++i) {
+            const uint64_t bytes = prefix_pages * page_bytes[i];
+            std::vector<uint8_t> host((size_t) bytes);
+            for (uint64_t p = 0; p < prefix_pages; ++p)
+                for (uint64_t off = 0; off < page_bytes[i]; ++off)
+                    host[(size_t) (p * page_bytes[i] + off)] = byte_for(p + i + 11, off);
+            check(cudaMemcpy(slot0.array(i), host.data(), host.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+                      cudaMemcpy(ref0.array(i), host.data(), host.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+                      cudaMemcpy(ref1.array(i), host.data(), host.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "seed shared prefix into slot0 and isolated references");
+        }
+        const uint64_t shared = slot1.share_prefix_from(slot0, 16000, err);
+        check(shared == expected_shared && err.empty() && slot1.map(16000, err),
+              "slot1 shares read-only prefix from slot0");
+        // Copy unshared sub-granule prefix tail from slot0 into slot1 (matching Engine::slot_copy_cells).
+        for (size_t i = 0; i < page_bytes.size(); ++i) {
+            const uint64_t full_b = prefix_pages * page_bytes[i];
+            const uint64_t shared_b = full_b / gran * gran;
+            if (full_b > shared_b)
+                check(cudaMemcpy(slot1.array(i) + shared_b, slot0.array(i) + shared_b, (size_t) (full_b - shared_b),
+                                 cudaMemcpyDeviceToDevice) == cudaSuccess,
+                      "copy unshared sub-granule prefix tail into slot1");
+        }
+        check(slot0.has_read_only() && slot1.has_read_only() && slot1.shared_bytes() == expected_shared,
+              "both slots hold shared read-only prefix");
+
+        auto check_arena_eq = [&](const KvArena& got, const KvArena& want, uint64_t pages_n, const char* what) {
+            for (size_t i = 0; i < page_bytes.size(); ++i) {
+                const uint64_t n = pages_n * page_bytes[i];
+                if (read_bytes(got.array(i), n) != read_bytes(want.array(i), n)) {
+                    check(false, what);
+                    return;
+                }
+            }
+            check(true, what);
+        };
+
+        // Step 2: lend part of the segmented arena (also checking graph_room_side multi-granule segment snapping).
+        // With kSlots=96 (96 MiB) + kReadPast rounded to 2 MiB gran -> full_mapped=98 MiB (segments 0..88..96..98).
+        const int64_t shortfall = 10ll << 20;   // 10 MiB on 8 MiB segments
+        const int64_t raw_keep = (xc.mapped_bytes() - shortfall) / (int64_t) gran * (int64_t) gran;
+        const int64_t snapped_keep = xc.seg_start_below(raw_keep + 1);
+        check(snapped_keep == full_bytes - kSeg && full_mapped - snapped_keep >= shortfall,
+              "segment-snapped keep frees at least the requested shortfall on multi-granule segments");
+        check(xc.shrink(snapped_keep, err), "lend two segments from segmented arena");
+        record_evicted();
+        check(xc.mapped_bytes() == snapped_keep && xc.slots() == (snapped_keep / kBlob) - 1 &&
+                  xc.device_slot((int32_t) (xc.slots() - 1)) != nullptr &&
+                  xc.device_slot((int32_t) xc.slots()) == nullptr,
+              "mapped_bytes and usable slots updated cleanly after first lend");
+        check(verify_live_experts(), "kept expert slots intact after first lend");
+        check_arena_eq(slot0, ref0, prefix_pages, "slot0 prefix intact after first lend");
+        check_arena_eq(slot1, ref1, prefix_pages, "slot1 prefix intact after first lend");
+
+        // Step 3: privatize slot1 while slot0 still owns the read-only prefix (first verify tight-budget refusal).
+        constexpr int64_t kRewindPos = 4002;
+        std::string perr;
+        check(!slot1.privatize_from(kRewindPos, perr, 1ull << 50) &&
+                  perr.rfind(basalt::core::kKvNoVram, 0) == 0 && slot1.needs_privatize(kRewindPos),
+              "constrained keep_free refuses privatization without corrupting shared prefix");
+        check(xc.shrink(64ll << 20, err), "lend additional segments down to 64 MiB");
+        record_evicted();
+        check(xc.mapped_bytes() == (64ll << 20) && xc.slots() == 63 &&
+                  xc.device_slot(62) != nullptr && xc.device_slot(63) == nullptr,
+              "mapped_bytes and usable slots at 64 MiB after second lend");
+        check(slot1.privatize_from(kRewindPos, err) && !slot1.needs_privatize(kRewindPos) &&
+                  slot0.has_read_only() && slot1.has_read_only(),
+              "slot1 privatizes from non-page-aligned pos while slot0 still owns read-only prefix");
+
+        // Advance both slots independently past their divergence points (simulating concurrent decode of both slots).
+        constexpr int64_t kEndCells = 16400;
+        constexpr uint64_t kEndPages = kEndCells / kPageCells;
+        check(slot0.map(kEndCells, err) && ref0.map(kEndCells, err) &&
+                  slot1.map(kEndCells, err) && ref1.map(kEndCells, err),
+              "map independent decode tails on both slots and isolated references");
+        const uint64_t cut_page = (uint64_t) (kRewindPos / kPageCells);
+        for (size_t i = 0; i < page_bytes.size(); ++i) {
+            const uint64_t pb = page_bytes[i];
+            const uint64_t cut_byte = cut_page * pb + pb * (uint64_t) (kRewindPos % kPageCells) / kPageCells;
+            const uint64_t s1_len = kEndPages * pb - cut_byte;
+            std::vector<uint8_t> s1_tail((size_t) s1_len, (uint8_t) (0xb0 + i));
+            check(cudaMemcpy(slot1.array(i) + cut_byte, s1_tail.data(), s1_tail.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+                      cudaMemcpy(ref1.array(i) + cut_byte, s1_tail.data(), s1_tail.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "write independent privatized suffix to slot1 and ref1");
+            const uint64_t s0_off = prefix_pages * pb, s0_len = (kEndPages - prefix_pages) * pb;
+            std::vector<uint8_t> s0_tail((size_t) s0_len, (uint8_t) (0xc0 + i));
+            check(cudaMemcpy(slot0.array(i) + s0_off, s0_tail.data(), s0_tail.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+                      cudaMemcpy(ref0.array(i) + s0_off, s0_tail.data(), s0_tail.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+                  "write independent decode suffix to slot0 and ref0");
+        }
+        check_arena_eq(slot0, ref0, kEndPages, "slot0 matches isolated ref0 after slot1 privatization and decode");
+        check_arena_eq(slot1, ref1, kEndPages, "slot1 matches isolated ref1 after privatization and decode");
+
+        // Step 4: constrained regrow stopping at full_bytes < full_mapped_bytes, plus failed refill sync and retry.
+        check(xc.grow(full_bytes, err) && xc.mapped_bytes() == full_bytes && xc.slots() == kSlots - 1 &&
+                  xc.device_slot((int32_t) (kSlots - 2)) != nullptr &&
+                  xc.device_slot((int32_t) (kSlots - 1)) == nullptr,
+              "constrained regrow to full_bytes leaves final slot retired pending kReadPast tail");
+        auto choose = [&](int32_t i, int32_t, const std::vector<char>& queued) -> int64_t {
+            return host_res[(size_t) i] < 0 && !queued[(size_t) i] ? (int64_t) i : kRefillDrop;
+        };
+        auto queue = [&](const RegrowFills& todo, std::string& ferr) {
+            for (const auto& [pick, slot] : todo)
+                if (!xc.fill_slot_queued(slot, blobs[(size_t) pick].data(), ferr)) return false;
+            return true;
+        };
+        RegrowFills fills;
+        std::string rerr;
+        const auto host_res_before_fail = host_res;
+        const auto evicted_before_fail = evicted;
+        check(!regrow_refill(evicted, host_res, xc.slots(), choose, queue,
+                             [](std::string& ferr) { ferr = "injected constrained sync failure"; return false; },
+                             fills, rerr),
+              "failed regrow refill sync rejects without publishing unlanded slots");
+        check(host_res == host_res_before_fail && evicted == evicted_before_fail && fills.empty() &&
+                  regrow_needed(xc.mapped_bytes(), full_mapped, evicted, xc.slots()),
+              "failed refill leaves host table, eviction list, and regrow_needed intact");
+        check(xc.sync_queued(err), "drain queued copies before retry");
+        rerr.clear();
+        check(regrow_refill(evicted, host_res, xc.slots(), choose, queue,
+                            [&](std::string& ferr) { return xc.sync_queued(ferr); }, fills, rerr) &&
+                  rerr.empty(),
+              "retry refill at constrained live_slots succeeds for slots below kReadPast boundary");
+        for (const auto& [pick, slot] : fills) xc.restore(pick / kExperts, pick % kExperts, slot);
+        check(xc.mapped_bytes() == full_bytes && xc.slots() == kSlots - 1 && evicted.size() == 1 &&
+                  evicted[0].second == kSlots - 1 && !regrow_refill_due(evicted, xc.slots()) &&
+                  regrow_needed(xc.mapped_bytes(), full_mapped, evicted, xc.slots()) && verify_live_experts(),
+              "partial regrow restores 95 slots and keeps regrow_needed true for padding-only final slot");
+
+        // Step 5: relax budget and retry regrow to full_mapped_bytes.
+        check(xc.grow(full_mapped, err) && xc.mapped_bytes() == full_mapped && xc.slots() == kSlots &&
+                  xc.device_slot((int32_t) (kSlots - 1)) != nullptr,
+              "retry regrow maps full_mapped_bytes and restores final usable slot");
+        check(regrow_refill(evicted, host_res, xc.slots(), choose, queue,
+                            [&](std::string& ferr) { return xc.sync_queued(ferr); }, fills, rerr) &&
+                  fills.size() == 1 && evicted.empty() &&
+                  !regrow_needed(xc.mapped_bytes(), full_mapped, evicted, xc.slots()),
+              "final refill restores slot 95 and clears eviction list");
+        for (const auto& [pick, slot] : fills) xc.restore(pick / kExperts, pick % kExperts, slot);
+        check(verify_live_experts(), "all 96 expert slots match host blobs byte-for-byte after retry");
+
+        // Also verify empty-evicted tail shrink still trips regrow_needed until full_mapped_bytes is remapped.
+        check(xc.shrink(full_bytes, err) && xc.mapped_bytes() == full_bytes && xc.slots() == kSlots - 1 &&
+                  regrow_needed(xc.mapped_bytes(), full_mapped, evicted, xc.slots()),
+              "unmapped padding tail with empty evicted list keeps regrow_needed true");
+        check(xc.grow(full_mapped, err) && xc.mapped_bytes() == full_mapped && xc.slots() == kSlots &&
+                  !regrow_needed(xc.mapped_bytes(), full_mapped, evicted, xc.slots()),
+              "remapping padding tail restores full usable slots and clears regrow_needed");
+
+        // Final check: both slots still match their isolated references byte-for-byte after all lend/regrow steps.
+        check_arena_eq(slot0, ref0, kEndPages, "slot0 still matches isolated ref0 after full regrow");
+        check_arena_eq(slot1, ref1, kEndPages, "slot1 still matches isolated ref1 after full regrow");
+        xc.close();
     }
 
     // Usable/shareable classification and 131072-cell multi-granule preservation across COW reset, rewind, and shorter share.

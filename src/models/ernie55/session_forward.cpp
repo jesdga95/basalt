@@ -693,7 +693,8 @@ bool ErnieSession::forward_part(const int32_t* tokens, int64_t pos0, int T, bool
                 situ_glu_q8(p_ff_g, p_ff_u, T, g_.n_ff_exp, g_.gate_softcap, g_.up_softcap, d_xq_, stream_);
                 const Q8xMat msh{sd->ptr, d_xq_, p_sub_out, H};
                 q8_run(&msh, 1, g_.n_ff_exp, T);
-                kernels::native_quantize_q8_1(p_x_lat, d_xq_lat_, g_.n_latent, T, stream_);
+                if (!layer_is_exl3(m_.pack().experts[(size_t) l]))
+                    kernels::native_quantize_q8_1(p_x_lat, d_xq_lat_, g_.n_latent, T, stream_);
                 if (!moe0.stop(err)) return false;   // the graph is out; its doorbell rings once, on the card
                 ++seq_want_;   // the ids of this ring are the ones the host reads now, captured or replayed
                 // the experts, the tier placing them, and their sum behind the word the host's join writes

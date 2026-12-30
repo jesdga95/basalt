@@ -1,13 +1,12 @@
 // src/models/mistral5/kernels/peer.cu - the exchange between the main card and a second card (kernels.hpp, PeerLink and
 // PeerChain). The second card runs these too, so the file is compiled for the older architectures a peer build covers.
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/throw.hpp"
 
 #include "peer_flags.cuh"
 
 #include <cuda_runtime.h>
 
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -16,7 +15,7 @@ constexpr int kRingThreads = 256;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("mistral5 ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("mistral5 %s: %s", what, cudaGetErrorString(e));
 }
 
 // The main card's send of a layer to one second card (`which` 0: the link's card, 1: link.second): ids and rows into its memory, then (the
@@ -110,7 +109,7 @@ __global__ void __launch_bounds__(kRingThreads) peer_return_kernel(PeerChain c, 
 void peer_send(const PeerLink& link, const int32_t* ids, const float* x, int rows, int k, int width, void* stream) {
     if (rows <= 0) return;
     if (rows > kPeerRows || rows * k > kPeerPairs || width % 4 != 0 || (uintptr_t) x % 16 != 0)
-        throw std::runtime_error("mistral5 peer_send: rows, pairs or width");
+        basalt::throw_runtime("mistral5 peer_send: rows, pairs or width");
     for (int which = 0; which < (link.second.go ? 2 : 1); ++which) {
         peer_send_kernel<<<rows > 8 ? 16 : 4, kRingThreads, 0, (cudaStream_t) stream>>>(link, which, ids, reinterpret_cast<const float4*>(x),
                                                                                        rows * k, rows * width / 4);
@@ -134,7 +133,7 @@ void peer_return(const PeerChain& c, const float* out, float* rows, const int32_
                  const int32_t* n_groups, int pairs, int width, void* stream) {
     if (pairs <= 0 || pairs > kPeerPairs || width % 4 != 0 || (uintptr_t) out % 16 != 0 || (uintptr_t) rows % 16 != 0 ||
         (c.live && c.arrive == nullptr))
-        throw std::runtime_error("mistral5 peer_return: pairs, width, alignment or counter");
+        basalt::throw_runtime("mistral5 peer_return: pairs, width, alignment or counter");
     peer_return_kernel<<<(pairs + kReturnWarps - 1) / kReturnWarps, kRingThreads, 0, (cudaStream_t) stream>>>(c, reinterpret_cast<const float4*>(out),
                                                                           reinterpret_cast<float4*>(rows), dst, start, n_groups, width / 4, pairs);
     check("peer_return");

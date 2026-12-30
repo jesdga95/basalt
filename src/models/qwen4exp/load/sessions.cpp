@@ -11,6 +11,7 @@
 #include "split_budget.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "models/qwen4exp/decode/layer_internal.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
@@ -150,6 +151,33 @@ int sessions(Context& context) {
             basalt::log::info("basalt generate", "layer split: CUDA%d holds %.0f MiB of int8 projections", st.dev,
                               (double) bytes / 1048576.0);
         }
+        // its layers' dense STQ-Trellis projections, on its card, with their own single-token decode scratch
+        if (const DenseStq& stq = *context.dense_stq; !stq.empty()) {
+            const int64_t lb = split_at[i], le = i + 1 < split_at.size() ? split_at[i + 1] : g.n_layers;
+            const uint64_t bytes = stq.bytes(lb, le, false);
+            int64_t stq_in = 0, stq_out = 0;
+            stq.max_dims(lb, le, false, stq_in, stq_out);
+            // as CUDA0's (weights.cpp): two input planes for a dual gate+up call, one for a single matrix;
+            // inner_u holds any call's output rows and the F-wide gate+up pair
+            const int64_t max_k = std::max<int64_t>({2 * std::max<int64_t>(stq_in, g.n_embd), g.n_ff, g.shared_ff});
+            const int64_t max_out = std::max<int64_t>({stq_out, g.n_embd, g.n_ff, g.shared_ff});
+            const size_t sc_bytes = basalt::kernels::stq_decode_scratch_bytes(1, max_k, max_out);
+            if ((bytes > 0 && cudaMalloc(&st.stq, bytes) != cudaSuccess) ||
+                cudaMalloc(&st.stq_base, sc_bytes) != cudaSuccess) {
+                cudaGetLastError();
+                basalt::log::error("basalt generate", "layer split, CUDA%d: no room for %.0f MiB of STQ-Trellis projections",
+                                   st.dev, (double) bytes / 1048576.0);
+                return 1;
+            }
+            basalt::kernels::stq_decode_scratch_init(st.stq_sc, st.stq_base, 1, max_k, max_out);
+            if (!stq.place(*context.model_file, st.wt, (uint8_t*) st.stq, lb, le, false, st.dev, &st.stq_sc,
+                           *context.reads, err)) {
+                basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
+                return 1;
+            }
+            basalt::log::info("basalt generate", "layer split: CUDA%d holds %.1f MiB of STQ-Trellis projections (%zu tensors)",
+                              st.dev, (double) bytes / 1048576.0, stq.tensors().size());
+        }
         // this stage's fused hyper-connection reads need its device's copies
         if (!basalt::core::Verifier::prepare_hc8(st.wt, g, *context.reads, err)) {
             basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
@@ -268,9 +296,9 @@ int sessions(Context& context) {
     uint64_t solo_kv_bytes = 0;   // the solo session's state on CUDA0, reported once it is known to be a session of its own
     // ---- THE ELASTIC KV.  A server backs only the first core::kElasticKvBase cells of each session's elastic arenas at
     // start (K/V pools, pooled keys and rope in whole-VRAM mode; pooled keys, rope and lazy extra slots under
-    // --kv-resident, whose fixed VRAM K/V pools stay whole once backed); the rest of their VRAM goes to the expert cache
-    // as its tail, and a request that needs more cells takes them back from that tail (kv_fit below), so a short request
-    // decodes with the larger cache.  Off under --vram-elastic (that resizes the same tail).
+    // --kv-resident and --kv-disk, whose fixed VRAM K/V pools stay whole once backed); the rest of their VRAM goes to
+    // the expert cache as its tail, and a request that needs more cells takes them back from that tail (kv_fit below),
+    // so a short request decodes with the larger cache.  Off under --vram-elastic (that resizes the same tail).
     // With slots a session's base is smaller: the slots' sessions are many, and an idle or short one would hold its
     // whole base out of the expert cache.
     const bool tp_on = context.tp != nullptr && context.tp->active;
@@ -509,7 +537,10 @@ int sessions(Context& context) {
                         stage_ss.qsa_states[stage_ss.qsa_primary()].max_cells, rows) : 0;
                     spc.verify_copies = (*context.pipe_batch_want && k == 1) ? 2 : 1;
                     if (slot_windows)
-                        spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, stage_ss.k, n_slots, rows);
+                        spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(
+                            g, stage_ss.k, n_slots, rows,
+                            basalt::core::Verifier::fold_rule(g, o.serve, o.batch, o.gpus.mode == basalt::program::GpuMode::One, slot_windows,
+                                                              mtp_drafts_alone(o), o.vision, o.spec));
                     spc.start_runtime = serve::kStartRuntimeBytes;
                     if (o.prefill_chunk > 0) spc.prompt_late = serve::kPromptLateBytes;
                     spc.prompt_own = own_pf_b;
@@ -845,7 +876,7 @@ int sessions(Context& context) {
                                    (double) slice_bytes / 1048576.0);
                 return 1;
             }
-            const int file = context.reads->file(hr.path);
+            const int file = context.reads->file(hr);
             const uint64_t codes_bytes = (uint64_t) tp.head_r1 * (uint64_t) g.n_embd;
             basalt::core::LoadItem c;
             c.file = file;

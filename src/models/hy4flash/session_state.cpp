@@ -120,7 +120,8 @@ bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vecto
 std::string Session::info_words() const {
     const std::string kv = std::string("kv=") + kv_row_name(m_.cache_format());   // what a community row records
     const std::string words = core::tier_info_words(tiers(), kv);
-    return words.empty() ? kv + " " + program::spill_words({}) : words;   // no tier: every expert is on the card, none read from the file
+    const std::string ple = m_.ple_io()[0] ? std::string(" ple_io=") + m_.ple_io() : std::string();
+    return (words.empty() ? kv + " " + program::spill_words({}) : words) + ple;   // no tier: every expert is on the card, none read from the file
 }
 
 // SLEEP / WAKE: the tiers' card slots go back to each card (every expert keeps its RAM copy and its slot is remembered), and

@@ -5,12 +5,12 @@
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

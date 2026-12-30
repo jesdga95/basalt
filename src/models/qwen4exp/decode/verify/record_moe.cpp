@@ -81,14 +81,13 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         ex.hidden = (int) f.n_embd;
         ex.ff = (int) f.n_ff;
         ex.type = tty;
-        const basalt::kernels::moe::TilePlan tp{gp, gs, gn, gd, gt, n * (int) K};
+        const basalt::kernels::moe::TilePlan tp{gp, gs, gn, gd, gt, n * (int) K, packed_xh};
         uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
         basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
         basalt::kernels::moe::down_tile(ex, tp, h16, dst_buf, cs);
         adapt_experts(l, tty, native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type), gs, gn, gd, h16, dst_buf);
     };
     if (dm) {   // CUDA0's entries straight into their parts rows; the other tiers are read by the combine
-        stamp(l, 19);
         const auto& f = lay.fmt[(size_t) l];
         const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
         // the grouped call's activation: the layer input's float rows (the route kernel's xm) or the q8_1 rows, by the
@@ -112,10 +111,6 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             }
             dec_moe_glue(L, ga, v_.hit_scratch_, parts_out, (int) cap, cs);
             adapt_experts(l, 0, L, P->start, P->counts, P->dst, v_.hit_scratch_, parts_out);
-        } else if (v_.dm_->vram >= 0 && !touched(l, basalt::models::qwen4exp::Proj::ExpertDown) && f.gu_act != basalt::kernels::cpu::kNativeActF32) {   // the persistent kernel reads q8_1 rows
-            v_.landed_glue_ = false;
-            dec_moe_vram(L, P, v_.nat_xq_, v_.dm_->vscr, parts_out, v_.dm_->vsync, cs, v_.dm_->vram,
-                         (int) cap);
         } else {
             v_.landed_glue_ = false;
             if (v8_layer_descs != nullptr) {
@@ -128,18 +123,15 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                 adapt_experts(l, 0, L, P->start, P->counts, P->dst, v_.hit_scratch_, parts_out);
             }
         }
-        stamp(l, 20);
-        stamp(l, 21);
-        stamp(l, 22);
-    } else if (v_.ar_on()) {
         stamp(l, 19);
+    } else if (v_.ar_on()) {
         if (tty != 0) {
             PdlScope ps(pdl);   // after the plan's kernel; the tiles wait for their inputs (moe_tile.cu)
             tiles(p_ptr, p_start, p_counts, p_dst, p_tok, parts_out);
         } else {
             grouped(p_ptr, p_start, p_counts, 0, parts_out);
         }
-        stamp(l, 20);
+        stamp(l, 19);
     } else {
         if (v_.device_plan_) {   // skipped when the device planned this group (all its experts resident)
             wait_flag_ge_or(v_.m_flagA_, ring, v_.skip_, cs);
@@ -148,12 +140,13 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             wait_flag_ge(v_.m_flagA_, ring, cs, wait_abort_device_word());   // the pool published this group's GPU plan
             copy_plan_from_mapped(pl, v_.m_plan_, v_.plan_i32_, nullptr, 0, cs);
         }
-        stamp(l, 19);
+        stamp(l, 18);
         if (tty != 0) tiles(p_ptr, p_start, p_counts, p_dst, p_tok, hit_out);
         else grouped(p_ptr, p_start, p_counts, 0, hit_out);
-        stamp(l, 20);
+        stamp(l, 19);
         if (v_.device_plan_) wait_flag_ge_or(v_.m_flagB_, ring, v_.skip_, cs);
         else wait_flag_ge(v_.m_flagB_, ring, cs, wait_abort_device_word());   // the PCIe groups are planned
+        stamp(l, 20);
         {   // stage them with a copy kernel, then point at staging (timed in a batch window: the rate the copies reach beside the pool)
             const int64_t per = kStagingBlobs;
             uint8_t* stage = v_.staging_;
@@ -262,14 +255,14 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             PdlScope ptp(pdl);
             tp_allreduce_f32(v_.bo_, v_.bo_, n * (int) N, *v_.tp_sync_, cs);
         } catch (const std::exception& e) { err = "verify combine (tp2): " + std::string(e.what()); return false; }
-    } else if (n <= comb_columns(l + 1) && l + 1 < v_.le_ && !steered(l) && dec_hc && K <= 16) {
+    } else if (comb_next(l)) {
         // a narrow window: the next layer's first read forms it (flush_comb when that read does not apply it); a
         // wide window keeps the kernel, whose work the read would repeat per token
         comb_def = true;
     } else if (n > 1) {   // one launch for the window's rows
         try {
             PdlScope pc(pdl);   // after the experts' last kernel
-            native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, N, K, n, cs);
+            native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, N, K, n, cs, sh_gate_late ? v_.sh_g_ : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
     } else
     for (int t = 0; t < T; ++t) {
@@ -281,10 +274,15 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     return layer_tail(l);
 }
 
-// the widest window whose combine layer l's first read forms once a token: the FP8 read's stream route, else one token
+// the widest window whose combine layer l's first read forms once a token: the FP8 read's, else one token
 int Verifier::WindowRecorder::comb_columns(int64_t l) const {
     const WeightRef* wd = l < g.n_layers ? LayerView(wt, l).get("hc_attn_down.weight") : nullptr;
-    return wd != nullptr && N == 2048 && basalt::kernels::hc_fp8_mix_has(wd->data) ? basalt::kernels::kHcFp8StreamColumns : 1;
+    return wd != nullptr && N == 2048 && basalt::kernels::hc_fp8_mix_has(wd->data) ? basalt::kernels::kHcFp8CombineColumns : 1;
+}
+
+// a narrow window (comb_columns) without a control vector between the two
+bool Verifier::WindowRecorder::comb_next(int64_t l) const {
+    return T <= comb_columns(l + 1) && l + 1 < v_.le_ && !steered(l) && dec_hc && K <= 16;
 }
 
 void Verifier::WindowRecorder::flush_comb() {
@@ -309,10 +307,37 @@ bool Verifier::WindowRecorder::layer_tail(int64_t l) {
 // a dense model's feed-forward: gate and up on the ffn read's rows, silu(gate) * up, down, into the layer's output
 bool Verifier::WindowRecorder::dense_ffn(int64_t l, const LayerView& v) {
     using namespace basalt::kernels;
+    using basalt::models::qwen4exp::Proj;
     const int n = T;
     const WeightRef *wg = need(v, "ffn_gate.weight", err), *wu = need(v, "ffn_up.weight", err),
                     *wd = need(v, "ffn_down.weight", err);
     if (!wg || !wu || !wd) return false;
+    // the dense STQ-Trellis feed-forward (meta.dense_stq): all three in that form run as ONE fused MLP
+    // (stq_dense_mlp); a pack mixing forms here is refused, and no adapter can ride an STQ projection
+    if (wg->has_stq() || wu->has_stq() || wd->has_stq()) {
+        if (!wg->has_stq() || !wu->has_stq() || !wd->has_stq()) {
+            err = v.name("ffn_gate/up/down.weight") + ": the dense STQ feed-forward needs all three projections in STQ form";
+            return false;
+        }
+        if (touched(l, Proj::Gate) || touched(l, Proj::Up) || touched(l, Proj::Down)) {
+            err = v.name("ffn_gate/up/down.weight") + ": no adapter can ride a dense STQ projection";
+            return false;
+        }
+        StqDenseMat m_gate, m_up, m_down;
+        if (!stq_mat_of(*wg, m_gate) || !stq_mat_of(*wu, m_up) || !stq_mat_of(*wd, m_down)) {
+            err = v.name("ffn_gate/up/down.weight") + ": the dense STQ form is incomplete";
+            return false;
+        }
+        try {
+            PdlScope psh(false);
+            if (!stq_mlp_chunked(m_gate, m_up, m_down, v_.mixed_, v_.bo_, n, v_.stq_sc_, cs, err)) return false;
+        } catch (const std::exception& e) {
+            err = std::string("verify dense feed-forward: ") + e.what();
+            return false;
+        }
+        stamp(l, 18);
+        return true;
+    }
     if (!native_of(wg, v.name("ffn_gate.weight"), err) || !native_of(wu, v.name("ffn_up.weight"), err) ||
         !native_of(wd, v.name("ffn_down.weight"), err))
         return false;
@@ -331,7 +356,7 @@ bool Verifier::WindowRecorder::dense_ffn(int64_t l, const LayerView& v) {
         err = std::string("verify dense feed-forward: ") + e.what();
         return false;
     }
-    stamp(l, 18);
+    stamp(l, 17);
     return true;
 }
 

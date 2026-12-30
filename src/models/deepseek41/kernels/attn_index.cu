@@ -22,6 +22,7 @@
 // SOFTWARE.
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/prefill_index.hpp"
+#include "basalt/throw.hpp"
 #include "cache_rows.cuh"
 
 #include <cuda_bf16.h>
@@ -34,7 +35,6 @@
 #include <atomic>
 #include <cfloat>
 #include <cmath>
-#include <stdexcept>
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
 // any of its kernels (the engine loads kernels lazily).  The .cuh parts are this file's sections by role, included
@@ -79,7 +79,7 @@ namespace basalt::models::deepseek41 {
 // ---- launchers ------------------------------------------------------------------------------------------------
 
 void gemv_bf16(const uint16_t* w, const float* x, int n_tokens, int in, int out, float* y, void* stream) {
-    if (n_tokens < 1 || n_tokens > kMaxT || in % 8) throw std::invalid_argument("gemv_bf16: bad shape");
+    if (n_tokens < 1 || n_tokens > kMaxT || in % 8) basalt::throw_invalid("gemv_bf16: bad shape");
     if (in == 1280 && (n_tokens == 2 || n_tokens >= 5)) {
         const int pairs = (n_tokens + 1) >> 1;
         gemv_bf16_1280_t2_kernel<<<(out * pairs + kGemvWarps - 1) / kGemvWarps, 32 * kGemvWarps, 0, as_stream(stream)>>>(
@@ -102,7 +102,7 @@ void gemv_bf16_pair(const uint16_t* w0, const uint16_t* w1, const float* x, int 
 
 void kv_window(const float* kv_raw, const float* norm_w, const int32_t* pos, int n_tokens, float rms_eps,
                const float* rope_freq, float* kv_out, uint8_t* ring, CacheFormat fmt, void* stream) {
-    if (n_tokens < 1 || n_tokens > kMaxT) throw std::invalid_argument("kv_window: bad token count");
+    if (n_tokens < 1 || n_tokens > kMaxT) basalt::throw_invalid("kv_window: bad token count");
     kv_window_kernel<<<n_tokens, kLatent, 0, as_stream(stream)>>>(kv_raw, norm_w, pos, rms_eps, rope_freq, kv_out, ring,
                                                                   fmt == CacheFormat::Fp8);
     check_launch("kv_window");
@@ -110,10 +110,10 @@ void kv_window(const float* kv_raw, const float* norm_w, const int32_t* pos, int
 
 void kv_window_batch(const float* kv_raw, const float* norm_w, const int32_t* pos, int n_rows, float rms_eps,
                      const float* rope_freq, const KvWindowBatch& batch, CacheFormat fmt, void* stream) {
-    if (n_rows < 1 || n_rows > kMaxRows) throw std::invalid_argument("kv_window_batch: bad row count");
+    if (n_rows < 1 || n_rows > kMaxRows) basalt::throw_invalid("kv_window_batch: bad row count");
     for (int r = 0; r < n_rows; ++r) {
         if (batch.row_seg[r] >= kMaxRows || batch.ring[batch.row_seg[r]] == nullptr)
-            throw std::invalid_argument("kv_window_batch: bad segment ring");
+            basalt::throw_invalid("kv_window_batch: bad segment ring");
     }
     kv_window_batch_kernel<<<n_rows, kLatent, 0, as_stream(stream)>>>(kv_raw, norm_w, pos, rms_eps, rope_freq, batch,
                                                                       fmt == CacheFormat::Fp8);
@@ -134,7 +134,7 @@ void index_keys(const CompressArgs& a, const float* pre, const int32_t* row_of, 
 size_t compress_workspace_bytes() { return (size_t) kMaxT * (3 * kLatent * sizeof(float) + sizeof(int32_t)) + 256; }
 
 void compress(const CompressArgs& a, const float* x, const int32_t* pos, int n_tokens, void* workspace, void* stream) {
-    if (n_tokens < 1 || n_tokens > kMaxT || (a.ratio != 1 && a.ratio != 2)) throw std::invalid_argument("compress: bad args");
+    if (n_tokens < 1 || n_tokens > kMaxT || (a.ratio != 1 && a.ratio != 2)) basalt::throw_invalid("compress: bad args");
     cudaStream_t s = as_stream(stream);
     float* ckv = static_cast<float*>(workspace);
     float* csc = ckv + kMaxT * kLatent;
@@ -153,7 +153,7 @@ void compress(const CompressArgs& a, const float* x, const int32_t* pos, int n_t
 
 
 void compress_window(const CompressArgs& a, const float* x, const int32_t* pos, int n_tokens, void* workspace, void* stream) {
-    if (n_tokens < 1 || n_tokens > kMaxT || (a.ratio != 1 && a.ratio != 2)) throw std::invalid_argument("compress_window: bad args");
+    if (n_tokens < 1 || n_tokens > kMaxT || (a.ratio != 1 && a.ratio != 2)) basalt::throw_invalid("compress_window: bad args");
     cudaStream_t s = as_stream(stream);
     float* ckv = static_cast<float*>(workspace);
     float* csc = ckv + kMaxT * kLatent;
@@ -239,7 +239,7 @@ void top_rows(const float* scores, int n, int K, int32_t* out, int out_ld, int32
 size_t top_rows_workspace_bytes(int max_rows) { return sel_bytes(max_rows); }
 
 void indexer_weights(const IndexerArgs& a, const float* x, int n_tokens, void* workspace, void* stream) {
-    if (n_tokens < 1 || n_tokens > kMaxT || a.n_comp < 1) throw std::invalid_argument("indexer_weights: bad args");
+    if (n_tokens < 1 || n_tokens > kMaxT || a.n_comp < 1) basalt::throw_invalid("indexer_weights: bad args");
     gemv_bf16(a.w_proj, x, n_tokens, a.n_embd, kIdxHeads, carve(workspace, a.n_comp).iw, stream);
 }
 
@@ -250,7 +250,7 @@ void indexer_select(const IndexerArgs& a, const float* qr, const float* x, const
 }
 
 void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int n_tokens, void* workspace, void* stream) {
-    if (n_tokens < 1 || n_tokens > kMaxT || a.n_comp < 1) throw std::invalid_argument("indexer_rank: bad args");
+    if (n_tokens < 1 || n_tokens > kMaxT || a.n_comp < 1) basalt::throw_invalid("indexer_rank: bad args");
     cudaStream_t s = as_stream(stream);
     const IdxWs w = carve(workspace, a.n_comp);
     gemv_bf16(a.w_q, qr, n_tokens, 1280, kIdxHeads * kIdxDim, w.iq, stream);
@@ -302,7 +302,7 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
 // ---- batched prompt entry points ------------------------------------------------------------------------------
 
 void gemm_bf16(const uint16_t* w, const float* x, int n_tokens, int in, int out, float* y, void* stream) {
-    if (n_tokens < 1 || in % kGemmK) throw std::invalid_argument("gemm_bf16: bad shape");
+    if (n_tokens < 1 || in % kGemmK) basalt::throw_invalid("gemm_bf16: bad shape");
     if (out == kIdxHeads) {
         static_assert(kIdxHeads == 32);
         // Flatten both column tiles into grid.x so a million rows cannot overflow grid.y.
@@ -326,7 +326,7 @@ void window_stage_copy(const uint8_t* ring, uint8_t* stage, int stage_cap, int64
 void kv_window_stage(const float* kv_raw, const float* norm_w, const int32_t* pos, int n_tokens, float rms_eps,
                      const float* rope_freq, uint8_t* stage, int stage_cap, uint8_t* ring, int ring_from, CacheFormat fmt,
                      void* stream) {
-    if (n_tokens < 1) throw std::invalid_argument("kv_window_stage: bad token count");
+    if (n_tokens < 1) basalt::throw_invalid("kv_window_stage: bad token count");
     kv_window_stage_kernel<<<n_tokens, kLatent, 0, as_stream(stream)>>>(kv_raw, norm_w, pos, rms_eps, rope_freq, stage,
                                                                         stage_cap, ring, ring_from, fmt == CacheFormat::Fp8);
     check_launch("kv_window_stage");
@@ -337,7 +337,7 @@ size_t compress_batch_workspace_bytes(int max_tokens) {
 }
 
 void compress_batch(const CompressArgs& a, const float* x, const int32_t* pos, int n_tokens, void* workspace, void* stream) {
-    if (n_tokens < 1 || n_tokens > 65535 || (a.ratio != 1 && a.ratio != 2)) throw std::invalid_argument("compress_batch: bad args");
+    if (n_tokens < 1 || n_tokens > 65535 || (a.ratio != 1 && a.ratio != 2)) basalt::throw_invalid("compress_batch: bad args");
     cudaStream_t s = as_stream(stream);
     float* ckv = static_cast<float*>(workspace);
     float* csc = ckv + (size_t) n_tokens * kLatent;
@@ -376,7 +376,7 @@ size_t indexer_batch_workspace_bytes(int max_tokens, int max_comp) {
 
 void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x, const int32_t* pos, int n_tokens,
                           void* workspace, void* stream) {
-    if (n_tokens < 1 || n_tokens > 65535 || a.n_comp < 1) throw std::invalid_argument("indexer_select_batch: bad args");
+    if (n_tokens < 1 || n_tokens > 65535 || a.n_comp < 1) basalt::throw_invalid("indexer_select_batch: bad args");
     cudaStream_t s = as_stream(stream);
     const IdxWs w = carve_batch(workspace, n_tokens, a.n_comp);
     gemm_bf16(a.w_q, qr, n_tokens, 1280, kIdxHeads * kIdxDim, w.iq, stream);

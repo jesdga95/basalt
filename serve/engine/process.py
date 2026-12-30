@@ -103,9 +103,9 @@ from serve.engine.process_control import WakeEvent, _WAKE, _attach_wake  # noqa:
 from serve.engine.process_slots import EngineSlots
 from serve.engine.process_batch import EngineBatch
 from serve.engine.process_prefix import EnginePrefixes
+from serve.engine.process_progress import EngineProgress
 from serve.engine.process_batch import SLOT_MARGIN  # noqa: F401
 from serve.engine.process_solo import EngineSolo
-
 
 def _launch_error_path(engine_bin, cwd, env=None) -> str:
     """Path to report when OSError has no filename (Windows CreateProcess): missing cwd if the binary exists, else engine_bin."""
@@ -119,7 +119,6 @@ def _launch_error_path(engine_bin, cwd, env=None) -> str:
         return fallback
     return fallback
 
-
 # A running request whose engine prints nothing for this long is out of step: the engine is ended and the request
 # fails. ProcessEngine.silence_s overrides it (0: wait forever).
 ENGINE_SILENCE_S = 300.0
@@ -130,22 +129,18 @@ ENGINE_READY_S = 900.0
 QUIT_S = 20.0            # an engine's time to end after QUIT
 QUIT_DISK_S = 300.0      # ... with a disk tier: it writes the conversations it holds first
 
-
 REQUEST_LINES = False    # --request-lines: echo each request's DONE figures on stdout
 PENALTY_LAST_N_DEFAULT = 64  # the penalty window of a request that sets a penalty but no penalty_last_n
 
-
 def _number(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-
 
 def _run_field(name):
     """Keep the engine attribute API while replacing all child state with one assignment."""
     return property(lambda engine: getattr(engine._run, name),
                     lambda engine, value: setattr(engine._run, name, value))
 
-
-class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EnginePrefixes):
+class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, EngineSolo, EnginePrefixes):
     """The resident engine process. Per-request sampling goes as `k=v` keys between max_new and the ids;
     an absent or zero temperature is greedy and not forwarded."""
     silence_s = ENGINE_SILENCE_S         # kept across restart()
@@ -182,156 +177,6 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
     conversation = _run_field("conversation")
     conversation_totals = _run_field("conversation_totals")
     load_status = _run_field("load_status")
-
-    @cached_property
-    def _tl(self) -> threading.local:
-        # Concurrent first reads must agree on the same container.
-        return self.__dict__.setdefault("_tl", threading.local())
-
-    # `last`: figures of the last DONE line; per thread with batch slots, since requests run concurrently.
-    @property
-    def last(self):
-        if self.batch:
-            return self._batch_stats.last
-        return self.__dict__.get("_last", {})
-
-    @last.setter
-    def last(self, value):
-        self.__dict__["_last"] = value
-        if self.batch:
-            self._batch_stats.last = value
-
-    # The batch windows of the engine run in progress on this thread: (windows, tokens in them), counted from its
-    # `BT` lines. Only the live figure of the status page; a finished request's windows are the engine's own (`windows`
-    # on DONE and BDONE), which also cover its solo runs and every pass.
-    def window_stats(self) -> tuple[int, int]:
-        tl = self._tl
-        return getattr(tl, "windows", 0), getattr(tl, "tokens", 0)
-
-    def _count_window(self, tokens: int) -> None:
-        tl = self._tl
-        tl.windows, tl.tokens = getattr(tl, "windows", 0) + 1, getattr(tl, "tokens", 0) + tokens
-
-    def _reset_windows(self) -> None:
-        tl = self._tl
-        tl.windows = tl.tokens = 0
-
-    # `read_ms`: prompt-read time of the request in progress, summed over its engine runs (per thread with batch slots).
-    @property
-    def read_ms(self) -> float:
-        if self.batch:
-            return self._batch_stats.read_ms
-        return self.__dict__.get("_read_ms", 0.0)
-
-    @read_ms.setter
-    def read_ms(self, value: float):
-        self.__dict__["_read_ms"] = value
-        if self.batch:
-            self._batch_stats.read_ms = value
-
-    # `read_tokens`: prompt tokens actually read by the request in progress, summed over its engine runs.
-    @property
-    def read_tokens(self) -> int | None:
-        if self.batch:
-            return self._batch_stats.read_tokens
-        return self.__dict__.get("_read_tokens")
-
-    @read_tokens.setter
-    def read_tokens(self, value: int | None):
-        self.__dict__["_read_tokens"] = value
-        if self.batch:
-            self._batch_stats.read_tokens = value
-
-    # Net read milliseconds and tokens across the request's reporting runs. None means no run reported them.
-    @property
-    def net_read(self) -> tuple[float, int] | None:
-        if self.batch:
-            return self._batch_stats.net_read
-        return self.__dict__.get("_net_read")
-
-    @net_read.setter
-    def net_read(self, value: tuple[float, int] | None):
-        if self.batch:
-            self._batch_stats.net_read = value
-        else:
-            self.__dict__["_net_read"] = value
-
-    # The prompt read of the request in progress on this thread (`progress` is shared only while reading):
-    # {"read", "total", "ms"} from its PP/PL lines and "cache" from its RESUME line.
-    def prompt_progress(self) -> dict:
-        state = dict(getattr(self._tl, "state", None) or {})
-        prior = state.pop("yielded", None)
-        if prior is not None:
-            # RESUME and PP/PL describe this run. A checkpoint can put it behind what the stream already saw.
-            cache, reached, elapsed = prior
-            state["read"] = max(reached, state.get("cache", 0), state.get("read", 0))
-            state["cache"] = cache
-            state["ms"] = elapsed + state.get("ms", 0)
-        return state
-
-    @property
-    def owns_progress(self) -> bool:
-        """Only the current reader can show the shared figures on its slot's console line."""
-        return getattr(self._tl, "reading", False)
-
-    def _note_read(self, f: list[str]) -> None:
-        """A `PP`/`PL <position> <total> <ms> <tok/s>` line: this thread's read, as well as `progress`."""
-        self.progress = (int(f[1]), int(f[2]))
-        tl = self._tl
-        tl.reading = True
-        state = dict(getattr(tl, "state", None) or {})
-        state.update(read=int(f[1]), total=int(f[2]))
-        try:
-            state["ms"] = float(f[3])
-        except (IndexError, ValueError):
-            pass
-        tl.state = state
-
-    def _note_resume(self, line: str) -> None:
-        """A `RESUME <reused> [<prompt> <max_new>]` line: reused tokens and post-respell prompt/cap."""
-        f = line.split()
-        try:
-            n = int(f[1])
-        except (IndexError, ValueError):
-            return
-        update = {"cache": n}
-        if len(f) >= 4:
-            try:
-                eff_prompt, eff_cap = int(f[2]), int(f[3])
-                if eff_prompt > 0 and eff_cap > 0:
-                    update["prompt"] = eff_prompt
-                    update["cap"] = eff_cap
-            except ValueError:
-                pass
-        tl = self._tl
-        tl.state = {**(getattr(tl, "state", None) or {}), **update}
-
-    def _set_resume_effective(self, eff_prompt: int | None, eff_cap: int | None) -> None:
-        """Update this thread's live prompt/cap in logical pass coordinates after a batch sub-run commits."""
-        tl = self._tl
-        state = dict(getattr(tl, "state", None) or {})
-        if eff_prompt is not None:
-            state["prompt"] = eff_prompt
-        if eff_cap is not None:
-            state["cap"] = eff_cap
-        tl.state = state
-
-    def _reset_read(self) -> None:
-        self._tl.state = None
-        self._tl.reading = False
-
-    def _start_read(self, yielded: tuple[int, int, float] | None = None) -> None:
-        """Reset shared progress only once this request owns the prompt read."""
-        self._end_read()
-        self._reset_read()
-        if yielded is not None:
-            self._tl.state = {"yielded": yielded}
-
-    def _end_read(self) -> None:
-        """Retire the live figures, keeping this thread's final prompt_progress for its stream."""
-        self._tl.reading = False
-        self.progress = None
-        self.prefill_tok_s_mean = None
 
     def __init__(self, engine_bin: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False):
@@ -422,13 +267,17 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
                 except OSError:
                     self.log_ready_pos = 0
         if failure is not None:
-            self._abort_start(kill=bool(failure))
+            status = self._abort_start(kill=bool(failure))
             if failure:
                 reason = failure
             elif errors := start_errors(log, log_start):
                 reason = "; ".join(dict.fromkeys(errors))
+            elif last := start_last_line(log, log_start):
+                reason = last
+            elif status is not None:
+                reason = f"{self._format_exit_status(status)} before it was ready"
             else:
-                reason = start_last_line(log, log_start) or "the engine exited before it was ready"
+                reason = "the engine closed its output before it was ready (no exit status)"
             raise EngineStartError(reason + start_failure_hint(log, log_start), log)
         try:
             self._activate(args)
@@ -493,8 +342,9 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
                 self.batch = slots
                 return None
 
-    def _abort_start(self, *, kill):
+    def _abort_start(self, *, kill) -> int | None:
         self.ended = True
+        status = None
         if self.proc is not None:
             if kill:
                 try:
@@ -502,10 +352,11 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
                 except OSError:
                     pass
             try:
-                self.proc.wait(timeout=5)
+                status = self.proc.wait(timeout=5)
             except (OSError, subprocess.TimeoutExpired):
                 pass
         self._run.release()
+        return status
 
     def _activate(self, args):
         proc = self.proc

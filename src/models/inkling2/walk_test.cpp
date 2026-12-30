@@ -4,8 +4,8 @@
 #include "basalt/core/model_format.hpp"
 #include "models/inkling2/pack.hpp"
 #include "models/inkling2/walk.hpp"
+#include "basalt/platform/clock.hpp"
 
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>

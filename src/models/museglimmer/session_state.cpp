@@ -25,8 +25,8 @@ bool Session::disk_identity_extra(std::string& out) const {
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
     if (save && stale_) return stale();
-    if (save && (int64_t) hist_.size() - pos > kChunk)
-        return {model::Status::Error, "museglimmer: the rings have moved on more than " + std::to_string(kChunk) + " positions past the checkpoint"};
+    if (save && (int64_t) hist_.size() - pos > g_.chunk)
+        return {model::Status::Error, "museglimmer: the rings have moved on more than " + std::to_string(g_.chunk) + " positions past the checkpoint"};
     if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "museglimmer: a checkpoint past the session's position"};
     st.peer_regions.clear();
     st.further.clear();
@@ -257,7 +257,7 @@ void Session::kv_trim(int64_t positions) {
     nocapture_.clear();   // each request may find the memory for a graph that an earlier one did not
     if (positions <= 0) {
         cudaStreamSynchronize(stream_);
-        split_sync();
+        if (alone()) split_sync();
         clear_graphs();
         draft_reset(0);   // the drafter's rings go with the fixed region
     } else if (ds_ && positions < ds_->end) {

@@ -278,9 +278,15 @@ inline bool draft_reaches(const DraftState& ds, int64_t pos, int n, int64_t stop
 // What the rings hold once rows pos .. pos + n - 1 have passed uncommitted: nothing below the row after them.
 inline void note_skip(DraftState& ds, int64_t pos, int n) { ds.from = ds.end = pos + n; }
 
-/// The scratch for a forward of R rows, one allocation each through `a` (bytes -> pointer; a counting `a` sizes it).
+/// The floats of a block pass's attention scratch over B rows.
+inline int64_t draft_attn_floats(const DraftGeometry& d, int64_t B) {
+    return (int64_t) kernels::gqa_decode_scratch_floats(draft_ring_cells(d), (int) B, d.n_head, d.hd);
+}
+
+/// The scratch for a forward of R rows, one allocation each through `a` (bytes -> pointer; a counting `a` sizes it). The
+/// blocks' attention takes `battn` when the caller has draft_attn_floats free for it.
 template <class A>
-void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a) {
+void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a, float* battn = nullptr) {
     const DraftGeometry& d = g.draft;
     // The taps consume R target rows. A pass through the drafter takes B rows, one block for a lone session.
     const int64_t E = g.n_embd, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd;
@@ -294,7 +300,7 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a) 
     s.x = f(B * E), s.xn = f(B * E), s.dyn = f(B * 4 * E / d.conv_group);
     s.bq = f(B * qd), s.bk = f(B * kd), s.bv = f(B * kd), s.bqo = f(B * qd), s.tmp = f(B * E);
     s.att_cells = draft_ring_cells(d);
-    s.battn = f((int64_t) kernels::gqa_decode_scratch_floats(s.att_cells, (int) B, d.n_head, d.hd));
+    s.battn = battn ? battn : f(draft_attn_floats(d, B));
     s.act = a((size_t) B * std::max(E, qd) * 2);
     s.act_h = a((size_t) B * d.n_ff * 2);
     s.sel = f(B * d.rank);

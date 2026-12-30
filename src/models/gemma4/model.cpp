@@ -7,9 +7,11 @@
 #include "models/gemma4/prompt.hpp"
 
 #include "basalt/models/gemma4/context_refusal.hpp"
+#include "basalt/models/gemma4/vram_room.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -37,7 +39,6 @@ constexpr uint64_t kMiB = 1ull << 20;
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4 = 40;
-constexpr int kTypeMxfp8 = 46;
 constexpr int kTypeF8 = 44;
 constexpr int kTypeNvfp4Planes = 45;
 // what each session needs beside its caches (its graphs and staging), and what the card keeps free for the kernels'
@@ -47,10 +48,30 @@ constexpr uint64_t kCardSpare = (uint64_t) models::kGemma4Reserve.mib * kMiB;   
 // with the KV pool: what a session keeps beside the pool (the drafter's chain buffers, the sampling buffers)
 constexpr uint64_t kSessionOwn = 16 * kMiB;
 
+KvType parse_kv(const std::string& s) {
+    return s == "nvfp4" ? KvType::F4 : s == "fp8" ? KvType::F8 : KvType::F16;
+}
+const char* kv_name(KvType t) {
+    return t == KvType::F4 ? "nvfp4" : t == KvType::F8 ? "fp8" : "fp16";
+}
+
 uint64_t layer_cache_bytes(const Geometry& g, int l, int64_t context, KvType kv) {
     const LayerShape s = g.shape(l);
-    const uint64_t cell = (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv) * (s.one ? 1 : 2);
+    const uint64_t cell = (uint64_t) s.n_kv * (uint64_t) kv_row_bytes(s.hd, kv) * (s.one ? 1 : 2);
     return cell * (s.window > 0 ? (uint64_t) s.window + kChunk : (uint64_t) context);
+}
+
+bool read_gemma4_room(uint64_t card_spare, uint64_t vision_room, VramRoom& out, std::string& err) {
+    size_t avail_b = 0, raw_b = 0, total_b = 0;
+    cudaError_t e = basalt::core::gpu_mem_info_after_reserve((size_t) card_spare, &avail_b, &total_b);
+    if (e == cudaSuccess && avail_b == 0) e = basalt::core::gpu_mem_info(&raw_b, &total_b);
+    if (e != cudaSuccess) {
+        err = "cannot read free device memory: " + basalt::core::cuda_error_text(e);
+        (void) cudaGetLastError();
+        return false;
+    }
+    out = compute_vram_room(avail_b, raw_b, card_spare, vision_room);
+    return true;
 }
 
 }  // namespace
@@ -67,7 +88,7 @@ bool pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
     ring_cap = 0;
     for (int l = 0; l < g.n_layers; ++l) {
         const LayerShape s = g.shape(l);
-        const uint64_t cell = (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv);
+        const uint64_t cell = (uint64_t) s.n_kv * (uint64_t) kv_row_bytes(s.hd, kv);
         std::vector<uint64_t>& to = s.window > 0 ? ring : full;
         to.push_back(cell);
         if (!s.one) to.push_back(cell);
@@ -327,7 +348,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "gemma4: " + err};
     flags_ = req;
     cudaGetDevice(&device_);
-    kv_ = req.kv == "fp8" ? KvType::F8 : KvType::F16;
+    kv_ = parse_kv(req.kv);
     const Geometry& g = pack_.geo;
     desc_.arch = "gemma4";
     desc_.n_layers = g.n_layers;
@@ -502,13 +523,15 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     // the context: what the weights leave, less the card's spare
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kGemma4Reserve.mib, 0);
     program::log_vram_reserve("basalt gemma4", reserve);
     const uint64_t asked = (uint64_t) reserve.mib * kMiB;
     card_spare_ = asked > vision_modules ? asked - vision_modules : 0;   // [vision]
-    const uint64_t spare = card_spare_ + vision_room;
+    vision_room_ = vision_room;
+    const uint64_t spare = card_spare_ + vision_room_;
+    VramRoom room;
+    if (!read_gemma4_room(card_spare_, vision_room_, room, err)) return fail(err);
+    const uint64_t free_b = room.plan_free;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     // the experts' least: top-k slots in every layer and a prompt's staging of every expert (two layers' worth)
     // a session costs nothing idle: the pool holds one of the whole context (the experts' tier takes what that leaves), and
@@ -551,7 +574,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
                       "%lld x %llu sessions, %s KV",
                       (double) weight_bytes_ / (double) kGiB, mlp_nvfp4_ ? "FP8, the MLP NVFP4" : "FP8", ex,
                       (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM",
-                      (long long) ctx_, (unsigned long long) n_sess, kv_ == KvType::F8 ? "fp8" : "fp16");
+                      (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
     return {};
 }
 
@@ -581,12 +604,16 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
     for (int i = 0; i < std::max(req.sessions, 1); ++i) {
         // with the KV pool a slot costs only its own small buffers idle: slots past the first are made while the pool keeps
         // one conversation of the whole context (running slots share it; a long conversation preempts the newest)
-        const uint64_t avail = pool_room() + lendable_pre;
-        const uint64_t usable = avail > stage_keep ? avail - stage_keep : avail;
-        if (i > 0 && usable < floor_shape_.plan.conv(ctx_) + kSessionGraphs + kSessionOwn + floor_extra_) {
-            basalt::log::info("basalt gemma4", "%d slots of %d: the next would leave the KV pool short of one conversation of the "
-                              "whole context", i, req.sessions);
-            break;
+        if (i > 0) {
+            uint64_t room = 0; std::string rerr;
+            if (!pool_room(room, rerr)) return {model::Status::Error, "gemma4: " + rerr};
+            const uint64_t avail = room + lendable_pre;
+            const uint64_t usable = avail > stage_keep ? avail - stage_keep : avail;
+            if (usable < floor_shape_.plan.conv(ctx_) + kSessionGraphs + kSessionOwn + floor_extra_) {
+                basalt::log::info("basalt gemma4", "%d slots of %d: the next would leave the KV pool short of one conversation of the "
+                                  "whole context", i, req.sessions);
+                break;
+            }
         }
         std::string err;
         auto s = make_session(*this, err);
@@ -596,7 +623,9 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
     for (auto& s : sessions)
         if (model::Result r = s->prepare(); !r.ok()) return r;
     {
-        const uint64_t avail = pool_room() + lendable_pre;
+        uint64_t room = 0; std::string rerr;
+        if (!pool_room(room, rerr)) return {model::Status::Error, "gemma4: " + rerr};
+        const uint64_t avail = room + lendable_pre;
         const uint64_t budget = avail > stage_keep ? avail - stage_keep : avail;
         const core::KvFloorPlan one{1, ctx_, [&](int64_t p) { return floor_shape_.plan.conv(p) + kSessionGraphs; }};
         if (std::string e = core::kv_pool_context_refusal("", one, budget); !e.empty()) return {model::Status::Error, e};
@@ -617,10 +646,12 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
             return {model::Status::Error, "gemma4: " + err};
     }
     {
+        uint64_t room = 0; std::string rerr;
+        if (!pool_room(room, rerr)) return {model::Status::Error, "gemma4: " + rerr};
         const uint64_t held = kv_pool_.reservoir.free_bytes();
         const uint64_t lendable_post =
             (tier_ && tier_->main_card_homes() == 0 && !tier_->frozen() && tier_->partial_lend()) ? tier_gpu_bytes() : 0;
-        const uint64_t raw = pool_room() + held + lendable_post;
+        const uint64_t raw = room + held + lendable_post;
         const uint64_t budget = raw > stage_keep ? raw - stage_keep : raw;
         kv_pool_.pool.set_budget(budget);
         const int64_t pool_tokens = (int64_t) (budget / std::max<uint64_t>(position_bytes(), 1));
@@ -640,7 +671,7 @@ uint64_t Gemma4Model::position_bytes() const {
     for (int l = 0; l < g.n_layers; ++l)
         if (!g.swa[(size_t) l]) {
             const LayerShape s = g.shape(l);
-            n += (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv_) * (s.one ? 1 : 2);
+            n += (uint64_t) s.n_kv * (uint64_t) kv_row_bytes(s.hd, kv_) * (s.one ? 1 : 2);
         }
     return n;
 }
@@ -651,10 +682,11 @@ int Gemma4Model::window_rows() const {
     return gemma4::window_rows(sessions(), true);
 }
 
-uint64_t Gemma4Model::pool_room() const {
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
-    return free_b > pool_spare_ ? free_b - pool_spare_ : 0;
+bool Gemma4Model::pool_room(uint64_t& room, std::string& err) const {
+    VramRoom r;
+    if (!read_gemma4_room(card_spare_, vision_room_, r, err)) return false;
+    room = r.avail;
+    return true;
 }
 
 // [vision] ENC runs between calls, each of which syncs its stream: nothing reads the prompt path's buffers until refill.
@@ -663,31 +695,36 @@ bool Gemma4Model::lend_room(uint64_t bytes, std::string& err) {
         prompt_->park();
         parked_ = true;
     }
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
-    if (free_b >= bytes + card_spare_) return true;
+    uint64_t avail_b = 0;
+    auto probe = [&]() {
+        size_t ab = 0, total_b = 0;
+        if (const cudaError_t e = basalt::core::gpu_mem_info_after_reserve((size_t) card_spare_, &ab, &total_b); e != cudaSuccess) {
+            (void) cudaGetLastError();
+            refill();
+            err = "cannot read free device memory: " + basalt::core::cuda_error_text(e);
+            return false;
+        }
+        avail_b = ab;
+        return true;
+    };
+    if (!probe()) return false;
+    if (avail_b >= bytes) return true;
     if (tier_ && tier_->main_card_homes() == 0 && !tier_->frozen()) {
         cudaDeviceSynchronize();
         tier_->settle();
         tier_->shrink();
-        basalt::core::gpu_mem_info(&free_b, &total_b);
-        if (free_b >= bytes + card_spare_) {
-            vis_lent_ = true;
-            return true;
-        }
-        const uint64_t need_b = bytes + card_spare_;
-        if (tier_->partial_lend() && tier_->lend(need_b)) vis_lent_ = true;
-        else {
+        vis_lent_ = true;
+        if (!probe()) return false;
+        if (avail_b >= bytes) return true;
+        if (!(tier_->partial_lend() && (avail_b > 0 ? tier_->lend_bytes(bytes - avail_b) : tier_->lend(bytes))))
             tier_->lend_all();
-            vis_lent_ = true;
-        }
-        basalt::core::gpu_mem_info(&free_b, &total_b);
-        if (free_b >= bytes + card_spare_) return true;
+        if (!probe()) return false;
+        if (avail_b >= bytes) return true;
     }
     refill();
     err = "no device memory for the image encoder (" + std::to_string((unsigned long long) (bytes >> 20)) + " MiB beside the card's " +
-          std::to_string((unsigned long long) (card_spare_ >> 20)) + " MiB spare; " + std::to_string((unsigned long long) (free_b >> 20)) +
-          " MiB free with the prompt path's buffers lent)";
+          std::to_string((unsigned long long) (card_spare_ >> 20)) + " MiB spare; " + std::to_string((unsigned long long) (avail_b >> 20)) +
+          " MiB available with the prompt path's buffers lent)";
     return false;
 }
 
@@ -736,7 +773,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const Pack& pack = read.pack;
     const Geometry& g = pack.geo;
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
-    const KvType kv = ask.kv == "fp8" ? KvType::F8 : KvType::F16;
+    const KvType kv = parse_kv(ask.kv);
     const bool drafter = req.spec >= 2 && g.drafter.present;
     p.kv = ask.kv;
     p.context = want;
@@ -782,7 +819,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     for (int l = 0; l < g.n_layers; ++l)
         if (!g.swa[(size_t) l]) {
             const LayerShape s = g.shape(l);
-            c.kv_per_token += (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv) * (s.one ? 1 : 2);
+            c.kv_per_token += (uint64_t) s.n_kv * (uint64_t) kv_row_bytes(s.hd, kv) * (s.one ? 1 : 2);
         }
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     const core::KvFloorShape shape = kv_floor_shape(pack, kv, drafter, want, (int) n_sess, core::vmm::supported() ? core::vmm::granularity() : 0);

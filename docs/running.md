@@ -99,9 +99,11 @@ session and its parallel subagents (Claude Code's `x-claude-code-session-id`, Op
 name the parent session), and each conversation keeps the slot its K/V is in. A request that continues none of the session's own slots
 takes an unowned one first (but see the rule for a much longer conversation above), then an empty idle slot before displacing one of its own conversations.
 A request without a session that takes an owned slot clears its previous session binding.
-If a parallel agent would replace a long conversation for only a short shared prefix, it can take a shorter
-slot from an older session first. That session must be entirely idle and have another slot left. Returning
-to its displaced conversation can require a restore or reread.
+If a parallel agent shares only a short prefix with a long conversation, it can take a shorter slot from an older session that is entirely idle and has another slot left.
+When all slots are idle and owned, a new session may take an older session's slot if its shared start covers less than half of both its prompt and the matching conversation. The older slot may hold up to the length of the shared start more tokens than the matching conversation.
+With `--max-running` above 1, agents cycling through more conversations than slots may have to read most of a displaced conversation again.
+If RAM permits, give displaced conversations a [RAM budget](configuration/index.md#conversation-cache) with `--conversation-cache-mib` (default 0, off).
+The server warns at startup when more than one conversation runs and the cache is off.
 
 ### Prompts beside decoding slots
 
@@ -269,6 +271,10 @@ pageable: the conversation parks identically, only slower to bring back, and the
 total beside the bytes it parked. The cost is explicit: reclaim goes to the model's page cache instead, so a cold prefill waits on the disk a little
 more. Use `--conversation-cache-page-lock off` to leave parked K/V pageable without disabling the RAM cache.
 
+A parked conversation destroyed to make room is logged with its size and what ran short: the tier's conversation count
+(`--conversation-cache-slots`, or the slots' own limit for an idle slot's), its byte budget (`--conversation-cache-mib`) or the host's free RAM. With no tier
+on, the one kept is logged when a newer one replaces it. Its next turn may read the whole prompt again. One handed to the disk tier prints no such line.
+
 ## Conversations on disk: `--conversation-cache-disk-mib`
 
 Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder when they leave
@@ -396,13 +402,15 @@ read again by the turn that would have resumed it. What the cache does not hold 
 next turn, and the checkpoints of the live conversation. Files of other settings in the same `--conversation-cache-dir` stay too.
 Servers of one model may share the folder: each resumes what the others stored there.
 `409` says the model is not loaded or asleep, or has no cache; `503` that the engine cannot be asked and `504` that it did not answer in
-time (it then clears when it reaches the command).
+time. A clear already sent still runs. A retry waits for the earlier reply before sending another clear. If that
+wait uses the timeout, the server returns `504` without sending the retry.
 
 ## Memory floors
 
 Basalt refuses settings that would leave the machine without memory, and never shrinks what you asked for:
 
 - `--vram-reserve-mib` below 256 is raised to 256 on Windows and WSL2 (128 on Linux), and the start log says so: less free VRAM makes the driver page GPU memory.
+- Free RAM is what the system can hand out: on Linux `MemAvailable`, plus what the ZFS cache (ARC) can evict at once.
 - `--ram-reserve-mib` (default 2048) is the RAM left free for the rest of the system. On Linux the full reserve applies
   to host RAM and shared ancestor cgroups. Only the process's own visible cgroup caps its reserve at 2048 MiB.
   The engine allocates its host buffers
@@ -426,7 +434,10 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - Experts on the SSD give one warning, the same for every model: `N experts on SSD (X GiB) · free X GiB RAM`. The console
   repeats it and the stats page adds an SSD tier and turns its Experts heading amber.
 - The disk tier keeps its floor a GiB above the reserve.
-- `--resident-budget-gib` is an upper limit. Qwen4-35B-A3B caps the page-locked copy at the room above the floor.
+- `--resident-budget-gib` is an upper limit, capped at the free RAM above the floor; when that cap leaves off-card experts on the SSD (or trims Qwen4's pinned prompt-lend arena), the start log warns with the requested budget and available room.
+- With an explicit `--resident-budget-gib`, the shared expert tier on Linux reads the experts it brings back from the file
+  through the OS file cache, which other programs can reclaim, when the RAM free at start above the reserve holds every
+  expert left on the SSD. Otherwise, and in an automatically sized tier, it reads them around the cache.
 - The automatic RAM copy leaves the adaptive swaps' free places room beside the experts, so they need no setting of
   their own. An explicit `--resident-budget-gib` within the places' own size of the RAM room gives back the coldest
   experts for them: an evicted expert with nowhere to go is not evicted at all, and the tier moves nothing.

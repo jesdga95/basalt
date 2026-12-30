@@ -9,10 +9,12 @@
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "bench_mma_peak.hpp"
 #include "conv_prompt_parity.hpp"
 #include "decode_bench.hpp"
+#include "gate_norm_parity.hpp"
 #include "kernel_test.hpp"
 #include "latent_parity.hpp"
 #include "residual_parity.hpp"
@@ -210,6 +212,59 @@ void test_gdp() {
         own.insert(own.end(), {(void*) d_sg, (void*) d_abin, (void*) d_go, (void*) d_go_ref});
         for (void* p : own) cudaFree(p);
     }
+    {   // a segment of one row leaves its history as gdp_conv_commit does; seg_of maps each row directly
+        const int row0[4] = {0, 1, 4, 5}, rows[4] = {1, 3, 1, 4};
+        GdpSeg sg_h[4], *d_sg = nullptr;
+        std::vector<uint8_t> seg_of_h(9, 0);
+        std::vector<float*> ref_h, ref_c, own = {dev(ab)};
+        bool same = true;
+        for (int k = 0; k < 4; ++k) {
+            for (int r = 0; r < rows[k]; ++r) seg_of_h[(size_t) (row0[k] + r)] = (uint8_t) k;
+            const size_t cn = (size_t) rows[k] * C;
+            float *in = zeros<float>(cn), *cv = zeros<float>(cn), *abk = zeros<float>((size_t) rows[k] * ABW), *rh = dev(st0);
+            float *rin = zeros<float>(cn), *rc = zeros<float>(cn), *hist = dev(st0);
+            float* rab = dev(std::vector<float>(ab.begin() + (size_t) row0[k] * ABW, ab.begin() + (size_t) (row0[k] + rows[k]) * ABW));
+            sg_h[k] = GdpSeg{hist, in, cv, abk, nullptr, nullptr, row0[k], rows[k]};
+            gdp_conv_prep(d_proj + (size_t) row0[k] * ld, ld, d_w, rh, rows[k], s, rc, rin, rab, ABW, d_al, d_dt, nullptr);
+            if (rows[k] == 1) gdp_conv_commit(rin, C, 0, rh, 1, 1, s, nullptr);
+            ref_h.push_back(rh);
+            ref_c.push_back(rc);
+            own.insert(own.end(), {in, cv, abk, rin, rc, rh, rab, hist});
+        }
+        uint8_t* d_seg_of = dev(seg_of_h);
+        cudaMalloc((void**) &d_sg, sizeof sg_h);
+        cudaMemcpy(d_sg, sg_h, sizeof sg_h, cudaMemcpyHostToDevice);
+        gdp_conv_prep_segs(d_proj, ld, d_w, 9, s, own[0], ABW, d_al, d_dt, d_sg, 4, GdpOff{}, nullptr, d_seg_of);
+        for (int k = 0; k < 4; ++k) {
+            same = same && host(sg_h[k].conv_state, st0.size()) == host(ref_h[(size_t) k], st0.size());
+            same = same && host(sg_h[k].rec_conv, (size_t) rows[k] * C) == host(ref_c[(size_t) k], (size_t) rows[k] * C);
+        }
+        expect(same, "gdp_conv_prep_segs: one-row history in place and direct seg_of");
+        cudaFree(d_seg_of);
+        cudaFree(d_sg);
+        for (void* p : own) cudaFree(p);
+    }
+    for (int W : {3072, 3075}) {   // batched row copies: aligned float4 path and odd-width scalar fallback
+        const int NR = W == 3072 ? 16 : 5;
+        auto src_h = rnd((size_t) NR * W, -1.f, 1.f, 91 + W);
+        float* d_src = dev(src_h);
+        std::vector<float*> bufs(NR), ptr_h(NR);
+        for (int r = 0; r < NR; ++r) bufs[(size_t) r] = zeros<float>(W);
+        for (int r = 0; r < NR; ++r) ptr_h[(size_t) r] = bufs[(size_t) ((r * 7 + 3) % NR)];
+        float** d_ptrs = nullptr;
+        cudaMalloc((void**) &d_ptrs, sizeof(float*) * NR);
+        cudaMemcpy(d_ptrs, ptr_h.data(), sizeof(float*) * NR, cudaMemcpyHostToDevice);
+        copy_rows_to_ptrs(d_src, d_ptrs, NR, W, nullptr);
+        bool same = true;
+        for (int r = 0; r < NR && same; ++r) {
+            const auto got = host(ptr_h[(size_t) r], (size_t) W);
+            same = std::equal(got.begin(), got.end(), src_h.begin() + (size_t) r * W);
+        }
+        expect(same, W == 3072 ? "copy_rows_to_ptrs" : "copy_rows_to_ptrs (scalar)");
+        cudaFree(d_ptrs);
+        for (float* p : bufs) cudaFree(p);
+        cudaFree(d_src);
+    }
     gdp_prep(d_conv, d_ab, ABW, d_al, d_dt, R, s, nullptr);
     gdp_scan(d_conv, d_ab, ABW, d_S, d_S, R, s, d_out, nullptr);
     const auto out = host(d_out, oref.size());
@@ -346,256 +401,7 @@ void test_gdp() {
         cudaFree(p);
 }
 
-// ---- 3. the sparse MQA ------------------------------------------------------------------------------------------------
-// The value of element i of part (0 key, 1 value) of a host copy of a cache row.
-double kv_host(const uint8_t* row, int part, int i, KvFmt f) {
-    float s;
-    std::memcpy(&s, row + 2 * kSdsaHeadDim + 4 * (part * 2 + (i >> 7)), 4);
-    const uint8_t c = row[part * 256 + i];
-    return (f == KvFmt::Fp8 ? e4m3(c) : (float) (int8_t) c) * (double) s;
-}
-
-void test_sdsa(KvFmt fmt) {
-    const char* tag = fmt == KvFmt::Fp8 ? "fp8" : "int8";
-    const int P = 300, heads = 16, D = kSdsaHeadDim, topk = 64, R = 6;
-    const int64_t ld = 2 * D + 32;
-    auto kv = rnd((size_t) P * ld, -3, 3, 41);
-    std::vector<int32_t> pos(P);
-    std::iota(pos.begin(), pos.end(), 0);
-    SdsaCache c;
-    c.fmt = fmt;
-    c.kv = zeros<uint8_t>((size_t) P * kv_row_bytes(fmt));
-    c.idx = zeros<uint8_t>((size_t) P * kIdxRowBytes);
-    float* d_kv = dev(kv);
-    int32_t* d_pos = dev(pos);
-    kv_store(d_kv, d_kv + D, ld, d_pos, P, c, nullptr);
-    const auto rows = host(c.kv, (size_t) P * kv_row_bytes(fmt));
-    double qerr = 0;
-    for (int p = 0; p < P; ++p)
-        for (int part = 0; part < 2; ++part)
-            for (int i = 0; i < D; ++i) {
-                const double ref = kv[(size_t) p * ld + part * D + i];
-                qerr = std::max(qerr, std::fabs(kv_host(rows.data() + (size_t) p * kv_row_bytes(fmt), part, i, fmt) - ref));
-            }
-    std::printf("kv_store %s: max |stored - value| %.4f\n", tag, qerr);
-    expect(qerr < (fmt == KvFmt::Fp8 ? 0.26 : 0.013), "kv_store rounding");
-
-    // rows at the last positions, a selection of every other key for the rows past top_k
-    std::vector<int32_t> qpos = {3, 63, 64, 150, 298, 299};
-    auto q = rnd((size_t) R * heads * D, -1, 1, 42);
-    std::vector<int32_t> sel((size_t) R * topk, 0);
-    for (int r = 0; r < R; ++r)
-        for (int j = 0; j < topk; ++j) sel[(size_t) r * topk + j] = std::min(j * 2, qpos[r]);
-    float* d_q = dev(q);
-    int32_t *d_qp = dev(qpos), *d_sel = dev(sel);
-    const float scale = 1.0f / 16.0f;
-    void* scr = zeros<uint8_t>(attn_scratch_bytes(R, heads, topk, P));
-    float* d_o = zeros<float>((size_t) R * heads * D);
-    sdsa_attend(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c, P, scr, d_o, nullptr);
-    const auto o = host(d_o, (size_t) R * heads * D);
-    std::vector<double> oref(o.size());
-    for (int r = 0; r < R; ++r) {
-        std::vector<int> keys;
-        if (qpos[r] + 1 > topk) keys.assign(sel.begin() + (size_t) r * topk, sel.begin() + (size_t) (r + 1) * topk);
-        else for (int k = 0; k <= qpos[r]; ++k) keys.push_back(k);
-        for (int h = 0; h < heads; ++h) {
-            std::vector<double> sc(keys.size());
-            double mx = -1e300;
-            for (size_t j = 0; j < keys.size(); ++j) {
-                const uint8_t* row = rows.data() + (size_t) keys[j] * kv_row_bytes(fmt);
-                double d = 0;
-                for (int i = 0; i < D; ++i) d += bf16_round(q[((size_t) r * heads + h) * D + i]) * kv_host(row, 0, i, fmt);
-                sc[j] = d * scale;
-                mx = std::max(mx, sc[j]);
-            }
-            double sum = 0;
-            for (double& v : sc) sum += (v = std::exp(v - mx));
-            for (int i = 0; i < D; ++i) {
-                double a = 0;
-                for (size_t j = 0; j < keys.size(); ++j)
-                    a += sc[j] * kv_host(rows.data() + (size_t) keys[j] * kv_row_bytes(fmt), 1, i, fmt);
-                oref[((size_t) r * heads + h) * D + i] = a / sum;
-            }
-        }
-    }
-    // the query rounds to BF16 and each probability x value scale to BF16: a few parts in a thousand of the values' scale
-    const double aerr = rel_err(o, oref, 1.0);
-    std::printf("sdsa_attend %s: max rel err %.2e\n", tag, aerr);
-    // each row alone: the same bits
-    bool same = true;
-    for (int r = 0; r < R; ++r) {
-        sdsa_attend(d_q + (size_t) r * heads * D, (int64_t) heads * D, d_qp + r, d_sel + (size_t) r * topk, 1, heads, topk,
-                    scale, c, P, scr, d_o, nullptr);
-        const auto one = host(d_o, (size_t) heads * D);
-        same = same && std::equal(one.begin(), one.end(), o.begin() + (size_t) r * heads * D);
-    }
-    expect(same, "sdsa_attend row alone is bitwise the window");
-    // a prompt chunk's rows: one block a row over all its keys, against the same reference and the chunked kernel
-    {
-        float* d_o2 = zeros<float>((size_t) R * heads * D);
-        sdsa_attend_rows(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c, d_o2, nullptr);
-        const auto o2 = host(d_o2, (size_t) R * heads * D);
-        const double rerr = rel_err(o2, oref, 1.0);
-        std::vector<double> ow(o.begin(), o.end());
-        const double werr = rel_err(o2, ow, 1.0);
-        std::printf("sdsa_attend_rows %s: max rel err %.2e, against the chunked kernel %.2e\n", tag, rerr, werr);
-        expect(rerr <= aerr * 1.05 + 1e-6 && werr < 1e-5, "sdsa_attend_rows");
-    }
-
-    // the indexer: keys and queries prepared, scores against FP64 over the stored codes, the top-k of those scores
-    if (fmt == KvFmt::Fp8) {
-        const int ih = 4, itop = 32;
-        auto kw = rnd((size_t) P * (kIdxDim + ih), -2, 2, 43), kn = rnd(kIdxDim, 0.5f, 1.5f, 44), kb = rnd(kIdxDim, -0.1f, 0.1f, 45);
-        auto iq = rnd((size_t) P * ih * kIdxDim, -2, 2, 46);
-        float *d_kw = dev(kw), *d_kn = dev(kn), *d_kb = dev(kb), *d_iq = dev(iq);
-        float *d_qf = zeros<float>((size_t) P * ih * kIdxDim), *d_qw = zeros<float>((size_t) P * ih);
-        idx_prepare(d_iq, d_kw, kIdxDim + ih, d_kn, d_kb, 1e-6f, d_pos, P, ih, 0.125f, c, d_qf, d_qw, nullptr);
-        const auto irow = host(c.idx, (size_t) P * kIdxRowBytes);
-        const auto qf = host(d_qf, (size_t) P * ih * kIdxDim), qw = host(d_qw, (size_t) P * ih);
-        const int64_t lds = P;
-        float* d_sc = zeros<float>((size_t) P * lds);
-        idx_scores(d_qf, d_qw, d_pos, P, ih, itop, c, P, d_sc, lds, nullptr);
-        const auto sc = host(d_sc, (size_t) P * lds);
-        std::vector<double> sref, sgot;
-        for (int r = itop; r < P; r += 17)
-            for (int k = 0; k <= r; ++k) {
-                const uint8_t* row = irow.data() + (size_t) k * kIdxRowBytes;
-                float ks;
-                std::memcpy(&ks, row + kIdxDim, 4);
-                double s = 0;
-                for (int h = 0; h < ih; ++h) {
-                    double d = 0;
-                    for (int i = 0; i < kIdxDim; ++i) d += (double) qf[((size_t) r * ih + h) * kIdxDim + i] * e4m3(row[i]);
-                    s += qw[(size_t) r * ih + h] * std::max(d, 0.0) * ks;
-                }
-                sref.push_back(s);
-                sgot.push_back(sc[(size_t) r * lds + k]);
-            }
-        expect(rel_err(std::vector<float>(sgot.begin(), sgot.end()), sref, 1e-1) < 1e-4, "idx_scores");
-        {   // a row alone: the same bits
-            float* d_one = zeros<float>((size_t) lds);
-            bool same_s = true;
-            for (int r = itop; r < P; r += 37) {
-                idx_scores(d_qf + (size_t) r * ih * kIdxDim, d_qw + (size_t) r * ih, d_pos + r, 1, ih, itop, c, P, d_one, lds, nullptr);
-                const auto one = host(d_one, (size_t) r + 1);
-                same_s = same_s && std::equal(one.begin(), one.end(), sc.begin() + (size_t) r * lds);
-            }
-            expect(same_s, "idx_scores row alone is bitwise the window");
-            cudaFree(d_one);
-        }
-        int32_t* d_isel = zeros<int32_t>((size_t) P * itop);
-        idx_topk(d_sc, lds, d_pos, P, itop, P, d_isel, nullptr, nullptr);
-        const auto isel = host(d_isel, (size_t) P * itop);
-        bool ok = true;
-        for (int r = itop; r < P; ++r) {   // the larger score first, the lower position on a tie, in position order
-            std::vector<int> k(r + 1);
-            std::iota(k.begin(), k.end(), 0);
-            std::stable_sort(k.begin(), k.end(), [&](int a, int b) { return sc[(size_t) r * lds + a] > sc[(size_t) r * lds + b]; });
-            k.resize(itop);
-            std::sort(k.begin(), k.end());
-            ok = ok && std::equal(k.begin(), k.end(), isel.begin() + (size_t) r * itop);
-        }
-        expect(ok, "idx_topk");
-        {   // the caches in one range, a position's cells side by side (SdsaCache::cs): the same bits as packed rows
-            const int64_t kvb = ((int64_t) kv_row_bytes(fmt) + 15) / 16 * 16, cs = kvb + ((int64_t) kIdxRowBytes + 15) / 16 * 16 + 48;
-            uint8_t* range = zeros<uint8_t>((size_t) P * cs);
-            SdsaCache c2;
-            c2.fmt = fmt, c2.kv = range, c2.idx = range + kvb, c2.cs = cs;
-            kv_store(d_kv, d_kv + D, ld, d_pos, P, c2, nullptr);
-            idx_prepare(d_iq, d_kw, kIdxDim + ih, d_kn, d_kb, 1e-6f, d_pos, P, ih, 0.125f, c2, d_qf, d_qw, nullptr);
-            float *d_o3 = zeros<float>((size_t) R * heads * D), *d_o4 = zeros<float>((size_t) R * heads * D);
-            float* d_sc2 = zeros<float>((size_t) P * lds);
-            sdsa_attend(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c2, P, scr, d_o3, nullptr);
-            sdsa_attend_rows(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c2, d_o4, nullptr);
-            idx_scores(d_qf, d_qw, d_pos, P, ih, itop, c2, P, d_sc2, lds, nullptr);
-            sdsa_attend(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c, P, scr, d_o, nullptr);   // packed again
-            const auto o3 = host(d_o3, (size_t) R * heads * D), o4 = host(d_o4, (size_t) R * heads * D), op = host(d_o, (size_t) R * heads * D);
-            float* d_o5 = zeros<float>((size_t) R * heads * D);
-            sdsa_attend_rows(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c, d_o5, nullptr);
-            const auto o5 = host(d_o5, (size_t) R * heads * D), sc2 = host(d_sc2, (size_t) P * lds);
-            // a launch's rows from a table of caches (as a batch's conversations): each row the same bits
-            const uint8_t* tab_h[64];
-            for (int r = 0; r < R; ++r) tab_h[r] = c2.kv;
-            const uint8_t** tab = nullptr;
-            cudaMalloc((void**) &tab, sizeof(void*) * (size_t) R);
-            cudaMemcpy(tab, tab_h, sizeof(void*) * (size_t) R, cudaMemcpyHostToDevice);
-            float* d_o6 = zeros<float>((size_t) R * heads * D);
-            SdsaCache none = c2;
-            none.kv = nullptr;
-            sdsa_attend(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, none, P, scr, d_o6, nullptr, tab);
-            const bool rows_same = host(d_o6, (size_t) R * heads * D) == o3;
-            std::printf("sdsa_attend with a row table: %s\n", rows_same ? "the same bits" : "DIFFER");
-            expect(rows_same, "sdsa_attend row table");
-            for (void* q : {(void*) tab, (void*) d_o6}) cudaFree(q);
-            const bool same = o3 == op && o4 == o5 && sc2 == sc;
-            std::printf("sdsa cells %lld bytes apart in one range: %s\n", (long long) cs, same ? "the same bits" : "DIFFER");
-            expect(same, "sdsa caches in one range");
-            for (void* q : {(void*) range, (void*) d_o3, (void*) d_o4, (void*) d_o5, (void*) d_sc2}) cudaFree(q);
-        }
-        // microbench: 2,048 rows at the end of 16,384 keys
-        const int64_t BK = 16384;
-        const int BR = 2048;
-        SdsaCache bc;
-        bc.kv = zeros<uint8_t>((size_t) BK * kv_row_bytes(KvFmt::Fp8));
-        bc.idx = zeros<uint8_t>((size_t) BK * kIdxRowBytes);
-        std::vector<int32_t> bp(BR);
-        for (int r = 0; r < BR; ++r) bp[r] = (int32_t) (BK - BR + r);
-        int32_t* d_bp = dev(bp);
-        float *b_qf = dev(rnd((size_t) BR * ih * kIdxDim, -1, 1, 47)), *b_qw = dev(rnd((size_t) BR * ih, 0, 1, 48));
-        float* b_sc = zeros<float>((size_t) BR * BK);
-        int32_t* b_sel = zeros<int32_t>((size_t) BR * 2048);
-        float *b_q = dev(rnd((size_t) BR * heads * D, -1, 1, 49)), *b_o = zeros<float>((size_t) BR * heads * D);
-        void* b_scr = zeros<uint8_t>(attn_scratch_bytes(BR, heads, 2048, BK));
-        std::printf("bench idx_scores 2048 rows x 16384 keys: %.0f us\n",
-                    time_us([&] { idx_scores(b_qf, b_qw, d_bp, BR, ih, 2048, bc, BK, b_sc, BK, nullptr); }, 3));
-        std::printf("bench idx_topk 2048 rows x 16384 keys: %.0f us\n",
-                    time_us([&] { idx_topk(b_sc, BK, d_bp, BR, 2048, BK, b_sel, nullptr, nullptr); }, 3));
-        std::printf("bench sdsa_attend 2048 rows x 2048 keys x 16 heads: %.0f us\n",
-                    time_us([&] { sdsa_attend(b_q, (int64_t) heads * D, d_bp, b_sel, BR, heads, 2048, scale, bc, BK, b_scr, b_o, nullptr); }, 3));
-        for (const int dk : {1024, 2048}) {   // a decode window's row: the last position, its dk chosen keys
-            std::printf("bench sdsa_attend 1 row x %d keys x 16 heads: %.1f us\n", dk,
-                        time_us([&] { sdsa_attend(b_q, (int64_t) heads * D, d_bp + BR - 1, b_sel, 1, heads, dk, scale, bc, BK, b_scr,
-                                                  b_o, nullptr); }, 200));
-        }
-        std::printf("bench sdsa_attend_rows 2048 rows x 2048 keys x 16 heads: %.0f us\n",
-                    time_us([&] { sdsa_attend_rows(b_q, (int64_t) heads * D, d_bp, b_sel, BR, heads, 2048, scale, bc, b_o, nullptr); }, 3));
-        {   // a decode window at a long context: its rows are the last positions of 131,072 keys
-            const int64_t LK = 131072;
-            const int jh = 4;
-            SdsaCache lc;
-            lc.kv = zeros<uint8_t>((size_t) LK * kv_row_bytes(KvFmt::Fp8));
-            lc.idx = zeros<uint8_t>((size_t) LK * kIdxRowBytes);
-            for (const int LR : {1, 6, 16}) {
-                std::vector<int32_t> lp(LR), ls((size_t) LR * 2048);
-                for (int r = 0; r < LR; ++r) lp[r] = (int32_t) (LK - LR + r);
-                for (int r = 0; r < LR; ++r)
-                    for (int j = 0; j < 2048; ++j) ls[(size_t) r * 2048 + j] = (int32_t) (j * (LK / 2048));
-                int32_t *d_lp = dev(lp), *d_ls = dev(ls);
-                float *l_qf = dev(rnd((size_t) LR * jh * kIdxDim, -1, 1, 51)), *l_qw = dev(rnd((size_t) LR * jh, 0, 1, 52));
-                float* l_sc = dev(rnd((size_t) LR * LK, -1, 1, 53));
-                int32_t* l_sel = zeros<int32_t>((size_t) LR * 2048);
-                float *l_q = dev(rnd((size_t) LR * heads * D, -1, 1, 54)), *l_o = zeros<float>((size_t) LR * heads * D);
-                void* l_scr = zeros<uint8_t>(attn_scratch_bytes(LR, heads, 2048, LK));
-                void* l_top = zeros<uint8_t>(idx_topk_scratch_bytes(LR, 2048, LK));
-                std::printf("bench decode %2d rows x 131072 keys: idx_scores %.0f us, idx_topk %.0f us, sdsa_attend %.0f us\n", LR,
-                            time_us([&] { idx_scores(l_qf, l_qw, d_lp, LR, jh, 2048, lc, LK, l_sc, LK, nullptr); }, 10),
-                            time_us([&] { idx_topk(l_sc, LK, d_lp, LR, 2048, LK, l_sel, l_top, nullptr); }, 10),
-                            time_us([&] { sdsa_attend(l_q, (int64_t) heads * D, d_lp, d_ls, LR, heads, 2048, scale, lc, LK, l_scr, l_o, nullptr); }, 10));
-                for (void* p : {(void*) d_lp, (void*) d_ls, (void*) l_qf, (void*) l_qw, (void*) l_sc, (void*) l_sel, (void*) l_q, (void*) l_o, l_scr, l_top})
-                    cudaFree(p);
-            }
-            cudaFree(lc.kv);
-            cudaFree(lc.idx);
-        }
-        for (void* p : {(void*) d_kw, (void*) d_kn, (void*) d_kb, (void*) d_iq, (void*) d_qf, (void*) d_qw, (void*) d_sc,
-                        (void*) d_isel, (void*) bc.kv, (void*) bc.idx, (void*) d_bp, (void*) b_qf, (void*) b_qw,
-                        (void*) b_sc, (void*) b_sel, (void*) b_q, (void*) b_o, b_scr})
-            cudaFree(p);
-    }
-    for (void* p : {(void*) c.kv, (void*) c.idx, (void*) d_kv, (void*) d_pos, (void*) d_q, (void*) d_qp, (void*) d_sel, scr,
-                    (void*) d_o})
-        cudaFree(p);
-}
+#include "kernels_parity_sdsa.inc"
 
 // The top-k of long rows over several blocks: the keys the reference takes, in position order, and the same keys as one block
 // a row (`wide` rows fill any card, so those take the whole-row kernel).
@@ -810,6 +616,43 @@ void test_head_screen() {
 }
 
 
+void run_batch_exact_bench() {
+    const int NR = 64, W = 3072;
+    const GdpShape gs{24, 3, 4};
+    const int H = gs.heads, C = gs.conv_cols(), ABW = gs.heads * (1 + gs.n);
+    float *src = zeros<float>((size_t) NR * W), *dst = zeros<float>((size_t) NR * W), **d_ptrs = nullptr;
+    std::vector<float*> ptrs(NR);
+    for (int r = 0; r < NR; ++r) ptrs[(size_t) r] = dst + (size_t) r * W;
+    cudaMalloc((void**) &d_ptrs, sizeof(float*) * NR);
+    cudaMemcpy(d_ptrs, ptrs.data(), sizeof(float*) * NR, cudaMemcpyHostToDevice);
+    const double cp_us = time_us([&] { copy_rows_to_ptrs(src, d_ptrs, NR, W, nullptr); }, 100);
+    std::printf("bench copy_rows_to_ptrs 64 x 3072: %.2f us (%.1f GB/s)\n", cp_us, 2.0 * NR * W * 4 / (cp_us * 1e3));
+    float *st = zeros<float>((size_t) NR * kStreams * W), *up = zeros<float>((size_t) NR * W), *wn = dev(std::vector<float>(W, 1.f));
+    float *lg = dev(std::vector<float>(kStreams, 0.f));
+    StreamRead rd[2] = {{lg, wn, dst, nullptr}, {lg, wn, src, nullptr}};
+    const double st_us = time_us([&] { stream_step(st, up, nullptr, lg, lg, 1.f, rd, 2, 1e-6f, NR, W, nullptr); }, 100);
+    const double st_bytes = (double) (NR * W * (2 * kStreams + 3) + 2 * W + 3 * kStreams) * 4;
+    std::printf("bench stream_step 64 rows (write + 2 reads): %.2f us (%.1f GB/s)\n", st_us, st_bytes / (st_us * 1e3));
+    float *pr = zeros<float>((size_t) NR * C), *cw = zeros<float>((size_t) 4 * C), *abi = zeros<float>((size_t) NR * ABW);
+    float *al = zeros<float>(H), *dt = zeros<float>(H), *hs = zeros<float>((size_t) NR * 3 * C), *rc = zeros<float>((size_t) NR * C), *ra = zeros<float>((size_t) NR * ABW);
+    std::vector<GdpSeg> sg_h(NR);
+    std::vector<uint8_t> so_h(NR);
+    for (int r = 0; r < NR; ++r) {
+        so_h[(size_t) r] = (uint8_t) r;
+        sg_h[(size_t) r] = GdpSeg{hs + (size_t) r * 3 * C, nullptr, rc + (size_t) r * C, ra + (size_t) r * ABW, nullptr, nullptr, r, 1};
+    }
+    GdpSeg* d_sg = nullptr;
+    cudaMalloc((void**) &d_sg, sizeof(GdpSeg) * NR);
+    cudaMemcpy(d_sg, sg_h.data(), sizeof(GdpSeg) * NR, cudaMemcpyHostToDevice);
+    uint8_t* d_so = dev(so_h);
+    const double gp_us = time_us([&] { gdp_conv_prep_segs(pr, C, cw, NR, gs, abi, ABW, al, dt, d_sg, NR, GdpOff{}, nullptr, d_so); }, 100);
+    const double gp_bytes = (double) (NR * (8 * C + 2 * ABW) + 4 * C) * 4;
+    std::printf("bench gdp_conv_prep_segs 64 x 1 segs (v4 + seg_of): %.2f us (%.1f GB/s)\n", gp_us, gp_bytes / (gp_us * 1e3));
+    for (void* p : {(void*) src, (void*) dst, (void*) d_ptrs, (void*) st, (void*) up, (void*) wn, (void*) lg,
+                    (void*) pr, (void*) cw, (void*) abi, (void*) al, (void*) dt, (void*) hs, (void*) rc, (void*) ra, (void*) d_sg, (void*) d_so})
+        cudaFree(p);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -826,6 +669,7 @@ int main(int argc, char** argv) {
         expect(test_latent_combine(), "latent_combine: weighted rows, normalization and offset");
         expect(test_moe_ring(), "moe_ring host visibility, masks and abort");
         test_gdp();
+        expect(test_gate_norm_projection(), "gate norm and output projection as programmatic dependents");
         expect(test_scan_bits(), "gdp_scan_prompt seeded state and output");
         test_gdp_commit();
         test_sdsa(KvFmt::Fp8);
@@ -834,6 +678,7 @@ int main(int argc, char** argv) {
         test_vision();
         test_head_screen();
         if (do_bench) {
+            run_batch_exact_bench();
             decode_bench_detail::run_decode_grouped_bench();
             mma_peak_detail::run_mma_peak_bench();
             prefill_bench_detail::run_prompt_prefill_bench();

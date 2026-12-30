@@ -43,7 +43,7 @@ if(BUILD_TESTING)
     tests/program/park_route_test.cpp
     tests/program/media_cache_test.cpp)
   target_include_directories(program_header_tests PRIVATE src include)
-  target_link_libraries(program_header_tests PRIVATE platform warnings)
+  target_link_libraries(program_header_tests PRIVATE serve_policy core_host platform warnings)
   basalt_cpu_test(NAME program_header_tests COMMAND program_header_tests)
   # header-only kernel bit/rule tests (CPU)
   add_executable(kernels_header_tests
@@ -55,9 +55,7 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME kernels_header_tests COMMAND kernels_header_tests)
 endif()
 
-add_library(kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/pool_groups.cpp
-            src/kernels/cpu/pool_native.cpp src/kernels/cpu/cpu_quota.cpp src/kernels/cpu/expert_layout.cpp
-            src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/q2_avx2_vnni.cpp)
+# the kernels of the expert tier on the CPU; the library is declared in long_compiles.cmake
 target_include_directories(kernels_cpu PUBLIC include)
 # only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
 # and the engine picks the kernels at run time (cpu_avx512_ok).
@@ -67,8 +65,54 @@ set_source_files_properties(src/kernels/cpu/expert.cpp
 set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 # the same Q2_0 rows with the AVX-VNNI instructions, called only behind cpu_avxvnni_ok()
 set_source_files_properties(src/kernels/cpu/q2_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
+if(NOT BASALT_ARM64)
+  include(CheckCXXSourceCompiles)
+  include(CMakePushCheckState)
+  cmake_push_check_state(RESET)
+  set(_gfni_flags ${_isa_avxvnni_flags})
+  if(NOT MSVC)
+    list(APPEND _gfni_flags -mgfni)
+  endif()
+  string(JOIN " " CMAKE_REQUIRED_FLAGS ${_gfni_flags})
+  check_cxx_source_compiles("#include <immintrin.h>
+    int main() {
+      __m256i x = _mm256_setzero_si256();
+      return _mm256_movemask_epi8(_mm256_gf2p8affine_epi64_epi8(x, x, 0));
+    }" BASALT_HAVE_Q2_GFNI)
+  cmake_pop_check_state()
+  if(BASALT_HAVE_Q2_GFNI)
+    target_sources(kernels_cpu PRIVATE src/kernels/cpu/q2_avx2_gfni.cpp)
+    set_source_files_properties(src/kernels/cpu/q2_avx2_gfni.cpp PROPERTIES COMPILE_OPTIONS "${_gfni_flags}")
+    set_property(SOURCE src/kernels/cpu/q2_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS BASALT_HAVE_Q2_GFNI=1)
+  endif()
+  cmake_push_check_state(RESET)
+  set(_ne_flags ${_isa_avxvnni_flags})
+  if(NOT MSVC)
+    list(APPEND _ne_flags -mavxneconvert)
+  endif()
+  string(JOIN " " CMAKE_REQUIRED_FLAGS ${_ne_flags})
+  check_cxx_source_compiles("#include <immintrin.h>
+    int main() {
+      unsigned short d = 0;
+      return _mm256_movemask_ps(_mm256_bcstnesh_ps(&d));
+    }" BASALT_HAVE_AVXNECONVERT)
+  cmake_pop_check_state()
+  if(BASALT_HAVE_AVXNECONVERT)
+    target_sources(kernels_cpu PRIVATE src/kernels/cpu/q2_avx2_ne.cpp)
+    set_source_files_properties(src/kernels/cpu/q2_avx2_ne.cpp PROPERTIES COMPILE_OPTIONS "${_ne_flags}")
+    set_property(SOURCE src/kernels/cpu/q2_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS BASALT_HAVE_AVXNECONVERT=1)
+    if(BASALT_HAVE_Q2_GFNI)
+      set(_gfni_ne_flags ${_gfni_flags})
+      if(NOT MSVC)
+        list(APPEND _gfni_ne_flags -mavxneconvert)
+      endif()
+      target_sources(kernels_cpu PRIVATE src/kernels/cpu/q2_avx2_gfni_ne.cpp)
+      set_source_files_properties(src/kernels/cpu/q2_avx2_gfni_ne.cpp PROPERTIES COMPILE_OPTIONS "${_gfni_ne_flags}")
+    endif()
+  endif()
+endif()
 find_package(Threads REQUIRED)
-target_link_libraries(kernels_cpu PUBLIC Threads::Threads platform)
+target_link_libraries(kernels_cpu PUBLIC Threads::Threads platform trace)
 
 # ---- ggml, extracted ----
 #
@@ -107,7 +151,9 @@ target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels
                                          src/kernels/cpu/mxfp4_avx512.cpp
                                          src/kernels/cpu/mxfp4_avx2.cpp src/kernels/cpu/mxfp4_avx2_vnni.cpp
                                          src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/iq_avx2_vnni.cpp
+                                         src/kernels/cpu/iq_avx2_bmi2.cpp
                                          src/kernels/cpu/iq1_avx2.cpp src/kernels/cpu/iq1_avx2_vnni.cpp
+                                         src/kernels/cpu/iq1_avx2_bmi2.cpp
                                          src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_avx2_vnni.cpp
                                          src/kernels/cpu/kq_avx2_vnni_int8.cpp
                                          src/kernels/cpu/kq_avx512.cpp
@@ -136,6 +182,9 @@ set_source_files_properties(src/kernels/cpu/mxfp4_avx512.cpp PROPERTIES COMPILE_
                             "${_isa_avx512_novbmi_flags}")
 set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 set_source_files_properties(src/kernels/cpu/iq1_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+# the same rows with BMI2 grid indices, called only behind cpu_bmi2_fast_ok()
+set_source_files_properties(src/kernels/cpu/iq_avx2_bmi2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_bmi2_flags}")
+set_source_files_properties(src/kernels/cpu/iq1_avx2_bmi2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_bmi2_flags}")
 # the same rows with the AVX-VNNI instructions and BMI2 (pdep for the grid indices), called only behind cpu_avxvnni_ok()
 set_source_files_properties(src/kernels/cpu/iq_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
 set_source_files_properties(src/kernels/cpu/iq1_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
@@ -162,7 +211,8 @@ target_link_libraries(kernels_cpu PUBLIC ggml_quants)
 if(BASALT_ARM64)
   basalt_arm64_kernels_cpu()   # the NEON kernels in place of the x86 ones (cmake/arm64.cmake)
   # deferred to the end of this file, when every target and test exists: the x86 kernels' own tests are not built
-  cmake_language(DEFER CALL basalt_arm64_disable avx_bench exl3_gpu_parity iq_avx2_test iq1_avx2_test iq_avx512_test nvfp4_cpu_rows_test kq_cpu_rows_test router_dot_parity)
+  cmake_language(DEFER CALL basalt_arm64_disable avx_bench exl3_gpu_parity iq_avx2_test iq_single_token_gu_test
+                 iq1_avx2_test iq_avx512_test nvfp4_cpu_rows_test kq_cpu_rows_test router_dot_parity)
 endif()
 if(BUILD_TESTING)
   # the router lookahead's dot on each rung this CPU has (AVX2, the older CPUs' AVX1) against a double reference
@@ -175,7 +225,7 @@ endif()
 set(_mmq_types q2_0 iq1_s iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs mxfp4 q8_0 q5_0 q5_1 q2_k q3_k q4_k q5_k q6_k nvfp4)
 # the Q2_0 pack's prompt experts on the engine's own int8 kernels (moe_fused.cu)
 set(_mmq_fast_srcs src/prefill/moe_mmq.cu
-            src/prefill/mmq/mmq_host.cu src/prefill/mmq/quantize.cu)
+            src/prefill/mmq/mmq_host.cu src/prefill/mmq/mmq_fixup.cu src/prefill/mmq/quantize.cu)
 # q8_0: the drafter's matrices
 foreach(_t IN LISTS _mmq_types)
   list(APPEND _mmq_fast_srcs src/prefill/mmq/instances/mmq_${_t}.cu)
@@ -231,7 +281,7 @@ endif()
 add_library(fp8_tma STATIC src/kernels/cuda/fp8_gemm.cu)
 set_target_properties(fp8_tma PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(fp8_tma PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(fp8_tma PUBLIC ${_gpu_runtime_target})
+target_link_libraries(fp8_tma PUBLIC $<LINK_ONLY:platform> ${_gpu_runtime_target})
 if(BUILD_TESTING)
   # the plain product at the hyper-connection down shape against a CPU product, the same bits at every call length;
   # --bench for us a call, --tiers for tile schedules through the same launcher
@@ -247,7 +297,7 @@ add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/
 set_target_properties(window_gemm PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(window_gemm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(window_gemm PUBLIC core ${_gpu_runtime_target})
-add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu src/prefill/fp4_dense.cu)
+add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu src/prefill/fp4_dense.cu src/prefill/fp4_dense_quant.cu)
 set_target_properties(prefill_fp4 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_fp4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_fp4 PUBLIC mmq ${_gpu_runtime_target})
@@ -296,6 +346,18 @@ if(BUILD_TESTING)
   target_link_libraries(q8_gemm_long_test PRIVATE prefill_q8 window_gemm kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME q8_gemm_long_test COMMAND q8_gemm_long_test)
   set_tests_properties(q8_gemm_long_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
+add_library(prefill_iq STATIC
+  src/prefill/moe_iq.cu src/prefill/moe_iq_q2k.cu src/prefill/moe_iq_iq1s.cu src/prefill/moe_iq_iq2xxs.cu
+  src/prefill/moe_iq_iq2xs.cu src/prefill/moe_iq_iq2s.cu src/prefill/moe_iq_iq3xxs.cu src/prefill/moe_iq_iq3s.cu)
+set_target_properties(prefill_iq PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(prefill_iq PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(prefill_iq PUBLIC core ${_gpu_runtime_target})
+if(BUILD_TESTING)
+  add_executable(moe_iq_test tests/kernels/moe_iq_test.cpp)
+  target_link_libraries(moe_iq_test PRIVATE prefill_iq mmq kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME moe_iq_test COMMAND moe_iq_test)
+  set_tests_properties(moe_iq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 if(BASALT_MODEL_QWEN4EXP)
   target_link_libraries(model_qwen4exp_prefill PUBLIC prefill_fp4)

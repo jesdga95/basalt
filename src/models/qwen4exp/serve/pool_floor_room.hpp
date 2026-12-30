@@ -27,6 +27,16 @@ inline int64_t cells_for_positions(int64_t positions, int64_t max_cells, int seg
 /// The cells a position's step takes beyond it when a request grows: a slot's smaller step, or the solo session's.
 inline int64_t kv_grow_cells(int batch) { return batch > 0 ? 4096 : 16384; }
 
+/// Cells a slot keeps on kv_trim(positions): a lone slot (batch <= 1, slot 0) retains its startup elastic floor
+/// when idle so back-to-back short requests do not unmap and immediately remap the base granule; multi-slot pools
+/// and extra slots release to 0 so sibling slots can reclaim the pages.
+inline int64_t trim_keep_cells(int batch, int slot, int64_t positions, int64_t kv_floor, int64_t needed,
+                               int64_t grow_cells) {
+    if (positions <= 0) return (batch <= 1 && slot == 0) ? kv_floor : 0;
+    if (batch <= 0) return positions + grow_cells;
+    return (batch == 1 && slot == 0) ? std::max(needed, kv_floor) : needed;
+}
+
 /// The cells a conversation of `positions` holds in the KV floor (--kv-pool): a slot's need under --max-running (`batch` > 0),
 /// else the solo session's positions and its next step (at least the elastic base `elastic`), at most `max_cells`. The start's
 /// floor (Engine::hold_pool_floor) and the plan (--gpu-plan) size a conversation from this one count.

@@ -2,7 +2,7 @@
 // restore_cells (positional full-attention caches) and running_state / running_restored (target SWA + conv rings and
 // the embedded DFlash 2 or DSpark drafter's context rings + window bounds).
 //
-// Saves a conversation both inside the 2048-cell window (at = 784) and past ring wraparound (at = 2304), clobbers the
+// Saves a conversation inside the window (784), at its boundary (2048) and after wraparound (2304), clobbers the
 // session with an unrelated shorter conversation from position 0, restores the parked conversation, and checks:
 //   1. re-saved running_state and save_cells match byte-for-byte, and mismatched KV vectors / corrupt heads are rejected;
 //   2. on DFlash 2 packs, draft_begin / draft_end immediately at the restored position (before any new tokens) yields
@@ -14,10 +14,14 @@
 // Needs an Inkling 2 pack (argument or BASALT_INKLING2_PACK) and a GPU; exits 77 without either.
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/kv_floor.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
 #include "models/inkling2/adapter.hpp"
+#include "models/inkling2/model.hpp"
 #include "../../common/session_copy.hpp"
+
+#include <cuda_runtime.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -167,7 +171,12 @@ void exercise_length(model::ModelSession& s, model::ModelSession& copy, int64_t 
 
     size_t head_bytes = 0;
     const std::vector<uint8_t> state = save_running(s, at, &head_bytes);
-    check(state.size() == s.running_bytes(), "running_state matches running_bytes()" + tag);
+    // running_bytes() is the size with the window rings full; before they fill, a checkpoint holds only the cells used
+    if (at >= 2048) check(state.size() == s.running_bytes(), "the running state of full rings is running_bytes() long" + tag);
+    else check(state.size() < s.running_bytes(), "the running state of part-filled rings is below running_bytes()" + tag);
+
+    std::string words;
+    check(s.disk_identity_extra(words) && words.starts_with("rings cut "), "the disk tier's words name the cut" + tag);
 
     std::vector<core::ConversationKv> kv;
     check(s.save_cells(kv, at).ok(), "save_cells succeeds" + tag);
@@ -259,6 +268,7 @@ void round_trip(const model::ModelAdapter& a, const std::string& pack, bool draf
     req.paths = {pack};
     req.max_context = 4096;
     req.sessions = 2;
+    req.kv_floor = core::kKvFloorFull;   // both sessions hold a conversation at once
     req.draft = draft;
     req.spec = draft ? 8 : 0;
     model::Started started;
@@ -274,19 +284,65 @@ void round_trip(const model::ModelAdapter& a, const std::string& pack, bool draf
     model::ModelSession& copy = *started.sessions[1];
     check(copy.prepare().ok(), "the second session prepares");
     exercise_length(*s, copy, started.model->desc().n_vocab, 777, draft);
+    if (!draft) exercise_length(*s, copy, started.model->desc().n_vocab, 2041, false);   // exactly at the sliding window
     if (draft) exercise_length(*s, copy, started.model->desc().n_vocab, 2297, true);   // past the sliding window
+}
+
+void check_spill_host() {
+    constexpr uint64_t kBytes = 128ull * 1024;
+    std::vector<uint8_t> src(kBytes), dst(kBytes, 0);
+    for (uint64_t i = 0; i < kBytes; ++i) src[i] = (uint8_t) ((i * 131 + 17) & 0xff);
+    uint8_t* dev = nullptr;
+    check(cudaMalloc((void**) &dev, kBytes) == cudaSuccess, "alloc GPU buffer for spill host round-trip");
+    if (!dev) return;
+    for (const int sim : {(int) cudaSuccess, (int) cudaErrorMemoryAllocation, (int) cudaErrorOperatingSystem}) {
+        uint8_t* host = nullptr;
+        bool pinned = false;
+        std::string err;
+        const bool ok = models::inkling2::alloc_spill_host(host, pinned, kBytes, err, sim);
+        check(ok && host != nullptr,
+              std::string("alloc_spill_host succeeds (sim=") + std::to_string(sim) + "): " + err);
+        if (ok && host != nullptr) {
+            if (sim != 0)
+                check(!pinned && ((uintptr_t) host % 4096) == 0,
+                      "pageable spill host fallback is unpinned and 4 KiB aligned");
+            std::memcpy(host, src.data(), kBytes);
+            check(cudaMemcpyAsync(dev, host, kBytes, cudaMemcpyHostToDevice, nullptr) == cudaSuccess &&
+                      cudaStreamSynchronize(nullptr) == cudaSuccess &&
+                      cudaMemcpy(dst.data(), dev, kBytes, cudaMemcpyDeviceToHost) == cudaSuccess && dst == src,
+                  std::string("spill host H2D transfer preserves bytes (sim=") + std::to_string(sim) + ")");
+            const int st = models::inkling2::free_spill_host(host, pinned);
+            check(st == (int) cudaSuccess && host == nullptr && !pinned, "free_spill_host releases and clears state");
+        }
+    }
+    for (const int sim : {(int) cudaErrorInvalidValue, (int) cudaErrorNoDevice}) {
+        uint8_t* host = nullptr;
+        bool pinned = false;
+        std::string err;
+        const bool ok = models::inkling2::alloc_spill_host(host, pinned, kBytes, err, sim);
+        check(!ok && host == nullptr && !pinned && !err.empty(),
+              std::string("alloc_spill_host preserves non-pin failure (sim=") + std::to_string(sim) + ")");
+    }
+    (void) cudaFree(dev);
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    int devices = 0;
+    if (argc > 1 && std::strcmp(argv[1], "--spill-host") == 0) {
+        if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
+        check_spill_host();
+        std::printf("%s\n", failures ? "FAILED" : "all ok");
+        return failures ? 1 : 0;
+    }
     const char* env = std::getenv("BASALT_INKLING2_PACK");
     const std::string pack = argc > 1 ? argv[1] : env ? env : "";
-    int devices = 0;
     if (pack.empty() || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("skip: no Inkling 2 pack (argument or BASALT_INKLING2_PACK) or no GPU\n");
         return 77;
     }
+    check_spill_host();
     core::ModelFile file;
     std::string err;
     if (!file.open(pack, err) || !file.load_meta(err) || !file.register_gguf_view(err)) {

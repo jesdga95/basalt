@@ -8,6 +8,7 @@
 #include <cctype>
 #include <filesystem>
 #include <iomanip>
+#include <sstream>
 
 namespace basalt::program::serve {
 
@@ -70,7 +71,7 @@ basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions, basa
     for (const int y : order) {
         if (!swap_out(y)) continue;
         r = pool_back(b, positions, b != 0);
-        if (r.status != basalt::model::Status::Refused) break;
+        if (r.status != basalt::model::Status::Refused || r.host_pressure) break;
     }
     return r;
 }
@@ -105,6 +106,7 @@ bool SessionRuntime::swap_in(int b) {
     }
     basalt::model::Result r = s.restore_cells(sl.swap, sl.p);
     basalt::core::RunningState rs;
+    if (r.ok()) r = s.running_restore_begin(sl.p);
     if (r.ok()) r = s.running_state(sl.p, false, rs);
     if (r.ok() && rs.bytes() != sl.swap_state.size()) r = {basalt::model::Status::Error, "the running state's size"};
     if (std::string e; r.ok() && !basalt::core::running_copy_in(rs, sl.swap_state.data(), e)) r = {basalt::model::Status::Error, e};
@@ -166,6 +168,7 @@ bool SessionRuntime::next_batch_window() {
         ~InWindow() { on = was; }
     } in_window{in_window_, in_window_};
     in_window_ = true;
+    burst_held = 0;
     std::vector<int> order;
     for (int b = 0; b < (int) bs.size(); ++b)
         if (bs[(size_t) b].active) order.push_back(b);
@@ -182,6 +185,7 @@ bool SessionRuntime::next_batch_window() {
     std::vector<uint8_t> was = std::move(pool_ready_);
     pool_ready_.assign(bs.size(), 1);
     int ready = 0, newest = -1, newest_swapped = -1;
+    bool landed = false;   // a pipelined job landed in this pass: its slots are not backed for a next window
     for (const int b : order) {
         if (pipeline_slot_inflight(b)) {   // already backed before stage 0 and currently running on card 1
             ++ready;
@@ -191,22 +195,24 @@ bool SessionRuntime::next_batch_window() {
         if (!sl.active) continue;
         if (sl.swapped) {
             pool_ready_[(size_t) b] = 0;
+            bs[(size_t) b].gap_armed = false;   // a KV wait is not a judged gap, also when this pass ends without a round
             newest_swapped = b;
             continue;
         }
         const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
         basalt::model::Result r = pool_back(b, want, true);
         // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
-        for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && it != order.rend() && *it != b; ++it) {
+        for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && !r.host_pressure && it != order.rend() && *it != b; ++it) {
             const BSlot& y = bs[(size_t) *it];
             if (!y.active || y.swapped) continue;
             // a job in flight on the split pipeline lands before a running slot gives its pages up: the job may hold that slot
             bool job_in_flight = false;
             for (int s = 0; s < (int) bs.size() && !job_in_flight; ++s) job_in_flight = pipeline_slot_inflight(s);
             if (!drain_split_pipeline()) return false;
+            landed = landed || job_in_flight;
             if (job_in_flight) {   // the landed job may have freed the room: ask again before a running slot is swapped out
                 r = pool_back(b, want, true);
-                if (r.status != basalt::model::Status::Refused) continue;
+                if (r.status != basalt::model::Status::Refused || r.host_pressure) continue;
             }
             if (!y.active || !swap_out(*it)) continue;   // the drain may have ended this slot
             r = pool_back(b, want, true);
@@ -226,6 +232,7 @@ bool SessionRuntime::next_batch_window() {
             continue;
         }
         pool_ready_[(size_t) b] = 0;
+        bs[(size_t) b].gap_armed = false;
         newest = b;
         if (!waited) basalt::log::info("basalt serve", "KV pool: slot %d waits at %lld positions for room (%s)", b, (long long) sl.p,
                                        r.message.c_str());
@@ -275,7 +282,7 @@ bool SessionRuntime::next_batch_window() {
         sched_note();
         return true;
     }
-    const bool ok = batch_round();
+    const bool ok = landed || batch_round();   // the next pass backs the landed slots before their next window
     sched_note();
     return ok;
 }
@@ -339,9 +346,12 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             basalt::model::ImageGrid grid;
             std::vector<double> times;
             const auto put = [&](const std::vector<float>& rows, int n) {
-                if (write_record(fo, rows, n, {0, 0})) return true;
-                fail = "short write to " + opath;
-                return false;
+                if (!write_record(fo, rows, n, {0, 0})) {
+                    fail = "short write to " + opath;
+                    return false;
+                }
+                basalt::core::progress_beat();
+                return true;
             };
             if (fo) {
                 const basalt::model::Result er = session().encode_video(vpath, vo.fps, vo.max_frames, put, groups, grid, times);
@@ -365,6 +375,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                 const int we = errno;                       // the code from the failed open, taken at the failing call
                 if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
                 for (int gi = 0; fail.empty() && gi < groups; ++gi) {
+                    basalt::core::progress_beat();
                     const std::vector<float> part(patches.begin() + (ptrdiff_t) (gi * per), patches.begin() + (ptrdiff_t) ((gi + 1) * per));
                     const basalt::model::Result er = session().encode_patches(part, v.canvas.w, v.canvas.h, rows);
                     if (!er.ok()) fail = er.message.empty() ? "video encoding failed" : er.message;
@@ -405,6 +416,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             return !bytes.empty();
         };
         const auto finish_image = [&](size_t i, basalt::model::ImageEncoding image, Clock::time_point start) {
+            basalt::core::progress_beat();   // pictures encoded together come back one by one
             // A serial image uses its original start. A concurrent image already carries its own encode time.
             const auto elapsed = [&] { return ms_since(start) + std::max(0, image.encoder_ms); };
             if (basalt::core::diagnostics().decode_timing)
@@ -433,6 +445,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                               (handle.empty() ? "" : " media=" + handle));
         };
         for (size_t i = 0; i + 1 < words.size() && fail.empty();) {
+            basalt::core::progress_beat();
             std::vector<uint8_t> first_bytes;
             if (!read_image(i, first_bytes)) { fail = "cannot read the image " + words[i]; break; }
             if (i + 3 < words.size() && session().batches_images()) {
@@ -452,6 +465,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                 if (files.size() > 1) {
                     auto start = Clock::now();
                     const basalt::model::Result er = session().encode_images(files, [&](size_t n, basalt::model::ImageEncoding&& image) {
+                        // Concurrent batch members carry their own encoder time, including preparation.
+                        if (image.encoder_ms >= 0) start = Clock::now();
                         finish_image(i + n * 2, std::move(image), start);
                         start = Clock::now();
                         return fail.empty();

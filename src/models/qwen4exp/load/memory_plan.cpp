@@ -32,6 +32,7 @@
 #include "late_bytes.hpp"
 #include "dense_i8.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "tensor_budget.hpp"
@@ -136,9 +137,10 @@ int64_t loan_cut(const Options& o, const core::ModelGeometry& g, int64_t want, i
     const serve::CacheTail tail{total, [&sg, n](int64_t pos) { return sg.start_below(pos, n); },
                                 [&sg, n, slots, slot, &blobs](int64_t keep) {
                                     const int64_t kept = sg.kept_after_shrink(keep, n);
+                                    const int64_t past = blobs.empty() ? 0 : (int64_t) core::ExpertCache::kReadPast;   // as slots_within
                                     return kept < 0
                                                ? slots
-                                               : std::min<int64_t>(slots, generate::slots_within_budget(blobs, kept, slot));
+                                               : std::min<int64_t>(slots, generate::slots_within_budget(blobs, kept - past, slot));
                                 }};
     return serve::lowest_cut(tail, floor);
 }
@@ -347,6 +349,7 @@ struct PlanPack {
     core::FileRange hc_fp8;
     uint64_t arena = 0, native = 0;
     DenseI8 i8;
+    DenseStq stq;
     engine_local::LayerSplit::DenseBytes split_dense;
     int64_t n_vocab = 0;
     core::NativeHead::Form head_form;
@@ -447,12 +450,22 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
         !core::NativeDense::plan_bytes(shards, true, 0, -1, k.native, err))
         return refuse(err);
     if (!k.i8.open(meta.get("dense_i8"), k.names, err)) return refuse(err);
-    if (split && !k.split_dense.read(pack, shards, g.n_layers, k.i8, nullptr))
+    if (!k.stq.open(meta.get("dense_stq"), k.names, err)) return refuse(err);
+    g.dense_stq = !k.stq.empty();
+    if (g.dense_stq) k.stq.prompt_bounds(0, g.n_layers, true, g.dense_stq_max_in, g.dense_stq_max_out, g.dense_stq_max_ff);
+    if (split && !k.split_dense.read(pack, shards, g.n_layers, k.i8, &k.stq, nullptr))
         return refuse("the dense weights by layer cannot be read from the pack");
     const core::Json* et = tensors ? tensors->get("token_embd.weight") : nullptr;
     const core::Json* es = et ? et->get("shape") : nullptr;
     if (!es || es->items.size() != 2) return refuse("token_embd.weight has no shape");
     k.n_vocab = (int64_t) es->items[1].u64();
+    // Startup checks an explicit vocabulary even when speculation is off.
+    if (!o.draft_vocab.empty()) {
+        std::string vocab_error = k.n_vocab > 0 ? "" : "the pack has no token_embd.weight to size the vocabulary";
+        if (vocab_error.empty() && !core::draft_list_read(o.draft_vocab, k.n_vocab, k.srcs.mtp_draft_vocab, vocab_error))
+            vocab_error = vocab_error.empty() ? "cannot be read" : vocab_error;
+        if (!vocab_error.empty()) return refuse("--draft-vocab " + o.draft_vocab + ": " + vocab_error);
+    }
     if (!core::NativeHead::plan_form({path}, k.mf, k.head_form, err)) return refuse(err);
     const uint64_t head = k.head_form.bytes();
     const int sessions = std::max(o.batch, 1);
@@ -474,6 +487,7 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
     else if (mtp_on)
         k.draft_bind = core::MtpDrafter::bind_bytes(core::MtpFiles::from(k.srcs), g.n_embd, o.plan_spec, k.head_form, k.n_vocab);
     if (o.gpus.mode == program::GpuMode::Tensor) {
+        if (!k.stq.empty()) return refuse("gpu-mode tensor does not support meta.dense_stq packs yet");
         const auto* head_i8 = meta.get("head_i8");
         if (k.i8.empty() || k.mf.range(k.i8.section()).empty() || !k.hc_fp8.bytes || !k.head_form.i8 ||
             !head_i8 || !head_i8->get("scales_offset") || k.mf.range("head_i8").empty() || k.n_vocab <= 0)
@@ -632,6 +646,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.weights += adapters.dense + (split ? 0 : adapters.experts);
     c.weights += core::cuda_malloc_bytes(k.arena) + core::cuda_malloc_bytes(k.native);
     c.weights += core::cuda_malloc_bytes(k.i8.bytes(0, g.n_layers, true));
+    c.weights += core::cuda_malloc_bytes(k.stq.bytes(0, g.n_layers, true));
     c.weights += k.hc_fp8.bytes > 0 ? core::cuda_malloc_bytes(k.hc_fp8.bytes)
                                     : core::Verifier::hc8_plan_bytes([&](const std::string& n) { return k.names.count(n) > 0; }, g);
     const uint64_t embd = tensor_bytes(tensors, "token_embd.weight");
@@ -712,6 +727,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     la.mtp = mtp_on;
     la.prompt_reads = r.prefill_chunk > 0;
     la.window_slots = slot_windows ? sessions : 0;
+    // the start's DMTP drafter (engine_run's pick) runs the MTP beside its block: no fold
+    const bool whole_stack = o.gpus.mode == program::GpuMode::One || o.gpus.mode == program::GpuMode::Peer;
+    const bool dmtp_on = !k.srcs.dmtp.empty() && o.gpus.mode != program::GpuMode::Split &&
+                         (o.drafter == "dmtp" || (o.drafter.empty() && whole_stack));
+    la.gdn_fold = core::Verifier::fold_rule(g, o.serve, o.batch, o.gpus.mode == program::GpuMode::One, slot_windows, mtp_on && !dmtp_on, o.vision, spec);
     la.checkpoint_layers = o.serve && o.prompt_cache > 0 ? g.n_layers : 0;
     la.draft_bind = k.draft_bind;
     la.peer_prompt = peer_prompt.main;

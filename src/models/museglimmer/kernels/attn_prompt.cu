@@ -12,6 +12,7 @@
 // base 2 (the hardware's ex2); a row's output is multiplied by sigmoid of its gate as it is stored.
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/throw.hpp"
 #include "kv_fp4.cuh"
 
 #include <cuda.h>
@@ -21,8 +22,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -185,8 +184,8 @@ struct PromptArgs {
     int key_begin, key_end;   // absolute keys in this stage, [begin, end)
 };
 
-constexpr int kConsumers = 7;   // a block's computing warps; one more stages (fp16) or fetches and converts (int8, E4M3, NVFP4)
-constexpr int kSelfWarps = 12;  // or, over fp16 tiles of 32 keys, all of a block's warps compute and the first lane stages
+constexpr int kConsumers = 7;   // a block's computing warps when a dedicated warp fetches and converts compressed KV
+constexpr int kSelfWarps = 12;  // over fp16 tiles (direct or staged), every warp computes and lane 0 of warp 0 stages
 
 // With few positions per block, one warp forms scores while a second advances
 // the running softmax and a third accumulates the values for preceding tiles.
@@ -203,7 +202,7 @@ struct Cfg {
     static constexpr bool kDirect = KF == (int) KvType::F16;
     // The four-stage fp16 tile leaves room for a score and weight slot per group and stage.
     static constexpr bool kPipe = kDirect && kKeys == 32 && kStages == 4;
-    static constexpr bool kSelf = kDirect && kKeys == 32 && !kPipe;
+    static constexpr bool kSelf = kDirect && !kPipe;
     static constexpr int kCons = kPipe ? 2 : kSelf ? kSelfWarps : kConsumers;
     static constexpr int kRoles = kPipe ? 3 : 1;
     static constexpr int kSlots = kPipe ? kCons * kStages : 0;
@@ -292,8 +291,8 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
     if constexpr (C::kSelf) {
         if (tid == 0)
             for (int i = 0; i < kStages && t0 + i <= t1; ++i) stage_tile(i);
-    } else if (wp == C::kCons && C::kDirect) {
-        if (lane != 0) return;   // the producer
+    } else if (wp == C::kCons && C::kPipe) {
+        if (lane != 0) return;   // the pipeline's producer
         for (int i = 0; t0 + i <= t1; ++i) stage_tile(i);
         return;
     }
@@ -606,12 +605,12 @@ EncodeFn encode_fn() {
 MapArg encode(CUtensorMapDataType type, int rank, const void* base, const cuuint64_t* dim, const cuuint64_t* stride,
               const cuuint32_t* box, CUtensorMapSwizzle swz) {
     const EncodeFn f = encode_fn();
-    if (f == nullptr) throw std::runtime_error("museglimmer attn_prompt: cuTensorMapEncodeTiled is unavailable");
+    if (f == nullptr) basalt::throw_runtime("museglimmer attn_prompt: cuTensorMapEncodeTiled is unavailable");
     const cuuint32_t es[3] = {1, 1, 1};
     CUtensorMap m;
     if (f(&m, type, (cuuint32_t) rank, const_cast<void*>(base), dim, stride, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE, swz,
           CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
-        throw std::runtime_error("museglimmer attn_prompt: a cache's tensor map failed");
+        basalt::throw_runtime("museglimmer attn_prompt: a cache's tensor map failed");
     MapArg d;
     std::memcpy(&d, &m, sizeof d);
     return d;
@@ -648,7 +647,7 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
     if (kv.cs == 0) kv.cs = cb;
     if (kv.vcs == 0) kv.vcs = cb;
     if (a.sh.window > 0 && kv.cap % kKeys != 0)
-        throw std::runtime_error("museglimmer attn_prompt: a ring of part tiles (ring_cells)");
+        basalt::throw_runtime("museglimmer attn_prompt: a ring of part tiles (ring_cells)");
     // the cells a key may sit in: to the chunk's end (cells after it are not written yet)
     const cuuint64_t cells = (cuuint64_t) std::min<int64_t>(kv.cap, a.pos0 + rows), nkv = (cuuint64_t) a.sh.n_kv;
     if constexpr (C::kDirect) {
@@ -762,14 +761,14 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     // an int8 cell's scales of every head in the 16 bytes a row stages
     if (p.sh.hd != HD || G < 1 || p.sh.n_head % p.sh.n_kv || G > kMaxGroup || (16 * kConsumers) % G || (16 * kSelfWarps) % G ||
         p.sh.n_kv * (HD / kKvGroup) * 2 > 16 || p.sh.n_kv * (HD / kKvGroup4) > 16)
-        throw std::invalid_argument("museglimmer attn_prompt: unsupported shape");
+        basalt::throw_invalid("museglimmer attn_prompt: unsupported shape");
     PromptArgs a{};
     a.q = p.q, a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.sh = p.sh, a.kv = p.kv, a.out = p.out;
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4;
     const bool expand_fp16 = rows >= 128 && p.pos0 + rows >= 4096;
     if (p.kv_type == KvType::F16) {
-        if (!try_launch_staged<F16, 48, 3>(p, a, rows, G, st)) launch<F16, 48, 3>(a, rows, G, st);
+        if (!try_launch_staged<F16, 48, 4>(p, a, rows, G, st)) launch<F16, 48, 4>(a, rows, G, st);
     } else if (p.kv_type == KvType::I8) {
         // A pair of positions needs one block per KV head, even for a final unpaired position.
         // The pipeline fits in a single wave only when both heads fit for every pair.
@@ -793,13 +792,13 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
         }
     } else {
         if (expand_fp16) {
-            if (!try_launch_staged<F8, 48, 3>(p, a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
+            if (!try_launch_staged<F8, 48, 4>(p, a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
         } else if (!p.host_vmm || !try_launch_raw_staged<F8, 48, 3, 2>(p, a, rows, G, st)) {
-            if (!p.host_vmm || !try_launch_staged<F8, 48, 3>(p, a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
+            if (!p.host_vmm || !try_launch_staged<F8, 48, 4>(p, a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
         }
     }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer attn_prompt: ") + cudaGetErrorString(e));
+        basalt::throw_runtime("museglimmer attn_prompt: %s", cudaGetErrorString(e));
 }
 
 }  // namespace basalt::models::museglimmer

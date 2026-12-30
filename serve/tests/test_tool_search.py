@@ -163,6 +163,12 @@ class RedeclareFoundTools(unittest.TestCase):
         self.assertEqual(names["goals.update_goal"], ("goals", "update_goal", "function"))
         self.assertEqual(names["tool_search"], (None, "tool_search", "tool_search"))
 
+    def test_search_history_only_advertises_functions(self):
+        found = [fn("read"), {"name": "list"}, {"type": "custom", "name": "label"}]
+        namespace = {"type": "namespace", "name": "files", "tools": found}
+        _, names, _ = request_tools({"tools": [TS_DECL], "input": [tso("s", [*found, namespace])]})
+        self.assertEqual(set(names), {"tool_search", "read", "list", "files.read", "files.list"})
+
     def test_flat_entry_stays_plain(self):
         tools, names, _ = request_tools({"tools": [TS_DECL], "input": [tso("ts2", [fn("update_up_next", "d")])]})
         self.assertIn("update_up_next", [t["name"] for t in tools])

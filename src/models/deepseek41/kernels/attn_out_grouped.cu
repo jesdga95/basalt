@@ -26,6 +26,7 @@
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
+#include "basalt/throw.hpp"
 #include "attn_out_grouped.hpp"
 
 #include <cuda_fp16.h>
@@ -33,7 +34,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -296,17 +296,17 @@ void launch(const void* wo_a, const void* xq, float* oa, int n_tokens, cudaStrea
 
 bool wo_a_grouped(int type, const void* wo_a, const void* xq, float* oa, int n_tokens, void* stream) {
     if (type == 46) {
-        if (n_tokens < 1) throw std::invalid_argument("wo_a_grouped: tokens");
+        if (n_tokens < 1) basalt::throw_invalid("wo_a_grouped: tokens");
         kernels::native_mxfp8_mmvq_grouped(wo_a, xq, oa, kAttnGroupIn, kAttnOutRank, kAttnGroups, n_tokens, stream);
         return true;
     }
     const auto s = static_cast<cudaStream_t>(stream);
     if (type != 14 && type != 13 && type != 8) return false;
-    if (n_tokens < 1 || n_tokens > 8) throw std::invalid_argument("wo_a_grouped: tokens");
+    if (n_tokens < 1 || n_tokens > 8) basalt::throw_invalid("wo_a_grouped: tokens");
     if (type == 14) launch<Q6Fmt>(wo_a, xq, oa, n_tokens, s);
     else if (type == 13) launch<Q5Fmt>(wo_a, xq, oa, n_tokens, s);
     else launch<Q8Fmt>(wo_a, xq, oa, n_tokens, s);
-    if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("wo_a_grouped: launch failed");
+    if (cudaGetLastError() != cudaSuccess) basalt::throw_runtime("wo_a_grouped: launch failed");
     return true;
 }
 

@@ -244,6 +244,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     if (!m_.experts()->begin_window(stream_, err, true)) return fail(err);
     try {
         const bk::PdlScope pdl(true, true);
+        m_.bump_batch_round_gen();
         draft_rows(rows, most, most_keys);
     } catch (const std::exception& e) {
         return fail(e.what());
@@ -310,7 +311,7 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
         return {};
     }
     std::string err;
-    if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
+    if (!prompt_end(err, /*defer_peer=*/true)) return {model::Status::Error, "mistral5: " + err};
     if (stale_ || !settle(pos, err) || mtp_next_ != pos - 1) n = 0;   // the next window reports what is wrong; no state for
     return {};                                                        // the row before the anchor
 }

@@ -21,3 +21,23 @@ tokens. They account for 2,400 assistant rows. The two runs produced identical t
 files across the suite, so the paired differences and their standard errors are zero for both KLD
 and top-1 agreement. One target outside the stored top 256 is excluded from both PPL ratios.
 Other prompt lengths and expert placements can still round differently.
+
+## Complete-block QSA selection
+
+QSA ranks up to 512 complete four-cell blocks and includes all visible cells of the
+unfinished block. The row stride accommodates up to 2,051 cells. The live selection can
+shrink at a block boundary.
+
+The [quality suite](quality-suite.md) compares the published NVFP4 pack with its BF16
+reference over 205,459 assistant rows in 417 conversations. Both builds use a 36,864-token
+context, NVFP4 KV, 10,240 resident expert slots and no drafting. Error bars are standard
+errors from 2,000 conversation bootstrap samples.
+
+| Selector | Mean KLD | Top-1 agreement | PPL ratio |
+| --- | ---: | ---: | ---: |
+| Stock | 0.07829250 ± 0.00406936 | 93.334437% ± 0.264279 pp | 1.05314311 ± 0.00289108 |
+| Complete-block selection | 0.07832735 ± 0.00406752 | 93.328596% ± 0.263969 pp | 1.05325915 ± 0.00289136 |
+
+All 410 short conversations produced byte-identical score files. Across all 417, the
+paired change was +0.00003485 ± 0.00005618 in mean KLD and
+-0.005841 ± 0.008464 percentage points in top-1 agreement.

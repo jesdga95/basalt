@@ -5,12 +5,11 @@
 #include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "basalt/throw.hpp"
 #include "kernels/cuda/expert_tile.cuh"
 
 #include <cuda_runtime.h>
 
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::inkling2 {
 namespace {
@@ -22,7 +21,7 @@ constexpr int kFf = 1152;   // the experts' width the kernels are built for
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("inkling2 %s: %s", what, cudaGetErrorString(e));
 }
 
 struct Finish {
@@ -183,7 +182,7 @@ void gate_up_one(const ExpertCall& e, cudaStream_t s) {
     const int tiles = xt::max_tiles(e.pairs, e.n_expert, C::TT);
     const dim3 grid((unsigned) (tiles * (2 * kFf / C::ROWS)));
     bk::launch_pdl(kern, grid, dim3(C::NT), (size_t) C::SMEM, s, plan_of(e), e.L, static_cast<const uint16_t*>(e.x),
-                   static_cast<uint16_t*>(e.h));
+                   static_cast<uint16_t*>(e.h), true);
 }
 
 template<int TY, class C>
@@ -193,14 +192,14 @@ void down_one(const ExpertCall& e, const Finish& f, bool fin, cudaStream_t s) {
     const int tiles = xt::max_tiles(e.pairs, e.n_expert, C::TT);
     const dim3 grid((unsigned) (tiles * (kWidth / C::ROWS)));
     bk::launch_pdl(kern, grid, dim3(C::NT), (size_t) C::SMEM, s, plan_of(e), e.L, static_cast<const uint16_t*>(e.h),
-                   const_cast<float*>(f.a.rows), f, fin);
+                   const_cast<float*>(f.a.rows), f, fin, true);
 }
 
 void check_call(const ExpertCall& e, const char* what) {
     const bk::NativeExpertLayout& L = e.L;
     const bool fmt = (L.gu_type == xt::kNvfp4 || L.gu_type == xt::kMxfp8) && L.d_type == L.gu_type && L.up_type == L.gu_type;
     if (!fmt || L.n_embd != kWidth || L.n_ff != kFf || e.n_expert > xt::kMaxGroups || e.pairs <= 0 || e.pairs > kMaxPairs)
-        throw std::runtime_error(std::string("inkling2 ") + what + ": the experts' formats or shape");
+        basalt::throw_runtime("inkling2 %s: the experts' formats or shape", what);
 }
 
 }  // namespace
@@ -241,7 +240,7 @@ Finish finish_of(const ExpertCall& e, const MoeFinish& mf, int rows) {
 }  // namespace
 
 void experts_finish(const ExpertCall& e, const MoeFinish& mf, int rows, void* stream) {
-    if (rows <= 0 || rows > kBatchRows || mf.k * rows != e.pairs) throw std::runtime_error("inkling2 experts_finish: rows");
+    if (rows <= 0 || rows > kBatchRows || mf.k * rows != e.pairs) basalt::throw_runtime("inkling2 experts_finish: rows");
     // two to a few rows: a block a row (the rows side by side); one row, or more: a block a segment's channels (each
     // row's sum formed once; a single row gains nothing from the row split)
     if (e.pairs < kSmallPairs && rows > 1) {
@@ -259,7 +258,7 @@ void experts_finish(const ExpertCall& e, const MoeFinish& mf, int rows, void* st
 namespace {
 void down_any(const ExpertCall& e, const MoeFinish& mf, int rows, bool fin, void* stream) {
     check_call(e, "experts_down");
-    if (rows <= 0 || rows > kBatchRows || mf.k * rows != e.pairs) throw std::runtime_error("inkling2 experts_down: rows");
+    if (rows <= 0 || rows > kBatchRows || mf.k * rows != e.pairs) basalt::throw_runtime("inkling2 experts_down: rows");
     cudaStream_t s = (cudaStream_t) stream;
     const Finish f = finish_of(e, mf, rows);
     const bool mx = e.L.gu_type == xt::kMxfp8;

@@ -12,10 +12,9 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import checkpoint as C  # noqa: E402
 import model_sections as S  # noqa: E402
-import qwen4moe_spec as Q  # noqa: E402
 from model_file import ModelFile  # noqa: E402
 from test_checkpoint import bf16, needs_regex, write_safetensors  # noqa: E402
-from test_checkpoint_qwen4moe import FIXTURE, PREFIX, bf16_round, build, tokenizer_files  # noqa: E402
+from qwen4moe_fixture import FIXTURE, PREFIX, build, tokenizer_files  # noqa: E402
 
 
 class DenseInt8Test(unittest.TestCase):

@@ -12,6 +12,7 @@
 #include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 #include "mx_mma.cuh"
 #include "native_mmvq_mx_cpasync.cuh"
 #include "native_mmvq_mx_epilogue.cuh"
@@ -20,8 +21,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::kernels {
 namespace {
@@ -56,6 +55,83 @@ __device__ __forceinline__ uint32_t ld_mx_u32(const void* p) {
         return v;
     } else {
         return __ldg(reinterpret_cast<const uint32_t*>(p));
+    }
+}
+
+/// The main loop of the packed-activation product (TY 46). A step's weights and its activations are all requested before the
+/// first of its MMAs waits for any of them, so a warp has a whole step of loads in flight, where one request at a time per column
+/// tile left it idle for a memory latency between tiles. The MMAs and the order of every fp32 chain are the plain loop's (step m
+/// adds to chain m mod kChains), so every output is bitwise the same.
+template <int CT, int WPB, int RPB>
+__device__ __forceinline__ void mx_pk_loop(const uint8_t* __restrict__ wra, const uint8_t* __restrict__ wrb,
+                                           const uint32_t* __restrict__ x_base, int ncols, int col0, int nb, int wp, int t, int g,
+                                           float (&acc)[CT][32 / WPB][RPB == 16 ? 4 : 2]) {
+    constexpr int kChains = 32 / WPB;
+    constexpr float kZero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int ntile = (ncols + 7) >> 3;
+    const int nct = min(CT, (ncols - col0 + 7) >> 3);   // block-uniform: the column tiles the call has here
+    const int steps = wp < nb ? (nb - wp + WPB - 1) / WPB : 0;   // this warp's blocks u = wp + WPB m < nb
+    for (int m0 = 0; m0 < steps; m0 += kChains) {
+#pragma unroll
+        for (int i = 0; i < kChains; ++i) {   // chain i of this group of steps
+            const int m = m0 + i;
+            if (m >= steps) break;   // warp-uniform
+            const int u = wp + WPB * m;
+            const uint8_t* ba = wra + (u >> 2) * kMxBlock;
+            const uint8_t* qa = ba + 4 + 32 * (u & 3) + 4 * t;
+            const uint32_t wa0 = ld_mx_u32<WPB>(qa);
+            const uint32_t wa1 = ld_mx_u32<WPB>(qa + 16);
+            const uint32_t ha = __ldg(ba + (u & 3));
+            uint32_t wb0 = 0u, wb1 = 0u, hb = 0u;
+            if constexpr (RPB == 16) {
+                const uint8_t* bb = wrb + (u >> 2) * kMxBlock;
+                const uint8_t* qb = bb + 4 + 32 * (u & 3) + 4 * t;
+                wb0 = ld_mx_u32<WPB>(qb);
+                wb1 = ld_mx_u32<WPB>(qb + 16);
+                hb = __ldg(bb + (u & 3));
+            }
+            uint2 q[CT];
+            float2 d[CT];
+#pragma unroll
+            for (int ct = 0; ct < CT; ++ct) {
+                if (ct >= nct) break;
+                const uint32_t* rec = x_base + ((int64_t) u * ntile + (col0 >> 3) + ct) * 72;
+                q[ct] = __ldg(reinterpret_cast<const uint2*>(rec + (g * 4 + t) * 2));
+                d[ct] = __ldg(reinterpret_cast<const float2*>(rec + 64 + 2 * t));
+            }
+            uint32_t a0[4], a1[4];
+            a0[0] = mxmma::e4m3x2_half2(wa0);
+            a0[2] = mxmma::e4m3x2_half2(wa0 >> 16);
+            a1[0] = mxmma::e4m3x2_half2(wa1);
+            a1[2] = mxmma::e4m3x2_half2(wa1 >> 16);
+            const float dwa = mxmma::ue8m0_f32(ha);
+            float dwb = 1.0f;
+            if constexpr (RPB == 16) {
+                a0[1] = mxmma::e4m3x2_half2(wb0);
+                a0[3] = mxmma::e4m3x2_half2(wb0 >> 16);
+                a1[1] = mxmma::e4m3x2_half2(wb1);
+                a1[3] = mxmma::e4m3x2_half2(wb1 >> 16);
+                dwb = mxmma::ue8m0_f32(hb);
+            } else {
+                a0[1] = 0u, a0[3] = 0u, a1[1] = 0u, a1[3] = 0u;
+            }
+#pragma unroll
+            for (int ct = 0; ct < CT; ++ct) {
+                if (ct >= nct) break;
+                uint32_t b00, b01, b10, b11;
+                mxmma::s8x4_half2(q[ct].x, b00, b01);
+                mxmma::s8x4_half2(q[ct].y, b10, b11);
+                float c[4];
+                mxmma::mma_f16_k16(c, a0, b00, b01, kZero);
+                mxmma::mma_f16_k16(c, a1, b10, b11, c);
+                acc[ct][i][0] = __fmaf_rn(__fmul_rn(d[ct].x, dwa), c[0], acc[ct][i][0]);
+                acc[ct][i][1] = __fmaf_rn(__fmul_rn(d[ct].y, dwa), c[1], acc[ct][i][1]);
+                if constexpr (RPB == 16) {
+                    acc[ct][i][2] = __fmaf_rn(__fmul_rn(d[ct].x, dwb), c[2], acc[ct][i][2]);
+                    acc[ct][i][3] = __fmaf_rn(__fmul_rn(d[ct].y, dwb), c[3], acc[ct][i][3]);
+                }
+            }
+        }
     }
 }
 #endif
@@ -144,6 +220,9 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
     float acc[CT][kChains][kQ] = {};
     constexpr float kZero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const int src0 = (g << 2) | (t >> 1), src1 = src0 | 2;
+    if constexpr (TY == 46 && PK) {
+        mx_pk_loop<CT, WPB, RPB>(wra, wrb, x_base, ncols, col0, nb, wp, t, g, acc);
+    } else {
     if constexpr (kStage > 0) {
 #pragma unroll
         for (int m = 0; m < kStage; ++m) {
@@ -312,6 +391,7 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
                 }
             }
         }
+    }
     }
 #pragma unroll
     for (int ct = 0; ct < CT; ++ct) {
@@ -497,15 +577,15 @@ __global__ void __launch_bounds__(512) mx_mmvq_rows_kernel(const uint8_t* __rest
 template <int TY>
 void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ld_y, int ncols, void* stream) {
     if (n_in <= 0 || n_in % (TY == 46 ? 128 : 32) != 0)
-        throw std::invalid_argument(TY == 46 ? "native MXFP8 MMVQ requires n_in a positive multiple of 128"
+        basalt::throw_invalid("%s", TY == 46 ? "native MXFP8 MMVQ requires n_in a positive multiple of 128"
                                              : "native BF16 MMVQ requires n_in a positive multiple of 32");
     if (n_out <= 0 || n_out % kRowsPerBlock != 0)
-        throw std::invalid_argument("native MXFP8 / BF16 MMVQ requires n_out a multiple of 16");
-    if (ld_y < n_out) throw std::invalid_argument("native MXFP8 / BF16 MMVQ requires ld_y >= n_out");
-    if (ncols <= 0) throw std::invalid_argument("native MMVQ requires ncols > 0");
+        basalt::throw_invalid("native MXFP8 / BF16 MMVQ requires n_out a multiple of 16");
+    if (ld_y < n_out) basalt::throw_invalid("native MXFP8 / BF16 MMVQ requires ld_y >= n_out");
+    if (ncols <= 0) basalt::throw_invalid("native MMVQ requires ncols > 0");
     if (!weights || !x_q8_1 || !y || (reinterpret_cast<uintptr_t>(weights) & 7) != 0 ||
         (reinterpret_cast<uintptr_t>(x_q8_1) & 3) != 0 || (reinterpret_cast<uintptr_t>(y) & 3) != 0)
-        throw std::invalid_argument("native MXFP8 / BF16 MMVQ: null or misaligned pointer");
+        basalt::throw_invalid("native MXFP8 / BF16 MMVQ: null or misaligned pointer");
     const int ct = ncols <= 8 ? 1 : ncols <= 16 ? 2 : 4;
     const int row_blocks = n_out / kRowsPerBlock;
     const int y_tiles = (ncols + 8 * ct - 1) / (8 * ct);
@@ -529,7 +609,7 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
                            ncols);
             const cudaError_t e = cudaGetLastError();
             if (e != cudaSuccess)
-                throw std::runtime_error(std::string("native MXFP8 cp.async MMVQ launch: ") + cudaGetErrorString(e));
+                basalt::throw_runtime("native MXFP8 cp.async MMVQ launch: %s", cudaGetErrorString(e));
             return;
         }
         const int sms = dev.sms;
@@ -594,21 +674,21 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
         }
     }
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("native MXFP8 / BF16 MMVQ launch: ") + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("native MXFP8 / BF16 MMVQ launch: %s", cudaGetErrorString(e));
 }
 
 template <int TY>
 void launch_pair(const void* weights0, const void* weights1, const void* x_q8_1, float* y0, float* y1, int n_in,
                  int n_out, int ncols, void* stream) {
     if (n_in <= 0 || n_in % 128 != 0)
-        throw std::invalid_argument("native MXFP8 paired MMVQ requires n_in a positive multiple of 128");
+        basalt::throw_invalid("native MXFP8 paired MMVQ requires n_in a positive multiple of 128");
     if (n_out <= 0 || n_out % kRowsPerBlock != 0)
-        throw std::invalid_argument("native MXFP8 paired MMVQ requires n_out a multiple of 16");
-    if (ncols <= 0) throw std::invalid_argument("native MXFP8 paired MMVQ requires ncols > 0");
+        basalt::throw_invalid("native MXFP8 paired MMVQ requires n_out a multiple of 16");
+    if (ncols <= 0) basalt::throw_invalid("native MXFP8 paired MMVQ requires ncols > 0");
     if (!weights0 || !weights1 || !x_q8_1 || !y0 || !y1 || (reinterpret_cast<uintptr_t>(weights0) & 7) != 0 ||
         (reinterpret_cast<uintptr_t>(weights1) & 7) != 0 || (reinterpret_cast<uintptr_t>(x_q8_1) & 3) != 0 ||
         (reinterpret_cast<uintptr_t>(y0) & 3) != 0 || (reinterpret_cast<uintptr_t>(y1) & 3) != 0)
-        throw std::invalid_argument("native MXFP8 paired MMVQ: null or misaligned pointer");
+        basalt::throw_invalid("native MXFP8 paired MMVQ: null or misaligned pointer");
     const int ct = ncols <= 8 ? 1 : ncols <= 16 ? 2 : 4;
     const int row_blocks = n_out / kRowsPerBlock;
     const int y_tiles = (ncols + 8 * ct - 1) / (8 * ct);
@@ -641,22 +721,22 @@ void launch_pair(const void* weights0, const void* weights1, const void* x_q8_1,
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess)
-        throw std::runtime_error(std::string("native MXFP8 paired MMVQ launch: ") + cudaGetErrorString(e));
+        basalt::throw_runtime("native MXFP8 paired MMVQ launch: %s", cudaGetErrorString(e));
 }
 
 template <int TY>
 void launch_grouped(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int n_groups, int ncols,
                     void* stream) {
     if (n_in <= 0 || n_in % (TY == 46 ? 128 : 32) != 0)
-        throw std::invalid_argument("native MXFP8 grouped MMVQ requires n_in a positive multiple of 128");
+        basalt::throw_invalid("native MXFP8 grouped MMVQ requires n_in a positive multiple of 128");
     if (n_out <= 0 || n_out % kRowsPerBlock != 0)
-        throw std::invalid_argument("native MXFP8 grouped MMVQ requires n_out a multiple of 16");
+        basalt::throw_invalid("native MXFP8 grouped MMVQ requires n_out a multiple of 16");
     if (n_groups <= 0 || n_groups > 65535)
-        throw std::invalid_argument("native MXFP8 grouped MMVQ requires n_groups in 1..65535");
-    if (ncols <= 0) throw std::invalid_argument("native MXFP8 grouped MMVQ requires ncols > 0");
+        basalt::throw_invalid("native MXFP8 grouped MMVQ requires n_groups in 1..65535");
+    if (ncols <= 0) basalt::throw_invalid("native MXFP8 grouped MMVQ requires ncols > 0");
     if (!weights || !x_q8_1 || !y || (reinterpret_cast<uintptr_t>(weights) & 7) != 0 ||
         (reinterpret_cast<uintptr_t>(x_q8_1) & 3) != 0 || (reinterpret_cast<uintptr_t>(y) & 3) != 0)
-        throw std::invalid_argument("native MXFP8 grouped MMVQ: null or misaligned pointer");
+        basalt::throw_invalid("native MXFP8 grouped MMVQ: null or misaligned pointer");
     const int ct = ncols <= 8 ? 1 : ncols <= 16 ? 2 : 4;
     const dim3 grid((unsigned) (n_out / kRowsPerBlock), (unsigned) n_groups,
                     (unsigned) ((ncols + 8 * ct - 1) / (8 * ct)));
@@ -668,7 +748,7 @@ void launch_grouped(const void* weights, const void* x_q8_1, float* y, int n_in,
     else if (ct == 2) launch_pdl(mx_mmvq_grouped_kernel<TY, 2>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
     else launch_pdl(mx_mmvq_grouped_kernel<TY, 4>, grid, threads, 0, s, w, x, y, n_in, n_out, n_groups, ncols);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("native MXFP8 grouped MMVQ launch: ") + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("native MXFP8 grouped MMVQ launch: %s", cudaGetErrorString(e));
 }
 
 // Activations repacked for the packed MMVQ: one record of 72 words for each (32-value block u, 8-column tile) at record
@@ -696,8 +776,8 @@ __global__ void __launch_bounds__(64) mx_pack_act_kernel(const uint32_t* __restr
 }
 
 void check_packed(int n_in, int ncols) {
-    if (n_in <= 0 || n_in % 128 != 0) throw std::invalid_argument("native MXFP8 packed MMVQ requires n_in a positive multiple of 128");
-    if (ncols <= 0) throw std::invalid_argument("native MXFP8 packed MMVQ requires ncols > 0");
+    if (n_in <= 0 || n_in % 128 != 0) basalt::throw_invalid("native MXFP8 packed MMVQ requires n_in a positive multiple of 128");
+    if (ncols <= 0) basalt::throw_invalid("native MXFP8 packed MMVQ requires ncols > 0");
 }
 
 #include "native_mmvq_mx_ext.cuh"
@@ -712,26 +792,26 @@ size_t native_mxfp8_packed_bytes(int n_in, int ncols) {
 void native_mxfp8_pack_act(const void* x_q8_1, void* packed, int n_in, int ncols, void* stream) {
     check_packed(n_in, ncols);
     if (!x_q8_1 || !packed || (reinterpret_cast<uintptr_t>(x_q8_1) & 3) != 0 || (reinterpret_cast<uintptr_t>(packed) & 15) != 0)
-        throw std::invalid_argument("native MXFP8 pack: null or misaligned pointer");
+        basalt::throw_invalid("native MXFP8 pack: null or misaligned pointer");
     const int nb = n_in / 32, ntiles = (ncols + 7) / 8;
     mx_pack_act_kernel<<<nb * ntiles, 64, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const uint32_t*>(x_q8_1), static_cast<uint32_t*>(packed), ncols, ntiles, (int64_t) nb * 9);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("native MXFP8 pack launch: ") + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("native MXFP8 pack launch: %s", cudaGetErrorString(e));
 }
 
 void native_mxfp8_mmvq_packed(const void* weights, const void* packed, float* y, int n_in, int n_out, int ncols, void* stream) {
     check_packed(n_in, ncols);
     if (n_out <= 0 || n_out % kRowsPerBlock != 0)
-        throw std::invalid_argument("native MXFP8 packed MMVQ requires n_out a multiple of 16");
+        basalt::throw_invalid("native MXFP8 packed MMVQ requires n_out a multiple of 16");
     if (!weights || !packed || !y || (reinterpret_cast<uintptr_t>(weights) & 7) != 0 ||
         (reinterpret_cast<uintptr_t>(packed) & 15) != 0 || (reinterpret_cast<uintptr_t>(y) & 3) != 0)
-        throw std::invalid_argument("native MXFP8 packed MMVQ: null or misaligned pointer");
+        basalt::throw_invalid("native MXFP8 packed MMVQ: null or misaligned pointer");
     const dim3 grid((unsigned) (n_out / kRowsPerBlock), (unsigned) ((ncols + 31) / 32));
-    launch_pdl(mx_mmvq_kernel<46, 4, 8, false, 16, 0, false, true>, grid, dim3(256), 0, static_cast<cudaStream_t>(stream),
+    launch_pdl(mx_mmvq_kernel<46, 4, 16, false, 16, 0, false, true>, grid, dim3(512), 0, static_cast<cudaStream_t>(stream),
                static_cast<const uint8_t*>(weights), static_cast<const uint32_t*>(packed), y, n_in, n_out, n_out, ncols);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("native MXFP8 packed MMVQ launch: ") + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("native MXFP8 packed MMVQ launch: %s", cudaGetErrorString(e));
 }
 
 bool native_mxfp8_pairs(uint8_t* weights, int n_in, void* scratch, size_t bytes, bool& packed) {
@@ -755,7 +835,7 @@ bool native_mxfp8_pairs(uint8_t* weights, int n_in, void* scratch, size_t bytes,
 
 void native_mxfp8_paired_mmvq(const uint8_t* w, const void* xq, float* y, int n_in, int ncols, void* stream) {
     if ((n_in != 2048 && n_in != 4096 && n_in != 6144 && n_in != 12288) || ncols < 1 || ncols > 32)
-        throw std::invalid_argument("invalid paired MXFP8 window");
+        basalt::throw_invalid("invalid paired MXFP8 window");
     const auto* x = static_cast<const uint32_t*>(xq);
     const auto s = static_cast<cudaStream_t>(stream);
     if (ncols <= 4) {
@@ -771,7 +851,7 @@ void native_mxfp8_paired_mmvq(const uint8_t* w, const void* xq, float* y, int n_
         launch_pdl(mx_mmvq_kernel<46, 4, 8, false, 16, 0, true>, dim3(192), dim3(256), 0, s, w, x, y, n_in, 3072, 3072, ncols);
     }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("paired MXFP8 MMVQ launch: ") + cudaGetErrorString(e));
+        basalt::throw_runtime("paired MXFP8 MMVQ launch: %s", cudaGetErrorString(e));
 }
 
 bool native_mxfp8_full32(const uint8_t* w, const void* xq, float* y, int K, int rows, bool paired,
@@ -804,7 +884,7 @@ bool native_mxfp8_full32(const uint8_t* w, const void* xq, float* y, int K, int 
         return false;
     }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("MXFP8 full32 launch: ") + cudaGetErrorString(e));
+        basalt::throw_runtime("MXFP8 full32 launch: %s", cudaGetErrorString(e));
     return true;
 }
 
@@ -830,7 +910,7 @@ void native_mxfp8_mmvq_grouped(const void* weights, const void* x_q8_1, float* y
 void native_mxfp8_mmvq_rows(const void* weights, const void* x_q8_1, int n_in, const int* list, const int* count, int cap,
                             int ncols, float* y, void* stream) {
     if (n_in <= 0 || n_in % 128 != 0 || cap <= 0 || cap % 16 != 0 || ncols <= 0)
-        throw std::invalid_argument("native_mxfp8_mmvq_rows: n_in a multiple of 128, cap a multiple of 16");
+        basalt::throw_invalid("native_mxfp8_mmvq_rows: n_in a multiple of 128, cap a multiple of 16");
     launch_pdl(mx_mmvq_rows_kernel, dim3((unsigned) (cap / 16), (unsigned) ncols), dim3(512), 0, (cudaStream_t) stream,
                (const uint8_t*) weights, (const uint32_t*) x_q8_1, n_in, list, count, cap, y);
 }
@@ -838,11 +918,11 @@ void native_mxfp8_mmvq_rows(const void* weights, const void* x_q8_1, int n_in, c
 void native_mxfp8_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void* q_out, int n_in, int n_out, int ncols,
                                   float cap, void* stream) {
     if (n_in <= 0 || n_in % 128 != 0 || n_out <= 0 || n_out % 32 != 0 || ncols < 1 || ncols > kMxEpiMaxCols)
-        throw std::invalid_argument("native_mxfp8_mmvq_relu2_q8_1: n_in a multiple of 128, n_out of 32, ncols 1..16");
+        basalt::throw_invalid("native_mxfp8_mmvq_relu2_q8_1: n_in a multiple of 128, n_out of 32, ncols 1..16");
     if (!weights || !x_q8_1 || !q_out || (reinterpret_cast<uintptr_t>(weights) & 7) != 0 ||
         (reinterpret_cast<uintptr_t>(x_q8_1) & 3) != 0 || (reinterpret_cast<uintptr_t>(q_out) & 7) != 0 ||
         q_out == x_q8_1)
-        throw std::invalid_argument("native_mxfp8_mmvq_relu2_q8_1: null, misaligned or aliased pointer");
+        basalt::throw_invalid("native_mxfp8_mmvq_relu2_q8_1: null, misaligned or aliased pointer");
     const auto* w = static_cast<const uint8_t*>(weights);
     const auto* x = static_cast<const uint32_t*>(x_q8_1);
     auto* q = static_cast<uint8_t*>(q_out);
@@ -857,7 +937,7 @@ void native_mxfp8_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void*
                        x, q, n_in, n_out, ncols, cap);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess)
-            throw std::runtime_error(std::string("native MXFP8 cp.async relu2_q8_1 launch: ") + cudaGetErrorString(e));
+            basalt::throw_runtime("native MXFP8 cp.async relu2_q8_1 launch: %s", cudaGetErrorString(e));
         return;
     }
 #define RELU2_GO(CT, WPB) launch_pdl(mx_mmvq_relu2_q8_1_kernel<CT, WPB, 1>, dim3((unsigned) (n_out / 32)), \
@@ -868,7 +948,7 @@ void native_mxfp8_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void*
 #undef RELU2_GO
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess)
-        throw std::runtime_error(std::string("native_mxfp8_mmvq_relu2_q8_1 launch: ") + cudaGetErrorString(e));
+        basalt::throw_runtime("native_mxfp8_mmvq_relu2_q8_1 launch: %s", cudaGetErrorString(e));
 }
 
 void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {

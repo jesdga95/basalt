@@ -7,12 +7,12 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/kernels/wait_abort.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
 #include <atomic>
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <thread>
 #include <cstdint>

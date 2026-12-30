@@ -130,7 +130,7 @@ struct TopkCase {
 
 int run_topk_case(const TopkCase& c, std::mt19937& rng, bool verbose) {
     const k::QsaShapes s = k::qsa_real_shapes();
-    const int64_t max_blocks = c.capacity / 4 + 2, cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t max_blocks = c.capacity / 4 + 2, cap = k::qsa_selection_capacity(s);
     std::vector<float> sc((size_t) (c.nq * max_blocks), 0.f);
     std::vector<int32_t> steps((size_t) c.nq * k::kStepCount);
     for (int i = 0; i < c.nq; ++i) {
@@ -249,7 +249,7 @@ int run_graph_case(std::mt19937& rng) {
     const k::QsaShapes s = k::qsa_real_shapes();
     const int nq = 5, nv = 248320;
     const int64_t capacity = 131072 + 272, max_blocks = capacity / 4 + 2;
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t cap = k::qsa_selection_capacity(s);
     Dev<float> d_sc((size_t) (nq * max_blocks)), d_l((size_t) nv * nq);
     Dev<int32_t> d_st((size_t) nq * k::kStepCount), d_new((size_t) (nq * cap)), d_old((size_t) (nq * cap));
     Dev<int> a_new((size_t) nq), a_old((size_t) nq);
@@ -362,7 +362,7 @@ int capture_launched_width(const float* sc, const int32_t* st, int64_t nq, int64
 
 int run_dispatch_and_edge_tests(std::mt19937& rng, int& cases) {
     const k::QsaShapes s = k::qsa_real_shapes();
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t cap = k::qsa_selection_capacity(s);
     int fails = 0;
     // 1. Verify production qsa_block_topk dispatch transitions across nq (8 -> 4 -> 2 -> 1) via captured grid dims
     {
@@ -546,7 +546,7 @@ int run_dispatch_and_edge_tests(std::mt19937& rng, int& cases) {
 int bench() {
     std::mt19937 rng(11);
     const k::QsaShapes s = k::qsa_real_shapes();
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t cap = k::qsa_selection_capacity(s);
     cudaStream_t cs;
     ck(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "stream");
     auto fmt_us = [](float v, char* buf, size_t n) {
@@ -669,7 +669,7 @@ int main(int argc, char** argv) {
         const k::QsaShapes s = k::qsa_real_shapes();
         const int nq = cl == 4 ? 24 : 48;
         const int64_t capacity = 262144 + 272, max_blocks = capacity / 4 + 2;
-        const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+        const int64_t cap = k::qsa_selection_capacity(s);
         Dev<float> d_sc((size_t) (nq * max_blocks));
         Dev<int32_t> d_st((size_t) nq * k::kStepCount), d_new((size_t) (nq * cap)), d_ref((size_t) (nq * cap));
         ck(cudaMemset(d_new.p, 0, d_new.n * 4), "memset");
@@ -714,7 +714,7 @@ int main(int argc, char** argv) {
     // Rejection checks: invalid cluster_size and capacity past reach return false cleanly
     {
         const k::QsaShapes s = k::qsa_real_shapes();
-        const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+        const int64_t cap = k::qsa_selection_capacity(s);
         Dev<float> d_sc(16);
         Dev<int32_t> d_st(k::kStepCount), d_out((size_t) cap);
         for (const int bad_cl : {-1, 1, 3, 16}) {

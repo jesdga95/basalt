@@ -122,7 +122,7 @@ class RestartWaiters(unittest.TestCase):
                               text=True)
 
         with mock.patch("serve.engine.lifeline.popen", refuse):
-            with self.assertRaisesRegex(RuntimeError, "exited before it was ready"):
+            with self.assertRaisesRegex(RuntimeError, r"exited \(code 0\) before it was ready"):
                 e.restart(tries=1)
         e.ctl.release()
         self.joined(threads)

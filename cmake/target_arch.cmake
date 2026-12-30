@@ -32,6 +32,9 @@ endforeach()
 # the architecture of the targets that use the FP4 / block-scaled tensor-core instructions
 set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}a-real")
 add_compile_definitions(BASALT_CUDA_CC=${BASALT_CUDA_CC})
+# <cooperative_groups.h> without libcu++: its own type traits, and no <cuda/atomic>, which brings <chrono> and <format>
+# into every kernel file that names a cluster.
+add_compile_definitions($<$<COMPILE_LANGUAGE:CUDA>:_CG_LIMIT_INCLUDED_DEPENDENCIES>)
 # CMake's finder looks in lib/x64 on Windows (3.31), and CUDA's windows-arm64 packages lay their import libraries in
 # lib/arm64 beside it, so name the directory when the toolkit has one. A caller that named it is left alone.
 if(BASALT_ARM64 AND WIN32 AND NOT CUDAToolkit_LIBRARY_DIR AND CMAKE_CUDA_COMPILER)

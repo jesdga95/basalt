@@ -4,6 +4,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/throw.hpp"
 #include "smem_opt_in.cuh"
 
 #include <cuda_runtime.h>

@@ -134,6 +134,34 @@ inline void test_residual(void (*expect)(bool, const char*)) {
                        "stream_step: both GDP formats match separate conversions of the normed row");
             }
         }
+        // Fused router BF16 hi + lo read alongside a GDP read (two BF16 planes in one FP32 buffer).
+        {
+            uint16_t* bf_lo_ref = zeros<uint16_t>((size_t) RB * WB);
+            for (int rows : {17, RB}) {
+                const size_t cells = (size_t) rows * WB, bytes = mx::act_bytes(rows, WB);
+                StreamRead pr[2] = {rb[0], rb[1]};
+                pr[0].out = nullptr;
+                pr[0].out_q = nullptr;
+                pr[0].out_bf16 = reinterpret_cast<uint16_t*>(ob);
+                pr[0].out_bf16_lo = pr[0].out_bf16 + cells;
+                pr[1].out = nullptr;
+                pr[1].out_q = nullptr;
+                pr[1].out_bf16 = reinterpret_cast<uint16_t*>(ob2);
+                auto* planes = reinterpret_cast<uint8_t*>(pr[1].out_bf16 + cells);
+                pr[1].out_mx = planes;
+                basalt::kernels::f32_to_bf16_bulk(oa, bf, cells, nullptr);
+                cudaMemcpy(bf_lo_ref, bf, cells * sizeof(uint16_t), cudaMemcpyDeviceToDevice);
+                bf16_lo(oa, bf_lo_ref, (int64_t) cells, nullptr);
+                mx::quantize_tokens(oa2, rows, WB, WB, qa, nullptr);
+                cudaMemcpy(sc, sb.data(), cells * kStreams * sizeof(float), cudaMemcpyHostToDevice);
+                stream_step(sc, dub, du2, d_wl, d_rl, mf, pr, 2, eps, rows, WB, nullptr);
+                expect(host(bf, cells) == host(pr[0].out_bf16, cells) &&
+                           host(bf_lo_ref, cells) == host(pr[0].out_bf16_lo, cells) &&
+                           host(qa, bytes) == host(planes, bytes),
+                       "stream_step: fused BF16 hi+lo router read matches f32_to_bf16_bulk + bf16_lo bit for bit");
+            }
+            cudaFree(bf_lo_ref);
+        }
         cudaFree(bf);
         for (void* p : {(void*) sa, (void*) sc, (void*) dub, (void*) du2, (void*) dnb, (void*) dnb2, (void*) oa, (void*) oa2, (void*) ob,
                         (void*) ob2, (void*) qa, (void*) qb2})

@@ -1,15 +1,17 @@
+// include/basalt/core/expert_tier_spec.hpp - what a model tells the expert tier about its routed experts and the
+// flags that size it (ExpertTierSpec, declared here so expert_tier.hpp stays within the file-length limit).
 #pragma once
 
-#include "basalt/core/model_file.hpp"
-#include "basalt/kernels/cpu/pool.hpp"
-#include "basalt/model/multi_gpu.hpp"
-
-#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 #include <vector>
+
+#include "basalt/core/model_file.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/model/multi_gpu.hpp"
 
 namespace basalt::core {
 
@@ -106,6 +108,10 @@ struct ExpertTierSpec {
     /// The main card keeps its homes whatever room RAM has: for a model whose prompts stage the RAM experts on the card
     /// and never borrow its slots. False: where RAM is roomy the card holds copies only, which a long prompt borrows.
     bool keep_homes = false;
+    /// On one card with memory of its own, without the RAM to keep the whole file cached, the thread that computes a layer's
+    /// CPU share has the layer's file experts read (ExpertTier::visit): for a model whose lookups come after the window that
+    /// needs them. False: a lookup reads them.
+    bool visit_reads = false;
     /// Copies-only beside a second card: also hold in RAM the experts the second card homes that the card's copy slots
     /// take, within the free RAM the start saw, so every copy slot fills from RAM and a lend or a take-back restores it
     /// from RAM. False: only the experts no card homes are in RAM, and the copy slots past them stay empty. Needs
@@ -116,6 +122,8 @@ struct ExpertTierSpec {
     uint64_t lend_segment = 0;
     /// A prompt can read direct-file experts still mapped beside its workspace.
     bool keep_direct = false;
+    bool shared_direct = false;
+    int prompt_admit_margin = -1;
     /// Per-tier device scratch blob slots reserved for non-evicting fetch() transfers of cold RAM misses (0: off,
     /// fetch() claims permanent LRU slots as before). When > 0, all pinned RAM misses are eligible for PCIe fetch:
     /// misses that satisfy admit_uses/admit_margin claim a permanent slot, while cold misses stage into scratch
@@ -143,23 +151,13 @@ struct ExpertTierSpec {
     bool sparse_down = false;
     /// Target layers whose MXFP4 down planes may be packed in place when RAM and the main card each own experts.
     int mxfp4_sector_layers = 0;
-};
-
-// The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
-// host writes it once the CPU pool's and any second card's rows landed - or on any way out of the block, so a stream
-// never waits for good. The fence matters: what the host wrote before the word must be visible to the work queued
-// behind it.
-struct JoinWord {
-    uint32_t* word = nullptr;
-    uint32_t value = 0;
-    bool armed = false;
-    ~JoinWord() { raise(); }
-    void raise() {
-        if (!armed) return;
-        std::atomic_thread_fence(std::memory_order_release);   // the rows before the word
-        *(volatile uint32_t*) word = value;
-        armed = false;
-    }
+    bool weight_home_copies = false;        ///< distribute elastic ext_ copy slots by layer_weights when homes_.main > 0
+    bool prefer_copy_on_cold_tie = false;   ///< prefer evicting a cold ext_ copy slot over a base home on equal capacity
+    bool refill_beside_windows = false;     ///< the model calls refill() behind its windows: displaced ext_ copies come back there, a
+                                            ///< few a window (with experts in the file, whose reads move RAM places, all at once)
+    /// Pool replicas may share one canonical RAM region holding every expert (see ExpertTier::shared_*):
+    /// set only by a model whose copies-only complete RAM tier needs no write-back into RAM. Off: private tier.
+    bool shared_ram_ok = false;
 };
 
 }  // namespace basalt::core

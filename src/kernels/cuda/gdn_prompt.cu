@@ -264,7 +264,6 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
 // of the 5090 (pick_stripe).  Pipeline, warp-local state and stripe cost model adapted from ninfer (Neroued and
 // contributors), src/ops/linear_attention/gated_delta_net/recurrence/rtx5090/chunk_recurrence.cuh and
 // recurrence/rtx5090/plan.cpp, Apache-2.0: see THIRD_PARTY_LICENSES.
-constexpr int ST = 4;   // ring stages
 struct alignas(16) QkTile {
     __nv_bfloat16 q[CK * S];
     __nv_bfloat16 k[CK * S];
@@ -281,7 +280,10 @@ template <class In, int DV> struct alignas(16) Stage {
     ControlTile control;
     In value[CK * DV];   // the stripe's conv inputs, [token][column] swizzled by value_index
 };
-template <class In, int DV> struct ChunkShared {
+template <class In, int HV, int DV> struct ChunkShared {
+    // With 48 heads and 32 columns per stripe, 192 blocks share the device. Two BF16 stages let three
+    // blocks reside on an SM, which can avoid a final wave on parts with 64 to 95 SMs.
+    static constexpr int ST = HV == 48 && DV == 32 && sizeof(In) == 2 ? 2 : 4;
     Stage<In, DV> stage[ST];
     uint64_t full[ST], empty[ST];
 };
@@ -345,11 +347,12 @@ __device__ __forceinline__ void matrix_x(float (&acc)[4], const float* m, const 
 
 // The producer only copies: the q/k and control packets and the stripe's raw value rows (zero past T).
 template <class In, int HK, int HV, int DV>
-__device__ __forceinline__ void produce(ChunkShared<In, DV>& sm, const In* __restrict__ qkv, const QkChunk* __restrict__ qk,
+__device__ __forceinline__ void produce(ChunkShared<In, HV, DV>& sm, const In* __restrict__ qkv, const QkChunk* __restrict__ qk,
                                         const Control* __restrict__ ctl, int head, int vstart, int chunks, int t0, int slice_T,
                                         int lane) {
     constexpr int C = conv_channels<HK, HV>();
     constexpr int PER_ROW = DV * (int) sizeof(In) / 16, EL = 16 / (int) sizeof(In);   // 16-byte pieces a row, values a piece
+    constexpr int ST = ChunkShared<In, HV, DV>::ST;
     const QkChunk* qsrc = qk + (int64_t) (head % HK) * chunks;
     const Control* csrc = ctl + (int64_t) head * chunks;
     const In* vsrc = qkv + 2 * HK * S + head * S + vstart;
@@ -382,11 +385,12 @@ __device__ __forceinline__ float2 ld2(const __nv_bfloat16* p) { return __bfloat1
 // g - 3 .. g and g + 5 .. g + 8; the rows before the chunk are the previous chunk's 13 .. 15 (lanes g = 5 .. 7 keep
 // their row g + 8), or the history before the first.
 template <class In, int HK, int HV, int DV>
-__device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restrict__ state, const float* __restrict__ hist,
+__device__ __forceinline__ void consume(ChunkShared<In, HV, DV>& sm, float* __restrict__ state, const float* __restrict__ hist,
                                         const In* __restrict__ qkv, const float* __restrict__ conv_w,
                                         __nv_bfloat16* __restrict__ y, int head, int vstart, int chunks, int t0,
                                         int slice_T, int warp, int lane) {
     constexpr int C = conv_channels<HK, HV>();
+    constexpr int ST = ChunkShared<In, HV, DV>::ST;
     constexpr int MT = S / 16;   // key tiles
     const int g = lane / 4, t = lane & 3;
     const size_t rs = (size_t) HV * S;   // state row stride: state[key][value head][value]
@@ -490,9 +494,10 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
                                                                      const QkChunk* __restrict__ qk,
                                                                      const Control* __restrict__ ctl,
                                                                      __nv_bfloat16* __restrict__ y, int t0, int slice_T) {
+    constexpr int ST = ChunkShared<In, HV, DV>::ST;
     constexpr int NC = DV / 8;   // consumer warps
     extern __shared__ __align__(16) unsigned char backing[];
-    auto& sm = *reinterpret_cast<ChunkShared<In, DV>*>(backing);
+    auto& sm = *reinterpret_cast<ChunkShared<In, HV, DV>*>(backing);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int head = blockIdx.x / (S / DV), vstart = (blockIdx.x % (S / DV)) * DV;
     const int chunks = (slice_T + CK - 1) / CK;
@@ -692,13 +697,13 @@ template <class In, int HK, int HV, int DV> void launch_chunk(float* state, cons
     static std::atomic<bool> attr[64];
     if (!attr[dev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(gdn_chunk_kernel<In, HK, HV, DV>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 (int) sizeof(ChunkShared<In, DV>)) != cudaSuccess) {
+                                 (int) sizeof(ChunkShared<In, HV, DV>)) != cudaSuccess) {
             basalt::log::error("basalt", "gdn_recurrence: shared-memory opt-in failed");
             std::abort();
         }
         attr[dev].store(true, std::memory_order_release);
     }
-    gdn_chunk_kernel<In, HK, HV, DV><<<HV * (S / DV), (DV / 8 + 1) * 32, sizeof(ChunkShared<In, DV>), s>>>(
+    gdn_chunk_kernel<In, HK, HV, DV><<<HV * (S / DV), (DV / 8 + 1) * 32, sizeof(ChunkShared<In, HV, DV>), s>>>(
         state, hist, qkv, conv_w, qk, ctl, y, t0, slice_T);
 }
 
@@ -747,25 +752,33 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
         int dev = 0;
         cudaGetDevice(&dev);
         if (dev < 0 || dev >= 64) { basalt::log::error("basalt", "gdn_recurrence: device %d out of range", dev); std::abort(); }
-        int n = sms[dev].load(std::memory_order_relaxed);
+        // `sms` is published last: a thread that sees it also sees the L2 size, whose 0 means a discrete GPU.
+        int n = sms[dev].load(std::memory_order_acquire);
         int l2 = l2_bytes[dev].load(std::memory_order_relaxed);
         if (!n) {
             cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
-            cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
-            sms[dev].store(n, std::memory_order_relaxed);
+            int integrated = 0;
+            cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
+            if (integrated) cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
             l2_bytes[dev].store(l2, std::memory_order_relaxed);
+            sms[dev].store(n, std::memory_order_release);
         }
-        // Slice T into L2-sized super-chunks (multiple of CK) so qk, ctl, and y stay resident in L2 between
-        // prepare -> chunk -> out_norm instead of round-tripping through DRAM.  Snap down to a full wave of
-        // gdn_prepare_kernel (4 blocks/SM) when within range so no partial tail wave stalls prepare.
+        // Slice T into super-chunks (multiple of CK).  An integrated GPU takes L2-sized ones so qk, ctl, and y stay
+        // resident in L2 between prepare -> chunk -> out_norm instead of round-tripping through DRAM, snapped down to a
+        // full wave of gdn_prepare_kernel (4 blocks/SM) when within range so no partial tail wave stalls prepare.
+        // A discrete GPU (l2 = 0) takes the largest slice the work buffer holds: small slices cost it more time than
+        // the DRAM traffic they save.
         const int64_t bytes_per_chunk =
             (int64_t) HK * sizeof(QkChunk) + (int64_t) HV * sizeof(Control) + (int64_t) CK * HV * S * sizeof(__nv_bfloat16);
-        int64_t slice_chunks = l2 > 0 ? ((int64_t) l2 * 3 / 10) / bytes_per_chunk : 24;
-        const int64_t prep_wave = (int64_t) 4 * n / HK;
-        if (prep_wave > 0 && slice_chunks >= prep_wave)
-            slice_chunks = (slice_chunks / prep_wave) * prep_wave;
-        if (slice_chunks < 8) slice_chunks = 8;
-        if (slice_chunks > kMaxSliceChunks) slice_chunks = kMaxSliceChunks;
+        int64_t slice_chunks = kMaxSliceChunks;
+        if (l2 > 0) {
+            slice_chunks = ((int64_t) l2 * 3 / 10) / bytes_per_chunk;
+            const int64_t prep_wave = (int64_t) 4 * n / HK;
+            if (prep_wave > 0 && slice_chunks >= prep_wave)
+                slice_chunks = (slice_chunks / prep_wave) * prep_wave;
+            if (slice_chunks < 8) slice_chunks = 8;
+            if (slice_chunks > kMaxSliceChunks) slice_chunks = kMaxSliceChunks;
+        }
         const int64_t slice_step = slice_chunks * CK;
         const int stripe = pick_stripe(HV, n, sizeof(In) == 2);
         const bool tp_norm = yq && g_amax_hook != nullptr;
