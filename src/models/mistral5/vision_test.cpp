@@ -153,6 +153,18 @@ int main() {
             std::memcpy(&u, &want, 4);
             wrong += got != (uint16_t) (u >> 16) || (u & 0xffffu);
         }
+    // Halfway between adjacent BF16 values, round toward the even mantissa on either side of zero.
+    for (const uint16_t h : {0x3c04, 0x3c0c}) {
+        uint8_t block[64] = {};
+        std::memcpy(block + 30, &h, 2);
+        block[32] = 1;
+        block[33] = 0xff;
+        q8_0_tail_to_bf16(block, 32);
+        uint16_t pair[2];
+        std::memcpy(pair, block, sizeof pair);
+        const uint16_t even = h == 0x3c04 ? 0x3f80 : 0x3f82;
+        wrong += pair[0] != even || pair[1] != (even | 0x8000);
+    }
     std::printf("%s Q8_0 matrix to BF16 in place: %d wrong\n", wrong ? "FAIL" : "ok", wrong);
     fail += wrong != 0;
     return fail ? 1 : 0;

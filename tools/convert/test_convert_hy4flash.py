@@ -139,13 +139,15 @@ class Hy4FlashTest(unittest.TestCase):
         args = self.args(gguf=[str(body)], engram=str(engram), dfly=None, dry_run=False, workers=1)
         gsq.build(args, convert.Job, convert.source_record, convert.die)
         self.assertTrue(gsq.verify(args.out, args.gguf, args.engram, 1))
-        bad = GGUFWriter()
-        bad.add_raw("per_layer_token_embd.weight", [WIDTH, ROWS], "BF16", bytes(2 * WIDTH * ROWS - 2) + b"\xc0\x7f")
-        refused = self.args(gguf=[str(body)], engram=str(bad.write(self.t / "nan.gguf")), dfly=None, dry_run=False, workers=1,
-                            out=str(self.t / "nan.basalt"))
-        with self.assertRaises(SystemExit):
-            gsq.build(refused, convert.Job, convert.source_record, convert.die)
-        self.assertFalse(Path(refused.out).exists())
+        for name, bits in (("nan", b"\xc0\x7f"), ("inf", b"\x80\x7f"), ("neg_inf", b"\x80\xff")):
+            with self.subTest(value=name):
+                bad = GGUFWriter()
+                bad.add_raw("per_layer_token_embd.weight", [WIDTH, ROWS], "BF16", bytes(2 * WIDTH * ROWS - 2) + bits)
+                refused = self.args(gguf=[str(body)], engram=str(bad.write(self.t / f"{name}.gguf")), dfly=None,
+                                    dry_run=False, workers=1, out=str(self.t / f"{name}.basalt"))
+                with self.assertRaises(SystemExit):
+                    gsq.build(refused, convert.Job, convert.source_record, convert.die)
+                self.assertFalse(Path(refused.out).exists())
         base = ModelFile(args.out)
         self.assertEqual(base.read("experts"), b"".join(bytes([i]) * 72 for i in range(3)) * N_EXPERT)
         self.assertEqual(base.read("engram"), bytes(WIDTH * ROWS))
