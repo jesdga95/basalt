@@ -72,8 +72,9 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const int own = s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
     const bool sampled_req = !(sp.greedy || sp.temperature <= 0.0f);
-    const int policy_w = sampled_req ? bpolicy->window_with_tail(sl.dprob, sl.n_dr_neural, sl.n_dr)
-                                     : bpolicy->window(sl.dprob, sl.n_dr);
+    const int policy_w = w.packed_rows ? w.packed_rows
+                         : sampled_req ? bpolicy->window_with_tail(sl.dprob, sl.n_dr_neural, sl.n_dr)
+                                       : bpolicy->window(sl.dprob, sl.n_dr);
     w.T = std::max(1, std::min(is_tree || w.cost_planned ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : policy_w, most));
     w.from_sfx = false;
     w.from_grammar = false;
@@ -85,7 +86,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const bool greedy = sp.greedy || sp.temperature <= 0.0f;
     const bool guarded = sl.guard && sl.guard->on();
     const bool sampled = sampled_copies(b);
-    const int widest = s.max_lookup_window();
+    const int widest =
+        greedy && !guarded && !sl.script_guard.on ? s.max_greedy_lookup_window() : s.max_lookup_window();
     const auto rows_for = [&](int cap) {
         return basalt::spec::SuffixDrafter::lookup_rows(most, widest, remaining, greedy, guarded, cap);
     };

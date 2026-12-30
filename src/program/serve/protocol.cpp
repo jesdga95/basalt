@@ -138,7 +138,7 @@ bool Runtime::capture_admit(uint64_t need, basalt::core::ConversationFloor floor
     const std::optional<uint64_t> avail = reading ? std::optional<uint64_t>(reading->available) : std::nullopt;
     const uint64_t eff_floor = reading ? reading->floor : floor.host;
     basalt::core::Admission a =
-        basalt::core::conversation_admission(guard_ok, eff_guard_floor, avail, need, eff_floor);
+        basalt::core::conversation_admission(guard_ok, eff_guard_floor, avail, need + restore_reserved, eff_floor);
     a.commit = reading && reading->commit;
     if (verdict) *verdict = a;
     return (bool) a;

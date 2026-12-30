@@ -73,6 +73,7 @@ void* CheckpointPool::try_take_locked(size_t bytes) {
         if (b.bytes != bytes) continue;
         const auto it = p.locked.find(b.ptr);
         if (it == p.locked.end() || it->second.second != b.bytes) continue;
+        if (in(p.reserved, b.ptr)) ++p.reserved_in_use;
         p.blocks.erase(p.blocks.begin() + (std::ptrdiff_t) i);
         return b.ptr;
     }
@@ -219,6 +220,17 @@ size_t CheckpointPool::reserved_bytes() {
     std::lock_guard<std::mutex> lk(p.mu);
     size_t n = 0;
     for (const auto& r : p.reserved) n += r.second;
+    return n;
+}
+
+size_t CheckpointPool::reserved_states(size_t bytes) {
+    if (bytes == 0) return 0;
+    Pool& p = pool();
+    std::lock_guard<std::mutex> lk(p.mu);
+    size_t n = 0;
+    for (const Block& b : p.blocks) {
+        if (in(p.reserved, b.ptr) != nullptr) n += states_in_piece(b.bytes, bytes);
+    }
     return n;
 }
 

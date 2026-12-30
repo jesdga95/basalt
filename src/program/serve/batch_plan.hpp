@@ -55,6 +55,13 @@ std::vector<int> batch_fair_shares(const std::vector<int>& want, int cap);
 /// drafting slots' wider window for a few slots' drafts.
 int full_window_rows(int cap, int slots);
 
+/// Always take the first three drafts if present. Only the fourth decision uses chance[3]:
+/// a low chance later in the block must not remove an earlier sampled draft.
+inline int packed_neural_rows(const float* chance, int n, int limit) {
+    const bool extend = n >= 4 && chance[0] * chance[1] * chance[2] * chance[3] > 0.4f;
+    return std::min(n + 1, extend ? limit : std::min(4, limit));
+}
+
 /// Cuts every group that holds windows of the base model and windows with an adapter in two: a window's graph is one or the
 /// other. Different adapters share a window.
 void part_adapted_groups(std::vector<std::vector<size_t>>& groups, const std::vector<bool>& adapted);

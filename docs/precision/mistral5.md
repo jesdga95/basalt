@@ -43,41 +43,32 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
 - **Prompt chunks** run the MXFP8 projections (W8A8) and grouped MXFP4 experts (W4A8) on the FP8 block-scaled tensor
   cores. Both round activations to E4M3 per 32 values. The fused squared-ReLU MXFP8 epilogue uses
   `tanh.approx.f32`, within one E4M3 ulp of FP32 `tanhf` followed by `quantize_tokens`.
-  The [initial expert placement](../models/mistral5.md#prompt-and-decode)
-  sets the usual threshold for running short reads in decode windows. Eligible peer placements use windows
-  through 1,024 rows. On one card a shared pass can include a final chunk as short as 81 rows.
-  With replicated draft experts, a separate single-slot text read ending within the first 1,024 positions
-  can use q8_1 windows for up to 400 rows, or 768 with all four priority layers replicated.
-  These choices can change greedy output. The DeltaProduct scan also sums each
-  row's dot products in a different order from a window's scan. Both scans are within 1e-6 of an FP64 reference.
-- **Routed reads** choose where each expert runs using measured link and pool times.
-  The CPU pool quantizes FP32 latent rows to q8_1 as it does during decode. Those pairs can therefore
-  round differently from the same rows in an ordinary GPU prompt pass. Reproducible mode disables
-  this split.
-- **Small host intervals in prompt chunks** use the same E4M3 inputs, E2M1 weights and E4M3 intermediate
-  as the GPU prompt product. The host kernel models the observed SM 12.0 mixed instruction by
-  aligning signed integer terms over 32 columns, truncating at 25 fractional bits and normalizing toward
-  zero to FP32 after each block. The GPU supplies the breakpoints for the capped squared ReLU and its
-  intermediate quantization. The implementation declines a nonzero group outside its scale or finite
-  range. The correspondence is empirical on this device and build. Other GPU architectures bypass it.
+  [Placement](../models/mistral5/execution.md) can select decode windows through 1,024 rows with peers.
+  A one-card pass can include a tail as short as 81 rows. With replicated draft experts, a single-slot text
+  read ending within 1,024 positions can use q8_1 windows through 400 rows, or 768 with all four priority
+  layers replicated. Greedy output can differ. DeltaProduct scans sum dot products in different orders
+  in chunks and windows. Both match an FP64 reference within 1e-6.
+- **Routed reads** use measured link and pool times. The CPU pool uses q8_1 latent rows as in decode,
+  so its products can round differently from GPU prompt products. Reproducible mode disables the split.
+- **Small host intervals** use the GPU prompt product's E4M3 inputs and intermediate and E2M1 weights.
+  On SM 12.0 the CPU model aligns signed terms over 32 columns, truncates at 25 fractional bits and
+  normalizes to FP32 after each block. The GPU supplies the capped squared ReLU and quantization breakpoints.
+  The host declines nonzero groups outside its scale or finite range. This correspondence is empirical
+  for this device and build. Other architectures bypass the path.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
   itself reads the FP8 key and value rows. Above 262,144 visible keys, eligible groups of 128 prompt
   queries estimate a cutoff per row from a sample. Above 524,288 keys a single 32-query panel also qualifies.
   Each query scores every visible key and keeps a prefix of the score order, breaking ties by position.
   A short or overflowing list triggers full selection for that row. The chosen positions stay in ascending order.
-- **Nucleus sampling** can sort up to 1,024 candidates for a single session with top-k disabled,
-  `0 < top_p < 1` and `min_keep=1`. The cutoff uses the full vocabulary mass before min-p and temperature.
-  If the list overflows, misses required mass or lands too close to the cutoff, the full sampler retries
-  the whole window with the original logits and draw counters.
-- **Drafting** uses target scores for verification. Greedy lookup keeps the matching prefix. For
-  eligible unseeded sampling, the drafter draws from up to four rescored tokens per step.
-  It scales the scores by the inverse temperature, rounds probabilities to a 24-bit grid
-  and stops the chain at the first change to its top pick. This applies to temperatures
-  0.5 to 1, top-p 0.85 to 1, min-p 0 to 0.02 and `min_keep=1`. Top-k must be 8 to 64
-  or disabled with top-p or min-p active. Penalties, masks and logprobs bypass it. The target
-  accounts for those probabilities during acceptance and samples the residual on rejection.
-  A fixed seed disables this proposal draw. Changing expert placement or prompt chunk boundaries
-  can still change rounding, including when disabling the drafter frees space for more experts.
+- **Nucleus sampling** can sort 1,024 candidates for one session with top-k off, `0 < top_p < 1` and `min_keep=1`.
+  The cutoff uses full vocabulary mass before min-p and temperature. Overflow, insufficient mass or a near tie
+  makes the full sampler retry the whole window with the original logits and draw counters.
+- **Drafting** keeps the matching prefix for greedy requests. For eligible unseeded sampling the drafter
+  rescales up to four tokens per step by inverse temperature, rounds probabilities to a 24-bit grid and stops
+  at the first change to its top pick. The target accounts for these probabilities and samples the residual
+  on rejection. This requires temperature 0.5–1, top-p 0.85–1, min-p 0–0.02, `min_keep=1` and top-k 8–64
+  or disabled with top-p or min-p active. Seeds, penalties, masks and logprobs bypass these draws.
+  Disabling the drafter can free expert slots and change rounding, as can moving prompt chunk boundaries.
 - **Vision:** the encoder runs its BF16 weights with BF16 activations and FP32 accumulation. Against a float32 reference of the
   same tower on the CPU, the rows' cosine averages 0.993 to 0.9999 over a picture (relative L2 error 0.01 to 0.13, growing with
   the number of patches); the same tower run in BF16 in torch lands about twice as far from the float32 rows as the engine does.
@@ -85,12 +76,10 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
 
 ## Paired engine check
 
-A fixed-placement check on the same Mistral 5 Nano Heretic MXFP4 MTP pack compared the engine
-before and after the single-session changes. With FP8 KV, 4,292 frozen expert slots, the same
-routing profile and four-position teacher forcing, all 7,783 FP32 log-probability vectors across
-12 cases matched bit for bit. Mean KL was 0 nats, top-1 agreement was 100% and the perplexity ratio
-was 1. This measures the engine change on those cases. It does not measure quantization error,
-unseeded sampling, adaptive placement or quality relative to BF16.
+On Mistral 5 Nano Heretic MXFP4 MTP with FP8 KV, 4,292 frozen expert slots, the same routing profile
+and four-position teacher forcing, all 7,783 FP32 log-probability vectors over 12 cases matched before
+and after the single-session changes. Mean KL was zero, top-1 agreement 100% and the perplexity ratio 1.
+This check excludes unseeded sampling, adaptive placement, quantization error and comparison to BF16.
 
 ## Quality against the reference
 
@@ -261,6 +250,45 @@ and masking `loan_pool` inside `alloc_gdp_tc_buf()`), merge `0dabb3534` of `7700
 and tightens one comment line in `prompt.cpp`, and merging `main` `2f74f9bdb` moves `PromptPath::gdp_input()` into
 `prompt_products.cpp` (removing the duplicate copy from `prompt_gdp_tc.cpp`); the routed-read path from `769c099dd`
 stays disabled under both `--gpu-mode peer` and `--diag-tier-frozen`.
+
+### Narrower TP wire payloads: FP8 stream and BF16 latent trials, rejected
+
+The instrumented publish-to-observe interval (sender publish stamp to receiver observation, so it
+includes receiver-side polling delay rather than link transit alone) scales with window width
+(stream-step medians 2.05 µs at 1 row, 13.8 µs at 32 rows; timing and padding runs at the same
+450 W limit as below). Adding dummy peer writes to the stream-step and latent exchanges at fixed geometry
+(the receiver consumed no larger message) dropped struct throughput far more than conv or prose
+(same binary, pad off vs on, at ×8 pad bytes: struct −39%, conv −1%, prose −6%). Two narrower wire formats were built and measured
+on a diagnostic branch (not submitted; base `ed38f613f`; control sha256 `ec97ec2510f3...`, FP8 candidate
+`0e8db827c2db...`, BF16-latent candidate `dd7d87cb8539...` — the quality arms below were collected with
+those three binaries respectively); both arms below are tensor mode on dual
+RTX 5090 at 450 W (`--kv int8`, pinned placement `512` experts/layer frozen, `--max-context 34000`),
+scored teacher-forced at `ppl_t=16` over all 417 conversations (491,059 assistant rows) against
+`ref_mistral5_nano_assistant.safetensors` (SHA-256 `d4d448ec63c1a6eb5415fc2d46d8449e8f35dcda899d12b7015999d71a532f76`),
+2,000 paired conversation bootstrap resamples. The current wire scores KLD `0.005462 ± 0.000147`, top-1
+`97.436 ± 0.058%`, PPL ratio `1.004600 ± 0.000187` in this setup.
+
+- **FP8 stream wire** (rows >= 8 only: E4M3 words with a per-32-values E8M0 scale carried in
+  epoch-tagged side words): ABBA fixture throughput struct `2434.2 -> 2556.7` tok/s (+5.0%; struct token
+  counts differed, 7452 vs 7442 — the aggregate mixes decode speed with different generation and does
+  not by itself establish faster windows), prose effectively flat (−0.04%).
+  Paired quality fails decisively: KLD `0.008537 ± 0.000220` (paired `A - B = -0.003074 ± 0.000085`),
+  top-1 `96.751 ± 0.073%` (paired `A - B = +0.006853 ± 0.000287`), PPL ratio `1.008672 ± 0.000282`.
+  E4M3 rounding (3 mantissa bits; block scaling and wire handling changed with it) is a plausible
+  contributor, and rows>=8 dispatch also breaks the rule that a row's output
+  must not depend on the window width it arrived in. Any retry must also fix: 24-bit epoch tags wrap
+  (a stale scale can latch, and an untouched slot matches tag `0xffffff` at infinite scale), scale
+  words must not overlap the BF16 footprint at small strides, and nonfinite partials must not be
+  silently zeroed. Rejected.
+- **BF16 latent wire** (the 768-wide latent exchange, FP32 to BF16 at every width, same signal
+  protocol): ABBA fixture throughput struct `2432.3 -> 2471.6` tok/s (+1.6%; struct tokens 7451 vs 7442),
+  conv −2.3%, prose +0.1% — below the trial
+  criterion (>=3% on at least two fixtures, no prefill regression).
+  Paired quality: KLD `0.005517 ± 0.000150` rises by `0.000055 ± 0.000022` over the current wire
+  (~2.5 paired standard errors, outside the paired bar; both KLD and top-1 must pass), top-1
+  `97.452 ± 0.056%` (paired `A - B = -0.000159 ± 0.000181`, within its bar), PPL ratio
+  `1.004689 ± 0.000196`. Rejected on both gates; an independent speed gain alone would not make it
+  adoptable without also passing the paired KLD bar.
 
 ## Reproduce
 

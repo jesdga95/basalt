@@ -18,6 +18,15 @@ namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 namespace mx = basalt::prefill::mxfp8;
 
+// The one-matrix plan of a chunk's `rows` rows (bounds {0, rows} and its GEMM blocks), written when the rows change.
+void PromptPath::plan_rows(int rows, cudaStream_t st) {
+    if (rows == plan_rows_) return;
+    const int32_t b[2] = {0, rows};
+    cudaMemcpyAsync(bounds1_, b, 8, cudaMemcpyHostToDevice, st);   // pageable: copied before the call returns
+    mx::plan_blocks(bounds1_, 1, blk1_, st);
+    plan_rows_ = rows;
+}
+
 mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
     mx::Product p;
     p.base = m.w;

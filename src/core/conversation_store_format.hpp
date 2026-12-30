@@ -234,9 +234,10 @@ bool read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& ta
 
 // Reads the parts with a few threads (each its own aligned buffer of kPiece bytes from `bufs`, allocated on first
 // use and kept; one that could not be allocated is tried again on the next read), up to the first failure; a fault
-// names the file it was in.
+// names the file it was in.  `landed` grows by each piece as it lands.
 Read read_parts(const std::vector<Source>& files, const std::vector<Part>& parts, uint64_t& bytes_read,
-                std::string& error, size_t& bad_file, std::vector<std::unique_ptr<Aligned>>& bufs);
+                std::string& error, size_t& bad_file, std::vector<std::unique_ptr<Aligned>>& bufs,
+                std::atomic<uint64_t>* landed = nullptr);
 
 // the K/V shapes a conversation file records: a layer's bytes per cell (k, v and their scales) and per pooled row
 struct Rate {

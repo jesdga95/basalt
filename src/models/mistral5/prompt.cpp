@@ -49,7 +49,8 @@ PromptPath::~PromptPath() {
     free_all();
     close_files();
     routed_close();
-    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, pass_ev_[0], pass_ev_[1], link_ev_[0], link_ev_[1], kv_src_ready_, kv_copied_})
+    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, pass_ev_[0], pass_ev_[1], link_ev_[0], link_ev_[1], pass_link_ev_[0], pass_link_ev_[1],
+                          kv_src_ready_, kv_copied_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
@@ -738,7 +739,12 @@ void PromptPath::issue(int l, cudaStream_t st) {
             pageable_copy_failed(e, on_card);
         }
     }
+    // Time a complete RAM batch away from the initial staging overlap.
+    const int timed = l == m_.geo().n_moe / 2 && l > 1 && pass_link_ev_[1] && peers.empty() && !file_on_ &&
+                      batch_dst_.size() == slots.size() ? (int) slots.size() : 0;
+    const bool begun = timed > 0 && cudaEventRecord(pass_link_ev_[0], copy_) == cudaSuccess;
     flush_copies(cudaMemcpyHostToDevice, copy_);   // overlap RAM copies with the peers' outgoing transfers
+    if (begun) pass_link_timed_ = cudaEventRecord(pass_link_ev_[1], copy_) == cudaSuccess ? timed : 0;
     for (size_t card = 0; card < peers.size(); ++card) {
         if (!on_card[card]) continue;
         const bool direct = direct_of(card);
@@ -911,15 +917,6 @@ void PromptPath::start(cudaStream_t st, int solo_rows, bool last) {
         if (first != g.blocks.end() && first->kind == Kind::Sdsa) prepare_sdsa_route();
     }
     if (!first_pending_) issue_initial(st);
-}
-
-// The one-matrix plan of a chunk's `rows` rows (bounds {0, rows} and its GEMM blocks), written when the rows change.
-void PromptPath::plan_rows(int rows, cudaStream_t st) {
-    if (rows == plan_rows_) return;
-    const int32_t b[2] = {0, rows};
-    cudaMemcpyAsync(bounds1_, b, 8, cudaMemcpyHostToDevice, st);   // pageable: copied before the call returns
-    mx::plan_blocks(bounds1_, 1, blk1_, st);
-    plan_rows_ = rows;
 }
 
 void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st) {
