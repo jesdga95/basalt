@@ -606,10 +606,14 @@ bool Engine::slot_running_state(int b, int64_t pos, bool save, basalt::core::Run
     // the last window's commit lands before a restore too, not only before a save: with a drafter decode_kept leaves it open,
     // and on a layer split the later stages commit at the settle.  Left to the next read, the old window's last rows went
     // into the state the checkpoint had just put back on those cards
+    basalt::core::progress_at("running state: landing the pipelined window", pos);
     if (!pipe_land(e) || !commit_settle(e)) return false;
     basalt::core::SessionState& u = slot_state(b);
-    if (save && (!ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !cards_idle("running state", e)))
-        return false;   // every stream is idle
+    if (save) {
+        basalt::core::progress_at("running state: waiting for the cards to be idle", pos);
+        if (!ver.wait_commit(e) || (pipe_batch_on && !ver.wait_commit(e)) || !cards_idle("running state", e))
+            return false;   // every stream is idle
+    }
     if (save && !gdn_current(b, "save", false, e)) return false;
     // the head: the PLE hash's last two tokens, the pictures' count and their rows and grids (the slot's table rows follow
     // from them)

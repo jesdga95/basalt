@@ -102,15 +102,19 @@ bool Engine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& k
 Result Engine::slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
     std::string e;
     solo_leave(e);
+    basalt::core::progress_at("restoring cells: landing the pipelined window", positions);
     if (!pipe_land(e) || !commit_settle(e)) return {Status::Error, e};   // as slot_running_state: an open commit writes the indexer's rows
     size_t layers = 0;
     for (size_t k = 0; k <= stages.size(); ++k) layers += (size_t) stage_state(k, b).qsa_alloc;
     if (tp.active) layers += (size_t) tp_slot_state(b).qsa_alloc;
     if (kv.size() != layers + (draft_cells() ? 1 : 0)) return {Status::Error, "cells of another layout"};
     const int64_t prev_cells = slot_backed_cells(b);
+    basalt::core::progress_at("restoring cells: backing the slot", positions);
     if (!drop_shared_slot(b, e)) return {Status::Error, e};
     if (const Result r = slot_kv_back_floor(b, positions, prev_cells); !r.ok()) return r;
+    basalt::core::progress_at("restoring cells: waiting for the cards to be idle", positions);
     if (!cards_idle("restoring cells", e)) return {Status::Error, e};
+    basalt::core::progress_at("restoring cells: copying the K/V layers", positions);
     size_t i = 0;
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
@@ -134,6 +138,7 @@ Result Engine::slot_restore_cells(int b, const std::vector<basalt::core::Convers
         mtp.restored_main(positions, kv.back().held_from);
         if (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)) return {Status::Error, e};
     }
+    basalt::core::progress_at("restoring cells: waiting for the copy to land", positions);
     if (!cards_idle("restoring cells", e)) return {Status::Error, e};
     if (solo_rule_slot_ == b || solo()) reset_solo_rule(-1);
     if (df_on) dflash2.forget_before(b, 0);
@@ -239,13 +244,16 @@ Result Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::Co
                                        basalt::core::ConversationKvRead& kv, int64_t positions) {
     std::string e;
     solo_leave(e);
+    basalt::core::progress_at("restoring cells (read): landing the pipelined window", positions);
     if (!pipe_land(e) || !commit_settle(e)) return {Status::Error, e};   // as slot_restore_cells
     basalt::core::SessionState& u = slot_state(b);
     const size_t layers = (size_t) u.qsa_alloc + (draft_cells() ? 1 : 0);
     if (shapes.size() != layers || kv.layers() != layers) return {Status::Error, "cells of another layout"};
     const int64_t prev_cells = slot_backed_cells(b);
+    basalt::core::progress_at("restoring cells (read): backing the slot", positions);
     if (!drop_shared_slot(b, e)) return {Status::Error, e};
     if (const Result r = slot_kv_back_floor(b, positions, prev_cells); !r.ok()) return r;
+    basalt::core::progress_at("restoring cells (read): waiting for the read to land", positions);
     if (cudaDeviceSynchronize() != cudaSuccess) {
         e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
         return {Status::Error, e};
@@ -263,11 +271,13 @@ Result Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::Co
         if (!basalt::core::conversation_kv_validate(shapes[j], payload, *to[j].state, g, positions, to[j].include_index, e))
             return {Status::Error, e};
     }
+    basalt::core::progress_at("restoring cells (read): copying the K/V layers", positions);
     if (!basalt::core::conversation_kv_restore(kv, to, g, positions, e)) return {Status::Error, e};
     if (draft_cells()) {   // as slot_restore_cells: the main sequence holds the image's cells from its held_from
         mtp.restored_main(positions, shapes.back().held_from);
         if (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)) return {Status::Error, e};
     }
+    basalt::core::progress_at("restoring cells (read): waiting for the copy to land", positions);
     if (cudaDeviceSynchronize() != cudaSuccess) {
         e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
         return {Status::Error, e};

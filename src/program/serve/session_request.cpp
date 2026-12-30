@@ -314,18 +314,30 @@ void SessionRequest::slot_init(BSlot& sl) {
 
 Flow SessionRequest::restore_image() {
     const int64_t positions = (int64_t) incoming->live.ids.size();
+    basalt::core::progress_at("restore image: checking the running-state size", positions);
     // a conversation stored by a build whose running state had another layout is read again, not mounted.
     // an unmeasurable size (the KV pool refused the probe) says nothing about the layout: it mounts and
     // the restore below reports the pool's own refusal.
     bool sized = rt_.running_state_fits(positions, incoming->live.state_a.size());
     for (const ConvCheckpoint& c : incoming->checkpoints)
         sized = sized && rt_.running_state_fits((int64_t) c.ids.size(), c.state_a.size());
+    basalt::core::progress_at("restore image: restoring the K/V cells", positions);
     basalt::model::Result r = !sized ? basalt::model::Result{basalt::model::Status::Error, "its running state has another size"}
                               : incoming_kv ? rt_.session().restore_cells_read(incoming->kv, *incoming_kv, positions)
                                             : rt_.session().restore_cells(incoming->kv, positions);
-    if (r.ok()) r = rt_.restore_running_from(incoming->live.state_a, positions);
-    if (r.ok()) r = rt_.session().set_history(incoming->live.ids.data(), positions);
-    if (r.ok()) rt_.bump_kv_generation(rt_.active_slot());
+    if (r.ok()) {
+        basalt::core::progress_at("restore image: restoring the running state", positions);
+        r = rt_.restore_running_from(incoming->live.state_a, positions);
+    }
+    if (r.ok()) {
+        basalt::core::progress_at("restore image: setting the history", positions);
+        r = rt_.session().set_history(incoming->live.ids.data(), positions);
+    }
+    if (r.ok()) {
+        basalt::core::progress_at("restore image: committing the restored state", positions);
+        rt_.bump_kv_generation(rt_.active_slot());
+    }
+    basalt::core::progress_at("restore image: done", positions);
     rt_.conversations->limit_reuse(0);   // a restore replaced this session's former positional state
     if (!r.ok()) {
         basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed (%s); reading the prompt from the start", r.message.c_str());

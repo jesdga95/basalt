@@ -9,11 +9,13 @@ namespace basalt::program::serve {
 /// A checkpoint's or a parked conversation's running state back into the session.
 basalt::model::Result SessionRuntime::restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos) {
     basalt::core::RunningState rs;
+    basalt::core::progress_at("restoring running state: preparing the slots", pos);
     if (const basalt::model::Result r = session().running_restore_begin(pos); !r.ok()) return r;
     if (const basalt::model::Result r = session().running_state(pos, false, rs); !r.ok()) return r;
     if (from.size() != rs.bytes()) return {basalt::model::Status::Error, "a checkpoint's running state has the wrong size"};
     std::string e;
     const uint8_t* at = from.data() + rs.head.size();
+    basalt::core::progress_at("restoring running state: copying the state into the session", pos);
     if (!rs.regions.empty() && !ckd.restore({{at, rs.regions}}, (cudaStream_t) rs.stream, e))
         return {basalt::model::Status::Error, e};
     if (!rs.peer_regions.empty()) {
@@ -33,6 +35,7 @@ basalt::model::Result SessionRuntime::restore_running_from(const basalt::core::C
         skip += basalt::core::RunningState::sum(later.regions);
         ++fi;
     }
+    basalt::core::progress_at("restoring running state: finishing", pos);
     return session().running_restored(pos, from.data());
 }
 

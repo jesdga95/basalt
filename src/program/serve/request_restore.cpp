@@ -459,22 +459,27 @@ Flow Request::restore() {
     mark_first_phase(FirstTokenTiming::Other);
     // Preserve the outgoing branch before any checkpoint rewind, reset,
     // or incoming restore overwrites the positional state it requires.
+    basalt::core::progress_at("restore: making room for the request");
     if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
     const bool untiered = runtime_.bs.size() == 1 && !runtime_.conversations->enabled() && !runtime_.disk.enabled();
     const bool skip_untiered = untiered && incoming && runtime_.live_ok && incoming->adapter == runtime_.adapter_cached &&
         basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
+    basalt::core::progress_at("restore: parking the outgoing conversation");
     if (!skip_untiered && (!from_live || incoming || slot_source >= 0) &&
         !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
         emit_err("%s", runtime_.err.c_str());
         return Flow::error;
     }
+    basalt::core::progress_at("restore: outgoing conversation handled");
     mark_first_phase(FirstTokenTiming::Park);
     if (slot_source >= 0) {
         // Windows beside an outgoing disk write may replace or evict the selected checkpoint.
+        basalt::core::progress_at("restore: finishing checkpoint saves after the park");
         runtime_.ckd_finish();
         match_slots();
     }
     if (slot_source >= 0) {
+        basalt::core::progress_at("restore: copying the conversation from slot", slot_source);
         const auto t0 = Clock::now();
         bool held = true;
         if (slot_ck != nullptr) {   // a window beside the park may have moved or dropped its chain's checkpoints
@@ -553,6 +558,7 @@ Flow Request::restore() {
     }
     runtime_.park_keep = -1;
     if (!room_admitted_) {
+        basalt::core::progress_at("restore: admitting room for the prompt", resume);
         admit_reused_ = resume;
         if (const Flow flow = admit_room(); flow != Flow::proceed) {
             if (slot_source >= 0) {
@@ -572,9 +578,12 @@ Flow Request::restore() {
     // already set when a disk tier was read: that read is part of what the restore's time covers
     if (restore_t0.time_since_epoch().count() == 0) restore_t0 = Clock::now();
     if (incoming) {
+        basalt::core::progress_at("restore: restoring the incoming image", (int64_t) incoming->live.ids.size());
         if (const Flow flow = restore_image(); flow != Flow::proceed) return flow;
+        basalt::core::progress_at("restore: incoming image restored", (int64_t) incoming->live.ids.size());
     }
     if (incoming && incoming_lent) {
+        basalt::core::progress_at("restore: adopting the shared-start conversation", in_tokens);
         // another conversation that shares this prompt's start: the request takes copies of the checkpoints up to
         // where it leaves (of the strides the one it resumes at), and the conversation goes back to the cache if it has room
         runtime_.live = incoming->live.ids;
@@ -587,26 +596,32 @@ Flow Request::restore() {
         from_live = in_live;
         return_incoming();
     } else if (incoming) {
+        basalt::core::progress_at("restore: adopting the incoming conversation", in_tokens);
         runtime_.live = std::move(incoming->live.ids);
         runtime_.live_imgs = std::move(incoming->live.imgs);
         adopt_checkpoints();
         runtime_.adapter_cached = incoming->adapter;
         resume = in_tokens;
         from_live = in_live;
+        basalt::core::progress_at("restore: retaining the restored buffers", resume);
         retain_image();
         if (incoming->recycle_segments)
             runtime_.conversations->recycle_slot(std::move(*incoming),
                 runtime_.park_recycle_limit(runtime_.park_prefault_segments((int64_t) runtime_.live.size())));
     }
     if (incoming) {
+        basalt::core::progress_at("restore: dropping the incoming image", resume);
         drop_incoming();   // its running state and checkpoints are in the session now
         const double restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - restore_t0).count();
         basalt::log::info("basalt serve", "conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu",
                      (long long) resume, from_live ? "live" : "checkpoint", restore_ms,
                      runtime_.conversations->size(), runtime_.conversations->bytes());
+        basalt::core::progress_at("restore: reporting the restored conversations", resume);
         runtime_.report_conversations((long long) resume, restore_ms);
     }
+    basalt::core::progress_at("restore: releasing the park heap", resume);
     runtime_.release_park_heap();
+    basalt::core::progress_at("restore: finishing checkpoint saves", resume);
     runtime_.ckd_finish();
     if (want_adapter != runtime_.adapter_cached) {
         runtime_.live_ok = false;
@@ -624,6 +639,7 @@ Flow Request::restore() {
         ConvCheckpoint* c = nullptr;
         for (ConvCheckpoint& k : runtime_.checks) if ((int64_t) k.ids.size() == resume) c = &k;
         if (c != nullptr) c->used = ++runtime_.check_clock;   // mounting through it is the use LRU counts
+        basalt::core::progress_at("restore: mounting the checkpoint", resume);
         if (c == nullptr || !checkpoint_mount(*c)) {
             // Nothing mounts at the resume point: no checkpoint was taken at that extent - which is what a match that
             // leaves the conversation it matched part-way (a shared-start one, or a client that rewrote its own
@@ -647,10 +663,13 @@ Flow Request::restore() {
         }
     }
     if (resume == 0) {
+        basalt::core::progress_at("restore: resetting the session");
         if (!session_reset()) return Flow::error;
         runtime_.checks.clear();
     }
+    basalt::core::progress_at("restore: trimming the checkpoint pool", resume);
     runtime_.trim_check_pool(/*strides_only=*/true);   // the copies a slot or a parked conversation gave count too
+    basalt::core::progress_at("restore: preparing the drafter", resume);
     draft_begin();
     mark_first_phase(FirstTokenTiming::Restore);
     // a request that continues the conversation it found exactly (tool calls: the client sends every reply back as it
@@ -667,6 +686,7 @@ Flow Request::restore() {
     // the cells past this request's room hold nothing it reads (the outgoing conversation is parked by now):
     // a longer one before it gives them back to the expert cache
     mark_first_phase(FirstTokenTiming::Other);
+    basalt::core::progress_at("restore: releasing KV room", read_from);
     if (!release_room()) {
         emit_err("%s", runtime_.err.c_str());
         return Flow::error;

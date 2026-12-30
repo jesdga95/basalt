@@ -303,6 +303,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         int slot;
         ~AheadGuard() { rt->release_ahead_lease(slot); }
     } ahead_guard{this, active_slot()};
+    basalt::core::progress_at("park: finishing checkpoint saves");
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
     if (!live_ok || live.empty()) return true;
     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
@@ -313,6 +314,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     if (!ram_on && !disk.enabled()) return park_untiered(handoff);
     const auto t0 = ram_on ? Clock::now() : Clock::time_point{};
     if (ram_on) {
+        basalt::core::progress_at("park: checking the parked copies", (int64_t) live.size());
         const auto cover = conversations->covers_park(live, live_imgs, checks, adapter_cached);
         const size_t dropped = cover
             ? conversations->refresh_park(*cover, live, live_imgs, checks, adapter_cached)
@@ -322,7 +324,10 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
                               "conversation; parked=%zu", dropped, dropped == 1 ? "y" : "ies", conversations->size());
         release_park_heap();
         if (cover) {
-            if (dropped) report_conversations();
+            if (dropped) {
+                basalt::core::progress_at("park: reporting the refreshed copy");
+                report_conversations();
+            }
             return true;
         }
     }
@@ -378,6 +383,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     // RAM tier makes room for an image that will not come
     if (disk_wants && chosen_park_route(session().streams_cells(), tier_refuses, capture_admit(estimate, floor)) ==
                       basalt::program::serve::ParkRoute::Stream) {
+        basalt::core::progress_at("park: writing the conversation from the session", (int64_t) live.size());
         const auto t0 = Clock::now();
         std::string se;
         bool failed = false, refused_before = false;
@@ -392,6 +398,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
                               "evictions=%zu (to disk, written from the session)", stored ? "parked" : "skipped",
                               live.size(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                               conversations->size(), conversations->bytes(), conversations->evictions());
+            basalt::core::progress_at("park: reporting the streamed park", (int64_t) live.size());
             report_conversations();
             return true;
         }
@@ -402,8 +409,11 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
                           "is offered to the RAM tier and the writer's queue instead", live.size(),
                           se.empty() ? "the disk tier or RAM would not take the write" : se.c_str());
     }
+    basalt::core::progress_at("park: making room in the RAM tier", (int64_t) live.size());
     const bool ram_room = !to_disk && conversations->make_room(estimate, held, warm_credit);
+    basalt::core::progress_at("park: releasing the park heap before the capture", (int64_t) live.size());
     release_park_heap();
+    basalt::core::progress_at("park: checking the tier limits", (int64_t) live.size());
     if (!to_disk && !ram_room && disk_wants) to_disk = true;
     size_t disk_estimate = estimate + (o.conversation_cache_prefault_mib > 0
         ? conversations->segment_pool().bytes() - warm_credit : 0);
@@ -455,6 +465,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate, /*shed=*/!to_disk)) return true;
     basalt::core::SavedConversation image;
     const std::vector<ConvCheckpoint> none;
+    basalt::core::progress_at("park: capturing the outgoing conversation", (int64_t) live.size());
     if (!capture(image, live, live_imgs, handoff ? none : checks, adapter_cached, err, nullptr, true)) {
         if (!state_refused) return false;
         // not a failure of the request: the conversation is read again if it comes back
@@ -462,19 +473,28 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         err.clear();
         return true;
     }
+    basalt::core::progress_at("park: captured the outgoing conversation", (int64_t) live.size());
     if (to_disk) {
+        basalt::core::progress_at("park: queueing the image for the disk tier", (int64_t) live.size());
         (void) disk.put(std::move(image), disk_queue_cap());
+        basalt::core::progress_at("park: image queued for the disk tier", (int64_t) live.size());
     } else {
         size_t bytes = 0;
+        basalt::core::progress_at("park: moving the image to the RAM tier", (int64_t) live.size());
         if (put_ram_image(*conversations, std::move(image), held, handoff ? &checks : nullptr, bytes))
             basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
                               live.size(), (double) bytes / 1048576.0,
                               std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        basalt::core::progress_at("park: image handled by the RAM tier", (int64_t) live.size());
     }
+    basalt::core::progress_at("park: reporting the cache figures", (int64_t) live.size());
     report_conversations();
+    basalt::core::progress_at("park: moving spilled conversations to the disk tier", (int64_t) live.size());
     for (auto& s : conversations->take_spilled())
         if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.adapter)) disk.put(std::move(s), disk_queue_cap());
+    basalt::core::progress_at("park: releasing the park heap", (int64_t) live.size());
     release_park_heap();
+    basalt::core::progress_at("park: done", (int64_t) live.size());
     return true;
 }
 
@@ -483,6 +503,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
 // prefix then resumes from it instead of reading it again.
 bool SessionRuntime::park_untiered(bool handoff) {
     if (bs.size() != 1) return true;
+    basalt::core::progress_at("park untiered: checking room", (int64_t) live.size());
     const auto t0 = Clock::now();
     size_t full_segments = 0;
     const size_t cells = session().park_cells_bytes((int64_t) live.size(), full_segments);
@@ -519,6 +540,7 @@ bool SessionRuntime::park_untiered(bool handoff) {
     bool captured = false;
     try {
         const std::vector<ConvCheckpoint> none;
+        basalt::core::progress_at("park untiered: capturing the outgoing conversation", (int64_t) live.size());
         captured = capture(image, live, live_imgs, handoff ? none : checks, adapter_cached, err, warm_bytes ? &pool : nullptr);
         if (captured && handoff) handoff_checkpoints(checks, image.checkpoints);
     } catch (const std::bad_alloc&) {
@@ -538,11 +560,14 @@ bool SessionRuntime::park_untiered(bool handoff) {
     }
     image.recycle_segments = full_segments != 0;
     const size_t bytes = image.bytes();
+    basalt::core::progress_at("park untiered: moving the image to the RAM tier", (int64_t) live.size());
     conversations->put_slot(std::move(image), bs.size());
     basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
                       live.size(), (double) bytes / 1048576.0, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     if (reused) basalt::log::info("basalt serve", "park KV: reused %zu MiB", reused >> 20);
+    basalt::core::progress_at("park untiered: reporting the cache figures", (int64_t) live.size());
     report_conversations();
+    basalt::core::progress_at("park untiered: done", (int64_t) live.size());
     return true;
 }
 
