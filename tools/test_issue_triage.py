@@ -177,9 +177,18 @@ def test_safe_cell_clips_on_word_boundary_with_ellipsis():
 
 def test_normalize_area_enforces_allowlist():
     assert it.normalize_area("Qwen4Exp") == "qwen4exp"
+    assert it.normalize_area("Gemma4") == "gemma4"
     assert it.normalize_area("multi-gpu") == "multi-gpu"
     assert it.normalize_area("hy4-flash") == "other"
     assert it.normalize_area("") == "other"
+
+
+def test_areas_cover_all_model_directories():
+    models_dir = Path(__file__).resolve().parents[1] / "src" / "models"
+    model_dirs = {p.name for p in models_dir.iterdir() if p.is_dir() and not p.name.startswith((".", "_"))}
+    assert model_dirs, "expected model directories under src/models"
+    missing = sorted(model_dirs - it.AREA_SET)
+    assert not missing, f"src/models directories missing from AREAS: {missing}"
 
 
 def test_normalize_gql_issue_extracts_merged_and_titled_local_pr_refs():
@@ -224,6 +233,9 @@ def test_classify_issues_applies_deterministic_guards_and_forwards_pr_refs():
         {"number": 13, "title": "Parked field report", "body": "b", "labels": [], "assignees": [],
          "open_prs": [], "open_pr_refs": [], "merged_prs": [], "merged_pr_refs": [],
          "updated_at": "2026-12-29", "comments": []},
+        {"number": 14, "title": "Keep open close-completed with P1", "body": "b", "labels": ["keep-open"], "assignees": [],
+         "open_prs": [], "open_pr_refs": [], "merged_prs": [], "merged_pr_refs": [],
+         "updated_at": "2026-12-29", "comments": []},
     ]
     seen_payloads = []
 
@@ -239,6 +251,8 @@ def test_classify_issues_applies_deterministic_guards_and_forwards_pr_refs():
                  "test_note": "n/a", "reason": "Answered in comments."},
                 {"number": 13, "priority": "none", "disposition": "parked", "area": "bench",
                  "test_note": "n/a", "reason": "Field report only."},
+                {"number": 14, "priority": "P1", "disposition": "close-completed", "area": "gemma4",
+                 "test_note": "n/a", "reason": "Fixed but marked keep-open."},
             ]
         })
 
@@ -249,6 +263,12 @@ def test_classify_issues_applies_deterministic_guards_and_forwards_pr_refs():
     by_num = {r["number"]: r for r in results}
     # keep-open must never be given a close-* disposition
     assert by_num[10]["priority"] == "none" and by_num[10]["disposition"] == "parked"
+    # keep-open converting close-* to parked must also clear non-none priority so it does not land in P1/P2
+    assert by_num[14]["priority"] == "none" and by_num[14]["disposition"] == "parked"
+    assert by_num[14]["area"] == "gemma4"
+    md = it.render_markdown("jesdga95/basalt", "full", [by_num[14]], "2026-12-30T00:00:00Z")
+    assert "## P1 — Confirmed High Priority" not in md
+    assert "Parked / Field Reports (1)" in md
     # active work must not stay in none, and unknown areas normalize to other
     assert by_num[11]["priority"] == "P2" and by_num[11]["disposition"] == "review-pr"
     assert by_num[11]["area"] == "other" and by_num[11]["merged_prs"] == [5363]

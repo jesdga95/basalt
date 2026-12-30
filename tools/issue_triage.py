@@ -54,7 +54,10 @@ AREAS = (
     "hy4flash",
     "museglimmer",
     "ernie55",
-    "dense",
+    "gemma4",
+    "glm5next",
+    "inkling2",
+    "qwen35",
     "multi-gpu",
     "serve",
     "kv-cache",
@@ -245,6 +248,7 @@ def enforce_guards(entry: dict[str, str], labels: list[str]) -> dict[str, str]:
     disp = out["disposition"]
     if "keep-open" in labels and disp in CLOSE_DISPOSITIONS:
         disp = "parked"
+        prio = "none"
     if disp in CLOSE_DISPOSITIONS:
         prio = "none"
     elif prio == "none" and disp in ACTIVE_DISPOSITIONS:
@@ -648,9 +652,11 @@ def self_test() -> int:
     assert norm["open_pr_refs"] == [{"number": 5251, "title": "Fix prompt loan"}]
     assert norm["merged_pr_refs"] == [{"number": 4753, "title": "Earlier fix"}]
 
-    # Deterministic post-guards: keep-open never closes, close-* forces none, active work never stays none
+    # Deterministic post-guards: keep-open never closes (and clears priority on close-*), close-* forces none, active work never stays none
     guarded_ko = enforce_guards({"priority": "none", "disposition": "close-answered"}, ["keep-open"])
     assert guarded_ko == {"priority": "none", "disposition": "parked"}
+    guarded_ko_p1 = enforce_guards({"priority": "P1", "disposition": "close-completed"}, ["keep-open"])
+    assert guarded_ko_p1 == {"priority": "none", "disposition": "parked"}
     guarded_act = enforce_guards({"priority": "none", "disposition": "review-pr"}, [])
     assert guarded_act == {"priority": "P2", "disposition": "review-pr"}
     guarded_close = enforce_guards({"priority": "P2", "disposition": "close-answered"}, [])
