@@ -15,6 +15,7 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/prefill/mx8_dense.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/places.hpp"
 #include "models/museglimmer/split_blas.hpp"
@@ -472,6 +473,16 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         p.act = act, p.act_rows = rows, p.bounds = plan_, p.blk_off = plan_ + 2, p.blocks = mx::max_blocks(rows, 1);
         return p;
     };
+    // A dense product against one MXFP8 weight: the TMA dense kernel when the shapes fit it, else the MoE path
+    const auto dense_or_run = [&](const Mat& w, const void* act, float* dst, int64_t ld) {
+        mx::DenseOut o{w.w, w.rows, dst, ld};
+        if (mx::dense_fits(w.K, &o, 1)) mx::dense(&o, 1, w.K, act, rows, false, st);
+        else {
+            mx::Product p = one(w, act);
+            p.dst = dst, p.ld_dst = ld;
+            mx::run(p, st);
+        }
+    };
     const auto has = [&](int l, std::initializer_list<At> at) {
         return adapter >= 0 && std::any_of(at.begin(), at.end(), [&](At a) { return m.adapters()->host(place_of(l, a), adapter) != nullptr; });
     };
@@ -552,9 +563,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         const LayerShape& s = w.sh;
         if (mx8) {
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
-            mx::Product p = one(w.qgkv, mxa_);
-            p.dst = qg_, p.ld_dst = QG;
-            mx::run(p, st);
+            dense_or_run(w.qgkv, mxa_, qg_, QG);
         } else if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
         else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
         if (has(l, {At::Q, At::Gate, At::K, At::V})) {   // the projections' input again, not rounded to FP4
@@ -616,9 +625,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         if (used_prefetch) start_prefetch(next_global(l + 1));
         if (mx8) {
             mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
-            mx::Product p = one(w.o, mxa_);
-            p.dst = out, p.ld_dst = E;
-            mx::run(p, st);
+            dense_or_run(w.o, mxa_, out, E);
         } else if (w.stq_o.blob) {
             stq_prompt_gemm(dense_of(w.stq_o), att_, false, out, E, rows, stq_, st);
         } else {
@@ -632,13 +639,15 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
             stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
-            mx::Product gu = one(w.gate_up, mxa_);
-            gu.dst_f16 = h16_, gu.ld_dst = F, gu.swiglu = true;
-            mx::run(gu, st);
-            mx::quantize_f16(h16_, rows, F, F, mxh_, st);
-            mx::Product dn = one(w.down, mxh_);
-            dn.dst = mlp_, dn.ld_dst = E;
-            mx::run(dn, st);
+            // gate and up, their SwiGLU and its MXFP8 quantization in one TMA launch when the shape fits, else the two
+            if (mx::dense_swiglu_fits(E, w.gate_up.w, F, mxh_)) mx::dense_swiglu_mxfp8(w.gate_up.w, F, E, mxa_, rows, mxh_, st);
+            else {
+                mx::Product gu = one(w.gate_up, mxa_);
+                gu.dst_f16 = h16_, gu.ld_dst = F, gu.swiglu = true;
+                mx::run(gu, st);
+                mx::quantize_f16(h16_, rows, F, F, mxh_, st);
+            }
+            dense_or_run(w.down, mxh_, mlp_, E);
         } else if (mlp_adapted) {
             adapted_mlp(l, rows, adapter, st);
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {

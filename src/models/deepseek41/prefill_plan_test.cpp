@@ -1,5 +1,6 @@
 // src/models/deepseek41/prefill_plan_test.cpp - the prompt chunk choice and the cache give-back rule (host only).
 #include "models/deepseek41/prefill_plan.hpp"
+#include "models/deepseek41/prefill_reads.hpp"
 
 #include <cstdio>
 
@@ -93,8 +94,116 @@ static void early_experts() {
     CHECK(EarlyExperts::window(10, -1) == 10u);
 }
 
+static void file_predictions() {
+    const auto rank = [](int r) { return 63 - r; };
+    auto predict = [&](int rows, size_t places, const std::vector<int>& recent) {
+        std::vector<int> reads;
+        prime_iq_experts(rows, places, recent, 64, rank, [&](int e) {
+            if (e % 2 == 0) return false;   // already resident
+            reads.push_back(e);
+            return true;
+        });
+        return reads;
+    };
+    CHECK(predict(kShortPrompt - 1, 32, {1}).empty());
+    CHECK(predict(kHomeChunk, 0, {1}).empty());
+    CHECK(predict(kShortPrompt, 32, {}).size() == 8);
+    CHECK(predict(kHomeChunk / 2, 32, {}).size() == 16);
+    CHECK(predict(kHomeChunk, 31, {}).size() == 31);
+    CHECK(predict(kHomeChunk, 2, {1, 2, 3, 5}) == std::vector<int>({1, 3}));
+    CHECK(predict(kHomeChunk, 5, {2, 9, 61, 62}) == std::vector<int>({9, 61, 63, 59, 57}));
+    // Count only complete row intervals. Stop before consulting the ranking if the padded stage fills.
+    constexpr int step = kHomeChunk / kStageExperts;
+    CHECK(predict(kShortPrompt + step - 1, 32, {}).size() == 8);
+    CHECK(predict(kShortPrompt + step, 32, {}).size() == 9);
+    constexpr uint64_t page = 4096, slot = page + 1;
+    const auto stage = file_stage(kStageExperts, slot, page);
+    CHECK(stage.stride == 3 * page && stage.places == 10);
+    std::vector<int> recent, issued;
+    for (int e = 0; e < kStageExperts; ++e) recent.push_back(e);
+    int lookups = 0;
+    prime_iq_experts(kHomeChunk, stage.places, recent, 64, [&](int r) { ++lookups; return rank(r); }, [&](int e) {
+        issued.push_back(e);
+        return true;
+    });
+    CHECK(lookups == 0);
+    CHECK(issued == std::vector<int>(recent.begin(), recent.begin() + stage.places));
+    CHECK(issued.size() * stage.stride <= kStageExperts * slot);
+    CHECK((issued.size() + 1) * stage.stride > kStageExperts * slot);
+    const auto full = predict(kHomeChunk, 32, {1, 3, 63});
+    CHECK(full.size() == 32);
+    for (int e = 1; e < 64; e += 2) CHECK(std::count(full.begin(), full.end(), e) == 1);
+    int attempts = 0;
+    prime_iq_experts(kHomeChunk, 31, {0, 7, 63}, 64, rank, [&](int) {
+        ++attempts;
+        return false;   // every expert is resident
+    });
+    CHECK(attempts == 64);
+}
+
+static void prediction_recovery() {
+    struct Reader {
+        using Blob = int;
+        bool attempted = false, pending = false, landed = false;
+        ~Reader() { CHECK(!pending); }
+        bool open(const std::string&, int fd, std::string& err) {
+            CHECK(!attempted);   // a failed open leaves resources owned by this instance
+            attempted = true;
+            if (fd >= 0) return true;
+            err = "open failed";
+            return false;
+        }
+        void start(const std::vector<Blob>& blobs) {
+            CHECK(!pending && !blobs.empty());
+            pending = true;
+            landed = !blobs.empty() && blobs.front() != 0;
+        }
+        bool wait(std::string& err) {
+            CHECK(pending);
+            pending = false;
+            if (!landed) err = "read failed";
+            return landed;
+        }
+    };
+    PromptFileReads<Reader> reads;
+    std::string err;
+    int fences = 0;
+    auto ready = [&](std::string&) { ++fences; return true; };
+    // Predictions can open a fresh reader before the first demand read.
+    {
+        PromptFileReads<Reader> fresh;
+        CHECK(fresh.prime(2, "", 1, {1}, [](std::string&) { return true; }, err));
+        CHECK(fresh.finish(2));
+    }
+    // No disk access required yet. A failed prediction setup must leave demand free to retry.
+    CHECK(reads.prime(3, "", -1, {1}, ready, err));
+    CHECK(err.empty() && fences == 0 && !reads.finish(3));
+    CHECK(!reads.open("", -1, err) && err == "open failed");
+    err.clear();
+    Reader* demand = reads.open("", 1, err);
+    CHECK(demand && err.empty());
+    if (!demand) return;
+    demand->start({1});
+    CHECK(demand->wait(err));
+    CHECK(reads.prime(3, "", 1, {}, ready, err) && fences == 0);
+    CHECK(reads.prime(3, "", 1, {0}, ready, err));
+    CHECK(!reads.finish(3) && err.empty() && !demand->pending);
+    CHECK(reads.prime(3, "", 1, {1}, ready, err));
+    CHECK(!reads.finish(4) && !demand->pending);
+    CHECK(reads.prime(3, "", 1, {0}, ready, err));
+    CHECK(reads.prime(4, "", 1, {1}, ready, err));   // discard an abandoned failed batch
+    CHECK(reads.finish(4) && !reads.finish(4) && fences == 4);
+    CHECK(reads.prime(3, "", 1, {1}, ready, err));
+    CHECK(!reads.finish() && !demand->pending);
+    auto failed_fence = [](std::string& e) { e = "copy failed"; return false; };
+    CHECK(!reads.prime(3, "", 1, {1}, failed_fence, err));
+    CHECK(err == "copy failed" && !demand->pending && !reads.finish(3));
+}
+
 int main() {
     early_experts();
+    file_predictions();
+    prediction_recovery();
     constexpr uint64_t GiB = 1ull << 30;
     // Unaligned mixed-size experts must neither read outside the pack section nor
     // overwrite a neighbouring slot, even with both ends on different pages.
