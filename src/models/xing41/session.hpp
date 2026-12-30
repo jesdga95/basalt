@@ -3,11 +3,11 @@
 
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/platform/clock.hpp"
 #include "models/xing41/cache.hpp"
 #include "models/xing41/forward.hpp"
 
 #include <cuda_runtime.h>
-#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
