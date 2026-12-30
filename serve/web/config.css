@@ -7,13 +7,13 @@
 #p-cfg .cew { flex: 1; min-width: 0; font: 400 var(--fs-body)/1.35 var(--font-sans); color: var(--fg-3); }
 #p-cfg .ceb { display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: 4px; color: var(--fg-3); }
 #p-cfg .ceb:hover { color: var(--fg); background: var(--surface); }
-#p-cfg .cec { flex: 0 1 auto; min-height: 0; overflow: auto; border: 1px solid var(--line); border-radius: 6px; background: #0A0D10; }
+#p-cfg .cec { flex: 0 1 auto; min-height: 0; overflow: auto; border: 1px solid var(--line); border-radius: 6px; background: var(--inset); }
 #p-cfg .cec:focus-within { border-color: var(--raised); }
 #p-cfg .cet { position: relative; min-width: 100%; min-height: 100%; width: max-content; }
 #p-cfg .cel, #p-cfg textarea, #p-cfg .cem { font: 400 13px/20px var(--font-mono); font-variant-ligatures: none; tab-size: 4; letter-spacing: 0; }
 #p-cfg .cel { margin: 0; padding: 10px 0; color: var(--fg-3); }
 #p-cfg .cl { display: grid; grid-template-columns: var(--gw) minmax(0, 1fr); }
-#p-cfg .cl i { position: sticky; left: 0; padding-right: 1.5ch; font-style: normal; text-align: right; white-space: pre; color: var(--basalt-500); background: #0A0D10; user-select: none; }
+#p-cfg .cl i { position: sticky; left: 0; padding-right: 1.5ch; font-style: normal; text-align: right; white-space: pre; color: var(--basalt-500); background: var(--inset); user-select: none; }
 #p-cfg .cl span { padding-right: 24px; white-space: pre; }
 #p-cfg .cl b { font-weight: 400; }
 #p-cfg .cl .jk { color: var(--fg); }

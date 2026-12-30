@@ -357,6 +357,7 @@ window.BASALT_LOCALES.ru = {
   "topbar.copyAddress": "Копировать адрес",
   "topbar.copyModelTitle": "Копировать имя модели",
   "topbar.copyBuild": "Копировать версию и коммит",
+  "topbar.lightTheme": "Светлая тема",
   "topbar.language": "Язык",
   "topbar.buddy": "Показывать Salty",
   "topbar.sleepModel": "Усыпить",

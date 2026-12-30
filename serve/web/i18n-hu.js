@@ -357,6 +357,7 @@ window.BASALT_LOCALES.hu = {
   "topbar.copyAddress": "Cím másolása",
   "topbar.copyModelTitle": "Modellnév másolása",
   "topbar.copyBuild": "Verzió és commit másolása",
+  "topbar.lightTheme": "Világos téma",
   "topbar.language": "Nyelv",
   "topbar.buddy": "Salty megjelenítése",
   "topbar.sleepModel": "Alvás",
