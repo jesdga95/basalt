@@ -55,9 +55,13 @@ class Exl3Checkpoint(C.Checkpoint):
                                  f"{q.get('quant_method')!r}, expected exl3")
         self.quant = q
         self._check_extents()
-        n = int(re.fullmatch(r"model-\d+-of-(\d+)\.safetensors", self.shards[0].name).group(1))
-        if n != len(self.shards):
-            raise S.ConvertError(f"{self.dir}: {len(self.shards)} of {n} model shards")
+        for p in self.shards:
+            match = re.fullmatch(r"model-\d+-of-(\d+)\.safetensors", p.name)
+            if not match:
+                raise S.ConvertError(f"{p.name} is not a model-NNNNN-of-NNNNN.safetensors EXL3 shard")
+            n = int(match.group(1))
+            if n != len(self.shards):
+                raise S.ConvertError(f"{self.dir}: {len(self.shards)} of {n} model shards")
         self._check_markers()
 
     def _check_extents(self):

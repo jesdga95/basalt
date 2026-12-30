@@ -175,6 +175,9 @@ void exercise_length(model::ModelSession& s, model::ModelSession& copy, int64_t 
     if (at >= 2048) check(state.size() == s.running_bytes(), "the running state of full rings is running_bytes() long" + tag);
     else check(state.size() < s.running_bytes(), "the running state of part-filled rings is below running_bytes()" + tag);
 
+    std::string words;
+    check(s.disk_identity_extra(words) && words.starts_with("rings cut "), "the disk tier's words name the cut" + tag);
+
     std::vector<core::ConversationKv> kv;
     check(s.save_cells(kv, at).ok(), "save_cells succeeds" + tag);
     size_t kv_payload = 0;

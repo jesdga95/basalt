@@ -9,7 +9,7 @@
 
 namespace basalt::kernels {
 
-__device__ __forceinline__ uint32_t doorbell_load_relaxed(const uint32_t* word) {
+__device__ __forceinline__ uint32_t doorbell_load_relaxed(const volatile uint32_t* word) {
     uint32_t v;
     asm volatile("ld.relaxed.sys.b32 %0,[%1];" : "=r"(v) : "l"(word) : "memory");
     return v;

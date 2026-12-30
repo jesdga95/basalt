@@ -703,21 +703,34 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
     if (kv_auto) {
-        const core::KvFloorShape dev = kv_floor_shape(pack_, kv_, want, (int) n_sess, draft_rings_on_main, verify_rows(), gran);
-        const uint64_t workspace = shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows(), false, 0);
-        const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv_, draft_rings_on_main, verify_rows());
-        if (defer_embd) {   // the table leaves the card before any global layer does
+        const auto pick_chunk = [&] {
+            pack_.geo.chunk = auto_chunk(pack_, req, want, kv_, gran, verify_rows(), spare, free_b, device_);
+            if (vision_device_ == device_) vision_extra = vision_room(pack_, req.vision, has_drafter());
+            pool_spares_ = {spare + vision_extra};
+        };
+        // Whether every cell fits in VRAM with `free` bytes there, beside the chunk's buffers and rings.
+        const auto all_fit = [&](uint64_t free) {
+            return device_kv_fits(kv_floor_shape(pack_, kv_, want, (int) n_sess, draft_rings_on_main, verify_rows(), gran), kv_floor_,
+                                  shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows(), false, 0),
+                                  spare + vision_extra, kSessionOwn + conv_bytes(g, want, kv_, draft_rings_on_main, verify_rows()), free);
+        };
+        pick_chunk();
+        if (defer_embd) {   // the table leaves the card before the larger chunk does, and that before any global layer
             const TensorRef* t = pack_.find("token_embd.weight");
             const uint64_t table = t ? core::cuda_malloc_bytes(t->bytes) + kAutoTableSlack : 0;
-            if (t && !device_kv_fits(dev, kv_floor_, workspace, spare + vision_extra, conv, free_b > table ? free_b - table : 0)) {
+            if (t && !all_fit(free_b > table ? free_b - table : 0)) {
                 if (const auto pins = platform::known_pinnable_memory()) host_pinnable = pins;
                 placement.try_map_embedding(*t, host_pinnable);
             }
             if (!load_embd()) return fail(err);
             if (auto r = measure(); !r.ok()) return r;
             defer_embd = false;
+            pick_chunk();   // the table may have had to stay on the card
         }
-        if (!device_kv_fits(dev, kv_floor_, workspace, spare + vision_extra, conv, free_b)) {
+        if (g.chunk != kChunk)
+            basalt::log::info("basalt museglimmer", "prompt chunks of %d rows: the buffers of %d would push global layers off the card",
+                              g.chunk, kChunk);
+        if (!all_fit(free_b)) {
             // host staging widens the prompt path's planes, which then lend the image encoder more of its region
             kv_host_vmm_ = true;
             if (vision_device_ == device_) vision_extra = vision_room(pack_, req.vision, has_drafter(), want);

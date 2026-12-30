@@ -660,6 +660,15 @@ int window_prefetch_check(const std::string& dir) {
             CHECK(direct.gather_batch(rows.data(), T, got.data(), err), "gather_batch: %s", err.c_str());
             same(rows, T, got, "window longer than the ring");
         }
+        {   // large direct gather_rows (>= 1024 rows, parallel decode path) with duplicate and out-of-range rows
+            const size_t T = 256;
+            std::vector<uint32_t> rows(T * k::PLE_N_HEADS);
+            for (size_t i = 0; i < rows.size(); ++i)
+                rows[i] = (i % 97 == 0) ? (N + (uint32_t) (i % 7)) : (uint32_t) ((i * 131u) % 512u);
+            std::vector<float> got(T * k::NG_N_EMBD);
+            CHECK(direct.gather_rows(rows.data(), T, got.data(), err), "large gather_rows: %s", err.c_str());
+            same(rows, T, got, "large direct gather_rows");
+        }
         {   // a decode thread beside a prompt thread
             std::atomic<bool> stop{false};
             std::atomic<uint64_t> n_dec{0}, n_pre{0};

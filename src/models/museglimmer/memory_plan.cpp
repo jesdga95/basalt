@@ -90,6 +90,14 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         ask.host_pinnable.has_value()
             ? ask.host_pinnable
             : (ask.host_available > 0 ? std::optional<uint64_t>{ask.host_available} : std::nullopt);
+    if (kv_auto) {   // plan()'s chunk, beside the weights without the token table where the RAM can hold it
+        SingleCardPlacement lean = plan_auto_placement(pack, req, want, kv, c.free, true, host_pinnable, adapters.dense, ask.cards[0].device);
+        if (const TensorRef* t = pack.find("token_embd.weight")) lean.try_map_embedding(*t, host_pinnable);
+        const uint64_t w = lean.gpu_weights;
+        const uint64_t spare = (uint64_t) program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib,
+                                                                        models::kMuseglimmerReserve.mib, 0).mib * kMiB;
+        pack.geo.chunk = auto_chunk(pack, req, want, kv, gran, rows, spare, c.free > w ? c.free - w : 0, ask.cards[0].device);
+    }
     const SingleCardPlacement pl =
         kv_auto ? plan_auto_placement(pack, req, want, kv, c.free, true, host_pinnable, adapters.dense, ask.cards[0].device)
                 : plan_single_card_placement(pack, req, want, kv, c.free, true, host_pinnable, adapters.dense, ask.cards[0].device);
