@@ -380,6 +380,18 @@ int main(int argc, char** argv) {
         other.ssd_experts = 80; other.ssd_experts_gib = 96.0;
         check(community_run_id(other) == community_run_id(r) && community_run_id(other) == community_run_id(plain_row()) &&
                   community_same_setup(other, r), "rows of one setup share an id whatever their spill counts");
+        // a small spill keeps three decimals: one decimal would round 16 MiB to 0.0 and the checker refuses a
+        // positive expert count without a positive GiB figure — the row must never round a real spill into silence
+        CommunityRow small_spill = ssd_row();
+        small_spill.ssd_experts = 1;
+        small_spill.ssd_experts_gib = 16.0 / 1024.0;
+        const std::string stext = community_row_text(small_spill);
+        check(stext.find("\"ssd_experts_gib\": 0.016") != std::string::npos,
+              "a sub-GiB spill is emitted with three decimals, never as 0.0", stext);
+        CommunityRow sback;
+        check(community_parse_row(stext, sback, err) && sback.ssd_experts == 1 && sback.ssd_experts_gib > 0.0 &&
+                  std::abs(sback.ssd_experts_gib - 16.0 / 1024.0) < 1e-3,
+              "a small spill reads back positive", err);
     }
 
     std::string missing;

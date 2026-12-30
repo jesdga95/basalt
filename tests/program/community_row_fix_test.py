@@ -359,6 +359,10 @@ with tempfile.TemporaryDirectory() as d:
     report("a resident row that names its experts count passes", check(fresh(d, resident))[0] == 0)
     spill = dict(row(), ssd_experts=5, ssd_experts_gib=12.5)
     report("a spill row with its GiB passes", check(fresh(d, spill))[0] == 0)
+    # a sub-GiB spill keeps three decimals in the writer's output; the checker accepts it as the positive figure
+    # the > 0 rule demands (one decimal would round 16 MiB to 0.0 and refuse a real spill)
+    small = dict(row(), ssd_experts=1, ssd_experts_gib=round(16.0 / 1024.0, 3))
+    report("a sub-GiB spill row passes", check(fresh(d, small))[0] == 0)
     keys = list(json.loads(cb.canonical_row({k: spill[k] for k in reversed(list(spill))})))
     seq = keys[keys.index("draft_len_struct") + 1:keys.index("engine_args")]
     report("canonical order places the ssd-expert fields after the test fields", seq == list(cb.SSD_EXPERT_KEYS), seq)
