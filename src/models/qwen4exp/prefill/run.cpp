@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -42,6 +43,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     (void) cudaGetLastError();
                 }
             };
+            if (run.ss.kv_disk != nullptr) {
+                try {
+                    std::string ferr;
+                    if (!run.ss.kv_disk->wait_async_flush(ferr) && run.err.empty()) run.err = ferr;
+                } catch (...) {}
+            }
             drain(run.m.cs);
             if (run.m.copy != nullptr) drain(run.m.copy);
             if (run.m.history_copy != nullptr) drain(run.m.history_copy);
@@ -70,6 +77,13 @@ bool Prefill::Run::execute() {
         err = "tensor mode: prefill link is aborted and must be recovered before reuse";
         return false;
     }
+    // Start chunk 0's PLE gather before prompt setup and cuBLAS warmup so direct SSD reads overlap with both
+    // chunk 0's host preparation and layer 0.
+    if (ple_on && n > 0 && !(owner.should_stop && owner.should_stop())) {
+        ple_next = std::async(std::launch::async, [this] {
+            return ple_gather(0, 0, ple_next_err);
+        });
+    }
     if (m.hist_on && !rows_in_place) m.hist_tokens += n;   // a kept chunk's tokens counted in the run that kept it
     // the MMQ row table lives in the borrowed cache slots, which the refill after a prompt overwrites with experts:
     // write it again for every prompt (a layout is reused as long as the chunk and the slots are the same)
@@ -79,8 +93,8 @@ bool Prefill::Run::execute() {
     // depend only on the tokens (the two before a position name its n-grams), so this is the same data.
     // cuBLAS's PLE products load a kernel on their first launch at a new row count: the sub-batch sizes this prompt reaches
     // that the start did not warm (a chunk's short last sub-batch) are warmed here, on this thread: a warm-up running
-    // beside the prompt path's own launches can stall the driver's submission path
-    if (ple_batch) {
+    // beside the prompt path's own launches can stall the driver's submission path; none during a beside read
+    if (ple_batch && !owner.beside_) {
         const int64_t hd = basalt::kernels::ple_hc_dim();
         const int64_t sb_max = (int64_t) (m.region_bytes / ((uint64_t) (3 * hd + N + 4) * 4 + (uint64_t) N * 2 + 4096));
         for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
@@ -89,6 +103,9 @@ bool Prefill::Run::execute() {
                 if (rows > 0 && rows != 4096 && rows != 16384 && rows != 32768) basalt::prefill::Gemm::warm_ple_products(rows);
         }
     }
+    bool grouped_handled = false;
+    const bool grouped_ok = execute_grouped(grouped_handled);
+    if (grouped_handled) return grouped_ok;
     for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
         // The drain names an error at the boundary it was first seen at, and fails the read on it; a clean drain
         // proves nothing on its own - a queued kernel may not have faulted yet.
@@ -124,6 +141,7 @@ bool Prefill::Run::finish() {
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
     }
+    if (ss.kv_disk != nullptr && !ss.kv_disk->wait_async_flush(err)) return false;
     if (!m.sync_history_copy(err)) return false;
     // The drains run at the top of a chunk or layer: after the last layer's work, nothing else would.
     if (!core::cuda_drain_error("an error was first seen after the prompt read's last layer")) {
@@ -139,11 +157,11 @@ bool Prefill::Run::finish() {
 
 bool Prefill::Run::Chunk::execute() {
     core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);
-    ++owner.stats_.chunks;
+    if (!grouped || grouped_last) ++owner.stats_.chunks;
     if (!inputs()) return false;
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
-    for (int64_t l = LB; l < LE; ++l) {
+    for (int64_t l = c_lb; l < c_le; ++l) {
         // As at the chunk boundaries, and without it a one-chunk read's layers have no bounded interval - the
         // chunk loop's drain ran before any of them.
         if (!core::cuda_drain_error("an error was first seen between the prompt read's layers")) {
@@ -164,8 +182,9 @@ bool Prefill::Run::Chunk::execute() {
                 else
                     std::snprintf(what, sizeof what, "the first prompt layer's kernels");
                 // the checkpoint logs the error under `what`; a sticky failure poisons the context, so end the
-                // process - the server restarts it on the next request, as after any error exit
-                if (!core::cuda_checkpoint(what)) core::end_engine(1);
+                // process - the server restarts it on the next request, as after any error exit.  Beside the windows
+                // only this run's stream is waited for: the device refuses a wait while another thread captures a graph
+                if (!core::cuda_checkpoint(what, owner.beside_ ? m.cs : nullptr)) core::end_engine(1);
             }
         }
     }

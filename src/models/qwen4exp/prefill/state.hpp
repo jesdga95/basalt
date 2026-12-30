@@ -8,6 +8,7 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
@@ -78,7 +79,17 @@ struct Prefill::Impl {
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
     float* gated = nullptr;
     float* nat = nullptr;   // a native GGUF projection's FP32 products (Gemm::native_bf16)
-    uint16_t* yn = nullptr;   // the GDN norm's BF16 rows for a native out projection
+    uint16_t* yn = nullptr;   // the GDN norm's FP16 rows for a native out projection, an adapter's step beside one, or a dense STQ ssm_out's input
+    // dense STQ-Trellis (meta.dense_stq): the pack's dense projections in that form.  `init` scans this card's
+    // weight table before `carve`, so `yn` (in the shared GDN region), `stq_out`, `stq_x` and `stq_scr` come from
+    // the same Alloc as every other prefill buffer (borrowed loan or owned) and are counted in `bytes_needed`.
+    bool has_dense_stq = false;
+    StqBounds stq_bounds;                      // this card's tensors: any, and the widest in / out / gate-up rows
+    basalt::kernels::StqPromptScratch stq_scr; // the prompt kernels' scratch, carved for kStqPromptChunk rows
+    float* stq_out = nullptr;                  // one chunk's FP32 product rows (kStqPromptChunk x max_out)
+    float* stq_x = nullptr;                    // one chunk's FP16 rows widened to FP32 (kStqPromptChunk x max_in)
+    int64_t stq_chunk = 0;                     // the rows per stq_prompt call (kStqPromptChunk when active)
+    float* ad_z = nullptr;    // the adapter kernels' scratch; null without adapters
     uint16_t* bo = nullptr;   // BF16 rows: the attention half's and the MoE half's output, read by the hyper-connection write
     // GDN
     uint16_t *qkv = nullptr, *z = nullptr, *y = nullptr;   // BF16: the recurrence's input rows and its output before the norm
@@ -175,10 +186,12 @@ struct Prefill::Impl {
     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
     basalt::kernels::KvHostPools stage;
     int32_t* ident_table = nullptr;
-    // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn)
+    // layer split: the device, and the hand-off to the next stage (two chunk buffers, pinned when possible)
     int device = -1;
     float* hand[2] = {};
+    bool hand_pinned[2] = {};
     int64_t hand_rows = 0;                   // the rows each hand-off buffer holds
+    size_t hand_row_bytes = 0;               // ... and a row's bytes: BF16 from `init`, FP32 from `reserve_hand_off`
     // the chunk's token ids on the device, for one batched embedding gather
     int32_t* tok_dev = nullptr;
     std::vector<int32_t> tok_host;

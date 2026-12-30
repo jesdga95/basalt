@@ -16,6 +16,7 @@
 // copy streams are made before the start sizes anything (prepare).
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -23,7 +24,11 @@
 #include <utility>
 #include <vector>
 
+namespace basalt::platform { class OpenedFile; }
+
 namespace basalt::core {
+
+struct FileRange;
 
 /// What the loader does to a range between the file and its destination.  The elements are little-endian.
 enum class Conv : uint8_t {
@@ -47,7 +52,33 @@ void quantize_bf16_q8_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks);
 /// block in the low nibbles, 16..31 in the high ones.
 void quantize_bf16_q4_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks);
 
+/// Host memory that another thread backs while a plan already names it.  The plan's items carry the addresses it is
+/// planned at, and a worker waits until it is backed before it reads into it.
+class HostSpan {
+public:
+    explicit HostSpan(uint8_t* planned) : planned_(planned) {}
+    /// Called once, by the thread that backs it: where it landed, or null when nothing could back it.
+    void backed(uint8_t* landed) {
+        landed_ = landed;
+        done_.store(true, std::memory_order_release);
+        done_.notify_all();
+    }
+    /// Where the byte planned at `p` landed, once the span is backed; null when nothing could back it.
+    uint8_t* at(const uint8_t* p) const {
+        done_.wait(false, std::memory_order_acquire);
+        return landed_ != nullptr ? landed_ + (p - planned_) : nullptr;
+    }
+
+private:
+    const uint8_t* planned_;
+    uint8_t* landed_ = nullptr;
+    std::atomic<bool> done_{false};
+};
+
 struct LoadItem {
+    // Host file reads sharing a completion run it once on the worker landing their last piece.
+    // Distinct groups can finish concurrently. The callback must not throw.
+    using Completion = std::shared_ptr<const std::function<void()>>;
     static constexpr uint64_t kOut = ~0ull;   ///< `count`: what the item adds to the bar is its destination bytes
 
     int file = 0;                    ///< LoadPlan::file()
@@ -61,7 +92,9 @@ struct LoadItem {
     Conv conv = Conv::Copy;
     uint64_t count = kOut;           ///< bytes the bar counts for the item (0: counted elsewhere)
     const char* part = nullptr;      ///< a part of the start's total of its own, by this name (a string that outlives
-                                     ///< the plan), instead of its destination's: `n-gram table`
+                                      ///< the plan), instead of its destination's: `n-gram table`
+    std::shared_ptr<const HostSpan> span{};   ///< what `host` is planned in, while another thread backs it
+    Completion ready{};
 };
 
 /// An ordered list of items over a set of files.
@@ -72,11 +105,14 @@ public:
     struct File {
         std::string path;
         int fd = -1;
+        std::shared_ptr<const platform::OpenedFile> owner{};
     };
-    /// The index of `path` in this plan, added when new.
-    int file(const std::string& path);
+    /// The index of `path` in this plan, using the checked pack descriptor when supplied.
+    int file(const std::string& path, const std::shared_ptr<const platform::OpenedFile>& owner = {});
+    /// The index of the range's file, retaining its checked pack descriptor when it has one.
+    int file(const FileRange& range);
     /// The index of the open descriptor `fd`, added when new.
-    int file_fd(int fd);
+    int file_fd(int fd, std::shared_ptr<const platform::OpenedFile> owner = {});
     /// Appends an item; a host item adjacent to the last in the file and in memory, with the same conversion and
     /// part, extends it.
     void add(LoadItem item);
@@ -155,8 +191,8 @@ inline constexpr uint64_t kPageCacheMarginBytes = 32ull << 30;
 bool page_cache_fits(uint64_t file_bytes, uint64_t extra_host_bytes,
                      uint64_t available_bytes, uint64_t cgroup_limit_bytes);
 
-/// Live host-memory check using `platform::host_available_memory()`: the file pages against the free RAM alone, since
-/// they take no commit charge. Optionally writes that free RAM to `available_bytes_out`.
+/// Live host-memory check using `platform::host_available_memory()`: the file pages against the free RAM above
+/// `platform::ram_reserve()`, since they take no commit charge. Optionally writes that usable RAM to `available_bytes_out`.
 bool should_keep_page_cache(uint64_t file_bytes, uint64_t extra_host_bytes = 0,
                             uint64_t* available_bytes_out = nullptr);
 

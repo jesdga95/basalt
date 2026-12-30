@@ -350,6 +350,10 @@ model::Result DsparkBatch::take(int slot, int pending, int32_t* ids, float* conf
     return {};
 }
 
+void* DsparkBatch::pending_stream() const {
+    return df2_ ? df2_->pending_stream() : sync_stream_;
+}
+
 // ---- flags ----------------------------------------------------------------------------------------------------------------
 
 void dspark_finish_flags(program::CommonOptions& o) {

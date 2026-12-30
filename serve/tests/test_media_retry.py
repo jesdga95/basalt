@@ -121,6 +121,31 @@ class NamedMedia(unittest.TestCase):
         self.assertEqual(sent, [([1, 2], 5, {GRAMMAR_KEY: "g"}), ([1, 2, 41, 42], 3, {GRAMMAR_KEY: "g", GPROMPT_KEY: 2})])
         self.media.read.assert_called_once_with()
 
+    def test_a_reader_older_than_named_media_reports_its_version_without_retrying(self):
+        for version in ("0.9.0", "0.10.0"):
+            with self.subTest(version=version):
+                self.engine.info["engine"] = version
+                with self.assertRaises(EngineError) as failed:
+                    list(self.run_with([EngineError("bad embeddings file")]))
+                self.assertIn("bad embeddings file", str(failed.exception))
+                self.assertIn(version, str(failed.exception))
+                self.assertIn("same release", str(failed.exception))
+                self.assertEqual(self.engine._generate_once.call_count, 1)
+                self.media.supply.assert_not_called()
+
+    def test_a_bad_file_alone_does_not_identify_an_old_reader(self):
+        for version in (None, "unknown", "0.11.0", "0.12.0", "1.0.0"):
+            with self.subTest(version=version):
+                self.engine.info["engine"] = version
+                with self.assertRaisesRegex(EngineError, "^bad embeddings file$"):
+                    list(self.run_with([EngineError("bad embeddings file")]))
+
+    def test_a_reader_that_already_read_the_media_keeps_the_error(self):
+        self.engine.info["engine"] = "0.10.0"
+        with self.assertRaisesRegex(EngineError, "^bad embeddings file$"):
+            list(self.run_with([41, EngineError("bad embeddings file")]))
+        self.media.read.assert_called_once_with()
+
     def test_a_request_that_cannot_be_helped_fails(self):
         for passes, supplied in (([EngineError("media rows needed 0")], False), ([EngineError("another refusal")], True)):
             with self.subTest(passes=passes):

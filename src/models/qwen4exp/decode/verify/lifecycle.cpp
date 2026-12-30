@@ -1,9 +1,11 @@
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
+#include "gdn_fold.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -20,6 +22,8 @@
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/stq_dense.hpp"
+#include "basalt/kernels/adapter.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -143,11 +147,13 @@ Verifier::~Verifier() {
         if (kv.second) cudaGraphExecDestroy(kv.second);
     for (auto& kv : commit_gm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
+    fold_free();   // after the graphs that captured its buffers
     if (arena_b_) cudaFree(arena_b_);
     if (row_bias_device_) cudaFree(row_bias_device_);
     if (row_mask_device_) cudaFree(row_mask_device_);
     if (lp_buf_) cudaFree(lp_buf_);
     if (h_commitb_) cudaFreeHost(h_commitb_);
+    if (h_ad_) cudaFreeHost(h_ad_);
     if (h_segb_) cudaFreeHost(h_segb_);
     if (h_segf_) cudaFreeHost(h_segf_);
     if (h_qseg_) cudaFreeHost(h_qseg_);
@@ -189,7 +195,9 @@ Verifier::~Verifier() {
         tally_drop(tally_);
         cudaFree(tally_);
     }
+    if (route_done_) cudaFree(route_done_);
     if (arena_) cudaFree(arena_);
+    if (stq_sc_buf_) cudaFree(stq_sc_buf_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
                      h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_};
     for (void* h : hosts)
@@ -216,12 +224,14 @@ void Verifier::give_back() {
     bm_used_.clear();
     if (arena_b_) { cudaFree(arena_b_); arena_b_ = nullptr; }
     if (arena_) { cudaFree(arena_); arena_ = nullptr; }
+    if (stq_sc_buf_) { cudaFree(stq_sc_buf_); stq_sc_buf_ = nullptr; }
+    stq_sc_ = {};
 }
 
 void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t) {
     n_vocab_ = n_vocab;
     const basalt::kernels::QsaShapes s = shapes_of(g);
-    cap_ = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
+    cap_ = basalt::kernels::qsa_selection_capacity(s);
     max_blocks_ = max_cells / s.idx_block + 2;
     attn_scratch_floats_ = (int64_t) basalt::kernels::qsa_decode_attn_scratch_floats(cap_, s);
     // the GPU plan's words: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
@@ -242,7 +252,7 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
                                                 g.dense() ? (uint64_t) g.n_ff : 0);   // a dense feed-forward's down projection reads its width
     Bump b;
     b.base = base;
-    tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * basalt::kernels::kStepCount);
+    tok_ = b.take<int32_t>(token_words(T)); step_ = b.take<int32_t>(T * basalt::kernels::kStepCount);
     pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T + nG);
     ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
     mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
@@ -256,7 +266,11 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
     kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
     idx_raw_L_ = b.take<float>(nQ * T * ID); qidx_ = b.take<float>(T * IQ * ID);
-    scores_ = b.take<float>(T * (uint64_t) max_blocks_); sel_ = b.take<int32_t>(T * (uint64_t) cap_);
+    // The block scores are dead once the top-k has written sel_, and the head writes its logits after the last layer: one
+    // buffer holds both. The screened Q6_K head may leave a row's logits unwritten, so there the scores keep their own.
+    const bool scores_in_logits = tp_rank_ != 1 && !(head_on_ && head_form_.vproxy_bytes > 0);
+    if (!scores_in_logits) scores_ = b.take<float>(T * (uint64_t) max_blocks_);
+    sel_ = b.take<int32_t>(T * (uint64_t) cap_);
     attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
     attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
     tail_snap_ = b.take<float>(nQ * TS);
@@ -279,7 +293,9 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);
     sh_gate_ = b.take<float>(T * (uint64_t) g.ffn_width());
     sh_up_ = b.take<float>(T * (uint64_t) g.ffn_width()); sh_g_ = b.take<float>(T + 4);
-    if (tp_rank_ != 1) head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
+    if (tp_rank_ != 1)
+        head_logits_ = b.take<float>(T * (uint64_t) (scores_in_logits ? std::max(n_vocab_, max_blocks_) : n_vocab_));
+    if (scores_in_logits) scores_ = head_logits_;
     if (head_on_ && head_form_.vproxy_bytes > 0) {
         vhead_scratch_ = b.take<uint8_t>(basalt::kernels::q6k_vhead_scratch_bytes());
         head_from_d_ = b.take<int32_t>(4);
@@ -296,6 +312,10 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     ple_win_ = b.take<float>(2 * T * HC * N);
     ple_key_ = b.take<float>(T * HC * N); ple_val_ = b.take<float>(T * N);
     ple_q8_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, (int) T));
+    if (g.adapter_rank > 0) {
+        ad_ = b.take<int32_t>(T); ad_y_ = b.take<float>(T * ZV); ad_ab_ = b.take<float>(2 * T * HV);
+        for (float*& z : ad_z_) z = b.take<float>(basalt::kernels::adapter::scratch_floats((int) HC, (int64_t) T, g.adapter_rank));
+    }
     {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         bool need_v8 = false;
@@ -335,7 +355,7 @@ void Verifier::prepare_device() {
 }
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
-                    const NativeHead* head, int max_t, std::string& err, int max_seg, int max_solo) {
+                    const NativeHead* head, int max_t, std::string& err, int max_seg, int max_solo, Dflash2Drafter* drafter) {
     g_diag_verifier.store(this);
     diag_verify_fn().store(&diag_active_verifier);
     for (auto& slot : g_live) {
@@ -395,27 +415,37 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const uint64_t nG = (uint64_t) g.n_gdn_layers();
 
     // ---- mapped staging
-    bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
-              mapped(T * basalt::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
-              mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_) &&
-              mapped((3 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
-              mapped(64, (void**) &h_pend_, (void**) &m_pend_) &&
-              mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
-              mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
-              mapped(T * 4 + 16, (void**) &h_q_, (void**) &m_q_) &&
-              mapped(T * 4 + 16, (void**) &h_qp_, (void**) &m_qp_) &&
-              mapped(T * kTopIds * 4 + 16, (void**) &h_top_, (void**) &m_top_) &&
-              mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_) &&
-              mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_) &&
-              mapped(64, (void**) &h_seq_, (void**) &m_seq_) &&
-              mapped(64, (void**) &h_flag_, (void**) &m_flag_) &&
-              mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
-              mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
-              mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
-              mapped(64, (void**) &h_head_from_, (void**) &m_head_from_) &&
-              mapped(64, (void**) &h_pprev_, (void**) &m_pprev_) &&
-              mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
-    if (!ok) { err = "verify: mapped staging allocation failed"; return false; }
+    const auto mapped = [&](size_t n, void** h, void** d, const char* name = nullptr, std::string* why = nullptr) {
+        bool pin_oom = false;
+        if (verify_detail::mapped(n, h, d, name, why, &pin_oom)) return true;
+        if (!pin_oom || !drafter) return false;
+        (void) cudaGetLastError();
+        if (!drafter->release_selector_pins()) return false;
+        if (why) why->clear();
+        return verify_detail::mapped(n, h, d, name, why);
+    };
+    bool ok = mapped(token_words(T) * sizeof(int32_t), (void**) &h_tok_, (void**) &m_tok_, "tok", &err) &&
+              mapped(T * basalt::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_, "step", &err) &&
+              mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_, "pos", &err) &&
+              mapped((3 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_, "commit", &err) &&
+              mapped(64, (void**) &h_pend_, (void**) &m_pend_, "pend", &err) &&
+              mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_, "ple", &err) &&
+              mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_, "out", &err) &&
+              mapped(T * 4 + 16, (void**) &h_q_, (void**) &m_q_, "q", &err) &&
+              mapped(T * 4 + 16, (void**) &h_qp_, (void**) &m_qp_, "qp", &err) &&
+              mapped(T * kTopIds * 4 + 16, (void**) &h_top_, (void**) &m_top_, "top", &err) &&
+              mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_, "x", &err) &&
+              mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_, "ids", &err) &&
+              mapped(64, (void**) &h_seq_, (void**) &m_seq_, "seq", &err) &&
+              mapped(64, (void**) &h_flag_, (void**) &m_flag_, "flag", &err) &&
+              mapped(64, (void**) &h_flagA_, (void**) &m_flagA_, "flagA", &err) &&
+              mapped(64, (void**) &h_flagB_, (void**) &m_flagB_, "flagB", &err) &&
+              mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_, "plan_err", &err) &&
+              mapped(64, (void**) &h_head_from_, (void**) &m_head_from_, "head_from", &err) &&
+              mapped(64, (void**) &h_pprev_, (void**) &m_pprev_, "pprev", &err) &&
+              mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_, "ymiss", &err) &&
+              (g.adapters == nullptr || mapped(T * 4, (void**) &h_ad_, (void**) &m_ad_, "ad", &err));
+    if (!ok) return false;
     // the GPU plan: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
     {
         const int64_t cap = (int64_t) (T * K);
@@ -460,6 +490,38 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         else { cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
     }
     carve((uint8_t*) arena_, g, ss.k, max_t);
+    // ---- the dense STQ-Trellis decode scratch (meta.dense_stq): one carve for every STQ projection of this
+    // card's layers' windows.  The rows are the widest window; max_k covers a dual gate+up call (twice the
+    // widest input) and every single-matrix input (the SSM's value and conv widths, the QSA's query width, the
+    // FFNs' and shared experts' widths, the widest STQ input); max_out every output the kernels write through
+    // the scratch (the GDN qkv and QSA query widths, the FFN widths, n_embd, the widest STQ output).
+    {
+        int64_t max_stq_in = 0, max_stq_out = 0;
+        for (const auto& kv : wt.all()) {
+            if (!kv.second.has_stq()) continue;
+            max_stq_in = std::max<int64_t>(max_stq_in, kv.second.ne0);
+            max_stq_out = std::max<int64_t>(max_stq_out, kv.second.ne1);
+        }
+        if (max_stq_in > 0) {
+            const int stq_rows = std::min(max_t_, 64);
+            const int64_t max_k = std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, g.n_ff,
+                                                     g.shared_ff, max_stq_in});
+            const int64_t max_out = std::max<int64_t>({g.ssm_conv_channels, g.n_head * 2 * g.head_dim, g.n_ff, g.shared_ff,
+                                                       g.n_embd, max_stq_out});
+            if (stq_sc_buf_ != nullptr) {
+                cudaFree(stq_sc_buf_);
+                stq_sc_buf_ = nullptr;
+            }
+            if (cudaMalloc(&stq_sc_buf_, basalt::kernels::stq_decode_scratch_bytes(stq_rows, max_k, max_out)) !=
+                cudaSuccess) {
+                cudaGetLastError();
+                err = "verify: the dense STQ decode scratch does not fit";
+                return false;
+            }
+            basalt::kernels::stq_decode_scratch_init(stq_sc_, stq_sc_buf_, stq_rows, max_k, max_out);
+            basalt::kernels::stq_dense_prepare_device();
+        }
+    }
     if (v8_descs_ != nullptr) {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         std::vector<basalt::kernels::Exl3ExpertDesc> hd((size_t) g.n_layers * (size_t) g.n_expert);
@@ -598,6 +660,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             if (tally_) cudaFree(tally_);
             tally_ = nullptr;
         }
+    }
+    // without the counter the router and the plan stay two launches
+    if (all_resident_ && route_done_ == nullptr &&
+        (cudaMalloc((void**) &route_done_, sizeof(uint32_t)) != cudaSuccess ||
+         cudaMemset(route_done_, 0, sizeof(uint32_t)) != cudaSuccess)) {
+        cudaGetLastError();
+        if (route_done_) cudaFree(route_done_);
+        route_done_ = nullptr;
     }
     if (tp_sync_ == nullptr && !dm_init(err)) return false;
     basalt::log::info("basalt verify", "window up to %d tokens, %.1f MiB of device buffers%s", max_t,

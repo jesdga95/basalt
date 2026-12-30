@@ -78,6 +78,8 @@ void q_path(const void* x_q8_1, const QPathWeights& w, int n_tokens, const int32
             void* qr_q8_1, float* qr, float* q, void* stream);
 /// The two halves of q_path: the normed latent qr and its q8_1 rows, then the heads q from them.
 void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream);
+/// q_latent behind its product: qr's norm in place, and its q8_1 rows.
+void q_latent_norm(const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream);
 void q_heads(const QPathWeights& w, int n_tokens, const int32_t* pos, const RopeTable& rope, const void* qr_q8_1,
              float* q, void* stream);
 

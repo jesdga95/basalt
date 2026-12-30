@@ -100,7 +100,9 @@ unchanged:
   overflow-safe FP16 block-MMA accumulation with FP32 outer folding. Outputs preserve exact 32-bit row identity across
   batch and window widths (`T = 1..64`), CUDA graph capture/replay, `--spec 16` verification, and `--gpu-mode split`.
 - **Prompt (`M = 1..kChunk`):** attention and MLP projections default to block-scaled MXFP8 (`mxf8f6f4`, FP32
-  accumulation) with row-invariant chunk splits (independent of chunk boundaries or split card cuts).
+  accumulation) with row-invariant chunk splits (independent of chunk boundaries or split card cuts). A read of up to
+  768 tokens multiplies straight from the packed weights. A longer read unpacks its weights to scratch memory first. Both
+  give the same bits.
 
 Measured over the full [quality suite v2](quality-suite.md) (`417` conversations, `322,164` assistant rows, same BF16
 reference in [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main),
@@ -135,7 +137,7 @@ is recommended for serving).
 Reproduce any row against `ref_glimmer15_bf16_assistant.safetensors` with:
 
 ```sh
-basalt-bench --model Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt --kv fp16 --spec 0 --quality --quality-ref ref_glimmer15_bf16_assistant.safetensors --quality-max-context 36864 --quality-boot 2000
+basalt-bench --model Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt --kv fp16 --spec 0 --quality ref_glimmer15_bf16_assistant.safetensors --quality-max-context 36864 --quality-boot 2000
 ```
 
 ## 8-bit packs

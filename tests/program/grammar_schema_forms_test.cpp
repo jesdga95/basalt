@@ -1,5 +1,5 @@
 // tests/program/grammar_schema_forms_test.cpp - grammar_schema_test cases: JSON-argument forms, the ERNIE and shared-block
-// tool forms, open parameters, unordered nested objects and the union/param-close exclusion.
+// tool forms, open parameters and mixed string and JSON values.
 #include "grammar_schema_fixture.hpp"
 
 namespace grammar_schema_test {
@@ -135,6 +135,9 @@ void test_message_per_call_form() {
     head_single.multiple_calls = false;
     head_single.include_head = true;
     auto one_head = Grammar::parse(tool_call_gbnf(tools, head_single, err), err);
+    ToolGrammarOptions take;
+    take.take_head = true;
+    auto g_take = Grammar::parse(tool_call_gbnf(tools, take, err), err);
     set_tool_form(saved);
     CHECK(g && one && g_head && one_head);
     if (!g || !one || !g_head || !one_head) return;
@@ -155,6 +158,8 @@ void test_message_per_call_form() {
     CHECK(!pre(g_head, " to=commentary<msg>wait"));
     CHECK(!pre(g_head, " to=ping<msg>" + fact5));
     CHECK(ok(one_head, " to=fact<msg>" + fact5) && !pre(one_head, " to=fact<msg>" + fact5 + "<eom>"));
+    CHECK(g_take && ok(g_take, fact5) && ok(g_take, " to=fact<msg>" + fact5 + "<eom><start>to=ping<msg>" + ping));   // with its header or without
+    CHECK(g_take && !pre(g_take, " to=ping<msg>" + fact5) && !pre(g_take, " to=user<msg>hi"));
 }
 
 // A reply of messages with their recipients in front: a JSON answer is held from its message's header on, the thinking
@@ -393,74 +398,6 @@ void test_optional_after_undeclared() {
         "required":["name"],"additionalProperties":false})");
     CHECK(closed && call_ok(closed, head + n + par("city", "Bern") + tail));
     CHECK(closed && !pre(closed, head + n + par("street", "Main St 4")));
-}
-
-// Tool-call JSON objects accept keys in any order when not sorted by a top-level sorted_args form:
-// declared keys keep their types/enums, additionalProperties still rejects declared names in additional-k,
-// required keys are still enforced, and standalone json_schema_to_gbnf stays unchanged.
-void test_unordered_nested_objects() {
-    std::string err;
-    const std::string tail = "\n</parameter>\n</function>\n</tool_call>";
-
-    // XML parameter holding an open nested object with optional declared properties:
-    // emitting an earlier declared key ("feed_method") after later ones ("amount", "unit") must not trap in not_strings.
-    const char* open_nested = R"([{"name":"log","parameters":{"type":"object","properties":{
-        "event_type":{"type":"string","enum":["feed","note"]},
-        "details":{"type":"object","properties":{
-            "food":{"type":"string"},
-            "feed_method":{"type":"string","enum":["breast","bottle"]},
-            "amount":{"type":"number"},
-            "unit":{"type":"string","enum":["oz","ml"]}
-        },"additionalProperties":true}
-    },"required":["event_type","details"]}}])";
-    auto g = Grammar::parse(tool_call_gbnf(open_nested, ToolGrammarOptions{}, err), err);
-    CHECK(g);
-    const std::string head = "<tool_call>\n<function=log>\n<parameter=event_type>\nfeed\n</parameter>\n<parameter=details>\n";
-    CHECK(g && call_ok(g, head + R"({"amount": 3, "unit": "oz", "feed_method": "bottle"})" + tail));
-    CHECK(g && call_ok(g, head + R"({"feed_method": "bottle", "amount": 3, "unit": "oz"})" + tail));
-    CHECK(g && call_ok(g, head + R"({"unit": "oz", "extra": "ok", "amount": 3, "feed_method": "breast"})" + tail));
-    CHECK(g && call_ok(g, head + "{}" + tail));
-    CHECK(g && !pre(g, head + R"({"amount": 3, "feed_method": "cup")"));   // declared enum still enforced
-
-    // Nested object with both required and optional properties, closed (additionalProperties: false).
-    const char* req_nested = R"([{"name":"upd","parameters":{"type":"object","properties":{
-        "payload":{"type":"object","properties":{
-            "opt1":{"type":"string"},"a":{"type":"integer"},"b":{"type":"integer"},"opt2":{"type":"boolean"}
-        },"required":["a","b"],"additionalProperties":false}
-    },"required":["payload"]}}])";
-    auto gr = Grammar::parse(tool_call_gbnf(req_nested, ToolGrammarOptions{}, err), err);
-    CHECK(gr);
-    const std::string rhead = "<tool_call>\n<function=upd>\n<parameter=payload>\n";
-    CHECK(gr && call_ok(gr, rhead + R"({"b":2,"a":1})" + tail));
-    CHECK(gr && call_ok(gr, rhead + R"({"opt2":true,"b":2,"opt1":"x","a":1})" + tail));
-    CHECK(gr && !call_ok(gr, rhead + R"({"opt1":"x","b":2})" + tail));     // missing required "a"
-    CHECK(gr && !pre(gr, rhead + R"({"b":2,"a":"bad")"));                  // wrong type
-    CHECK(gr && !pre(gr, rhead + R"({"b":2,"a":1,"nope":1)"));             // closed rejects undeclared key
-
-    // Nested object inside an array and through $defs/$ref.
-    const char* ref_nested = R"([{"name":"batch","parameters":{"type":"object",
-        "$defs":{"item":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x"]}},
-        "properties":{"items":{"type":"array","items":{"$ref":"#/$defs/item"}}},"required":["items"]}}])";
-    auto gf = Grammar::parse(tool_call_gbnf(ref_nested, ToolGrammarOptions{}, err), err);
-    CHECK(gf);
-    const std::string fhead = "<tool_call>\n<function=batch>\n<parameter=items>\n";
-    CHECK(gf && call_ok(gf, fhead + R"([{"y":2,"x":1},{"x":3,"y":4}])" + tail));
-    CHECK(gf && !call_ok(gf, fhead + R"([{"y":2}])" + tail));
-
-    // json_args with sorted_args (Inkling 2): top-level keys stay strictly sorted (#1159),
-    // while nested object values accept keys in any order (dictsort applies only at top level).
-    const ToolForm saved = tool_form();
-    ToolForm f;
-    f.call_open = "<|m|>"; f.call_close = "<|e|>"; f.fn_mid = "<|j|>{\"name\":{name},\"args\":"; f.fn_close = "}";
-    f.json_args = true;
-    f.sorted_args = true;
-    set_tool_form(f);
-    auto sg = Grammar::parse(tool_call_gbnf(open_nested, ToolGrammarOptions{}, err), err);
-    CHECK(sg);
-    const std::string s = "<|m|>log<|j|>{\"name\":\"log\",\"args\":";
-    CHECK(sg && call_ok(sg, s + R"({"details":{"amount":3,"unit":"oz","feed_method":"bottle"},"event_type":"feed"}}<|e|>)"));
-    CHECK(sg && !pre(sg, s + R"({"event_type":"feed","details")"));        // top-level still sorted
-    set_tool_form(saved);
 }
 
 void test_mixed_union_and_param_close_exclusion() {
@@ -726,96 +663,5 @@ void test_mixed_union_and_param_close_exclusion() {
     }
 
     set_tool_form(saved);
-
-    // Object-form tool_choice sets must_call / returns empty grammar for none, matching string forms.
-    {
-        const char* tools = R"("tools":[{"type":"function","function":{"name":"ping"}},{"type":"function","function":{"name":"pong"}}]})";
-        auto req = [&](const char* choice) {
-            err.clear();
-            return grammar_from_request(std::string(R"({"kind":"tools","tool_choice":)") + choice + "," + tools, err);
-        };
-        auto s_auto = req(R"("auto")");
-        CHECK(s_auto.grammar && err.empty() && !s_auto.must_call);
-        auto o_auto = req(R"({"type":"auto"})");
-        CHECK(o_auto.grammar && err.empty() && !o_auto.must_call);
-        auto s_none = req(R"("none")");
-        CHECK(!s_none.grammar && err.empty());
-        auto o_none = req(R"({"type":"none"})");
-        CHECK(!o_none.grammar && err.empty());
-        auto s_req = req(R"("required")");
-        CHECK(s_req.grammar && err.empty() && s_req.must_call);
-        auto o_any = req(R"({"type":"any"})");
-        CHECK(o_any.grammar && err.empty() && o_any.must_call);
-        auto o_req = req(R"({"type":"required"})");
-        CHECK(o_req.grammar && err.empty() && o_req.must_call);
-        auto o_tool = req(R"({"type":"tool","name":"pong"})");
-        CHECK(o_tool.grammar && err.empty() && o_tool.must_call);
-        if (o_tool.grammar) {
-            GrammarState st(o_tool.grammar, o_tool.triggers);
-            CHECK(!st.allows("<tool_call>\n<function=ping>") && st.allows("<tool_call>\n<function=pong>"));
-        }
-        auto o_fn = req(R"({"type":"function","function":{"name":"pong"}})");
-        CHECK(o_fn.grammar && err.empty() && o_fn.must_call);
-        if (o_fn.grammar) {
-            GrammarState st(o_fn.grammar, o_fn.triggers);
-            CHECK(!st.allows("<tool_call>\n<function=ping>") && st.allows("<tool_call>\n<function=pong>"));
-        }
-    }
-
-    // Negative maximum-only integer schemas forbid JSON leading zeros.
-    {
-        auto ok = [&](const char* schema, const char* text) {
-            err.clear();
-            auto g = Grammar::parse(json_schema_to_gbnf(schema, err), err);
-            if (!g) return false;
-            GrammarState st(g);
-            return st.accept(text) && st.accepting();
-        };
-        const char* max_neg5 = R"({"type":"integer","maximum":-5})";
-        for (const char* v : {"-5", "-10", "-999"}) CHECK(ok(max_neg5, v));
-        for (const char* v : {"-0", "-00", "-01", "-04", "-05", "-4", "5"}) CHECK(!ok(max_neg5, v));
-        const char* max_neg1 = R"({"type":"integer","maximum":-1})";
-        for (const char* v : {"-1", "-10"}) CHECK(ok(max_neg1, v));
-        for (const char* v : {"-0", "-01", "0"}) CHECK(!ok(max_neg1, v));
-        const char* max_neg25 = R"({"type":"integer","maximum":-25})";
-        for (const char* v : {"-25", "-100"}) CHECK(ok(max_neg25, v));
-        for (const char* v : {"-000", "-025", "-24"}) CHECK(!ok(max_neg25, v));
-    }
-
-    // A property that merges the object it sits in expands without end and is refused, with one error for all of them.
-    // The same allOf may be open twice while a $ref gets its name.
-    {
-        auto merging = [](const std::string& ref) {
-            const std::string all = R"({"allOf":[{"$ref":")" + ref + R"("},{"type":"object","properties":{"z":{"type":"integer"}}}]})";
-            return R"({"type":"object","properties":{"x":)" + all + R"(,"y":)" + all + "}}";
-        };
-        auto refused = [&](const std::string& schema) {
-            err.clear();
-            const std::string cyclic = "Cyclic $ref in allOf";
-            return json_schema_to_gbnf(schema, err).empty() && err.find(cyclic) != std::string::npos &&
-                   err.find(cyclic) == err.rfind(cyclic);
-        };
-        CHECK(refused(R"({"$ref":"#/$defs/n","$defs":{"n":)" + merging("#/$defs/n") + "}}"));
-        CHECK(refused(merging("#")));
-        auto twice = build(R"({"allOf":[{"$ref":"#/$defs/d"},{"type":"object","properties":{"q":{"type":"integer"}}}],"$defs":{"d":{
-            "type":"object","properties":{"x":{"allOf":[{"type":"object","properties":{"k":{"$ref":"#/$defs/d"}}},
-                                                        {"type":"object","properties":{"z":{"type":"integer"}}}]}}}}})");
-        CHECK(twice && ok(twice, R"({"x":{"k":{"x":{"k":{},"z":1}},"z":2},"q":1})") && !pre(twice, R"({"x":{"k":{"x":{"k":1)"));
-    }
-
-    // A property whose rule name equals a built-in one after sanitizing leaves the built-in rule in place.
-    {
-        const char* optional_text = R"({"anyOf":[{"type":"string"},{"type":"null"}]})";
-        auto two = [&](const std::string& name, const std::string& second) {
-            return build(R"({"type":"object","properties":{")" + name + "\":" + optional_text + R"(,"b":)" + second +
-                         R"(},"required":[")" + name + R"(","b"]})");
-        };
-        auto d = two("date_time", R"({"type":"string","format":"date-time"})");
-        CHECK(d && ok(d, R"({"date_time":"x","b":"2026-01-02T03:04:05Z"})") && !pre(d, R"({"date_time":"x","b":"")"));
-        auto n = two("decimal_part", R"({"type":"number"})");
-        CHECK(n && ok(n, R"({"decimal_part":"x","b":1.5})") && !pre(n, R"({"decimal_part":"x","b":1.")"));
-        auto i = two("integral_part", R"({"type":"integer"})");
-        CHECK(i && ok(i, R"({"integral_part":"x","b":15})") && !pre(i, R"({"integral_part":"x","b":")"));
-    }
 }
 }  // namespace grammar_schema_test

@@ -43,7 +43,7 @@ void quantize_range(const float* x, int64_t cols, int64_t ld, void* act, int64_t
                     const int32_t* end, int64_t max_rows, void* stream);
 
 /// Expert blob addresses a write_table launch carries in its arguments.
-constexpr int kTableMax = 128;
+constexpr int kTableMax = 256;
 struct BlobTable {
     int n = 0;
     const uint8_t* blob[kTableMax] = {};
@@ -82,10 +82,15 @@ struct Product {
     bool colmajor_w4 = false;
     /// The plain product's rows through the squared ReLU with a tanh soft clamp, h = max(c tanh(y / c), 0)^2 (c =
     /// relu2_cap), rounded into MXFP8 activation planes of `relu2_rows` rows of w_rows values (act_bytes(relu2_rows,
-    /// w_rows)) in place of dst: the same planes as the FP32 rows followed by quantize_tokens.
+    /// w_rows)) in place of dst. Uses hardware tanh.approx.f32 (matching the SwiGLU softcap epilogue, within 1 E4M3 ulp
+    /// of FP32 tanhf followed by quantize_tokens).
     void* relu2_act = nullptr;
     int64_t relu2_rows = 0;
     float relu2_cap = 0.0f;
+    /// With swiglu: quantize the fused SwiGLU output directly into MXFP8 activation planes of `swiglu_rows` rows of
+    /// w_rows / 2 values (act_bytes(swiglu_rows, w_rows / 2)) in place of dst, matching dst + quantize_range bit for bit.
+    void* swiglu_act = nullptr;
+    int64_t swiglu_rows = 0;
     /// Resident MXFP4 768 x 4096 down weights in 64-row sectors. Plain product without GATHER, exclusive of colmajor_w4.
     bool down_sectors = false;
 };

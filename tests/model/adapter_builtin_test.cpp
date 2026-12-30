@@ -2,8 +2,11 @@
 // load error and shipped profiles, and the flags each model reports as lossy. Linking the models needs the CUDA runtime,
 // so this runs where that is installed; no GPU work. ctest passes the repo's data/profiles as the first argument.
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/model_file.hpp"
+#include "basalt/core/model_format.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/shipped_profile.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/kv_formats.hpp"
@@ -17,10 +20,13 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <sstream>
 #include <memory>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -65,6 +71,9 @@ int main(int argc, char** argv) {
     expect("qwen35moe", true);
 #else
     expect("qwen35moe", false);
+    const std::string omitted = model::unavailable_architecture("qwen35moe");
+    check(omitted.find("deprecated") != std::string::npos && omitted.find("Qwen4-35B-A3B") != std::string::npos,
+          "the omitted deprecated model names its successor");
 #endif
 #ifdef BASALT_MODEL_HY4FLASH
     expect("hy4flash", true);
@@ -114,6 +123,60 @@ int main(int argc, char** argv) {
     expect("museglimmer", false);
 #endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
+    if (const model::ModelAdapter* hy4 = model::find_adapter("hy4flash")) {
+        check(hy4->shipped_profiles("hy4flash-42x512") == std::vector<std::string>{"hy4flash-42x512.prof"},
+              "hy4flash 42 x 512 ships its routing order");
+        check(hy4->shipped_profiles("hy41flash-42x512") == std::vector<std::string>{"hy41flash-42x512.prof"},
+              "hy41flash 42 x 512 ships its own routing order");
+        const auto parse_meta = [&](const std::string& text) {
+            core::Json j;
+            std::string perr;
+            check(core::parse_json(text.data(), text.size(), j, perr), "parse test pack metadata");
+            return j;
+        };
+        const core::Json hy4_meta = parse_meta(
+            R"({"gguf_kv":{"general.architecture":"hy4flash","hy_v4_flash.block_count":42,"hy_v4_flash.expert_count":512},"hf_config":{}})");
+        const core::Json hy4_other_rank = parse_meta(
+            R"({"gguf_kv":{"general.architecture":"hy4flash","hy_v4_flash.block_count":42,"hy_v4_flash.expert_count":512},"hf_config":{"dfly_logit_correction_rank":64}})");
+        const core::Json hy41_meta = parse_meta(
+            R"({"gguf_kv":{"general.architecture":"hy4flash","hy_v4_flash.block_count":42,"hy_v4_flash.expert_count":512},"hf_config":{"dfly_logit_correction_rank":128}})");
+        const core::Json hy41_other_shape = parse_meta(
+            R"({"gguf_kv":{"general.architecture":"hy4flash","hy_v4_flash.block_count":42,"hy_v4_flash.expert_count":256},"hf_config":{"dfly_logit_correction_rank":128}})");
+        check(model::resolve_profile_key(hy4_meta, *hy4) == "hy4flash-42x512",
+              "Hy4-flash metadata resolves to hy4flash-42x512");
+        check(model::resolve_profile_key(hy4_other_rank, *hy4) == "hy4flash-42x512",
+              "Hy4-flash with non-128 rank stays on hy4flash-42x512");
+        check(model::resolve_profile_key(hy41_meta, *hy4) == "hy41flash-42x512",
+              "Hy4.1-flash metadata resolves to hy41flash-42x512");
+        check(model::resolve_profile_key(hy41_other_shape, *hy4) == "hy4flash-42x256",
+              "non-42x512 geometry is not overridden to hy41flash-42x512");
+        if (argc >= 2) {
+            const std::string pdir = argv[1];
+            check(core::missing_shipped_profile(pdir, hy4->shipped_profiles("hy4flash-42x512")).empty(),
+                  "hy4flash: shipped profile is in data/profiles");
+            check(core::missing_shipped_profile(pdir, hy4->shipped_profiles("hy41flash-42x512")).empty(),
+                  "hy41flash: shipped profile is in data/profiles");
+            std::string prof, perr;
+            check(model::resolve_shipped_profile(hy4_meta, *hy4, pdir, prof, perr) &&
+                      prof == pdir + "/hy4flash-42x512.prof",
+                  "Hy4-flash auto-selects hy4flash-42x512.prof");
+            prof.clear();
+            perr.clear();
+            check(model::resolve_shipped_profile(hy41_meta, *hy4, pdir, prof, perr) &&
+                      prof == pdir + "/hy41flash-42x512.prof",
+                  "Hy4.1-flash auto-selects hy41flash-42x512.prof");
+            prof = "/custom/explicit.prof";
+            perr.clear();
+            check(model::resolve_shipped_profile(hy41_meta, *hy4, pdir, prof, perr) &&
+                      prof == "/custom/explicit.prof",
+                  "explicit --expert-profile is preserved for Hy4.1-flash");
+            prof.clear();
+            perr.clear();
+            check(!model::resolve_shipped_profile(hy41_meta, *hy4, pdir + "/nonexistent_dir", prof, perr) &&
+                      perr.find("hy41flash-42x512.prof") != std::string::npos,
+                  "missing Hy4.1-flash shipped profile reports hy41flash-42x512.prof");
+        }
+    }
     if (const model::ModelAdapter* ds = model::find_adapter("deepseek41")) {
         model::Started started;
         check(ds->start({}, started).status == model::Status::Error, "deepseek41 start without a path is an error");
@@ -183,6 +246,38 @@ int main(int argc, char** argv) {
         check(one.size() == 1 && one[0].flag == "--route-tail-skip" &&
                   one[0].effect == "--route-tail-skip 7 drops low-ranked missed experts",
               "qwen4exp --route-tail-skip 7 is lossy, with its warning");
+        // the pack's own routed experts per token: Qwen4-35B-A3B routes 8, so the bare flag is 7 and rank 8 is refused
+        const auto a3b = std::filesystem::temp_directory_path() / ("basalt-top-k-" + std::to_string(std::random_device{}()) + ".basalt");
+        {
+            const std::string meta = R"({"gguf_kv":{"general.architecture":"qwen4exp","qwen4exp.expert_used_count":8}})";
+            core::FileHeader h{};
+            std::memcpy(h.magic, core::kModelMagic, sizeof h.magic);
+            h.version = core::kModelVersionV2;
+            h.n_sections = 1;
+            h.file_bytes = core::kSectionAlign + meta.size();
+            core::SectionEntry s{};
+            std::memcpy(s.name, "meta", 4);
+            s.offset = core::kSectionAlign;
+            s.bytes = meta.size();
+            std::ofstream f(a3b, std::ios::binary);
+            f.write((const char*) &h, sizeof h).write((const char*) &s, sizeof s);
+            f.seekp((std::streamoff) s.offset).write(meta.data(), (std::streamsize) meta.size());
+        }
+        const auto on_a3b = [&](std::vector<std::string> words) {
+            const auto ao = q->make_options();
+            ao->model = a3b.string();
+            words.insert(words.begin(), "basalt");
+            std::vector<char*> argv;
+            for (auto& w : words) argv.push_back(w.data());
+            int i = 1;
+            const bool taken = take_flag(*q, argv, i, *ao);
+            const int code = taken ? q->finish_flags(*ao).value_or(0) : -1;
+            return std::pair<int, int>{code, ao->route.tail_skip};
+        };
+        check(on_a3b({"--route-tail-skip"}) == std::pair<int, int>{0, 7}, "the bare --route-tail-skip is the pack's k - 1");
+        check(on_a3b({"--route-tail-skip", "7"}) == std::pair<int, int>{0, 7}, "the last rank of the pack's k is taken");
+        check(on_a3b({"--route-tail-skip", "8"}).first == 2, "a rank the pack's router does not have is refused");
+        std::filesystem::remove(a3b);
         const auto all = lossy_of(*q, {"--relaxed-drafting", "--route-prior", "1.5", "--route-tail-skip"});
         check(all.size() == 3 && all[0].flag == "--relaxed-drafting" && all[1].effect == "--route-prior 1.5 changes expert routing" &&
                   all[2].effect == "--route-tail-skip 9 drops low-ranked missed experts",
@@ -255,10 +350,10 @@ int main(int argc, char** argv) {
         {"qwen35", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
         {"qwen35moe", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
         {"deepseek41", {"fp8", "fp16"}, {}},
-        {"hy4flash", {"fp16", "fp8", "f32"}, {}},
+        {"hy4flash", {"fp16", "fp8", "int8", "nvfp4", "f32"}, {"int8", "nvfp4"}},
         {"inkling2", {"fp16", "fp8", "int8", "nvfp4"}, {}},
         {"ernie55", {"fp8", "fp16"}, {}},
-        {"gemma4", {"fp16", "fp8"}, {}},
+        {"gemma4", {"fp16", "fp8", "nvfp4"}, {}},
         {"glm5next", {}, {}},
         {"mistral5", {"fp8", "int8"}, {}},
         {"museglimmer", {"fp16", "fp8", "int8", "nvfp4"}, {}},

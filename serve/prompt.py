@@ -6,11 +6,14 @@ reply segment, engines that take ids), and `+` gives the id list those paths ext
 """
 from __future__ import annotations
 
+import re
+
 from serve.engine.errors import KvRoomRefused, split_err
 
 
 CTX_SLACK = 8               # the engine rejects prompt + max_new + 8 > context
 REPLY_KEY = "_reply"        # sampling key: the prompt's token count where the reply this request continues begins
+ADAPTER_KEY = ("adapter",)  # an adapter entry's engine name; no string, so that no request body can hold it
 CLIP_KEY = "_clip"          # an id continuation keeps the text prompt's permission to clip to the remaining room
 
 
@@ -56,12 +59,20 @@ def kv_room_error(message: str) -> KvRoomRefused:
     return KvRoomRefused(f"request exceeds the context window: {message}; requests are never truncated")
 
 
+_SURROGATES = re.compile(r"[\ud800-\udfff]")
+
+
+def replace_surrogates(text: str) -> str:
+    # One replacement per surrogate keeps character spans and cuts aligned.
+    return text if text.isascii() else _SURROGATES.sub("\ufffd", text)
+
+
 class PromptText:
     def __init__(self, tokenizer, text: str, plain=(), tail: str = "", clip: bool = False, cuts=()):
         self.tok = tokenizer
-        self.text = text            # what the engine tokenizes: the rendered prompt, then `tail`
-        self.body = text[:len(text) - len(tail)] if tail else text
-        self.tail = tail            # the forced opening of a call, encoded on its own like the engine does
+        self.text = replace_surrogates(text)    # what the engine tokenizes: the rendered prompt, then `tail`
+        self.body = self.text[:len(text) - len(tail)] if tail else self.text
+        self.tail = replace_surrogates(tail)    # the forced opening of a call, encoded on its own like the engine does
         self.plain = list(plain)    # character spans of `body` where special-token text stays text
         self.cuts = list(cuts)      # character offsets of `body` where tokenizing starts afresh (an encoder's segments)
         self.clip = clip            # max_new is a cap: cut to the room the context leaves

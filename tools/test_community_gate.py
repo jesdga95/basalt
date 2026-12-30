@@ -27,6 +27,9 @@ def good_row(**kw):
                            and len(x["gpus"]) == 1 and x["quant"] == "NVFP4"))
     r.update(submitter="newuser", commit="0123456789", quant="NVFP4", notes="single RTX 5090, 0 SSD spill")
     r["gpus"][0]["power_w"] = 450   # a different setup from the earlier rows
+    if "decode_tps" in kw:   # synthetic rates for the hardware band tests have no matching fixture measurements
+        for key in cb.TEST_TPS:
+            r.pop(key, None)
     r.update(kw)
     return r
 
@@ -72,6 +75,17 @@ class Gate(unittest.TestCase):
                     self.assertEqual(g.status, "fail")
                     self.assertTrue(any(f"gpus[0].{key} must be an integer > 0" in reason for reason in g.reasons), g.reasons)
 
+    def test_optional_ple_io_modes(self):
+        for mode in ("direct", "ram"):
+            with self.subTest(ple_io=mode):
+                g = run([good_row(ple_io=mode)])
+                self.assertEqual((g.status, g.reasons), ("pass", []))
+        for bad in ("ssd", "", 1):
+            with self.subTest(bad_ple_io=bad):
+                g = run([good_row(ple_io=bad)])
+                self.assertEqual(g.status, "fail")
+                self.assertTrue(any("ple_io must be one of" in reason for reason in g.reasons), g.reasons)
+
     def owned(self):
         """An existing run file, its row and its submitter's login."""
         path, r = next((p, x) for p, x in BASE_ROWS.items() if cb.is_pos(x.get("decode_tps")))
@@ -80,6 +94,8 @@ class Gate(unittest.TestCase):
     @staticmethod
     def bumped(r, **kw):
         r = copy.deepcopy(r)
+        for key in cb.TEST_TPS:
+            r.pop(key, None)
         r.update(decode_tps=round(r["decode_tps"] * 1.05, 1), commit="0123456789")
         r.update(kw)
         return r
@@ -144,6 +160,18 @@ class Gate(unittest.TestCase):
         self.assertEqual(run([good_row(decode_tps=5.0)]).status, "fail")
         self.assertEqual(run([good_row(prefill_64k_tps=90000.0)]).status, "fail")
         self.assertEqual(run([good_row(prefill_16k_tps=500.0, prefill_64k_tps=100.0)]).status, "fail")
+
+    def test_decode_rate_within_fixture_range(self):
+        r = good_row(decode_conv_tps=300.2, decode_struct_tps=300.3, decode_prose_tps=300.1)
+        for rate in (300.0, 300.4):
+            with self.subTest(rate=rate):
+                g = run([dict(r, decode_tps=rate)])
+                self.assertEqual(g.status, "fail")
+                self.assertTrue(any("decode_tps" in reason for reason in g.reasons), g.reasons)
+        for rate in (300.1, 300.2, 300.3):
+            self.assertEqual(run([dict(r, decode_tps=rate)]).status, "pass")
+        del r["decode_prose_tps"]
+        self.assertEqual(run([dict(r, decode_tps=300.0)]).status, "pass")
 
     def test_new_card_needs_a_person(self):
         r = good_row()

@@ -1,9 +1,12 @@
-// src/models/hy4flash/context_policy_test.cpp - the context sizes and the refusal rule.
+// src/models/hy4flash/context_policy_test.cpp - the context sizes, the refusal rule and the prompt chunk a card holds.
 #include "models/hy4flash/context_policy.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
 
 using namespace basalt::models::hy4flash::ctxp;
+using basalt::models::hy4flash::KvRow;
 
 int main() {
     int failures = 0;
@@ -14,7 +17,12 @@ int main() {
     // 12 sparse layers: 13,824 B of rows per position (design: 14.5 GB at 1M, BF16)
     check(cache_bytes(1 << 20, 12) >= 12ull * (1 << 20) * 1152 && cache_bytes(1 << 20, 12) < 16ull << 30, "1M positions: BF16 rows plus fp16 pooled keys");
     check(ring_bytes(512, 30) == 30ull * 512 * 1152, "window rings");
-    check(cache_bytes(1 << 20, 12, true) < 10ull << 30 && cache_bytes(1 << 20, 12, true) > 8ull << 30, "1M positions: FP8 rows (656 B) and fp16 pooled keys");
+    check(cache_bytes(1 << 20, 12, KvRow::Fp8) < 10ull << 30 && cache_bytes(1 << 20, 12, KvRow::Fp8) > 8ull << 30, "1M positions: FP8 rows (656 B) and fp16 pooled keys");
+    check(cache_bytes(4, 1, KvRow::Int8) == 4 * 704 + 2 * 256, "INT8 rows and pooled keys");
+    check(cache_bytes(4, 1, KvRow::Nvfp4) == 4 * 416 + 2 * 256, "NVFP4 rows and pooled keys");
+    check(cache_bytes(4, 1, KvRow::F32) == 4 * 2304 + 2 * 256, "F32 rows and pooled keys");
+    for (auto row : {KvRow::Fp16, KvRow::Fp8, KvRow::Int8, KvRow::Nvfp4, KvRow::F32})
+        check(basalt::models::hy4flash::kv_row_format(kv_row_name(row)) == row, kv_row_name(row));
     const uint64_t gib = 1ull << 30;
     check(plan_context(8192, 1 << 20, 20 * gib, 12).context == 8192, "8K fits");
     check(plan_context(1 << 20, 1 << 20, 20 * gib, 12).context == (1 << 20), "1M accepted: only the first 32,768 positions are backed");
@@ -31,5 +39,52 @@ int main() {
     }
     check(!plan_context(512, 1 << 20, 40 * gib, 12).error.empty(), "below the least refused");
     check(!plan_context(2 << 20, 1 << 20, 40 * gib, 12).error.empty(), "past the native maximum refused");
+    // A prompt's chunk, halved until the card holds it. The sizes are near make_bufs': 2 GiB whatever the rows and 256 KiB a
+    // row, an STQ pack's FP16 latent rows (1,536 values, past a decode window's rows) beside them.
+    {
+        constexpr int kMin = 8, kWant = 16384;
+        const auto need = [&](int rows, bool stq = false) {
+            return 2 * gib + (uint64_t) rows * (256 << 10) + (stq && rows > kMin ? (uint64_t) rows * 1536 * 2 : 0);
+        };
+        // open_prompt's last loop: the first chunk it asks the driver for, 0 when it refuses every one
+        const auto pick = [&](bool paging, uint64_t avail, int forced = 0, bool stq = false, uint64_t ring = 0) {
+            for (int R = forced ? forced : kWant; R >= (forced ? forced : kMin); R /= 2)
+                if (chunk_fits(paging, need(R, stq) + ring, avail, last_chunk(R, kMin, forced > 0))) return R;
+            return 0;
+        };
+        check(!chunk_fits(true, need(16384), 5 * gib, false) && chunk_fits(true, need(8192), 5 * gib, false), "paging: 16,384 rows past the card, 8,192 not");
+        check(pick(true, 5 * gib) == 8192, "paging: 16,384 rows step down to 8,192");
+        check(chunk_fits(false, need(16384), 0, false) && pick(false, 0) == kWant, "not paging: the allocation answers");
+        check(chunk_fits(true, 4 * gib, 4 * gib, false) && !chunk_fits(true, 4 * gib + 1, 4 * gib, false), "paging: the last byte fits, one more does not");
+        check(pick(true, need(8192)) == 8192 && pick(true, need(8192) - 1) == 4096, "paging: a byte short steps down");
+        check(!chunk_fits(true, need(kMin), 0, false) && pick(true, 0) == kMin, "paging: the narrowest chunk is tried on a full card");
+        check(last_chunk(8, kMin, false) && last_chunk(10, kMin, false) && last_chunk(15, kMin, false) && !last_chunk(16, kMin, false),
+              "the last of a halving that misses the least rows");
+        // a split's second card takes the first's rows or refuses them, down to the least
+        check(pick(true, need(8192), 8192) == 8192 && pick(true, need(8192) - 1, 8192) == 0, "split: forced rows fit or are refused");
+        check(!last_chunk(12, kMin, true) && last_chunk(kMin, kMin, true) && pick(true, 0, kMin) == kMin, "split: only the least rows are forced through");
+        check(pick(false, 0, 8192) == 8192, "split, not paging: the allocation answers");
+        // open_prompt_both: the first card opens at most `cap` rows, and a refusal halves them for both
+        const auto both = [&](uint64_t avail0, uint64_t avail1) {
+            for (int cap = kWant;;) {
+                int rows = cap;
+                while (!chunk_fits(true, need(rows), avail0, last_chunk(rows, kMin, false))) rows /= 2;
+                if (pick(true, avail1, rows) == rows) return rows;
+                if (rows <= kMin) return 0;
+                cap = std::max(kMin, rows / 2);
+            }
+        };
+        check(both(5 * gib, need(4096)) == 4096 && both(5 * gib, 8 * gib) == 8192 && both(5 * gib, 0) == kMin, "split: both cards agree on a chunk");
+        // what else the chunk's bytes hold: an STQ pack's FP16 rows, and the ring a pack that is not all STQ opens beside it
+        check(need(kMin, true) == need(kMin) && pick(true, need(8192), 0, true) == 4096 && pick(true, need(8192, true), 0, true) == 8192,
+              "STQ: the FP16 latent rows count");
+        check(pick(true, need(8192), 0, false, gib) == 4096 && pick(true, need(8192) + gib, 0, false, gib) == 8192, "the expert ring counts beside the chunk");
+    }
+    // STQ prompt FP16 dequant ring & split-mode scratch accounting: each slot allocates gate/up (2*F*L*2) and down
+    // (L*F*2) separately via cudaMalloc, so at 1536 x 1536 each slot rounds to 10 + 6 = 16 MiB (64 MiB for 4 slots).
+    check(kStqDqSlots == 4, "STQ dequant ring depth is 4 slots");
+    check(stq_dequant_ring_bytes(1536, 1536) == (64ull << 20), "STQ dequant ring: 4 slots at 1536x1536 map 64 MiB");
+    check(stq_dequant_ring_bytes(1536, 1536, 2) == (32ull << 20), "STQ dequant ring: 2 slots at 1536x1536 map 32 MiB");
+    check(stq_split_room_bytes(1536, 1536) == (152ull << 20), "STQ split room: 64 MiB ring + 24 MiB gu + 64 MiB base");
     return failures ? 1 : 0;
 }

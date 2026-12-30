@@ -1,4 +1,4 @@
-// Exact short-list sampler for a single session.
+// Exact short-list sampler for solo or batched windows (up to 128 rows).
 #pragma once
 #include "basalt/kernels/sampler.hpp"
 

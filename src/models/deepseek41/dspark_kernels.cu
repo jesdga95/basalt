@@ -2,14 +2,14 @@
 #include "models/deepseek41/dspark_kernels.hpp"
 
 #include "basalt/kernels/mxfp4_scale.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"
+#include "basalt/throw.hpp"
 #include "../../kernels/cuda/philox.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -190,8 +190,10 @@ __global__ void __launch_bounds__(256) k_down(const unsigned char* __restrict__ 
     }
 }
 
-__global__ void k_combine(const float* __restrict__ d, const float* __restrict__ w, const float* __restrict__ shared,
+__global__ void k_combine(const float* d, const float* w, const float* shared,
                           int k, int n, float* __restrict__ out) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (i >= n) return;
     float s = 0.f;
@@ -210,9 +212,11 @@ __device__ float block_sum(float v, float* scratch) {
     return t;
 }
 
-__global__ void k_kv_rope(const float* __restrict__ raw, const float* __restrict__ norm_w,
+__global__ void k_kv_rope(const float* raw, const float* __restrict__ norm_w,
                           const int32_t* __restrict__ pos, float eps, const float* __restrict__ freq,
                           float* __restrict__ kv_out, __half* __restrict__ ring, int ring_slots) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     __shared__ float sh[kLatentW];
     __shared__ float red[32];
     const int t = blockIdx.x, c = threadIdx.x;
@@ -404,7 +408,7 @@ __global__ void k_argmax_batch(const float* __restrict__ col_batch, int n_vocab,
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("%s: %s", what, cudaGetErrorString(e));
 }
 
 }  // namespace
@@ -414,7 +418,7 @@ void dspark_moe_gate_up(const void* gate_w, const void* up_w, int n_in, int n_ff
                         int live_stride) {
     const size_t smem = (size_t) (n_in / kMxfp4BlockElems) * sizeof(XBlock);
     if (n_in % kMxfp4BlockElems || n_in > 6144 || n_ff % (kGateUpRowGroups * (kRowsPerBlock / 2)))
-        throw std::invalid_argument("dspark_moe_gate_up: shape");
+        basalt::throw_invalid("dspark_moe_gate_up: shape");
     const dim3 grid(n_ff / (kGateUpRowGroups * (kRowsPerBlock / 2)), n_tokens * k);
     const int iters = (n_in / kMxfp4BlockElems + 31) / 32;
     auto kern = iters <= 3 ? k_gate_up<3> : iters <= 5 ? k_gate_up<5> : k_gate_up<6>;
@@ -427,7 +431,7 @@ void dspark_moe_gate_up(const void* gate_w, const void* up_w, int n_in, int n_ff
 void dspark_moe_down(const void* down_w, int n_ff, int n_out, const void* h_q8_1, const int32_t* ids, int n_tokens, int k,
                      const int32_t* live_rows, float* d, void* stream, int live_stride) {
     const size_t smem = (size_t) (n_ff / kMxfp4BlockElems) * sizeof(XBlock);
-    if (n_ff % kMxfp4BlockElems || n_ff > 6144 || n_out % (kRowGroups * kRowsPerBlock)) throw std::invalid_argument("dspark_moe_down: shape");
+    if (n_ff % kMxfp4BlockElems || n_ff > 6144 || n_out % (kRowGroups * kRowsPerBlock)) basalt::throw_invalid("dspark_moe_down: shape");
     const dim3 grid(n_out / (kRowGroups * kRowsPerBlock), n_tokens * k);
     const int iters = (n_ff / kMxfp4BlockElems + 31) / 32;
     auto kern = iters <= 3 ? k_down<3> : iters <= 5 ? k_down<5> : k_down<6>;
@@ -439,14 +443,14 @@ void dspark_moe_down(const void* down_w, int n_ff, int n_out, const void* h_q8_1
 void dspark_moe_combine(const float* d, const float* w, const float* shared, int n_tokens, int k, int n, float* out,
                         void* stream) {
     const dim3 grid((n + 255) / 256, n_tokens);
-    k_combine<<<grid, 256, 0, (cudaStream_t) stream>>>(d, w, shared, k, n, out);
+    kernels::launch_pdl(k_combine, grid, dim3(256), 0, (cudaStream_t) stream, d, w, shared, k, n, out);
     check("dspark_moe_combine");
 }
 
 void dspark_kv_rope(const float* raw, const float* norm_w, const int32_t* pos, int n_tokens, float eps,
                     const float* rope_freq, float* kv_out, uint16_t* ring, int ring_slots, void* stream) {
-    k_kv_rope<<<n_tokens, kLatentW, 0, (cudaStream_t) stream>>>(raw, norm_w, pos, eps, rope_freq, kv_out,
-                                                                 reinterpret_cast<__half*>(ring), ring_slots);
+    kernels::launch_pdl(k_kv_rope, dim3(n_tokens), dim3(kLatentW), 0, (cudaStream_t) stream, raw, norm_w, pos, eps,
+                        rope_freq, kv_out, reinterpret_cast<__half*>(ring), ring_slots);
     check("dspark_kv_rope");
 }
 
@@ -455,6 +459,8 @@ namespace {
 __global__ void k_block_inputs(const int32_t* __restrict__ meta, int n_meta, const float4* __restrict__ emb,
                                const float4* __restrict__ mask, int n4, int32_t* __restrict__ dmeta, float4* __restrict__ x,
                                float4* __restrict__ cur) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int r = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
     if (r == 0 && blockIdx.x == 0)
         for (int j = threadIdx.x; j < n_meta; j += blockDim.x) dmeta[j] = meta[j];
@@ -472,6 +478,8 @@ __global__ void k_block_inputs_batch(const int32_t* __restrict__ meta, int meta_
                                      int32_t* __restrict__ dmeta, int32_t* __restrict__ dpos_flat,
                                      int32_t* __restrict__ dsel_flat, int32_t* __restrict__ dlive_slot,
                                      int32_t* __restrict__ dtok_batch, float4* __restrict__ x, float4* __restrict__ cur) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int r = blockIdx.y;
     const int s = r / rows_per_slot;
     const int t = r % rows_per_slot;
@@ -498,8 +506,10 @@ __global__ void k_block_inputs_batch(const int32_t* __restrict__ meta, int meta_
     cur[(size_t) r * n4 + i] = v0;
 }
 
-__global__ void k_compact_rows(const float4* __restrict__ src, int src_rows_per_slot, int dst_rows_per_slot, int n4,
+__global__ void k_compact_rows(const float4* src, int src_rows_per_slot, int dst_rows_per_slot, int n4,
                                float4* __restrict__ dst) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int r = blockIdx.y;
     const int s = r / dst_rows_per_slot;
     const int t = r % dst_rows_per_slot;
@@ -527,9 +537,10 @@ __global__ void k_commit_rows(const uint4* __restrict__ staged, int stage_slots,
 void dspark_block_inputs(const int32_t* meta, int n_meta, const float* emb, const float* mask, int n, int rows,
                          int32_t* dmeta, float* x, float* cur, void* stream) {
     const int n4 = n / 4;
-    k_block_inputs<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(
-        meta, n_meta, reinterpret_cast<const float4*>(emb), reinterpret_cast<const float4*>(mask), n4, dmeta,
-        reinterpret_cast<float4*>(x), reinterpret_cast<float4*>(cur));
+    kernels::launch_pdl(k_block_inputs, dim3((unsigned) ((n4 + 255) / 256), (unsigned) rows), dim3(256), 0,
+                        (cudaStream_t) stream, meta, n_meta, reinterpret_cast<const float4*>(emb),
+                        reinterpret_cast<const float4*>(mask), n4, dmeta, reinterpret_cast<float4*>(x),
+                        reinterpret_cast<float4*>(cur));
     check("dspark_block_inputs");
 }
 
@@ -538,10 +549,10 @@ void dspark_block_inputs_batch(const int32_t* meta, int meta_stride, int n_slots
                                int32_t* dlive_slot, int32_t* dtok_batch, float* x, float* cur, void* stream) {
     const int n4 = n / 4;
     const int total_rows = n_slots * rows_per_slot;
-    k_block_inputs_batch<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) total_rows), 256, 0, (cudaStream_t) stream>>>(
-        meta, meta_stride, reinterpret_cast<const float4*>(emb), reinterpret_cast<const float4*>(mask), n4,
-        rows_per_slot, dmeta, dpos_flat, dsel_flat, dlive_slot, dtok_batch, reinterpret_cast<float4*>(x),
-        reinterpret_cast<float4*>(cur));
+    kernels::launch_pdl(k_block_inputs_batch, dim3((unsigned) ((n4 + 255) / 256), (unsigned) total_rows), dim3(256), 0,
+                        (cudaStream_t) stream, meta, meta_stride, reinterpret_cast<const float4*>(emb),
+                        reinterpret_cast<const float4*>(mask), n4, rows_per_slot, dmeta, dpos_flat, dsel_flat,
+                        dlive_slot, dtok_batch, reinterpret_cast<float4*>(x), reinterpret_cast<float4*>(cur));
     check("dspark_block_inputs_batch");
 }
 
@@ -549,8 +560,9 @@ void dspark_compact_rows(const float* src, int n_slots, int src_rows_per_slot, i
                          float* dst, void* stream) {
     const int n4 = n / 4;
     const int total_rows = n_slots * dst_rows_per_slot;
-    k_compact_rows<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) total_rows), 256, 0, (cudaStream_t) stream>>>(
-        reinterpret_cast<const float4*>(src), src_rows_per_slot, dst_rows_per_slot, n4, reinterpret_cast<float4*>(dst));
+    kernels::launch_pdl(k_compact_rows, dim3((unsigned) ((n4 + 255) / 256), (unsigned) total_rows), dim3(256), 0,
+                        (cudaStream_t) stream, reinterpret_cast<const float4*>(src), src_rows_per_slot,
+                        dst_rows_per_slot, n4, reinterpret_cast<float4*>(dst));
     check("dspark_compact_rows");
 }
 
@@ -596,7 +608,7 @@ void dspark_markov_bias(const uint16_t* w2, const float* w1p, const float* logit
 void dspark_markov_bias_batch(const uint16_t* w2, const float* w1p_batch, const float* logits, int n_vocab, int n_slots,
                               int slot_logit_rows, int step_i, float* col_batch, void* stream) {
     if (n_slots < 1 || n_slots > kDsparkMaxBatchSlots)
-        throw std::invalid_argument("dspark_markov_bias_batch: n_slots");
+        basalt::throw_invalid("dspark_markov_bias_batch: n_slots");
     k_markov_bias_batch<<<(n_vocab * 32 + 255) / 256, 256, 0, (cudaStream_t) stream>>>(
         w2, w1p_batch, logits, n_vocab, n_slots, slot_logit_rows, step_i, col_batch);
     check("dspark_markov_bias_batch");
@@ -621,7 +633,7 @@ size_t dspark_argmax_batch_workspace_bytes(int max_slots) {
 
 void dspark_argmax_batch(const float* col_batch, int n_vocab, int n_slots, int32_t* dtok_batch, int tok_stride,
                          int dst_offset, void* workspace, void* stream) {
-    if (n_slots <= 0 || n_vocab <= 0) throw std::invalid_argument("dspark_argmax_batch: shape");
+    if (n_slots <= 0 || n_vocab <= 0) basalt::throw_invalid("dspark_argmax_batch: shape");
     int blocks = (n_vocab + 255) / 256;
     if (blocks > kBatchArgmaxBlocks) blocks = kBatchArgmaxBlocks;
     k_argmax_batch<<<dim3((unsigned) blocks, (unsigned) n_slots), 256, 0, (cudaStream_t) stream>>>(
@@ -903,9 +915,9 @@ size_t dspark_sample_workspace_bytes() {
 
 void dspark_sample_row(const float* logits, int n_vocab, const DsparkDrawMeta* meta, int step_i, int32_t* pick_out,
                        int32_t* q_ids_out, float* q_p_out, void* workspace, void* stream) {
-    if (n_vocab <= 0) throw std::invalid_argument("dspark_sample_row: empty vocab");
+    if (n_vocab <= 0) basalt::throw_invalid("dspark_sample_row: empty vocab");
     const int n_blocks = (n_vocab + kSampleBlockSpan - 1) / kSampleBlockSpan;
-    if (n_blocks > kSampleMaxBlocks) throw std::invalid_argument("dspark_sample_row: vocab exceeds 262144");
+    if (n_blocks > kSampleMaxBlocks) basalt::throw_invalid("dspark_sample_row: vocab exceeds 262144");
     auto* cand = static_cast<int2*>(workspace);
     k_dspark_sample_part<<<(unsigned) n_blocks, kSampleWarps * 32, 0, (cudaStream_t) stream>>>(logits, n_vocab, meta,
                                                                                                cand);
@@ -917,9 +929,9 @@ void dspark_sample_row(const float* logits, int n_vocab, const DsparkDrawMeta* m
 void dspark_sample_batch(const float* col_batch, int n_vocab, const DsparkDrawMeta* meta_batch, int step_i, int n_slots,
                          int32_t* dtok_batch, int tok_stride, int q_rows_per_slot, int32_t* q_ids_batch,
                          float* q_p_batch, void* workspace, void* stream) {
-    if (n_vocab <= 0 || n_slots <= 0) throw std::invalid_argument("dspark_sample_batch: shape");
+    if (n_vocab <= 0 || n_slots <= 0) basalt::throw_invalid("dspark_sample_batch: shape");
     const int n_blocks = (n_vocab + kSampleBlockSpan - 1) / kSampleBlockSpan;
-    if (n_blocks > kSampleMaxBlocks) throw std::invalid_argument("dspark_sample_batch: vocab exceeds 262144");
+    if (n_blocks > kSampleMaxBlocks) basalt::throw_invalid("dspark_sample_batch: vocab exceeds 262144");
     auto* cand = static_cast<int2*>(workspace);
     k_dspark_sample_part_batch<<<dim3((unsigned) n_blocks, (unsigned) n_slots), kSampleWarps * 32, 0,
                                  (cudaStream_t) stream>>>(col_batch, n_vocab, meta_batch, cand);

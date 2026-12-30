@@ -2,6 +2,8 @@
 #include "schema_convert_internal.hpp"
 #include "basalt/log.hpp"
 
+#include <sstream>
+
 namespace basalt::program::grammar {
 
 std::string SchemaConverter::Impl::class_hex_escape(uint32_t cp) {
@@ -216,6 +218,8 @@ std::string SchemaConverter::add_schema(const std::string& name, const SchemaNod
 void SchemaConverter::set_excluded_string_tag(const std::string& tag) {
     impl_->set_excluded_string_tag(tag);
 }
+
+void SchemaConverter::set_max_permute(size_t n) { impl_->max_permute = n; }
 
 void SchemaConverter::check_errors() {
     if (!impl_->errors.empty()) {

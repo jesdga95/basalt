@@ -8,6 +8,7 @@
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
+#include "basalt/prefill/i8_gemm.hpp"
 
 #include <cstdint>
 
@@ -117,6 +118,10 @@ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int
 /// bo[t, :] = shared[t, :] * sigmoid(sg[t]) + sum_j w[t, j] * D[slot[t, j], :] over the k picks
 void moe_combine(const float* D, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
                  int64_t T, int64_t k, void* stream);
+/// moe_combine with peer-reduced slots in [peer_lo, peer_hi) already weighted-summed into peer_acc[t, :]
+void moe_combine_peer(const float* D, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg,
+                      uint16_t* bo, int64_t T, int64_t k, const float* peer_acc, int32_t peer_lo, int32_t peer_hi,
+                      void* stream);
 /// bo[t, :] = routed[t, :] + shared[t, :] * sigmoid(sg[t]): the routed sum the fused down product accumulated
 /// moe_combine over BF16 slot rows D16 (k 8 or 10)
 void moe_combine16(const uint16_t* D16, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
@@ -171,6 +176,11 @@ void kv_append(const uint16_t* K, const uint16_t* V, int64_t T, int64_t pos0, co
 /// fp32 -> fp16 bits and fp32 -> bf16, n elements (the two activation images of the prompt GEMMs).
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream);
 void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream, uint16_t* ylo = nullptr);
+/// A dense STQ-Trellis prompt product's epilogue (i8's modes, on the product's rows): `y` is one chunk's FP32
+/// product [M][rows] (row stride rows), `dst` the output's [M][ldy] - Store: the FP32 rows; Add: added to them;
+/// StoreBF16: rounded to BF16 rows (nearest even, i8_gemm.hpp's).  Shape-independent (no per-shape copy).
+void stq_store_epilogue(const float* y, void* dst, i8::Epilogue epi, int64_t rows, int64_t ldy, int64_t M,
+                        void* stream);
 /// y = fp32(fp16(x)): what an FP16 store of x would read back (the FP16 indexer-key experiment)
 void round_f16(const float* x, float* y, int64_t n, void* stream);
 /// Expert blob -> FP16 (Q2_0 values are exact in FP16).

@@ -28,6 +28,7 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
 
 void SuffixDrafter::reset() {
     hist_.clear();
+    older_.clear();
     for (const uint32_t d : dirty_) (d & kLongBit ? long_ : table_)[d & ~kLongBit] = Slot{};   // only what was filled
     dirty_.clear();
     used_[0] = used_[1] = 0;
@@ -136,9 +137,16 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
 
 void SuffixDrafter::push(Slot* s, size_t end) {
     if (s == nullptr) return;
-    for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
-    s->pos[0] = (uint32_t) end;
-    if (s->n < WAYS) ++s->n;
+    if (s->latest) {
+        if (!s->older) {
+            older_.emplace_back();
+            s->older = (uint32_t) older_.size();
+        }
+        auto& prev = older_[s->older - 1].pos;
+        for (int w = WAYS - 2; w > 0; --w) prev[w] = prev[w - 1];
+        prev[0] = s->latest;
+    }
+    s->latest = (uint32_t) end;
 }
 
 int SuffixDrafter::propose(int max_k, int32_t* out) {
@@ -171,8 +179,10 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     int best_len = 0;
     for (const Slot* s : slots) {
         if (s == nullptr) continue;
-        for (int w = 0; w < s->n; ++w) {
-            const size_t p = s->pos[w];
+        const uint32_t* prev = s->older ? older_[s->older - 1].pos : nullptr;
+        for (int w = 0; w < (prev ? WAYS : 1); ++w) {
+            const size_t p = w ? prev[w - 1] : s->latest;
+            if (!p) break;
             if (p >= cur) continue;                         // the current suffix itself
             int len = 0;
             while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
@@ -256,8 +266,10 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
     }
     for (const Slot* s : slots) {
         if (s == nullptr) continue;
-        for (int w = 0; w < s->n; ++w) {
-            const size_t p = s->pos[w];
+        const uint32_t* prev = s->older ? older_[s->older - 1].pos : nullptr;
+        for (int w = 0; w < (prev ? WAYS : 1); ++w) {
+            const size_t p = w ? prev[w - 1] : s->latest;
+            if (!p) break;
             if (p >= cur) continue;
             int len = 0;
             while (len < max_match_ && len <= (int) p && at(p - (size_t) len) == at(cur - (size_t) len)) ++len;

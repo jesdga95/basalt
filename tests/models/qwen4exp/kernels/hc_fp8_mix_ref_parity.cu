@@ -607,8 +607,10 @@ int main_(int argc, char** argv) {
     for (int i = 0; i < sets; ++i) {
         DevWeights s{upload(w.dc), upload(w.uc), upload(w.ds), upload(w.us), i == 0 ? d.wn : upload(in.wn),
                      i == 0 ? d.winj : upload(in.winj)};
-        hc_fp8_mix_register(s.dc, s.dc, s.ds);
-        hc_fp8_mix_register(s.uc, s.uc, s.us);
+        if (!hc_fp8_mix_register(s.dc, s.dc, s.ds) || !hc_fp8_mix_register(s.uc, s.uc, s.us)) {
+            std::printf("hc_fp8_mix_ref_parity: registration FAILED\n");
+            return 1;
+        }
         d.sets.push_back(s);
     }
 
@@ -692,7 +694,7 @@ int main_(int argc, char** argv) {
                         "place), values that differ in bits: R_out %zu, mixed %zu, inject %s, q8_1 bytes %zu\n",
                         mode_name(mode), inject, TM, launches[0], launches[1], linj.c_str(), launches[3]);
         }
-    for (int T : {1, 4, 5, 8}) {
+    for (int T : {1, 3, 4, 5, 6, 7, 8}) {
         const Out a = run(d, T, Mode::Parts, true, 0), b = run(d, T, Mode::Parts, true, 0, true);
         if (!same(a.mixed.data(), b.mixed.data(), a.mixed.size()) || !same(a.Rout.data(), b.Rout.data(), a.Rout.size()) ||
             !same(a.inject.data(), b.inject.data(), a.inject.size()))
@@ -700,7 +702,7 @@ int main_(int argc, char** argv) {
     }
     // six in-place reads in a row (parts, inject): one at a time against a PDL-chained graph, and route against route
     static const char* const kRouteNames[] = {"", "stream        ", "encoded       ", "encoded, plain"};
-    for (int T = 2; T <= TM; ++T) {
+    for (int T = 1; T <= TM; ++T) {
         Out eager[4];
         for (int route = T <= kStreamKernelColumns ? 1 : 2; route <= 3; ++route) {
             eager[route] = run_chain(d, T, route, 6, false, route % 2 ? 0xff : 0x7f);
@@ -715,6 +717,42 @@ int main_(int argc, char** argv) {
                         kRouteNames[route], n[0], n[1], n[2], n[3]);
             if (n[0] + n[1] + n[2] + n[3] != 0) fail("chain routes", Mode::Parts, true, T, route);
         }
+    }
+    // BF16 tap epilogue parity across T=1..8.
+    {
+        constexpr int64_t kTapLd = 5 * H, kTapSlot = 3;
+        uint16_t* d_tap = nullptr;
+        CK(cudaMalloc(&d_tap, (size_t) TM * kTapLd * sizeof(uint16_t)));
+        std::vector<uint16_t> tap_h((size_t) TM * kTapLd);
+        std::vector<float> mix_h((size_t) TM * H);
+        size_t tap_bad = 0;
+        for (Mode mode : {Mode::None, Mode::Block, Mode::Parts})
+            for (bool inject : {false, true})
+                for (int T = 1; T <= TM; ++T) {
+                    const Out ref_o = run(d, T, mode, inject, 0);
+                    CK(cudaMemset(d_tap, 0xbe, (size_t) T * kTapLd * sizeof(uint16_t)));
+                    CK(cudaMemset(d.mixed, 0xff, (size_t) T * H * 4));
+                    HcFusedArgs a = args(d, T, mode, inject, 0, 0, false);
+                    a.tap_bf16 = d_tap + kTapSlot * H;
+                    a.tap_ld = kTapLd;
+                    if (!hc_fp8_mix_read(a, nullptr)) std::exit(1);
+                    CK(cudaDeviceSynchronize());
+                    CK(cudaMemcpy(mix_h.data(), d.mixed, (size_t) T * H * 4, cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(tap_h.data(), d_tap, (size_t) T * kTapLd * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                    if (!same(mix_h.data(), ref_o.mixed.data(), (size_t) T * H)) ++tap_bad;
+                    for (int t = 0; t < T; ++t) {
+                        const uint16_t* row = tap_h.data() + (size_t) t * kTapLd;
+                        for (int col = 0; col < H; ++col)
+                            tap_bad += row[kTapSlot * H + col] != bf16_bits(ref_o.mixed[(size_t) t * H + col]);
+                        for (int sl = 0; sl < 5; ++sl) {
+                            if (sl == kTapSlot) continue;
+                            for (int col = 0; col < H; ++col) tap_bad += row[sl * H + col] != 0xbebe;
+                        }
+                    }
+                }
+        std::printf("tap_bf16 across all modes/inject/T=1..%d: %zu mismatches (must be 0)\n", TM, tap_bad);
+        fails += tap_bad != 0;
+        CK(cudaFree(d_tap));
     }
     std::printf("against the CPU reference, worst: mixed max %.3g (limit %.0e) rms %.3g (limit %.0e), R_out %.3g (limit %.0e), "
                 "inject %.3g (limit %.0e)\n",

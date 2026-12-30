@@ -22,10 +22,7 @@ struct DecMoe {
     basalt::kernels::DmPlan* plan = nullptr;
     unsigned int* ctr = nullptr;
     unsigned long long* slot_off = nullptr;  ///< CUDA0's per-slot offsets (null: slot * blob)
-    int vram = -1;   // the VRAM share's kernels (dec_moe_vram's kind; -1 grouped)
-    void* vscr = nullptr;                    ///< its gate/up rows
     void* xq_pub = nullptr;   // the side stream's q8_1 rows for the ring
-    unsigned int* vsync = nullptr;           ///< its counters
     unsigned long long* wstat = nullptr;   // the per-layer wait counters (device), with --wait-stats
     unsigned long long* ptab0 = nullptr;   // [n_layers * n_expert] CUDA0 blob address or 0
     unsigned int* pub = nullptr;           // [rings][4] the FFN read's counts for the ring's block (HcFusedArgs::pub_ctr)
@@ -60,8 +57,8 @@ struct DecMoe {
     int pblocks = 0;
     int8_t* rq = nullptr;   ///< the warm-up's predictor: every layer's router in int8, one scale per 32 values (rs)
     float* rs = nullptr;
-    bool pq2 = false;   // a layer's gate/up is Q2_0: the peer kernel's Q2_0 build
     bool ptile = false; // every layer is NVFP4 on the tiles and every peer card runs them: the peers' rows are f16 and their kernel the tile build
+    bool pexl = false;  // a layer is EXL3/STQ: the peers run the EXL3 product over float rows and its scratch
     bool peer_live = false;                  ///< a peer window was launched and not yet waited for
     /// a further peer card: its own residency, ring, doorbell and done word ([0], [16], [32] of h_w as the first's)
     /// and its own persistent window; the FFN input's q8_1 rows and the rows it writes are the first peer's.  With

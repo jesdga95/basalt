@@ -4,6 +4,7 @@
 #include "dspark_parity_util.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/dspark.hpp"
@@ -253,6 +254,36 @@ int main() {
 
         std::printf("%-22s %s\n", "moe grouped cpasync", gok ? "bitwise" : "FAIL");
         if (!gok) ++failures;
+
+        // PDL-chained grouped cp.async (exercises k_down_cpasync<72, true> weight preloading): full and live=2
+        bool pok = true;
+        {
+            check(cudaMemset(gout.p, 0x55, gout.n * sizeof(float)), "gout poison pdl");
+            {
+                const basalt::kernels::PdlScope pdl(true, true);
+                dspark_moe_group(did.p, kT, kK, nullptr, 0, dgws.p, qs);
+                dspark_moe_gate_up_grouped(dg.p, du.p, kIn, kFF, dxq.p, dgws.p, kT * kK, 10.f, ghq.p, qs);
+                dspark_moe_down_grouped(dd.p, kFF, kOut, ghq.p, dgws.p, kT * kK, false, gout.p, qs);
+            }
+            check(cudaStreamSynchronize(qs), "grouped moe pdl");
+            pok = pok && ghq.down() == hq_got && gout.down() == o_got;
+
+            check(cudaMemset(gout.p, 0x55, gout.n * sizeof(float)), "gout poison pdl live=2");
+            {
+                const basalt::kernels::PdlScope pdl(true, true);
+                dspark_moe_group(did.p, kT, kK, dlive2.p, 0, dgws.p, qs);
+                dspark_moe_gate_up_grouped(dg.p, du.p, kIn, kFF, dxq.p, dgws.p, kT * kK, 10.f, ghq.p, qs);
+                dspark_moe_down_grouped(dd.p, kFF, kOut, ghq.p, dgws.p, kT * kK, true, gout.p, qs);
+            }
+            check(cudaStreamSynchronize(qs), "grouped moe pdl live=2");
+            const auto gp2 = gout.down();
+            const auto ghp2 = ghq.down();
+            pok = pok && std::memcmp(o_got.data(), gp2.data(), live_o * 4) == 0 &&
+                  std::memcmp(hq_got.data(), ghp2.data(), live_hq) == 0;
+            for (size_t i = live_o; i < gp2.size(); ++i) pok = pok && gp2[i] == 0.f;
+        }
+        std::printf("%-22s %s\n", "moe grouped pdl", pok ? "bitwise" : "FAIL");
+        if (!pok) ++failures;
     }
 
     // ---- combine
@@ -329,7 +360,7 @@ int main() {
 
     // ---- Markov bias and confidence
     constexpr int kV = 129280;
-    std::vector<uint16_t> w2((size_t) kV * 256), w1((size_t) 8 * 256);
+    std::vector<uint16_t> w2((size_t) kV * 256), w1((size_t) 2048 * 256);
     auto bf16 = [&](float f) { uint32_t b; std::memcpy(&b, &f, 4); return (uint16_t) (b >> 16); };
     auto unbf = [&](uint16_t h) { uint32_t b = (uint32_t) h << 16; float f; std::memcpy(&f, &b, 4); return f; };
     for (uint16_t& v : w2) v = bf16(0.1f * nd(rng));
@@ -362,7 +393,22 @@ int main() {
     for (int i = 0; i < 5120; ++i) s += (double) cw[i] * hh[i];
     for (int i = 0; i < 256; ++i) s += (double) cw[5120 + i] * p_ref[i];
     verdict("confidence", dstest::compare(dcf.down(), std::vector<float>{(float) (1.0 / (1.0 + std::exp(-s)))}, 1e-3), 1e-5);
-    {   // fused solo Markov + conf + argmax and bias_conf vs standalone kernels (including ties and odd vocab)
+    {   // fused solo Markov + conf + argmax and bias_conf (device & host-mapped w1, multi-step tail-prefetch, ties, odd vocab)
+        struct MappedU16 {
+            uint16_t* host = nullptr;
+            uint16_t* dev = nullptr;
+            explicit MappedU16(const std::vector<uint16_t>& src) {
+                check(cudaHostAlloc((void**) &host, src.size() * sizeof(uint16_t),
+                                    cudaHostAllocMapped | cudaHostAllocPortable),
+                      "w1 mapped alloc");
+                check(cudaHostGetDevicePointer((void**) &dev, host, 0), "w1 mapped devptr");
+                std::memcpy(host, src.data(), src.size() * sizeof(uint16_t));
+            }
+            ~MappedU16() {
+                if (host) cudaFreeHost(host);
+            }
+        } mw1(w1);
+
         Dev<float> dchp(256), dcol_f(kV), dcf_f(1), dcf_g(1);
         Dev<int32_t> dtok_ref(1), dtok_f(1);
         Dev<uint8_t> dam_ws(argmax_workspace_bytes()), dm_ws(dspark_markov_workspace_bytes());
@@ -370,29 +416,67 @@ int main() {
         check(cudaMemset(dm_ws.p, 0, dm_ws.n), "m_ws zero");
         argmax_index(dcol.p, kV, dtok_ref.p, dam_ws.p, qs);
         dspark_conf_h(dcw.p, dhh.p, 1, 1, 5120, 1, 1, dchp.p, qs);
-        dspark_markov_bias_conf(dw1.p, dw2.p, dlog.p, dcw.p + 5120, dchp.p, dtok.p, kV, dcol_f.p, dcf_f.p, qs);
-        dspark_markov_step_greedy(dw1.p, dw2.p, dlog.p, dcw.p + 5120, dchp.p, dtok.p, kV, dtok_f.p, dcf_g.p, dm_ws.p,
-                                  qs);
-        check(cudaStreamSynchronize(qs), "fused markov solo");
         const auto cf_ref = dcf.down();
-        bool fok = dcol.down() == dcol_f.down() && cf_ref == dcf_f.down() && cf_ref == dcf_g.down() &&
-                   dtok_ref.down() == dtok_f.down();
-        // non-multiple-of-4 vocab (1003) and tiny vocab (3) with exact ties
-        for (int tv : {1003, 3}) {
-            std::vector<float> tl((size_t) tv);
-            for (int v = 0; v < tv; ++v) tl[(size_t) v] = -1.0f;
-            tl[1] = 50.0f;
-            if (tv > 2) tl[(size_t) (tv - 1)] = 50.0f;
-            Dev<float> dtl(tl), dcl_r(tv), dcl_f(tv);
-            dspark_markov_bias(dw2.p, dp.p, dtl.p, tv, dcl_r.p, qs);
-            argmax_index(dcl_r.p, tv, dtok_ref.p, dam_ws.p, qs);
-            dspark_markov_bias_conf(dw1.p, dw2.p, dtl.p, dcw.p + 5120, dchp.p, dtok.p, tv, dcl_f.p, dcf_f.p, qs);
-            dspark_markov_step_greedy(dw1.p, dw2.p, dtl.p, dcw.p + 5120, dchp.p, dtok.p, tv, dtok_f.p, dcf_g.p,
-                                      dm_ws.p, qs);
-            check(cudaStreamSynchronize(qs), "fused markov odd v");
-            fok = fok && dcl_r.down() == dcl_f.down() && dtok_ref.down() == dtok_f.down() && cf_ref == dcf_g.down();
+        const auto col_solo_ref = dcol.down();
+        const auto tok_solo_ref = dtok_ref.down();
+        uint64_t fnv_dev = 0, fnv_mapped = 0;
+        auto hash_solo = [](const std::vector<float>& col_v, float cf_v, int32_t tok_v) {
+            uint64_t h = 1469598103934665603ull;
+            const auto feed = [&](const void* ptr, size_t bytes) {
+                const auto* p = static_cast<const uint8_t*>(ptr);
+                for (size_t i = 0; i < bytes; ++i) h = (h ^ p[i]) * 1099511628211ull;
+            };
+            feed(col_v.data(), col_v.size() * sizeof(float));
+            feed(&cf_v, sizeof(float));
+            feed(&tok_v, sizeof(int32_t));
+            return h;
+        };
+        const uint64_t fnv_ref = hash_solo(col_solo_ref, cf_ref[0], tok_solo_ref[0]);
+        bool fok = true;
+        for (int mapped = 0; mapped < 2; ++mapped) {
+            const uint16_t* w1_ptr = mapped ? mw1.dev : dw1.p;
+            dspark_markov_stage_w1(w1_ptr, dtok.p, 1, 0, 1, dm_ws.p, qs);
+            dspark_markov_bias_conf(dw2.p, dlog.p, dcw.p + 5120, dchp.p, kV, dcol_f.p, dcf_f.p, dm_ws.p, qs);
+            dspark_markov_step_greedy(nullptr, dw2.p, dlog.p, dcw.p + 5120, dchp.p, kV, dtok_f.p, dcf_g.p, dm_ws.p, qs);
+            check(cudaStreamSynchronize(qs), "fused markov solo");
+            const auto col_got = dcol_f.down();
+            const auto cf_fg = dcf_g.down();
+            const auto tok_got = dtok_f.down();
+            const uint64_t h = hash_solo(col_got, cf_fg[0], tok_got[0]);
+            (mapped ? fnv_mapped : fnv_dev) = h;
+            fok = fok && col_solo_ref == col_got && cf_ref == dcf_f.down() && cf_ref == cf_fg &&
+                  tok_solo_ref == tok_got && h == fnv_ref;
+            // non-multiple-of-4 vocab (1003) and tiny vocab (3) with exact ties and 2-step tail-prefetch chain
+            for (int tv : {1003, 3}) {
+                std::vector<float> tl((size_t) tv);
+                for (int v = 0; v < tv; ++v) tl[(size_t) v] = -1.0f;
+                tl[1] = 50.0f;
+                if (tv > 2) tl[(size_t) (tv - 1)] = 50.0f;
+                Dev<float> dtl(tl), dcl_r(tv), dcl_f(tv), dcl_r2(tv), dcl_f2(tv);
+                Dev<float> dp2(256);
+                Dev<int32_t> dtok_chain(std::vector<int32_t>{5, 0, 0});
+                dspark_markov_bias(dw2.p, dp.p, dtl.p, tv, dcl_r.p, qs);
+                argmax_index(dcl_r.p, tv, dtok_ref.p, dam_ws.p, qs);
+                dspark_markov_gather(w1_ptr, dtok_ref.p, dp2.p, qs);
+                dspark_markov_bias(dw2.p, dp2.p, dtl.p, tv, dcl_r2.p, qs);
+                Dev<int32_t> dtok_ref2(1);
+                argmax_index(dcl_r2.p, tv, dtok_ref2.p, dam_ws.p, qs);
+
+                dspark_markov_stage_w1(w1_ptr, dtok_chain.p, 3, 0, 1, dm_ws.p, qs);
+                dspark_markov_bias_conf(dw2.p, dtl.p, dcw.p + 5120, dchp.p, tv, dcl_f.p, dcf_f.p, dm_ws.p, qs);
+                dspark_markov_step_greedy(w1_ptr, dw2.p, dtl.p, dcw.p + 5120, dchp.p, tv, dtok_chain.p + 1, dcf_g.p,
+                                          dm_ws.p, qs);
+                dspark_markov_bias_conf(dw2.p, dtl.p, dcw.p + 5120, dchp.p, tv, dcl_f2.p, nullptr, dm_ws.p, qs);
+                dspark_markov_step_greedy(nullptr, dw2.p, dtl.p, dcw.p + 5120, dchp.p, tv, dtok_chain.p + 2, nullptr,
+                                          dm_ws.p, qs);
+                check(cudaStreamSynchronize(qs), "fused markov odd v");
+                const auto ch = dtok_chain.down();
+                fok = fok && dcl_r.down() == dcl_f.down() && dcl_r2.down() == dcl_f2.down() &&
+                      dtok_ref.down()[0] == ch[1] && dtok_ref2.down()[0] == ch[2] && cf_ref == dcf_g.down();
+            }
         }
-        std::printf("%-22s %s\n", "markov fused solo", fok ? "bitwise" : "FAIL");
+        std::printf("%-22s %s (fnv=%016llx mapped=%016llx)\n", "markov fused solo", fok ? "bitwise" : "FAIL",
+                    (unsigned long long) fnv_dev, (unsigned long long) fnv_mapped);
         if (!fok) ++failures;
     }
 
@@ -485,6 +569,22 @@ int main() {
     const double bytes = (double) kT * kK * (2.0 * kFF * mxfp4_row_bytes(kIn) + (double) kOut * mxfp4_row_bytes(kFF));
     std::printf("bench: 5 rows x top-3 expert layer %.1f us (%.0f GB/s of pair-reads)\n", 1000.0 * ms / kReps,
                 bytes / (ms / kReps * 1e-3) / 1e9);
+    {
+        Dev<uint8_t> dgws_b(dspark_moe_group_workspace_bytes());
+        float ms_g = 0;
+        cudaEventRecord(e0, qs);
+        for (int i = 0; i < kReps; ++i) {
+            const basalt::kernels::PdlScope pdl(true, true);
+            dspark_moe_group(did.p, kT, kK, nullptr, 0, dgws_b.p, qs);
+            dspark_moe_gate_up_grouped(dg.p, du.p, kIn, kFF, dxq.p, dgws_b.p, kT * kK, 10.f, dhq.p, qs);
+            dspark_moe_down_grouped(dd.p, kFF, kOut, dhq.p, dgws_b.p, kT * kK, false, dout.p, qs);
+        }
+        cudaEventRecord(e1, qs);
+        cudaEventSynchronize(e1);
+        cudaEventElapsedTime(&ms_g, e0, e1);
+        std::printf("bench: 5 rows x top-3 grouped cpasync+PDL %.1f us (%.0f GB/s of pair-reads)\n",
+                    1000.0 * ms_g / kReps, bytes / (ms_g / kReps * 1e-3) / 1e9);
+    }
 
     // ---- staged latents: a verify window's rows projected together (8 slots, as DsparkDrafter::stage) and the accepted
     // ones committed into a ring hold the bits a projection of only those rows would write (as DsparkDrafter::inject)

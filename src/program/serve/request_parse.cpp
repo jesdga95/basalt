@@ -1,4 +1,5 @@
 // src/program/serve/request_parse.cpp - request parse operations.
+#include "err_line.hpp"
 #include "request.hpp"
 #include "basalt/core/progress.hpp"
 #include "../cli/tokens.hpp"
@@ -9,13 +10,12 @@
 namespace basalt::program::serve {
 
 Flow Request::parse() {
-    runtime_.stop_req.store(false);   // a STOP that arrived between requests is stale
     {
         std::lock_guard<std::mutex> lock(runtime_.ram_stop_mu);
         runtime_.ram_stop_reason.clear();
     }
     runtime_.err.clear();
-    if (!parse_begin()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }   // (batch windows swap the draft K/V)
+    if (!parse_begin()) { emit_err("%s", runtime_.err.c_str()); return Flow::error; }   // (batch windows swap the draft K/V)
     geni = runtime_.line.rfind("GENI ", 0) == 0;
     if (!geni && runtime_.line.rfind("GEN ", 0) != 0) {
         std::printf("ERR expected: GEN <max_new> <id,id,...>, GENI <max_new> <file> <id,id,...> or GENT <max_new> <nbytes> + text\n");
@@ -55,7 +55,6 @@ Flow Request::parse() {
     req_bias_present = false;
     req_reply = -1;         // reply=N: the ids past the first N are the reply this request continues, the server's close tokens included
     req_gprompt = -1;       // gprompt=N: the first N ids are the prompt, the rest tokens the request has already generated
-    req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
     req_relax = default_relax();   // relax=P: this request's --relaxed-drafting (0 = exact)
     // ppl=K [ppl_t=T]: quality gate (basalt/program/ppl_gate.hpp) - chunk K of --ppl-base, the rest of
     // the chunk teacher-forced through verify windows of T tokens, every token committed; ppl_score=0 forces
@@ -71,6 +70,7 @@ Flow Request::parse() {
     req_score_top = 20;
     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
     req_clip = 0;   // clip=1: the cap follows the room left after tokenizing or respelling the prompt
+    std::string adapter_name;   // adapter=NAME: the adapter this request runs with
     auto req_script_filter = runtime_.o.script_filter;
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
                              // embedding file path is the first token without an =
@@ -96,7 +96,7 @@ Flow Request::parse() {
             }
             else if (key == "reply") req_reply = std::atoll(tok.c_str() + eq + 1);
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
-            else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
+            else if (key == "adapter") adapter_name = tok.substr(eq + 1);
             else if (key == "temperature") req_temperature = fv;
             else if (key == "think_temp") req_think_temperature = fv;
             else if (key == "think_close") req_think_close = std::atoi(tok.c_str() + eq + 1);
@@ -139,6 +139,13 @@ Flow Request::parse() {
             // unknown keys are skipped: the ids start at the first token without '='
         }
     }
+
+    bool known = true;
+    req_adapter = runtime_.adapter_id(adapter_name, known);
+    if (!known) { std::printf("ERR adapter: no adapter has the name '%s'\n", adapter_name.c_str()); return Flow::next; }
+    req_decode_only = runtime_.adapter_decode_only(req_adapter);
+    decode_adapter_on = false;
+    neutral_snap.reset();
 
     // a sampling value out of range is refused, never changed (the server refuses it first: config.checked_sampling)
     const char* bad = nullptr;
@@ -273,7 +280,7 @@ Flow Request::parse() {
         basalt::log::warn("basalt grammar", "the request has a grammar but this engine runs with --grammar off; ignored");
     }
     size_t sg_start = ids.size() > 512 ? ids.size() - 512 : 0;
-    uint16_t sys_scripts = 0;
+    uint16_t extra_scripts = 0;
     if (runtime_.o.turn_token >= 0) {
         for (size_t i = ids.size(); i-- > 0;) {
             if (ids[i] != runtime_.o.turn_token) continue;
@@ -282,6 +289,10 @@ Flow Request::parse() {
                 (runtime_.o.system_role_token >= 0 && next == runtime_.o.system_role_token))
                 continue;
             sg_start = i;
+            if (req_script_filter == CommonOptions::ScriptFilter::auto_mode && runtime_.script_vocab) {
+                extra_scripts = translation_script(ids.data() + i + 1, ids.size() - i - 1, runtime_.o.reply_role_token >= 0,
+                                                   [&](int32_t id) { return runtime_.token_bytes(id); });
+            }
             break;
         }
         if (runtime_.o.system_role_token >= 0 && runtime_.script_vocab) {
@@ -291,12 +302,12 @@ Flow Request::parse() {
                 for (size_t j = i + 2; j < ids.size(); ++j) {
                     if (ids[j] == runtime_.o.turn_token) { sys_end = j; break; }
                 }
-                sys_scripts |= runtime_.script_vocab->prompt_scripts(ids.data() + i, sys_end - i);
+                extra_scripts |= runtime_.script_vocab->prompt_scripts(ids.data() + i, sys_end - i);
             }
         }
     }
     script_guard.begin(req_script_filter, runtime_.script_vocab.get(), ids.data() + sg_start, ids.size() - sg_start,
-                       sys_scripts);
+                       extra_scripts);
 
     grammar_resamples = 0;
     grammar_dead = false;

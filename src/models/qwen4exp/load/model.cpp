@@ -35,6 +35,10 @@ int model(Context& context) {
                 select_shape(g);
                 g.native_dense = o.native_dense;
                 g.hc_bf16 = o.hc_bf16;
+                g.dense_stq = o.dense_stq;
+                g.dense_stq_max_in = o.dense_stq_max_in;
+                g.dense_stq_max_out = o.dense_stq_max_out;
+                g.dense_stq_max_ff = o.dense_stq_max_ff;
                 K = g.n_expert_used;
                 keys = basalt::model::rope_keys(model_gguf, "qwen4exp");
             } catch (const std::exception& e) {
@@ -49,6 +53,9 @@ int model(Context& context) {
         }
         basalt::kernels::rope_scaling_set(rope_cfg);
     }
+    basalt::adapter::Bank adapters;
+    if (const int code = read_adapters(o, *context.split_same, context.tp != nullptr && context.tp->active, *context.multi_gpu, g, adapters)) return code;
+    if (g.adapters != nullptr) context.adapters = &adapters;
     basalt::core::LoadPlan reads;
     std::vector<std::function<bool(std::string&)>> after;
     basalt::core::Loader loader;

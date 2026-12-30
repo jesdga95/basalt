@@ -456,11 +456,14 @@ class BoundedPathTest(unittest.TestCase):
             maps.append(a)
             return real_memmap(*a, **kw)
 
-        buf = io.StringIO()
-        with mock.patch.object(np, "memmap", side_effect=no_memmap), contextlib.redirect_stdout(buf):
+        buf, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(np, "memmap", side_effect=no_memmap), \
+                contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
             ok_b = verify_pack.verify(str(pack), gguf, workers=workers, max_ram=256 << 20)
         self.assertEqual(maps, [], "the bounded path maps no file")
         self.assertEqual((ok_a, same_report(out_a)), (ok_b, same_report(buf.getvalue())))
+        if sys.platform == "win32" and "could not cap the Windows working set" in err.getvalue():
+            self.assertIn("WARNING:", err.getvalue(), "a refused cap is reported on stderr, not raised")
         return ok_a, out_a
 
     def test_same_result_and_output_clean_and_corrupted(self):
@@ -508,10 +511,13 @@ class BoundedPathTest(unittest.TestCase):
             sizes.append(max_workers)
             return real_pool(max_workers, *a, **kw)
 
+        err = io.StringIO()
         with mock.patch.object(verify_pack, "ThreadPoolExecutor", side_effect=tracked_pool), \
-                contextlib.redirect_stdout(io.StringIO()):
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
             self.assertTrue(verify_pack.verify(str(pack), str(gguf), workers=16, max_ram=3 * verify_pack.RAM_PER_WORKER))
         self.assertEqual(sizes[-1], 3)
+        if sys.platform == "win32" and "could not cap the Windows working set" in err.getvalue():
+            self.assertIn("WARNING:", err.getvalue(), "a refused cap is reported on stderr, not raised")
         self.assertEqual(verify_pack.parse_size("4G"), 4 << 30)
         self.assertEqual(verify_pack.parse_size("512MiB"), 512 << 20)
         self.assertEqual(verify_pack.parse_size("1000"), 1000)
@@ -574,7 +580,7 @@ class BoundedPathTest(unittest.TestCase):
         rewrite_pack(pack, quantized, add_quantized_from)
         with mock.patch("hy4flash_bf16.verify", return_value=True) as verify_bf16:
             self.assertTrue(verify_pack.verify(str(quantized), str(gguf), workers=3))
-            verify_bf16.assert_called_once_with(str(quantized), str(gguf), 3)
+            verify_bf16.assert_called_once_with(str(quantized), str(gguf), 3, None)
             with self.assertRaisesRegex(verify_pack.S.ConvertError, "omit it to verify this pack"):
                 verify_pack.verify(str(quantized), str(gguf), max_ram=256 << 20)
             self.assertEqual(verify_bf16.call_count, 1)
@@ -594,6 +600,79 @@ class BoundedPathTest(unittest.TestCase):
             restore = (1 if state & 1 else 2) | (4 if state & 4 else 8)
             self.assertEqual(k32.SetProcessWorkingSetSizeEx.call_args_list,
                              [mock.call(7, 16 << 20, 256 << 20, 2 | 4), mock.call(7, 123, 456, restore)])
+
+    def test_windows_working_set_refusal_enables_privilege_and_retries(self):
+        """A default token holds SeIncreaseWorkingSetPrivilege disabled: the 1314 refusal makes the tool ask for
+        the privilege and retry once; the cap then applies and is restored like any other."""
+        k32 = mock.Mock()
+        def get_limits(_h, lo, hi, flags):
+            lo._obj.value, hi._obj.value, flags._obj.value = 123, 456, 0
+            return 1
+        k32.GetProcessWorkingSetSizeEx.side_effect = get_limits
+        k32.GetCurrentProcess.return_value = 7
+        k32.SetProcessWorkingSetSizeEx.side_effect = [0, 1, 1]   # cap refused, retry after the privilege, restore
+        adv = mock.Mock()
+        err = io.StringIO()
+        with mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.object(ctypes, "WinDLL", side_effect=lambda name, *a, **kw: k32 if name == "kernel32" else adv,
+                                  create=True), \
+                mock.patch.object(ctypes, "get_last_error", return_value=1314, create=True), \
+                contextlib.redirect_stderr(err), verify_pack._working_set_cap(256 << 20):
+            pass
+        self.assertEqual(err.getvalue(), "", "the cap applied; nothing to warn about")
+        self.assertEqual(k32.SetProcessWorkingSetSizeEx.call_args_list,
+                         [mock.call(7, 16 << 20, 256 << 20, 2 | 4), mock.call(7, 16 << 20, 256 << 20, 2 | 4),
+                          mock.call(7, 123, 456, 2 | 8)])
+        adv.LookupPrivilegeValueW.assert_called_once_with(None, "SeIncreaseWorkingSetPrivilege", mock.ANY)
+        adv.AdjustTokenPrivileges.assert_called_once()
+
+    def test_windows_working_set_refusal_warns_and_continues(self):
+        """A token without the privilege assignment keeps refusing after the ask: the run warns on stderr and
+        continues; the limits were never changed, so there is nothing to restore."""
+        k32 = mock.Mock()
+        def get_limits(_h, lo, hi, flags):
+            lo._obj.value, hi._obj.value, flags._obj.value = 123, 456, 0
+            return 1
+        k32.GetProcessWorkingSetSizeEx.side_effect = get_limits
+        k32.GetCurrentProcess.return_value = 7
+        k32.SetProcessWorkingSetSizeEx.side_effect = [0, 0]   # cap refused, retry refused; no restore follows
+        adv = mock.Mock()
+        ran = []
+        err = io.StringIO()
+        with mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.object(ctypes, "WinDLL", side_effect=lambda name, *a, **kw: k32 if name == "kernel32" else adv,
+                                  create=True), \
+                mock.patch.object(ctypes, "get_last_error", return_value=1314, create=True), \
+                contextlib.redirect_stderr(err), verify_pack._working_set_cap(256 << 20):
+            ran.append(True)
+        self.assertEqual(ran, [True], "the body runs without the cap")
+        self.assertIn("WARNING", err.getvalue())
+        self.assertIn("could not cap the Windows working set (error 1314)", err.getvalue())
+        self.assertEqual(k32.SetProcessWorkingSetSizeEx.call_args_list,
+                         [mock.call(7, 16 << 20, 256 << 20, 2 | 4), mock.call(7, 16 << 20, 256 << 20, 2 | 4)])
+        adv.AdjustTokenPrivileges.assert_called_once()
+
+    def test_windows_working_set_other_error_warns_without_retrying(self):
+        """An error other than ERROR_PRIVILEGE_NOT_HELD is not a privilege problem: the run warns and continues
+        without asking the token for anything."""
+        k32 = mock.Mock()
+        def get_limits(_h, lo, hi, flags):
+            lo._obj.value, hi._obj.value, flags._obj.value = 123, 456, 0
+            return 1
+        k32.GetProcessWorkingSetSizeEx.side_effect = get_limits
+        k32.GetCurrentProcess.return_value = 7
+        k32.SetProcessWorkingSetSizeEx.side_effect = [0]   # refused once; a retry would exhaust the side_effect
+        adv = mock.Mock()
+        err = io.StringIO()
+        with mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.object(ctypes, "WinDLL", side_effect=lambda name, *a, **kw: k32 if name == "kernel32" else adv,
+                                  create=True), \
+                mock.patch.object(ctypes, "get_last_error", return_value=87, create=True), \
+                contextlib.redirect_stderr(err), verify_pack._working_set_cap(256 << 20):
+            pass
+        self.assertIn("could not cap the Windows working set (error 87)", err.getvalue())
+        self.assertEqual(k32.SetProcessWorkingSetSizeEx.call_count, 1)
+        adv.OpenProcessToken.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -3,13 +3,13 @@
 #include "conversation_store_format.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -181,6 +181,21 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     uint64_t entry_id = 0;
     Header head{};
     std::vector<Section> table;
+    // The entry stays while its files are read: an eviction meanwhile passes over it, and a removal waits.
+    struct Hold {
+        ConversationStore& store;
+        std::string name;
+        ~Hold() {
+            if (name.empty()) return;
+            std::lock_guard<std::mutex> lk(store.mu_);
+            auto it = store.reading_.find(name);
+            if (it != store.reading_.end() && --it->second <= 0) store.reading_.erase(it);
+            try {
+                if (store.unlinked_.count(name)) store.unlink_unread_locked();
+            } catch (const std::bad_alloc&) {   // the file stays to a later pass
+            }
+        }
+    } hold{*this, {}};
     std::vector<int32_t> all_ids, ids;
     std::vector<ConversationImageKey> all_imgs, imgs;
     std::vector<int64_t> checks;
@@ -203,6 +218,10 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         check_keys = e.check_keys;
         kinds = e.sources;
         blocks = e.blocks;
+        if (!job) {
+            hold.name = name;   // first: a copy that throws leaves nothing counted
+            ++reading_[name];
+        }
     }
     ids.assign(all_ids.begin(), all_ids.begin() + std::min<size_t>(all_ids.size(), (size_t) m.tokens));
     imgs = imgs_below(all_imgs, m.tokens);
@@ -228,7 +247,7 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         img.geometry = src.geometry;
         img.layer_lo = src.layer_lo;
         img.layer_hi = src.layer_hi;
-        img.cvec = src.cvec;
+        img.adapter = src.adapter;
         if (cut.root >= 0) {
             ConversationCheckpoint root = src.checkpoints[(size_t) cut.root];
             root.used = 0;
@@ -305,13 +324,13 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     std::copy(std::begin(h.geometry), std::end(h.geometry), img.geometry.begin());
     img.layer_lo = h.layer_lo;
     img.layer_hi = h.layer_hi;
-    img.cvec = h.cvec != 0;
-    const bool cvec = h.cvec != 0;
+    const uint64_t adapter = (uint64_t) h.position;
+    img.adapter = adapter;
     // a block or state file checks out against the token prefix it belongs to as well as its bytes
     auto open_part = [&](char kind, uint64_t key, int64_t prefix_tokens, int64_t position) -> bool {
         if (!open_file(part_name(identity_, kind, key), kind == 'b' ? kBlockFile : kStateFile, key)) return false;
         const Opened& f = opened.back();
-        const uint64_t prefix = key_of(all_ids.data(), (size_t) prefix_tokens, all_imgs, cvec);
+        const uint64_t prefix = key_of(all_ids.data(), (size_t) prefix_tokens, all_imgs, adapter);
         if (f.h.prefix_key != prefix || f.h.position != position ||
             content_key(f.tab, f.hashes, prefix) != key) {
             error = "its bytes or its tokens do not match its key";
@@ -513,7 +532,8 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     size_t bad = SIZE_MAX;
     std::vector<Source> sources;
     for (const auto& f : opened) sources.push_back({f.rf->fd, &f.hashes});
-    const Read end = read_parts(sources, parts, read, error, bad, read_bufs_);
+    publication.unlock();   // the files are open and held: a write() of another conversation need not wait for the read
+    const Read end = read_parts(sources, parts, read, error, bad, read_bufs_, &landed_);
     if (end == Read::kStopped) {   // no read buffer: the files are as good as they were and stay
         for (auto& f : opened) f.rf->close();
         error = "conversation store: " + name + ": " + error;

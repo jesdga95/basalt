@@ -2,7 +2,9 @@
 //
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
+#include "basalt/kernels/host_wait.cuh"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/doorbell.cuh"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "resident_plan.cuh"
 #include "basalt/kernels/gdn_commit.cuh"
@@ -52,17 +54,6 @@ void ident_hits(const int32_t* ids, int n, int32_t* slot, int32_t* dst, int32_t*
     if (n < 1 || n > 1024) { basalt::log::error("basalt", "ident_hits: n out of range"); std::exit(1); }
     ident_hits_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(ids, n, slot, dst, count);
     check("ident_hits");
-}
-
-void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
-    if (n <= 0) return;
-    map_ids_kernel<<<(unsigned) ((n + 63) / 64), 64, 0, (cudaStream_t) stream>>>(ids, table, n);
-    check("map_ids");
-}
-
-void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream) {
-    row_top_prob_kernel<<<n_rows, 1024, 0, (cudaStream_t) stream>>>(logits, n_vocab, ids, probs);
-    check("row_top_prob");
 }
 
 namespace {
@@ -431,15 +422,18 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
     resident_plan_block((int) threadIdx.x, ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx, skip, ring,
                         plan_err, tally);
 }
-__global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip) {
+__global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip,
+                                    unsigned long long* abort) {
     if (*skip == value) return;
-    while (*flag < value) spin_pause();
-    __threadfence_system();
+    host_wait([&] { return doorbell_load_relaxed(flag) >= value; }, abort, 2u);
+    fence_acquire_system();
 }
-__global__ void copy_i32_unless_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n,
-                                       const uint32_t* skip, uint32_t value) {
-    if (*skip == value) return;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+// One block: its threads agree on whether the wait before gave up, so a plan is copied whole or is all zeros.
+__global__ void copy_plan_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n, const uint32_t* skip,
+                                 uint32_t value, const volatile unsigned long long* abort) {
+    if (skip != nullptr && *skip == value) return;
+    const bool ended = __syncthreads_or(threadIdx.x == 0 && abort != nullptr && *abort != 0) != 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = ended ? 0 : src[i];
 }
 __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile float4* src, long long n4,
                                     const uint32_t* skip, uint32_t value) {
@@ -457,14 +451,15 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
     check("resident_plan");
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {
-    wait_flag_ge_or_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, skip);
+    wait_flag_ge_or_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, skip, wait_abort_device_word());
     check("wait_flag_ge_or");
 }
-void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
-                                 void* stream) {
+void copy_plan_from_mapped(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
+                           void* stream) {
     if (n <= 0) return;
-    copy_i32_unless_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(dst, (const volatile int32_t*) src, (int) n, skip, value);
-    check("copy_i32_from_mapped_unless");
+    copy_plan_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(dst, (const volatile int32_t*) src, (int) n, skip, value,
+                                                           wait_abort_device_word());
+    check("copy_plan_from_mapped");
 }
 void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const uint32_t* skip, uint32_t value,
                               void* stream) {
@@ -530,6 +525,123 @@ namespace { __global__ void gpu_stamp_kernel(unsigned long long* buf, int i) {
 } }
 void gpu_stamp(unsigned long long* buf, int i, void* stream) {
     gpu_stamp_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(buf, i);
+}
+
+namespace {
+// *done = seq, after every earlier write of this thread is visible to the host
+__device__ __forceinline__ void release_sys(uint32_t* done, uint32_t seq) {
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
+    asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(done), "r"(seq) : "memory");
+}
+__global__ void copy_bytes_from_mapped_kernel(unsigned char* dst, const unsigned char* src, size_t n) {
+    pdl_wait();
+    for (size_t i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+}
+
+__device__ __forceinline__ void stage_selector_row(int slot, const int32_t* ids, int32_t* old_ids, int32_t* col_of,
+                                                   int base, int rank, const uint16_t* pred_all, const uint16_t* succ_all,
+                                                   uint16_t* pred, uint16_t* succ) {
+    const int token = ids[slot], col = base + slot;
+    if (threadIdx.x == 0) {
+        // A refresh may move an old token to another slot. Only retire its own mapping.
+        const int old = old_ids[slot];
+        if (old >= 0) atomicCAS(col_of + old, col, -1);
+        old_ids[slot] = token;
+        atomicExch(col_of + token, col);
+    }
+    for (int i = threadIdx.x; i < rank; i += blockDim.x) {
+        pred[(size_t) col * rank + i] = pred_all[(size_t) token * rank + i];
+        succ[(size_t) col * rank + i] = succ_all[(size_t) token * rank + i];
+    }
+}
+
+__global__ void stage_selector_kernel(const int32_t* ids, int32_t* old_ids, int32_t* col_of, int base, int first, int rank,
+                                      const uint16_t* pred_all, const uint16_t* succ_all, uint16_t* pred, uint16_t* succ) {
+    stage_selector_row(first + blockIdx.x, ids, old_ids, col_of, base, rank, pred_all, succ_all, pred, succ);
+}
+
+__global__ void draft_finish_signal_kernel(const int32_t* ids_src, const float* conf_src, int32_t* ids_dst, float* conf_dst, int n,
+                                           uint32_t* done, const uint32_t* seq_src) {
+    pdl_wait();
+    for (int i = 0; i < n; ++i) {
+        ids_dst[i] = ids_src[i];
+        conf_dst[i] = conf_src[i];
+    }
+    release_sys(done, *(const volatile uint32_t*) seq_src);
+}
+}  // namespace
+
+void copy_bytes_from_mapped(void* dst, const void* src, size_t n, void* stream) {
+    if (n == 0) return;
+    launch_pdl(copy_bytes_from_mapped_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream, static_cast<unsigned char*>(dst),
+               static_cast<const unsigned char*>(src), n);
+    check("copy_bytes_from_mapped");
+}
+
+void stage_selector(const int32_t* ids, int32_t* old_ids, int32_t* col_of, int base, int first, int n, int rank,
+                    const uint16_t* pred_all, const uint16_t* succ_all, uint16_t* pred, uint16_t* succ, void* stream) {
+    stage_selector_kernel<<<n, 256, 0, (cudaStream_t) stream>>>(ids, old_ids, col_of, base, first, rank, pred_all, succ_all,
+                                                               pred, succ);
+    check("stage_selector");
+}
+
+void draft_finish_signal(const int32_t* ids_src, const float* conf_src, int32_t* ids_dst, float* conf_dst, int n, uint32_t* done,
+                         const uint32_t* seq_src, void* stream) {
+    launch_pdl(draft_finish_signal_kernel, dim3(1), dim3(1), 0, (cudaStream_t) stream, ids_src, conf_src, ids_dst, conf_dst, n, done,
+               seq_src);
+    check("draft_finish_signal");
+}
+
+namespace {
+constexpr int kForkBlocksPerLayer = 16, kForkHeadBlocks = 64;
+
+template <class T>
+__device__ void move_fork_row(T* base, int n, int src, int dst, int part = 0, int parts = 1) {
+    for (int j = part * blockDim.x + threadIdx.x; j < n; j += parts * blockDim.x)
+        base[(size_t) dst * n + j] = base[(size_t) src * n + j];
+}
+
+__global__ void compact_fork_kernel(const __grid_constant__ ForkRows p) {
+    const int b = blockIdx.x, src = p.from, dst = p.to;
+    if (b < p.layers * kForkBlocksPerLayer) {
+        const int base = (b / kForkBlocksPerLayer) * p.mt, part = b % kForkBlocksPerLayer;
+        move_fork_row(p.h, p.channels, base + src, base + dst, part, kForkBlocksPerLayer);
+        move_fork_row(p.qkv, p.channels, base + src, base + dst, part, kForkBlocksPerLayer);
+        if (part == 0) {
+            move_fork_row(p.gate, p.heads, base + src, base + dst);
+            move_fork_row(p.beta, p.heads, base + src, base + dst);
+        }
+        return;
+    }
+    const int i = b - p.layers * kForkBlocksPerLayer;
+    if (i < p.qsa) {
+        move_fork_row(p.index, p.index_dim, i * p.mt + src, i * p.mt + dst);
+        const auto& r = p.pool[i];
+        for (int h = 0; h < p.kv_heads; ++h) {
+            const auto row = [&](int t) {
+                const int cell = p.first + t;
+                return (r.table[cell / p.page] * p.kv_heads + h) * p.page + cell % p.page;
+            };
+            const int a = row(src), d = row(dst);
+            move_fork_row(r.k, p.width, a, d);
+            move_fork_row(r.v, p.width, a, d);
+            move_fork_row(r.ks, p.width / 64, a, d);
+            move_fork_row(r.vs, p.width / 64, a, d);
+        }
+        return;
+    }
+    const int part = i - p.qsa;
+    move_fork_row(p.mixed, p.dim, src, dst, part, kForkHeadBlocks);
+    move_fork_row(p.logits, p.vocab, src, dst, part, kForkHeadBlocks);
+    move_fork_row(p.history, p.history_dim, src, dst, part, kForkHeadBlocks);
+    move_fork_row(p.taps, p.tap_dim, src, dst, part, kForkHeadBlocks);
+}
+}  // namespace
+
+void compact_fork(ForkRows p, void* stream) {
+    const int blocks = p.layers * kForkBlocksPerLayer + p.qsa + kForkHeadBlocks;
+    compact_fork_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(p);
+    check("compact_fork");
 }
 
 }  // namespace basalt::kernels

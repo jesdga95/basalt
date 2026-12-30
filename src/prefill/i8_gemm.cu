@@ -12,16 +12,18 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 
-#include "basalt/kernels/i8p.cuh"
 #include "basalt/log.hpp"
 
 namespace basalt::prefill::i8 {
+void gemm_planes_dispatch(const Segment& s, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi,
+                          cudaStream_t stream, const float* act_scales, int group);
 namespace {
 
 constexpr int BK = 128;   // K per stage (one 128-byte swizzle row)
@@ -46,7 +48,6 @@ struct Seg {
     int rows, tile0;
     int part_off;         // split K: the segment's first row in a split's sums
     int wide;             // the tile epilogue stores 16-byte runs (wide_stores)
-    int planes;           // the weights are the int8 head's bit planes (i8p.cuh): each stage decoded before its reads
 };
 struct Args {
     TmaDesc tm[1 + kMaxSegments];   // activations, then each segment's weights
@@ -63,7 +64,8 @@ struct Args {
     // BT][rows] (zeroed first), and i8_finish stores them
     int* sk;
     int sk_tok0, sk_ctas, sk_units;
-    int persist;   // the tile CTAs loop over the tiles (tile += gridDim.x): the next tile's loads under this one's stores
+    int persist;      // the tile CTAs loop over the tiles (tile += gridDim.x): the next tile's loads under this one's stores
+    int stream_out;   // non-polluting L1::no_allocate + L2::evict_first stores when output exceeds 2x L2 and weights exceed L2/2
 };
 // the stored value of a sum: (float) sum * s_token * s_row, then added to the output (Add)
 __device__ __forceinline__ float i8_value(int acc, float sa, float sw) { return __fmul_rn(__fmul_rn((float) acc, sa), sw); }
@@ -94,11 +96,11 @@ __device__ __forceinline__ void quad_transpose(unsigned (&w)[4], int q) {
         }
 }
 
-// The schedule: a BT x BR output tile per CTA, WT x WR consumer warps, ST stages (NInfer's Fp8A8TmaMmaSchedule).
+// The schedule: a BT x BR output tile per CTA, WT x WR warps (warp 0 thread 0 also issues TMA), ST stages.
 template <int BT_, int BR_, int WT_, int WR_, int ST_>
 struct Cfg {
     static constexpr int BT = BT_, BR = BR_, WT = WT_, WR = WR_, ST = ST_;
-    static constexpr int NT = WT * WR * 32 + 32;
+    static constexpr int NT = WT * WR * 32;
     static constexpr int WTOK = BT / WT, WROW = BR / WR;
     static constexpr int MT = WTOK / 16, MR = WROW / 8;
     static constexpr int ACT = ST * BT * BK, WGT = ST * BR * BK;
@@ -112,6 +114,27 @@ using Small = Cfg<64, 128, 2, 4, 3>;    // 64x128x128, warps 2x4, three stages
 using Tiny = Cfg<32, 128, 1, 4, 3>;     // a few dozen tokens (batch windows)
 
 __device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+__device__ __forceinline__ unsigned long long l2_evict_first_policy() {
+    unsigned long long pol;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+}
+__device__ __forceinline__ void st_u4(void* p, uint4 v, bool stream, unsigned long long pol) {
+    if (stream) {
+        asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                     ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol) : "memory");
+    } else {
+        *reinterpret_cast<uint4*>(p) = v;
+    }
+}
+__device__ __forceinline__ void st_f4(void* p, float4 v, bool stream, unsigned long long pol) {
+    if (stream) {
+        asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
+                     ::"l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w), "l"(pol) : "memory");
+    } else {
+        *reinterpret_cast<float4*>(p) = v;
+    }
+}
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
 }
@@ -144,31 +167,8 @@ __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
 __device__ __forceinline__ void cp_async_arrive(unsigned long long* b) {
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su(b)) : "memory");
 }
-// the consumer warps alone (the producer warp has its own loop): named barrier 1
-template <class C> __device__ __forceinline__ void consumers_sync() {
-    asm volatile("bar.sync 1, %0;" ::"n"(C::NT - 32) : "memory");
-}
 // the TMA 128-byte swizzle of a [rows][128] tile
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
-
-// A stage's [BR][128] weight tile of the int8 head's bit planes (a 128-value tile of a row keeps its 128 bytes) decoded in
-// place into the int8 codes: four adjacent lanes a row, each its block of 32 values; a row's reads end before its writes.
-template <class C>
-__device__ __forceinline__ void decode_planes(unsigned char* ws, int tid) {
-    static_assert((C::BR * 4) % (C::NT - 32) == 0, "every lane runs the same rounds");
-    for (int it = tid; it < C::BR * 4; it += C::NT - 32) {
-        const int row = it >> 2, j = it & 3;
-        basalt::kernels::i8p::Block b;
-        b.nib = *reinterpret_cast<const uint4*>(ws + sw(row, 16 * j));
-        b.top = *reinterpret_cast<const uint2*>(ws + sw(row, 64 + 8 * j));
-        b.low = *reinterpret_cast<const uint2*>(ws + sw(row, 96 + 8 * j));
-        uint32_t q[8];
-        basalt::kernels::i8p::codes(b, q);
-        __syncwarp();
-        *reinterpret_cast<uint4*>(ws + sw(row, 32 * j)) = make_uint4(q[0], q[1], q[2], q[3]);
-        *reinterpret_cast<uint4*>(ws + sw(row, 32 * j + 16)) = make_uint4(q[4], q[5], q[6], q[7]);
-    }
-}
 
 template <class C>
 __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ Args p) {
@@ -214,15 +214,23 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
     };
     // the pieces in order: a stream-K share's units u0..u1, tile by tile (row tiles fastest)
     auto for_pieces = [&](auto&& f) {
-        if (!skc) {
-            if (!p.persist) { f(piece_of((int) blockIdx.x)); return; }
-            for (int b = (int) blockIdx.x; b < p.tiles; b += (int) gridDim.x) f(piece_of(b));
-            return;
-        }
-        for (int u = u0; u < u1;) {
-            const int t = u / p.k_tiles, k0 = u - t * p.k_tiles, kn = min(p.k_tiles - k0, u1 - u);
-            f(tile_piece(t % row_tiles, p.sk_tok0 + t / row_tiles, k0, kn));
-            u += kn;
+        int b = (int) blockIdx.x, u = u0;
+        for (;;) {
+            Piece pc;
+            if (!skc) {
+                if (p.persist && b >= p.tiles) break;
+                pc = piece_of(b);
+            } else {
+                if (u >= u1) break;
+                const int t = u / p.k_tiles, k0 = u - t * p.k_tiles, kn = min(p.k_tiles - k0, u1 - u);
+                pc = tile_piece(t % row_tiles, p.sk_tok0 + t / row_tiles, k0, kn);
+                u += kn;
+            }
+            f(pc);
+            if (!skc) {
+                if (!p.persist) break;
+                b += (int) gridDim.x;
+            }
         }
     };
     if (threadIdx.x == 0) {
@@ -231,26 +239,56 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             mb_init(full + s, 1);
             mb_init(empty + s, C::WT * C::WR);
         }
-        mb_init(landed, C::NT - 32);   // every consumer thread's copies
+        mb_init(landed, C::NT);   // every thread's copies
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     __syncthreads();
-    if (threadIdx.x < 32) {
-        if (threadIdx.x == 0) {
-            int n = 0;   // the stages issued so far: the ring's slot and phase run on across pieces
-            for_pieces([&](const Piece& pc) {
-                for (int kt = 0; kt < pc.kn; ++kt, ++n) {
-                    const int st = n % C::ST;
-                    mb_wait(empty + st, 1u ^ ((n / C::ST) & 1u));
-                    mb_expect(full + st, (C::BT + C::BR) * BK);
-                    tma2d(act + st * C::BT * BK, &p.tm[0], (pc.kt0 + kt) * BK, pc.tok0, full + st);
-                    tma2d(wt + st * C::BR * BK, &p.tm[1 + pc.si], (pc.kt0 + kt) * BK, pc.row0, full + st);
-                }
-            });
+
+    // Thread 0 drives the TMA ring ahead by C::ST stages while also computing with warp 0: keeping the CTA at 8 warps
+    // (2/scheduler -> 255 regs/thread on Big) eliminates local spills while preserving full next-tile epilogue overlap.
+    int prod_b = (int) blockIdx.x, prod_u = u0, prod_kt = 0, prod_n = 0;
+    bool prod_has = false;
+    Piece prod_pc{};
+    auto prod_next_piece = [&]() {
+        if (!skc) {
+            if (p.persist && prod_b >= p.tiles) { prod_has = false; return; }
+            const int sp = prod_b / p.tiles;
+            const int tile = prod_b - sp * p.tiles;
+            const int first = tile / (p.group * row_tiles) * p.group;
+            const int gsz = min(p.group, p.tok_tiles - first), in = tile - first * row_tiles;
+            const int kps = p.k_tiles / p.splits;
+            prod_pc = tile_piece(in / gsz, first + in % gsz, sp * kps, kps);
+            prod_has = true;
+            prod_b = p.persist ? prod_b + (int) gridDim.x : p.tiles;
+        } else {
+            if (prod_u >= u1) { prod_has = false; return; }
+            const int t = prod_u / p.k_tiles, k0 = prod_u - t * p.k_tiles, kn = min(p.k_tiles - k0, u1 - prod_u);
+            prod_pc = tile_piece(t % row_tiles, p.sk_tok0 + t / row_tiles, k0, kn);
+            prod_u += kn;
+            prod_has = true;
         }
-        return;
+        prod_kt = 0;
+    };
+    auto prod_issue = [&]() {
+        if (!prod_has) return;
+        const int st = prod_n % C::ST;
+        if (prod_n >= C::ST) mb_wait(empty + st, ((prod_n / C::ST) & 1u) ^ 1u);
+        mb_expect(full + st, (C::BT + C::BR) * BK);
+        tma2d(act + st * C::BT * BK, &p.tm[0], (prod_pc.kt0 + prod_kt) * BK, prod_pc.tok0, full + st);
+        tma2d(wt + st * C::BR * BK, &p.tm[1 + prod_pc.si], (prod_pc.kt0 + prod_kt) * BK, prod_pc.row0, full + st);
+        ++prod_n;
+        if (++prod_kt == prod_pc.kn) {
+            if (!skc && !p.persist) prod_has = false;
+            else prod_next_piece();
+        }
+    };
+    if (threadIdx.x == 0) {
+        prod_next_piece();
+#pragma unroll
+        for (int s = 0; s < C::ST; ++s) prod_issue();
     }
-    const int tid = threadIdx.x - 32, lane = tid & 31, warp = tid >> 5, wtk = warp / C::WR, wrw = warp % C::WR;
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wtk = warp / C::WR, wrw = warp % C::WR;
     const int am = lane >> 3, a_row = (lane & 7) + ((am & 1) << 3), a_col = (am >> 1) * 16;
     // B: two 8-row tiles a ldmatrix.x4 (matrices: rows 0-7 then 8-15 of the pair, bytes 0-15 then 16-31 of the k32 step)
     const int b_row = (lane & 7) + ((lane >> 4) << 3), b_col = ((lane >> 3) & 1) * 16;
@@ -261,14 +299,12 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
     const bool scaled = !skc && p.part == nullptr;
     unsigned landed_phase = 0;
     for_pieces([&](const Piece& pc) {
-        // The copy overwrites the last tile's scales, so every consumer must be past that tile's epilogue. At stage
-        // kt >= ST it is: this stage's full wait returns only after the producer refilled the slot, which waited for every
-        // consumer warp to release stage kt - ST of this tile, and each warp released that stage after its last
-        // epilogue. A piece of at most ST stages has no such stage: the consumers meet at a barrier and copy at stage 0.
-        // The same holds for `landed`: a thread arrives for this tile only past that point, after every thread's wait on
-        // the last tile's phase.
+        // The copy overwrites the last tile's scales, so every thread must be past that tile's epilogue. At stage
+        // kt >= ST it is: this stage's full wait returns only after thread 0 refilled the slot, which waited for every
+        // warp to release stage kt - ST of this tile, and each warp released that stage after its last epilogue.
+        // A piece of at most ST stages has no such stage: threads meet at a barrier and copy at stage 0.
         const int copy_kt = pc.kn > C::ST ? C::ST : 0;
-        if (scaled && copy_kt == 0) consumers_sync<C>();
+        if (scaled && copy_kt == 0) __syncthreads();
         int acc[C::MT][C::MR][4] = {};
         for (int kt = 0; kt < pc.kn; ++kt, ++n) {
             const int st = n % C::ST;
@@ -276,7 +312,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             if (scaled && kt == copy_kt) {
                 const int rows = p.seg[pc.si].rows;
                 const float* row_scale = p.seg[pc.si].scale;
-                for (int i = tid; i < C::BT + C::BR; i += C::NT - 32) {
+                for (int i = tid; i < C::BT + C::BR; i += C::NT) {
                     if (i < C::BT) {
                         if (pc.tok0 + i < p.ntok) cp_async4(sc_tok + i, p.a_scale + pc.tok0 + i);
                     } else if (pc.row0 + i - C::BT < rows) {
@@ -287,10 +323,6 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             }
             const unsigned char* as = act + st * C::BT * BK;
             const unsigned char* ws = wt + st * C::BR * BK;
-            if (p.seg[pc.si].planes) {   // every consumer decodes its share of the stage, then all of them read it
-                decode_planes<C>(wt + st * C::BR * BK, tid);
-                consumers_sync<C>();
-            }
             unsigned af[2][C::MT][4], bf[2][C::MR][2];
             auto load = [&](int ks, unsigned (&a)[C::MT][4], unsigned (&b)[C::MR][2]) {
 #pragma unroll
@@ -312,11 +344,12 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                         mma_s8(acc[mt][mr], af[slot][mt][0], af[slot][mt][1], af[slot][mt][2], af[slot][mt][3], bf[slot][mr][0],
                                bf[slot][mr][1]);
             }
-            // the stage's reads (generic proxy) are ordered before the producer's async-proxy refill
+            // the stage's reads (generic proxy) are ordered before the async-proxy refill
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             // release once every lane of the warp has finished its shared reads
             __syncwarp();
             if (lane == 0) mb_arrive(empty + st);
+            if (threadIdx.x == 0) prod_issue();
         }
         if (scaled) {
             mb_wait(landed, landed_phase);   // every consumer's copies are in
@@ -328,6 +361,8 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
         // half of one (FP32) at once; every lane takes part, a token past the end stores nothing
         const bool bf = p.epi == (int) Epilogue::StoreBF16;
         const bool wide = !skc && p.part == nullptr && sg.wide;
+        const bool stream_out = p.stream_out != 0;
+        const unsigned long long evict_pol = stream_out ? l2_evict_first_policy() : 0ull;
 #pragma unroll
         for (int mt = 0; mt < C::MT; ++mt)
 #pragma unroll
@@ -358,8 +393,8 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                             quad_transpose(w, q);
                             const int r = rw + (j + q) * 8;
                             if (tk >= p.ntok || r >= sg.rows) continue;
-                            *reinterpret_cast<uint4*>(static_cast<__nv_bfloat16*>(sg.dst) + (int64_t) tk * sg.ld + r) =
-                                make_uint4(w[0], w[1], w[2], w[3]);
+                            st_u4(static_cast<__nv_bfloat16*>(sg.dst) + (int64_t) tk * sg.ld + r, make_uint4(w[0], w[1], w[2], w[3]),
+                                  stream_out, evict_pol);
                         }
                     } else {
 #pragma unroll
@@ -371,7 +406,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                             const float4 o = odd ? make_float4(got.x, got.y, v1.x, v1.y) : make_float4(v0.x, v0.y, got.x, got.y);
                             const int r = rw + (j + odd) * 8 + 4 * (q >> 1);
                             if (tk >= p.ntok || r >= sg.rows) continue;
-                            *reinterpret_cast<float4*>(static_cast<float*>(sg.dst) + (int64_t) tk * sg.ld + r) = o;
+                            st_f4(static_cast<float*>(sg.dst) + (int64_t) tk * sg.ld + r, o, stream_out, evict_pol);
                         }
                     }
                     continue;
@@ -576,26 +611,50 @@ void check(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64_t
     }
 }
 
-// The raster's group (token tiles): BASALT_I8_RASTER (0: tokens fastest, else that many token tiles a group), else by
-// the card's L2: tokens fastest below 64 MB (the weights would not stay in L2 across a group), 4 token tiles above.
-int raster_group(int tok_tiles) {
-    static std::atomic<int> cached[64];
+struct Raster {
+    // 0: uninitialized; >0: explicit BASALT_I8_RASTER group; -1: tokens fastest; -2: L2-aware per-shape auto
+    int group;
+    int l2;
+};
+
+Raster raster_group_cfg() {
+    static std::atomic<Raster> cached[64]{};
     int dev = 0;
     cudaGetDevice(&dev);
-    int g = dev >= 0 && dev < 64 ? cached[dev].load(std::memory_order_relaxed) : 0;
+    Raster cfg = dev >= 0 && dev < 64 ? cached[dev].load(std::memory_order_relaxed) : Raster{};
+    auto& [g, l2] = cfg;
     if (g == 0) {
-        int l2 = 0;
         cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
         const char* e = std::getenv("BASALT_I8_RASTER");
         const bool set = e != nullptr && *e != '\0';   // set but empty: unset
-        g = set ? std::atoi(e) : l2 >= (64 << 20) ? 4 : -1;
-        if (g <= 0) g = -1;   // tokens fastest
+        if (set) {
+            g = std::atoi(e);
+            if (g <= 0) g = -1;
+        } else {
+            g = l2 >= (24 << 20) ? -2 : -1;
+        }
         basalt::log::info("basalt", "i8 gemm: CUDA%d (L2 %d MB) raster %s%s", dev, l2 >> 20,
-                          g < 0 ? "tokens fastest" : (std::to_string(g) + " token tiles a group").c_str(),
+                          g == -2 ? "auto (L2-aware per-shape)"
+                                  : (g < 0 ? "tokens fastest" : (std::to_string(g) + " token tiles a group").c_str()),
                           set ? " (BASALT_I8_RASTER)" : "");
-        if (dev >= 0 && dev < 64) cached[dev].store(g, std::memory_order_relaxed);
+        if (dev >= 0 && dev < 64) cached[dev].store(cfg, std::memory_order_relaxed);
     }
-    return g < 0 || g > tok_tiles ? tok_tiles : g;
+    return cfg;
+}
+int raster_group(int tok_tiles, int64_t total_rows, int64_t w_cols, int bt) {
+    const Raster cfg = raster_group_cfg();
+    if (cfg.group > 0) return cfg.group > tok_tiles ? tok_tiles : cfg.group;
+    if (cfg.group == -1 || cfg.l2 < (24 << 20)) return tok_tiles;
+    // When weights fit comfortably inside half of L2, keep a 4-token-tile group so weights stay L2-resident across
+    // sweeps. When weights exceed half of L2, each sweep re-reads them from DRAM, so widen the activation group up to
+    // 7/24 of L2 (odd to avoid power-of-2 / SM-count wave-stride collisions on persistent CTAs).
+    const int64_t w_bytes = total_rows * w_cols;
+    if (w_bytes <= (int64_t) cfg.l2 / 2) return 4 > tok_tiles ? tok_tiles : 4;
+    const int64_t tile_bytes = (int64_t) bt * w_cols;
+    int g = tile_bytes > 0 ? (int) (((int64_t) cfg.l2 * 7 / 24) / tile_bytes) : 4;
+    if (g > 4 && (g & 1) == 0) --g;
+    if (g < 4) g = 4;
+    return g > tok_tiles ? tok_tiles : g;
 }
 
 template <class C>
@@ -635,7 +694,7 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
         const Segment& s = seg[i];
         tmap(&p.tm[1 + i], s.w, s.rows, w_cols, C::BR);
         p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows,
-                    tiles, p.part_ld, wide_stores(s, epi), s.planes ? 1 : 0};
+                    tiles, p.part_ld, wide_stores(s, epi)};
         tiles += (int) ((s.rows + C::BR - 1) / C::BR);
         p.part_ld += (int) s.rows;
     }
@@ -644,7 +703,7 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
     p.ntok = (int) tokens;
     const int tok_all = (int) ((tokens + C::BT - 1) / C::BT);
     p.tok_tiles = sk.ctas > 0 ? sk.tok0 : tok_all;
-    p.group = raster_group(p.tok_tiles);
+    p.group = raster_group(p.tok_tiles, p.part_ld, w_cols, C::BT);
     p.k_tiles = (int) (w_cols / BK);
     p.epi = (int) epi;
     p.tiles = tiles * p.tok_tiles;
@@ -658,6 +717,13 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
         cudaMemsetAsync(sk.sums, 0, (size_t) (tokens - (int64_t) sk.tok0 * C::BT) * (size_t) seg[0].rows * 4, stream);
     }
     p.persist = persist;
+    {
+        const int l2 = raster_group_cfg().l2;
+        const int64_t esz = epi == Epilogue::StoreBF16 ? 2 : 4;
+        const int64_t w_bytes = (int64_t) p.part_ld * w_cols;
+        const int64_t out_bytes = tokens * (int64_t) p.part_ld * esz;
+        p.stream_out = (l2 > 0 && w_bytes > (int64_t) l2 / 2 && out_bytes > 2 * (int64_t) l2) ? 1 : 0;
+    }
     const int64_t grid = persist ? std::min<int64_t>(p.tiles, sm_count()) : (int64_t) p.tiles * splits + sk.ctas;
     gemm_kernel<C><<<(unsigned) grid, C::NT, C::SMEM, stream>>>(p);
     ck("gemm");
@@ -798,6 +864,13 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     int64_t rows = 0;
     check(seg, nseg, w_cols, tokens, rows);
     const cudaStream_t st = (cudaStream_t) stream;
+    bool any_planes = false;
+    for (int i = 0; i < nseg; ++i) any_planes |= seg[i].planes;
+    if (any_planes) {
+        if (nseg != 1) { basalt::log::error("basalt", "i8 gemm: bit-plane segment must be single"); std::exit(1); }
+        return gemm_planes_dispatch(seg[0], w_cols, act, tokens, epi, st, act_scales,
+                                    raster_group((int) ((tokens + 127) / 128), seg[0].rows, w_cols, 128));
+    }
     int* part = static_cast<int*>(ws);
     Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, part != nullptr ? ws_bytes : 0);
     if (pl.sk.ctas > 0) {

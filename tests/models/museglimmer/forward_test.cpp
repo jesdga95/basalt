@@ -3,15 +3,19 @@
 // two calls cut inside a chunk. Needs a Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77
 // without either. Cases follow PierpaoloPernici's community port.
 #include "models/museglimmer/adapter.hpp"
+#include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/prompt.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 
 #include <cstdio>
@@ -53,7 +57,7 @@ int main(int argc, char** argv) {
         model::LoadRequest one;
         one.sessions = 1, one.spec = mg::kRows, one.draft = true;
         const int wide = mg::verify_rows(synthetic, one, false);
-        check(wide == mg::kBatchRows && mg::verify_rows(synthetic, one, true) == mg::kRows, "only a single card expands lookup");
+        check(wide == mg::kBatchRows && mg::verify_rows(synthetic, one, true) == mg::kRows, "one card expands lookup, a split needs a device pair");
         check(mg::pool_fixed_bytes(g, true, wide) - mg::pool_fixed_bytes(g, true) ==
                   (uint64_t) (wide - mg::kRows) * g.n_vocab * sizeof(float), "extra lookup logits fit beside the same draft rings");
         one.sessions = 2;
@@ -61,12 +65,18 @@ int main(int argc, char** argv) {
         one.sessions = 1, one.spec = 8;
         check(mg::verify_rows(synthetic, one, false) == mg::kRows, "a shorter draft keeps the block width");
         one.spec = mg::kRows, synthetic.has_stq = true;
-        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "STQ keeps the block width");
+        check(mg::verify_rows(synthetic, one, false) == 2 * mg::kRows, "STQ checks two blocks of lookup");
+        check(mg::pool_fixed_bytes(g, true, 2 * mg::kRows) - mg::pool_fixed_bytes(g, true) ==
+                  (uint64_t) mg::kRows * g.n_vocab * sizeof(float), "STQ lookup reserves one more block of logits");
+        one.sessions = 2;
+        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "STQ batch slots keep the block width");
+        one.sessions = 1;
         synthetic.has_stq = false, synthetic.mx8 = true;
         check(mg::verify_rows(synthetic, one, false) == mg::kRows, "an 8-bit pack keeps the block width");
         synthetic.mx8 = false;
         const uint64_t pp_off = mg::PromptPath::bytes(g, false);
         const uint64_t pp_on = mg::PromptPath::bytes(g, true);
+        const uint64_t pp_split = mg::PromptPath::bytes(g, true, false, 0, false, 0, true);
         const uint64_t att_off = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, false);
         const uint64_t att_on = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true, wide);
         const uint64_t att_short = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true);
@@ -75,16 +85,64 @@ int main(int argc, char** argv) {
               "the drafter has scratch beyond its prompt buffers and wide lookup reserves more rows");
         const uint64_t lat_off = mg::later_card_bytes(g, 1, false);
         const uint64_t lat_on = mg::later_card_bytes(g, 1, true);
-        check(pp_off < pp_on && (pp_on - pp_off) > (190ull << 20),
+        check(pp_off < pp_split && (pp_split - pp_off) > (190ull << 20),
               "PromptPath::bytes skips drafter and cuBLAS buffers when drafting is off");
-        check(att_off < att_on && (att_on - att_off) > (240ull << 20),
+        check(pp_off < pp_on && pp_on + (100ull << 20) < pp_split,
+              "on one card the drafter's matrix, workspace and activation sit in the attention's rows");
+        check(att_off < att_on && att_on - att_off > pp_on - pp_off,
               "attach_bytes skips drafter scratch and session buffers when drafting is off");
+        // A lone session can verify wide but drafts one block. Four sessions draft a full batch.
+        for (int sessions : {1, 4}) {
+            const int verify = sessions == 1 ? wide : mg::kRows;
+            const int draft = sessions == 1 ? mg::kRows : mg::kBatchRows;
+            const uint64_t single = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, sessions, true, verify);
+            const uint64_t split = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, sessions, true, verify, false, -1, false, true);
+            const uint64_t target = core::cuda_malloc_bytes(mg::attn_scratch_floats(mg::kRows, g.n_head, g.hd) * 4);
+            const uint64_t block = core::cuda_malloc_bytes((uint64_t) mg::draft_attn_floats(g.draft, draft) * 4);
+            const uint64_t head = core::cuda_malloc_bytes((uint64_t) mg::kBatchRows * g.vocab_rows() * 4);
+            const uint64_t saved = target + block + head - std::max({target, block, head});
+            check(sessions == 1 ? head > std::max(target, block) : block > std::max(target, head),
+                  "the sizing cases exercise both head-dominated and drafter-dominated scratch");
+            check(split == single + saved + core::cuda_malloc_bytes(pp_split) - core::cuda_malloc_bytes(pp_on), sessions == 1 ? "one session shares both attention buffers with the head"
+                                                        : "four sessions share full-batch drafter scratch with the head");
+        }
         check(lat_off < lat_on, "later_card_bytes skips drafter prompt buffers when drafting is off");
         g.draft.layers = 0;
         check(mg::PromptPath::bytes(g, false) == mg::PromptPath::bytes(g, true) &&
                   mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, false) ==
                       mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true),
               "packs without a drafter match regardless of the drafter flag");
+        // Device-dependent single-card placement (shared_bytes -> window GEMM occupancy)
+        {
+            g.swa.assign((size_t) g.n_layers, true);
+            for (int l = 3; l < g.n_layers; l += 4) g.swa[(size_t) l] = false;
+            const uint64_t te_bytes = (uint64_t) kernels::nvfp4p::bytes(g.vocab_rows(), g.n_embd);
+            mg::TensorRef te;
+            te.name = "token_embd.weight";
+            te.type = 45;
+            te.bytes = te_bytes;
+            synthetic.tensors[te.name] = te;
+            model::LoadRequest pl_req;
+            pl_req.sessions = 1;
+            pl_req.draft = false;
+            const int64_t pl_ctx = 8192;
+            const uint64_t w_all = mg::packed_card_weight_bytes(synthetic, pl_req, pl_ctx);
+            const uint64_t embd_vram = core::cuda_malloc_bytes(te_bytes);
+            const mg::SingleCardPlacement fit =
+                mg::plan_single_card_placement(synthetic, pl_req, pl_ctx, mg::KvType::I8, 64ull << 30, true, te_bytes * 2);
+            const uint64_t need = w_all + fit.workspace + fit.reserve + fit.conv;
+            check(!fit.map_embd_host && fit.workspace > 0 && fit.gpu_weights == w_all,
+                  "plan_single_card_placement keeps token_embd on GPU when card fits");
+            const mg::SingleCardPlacement tight_ok =
+                mg::plan_single_card_placement(synthetic, pl_req, pl_ctx, mg::KvType::I8, need - 1, true, te_bytes);
+            check(tight_ok.map_embd_host && tight_ok.host_embedding == te_bytes &&
+                      tight_ok.gpu_weights == w_all - embd_vram,
+                  "plan_single_card_placement maps token_embd on tight card at pinnable cutoff");
+            const mg::SingleCardPlacement tight_zero =
+                mg::plan_single_card_placement(synthetic, pl_req, pl_ctx, mg::KvType::I8, need - 1, true, uint64_t{0});
+            check(!tight_zero.map_embd_host && tight_zero.host_embedding == 0 && tight_zero.gpu_weights == w_all,
+                  "plan_single_card_placement respects known-zero pinnable budget on tight card");
+        }
     }
     const std::unique_ptr<model::ModelAdapter> a = mg::make_adapter();
     bool own_rounding = false;   // an STQ or 8-bit pack: its own rounding, not the frozen tokens' NVFP4

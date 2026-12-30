@@ -225,6 +225,23 @@ class Control(CoResident):
         self.assertEqual(self.chat("B")[0], 200)
         self.assertEqual(self.order(), [("start", "A"), ("start", "B")])
 
+    def test_cache_clear_reaches_the_loaded_model_while_another_loads(self):
+        self.assertEqual(self.chat("A")[0], 200)
+        clear = self.engines["A"].clear_cache = mock.Mock(return_value={"conversations": 2})
+        self.engines["B"].hold_start = True
+        t = self.chat_later("B")
+        try:
+            self.wait_until(lambda: ("start", "B") in self.events)
+            status, out = self.control("/v1/cache/clear")
+            self.assertEqual(status, 200)
+            clear.assert_called_once_with()
+            self.assertEqual(out["conversations"], 2)
+            clear.side_effect = TimeoutError("late")
+            self.assertEqual(self.control("/v1/cache/clear")[0], 504)
+        finally:
+            self.engines["B"].gate.set()
+            t.join(10)
+
     def test_vram_applies_to_every_loaded_model(self):
         self.chat("A")
         self.chat("B")
@@ -594,6 +611,24 @@ class StartChecks(unittest.TestCase):
         why = server.co_resident_refusal(2, {"A": frozenset({0, 1}), "B": frozenset({0})})
         self.assertIn("no two models run on separate cards (GPU 0,1)", why)
         self.assertIsNotNone(server.co_resident_refusal(2, {"A": frozenset({0})}))
+
+    def test_co_resident_conflicts_names_shared_gpu_pairs(self):
+        self.assertIsNone(server.co_resident_conflicts(1, {"A": frozenset({0}), "B": frozenset({0})}))
+        self.assertIsNone(server.co_resident_conflicts(2, {"A": frozenset({0}), "B": frozenset({1})}))
+        note = server.co_resident_conflicts(2, {"A": frozenset({0}), "B": frozenset({1}), "C": frozenset({0})})
+        self.assertEqual(note, "cannot load together (shared GPU): A / C (GPU 0)")
+        mixed = {"A": frozenset({0, 1}), "B": frozenset({0, 1}), "C": frozenset({0}), "D": frozenset({1})}
+        self.assertIsNone(server.co_resident_refusal(2, mixed))
+        self.assertEqual(
+            server.co_resident_conflicts(2, mixed),
+            "cannot load together (shared GPU): A / B (GPU 0,1), A / C (GPU 0), A / D (GPU 1), "
+            "B / C (GPU 0), B / D (GPU 1)",
+        )
+        many = {f"M{i}": frozenset({0}) for i in range(5)}
+        many["Z"] = frozenset({1})
+        clipped = server.co_resident_conflicts(2, many)
+        self.assertIn("M0 / M1 (GPU 0)", clipped)
+        self.assertTrue(clipped.endswith(", and 2 more"), clipped)
 
     def test_out_of_range_values_stop_the_start(self):
         for argv in (["--max-loaded-models", "0"], ["--max-queue", "-1"], ["--queue-timeout", "-2"],

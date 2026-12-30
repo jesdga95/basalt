@@ -1,7 +1,6 @@
 // tests/program/tokenizer_test.cpp - the C++ tokenizer: a synthetic vocabulary (always), and, given a pack's tokenizer
 // directory and a golden file made by tokenizer_parity.py, exact ids against the reference tokenizer.
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -9,6 +8,7 @@
 #include <sstream>
 #include <string>
 
+#include "basalt/platform/clock.hpp"
 #include "basalt/program/glm_forms.hpp"
 #include "basalt/program/json_scan.hpp"
 #include "basalt/program/tokenizer.hpp"
@@ -177,6 +177,17 @@ void synthetic() {
     CHECK((ids == std::vector<int32_t>{257}));
     CHECK(whole.encode("abcx", false, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{'a', 258, 'x'}));
+    // A proposal uses the same whole pieces and short merges as ordinary text, with its own scratch.
+    std::vector<int32_t> proposal;
+    for (const char* text : {"abc", "abcx", "ABC,42\nabcx,53\n", "<|ctl|><usr>"}) {
+        const std::string_view view(text);
+        CHECK(whole.encode(view, false, {{0, view.size()}}, {}, ids, err));
+        CHECK(whole.encode_proposal(view, proposal) && proposal == ids);
+    }
+    CHECK(!t.encode_proposal("abc", proposal));
+    CHECK(!whole.encode_proposal("", proposal));
+    CHECK(!whole.encode_proposal(std::string(513, 'a'), proposal));
+    CHECK(!whole.encode_proposal(std::string(49, 'x'), proposal));
     CHECK(whole.encode("x<|ctl|>y", true, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{'x', 261, 'y'}));
     std::string bad;

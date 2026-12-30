@@ -20,9 +20,9 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/kernels/dmtp_ops.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <climits>
 #include <cstring>
 #include <fstream>
@@ -220,7 +220,7 @@ uint64_t DmtpDrafter::plan_bytes(const DmtpConfig& c, const ModelGeometry& g, in
     const int64_t cap = c.window + 64, cells = std::max<int64_t>(ctx_cells, cap);
     const uint64_t ring_cells = (uint64_t) std::max<int64_t>(0, sliding) * (uint64_t) cap + (uint64_t) full * (uint64_t) cells;
     const uint64_t rings = (uint64_t) sessions * 2 * ring_cells * KV * 2;
-    const uint64_t taps = (uint64_t) kTapRows * c.targets.size() * N * (4 + 2);
+    const uint64_t taps = (uint64_t) kTapRows * c.targets.size() * N * (2 + 2);
     const uint64_t scratch = kernels::gqa_decode_scratch_floats(cells + 64, c.block, c.n_head) * 4;
     if (wf != DmtpWeights::Bf16) {   // the rounded projections in place of their BF16
         const wg::Format big = wg::Format::Nvfp4, small = wg::Format::Q8;
@@ -280,7 +280,9 @@ void DmtpDrafter::case_write(int64_t pos) {
     f.write((const char*) case_emb_, (size_t) c_.block * (size_t) n_embd_ * 4);
     f.write((const char*) case_h_, (size_t) n_embd_ * 4);
     f.write((const char*) case_pos_.data(), (std::streamsize) case_pos_.size() * 8);
-    f.write((const char*) case_hist_, (size_t) case_n_ * (size_t) tap_ld() * 4);
+    std::vector<float> taps((size_t) case_n_ * (size_t) tap_ld());   // the case file holds fp32
+    for (size_t i = 0; i < taps.size(); ++i) taps[i] = kernels::f32_from_bf16(case_hist_[i]);
+    f.write((const char*) taps.data(), (std::streamsize) (taps.size() * 4));
     const bool ok = (bool) f;
     f.close();
     if (ok)
@@ -306,8 +308,10 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
     const int NT = (int) c_.targets.size(), groups = (int) (N / c_.conv_group), B = c_.block, R = kTapRows;
     big_ = wf == DmtpWeights::Nvfp4 ? wg::Format::Nvfp4 : wg::Format::Bf16;
     small_ = wf == DmtpWeights::Nvfp4 ? wg::Format::Q8 : wg::Format::Bf16;
-    std::vector<uint8_t> host((size_t) section.bytes);
-    if (!read_range_at(section, 0, host.data(), section.bytes, err)) return false;
+    std::vector<uint8_t> local;
+    if (!section.held && !read_range(section, local, err)) return false;
+    const auto& host = section.held ? *section.held : local;
+    if (host.size() != section.bytes) { err = "dmtp: wrong section size"; return false; }
     bool ok = true;
     // BF16: the section's bytes, as they are, to the device; rounded: each tensor on its own
     if (wf == DmtpWeights::Bf16) {
@@ -475,8 +479,8 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
     if (!err.empty()) return false;
     pred_ = pred;
     succ_ = succ;
-    host.clear();
-    host.shrink_to_fit();
+    local.clear();
+    local.shrink_to_fit();
     if (q8d != nullptr) {
         cudaFree(q8d);
         q8d = nullptr;
@@ -492,14 +496,14 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
             r.v = (uint16_t*) dev((size_t) r.cap * KV * 2, ok);
         }
     for (Lane& ln : lane_) {
-        ln.taps = (float*) dev((size_t) R * NT * N * 4, ok);
+        ln.taps = (uint16_t*) dev((size_t) R * NT * N * 2, ok);
         ln.act = dev((size_t) R * NT * N * 2, ok);
         ln.ctx = (float*) dev((size_t) R * N * 4, ok);
         ln.kb = (float*) dev((size_t) R * KV * 4, ok);
         ln.vb = (float*) dev((size_t) R * KV * 4, ok);
         ln.pos3 = (int32_t*) dev((size_t) R * 3 * 4, ok);
         if (ok && cudaHostAlloc((void**) &ln.h_pos, (size_t) kStages * R * 3 * 4, cudaHostAllocDefault) != cudaSuccess) ok = false;
-        if (ok) cudaMemset(ln.taps, 0, (size_t) R * NT * N * 4);
+        if (ok) cudaMemset(ln.taps, 0, (size_t) R * NT * N * 2);
     }
     act_ = lane_[0].act;
     if (big_ == wg::Format::Nvfp4) act_h_ = dev(wg::act_bytes(c_.ff), ok);

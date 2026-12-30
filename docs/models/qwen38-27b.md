@@ -36,8 +36,10 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
   transform) and the experimental `--kv k8v5` 29 KiB (Q8_0 K and Q5_1 V, both turned by the Hadamard transform;
   [precision](../precision/qwen38-27b.md)). On a 32 GB card one slot holds about 190K positions in fp16 and the
   full 262,144 in int8. `--kv nvfp4` adds one int8 copy of a layer's positions that prompt chunks read (2 KiB per position
-  of `--max-context`); it and `--kv k8v5` run on one card (a second card in either `gpu-mode` is refused with the reason) and
-  not with `--kv-resident`.
+  of `--max-context`). Both `gpu-mode`s accept `--kv nvfp4`: in `split` each card holds its layers' cells, and in `peer` the
+  stage hands a chunk's cells back whole (1,152 B each). `--kv k8v5` is checked on one card only (its rotated blocks are not
+  part of the prompt split's copies), so a second card is refused in either mode with the reason, and neither format runs
+  with `--kv-resident`.
 - On one card or with a peer, the default **elastic KV pool** maps pages as conversations grow. A split allocates each
   slot's KV at startup. The engine sizes the pool after allocating the prompt workspace, keeping `--vram-reserve-mib`
   and a separate 1,024 MiB (1,536 MiB with vision enabled) outside the pool for later allocations. If the pool budget
@@ -119,7 +121,9 @@ warns once.
 | `split` | holds the later layers with their KV cache and recurrent state and runs them in every window and prompt chunk | they do not fit the main card |
 
 Both give the same tokens as one card (greedy, checked at 65,536 context on conversation, struct, prose and a 16,672-token prompt).
-`--kv nvfp4` refuses a second card in either mode, and `--kv-resident` below the context refuses `peer`.
+With `--kv nvfp4` both modes matched one card at 32,768 context on the same four fixtures.
+`--kv-resident` below the context refuses `peer`. A receiving card needs workspace for a full 4,096-row chunk.
+If it runs short, reduce its share with `--gpu-share`.
 
 ## Peer: long prompts on a second card
 
@@ -160,8 +164,8 @@ Three or more cards (up to eight) each hold one band; the residual is handed fro
   fit, layers move onto a card that has room. `gpu-share` and `--diag-gpu-cut` stay as given and are not moved. A part that
   still does not fit is refused with its numbers (lower that card's `gpu-share`, `--max-context` or `--max-running`). Nothing is
   priced: a model that fits one card splits only when you say so.
-- **Checkpoints** do not record which layers each card held. Restoring one after the cut has moved reads each card's GDN state
-  and the drafter rings at the sizes of the old cut, so those bytes are swapped.
+- **A conversation on disk** belongs to the cut that saved it when a drafter is on: under another one its drafter state would lie
+  between other layers' GDN state, so it is not used there and the prompt is read again.
 - **Decode:** each card runs its layers of every window as its own CUDA graph; the residual crosses through page-locked RAM that both
   graphs read and write with kernels, and the main card reads the block drafter's rows of the later layers back. Every product on the
   second card is planned as on the main card, so the output is the main card's alone to the bit, at every window width, with

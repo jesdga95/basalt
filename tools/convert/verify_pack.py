@@ -150,10 +150,49 @@ class _Reader:
             f.close()
 
 
+def _enable_increase_working_set_privilege():
+    """Enable SeIncreaseWorkingSetPrivilege in this process's token. A Windows account is assigned the privilege but
+    the token holds it disabled until the process asks, which is the normal state for an interactive one; a token
+    without the assignment keeps the privilege off, and the caller degrades."""
+    import ctypes
+    from ctypes import wintypes
+
+    TOKEN_QUERY, TOKEN_ADJUST_PRIVILEGES, SE_PRIVILEGE_ENABLED = 0x0008, 0x0020, 0x00000002
+
+    class LUID(ctypes.Structure):
+        _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.DWORD)]
+
+    class TOKEN_PRIVILEGES(ctypes.Structure):
+        _fields_ = [("Count", wintypes.DWORD), ("Luid", LUID), ("Attributes", wintypes.DWORD)]
+
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    adv.OpenProcessToken.restype = wintypes.BOOL
+    adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    adv.LookupPrivilegeValueW.argtypes = [wintypes.LPWSTR, wintypes.LPWSTR, ctypes.POINTER(LUID)]
+    adv.AdjustTokenPrivileges.restype = wintypes.BOOL
+    adv.AdjustTokenPrivileges.argtypes = [wintypes.HANDLE, wintypes.BOOL, ctypes.c_void_p,
+                                          wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+    tok = wintypes.HANDLE()
+    if not adv.OpenProcessToken(k32.GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, ctypes.byref(tok)):
+        return
+    tp = TOKEN_PRIVILEGES()
+    tp.Count = 1
+    tp.Attributes = SE_PRIVILEGE_ENABLED
+    if adv.LookupPrivilegeValueW(None, "SeIncreaseWorkingSetPrivilege", ctypes.byref(tp.Luid)):
+        adv.AdjustTokenPrivileges(tok, False, ctypes.byref(tp), 0, None, 0)
+    k32.CloseHandle(tok)
+
+
 @contextlib.contextmanager
 def _working_set_cap(max_bytes):
     """On Windows, a hard maximum on the process working set (pages over it go to the standby list, which stays
-    available memory); restored on exit. Elsewhere, and when no cap is asked for, nothing."""
+    available memory); restored on exit. The cap is best-effort: when the token refuses it, even after the process
+    asks for SeIncreaseWorkingSetPrivilege, the run warns on stderr and continues under the worker budget alone.
+    Elsewhere, and when no cap is asked for, nothing."""
     if max_bytes is None or sys.platform != "win32":
         yield
         return
@@ -172,13 +211,22 @@ def _working_set_cap(max_bytes):
     MIN_ENABLE, MIN_DISABLE, MAX_ENABLE, MAX_DISABLE = 0x1, 0x2, 0x4, 0x8
     restore = (MIN_ENABLE if flags.value & MIN_ENABLE else MIN_DISABLE) | \
               (MAX_ENABLE if flags.value & MAX_ENABLE else MAX_DISABLE)
-    if not k32.SetProcessWorkingSetSizeEx(h, min(16 << 20, max_bytes // 2), max_bytes, MIN_DISABLE | MAX_ENABLE):
-        raise S.ConvertError(f"could not cap the Windows working set (error {ctypes.get_last_error()})")
+    cap = min(16 << 20, max_bytes // 2), max_bytes, MIN_DISABLE | MAX_ENABLE
+    capped = bool(k32.SetProcessWorkingSetSizeEx(h, *cap))
+    if not capped and ctypes.get_last_error() == 1314:   # ERROR_PRIVILEGE_NOT_HELD: the token holds it until asked
+        _enable_increase_working_set_privilege()
+        capped = bool(k32.SetProcessWorkingSetSizeEx(h, *cap))
+    if not capped:
+        print(f"WARNING: could not cap the Windows working set (error {ctypes.get_last_error()}); the "
+              f"worker budget still bounds the comparison buffers", file=sys.stderr, flush=True)
+        yield
+        return
     try:
         yield
     finally:
         if not k32.SetProcessWorkingSetSizeEx(h, lo.value, hi.value, restore):
-            raise S.ConvertError(f"could not restore the Windows working-set limits (error {ctypes.get_last_error()})")
+            print(f"WARNING: could not restore the Windows working-set limits (error {ctypes.get_last_error()})",
+                  file=sys.stderr, flush=True)
 
 
 def parse_layout(text: bytes):
@@ -205,10 +253,10 @@ def parse_index(text: bytes) -> dict:
     return out
 
 
-def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None) -> bool:
+def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None, hf_dir=None) -> bool:
     """Verify pack sections and tensor bytes in bounded windows without mapping whole files.
     `max_ram` (bytes): budget worker buffers (RAM_PER_WORKER each), lowering worker count to fit; on Windows the
-    process working set also gets that hard maximum."""
+    process working set also gets that hard maximum, best-effort (a refusal warns and the run continues)."""
     if max_ram is not None and max_ram < RAM_PER_WORKER:
         raise S.ConvertError("--max-ram must be at least 64 MiB (64M)")
     m = ModelFile(pack)
@@ -217,7 +265,7 @@ def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None)
         if max_ram is not None:
             raise S.ConvertError("--max-ram is not supported by the BF16-source quantized-pack verifier; omit it to verify this pack")
         import hy4flash_bf16
-        return hy4flash_bf16.verify(pack, first_gguf, workers)
+        return hy4flash_bf16.verify(pack, first_gguf, workers, hf_dir)
     with _working_set_cap(max_ram):
         return _verify(pack, first_gguf, workers, max_ram, m, meta)
 
@@ -525,6 +573,8 @@ def _main(argv=None) -> int:
     ap.add_argument("pack", help="the .basalt file")
     ap.add_argument("--gguf", action="append", metavar="FILE", required=True,
                     help="the source GGUF file(s), in shard order (repeat per shard)")
+    ap.add_argument("--hf-dir", metavar="DIR",
+                    help="the BF16 checkpoint a Hy4 pack took its routed experts or Engram table from, when the GGUF has none")
     ap.add_argument("--workers", type=int, default=16,
                     help="threads that checksum the sections and compare the tensors (default 16; each compares one "
                          "tensor at a time in bounded slices)")
@@ -534,7 +584,7 @@ def _main(argv=None) -> int:
                          "also cap the process working set. Not supported for BF16-source quantized packs")
     a = ap.parse_args(argv)
     try:
-        ok = verify(a.pack, a.gguf, a.workers, a.max_ram)
+        ok = verify(a.pack, a.gguf, a.workers, a.max_ram, a.hf_dir)
     except S.ConvertError as e:                     # a broken source is an error of the command, not a traceback
         print(f"verify_pack: {e}", file=sys.stderr)
         return 1

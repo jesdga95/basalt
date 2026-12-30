@@ -23,6 +23,7 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
 - **One serving loop** runs every request of every model; a model plugs into it and never forks it. See [persistent serving](docs/architecture/serving.md).
 - **The engine does the work, the server serves.** Tokenizing and per-request work run in C++. `serve/` parses, routes and streams, names no model, and never repairs model output; constrained decoding (grammar) handles structure.
 - **Build structure: no slow TU.** A clean Release build must finish in under 10 minutes on 32 threads, and nvcc compiles a translation unit on one core, so the build takes as long as its slowest `.cu`. Keep every `.cu` to about a minute or two alone: a kernel that is instantiated in several variants (like `dm_peer_kernel`) gets one `.cu` per variant, behind a getter that returns its address (no relocatable device code), and shared device code goes in a header with no kernel in it. A `.cu` does not include another `.cu` (`tools/check_cu_includes.sh` fails on a new one; `tools/cu_includes.allow` lists the few that must inline). Time a new or changed `.cu` alone (`nvcc --time`) and report it with the change.
+- **Headers stay lean.** A header is compiled once per file that reaches it, and by nvcc three times per `.cu`. A shared header holds declarations, small hot functions and templates; every other body goes into a `.cpp`, because GCC instantiates the templates of each inline body it parses, used or not. `tools/check_heavy_headers.py` names the standard and CUDA headers that cost more than the code around them, and what to use instead. `src/platform/std_pch.hpp` is a precompiled header for the rest of the standard library: it only makes a build faster, so a file still includes what it uses (CI builds without it).
 
 ## What every change must include
 
@@ -73,9 +74,8 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
   3. Commit the new or changed file.
   4. Open a pull request; the `community` workflow runs the same check.
   5. Once merged, the row appears on the [runs page](https://basaltllm.com/community/).
-- Any Blackwell (sm_120) machine with spare hours helps; bigger setups help most: 96 GB+ VRAM (single large cards or multi-GPU), quad- or octa-channel DDR5.
-- A few hours of remote access to a machine speeds up development.
-- Or sponsor the project through GitHub Sponsors (the repository's Sponsor button): it pays for tokens for agentic development and for time on different hardware to test on.
+- Any Blackwell (sm_120) machine with spare hours helps, also with a few hours of remote access. Bigger setups help most: 96 GB+ VRAM (single large cards or multi-GPU), quad- or octa-channel DDR5.
+- If you like Basalt, you can also leave a tip on [GitHub Sponsors](https://github.com/sponsors/jesdga95), [Ko-fi](https://ko-fi.com/jesdga) or [PayPal](https://paypal.me/jesdga). It helps with tokens and hardware to test on.
 
 ## License
 

@@ -11,7 +11,7 @@
 
 namespace basalt::kernels {
 
-/// Whether these kernels take a model's GDN geometry (32 or 48 value heads; `v_heads` below defaults to 48).
+/// Whether these kernels take a model's GDN geometry (32, 48 or 64 value heads; `v_heads` below defaults to 48).
 bool gdn_prompt_supported(int state, int k_heads, int v_heads, int conv_taps);
 /// gate[t,h] = softplus(ab[t,h] + dt[h]) * ssm_a[h];  beta[t,h] = sigmoid(ab[t, 48 + h])  (ab: [T, 96])
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream, int v_heads = 48);

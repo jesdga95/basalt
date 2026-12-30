@@ -158,7 +158,7 @@ with tempfile.TemporaryDirectory() as d:
 
     # An id made with the literal weights still identifies exactly that ratio. No other file may claim it.
     c = fresh(d)
-    old = put(c, dict(ratios[2], notes="old split", decode_tps=1.0), "qwen3.8-flash-next/ca5ad92819bc.json")
+    old = put(c, dict(ratios[2], notes="old split", decode_tps=301.0), "qwen3.8-flash-next/ca5ad92819bc.json")
     before = read(old)
     report("a file named by unreduced shares still passes", check(c, "--fix")[0] == 0 and read(old) == before)
     other = apply_layout(c, distinct[0])
@@ -300,7 +300,8 @@ with tempfile.TemporaryDirectory() as d:
         code, out = check(c)
         report(f"bad {key}={bad}", code == 1 and key in out, out)
     for model, kv in (("Qwen3.8-Flash-Next", "int8"), ("Qwen3.8-27B", "int8"), ("DeepSeek-V4.1-Flash", "fp8+fp4"),
-                      ("Hy4-flash", "fp16"), ("Hy4-flash", "fp8"), ("Inkling-2-Mini", "fp16"), ("Inkling-2-Mini", "fp8")):
+                      ("Hy4-flash", "fp16"), ("Hy4-flash", "fp8"), ("Inkling-2-Mini", "fp16"), ("Inkling-2-Mini", "fp8"),
+                      ("GLM-5.3-Flash", "f32")):
         r = row()
         r["model"], r["kv"] = model, kv
         report(f"good {model}/{kv}", check(fresh(d, r))[0] == 0)
@@ -311,6 +312,8 @@ with tempfile.TemporaryDirectory() as d:
                               ("accept_conv_pct", -1, False), ("draft_len_conv", 3.2, True), ("draft_len_prose", 0, False),
                               ("draft_len_struct", True, False), ("engine_args", "--kv int8", True), ("engine_args", "", False),
                               ("engine_args", 5, False), ("engine_args", "x" * 301, False), ("engine_args", "a\nb", False),
+                              ("ple_io", "direct", True), ("ple_io", "ram", True), ("ple_io", "ssd", False),
+                              ("ple_io", "", False), ("ple_io", 1, False),
                               ("decode_other_tps", 1.5, False)):
         r = row()
         r[key] = value
