@@ -442,17 +442,24 @@ class Manager:
                     continue
                 done += self._fetch_part(model_id, repo, name, target, size, done, total, len(parts) == 1)
                 promote.append(name)
-            self._check_stop(model_id)
-            ordered = [name for name in promote if name != parts[0][0]]
-            if parts[0][0] in promote:
-                ordered.append(parts[0][0])       # the first part lands last, so a crash mid-promotion never leaves
-            for name in ordered:                  # the catalog a first part whose rest is still a .part
-                part = (folder / name).with_name(name + ".part")
-                if not part.exists():
-                    continue                      # renamed before an interrupted run stopped here
-                os.replace(part, folder / name)
-                _drop_meta(part)
-            self._update(model_id, state="done", done=done, total=total or done, speed=0, validator=None)
+            # the stop check, the promotion and the done state hold the lock: a cancel or pause that arrives
+            # during the promotion is either seen here (honoured) or rejected once the pack is done, never dropped
+            with self.lock:
+                rec = self.records.get(model_id)
+                if rec is None or rec.get("cancel"):
+                    raise _Cancelled()
+                if rec.get("paused"):
+                    raise _Paused()
+                ordered = [name for name in promote if name != parts[0][0]]
+                if parts[0][0] in promote:
+                    ordered.append(parts[0][0])       # the first part lands last, so a crash mid-promotion never leaves
+                for name in ordered:                  # the catalog a first part whose rest is still a .part
+                    part = (folder / name).with_name(name + ".part")
+                    if not part.exists():
+                        continue                      # renamed before an interrupted run stopped here
+                    os.replace(part, folder / name)
+                    _drop_meta(part)
+                rec.update(state="done", done=done, total=total or done, speed=0, validator=None)
         except _Paused:
             self._update(model_id, state="paused", speed=0)
         except _Cancelled:

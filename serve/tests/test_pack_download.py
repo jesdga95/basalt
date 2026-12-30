@@ -332,6 +332,36 @@ class FakeOrigin(unittest.TestCase):
             self.assertEqual(rec["state"], "done", rec)
             self.assertEqual(order, ["Parts-Model-02.basalt", "Parts-Model-01.basalt"])
 
+    def test_a_cancel_during_the_promotion_is_not_dropped(self):
+        from unittest import mock
+        mgr, out = Manager(), {}
+        with tempfile.TemporaryDirectory() as tmp:
+            entered, release = threading.Event(), threading.Event()
+            real = os.replace
+
+            def slow(src, dst, *args):
+                if str(dst).endswith("Parts-Model-02.basalt"):
+                    entered.set()
+                    release.wait(10)
+                return real(src, dst, *args)
+
+            def do_cancel():
+                out["cancelled"] = mgr.cancel("Parts-Model")
+
+            with mock.patch("os.replace", slow):
+                mgr.start("Parts-Model", "z/Parts-Basalt", tmp)
+                self.assertTrue(entered.wait(10), "the promotion started")
+                worker = threading.Thread(target=do_cancel)
+                worker.start()
+                threading.Event().wait(0.2)       # let the cancel reach the record
+                release.set()
+                worker.join(10)
+            rec = wait_state(mgr, "Parts-Model", ("done", "cancelled", "failed"))
+            if out.get("cancelled"):
+                self.assertEqual(rec["state"], "cancelled", "a cancel accepted during the promotion is honoured")
+            else:
+                self.assertEqual(rec["state"], "done", "a refused cancel leaves the finished pack")
+
     def test_an_interrupted_promotion_resumes_into_a_whole_pack(self):
         # a run stopped after renaming -02 and before -01: the next run promotes only what is still a .part and
         # finishes without a failed-retry loop
