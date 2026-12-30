@@ -9,6 +9,7 @@
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -139,15 +140,18 @@ uint64_t xing41_forward_footprint_bytes(const Geometry& g, const Pack& pack) {
     }
     if (kqmax > 0) bytes += kernels::native_q8_1_bytes(kqmax, kMmvqCols) + kQ8Slack;
 
-    bool any_moe = false;
+    bool any_moe = false, any_stq = false;
     for (const ExpertLayer& e : pack.experts) {
         if (e.blob_bytes != 0) any_moe = true;
+        if (is_stq_layer(e)) any_stq = true;
     }
     if (any_moe) {
+        const size_t nat_scr = kernels::native_expert_scratch_bytes(kMaxSumRows, g.n_ff_exp);
+        const size_t stq_scr = any_stq ? kernels::exl3_expert_scratch_bytes(kMaxSumRows, g.n_embd, g.n_ff_exp) : 0;
         bytes += kernels::native_q8_1_bytes(g.n_embd, kExpertRows);
-        bytes += kernels::native_expert_scratch_bytes(kMaxSumRows, g.n_ff_exp);
+        bytes += std::max(nat_scr, stq_scr);
         bytes += (uint64_t) kMaxSumRows * (uint64_t) g.n_embd * sizeof(float);
-        bytes += 2 * sizeof(ExpertPlan);
+        bytes += 2 * std::max<size_t>(sizeof(ExpertPlan), (size_t) (9 * kMaxSumRows + 4) * 4u);
     }
     return bytes;
 }
@@ -272,22 +276,24 @@ XingForward::XingForward(XingSession& session, int card, std::string& err)
 
     if (model_.tier(card_)) {
         const size_t xq_b = kernels::native_q8_1_bytes(E, kExpertRows);
-        const size_t scr_b = kernels::native_expert_scratch_bytes(kMaxSumRows, geo_.n_ff_exp);
+        const size_t scr_b = std::max(kernels::native_expert_scratch_bytes(kMaxSumRows, geo_.n_ff_exp),
+                                      model_.has_stq_layers() ? kernels::exl3_expert_scratch_bytes(kMaxSumRows, E, geo_.n_ff_exp) : 0);
         const size_t rows_b = (size_t) kMaxSumRows * (size_t) E * sizeof(float);
+        const size_t plan_b = std::max<size_t>(sizeof(ExpertPlan), (size_t) (9 * kMaxSumRows + 4) * 4u);
         if (!ck(cudaMalloc(&x_q8_, xq_b), "expert q8_1", err) ||
             !ck(cudaMalloc(&ex_scr_, scr_b), "expert scratch", err) ||
             !ck(cudaMalloc(reinterpret_cast<void**>(&ex_rows_), rows_b), "expert rows", err) ||
-            !ck(cudaMalloc(&plan_dev_[0], sizeof(ExpertPlan)), "expert plan 0", err) ||
-            !ck(cudaMalloc(&plan_dev_[1], sizeof(ExpertPlan)), "expert plan 1", err))
+            !ck(cudaMalloc(&plan_dev_[0], plan_b), "expert plan 0", err) ||
+            !ck(cudaMalloc(&plan_dev_[1], plan_b), "expert plan 1", err))
             return;
-        held_bytes_ += xq_b + scr_b + rows_b + 2 * sizeof(ExpertPlan);
+        held_bytes_ += xq_b + scr_b + rows_b + 2 * plan_b;
         if (!ck(cudaHostAlloc(&h_join_, 64, cudaHostAllocMapped | cudaHostAllocPortable), "join word", err) ||
             !ck(cudaHostGetDevicePointer(&d_join_, h_join_, 0), "join word map", err))
             return;
         std::memset(h_join_, 0, 64);
         if (prompt_moe_usable(model_.pack(), l_begin_, l_end_)) {
             auto pm = std::make_unique<PromptMoe>(model_, card_, session_.stream(card_));
-            if (!pm->init(kMaxPrefillChunk, err)) return;
+            if (!pm->init(kMaxPrefillChunk, cublas_, err)) return;
             prompt_moe_ = std::move(pm);
         }
     }
@@ -310,7 +316,6 @@ XingForward::~XingForward() {
     if (row_logits_) cudaFree(row_logits_);
     prompt_moe_.reset();
     free_scratch();
-    invalidate_graphs();
     if (dec_scratch_base_) {
         cudaFree(dec_scratch_base_);
         dec_scratch_base_ = nullptr;

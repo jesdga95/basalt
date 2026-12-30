@@ -136,6 +136,9 @@ private:
 
     bool attention(int layer, const float* normed, int T, int64_t pos0, std::string& err);
     bool mlp(int layer, const float* normed, int T, std::string& err);
+    void run_stq_gpu_group(const ExpertLayer& el, const int32_t* uniq, const core::ExpertTier::Lookup& lk,
+                           const core::ExpertTier::Use* use, int nu, bool only_fetched, const float* x_fp32,
+                           void* dev_plan, void* ex_scr, float* ex_rows, cudaStream_t st);
     bool shared_experts(int layer, const float* normed, int T, float* out, std::string& err,
                         const void* q8_override = nullptr);
     bool swiglu_down(const DevTensor* w_d, int T, int ff_dim, float* out, std::string& err);

@@ -153,7 +153,9 @@ int XingSession::window_cap_card(int card, int want_tokens) {
     const uint64_t own = own_all > held ? own_all - held : 0;
     const uint64_t scratch = forward_[card] ? forward_[card]->scratch_bytes() : 0;
 
-    const bool peer_share = model_.tier(card) && model_.tier(card)->peer_share() != nullptr;
+    const bool peer_share =
+        model_.tier(card) && (model_.tier(card)->peer_share() != nullptr ||
+                              (model_.has_stq_layers() && !model_.tier(card)->peers().empty()));
     auto fit_cap = [&](uint64_t avail) -> int {
         if (xing41_window_bytes(pack, context_, goal, peer_share) <= avail) return goal;
         for (int want = kMaxPrefillChunk; want >= 1; want = (want == 1 ? 0 : std::max(1, want / 2))) {

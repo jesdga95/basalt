@@ -102,21 +102,26 @@ bool req_unsigneds(const Json& obj, const std::string& key, std::vector<uint64_t
     return true;
 }
 
-bool supported_expert_type(int t) noexcept {
-    switch (t) {
-        case GGML_TYPE_NVFP4:
-        case GGML_TYPE_MXFP4:
-        case GGML_TYPE_Q8_0:
-        case GGML_TYPE_Q4_K:
-        case GGML_TYPE_Q5_K:
-        case GGML_TYPE_Q6_K:
-        case GGML_TYPE_IQ4_NL:
-        case GGML_TYPE_IQ4_XS:
-        case GGML_TYPE_MXFP8:
-            return true;
-        default:
-            return false;
-    }
+bool supported_expert_pair(int gu, int dn) noexcept {
+    if (kernels::cpu::exl3_supported(gu) && kernels::cpu::exl3_supported(dn)) return true;
+    if (kernels::cpu::stq_pair_supported(gu) && kernels::cpu::stq_pair_supported(dn)) return true;
+    auto is_native = [](int t) noexcept {
+        switch (t) {
+            case GGML_TYPE_NVFP4:
+            case GGML_TYPE_MXFP4:
+            case GGML_TYPE_Q8_0:
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q5_K:
+            case GGML_TYPE_Q6_K:
+            case GGML_TYPE_IQ4_NL:
+            case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_MXFP8:
+                return true;
+            default:
+                return false;
+        }
+    };
+    return is_native(gu) && is_native(dn);
 }
 
 }  // namespace
@@ -124,6 +129,11 @@ bool supported_expert_type(int t) noexcept {
 bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t section_bytes,
                           std::vector<ExpertLayer>& out, std::string& err) {
     out.assign((size_t) g.n_layers, ExpertLayer{});
+    struct ELine {
+        int layer = 0, expert = 0, gu = 0, dn = 0;
+        uint64_t blob = 0;
+    };
+    std::vector<ELine> elines;
     std::istringstream iss(text);
     std::string line;
     int version = 0;
@@ -136,6 +146,31 @@ bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t s
         }
         if (line.empty() || line[0] == '#') continue;
         std::istringstream ls(line);
+        if (line[0] == 'e' && line.size() > 1 && line[1] == ' ') {
+            if (version < 8) {
+                err = "experts.layout: per-expert line requires # experts v8";
+                return false;
+            }
+            char tag = 0;
+            long long layer = -1, ex = -1, gu = 0, dn = 0, up = -1;
+            unsigned long long blob = 0;
+            if (!(ls >> tag >> layer >> ex >> gu >> dn >> up >> blob) || layer < g.n_dense || layer >= g.n_layers ||
+                ex < 0 || ex >= g.n_expert || blob == 0) {
+                err = "experts.layout: bad v8 expert line '" + line + "'";
+                return false;
+            }
+            if (up != gu) {
+                err = "experts.layout: layer " + std::to_string(layer) + " expert " + std::to_string(ex) +
+                      " gate and up differ in type";
+                return false;
+            }
+            if (!supported_expert_pair((int) gu, (int) dn)) {
+                err = "experts.layout: unsupported v8 expert types " + std::to_string(gu) + "/" + std::to_string(dn);
+                return false;
+            }
+            elines.push_back({(int) layer, (int) ex, (int) gu, (int) dn, (uint64_t) blob});
+            continue;
+        }
         long long layer = -1, gu = 0, dn = 0, up = -1;
         unsigned long long off = 0, blob = 0;
         if (!(ls >> layer >> gu >> dn >> off >> blob) || (version >= 7 && !(ls >> up))) {
@@ -151,7 +186,7 @@ bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t s
             err = "experts.layout: layer " + std::to_string(layer) + " gate and up differ in type";
             return false;
         }
-        if (!supported_expert_type((int) gu) || !supported_expert_type((int) dn)) {
+        if (!supported_expert_pair((int) gu, (int) dn)) {
             err = "experts.layout: layer " + std::to_string(layer) + " unsupported expert types " +
                   std::string(ggml_type_name((uint32_t) gu)) + "/" + ggml_type_name((uint32_t) dn);
             return false;
@@ -164,18 +199,80 @@ bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t s
             err = "experts.layout: duplicate layer " + std::to_string(layer);
             return false;
         }
-        const uint64_t layer_bytes = (uint64_t) blob * (uint64_t) g.n_expert;
-        if ((uint64_t) off > section_bytes || layer_bytes > section_bytes - (uint64_t) off) {
-            err = "experts.layout: layer " + std::to_string(layer) + " exceeds experts section size";
-            return false;
-        }
-        out[(size_t) layer] = {true, (int) gu, (int) dn, (uint64_t) off, (uint64_t) blob};
+        out[(size_t) layer] = {true, (int) gu, (int) dn, (uint64_t) off, (uint64_t) blob, {}, {}, {}, {}};
         ++seen;
     }
     const int expected = g.n_layers - g.n_dense;
     if (seen != expected) {
         err = "experts.layout: expected " + std::to_string(expected) + " MoE layers, found " + std::to_string(seen);
         return false;
+    }
+    for (int l = g.n_dense; l < g.n_layers; ++l) {
+        ExpertLayer& el = out[(size_t) l];
+        bool has_e = false;
+        for (const ELine& x : elines) {
+            if (x.layer == l) {
+                has_e = true;
+                break;
+            }
+        }
+        if (!has_e) {
+            if (g.n_expert <= 0 || el.offset > section_bytes ||
+                el.blob_bytes > (section_bytes - el.offset) / (uint64_t) g.n_expert) {
+                err = "experts.layout: layer " + std::to_string(l) + " exceeds experts section size";
+                return false;
+            }
+            continue;
+        }
+        el.expert_gu_type.assign((size_t) g.n_expert, 0);
+        el.expert_d_type.assign((size_t) g.n_expert, 0);
+        el.expert_off.assign((size_t) g.n_expert, 0);
+        el.expert_bytes.assign((size_t) g.n_expert, 0);
+        std::vector<uint8_t> seen_e((size_t) g.n_expert, 0);
+        uint64_t max_seen = 0;
+        const bool layer_stq = is_stq_type(el.gu_type);
+        const bool layer_pair1 = kernels::cpu::stq_pair_supported(el.gu_type);
+        for (const ELine& x : elines) {
+            if (x.layer != l) continue;
+            if (seen_e[(size_t) x.expert]) {
+                err = "experts.layout: duplicate expert " + std::to_string(x.expert) + " in layer " + std::to_string(l);
+                return false;
+            }
+            if (is_stq_type(x.gu) != layer_stq ||
+                (layer_stq && kernels::cpu::stq_pair_supported(x.gu) != layer_pair1)) {
+                err = "experts.layout: mixed expert formats in layer " + std::to_string(l);
+                return false;
+            }
+            if (x.blob > el.blob_bytes) {
+                err = "experts.layout: layer " + std::to_string(l) + " expert " + std::to_string(x.expert) +
+                      " exceeds layer slot bytes";
+                return false;
+            }
+            seen_e[(size_t) x.expert] = 1;
+            el.expert_gu_type[(size_t) x.expert] = x.gu;
+            el.expert_d_type[(size_t) x.expert] = x.dn;
+            el.expert_bytes[(size_t) x.expert] = x.blob;
+            if (x.blob > max_seen) max_seen = x.blob;
+        }
+        for (int e = 0; e < g.n_expert; ++e) {
+            if (!seen_e[(size_t) e]) {
+                err = "experts.layout: layer " + std::to_string(l) + " missing expert " + std::to_string(e);
+                return false;
+            }
+        }
+        if (max_seen != el.blob_bytes) {
+            err = "experts.layout: layer " + std::to_string(l) + " slot bytes do not match widest expert";
+            return false;
+        }
+        uint64_t sum = 0;
+        for (int e = 0; e < g.n_expert; ++e) {
+            el.expert_off[(size_t) e] = sum;
+            if (el.offset > section_bytes || el.expert_bytes[(size_t) e] > section_bytes - el.offset - sum) {
+                err = "experts.layout: layer " + std::to_string(l) + " runs past the end of experts";
+                return false;
+            }
+            sum += el.expert_bytes[(size_t) e];
+        }
     }
     return true;
 }
@@ -345,12 +442,53 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             !req_u64(*me, "blob_bytes", blob_b, path + " meta.mtp.experts", err)) {
             return false;
         }
-        const uint64_t total_exp_bytes = (uint64_t) n_exp * blob_b;
+        if (!supported_expert_pair(gu_t, d_t)) {
+            err = path + ": meta.mtp.experts unsupported expert types " + std::to_string(gu_t) + "/" +
+                  std::to_string(d_t);
+            return false;
+        }
+        ExpertLayer mel{true, gu_t, d_t, 0, blob_b, {}, {}, {}, {}};
+        uint64_t total_exp_bytes = 0;
+        if (me->get("expert_bytes") != nullptr) {
+            if (!req_ints(*me, "expert_gu_type", mel.expert_gu_type, path + " meta.mtp.experts", err) ||
+                !req_ints(*me, "expert_d_type", mel.expert_d_type, path + " meta.mtp.experts", err) ||
+                !req_unsigneds(*me, "expert_bytes", mel.expert_bytes, path + " meta.mtp.experts", err)) {
+                return false;
+            }
+            if ((int) mel.expert_gu_type.size() != n_exp || (int) mel.expert_d_type.size() != n_exp ||
+                (int) mel.expert_bytes.size() != n_exp) {
+                err = path + ": meta.mtp.experts v8 per-expert arrays length mismatch";
+                return false;
+            }
+            mel.expert_off.assign((size_t) n_exp, 0);
+            uint64_t max_b = 0;
+            const bool layer_stq = is_stq_type(gu_t);
+            const bool layer_pair1 = kernels::cpu::stq_pair_supported(gu_t);
+            for (int e = 0; e < n_exp; ++e) {
+                const int egu = mel.expert_gu_type[(size_t) e];
+                const int edn = mel.expert_d_type[(size_t) e];
+                const uint64_t eb = mel.expert_bytes[(size_t) e];
+                if (!supported_expert_pair(egu, edn) || is_stq_type(egu) != layer_stq ||
+                    (layer_stq && kernels::cpu::stq_pair_supported(egu) != layer_pair1) || eb == 0 || eb > blob_b) {
+                    err = path + ": meta.mtp.experts invalid v8 expert " + std::to_string(e);
+                    return false;
+                }
+                mel.expert_off[(size_t) e] = total_exp_bytes;
+                total_exp_bytes += eb;
+                if (eb > max_b) max_b = eb;
+            }
+            if (max_b != blob_b) {
+                err = path + ": meta.mtp.experts blob_bytes does not match widest v8 expert";
+                return false;
+            }
+        } else {
+            total_exp_bytes = (uint64_t) n_exp * blob_b;
+        }
         if (n_exp != g.n_expert || blob_b == 0 || exp_off > ms->bytes || total_exp_bytes > ms->bytes - exp_off) {
             err = path + ": meta.mtp.experts out of bounds or mismatched n_expert";
             return false;
         }
-        p.mtp.experts = {true, gu_t, d_t, 0, blob_b};
+        p.mtp.experts = std::move(mel);
         p.mtp.experts_range = core::FileRange(path, ms->offset + exp_off, total_exp_bytes);
         p.mtp.present = true;
     }

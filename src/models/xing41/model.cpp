@@ -8,6 +8,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "basalt/platform/file.hpp"
@@ -18,6 +19,7 @@
 #include "models/xing41/meta.hpp"
 #include "models/xing41/prompt_moe.hpp"
 #include "models/xing41/session.hpp"
+#include "models/xing41/stq_peer_prefill.hpp"
 
 #include <cuda_runtime.h>
 
@@ -175,15 +177,15 @@ model::SplitSpec XingModel::split_spec(const model::GpuCards& c) const {
     double wsum = 0.0;
     for (int l = 0; l < g.n_layers; ++l) {
         base_total += s.layer[(size_t) l];
-        if (has_experts(l)) wsum += (double) pack_.experts[(size_t) l].blob_bytes;
+        if (has_experts(l)) wsum += (double) pack_.experts[(size_t) l].total_bytes(g.n_expert);
     }
     if (c.diag_cut <= 0 && c.cards.size() == 2 && c.cards[0].device != c.cards[1].device &&
         wsum > 0.0 && room_total > base_total) {
         const double expert_budget = (double) ((room_total - base_total) * 3 / 4);
         for (int l = 0; l < g.n_layers; ++l) {
             if (!has_experts(l)) continue;
-            const uint64_t full_e = pack_.experts[(size_t) l].blob_bytes * (uint64_t) g.n_expert;
-            const uint64_t want_e = (uint64_t) (expert_budget * ((double) pack_.experts[(size_t) l].blob_bytes / wsum));
+            const uint64_t full_e = pack_.experts[(size_t) l].total_bytes(g.n_expert);
+            const uint64_t want_e = (uint64_t) (expert_budget * ((double) full_e / wsum));
             s.layer[(size_t) l] += std::min(want_e, full_e);
         }
     }
@@ -334,39 +336,61 @@ bool XingModel::check_expert_layouts(std::string& err) {
               std::to_string(kMaxExpertsPerToken) + ")";
         return false;
     }
-    elayouts_.assign((size_t) g.n_layers, {});
-    for (int l = 0; l < g.n_layers; ++l) {
-        if (!has_experts(l)) continue;
-        const ExpertLayer& e = pack_.experts[(size_t) l];
+    auto check_one_layer = [&](const ExpertLayer& e, const std::string& label, kernels::NativeExpertLayout& out_lay,
+                               bool& is_stq) -> bool {
+        is_stq = basalt::models::xing41::is_stq_layer(e);
+        if (is_stq) {
+            const int check_n = e.has_per_expert() ? g.n_expert : 1;
+            for (int i = 0; i < check_n; ++i) {
+                const int gu = e.gu_type_of(i);
+                const int dn = e.d_type_of(i);
+                if (!kernels::exl3_expert_supported(gu, dn, g.n_embd, g.n_ff_exp)) {
+                    err = "xing41: " + label + " expert " + std::to_string(i) + " STQ/EXL3 types " +
+                          std::to_string(gu) + "/" + std::to_string(dn) + " not supported for (" +
+                          std::to_string(g.n_embd) + " x " + std::to_string(g.n_ff_exp) + ")";
+                    return false;
+                }
+                const kernels::NativeExpertLayout Lb = kernels::exl3_expert_layout(gu, dn, g.n_embd, g.n_ff_exp);
+                if (Lb.bytes != e.blob_size(i)) {
+                    err = "xing41: " + label + " expert " + std::to_string(i) + " blob is " +
+                          std::to_string(e.blob_size(i)) + " bytes; expected " + std::to_string(Lb.bytes);
+                    return false;
+                }
+            }
+            out_lay = kernels::exl3_expert_layout(e.gu_type, e.d_type, g.n_embd, g.n_ff_exp);
+            return true;
+        }
         const std::string types = std::string(ggml_type_name((uint32_t) e.gu_type)) + " gate/up, " +
                                   ggml_type_name((uint32_t) e.d_type) + " down";
         if (!kernels::native_expert_supported(e.gu_type, e.d_type, g.n_embd, g.n_ff_exp)) {
-            err = "xing41: layer " + std::to_string(l) + "'s experts (" + types + ", " + std::to_string(g.n_embd) +
-                  " x " + std::to_string(g.n_ff_exp) + ") have no native grouped kernel";
+            err = "xing41: " + label + " (" + types + ", " + std::to_string(g.n_embd) + " x " +
+                  std::to_string(g.n_ff_exp) + ") has no native grouped kernel";
             return false;
         }
         const kernels::NativeExpertLayout L =
             kernels::native_expert_layout(e.gu_type, e.d_type, g.n_embd, g.n_ff_exp, 0.0f);
         if (L.bytes != e.blob_bytes) {
-            err = "xing41: layer " + std::to_string(l) + "'s expert blob is " + std::to_string(e.blob_bytes) +
-                  " bytes; expected " + std::to_string(L.bytes) + " for " + types;
+            err = "xing41: " + label + " blob is " + std::to_string(e.blob_bytes) + " bytes; expected " +
+                  std::to_string(L.bytes) + " for " + types;
             return false;
         }
-        elayouts_[(size_t) l] = L;
+        out_lay = L;
+        return true;
+    };
+
+    has_stq_layers_ = false;
+    mtp_is_stq_ = false;
+    elayouts_.assign((size_t) g.n_layers, {});
+    for (int l = 0; l < g.n_layers; ++l) {
+        if (!has_experts(l)) continue;
+        bool stq_l = false;
+        if (!check_one_layer(pack_.experts[(size_t) l], "layer " + std::to_string(l), elayouts_[(size_t) l], stq_l)) {
+            return false;
+        }
+        has_stq_layers_ = has_stq_layers_ || stq_l;
     }
     if (pack_.mtp.present) {
-        const ExpertLayer& e = pack_.mtp.experts;
-        if (!kernels::native_expert_supported(e.gu_type, e.d_type, g.n_embd, g.n_ff_exp)) {
-            err = "xing41: MTP experts have no native grouped kernel";
-            return false;
-        }
-        const kernels::NativeExpertLayout L =
-            kernels::native_expert_layout(e.gu_type, e.d_type, g.n_embd, g.n_ff_exp, 0.0f);
-        if (L.bytes != e.blob_bytes) {
-            err = "xing41: MTP expert blob bytes mismatch";
-            return false;
-        }
-        mtp_elayout_ = L;
+        if (!check_one_layer(pack_.mtp.experts, "MTP layer", mtp_elayout_, mtp_is_stq_)) return false;
     }
     return true;
 }
@@ -382,10 +406,32 @@ core::ExpertTierSpec XingModel::tier_spec(int card) const {
     s.top_k = g.n_used;
     s.n_embd = g.n_embd;
     s.n_ff = g.n_ff_exp;
+    bool card_has_mmq = false;
+    bool card_has_stq = false;
+    uint64_t max_stq_blob = 0;
     for (int l = l_lo; l < l_hi; ++l) {
         if (!has_experts(l)) continue;
         const ExpertLayer& e = pack_.experts[(size_t) l];
-        s.layers.push_back({e.gu_type, e.d_type, e.offset, e.blob_bytes, 0.0f});
+        core::ExpertTierSpec::Layer lay;
+        lay.gu_type = e.gu_type;
+        lay.d_type = e.d_type;
+        lay.offset = e.offset;
+        lay.blob_bytes = e.blob_bytes;
+        lay.clamp = 0.0f;
+        if (e.has_per_expert()) {
+            lay.expert_gu_type = e.expert_gu_type;
+            lay.expert_up_type = e.expert_gu_type;
+            lay.expert_d_type = e.expert_d_type;
+            lay.expert_offset = e.expert_off;
+            lay.expert_bytes = e.expert_bytes;
+        }
+        if (basalt::models::xing41::is_stq_layer(e)) {
+            card_has_stq = true;
+            max_stq_blob = std::max(max_stq_blob, e.blob_bytes);
+        } else {
+            card_has_mmq = true;
+        }
+        s.layers.push_back(std::move(lay));
     }
     s.n_layers = (int) s.layers.size();
     s.path = path_;
@@ -452,8 +498,19 @@ core::ExpertTierSpec XingModel::tier_spec(int card) const {
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
     if (!split() && prompt_moe_usable(pack_)) {
-        s.share_stride = prompt_stage_stride(pack_);
-        s.share_max_tokens = kMaxPrefillChunk;
+        if (card_has_mmq) {
+            s.share_stride = prompt_stage_stride(pack_);
+            s.share_max_tokens = kMaxPrefillChunk;
+        }
+        if (card_has_stq && req_.gpus.cards.size() > 1) {
+            StqPeerPrefill::Dims sp;
+            sp.n_embd = g.n_embd;
+            sp.n_ff = g.n_ff_exp;
+            sp.max_tokens = kMaxPrefillChunk;
+            sp.max_rows = (int64_t) kMaxPrefillChunk * g.n_used;
+            sp.max_blob_bytes = max_stq_blob;
+            s.peer_prefill_reserve_bytes = StqPeerPrefill::min_reserve_bytes(sp);
+        }
     }
     return s;
 }
@@ -546,7 +603,20 @@ bool XingModel::ensure_tiers(core::LoadPlan& reads, std::string& err) {
         ds.n_embd = g.n_embd;
         ds.n_ff = g.n_ff_exp;
         const ExpertLayer& me = pack_.mtp.experts;
-        ds.layers.push_back({me.gu_type, me.d_type, 0, me.blob_bytes, 0.0f});
+        core::ExpertTierSpec::Layer mlay;
+        mlay.gu_type = me.gu_type;
+        mlay.d_type = me.d_type;
+        mlay.offset = 0;
+        mlay.blob_bytes = me.blob_bytes;
+        mlay.clamp = 0.0f;
+        if (me.has_per_expert()) {
+            mlay.expert_gu_type = me.expert_gu_type;
+            mlay.expert_up_type = me.expert_gu_type;
+            mlay.expert_d_type = me.expert_d_type;
+            mlay.expert_offset = me.expert_off;
+            mlay.expert_bytes = me.expert_bytes;
+        }
+        ds.layers.push_back(std::move(mlay));
         ds.n_layers = 1;
         ds.path = path_;
         ds.fd = read_fd_;

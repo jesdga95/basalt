@@ -16,6 +16,7 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
@@ -67,7 +68,8 @@ bool XingForward::init_mtp(std::string& err) {
     const size_t log_b = (size_t) geo_.n_vocab * sizeof(float);
     const size_t pos_b = (size_t) kMtpStripe * sizeof(int32_t);
     const size_t xq_b = kernels::native_q8_1_bytes(E, 1);
-    const size_t scr_b = kernels::native_expert_scratch_bytes(kMaxExpertsPerToken, geo_.n_ff_exp);
+    const size_t scr_b = std::max(kernels::native_expert_scratch_bytes(kMaxExpertsPerToken, geo_.n_ff_exp),
+                                  model_.mtp_is_stq() ? kernels::exl3_expert_scratch_bytes(kMaxExpertsPerToken, E, geo_.n_ff_exp) : 0);
     const size_t exr_b = (size_t) kMaxExpertsPerToken * (size_t) E * sizeof(float);
 
     if (!ck(cudaMalloc(reinterpret_cast<void**>(&mtp_prev_h_), prev_b), "mtp_prev_h", err) ||
@@ -378,10 +380,15 @@ bool XingForward::mtp_step_one(int32_t tok, int64_t cache_pos, int32_t& out_id, 
     held.start[ngh] = neh;
     held.ng[0] = ngh;
     if (ngh) {
-        put_words(&held, plan_dev_[0], kPlanWords, st);
-        const auto* dp = static_cast<const ExpertPlan*>(plan_dev_[0]);
-        kernels::native_expert_grouped(model_.mtp_expert_layout(), dp->ptr, dp->start, dp->ng, dp->dst, dp->tok, ngh,
-                                       neh, mtp_x_q8_, mtp_ex_scr_, mtp_ex_rows_, st);
+        if (model_.mtp_is_stq()) {
+            run_stq_gpu_group(model_.pack().mtp.experts, uniq, lk, use, K, /*only_fetched=*/false, s_.normed,
+                              plan_dev_[0], mtp_ex_scr_, mtp_ex_rows_, st);
+        } else {
+            put_words(&held, plan_dev_[0], kPlanWords, st);
+            const auto* dp = static_cast<const ExpertPlan*>(plan_dev_[0]);
+            kernels::native_expert_grouped(model_.mtp_expert_layout(), dp->ptr, dp->start, dp->ng, dp->dst, dp->tok,
+                                           ngh, neh, mtp_x_q8_, mtp_ex_scr_, mtp_ex_rows_, st);
+        }
     }
 
     // Overlap Layer-45 shared expert with CPU routed experts.

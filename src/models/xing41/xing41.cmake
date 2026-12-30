@@ -17,6 +17,8 @@ add_library(model_xing41 STATIC
     src/models/xing41/cache.cpp
     src/models/xing41/model.cpp
     src/models/xing41/prompt_moe.cpp
+    src/models/xing41/prompt_moe_stq.cpp
+    src/models/xing41/stq_peer_prefill.cpp
     src/models/xing41/forward.cpp
     src/models/xing41/forward_attn.cpp
     src/models/xing41/forward_mlp.cpp

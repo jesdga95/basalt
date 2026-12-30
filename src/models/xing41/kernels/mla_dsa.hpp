@@ -99,6 +99,22 @@ void weighted_sum_map(const float* rows, const int32_t* map, const float* w, int
 /// Copies n_words (<= kPlanWords) from host src to device dst in stream order via kernel parameters.
 void put_words(const void* src, void* dst, int n_words, void* stream);
 
+/// Copies arbitrary n_words from host src to device dst in stream order via chunked put_words launches.
+inline void put_words_chunked(const void* src, void* dst, int n_words, void* stream) {
+    const auto* s = static_cast<const uint32_t*>(src);
+    auto* d = static_cast<uint32_t*>(dst);
+    for (int off = 0; off < n_words; off += kPlanWords) {
+        const int chunk = (n_words - off) < kPlanWords ? (n_words - off) : kPlanWords;
+        put_words(s + off, d + off, chunk, stream);
+    }
+}
+
+/// Gathers FP16 rows: dst[r, 0..dim) = src[tok[r], 0..dim) for r in 0..rows-1.
+void gather_f16(const uint16_t* src, const int32_t* tok, uint16_t* dst, int rows, int dim, void* stream);
+
+/// Interleaved SwiGLU to FP16: out[r, j] = fp16(silu(gu[r, 2*j]) * gu[r, 2*j + 1]) for EXL3/STQ prompt prefill.
+void swiglu_interleaved_f16(const float* gu_interleaved, uint16_t* out, int rows, int ff, void* stream);
+
 /// Unpacks kv_b_proj (F32=0, BF16=30, or Q8_0=8) of shape [n_heads * (qk_nope + v_dim), kv_lora] into
 /// contiguous FP32 W_UK [n_heads, qk_nope, kv_lora] and W_UV [n_heads, v_dim, kv_lora].
 void mla_unpack_kv_b_f32(const void* kv_b, int ggml_type, int n_heads, int qk_nope, int v_dim, int kv_lora,

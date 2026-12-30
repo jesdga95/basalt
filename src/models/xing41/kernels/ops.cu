@@ -591,4 +591,41 @@ void argmax_softmax_top1(const float* logits, int n_vocab, int32_t* out_id, floa
     k_argmax_softmax_top1<<<1, 256, 0, (cudaStream_t) stream>>>(logits, n_vocab, out_id, out_conf);
 }
 
+namespace {
+
+__global__ void k_gather_f16(const uint16_t* __restrict__ src, const int32_t* __restrict__ tok,
+                             uint16_t* __restrict__ dst, int dim) {
+    const int r = blockIdx.y;
+    const int t = tok[r];
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < dim) {
+        dst[(size_t) r * (size_t) dim + (size_t) i] = src[(size_t) t * (size_t) dim + (size_t) i];
+    }
+}
+
+__global__ void k_swiglu_interleaved_f16(const float* __restrict__ gu, uint16_t* __restrict__ out, int64_t total) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const float g = gu[2 * i];
+    const float u = gu[2 * i + 1];
+    const float y = (g / (1.0f + expf(-g))) * u;
+    const __half h = __float2half_rn(y);
+    out[i] = *reinterpret_cast<const uint16_t*>(&h);
+}
+
+}  // namespace
+
+void gather_f16(const uint16_t* src, const int32_t* tok, uint16_t* dst, int rows, int dim, void* stream) {
+    if (rows <= 0 || dim <= 0) return;
+    const dim3 grid((unsigned) ((dim + 255) / 256), (unsigned) rows);
+    k_gather_f16<<<grid, 256, 0, (cudaStream_t) stream>>>(src, tok, dst, dim);
+}
+
+void swiglu_interleaved_f16(const float* gu_interleaved, uint16_t* out, int rows, int ff, void* stream) {
+    const int64_t total = (int64_t) rows * (int64_t) ff;
+    if (total <= 0) return;
+    const int blocks = (int) ((total + 255) / 256);
+    k_swiglu_interleaved_f16<<<blocks, 256, 0, (cudaStream_t) stream>>>(gu_interleaved, out, total);
+}
+
 }  // namespace basalt::models::xing41

@@ -86,6 +86,11 @@ public:
 
     const kernels::NativeExpertLayout& expert_layout(int layer) const { return elayouts_[(size_t) layer]; }
     const kernels::NativeExpertLayout& mtp_expert_layout() const { return mtp_elayout_; }
+    bool is_stq_layer(int layer) const {
+        return layer >= 0 && layer < (int) pack_.experts.size() && basalt::models::xing41::is_stq_layer(pack_.experts[(size_t) layer]);
+    }
+    bool has_stq_layers() const { return has_stq_layers_; }
+    bool mtp_is_stq() const { return mtp_is_stq_; }
     bool has_experts(int layer) const {
         return layer >= 0 && layer < (int) pack_.experts.size() && pack_.experts[(size_t) layer].blob_bytes != 0;
     }
@@ -129,6 +134,8 @@ private:
     kernels::NativeExpertLayout mtp_elayout_{};
     std::vector<int> tier_idx_;
     int total_moe_layers_ = 0;
+    bool has_stq_layers_ = false;
+    bool mtp_is_stq_ = false;
     bool mtp_active_ = false;
     int mtp_vram_experts_ = 0;
 

@@ -728,6 +728,69 @@ void test_argmax_softmax_top1() {
     check(rel < 1e-5, "argmax_softmax_top1 matches FP64 softmax top-1 within 1e-5");
 }
 
+void test_stq_prefill_helpers() {
+    std::mt19937 rng(4242);
+    const int T = 16, R = 24, E = 256, F = 128;
+    auto hx = rand_vec(rng, (size_t) T * E, 1.0f);
+    DevBuf<float> dx(hx.size());
+    dx.upload(hx);
+    DevBuf<uint16_t> dxf16(hx.size()), dgather((size_t) R * E);
+    f32_to_f16(dx.p, dxf16.p, (int64_t) hx.size(), nullptr);
+    std::vector<int32_t> htok(R);
+    for (int r = 0; r < R; ++r) htok[r] = (r * 7 + 3) % T;
+    DevBuf<int32_t> dtok(R);
+    dtok.upload(htok);
+    gather_f16(dxf16.p, dtok.p, dgather.p, R, E, nullptr);
+
+    auto hgu = rand_vec(rng, (size_t) R * 2 * F, 2.0f);
+    DevBuf<float> dgu(hgu.size());
+    dgu.upload(hgu);
+    DevBuf<uint16_t> dhout((size_t) R * F);
+    swiglu_interleaved_f16(dgu.p, dhout.p, R, F, nullptr);
+    ck(cudaDeviceSynchronize(), "stq prefill helpers sync");
+
+    const auto xf16 = dxf16.download();
+    const auto gath = dgather.download();
+    int g_mismatch = 0;
+    for (int r = 0; r < R; ++r) {
+        for (int i = 0; i < E; ++i) {
+            if (gath[(size_t) r * E + i] != xf16[(size_t) htok[r] * E + i]) ++g_mismatch;
+        }
+    }
+    check(g_mismatch == 0, "gather_f16 bit-exact row gather");
+
+    const auto hout = dhout.download();
+    std::vector<float> got_f((size_t) R * F), ref_f((size_t) R * F);
+    auto f16_to_f32 = [](uint16_t h) -> float {
+        const uint32_t s = (uint32_t) (h & 0x8000u) << 16;
+        const uint32_t e = (h >> 10) & 0x1fu;
+        const uint32_t m = h & 0x3ffu;
+        uint32_t f = 0;
+        if (e == 0) {
+            if (m != 0) {
+                float v = std::ldexp((float) m, -24);
+                return s ? -v : v;
+            }
+            f = s;
+        } else if (e == 31) {
+            f = s | 0x7f800000u | (m << 13);
+        } else {
+            f = s | ((e + 112u) << 23) | (m << 13);
+        }
+        float out = 0.0f;
+        std::memcpy(&out, &f, 4);
+        return out;
+    };
+    for (size_t i = 0; i < ref_f.size(); ++i) {
+        const double g = hgu[2 * i], u = hgu[2 * i + 1];
+        ref_f[i] = (float) ((g / (1.0 + std::exp(-g))) * u);
+        got_f[i] = f16_to_f32(hout[i]);
+    }
+    const double diff = rel_l2(got_f, ref_f);
+    std::printf("  stq_prefill_helpers: gather_mismatch=%d swiglu_interleaved_f16 rel_l2=%.3e\n", g_mismatch, diff);
+    check(diff < 1e-3, "swiglu_interleaved_f16 matches FP64 within 1e-3");
+}
+
 }  // namespace
 
 int main() {
@@ -748,6 +811,7 @@ int main() {
     test_mla_mma512(true);
     test_q8x_mmvq();
     test_argmax_softmax_top1();
+    test_stq_prefill_helpers();
     if (g_fail) {
         std::printf("xing41_kernels_parity: %d failure(s)\n", g_fail);
         return 1;

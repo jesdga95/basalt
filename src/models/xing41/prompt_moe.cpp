@@ -7,7 +7,9 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/prefill/peer_share.hpp"
 #include "models/xing41/kernels/mla_dsa.hpp"
@@ -28,7 +30,7 @@ uint64_t align256(uint64_t n) { return (n + 255ull) & ~255ull; }
 size_t read_past(const Pack& p) {
     size_t past = 16;
     for (const ExpertLayer& e : p.experts) {
-        if (!e.blob_bytes) continue;
+        if (!e.blob_bytes || is_stq_layer(e)) continue;
         past = std::max(past, mmq::read_past_bytes(e.gu_type, p.geo.n_embd));
         past = std::max(past, mmq::read_past_bytes(e.d_type, p.geo.n_ff_exp));
     }
@@ -94,20 +96,27 @@ uint64_t prompt_stage_stride(const Pack& p) {
     uint64_t blob = 0;
     for (const ExpertLayer& e : p.experts) {
         if (!e.blob_bytes) continue;
-        for (int t : {e.gu_type, e.d_type}) unit = std::lcm<uint64_t>(unit, ggml_type_size((ggml_type) t));
+        if (!is_stq_layer(e)) {
+            for (int t : {e.gu_type, e.d_type}) unit = std::lcm<uint64_t>(unit, ggml_type_size((ggml_type) t));
+        }
         blob = std::max<uint64_t>(blob, e.blob_bytes);
     }
     return blob ? ((blob + unit - 1) / unit) * unit : 0;
 }
 
 bool prompt_moe_usable(const Pack& p, int l_begin, int l_end) {
-    if (!mmq::built()) return false;
     const int hi = (l_end < 0 || l_end > (int) p.experts.size()) ? (int) p.experts.size() : l_end;
     const int lo = std::max(0, l_begin);
     bool any = false;
     for (int l = lo; l < hi; ++l) {
         const ExpertLayer& e = p.experts[(size_t) l];
         if (!e.blob_bytes) continue;
+        if (is_stq_layer(e)) {
+            if (!kernels::exl3_expert_supported(e.gu_type, e.d_type, p.geo.n_embd, p.geo.n_ff_exp)) return false;
+            any = true;
+            continue;
+        }
+        if (!mmq::built()) return false;
         if (!mmq::fits(e.gu_type, 2 * (int64_t) p.geo.n_ff_exp) || !mmq::fits(e.d_type, p.geo.n_embd)) return false;
         const kernels::NativeExpertLayout L =
             kernels::native_expert_layout(e.gu_type, e.d_type, p.geo.n_embd, p.geo.n_ff_exp);
@@ -119,13 +128,41 @@ bool prompt_moe_usable(const Pack& p, int l_begin, int l_end) {
 
 uint64_t prompt_moe_window_bytes(const Pack& p, int tokens, bool peer_share) {
     if (tokens <= kExpertRows || !prompt_moe_usable(p)) return 0;
-    const uint64_t stage = (uint64_t) kPromptStages * ((uint64_t) kPromptStageExperts * prompt_stage_stride(p) + read_past(p));
-    return stage + plan_pmoe_scratch(p.geo, tokens, peer_share).total;
+    bool has_mmq = false, has_stq = false;
+    uint64_t max_stq_blob = 0;
+    for (const ExpertLayer& e : p.experts) {
+        if (!e.blob_bytes) continue;
+        if (is_stq_layer(e)) {
+            has_stq = true;
+            max_stq_blob = std::max(max_stq_blob, e.blob_bytes);
+        } else {
+            has_mmq = true;
+        }
+    }
+    uint64_t bytes = 0;
+    if (has_mmq) {
+        const uint64_t stage = (uint64_t) kPromptStages * ((uint64_t) kPromptStageExperts * prompt_stage_stride(p) + read_past(p));
+        bytes += stage + plan_pmoe_scratch(p.geo, tokens, peer_share).total;
+    }
+    if (has_stq) {
+        const Geometry& g = p.geo;
+        const uint64_t T = (uint64_t) std::max(tokens, 1);
+        const uint64_t P = T * (uint64_t) g.n_used;
+        const uint64_t cr = std::min<uint64_t>(P, (uint64_t) kStqChunkRows);
+        const uint64_t E = (uint64_t) g.n_embd, F = (uint64_t) g.n_ff_exp;
+        bytes += 2 * align256(max_stq_blob) + 2 * align256(2 * F * E * 2) + 2 * align256(E * F * 2) +
+                 align256(T * E * 2) + align256(cr * E * 2) + align256(cr * F * 2) + align256(cr * 2 * F * 4) +
+                 align256(cr * E * 4) + 2 * align256(P * 4) + align256(cr * 4) +
+                 align256(kernels::exl3_expert_scratch_bytes(kStqFusedRows, g.n_embd, g.n_ff_exp)) + 512 +
+                 (peer_share ? align256(T * E * 4) : 0);
+    }
+    return bytes;
 }
 
 PromptMoe::~PromptMoe() {
     const core::OnDevice here(m_.card_device(card_));
     release_buffers();
+    destroy_stq_state();
     if (copy_) cudaStreamSynchronize(copy_);
     if (ids_stream_) cudaStreamSynchronize(ids_stream_);
     for (Stage& b : stage_) {
@@ -143,6 +180,7 @@ PromptMoe::~PromptMoe() {
     if (cpu_rows_) cudaFreeHost(cpu_rows_);
     if (cpu_x_) cudaFreeHost(cpu_x_);
     if (cpu_act_) platform::free_aligned(cpu_act_);
+    if (file_bounce_) cudaFreeHost(file_bounce_);
     if (x_ready_) cudaEventDestroy(x_ready_);
     if (host_done_) cudaEventDestroy(host_done_);
     if (ids_ready_) cudaEventDestroy(ids_ready_);
@@ -151,8 +189,9 @@ PromptMoe::~PromptMoe() {
     if (copy_) cudaStreamDestroy(copy_);
 }
 
-bool PromptMoe::init(int max_chunk, std::string& err) {
+bool PromptMoe::init(int max_chunk, cublasHandle_t cublas, std::string& err) {
     const core::OnDevice here(m_.card_device(card_));
+    cublas_ = cublas;
     const Pack& p = m_.pack();
     const Geometry& g = m_.geo();
     stride_ = (size_t) prompt_stage_stride(p);
@@ -197,22 +236,24 @@ bool PromptMoe::init(int max_chunk, std::string& err) {
     const int l_hi = m_.layer_end(card_);
     for (int l = l_lo; l < l_hi && l < (int) p.experts.size(); ++l) {
         const ExpertLayer& e = p.experts[(size_t) l];
-        if (!e.blob_bytes) continue;
+        if (!e.blob_bytes || is_stq_layer(e)) continue;
         for (const auto& t :
              {std::make_pair(e.gu_type, 2 * (int64_t) g.n_ff_exp), std::make_pair(e.d_type, (int64_t) g.n_embd)}) {
             if (std::find(tiles.begin(), tiles.end(), t) == tiles.end()) tiles.push_back(t);
         }
     }
-    for (const auto& [t, rows] : tiles) mmq::load(t, rows);
-    if (core::ExpertTier* tier = m_.tier(card_); tier && tier->peer_share()) {
-        for (const auto& pe : tier->peers()) {
-            const core::OnDevice od(pe->device());
-            for (const auto& [t, rows] : tiles) mmq::load(t, rows);
+    if (!tiles.empty()) {
+        for (const auto& [t, rows] : tiles) mmq::load(t, rows);
+        if (core::ExpertTier* tier = m_.tier(card_); tier && tier->peer_share()) {
+            for (const auto& pe : tier->peers()) {
+                const core::OnDevice od(pe->device());
+                for (const auto& [t, rows] : tiles) mmq::load(t, rows);
+            }
         }
-    }
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-        err = "xing41 prompt: MMQ tile load failed";
-        return false;
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            err = "xing41 prompt: MMQ tile load failed";
+            return false;
+        }
     }
     return true;
 }
@@ -284,6 +325,23 @@ bool PromptMoe::ensure_cpu_host(std::string& err) {
     return true;
 }
 
+bool PromptMoe::ensure_file_bounce(size_t bytes, std::string& err) {
+    if (file_bounce_ && bytes <= file_bounce_bytes_) return true;
+    if (file_bounce_) {
+        cudaFreeHost(file_bounce_);
+        file_bounce_ = nullptr;
+        file_bounce_bytes_ = 0;
+    }
+    const size_t sz = std::max(bytes, stride_);
+    if (cudaHostAlloc(reinterpret_cast<void**>(&file_bounce_), sz, cudaHostAllocDefault) != cudaSuccess) {
+        cudaGetLastError();
+        err = "xing41 prompt: out of pinned host memory for file expert bounce";
+        return false;
+    }
+    file_bounce_bytes_ = sz;
+    return true;
+}
+
 bool PromptMoe::ensure_buffers(int tokens, bool peer_share, std::string& err) {
     if (tokens > max_chunk_) {
         err = "xing41 prompt: chunk exceeds max_chunk";
@@ -294,6 +352,7 @@ bool PromptMoe::ensure_buffers(int tokens, bool peer_share, std::string& err) {
 
 void PromptMoe::release_buffers() {
     prepared_layer_ = -1;
+    release_stq_buffers();
     if (core::ExpertTier* tier = m_.tier(card_)) tier->release_peer_reduce();
     if (!stage_[0].blobs && !scratch_base_) return;
     const core::OnDevice here(m_.card_device(card_));
@@ -503,11 +562,18 @@ bool PromptMoe::copy_expert(int il, int e, uint8_t* dst, std::string& err) {
     } else if (const uint8_t* hb = tier->host_blob(tl, e)) {
         ce = cudaMemcpyAsync(dst, hb, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
     } else if (src.peer) {
-        ce = cudaMemcpyPeerAsync(dst, m_.card_device(card_), src.peer, tier->peer_for(tl)->device(), el.blob_bytes,
+        ce = cudaMemcpyPeerAsync(dst, m_.card_device(card_), src.peer, tier->peer_for(tl)->device(), el.blob_size(e),
                                  copy_);
     } else {
-        err = "xing41 prompt: expert " + std::to_string(e) + " of layer " + std::to_string(il) + " has no copy";
-        return false;
+        const size_t eb = (size_t) el.blob_size(e);
+        if (!ensure_file_bounce(eb, err)) return false;
+        if (cudaStreamSynchronize(copy_) != cudaSuccess ||
+            !platform::pread_all(m_.read_fd(), file_bounce_, eb, m_.pack().experts_range.offset + el.blob_offset(e))) {
+            err = "xing41 prompt: failed reading cold expert " + std::to_string(e) + " of layer " + std::to_string(il);
+            return false;
+        }
+        ce = cudaMemcpyAsync(dst, file_bounce_, eb, cudaMemcpyHostToDevice, copy_);
+        if (ce == cudaSuccess) ce = cudaStreamSynchronize(copy_);
     }
     if (ce != cudaSuccess) {
         err = std::string("xing41 prompt: staging expert failed: ") + cudaGetErrorString(ce);
@@ -588,6 +654,9 @@ void PromptMoe::products(int il, int T, const uint8_t* blobs, const void* const*
 
 bool PromptMoe::routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out,
                        std::string& err) {
+    if (is_stq_layer(m_.pack().experts[(size_t) il])) {
+        return routed_stq(il, T, x, ids, w, out, err);
+    }
     const Geometry& g = m_.geo();
     const int E = g.n_embd;
     const int K = g.n_used;

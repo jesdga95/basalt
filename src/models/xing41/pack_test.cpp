@@ -202,11 +202,72 @@ void test_open_real_pack(const char* pack_path) {
     check(!p.experts[0].present && p.experts[1].present && p.experts[5].present, "experts present on layers 1..5");
 }
 
+void test_experts_layout_stq_v8() {
+    Geometry g;
+    g.n_layers = 3;
+    g.n_dense = 1;
+    g.n_expert = 4;
+    // Mixed W16 (192=n24, 196=n32, 200=n40) and W18 (219=n48) PAIR1 experts in v8 layout
+    const std::string good =
+        "# experts v8\n"
+        "1 219 219 0 4000 219\n"
+        "e 1 0 192 192 192 2000\n"
+        "e 1 1 196 196 196 2600\n"
+        "e 1 2 200 200 200 3200\n"
+        "e 1 3 219 219 219 4000\n"
+        "2 166 166 11800 3000 166\n";
+    std::vector<ExpertLayer> out;
+    std::string err;
+    check(parse_experts_layout(good, g, 11800 + 4 * 3000, out, err), ("valid STQ v8 failed: " + err).c_str());
+    check(is_stq_layer(out[1]) && out[1].has_per_expert(), "layer 1 is v8 per-expert STQ");
+    check(out[1].gu_type_of(0) == 192 && out[1].gu_type_of(3) == 219, "v8 per-expert types preserved");
+    check(out[1].blob_offset(0) == 0 && out[1].blob_offset(1) == 2000 && out[1].blob_offset(2) == 4600 &&
+              out[1].blob_offset(3) == 7800,
+          "v8 cumulative offsets exact");
+    check(out[1].total_bytes(4) == 11800, "v8 total_bytes exact");
+    check(is_stq_layer(out[2]) && !out[2].has_per_expert() && out[2].gu_type_of(2) == 166,
+          "layer 2 uniform EXL3 accepted alongside v8 PAIR1");
+
+    // Duplicate expert must fail
+    const std::string dup =
+        "# experts v8\n"
+        "1 219 219 0 4000 219\n"
+        "e 1 0 192 192 192 2000\n"
+        "e 1 0 196 196 196 2600\n"
+        "e 1 2 200 200 200 3200\n"
+        "e 1 3 219 219 219 4000\n"
+        "2 166 166 11800 3000 166\n";
+    check(!parse_experts_layout(dup, g, 100000, out, err), "duplicate v8 expert rejected");
+
+    // Mixed EXL3 + PAIR1 inside one layer must fail
+    const std::string mixed =
+        "# experts v8\n"
+        "1 219 219 0 4000 219\n"
+        "e 1 0 166 166 166 2000\n"
+        "e 1 1 196 196 196 2600\n"
+        "e 1 2 200 200 200 3200\n"
+        "e 1 3 219 219 219 4000\n"
+        "2 166 166 11800 3000 166\n";
+    check(!parse_experts_layout(mixed, g, 100000, out, err), "mixed EXL3/PAIR1 within one layer rejected");
+
+    // Widest blob mismatch must fail
+    const std::string bad_max =
+        "# experts v8\n"
+        "1 219 219 0 5000 219\n"
+        "e 1 0 192 192 192 2000\n"
+        "e 1 1 196 196 196 2600\n"
+        "e 1 2 200 200 200 3200\n"
+        "e 1 3 219 219 219 4000\n"
+        "2 166 166 11800 3000 166\n";
+    check(!parse_experts_layout(bad_max, g, 100000, out, err), "mismatched v8 slot max bytes rejected");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     test_index_share_geometry();
     test_experts_layout_nvfp4();
+    test_experts_layout_stq_v8();
     test_meta_validation(argv[0]);
     if (argc > 1) test_open_real_pack(argv[1]);
     if (g_fail) {

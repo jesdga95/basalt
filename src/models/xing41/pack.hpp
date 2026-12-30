@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 
 #include <cstdint>
 #include <map>
@@ -74,13 +75,42 @@ struct TensorRef {
     uint64_t bytes = 0;
 };
 
+/// True when `type` is an EXL3 or STQ-PAIR1 trellis expert format.
+inline bool is_stq_type(int type) noexcept {
+    return kernels::cpu::exl3_supported(type) || kernels::cpu::stq_pair_supported(type);
+}
+
 struct ExpertLayer {
     bool present = false;
     int gu_type = 0;
     int d_type = 0;
     uint64_t offset = 0;       ///< offset inside the experts section
-    uint64_t blob_bytes = 0;   ///< one expert's packed [gate | up | down] blob bytes
+    uint64_t blob_bytes = 0;   ///< uniform or widest (v8) expert blob bytes
+    // Optional v8 per-expert overrides (empty on uniform v6/v7 packs)
+    std::vector<int> expert_gu_type;
+    std::vector<int> expert_d_type;
+    std::vector<uint64_t> expert_off;     ///< byte offset from layer `offset`
+    std::vector<uint64_t> expert_bytes;
+
+    bool has_per_expert() const { return !expert_bytes.empty(); }
+    int gu_type_of(int e) const { return has_per_expert() ? expert_gu_type[(size_t) e] : gu_type; }
+    int d_type_of(int e) const { return has_per_expert() ? expert_d_type[(size_t) e] : d_type; }
+    uint64_t blob_offset(int e) const {
+        return offset + (has_per_expert() ? expert_off[(size_t) e] : (uint64_t) e * blob_bytes);
+    }
+    uint64_t blob_size(int e) const { return has_per_expert() ? expert_bytes[(size_t) e] : blob_bytes; }
+    uint64_t total_bytes(int n_expert) const {
+        if (!present || n_expert <= 0) return 0;
+        if (!has_per_expert()) return (uint64_t) n_expert * blob_bytes;
+        uint64_t sum = 0;
+        for (uint64_t b : expert_bytes) sum += b;
+        return sum;
+    }
 };
+
+inline bool is_stq_layer(const ExpertLayer& e) noexcept {
+    return e.present && (is_stq_type(e.gu_type) || is_stq_type(e.d_type));
+}
 
 struct MtpPack {
     bool present = false;
@@ -112,7 +142,7 @@ struct Pack {
     }
 };
 
-/// Parses an experts.layout text (v6 or v7) against geometry `g` and section size `section_bytes`.
+/// Parses an experts.layout text (v6, v7, or v8 per-expert EXL3/STQ-PAIR1) against geometry `g` and `section_bytes`.
 bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t section_bytes,
                           std::vector<ExpertLayer>& out, std::string& err);
 

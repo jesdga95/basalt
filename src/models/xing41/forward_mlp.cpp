@@ -5,6 +5,7 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
@@ -109,6 +110,100 @@ bool XingForward::shared_experts(int layer, const float* normed, int T, float* o
     return true;
 }
 
+void XingForward::run_stq_gpu_group(const ExpertLayer& el, const int32_t* uniq, const core::ExpertTier::Lookup& lk,
+                                    const core::ExpertTier::Use* use, int nu, bool only_fetched, const float* x_fp32,
+                                    void* dev_plan, void* ex_scr, float* ex_rows, cudaStream_t st) {
+    const int E = geo_.n_embd;
+    const int F = geo_.n_ff_exp;
+    constexpr int kMaxV8Words = 9 * kMaxSumRows + 4;
+    uint32_t words[kMaxV8Words];
+    unsigned long long ptr[kMaxSumRows];
+    int32_t gstart[kMaxSumRows + 1];
+    int32_t ent_dst[kMaxSumRows], ent_tok[kMaxSumRows];
+    uint32_t vec_off[kMaxSumRows], dn_off[kMaxSumRows];
+    int gu_t_of[kMaxSumRows], d_t_of[kMaxSumRows];
+    size_t up_off_of[kMaxSumRows];
+    int ng = 0, ne = 0;
+    for (int i = 0; i < nu; ++i) {
+        if (!lk.dev[i] || lk.fetched[i] != only_fetched) continue;
+        const int e = uniq[i];
+        const int gut = el.gu_type_of(e), dt = el.d_type_of(e);
+        const kernels::NativeExpertLayout Lb = kernels::exl3_expert_layout(gut, dt, E, F);
+        ptr[ng] = reinterpret_cast<unsigned long long>(lk.dev[i]);
+        gstart[ng] = ne;
+        vec_off[ng] = (uint32_t) (Lb.bytes - kernels::cpu::exl3_vec_bytes(E, F));
+        dn_off[ng] = (uint32_t) Lb.down_off;
+        gu_t_of[ng] = gut;
+        d_t_of[ng] = dt;
+        up_off_of[ng] = Lb.up_off;
+        for (int j = 0; j < use[i].nt; ++j) {
+            ent_dst[ne] = use[i].row[j];
+            ent_tok[ne] = use[i].tok[j];
+            ++ne;
+        }
+        ++ng;
+    }
+    if (ng == 0) return;
+    gstart[ng] = ne;
+
+    int32_t gu_idx[kMaxSumRows], d_idx[kMaxSumRows];
+    kernels::Exl3RateBucket gu_b[kMaxSumRows], d_b[kMaxSumRows];
+    int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
+    bool gdone[kMaxSumRows] = {}, ddone[kMaxSumRows] = {};
+    for (int g0 = 0; g0 < ng; ++g0) {
+        if (!gdone[g0]) {
+            const int t = gu_t_of[g0], off = gpos;
+            for (int g = g0; g < ng; ++g) {
+                if (!gdone[g] && gu_t_of[g] == t) {
+                    gdone[g] = true;
+                    gu_idx[gpos++] = g;
+                }
+            }
+            gu_b[n_gu++] = {t, off, gpos - off, up_off_of[g0]};
+        }
+        if (!ddone[g0]) {
+            const int t = d_t_of[g0], off = dpos;
+            for (int g = g0; g < ng; ++g) {
+                if (!ddone[g] && d_t_of[g] == t) {
+                    ddone[g] = true;
+                    d_idx[dpos++] = g;
+                }
+            }
+            d_b[n_d++] = {t, off, dpos - off, 0};
+        }
+    }
+
+    const int off_start = 2 * ng;
+    const int off_ng = off_start + ng + 1;
+    const int off_dst = off_ng + 1;
+    const int off_tok = off_dst + ne;
+    const int off_vec = off_tok + ne;
+    const int off_dn = off_vec + ng;
+    const int off_gui = off_dn + ng;
+    const int off_di = off_gui + ng;
+    const int total_words = off_di + ng;
+    std::memcpy(words, ptr, (size_t) ng * 8u);
+    std::memcpy(words + off_start, gstart, (size_t) (ng + 1) * 4u);
+    words[off_ng] = (uint32_t) ng;
+    std::memcpy(words + off_dst, ent_dst, (size_t) ne * 4u);
+    std::memcpy(words + off_tok, ent_tok, (size_t) ne * 4u);
+    std::memcpy(words + off_vec, vec_off, (size_t) ng * 4u);
+    std::memcpy(words + off_dn, dn_off, (size_t) ng * 4u);
+    std::memcpy(words + off_gui, gu_idx, (size_t) ng * 4u);
+    std::memcpy(words + off_di, d_idx, (size_t) ng * 4u);
+    put_words_chunked(words, dev_plan, total_words, st);
+
+    auto* dp = static_cast<const uint32_t*>(dev_plan);
+    kernels::exl3_expert_grouped_v8(E, F, reinterpret_cast<const unsigned long long*>(dp),
+                                    reinterpret_cast<const int32_t*>(dp + off_start),
+                                    reinterpret_cast<const int32_t*>(dp + off_ng),
+                                    reinterpret_cast<const int32_t*>(dp + off_dst),
+                                    reinterpret_cast<const int32_t*>(dp + off_tok), dp + off_vec, dp + off_dn,
+                                    reinterpret_cast<const int32_t*>(dp + off_gui), gu_b, n_gu,
+                                    reinterpret_cast<const int32_t*>(dp + off_di), d_b, n_d, ne, x_fp32, ex_scr,
+                                    ex_rows, st);
+}
+
 bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
     const int E = geo_.n_embd;
     cudaStream_t st = session_.stream(card_);
@@ -144,6 +239,8 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
     }
 
     const int K = geo_.n_used;
+    const ExpertLayer& el = model_.pack().experts[(size_t) layer];
+    const bool is_stq = is_stq_layer(el);
     const kernels::NativeExpertLayout& L = model_.expert_layout(layer);
 
     // Batched prompt prefill path (T > kExpertRows): write shared_experts directly into s_.ffn_out (or zero it) while
@@ -186,7 +283,8 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
             armed.peer = peer;
         }
         tier->pump(tl, 2 + nt);
-        kernels::native_quantize_q8_1(normed + (size_t) t0 * (size_t) E, x_q8_, E, nt, st);
+        const float* x_blk = normed + (size_t) t0 * (size_t) E;
+        if (!is_stq) kernels::native_quantize_q8_1(x_blk, x_q8_, E, nt, st);
 
         int32_t uniq[kMaxSumRows];
         int uidx[kMaxSumRows];
@@ -239,43 +337,55 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
                                                 : (model_.host_rows_dev(card_) + (size_t) r * (size_t) E);
         }
 
-        auto run_gpu = [&](ExpertPlan& pl, int ngroups, int nentries, void* dev_plan) {
-            put_words(&pl, dev_plan, kPlanWords, st);
-            const auto* dp = static_cast<const ExpertPlan*>(dev_plan);
-            kernels::native_expert_grouped(L, dp->ptr, dp->start, dp->ng, dp->dst, dp->tok, ngroups, nentries, x_q8_,
-                                           ex_scr_, ex_rows_, st);
-        };
-
-        ExpertPlan held{};
-        ExpertPlan fetched{};
-        int ngh = 0, neh = 0, ngf = 0, nef = 0;
-        for (int i = 0; i < nu; ++i) {
-            if (!lk.dev[i]) continue;
-            ExpertPlan& pl = lk.fetched[i] ? fetched : held;
-            int& ng = lk.fetched[i] ? ngf : ngh;
-            int& ne = lk.fetched[i] ? nef : neh;
-            pl.ptr[ng] = reinterpret_cast<unsigned long long>(lk.dev[i]);
-            pl.start[ng] = ne;
-            for (int j = 0; j < use[i].nt; ++j) {
-                pl.dst[ne] = use[i].row[j];
-                pl.tok[ne] = use[i].tok[j];
-                ++ne;
+        if (is_stq) {
+            run_stq_gpu_group(el, uniq, lk, use, nu, /*only_fetched=*/false, x_blk, plan_dev_[0], ex_scr_, ex_rows_, st);
+            if (peer && !peer->run_fetched(err)) return false;
+            if (!shared_experts(layer, x_blk, nt, s_.sh_out, err, /*q8_override=*/nullptr)) return false;
+            if (n_fetched) {
+                if (!tier->await_fetch(st, err)) return false;
+                run_stq_gpu_group(el, uniq, lk, use, nu, /*only_fetched=*/true, x_blk, plan_dev_[1], ex_scr_, ex_rows_,
+                                  st);
+                tier->release_fetch(st);
             }
-            ++ng;
-        }
-        held.start[ngh] = neh;
-        held.ng[0] = ngh;
-        if (ngh) run_gpu(held, ngh, neh, plan_dev_[0]);
-        if (peer && !peer->run_fetched(err)) return false;
-        // Run shared experts BEFORE awaiting PCIe expert fetches so GPU 0 overlaps dense work with DMA + CPU + Peer.
-        // x_q8_ already holds native_q8_1(normed + t0*E), avoiding a duplicate quantization kernel.
-        if (!shared_experts(layer, normed + (size_t) t0 * (size_t) E, nt, s_.sh_out, err, x_q8_)) return false;
-        if (n_fetched) {
-            fetched.start[ngf] = nef;
-            fetched.ng[0] = ngf;
-            if (!tier->await_fetch(st, err)) return false;
-            if (ngf) run_gpu(fetched, ngf, nef, plan_dev_[1]);
-            tier->release_fetch(st);
+        } else {
+            auto run_gpu = [&](ExpertPlan& pl, int ngroups, int nentries, void* dev_plan) {
+                put_words(&pl, dev_plan, kPlanWords, st);
+                const auto* dp = static_cast<const ExpertPlan*>(dev_plan);
+                kernels::native_expert_grouped(L, dp->ptr, dp->start, dp->ng, dp->dst, dp->tok, ngroups, nentries,
+                                               x_q8_, ex_scr_, ex_rows_, st);
+            };
+
+            ExpertPlan held{};
+            ExpertPlan fetched{};
+            int ngh = 0, neh = 0, ngf = 0, nef = 0;
+            for (int i = 0; i < nu; ++i) {
+                if (!lk.dev[i]) continue;
+                ExpertPlan& pl = lk.fetched[i] ? fetched : held;
+                int& ng = lk.fetched[i] ? ngf : ngh;
+                int& ne = lk.fetched[i] ? nef : neh;
+                pl.ptr[ng] = reinterpret_cast<unsigned long long>(lk.dev[i]);
+                pl.start[ng] = ne;
+                for (int j = 0; j < use[i].nt; ++j) {
+                    pl.dst[ne] = use[i].row[j];
+                    pl.tok[ne] = use[i].tok[j];
+                    ++ne;
+                }
+                ++ng;
+            }
+            held.start[ngh] = neh;
+            held.ng[0] = ngh;
+            if (ngh) run_gpu(held, ngh, neh, plan_dev_[0]);
+            if (peer && !peer->run_fetched(err)) return false;
+            // Run shared experts BEFORE awaiting PCIe expert fetches so GPU 0 overlaps dense work with DMA + CPU + Peer.
+            // x_q8_ already holds native_q8_1(normed + t0*E), avoiding a duplicate quantization kernel.
+            if (!shared_experts(layer, x_blk, nt, s_.sh_out, err, x_q8_)) return false;
+            if (n_fetched) {
+                fetched.start[ngf] = nef;
+                fetched.ng[0] = ngf;
+                if (!tier->await_fetch(st, err)) return false;
+                if (ngf) run_gpu(fetched, ngf, nef, plan_dev_[1]);
+                tier->release_fetch(st);
+            }
         }
 
         core::JoinWord jw;
