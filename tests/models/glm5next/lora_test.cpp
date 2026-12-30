@@ -235,8 +235,15 @@ int main() {
     const std::vector<int32_t> prompt = {0, 1 % V, 2 % V, 1 % V, 0, 2 % V, 1 % V, 0, 2 % V, 1 % V};
     const int32_t tok = 2 % V;
     std::vector<float> base_logits;
-    check(run_seq(base_m, 0, prompt, tok, base_logits, err) && all_finite(base_logits),
-          "base model prefill + decode finite");
+    err.clear();
+    const bool ok_base = run_seq(base_m, 0, prompt, tok, base_logits, err) &&
+                         base_logits.size() == (size_t) V && all_finite(base_logits);
+    check(ok_base, "base model prefill + decode finite" + (err.empty() ? "" : ": " + err));
+    if (!ok_base) {
+        cleanup();
+        std::printf("FAILED\n");
+        return 1;
+    }
 
     // 2. Build matching GGUF + PEFT LoRAs covering every place kind, plus head-only linear test & control vectors
     const int R = 4;
@@ -375,31 +382,41 @@ int main() {
 
     // 3a. Base bit-identity with adapters loaded
     std::vector<float> ad_base_logits;
-    check(run_seq(ad_m, 0, prompt, tok, ad_base_logits, err) && ad_base_logits == base_logits,
+    err.clear();
+    check(run_seq(ad_m, 0, prompt, tok, ad_base_logits, err) &&
+              ad_base_logits.size() == (size_t) V && ad_base_logits == base_logits,
           "set_adapter(0) on adapted model is bit-identical to plain model");
 
     // 3b. Full GGUF vs independent PEFT model parity (separate model avoids content-hash slot aliasing in by_id)
     std::vector<float> gguf_logits, peft_logits;
-    check(run_seq(ad_m, id_gguf, prompt, tok, gguf_logits, err) && all_finite(gguf_logits), "full GGUF LoRA finite");
+    err.clear();
+    const bool ok_gguf = run_seq(ad_m, id_gguf, prompt, tok, gguf_logits, err) &&
+                         gguf_logits.size() == (size_t) V && all_finite(gguf_logits);
+    check(ok_gguf, "full GGUF LoRA finite");
+    bool ok_peft = false;
     {
         GlmModel peft_m;
         std::vector<std::unique_ptr<basalt::model::ModelSession>> peft_ss;
+        err.clear();
         const bool ok_p = load_model(peft_m, path, {{"peft", {{peft_dir.string(), 1.f, -1, -1, ""}}, false}},
                                      false, peft_ss, err);
         bool pk = false;
         const uint64_t pid = ok_p && !peft_ss.empty() ? peft_ss[0]->adapter_id("peft", pk) : 0;
-        check(ok_p && pk && pid == id_gguf && run_seq(peft_m, pid, prompt, tok, peft_logits, err) &&
-                  all_finite(peft_logits),
-              "independent PEFT model loads and runs cleanly");
+        ok_peft = ok_p && pk && pid == id_gguf && run_seq(peft_m, pid, prompt, tok, peft_logits, err) &&
+                  peft_logits.size() == (size_t) V && all_finite(peft_logits);
+        check(ok_peft, "independent PEFT model loads and runs cleanly");
     }
-    check(max_abs_diff(gguf_logits, base_logits) > 1e-4f, "full LoRA changes logits");
-    check(peft_logits.size() == gguf_logits.size() && max_abs_diff(gguf_logits, peft_logits) < 1e-5f,
+    const float d_gguf = ok_gguf ? max_abs_diff(gguf_logits, base_logits) : 0.f;
+    check(ok_gguf && std::isfinite(d_gguf) && d_gguf > 1e-4f, "full LoRA changes logits");
+    check(ok_gguf && ok_peft && max_abs_diff(gguf_logits, peft_logits) < 1e-5f,
           "GGUF and independent PEFT LoRAs produce matching logits");
 
     // 3c. Output-head LoRA exact linearity: delta(2x) == 2 * delta(1x)
     std::vector<float> h1_logits, h2_logits;
+    err.clear();
     const bool ok_h = run_seq(ad_m, id_h1, prompt, tok, h1_logits, err) &&
                       run_seq(ad_m, id_h2, prompt, tok, h2_logits, err) &&
+                      base_logits.size() == (size_t) V && all_finite(base_logits) &&
                       h1_logits.size() == (size_t) V && h2_logits.size() == (size_t) V &&
                       all_finite(h1_logits) && all_finite(h2_logits);
     check(ok_h, "head1 and head2 LoRAs run with finite logits");
@@ -418,14 +435,23 @@ int main() {
 
     // 3d. Output projection edits (OutAfter / DownAfter) + control vectors (decode-only add + project)
     std::vector<float> edit_logits, add_logits, proj_logits;
-    check(run_seq(ad_m, id_edit, prompt, tok, edit_logits, err) && all_finite(edit_logits) &&
-              max_abs_diff(edit_logits, base_logits) > 1e-5f,
+    err.clear();
+    const bool ok_edit = run_seq(ad_m, id_edit, prompt, tok, edit_logits, err) &&
+                         edit_logits.size() == (size_t) V && all_finite(edit_logits);
+    const float d_edit = ok_edit ? max_abs_diff(edit_logits, base_logits) : 0.f;
+    check(ok_edit && std::isfinite(d_edit) && d_edit > 1e-5f,
           "output projection edits (KDA+MLA OutAfter, dense+MoE DownAfter) apply cleanly");
-    check(run_seq(ad_m, 0, prompt, tok, add_logits, err, id_add) && all_finite(add_logits) &&
-              max_abs_diff(add_logits, base_logits) > 1e-5f,
+    err.clear();
+    const bool ok_add = run_seq(ad_m, 0, prompt, tok, add_logits, err, id_add) &&
+                        add_logits.size() == (size_t) V && all_finite(add_logits);
+    const float d_add = ok_add ? max_abs_diff(add_logits, base_logits) : 0.f;
+    check(ok_add && std::isfinite(d_add) && d_add > 1e-5f,
           "decode-only control vector (mode=add) steers decode");
-    check(run_seq(ad_m, id_proj, prompt, tok, proj_logits, err) && all_finite(proj_logits) &&
-              max_abs_diff(proj_logits, base_logits) > 1e-5f,
+    err.clear();
+    const bool ok_proj = run_seq(ad_m, id_proj, prompt, tok, proj_logits, err) &&
+                         proj_logits.size() == (size_t) V && all_finite(proj_logits);
+    const float d_proj = ok_proj ? max_abs_diff(proj_logits, base_logits) : 0.f;
+    check(ok_proj && std::isfinite(d_proj) && d_proj > 1e-5f,
           "control vector (mode=project) steers forward pass");
 
     // 3d2. Rank-0-only control-vector model exercises adapter_rank = std::max(1, bank_.max_rank())
@@ -433,12 +459,15 @@ int main() {
         GlmModel cvec_m;
         std::vector<std::unique_ptr<basalt::model::ModelSession>> cvec_ss;
         std::vector<float> solo_add_logits;
+        err.clear();
         const bool ok_c = load_model(cvec_m, path, {{"cvec_add", {{cvec_path.string(), 0.25f, -1, -1, "add"}}, true}},
                                      false, cvec_ss, err);
         bool ck_id = false;
         const uint64_t cid = ok_c && !cvec_ss.empty() ? cvec_ss[0]->adapter_id("cvec_add", ck_id) : 0;
-        check(ok_c && ck_id && cvec_m.geo().adapter_rank == 1 &&
-                  run_seq(cvec_m, 0, prompt, tok, solo_add_logits, err, cid) && solo_add_logits == add_logits,
+        check(ok_c && ck_id && ok_add && cvec_m.geo().adapter_rank == 1 &&
+                  run_seq(cvec_m, 0, prompt, tok, solo_add_logits, err, cid) &&
+                  solo_add_logits.size() == (size_t) V && all_finite(solo_add_logits) &&
+                  solo_add_logits == add_logits,
               "rank-0-only control-vector model sets adapter_rank=1 and matches multi-adapter output");
     }
 
@@ -494,7 +523,7 @@ int main() {
             ok_w = ok_w && sw->decode_window(dr).ok() && rtoks[0] >= 0 && rtoks[1] == next_id;
         }
         const bool ok_m = ok_w && run_seq(ad_m, 0, prompt, tok, single_last, we, id_h1) &&
-                          all_finite(multi_last) && all_finite(single_last);
+                          single_last.size() == (size_t) V && all_finite(multi_last) && all_finite(single_last);
         const double d_multi = ok_m ? (double) max_abs_diff(multi_last, single_last) : 1e9;
         check(ok_m && std::isfinite(d_multi) && d_multi < 5e-3,
               "multi-row (logit_rows=2) head-LoRA decode matches single-row head-LoRA logits");
