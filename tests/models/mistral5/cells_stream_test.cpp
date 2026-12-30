@@ -327,6 +327,18 @@ void run(const std::string& pack, const char* kv, std::string& identity, bool ho
                               image.kv[layer].k_scale.size() == 0 && image.kv[layer].v_scale.size() == 0 &&
                               image.kv[layer].pooled.size() == 0 && image.kv[layer].cells == n;
             check(shapes_only, "loaded image is shapes only, payload still in the files" + at_kv);
+            // Overwrite the live cells with the XOR-modified bytes first: without this the
+            // final comparison would pass even if the file-backed restore copied nothing,
+            // since the live range still holds the parked bytes from the pre-write restore.
+            {
+                Chunked changed;
+                changed.data = m;
+                check(s.restore_cells_read(shape_of(img, n), changed, n).ok(),
+                      "overwrite live cells before the file-backed restore" + at_kv);
+                std::vector<bc::ConversationKv> live;
+                check(s.save_cells(live, n).ok(), "save_cells of the overwritten range" + at_kv);
+                check(image_bytes(live) != a_bytes, "live cells differ from the parked image" + at_kv);
+            }
             check(s.restore_cells_read(image.kv, *reader, n).ok(), "restore from the file-backed read" + at_kv);
             std::vector<bc::ConversationKv> back;
             check(s.save_cells(back, n).ok(), "save_cells after file-backed restore" + at_kv);
