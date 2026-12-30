@@ -57,7 +57,7 @@ void Request::restore_decode_only_neutral() {
         runtime_.live_imgs.clear();
         runtime_.live_ok = false;
         runtime_.adapter_cached = 0;
-        if (runtime_.conversations) runtime_.conversations->limit_reuse(0);
+        if (runtime_.conversations) runtime_.conversations->limit_reuse(0, &runtime_.slot_session(std::max(slot_b, 0)));
     };
     if (runtime_.o.prompt_cache > 0 && neutral_snap.has_value()) {
         if (checkpoint_mount(*neutral_snap)) {

@@ -274,6 +274,8 @@ protected:
                            basalt::core::SavedConversation& out, std::string& error, bool& ok);
     virtual void adopt_checkpoints() {}
     virtual void retain_image() {}
+    /// `incoming` was restored and goes back to the cache: the park of this conversation may take its K/V over.
+    virtual void lend_image() {}
     virtual bool session_reset() { return true; }
     virtual void draft_begin() {}
     virtual void prompt_parts_reset() {}

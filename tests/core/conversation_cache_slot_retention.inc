@@ -231,4 +231,53 @@ static void slot_retention_cases(const std::vector<int64_t>& a, const std::vecto
         check(cache.slot_size() == 1 && cache.best(std::vector<int32_t>{1, 2, 3, 99}, {}, 0).tokens == 3,
               "the slot image stays for a fast resume");
     }
+    {   // an image lent to a session: its park takes the K/V over, as far as the session has not rewritten it
+        const std::vector<int32_t> next{1, 2, 3, 4, 5};
+        const int s0 = 0, s1 = 0;
+        auto parked = [] {
+            auto saved = kv_image({1, 2, 3, 4}, 4096);
+            saved.checkpoints.push_back(saved.live);
+            return saved;
+        };
+        const std::vector<ConversationCheckpoint> chain = parked().checkpoints;
+        const size_t whole = parked().bytes();
+        auto borrow = [&](ConversationCache& cache, const void* owner) {
+            auto loan = cache.take(cache.best(std::vector<int32_t>{1, 2, 3, 4, 5}, {}, 0).index);
+            cache.lend(loan, owner);
+            check(cache.put_back(std::move(loan), 2), "the lent image goes back to the cache");
+        };
+        ConversationCache cache(1 << 20, 4);
+        check(cache.put(parked()), "park a conversation");
+        borrow(cache, &s0);
+        borrow(cache, &s1);
+        check(cache.best(next, {}, 0).live && cache.retained_bytes() == 0, "a lent image still serves other requests");
+        cache.limit_reuse(3, &s0);
+        cache.limit_reuse(4, &s0);
+        cache.take_freed();
+        check(cache.reclaim_loan(&s0, next, {}, chain, 0), "the superseding park takes the lent image over");
+        const auto* kept = cache.peek_reuse(&s0);
+        check(kept && kept->captured_tokens == 4 && kept->unchanged_tokens == 3 && cache.size() == 0 &&
+                  cache.superseded() == 1, "its K/V is retained up to the session's first rewrite");
+        check(cache.bytes() == cache.retained_bytes() && cache.take_freed() + cache.retained_bytes() == whole,
+              "every byte of the image is either retained or freed, and counted once");
+        uint8_t cell = 0;
+        check(kept->kv[0].k.read(&cell, 0, 1) && cell == 3, "the retained cells are the image's");
+        check(!cache.reclaim_loan(&s0, next, {}, chain, 0), "a loan is taken over once");
+        check(!cache.reclaim_loan(&s1, next, {}, chain, 0), "the other session finds the image gone and captures its own");
+
+        for (int mode = 0; mode < 7; ++mode) {
+            ConversationCache other(1 << 20, 4);
+            check(other.put(parked()), "park a conversation");
+            borrow(other, &s0);
+            if (mode == 0) other.limit_reuse(0, &s0);           // the session's cells were overwritten
+            if (mode == 1) other.limit_reuse(0, &s1);           // another session's were
+            if (mode == 2) { other.clear(); check(other.put(parked()), "the same conversation, captured again"); }
+            if (mode == 5) borrow(other, &s1);                  // another session went on from the image too
+            if (mode == 6) other.limit_reuse(3, &s0);           // the session left the image before its end
+            const bool taken = other.reclaim_loan(mode == 3 ? &s1 : &s0, next, {},
+                                                  mode >= 4 ? std::vector<ConversationCheckpoint>{} : chain, 0);
+            check(taken == (mode == 1 || mode == 4), "the borrower's own cells are taken over, of an image nobody else needs");
+            check(taken || (other.size() == 1 && other.retained_bytes() == 0), "otherwise the image stays parked");
+        }
+    }
 }

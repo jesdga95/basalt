@@ -380,7 +380,7 @@ Flow SessionRequest::restore_image() {
                                             : rt_.session().restore_cells(incoming->kv, positions);
     if (r.ok()) r = rt_.restore_running_from(incoming->live.state_a, positions);
     if (r.ok()) r = rt_.session().set_history(incoming->live.ids.data(), positions);
-    rt_.conversations->limit_reuse(0);   // a restore replaced this session's former positional state
+    rt_.conversations->limit_reuse(0, &rt_.session());   // a restore replaced this session's former positional state
     if (!r.ok()) {
         basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed (%s); reading the prompt from the start", r.message.c_str());
         if (sized && incoming_lent) {
@@ -400,6 +400,10 @@ Flow SessionRequest::restore_image() {
         from_live = false;
     }
     return Flow::proceed;
+}
+
+void SessionRequest::lend_image() {
+    if (rt_.session().reuses_restored_cells()) rt_.conversations->lend(*incoming, &rt_.session());
 }
 
 void SessionRequest::retain_image() {
