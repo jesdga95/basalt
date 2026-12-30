@@ -8,6 +8,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/process.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -250,19 +251,10 @@ int main() {
             bool had = false;
             ScopedAdaptiveEnv() {
                 if (const char* v = std::getenv("BASALT_ADAPTIVE_TIER")) { had = true; prev = v; }
-#ifdef _WIN32
-                _putenv_s("BASALT_ADAPTIVE_TIER", "1");
-#else
-                setenv("BASALT_ADAPTIVE_TIER", "1", 1);
-#endif
+                platform::set_env("BASALT_ADAPTIVE_TIER", "1");
             }
             ~ScopedAdaptiveEnv() {
-#ifdef _WIN32
-                _putenv_s("BASALT_ADAPTIVE_TIER", had ? prev.c_str() : "");
-#else
-                if (had) setenv("BASALT_ADAPTIVE_TIER", prev.c_str(), 1);
-                else unsetenv("BASALT_ADAPTIVE_TIER");
-#endif
+                platform::set_env("BASALT_ADAPTIVE_TIER", had ? prev : "");
             }
         } env_guard;
 
