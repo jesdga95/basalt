@@ -613,6 +613,36 @@ __global__ void k_swiglu_interleaved_f16(const float* __restrict__ gu, uint16_t*
     out[i] = *reinterpret_cast<const uint16_t*>(&h);
 }
 
+__global__ void k_dsa_gather_kv_rows(const uint8_t* __restrict__ src_kv, const int32_t* __restrict__ sel_idx,
+                                     int top_k, int row_bytes, uint8_t* __restrict__ dst_kv,
+                                     int32_t* __restrict__ dst_sel) {
+    const int s = blockIdx.x;
+    const int t = blockIdx.y;
+    const int slot = t * top_k + s;
+    const int32_t cell = sel_idx[slot];
+    if (threadIdx.x == 0) dst_sel[slot] = (cell >= 0) ? slot : -1;
+    if (cell < 0) return;
+    const int n_vec = row_bytes >> 4;
+    const uint4* src = reinterpret_cast<const uint4*>(src_kv + (size_t) cell * (size_t) row_bytes);
+    uint4* dst = reinterpret_cast<uint4*>(dst_kv + (size_t) slot * (size_t) row_bytes);
+    for (int i = threadIdx.x; i < n_vec; i += blockDim.x) dst[i] = src[i];
+}
+
+__global__ void k_dsa_stage_idx_k(const uint8_t* __restrict__ src_idx, const int32_t* __restrict__ pos, int n_tokens,
+                                  int row_bytes, int max_rows, uint8_t* __restrict__ dst_idx) {
+    int max_p = pos[0];
+    for (int i = 1; i < n_tokens; ++i) max_p = max(max_p, pos[i]);
+    const int n_rows = min(max_p + 1, max_rows);
+    if (n_rows <= 0) return;
+    const size_t n_u32 = (size_t) n_rows * (size_t) (row_bytes >> 2);
+    const uint32_t* src = reinterpret_cast<const uint32_t*>(src_idx);
+    uint32_t* dst = reinterpret_cast<uint32_t*>(dst_idx);
+    const size_t stride = (size_t) gridDim.x * (size_t) blockDim.x;
+    for (size_t i = (size_t) blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n_u32; i += stride) {
+        dst[i] = src[i];
+    }
+}
+
 }  // namespace
 
 void gather_f16(const uint16_t* src, const int32_t* tok, uint16_t* dst, int rows, int dim, void* stream) {
@@ -626,6 +656,19 @@ void swiglu_interleaved_f16(const float* gu_interleaved, uint16_t* out, int rows
     if (total <= 0) return;
     const int blocks = (int) ((total + 255) / 256);
     k_swiglu_interleaved_f16<<<blocks, 256, 0, (cudaStream_t) stream>>>(gu_interleaved, out, total);
+}
+
+void dsa_gather_kv_rows(const uint8_t* src_kv, const int32_t* sel_idx, int n_tokens, int top_k, int row_bytes,
+                        uint8_t* dst_kv, int32_t* dst_sel, void* stream) {
+    if (n_tokens <= 0 || top_k <= 0 || row_bytes <= 0 || !src_kv || !dst_kv || !dst_sel) return;
+    const dim3 grid((unsigned) top_k, (unsigned) n_tokens);
+    k_dsa_gather_kv_rows<<<grid, 64, 0, (cudaStream_t) stream>>>(src_kv, sel_idx, top_k, row_bytes, dst_kv, dst_sel);
+}
+
+void dsa_stage_idx_k(const uint8_t* src_idx, const int32_t* pos, int n_tokens, int row_bytes, int max_rows,
+                     uint8_t* dst_idx, void* stream) {
+    if (n_tokens <= 0 || row_bytes <= 0 || max_rows <= 0 || !src_idx || !dst_idx) return;
+    k_dsa_stage_idx_k<<<64, 256, 0, (cudaStream_t) stream>>>(src_idx, pos, n_tokens, row_bytes, max_rows, dst_idx);
 }
 
 }  // namespace basalt::models::xing41

@@ -200,7 +200,7 @@ inline size_t dsa_mla_split_ws_floats(int max_splits, int n_heads, int max_token
 void dsa_mla_attention_preabsorbed(const float* q_lat, const float* q_full, const uint8_t* kv_cache,
                                    const int32_t* sel_idx, int n_tokens, int n_heads, int qk_nope, int top_k,
                                    float attn_scale, bool fp8, float* o_lat, void* stream,
-                                   float* split_ws = nullptr, int max_splits = 0);
+                                   float* split_ws = nullptr, int max_splits = 0, int lat_stride = 0);
 
 /// Tensor-Core FP16 MMA pre-absorbed sparse MLA attention (sm_80+, writes FP16 `o_lat_f16` [n_heads, T, 512]).
 /// Returns true if the MMA kernel launched; returns false on pre-sm_80 GPUs so caller can fall back to FP32 + f32_to_f16.
@@ -227,5 +227,14 @@ void q8x_mmvq(const Q8xMat* mats, int n, int n_in, int ncols, void* stream);
 
 /// Computes argmax (lowest index on tie) and top-1 softmax probability over `logits[0..n_vocab)` on GPU.
 void argmax_softmax_top1(const float* logits, int n_vocab, int32_t* out_id, float* out_conf, void* stream);
+
+/// Coalesced 16-byte gather of selected MLA KV rows from host NUMA VMM into a contiguous VRAM staging buffer
+/// (`dst_kv[slot * row_bytes]` with identity `dst_sel[slot] = cell >= 0 ? slot : -1`). CUDA-graph safe.
+void dsa_gather_kv_rows(const uint8_t* src_kv, const int32_t* sel_idx, int n_tokens, int top_k, int row_bytes,
+                        uint8_t* dst_kv, int32_t* dst_sel, void* stream);
+
+/// Coalesced 4-byte copy of `src_idx[0 .. min(max(pos)+1, max_rows))` from host NUMA VMM into VRAM. CUDA-graph safe.
+void dsa_stage_idx_k(const uint8_t* src_idx, const int32_t* pos, int n_tokens, int row_bytes, int max_rows,
+                     uint8_t* dst_idx, void* stream);
 
 }  // namespace basalt::models::xing41

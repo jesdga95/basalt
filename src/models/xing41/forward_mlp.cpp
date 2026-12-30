@@ -42,7 +42,7 @@ bool ck(cudaError_t e, const char* what, std::string& err) {
 
 bool XingForward::swiglu_down(const DevTensor* w_d, int T, int ff_dim, float* out, std::string& err) {
     const int E = geo_.n_embd;
-    cudaStream_t st = session_.stream(card_);
+    cudaStream_t st = model_.stream(card_);
     if (T <= kMmvqCols && dq8_ && w_d && kernels::native_mmvq_supported(w_d->type) && (ff_dim % 32) == 0) {
         kernels::native_swiglu_quantize_q8_1(s_.ff_g, s_.ff_u, dq8_, ff_dim, T, st);
         return proj(w_d, s_.ff_h, out, T, E, ff_dim, err, /*q8_ready=*/true);
@@ -78,7 +78,7 @@ bool XingForward::finish_pending_moe(std::string& err) {
     pend_.jw.raise();
     if (!peer_ok) return false;
     if (pend_.cpu || pend_.reading) pend_.tier->promote(pend_.tl, pend_.lk);
-    pend_.tier->mark_gap(session_.stream(card_));
+    pend_.tier->mark_gap(model_.stream(card_));
     return true;
 }
 
@@ -87,7 +87,7 @@ bool XingForward::shared_experts(int layer, const float* normed, int T, float* o
     const int sh = geo_.n_shared * geo_.n_ff_exp;
     if (sh <= 0) return true;
     const int E = geo_.n_embd;
-    cudaStream_t st = session_.stream(card_);
+    cudaStream_t st = model_.stream(card_);
     const DevTensor* w_g = model_.tensor(layer, "ffn_gate_shexp.weight");
     const DevTensor* w_u = model_.tensor(layer, "ffn_up_shexp.weight");
     const DevTensor* w_d = model_.tensor(layer, "ffn_down_shexp.weight");
@@ -206,7 +206,7 @@ void XingForward::run_stq_gpu_group(const ExpertLayer& el, const int32_t* uniq, 
 
 bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
     const int E = geo_.n_embd;
-    cudaStream_t st = session_.stream(card_);
+    cudaStream_t st = model_.stream(card_);
 
     // Leading dense MLP layers (0..n_dense-1), striped by kAttStripe.
     if (geo_.is_dense_mlp(layer)) {

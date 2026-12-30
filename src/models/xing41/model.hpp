@@ -1,11 +1,13 @@
-// src/models/xing41/model.hpp - loaded Xing4.1-Flash pack: dense tensors on 1 or 2 (split) GPUs, routed experts in ExpertTier.
+// src/models/xing41/model.hpp - loaded Xing4.1-Flash pack: dense tensors, shared KV pools, streams, and ExpertTier.
 #pragma once
 
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "models/xing41/pack.hpp"
 
+#include <cuda_runtime.h>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -23,6 +25,8 @@ class ExpertPool;
 
 namespace basalt::models::xing41 {
 
+class XingForward;
+
 struct DevTensor {
     std::string name;
     void* ptr = nullptr;
@@ -34,6 +38,7 @@ struct DevTensor {
 
 class XingModel final : public model::LoadedModel, public model::SplitHooks {
 public:
+    XingModel();
     ~XingModel() override;
 
     model::Result plan(const model::LoadRequest& req, core::LoadPlan& reads,
@@ -63,6 +68,8 @@ public:
     int card_of(int layer) const { return (cut_ > 0 && layer >= cut_) ? 1 : 0; }
     int layer_begin(int card) const { return card == 0 ? 0 : cut_; }
     int layer_end(int card) const { return (cut_ > 0 && card == 0) ? cut_ : pack_.geo.n_layers; }
+    int64_t context() const override { return (int64_t) context_; }
+    int num_slots() const { return num_slots_; }
 
     int read_fd() const { return read_fd_; }
     const std::string& path() const { return path_; }
@@ -70,11 +77,28 @@ public:
     int profile_save_min() const { return req_.expert_profile_save_min; }
     int total_moe_layers() const { return total_moe_layers_; }
     bool kv_fp8() const { return kv_fp8_; }
+    bool kv_host_vmm() const { return kv_host_vmm_; }
+    bool kv_host_vmm_auto() const { return kv_host_vmm_auto_; }
+    const std::vector<uint8_t>& layer_host_vmm() const { return layer_host_vmm_; }
+    bool layer_is_host_vmm(int layer) const {
+        return layer >= 0 && layer < (int) layer_host_vmm_.size() && layer_host_vmm_[(size_t) layer] != 0;
+    }
+    bool mtp_host_vmm() const { return mtp_host_vmm_; }
+    int host_vmm_layer_count() const;
     bool mtp_enabled() const { return mtp_active_; }
     bool wide_windows_asked() const { return req_.spec >= 2; }
     int spec_window() const { return req_.spec; }
     uint64_t footprint_bytes(int card = 0) const { return footprint_[card]; }
     const float* rope_step_dev(int card = 0) const { return d_rope_step_[card]; }
+
+    cudaStream_t stream(int card = 0) const { return stream_[card]; }
+    core::SharedKvPool& kv_pool(int card = 0) { return kv_pool_[card]; }
+    const core::SharedKvPool& kv_pool(int card = 0) const { return kv_pool_[card]; }
+    XingForward* forward(int card, std::string& err);
+    XingForward* forward_existing(int card) const { return forward_[card].get(); }
+    bool& tier_lent(int card) { return lent_[card]; }
+    bool wait_prior_split_handoff(std::string& err);
+    bool transfer_split_handoff(int tokens, std::string& err);
 
     core::ExpertTier* tier(int card = 0) const { return tier_[card].get(); }
     core::ExpertTier* draft_tier() const { return draft_tier_.get(); }
@@ -107,6 +131,8 @@ private:
     bool open_and_check(const std::string& path, std::string& err);
     bool load_dense_weights(core::LoadPlan& reads, std::string& err);
     bool check_expert_layouts(std::string& err);
+    bool plan_kv_residency(uint64_t context, std::string& err);
+    bool ensure_handoff_host(int tokens, std::string& err);
     core::ExpertTierSpec tier_spec(int card) const;
     bool ensure_tiers(core::LoadPlan& reads, std::string& err);
 
@@ -118,7 +144,24 @@ private:
     int cut_ = 0;
     int read_fd_ = -1;
     model::LoadRequest req_;
+    uint64_t context_ = 0;
+    int num_slots_ = 1;
     bool kv_fp8_ = true;
+    bool kv_host_vmm_ = false;
+    bool kv_host_vmm_auto_ = false;
+    std::vector<uint8_t> layer_host_vmm_;
+    bool mtp_host_vmm_ = false;
+    core::SharedKvPool kv_pool_[2];
+    cudaStream_t stream_[2] = {nullptr, nullptr};
+    std::unique_ptr<XingForward> forward_[2];
+    std::string fwd_err_;
+    bool lent_[2] = {false, false};
+    cudaEvent_t handoff_ev_ = nullptr;
+    cudaEvent_t handoff_read_ev_ = nullptr;
+    bool handoff_read_armed_ = false;
+    float* h_handoff_x_ = nullptr;
+    int32_t* h_handoff_sel_ = nullptr;
+    int handoff_cap_ = 0;
     uint64_t cache_bytes_[2] = {0, 0};
     uint64_t footprint_[2] = {0, 0};
     float* d_rope_step_[2] = {nullptr, nullptr};

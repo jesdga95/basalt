@@ -61,7 +61,6 @@ const float* XingForward::mtp_f32(const char* name, std::string& err) {
 
 bool XingForward::init_mtp(std::string& err) {
     const int E = geo_.n_embd;
-    const size_t prev_b = (size_t) kMtpKeep * (size_t) E * sizeof(float);
     const size_t emb_b = (size_t) kMtpStripe * (size_t) E * sizeof(float);
     const size_t cat_b = (size_t) kMtpStripe * 2u * (size_t) E * sizeof(float);
     const size_t cur_b = (size_t) kMtpStripe * (size_t) E * sizeof(float);
@@ -72,8 +71,7 @@ bool XingForward::init_mtp(std::string& err) {
                                   model_.mtp_is_stq() ? kernels::exl3_expert_scratch_bytes(kMaxExpertsPerToken, E, geo_.n_ff_exp) : 0);
     const size_t exr_b = (size_t) kMaxExpertsPerToken * (size_t) E * sizeof(float);
 
-    if (!ck(cudaMalloc(reinterpret_cast<void**>(&mtp_prev_h_), prev_b), "mtp_prev_h", err) ||
-        !ck(cudaMalloc(reinterpret_cast<void**>(&mtp_emb_), emb_b), "mtp_emb", err) ||
+    if (!ck(cudaMalloc(reinterpret_cast<void**>(&mtp_emb_), emb_b), "mtp_emb", err) ||
         !ck(cudaMalloc(reinterpret_cast<void**>(&mtp_cat_), cat_b), "mtp_cat", err) ||
         !ck(cudaMalloc(reinterpret_cast<void**>(&mtp_cur_), cur_b), "mtp_cur", err) ||
         !ck(cudaMalloc(reinterpret_cast<void**>(&mtp_logits_), log_b), "mtp_logits", err) ||
@@ -91,14 +89,13 @@ bool XingForward::init_mtp(std::string& err) {
         free_mtp();
         return false;
     }
-    held_bytes_ += prev_b + emb_b + cat_b + cur_b + log_b + pos_b + xq_b + scr_b + exr_b + 8u;
+    held_bytes_ += emb_b + cat_b + cur_b + log_b + pos_b + xq_b + scr_b + exr_b + 8u;
     mtp_ready_ = true;
     return true;
 }
 
 void XingForward::free_mtp() {
     mtp_ready_ = false;
-    if (mtp_prev_h_) { cudaFree(mtp_prev_h_); mtp_prev_h_ = nullptr; }
     if (mtp_emb_) { cudaFree(mtp_emb_); mtp_emb_ = nullptr; }
     if (mtp_cat_) { cudaFree(mtp_cat_); mtp_cat_ = nullptr; }
     if (mtp_cur_) { cudaFree(mtp_cur_); mtp_cur_ = nullptr; }
@@ -112,8 +109,6 @@ void XingForward::free_mtp() {
     if (mtp_h_pos_) { cudaFreeHost(mtp_h_pos_); mtp_h_pos_ = nullptr; }
     if (mtp_pick_h_) { cudaFreeHost(mtp_pick_h_); mtp_pick_h_ = nullptr; }
     if (mtp_conf_h_) { cudaFreeHost(mtp_conf_h_); mtp_conf_h_ = nullptr; }
-    mtp_prev_pos0_ = -1;
-    mtp_keep_ = 0;
 }
 
 bool XingForward::mtp_kv_store_slice(const float* h_prev, const int32_t* next_tokens, int n, int64_t cache_pos0,
@@ -124,8 +119,8 @@ bool XingForward::mtp_kv_store_slice(const float* h_prev, const int32_t* next_to
     const int qk_nope = geo_.qk_nope;
     const int qk_rope = geo_.qk_rope;
     const int idim = geo_.idx_dim;
-    const bool fp8 = session_.caches(card_).fp8();
-    cudaStream_t st = session_.stream(card_);
+    const bool fp8 = active_caches_->fp8();
+    cudaStream_t st = model_.stream(card_);
 
     const float* ew = mtp_f32("mtp.enorm.weight", err);
     const float* hw = mtp_f32("mtp.hnorm.weight", err);
@@ -165,8 +160,8 @@ bool XingForward::mtp_kv_store_slice(const float* h_prev, const int32_t* next_to
     if (!proj(model_.tensor("mtp.indexer.wk.weight"), s_.normed, s_.ik, n, idim, E, err, /*q8_ready=*/true))
         return false;
 
-    uint8_t* mtp_kv = session_.caches(card_).mtp_kv();
-    uint8_t* mtp_idx = session_.caches(card_).mtp_idx_k();
+    uint8_t* mtp_kv = active_caches_->mtp_kv();
+    uint8_t* mtp_idx = active_caches_->mtp_idx_k();
     // Pass 1 dummy head for Q/IQ RoPE while storing exact KV and Indexer K rows into Layer-45 caches.
     dsa_qkv_rope_and_store(s_.q, s_.kv_a, kv_a_norm, mtp_pos_, n, 1, qk_nope, qk_rope, kv_lora, geo_.lora_rms_eps,
                            model_.rope_step_dev(card_), mtp_kv, fp8, st);
@@ -175,42 +170,42 @@ bool XingForward::mtp_kv_store_slice(const float* h_prev, const int32_t* next_to
     return true;
 }
 
-bool XingForward::mtp_update_cache(const int32_t* tokens, int n_tokens, int64_t pos0, std::string& err) {
-    if (!mtp_ready_ || n_tokens <= 0) return true;
+bool XingForward::mtp_update_cache_from(const float* hidden_rows, const int32_t* tokens, int n_tokens, int64_t pos0,
+                                        std::string& err) {
+    if (!mtp_ready_ || !active_mtp_ || !active_mtp_->prev_h || n_tokens <= 0) return true;
     const int E = geo_.n_embd;
-    cudaStream_t st = session_.stream(card_);
-    if (pos0 == 0) {
-        mtp_prev_pos0_ = -1;
-        mtp_keep_ = 0;
-    }
+    cudaStream_t st = model_.stream(card_);
+    if (pos0 == 0) active_mtp_->reset();
 
     // 1. Bridge cell `pos0 - 1` using saved h_main[pos0 - 1] and tokens[0].
     if (pos0 >= 1) {
-        const int r = mtp_keep_row(pos0 - 1);
+        const int r = active_mtp_->keep_row(pos0 - 1);
         if (r >= 0) {
-            if (!mtp_kv_store_slice(mtp_prev_h_ + (size_t) r * (size_t) E, tokens, 1, pos0 - 1, err)) return false;
+            if (!mtp_kv_store_slice(active_mtp_->prev_h + (size_t) r * (size_t) E, tokens, 1, pos0 - 1, err))
+                return false;
         }
     }
 
-    // 2. Interior pairs (s_.x[i], tokens[i + 1]) -> cache cells `pos0 + i`.
+    // 2. Interior pairs (hidden_rows[i], tokens[i + 1]) -> cache cells `pos0 + i`.
     if (n_tokens > 1) {
-        const int step = std::max(1, std::min(cap_, kMtpStripe));
+        const int step = std::max(1, std::min(std::max(cap_, kExpertRows), kMtpStripe));
         for (int i = 0; i < n_tokens - 1; i += step) {
             const int cnt = std::min(step, n_tokens - 1 - i);
-            if (!mtp_kv_store_slice(s_.x + (size_t) i * (size_t) E, tokens + i + 1, cnt, pos0 + i, err)) return false;
+            if (!mtp_kv_store_slice(hidden_rows + (size_t) i * (size_t) E, tokens + i + 1, cnt, pos0 + i, err))
+                return false;
         }
     }
 
     // 3. Keep up to kMtpKeep trailing main-model hidden rows for draft_begin (covers 0..kMtpKeep-1 accepted drafts).
     const int keep = std::min(n_tokens, kMtpKeep);
-    const float* tail = s_.x + (size_t) (n_tokens - keep) * (size_t) E;
-    if (!ck(cudaMemcpyAsync(mtp_prev_h_, tail, (size_t) keep * (size_t) E * sizeof(float), cudaMemcpyDeviceToDevice,
-                            st),
+    const float* tail = hidden_rows + (size_t) (n_tokens - keep) * (size_t) E;
+    if (!ck(cudaMemcpyAsync(active_mtp_->prev_h, tail, (size_t) keep * (size_t) E * sizeof(float),
+                            cudaMemcpyDeviceToDevice, st),
             "mtp keep hidden", err)) {
         return false;
     }
-    mtp_prev_pos0_ = pos0 + (n_tokens - keep);
-    mtp_keep_ = keep;
+    active_mtp_->prev_pos0 = pos0 + (n_tokens - keep);
+    active_mtp_->keep = keep;
     return true;
 }
 
@@ -227,8 +222,8 @@ bool XingForward::mtp_step_one(int32_t tok, int64_t cache_pos, int32_t& out_id, 
     const int idim = geo_.idx_dim;
     const int top_k = geo_.idx_top_k;
     const int K = geo_.n_used;
-    const bool fp8 = session_.caches(card_).fp8();
-    cudaStream_t st = session_.stream(card_);
+    const bool fp8 = active_caches_->fp8();
+    cudaStream_t st = model_.stream(card_);
 
     const float* ew = mtp_f32("mtp.enorm.weight", err);
     const float* hw = mtp_f32("mtp.hnorm.weight", err);
@@ -291,8 +286,8 @@ bool XingForward::mtp_step_one(int32_t tok, int64_t cache_pos, int32_t& out_id, 
               /*q8_ready=*/true))
         return false;
 
-    uint8_t* mtp_kv = session_.caches(card_).mtp_kv();
-    uint8_t* mtp_idx = session_.caches(card_).mtp_idx_k();
+    uint8_t* mtp_kv = active_caches_->mtp_kv();
+    uint8_t* mtp_idx = active_caches_->mtp_idx_k();
     dsa_qkv_rope_and_store(s_.q, s_.kv_a, kv_a_norm, mtp_pos_, 1, H, qk_nope, qk_rope, kv_lora, geo_.lora_rms_eps,
                            model_.rope_step_dev(card_), mtp_kv, fp8, st);
     dsa_indexer_prepare(s_.iq, s_.ik, kn_w, kn_b, mtp_pos_, 1, ih, idim, qk_rope, geo_.idx_ln_eps,
@@ -300,7 +295,14 @@ bool XingForward::mtp_step_one(int32_t tok, int64_t cache_pos, int32_t& out_id, 
 
     const int stride = (int) std::max<int64_t>(cache_pos + 1, 1);
     if (!ensure_scores_buf(1, stride, err)) return false;
-    dsa_indexer_topk(s_.iq, s_.iw, mtp_idx, mtp_pos_, 1, ih, idim, top_k, fp8, idx_scores_, stride, s_.sel_idx, st);
+    const bool mtp_hv = model_.mtp_host_vmm();
+    const uint8_t* mtp_idx_read = mtp_idx;
+    if (mtp_hv && idx_stage_ && (cache_pos + 1 <= idx_stage_rows_)) {
+        dsa_stage_idx_k(mtp_idx, mtp_pos_, 1, (int) active_caches_->layout().idx_row_bytes(), idx_stage_rows_,
+                        idx_stage_, st);
+        mtp_idx_read = idx_stage_;
+    }
+    dsa_indexer_topk(s_.iq, s_.iw, mtp_idx_read, mtp_pos_, 1, ih, idim, top_k, fp8, idx_scores_, stride, s_.sel_idx, st);
 
     const DevTensor* kv_b = model_.tensor("mtp.attn_kv_b.weight");
     if (!kv_b || !kv_b->ptr) {
@@ -310,8 +312,16 @@ bool XingForward::mtp_step_one(int32_t tok, int64_t cache_pos, int32_t& out_id, 
     const float attn_scale = yarn_attn_scale(qk_hd, geo_.yarn_factor, geo_.yarn_mscale_all_dim);
     mla_q_absorb_direct(kv_b->ptr, kv_b->type, s_.q, 1, H, qk_nope, qk_rope, v_dim, kv_lora, s_.q_lat, st);
     const int splits = mla_split_ws_ ? mla_max_splits_ : 0;
-    dsa_mla_attention_preabsorbed(s_.q_lat, s_.q, mtp_kv, s_.sel_idx, 1, H, qk_nope, top_k, attn_scale, fp8, s_.o_lat,
-                                  st, mla_split_ws_, splits);
+    const uint8_t* mtp_kv_read = mtp_kv;
+    const int32_t* mtp_sel_read = s_.sel_idx;
+    if (mtp_hv && kv_stage_ && kv_stage_sel_) {
+        dsa_gather_kv_rows(mtp_kv, s_.sel_idx, 1, top_k, (int) active_caches_->layout().kv_row_bytes(), kv_stage_,
+                           kv_stage_sel_, st);
+        mtp_kv_read = kv_stage_;
+        mtp_sel_read = kv_stage_sel_;
+    }
+    dsa_mla_attention_preabsorbed(s_.q_lat, s_.q, mtp_kv_read, mtp_sel_read, 1, H, qk_nope, top_k, attn_scale, fp8,
+                                  s_.o_lat, st, mla_split_ws_, splits);
     mla_v_unabsorb_direct(kv_b->ptr, kv_b->type, s_.o_lat, 1, H, qk_nope, v_dim, kv_lora, s_.o_th, st);
     if (!proj(model_.tensor("mtp.attn_output.weight"), s_.o_th, s_.sub_out, 1, E, H * v_dim, err)) return false;
     kernels::add_inplace(mtp_cur_, s_.sub_out, (int64_t) E, st);
@@ -447,19 +457,21 @@ bool XingForward::mtp_step_one(int32_t tok, int64_t cache_pos, int32_t& out_id, 
     return ck(cudaGetLastError(), "mtp step", err);
 }
 
-bool XingForward::draft_chain(int32_t anchor, int64_t pos, int max_steps, int32_t* out_ids, float* out_conf, int& out_n,
-                              const std::function<bool(const float*, int, int)>& need, std::string& err) {
+bool XingForward::draft_chain(XingSession& sess, int32_t anchor, int64_t pos, int max_steps, int32_t* out_ids,
+                              float* out_conf, int& out_n, const std::function<bool(const float*, int, int)>& need,
+                              std::string& err) {
     out_n = 0;
-    if (!mtp_ready_ || max_steps <= 0 || pos < 1) return true;
-    const int row = mtp_keep_row(pos - 1);
+    bind_session(sess);
+    if (!mtp_ready_ || !active_mtp_ || !active_mtp_->prev_h || max_steps <= 0 || pos < 1) return true;
+    const int row = active_mtp_->keep_row(pos - 1);
     if (row < 0) return true;
 
     const core::OnDevice here(device_);
     if (!grow_scratch(1, err)) return false;
 
     const int E = geo_.n_embd;
-    cudaStream_t st = session_.stream(card_);
-    if (!ck(cudaMemcpyAsync(mtp_cur_, mtp_prev_h_ + (size_t) row * (size_t) E, (size_t) E * sizeof(float),
+    cudaStream_t st = model_.stream(card_);
+    if (!ck(cudaMemcpyAsync(mtp_cur_, active_mtp_->prev_h + (size_t) row * (size_t) E, (size_t) E * sizeof(float),
                             cudaMemcpyDeviceToDevice, st),
             "mtp init hidden", err)) {
         return false;
@@ -469,7 +481,7 @@ bool XingForward::draft_chain(int32_t anchor, int64_t pos, int max_steps, int32_
     for (int step = 0; step < max_steps; ++step) {
         if (step > 0 && need && !need(out_conf, step, max_steps)) break;
         const int64_t cache_pos = pos - 1 + step;
-        if (cache_pos + 1 >= (int64_t) session_.context()) break;
+        if (cache_pos + 1 >= (int64_t) context_) break;
         int32_t id = -1;
         float conf = 0.0f;
         if (!mtp_step_one(cur_tok, cache_pos, id, conf, err)) return false;

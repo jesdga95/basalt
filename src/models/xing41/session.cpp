@@ -1,7 +1,6 @@
-// src/models/xing41/session.cpp - single-slot Xing4.1-Flash ModelSession (1 GPU, peer GPUs, or 2-GPU layer split).
+// src/models/xing41/session.cpp - Xing4.1-Flash ModelSession lifecycle, solo decode/prefill, sampling, and MTP drafting.
 #include "models/xing41/session.hpp"
 
-#include "basalt/core/card_link.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -35,37 +34,20 @@ XingSession::XingSession(XingModel& model, uint64_t context, bool fp8, std::stri
       head_card_(model.head_card()),
       context_(context),
       n_vocab_((int) model.desc().n_vocab) {
-    uint64_t total_cache_bytes = 0;
+    uint64_t total_vram_res = 0;
+    uint64_t total_host_res = 0;
     for (int c = 0; c < cards_; ++c) {
         card_dev_[c] = model.card_device(c);
         const core::OnDevice here(card_dev_[c]);
-        const cudaError_t e_st = cudaStreamCreate(&stream_[c]);
-        if (e_st != cudaSuccess) {
-            err = std::string("xing41 session: cudaStreamCreate failed: ") + cudaGetErrorString(e_st);
+        if (!caches_[c].alloc_range(model.geo(), model.layer_begin(c), model.layer_end(c), context, fp8,
+                                    model.layer_host_vmm(), err)) {
             return;
         }
-        if (!caches_[c].alloc_range(model.geo(), model.layer_begin(c), model.layer_end(c), context, fp8, err)) return;
         if (c == head_card_ && model.mtp_enabled()) {
-            if (!caches_[c].alloc_mtp(err)) return;
+            if (!caches_[c].alloc_mtp(model.mtp_host_vmm(), err)) return;
         }
-        total_cache_bytes += caches_[c].bytes();
-    }
-
-    if (cards_ == 2) {
-        {
-            const core::OnDevice on0(card_dev_[0]);
-            if (cudaEventCreateWithFlags(&handoff_ev_, cudaEventDisableTiming) != cudaSuccess) {
-                err = "xing41 session: failed to create split handoff event";
-                return;
-            }
-        }
-        {
-            const core::OnDevice on1(card_dev_[1]);
-            if (cudaEventCreateWithFlags(&handoff_read_ev_, cudaEventDisableTiming) != cudaSuccess) {
-                err = "xing41 session: failed to create split handoff-read event";
-                return;
-            }
-        }
+        total_vram_res += caches_[c].vram_reserved_bytes();
+        total_host_res += caches_[c].host_reserved_bytes();
     }
 
     {
@@ -83,25 +65,35 @@ XingSession::XingSession(XingModel& model, uint64_t context, bool fp8, std::stri
             err = "xing41 session: failed to allocate pinned pick buffer";
             return;
         }
+        if (model.mtp_enabled()) {
+            const size_t prev_b = (size_t) kExpertRows * (size_t) model.geo().n_embd * sizeof(float);
+            if (cudaMalloc(reinterpret_cast<void**>(&mtp_state_.prev_h), prev_b) != cudaSuccess) {
+                err = "xing41 session: failed to allocate MTP hidden state";
+                return;
+            }
+        }
     }
 
-    basalt::log::info("basalt xing41 session", "context=%llu kv=%s caches=%.2f MiB%s",
+    basalt::log::info("basalt xing41 session", "context=%llu kv=%s elastic_va=%.2f MiB vram + %.2f MiB host%s",
                       (unsigned long long) context_, fp8 ? "fp8" : "fp16",
-                      (double) total_cache_bytes / 1048576.0, cards_ == 2 ? " (2-GPU split)" : "");
+                      (double) total_vram_res / 1048576.0, (double) total_host_res / 1048576.0,
+                      cards_ == 2 ? " (2-GPU split)" : "");
 }
 
 XingSession::~XingSession() {
     if (!model_.profile_save_path().empty()) save_profile("exit");
     for (int c = 0; c < cards_; ++c) {
-        if (stream_[c]) {
+        if (model_.stream(c)) {
             const core::OnDevice here(card_dev_[c]);
-            cudaStreamSynchronize(stream_[c]);
+            cudaStreamSynchronize(model_.stream(c));
         }
+        graphs_[c].clear(card_dev_[c]);
     }
-    for (int c = 0; c < 2; ++c) forward_[c].reset();
     {
         const core::OnDevice on_head(card_dev_[head_card_]);
         if (logits_) cudaFree(logits_);
+        if (row_logits_) cudaFree(row_logits_);
+        if (mtp_state_.prev_h) cudaFree(mtp_state_.prev_h);
         if (pick_) cudaFree(pick_);
         if (h_pick_) cudaFreeHost(h_pick_);
         if (d_bias_) cudaFree(d_bias_);
@@ -109,58 +101,53 @@ XingSession::~XingSession() {
         if (d_mask_) cudaFree(d_mask_);
         if (d_history_) cudaFree(d_history_);
     }
-    if (h_handoff_x_) cudaFreeHost(h_handoff_x_);
-    if (h_handoff_sel_) cudaFreeHost(h_handoff_sel_);
-    if (handoff_ev_) {
-        const core::OnDevice on0(card_dev_[0]);
-        cudaEventDestroy(handoff_ev_);
-    }
-    if (handoff_read_ev_) {
-        const core::OnDevice on1(card_dev_[1]);
-        cudaEventDestroy(handoff_read_ev_);
-    }
     for (int c = 0; c < cards_; ++c) {
         const core::OnDevice here(card_dev_[c]);
-        if (stream_[c]) cudaStreamDestroy(stream_[c]);
+        caches_[c].trim(0, model_.kv_pool(c));
         caches_[c].free();
     }
 }
 
-XingForward* XingSession::forward(int card, std::string& err) {
-    if (!fwd_err_.empty()) {
-        err = fwd_err_;
-        return nullptr;
+cudaStream_t XingSession::stream(int card) const { return model_.stream(card); }
+
+XingForward* XingSession::forward(int card, std::string& err) { return model_.forward(card, err); }
+
+bool XingSession::ensure_row_logits(std::string& err) {
+    if (row_logits_) return true;
+    const core::OnDevice on_head(card_dev_[head_card_]);
+    const size_t bytes = (size_t) kExpertRows * (size_t) n_vocab_ * sizeof(float);
+    if (cudaMalloc(reinterpret_cast<void**>(&row_logits_), bytes) != cudaSuccess) {
+        err = "xing41 session: out of device memory for multi-row logits";
+        return false;
     }
-    if (!forward_[card]) {
-        std::string e;
-        auto f = std::make_unique<XingForward>(*this, card, e);
-        if (!e.empty()) {
-            fwd_err_ = e;
-            err = e;
-            return nullptr;
-        }
-        forward_[card] = std::move(f);
-    }
-    return forward_[card].get();
+    return true;
 }
 
 int XingSession::window_cap_card(int card, int want_tokens) {
     const core::OnDevice here(card_dev_[card]);
     const Pack& pack = model_.pack();
     const int goal = std::clamp(want_tokens, 1, kMaxPrefillChunk);
-    const uint64_t held = forward_[card] ? forward_[card]->held_bytes() : 0;
+    XingForward* fwd = model_.forward_existing(card);
+    const uint64_t held = fwd ? fwd->held_bytes() : 0;
     const uint64_t own_all = model_.footprint_bytes(card);
     const uint64_t own = own_all > held ? own_all - held : 0;
-    const uint64_t scratch = forward_[card] ? forward_[card]->scratch_bytes() : 0;
+    const uint64_t scratch = fwd ? fwd->scratch_bytes() : 0;
 
     const bool peer_share =
         model_.tier(card) && (model_.tier(card)->peer_share() != nullptr ||
                               (model_.has_stq_layers() && !model_.tier(card)->peers().empty()));
+    const uint64_t hv_prefill_extra =
+        (model_.host_vmm_layer_count() > 0)
+            ? (context_ * (uint64_t) (caches_[card].layout().kv_row_bytes() + caches_[card].layout().idx_row_bytes()))
+            : 0;
+    auto win_need = [&](int want) -> uint64_t {
+        return xing41_window_bytes(pack, context_, want, peer_share) + (want > kMmvqCols ? hv_prefill_extra : 0);
+    };
     auto fit_cap = [&](uint64_t avail) -> int {
-        if (xing41_window_bytes(pack, context_, goal, peer_share) <= avail) return goal;
+        if (win_need(goal) <= avail) return goal;
         for (int want = kMaxPrefillChunk; want >= 1; want = (want == 1 ? 0 : std::max(1, want / 2))) {
             if (want >= goal) continue;
-            if (xing41_window_bytes(pack, context_, want, peer_share) <= avail) return want;
+            if (win_need(want) <= avail) return want;
             if (want == 1) break;
         }
         return 0;
@@ -179,12 +166,12 @@ int XingSession::window_cap_card(int card, int want_tokens) {
         core::ExpertTier* t = model_.tier(card);
         if (!t) return cap;
         if (!t->partial_lend()) {
-            lent_[card] = true;
+            model_.tier_lent(card) = true;
             t->shrink();
         } else {
             bool borrowed = false;
             auto try_lend = [&](int want) -> bool {
-                const uint64_t total_need = own + xing41_window_bytes(pack, context_, want, peer_share) + kWindowMargin;
+                const uint64_t total_need = own + win_need(want) + kWindowMargin;
                 const uint64_t need_free = total_need > scratch ? (total_need - scratch) : 0;
                 return t->lend(need_free);
             };
@@ -202,7 +189,7 @@ int XingSession::window_cap_card(int card, int want_tokens) {
                 }
             }
             if (!borrowed) return cap;
-            lent_[card] = true;
+            model_.tier_lent(card) = true;
         }
     }
 }
@@ -213,124 +200,19 @@ int XingSession::window_cap(int want_tokens) {
     return cap;
 }
 
-bool XingSession::ensure_handoff_host(int tokens, std::string& err) {
-    if (tokens <= handoff_cap_) return true;
-    if (h_handoff_x_) { cudaFreeHost(h_handoff_x_); h_handoff_x_ = nullptr; }
-    if (h_handoff_sel_) { cudaFreeHost(h_handoff_sel_); h_handoff_sel_ = nullptr; }
-    handoff_cap_ = 0;
-
-    const Geometry& g = model_.geo();
-    const size_t x_b = (size_t) tokens * (size_t) g.n_embd * sizeof(float);
-    if (cudaHostAlloc(reinterpret_cast<void**>(&h_handoff_x_), x_b, cudaHostAllocDefault) != cudaSuccess) {
-        err = "xing41 session: out of pinned host memory for split activation handoff";
-        return false;
-    }
-    if (!g.is_full_indexer(model_.split_at())) {
-        const size_t sel_b = (size_t) tokens * (size_t) g.idx_top_k * sizeof(int32_t);
-        if (cudaHostAlloc(reinterpret_cast<void**>(&h_handoff_sel_), sel_b, cudaHostAllocDefault) != cudaSuccess) {
-            cudaFreeHost(h_handoff_x_);
-            h_handoff_x_ = nullptr;
-            err = "xing41 session: out of pinned host memory for split IndexShare handoff";
-            return false;
-        }
-    }
-    handoff_cap_ = tokens;
-    return true;
-}
-
 bool XingSession::run_piece(const int32_t* tokens, int piece, int64_t pos0, bool want_logits, std::string& err,
                             int logit_rows) {
     XingForward* f0 = forward(0, err);
     if (!f0) return false;
-    if (cards_ == 1) return f0->run(tokens, piece, pos0, want_logits, err, logit_rows);
+    if (cards_ == 1) return f0->run(*this, tokens, piece, pos0, want_logits, err, logit_rows);
 
     XingForward* f1 = forward(1, err);
     if (!f1) return false;
-
-    // Prevent card 0 from overwriting its output hidden/sel buffers while card 1 is still reading the prior piece.
-    if (handoff_read_armed_) {
-        const core::OnDevice on0(card_dev_[0]);
-        if (cudaStreamWaitEvent(stream_[0], handoff_read_ev_, 0) != cudaSuccess) {
-            err = "xing41 split: wait for prior handoff read failed";
-            return false;
-        }
-        handoff_read_armed_ = false;
-    }
-
-    if (!f0->run(tokens, piece, pos0, /*want_logits=*/false, err)) return false;
+    if (!model_.wait_prior_split_handoff(err)) return false;
+    if (!f0->run(*this, tokens, piece, pos0, /*want_logits=*/false, err)) return false;
     if (!f1->prepare_split_input(piece, pos0, err)) return false;
-
-    const Geometry& g = model_.geo();
-    const bool need_sel = !g.is_full_indexer(model_.split_at());
-    const size_t x_bytes = (size_t) piece * (size_t) g.n_embd * sizeof(float);
-    const size_t sel_bytes = (size_t) piece * (size_t) g.idx_top_k * sizeof(int32_t);
-    const int dev0 = card_dev_[0];
-    const int dev1 = card_dev_[1];
-    const bool same_dev = (dev0 == dev1);
-    const bool p2p = !same_dev && core::can_access_peer(dev0, dev1);
-
-    if (same_dev || p2p) {
-        {
-            const core::OnDevice on0(dev0);
-            if (cudaEventRecord(handoff_ev_, stream_[0]) != cudaSuccess) {
-                err = "xing41 split: handoff event record failed";
-                return false;
-            }
-        }
-        {
-            const core::OnDevice on1(dev1);
-            if (cudaStreamWaitEvent(stream_[1], handoff_ev_, 0) != cudaSuccess) {
-                err = "xing41 split: handoff event wait failed";
-                return false;
-            }
-            cudaError_t ce1 = same_dev
-                                  ? cudaMemcpyAsync(f1->hidden_dev(), f0->hidden_dev(), x_bytes,
-                                                    cudaMemcpyDeviceToDevice, stream_[1])
-                                  : cudaMemcpyPeerAsync(f1->hidden_dev(), dev1, f0->hidden_dev(), dev0, x_bytes,
-                                                        stream_[1]);
-            cudaError_t ce2 = cudaSuccess;
-            if (ce1 == cudaSuccess && need_sel) {
-                ce2 = same_dev ? cudaMemcpyAsync(f1->sel_idx_dev(), f0->sel_idx_dev(), sel_bytes,
-                                                 cudaMemcpyDeviceToDevice, stream_[1])
-                               : cudaMemcpyPeerAsync(f1->sel_idx_dev(), dev1, f0->sel_idx_dev(), dev0, sel_bytes,
-                                                     stream_[1]);
-            }
-            if (ce1 != cudaSuccess || ce2 != cudaSuccess ||
-                cudaEventRecord(handoff_read_ev_, stream_[1]) != cudaSuccess) {
-                err = std::string("xing41 split: P2P handoff failed: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
-            }
-            handoff_read_armed_ = true;
-        }
-    } else {
-        if (!ensure_handoff_host(piece, err)) return false;
-        {
-            const core::OnDevice on0(dev0);
-            if (cudaMemcpyAsync(h_handoff_x_, f0->hidden_dev(), x_bytes, cudaMemcpyDeviceToHost, stream_[0]) !=
-                    cudaSuccess ||
-                (need_sel && cudaMemcpyAsync(h_handoff_sel_, f0->sel_idx_dev(), sel_bytes, cudaMemcpyDeviceToHost,
-                                             stream_[0]) != cudaSuccess) ||
-                cudaEventRecord(handoff_ev_, stream_[0]) != cudaSuccess ||
-                cudaEventSynchronize(handoff_ev_) != cudaSuccess) {
-                err = "xing41 split: staged D2H handoff failed";
-                return false;
-            }
-        }
-        {
-            const core::OnDevice on1(dev1);
-            if (cudaMemcpyAsync(f1->hidden_dev(), h_handoff_x_, x_bytes, cudaMemcpyHostToDevice, stream_[1]) !=
-                    cudaSuccess ||
-                (need_sel && cudaMemcpyAsync(f1->sel_idx_dev(), h_handoff_sel_, sel_bytes, cudaMemcpyHostToDevice,
-                                             stream_[1]) != cudaSuccess) ||
-                cudaEventRecord(handoff_read_ev_, stream_[1]) != cudaSuccess) {
-                err = "xing41 split: staged H2D handoff failed";
-                return false;
-            }
-            handoff_read_armed_ = true;
-        }
-    }
-
-    return f1->run_from_hidden(tokens, piece, pos0, want_logits, err, logit_rows);
+    if (!model_.transfer_split_handoff(piece, err)) return false;
+    return f1->run_from_hidden(*this, tokens, piece, pos0, want_logits, err, logit_rows);
 }
 
 model::Result XingSession::set_logit_bias(const float* bias) {
@@ -344,7 +226,7 @@ model::Result XingSession::set_logit_bias(const float* bias) {
             return {model::Status::Error, "xing41: out of device memory for logit bias"};
         d_bias_ = static_cast<float*>(v);
     }
-    if (cudaMemcpyAsync(d_bias_, bias, bytes, cudaMemcpyHostToDevice, stream_[head_card_]) != cudaSuccess)
+    if (cudaMemcpyAsync(d_bias_, bias, bytes, cudaMemcpyHostToDevice, stream(head_card_)) != cudaSuccess)
         return {model::Status::Error, "xing41: logit bias upload failed"};
     return {};
 }
@@ -361,7 +243,7 @@ int XingSession::max_lookup_window() const {
 double XingSession::window_capture_ms() const {
     double ms = 0.0;
     for (int c = 0; c < cards_; ++c) {
-        if (forward_[c]) ms += forward_[c]->last_capture_ms();
+        if (XingForward* f = model_.forward_existing(c)) ms += f->last_capture_ms();
     }
     return ms;
 }
@@ -373,9 +255,15 @@ model::Result XingSession::draft_begin(int32_t anchor, int64_t pos, int n) {
     XingForward* fh = forward(head_card_, err);
     if (!fh) return {model::Status::Error, err};
     if (!fh->mtp_ready()) return {};
+    const int want = std::min(n, max_window() - 1);
+    const int64_t need_pos = std::min<int64_t>(pos + want, (int64_t) context_);
+    if (model::Result backed = ensure_kv_backed(need_pos); !backed.ok()) {
+        // Drafting is optional: if the KV pool cannot back extra speculative lookahead cells, skip drafting cleanly.
+        return {};
+    }
     draft_anchor_ = anchor;
     draft_pos_ = pos;
-    draft_want_ = std::min(n, max_window() - 1);
+    draft_want_ = want;
     draft_armed_ = true;
     return {};
 }
@@ -391,20 +279,20 @@ model::Result XingSession::draft_end(int32_t* ids, float* conf, int max_n, int& 
     if (!fh) return {model::Status::Error, err};
     float local_conf[kExpertRows]{};
     float* cptr = conf ? conf : local_conf;
-    if (!fh->draft_chain(draft_anchor_, draft_pos_, steps, ids, cptr, n, need, err)) {
+    if (!fh->draft_chain(*this, draft_anchor_, draft_pos_, steps, ids, cptr, n, need, err)) {
         return {model::Status::Error, err};
     }
     return {};
 }
 
 model::Result XingSession::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
-    if (!forward_[head_card_]) return {model::Status::Error, "xing41: no window has run"};
-    const int rows = std::max(forward_[head_card_]->last_logit_rows(), 1);
+    if (last_logit_rows_ <= 0) return {model::Status::Error, "xing41: no window has run"};
+    const int rows = std::max(last_logit_rows_, 1);
     if (row < 0 || row >= rows) {
         return {model::Status::Error, "xing41: resample_row row " + std::to_string(row) + " out of range"};
     }
     const core::OnDevice on_head(card_dev_[head_card_]);
-    cudaStream_t st = stream_[head_card_];
+    cudaStream_t st = stream(head_card_);
     if (allow_mask) {
         const size_t bytes = (((size_t) n_vocab_ + 31u) / 32u) * sizeof(uint32_t);
         if (!d_mask_) {
@@ -439,8 +327,7 @@ model::Result XingSession::resample_row(int row, const uint32_t* allow_mask, con
                                                          : nullptr;
     const int hist_len = hist_dev ? last_history_len_ : 0;
     if (!hist_dev) sp.penalty_last_n = 0;
-    const float* row_src =
-        (rows == 1) ? logits_ : (forward_[head_card_]->row_logits_dev() + (size_t) row * (size_t) n_vocab_);
+    const float* row_src = (rows == 1) ? logits_ : (row_logits_ + (size_t) row * (size_t) n_vocab_);
     kernels::sample_tokens(row_src, 1, n_vocab_, hist_dev, hist_len, sp, pick_, st);
     if (cudaGetLastError() != cudaSuccess ||
         cudaMemcpyAsync(h_pick_, pick_, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
@@ -451,46 +338,26 @@ model::Result XingSession::resample_row(int row, const uint32_t* allow_mask, con
 }
 
 model::Result XingSession::copy_logits(int row, float* out) {
-    if (!forward_[head_card_]) return {model::Status::Error, "xing41: no window has run"};
-    std::string err;
-    if (!forward_[head_card_]->copy_logits(out, err, row)) return {model::Status::Error, err};
+    if (last_logit_rows_ <= 0) return {model::Status::Error, "xing41: no window has run"};
+    const int rows = std::max(last_logit_rows_, 1);
+    if (row < 0 || row >= rows) {
+        return {model::Status::Error, "xing41: logits row " + std::to_string(row) + " out of range"};
+    }
+    const core::OnDevice on_head(card_dev_[head_card_]);
+    if (core::window_sync::host_sync(stream(head_card_)) != cudaSuccess) {
+        return {model::Status::Error, "xing41: logits sync failed"};
+    }
+    const float* src = (rows == 1) ? logits_ : (row_logits_ + (size_t) row * (size_t) n_vocab_);
+    if (cudaMemcpy(out, src, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return {model::Status::Error, "xing41: logits download failed"};
+    }
     return {};
 }
 
-model::Result XingSession::decode_window(const model::DecodeRequest& r) {
-    if (r.n_tokens <= 0) return {model::Status::Refused, "xing41: empty decode window"};
-    const int rows = r.row_tokens ? r.n_tokens : 1;
-    if (rows > kExpertRows) {
-        return {model::Status::Refused, "xing41: multi-row verify window exceeds " + std::to_string(kExpertRows)};
-    }
-    if (r.pos == 0) {
-        for (int c = 0; c < cards_; ++c) caches_[c].reset(stream_[c]);
-    }
-
-    std::string err;
-    for (int c = 0; c < cards_; ++c) {
-        if (!forward(c, err)) return {model::Status::Error, err};
-        if (core::ExpertTier* t = model_.tier(c)) t->begin_token(r.n_tokens);
-    }
-
-    const int cap = window_cap(r.n_tokens);
-    if (cap <= 0) return {model::Status::Refused, "xing41: insufficient device memory for decode window"};
-    if (rows > 1 && cap < rows) {
-        return {model::Status::Refused, "xing41: insufficient device memory for " + std::to_string(rows) +
-                                            "-row verify window"};
-    }
-
-    for (int done = 0; done < r.n_tokens; done += cap) {
-        const int piece = std::min(cap, r.n_tokens - done);
-        const bool last = (done + piece == r.n_tokens);
-        if (!run_piece(r.tokens + done, piece, r.pos + done, last, err, last ? rows : 1)) {
-            return {model::Status::Error, err};
-        }
-    }
-
+model::Result XingSession::launch_sample(const model::DecodeRequest& r, int rows) {
     const core::OnDevice on_head(card_dev_[head_card_]);
-    cudaStream_t st = stream_[head_card_];
-    const float* src_logits = (rows == 1) ? logits_ : forward_[head_card_]->row_logits_dev();
+    cudaStream_t st = stream(head_card_);
+    const float* src_logits = (rows == 1) ? logits_ : row_logits_;
     const bool has_penalties =
         r.sampling && r.sampling->penalty_last_n > 0 && r.history && r.history_len > 0;
     const bool sampled = r.sampling && !r.sampling->greedy && r.sampling->temperature > 0.0f;
@@ -532,17 +399,6 @@ model::Result XingSession::decode_window(const model::DecodeRequest& r) {
             sp.penalty_last_n = 0;
         }
         kernels::sample_tokens(src_logits, rows, n_vocab_, hist_dev, hist_len, sp, pick_, st);
-        if (cudaGetLastError() != cudaSuccess ||
-            cudaMemcpyAsync(h_pick_, pick_, (size_t) rows * sizeof(int32_t), cudaMemcpyDeviceToHost, st) !=
-                cudaSuccess ||
-            core::window_sync::host_sync(st) != cudaSuccess)
-            return {model::Status::Error, "xing41: sampled token pick failed"};
-        if (r.logits) {
-            const float* last_src = src_logits + (size_t) (rows - 1) * (size_t) n_vocab_;
-            if (cudaMemcpy(r.logits, last_src, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost) !=
-                cudaSuccess)
-                return {model::Status::Error, "xing41: logits copy failed"};
-        }
     } else {
         if (!bias_on_ && kernels::sample_greedy_cluster(src_logits, rows, n_vocab_, pick_, st)) {
             // Cluster greedy argmax launched on GPU.
@@ -553,19 +409,23 @@ model::Result XingSession::decode_window(const model::DecodeRequest& r) {
             sp.logit_bias = bias_on_ ? d_bias_ : nullptr;
             kernels::sample_tokens(src_logits, rows, n_vocab_, nullptr, 0, sp, pick_, st);
         }
-        if (cudaGetLastError() != cudaSuccess ||
-            cudaMemcpyAsync(h_pick_, pick_, (size_t) rows * sizeof(int32_t), cudaMemcpyDeviceToHost, st) !=
-                cudaSuccess ||
-            core::window_sync::host_sync(st) != cudaSuccess)
-            return {model::Status::Error, "xing41: greedy token pick failed"};
-        if (r.logits) {
-            const float* last_src = src_logits + (size_t) (rows - 1) * (size_t) n_vocab_;
-            if (cudaMemcpy(r.logits, last_src, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost) !=
-                cudaSuccess)
-                return {model::Status::Error, "xing41: logits copy failed"};
+    }
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(h_pick_, pick_, (size_t) rows * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+        return {model::Status::Error, "xing41: token pick launch failed"};
+    }
+    return {};
+}
+
+model::Result XingSession::finish_sample(const model::DecodeRequest& r, int rows) {
+    if (r.logits) {
+        const core::OnDevice on_head(card_dev_[head_card_]);
+        const float* src_logits = (rows == 1) ? logits_ : row_logits_;
+        const float* last_src = src_logits + (size_t) (rows - 1) * (size_t) n_vocab_;
+        if (cudaMemcpy(r.logits, last_src, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return {model::Status::Error, "xing41: logits copy failed"};
         }
     }
-
     if (r.row_tokens) {
         for (int i = 0; i < rows; ++i) r.row_tokens[i] = h_pick_[i];
     }
@@ -573,8 +433,52 @@ model::Result XingSession::decode_window(const model::DecodeRequest& r) {
     return {};
 }
 
+model::Result XingSession::decode_window(const model::DecodeRequest& r) {
+    if (r.n_tokens <= 0) return {model::Status::Refused, "xing41: empty decode window"};
+    const int rows = r.row_tokens ? r.n_tokens : 1;
+    if (rows > kExpertRows) {
+        return {model::Status::Refused, "xing41: multi-row verify window exceeds " + std::to_string(kExpertRows)};
+    }
+    if (model::Result backed = ensure_kv_backed(r.pos + r.n_tokens); !backed.ok()) return backed;
+    if (r.pos == 0) {
+        for (int c = 0; c < cards_; ++c) caches_[c].reset(stream(c));
+    }
+
+    std::string err;
+    for (int c = 0; c < cards_; ++c) {
+        if (!forward(c, err)) return {model::Status::Error, err};
+        if (core::ExpertTier* t = model_.tier(c)) t->begin_token(r.n_tokens);
+    }
+
+    const int cap = window_cap(r.n_tokens);
+    if (cap <= 0) return {model::Status::Refused, "xing41: insufficient device memory for decode window"};
+    if (rows > 1 && cap < rows) {
+        return {model::Status::Refused, "xing41: insufficient device memory for " + std::to_string(rows) +
+                                            "-row verify window"};
+    }
+
+    for (int done = 0; done < r.n_tokens; done += cap) {
+        const int piece = std::min(cap, r.n_tokens - done);
+        const bool last = (done + piece == r.n_tokens);
+        if (!run_piece(r.tokens + done, piece, r.pos + done, last, err, last ? rows : 1)) {
+            return {model::Status::Error, err};
+        }
+    }
+
+    if (model::Result res = launch_sample(r, rows); !res.ok()) return res;
+    {
+        const core::OnDevice on_head(card_dev_[head_card_]);
+        if (core::window_sync::host_sync(stream(head_card_)) != cudaSuccess) {
+            return {model::Status::Error, "xing41: token pick sync failed"};
+        }
+    }
+    return finish_sample(r, rows);
+}
+
 model::Result XingSession::prefill_chunk(const model::PrefillRequest& r) {
     if (r.n_tokens <= 0) return {model::Status::Refused, "xing41: empty prefill chunk"};
+    if (model::Result backed = ensure_kv_backed(r.pos + r.n_tokens); !backed.ok()) return backed;
+
     std::string err;
     for (int c = 0; c < cards_; ++c) {
         if (!forward(c, err)) return {model::Status::Error, err};
@@ -585,7 +489,7 @@ model::Result XingSession::prefill_chunk(const model::PrefillRequest& r) {
 
     if (r.pos == 0) {
         for (int c = 0; c < cards_; ++c) {
-            caches_[c].reset(stream_[c]);
+            caches_[c].reset(stream(c));
             if (core::ExpertTier* t = model_.tier(c)) t->forget_use();
         }
     }
@@ -603,15 +507,15 @@ model::Result XingSession::prefill_chunk(const model::PrefillRequest& r) {
 void XingSession::end_prompt() {
     for (int c = 0; c < cards_; ++c) {
         const core::OnDevice here(card_dev_[c]);
-        if (forward_[c]) forward_[c]->release_wide_window();
+        if (XingForward* f = model_.forward_existing(c)) f->release_wide_window();
         core::ExpertTier* t = model_.tier(c);
         if (!t) continue;
         t->release_peer_reduce();
-        if (lent_[c]) {
+        if (model_.tier_lent(c)) {
             std::string e;
             if (!t->reclaim(e, /*restore=*/true))
                 basalt::log::warn("basalt xing41 session", "card %d expert tier reclaim failed: %s", c, e.c_str());
-            lent_[c] = false;
+            model_.tier_lent(c) = false;
         }
         t->grow();
     }
@@ -674,7 +578,13 @@ bool XingSession::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::v
 }
 
 std::string XingSession::info_words() const {
-    const std::string kv = caches_[0].fp8() ? "kv=fp8" : "kv=fp16";
+    std::string kv = caches_[0].fp8() ? "kv=fp8" : "kv=fp16";
+    const int hv_layers = model_.host_vmm_layer_count();
+    if (hv_layers > 0) {
+        kv += " kv_resident=" + std::string(model_.kv_host_vmm_auto() ? "auto" : "host");
+        kv += " kv_host_layers=" + std::to_string(hv_layers) + "/" + std::to_string(model_.geo().n_layers);
+    }
+    if (model_.num_slots() > 1) kv += " slots=" + std::to_string(model_.num_slots());
     std::vector<core::ExpertTier*> ts;
     for (int c = 0; c < cards_; ++c) ts.push_back(model_.tier(c));
     const std::string words = core::tier_info_words(ts, kv);

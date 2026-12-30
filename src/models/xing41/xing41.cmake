@@ -21,9 +21,11 @@ add_library(model_xing41 STATIC
     src/models/xing41/stq_peer_prefill.cpp
     src/models/xing41/forward.cpp
     src/models/xing41/forward_attn.cpp
+    src/models/xing41/forward_batch.cpp
     src/models/xing41/forward_mlp.cpp
     src/models/xing41/forward_mtp.cpp
     src/models/xing41/session.cpp
+    src/models/xing41/session_batch.cpp
 )
 target_include_directories(model_xing41
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src

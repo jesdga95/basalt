@@ -74,7 +74,8 @@ int main() {
     check(a != nullptr, "make_adapter returns non-null");
     if (!a) return 1;
     check(std::strcmp(a->arch(), "xing41") == 0, "arch is xing41");
-    check(a->max_slots() == 1, "MVP is single-slot");
+    check(a->max_slots() == 8, "multi-slot supports up to 8 concurrent slots");
+    check(a->kv_resident_host() && a->kv_resident_auto(), "supports --kv-resident host and auto");
     check(a->pretokenizer().split == &program::tokenizer::pretok_glm4, "uses pretok_glm4");
     check(std::strcmp(a->pretokenizer().name, "xing41") == 0, "pretokenizer name is xing41");
     check(!a->pretokenizer().ignore_merges, "ignore_merges is false matching Xing4.1-Flash tokenizer.json");

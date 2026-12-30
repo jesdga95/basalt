@@ -26,7 +26,7 @@ bool ck_blas(cublasStatus_t st, const char* what, std::string& err) {
 }  // namespace
 
 bool XingForward::attention(int layer, const float* normed, int T, int64_t pos0, std::string& err) {
-    cudaStream_t st = session_.stream(card_);
+    cudaStream_t st = model_.stream(card_);
     const int E = geo_.n_embd;
     const int H = geo_.n_head;
     const int q_lora = geo_.q_lora;
@@ -35,7 +35,7 @@ bool XingForward::attention(int layer, const float* normed, int T, int64_t pos0,
     const int qk_rope = geo_.qk_rope;
     const int qk_hd = geo_.qk_head_dim();
     const int v_dim = geo_.v_dim;
-    const bool fp8 = session_.caches(card_).fp8();
+    const bool fp8 = active_caches_->fp8();
     const bool full_idx = geo_.is_full_indexer(layer);
 
     const DevTensor* w_qa = model_.tensor(layer, "attn_q_a.weight");
@@ -69,7 +69,7 @@ bool XingForward::attention(int layer, const float* normed, int T, int64_t pos0,
         kn_w = f32_weight(layer, "indexer.k_norm.weight", err);
         kn_b = f32_weight(layer, "indexer.k_norm.bias", err);
         if (!kn_w || !kn_b) return false;
-        idx_cache = session_.caches(card_).idx_k(slot);
+        idx_cache = active_caches_->idx_k(slot);
     }
 
     // Unpack kv_b to FP16 ONCE per layer across all kAttStripe stripes when running prefill (T > 8).
@@ -79,6 +79,33 @@ bool XingForward::attention(int layer, const float* normed, int T, int64_t pos0,
     if (!direct_kvb) {
         if (!ensure_prefill_kvb(err)) return false;
         mla_unpack_kv_b_f16(kv_b->ptr, kv_b->type, H, qk_nope, v_dim, kv_lora, w_uk_f16_, w_uv_f16_, st);
+    }
+
+    // Host NUMA VMM is uncached in GPU L2: stage this layer's KV / indexer rows into VRAM once so
+    // all 128 MLA heads and prefill stripes read from GDDR7 + L2 instead of multiplying PCIe traffic.
+    const bool layer_hv = model_.layer_is_host_vmm(layer);
+    const bool stage_prefill = layer_hv && !direct_kvb;
+    const size_t kv_row_b = active_caches_->layout().kv_row_bytes();
+    const size_t idx_row_b = active_caches_->layout().idx_row_bytes();
+    uint8_t* host_kv = active_caches_->kv(layer);
+    uint8_t* kv_store = host_kv;
+    uint8_t* idx_store = idx_cache;
+    if (stage_prefill) {
+        if (!ensure_prefill_host_stage(pos0 + T, full_idx, err)) return false;
+        kv_store = prefill_kv_stage_;
+        if (pos0 > 0 && cudaMemcpyAsync(kv_store, host_kv, (size_t) pos0 * kv_row_b, cudaMemcpyDeviceToDevice, st) !=
+                            cudaSuccess) {
+            err = "xing41 attention: failed staging prior host KV rows";
+            return false;
+        }
+        if (full_idx) {
+            idx_store = prefill_idx_stage_;
+            if (pos0 > 0 && cudaMemcpyAsync(idx_store, idx_cache, (size_t) pos0 * idx_row_b, cudaMemcpyDeviceToDevice,
+                                            st) != cudaSuccess) {
+                err = "xing41 attention: failed staging prior host indexer rows";
+                return false;
+            }
+        }
     }
 
     const int norm_wtype = w_qa ? w_qa->type : -1;
@@ -124,13 +151,34 @@ bool XingForward::attention(int layer, const float* normed, int T, int64_t pos0,
 
         // 3. Interleaved YaRN RoPE on Q_rot + RMSNorm(1e-6)/RoPE/store on KV_a -> MLA KV cache.
         dsa_qkv_rope_and_store(s_.q, s_.kv_a, kv_a_norm, pos_s, A, H, qk_nope, qk_rope, kv_lora, geo_.lora_rms_eps,
-                               model_.rope_step_dev(card_), session_.caches(card_).kv(layer), fp8, st);
+                               model_.rope_step_dev(card_), kv_store, fp8, st);
+        if (stage_prefill) {
+            const size_t off = (size_t) (pos0 + a0) * kv_row_b;
+            if (cudaMemcpyAsync(host_kv + off, kv_store + off, (size_t) A * kv_row_b, cudaMemcpyDeviceToDevice, st) !=
+                cudaSuccess) {
+                err = "xing41 attention: failed persisting staged KV stripe to host VMM";
+                return false;
+            }
+        }
 
         // 4. Lightning Indexer (full layers) OR IndexShare reuse of sel_s (shared layers).
         if (full_idx) {
             if (!proj(w_iqb, s_.q_resid, s_.iq, A, ih * idim, q_lora, err, /*q8_ready=*/true)) return false;
             dsa_indexer_prepare(s_.iq, s_.ik, kn_w, kn_b, pos_s, A, ih, idim, qk_rope, geo_.idx_ln_eps,
-                                model_.rope_step_dev(card_), idx_cache, fp8, st);
+                                model_.rope_step_dev(card_), idx_store, fp8, st);
+            if (stage_prefill) {
+                const size_t off = (size_t) (pos0 + a0) * idx_row_b;
+                if (cudaMemcpyAsync(idx_cache + off, idx_store + off, (size_t) A * idx_row_b, cudaMemcpyDeviceToDevice,
+                                    st) != cudaSuccess) {
+                    err = "xing41 attention: failed persisting staged indexer stripe to host VMM";
+                    return false;
+                }
+            }
+            const uint8_t* idx_read = idx_store;
+            if (!stage_prefill && layer_hv && idx_stage_ && (pos0 + a0 + A <= idx_stage_rows_)) {
+                dsa_stage_idx_k(idx_cache, pos_s, A, (int) idx_row_b, idx_stage_rows_, idx_stage_, st);
+                idx_read = idx_stage_;
+            }
 
             const int64_t stripe_len = pos0 + (int64_t) a0 + (int64_t) A;
             const int stride = (int) std::max<int64_t>(stripe_len, 1);
@@ -149,7 +197,7 @@ bool XingForward::attention(int layer, const float* normed, int T, int64_t pos0,
                         const uint16_t* q_bf16 = s_.idx_q_bf16 + (size_t) t0 * (size_t) ih * (size_t) idim;
                         for (int k0 = 0; k0 < tw_len; k0 += kIdxKeyTile) {
                             const int kn = std::min(kIdxKeyTile, tw_len - k0);
-                            dsa_dequant_idx_k_bf16(idx_cache, k0, kn, idim, fp8, s_.idx_k_bf16, st);
+                            dsa_dequant_idx_k_bf16(idx_read, k0, kn, idim, fp8, s_.idx_k_bf16, st);
                             if (!ck_blas(cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, kn, tw * ih, idim, &alpha,
                                                       s_.idx_k_bf16, CUDA_R_16BF, idim, q_bf16, CUDA_R_16BF, idim,
                                                       &beta, s_.idx_dots, CUDA_R_32F, kn, CUBLAS_COMPUTE_32F,
@@ -170,7 +218,7 @@ bool XingForward::attention(int layer, const float* normed, int T, int64_t pos0,
                 for (int t0 = 0; t0 < A; t0 += kIdxScoreRows) {
                     const int tw = std::min(kIdxScoreRows, A - t0);
                     dsa_indexer_topk(s_.iq + (size_t) t0 * (size_t) ih * (size_t) idim,
-                                     s_.iw + (size_t) t0 * (size_t) ih, idx_cache, pos_s + t0, tw, ih, idim, top_k, fp8,
+                                     s_.iw + (size_t) t0 * (size_t) ih, idx_read, pos_s + t0, tw, ih, idim, top_k, fp8,
                                      idx_scores_, use_stride, sel_s + (size_t) t0 * (size_t) top_k, st);
                 }
             }
@@ -180,7 +228,14 @@ bool XingForward::attention(int layer, const float* normed, int T, int64_t pos0,
         if (direct_kvb) {
             mla_q_absorb_direct(kv_b->ptr, kv_b->type, s_.q, A, H, qk_nope, qk_rope, v_dim, kv_lora, s_.q_lat, st);
             const int splits = (mla_split_ws_ && A <= 4) ? (mla_max_splits_ / A) : 0;
-            dsa_mla_attention_preabsorbed(s_.q_lat, s_.q, session_.caches(card_).kv(layer), sel_s, A, H, qk_nope, top_k,
+            const uint8_t* kv_read = host_kv;
+            const int32_t* sel_read = sel_s;
+            if (layer_hv && kv_stage_ && kv_stage_sel_) {
+                dsa_gather_kv_rows(host_kv, sel_s, A, top_k, (int) kv_row_b, kv_stage_, kv_stage_sel_, st);
+                kv_read = kv_stage_;
+                sel_read = kv_stage_sel_;
+            }
+            dsa_mla_attention_preabsorbed(s_.q_lat, s_.q, kv_read, sel_read, A, H, qk_nope, top_k,
                                           attn_scale, fp8, s_.o_lat, st, mla_split_ws_, splits);
             mla_v_unabsorb_direct(kv_b->ptr, kv_b->type, s_.o_lat, A, H, qk_nope, v_dim, kv_lora, s_.o_th, st);
         } else {
@@ -198,9 +253,9 @@ bool XingForward::attention(int layer, const float* normed, int T, int64_t pos0,
             // Tensor-Core FP16 MMA pre-absorbed sparse MLA attention writes o_lat_f16 directly into s_.o_lat
             // (half its FP32 capacity) and avoids the scalar FP32 kernel + f32_to_f16 conversion on sm_80+.
             uint16_t* o_lat_f16 = reinterpret_cast<uint16_t*>(s_.o_lat);
-            if (!dsa_mla_attention_preabsorbed_f16(s_.q_lat, s_.q, session_.caches(card_).kv(layer), sel_s, A, H,
+            if (!dsa_mla_attention_preabsorbed_f16(s_.q_lat, s_.q, kv_store, sel_s, A, H,
                                                    qk_nope, top_k, attn_scale, fp8, o_lat_f16, st)) {
-                dsa_mla_attention_preabsorbed(s_.q_lat, s_.q, session_.caches(card_).kv(layer), sel_s, A, H, qk_nope,
+                dsa_mla_attention_preabsorbed(s_.q_lat, s_.q, kv_store, sel_s, A, H, qk_nope,
                                               top_k, attn_scale, fp8, s_.o_lat, st);
                 o_lat_f16 = reinterpret_cast<uint16_t*>(s_.q_lat);
                 f32_to_f16(s_.o_lat, o_lat_f16, (int64_t) H * A * kv_lora, st);

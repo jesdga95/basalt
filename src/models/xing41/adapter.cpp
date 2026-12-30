@@ -13,6 +13,7 @@
 #include "basalt/program/glm_forms.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
 #include "basalt/program/options.hpp"
+#include "models/xing41/kernels/mla_dsa.hpp"
 #include "models/xing41/meta.hpp"
 #include "models/xing41/model.hpp"
 
@@ -32,7 +33,12 @@ public:
 
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<XingModel>(); }
 
-    int max_slots() const override { return 1; }
+    int max_slots() const override { return kExpertRows; }
+    bool pooled_slots(const program::CommonOptions&) const override { return true; }
+    bool reads_beside(const program::CommonOptions&) const override { return false; }
+    bool blas_own_workspaces() const override { return true; }
+    bool kv_resident_host() const override { return true; }
+    bool kv_resident_auto() const override { return true; }
 
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", kArch}; }
 
@@ -52,6 +58,11 @@ public:
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt xing41")) return code;
         if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
+        if (o.kv_resident > 0) {
+            basalt::log::error("basalt xing41", "--kv-resident %lld: xing41 supports 0, host, or auto",
+                               (long long) o.kv_resident);
+            return 2;
+        }
         core::ModelFile file;
         std::string err;
         const bool opened = !o.model.empty() && file.open(o.model, err);

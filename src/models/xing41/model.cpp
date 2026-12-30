@@ -1,4 +1,4 @@
-// src/models/xing41/model.cpp - loads a Xing4.1-Flash pack onto 1 GPU, peer GPUs, or 2 split GPUs and creates one session.
+// src/models/xing41/model.cpp - loads a Xing4.1-Flash pack onto 1 GPU, peer GPUs, or 2 split GPUs and creates 1..8 sessions.
 #include "models/xing41/model.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
@@ -7,6 +7,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/log.hpp"
@@ -46,7 +47,31 @@ constexpr int kAdmitMargin = 2;
 
 }  // namespace
 
+XingModel::XingModel() = default;
+
 XingModel::~XingModel() {
+    for (int c = 0; c < cards(); ++c) {
+        if (stream_[c]) {
+            const core::OnDevice here(card_dev_[c]);
+            cudaStreamSynchronize(stream_[c]);
+        }
+    }
+    for (int c = 0; c < 2; ++c) {
+        if (forward_[c]) {
+            const core::OnDevice here(card_dev_[c]);
+            forward_[c].reset();
+        }
+    }
+    if (h_handoff_x_) cudaFreeHost(h_handoff_x_);
+    if (h_handoff_sel_) cudaFreeHost(h_handoff_sel_);
+    if (handoff_ev_) {
+        const core::OnDevice on0(card_dev_[0]);
+        cudaEventDestroy(handoff_ev_);
+    }
+    if (handoff_read_ev_) {
+        const core::OnDevice on1(card_dev_[1]);
+        cudaEventDestroy(handoff_read_ev_);
+    }
     // Release tiers before freeing pinned host buffers they write into.
     if (draft_tier_) {
         const core::OnDevice here(card_dev_[head_card()]);
@@ -77,7 +102,40 @@ XingModel::~XingModel() {
         if (h_act_[c]) cudaFreeHost(h_act_[c]);
     }
     if (h_mtp_rows_) cudaFreeHost(h_mtp_rows_);
+    for (int c = 0; c < 2; ++c) {
+        if (stream_[c]) {
+            const core::OnDevice here(card_dev_[c]);
+            cudaStreamDestroy(stream_[c]);
+            stream_[c] = nullptr;
+        }
+    }
     if (read_fd_ >= 0) platform::close_fd(read_fd_);
+}
+
+int XingModel::host_vmm_layer_count() const {
+    int n = 0;
+    for (uint8_t v : layer_host_vmm_) {
+        if (v) ++n;
+    }
+    return n;
+}
+
+XingForward* XingModel::forward(int card, std::string& err) {
+    if (!fwd_err_.empty()) {
+        err = fwd_err_;
+        return nullptr;
+    }
+    if (!forward_[card]) {
+        std::string e;
+        auto f = std::make_unique<XingForward>(*this, card, e);
+        if (!e.empty()) {
+            fwd_err_ = e;
+            err = e;
+            return nullptr;
+        }
+        forward_[card] = std::move(f);
+    }
+    return forward_[card].get();
 }
 
 model::PeerHooks* XingModel::peer() const { return cut_ > 0 ? nullptr : tier_[0].get(); }
@@ -133,24 +191,26 @@ model::SplitSpec XingModel::split_spec(const model::GpuCards& c) const {
     const Geometry& g = pack_.geo;
     const uint64_t ctx = (uint64_t) std::max<int64_t>(req_.max_context, 1);
     const CacheLayout cl = CacheLayout::from_geo(g, kv_fp8_);
+    const bool kv_on_host = req_.kv_host_vmm;
 
     model::SplitSpec s;
     for (int l = 0; l < g.n_layers; ++l) {
-        uint64_t bytes = cl.kv_layer_bytes(ctx) + (g.is_full_indexer(l) ? cl.idx_layer_bytes(ctx) : 0);
+        uint64_t bytes =
+            kv_on_host ? 0 : (cl.kv_layer_bytes(ctx) + (g.is_full_indexer(l) ? cl.idx_layer_bytes(ctx) : 0));
         for (const auto& [name, t] : pack_.tensors) {
             if (model::pack_json::tensor_layer(name) == l) bytes += t.bytes;
         }
         s.layer.push_back(bytes);
     }
 
-    uint64_t head_side = (uint64_t) g.n_vocab * sizeof(float);
+    uint64_t head_side = (uint64_t) std::max(num_slots_, 1) * (uint64_t) g.n_vocab * sizeof(float);
     for (const auto& [name, t] : pack_.tensors) {
         if (name == "token_embd.weight") continue;
         if (model::pack_json::tensor_layer(name) < 0) head_side += t.bytes;
     }
     if (mtp_enabled()) {
         for (const auto& [name, t] : pack_.mtp.tensors) head_side += t.bytes;
-        head_side += cl.mtp_bytes(ctx) + (uint64_t) kMtpExpertsSplit * pack_.mtp.experts.blob_bytes;
+        head_side += (kv_on_host ? 0 : cl.mtp_bytes(ctx)) + (uint64_t) kMtpExpertsSplit * pack_.mtp.experts.blob_bytes;
     }
     const uint64_t fp = xing41_forward_footprint_bytes(g, pack_);
     const uint64_t short_win = xing41_window_bytes(pack_, ctx, (int) std::min<uint64_t>(kShortPrefillChunk, ctx));
@@ -578,6 +638,7 @@ bool XingModel::ensure_tiers(core::LoadPlan& reads, std::string& err) {
         r.beside_homes = xing41_window_bytes(pack_, (uint64_t) ctx, win_short) + kWindowMargin + kFetchScratchReserve +
                          mtp_room;
         r.modules = kModuleRoom;
+        r.caches = cache_bytes_[c];
         if (!tier_[c]->open(r, h_rows_[c], reads, err)) {
             tier_[c].reset();
             return false;
@@ -648,6 +709,7 @@ bool XingModel::ensure_tiers(core::LoadPlan& reads, std::string& err) {
                    kModuleRoom;
         dr.beside_homes = xing41_window_bytes(pack_, (uint64_t) ctx, win_short) + kWindowMargin + kFetchScratchReserve;
         dr.modules = kModuleRoom;
+        dr.caches = cache_bytes_[hc];
         if (!draft_tier_->open(dr, h_mtp_rows_, reads, err)) {
             draft_tier_.reset();
             return false;
@@ -669,8 +731,10 @@ model::Result XingModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     if (g.context_length > 0 && context > g.context_length) context = g.context_length;
 
     req_ = req;
-    req_.sessions = 1;
+    num_slots_ = std::clamp(req.sessions, 1, kExpertRows);
+    req_.sessions = num_slots_;
     req_.max_context = context;
+    context_ = (uint64_t) context;
     mtp_active_ = pack_.mtp.present && req_.spec >= 2 && req_.draft;
 
     if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() >= 2) {
@@ -679,6 +743,27 @@ model::Result XingModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
                     "xing41: gpu-mode split does not support --expert-cache (both cards would cap their tiers)"};
         }
         if (!split_open(req.gpus, err)) return {model::Status::Error, "xing41: " + err};
+    }
+
+    for (int c = 0; c < cards(); ++c) {
+        const core::OnDevice here(card_device(c));
+        const cudaError_t e_st = cudaStreamCreate(&stream_[c]);
+        if (e_st != cudaSuccess) {
+            return {model::Status::Error,
+                    std::string("xing41: cudaStreamCreate failed: ") + cudaGetErrorString(e_st)};
+        }
+    }
+    if (cards() == 2) {
+        {
+            const core::OnDevice on0(card_dev_[0]);
+            if (cudaEventCreateWithFlags(&handoff_ev_, cudaEventDisableTiming) != cudaSuccess)
+                return {model::Status::Error, "xing41: failed to create split handoff event"};
+        }
+        {
+            const core::OnDevice on1(card_dev_[1]);
+            if (cudaEventCreateWithFlags(&handoff_read_ev_, cudaEventDisableTiming) != cudaSuccess)
+                return {model::Status::Error, "xing41: failed to create split handoff-read event"};
+        }
     }
 
     // On single/peer 16 GB cards where main dense weights + KV + minimum top_k expert copies leave no headroom for
@@ -696,14 +781,14 @@ model::Result XingModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
             for (const ExpertLayer& e : pack_.experts) {
                 if (e.blob_bytes != 0) min_copies += (uint64_t) g.n_used * e.blob_bytes;
             }
+            const uint64_t kv_need = req_.kv_host_vmm ? 0 : (cl.total_bytes((uint64_t) context) + cl.mtp_bytes((uint64_t) context));
             const uint64_t vres = (uint64_t) std::max(req_.vram_reserve_mib, kScratchReserveMib + 16) << 20;
-            const uint64_t need = main_dense + cl.total_bytes((uint64_t) context) + min_copies + kModuleRoom + vres +
-                                  mtp_dense + cl.mtp_bytes((uint64_t) context) + (768ull << 20);
+            const uint64_t need = main_dense + kv_need + min_copies + kModuleRoom + vres + mtp_dense + (768ull << 20);
             if ((uint64_t) fb < need) {
                 mtp_active_ = false;
                 basalt::log::info("basalt xing41",
                                   "Layer-%d MTP drafter off on CUDA%d (%.2f GiB free < %.2f GiB needed beside main model; "
-                                  "use --gpu-mode split or smaller --max-context to enable MTP)",
+                                  "use --gpu-mode split, --kv-resident host, or smaller --max-context to enable MTP)",
                                   pack_.mtp.layer, card_device(head_card()), (double) fb / (double) (1ull << 30),
                                   (double) need / (double) (1ull << 30));
             }
@@ -712,18 +797,17 @@ model::Result XingModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
 
     if (!load_dense_weights(reads, err)) return {model::Status::Error, "xing41: " + err};
 
-    const CacheLayout cl = CacheLayout::from_geo(g, kv_fp8_);
     for (int c = 0; c < cards(); ++c) {
-        cache_bytes_[c] = cl.range_bytes(g, layer_begin(c), layer_end(c), (uint64_t) context);
-        if (mtp_enabled() && c == head_card()) cache_bytes_[c] += cl.mtp_bytes((uint64_t) context);
         footprint_[c] = xing41_forward_footprint_bytes(g, pack_);
     }
-
+    if (!plan_kv_residency((uint64_t) context, err)) return {model::Status::Error, "xing41: " + err};
     if (!ensure_tiers(reads, err)) return {model::Status::Error, "xing41: " + err};
 
-    std::unique_ptr<model::ModelSession> s = make_session_impl(*this, (uint64_t) context, kv_fp8_, err);
-    if (!s) return {model::Status::Error, err};
-    sessions.push_back(std::move(s));
+    for (int i = 0; i < num_slots_; ++i) {
+        std::unique_ptr<model::ModelSession> s = make_session_impl(*this, (uint64_t) context, kv_fp8_, err);
+        if (!s) return {model::Status::Error, err};
+        sessions.push_back(std::move(s));
+    }
     return {};
 }
 

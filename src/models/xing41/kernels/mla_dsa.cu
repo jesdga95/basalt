@@ -405,8 +405,9 @@ __global__ void dsa_indexer_select_causal_kernel(const float* __restrict__ score
 
 __global__ void dsa_mla_attention_preabsorbed_gqa512_kernel(
     const float* __restrict__ q_lat_in, const float* __restrict__ q_full, const uint8_t* __restrict__ kv_cache,
-    const int32_t* __restrict__ sel_idx, int n_tokens, int n_heads, int qk_nope, int top_k, float attn_scale,
-    bool fp8, float* __restrict__ o_lat_out) {
+    const int32_t* __restrict__ sel_idx, int n_tokens, int lat_stride, int n_heads, int qk_nope, int top_k,
+    float attn_scale, bool fp8, float* __restrict__ o_lat_out) {
+    (void) n_tokens;
     constexpr int kRope = 64;
     constexpr int kLora = 512;
     constexpr int kTile = 8;
@@ -425,7 +426,7 @@ __global__ void dsa_mla_attention_preabsorbed_gqa512_kernel(
     float q_lat[16];
     float o_lat[16];
     if (active) {
-        const float* ql = q_lat_in + ((size_t) h * n_tokens + t) * kLora;
+        const float* ql = q_lat_in + ((size_t) h * lat_stride + t) * kLora;
         const float* qp = q_full + ((size_t) t * n_heads + h) * (qk_nope + kRope) + qk_nope;
         q_pe0 = qp[lane];
         q_pe1 = qp[lane + 32];
@@ -505,7 +506,7 @@ __global__ void dsa_mla_attention_preabsorbed_gqa512_kernel(
 
     if (active) {
         const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-        float* dst = o_lat_out + ((size_t) h * n_tokens + t) * kLora;
+        float* dst = o_lat_out + ((size_t) h * lat_stride + t) * kLora;
 #pragma unroll
         for (int blk = 0; blk < 16; ++blk) dst[lane + 32 * blk] = o_lat[blk] * inv_l;
     }
@@ -514,7 +515,7 @@ __global__ void dsa_mla_attention_preabsorbed_gqa512_kernel(
 // Split-K FlashDecoding pass: each z-block processes a disjoint slice of sel_idx and writes normalized part_o + (m, l).
 __global__ void dsa_mla_attention_split_gqa512_kernel(
     const float* __restrict__ q_lat_in, const float* __restrict__ q_full, const uint8_t* __restrict__ kv_cache,
-    const int32_t* __restrict__ sel_idx, int n_tokens, int n_heads, int qk_nope, int top_k, int chunk,
+    const int32_t* __restrict__ sel_idx, int n_tokens, int lat_stride, int n_heads, int qk_nope, int top_k, int chunk,
     float attn_scale, bool fp8, float* __restrict__ part_o, float* __restrict__ part_ml) {
     constexpr int kRope = 64;
     constexpr int kLora = 512;
@@ -548,7 +549,7 @@ __global__ void dsa_mla_attention_split_gqa512_kernel(
     float q_lat[16];
     float o_lat[16];
     if (active) {
-        const float* ql = q_lat_in + ((size_t) h * n_tokens + t) * kLora;
+        const float* ql = q_lat_in + ((size_t) h * lat_stride + t) * kLora;
         const float* qp = q_full + ((size_t) t * n_heads + h) * (qk_nope + kRope) + qk_nope;
         q_pe0 = qp[lane];
         q_pe1 = qp[lane + 32];
@@ -638,7 +639,8 @@ __global__ void dsa_mla_attention_split_gqa512_kernel(
 }
 
 __global__ void dsa_mla_combine_gqa512_kernel(const float* __restrict__ part_o, const float* __restrict__ part_ml,
-                                              int n_splits, int n_heads, int n_tokens, float* __restrict__ o_lat_out) {
+                                              int n_splits, int n_heads, int n_tokens, int lat_stride,
+                                              float* __restrict__ o_lat_out) {
     constexpr int kLora = 512;
     const int h = blockIdx.x;
     const int t = blockIdx.y;
@@ -667,7 +669,7 @@ __global__ void dsa_mla_combine_gqa512_kernel(const float* __restrict__ part_o, 
     }
 
     const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
-    float* dst = o_lat_out + ((size_t) h * n_tokens + t) * (size_t) kLora;
+    float* dst = o_lat_out + ((size_t) h * lat_stride + t) * (size_t) kLora;
     dst[tid] = acc0 * inv_l;
     dst[tid + 256] = acc1 * inv_l;
 }
@@ -746,8 +748,9 @@ void dsa_indexer_select_cached(const float* scores_buf, int scores_stride, const
 void dsa_mla_attention_preabsorbed(const float* q_lat, const float* q_full, const uint8_t* kv_cache,
                                    const int32_t* sel_idx, int n_tokens, int n_heads, int qk_nope, int top_k,
                                    float attn_scale, bool fp8, float* o_lat, void* stream, float* split_ws,
-                                   int max_splits) {
+                                   int max_splits, int lat_stride) {
     if (n_tokens <= 0) return;
+    const int ls = lat_stride > 0 ? lat_stride : n_tokens;
     cudaStream_t st = (cudaStream_t) stream;
     const int head_blocks = (n_heads + 7) / 8;
     int n_splits = 1;
@@ -763,7 +766,7 @@ void dsa_mla_attention_preabsorbed(const float* q_lat, const float* q_full, cons
     if (n_splits <= 1) {
         const dim3 grid((unsigned) head_blocks, (unsigned) n_tokens);
         dsa_mla_attention_preabsorbed_gqa512_kernel<<<grid, 256, 0, st>>>(
-            q_lat, q_full, kv_cache, sel_idx, n_tokens, n_heads, qk_nope, top_k, attn_scale, fp8, o_lat);
+            q_lat, q_full, kv_cache, sel_idx, n_tokens, ls, n_heads, qk_nope, top_k, attn_scale, fp8, o_lat);
         return;
     }
     const int chunk = (((top_k + n_splits - 1) / n_splits) + 7) & ~7;
@@ -773,9 +776,10 @@ void dsa_mla_attention_preabsorbed(const float* q_lat, const float* q_full, cons
     float* part_ml = split_ws + n_slots * 512u;
     const dim3 sgrid((unsigned) head_blocks, (unsigned) n_tokens, (unsigned) n_splits);
     dsa_mla_attention_split_gqa512_kernel<<<sgrid, 256, 0, st>>>(
-        q_lat, q_full, kv_cache, sel_idx, n_tokens, n_heads, qk_nope, top_k, chunk, attn_scale, fp8, part_o, part_ml);
+        q_lat, q_full, kv_cache, sel_idx, n_tokens, ls, n_heads, qk_nope, top_k, chunk, attn_scale, fp8, part_o,
+        part_ml);
     const dim3 cgrid((unsigned) n_heads, (unsigned) n_tokens);
-    dsa_mla_combine_gqa512_kernel<<<cgrid, 256, 0, st>>>(part_o, part_ml, n_splits, n_heads, n_tokens, o_lat);
+    dsa_mla_combine_gqa512_kernel<<<cgrid, 256, 0, st>>>(part_o, part_ml, n_splits, n_heads, n_tokens, ls, o_lat);
 }
 
 bool dsa_mla_attention_preabsorbed_f16(const float* q_lat, const float* q_full, const uint8_t* kv_cache,

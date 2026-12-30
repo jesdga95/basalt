@@ -543,11 +543,285 @@ bool test_synthetic_stq_v8_parity() {
     return true;
 }
 
+bool test_host_vmm_and_multislot_batch() {
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) return true;
+
+    const std::string path = "/tmp/xing41_test_p6_batch.basalt";
+    struct Cleanup {
+        std::string p;
+        ~Cleanup() { std::remove(p.c_str()); }
+    } cleanup{path};
+
+    if (!write_synthetic_stq_v8_pack(path)) return fail("could not build synthetic pack for Phase 6 test");
+
+    auto rel_l2 = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const double d = (double) a[i] - (double) b[i];
+            num += d * d;
+            den += (double) b[i] * (double) b[i];
+        }
+        return std::sqrt(num / std::max(den, 1e-12));
+    };
+
+    // 1. Verify --kv-resident host (0 MiB VRAM KV) and --kv-resident auto vs VRAM KV on 1 GPU.
+    auto run_residency = [&](bool host_vmm, bool auto_vmm, std::vector<float>& out_logits,
+                             uint64_t& out_vram_kv) -> bool {
+        basalt::models::xing41::XingModel model;
+        basalt::model::LoadRequest req;
+        req.paths = {path};
+        req.max_context = 256;
+        req.kv = "fp8";
+        req.kv_host_vmm = host_vmm;
+        req.kv_host_vmm_auto = auto_vmm;
+        req.spec = 4;
+        req.draft = true;
+        req.diag_tier_vram = 4;
+        req.diag_tier_frozen = true;
+        req.gpus.mode = basalt::program::GpuMode::One;
+        req.gpus.cards.push_back({});
+        req.gpus.cards.back().device = 0;
+
+        basalt::core::LoadPlan reads;
+        std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions;
+        if (auto r = model.plan(req, reads, sessions); !r.ok()) {
+            std::printf("FAIL: p6 residency plan failed: %s\n", r.message.c_str());
+            return false;
+        }
+        basalt::core::Loader loader;
+        std::string err;
+        if (!loader.prepare({0}, err) || !loader.run(reads, err)) {
+            std::printf("FAIL: p6 residency loader failed: %s\n", err.c_str());
+            return false;
+        }
+        if (auto r = model.attach(req, sessions); !r.ok()) {
+            std::printf("FAIL: p6 residency attach failed: %s\n", r.message.c_str());
+            return false;
+        }
+        basalt::model::ModelSession& s = *sessions[0];
+        const int V = (int) model.desc().n_vocab;
+        std::vector<int32_t> prompt = {3, 11, 23, 37, 51, 67, 79, 97, 103, 113};
+        basalt::model::PrefillRequest pr;
+        pr.tokens = prompt.data();
+        pr.n_tokens = (int) prompt.size() - 1;
+        pr.pos = 0;
+        pr.total_tokens = (int) prompt.size();
+        if (auto r = s.prefill_chunk(pr); !r.ok()) return fail("p6 residency prefill failed");
+        s.end_prompt();
+
+        out_logits.resize((size_t) V);
+        int32_t next_tok = -1;
+        basalt::model::DecodeRequest dr;
+        dr.tokens = &prompt.back();
+        dr.n_tokens = 1;
+        dr.pos = (int64_t) prompt.size() - 1;
+        dr.next_token = &next_tok;
+        dr.logits = out_logits.data();
+        if (auto r = s.decode_window(dr); !r.ok()) return fail("p6 residency decode failed");
+
+        out_vram_kv = 0;
+        for (const auto& ck : s.kv_by_card()) out_vram_kv += ck.bytes;
+        s.kv_trim(0);
+        uint64_t after_trim = 0;
+        for (const auto& ck : s.kv_by_card()) after_trim += ck.bytes;
+        if (after_trim != 0) return fail("kv_trim(0) did not release VRAM KV");
+        return true;
+    };
+
+    std::vector<float> log_vram, log_host, log_auto;
+    uint64_t vram_kv_b = 0, host_kv_b = 0, auto_kv_b = 0;
+    if (!run_residency(false, false, log_vram, vram_kv_b)) return false;
+    if (!run_residency(true, false, log_host, host_kv_b)) return false;
+    if (!run_residency(true, true, log_auto, auto_kv_b)) return false;
+    const double d_host = rel_l2(log_host, log_vram);
+    const double d_auto = rel_l2(log_auto, log_vram);
+    std::printf("  kv_resident parity: vram_kv=%.1f MiB host_kv=%.1f MiB (rel_l2=%.3e) auto_kv=%.1f MiB (rel_l2=%.3e)\n",
+                (double) vram_kv_b / 1048576.0, (double) host_kv_b / 1048576.0, d_host,
+                (double) auto_kv_b / 1048576.0, d_auto);
+    if (host_kv_b != 0) return fail("--kv-resident host must use 0 bytes of VRAM KV");
+    if (d_host > 1e-5) return fail("--kv-resident host logits diverged from VRAM KV");
+    if (d_auto > 1e-5) return fail("--kv-resident auto logits diverged from VRAM KV");
+
+    // 2. Verify 2-slot concurrent decode_batch (mixed window widths 2 + 3 = 5 rows + MTP isolation) on 1-GPU & 2-GPU split.
+    auto run_multislot = [&](basalt::program::GpuMode gmode, const char* label) -> bool {
+        basalt::models::xing41::XingModel model;
+        basalt::model::LoadRequest req;
+        req.paths = {path};
+        req.max_context = 256;
+        req.sessions = 2;
+        req.kv = "fp8";
+        req.spec = 4;
+        req.draft = true;
+        req.diag_tier_vram = 4;
+        req.diag_tier_frozen = true;
+        req.gpus.mode = gmode;
+        if (gmode == basalt::program::GpuMode::One) {
+            req.gpus.cards.push_back({});
+            req.gpus.cards.back().device = 0;
+        } else {
+            req.gpus.cards.push_back({});
+            req.gpus.cards.back().device = 0;
+            req.gpus.cards.push_back({});
+            req.gpus.cards.back().device = 1;
+            req.gpus.diag_cut = 2;  // Layer 2 is an IndexShare layer -> exercises split IndexShare batch handoff!
+        }
+
+        basalt::core::LoadPlan reads;
+        std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions;
+        if (auto r = model.plan(req, reads, sessions); !r.ok()) {
+            std::printf("FAIL: %s multislot plan failed: %s\n", label, r.message.c_str());
+            return false;
+        }
+        if (sessions.size() != 2) return fail("expected 2 sessions for multislot test");
+        basalt::core::Loader loader;
+        std::string err;
+        std::vector<int> devs = (gmode == basalt::program::GpuMode::One) ? std::vector<int>{0} : std::vector<int>{0, 1};
+        if (!loader.prepare(devs, err) || !loader.run(reads, err)) return fail("multislot loader failed");
+        if (auto r = model.attach(req, sessions); !r.ok()) return fail("multislot attach failed");
+
+        const int V = (int) model.desc().n_vocab;
+        std::vector<int32_t> pA = {2, 7, 13, 19, 23, 29, 31, 37, 41, 43};
+        std::vector<int32_t> wA = {47, 53};
+        std::vector<int32_t> pB = {5, 11, 17, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103};
+        std::vector<int32_t> wB = {107, 109, 113};
+
+        auto prefill_slot = [&](basalt::model::ModelSession& s, const std::vector<int32_t>& p) -> bool {
+            basalt::model::PrefillRequest pr;
+            pr.tokens = p.data();
+            pr.n_tokens = (int) p.size();
+            pr.pos = 0;
+            pr.total_tokens = (int) p.size();
+            if (!s.prefill_chunk(pr).ok()) return false;
+            s.end_prompt();
+            return true;
+        };
+
+        // Solo reference on Slot 0 (prompt A, 2-row window) and Slot 1 (prompt B, 3-row window)
+        if (!prefill_slot(*sessions[0], pA)) return fail("solo prefill A failed");
+        int32_t solo_tokA[2] = {};
+        std::vector<float> solo_logA0((size_t) V), solo_logA1((size_t) V);
+        {
+            basalt::model::DecodeRequest dr;
+            dr.tokens = wA.data();
+            dr.n_tokens = 2;
+            dr.pos = (int64_t) pA.size();
+            dr.row_tokens = solo_tokA;
+            if (!sessions[0]->decode_window(dr).ok()) return fail("solo decode A failed");
+            if (!sessions[0]->copy_logits(0, solo_logA0.data()).ok() ||
+                !sessions[0]->copy_logits(1, solo_logA1.data()).ok())
+                return fail("solo copy_logits A failed");
+        }
+        int32_t solo_drA[2] = {};
+        int solo_ndA = 0;
+        {
+            float cA[2] = {};
+            if (!sessions[0]->draft_begin(solo_tokA[1], (int64_t) pA.size() + 2, 2).ok() ||
+                !sessions[0]->draft_end(solo_drA, cA, 2, solo_ndA, {}).ok())
+                return fail("solo draft A failed");
+        }
+
+        if (!prefill_slot(*sessions[1], pB)) return fail("solo prefill B failed");
+        int32_t solo_tokB[3] = {};
+        std::vector<float> solo_logB0((size_t) V), solo_logB2((size_t) V);
+        {
+            basalt::model::DecodeRequest dr;
+            dr.tokens = wB.data();
+            dr.n_tokens = 3;
+            dr.pos = (int64_t) pB.size();
+            dr.row_tokens = solo_tokB;
+            if (!sessions[1]->decode_window(dr).ok()) return fail("solo decode B failed");
+            if (!sessions[1]->copy_logits(0, solo_logB0.data()).ok() ||
+                !sessions[1]->copy_logits(2, solo_logB2.data()).ok())
+                return fail("solo copy_logits B failed");
+        }
+        int32_t solo_drB[2] = {};
+        int solo_ndB = 0;
+        {
+            float cB[2] = {};
+            if (!sessions[1]->draft_begin(solo_tokB[2], (int64_t) pB.size() + 3, 2).ok() ||
+                !sessions[1]->draft_end(solo_drB, cB, 2, solo_ndB, {}).ok())
+                return fail("solo draft B failed");
+        }
+
+        // Trim both slots back to 0 and re-run concurrently via decode_batch (2 + 3 = 5 rows!)
+        sessions[0]->kv_trim(0);
+        sessions[1]->kv_trim(0);
+        for (int s = 0; s < 2; ++s) {
+            for (const auto& ck : sessions[s]->kv_by_card()) {
+                if (ck.bytes != 0) return fail("multislot kv_trim(0) leaked VRAM KV");
+            }
+        }
+
+        if (!prefill_slot(*sessions[0], pA)) return fail("batch prefill A failed");
+        if (!prefill_slot(*sessions[1], pB)) return fail("batch prefill B failed");
+
+        int32_t bat_tokA[2] = {};
+        int32_t bat_tokB[3] = {};
+        basalt::model::ModelSession* pair[2] = {sessions[0].get(), sessions[1].get()};
+        basalt::model::DecodeRequest reqs[2]{};
+        reqs[0].tokens = wA.data();
+        reqs[0].n_tokens = 2;
+        reqs[0].pos = (int64_t) pA.size();
+        reqs[0].row_tokens = bat_tokA;
+        reqs[1].tokens = wB.data();
+        reqs[1].n_tokens = 3;
+        reqs[1].pos = (int64_t) pB.size();
+        reqs[1].row_tokens = bat_tokB;
+        if (auto r = sessions[0]->decode_batch(pair, reqs, 2); !r.ok()) {
+            std::printf("FAIL: %s decode_batch failed: %s\n", label, r.message.c_str());
+            return false;
+        }
+
+        std::vector<float> bat_logA0((size_t) V), bat_logA1((size_t) V), bat_logB0((size_t) V), bat_logB2((size_t) V);
+        if (!sessions[0]->copy_logits(0, bat_logA0.data()).ok() ||
+            !sessions[0]->copy_logits(1, bat_logA1.data()).ok() ||
+            !sessions[1]->copy_logits(0, bat_logB0.data()).ok() ||
+            !sessions[1]->copy_logits(2, bat_logB2.data()).ok()) {
+            return fail("batch copy_logits failed");
+        }
+
+        int32_t bat_drA[2] = {}, bat_drB[2] = {};
+        int bat_ndA = 0, bat_ndB = 0;
+        {
+            float cA[2] = {}, cB[2] = {};
+            if (!sessions[0]->draft_begin(bat_tokA[1], (int64_t) pA.size() + 2, 2).ok() ||
+                !sessions[0]->draft_end(bat_drA, cA, 2, bat_ndA, {}).ok() ||
+                !sessions[1]->draft_begin(bat_tokB[2], (int64_t) pB.size() + 3, 2).ok() ||
+                !sessions[1]->draft_end(bat_drB, cB, 2, bat_ndB, {}).ok()) {
+                return fail("batch post-draft failed");
+            }
+        }
+
+        const double dA = std::max(rel_l2(bat_logA0, solo_logA0), rel_l2(bat_logA1, solo_logA1));
+        const double dB = std::max(rel_l2(bat_logB0, solo_logB0), rel_l2(bat_logB2, solo_logB2));
+        const bool tok_ok = (bat_tokA[0] == solo_tokA[0] && bat_tokA[1] == solo_tokA[1] &&
+                             bat_tokB[0] == solo_tokB[0] && bat_tokB[1] == solo_tokB[1] && bat_tokB[2] == solo_tokB[2]);
+        const bool dr_ok = (bat_ndA == solo_ndA && bat_ndB == solo_ndB &&
+                            std::equal(bat_drA, bat_drA + bat_ndA, solo_drA) &&
+                            std::equal(bat_drB, bat_drB + bat_ndB, solo_drB));
+        std::printf("  multislot decode_batch (%s): slotA rel_l2=%.3e slotB rel_l2=%.3e picks_match=%d mtp_match=%d pool='%s'\n",
+                    label, dA, dB, (int) tok_ok, (int) dr_ok, sessions[0]->kv_pool_line().c_str());
+        if (dA > 1e-4 || dB > 1e-4) return fail("decode_batch logits diverged from solo decode");
+        if (!tok_ok) return fail("decode_batch picks diverged from solo decode");
+        if (!dr_ok) return fail("decode_batch MTP drafts diverged from solo decode");
+        if (sessions[0]->kv_fits_after(64, *sessions[1]) != -1) return fail("kv_fits_after should be -1 when already backed");
+        return true;
+    };
+
+    if (!run_multislot(basalt::program::GpuMode::One, "1-GPU")) return false;
+    if (ndev >= 2) {
+        if (!run_multislot(basalt::program::GpuMode::Split, "2-GPU split")) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (!test_cache_layout_sizing()) return 1;
     if (!test_synthetic_stq_v8_parity()) return 1;
+    if (!test_host_vmm_and_multislot_batch()) return 1;
 
     std::string pack_path;
     std::string kv_mode = "fp16";
