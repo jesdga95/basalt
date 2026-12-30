@@ -1,0 +1,12 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x=256) in;
+layout(binding=0,std430) readonly buffer InputRows { float x[]; };
+layout(binding=1,std430) readonly buffer Parameters { uint w[]; };
+layout(binding=2,std430) buffer OutputRows { float y[]; };
+layout(push_constant) uniform Shape { int op, rows, cols, inner, gx, groups; float eps; };
+#define AS_FLOAT(v) uintBitsToFloat(v)
+#define HALF_PAIR(v) unpackHalf2x16(v)
+#define SYNC() barrier()
+#define SHARED shared
+#include "tower.inc"

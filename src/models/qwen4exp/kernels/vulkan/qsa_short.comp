@@ -1,0 +1,46 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(binding = 0, std430) readonly buffer QueryGate { float qg[]; };
+layout(binding = 1, std430) readonly buffer Cache { float kv[]; };
+layout(binding = 2, std430) writeonly buffer Result { float y[]; };
+layout(push_constant) uniform Position { uint start; };
+shared float score[2048];
+shared float reduction[256];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x, head = gl_WorkGroupID.x, row = gl_WorkGroupID.y;
+    uint n = start + row + 1;
+    uint q = row * 8192 + head * 512;
+    uint group = (head / 8) * 256;
+    float peak = -3.402823e38;
+    for (uint t = lane; t < n; t += 256) {
+        precise float dot = 0.0;
+        for (uint j = 0; j < 256; ++j)
+            dot = fma(qg[q+j], kv[t*1024+group+j], dot);
+        score[t] = dot / 16.0;
+        peak = max(peak, score[t]);
+    }
+    reduction[lane] = peak;
+    for (uint d = 128; d > 0; d >>= 1) {
+        barrier();
+        if (lane < d) reduction[lane] = max(reduction[lane], reduction[lane+d]);
+    }
+    barrier();
+    peak = reduction[0];
+    barrier();
+    precise float sum = 0.0;
+    for (uint t = lane; t < n; t += 256) {
+        score[t] = exp(score[t] - peak);
+        sum += score[t];
+    }
+    reduction[lane] = sum;
+    for (uint d = 128; d > 0; d >>= 1) {
+        barrier();
+        if (lane < d) reduction[lane] += reduction[lane+d];
+    }
+    barrier();
+    precise float result = 0.0;
+    for (uint t = 0; t < n; ++t)
+        result = fma(score[t], kv[t*1024+512+group+lane], result);
+    y[(row * 16 + head) * 256 + lane] = (result / reduction[0]) / (1.0 + exp(-qg[q+256+lane]));
+}

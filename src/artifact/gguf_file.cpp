@@ -531,6 +531,7 @@ void GgufFile::parse() {
     for (uint64_t i = 0; i < n_kv; ++i) {
         std::string key = c.str();
         MetaType t = (MetaType)c.read<uint32_t>();
+        if (t == MetaType::ARRAY) arrays_.emplace(key, c.pos() + sizeof(uint32_t) + sizeof(uint64_t));
         meta_.emplace(std::move(key), read_value(c, t));
     }
     if (n_tensors > (size_ - c.pos()) / 32)

@@ -1,0 +1,13 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 16) in;
+#include "stq_pair.glsl"
+
+void main() {
+    uint k = 2 * gl_GlobalInvocationID.x;
+    uint col = gl_GlobalInvocationID.y;
+    if (col >= p.cols || k >= p.inner) return;
+    vec2 pair = stq_pair(col, k);
+    uint index = col * p.inner + k;
+    y[index] = pair.x;
+    y[index + 1] = pair.y;
+}

@@ -1,0 +1,18 @@
+#version 450
+layout(local_size_x = 256) in;
+#include "shape.glsl"
+layout(std430, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, binding = 1) readonly buffer Angles { vec2 cs[]; };
+layout(std430, binding = 2) writeonly buffer Output { float y[]; };
+
+void main() {
+    uint row = gl_GlobalInvocationID.y, col = gl_GlobalInvocationID.x;
+    if (row >= rows || col >= cols) return;
+    // Each row is one even-width head. Identity pairs leave the unrotated channels unchanged.
+    uint pairs = cols / 2;
+    bool upper = col >= pairs;
+    uint i = row * cols + col;
+    vec2 angle = cs[row * pairs + (upper ? col - pairs : col)];
+    float partner = upper ? x[i - pairs] : -x[i + pairs];
+    y[i] = x[i] * angle.x + partner * angle.y;
+}

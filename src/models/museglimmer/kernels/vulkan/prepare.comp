@@ -1,0 +1,34 @@
+#version 450
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Prep { uint rows, rot; float eps, q_scale; } p;
+layout(binding = 0, std430) readonly buffer QGKV { float x[]; };
+layout(binding = 1, std430) readonly buffer Angles { vec2 cs[]; };
+layout(binding = 2, std430) writeonly buffer Prepared { float y[]; };
+
+#include "../../../../kernels/vulkan/row_sum.glsl"
+
+void main() {
+    uint head = gl_WorkGroupID.x, row = gl_WorkGroupID.y, lane = gl_LocalInvocationIndex;
+    if (row >= p.rows || head >= 34) return;
+    bool query = head < 32;
+    uint channel = (query ? head : head - 32) * 128 + lane;
+    uint src = row * 8704 + (query ? 0 : 8192) + channel;
+    // Group Q and gate rows together, then K and V rows for the cache writer.
+    uint dst = (query ? row * 8192 : p.rows * 8192 + row * 512) + channel;
+    uint stride = query ? 4096 : 256;
+    y[dst + stride] = x[src + stride];
+
+    float v = x[src];
+    row_sum(v * v);
+    if (lane == 0) partial[0] = inversesqrt(partial[0] / 128.0 + p.eps) * (query ? p.q_scale : 1.0);
+    barrier();
+    float scale = partial[0];
+    v *= scale;
+    uint pair = lane & 63;
+    if (pair < p.rot) {
+        vec2 angle = cs[row * 64 + pair];
+        float other = x[src ^ 64u] * scale;
+        v = v * angle.x + (lane < 64 ? -other : other) * angle.y;
+    }
+    y[dst] = v;
+}

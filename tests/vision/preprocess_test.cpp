@@ -12,11 +12,25 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <stdexcept>
 
 using namespace basalt::vision;
 
 int main() {
     int failures = 0;
+    // Odd dimensions and row padding must not become visible pixels.
+    {
+        const uint8_t y[] = {0, 127, 255, 42, 9, 18, 27, 42, 8, 16, 24, 42};
+        const uint8_t uv[] = {128, 128, 128, 128, 0, 0, 128, 128, 128, 128, 0, 0};
+        const auto rgb = detail::jpeg_nv12_rgb(3, 3, y, 4, uv, 6);
+        if (rgb.size() != 27) return 1;
+        for (size_t i = 0; i < rgb.size(); ++i)
+            if (rgb[i] != y[(i / 9) * 4 + (i / 3) % 3]) ++failures;
+        try {
+            (void) detail::jpeg_nv12_rgb(3, 3, y, 4, uv, 3);
+            ++failures;
+        } catch (const std::invalid_argument&) {}
+    }
     struct Case { int w, h, ow, oh; };
     const Case cases[] = {
         {1280, 720, 1280, 704},

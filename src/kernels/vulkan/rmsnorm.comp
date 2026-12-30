@@ -1,0 +1,27 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer InputRows { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Weights { float weight[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer OutputRows { float y[]; };
+#include "shape.glsl"
+
+#include "row_sum.glsl"
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= rows || cols == 0) return;
+    uint base = row * cols;
+    uint lane = gl_LocalInvocationIndex;
+    float sum = 0.0;
+    for (uint c = lane; c < cols; c += gl_WorkGroupSize.x) {
+        float value = x[base + c];
+        sum += value * value;
+    }
+    row_sum(sum);
+
+    // Lane zero owns the final sum and broadcasts one scale to the row.
+    if (lane == 0) partial[0] = inversesqrt(partial[0] / float(cols) + epsilon);
+    barrier();
+    for (uint c = lane; c < cols; c += gl_WorkGroupSize.x)
+        y[base + c] = (x[base + c] * weight[(row % max(inner, 1u)) * cols + c]) * partial[0];
+}

@@ -124,6 +124,16 @@ public:
     const TensorInfo* find(const std::string& name) const;
     uint64_t count_type(const char* tn) const;
     const MetaValue* get(const std::string& key) const;
+    // Stream complete arrays on demand without retaining large vocabularies in the metadata sample.
+    template<class Visitor> void visit_array(const std::string& key, MetaType elem, Visitor visit) const {
+        const auto pos = arrays_.find(key);
+        const auto* value = get(key);
+        if (pos == arrays_.end() || !value || value->type != MetaType::ARRAY || value->elem != elem)
+            throw std::runtime_error("GGUF: missing or incompatible array " + key);
+        Cursor c(base_ + pos->second, size_ - pos->second);
+        for (uint64_t i = 0; i < value->count; ++i) visit(read_value(c, elem, 1));
+    }
+
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
 
 private:
@@ -141,6 +151,7 @@ private:
     bool virtual_ = false;
     std::vector<TensorInfo> tensors_;
     std::map<std::string, MetaValue> meta_;
+    std::map<std::string, size_t> arrays_;
 };
 
 // Bytes of a tensor's payload from its shape and block geometry; 0 when the type is unknown, a row is not whole

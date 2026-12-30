@@ -1,0 +1,166 @@
+#version 450
+#if defined(PACKED_DOT) && defined(GL_EXT_integer_dot_product)
+#extension GL_EXT_integer_dot_product : require
+#define USE_DOT4
+#endif
+#extension GL_EXT_control_flow_attributes : require
+// Diagnostic Q8_0 × Q8_0 projection using the CPU reference's eight partial sums.
+// One workgroup computes up to eight columns. Surplus groups return together.
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer Input { vec4 x[]; };
+layout(binding = 1, std430) readonly buffer Weights { uint weight[]; };
+layout(binding = 2, std430) writeonly buffer Output { float y[]; };
+#include "shape.glsl"
+#include "half_bits.glsl"
+
+shared float sums[64];
+shared uint codes[512];
+shared float scales[64];
+
+// Estimate the 24-bit significand of 127 / peak, then correct using
+// the signed residual. The numerator 127 << (40 or 41) has 32 low zero
+// bits and cannot give an exact halfway quotient for a 24-bit divisor.
+float inverse_scale(float peak) {
+    uint bits = floatBitsToUint(peak);
+    uint divisor = (bits & 0x7fffffu) | 0x800000u;
+    bool extra = divisor > 0xfe0000u;
+    int exponent = 6 - (int(bits >> 23) - 127) - int(extra);
+    precise float estimate = (extra ? 279275953455104.0 : 139637976727552.0) / float(divisor);
+    // Four ULPs of estimate error fit in a signed word after scaling by divisor.
+    uint q = uint(estimate);
+    int residual = int(0u - q * divisor);
+    uint r = uint(abs(residual)) * 2u;
+    int correction = int(r > divisor) + int(r > 3u * divisor)
+                   + int(r > 5u * divisor) + int(r > 7u * divisor);
+    q = uint(int(q) + sign(residual) * correction);
+    return uintBitsToFloat((uint(exponent + 126) << 23) + q);
+}
+
+// Round peak / 127 to FP32 before rounding that value to FP16.
+float activation_scale(float peak) {
+    uint bits = floatBitsToUint(peak);
+    // Peaks below 2^-19 have zero half scale, including all subnormal inputs.
+    if (bits < 0x36000000u) return 0.0;
+    uint mantissa = (bits & 0x7fffffu) | 0x800000u;
+    uint shift = mantissa < 0xfe0000u ? 7u : 6u;
+    uint q = ((mantissa << shift) + 63u) / 127u;
+    float rounded = uintBitsToFloat((((bits >> 23) - shift - 1u) << 23) + q);
+    return unpackHalf2x16(half_bits(rounded)).x;
+}
+
+uint packed_codes(ivec4 a) {
+    uvec4 m = uvec4(a) & 255u;
+    return m.x | (m.y << 8) | (m.z << 16) | (m.w << 24);
+}
+
+int dot4(uint a, uint b) {
+#ifdef USE_DOT4
+    return dotPacked4x8EXT(int(a), int(b));
+#else
+    ivec2 pair = ivec2(a, b);
+    ivec2 term = bitfieldExtract(pair, 0, 8);
+    int s = term.x * term.y;
+    term = bitfieldExtract(pair, 8, 8);
+    s += term.x * term.y;
+    term = bitfieldExtract(pair, 16, 8);
+    s += term.x * term.y;
+    term = bitfieldExtract(pair, 24, 8);
+    return s + term.x * term.y;
+#endif
+}
+
+void main() {
+    uint tile = gl_WorkGroupID.x, row = gl_WorkGroupID.y;
+    if (rows == 1) {
+        tile += row * gl_NumWorkGroups.x;
+        row = 0;
+    }
+    if (tile * 8 >= cols || row >= rows) return;
+    uint lane = gl_LocalInvocationIndex;
+    uint channel = tile * 8 + lane / 8;
+    // Keep tail lanes at every barrier while restricting reads to a valid column.
+    uint col = min(channel, cols - 1u);
+    uint blocks = inner / 32;
+    precise float sum = 0.0;
+    for (uint start = 0; start < blocks; start += 64) {
+#ifdef Q8_TILES
+        const uint size = 64;
+#else
+        uint size = min(blocks - start, 64u);
+#endif
+        // Each lane packs one 32-float input block for eight channels.
+        if (lane < size) {
+            uint index = (row * blocks + start + lane) * 8;
+            vec4 values[8];
+            vec4 largest = vec4(0.0);
+            for (uint i = 0; i < 8; ++i) {
+                values[i] = x[index + i];
+                largest = max(largest, abs(values[i]));
+            }
+            float peak = max(max(largest.x, largest.y), max(largest.z, largest.w));
+            float scale = activation_scale(peak);
+            float inv = scale == 0.0 ? 0.0 : inverse_scale(peak);
+            scales[lane] = scale;
+            for (uint i = 0; i < 8; ++i) {
+                precise vec4 scaled = values[i] * inv;
+                codes[i * 64 + lane] = packed_codes(ivec4(roundEven(scaled)));
+            }
+        }
+        barrier();
+        // Each group of eight lanes preserves the CPU dot's accumulation order.
+        uint group = lane & 7u;
+#ifdef Q8_TILES
+        // Eight rows per tile, 64 code words and four scale words per block.
+        uint base = tile * blocks * 68;
+        for (uint k = 0; k < size; k += 8) {
+            [[unroll]] for (uint j = 0; j < 8; ++j) {
+                uint r = start + k + j;
+                uint scales2 = weight[base + blocks * 64 + r * 4 + lane / 16];
+                float d = unpackHalf2x16(scales2)[channel & 1u];
+                uint w = weight[base + r * 64 + lane];
+                int dot = dot4(codes[group * 64 + k + j], w);
+                sum = fma(float(dot), scales[k + j] * d, sum);
+            }
+        }
+#else
+        // A pair occupies 17 whole words. Issue independent loads for four
+        // pairs while keeping the original sequential FMA chain per lane.
+        uint k = 0;
+        for (; (blocks & 1u) == 0u && k + 8 <= size; k += 8) {
+            uint base = (col * blocks + start + k) * 17 / 2;
+            [[unroll]] for (uint j = 0; j < 8; j += 2) {
+                uint pair = base + (j / 2) * 17;
+                uint a = (weight[pair + group] >> 16) | (weight[pair + group + 1] << 16);
+                uint b = weight[pair + 9 + group];
+                float da = unpackHalf2x16(weight[pair]).x;
+                float db = unpackHalf2x16(weight[pair + 8]).y;
+                int first = dot4(codes[group * 64 + k + j], a);
+                int second = dot4(codes[group * 64 + k + j + 1], b);
+                sum = fma(float(first), scales[k + j] * da, sum);
+                sum = fma(float(second), scales[k + j + 1] * db, sum);
+            }
+        }
+        for (; k < size; ++k) {
+            uint base = (col * blocks + start + k) * 17;
+            float d = unpackHalf2x16(weight[base / 2])[base % 2];
+            // Each 34-byte block starts with a half scale. In even blocks
+            // each group of four codes straddles a word boundary.
+            uint offset = (base + 1) / 2 + group;
+            uint w = weight[offset];
+            if ((base & 1u) == 0u) w = (w >> 16) | (weight[offset + 1] << 16);
+            int dot = dot4(codes[group * 64 + k], w);
+            sum = fma(float(dot), scales[k] * d, sum);
+        }
+#endif
+        barrier();
+    }
+    sums[lane] = sum;
+    for (uint step = 4; step > 0; step >>= 1) {
+        barrier();
+        if ((lane & 7u) < step) {
+            precise float pair = sums[lane] + sums[lane + step];
+            sums[lane] = pair;
+        }
+    }
+    if ((lane & 7u) == 0 && channel < cols) y[row * cols + channel] = sums[lane];
+}

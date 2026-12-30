@@ -12,6 +12,10 @@
 
 namespace basalt::models::museglimmer {
 
+/// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
+constexpr int kTaps = 5;
+constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
+
 /// The DFlash 2 drafter's shape (meta.gguf_kv museglimmer.dflash.*, checkpoint_museglimmer_drafter.py); layers 0: the pack
 /// has none.
 struct DraftGeometry {

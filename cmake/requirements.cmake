@@ -28,7 +28,6 @@ function(_basalt_cuda_min)
 endfunction()
 
 function(basalt_check_build_tools)
-  _basalt_cuda_min()
   # The generator and the tool it runs. CMake's own errors for these come later and run over many lines.
   if(CMAKE_GENERATOR MATCHES "^Visual Studio ([0-9]+)")
     if(CMAKE_MATCH_1 LESS 17)
@@ -53,6 +52,10 @@ function(basalt_check_build_tools)
                                "`cmake --workflow --preset release`")
   endif()
 
+  if(NOT ANDESITE_BACKEND STREQUAL "CUDA")
+    return()
+  endif()
+  _basalt_cuda_min()
   # nvcc: the one the configure will use. A Visual Studio generator takes it from the toolset's cuda= path or from
   # CUDA_PATH; the other generators from CMAKE_CUDA_COMPILER, CUDACXX, PATH, CUDA_PATH or /usr/local/cuda, and the one
   # found is the one CMake is given.

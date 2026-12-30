@@ -6,7 +6,7 @@
 //      index to say which of the two a name means, and find() is first-match, so the alternative is a
 //      lookup that silently picks by position.
 //
-// The fixture is a minimal GGUF v3 written here (header, no metadata, two F32[8] tensors, 32-byte
+// The fixture is a minimal GGUF v3 written here (header, one array, two F32[8] tensors, 32-byte
 // alignment), so the test needs neither gguf-py nor a shard.  The file is closed before it is removed.
 #include "basalt/artifact/gguf_reader.hpp"
 
@@ -41,7 +41,12 @@ std::filesystem::path write_gguf(const std::vector<std::string>& names) {
     put<uint32_t>(b, 0x46554747u);   // "GGUF"
     put<uint32_t>(b, 3);
     put<uint64_t>(b, names.size());  // n_tensors
-    put<uint64_t>(b, 0);             // n_kv
+    put<uint64_t>(b, 1);             // n_kv
+    put_str(b, "tokens");
+    put<uint32_t>(b, uint32_t(basalt::MetaType::ARRAY));
+    put<uint32_t>(b, uint32_t(basalt::MetaType::STRING));
+    put<uint64_t>(b, 70);
+    for (int i = 0; i < 70; ++i) put_str(b, std::to_string(i));
     for (size_t i = 0; i < names.size(); ++i) {
         put_str(b, names[i]);
         put<uint32_t>(b, 1);         // n_dims
@@ -65,6 +70,11 @@ int main() {
         bool both = false;
         try {
             basalt::GgufFile g(path.string());
+            int count = 0;
+            g.visit_array("tokens", basalt::MetaType::STRING, [&](const auto& item) {
+                if (item.s == std::to_string(count)) ++count;
+            });
+            check(count == 70 && g.get("tokens")->items.size() == 64, "stream beyond the metadata sample");
             n = g.tensors().size();
             both = g.find("blk.0.attn_q.weight") && g.find("blk.0.attn_k.weight");
         } catch (const std::exception& e) {

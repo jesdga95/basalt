@@ -1,0 +1,19 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer InputRows { float x[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer RowSums { float y[]; };
+#include "shape.glsl"
+
+#include "row_sum.glsl"
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= rows) return;
+    uint base = row * cols;
+    uint lane = gl_LocalInvocationIndex;
+    float sum = 0.0;
+    for (uint c = lane; c < cols; c += gl_WorkGroupSize.x)
+        sum += x[base + c];
+    row_sum(sum);
+    if (lane == 0) y[row] = partial[0];
+}

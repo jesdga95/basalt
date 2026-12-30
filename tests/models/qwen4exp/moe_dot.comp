@@ -1,0 +1,181 @@
+#version 450
+#if defined(PACKED_DOT) && defined(GL_EXT_integer_dot_product)
+#extension GL_EXT_integer_dot_product : require
+#define USE_DOT4
+#endif
+#ifdef RESIDENT
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+// Replay uses one thread per row, RESIDENT uses eight. Keep the eight Haswell dot lanes and
+// the four independent Q4_K minimum corrections in CPU reduction order.
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer Input { uint a[]; };
+layout(binding = 1, std430) readonly buffer Weights { uint w[]; };
+layout(binding = 2, std430) writeonly buffer Output { float y[]; };
+#ifdef RESIDENT
+layout(push_constant) uniform Shape { uint width, rows, unused; };
+#else
+layout(push_constant) uniform Shape { uint width, rows, type; };
+#endif
+const uint IQ3_S = 21, IQ4_XS = 23, Q4_K = 12;
+const int levels[16] = int[16](-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113);
+
+int byteAt(uint address) {
+    return int(bitfieldExtract(w[address >> 2], int(address & 3) * 8, 8));
+}
+
+float scaleAt(uint address) {
+    vec2 scales = unpackHalf2x16(w[address >> 2]);
+    return scales[(address >> 1) & 1];
+}
+
+#ifdef USE_DOT4
+// Negate selected bytes modulo 256, including -128 as in AVX2 psignb.
+// Split off the high bits before adding one so carries cannot cross bytes.
+uint signs(uint v, uint bits) {
+    uint t = v ^ (bits * 255u);
+    return ((t & 0x7f7f7f7fu) + bits) ^ (t & 0x80808080u);
+}
+#endif
+
+void main() {
+#ifdef RESIDENT
+    uint row = gl_GlobalInvocationID.x / 8;
+    uint lane = gl_LocalInvocationID.x % 8;
+#else
+    uint row = gl_GlobalInvocationID.x;
+#endif
+    if (row >= rows) return;
+#ifdef RESIDENT
+    uint slot = row / (width == 512 ? 2048 : 512);
+    uint type = a[16 + (width == 512 ? 0 : int(slot & 1))];
+#endif
+    uint bytes = type == IQ3_S ? 110u : type == IQ4_XS ? 136u : 144u;
+    uint blocks = width / 256;
+#ifdef RESIDENT
+    precise float acc = 0;
+#else
+    precise float acc[8];
+#endif
+    precise float mins[4];
+    for (int i = 0; i < 4; ++i) mins[i] = 0;
+#ifndef RESIDENT
+    for (int i = 0; i < 8; ++i) acc[i] = 0;
+#endif
+    for (uint b = 0; b < blocks; ++b) {
+#ifdef RESIDENT
+        uint base = a[slot] * 4 + ((row % (width == 512 ? 2048 : 512)) * blocks + b) * bytes;
+        uint block = 32 + (width == 512 ? slot * 146 : 0) + b * 73;
+#else
+        uint base = (row * blocks + b) * bytes;
+        uint block = b * 73;
+#endif
+        float d = uintBitsToFloat(a[block]);
+#ifdef RESIDENT
+        int dots = 0;
+#else
+        int dots[8];
+        for (int i = 0; i < 8; ++i) dots[i] = 0;
+#endif
+        ivec4 minimum = ivec4(0);
+        for (uint g = 0; g < 8; ++g) {
+            int shift = int(g & 1) * 4;
+            int scale;
+            if (type == IQ3_S) {
+                scale = 1 + 2 * ((byteAt(base + 106 + g / 2) >> shift) & 15);
+            } else if (type == IQ4_XS) {
+                int hi = (byteAt(base + 2 + g / 4) >> (2 * (g & 3))) & 3;
+                scale = ((byteAt(base + 4 + g / 2) >> shift) & 15) + 16 * hi - 32;
+            } else {
+                int lo = byteAt(base + 4 + g), hi = byteAt(base + 8 + g);
+                scale = g < 4 ? lo & 63 : (hi & 15) | ((byteAt(base + g) >> 6) << 4);
+                int m = g < 4 ? hi & 63 : (hi >> 4) | ((lo >> 6) << 4);
+                int sums = int(a[block + 65 + g]);
+                minimum[g / 2] += m * (bitfieldExtract(sums, 0, 16) + (sums >> 16));
+            }
+#ifdef RESIDENT
+            {
+#else
+            for (uint lane = 0; lane < 8; ++lane) {
+#endif
+                uint code = 0;
+                if (type == IQ3_S) {
+                    int index = byteAt(base + 2 + g * 8 + lane) | (((byteAt(base + 66 + g) >> lane) & 1) << 8);
+#ifdef RESIDENT
+                    code = a[1200 + index];
+#else
+                    code = a[blocks * 73 + index];
+#endif
+                }
+#ifdef USE_DOT4
+                uint q = a[block + 1 + g * 8 + lane];
+                if (type == IQ3_S) {
+                    uint bits = uint(byteAt(base + 74 + g * 4 + lane / 2) >> ((lane & 1) * 4)) & 15;
+                    // Expand the sign nibble into the low bit of each byte.
+                    q = signs(q, (bits * 0x204081u) & 0x01010101u);
+                } else if (type == IQ4_XS) {
+                    uint pairs = w[(base >> 2) + 2 + g * 4 + (lane & 3)] >> (lane < 4 ? 0 : 4);
+                    // Four groups of four signed IQ4_XS levels, low byte first.
+                    const uint lut[4] = uint[4](0xbfad9881u, 0xf6eaddcfu, 0x26190d01u, 0x71594535u);
+                    for (uint j = 0; j < 4; ++j) {
+                        uint x = (pairs >> (8 * j)) & 15;
+                        code |= ((lut[x >> 2] >> (8 * (x & 3))) & 255) << (8 * j);
+                    }
+                    uint bits = (code >> 7) & 0x01010101u;
+                    code = signs(code, bits);
+                    q = signs(q, bits);
+                } else {
+                    code = (w[(base >> 2) + 4 + g / 2 * 8 + lane] >> shift) & 0x0f0f0f0fu;
+                }
+                int dotProduct = dotPacked4x8EXT(int(code), int(q));
+#else
+                int dotProduct = 0;
+                int q = int(a[block + 1 + g * 8 + lane]);
+                for (uint j = 0; j < 4; ++j) {
+                    uint i = lane * 4 + j;
+                    int x;
+                    if (type == IQ3_S) {
+                        x = int((code >> (8 * j)) & 255);
+                        if ((byteAt(base + 74 + g * 4 + i / 8) & (1 << (i & 7))) != 0) x = -x;
+                    } else if (type == IQ4_XS) {
+                        int pair = byteAt(base + 8 + g * 16 + (i & 15));
+                        x = levels[(pair >> (i < 16 ? 0 : 4)) & 15];
+                    } else {
+                        x = (byteAt(base + 16 + g / 2 * 32 + i) >> shift) & 15;
+                    }
+                    int v = bitfieldExtract(q, 8 * int(j), 8);
+                    dotProduct += x < 0 ? -x * bitfieldExtract(-v, 0, 8) : x * v;
+                }
+#endif
+#ifdef RESIDENT
+                dots += dotProduct * scale;
+#else
+                dots[lane] += dotProduct * scale;
+#endif
+            }
+        }
+        if (type == Q4_K) {
+            // Flip the rounded scale's sign before the FMA. With -d * scaleAt(...)
+            // the RADV run matched separate multiply/add rounding at layer 0 row 16.
+            precise float dm = uintBitsToFloat(floatBitsToUint(d * scaleAt(base + 2)) ^ 0x80000000u);
+            for (int i = 0; i < 4; ++i) mins[i] = fma(dm, float(minimum[i]), mins[i]);
+        }
+#ifdef RESIDENT
+        acc = fma(d * scaleAt(base), float(dots), acc);
+#else
+        for (int i = 0; i < 8; ++i) acc[i] = fma(d * scaleAt(base), float(dots[i]), acc[i]);
+#endif
+    }
+#ifdef RESIDENT
+    acc += subgroupShuffleXor(acc, 4);
+    acc += subgroupShuffleXor(acc, 2);
+    acc += subgroupShuffleXor(acc, 1);
+    if (lane != 0) return;
+    precise float result = acc;
+#else
+    for (int i = 0; i < 4; ++i) acc[i] += acc[i + 4];
+    precise float result = (acc[0] + acc[2]) + (acc[1] + acc[3]);
+#endif
+    if (type == Q4_K) result += (mins[0] + mins[2]) + (mins[1] + mins[3]);
+    y[row] = result;
+}

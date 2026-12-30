@@ -1,0 +1,106 @@
+#version 450
+// Each lane owns one state column [key, head, value].
+layout(local_size_x = 128) in;
+#ifdef GDN_VERIFY
+layout(binding = 1, std430) buffer Recurrent { float state[]; };
+#else
+layout(binding = 1, std430) buffer Recurrent { float state[524288]; };
+#endif
+#ifdef GDN_CHUNK
+#ifdef GDN_VERIFY
+layout(push_constant) uniform Verification { uint bank; };
+#else
+layout(push_constant) uniform Chunk { uint rows; };
+#endif
+layout(binding = 0, std430) readonly buffer Input { float prepared[]; };
+layout(binding = 2, std430) writeonly buffer Output { float attention[]; };
+#else
+layout(binding = 0, std430) readonly buffer Input { float prepared[8192]; float beta[32]; float decay[32]; };
+layout(binding = 2, std430) writeonly buffer Output { float attention[4096]; };
+#endif
+
+shared vec4 q[32], k[32];
+
+// Four of the reference dot's 32 partial sums, each consuming four terms.
+// First estimate the decayed state projection. Then update and project onto Q.
+vec4 partial_dot(uint col, uint group, float multiplier, float delta, bool update, bool checkpoint) {
+    precise vec4 acc = vec4(0.0);
+    for (uint i = group; i < 32; i += 8) {
+        uint index = i * 4 * 4096 + col;
+        precise vec4 s = vec4(state[index], state[index + 4096],
+                              state[index + 8192], state[index + 12288]) * multiplier;
+        if (update) {
+            s = fma(k[i], vec4(delta), s);
+            state[index] = s.x;
+            state[index + 4096] = s.y;
+            state[index + 8192] = s.z;
+            state[index + 12288] = s.w;
+#ifdef GDN_VERIFY
+            if (checkpoint) {
+                uint saved = index - bank * 528384 + (bank ^ 1) * 528384;
+                state[saved] = s.x;
+                state[saved + 4096] = s.y;
+                state[saved + 8192] = s.z;
+                state[saved + 12288] = s.w;
+            }
+#endif
+        }
+        acc = fma(s, update ? q[i] : k[i], acc);
+    }
+    return acc;
+}
+
+float project(uint col, float multiplier, float delta, bool update, bool checkpoint) {
+    // Reduce across offsets 16, 8, 4 and then adjacent pairs.
+    precise vec4 a = partial_dot(col, 0, multiplier, delta, update, checkpoint) + partial_dot(col, 4, multiplier, delta, update, checkpoint);
+    precise vec4 b = partial_dot(col, 1, multiplier, delta, update, checkpoint) + partial_dot(col, 5, multiplier, delta, update, checkpoint);
+    precise vec4 c = partial_dot(col, 2, multiplier, delta, update, checkpoint) + partial_dot(col, 6, multiplier, delta, update, checkpoint);
+    precise vec4 d = partial_dot(col, 3, multiplier, delta, update, checkpoint) + partial_dot(col, 7, multiplier, delta, update, checkpoint);
+    precise vec4 sums = (a + c) + (b + d);
+    precise float result = (sums.x + sums.y) + (sums.z + sums.w);
+    return result;
+}
+
+void step(uint h, uint j, uint base, uint row) {
+    if (j < 32) {
+        uint i = base + (h % 16) * 128 + 4 * j;
+        q[j] = vec4(prepared[i], prepared[i + 1], prepared[i + 2], prepared[i + 3]);
+        i += 2048;
+        k[j] = vec4(prepared[i], prepared[i + 1], prepared[i + 2], prepared[i + 3]);
+    }
+    barrier();
+    uint col = h * 128 + j;
+#ifdef GDN_CHUNK
+    float decay_value = prepared[base + 8224 + h];
+    float beta_value = prepared[base + 8192 + h];
+#else
+    float decay_value = decay[h];
+    float beta_value = beta[h];
+#endif
+    uint state_col = col;
+    bool checkpoint = false;
+#ifdef GDN_VERIFY
+    state_col += bank * 528384;
+    checkpoint = row == 0;
+#endif
+    precise float predicted = project(state_col, decay_value, 0.0, false, false);
+    precise float delta = (prepared[base + 4096 + col] - predicted) * beta_value;
+    precise float value = project(state_col, decay_value, delta, true, checkpoint);
+    attention[row * 4096 + col] = value * 0.0883883461356163;
+}
+
+void main() {
+#if defined(GDN_VERIFY)
+    step(gl_WorkGroupID.x, gl_LocalInvocationIndex, 0, 0);
+    barrier();
+    step(gl_WorkGroupID.x, gl_LocalInvocationIndex, 8256, 1);
+#elif defined(GDN_CHUNK)
+    for (uint t = 0; t < rows; ++t) {
+        step(gl_WorkGroupID.x, gl_LocalInvocationIndex, t * 8256, t);
+        // All lanes finish reading shared Q and K before the next row writes them.
+        barrier();
+    }
+#else
+    step(gl_WorkGroupID.x, gl_LocalInvocationIndex, 0, 0);
+#endif
+}

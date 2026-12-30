@@ -1,0 +1,49 @@
+#version 450
+layout(local_size_x = 32) in;
+layout(push_constant) uniform Cache { uint start, rows, capacity, window; } p;
+layout(binding = 0, std430) readonly buffer Prepared { vec4 values[]; };
+layout(binding = 2, std430) writeonly buffer Planes { uint words[]; };
+
+shared float peaks[32];
+shared uint halves[36];
+
+// Match qwen4exp's q4_group, including the positive tie break.
+float peak(float a, float b) {
+    return abs(a) == abs(b) ? max(a, b) : (abs(a) > abs(b) ? a : b);
+}
+
+#include "half_bits.glsl"
+
+void main() {
+    uint row = gl_WorkGroupID.y, item = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationIndex, group = lane / 8, part = lane % 8;
+    vec4 x = values[row * 128 + item * 32 + lane];
+    peaks[lane] = peak(peak(x.x, x.y), peak(x.z, x.w));
+    for (uint step = 4; step > 0; step >>= 1) {
+        barrier();
+        if (part < step) peaks[lane] = peak(peaks[lane], peaks[lane + step]);
+    }
+    barrier();
+    float d = peaks[group * 8] * -0.125;
+    float inv = 0.0;
+    if (d != 0.0) {
+        inv = 1.0 / d;
+        inv = fma(inv, fma(-d, inv, 1.0), inv);
+    }
+    uvec4 q = uvec4(clamp(fma(x, vec4(inv), vec4(8.5)), 0.0, 15.0));
+    uint packed = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
+    // Stage the upper nibbles, then assemble four contiguous 18-byte blocks.
+    uint offset = group * 9 + 1 + (part % 4) * 2;
+    if (part == 0) halves[group * 9] = half_bits(d);
+    if (part >= 4) halves[offset] = packed << 4;
+    barrier();
+    if (part < 4) {
+        packed |= halves[offset];
+        halves[offset] = packed & 65535u;
+        halves[offset + 1] = packed >> 16;
+    }
+    barrier();
+    uint cell = (item / 2) * p.capacity + (p.start + row) % p.capacity;
+    if (lane < 18)
+        words[cell * 36 + (item % 2) * 18 + lane] = halves[2 * lane] | (halves[2 * lane + 1] << 16);
+}

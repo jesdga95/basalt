@@ -1,0 +1,55 @@
+# Host-only model readers and fixtures shared by both AMD builds.
+if(NOT BUILD_TESTING)
+  return()
+endif()
+
+function(andesite_metadata_test name)
+  add_executable(${name} ${ARGN})
+  target_include_directories(${name} PRIVATE src)
+  target_link_libraries(${name} PRIVATE artifact model_file)
+  basalt_embed_manifest(${name})
+  basalt_cpu_test(NAME ${name} COMMAND ${name})
+endfunction()
+
+andesite_metadata_test(amd_metadata_test tests/models/amd_metadata_test.cpp)
+target_link_libraries(amd_metadata_test PRIVATE amd_registry)
+andesite_metadata_test(qwen4exp_meta_test tests/models/qwen4exp/meta_test.cpp)
+andesite_metadata_test(qwen4exp_dense_i8_test tests/models/qwen4exp/dense_i8_test.cpp)
+andesite_metadata_test(qwen35_linear_types_test tests/models/qwen35/linear_types_test.cpp)
+andesite_metadata_test(inkling2_expert_map_test src/models/inkling2/expert_map_test.cpp)
+andesite_metadata_test(engram_rows_test src/models/deepseek41/engram_rows_test.cpp)
+andesite_metadata_test(ds41_pack_test src/models/deepseek41/pack_test.cpp src/models/deepseek41/pack.cpp)
+# The upstream ERNIE pack test requires kernels_cpu from the CUDA build.
+
+add_library(amd_muse_pack STATIC src/models/museglimmer/pack.cpp)
+target_include_directories(amd_muse_pack PRIVATE src)
+target_link_libraries(amd_muse_pack PRIVATE model_file)
+foreach(format IN ITEMS stq mx8)
+  andesite_metadata_test(museglimmer_${format}_pack_test tests/models/museglimmer/${format}_pack_test.cpp)
+  target_link_libraries(museglimmer_${format}_pack_test PRIVATE amd_muse_pack)
+endforeach()
+
+andesite_metadata_test(hy4flash_pretok_test src/models/hy4flash/pretok_test.cpp src/models/hy4flash/pretok_hy4.cpp)
+andesite_metadata_test(inkling2_pretok_test src/models/inkling2/pretok_test.cpp src/models/inkling2/pretok_inkling2.cpp)
+andesite_metadata_test(ernie55_pretok_test src/models/ernie55/pretok_test.cpp src/models/ernie55/tokenizer/pretok_ernie55.cpp)
+foreach(model IN ITEMS hy4flash inkling2 ernie55)
+  target_include_directories(${model}_pretok_test PRIVATE src/program/tokenizer)
+  target_link_libraries(${model}_pretok_test PRIVATE tokenizer)
+endforeach()
+
+# Use the converter's own tiny GLM fixture and keep its temporary files inside this build.
+find_package(Python3 QUIET COMPONENTS Interpreter NumPy)
+if(Python3_Interpreter_FOUND AND Python3_NumPy_FOUND)
+  set(_glm_dir "${CMAKE_CURRENT_BINARY_DIR}/glm5next-fixture")
+  basalt_cpu_test(NAME glm5next_fixture_dir COMMAND ${CMAKE_COMMAND} -E make_directory "${_glm_dir}")
+  basalt_cpu_test(NAME glm5next_fixture COMMAND "${Python3_EXECUTABLE}"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/tools/convert/glm5next_tiny_pack.py" "${_glm_dir}/tiny.basalt")
+  andesite_metadata_test(glm5next_pack_test tests/models/glm5next/pack_test.cpp src/models/glm5next/pack.cpp)
+  basalt_cpu_test(NAME glm5next_fixture_cleanup COMMAND ${CMAKE_COMMAND} -E remove_directory "${_glm_dir}")
+  set_tests_properties(glm5next_fixture_dir PROPERTIES FIXTURES_SETUP glm_dir)
+  set_tests_properties(glm5next_fixture PROPERTIES FIXTURES_REQUIRED glm_dir FIXTURES_SETUP glm_pack)
+  set_tests_properties(glm5next_pack_test PROPERTIES FIXTURES_REQUIRED "glm_dir;glm_pack" FAIL_REGULAR_EXPRESSION "SKIP:")
+  set_tests_properties(glm5next_fixture_cleanup PROPERTIES FIXTURES_CLEANUP glm_dir)
+  set_tests_properties(glm5next_fixture glm5next_pack_test PROPERTIES
+      ENVIRONMENT "TMPDIR=${_glm_dir};TMP=${_glm_dir};TEMP=${_glm_dir};GLM5NEXT_TINY_PACK=${_glm_dir}/tiny.basalt")
+endif()

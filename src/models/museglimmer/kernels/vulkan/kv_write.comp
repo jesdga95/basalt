@@ -1,0 +1,54 @@
+#version 450
+
+layout(local_size_x = 32) in;
+layout(push_constant) uniform Cache { uint start, rows, capacity, window; } p;
+layout(binding = 0, std430) readonly buffer Prepared { vec4 values[]; };
+layout(binding = 2, std430) writeonly buffer Planes { uint words[]; };
+
+shared float maxima[32];
+
+// Reproduce float32(amax / 127) followed by round-to-nearest-even to binary16.
+// Normalizing the quotient takes six or seven shifts. Its odd divisor cannot tie.
+uint scale_bits(float amax) {
+    uint bits = floatBitsToUint(amax);
+    uint mantissa = (bits & 0x7fffffu) | 0x800000u;
+    uint shift = mantissa >= (127u << 17) ? 6u : 7u;
+    int exponent = int(bits >> 23) - 127 - int(shift);
+    if (exponent < -25) return 0u;
+    if (exponent > 15) return 0x7c00u;
+    uint q = ((mantissa << shift) + 63u) / 127u;
+    // Half subnormals share the smallest normal exponent and have no implicit bit.
+    uint drop = 13u + uint(max(-14 - exponent, 0));
+    uint half_mantissa = (q + (1u << (drop - 1)) - 1u + ((q >> drop) & 1u)) >> drop;
+    return (uint(max(exponent + 14, 0)) << 10) + half_mantissa;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.y;
+    uint item = gl_WorkGroupID.x;
+    if (row >= p.rows || item >= 4) return;
+    uint lane = gl_LocalInvocationIndex;
+    uint group = lane / 16;
+    uint head = item % 2;
+    uint cell = (p.start + row) % p.capacity;
+    uint base = ((item / 2) * p.capacity + cell) * 68;
+    vec4 x = values[row * 128 + item * 32 + lane];
+    vec4 a = abs(x);
+    maxima[lane] = max(max(a.x, a.y), max(a.z, a.w));
+    for (uint step = 8; step > 0; step >>= 1) {
+        barrier();
+        if (lane % 16 < step) maxima[lane] = max(maxima[lane], maxima[lane + step]);
+    }
+    barrier();
+    uint h = scale_bits(maxima[group * 16]);
+    if (lane == 0) words[base + 64 + head] = h | (scale_bits(maxima[16]) << 16);
+
+    float scale = unpackHalf2x16(h).x;
+    float inv = 0.0;
+    if (h != 0u && h < 0x7c00u) {
+        inv = 1.0 / scale;
+        inv = fma(inv, fma(-scale, inv, 1.0), inv);
+    }
+    uvec4 q = uvec4(ivec4(clamp(roundEven(x * inv), -127.0, 127.0))) & 255u;
+    words[base + head * 32 + lane] = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
+}

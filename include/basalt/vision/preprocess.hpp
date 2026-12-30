@@ -39,6 +39,8 @@ inline constexpr int64_t kMaxImagePixels = 64ll << 20;
 /// Validate an encoded image's header and report its source dimensions without allocating or decoding its pixels.
 bool image_dimensions(const uint8_t* data, size_t len, Size& out, std::string& err,
                       int64_t max_pixels = kMaxImagePixels);
+/// Inspect dimensions and enforce the same pixel limit before either decoder allocates.
+bool image_info(const uint8_t* data, size_t len, Size& size, int& channels, std::string& err, int64_t max_pixels);
 
 /// JPEG, PNG, BMP or GIF (first frame) from memory, three channels; the alpha channel is dropped, or, with `alpha`, kept
 /// there (w * h values) when the file has one (cleared when it has none).  False on a bad image, or on one whose header

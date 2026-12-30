@@ -1,0 +1,28 @@
+#version 450
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Transform {
+    uint width, output_stage, bf16;
+} p;
+layout(binding = 0, std430) readonly buffer Input { uint x[]; };
+layout(binding = 1, std430) readonly buffer Scales { uint scales[]; };
+layout(binding = 2, std430) writeonly buffer Output { float y[]; };
+
+shared float block[128];
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint col = gl_WorkGroupID.x * 128 + lane;
+    uint i = gl_WorkGroupID.y * p.width + col;
+    float scale = unpackHalf2x16(scales[col / 2])[col & 1];
+    float v = p.bf16 != 0 ? uintBitsToFloat((x[i / 2] >> (16 * (i & 1))) << 16) : uintBitsToFloat(x[i]);
+    if (p.output_stage == 0) v *= scale;
+    for (uint step = 1; step < 128; step *= 2) {
+        block[lane] = v;
+        barrier();
+        float other = block[lane ^ step];
+        barrier();
+        v = (lane & step) == 0 ? v + other : other - v;
+    }
+    v *= inversesqrt(128.0);
+    y[i] = p.output_stage != 0 ? v * scale : v;
+}

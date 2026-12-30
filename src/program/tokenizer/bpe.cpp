@@ -261,8 +261,7 @@ void Tokenizer::StringIdMap::erase_slot(size_t s, const std::vector<std::string>
     --used;
 }
 
-bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, std::string_view types_json,
-                     std::string& err) {
+void Tokenizer::reset_tables() {
     raw_.clear();
     special_.clear();
     whole_.clear();
@@ -276,7 +275,11 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
     std::fill(spm_ascii_, spm_ascii_ + 128, -1);
     spm_space_id_ = -1;
     (void) tokenizer::cpt_flag_table();   // built here, not on the first request
+}
 
+bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, std::string_view types_json,
+                     std::string& err) {
+    reset_tables();
     std::vector<int8_t> types;
     types.reserve(types_json.size() / 2);
     {
@@ -291,6 +294,21 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         }
     }
 
+    return load_impl(vocab_json, nullptr, merges_txt, types, err);
+}
+
+bool Tokenizer::load_tables(const std::vector<std::string>& tokens, std::string_view merges_txt,
+                            const std::vector<int8_t>& types, std::string& err) {
+    reset_tables();
+    if (tokens.size() != types.size()) {
+        err = "token and type counts differ";
+        return false;
+    }
+    return load_impl({}, &tokens, merges_txt, types, err);
+}
+
+bool Tokenizer::load_impl(std::string_view vocab_json, const std::vector<std::string>* tokens,
+                          std::string_view merges_txt, const std::vector<int8_t>& types, std::string& err) {
     // vocab.json: key text -> id; unspell straight into raw_[id] in one pass
     const ByteAlphabet& alpha = byte_alphabet();
     std::vector<uint8_t> have;   // 1: an entry outside the byte alphabet, 2: a pure one
@@ -302,7 +320,37 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
     std::vector<Literal> literals_all;
     size_t have_count = 0;
     int64_t max_id = -1;
-    {
+    auto add_token = [&](std::string_view key_sv, int64_t id) {
+        max_id = std::max(max_id, id);
+        const size_t uid = (size_t) id;
+        if (uid >= raw_.size()) {
+            const size_t need = uid + 1;
+            if (need > raw_.capacity()) {
+                const size_t cap = std::max(need, raw_.capacity() * 2);
+                raw_.reserve(cap);
+                special_.reserve(cap);
+                have.reserve(cap);
+            }
+            raw_.resize(need);
+            special_.resize(need, 0);
+            have.resize(need, 0);
+        }
+        const int ty = uid < types.size() ? types[uid] : -1;
+        bool pure = false;
+        if (ty == 3 || ty == 4) {
+            pure = is_pure_byte_alphabet(key_sv, alpha);
+            raw_[uid].assign(key_sv.data(), key_sv.size());   // an added token keeps its literal text
+            literals_all.push_back({raw_[uid], (int32_t) id, ty == 3});
+            special_[uid] = 1;
+        } else {
+            pure = unspell(key_sv, raw_[uid], alpha);
+        }
+        if (!have[uid]) ++have_count;
+        have[uid] = pure ? 2 : 1;
+    };
+    if (tokens) {
+        for (size_t id = 0; id < tokens->size(); ++id) add_token((*tokens)[id], int64_t(id));
+    } else {
         json::Scan sc{vocab_json};
         if (!sc.eat('{')) { raw_.clear(); special_.clear(); err = "vocab.json: not an object"; return false; }
         std::string key_scratch;
@@ -316,32 +364,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
                     err = "vocab.json: bad entry";
                     return false;
                 }
-                max_id = std::max(max_id, id);
-                const size_t uid = (size_t) id;
-                if (uid >= raw_.size()) {
-                    const size_t need = uid + 1;
-                    if (need > raw_.capacity()) {
-                        const size_t cap = std::max(need, raw_.capacity() * 2);
-                        raw_.reserve(cap);
-                        special_.reserve(cap);
-                        have.reserve(cap);
-                    }
-                    raw_.resize(need);
-                    special_.resize(need, 0);
-                    have.resize(need, 0);
-                }
-                const int ty = uid < types.size() ? types[uid] : -1;
-                bool pure = false;
-                if (ty == 3 || ty == 4) {
-                    pure = is_pure_byte_alphabet(key_sv, alpha);
-                    raw_[uid].assign(key_sv.data(), key_sv.size());   // an added token keeps its literal text
-                    literals_all.push_back({raw_[uid], (int32_t) id, ty == 3});
-                    special_[uid] = 1;
-                } else {
-                    pure = unspell(key_sv, raw_[uid], alpha);
-                }
-                if (!have[uid]) ++have_count;
-                have[uid] = pure ? 2 : 1;
+                add_token(key_sv, id);
             } while (sc.eat(','));
             if (!sc.eat('}')) {
                 raw_.clear();

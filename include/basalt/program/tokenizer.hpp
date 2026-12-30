@@ -40,6 +40,8 @@ public:
     void set_sentencepiece(bool on) { spm_ = on; }
 
     bool load(std::string_view vocab_json, std::string_view merges_txt, std::string_view types_json, std::string& err);
+    bool load_tables(const std::vector<std::string>& tokens, std::string_view merges_txt,
+                     const std::vector<int8_t>& types, std::string& err);
     bool loaded() const { return !raw_.empty(); }
     size_t vocab_size() const { return raw_.size(); }
 
@@ -62,6 +64,9 @@ public:
     bool is_special(int32_t id) const { return id >= 0 && (size_t) id < special_.size() && special_[(size_t) id] != 0; }
 
 private:
+    void reset_tables();
+    bool load_impl(std::string_view vocab_json, const std::vector<std::string>* tokens, std::string_view merges_txt,
+                   const std::vector<int8_t>& types, std::string& err);
     struct Merge {
         uint64_t key = ~0ull;
         uint32_t rank = 0;

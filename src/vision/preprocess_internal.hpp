@@ -10,6 +10,10 @@
 namespace basalt::vision::detail {
 
 inline constexpr int kBicubicBits = Taps::kBits;
+// Reconstruct the same centered 4:2:0 chroma samples as the JPEG file decoder.
+std::vector<uint8_t> jpeg_nv12_rgb(int width, int height, const uint8_t* y, int y_stride,
+                                   const uint8_t* uv, int uv_stride);
+
 
 // The bicubic taps (a = -0.5) from `in` to `out` samples.
 Taps make_taps(int in, int out);

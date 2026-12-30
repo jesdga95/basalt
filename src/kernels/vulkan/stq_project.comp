@@ -1,0 +1,29 @@
+#version 450
+layout(local_size_x = 32, local_size_y = 8) in;
+layout(binding = 0, std430) readonly buffer Activations { float x[]; };
+#include "stq_pair.glsl"
+
+shared float partial[8][32];
+
+void main() {
+    uint token = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    uint slot = gl_LocalInvocationID.y;
+    uint col = gl_WorkGroupID.x * 8 + slot;
+    if (token >= p.rows) return;
+
+    // Decode directly into the accumulator without materializing a dense weight matrix.
+    float sum = 0.0;
+    for (uint k = lane * 2; k < p.inner; k += 64) {
+        vec2 pair = stq_pair(col, k);
+        uint index = token * p.inner + k;
+        sum = fma(pair.x, x[index], sum);
+        sum = fma(pair.y, x[index + 1], sum);
+    }
+    partial[slot][lane] = sum;
+    for (uint step = 16; step > 0; step >>= 1) {
+        barrier();
+        if (lane < step) partial[slot][lane] += partial[slot][lane + step];
+    }
+    if (lane == 0) y[token * p.cols + col] = partial[slot][0];
+}

@@ -1,0 +1,47 @@
+#version 450
+layout(local_size_x = 128) in;
+layout(binding = 0, std430) readonly buffer Conv { float history[24576]; float prepared[]; };
+layout(binding = 1, std430) readonly buffer Gates { float ba[]; };
+layout(binding = 2, std430) buffer Recurrent {
+    float state[524288];
+    float a[32];
+    float dt[32];
+    float gamma[128];
+    float output_rows[];
+};
+layout(push_constant) uniform Batch { uint rows; };
+#include "row_sum.glsl"
+
+shared float q[128], k[128];
+
+void main() {
+    uint h = gl_WorkGroupID.x, j = gl_LocalInvocationID.x;
+    uint col = h * 128 + j;
+    for (uint t = 0; t < rows; ++t) {
+        uint base = t * 12288;
+        uint src = base + (h % 16) * 128 + j;
+        q[j] = prepared[src] * inversesqrt(128.0);
+        k[j] = prepared[src + 2048];
+        barrier();
+        float beta = 1.0 / (1.0 + exp(-ba[t * 64 + h]));
+        float alpha = ba[t * 64 + 32 + h] + dt[h];
+        float softplus = max(alpha, 0.0) + log(1.0 + exp(-abs(alpha)));
+        float decay = exp(a[h] * softplus);
+        precise float sk = 0.0;
+        for (uint i = 0; i < 128; ++i)
+            sk = fma(state[i * 4096 + col] * decay, k[i], sk);
+        float delta = (prepared[base + 4096 + col] - sk) * beta;
+        precise float value = 0.0;
+        for (uint i = 0; i < 128; ++i) {
+            uint idx = i * 4096 + col;
+            float updated = fma(k[i], delta, state[idx] * decay);
+            state[idx] = updated;
+            value = fma(updated, q[i], value);
+        }
+        row_sum(value * value);
+        barrier();
+        float norm = inversesqrt(partial[0] / 128.0 + 1e-6);
+        output_rows[t * 4096 + col] = value * norm * gamma[j] / (1.0 + exp(-prepared[base + 8192 + col]));
+        barrier();
+    }
+}

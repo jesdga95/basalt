@@ -78,6 +78,11 @@ static Meta a3b() {
 
 int main() {
     core::ModelGeometry g;
+    auto raw = a3b();
+    raw.u("qwen4exp.block_count", 41).u("qwen4exp.nextn_predict_layers", 1);
+    check(geometry_from_meta(raw, g).empty() && g.n_layers == 40, "exclude the trailing prediction block");
+    raw.u("qwen4exp.nextn_predict_layers", 41);
+    check(!geometry_from_meta(raw, g).empty(), "reject a model with no base layers");
     std::string r = geometry_from_meta(flash(), g);
     check(r.empty() && shape_of(g) == kFlashShape, "Flash-Next's widths are the flash shape");
     check(g.n_expert_used == 10 && g.hc_lr == 320, "a pack that names no top-k or hc rank is Flash-Next's (10, 320)");
@@ -97,6 +102,10 @@ int main() {
     check(r.empty() && shape_of(g) == kA3bShape, "Qwen4-35B-A3B's widths are the a3b shape");
     check(g.n_expert == 256 && g.n_expert_used == 8 && g.hc_lr == 256 && g.idx_key_dim == 128, "its experts, top-k, hc rank and indexer");
     check(g.ple_layer == 1 && g.ple_dim == 128, "its PLE: layer 1, 128-wide rows");
+    Meta zero_interval = a3b();
+    zero_interval.u("qwen4exp.full_attention_interval", 0);
+    check(geometry_from_meta(zero_interval, g).find("full_attention_interval") != std::string::npos,
+          "a zero attention interval is diagnosed before calculating the layer remainder");
     Meta lr = a3b();
     lr.u("qwen4exp.hyper_connection.low_rank", 320);
     check(!geometry_from_meta(lr, g).empty(), "the a3b widths with another hc rank are refused (no such shape)");

@@ -1,0 +1,110 @@
+#version 450
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Attention {
+    uint start, rows, capacity, window;
+} p;
+
+layout(binding = 0, std430) readonly buffer QueryGate { float qg[]; };
+layout(binding = 1, std430) readonly buffer Cache { uint kv[]; };
+layout(binding = 2, std430) writeonly buffer Output { float y[]; };
+
+// One workgroup per query head. Keep only one tile's softmax state in shared
+// memory, so storage is independent of the context and ring lengths.
+shared vec4 query[32];
+shared float weights[128];
+shared float scratch[128];
+
+#ifdef KV_Q4
+// Address in 16-bit units so odd 18-byte blocks need no unaligned loads.
+uint halfword(uint index) {
+    return (kv[index / 2] >> (16 * (index % 2))) & 65535u;
+}
+
+vec4 q4(uint block, uint i) {
+    uint pos = block + 1 + (i % 4) * 2;
+    uint word = (halfword(pos) | (halfword(pos + 1) << 16)) >> (4 * (i / 4));
+    return (vec4((uvec4(word) >> uvec4(0, 8, 16, 24)) & 15u) - 8.0) * unpackHalf2x16(halfword(block)).x;
+}
+#else
+vec4 codes(int word) {
+    return vec4(bitfieldExtract(word, 0, 8), bitfieldExtract(word, 8, 8),
+                bitfieldExtract(word, 16, 8), bitfieldExtract(word, 24, 8));
+}
+
+#endif
+
+void main() {
+    uint row = gl_WorkGroupID.y, head = gl_WorkGroupID.x;
+    if (row >= p.rows || head >= 32) return;
+    uint lane = gl_LocalInvocationIndex;
+    uint kh = head / 16;
+    uint q = row * 8192 + head * 128;
+    if (lane < 32) {
+        uint i = q + 4 * lane;
+        query[lane] = vec4(qg[i], qg[i + 1], qg[i + 2], qg[i + 3]);
+    }
+    barrier();
+
+    uint end = p.start + row + 1;
+    uint first = p.window > 0 && end > p.window ? end - p.window : 0;
+    float maximum = uintBitsToFloat(0xff800000u);
+    float numerator = 0.0, denominator = 0.0;
+    for (uint base = first; base < end; base += 128) {
+        uint count = min(128u, end - base);
+        float score = uintBitsToFloat(0xff800000u);
+        if (lane < count) {
+            score = 0.0;
+#ifdef KV_Q4
+            uint head_base = (((base + lane) % p.capacity) * 2 + kh) * 36;
+            for (uint i = 0; i < 32; ++i)
+                score += dot(query[i], q4(head_base + (i / 8) * 9, i % 8));
+#else
+            // Two groups of 64 signed channels per KV head, each with its own scale.
+            uint cell = ((base + lane) % p.capacity) * 68;
+            vec2 scales = unpackHalf2x16(kv[cell + 64 + kh]);
+            for (uint i = 0; i < 32; ++i) {
+                vec4 k = codes(int(kv[cell + 32 * kh + i])) * scales[i / 16];
+                score += dot(query[i], k);
+            }
+#endif
+        }
+
+        scratch[lane] = score;
+        for (uint step = 64; step > 0; step >>= 1) {
+            barrier();
+            if (lane < step) scratch[lane] = max(scratch[lane], scratch[lane + step]);
+        }
+        barrier();
+        float next_max = max(maximum, scratch[0]);
+        float rescale = exp(maximum - next_max);
+        maximum = next_max;
+        float tile_value = 0.0, tile_sum = 0.0;
+        weights[lane] = exp(score - maximum);
+        barrier();
+
+        // Each lane accumulates one output channel across the visible values.
+        uint cell = base % p.capacity;
+        for (uint i = 0; i < count; ++i) {
+#ifdef KV_Q4
+            uint block = ((p.capacity + cell) * 2 + kh) * 36 + (lane / 32) * 9;
+            uint bits = halfword(block + 1 + (lane % 16) / 2);
+            uint shift = (lane % 2) * 8 + ((lane / 16) % 2) * 4;
+            float value = (float((bits >> shift) & 15u) - 8.0) * unpackHalf2x16(halfword(block)).x;
+#else
+            uint v = (p.capacity + cell) * 68;
+            float scale = unpackHalf2x16(kv[v + 64 + kh])[lane / 64];
+            int word = int(kv[v + kh * 32 + lane / 4]);
+            float value = float(bitfieldExtract(word, int(lane % 4) * 8, 8)) * scale;
+#endif
+            tile_value = fma(weights[i], value, tile_value);
+            tile_sum += weights[i];
+            if (++cell == p.capacity) cell = 0;
+        }
+        numerator = fma(numerator, rescale, tile_value);
+        denominator = fma(denominator, rescale, tile_sum);
+        barrier();
+    }
+
+    float gate = 1.0 / (1.0 + exp(-qg[q + 4096 + lane]));
+    y[row * 4096 + head * 128 + lane] = (numerator / denominator) * gate;
+}

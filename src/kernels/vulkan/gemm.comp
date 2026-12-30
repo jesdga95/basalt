@@ -1,0 +1,35 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0, std430) readonly buffer Input { float x[]; };
+layout(binding = 1, std430) readonly buffer Weights { float w[]; };
+layout(binding = 2, std430) writeonly buffer Output { float y[]; };
+#include "shape.glsl"
+
+shared float input_tile[16][16];
+shared float weight_tile[16][17];
+
+void main() {
+    uint i = gl_LocalInvocationID.y;
+    uint j = gl_LocalInvocationID.x;
+    uint row = gl_GlobalInvocationID.y;
+    uint col = gl_GlobalInvocationID.x;
+    uint weight_row = gl_WorkGroupID.x * 16 + i;
+
+    // One accumulator per GEMV lane preserves the reduction order across batch sizes.
+    precise float sum[16];
+    for (uint t = 0; t < 16; ++t) sum[t] = 0.0;
+    for (uint base = 0; base < inner; base += 16) {
+        uint k = base + j;
+        input_tile[i][j] = row < rows && k < inner ? x[row * inner + k] : 0.0;
+        weight_tile[i][j] = weight_row < cols && k < inner ? w[weight_row * inner + k] : 0.0;
+        barrier();
+        for (uint t = 0; t < 16; ++t)
+            if (base + t < inner) sum[t] = fma(input_tile[i][t], weight_tile[j][t], sum[t]);
+        barrier();
+    }
+    if (row >= rows || col >= cols) return;
+    for (uint step = 8; step > 0; step >>= 1)
+        for (uint t = 0; t < step; ++t) sum[t] += sum[t + step];
+    y[row * cols + col] = sum[0];
+}

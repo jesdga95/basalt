@@ -1,0 +1,12 @@
+# CPU identification of Basalt packs is independent of the inference backend.
+if(BUILD_TESTING)
+  add_library(amd_registry STATIC src/program/model_registry.cpp src/models/registry_table.cpp)
+  target_link_libraries(amd_registry PUBLIC model_file artifact)
+  foreach(test IN ITEMS model_registry_test amd_pack_test)
+    add_executable(${test} tests/program/${test}.cpp)
+    target_link_libraries(${test} PRIVATE amd_registry)
+    basalt_embed_manifest(${test})
+  endforeach()
+  basalt_cpu_test(NAME model_registry_test COMMAND model_registry_test)
+  basalt_cpu_test(NAME amd_pack_test COMMAND amd_pack_test "${CMAKE_CURRENT_SOURCE_DIR}/docs/models/models.json")
+endif()

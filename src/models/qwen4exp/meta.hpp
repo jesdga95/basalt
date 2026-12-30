@@ -74,6 +74,12 @@ inline std::string geometry_from_meta(const Meta& g, core::ModelGeometry& out) {
             refused += std::string(refused.empty() ? "" : "; ") + f.key + " = " + std::to_string(*f.into) +
                        ", the kernels are built for " + std::to_string(f.builtin);
     }
+    // Raw GGUF counts the trailing prediction blocks in block_count.
+    if (const auto* draft = g.get("qwen4exp.nextn_predict_layers"); draft && draft->u) {
+        if (!g.get("qwen4exp.block_count") || out.n_layers <= 0 || draft->u >= uint64_t(out.n_layers))
+            return "invalid qwen4exp.nextn_predict_layers";
+        out.n_layers -= int64_t(draft->u);
+    }
     // a dense model: no expert_count (llama.cpp writes none), its feed-forward width in feed_forward_length
     if (!g.get("qwen4exp.expert_count")) out.n_expert = 0;
     if (out.n_expert == 0) {
@@ -142,7 +148,7 @@ inline std::string geometry_from_meta(const Meta& g, core::ModelGeometry& out) {
     if (!out.dense() && (out.n_expert_used < 1 || out.n_expert_used > 10 || out.n_expert_used > out.n_expert))
         refused += std::string(refused.empty() ? "" : "; ") + "qwen4exp.expert_used_count = " + std::to_string(out.n_expert_used) +
                    ", the engine picks 1 to 10 of the layer's " + std::to_string(out.n_expert) + " experts";
-    if (out.n_layers % out.qsa_interval != 0)
+    if (out.qsa_interval > 0 && out.n_layers % out.qsa_interval != 0)
         refused += std::string(refused.empty() ? "" : "; ") + "the layer count is not whole groups of " +
                    std::to_string(out.qsa_interval);
     return refused;

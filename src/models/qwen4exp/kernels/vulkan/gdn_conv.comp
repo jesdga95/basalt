@@ -1,0 +1,30 @@
+#version 450
+layout(local_size_x = 128) in;
+layout(binding = 0, std430) readonly buffer Input { float x[]; };
+layout(binding = 1, std430) readonly buffer Filter { float w[]; };
+layout(binding = 2, std430) buffer Conv { float history[24576]; float prepared[]; };
+layout(push_constant) uniform Batch { uint rows; };
+#include "row_sum.glsl"
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    vec3 prev = vec3(history[c], history[8192 + c], history[16384 + c]);
+    for (uint t = 0; t < rows; ++t) {
+        float current = x[t * 12288 + c];
+        precise float v = prev.x * w[4*c] + prev.y * w[4*c+1] + prev.z * w[4*c+2] + current * w[4*c+3];
+        prev = vec3(prev.yz, current);
+        v /= 1.0 + exp(-v);
+        if (c < 4096) {
+            row_sum(v * v);
+            barrier();
+            v *= inversesqrt(partial[0] + 1e-6);
+            barrier();
+        } else {
+            prepared[t * 12288 + c + 4096] = x[t * 12288 + c + 4096];
+        }
+        prepared[t * 12288 + c] = v;
+    }
+    history[c] = prev.x;
+    history[8192 + c] = prev.y;
+    history[16384 + c] = prev.z;
+}

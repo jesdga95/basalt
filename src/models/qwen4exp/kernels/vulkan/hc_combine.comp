@@ -1,0 +1,13 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(binding = 0, std430) readonly buffer Block { float result[]; };
+layout(binding = 1, std430) readonly buffer Down { float down[]; };
+layout(binding = 2, std430) buffer Residual { float residual[]; };
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    uint stream = c / 2048;
+    float inject = down[row * 260 + 256 + stream] * 0.25;
+    residual[row * 8192 + c] += result[row * 2048 + c % 2048] * (2.0 / (1.0 + exp(-inject)));
+}

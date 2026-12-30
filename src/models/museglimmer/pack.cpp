@@ -1,8 +1,6 @@
 // src/models/museglimmer/pack.cpp - reads the Muse Glimmer pack's meta section.
 #include "models/museglimmer/pack.hpp"
 
-#include "models/museglimmer/model.hpp"
-
 #include "basalt/model/pack_json.hpp"
 
 namespace basalt::models::museglimmer {

@@ -9,6 +9,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -172,7 +173,7 @@ int main() {
         if (shaped) {
             bytes[line + 2] = '0';   // ggml type 0 (F32) for the gate/up rows
             bytes[line + 3] = ' ';
-            const std::string copy = "/tmp/glm5next_fp32_experts.basalt";
+            const std::string copy = (std::filesystem::temp_directory_path() / "glm5next_fp32_experts.basalt").string();
             bool written = false;
             if (FILE* w = std::fopen(copy.c_str(), "wb")) {
                 written = std::fwrite(bytes.data(), 1, bytes.size(), w) == bytes.size();
@@ -208,7 +209,7 @@ int main() {
             check(at != std::string::npos, "the fixture's meta names block_count");
             if (at != std::string::npos) {
                 bytes[at + 1] = 'x';   // "block_count" -> "xbck_count", same length, so only the name changed
-                const std::string copy = "/tmp/glm5next_renamed_key.basalt";
+                const std::string copy = (std::filesystem::temp_directory_path() / "glm5next_renamed_key.basalt").string();
                 bool written = false;
                 if (FILE* w = std::fopen(copy.c_str(), "wb")) {
                     written = std::fwrite(bytes.data(), 1, bytes.size(), w) == bytes.size();

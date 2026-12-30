@@ -1,0 +1,10 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(binding = 0, std430) readonly buffer Down { float down[]; };
+layout(binding = 2, std430) writeonly buffer Activated { float low[]; };
+
+void main() {
+    uint row = gl_WorkGroupID.y, c = gl_LocalInvocationID.x;
+    float v = down[row * 260 + c] * 0.25;
+    low[row * 256 + c] = v / (1.0 + exp(-v));
+}

@@ -1,0 +1,36 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer Input { float x[]; };
+layout(binding = 1, std430) readonly buffer Weights { uint weight[]; };
+layout(binding = 2, std430) writeonly buffer Output { float y[]; };
+#include "shape.glsl"
+
+shared float partial[64];
+
+void main() {
+    uint col = gl_WorkGroupID.x, row = gl_WorkGroupID.y;
+    if (rows == 1) { col += row * gl_NumWorkGroups.x; row = 0; }
+    uint lane = gl_LocalInvocationID.x;
+    if (col >= cols || row >= rows) return;
+
+    // A Q8_0 block is 17 halfwords. Consecutive scales alternate word halves.
+    precise float sum = 0.0;
+    for (uint k = lane; k < inner; k += 64) {
+        uint block = (col * inner + k) / 32;
+        uint base = block * 17;
+        float scale = unpackHalf2x16(weight[base / 2])[base % 2];
+        uint offset = 2 * (base + 1) + k % 32;
+        int code = bitfieldExtract(int(weight[offset / 4]), int(offset % 4) * 8, 8);
+        sum = fma(x[row * inner + k], scale * float(code), sum);
+    }
+    partial[lane] = sum;
+    for (uint step = 32; step > 0; step >>= 1) {
+        barrier();
+        if (lane < step) {
+            precise float pair = partial[lane] + partial[lane + step];
+            partial[lane] = pair;
+        }
+    }
+    if (lane == 0) y[row * cols + col] = partial[0];
+}

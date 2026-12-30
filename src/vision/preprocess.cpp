@@ -46,6 +46,10 @@ bool image_header(const uint8_t* data, size_t len, int64_t max_pixels, int& w, i
 
 }  // namespace
 
+bool image_info(const uint8_t* data, size_t len, Size& size, int& channels, std::string& err, int64_t max_pixels) {
+    return image_header(data, len, max_pixels, size.w, size.h, channels, err);
+}
+
 bool image_dimensions(const uint8_t* data, size_t len, Size& out, std::string& err, int64_t max_pixels) {
     int w = 0, h = 0, c = 0;
     if (!image_header(data, len, max_pixels, w, h, c, err)) return false;
@@ -84,6 +88,33 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
         out.rgb.assign(px.get(), px.get() + (size_t) w * h * 3);
     }
     return true;
+}
+
+std::vector<uint8_t> detail::jpeg_nv12_rgb(int width, int height, const uint8_t* y, int y_stride,
+                                            const uint8_t* uv, int uv_stride) {
+    if (width <= 0 || height <= 0 || int64_t(width) * height > kMaxImagePixels ||
+        !y || !uv || y_stride < width || uv_stride < width + width % 2)
+        throw std::invalid_argument("invalid JPEG surface");
+    const int cw = (width + 1) / 2;
+    // The RGB row routine writes a spare alpha byte after the last pixel.
+    const size_t bytes = size_t(width) * height * 3;
+    std::vector<uint8_t> rgb(bytes + 1), near_row(cw), far_row(cw), cb(cw * 2), cr(cw * 2);
+    for (int row = 0; row < height; ++row) {
+        const int next = std::clamp(row / 2 + (row % 2 ? 1 : -1), 0, (height - 1) / 2);
+        const auto* near_uv = uv + size_t(row / 2) * uv_stride;
+        const auto* far_uv = uv + size_t(next) * uv_stride;
+        for (int ch = 0; ch < 2; ++ch) {
+            for (int x = 0; x < cw; ++x) {
+                near_row[x] = near_uv[2 * x + ch];
+                far_row[x] = far_uv[2 * x + ch];
+            }
+            stbi__resample_row_hv_2(ch ? cr.data() : cb.data(), near_row.data(), far_row.data(), cw, 2);
+        }
+        stbi__YCbCr_to_RGB_row(rgb.data() + size_t(row) * width * 3, y + size_t(row) * y_stride,
+                               cb.data(), cr.data(), width, 3);
+    }
+    rgb.resize(bytes);
+    return rgb;
 }
 
 void over_white(Image& img, const std::vector<uint8_t>& alpha) {

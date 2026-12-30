@@ -10,6 +10,7 @@
 
 #include "basalt/platform/compiler.hpp"
 
+#include "basalt/artifact/dequant.hpp"
 #include "cpu_pool.hpp"
 #include "gemm_cpu.hpp"
 #include "hy4_weights.hpp"
@@ -124,8 +125,32 @@ bool CpuEncoder::init(const Mmproj& mp, int threads, bool round_bf16, bool f16_q
     const int64_t E = h.embd, F = h.ffn;
     hy4_ = mp.projector() == "hy_v4_flash";
     auto f32 = [&](const std::string& n, int64_t e) { const auto* t = mp.need(n, 0, e, err); return t ? (const float*) t->data : nullptr; };
-    auto b16 = [&](const std::string& n, int64_t e) { const auto* t = mp.need(n, 30, e, err); return t ? (const uint16_t*) t->data : nullptr; };
-    const float *w0 = f32("v.patch_embd.weight", E * 768), *w1 = hy4_ ? w0 : f32("v.patch_embd.weight.1", E * 768);
+    // F16 GGUFs use half precision for both temporal taps and the linear layers.
+    // Keep the mapped F32/BF16 path and convert only F16 tensors into encoder storage.
+    auto b16 = [&](const std::string& n, int64_t e) -> const uint16_t* {
+        const auto* src = mp.find(n);
+        if (!hy4_ && src && src->type == 1) {
+            if (!mp.need(n, 1, e, err)) return nullptr;
+            auto& dst = own_w_.emplace_back(size_t(e));
+            const auto* half = static_cast<const uint16_t*>(src->data);
+            for (int64_t i = 0; i < e; ++i) dst[i] = hy4::bf16_of(fp16_to_fp32(half[i]));
+            return dst.data();
+        }
+        const auto* t = mp.need(n, 30, e, err);
+        return t ? static_cast<const uint16_t*>(t->data) : nullptr;
+    };
+    auto patch = [&](const char* name, std::vector<float>& dst) -> const float* {
+        const auto* src = mp.find(name);
+        if (hy4_ || !src || src->type != 1) return f32(name, E * 768);
+        if (!mp.need(name, 1, E * 768, err)) return nullptr;
+        dst.resize(size_t(E) * 768);
+        std::transform(static_cast<const uint16_t*>(src->data),
+                       static_cast<const uint16_t*>(src->data) + dst.size(), dst.begin(), fp16_to_fp32);
+        return dst.data();
+    };
+    std::vector<float> tap0, tap1;
+    const float* w0 = patch("v.patch_embd.weight", tap0);
+    const float* w1 = hy4_ ? w0 : patch("v.patch_embd.weight.1", tap1);
     bpatch_ = f32("v.patch_embd.bias", E);
     if (hy4_) {
         const TensorRef* pt = mp.find("v.position_embd.weight");

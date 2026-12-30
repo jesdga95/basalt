@@ -1,0 +1,28 @@
+#pragma once
+inline constexpr char vision_hip_source[] = R"VISION(
+#define VISION_HIP
+#define SHARED __shared__
+#define SYNC() __syncthreads()
+#define AS_FLOAT(v) __builtin_bit_cast(float, (unsigned)(v))
+typedef unsigned int uint;
+struct Shape { int op, rows, cols, inner, gx, groups; float eps; };
+__device__ float2 unpack_pair(uint v) {
+    return make_float2(float(__builtin_bit_cast(_Float16, (unsigned short)v)),
+                       float(__builtin_bit_cast(_Float16, (unsigned short)(v >> 16))));
+}
+#define HALF_PAIR(v) unpack_pair(v)
+#define vec2 float2
+#define exp __builtin_expf
+#define sqrt __builtin_sqrtf
+#define cos __builtin_cosf
+#define sin __builtin_sinf
+#define pow __builtin_powf
+// HIPRTC on gfx1031 has no ftanh libcall. Keep the exponential argument non-positive.
+__device__ float vision_tanh(float v) {
+    float e = exp(-2.0f * __builtin_fabsf(v));
+    return __builtin_copysignf((1.0f - e) / (1.0f + e), v);
+}
+#define tanh vision_tanh
+#define fma __builtin_fmaf
+@VISION_BODY@
+)VISION";

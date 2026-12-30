@@ -128,17 +128,27 @@ int main(int argc, char** argv) {
             // test the runtime this file exists to provide.
             const uint64_t bytes = 64ull << 20;      // 64 MiB, small enough to be safe on any card
             basalt::core::DeviceArena arena(bytes, 0, /*poison=*/true);
-            void* a = arena.alloc(1 << 20, 256);
-            void* b = arena.alloc(1 << 20, 4096);
-            if (((uintptr_t) a % 256) || ((uintptr_t) b % 4096)) {
+            const auto a = arena.allocate(1 << 20, 256);
+            const auto b = arena.allocate(1 << 20, 4096);
+            if (a.offset() % 256 || b.offset() % 4096) {
                 basalt::log::error("basalt", "selftest: alignment not honoured");
                 return 1;
             }
             std::printf("\nselftest: arena %s, used %s after two 1 MiB allocations\n", human(arena.capacity()).c_str(),
                         human(arena.used()).c_str());
+            const uint32_t marker = 0x12345678;
+            uint32_t written = 0, untouched = 0;
+            arena.upload(a, &marker, sizeof(marker), 4);
+            arena.synchronize();
+            arena.download(a, &written, sizeof(written), 4);
+            arena.download(b, &untouched, sizeof(untouched), 4);
+            if (written != marker || untouched != 0x7fc00000u) {
+                basalt::log::error("basalt", "selftest: arena copy or poison mismatch");
+                return 1;
+            }
             // and the arena must REFUSE rather than wrap
             try {
-                arena.alloc(bytes * 2);
+                arena.allocate(bytes * 2);
                 basalt::log::error("basalt", "selftest: over-allocation did NOT throw");
                 return 1;
             } catch (const basalt::core::CudaError&) {

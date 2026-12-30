@@ -1,0 +1,29 @@
+#version 450
+
+layout(local_size_x = 16) in;
+layout(binding = 0, std430) readonly buffer Input { float x[]; };
+layout(binding = 1, std430) readonly buffer Weights { float w[]; };
+layout(binding = 2, std430) writeonly buffer Output { float y[]; };
+#include "shape.glsl"
+
+shared float partial[16];
+
+void main() {
+    uint col = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    if (col >= cols || rows != 1) return;
+
+    // Keep the same strided sums and reduction tree as the batched projection.
+    precise float sum = 0.0;
+    for (uint k = lane; k < inner; k += 16)
+        sum = fma(x[k], w[col * inner + k], sum);
+    partial[lane] = sum;
+    for (uint step = 8; step > 0; step >>= 1) {
+        barrier();
+        if (lane < step) {
+            precise float pair = partial[lane] + partial[lane + step];
+            partial[lane] = pair;
+        }
+    }
+    if (lane == 0) y[col] = partial[0];
+}

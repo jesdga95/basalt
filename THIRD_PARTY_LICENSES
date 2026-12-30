@@ -90,6 +90,8 @@ the GBNF grammar engine and the JSON-schema-to-grammar builder, reworked from sr
 the Qwen3.5 pre-tokenizer and the Unicode category table, reworked from src/unicode.cpp
   (unicode_regex_split_custom_qwen35, by Kabir Potdar) and src/unicode-data.cpp (unicode_ranges_flags) at commit
   f5027fb21 into src/program/tokenizer/
+Qwen4 parity arithmetic in tests/models/qwen4exp/matched_math.hpp and matched_attention.cpp
+  adapted from ggml/src/ggml-cpu/ at llama.cpp commit 761b4fd69.
 Both projects publish the same licence text, reproduced once below.
 ================================================================================
 
