@@ -149,6 +149,11 @@ class BenchFlags(unittest.TestCase):
             self.assertEqual(r.returncode, 2)
             self.assertIn("--seed", r.stderr)
 
+    def test_concurrent_decode_without_prefix_needs_only_the_decode_fixture(self):
+        (self.fixtures / "prefill.ids").unlink()
+        args = self.command("-t", "conv", "--concurrency", "2")
+        self.assertEqual(args[args.index("--max-running") + 1], "2")
+
     def test_concurrency_validation_and_serial_compatibility(self):
         for args in (["--concurrency"], ["--concurrency", "0"], ["--concurrency", "-1"],
                      ["--concurrency", "x"], ["--concurrency", "2x"],

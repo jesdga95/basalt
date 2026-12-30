@@ -219,7 +219,7 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
     const bool windows_on = !o.no_windows && o.concurrency == 1;
     if (do_perf) {
         BatchNonces nonces;
-        if (o.concurrency > 1 && !nonces.prepare(o, decode_ids, prefill_parts[1], err)) {
+        if (o.concurrency > 1 && !prefill_parts.empty() && !nonces.prepare(o, decode_ids, prefill_parts[1], err)) {
             basalt::log::error("basalt-bench", "%s", err.c_str());
             return 2;
         }

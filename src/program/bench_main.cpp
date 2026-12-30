@@ -216,7 +216,8 @@ int main(int argc, char** argv) {
             for (auto& l : lines) decode_ids[i].insert(decode_ids[i].end(), l.begin(), l.end());
         }
     long long need = basalt::program::kDefaultContext;
-    if (do_prefill || (do_decode && o.concurrency > 1)) {
+    // Only varied decode prompts need the prefill body's nonce alphabet.
+    if (do_prefill || (do_decode && o.concurrency > 1 && fs::exists(fs::path(o.fixtures) / "decode-prefix.ids"))) {
         if (!read_id_lines((fs::path(o.fixtures) / "prefill.ids").string(), prefill_parts, err) || prefill_parts.size() != 3) {
             basalt::log::error("basalt-bench", "%s", err.empty() ? "prefill.ids needs three lines (before, body, after)" : err.c_str());
             return 2;
