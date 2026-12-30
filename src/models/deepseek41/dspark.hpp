@@ -27,6 +27,7 @@ constexpr int kDsparkBlock = 5;     ///< rows of a block: the anchor and four ma
 constexpr int kDsparkWindow = 128;  ///< positions before the block a stage attends
 constexpr int kDsparkStages = 3;    ///< DeepSeek-V4.1 stages the drafter runs
 constexpr int kDsparkExperts = 128; ///< routed experts of each stage
+constexpr int kMaxDrafts = 8;       ///< the widest block of a drafter this model runs (DSpine2's; DSpark's is kDsparkBlock)
 
 /// The file in data/profiles that ranks each stage's experts, most routed first. It ranks the drafter's own experts, so
 /// every pack reads the same file whatever its own expert count, a pack with experts removed included.
@@ -44,10 +45,10 @@ struct DsparkDraft {
     bool drawn = false;                          ///< true when drawn stochastically (q_ids/q_p populated)
     int64_t pos = -1;                            ///< anchor position this block was drafted from
     int32_t anchor = -1;                         ///< anchor token id this block was drafted from
-    int32_t token[kDsparkBlock];                 ///< token[i] proposes the position i + 1 after the anchor
-    float conf[kDsparkBlock];                    ///< the confidence head's estimate that token[i] is accepted
-    int32_t q_ids[kDsparkBlock][kDsparkQMax];    ///< proposal support token ids per draft (-1 padded)
-    float q_p[kDsparkBlock][kDsparkQMax];        ///< normalized proposal probabilities per draft (0.0f padded)
+    int32_t token[kMaxDrafts];                   ///< token[i] proposes the position i + 1 after the anchor
+    float conf[kMaxDrafts];                      ///< the confidence head's estimate that token[i] is accepted
+    int32_t q_ids[kMaxDrafts][kDsparkQMax];      ///< proposal support token ids per draft (-1 padded)
+    float q_p[kMaxDrafts][kDsparkQMax];          ///< normalized proposal probabilities per draft (0.0f padded)
 };
 
 struct DsparkBatchItem {
