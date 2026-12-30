@@ -155,8 +155,9 @@ def settings_checks(argv: list[str]) -> list[Check]:
             if serves_basalt(a.host, a.port):           # a Basalt server already runs there: the port is in the right hands
                 checks.append(("port", True, f"port {a.port} on {a.host}: this server"))
             else:
+                hint = "with --port N" if config else "in --config FILE or with --port N"
                 checks.append(("port", False, f"port {a.port} on {a.host} is not free ({e.strerror or e}): stop what holds it, "
-                                              "or set a free port in --config FILE or with --port N"))
+                                              f"or set a free port {hint}"))
         else:
             checks.append(("port", True, f"port {a.port} on {a.host} is free"))
     try:
