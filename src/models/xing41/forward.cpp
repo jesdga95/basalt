@@ -14,6 +14,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/xing41/kernels/mla_dsa.hpp"
 #include "models/xing41/model.hpp"
+#include "models/xing41/prompt_moe.hpp"
 #include "models/xing41/session.hpp"
 
 #include <cuda_runtime.h>
@@ -128,7 +129,8 @@ uint64_t xing41_forward_footprint_bytes(const Geometry& g, const Pack& pack) {
     return bytes;
 }
 
-uint64_t xing41_window_bytes(const Geometry& g, uint64_t context, int tokens) {
+uint64_t xing41_window_bytes(const Pack& pack, uint64_t context, int tokens) {
+    const Geometry& g = pack.geo;
     const ScratchPlan p = plan_scratch(g, tokens);
     const int srows = std::min(std::max(tokens, 1), kIdxScoreRows);
     const uint64_t scores = (uint64_t) srows * std::max<uint64_t>(context, 1) * sizeof(float);
@@ -138,7 +140,12 @@ uint64_t xing41_window_bytes(const Geometry& g, uint64_t context, int tokens) {
                                  ? (uint64_t) g.n_head * (uint64_t) (g.qk_nope + g.v_dim) *
                                        (uint64_t) g.kv_lora * sizeof(uint16_t)
                                  : 0;
-    return p.total + scores + mmq + kvb_f16;
+    const uint64_t pmoe = prompt_moe_window_bytes(pack, tokens);
+    return p.total + scores + mmq + kvb_f16 + pmoe;
+}
+
+uint64_t XingForward::scratch_bytes() const {
+    return scratch_bytes_ + prefill_kvb_bytes_ + (prompt_moe_ ? prompt_moe_->holding_bytes() : 0);
 }
 
 XingForward::XingForward(XingSession& session, std::string& err)
@@ -241,6 +248,11 @@ XingForward::XingForward(XingSession& session, std::string& err)
             !ck(cudaHostGetDevicePointer(&d_join_, h_join_, 0), "join word map", err))
             return;
         std::memset(h_join_, 0, 64);
+        if (prompt_moe_usable(model_.pack())) {
+            auto pm = std::make_unique<PromptMoe>(model_, session_.stream());
+            if (!pm->init(kMaxPrefillChunk, err)) return;
+            prompt_moe_ = std::move(pm);
+        }
     }
 
     ok_ = true;
@@ -248,6 +260,7 @@ XingForward::XingForward(XingSession& session, std::string& err)
 
 XingForward::~XingForward() {
     if (session_.stream()) cudaStreamSynchronize(session_.stream());
+    prompt_moe_.reset();
     free_scratch();
     if (idx_scores_) cudaFree(idx_scores_);
     if (h_ids_) cudaFreeHost(h_ids_);
@@ -348,9 +361,11 @@ bool XingForward::grow_scratch(int T, std::string& err) {
 }
 
 void XingForward::release_wide_window() {
-    if (cap_ > kExpertRows || mmq_cap_ > 0 || w_uk_f16_ || w_uv_f16_) {
+    if (cap_ > kExpertRows || mmq_cap_ > 0 || w_uk_f16_ || w_uv_f16_ ||
+        (prompt_moe_ && prompt_moe_->holding_bytes() > 0)) {
         cudaStreamSynchronize(session_.stream());
     }
+    if (prompt_moe_) prompt_moe_->release_buffers();
     if (cap_ > kExpertRows) {
         free_scratch();
     }

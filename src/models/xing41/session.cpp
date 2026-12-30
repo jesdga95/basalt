@@ -81,7 +81,7 @@ XingForward* XingSession::forward(std::string& err) {
 }
 
 int XingSession::window_cap() {
-    const Geometry& g = model_.geo();
+    const Pack& pack = model_.pack();
     const uint64_t held = forward_ ? forward_->held_bytes() : 0;
     const uint64_t own_all = model_.footprint_bytes();
     const uint64_t own = own_all > held ? own_all - held : 0;
@@ -95,7 +95,7 @@ int XingSession::window_cap() {
 
         int cap = 0;
         for (int want = kMaxPrefillChunk; want >= 1; want = (want == 1 ? 0 : std::max(1, want / 2))) {
-            if (xing41_window_bytes(g, context_, want) <= avail) {
+            if (xing41_window_bytes(pack, context_, want) <= avail) {
                 cap = want;
                 break;
             }
@@ -106,7 +106,7 @@ int XingSession::window_cap() {
 
         core::ExpertTier* t = model_.tier();
         if (!t) return 0;
-        const uint64_t one = xing41_window_bytes(g, context_, 1);
+        const uint64_t one = xing41_window_bytes(pack, context_, 1);
         const uint64_t need = (own + one + kWindowMargin > free_bytes) ? (own + one + kWindowMargin - free_bytes) : 1;
         lent_ = true;
         if (!t->partial_lend()) {
@@ -307,6 +307,7 @@ void XingSession::end_prompt() {
     if (forward_) forward_->release_wide_window();
     core::ExpertTier* t = model_.tier();
     if (!t) return;
+    t->release_peer_reduce();
     if (lent_) {
         std::string e;
         if (!t->reclaim(e, /*restore=*/true))

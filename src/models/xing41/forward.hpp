@@ -5,6 +5,7 @@
 
 #include <cublas_v2.h>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -14,6 +15,7 @@ class Context;
 
 namespace basalt::models::xing41 {
 
+class PromptMoe;
 class XingModel;
 class XingSession;
 struct DevTensor;
@@ -25,8 +27,8 @@ inline constexpr int kIdxScoreRows = 16;
 /// Fixed device bytes held by XingForward outside a per-window scratch allocation.
 uint64_t xing41_forward_footprint_bytes(const Geometry& g, const Pack& pack);
 
-/// Per-window scratch bytes needed for `tokens` rows at `context`.
-uint64_t xing41_window_bytes(const Geometry& g, uint64_t context, int tokens);
+/// Per-window scratch + releasable prefill staging bytes needed for `tokens` rows at `context`.
+uint64_t xing41_window_bytes(const Pack& pack, uint64_t context, int tokens);
 
 class XingForward {
 public:
@@ -47,7 +49,7 @@ public:
 
     int window_cap() const { return cap_; }
     uint64_t held_bytes() const { return held_bytes_; }
-    uint64_t scratch_bytes() const { return scratch_bytes_ + prefill_kvb_bytes_; }
+    uint64_t scratch_bytes() const;
 
 private:
     struct Scratch {
@@ -136,7 +138,8 @@ private:
     std::vector<const void*> mmq_src_;
     std::vector<void*> mmq_pad_;
 
-    // Routed expert block buffers (kExpertRows wide)
+    // Routed expert block buffers (kExpertRows wide) + batched PromptMoe prefill path
+    std::unique_ptr<PromptMoe> prompt_moe_;
     void* x_q8_ = nullptr;
     void* ex_scr_ = nullptr;
     float* ex_rows_ = nullptr;

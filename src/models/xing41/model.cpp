@@ -11,6 +11,7 @@
 #include "models/xing41/forward.hpp"
 #include "models/xing41/kernels/mla_dsa.hpp"
 #include "models/xing41/meta.hpp"
+#include "models/xing41/prompt_moe.hpp"
 #include "models/xing41/session.hpp"
 
 #include <cuda_runtime.h>
@@ -191,6 +192,10 @@ core::ExpertTierSpec XingModel::tier_spec() const {
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    if (prompt_moe_usable(pack_)) {
+        s.share_stride = prompt_stage_stride(pack_);
+        s.share_max_tokens = kMaxPrefillChunk;
+    }
     return s;
 }
 
@@ -228,8 +233,8 @@ bool XingModel::ensure_tier(core::LoadPlan& reads, std::string& err) {
 
     core::ExpertTier::Reserve r;
     r.copies = cache_bytes_ + kModuleRoom;
-    r.homes = cache_bytes_ + xing41_window_bytes(g, (uint64_t) ctx, win_full) + kWindowMargin + kModuleRoom;
-    r.beside_homes = xing41_window_bytes(g, (uint64_t) ctx, win_short) + kWindowMargin;
+    r.homes = cache_bytes_ + xing41_window_bytes(pack_, (uint64_t) ctx, win_full) + kWindowMargin + kModuleRoom;
+    r.beside_homes = xing41_window_bytes(pack_, (uint64_t) ctx, win_short) + kWindowMargin;
     r.modules = kModuleRoom;
     if (!tier_->open(r, h_rows_, reads, err)) {
         tier_.reset();

@@ -10,6 +10,7 @@
 #include "basalt/kernels/router.hpp"
 #include "models/xing41/kernels/mla_dsa.hpp"
 #include "models/xing41/model.hpp"
+#include "models/xing41/prompt_moe.hpp"
 #include "models/xing41/session.hpp"
 
 #include <cuda_runtime.h>
@@ -85,6 +86,20 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
     ra.weight_scale = geo_.routed_scale;
     ra.gate = kernels::RouterGate::Sigmoid;
     kernels::router(normed, gate, bias, T, ra, s_.rlogits, s_.rids, s_.rweights, st);
+
+    // Batched prompt prefill path (T > kExpertRows): group pairs by expert, overlap router-ID D2H with shared experts,
+    // and execute all routed experts via Tensor-Core MMQ + 2-GPU PeerShare.
+    if (T > kExpertRows && prompt_moe_) {
+        if (!ensure_host_rows(T, err)) return false;
+        if (!prompt_moe_->start_ids(s_.rids, h_ids_, T, err)) return false;
+        if (!shared_experts(layer, normed, T, err)) return false;
+        if (!prompt_moe_->wait_ids(err)) return false;
+        if (!prompt_moe_->routed(layer, T, normed, h_ids_, s_.rweights, s_.ffn_out, err)) return false;
+        if (geo_.n_shared * geo_.n_ff_exp > 0) {
+            kernels::add_inplace(s_.ffn_out, s_.sh_out, (int64_t) T * E, st);
+        }
+        return true;
+    }
 
     if (!ensure_host_rows(T, err) ||
         !ck(cudaMemcpyAsync(h_ids_, s_.rids, (size_t) T * (size_t) K * sizeof(int32_t), cudaMemcpyDeviceToHost, st),

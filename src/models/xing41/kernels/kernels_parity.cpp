@@ -314,6 +314,27 @@ void test_ops() {
     const double err = rel_l2(d_out.download(), ref_out);
     check(err < 1e-6, "expert_weighted_sum_add matches fp64 ref");
 
+    // Verify weighted_sum_map (including -1 skipped entries and non-identity permutation)
+    std::vector<int32_t> h_map((size_t) T * K);
+    for (int i = 0; i < T * K; ++i) h_map[(size_t) i] = (i % 7 == 0) ? -1 : (T * K - 1 - i);
+    std::vector<float> ref_map((size_t) T * E, 0.0f);
+    for (int t = 0; t < T; ++t) {
+        for (int d = 0; d < E; ++d) {
+            double acc = 0.0;
+            for (int k = 0; k < K; ++k) {
+                const int32_t r = h_map[(size_t) t * K + k];
+                if (r >= 0) acc += (double) h_w[(size_t) t * K + k] * h_rows[(size_t) r * E + d];
+            }
+            ref_map[(size_t) t * E + d] = (float) acc;
+        }
+    }
+    DevBuf<int32_t> d_map(h_map.size());
+    DevBuf<float> d_map_out((size_t) T * E);
+    d_map.upload(h_map);
+    weighted_sum_map(d_rows.p, d_map.p, d_w.p, T, K, E, d_map_out.p, nullptr);
+    ck(cudaDeviceSynchronize(), "weighted_sum_map sync");
+    check(rel_l2(d_map_out.download(), ref_map) < 1e-6, "weighted_sum_map matches fp64 ref");
+
     // Verify mla_unpack_kv_b_f32 for F32
     const int NH = 4, NOPE = 128, VD = 128, LORA = 512;
     auto h_kvb = rand_vec(rng, (size_t) NH * (NOPE + VD) * LORA);

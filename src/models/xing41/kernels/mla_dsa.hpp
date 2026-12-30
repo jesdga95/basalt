@@ -92,6 +92,10 @@ inline constexpr int kPlanWords = (int) (sizeof(ExpertPlan) / 4);
 /// out[t][i] = sum_{k=0..K-1} w[t * K + k] * rows.p[t * K + k][i] (overwrites out).
 void weighted_sum_block(const RowPtrs& rows, const float* w, int n_tokens, int K, int n, float* out, void* stream);
 
+/// out[t][i] = sum_{k=0..K-1, map[t*K+k] >= 0} w[t * K + k] * rows[map[t * K + k] * n + i] (overwrites out).
+void weighted_sum_map(const float* rows, const int32_t* map, const float* w, int n_tokens, int K, int n, float* out,
+                      void* stream);
+
 /// Copies n_words (<= kPlanWords) from host src to device dst in stream order via kernel parameters.
 void put_words(const void* src, void* dst, int n_words, void* stream);
 

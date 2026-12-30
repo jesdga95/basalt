@@ -449,6 +449,20 @@ __global__ void k_weighted_sum_block(RowPtrs r, const float* __restrict__ w, int
     out[(size_t) t * n + i] = s;
 }
 
+__global__ void k_weighted_sum_map(const float* __restrict__ rows, const int32_t* __restrict__ map,
+                                   const float* __restrict__ w, int K, int n, float* __restrict__ out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int t = blockIdx.y;
+    float s = 0.0f;
+    const int base = t * K;
+    for (int k = 0; k < K; ++k) {
+        const int32_t r = map[base + k];
+        if (r >= 0) s = fmaf(w[base + k], rows[(size_t) r * (size_t) n + (size_t) i], s);
+    }
+    out[(size_t) t * (size_t) n + (size_t) i] = s;
+}
+
 struct PutWords {
     int w[kPlanWords];
 };
@@ -463,6 +477,13 @@ void weighted_sum_block(const RowPtrs& rows, const float* w, int n_tokens, int K
     if (n_tokens <= 0 || K <= 0 || n <= 0) return;
     const dim3 grid((unsigned) ((n + 255) / 256), (unsigned) n_tokens);
     k_weighted_sum_block<<<grid, 256, 0, (cudaStream_t) stream>>>(rows, w, K, n, out);
+}
+
+void weighted_sum_map(const float* rows, const int32_t* map, const float* w, int n_tokens, int K, int n, float* out,
+                      void* stream) {
+    if (n_tokens <= 0 || K <= 0 || n <= 0) return;
+    const dim3 grid((unsigned) ((n + 255) / 256), (unsigned) n_tokens);
+    k_weighted_sum_map<<<grid, 256, 0, (cudaStream_t) stream>>>(rows, map, w, K, n, out);
 }
 
 void put_words(const void* src, void* dst, int n_words, void* stream) {
