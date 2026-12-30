@@ -672,6 +672,8 @@ public:
     /// backing; active sessions also keep room for their next window.
     struct ImageKvHold { int64_t positions = 0; bool active = false; };
     virtual void images_begin(const std::vector<ImageKvHold>& holds) { (void) holds; }
+    /// Hint for how many image or video-group encodes this command will run before images_done().
+    virtual void images_expect(int count) { (void) count; }
     /// When other sessions' decode windows may run while a request's pictures are encoded. None: once all are encoded, and no
     /// request passes the encode. BetweenImages: the encoder gives its room back (images_done) before each picture, or each
     /// group of them (batches_images). InsideImage: the model calls set_encode_turn's `turn` during an encode.

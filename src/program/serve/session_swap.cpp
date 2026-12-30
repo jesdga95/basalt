@@ -431,6 +431,7 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
             if (groups <= 0) {
                 fail = "video has no frames";
             } else {
+                if (groups > 1) session().images_expect(groups);
                 const size_t per = patches.size() / (size_t) groups;
                 std::FILE* fo = basalt::platform::open_file_utf8(opath, "wb");
                 const int we = errno;                       // the code from the failed open, taken at the failing call
@@ -467,6 +468,7 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
             words.push_back(word);
         }
         if (words.empty() || words.size() % 2 != 0) fail = usage;
+        if (fail.empty() && words.size() > 2) session().images_expect((int) (words.size() / 2));
         const auto read_image = [&](size_t i, std::vector<uint8_t>& bytes) {
             if (std::FILE* fi = basalt::platform::open_file_utf8(words[i], "rb")) {
                 uint8_t buf[16384];

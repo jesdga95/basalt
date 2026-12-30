@@ -320,7 +320,8 @@ void Engine::size_vision() {
 
 // Outside tensor mode the encoder works in the last slots of the expert cache: the experts there are marked
 // missing meanwhile, and vis_detach gives each its expert back from RAM or the mapped experts file.
-bool Engine::vis_attach(int64_t tokens, std::string& e) {
+bool Engine::vis_attach(int64_t tokens, std::string& e, bool prefer_resident, bool* capacity_refused) {
+    if (capacity_refused != nullptr) *capacity_refused = false;
     if (!o.vision_in_engine) { e = "this engine was started without --vision"; return false; }
     if (tp.active) {
         if (vis_attached_tokens >= tokens) return true;
@@ -351,6 +352,7 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
         if (allocated != cudaSuccess) {
             const std::string why = cudaGetErrorString(allocated);
             (void) cudaGetLastError();
+            if (allocated == cudaErrorMemoryAllocation && capacity_refused != nullptr) *capacity_refused = true;
             e = "TP=2 dynamic vision: could not allocate " + std::to_string(bytes >> 20) + " MiB on CUDA" +
                 std::to_string(tp.dev) + " (" + why + "). Lower --max-running or --max-context";
             if (tokens > vision_geometry().min_tokens) e += " or use a smaller image";
@@ -436,8 +438,12 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     const int64_t usable = file_refill ? lendable(true) : room;
     if (k <= 0 || k > usable) {
         e = image_lend_refusal(k, usable, need, p.cache->slots(), p.cache->bytes());
+        if (capacity_refused != nullptr) *capacity_refused = true;
         return false;
     }
+    const uint64_t resident = prefer_resident ? vis_enc.resident_arena_bytes((int) tokens) : 0;
+    const int64_t k_res = resident > need ? serve_loans::cache_slots_for(*p.cache, resident) : 0;
+    k = image_attach_slots(k, k_res, usable, prefer_resident);
     const int32_t first = (int32_t) (p.cache->slots() - k);
     p.lent_chunk = 0;   // the encoder's loan: a read that lent nothing may have left its chunk here
     for (int64_t l = p.lb; l < p.le; ++l)
@@ -582,7 +588,7 @@ void Engine::aux_vis_detach() {
 }
 
 bool Engine::vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e) {
-    if (!vis_attach(std::max<int64_t>((int64_t) (sz.w / 16) * (sz.h / 16) / 4, 1), e)) return false;
+    if (!vis_attach(std::max<int64_t>((int64_t) (sz.w / 16) * (sz.h / 16) / 4, 1), e, vis_prefer_resident)) return false;
     const basalt::core::OnDevice on_vis(tp.active ? tp.dev : 0);
     if (!vis_enc.encode(patches, sz, rows)) {
         e = "the vision encoder failed: " + vis_enc.last_error();
@@ -649,17 +655,28 @@ Result Session::encode_images(const std::vector<std::vector<uint8_t>>& files,
         const int64_t tok = std::max<int64_t>((int64_t) (sz.w / stride) * (sz.h / stride), 1);
         peak_tokens = std::max(peak_tokens, tok);
     }
-    if (files.size() > 1 && peak_tokens > e_.vis_attached_tokens) {
-        std::string ignore_err;
-        (void) e_.vis_attach(peak_tokens, ignore_err);
-    }
-    for (size_t i = 0; i < files.size(); ++i) {
-        basalt::model::ImageEncoding enc;
-        const Result r = encode_image(files[i].data(), files[i].size(), enc.rows, enc.n_rows, enc.grid);
-        if (!r.ok()) return r;
-        if (!done(i, std::move(enc))) return {};
-    }
-    return {};
+    Result out;
+    const bool prefer_resident = files.size() > 1 || e_.vis_prefer_resident;
+    run_image_batch(
+        files.size(), peak_tokens, e_.vis_attached_tokens,
+        [&](int64_t tokens) {
+            std::string attach_err;
+            bool capacity_refused = false;
+            if (e_.vis_attach(tokens, attach_err, prefer_resident, &capacity_refused)) return ImageAttachStatus::Ok;
+            if (capacity_refused) return ImageAttachStatus::CapacityRefused;
+            out = {Status::Error, attach_err};
+            return ImageAttachStatus::Error;
+        },
+        [&](size_t i) {
+            basalt::model::ImageEncoding enc;
+            const Result r = encode_image(files[i].data(), files[i].size(), enc.rows, enc.n_rows, enc.grid);
+            if (!r.ok()) {
+                out = r;
+                return false;
+            }
+            return done(i, std::move(enc));
+        });
+    return out;
 }
 
 Result Session::encode_image_pair(const uint8_t* first_data, size_t first_bytes, const uint8_t* second_data,
@@ -841,13 +858,19 @@ Result Session::encode_patches(const std::vector<float>& patches, int w, int h, 
 void Session::images_begin(const std::vector<ImageKvHold>& holds) {
     e_.aux_vis_detach();
     e_.aux_vis_command = !e_.aux_vis_failed && e_.aux_vis_buf == nullptr;
+    e_.vis_prefer_resident = false;
     e_.vis_kv_holds = holds;
+}
+
+void Session::images_expect(int count) {
+    if (count > 1) e_.vis_prefer_resident = true;
 }
 
 void Session::images_done() {
     e_.aux_vis_command = false;
     e_.aux_vis_detach();
     e_.vis_detach();
+    e_.vis_prefer_resident = false;
     e_.vis_kv_holds.clear();
 }
 

@@ -61,6 +61,32 @@ inline basalt::vision::Size cache_image_size(int w, int h, const basalt::vision:
     return normal;
 }
 
+/// Outcome of pre-attaching the image encoder before a multi-image batch.
+enum class ImageAttachStatus { Ok, CapacityRefused, Error };
+
+/// Runs a multi-image batch: pre-attaches once to the largest valid image (`peak_tokens`) when it exceeds the current
+/// attachment. A recoverable capacity refusal still lets earlier smaller images run in order before an oversized image
+/// reports its own refusal; any non-capacity attach error propagates immediately.
+template<class Preattach, class EncodeOne>
+bool run_image_batch(size_t count, int64_t peak_tokens, int64_t attached_tokens, Preattach&& preattach,
+                     EncodeOne&& encode_one) {
+    if (count > 1 && peak_tokens > attached_tokens) {
+        if (preattach(peak_tokens) == ImageAttachStatus::Error) return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!encode_one(i)) return false;
+    }
+    return true;
+}
+
+/// Picks the expert-cache loan size once `min_slots` already fits in `usable_slots`: multi-encode commands upgrade to
+/// `resident_slots` when it fits without refusing or triggering extra KV giveback, avoiding per-encode weight copies.
+inline int64_t image_attach_slots(int64_t min_slots, int64_t resident_slots, int64_t usable_slots,
+                                  bool prefer_resident) {
+    if (prefer_resident && resident_slots > min_slots && resident_slots <= usable_slots) return resident_slots;
+    return min_slots;
+}
+
 /// Why an image of `need` encoder bytes, `k` slots by `cache_slots_for`, does not fit the `room` slots that can be
 /// lent from a cache of `live_slots` live slots (`live_bytes`).  `cache_slots_for` answers one past the live count
 /// for bytes the live slots cannot hold at all, so that count is no slot figure: the line names the bytes then.
