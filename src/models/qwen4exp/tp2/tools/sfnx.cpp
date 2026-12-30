@@ -1377,7 +1377,7 @@ int main(int argc, char** argv) {
         } else if (a.draft == "mtp") {
             mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
         }
-        e.emplace(*m, a.max_ctx, a.batch);
+        e.emplace(*m, a.max_ctx, a.batch, mtp.has_value());
         if (mtp) e->mtp_attach(*mtp);
         else if (df2) e->df2_attach(*df2);
         if (a.grammar) {

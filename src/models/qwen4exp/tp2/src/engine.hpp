@@ -42,7 +42,7 @@ double rope_scale();
 class Engine {
 public:
     // lanes: how many add_lane() blocks the K/V pool has room for on top of max_ctx positions
-    explicit Engine(Model& m, int max_ctx = 4096, int lanes = 1);
+    explicit Engine(Model& m, int max_ctx = 4096, int lanes = 1, bool mtp_draft = false);
     ~Engine();
     // tokens at positions pos()..pos()+T-1; returns the greedy next token after each row; advances pos()
     std::vector<int> window(const std::vector<int>& tokens);
@@ -239,6 +239,8 @@ public:
 private:
     Model& m_;
     int max_ctx_, pos_ = 0;
+    int kv_slots_ = 0;       // K/V page slots: attention layers + the MTP draft layer when MTP is the drafter
+    int mtp_kv_slot_ = -1;   // the MTP draft layer's slot in a K/V page, -1 when no MTP slot is reserved
     // the rotary's constants, YaRN's included when scaled, set at construction (before any graph capture: they ride
     // into the graphs as kernel arguments). rope_of hands a kernel them with that call's M-RoPE table
     Rope rope_;

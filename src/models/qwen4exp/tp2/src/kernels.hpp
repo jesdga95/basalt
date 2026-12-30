@@ -167,7 +167,8 @@ inline size_t kvp_rows_halves(int card, bool q8) {
               : (size_t) kvp_rows(card) * NKVH * HD;
 }
 inline size_t kvp_slot(int card, bool q8) { return 2 * kvp_rows_halves(card, q8) + (size_t) KVP_BLOCKS * 128; }   // halves
-inline size_t kvp_page(int card, bool q8) { return KVP_SLOTS * kvp_slot(card, q8); }                            // halves
+inline size_t kvp_page(int card, bool q8, int slots) { return (size_t) slots * kvp_slot(card, q8); }             // halves
+inline size_t kvp_page(int card, bool q8) { return kvp_page(card, q8, KVP_SLOTS); }
 inline size_t kvp_slot(int card) { return kvp_slot(card, kv_q8()); }
 inline size_t kvp_page(int card) { return kvp_page(card, kv_q8()); }
 struct KvPages {

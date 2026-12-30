@@ -31,7 +31,7 @@
 namespace fnx {
 
 
-Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+Engine::Engine(Model& m, int max_ctx, int lanes, bool mtp_draft) : m_(m), max_ctx_(max_ctx) {
     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a
     // run of the default
     for (const char* k : {"FNX_PF_SKIP", "FNX_PF_SKIP_CONFIRM", "FNX_PF_SCORE_MIB", "FNX_PF_WINDOWS", "FNX_PF_SCORES",
@@ -65,6 +65,22 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     attn_i8_set_default(m_.g.iq_experts());   // the int8 prompt attention: on for the IQ3_S-type files, off for the others
     gdn_tc_set_default(!m_.g.iq_experts());   // the tensor-core GDN scan: off for the IQ3_S-type files (NVIDIA builds only compile it in)
     hc1_rows();   // FNX_HC1 checked now, not at the first hc read (inside a graph capture)
+    // the K/V page holds a slot for each attention layer, plus the MTP draft layer's when MTP is the drafter: the
+    // q4lite geometry has 10 attention layers, so DFlash2 (its own rings) needs 10 slots and MTP 11
+#if FNX_27B
+    kv_slots_ = KVP_SLOTS;
+    mtp_kv_slot_ = mtp_draft ? KVP_SLOTS - 1 : -1;
+#else
+    {
+        int n_attn = 0;
+        for (int l = 0; l < NL; ++l)
+            if (is_attn(l)) ++n_attn;
+        kv_slots_ = n_attn + (mtp_draft ? 1 : 0);
+        mtp_kv_slot_ = mtp_draft ? n_attn : -1;
+    }
+#endif
+    std::fprintf(stderr, "fnx: K/V page: %d slots (%s)\n", kv_slots_,
+                 mtp_draft ? "MTP draft slot included" : "no MTP draft slot");
     const int extra_pages = (std::max(lanes, 1) - 1) * lane_block_pages();
     // the paged K/V pool: pages for the whole context (one more for the block a position past the last one needs)
     // and the extra lanes' blocks. Int8 rows: the context's pages as many as fit in their f16 bytes (the smallest ratio
@@ -72,7 +88,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     int ctx_pages = max_ctx / KVP_POS + 2;
     if (kv_q8()) {
         double ratio = 1e9;
-        for (int cc = 0; cc < NCARD; ++cc) ratio = std::min(ratio, (double) kvp_page(cc, false) / kvp_page(cc, true));
+        for (int cc = 0; cc < NCARD; ++cc)
+            ratio = std::min(ratio, (double) kvp_page(cc, false, kv_slots_) / kvp_page(cc, true, kv_slots_));
         ctx_pages = (int) (ctx_pages * ratio);
     }
     int n_pages = ctx_pages + extra_pages;
@@ -96,7 +113,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 const size_t arena_c = pf_arena_unallocated(m.cards[c].ec, m.arena);
                 free_min = std::min(free_min, pf_free_after_arena(fr, arena_c));
                 arena_max = std::max(arena_max, arena_c);
-                kv_max = std::max(kv_max, (size_t) n_pages * kvp_page(c) * sizeof(uint16_t));
+                kv_max = std::max(kv_max, (size_t) n_pages * kvp_page(c, kv_q8(), kv_slots_) * sizeof(uint16_t));
             }
             const size_t margin = kv_max + (PF_MARGIN_MIB << 20);
             const PfPick pick = pf_pick(free_min, margin);
@@ -385,7 +402,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 size_t fr = 0, tot = 0;
                 ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
                 const size_t sb = ec.slot_bytes[ec.arena_pool],
-                             need = (size_t) ec.n[ec.arena_pool] * sb + reserve + (size_t) (extra_pages + 1) * kvp_page(c) * sizeof(uint16_t) +
+                             need = (size_t) ec.n[ec.arena_pool] * sb + reserve + (size_t) (extra_pages + 1) * kvp_page(c, kv_q8(), kv_slots_) * sizeof(uint16_t) +
                                     2 * pf_stage_bytes(c);
                 if (fr < need) {   // 256 MiB more than short, so the next engine's few MiB of drift place nothing again
                     more = std::max(more, (int) ((need - fr + (256u << 20) + sb - 1) / sb));
@@ -408,7 +425,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             ck(cudaSetDevice(m.cards[c].dev), "cudaSetDevice");
             size_t fr = 0, tot = 0;
             ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
-            const size_t slots = (size_t) ec.n[ec.arena_pool] * ec.slot_bytes[ec.arena_pool], page = kvp_page(c) * sizeof(uint16_t);
+            const size_t slots = (size_t) ec.n[ec.arena_pool] * ec.slot_bytes[ec.arena_pool], page = kvp_page(c, kv_q8(), kv_slots_) * sizeof(uint16_t);
             const int fit = fr > slots + reserve ? (int) ((fr - slots - reserve) / page) : 0;
             if (fit <= extra_pages)
                 throw std::runtime_error("FNX_ARENA: card " + std::to_string(c) + " has " + std::to_string(fr >> 20) + " MiB free: the arena's " +
@@ -428,7 +445,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         for (int c = 0; c < NCARD; ++c) {
             const ExpertCache& ec = m.cards[c].ec;
             const int p = ec.arena_pool, keep = EXPERT_WINDOW_SLOTS;
-            const size_t page = kvp_page(c) * sizeof(uint16_t);
+            const size_t page = kvp_page(c, kv_q8(), kv_slots_) * sizeof(uint16_t);
             const size_t room = (size_t) (ec.n[p] - keep) * ec.slot_bytes[p] + (arena_slot_off(c) - (size_t) n_pages * page);
             arena_cap_ = std::min(arena_cap_, n_pages + (int) (room / page));
         }
@@ -454,11 +471,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             std::fprintf(stderr, "fnx: arena: card %d: %zu MiB free after its arena\n", c, fr >> 20);
         } else {
             b->n_pages = n_pages;
-            b->pool = dalloc<uint16_t>((size_t) b->n_pages * kvp_page(c));
+            b->pool = dalloc<uint16_t>((size_t) b->n_pages * kvp_page(c, kv_q8(), kv_slots_));
         }
         b->pt = dalloc<int>((size_t) b->n_pages);
         b->pg.pt = b->pt;
-        b->pg.page = kvp_page(c);
+        b->pg.page = kvp_page(c, kv_q8(), kv_slots_);
         b->pg.rows = kvp_rows(c);
         b->pg.q8 = kv_q8();
         const size_t kv_halves = kvp_rows_halves(c, kv_q8());
@@ -528,7 +545,7 @@ void Engine::tags_room(unsigned n) {
 constexpr int ARENA_STEP = 64;
 
 size_t Engine::arena_slot_off(int c) const {
-    return ((size_t) arena_base_ * kvp_page(c) * sizeof(uint16_t) + 255) & ~(size_t) 255;
+    return ((size_t) arena_base_ * kvp_page(c, kv_q8(), kv_slots_) * sizeof(uint16_t) + 255) & ~(size_t) 255;
 }
 
 // the arena pool as loaded: the slot tables back to the model's first assignment (an earlier engine in this process
@@ -582,7 +599,7 @@ void Engine::arena_fill(int c, cudaStream_t st) {
 
 int Engine::arena_slots_for(int c, int w) const {
     const ExpertCache& ec = m_.cards[c].ec;
-    const long need = (long) w * (long) (kvp_page(c) * sizeof(uint16_t)) - (long) arena_slot_off(c);
+    const long need = (long) w * (long) (kvp_page(c, kv_q8(), kv_slots_) * sizeof(uint16_t)) - (long) arena_slot_off(c);
     if (need <= 0) return 0;
     const long sb = (long) ec.slot_bytes[ec.arena_pool];
     return (int) ((need + sb - 1) / sb);
@@ -658,7 +675,7 @@ void Engine::arena_set(int w) {
         // as int8 rows and scales could be inf or NaN (the own pages only ever held finite K/V or zeros)
         for (int c = 0; c < NCARD; ++c) {
             ck(cudaSetDevice(cb_[c]->dev), "set");
-            const size_t page = kvp_page(c) * sizeof(uint16_t);
+            const size_t page = kvp_page(c, kv_q8(), kv_slots_) * sizeof(uint16_t);
             ck(cudaMemset((char*) cb_[c]->pool + (size_t) arena_w_ * page, 0, (size_t) (w - arena_w_) * page), "arena: zero");
         }
         arena_last_lend_ = std::chrono::steady_clock::now();
@@ -789,7 +806,7 @@ int Engine::lane_block_pages() const {
         size_t bytes = (size_t) 9 * D * 4 + ring_bytes + 256 * 64;   // the PLE history, the draft layer's ring, alignment
         for (int l = 0; l < NL; ++l)
             bytes += is_attn(l) ? ring_bytes : (size_t) w.nv() * HS * HS * 4 + (size_t) 2 * 3 * w.conv_ch() * 4;
-        const size_t page = kvp_page(c) * sizeof(uint16_t);
+        const size_t page = kvp_page(c, kv_q8(), kv_slots_) * sizeof(uint16_t);
         n = std::max(n, (int) ((bytes + page - 1) / page));
     }
     return n;
@@ -798,7 +815,7 @@ int Engine::lane_block_pages() const {
 int Engine::add_lane() {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("add_lane: a window is not committed");
     const size_t ring_bytes = (size_t) qsa_ring_rows() * 128 * sizeof(uint16_t);
-    auto page_bytes = [](int c) { return kvp_page(c) * sizeof(uint16_t); };
+    auto page_bytes = [this](int c) { return kvp_page(c, kv_q8(), kv_slots_) * sizeof(uint16_t); };
     const int n = lane_block_pages();
     // a run of n free pages, highest first
     std::vector<int> fr(free_pages_);
@@ -827,7 +844,7 @@ int Engine::add_lane() {
         CardBuf& b = *cb_[c];
         const CardW& w = m_.cards[c];
         ck(cudaSetDevice(b.dev), "set");
-        char* at = (char*) (b.pool + (size_t) start * kvp_page(c));
+        char* at = (char*) (b.pool + (size_t) start * kvp_page(c, kv_q8(), kv_slots_));
         ck(cudaMemset(at, 0, (size_t) n * page_bytes(c)), "lane block");
         auto take = [&](size_t bytes) {
             char* p = at;
@@ -1332,7 +1349,9 @@ void Engine::mtp_attach(const Mtp& mtp) {
         b.mtp_hn = dalloc<float>((size_t) MAXT * D);
         b.mtp_h2 = dalloc<float>((size_t) MAXT * D);
         b.mtp_R = dalloc<float>((size_t) MAXT * D);
-        b.mtp_kc = b.pool + (size_t) (KVP_SLOTS - 1) * kvp_slot(c);   // the draft layer: the pool's last slot
+        if (mtp_kv_slot_ < 0)
+            throw std::runtime_error("mtp_attach: the K/V page has no MTP draft slot");
+        b.mtp_kc = b.pool + (size_t) mtp_kv_slot_ * kvp_slot(c);   // the draft layer: the page's last slot
         b.mtp_vc = b.mtp_kc + kvp_rows_halves(c, kv_q8());
         b.lanes[0].mtp_ring = dalloc<uint16_t>((size_t) qsa_ring_rows() * 128);   // lanes after 0 carry theirs in their blocks
         b.mtp_qsa_ring = b.lanes[(size_t) cur_].mtp_ring;
