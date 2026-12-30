@@ -145,6 +145,8 @@ class FakeHandler(BaseHTTPRequestHandler):
             return self._json([{"type": "file", "path": "Slow-Model.basalt", "size": 1 << 30}])
         if url.startswith("/api/models/x/Broken-Basalt/tree/main"):
             return self._json([{"type": "file", "path": "Broken-Model.basalt", "size": 100000}])
+        if url.startswith("/api/models/x/Short-Basalt/tree/main"):
+            return self._json([{"type": "file", "path": "Short-Model.basalt", "size": 4096}])
         if url.startswith("/api/models/x/Range-Basalt/tree/main"):
             return self._json([{"type": "file", "path": "Range-Model.basalt", "size": 4194304}])
         if url.startswith("/api/models/x/NoRange-Basalt/tree/main"):
@@ -172,6 +174,8 @@ class FakeHandler(BaseHTTPRequestHandler):
             return self._slow()
         if url.startswith("/x/Broken-Basalt/resolve/main/"):
             return self._body(b"b" * 10, declared=100000)
+        if url.startswith("/x/Short-Basalt/resolve/main/"):
+            return self._body(b"s" * 1000)
         if url.startswith("/x/Range-Basalt/resolve/main/"):
             return self._body(FakeHF.range_body, slow=True)
         if url.startswith("/x/NoRange-Basalt/resolve/main/"):
@@ -419,6 +423,41 @@ class FakeOrigin(unittest.TestCase):
             self.assertEqual(part.read_bytes(), b"b" * 10)
             self.assertTrue(part.with_name(part.name + ".json").is_file())
             self.assertFalse((Path(tmp) / "Broken-Model.basalt").exists())
+
+    def test_a_200_shorter_than_the_listed_size_is_not_promoted(self):
+        # the listing promised 4096 bytes; an origin that sends 1000 must not leave that as the whole pack
+        mgr = Manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr.start("Short-Model", "x/Short-Basalt", tmp)
+            rec = wait_state(mgr, "Short-Model", ("done", "failed"))
+            self.assertEqual(rec["state"], "failed", rec)
+            self.assertIn("ended at 1000 of 4096", rec["error"] or "")
+            self.assertFalse((Path(tmp) / "Short-Model.basalt").exists())
+            self.assertEqual((Path(tmp) / "Short-Model.basalt.part").read_bytes(), b"s" * 1000)
+
+    def test_a_resumed_range_shorter_than_the_listing_fails(self):
+        # the part's validator still matches, but the origin's range total is shorter than the listing promised
+        mgr = Manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            self._seed_part(tmp, "Range-Model.basalt", "x/Range-Basalt", b"r" * 100)
+            FakeHF.range_body = b"r" * 1000
+            mgr.start("Range-Model", "x/Range-Basalt", tmp)
+            rec = wait_state(mgr, "Range-Model", ("done", "failed"))
+            self.assertEqual(rec["state"], "failed", rec)
+            self.assertIn("ended at 1000 of 4194304", rec["error"] or "")
+            self.assertFalse((Path(tmp) / "Range-Model.basalt").exists())
+
+    def test_a_416_whole_part_shorter_than_the_listing_fails(self):
+        # a complete-looking part confirmed by a 416 is still not promoted when its length is not the listed size
+        mgr = Manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            self._seed_part(tmp, "Range-Model.basalt", "x/Range-Basalt", b"r" * 1000)
+            FakeHF.range_body = b"r" * 1000
+            mgr.start("Range-Model", "x/Range-Basalt", tmp)
+            rec = wait_state(mgr, "Range-Model", ("done", "failed"))
+            self.assertEqual(rec["state"], "failed", rec)
+            self.assertIn("ended at 1000 of 4194304", rec["error"] or "")
+            self.assertFalse((Path(tmp) / "Range-Model.basalt").exists())
 
     def test_cancel_stops_the_stream_and_drops_the_part_file(self):
         mgr = Manager()

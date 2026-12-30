@@ -508,8 +508,9 @@ class Manager:
                 same = _response_validator(e.headers) == validator
                 complete = _unsatisfied_total(e.headers.get("Content-Range"))
                 e.close()
-                if same and (complete == offset if complete is not None else isinstance(size, int) and size == offset):
-                    # the validator is unchanged and the range starts at the part's end: the part is whole
+                expected = size if isinstance(size, int) and size > 0 else complete
+                if same and expected == offset and (complete is None or expected == complete):
+                    # the validator is unchanged, the range starts at the part's end and the listing agrees: it is whole
                     return offset
                 _discard(part)
                 offset = 0
@@ -530,7 +531,7 @@ class Manager:
                     self._update(model_id, done=base, validator=None)
                     continue
                 if range_total:
-                    part_total = range_total
+                    part_total = part_total or range_total
                 mode = "ab"
                 _save_meta(part, url, validator)
             elif status == 200:
@@ -539,7 +540,7 @@ class Manager:
                     self._update(model_id, done=base, validator=None)
                 offset = 0
                 _discard(part)
-                part_total = int(response.headers.get("Content-Length") or 0) or part_total or (size or 0)
+                part_total = part_total or int(response.headers.get("Content-Length") or 0)
                 validator = _response_validator(response.headers)
                 if validator:
                     _save_meta(part, url, validator)
