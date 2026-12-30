@@ -359,7 +359,8 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
             fork_open_ = false;
             experts_finish(ec, mf, rows, k.stream);
         } else {
-            fill_next();   // not before the gate and up half, which it would slow by more than it gains
+            // On cards that already prefetch guessed experts, leave the down pass the full read bandwidth.
+            if (!k.guess_pf) fill_next();
             experts_down(ec, mf, rows, k.stream);
         }
     } else {   // Q8_0 / other native expert formats (e.g. DQ8 packs' layers 20-23)
