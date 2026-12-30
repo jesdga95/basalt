@@ -86,7 +86,7 @@ def _content_text(content) -> str | None:
         elif kind == "tool_result":
             inner = _content_text(block.get("content"))
             if inner:
-                parts.append(inner[:RESULT_CHARS])
+                parts.append(f"[tool result: {json.dumps(inner[:RESULT_CHARS], ensure_ascii=False)}]")
         elif kind in ("thinking", "redacted_thinking"):
             continue
     text = "\n".join(p for p in parts if p)
@@ -190,7 +190,11 @@ def _parse_verdicts(text: str, wanted: set) -> dict | None:
                 continue
         if not isinstance(item, dict) or not isinstance(item.get("id"), str):
             continue
-        flagged = item.get("flagged") is True
+        flagged = item.get("flagged")
+        if not isinstance(flagged, bool):              # no usable verdict: the call stays unavailable
+            continue
+        if out.get(item["id"], (False,))[0]:           # one flag for a call stands
+            continue
         explanation = None
         if flagged:
             explanation = item.get("explanation")
