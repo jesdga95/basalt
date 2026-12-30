@@ -15,6 +15,7 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/prefill/mx8_dense.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/places.hpp"
 #include "models/museglimmer/split_blas.hpp"
@@ -53,7 +54,7 @@ struct PromptPath::Carve {
 
 void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8,
                         size_t min_stage_bytes, bool split) {
-    const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
+    const size_t C = (size_t) g.chunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * C);
     // Device KV expands in slices that fit the two idle projection outputs.
@@ -166,8 +167,8 @@ PromptPath::~PromptPath() {
 bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     m_ = &m;
     const bool use_draft = m.has_drafter();
-    if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
-        (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
+    if (cudaMallocHost((void**) &io_h_, 2 * (size_t) m_->geo().chunk * 4) != cudaSuccess ||
+        (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) m_->geo().chunk * 4) != cudaSuccess) ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[0], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[1], cudaEventDisableTiming) != cudaSuccess) {
@@ -327,12 +328,12 @@ void PromptPath::check_stage(cudaError_t status, cudaStream_t st, const char* op
 const int32_t* PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
     check_stage(cudaEventSynchronize(staged_), st, "reuse wait", true);
     if (tokens) std::copy_n(tokens, rows, io_h_);
-    for (int i = 0; i < rows; ++i) io_h_[kChunk + i] = (int32_t) (pos0 + i);
+    for (int i = 0; i < rows; ++i) io_h_[m_->geo().chunk + i] = (int32_t) (pos0 + i);
     const size_t bytes = (size_t) rows * sizeof(*io_h_);
     if (tokens) check_stage(cudaMemcpyAsync(io_, io_h_, bytes, cudaMemcpyHostToDevice, st), st, "token copy");
-    check_stage(cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, bytes, cudaMemcpyHostToDevice, st), st, "position copy");
+    check_stage(cudaMemcpyAsync(io_ + m_->geo().chunk, io_h_ + m_->geo().chunk, bytes, cudaMemcpyHostToDevice, st), st, "position copy");
     check_stage(cudaEventRecord(staged_, st), st, "completion record");
-    return io_ + kChunk;
+    return io_ + m_->geo().chunk;
 }
 
 const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
@@ -398,8 +399,8 @@ void PromptPath::adapted_mlp(int l, int rows, int adapter, cudaStream_t st) {
     if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
         // Keep qp_ exclusively as STQ scratch (non-overlapping with qg_+att_ and mlp_)
         const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
-        const int64_t room = (int64_t) kChunk * (3 * qd + 2 * kd);
-        const int slice = (int) std::min<int64_t>({(int64_t) 512, (int64_t) kChunk, room / (2 * F)});
+        const int64_t room = (int64_t) m_->geo().chunk * (3 * qd + 2 * kd);
+        const int slice = (int) std::min<int64_t>({(int64_t) 512, (int64_t) m_->geo().chunk, room / (2 * F)});
         float *gate = qg_, *up = qg_ + (size_t) slice * F;
         StqPromptScratch lsc = stq_;
         lsc.hi_down = lsc.hi_in;
@@ -421,8 +422,8 @@ void PromptPath::adapted_mlp(int l, int rows, int adapter, cudaStream_t st) {
         }
         return;
     }
-    const int64_t room = (int64_t) kChunk * (4 * (int64_t) g.n_head * g.hd + 2 * (int64_t) g.n_kv * g.hd);
-    const int slice = (int) std::min<int64_t>(kChunk, room / (2 * F));
+    const int64_t room = (int64_t) m_->geo().chunk * (4 * (int64_t) g.n_head * g.hd + 2 * (int64_t) g.n_kv * g.hd);
+    const int slice = (int) std::min<int64_t>(m_->geo().chunk, room / (2 * F));
     float *gate = qp_, *up = qp_ + (size_t) slice * F;
     for (int t0 = 0; t0 < rows; t0 += slice) {
         const int n = std::min(slice, rows - t0);
@@ -471,6 +472,16 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         p.base = w.w, p.w_rows = w.rows, p.w_cols = w.K, p.n = 1;
         p.act = act, p.act_rows = rows, p.bounds = plan_, p.blk_off = plan_ + 2, p.blocks = mx::max_blocks(rows, 1);
         return p;
+    };
+    // A dense product against one MXFP8 weight: the TMA dense kernel when the shapes fit it, else the MoE path
+    const auto dense_or_run = [&](const Mat& w, const void* act, float* dst, int64_t ld) {
+        mx::DenseOut o{w.w, w.rows, dst, ld};
+        if (mx::dense_fits(w.K, &o, 1)) mx::dense(&o, 1, w.K, act, rows, false, st);
+        else {
+            mx::Product p = one(w, act);
+            p.dst = dst, p.ld_dst = ld;
+            mx::run(p, st);
+        }
     };
     const auto has = [&](int l, std::initializer_list<At> at) {
         return adapter >= 0 && std::any_of(at.begin(), at.end(), [&](At a) { return m.adapters()->host(place_of(l, a), adapter) != nullptr; });
@@ -552,9 +563,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         const LayerShape& s = w.sh;
         if (mx8) {
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
-            mx::Product p = one(w.qgkv, mxa_);
-            p.dst = qg_, p.ld_dst = QG;
-            mx::run(p, st);
+            dense_or_run(w.qgkv, mxa_, qg_, QG);
         } else if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
         else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
         if (has(l, {At::Q, At::Gate, At::K, At::V})) {   // the projections' input again, not rounded to FP4
@@ -609,16 +618,14 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             if (stage == SplitStage::Slabs || (!m.cut().split() && !stage_host && !s.window)) {
                 // The packed down input is idle until the feed-forward step.
                 a.stage_state = mx8 ? mxh_ : a4d_;
-                a.stage_state_bytes = mx8 ? mx::act_bytes(kChunk, F) : fp4d::act_bytes(kChunk, F);
+                a.stage_state_bytes = mx8 ? mx::act_bytes(m_->geo().chunk, F) : fp4d::act_bytes(m_->geo().chunk, F);
             }
         }
         attn_prompt(a, rows, st);
         if (used_prefetch) start_prefetch(next_global(l + 1));
         if (mx8) {
             mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
-            mx::Product p = one(w.o, mxa_);
-            p.dst = out, p.ld_dst = E;
-            mx::run(p, st);
+            dense_or_run(w.o, mxa_, out, E);
         } else if (w.stq_o.blob) {
             stq_prompt_gemm(dense_of(w.stq_o), att_, false, out, E, rows, stq_, st);
         } else {
@@ -632,13 +639,15 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
             stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
-            mx::Product gu = one(w.gate_up, mxa_);
-            gu.dst_f16 = h16_, gu.ld_dst = F, gu.swiglu = true;
-            mx::run(gu, st);
-            mx::quantize_f16(h16_, rows, F, F, mxh_, st);
-            mx::Product dn = one(w.down, mxh_);
-            dn.dst = mlp_, dn.ld_dst = E;
-            mx::run(dn, st);
+            // gate and up, their SwiGLU and its MXFP8 quantization in one TMA launch when the shape fits, else the two
+            if (mx::dense_swiglu_fits(E, w.gate_up.w, F, mxh_)) mx::dense_swiglu_mxfp8(w.gate_up.w, F, E, mxa_, rows, mxh_, st);
+            else {
+                mx::Product gu = one(w.gate_up, mxa_);
+                gu.dst_f16 = h16_, gu.ld_dst = F, gu.swiglu = true;
+                mx::run(gu, st);
+                mx::quantize_f16(h16_, rows, F, F, mxh_, st);
+            }
+            dense_or_run(w.down, mxh_, mlp_, E);
         } else if (mlp_adapted) {
             adapted_mlp(l, rows, adapter, st);
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {

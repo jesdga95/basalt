@@ -164,8 +164,8 @@ Three or more cards (up to eight) each hold one band; the residual is handed fro
   fit, layers move onto a card that has room. `gpu-share` and `--diag-gpu-cut` stay as given and are not moved. A part that
   still does not fit is refused with its numbers (lower that card's `gpu-share`, `--max-context` or `--max-running`). Nothing is
   priced: a model that fits one card splits only when you say so.
-- **Checkpoints** do not record which layers each card held. Restoring one after the cut has moved reads each card's GDN state
-  and the drafter rings at the sizes of the old cut, so those bytes are swapped.
+- **A conversation on disk** belongs to the cut that saved it when a drafter is on: under another one its drafter state would lie
+  between other layers' GDN state, so it is not used there and the prompt is read again.
 - **Decode:** each card runs its layers of every window as its own CUDA graph; the residual crosses through page-locked RAM that both
   graphs read and write with kernels, and the main card reads the block drafter's rows of the later layers back. Every product on the
   second card is planned as on the main card, so the output is the main card's alone to the bit, at every window width, with

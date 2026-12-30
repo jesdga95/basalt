@@ -22,6 +22,7 @@
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "basalt/kernels/adapter.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
@@ -196,6 +197,7 @@ Verifier::~Verifier() {
     }
     if (route_done_) cudaFree(route_done_);
     if (arena_) cudaFree(arena_);
+    if (stq_sc_buf_) cudaFree(stq_sc_buf_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
                      h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_};
     for (void* h : hosts)
@@ -222,6 +224,8 @@ void Verifier::give_back() {
     bm_used_.clear();
     if (arena_b_) { cudaFree(arena_b_); arena_b_ = nullptr; }
     if (arena_) { cudaFree(arena_); arena_ = nullptr; }
+    if (stq_sc_buf_) { cudaFree(stq_sc_buf_); stq_sc_buf_ = nullptr; }
+    stq_sc_ = {};
 }
 
 void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t) {
@@ -486,6 +490,38 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         else { cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
     }
     carve((uint8_t*) arena_, g, ss.k, max_t);
+    // ---- the dense STQ-Trellis decode scratch (meta.dense_stq): one carve for every STQ projection of this
+    // card's layers' windows.  The rows are the widest window; max_k covers a dual gate+up call (twice the
+    // widest input) and every single-matrix input (the SSM's value and conv widths, the QSA's query width, the
+    // FFNs' and shared experts' widths, the widest STQ input); max_out every output the kernels write through
+    // the scratch (the GDN qkv and QSA query widths, the FFN widths, n_embd, the widest STQ output).
+    {
+        int64_t max_stq_in = 0, max_stq_out = 0;
+        for (const auto& kv : wt.all()) {
+            if (!kv.second.has_stq()) continue;
+            max_stq_in = std::max<int64_t>(max_stq_in, kv.second.ne0);
+            max_stq_out = std::max<int64_t>(max_stq_out, kv.second.ne1);
+        }
+        if (max_stq_in > 0) {
+            const int stq_rows = std::min(max_t_, 64);
+            const int64_t max_k = std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, g.n_ff,
+                                                     g.shared_ff, max_stq_in});
+            const int64_t max_out = std::max<int64_t>({g.ssm_conv_channels, g.n_head * 2 * g.head_dim, g.n_ff, g.shared_ff,
+                                                       g.n_embd, max_stq_out});
+            if (stq_sc_buf_ != nullptr) {
+                cudaFree(stq_sc_buf_);
+                stq_sc_buf_ = nullptr;
+            }
+            if (cudaMalloc(&stq_sc_buf_, basalt::kernels::stq_decode_scratch_bytes(stq_rows, max_k, max_out)) !=
+                cudaSuccess) {
+                cudaGetLastError();
+                err = "verify: the dense STQ decode scratch does not fit";
+                return false;
+            }
+            basalt::kernels::stq_decode_scratch_init(stq_sc_, stq_sc_buf_, stq_rows, max_k, max_out);
+            basalt::kernels::stq_dense_prepare_device();
+        }
+    }
     if (v8_descs_ != nullptr) {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         std::vector<basalt::kernels::Exl3ExpertDesc> hd((size_t) g.n_layers * (size_t) g.n_expert);

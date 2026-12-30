@@ -33,6 +33,7 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/verify_types.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -365,12 +366,16 @@ public:
     /// overlap, such as the drafter's chain.
     void set_wait_event(cudaEvent_t e) { wait_ev_ = e; }
     void set_dflash2_taps(uint16_t* taps, int64_t ld, std::vector<int> layers, bool hc_mean = false);
-    /// A solo window's graph records this once its layers (so its taps) are done (a one-card chain of one stage, its
-    /// windows without the device-planned MoE tail), else null: the block drafter's commit of the window's rows may
-    /// start there, beside the window's head.
-    cudaEvent_t df_taps_event() const { return lb_ == 0 && next_ == nullptr && !tail_on() ? df_taps_ev_ : nullptr; }
-    /// `f` runs on the calling thread of the next solo `run`, right after its graph is launched (once), when that graph
-    /// records the taps event: a window that leaves the zero-doorbell graph drops it, and nothing ran early.
+    /// A solo window's graph records this once its layers (so its taps) are done (a one-card chain of one stage,
+    /// either zero-doorbell or a single-GPU device-planned tail), else null: the block drafter's commit of the
+    /// window's rows may start there, beside the window's head.
+    cudaEvent_t df_taps_event() const {
+        return lb_ == 0 && next_ == nullptr && (!tail_on() || (peer_ == nullptr && xpeers_.empty() && tp_sync_ == nullptr))
+            ? df_taps_ev_ : nullptr;
+    }
+    /// `f` runs on the calling thread of the next solo `run` (right after launch for a zero-doorbell window, or once
+    /// every ring is served for a doorbell window), when that graph records the taps event: a window that leaves a
+    /// recording graph drops it, and nothing ran early.
     void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
     void set_dmtp_taps(uint16_t* taps, int64_t ld, std::vector<int> layers) { set_dflash2_taps(taps, ld, std::move(layers)); }
@@ -474,6 +479,7 @@ private:
         bool waiting = false;               ///< the wait for ring k has started
         uint32_t spins = 0;
         std::chrono::steady_clock::time_point wait_t0, last_flush;
+        std::function<void()> on_taps;
     } fl_;
     uint16_t* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0;
@@ -781,6 +787,11 @@ private:
     // device
     void* arena_ = nullptr;
     uint64_t arena_held_ = 0;
+    // the dense STQ-Trellis decode scratch (meta.dense_stq): one carve shared by every STQ projection of the
+    // window's layers on this card, so no two of their gemms ever run beside each other (the fused and forked
+    // native paths are off while any projection is STQ)
+    void* stq_sc_buf_ = nullptr;
+    basalt::kernels::StqDecodeScratch stq_sc_ = {};
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;

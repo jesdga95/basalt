@@ -198,6 +198,7 @@ private:
         int32_t first_now = -1;        // where its buffers are laid out now
         int64_t lent_chunk = 0;
         std::vector<std::pair<int32_t, int32_t>> lent;
+        const basalt::core::WeightTable* wt = nullptr;   // this card's weight table, for per-card STQ prefill sizing
         // A read beside the decoding slots lays its buffers in memory of its own when the card has room for them:
         // then no cache slot is lent, no table entry changes, and every window computes the experts where they lie.
         void* own = nullptr;             // the buffers of a read beside decoding slots, null when the card had no room

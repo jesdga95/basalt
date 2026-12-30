@@ -20,6 +20,7 @@ int g_fail = 0;
 void test_empty() {
     const IdleYieldPlan p = plan_idle_yield({}, 100.0, 15.0);
     CHECK(p.ripe.empty());
+    CHECK(p.drop.empty());
     CHECK(p.preempt.empty());
 }
 
@@ -68,6 +69,26 @@ void test_stable_ties_and_disjointness() {
     CHECK(seen.size() == cands.size());
 }
 
+void test_drop_due_partition_and_ordering() {
+    const std::vector<IdleYieldCandidate> cands = {
+        {0, 60.0, 8000, false, true, true},   // permanently refused + drop_due, newer => second in drop
+        {1, 30.0, 4000, false, true, true},   // permanently refused + drop_due, older => first in drop
+        {2, 20.0, 9000, false, true, false},  // refused but not yet drop_due => skipped
+        {3, 70.0, 1000, false, false, false}, // normal ripe => ripe (tried before drop)
+        {4, 80.0, 2000, true, true, true},    // expired => ripe (not drop)
+        {-1, 95.0, 500, false, false, false}, // unripe => preempt
+    };
+    const IdleYieldPlan p = plan_idle_yield(cands, 100.0, 15.0);
+    CHECK((p.ripe == std::vector<int>{3, 4}));
+    CHECK((p.drop == std::vector<int>{1, 0}));
+    CHECK((p.preempt == std::vector<int>{-1}));
+    std::set<int> seen;
+    for (int s : p.ripe) CHECK(seen.insert(s).second);
+    for (int s : p.drop) CHECK(seen.insert(s).second);
+    for (int s : p.preempt) CHECK(seen.insert(s).second);
+    CHECK(seen.size() == 5);
+}
+
 }  // namespace
 
 int main() {
@@ -75,6 +96,7 @@ int main() {
     test_grace_boundary_and_ordering();
     test_park_refused_and_expired();
     test_stable_ties_and_disjointness();
+    test_drop_due_partition_and_ordering();
     if (g_fail) return 1;
     std::printf("idle_yield_policy_test: ok\n");
     return 0;

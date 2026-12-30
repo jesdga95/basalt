@@ -18,6 +18,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -29,9 +30,10 @@ namespace {
 constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
 }
 
-bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
+bool Session::ensure(int64_t positions, bool& refused, std::string& err, bool* host_pressure) {
     if (m_.tp2()) return ensure_tp2(positions, refused, err);
     refused = false;
+    if (host_pressure) *host_pressure = false;
     if (positions <= backed_) return true;
     if (positions > m_.context()) {
         err = "position " + std::to_string(positions - 1) + " is past the context of " + std::to_string(m_.context());
@@ -44,6 +46,24 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             if (armed && s.backed_ == 0 && s.pk_.backed() > 0) s.pk_.trim(0, s.m_.kv_pool());
         }
     } idle_guard{*this, m_.claim_idle_kv(this)};
+    if (m_.kv_host_vmm()) {
+        const auto host_fits = [&] {
+            const uint64_t need = pk_.host_growth(positions);
+            if (need == 0) return true;
+            bool known = false;
+            const uint64_t avail = platform::ram_budget(&known, true);
+            return !known || need <= avail;
+        };
+        if (!host_fits()) {
+            m_.reclaim_idle_kv(this, UINT64_MAX, 0, 0, false);
+            if (!host_fits()) {
+                refused = true;
+                if (host_pressure) *host_pressure = true;
+                err = "--kv-resident host: not enough pinned RAM to back " + std::to_string(positions) + " positions";
+                return false;
+            }
+        }
+    }
     core::SharedKvPool& pool = m_.kv_pool();
     const auto pool_short_for = [&] {
         const std::lock_guard<std::mutex> lk(pool.mu);
@@ -83,6 +103,15 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
             refused = pool_short;
             err = "the caches cannot grow to " + std::to_string(positions) + " positions: " + e;
+            return false;
+        }
+        // Host RAM exhaustion cannot be relieved by shrinking/lending VRAM experts or swapping slots to RAM.
+        if (m_.kv_host_vmm() && pk_.host_out_of_memory()) {
+            if (m_.reclaim_idle_kv(this, UINT64_MAX, 0, 0, false)) continue;
+            if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
+            refused = true;
+            if (host_pressure) *host_pressure = true;
+            err = "the caches cannot grow to " + std::to_string(positions) + " positions (host RAM full): " + e;
             return false;
         }
         // Reclaim empty idle-kept slot state first, then return optional decode copies before disturbing the tier.
@@ -136,10 +165,10 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
 }
 
 model::Result Session::ensured(int64_t positions) {
-    bool refused = false;
+    bool refused = false, host_pressure = false;
     std::string err;
-    if (ensure(positions, refused, err)) return {};
-    return {refused ? model::Status::Refused : model::Status::Error, "mistral5: " + err};
+    if (ensure(positions, refused, err, &host_pressure)) return {};
+    return {refused ? model::Status::Refused : model::Status::Error, "mistral5: " + err, host_pressure};
 }
 
 model::Result Session::kv_back(int64_t positions) { return ensured(positions); }
