@@ -120,6 +120,8 @@ public:
     bool out_of_memory() const;
     /// The last back() failed because a host-VMM cache ran out of host memory.
     bool host_out_of_memory() const;
+    /// Whether the first `n` caches (`n > 0`) are all usable and backed by CPU-accessible host NUMA virtual memory.
+    bool host_vmm(size_t n) const;
 
 private:
     std::vector<std::unique_ptr<ElasticArray>> arrays_;
