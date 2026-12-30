@@ -148,11 +148,6 @@ bool SessionRuntime::writes_beside(const basalt::core::ConversationSource& src) 
     return true;
 }
 
-/// disk.write of `src` with the batch slots' windows between its pieces, as between a prompt's chunks
-/// (prompt_decode_windows, after each kBesideWriteGap of writing), and while it waits for the writer thread as often
-/// as the store calls back: a write of gigabytes holds them back a piece at a time instead of for its whole length.
-/// The windows run the other sessions and leave this one's buffers alone; no idle conversation leaves VRAM in them
-/// (pool_idle), whose park would wait for this write.  `failed`: a window failed, which ends the write.
 void SessionRuntime::limit_disk_prefix(int slot, int64_t first_dirty) {
     if (slot < 0 || (size_t) slot >= disk_prefix_.size()) return;
     DiskPrefixTrack& t = disk_prefix_[(size_t) slot];
@@ -166,7 +161,7 @@ void SessionRuntime::limit_disk_prefix(int slot, int64_t first_dirty) {
         t.blocks.resize(keep);
         const int64_t keep_ids = (int64_t) keep * kBlock;
         t.ids.resize((size_t) keep_ids);
-        t.imgs = imgs_below(t.imgs, keep_ids);
+        // known_disk_blocks compares only images below the retained prefix. Trimming must not allocate.
     }
 }
 
@@ -224,6 +219,11 @@ std::vector<uint64_t> SessionRuntime::known_disk_blocks(int slot, uint64_t store
     return std::vector<uint64_t>(t.blocks.begin(), t.blocks.begin() + (std::ptrdiff_t) n_blocks);
 }
 
+/// disk.write of `src` with the batch slots' windows between its pieces, as between a prompt's chunks
+/// (prompt_decode_windows, after each kBesideWriteGap of writing), and while it waits for the writer thread as often
+/// as the store calls back: a write of gigabytes holds them back a piece at a time instead of for its whole length.
+/// The windows run the other sessions and leave this one's buffers alone; no idle conversation leaves VRAM in them
+/// (pool_idle), whose park would wait for this write.  `failed`: a window failed, which ends the write.
 bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::string& e, bool& failed,
                                   basalt::core::ConversationStore::DiskBlocks* blocks_out) {
     failed = false;
