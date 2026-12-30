@@ -1,0 +1,38 @@
+{
+  "submitter": "thecatontheflat",
+  "date": "2026-12-30",
+  "commit": "09a63c2896",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Hy4.1-flash",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 300,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 25.8,
+      "sm_mhz": 2175,
+      "mem_mhz": 13365
+    }
+  ],
+  "ram_gib": 92,
+  "cpu": "13th Gen Intel Core i7-13700K, 16 cores",
+  "ram_gbps": 67.4,
+  "os": "Linux",
+  "quant": "STQ_P1_W18_N64",
+  "kv": "int8",
+  "prefill_16k_tps": 4091.0,
+  "prefill_64k_tps": 4455.5,
+  "decode_tps": 234.1,
+  "decode_conv_tps": 144.7,
+  "decode_struct_tps": 327.0,
+  "decode_prose_tps": 118.5,
+  "accept_conv_pct": 56.1,
+  "accept_struct_pct": 99.1,
+  "accept_prose_pct": 51.3,
+  "draft_len_conv": 2.2,
+  "draft_len_struct": 7.0,
+  "draft_len_prose": 1.3,
+  "engine_args": "--gpu 0 --max-context 56544 --kv int8"
+}
