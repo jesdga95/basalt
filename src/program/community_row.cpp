@@ -138,10 +138,13 @@ std::string community_row_text(const CommunityRow& r) {
         if (r.tests[k].draft_len > 0) t += std::string(",\n  \"accept_") + kCommunityTestNames[k] + "_pct\": " + num(r.tests[k].accept_pct, 1);
     for (int k = 0; k < 3; ++k)
         if (r.tests[k].draft_len > 0) t += std::string(",\n  \"draft_len_") + kCommunityTestNames[k] + "\": " + num(r.tests[k].draft_len, 1);
-    // where the routed experts live: how many pairs only the file holds, and their GiB when any do
+    // where the routed experts live: how many pairs only the file holds, and their GiB when any do. A spill under
+    // 1 GiB carries three decimals: one decimal would round a small positive spill to 0.0, and the checker requires
+    // a positive figure — the row must state a real spill, never round it into silence
     if (r.ssd_reported) {
         t += ",\n  \"ssd_experts\": " + std::to_string(r.ssd_experts);
-        if (r.ssd_experts_gib > 0) t += ",\n  \"ssd_experts_gib\": " + num(r.ssd_experts_gib, 1);
+        if (r.ssd_experts_gib > 0)
+            t += ",\n  \"ssd_experts_gib\": " + num(r.ssd_experts_gib, r.ssd_experts_gib < 1.0 ? 3 : 1);
     }
     if (!r.engine_args.empty()) t += ",\n  \"engine_args\": " + json_quote(r.engine_args);
     if (!r.notes.empty()) t += ",\n  \"notes\": " + json_quote(r.notes);
