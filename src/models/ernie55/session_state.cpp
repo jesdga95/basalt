@@ -1,6 +1,7 @@
 // src/models/ernie55/session_state.cpp - ERNIE-5.5-Flash session: running state, cached cells, the KV floor and ceiling, position growth and trims, expert counts and memory limits.
 #include "models/ernie55/session_internal.hpp"
 #include "basalt/core/cell_copy.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
 
 namespace basalt::models::ernie55 {
 
@@ -157,6 +158,7 @@ model::Result ErnieSession::save_cells(std::vector<core::ConversationKv>& kv, in
     const size_t hca_r = hca_row_bytes(), dsa_r = dsa_row_bytes(), idx_r = idx_row_bytes();
     const auto down = [](const uint8_t* dev, core::ConversationBuffer& to) {
         return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
+            basalt::core::map_copy_target(p, n);
             return basalt::core::device_copy(p, dev + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
         });
     };

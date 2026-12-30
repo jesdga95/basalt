@@ -90,6 +90,15 @@ int main() {
     check(!pays(512, 0.068, 292, -1) && pays(512, 0.068, 292, 292 * 0.068 / 4096), "fast link: the time of a longer pass is enough to try one");
     check(!routed_pays(0, 5, 5), "the card's own work outlasts the copies: never");
 
+    // a pass's copies have their own time: 10,034 rows on a fast link, 121 copies of 0.096 ms and 1.3 us a row, 26 ms a layer, against a
+    // pass of 21 ms
+    const double split = 121 * 0.096, card = 10034 * 0.0013;
+    check(routed_pays(split, card, pass_layer_ms(267, 0, 0, 0.096)), "timed as a routed read's, the pass looks slower than it is");
+    check(!routed_pays(split, card, pass_layer_ms(267, 317, 0.066, 0.096)), "by its own time it is the quicker one");
+    check(routed_pays(70 * 0.096, 2013 * 0.0014, pass_layer_ms(267, 317, 0.066, 0.096)), "a short read stays a routed one");
+    check(near(pass_layer_ms(267, 317, 0.066, 0.096), 317 * 0.066) && near(pass_layer_ms(400, 317, 0.066, 0.096), 400 * 0.066), "what it borrows is copied in too");
+    check(near(pass_layer_ms(100, 0, 5, 0.1), 10) && near(pass_layer_ms(100, 0, 0, 0.1), 10), "one that was held up, or none yet: the routed reads' time");
+
     // a time that a hold-up made far too long is measured again, also where it leaves the link or the pool next to nothing
     std::vector<int> falling(NE), first(NE);
     for (int e = 0; e < NE; ++e) falling[(size_t) e] = std::max(1, 2500 / (e + 8)), first[(size_t) e] = e;

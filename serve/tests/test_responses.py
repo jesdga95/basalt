@@ -458,6 +458,19 @@ class OverHttp(Server):
                     self.assertEqual(chunks[-1]["choices"], [])          # the usage-only chunk
                 self.assertEqual(u["completion_tokens_details"]["reasoning_tokens"], len("Read it.\n</think>"))
 
+    def test_stream_escapes_lone_surrogates_in_echoed_fields(self):
+        value = "high \ud83d, low \udfff, intact café 🚀, literal \\ud83d"
+        echoed = {"instructions": value, "metadata": {"label": value},
+                  "tools": [{**TOOLS[0], "description": value}]}
+        code, events = self.post({"model": "basalt", "input": "hi", "stream": True, **echoed})
+        self.assertEqual(code, 200)
+        snapshots = [e for e in events if "response" in e]
+        self.assertEqual([e["type"] for e in snapshots],
+                         ["response.created", "response.in_progress", "response.completed"])
+        for event in snapshots:
+            for key, expected in echoed.items():
+                self.assertEqual(event["response"][key], expected)
+
     def test_stream_event_order(self):
         code, events = self.post({"model": "basalt", "input": "hi", "stream": True,
                                   "include": ["reasoning.encrypted_content"]})
@@ -584,6 +597,21 @@ class OverHttp(Server):
         self.assertEqual(r["output"][0]["status"], "incomplete")
         code, events = self.post({"model": "basalt", "input": "hi", "max_output_tokens": 5, "stream": True})
         self.assertEqual(events[-1]["type"], "response.incomplete")
+
+    def test_no_timings_without_engine_times(self):
+        for limit, want in ((100, "completed"), (5, "incomplete")):
+            with self.subTest(max_output_tokens=limit):
+                body = {"model": "basalt", "input": "hi", "max_output_tokens": limit}
+                code, reply = self.post(body)
+                self.assertEqual(code, 200)
+                self.assertEqual(reply["status"], want)
+                self.assertNotIn("timings", reply)
+                code, events = self.post({**body, "stream": True})
+                self.assertEqual(code, 200)
+                self.assertEqual(events[-1]["type"], f"response.{want}")
+                for event in events:
+                    self.assertNotIn("timings", event)
+                    self.assertNotIn("timings", event.get("response", {}))
 
     def test_effort_none_does_not_think(self):
         self.engine.scripts = [self.tok.encode("Hello.<|im_end|>", parse_special=True)]
