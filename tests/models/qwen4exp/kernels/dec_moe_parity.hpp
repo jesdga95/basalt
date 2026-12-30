@@ -127,14 +127,24 @@ inline std::vector<uint8_t> mxfp8_blobs(const K::NativeExpertLayout& L, int nx, 
     return b;
 }
 
-// NX synthetic blobs of the K-quant, Q5_0 / Q8_0 and i-quant formats (Q4_K / Q5_K / Q8_0 / IQ gate/up, Q5_1 / Q5_0 / Q8_0
-// down): random bytes, then finite small fp16 block scales (the first two halves of a Q4_K / Q5_K / Q5_1 block, the
-// first half of the others; IQ3_S / IQ4_XS keep d in the block's first two bytes)
+// NX synthetic blobs of the K-quant, Q5_0 / Q8_0, Q2_0 and i-quant formats (Q4_K / Q5_K / Q8_0 / IQ / Q2_0 gate/up,
+// Q5_1 / Q5_0 / Q8_0 / Q2_K / Q3_K / Q2_0 down): random bytes, then finite small fp16 block scales (the first two halves of
+// a Q4_K / Q5_K / Q5_1 block, the first half of the others; Q2_K {d, dmin} at offset 80, Q3_K and Q6_K d at the block's
+// end; IQ3_S / IQ4_XS keep d in the block's first two bytes)
 inline void kq_fix_scales(uint8_t* p, size_t bytes, int type, std::mt19937& rng) {
-    const size_t bs = type == 12 ? 144 : type == 13 ? 176 : type == 14 ? 210 : type == 7 ? 24 : type == 6 ? 22
-                    : type == 16 ? 66 : type == 22 ? 82 : type == 18 ? 98 : type == 21 ? 110 : type == 23 ? 136 : 34;
+    const size_t bs = type == 10 ? 84 : type == 11 ? 110 : type == 12 ? 144 : type == 13 ? 176 : type == 14 ? 210
+                    : type == 7 ? 24 : type == 6 ? 22 : type == 16 ? 66 : type == 22 ? 82 : type == 18 ? 98
+                    : type == 21 ? 110 : type == 23 ? 136 : type == 42 ? 18 : 34;
     std::uniform_int_distribution<int> ex(2, 5), man(0, 1023);
     for (size_t o = 0; o + bs <= bytes; o += bs) {
+        if (type == 10 || type == 11) {
+            const size_t at = type == 10 ? 80 : 108;
+            for (int j = 0; j < (type == 10 ? 2 : 1); ++j) {
+                const uint16_t h = (uint16_t) ((ex(rng) << 10) | man(rng));
+                std::memcpy(p + o + at + 2 * j, &h, 2);
+            }
+            continue;
+        }
         if (type == 14) {   // Q6_K: the fp16 scale ends the block
             const uint16_t h = (uint16_t) ((ex(rng) << 10) | man(rng));
             std::memcpy(p + o + 208, &h, 2);
