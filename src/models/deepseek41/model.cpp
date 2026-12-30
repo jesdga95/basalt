@@ -196,7 +196,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
                 err = "not enough RAM for --ple-row-cache";
                 return false;
             }
-            if (!engram_->open(engram_path, engram_off, e.rows, 256, cache_rows, err, e.row_bytes, engram_mapped)) return false;
+            if (!engram_->open(engram_path, engram_off, e.rows, 256, cache_rows, err, e.row_bytes, /*backing_fd=*/-1, engram_mapped)) return false;
         }
     } else if (!tiers_.ple_path.empty()) {
         basalt::log::warn("basalt deepseek41", "--ple-path ignored: this pack has no Engram table");

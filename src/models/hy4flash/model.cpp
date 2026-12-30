@@ -334,7 +334,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
                                   reads, err) ||
                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
                 return {model::Status::Error, "hy4flash: " + err};
-        } else if (!engram_->open(engram_path, engram_off, e.rows, 256, 1 << 20, err, e.row_bytes, engram_mapped)) {
+        } else if (!engram_->open(engram_path, engram_off, e.rows, 256, 1 << 20, err, e.row_bytes, /*backing_fd=*/-1, engram_mapped)) {
             return {model::Status::Error, "hy4flash: " + err};
         }
     } else if (!req.ple_path.empty()) {
