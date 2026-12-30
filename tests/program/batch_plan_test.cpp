@@ -352,15 +352,19 @@ void prompt_yield() {
 
     {
         using basalt::program::serve::prompt_burst_whole;
-        struct BurstSlot { bool active, swapped; int64_t produced; };
+        struct BurstSlot { bool active, swapped; int64_t produced, windows = 0; };
         const std::vector<BurstSlot> fresh{{true, false, 0}, {true, false, 0}, {false, false, 900}};
         check(prompt_burst_whole(fresh, 9110, 18220, 16384), "a prompt that arrives with others is read whole before their replies start");
         check(!prompt_burst_whole(fresh, 9110, 18220, 0), "a model that states no burst rows keeps its other rules");
         check(!prompt_burst_whole(fresh, 16384, 0, 16384), "a long prompt is not read whole");
         check(prompt_burst_whole(fresh, 9000, 65536 - 9000, 16384) && !prompt_burst_whole(fresh, 9000, 65536 - 8999, 16384),
               "the first replies wait for a bounded number of rows");
-        const std::vector<BurstSlot> replying{{true, false, 0}, {true, false, 1}};
-        check(!prompt_burst_whole(replying, 9110, 0, 16384), "a reply that has started is never held for a burst");
+        const std::vector<BurstSlot> replying{{true, false, 0}, {true, false, 1, 1}};
+        check(!prompt_burst_whole(replying, 9110, 0, 16384), "a reply past its first window is never held for a burst");
+        const std::vector<BurstSlot> first_drawn{{true, false, 1, 0}, {true, false, 0}};
+        check(prompt_burst_whole(first_drawn, 9110, 9110, 16384), "a first token drawn before the batch does not end the burst");
+        const std::vector<BurstSlot> scoring{{true, false, 40, 0}};
+        check(!prompt_burst_whole(scoring, 9110, 0, 16384), "a scoring slot that has fed rows is not held");
         const std::vector<BurstSlot> parked{{true, true, 40}, {true, false, 0}};
         check(prompt_burst_whole(parked, 9110, 0, 16384), "a swapped-out slot does not count");
         const std::vector<BurstSlot> idle{{false, false, 0}, {true, true, 3}};

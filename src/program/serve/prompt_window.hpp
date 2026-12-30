@@ -54,7 +54,8 @@ inline bool prompt_first_windows_before_read(bool batch_running, int64_t remaini
 constexpr int64_t kPromptBurstMax = 65536;
 
 /// True when a read of `rows` rows goes whole because every running slot was only just admitted: the prompts arrived together,
-/// and reading them beside the first replies ends the last one later. A slot that has sent a token is never held for it.
+/// and reading them beside the first replies ends the last one later. A slot that has run a window is never held for it. Slot 0's
+/// request may draw its first token before it joins the batch: that token alone does not end the burst.
 /// `held`: the rows read since the last window; `burst_rows`: the model's prefill_burst_rows, 0 for never.
 template <class Slots>
 bool prompt_burst_whole(const Slots& slots, int64_t rows, int64_t held, int64_t burst_rows) {
@@ -62,7 +63,7 @@ bool prompt_burst_whole(const Slots& slots, int64_t rows, int64_t held, int64_t 
     bool fresh = false;
     for (const auto& s : slots) {
         if (!s.active || s.swapped) continue;   // a swapped-out slot runs no window the read could hold
-        if (s.produced > 0) return false;
+        if (s.produced > 1 || s.windows > 0) return false;   // a scoring slot counts its rows, not its windows
         fresh = true;
     }
     return fresh;

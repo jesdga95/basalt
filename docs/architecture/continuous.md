@@ -191,10 +191,11 @@ lie multiples of 256 rows from the read's start: Qwen4-35B-A3B's prompt attentio
 together, and a cut inside such a group would change the bits of the rows after it.
 
 Prompts that arrive together are the exception for a model that states `prefill_burst_rows` (0 by default; Qwen3.8-Flash-Next
-and Qwen4-35B-A3B: 16384). While no running slot has sent a token, a shorter read goes whole on the serving thread, so
-the prompts are read one after another and their replies start together: beside the first replies the later prompts read more
-slowly, and the last reply ends later. At most 65536 rows (`kPromptBurstMax`) are read this way before a window runs, and a
-reply that has started is never held for it (`prompt_burst_whole`).
+and Qwen4-35B-A3B: 16384). While no running slot has run a window since its admission, a shorter read goes whole on the
+serving thread, so the prompts are read one after another and their replies start together: beside the first replies the
+later prompts read more slowly, and the last reply ends later. At most 65536 rows (`kPromptBurstMax`) are read this way
+before a window runs, and a reply past its first window is never held for it (`prompt_burst_whole`). A request in slot 0 can
+send its first token from its own prompt read; it then waits with the others for its second.
 
 With no slot running, an admission reads in parts of `prefill_alone_rows`, and can give way to a shorter request between two.
 A first or last part shorter than `prefill_alone_min_rows` (0 by default) is read with its neighbor: Qwen3.8-Flash-Next and

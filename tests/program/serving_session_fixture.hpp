@@ -32,6 +32,7 @@ struct Session final : basalt::model::ModelSession {
     Status copy_status = Status::Ok, restore_status = Status::Ok;
     int refuse_backs = 0;
     int window_rows_ = 0;
+    int64_t between_min_rows_ = 0, burst_rows_ = 0;
     int64_t step_tokens_ = basalt::model::kStepTokens;
     std::atomic<int> beside_calls{0};
     int64_t max_restore_positions = -1;
@@ -59,6 +60,8 @@ struct Session final : basalt::model::ModelSession {
         return pos == 0 || pos >= whole_from || (pos >= state.position && stop - kWindow >= whole_from);
     }
     int prefill_window_rows() const override { return window_rows_; }
+    int64_t prefill_between_min_rows() const override { return between_min_rows_; }
+    int64_t prefill_burst_rows() const override { return burst_rows_; }
     int64_t beside_step_tokens() const override { return step_tokens_; }
     Result prefill_chunk(const basalt::model::PrefillRequest& r) override {
         counts.full_reads += r.pos == 0;

@@ -289,6 +289,35 @@ void serving_session_edges() {
               "mid-chunk drain leaves all shared pacing atomics cleanly reset");
         fixture.finish();
     }
+    {
+        // Short prompts that arrive together are read whole whichever slot the first one takes: slot 0's request draws its
+        // first token before it joins the batch, the other slots' first tokens come from their first window.
+        const auto beside_reads = [](const std::vector<int>& order, int64_t burst_rows, int windows_after_first) {
+            Fixture fixture(false, 0, 6);
+            for (auto* s : fixture.sessions) {
+                s->window_rows_ = 8192;
+                s->between_min_rows_ = 1024;
+                s->burst_rows_ = burst_rows;
+            }
+            for (size_t i = 0; i < order.size(); ++i) {
+                const std::vector<int32_t> ids(9110, 20 + (int32_t) i);
+                check(fixture.admit(order[i], fixture.hold(ids), false, 64) == 0, "each prompt of the burst is read from its start");
+                for (int w = 0; i == 0 && w < windows_after_first; ++w)
+                    check(fixture.runtime->next_batch_window(), "the first reply goes on before the others arrive");
+            }
+            int calls = 0;
+            for (auto* s : fixture.sessions) calls += s->beside_calls.load();
+            for (int round = 0; fixture.runtime->batch_running() && round < 100; ++round)
+                check(fixture.runtime->next_batch_window(), "the replies of the burst go on");
+            check(!fixture.runtime->batch_running(), "every reply of the burst ends");
+            return calls;
+        };
+        for (const std::vector<int>& order : {std::vector<int>{0, 1, 2, 3, 4, 5}, {1, 2, 0, 3, 4, 5}, {1, 2, 3, 4, 5, 0}}) {
+            check(beside_reads(order, 16384, 0) == 0, "a burst is read whole whichever slot comes first");
+            check(beside_reads(order, 0, 0) > 0, "without burst rows the later prompts are read beside the first replies");
+            check(beside_reads(order, 16384, 1) > 0, "a reply past its first window is not held for later prompts");
+        }
+    }
     for (const int slot : {0, 1}) {
         // A read that gave way with rows left short of its stop: its own request goes on from it, also past a cut another
         // held prompt adds before that stop; once that request has gone, a prompt that ends sooner is read from the start.
