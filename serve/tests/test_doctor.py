@@ -6,6 +6,8 @@ import io
 import json
 import os
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -502,6 +504,22 @@ class TlsSettings(unittest.TestCase):
                                              "--port", str(free_port())])
         self.assertEqual([c for c in checks if c[0] == "tls"],
                          [("tls", False, "TLS needs Python's ssl module (No module named 'ssl')")])
+
+    def test_doctor_json_in_a_fresh_process_without_ssl_is_a_failed_tls_check(self):
+        if doctor.environment_problems():
+            self.skipTest("the interpreter's packages do not match uv.lock: the doctor run would fail the python "
+                          "check before the settings checks")
+        with tempfile.TemporaryDirectory() as temp:
+            (Path(temp) / "ssl.py").write_text("raise ImportError(\"No module named 'ssl'\")\n")
+            env = dict(os.environ, PYTHONPATH=temp + os.pathsep + os.environ.get("PYTHONPATH", ""))
+            proc = subprocess.run([sys.executable, "-m", "serve.doctor", "--json", "--machine", "{}"],
+                                  cwd=ROOT, env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, doctor.PROBLEMS, proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        doc = json.loads(proc.stdout)
+        self.assertEqual([c for c in doc["checks"] if c["id"] == "tls"],
+                         [{"id": "tls", "status": "fail",
+                           "message": "TLS needs Python's ssl module (No module named 'ssl')"}])
 
 
 class ServesBasaltOverTls(unittest.TestCase):

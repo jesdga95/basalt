@@ -148,14 +148,21 @@ def environment_problems() -> list[str]:
 Check = tuple[str, bool, str]               # (id, ok, text)
 
 
-def settings_checks(argv: list[str]) -> list[Check]:
-    """The model files and listeners, read the way the server reads them, one check per line."""
-    # Importing serve.config pulls in serve.engine.image_source, which needs ssl; check it first so a Python without
-    # ssl gets a structured failure instead of a traceback.
+def ssl_problem() -> str | None:
+    """Why Python's ssl module cannot be imported, None when it can: serve.config pulls in serve.engine.image_source,
+    which needs ssl, so a Python without it gets a structured failure instead of a traceback."""
     try:
         import ssl  # noqa: F401
     except ImportError as e:
-        return [("tls", False, f"TLS needs Python's ssl module ({e})")]
+        return str(e)
+    return None
+
+
+def settings_checks(argv: list[str]) -> list[Check]:
+    """The model files and listeners, read the way the server reads them, one check per line."""
+    problem = ssl_problem()
+    if problem is not None:
+        return [("tls", False, f"TLS needs Python's ssl module ({problem})")]
     from serve.config import build_parser, model_settings
     from serve.server import check_listener, check_web_listener
     from serve.start_checks import model_file_problems
@@ -253,7 +260,12 @@ def python_checks(argv: list[str], models_dir: str | None) -> tuple[list[dict], 
                 add(id_, ok, text)
         except SystemExit:                          # argparse has printed what is wrong with the arguments
             add("arguments", False, "the server arguments are not valid (the line above says why): `bin/basalt serve --help` lists them")
-        folders = [Path(models_dir)] if models_dir else model_dirs(argv)
+        if models_dir:
+            folders = [Path(models_dir)]
+        elif ssl_problem() is None:               # the inferred folders read serve.config, whose import needs ssl
+            folders = model_dirs(argv)
+        else:
+            folders = []
         if folders:
             disk, (id_, ok, text) = disk_report(folders[0])
             add(id_, ok, text, warn=ok and disk["free_bytes"] < DISK_WARN_BYTES)
