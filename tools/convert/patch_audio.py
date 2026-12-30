@@ -1,4 +1,7 @@
-"""Physically add an audio tower and CTC head to a Flash Next checkpoint or packed model.
+"""Add an audio tower and CTC head to a Qwen4-Exp, Mistral 5 or Muse Glimmer pack.
+
+Checkpoint directories and combined GGUFs are for Qwen4-Exp (Flash Next and Qwen4-35B-A3B).
+For a pack in parts, supply part 1; the output is a single new file.
 
   patch_audio.py --tower ASR_DIR --head CTC_DIR --checkpoint FLASH_DIR --out PATCHED_DIR
   patch_audio.py --checkpoint PATCHED_DIR --out audio.gguf
@@ -105,12 +108,12 @@ def patch_model(src: Path, dst: Path, projector: Projector):
     if "gguf" not in model.sections or "meta" not in model.sections:
         raise ValueError(f"{src}: expected a Basalt language model")
     meta = json.loads(model.read("meta"))
-    if meta.get("gguf_kv", {}).get("general.architecture", meta.get("arch")) != "qwen4exp":
-        raise ValueError(f"{src}: expected a Qwen Flash Next pack")
-    writer = ModelWriter(str(dst))
+    if not A.host_arch(meta):
+        raise ValueError(f"{src}: expected a Qwen4-Exp, Mistral 5 or Muse Glimmer pack")
+    writer = ModelWriter(str(dst), exclusive=True)
     try:
         for name in model.names():
-            if name.startswith("audio/"):
+            if name == A.SECTION:
                 continue
             writer.add_file(name, *model.at(name))
             if writer.entries[-1][3] != model.sections[name][2]:
@@ -125,7 +128,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tower", type=Path, help="Qwen/Qwen3-ASR-1.7B or zai-org/GLM-ASR-Nano-2512 directory")
     ap.add_argument("--head", type=Path, help="matching JazerJu/qwen3-asr-ctc or JazerJu/glm-asr-ctc directory")
-    ap.add_argument("--checkpoint", type=Path, help="Flash Next checkpoint, patched directory, GGUF or .basalt")
+    ap.add_argument("--checkpoint", type=Path, help="host .basalt, Qwen4-Exp checkpoint or GGUF, or patched directory")
     ap.add_argument("--audio", type=Path, help="audio projector GGUF or patched directory; alternative to --tower and --head")
     ap.add_argument("--out", type=Path, required=True, help="new checkpoint directory, audio .gguf or .basalt")
     ap.add_argument("--copy", action="store_true", help="copy language shards instead of hard-linking them")

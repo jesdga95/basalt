@@ -25,6 +25,16 @@ UNKNOWN = BLANK + 1
 HEADER_LIMIT = 4 << 20
 
 
+def host_arch(meta: dict) -> str | None:
+    """Both architecture fields must agree when present; older packs may only carry one."""
+    if not isinstance(meta, dict) or not isinstance(meta.get("gguf_kv", {}), dict):
+        return None
+    arch = meta.get("gguf_kv", {}).get("general.architecture", meta.get("arch"))
+    if arch in ("qwen4exp", "mistral5", "museglimmer") and meta.get("arch", arch) == arch:
+        return arch
+    return None
+
+
 def special_ids(schema: str) -> dict[str, int]:
     if schema == SCHEMA:
         return {"blank_id": BLANK, "unk_id": UNKNOWN}

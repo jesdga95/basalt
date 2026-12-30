@@ -73,7 +73,7 @@ model::Result Session::read_image_group(const model::PrefillImageSpan* images, i
     } stop_scope{stop_};
     stop_ = callbacks.stop ? &callbacks.stop : nullptr;
     int rows = plan.rows_total;
-    if (!prefill_step(nullptr, nullptr, rows, images[0].pos, windows, err, callbacks, 0, images, plan.images, text))
+    if (!prefill_step(nullptr, nullptr, rows, images[0].pos, windows, err, callbacks, 0, {}, images, plan.images, text))
         return {model::Status::Error, "mistral5: " + err};
     if (rows != plan.rows_total) {
         if (callbacks.stop && callbacks.stop()) return {};

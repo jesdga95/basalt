@@ -436,6 +436,7 @@ def build(a, Job, fingerprint, die) -> None:
                 tens[name_] = {"type": type_name, "type_id": TYPE_ID[type_name], "shape": [int(x) for x in ne],
                                "bytes": Plan.type_bytes(type_name, ne), "offset": off, "how": how}
             meta = meta_json(a, ck, kv, tens, name, fingerprint, dck, g.mx8, plan.vck)
+            job.audio(a)
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True

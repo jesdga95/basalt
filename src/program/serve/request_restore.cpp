@@ -23,6 +23,10 @@ HeldMeet Request::meets(std::span<const int32_t> held, const std::vector<ImgKey>
                                  [this](int32_t id) { return runtime_.token_bytes(id); }, &shared);
     if (!leads_pictures(held_imgs, imgs)) return {};
     if (held_imgs.size() < imgs.size() && m.resume > imgs[held_imgs.size()].start) return {};
+    // A mixture keys a particular token at an absolute position. Equal bytes in other pieces cannot replace it.
+    if (m.respelled() && std::any_of(imgs.begin(), imgs.end(), [&](const ImgKey& key) {
+            return !is_media_pad(ids32[(size_t) key.start], runtime_.o.image_pad_id, runtime_.o.video_pad_id);
+        })) return {};
     if ((geni || !imgs.empty()) && !respell_keeps_pads(ids32.data(), held.data(), m, !held_imgs.empty(),
                                                        runtime_.o.image_pad_id, runtime_.o.video_pad_id))
         return {};

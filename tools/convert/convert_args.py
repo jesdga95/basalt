@@ -15,6 +15,11 @@ def checkpoint_model_type(d: Path) -> str | None:
     return json.loads(cfg.read_text(encoding="utf-8")).get("model_type")
 
 
+def is_mistral5_checkpoint(d: Path) -> bool:
+    """The consolidated Mistral release uses params and Tekken instead of an HF config."""
+    return (d / "params.json").is_file() and (d / "tekken.json").is_file()
+
+
 def parse_args(description):
     ap = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sections-from", metavar="PACK.basalt",

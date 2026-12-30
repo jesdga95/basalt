@@ -512,11 +512,12 @@ bool Session::batch_forward_stage1(const model::BatchView& v, std::string& err) 
 // taps of the rows are taken, a later card's on the main card; `next_taps`: those of the `next` rows started here.
 // `kv_only`: PromptPath::forward's, for the card of the model's last layer; no card takes that layer's rows back.
 void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0, bool taps, bool kv_only, bool staged,
-                           int next, bool next_taps) {
+                           int next, bool next_taps, core::TokenMixtures mixtures) {
     SplitShared& sp = *sh_->split;
     const int E = g_.n_embd;
     if (!staged) {
-        if (tokens) sh_->prompt.chunk(tokens, n, pos0, caches_, stream_, false, m_.cut().end(0), -1, taps);
+        if (tokens) sh_->prompt.chunk(tokens, n, pos0, caches_, stream_, false, m_.cut().end(0), -1, taps, false, {},
+                                      core::mixtures_in(mixtures, pos0, pos0 + n));
         else sh_->prompt.picture(pic, n, pos0, caches_, stream_, m_.cut().end(0));
     }
     const PromptPath* prev = &sh_->prompt;
@@ -557,7 +558,8 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
     }
     if (next) {
         if (taps && m_.has_drafter()) sh_->prompt.rotate_taps();
-        sh_->prompt.chunk(tokens + n, next, pos0 + n, caches_, stream_, false, m_.cut().end(0), -1, next_taps);
+        sh_->prompt.chunk(tokens + n, next, pos0 + n, caches_, stream_, false, m_.cut().end(0), -1, next_taps, false, {},
+                          core::mixtures_in(mixtures, pos0 + n, pos0 + n + next));
     }
     split_check(cudaStreamWaitEvent(stream_, last.done, 0), "cudaStreamWaitEvent");
     if (next && taps && m_.has_drafter()) sh_->prompt.finish_taps(last.sh->prompt, last.dev, n, stream_);

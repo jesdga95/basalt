@@ -173,7 +173,7 @@ public:
     bool end(std::string& err);
     /// A pass of up to `rows` rows at pos0 (`rows` comes back as those taken); `windows` set when there is no room for the
     /// path's buffers and the rows should be read in decode windows.
-    bool run_pass(Session& sess, const int32_t* tokens, int& rows, int64_t pos0, const std::function<bool()>& stop,
+    bool run_pass(Session& sess, const int32_t* tokens, int& rows, int64_t pos0, const model::PrefillRequest& request,
                   bool& windows, std::string& err);
 
 private:
@@ -294,6 +294,7 @@ public:
 
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    bool prefill_token_mixtures() const override { return true; }
     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
     int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
@@ -364,7 +365,8 @@ private:
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
     /// `vhead`: the head in its two stages, exact only on the rows a greedy pick or a list of at most kSamplerNarrowMax reads
     /// (1), or those and every row within kVheadDepth of the best (2: min_p with no top_k).
-    bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead = 0);
+    bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err,
+                 int vhead = 0, core::TokenMixtures mixtures = {});
     /// The last window's logits exact on every row: the whole head again over the rows' states after a two-stage one.
     bool ensure_exact_logits(std::string& err);
     bool batch_logits_stale() const { return batch_logits_ != nullptr && batch_logits_gen_ != m_.batch_round_gen(); }
@@ -398,11 +400,12 @@ private:
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
+    void embed_prompt(Work& w, const int32_t* ids, int rows, int64_t pos, core::TokenMixtures mixtures, cudaStream_t st) const;
     model::Result read_image_group(const model::PrefillImageSpan* images, int n_images,
                                    const model::PrefillCallbacks& callbacks, const model::PrefillTextSpan* text);
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
-                      const model::PrefillCallbacks& callbacks, int base,
+                      const model::PrefillCallbacks& callbacks, int base, core::TokenMixtures mixtures = {},
                       const model::PrefillImageSpan* images = nullptr, int n_images = 0,
                       const model::PrefillTextSpan* text = nullptr);
     bool prompt_end(std::string& err, bool defer_peer = false);
@@ -450,7 +453,8 @@ private:
     bool mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h, std::string& err,
                          int mtp_slot = -1);
     bool forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
-                     bool exact_logits = false, bool div = false, const float* embeds = nullptr);
+                     bool exact_logits = false, bool div = false, const float* embeds = nullptr,
+                     core::TokenMixtures mixtures = {});
     void body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1,
                   bool use_vhead = false);
     void gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool window, bool xq);

@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # serve.engine.acoustic
 import audio_pack as A  # noqa: E402
+from convert_args import checkpoint_model_type, is_mistral5_checkpoint  # noqa: E402
 from qwen4moe_spec import TEXT_TYPES as MODEL_TYPES  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_sections import ConvertError, read_safetensors_header  # noqa: E402
@@ -136,7 +137,7 @@ class Projector:
         compact = json.loads((head / "vocab_compact.json").read_bytes())
         if compact["blank_id"] != A.BLANK or compact["unk_id"] != A.UNKNOWN:
             raise ValueError("wrong CTC blank or unknown token id")
-        # Store byte-BPE spellings, not numeric donor IDs: Flash Next uses a different vocabulary.
+        # Store byte-BPE spellings: the host and donor have different vocabularies.
         vocab = json.loads((tower / "vocab.json").read_bytes())
         ids = {i: s for s, i in vocab.items()}
         kept = compact["compact_to_qwen"]
@@ -213,7 +214,7 @@ class Projector:
 def check_checkpoint(path: Path):
     cfg = json.loads((path / "config.json").read_bytes())
     if cfg.get("text_config", cfg).get("model_type", cfg.get("model_type")) not in MODEL_TYPES:
-        raise ValueError(f"{path}: expected a Qwen Flash Next language checkpoint")
+        raise ValueError(f"{path}: expected a Qwen4-Exp language checkpoint")
 
 
 def resolve(a):
@@ -232,10 +233,15 @@ def prepare_audio(ap, a) -> None:
     if not a.out or a.requant_dense_q6k or bool(a.gguf) == bool(a.checkpoint):
         ap.error("--audio needs --out and a language model (--gguf or --checkpoint)")
     if any(getattr(a, key, None) for key in ("splice", "verify", "into", "exl3", "nvfp4")):
-        ap.error("--audio needs a Qwen Flash Next --gguf or --checkpoint conversion")
+        ap.error("--audio needs a --gguf or --checkpoint conversion")
     try:
         if a.checkpoint:
-            check_checkpoint(Path(a.checkpoint))
+            src = Path(a.checkpoint)
+            if checkpoint_model_type(src) == "muse_glimmer" or is_mistral5_checkpoint(src):
+                if a.sections_from:
+                    ap.error("Mistral 5 and Muse Glimmer take --audio without --sections-from")
+            else:
+                check_checkpoint(src)
         if path.is_dir():
             Projector.from_checkpoint(path)
             path = path / SHARD

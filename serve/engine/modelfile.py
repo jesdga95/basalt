@@ -123,6 +123,11 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
            "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log"),
            "tokenizer": tokenizer_files(mf)}
     if "audio/mmproj" in mf.sections:
+        from tools.audio_pack import host_arch
+        arch = host_arch(meta)
+        if not arch:
+            raise ValueError(f"{path}: incompatible architecture for embedded speech")
+        cfg["arch"] = arch
         cfg["audio"] = path
     if vision and (dialect := dialect_for(cfg["arch"])).in_engine_vision:
         if vision != "dynamic":

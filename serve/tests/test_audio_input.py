@@ -171,6 +171,29 @@ class AudioInput(unittest.TestCase):
         self.assertIsNone(self.engine.last_embeddings)
         self.audio.transcribe.assert_not_called()
 
+    def test_speech_row_positions_follow_each_host_template(self):
+        import struct
+        from pathlib import Path
+        from serve.engine.audio import SpeechRow
+        from serve.models import dialect_for
+
+        muse = (ROOT / "serve/tests/fixtures/museglimmer_chat_template.jinja").read_text(encoding="utf-8")
+        for arch, protocol, source in (("qwen4exp", "qwen4", ""), ("mistral5", None, ""), ("museglimmer", None, muse)):
+            with self.subTest(arch=arch):
+                dialect = dialect_for(arch, protocol=protocol)
+                tok = ByteTokenizer()
+                svc = Service(MockEngine(tok, "ok"), tok, dialect.template(source), dialect=dialect)
+                svc.request_ctx.audio = {"BasaltClip": (SpeechRow(97, ((97, .75), (98, .25))),)}
+                ids, _, _ = svc.prepare([{"role": "user", "content": "left:BasaltClip:right"}], None, {})
+                path = Path(svc.embeddings.path)
+                try:
+                    magic, pos, token = struct.unpack_from("<4sii", path.read_bytes())
+                    self.assertEqual((magic, ids[pos], token), (b"SVE2", 97, 97))
+                    self.assertEqual(tok.decode(ids[pos-5:pos+7]), "left:a:right")
+                finally:
+                    svc.drop_embeddings()
+                self.assertFalse(path.exists())
+
     def test_mixed_media_positions(self):
         image = {"type": "image_url", "image_url": "data:image/png;base64,AAAA"}
         mp3 = {"type": "input_audio", "input_audio": {"format": "mp3", "data": "SUQz"}}

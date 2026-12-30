@@ -1,5 +1,5 @@
 #include "run.hpp"
-#include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/token_mixture.hpp"
 #include "basalt/adapter/bank.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -137,9 +137,7 @@ bool Prefill::Run::Chunk::inputs() {
             adapt_embedding(m.tok_dev, x, 1);
             return true;
         };
-        if (!core::mix_token_rows(rows, p0, N, m.emb, m.R, gather_term,
-                [&](float* x, float w) { basalt::kernels::scale_inplace(x, N, w, m.cs); },
-                [&](float* x, const float* y) { basalt::kernels::add_inplace(x, y, N, m.cs); })) return false;
+        if (!basalt::kernels::mix_token_rows(rows, p0, N, m.emb, m.R, m.cs, gather_term)) return false;
     }
     if (first_stage) gr_broadcast(m.emb, m.Rb, T, m.cs);
     else if (owner.hand_in_ == nullptr || !owner.hand_in_bf16_)

@@ -1,4 +1,4 @@
-"""Losslessly join a Flash Next GGUF with an audio projector and separate them at Basalt conversion."""
+"""Losslessly join a Qwen4-Exp GGUF with an audio projector and separate them at Basalt conversion."""
 from __future__ import annotations
 
 import struct
@@ -11,7 +11,7 @@ from pack_audio import PREFIX, Projector, Tensor
 
 def _validate(g: GGUFFile):
     if g.metadata.get("general.architecture") != "qwen4exp":
-        raise ValueError(f"{g.path}: expected a Flash Next (qwen4exp) GGUF")
+        raise ValueError(f"{g.path}: expected a Qwen4-Exp (qwen4exp) GGUF")
     if g.metadata.get("split.count", 1) != 1 or g.metadata.get("split.no", 0) != 0:
         raise ValueError(f"{g.path}: provide one complete GGUF, not a shard")
     if g.metadata.get("split.tensors.count", len(g.tensors)) != len(g.tensors):
@@ -76,7 +76,7 @@ def merge_audio(host: Path, audio: Projector, out: Path) -> None:
 def split_audio(files: list[GGUFFile]) -> Projector:
     """Detach only the audio namespace before any language tensor selection or repacking."""
     if len(files) != 1:
-        raise ValueError("embedded audio requires one complete Flash Next GGUF")
+        raise ValueError("embedded audio requires one complete Qwen4-Exp GGUF")
     g = files[0]
     _validate(g)
     keys = {k for k in g.metadata if k.startswith(PREFIX)}

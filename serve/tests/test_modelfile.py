@@ -52,10 +52,19 @@ class Tmp(unittest.TestCase):
 
 class Derivation(Tmp):
     def test_embedded_audio_is_independent_of_vision(self):
-        path = self.build(vision=True, audio=True)
-        cfg = modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))
-        self.assertEqual(cfg["audio"], path)
-        self.assertNotIn("vision", cfg)
+        for arch in ("qwen4exp", "mistral5", "museglimmer"):
+            with self.subTest(arch=arch):
+                path = self.build(vision=True, audio=True, meta={"gguf_kv": {"general.architecture": arch}})
+                cfg = modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))
+                self.assertEqual(cfg["arch"], arch)
+                self.assertEqual(cfg["audio"], path)
+                self.assertNotIn("vision", cfg)
+
+    def test_incompatible_audio_is_not_advertised(self):
+        for meta in ({"arch": "other"}, {"arch": "mistral5", "gguf_kv": {"general.architecture": "qwen4exp"}}):
+            with self.subTest(meta=meta), self.assertRaisesRegex(ValueError, "incompatible architecture"):
+                path = self.build(audio=True, meta=meta)
+                modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))
 
     def test_a_qwen4_tokenizer_without_the_protocol_key_is_qwen4s_chat(self):
         """A Qwen4 pack converted before the protocol key existed renders with Qwen4's encoder, not the bundled Qwen3.5

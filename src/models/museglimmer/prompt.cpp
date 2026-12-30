@@ -12,6 +12,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/token_mixture.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
@@ -350,18 +351,37 @@ void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vect
 }
 
 void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
-                       int l1, int adapter, bool taps, bool kv_only, std::span<const PictureRows> pics) {
+                       int l1, int adapter, bool taps, bool kv_only, std::span<const PictureRows> pics, core::TokenMixtures mixtures) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const int32_t* pos = stage(tokens, rows, pos0, st);
-    if (const int at = embed_place(g); adapter >= 0 && m.adapters()->host(at, adapter) != nullptr) {   // the step comes before the rows' norm
+    const int at = embed_place(g);
+    const bool adapted = adapter >= 0 && m.adapters()->host(at, adapter) != nullptr;
+    const auto gather = [&](const int32_t* ids, int n, float* dst) {
+        embed_tokens(m, ids, n, dst, st, false);
+        if (!adapted) return;
         const adapter::Bank& bank = *m.adapters();
-        embed_tokens(m, io_, rows, tmp_, st, false);
-        bk::adapter::embed_chunk(io_, g.n_vocab, {bank.slots(at, m.device()) + (size_t) adapter * bank.stride(), tmp_, g.n_embd, g.n_embd}, rows, st);
-        bk::rms_norm_rows(tmp_, m.ones(), x_, rows, g.n_embd, g.rms_eps, st);
-    } else {
-        embed_tokens(m, io_, rows, x_, st);
+        bk::adapter::embed_chunk(ids, g.n_vocab, {bank.slots(at, m.device()) + (size_t) adapter * bank.stride(), dst, g.n_embd, g.n_embd}, n, st);
+    };
+    if (adapted) gather(io_, rows, tmp_);
+    else embed_tokens(m, io_, rows, x_, st);
+    if (!mixtures.empty()) {
+        // Blend the table rows with their adapter steps before the embedding norm. Ordinary tokens keep the fused norm.
+        const int E = g.n_embd;
+        if (!adapted) for (const auto& row : mixtures) {
+            const int64_t i = row.pos - pos0;
+            gather(io_ + i, 1, x_ + i * E);
+        }
+        bk::mix_token_rows(mixtures, pos0, E, adapted ? tmp_ : x_, mlp_, st, [&](const int32_t& id, float* dst) {
+            // All primary ids have been gathered. The position plane starts after the token plane.
+            check_stage(cudaMemcpyAsync(io_, &id, sizeof id, cudaMemcpyHostToDevice, st), st, "mixture token copy");
+            gather(io_, 1, dst);
+            return true;
+        });
+        if (!adapted) for (const auto& row : mixtures)
+            bk::rms_norm_weighted(x_ + (row.pos - pos0) * E, nullptr, 1, E, g.rms_eps, st);
     }
+    if (adapted) bk::rms_norm_rows(tmp_, m.ones(), x_, rows, g.n_embd, g.rms_eps, st);
     for (const PictureRows& p : pics)
         check_stage(cudaMemcpyAsync(x_ + (size_t) p.at * g.n_embd, p.rows, (size_t) p.n * g.n_embd * 4,
                                    cudaMemcpyHostToDevice, st),

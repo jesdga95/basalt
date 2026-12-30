@@ -507,7 +507,8 @@ Flow SessionRequest::read_to(int64_t to) {
                     const int gap = image_gap_tokens(group_end, b.at, b.n_rows, to);
                     const basalt::model::PrefillImageSpan following{b.at, b.rows ? b.rows->data() : nullptr, b.n_rows, b.grid};
                     const bool stop_before_next = b.at == to;
-                    if (gap && b.rows && group[0].same_shape(following)) {
+                    if (gap && b.rows && group[0].same_shape(following) &&
+                        core::mixtures_in(mixtures_, group_end, b.at).empty()) {
                         text = basalt::model::PrefillTextSpan{group_end, ids32.data() + group_end, gap, stop_before_next};
                         group[1] = following;
                         group_end = stop_before_next ? b.at : b.at + b.n_rows;

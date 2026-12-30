@@ -200,6 +200,7 @@ protected:
 public:
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    bool prefill_token_mixtures() const override { return true; }
     // [vision] a picture's rows: the encoder's region borrows the prompt path's buffers (and the room planned beside the
     // caches) while a request's pictures are read; images_done gives it back
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
@@ -354,7 +355,7 @@ private:
     int64_t mirrored_ = 0;   ///< [0, mirrored_) agrees with the ordinary cache
     void split_head_body(int rows, int head, float* logits);
     void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool taps, bool kv_only,
-                      bool staged = false, int next = 0, bool next_taps = false);
+                      bool staged = false, int next = 0, bool next_taps = false, core::TokenMixtures mixtures = {});
     bool split_sync() const;
     void drain_split_prompt_error(const char* reason) const;
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main

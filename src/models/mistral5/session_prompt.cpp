@@ -6,6 +6,8 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/token_mixture.hpp"
 #include "models/mistral5/decode_copies_state.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/pass_plan.hpp"
@@ -32,11 +34,27 @@ void CUDART_CB report_live(void* arg) {
 }
 }
 
+// Mix the BF16 rows once before replicating them to all streams. Leave the staged ids intact for MTP.
+void Session::embed_prompt(Work& w, const int32_t* ids, int rows, int64_t pos, core::TokenMixtures mixtures, cudaStream_t st) const {
+    const int E = g_.n_embd;
+    const auto terms = core::mixtures_in(mixtures, pos, pos + rows);
+    if (terms.empty()) {
+        embed_streams(m_.embedding(), ids, rows, E, w.streams, st);
+        return;
+    }
+    embed_rows(m_.embedding(), ids, rows, E, w.hn, st);
+    kernels::mix_token_rows(terms, pos, E, w.hn, w.xa, st, [&](int32_t id, float* x) {
+        kernels::to_f32(m_.embedding() + (size_t) id * E, x, E, st);
+        return true;
+    });
+    replicate_streams(w.hn, rows, E, w.streams, st);
+}
+
 // Up to `rows` rows at pos0 through the prompt path (tokens, or picture rows `embeds` on the host), as many as a pass of
 // its buffers holds, `rows` set to those: the DeltaProduct states kept as they go, the MTP block's caches of the rows whose
 // next token is known, the conversation at pos0 + rows.
 bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
-                           const model::PrefillCallbacks& callbacks, int base,
+                           const model::PrefillCallbacks& callbacks, int base, core::TokenMixtures mixtures,
                            const model::PrefillImageSpan* images, int n_images, const model::PrefillTextSpan* text) {
     const int E = g_.n_embd;
     const bool grouped = images && n_images > 0;
@@ -50,7 +68,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             err = "cannot copy the picture's rows";
             return false;
         }
-        return forward(tokens, rows, pos0, 0, embeds ? w_.hn : nullptr, err);
+        return forward(tokens, rows, pos0, 0, embeds ? w_.hn : nullptr, err, 0, core::mixtures_in(mixtures, pos0, pos0 + rows));
     }
     // a pass of S chunks of R rows, run block by block so that each layer's staged experts serve every chunk of it; a
     // chunk's rows, states and caches go as they would one chunk after the other
@@ -85,7 +103,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                     throw std::runtime_error("cannot copy the picture's rows");
                 replicate_streams(w.hn, n_of(s), E, w.streams, stream_);
             } else {
-                embed_streams(m_.embedding(), w.io, n_of(s), E, w.streams, stream_);
+                embed_prompt(w, w.io, n_of(s), at(s), mixtures, stream_);
             }
         }
         prompt_->start(stream_);
@@ -287,7 +305,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
         int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk + (passes_left == 1 ? ride : 0));
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
-        if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err, r, t0)) return {model::Status::Error, "mistral5: " + err};
+        if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err, r, t0, r.mixtures))
+            return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;

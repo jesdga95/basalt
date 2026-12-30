@@ -45,7 +45,7 @@ python3 tools/resplit.py PACK.basalt --in-place --max-part-gb 480       # cut on
 
 ## Build a pack from a GGUF
 
-For Flash Next [speech input](audio.md), add `--audio AUDIO.gguf` alongside the vision projector.
+For Qwen4-Exp [speech input](audio.md), add `--audio AUDIO.gguf` alongside the vision projector.
 The resulting file includes `audio/mmproj`; the server detects it automatically.
 
 ```sh

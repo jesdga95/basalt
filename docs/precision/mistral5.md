@@ -7,6 +7,9 @@ the release's own bits. The method is the [quality suite](quality-suite.md); the
 
 ## Where each stage rounds
 
+For uncertain [speech](../audio.md) positions, prefill blends the BF16 token embeddings in F32
+before copying the resulting row to each stream. The MTP history keeps the winning token ID.
+
 | Part | Format |
 | --- | --- |
 | Routed experts, and the MTP block's | MXFP4 (E2M1 codes, a power-of-two UE8M0 scale per 32 values), the release's nibbles and scales repacked bit for bit (ggml type 39); no gate matrix, an up and a down |

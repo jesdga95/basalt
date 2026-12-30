@@ -15,6 +15,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve
 import audio_pack as A  # noqa: E402
 import patch_audio  # noqa: E402
 import convert  # noqa: E402
+from test_checkpoint import needs_regex  # noqa: E402
 from test_convert import TinyConversion  # noqa: E402
 from model_file import ModelFile, ModelWriter  # noqa: E402
 from pack_audio import PREFIX, SHARD, Projector, add_audio, prepare_audio  # noqa: E402
@@ -197,7 +198,11 @@ class AudioPackTest(unittest.TestCase):
         w.add_bytes("meta", b'{"format":"basalt","gguf_kv":{"general.architecture":"qwen4exp"}}')
         w.add_bytes("gguf", b"GSQ")
         w.add_bytes("vision/mmproj", b"vision")
+        w.add_bytes("audio/other", b"keep")
         w.close()
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as err:
+            patch_audio.main(["--checkpoint", str(src), "--audio", str(gguf), "--out", str(src)])
+        self.assertIn("output already exists", err.getvalue())
         self.assertFalse(A.has_audio(src))
         patch_audio.main(["--checkpoint", str(src), "--audio", str(gguf), "--out", str(pack)])
         m = ModelFile(str(pack))
@@ -220,6 +225,71 @@ class AudioPackTest(unittest.TestCase):
             f.write(b"!")
         with self.assertRaisesRegex(ValueError, "SHA-256"):
             A.load_audio(pack)
+
+    @needs_regex
+    def test_checkpoint_then_replace_audio_from_part_one(self):
+        import qwen4moe_fixture as qwen
+        import verify_mistral5
+        import verify_museglimmer
+        from test_checkpoint_mistral5 import make_release
+        from test_checkpoint_museglimmer import Release
+
+        audio = write_model(self.d / "one")
+        replacement = write_model(self.d / "two", start=100)
+        for arch in ("qwen4exp", "mistral5", "museglimmer"):
+            with self.subTest(arch=arch):
+                src = self.d / arch
+                src.mkdir()
+                if arch == "qwen4exp":
+                    spec, _ = qwen.build(src)
+                    qwen.tokenizer_files(src, spec.vocab)
+                elif arch == "mistral5":
+                    make_release(src, np.random.default_rng(5))
+                else:
+                    Release(src)
+                args = ["convert.py", "--checkpoint", str(src), "--audio", str(audio), "--workers", "1",
+                        "--max-part-gb", "0.012", "--out", str(self.d / f"{arch}.basalt")]
+                with patch.object(sys, "argv", args), patch.object(convert, "_PART_CUT", None), \
+                        patch.object(ModelWriter, "section_limit", None):
+                    convert.main()
+                    parts = convert.cut_into_parts()
+                self.assertGreater(len(parts), 1)
+                original = ModelFile(parts[0])
+                self.assertEqual(original.read(A.SECTION), audio.read_bytes())
+                self.assertEqual(json.loads(original.read("meta"))["gguf_kv"]["general.architecture"], arch)
+                out = str(self.d / f"{arch}-replaced.basalt")
+                patch_audio.main(["--checkpoint", parts[0], "--audio", str(replacement), "--out", out])
+                patched = ModelFile(out)
+                self.assertEqual(patched.read(A.SECTION), replacement.read_bytes())
+                self.assertEqual(original.read(A.SECTION), audio.read_bytes())
+                self.assertCountEqual(patched.names(), original.names())
+                for name in patched.names():
+                    self.assertTrue(patched.verify(name), name)
+                    if name != A.SECTION:
+                        self.assertEqual(patched.sections[name][2], original.sections[name][2], name)
+                if arch == "mistral5":
+                    self.assertTrue(verify_mistral5.verify(out, str(src), workers=1))
+                elif arch == "museglimmer":
+                    self.assertTrue(verify_museglimmer.verify(out, str(src)))
+
+    def test_reject_unsupported_conflicting_or_damaged_host(self):
+        audio = write_model(self.d)
+        src, dst = self.d / "host.basalt", self.d / "new.basalt"
+        for arch, general, corrupt in (("gemma4", "gemma4", False), ("mistral5", "museglimmer", False),
+                                       ("mistral5", None, False), ("mistral5", "mistral5", True)):
+            w = ModelWriter(str(src))
+            w.add_bytes("meta", json.dumps({"arch": arch, "gguf_kv": {"general.architecture": general}}).encode())
+            w.add_bytes("gguf", b"weights")
+            w.close()
+            if corrupt:
+                with src.open("r+b") as f:
+                    f.seek(ModelFile(str(src)).section("gguf")[0])
+                    f.write(b"!")
+            args = ["--checkpoint", str(src), "--audio", str(audio), "--out", str(dst)]
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as err:
+                patch_audio.main(args)
+            self.assertIn("SHA-256" if corrupt else "expected", err.getvalue())
+            self.assertFalse(dst.exists())
 
     def checkpoint(self, single):
         src, dst = self.d / "flash", self.d / "patched"

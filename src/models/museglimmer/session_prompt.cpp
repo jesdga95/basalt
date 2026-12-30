@@ -45,7 +45,7 @@ void Session::drain_split_prompt_error(const char* reason) const {
 // that ends before that stop gives no logits and leaves only its keys and values (and its taps, where they are taken),
 // also when a stop ends the read there: the rows after it, a decode window and a saved state read nothing else of it. So
 // the model's last layer ends at them (PromptPath::forward's kv_only).
-// Pieces with pictures always run the prompt path, even inside the first window.
+// Pieces with pictures or mixtures always run the prompt path, even inside the first window.
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::optional<core::OnDevice> on;
     if (r.beside) on.emplace(m_.device());
@@ -85,15 +85,16 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const int64_t a = std::max(s.pos, at), b = std::min(s.pos + s.n_rows, at + n);
             if (a < b) pics.push_back({(int) (a - at), (int) (b - a), s.rows + (size_t) (a - s.pos) * g_.n_embd});
         }
-        if ((at + n - 1) % grid >= kRows || !pics.empty()) {   // the prompt path
+        const auto mixtures = core::mixtures_in(r.mixtures, at, at + n);
+        if ((at + n - 1) % grid >= kRows || !pics.empty() || !mixtures.empty()) {   // the prompt path
             const int left = r.n_tokens - t0 - n;
             const bool drafted = ds_ && draft_reaches(*ds_, at, n, end);
             const int next = pipeline && (!drafted || taps_wait) && !stop && left > kRows ? std::min(grid, left) : 0;
             const bool next_drafted = next && ds_ && draft_reaches(*ds_, at + n, next, end);
             const bool kv_only = at + n < end;
             try {
-                if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, drafted, kv_only, staged, next, next_drafted);
-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_, drafted, kv_only, pics);
+                if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, drafted, kv_only, staged, next, next_drafted, r.mixtures);
+                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_, drafted, kv_only, pics, mixtures);
                 staged = next > 0;
                 if (drafted) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
                 else if (ds_) note_skip(*ds_, at, n);

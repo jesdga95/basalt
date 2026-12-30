@@ -24,8 +24,9 @@
     python3 tools/convert/convert.py --gguf MODEL.gguf --mmproj VISION.gguf --audio AUDIO.gguf --out MODEL.basalt
 
 Inputs
-  --audio DIR_OR_GGUF  audio projector from patch_audio.py or its patched checkpoint directory.
-                     A combined GGUF or patched checkpoint supplies audio automatically before --sections-from.
+  --audio DIR_OR_GGUF  audio projector from patch_audio.py or its patched checkpoint directory, for Qwen4-Exp,
+                     Mistral 5 or Muse Glimmer. A combined Qwen4-Exp GGUF or patched checkpoint supplies audio
+                     automatically before --sections-from.
   --gguf FILE        the model's GGUF: shard 1 of a split model (the others are found beside it) or --gguf per shard
   --sections-from BASE.basalt  with --gguf: the drafter, DSpark and vision sections are copied from BASE byte for byte
                      (BASE's vocabulary must be the GGUF's; an unused id may be [PADn] in one and <|reserved_token_n|> in
@@ -199,7 +200,7 @@ from pack_audio import prepare_audio  # noqa: E402
 import qwen4moe_spec as Q4  # noqa: E402
 import tiktoken_tokenizer as TT  # noqa: E402
 from model_file import TENSOR_ALIGN, ModelFile  # noqa: E402
-from convert_args import checkpoint_model_type, parse_args  # noqa: E402
+from convert_args import checkpoint_model_type, is_mistral5_checkpoint, parse_args  # noqa: E402
 from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, die, fingerprint, mtp_lost_matrices,  # noqa: E402
                          json_safe, mtp_lost_note, source_record)
 from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
@@ -737,7 +738,7 @@ def main():
             return
         if checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer":
             if a.head or a.dflash2:
-                ap.error("a Muse Glimmer --checkpoint takes only --out, --drafter, --vision-from, --name, --workers and --force")
+                ap.error("a Muse Glimmer --checkpoint takes only --out, --drafter, --vision-from, --audio, --name, --workers and --force")
             import checkpoint_museglimmer as MG
             MG.build(a, Job, fingerprint, die)
             return
@@ -751,7 +752,7 @@ def main():
             ap.error("--dflash2 goes with an inkling2 checkpoint; use --drafter for qwen35")
         if a.trunk:
             ap.error("--trunk goes with an inkling2 checkpoint")
-        if (Path(a.checkpoint) / "params.json").is_file() and (Path(a.checkpoint) / "tekken.json").is_file():
+        if is_mistral5_checkpoint(Path(a.checkpoint)):
             if a.drafter or a.head:
                 ap.error("--drafter and --head go with a qwen35 checkpoint")
             import checkpoint_mistral5 as M5
@@ -790,7 +791,7 @@ def main():
     first = GGUFFile(Path(a.gguf[0]))
     src_arch = first.metadata.get("general.architecture")
     if a.audio and src_arch != "qwen4exp":
-        ap.error("--audio needs a Qwen Flash Next GGUF")
+        ap.error("--audio with --gguf needs a Qwen4-Exp GGUF")
     if a.nvfp4 or (Hy4Flash.is_hy41(first, a.name) and Hy4Flash.is_bf16(map(GGUFFile, source_paths(a.gguf)))):
         if a.sections_from or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dspark:
             ap.error("Hy4 BF16 conversion cannot reuse sections or attach MTP or DSpark")

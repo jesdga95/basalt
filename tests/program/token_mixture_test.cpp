@@ -33,23 +33,27 @@ int main() {
     if (!read(1, 3, 2, {{5, .25f}, {3, .75f}}) || read(1, 3, 1, {{3, 1}}) ||
         read(0, 0, 1, {{0, 1}}) || !read(4, 7, 2, {{7, .5f}, {2, .5f}}) || rows.size() != 2) return 2;
 
-    // A gather of the primary embeddings followed by the real mixing loop, in two chunks.
-    constexpr int width = 2560;
-    std::vector<float> values(ids.size() * width), scratch(width);
-    const auto gather = [](int32_t id, float* x) {
-        for (int j = 0; j < width; ++j) x[j] = (float) (id + j);
-        return true;
-    };
-    for (size_t i = 0; i < ids.size(); ++i) gather((int32_t) ids[i], values.data() + i * width);
-    for (int base : {0, 4}) {
-        const auto chunk = core::mixtures_in(rows, base, base + 4);
-        if (chunk.size() != 1 || !core::mix_token_rows(chunk, base, width, values.data() + base * width, scratch.data(),
-                gather, [](float* x, float w) { for (int j = 0; j < width; ++j) x[j] *= w; },
-                [](float* x, const float* y) { for (int j = 0; j < width; ++j) x[j] += y[j]; })) return 3;
-    }
+    // The same rows in a full pass, separate ranks, short tails and single-row pieces. The picture and final id stay intact.
     const float expected[] = {0, 3.5f, 2, 91, 4.5f, 4};
-    for (size_t i = 0; i < ids.size(); ++i)
-        for (int j = 0; j < width; ++j) if (values[i * width + j] != expected[i] + (float) j) return 4;
+    for (int width : {2048, 2560, 3072, 6656}) {
+        std::vector<float> values(ids.size() * width), scratch(width);
+        const auto gather = [width](int32_t id, float* x) {
+            for (int j = 0; j < width; ++j) x[j] = (float) (id + j);
+            return true;
+        };
+        for (int step : {5, 3, 4, 1}) {
+            for (size_t i = 0; i < ids.size(); ++i) gather((int32_t) ids[i], values.data() + i * width);
+            const int end = (int) ids.size() - 1;
+            for (int base = 0; base < end; base += step) {
+                const auto chunk = core::mixtures_in(rows, base, std::min(end, base + step));
+                if (!core::mix_token_rows(chunk, base, width, values.data() + base * width, scratch.data(), gather,
+                        [width](float* x, float w) { for (int j = 0; j < width; ++j) x[j] *= w; },
+                        [width](float* x, const float* y) { for (int j = 0; j < width; ++j) x[j] += y[j]; })) return 3;
+            }
+            for (size_t i = 0; i < ids.size(); ++i)
+                for (int j = 0; j < width; ++j) if (values[i * width + j] != expected[i] + (float) j) return 4;
+        }
+    }
 
     struct Key { int64_t start; uint64_t hash; };
     const auto keys = [&] {

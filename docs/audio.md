@@ -1,4 +1,4 @@
-# Speech input for Flash Next
+# Speech input
 
 A single `.basalt` holds the language weights, optional vision projector and `audio/mmproj`.
 Start it with `bin/basalt serve MODEL.basalt`. The server discovers speech per model. The first
@@ -6,6 +6,16 @@ recording verifies the audio section and maps it read-only. Refresh the server d
 with `uv sync` for MP3, FLAC, Ogg Vorbis and float WAV. PCM WAV uses Python's own reader.
 
 ## Build a model
+
+The same audio projector works across these hosts. Each pack keeps its own tokenizer,
+vision encoder and drafter. For a finished pack, add speech last, after any quantization or splicing.
+
+| Host | Pack architecture | Vision source when building from weights |
+| --- | --- | --- |
+| [Flash Next](models/qwen38-flash-next.md) | `qwen4exp` | Matching vision GGUF |
+| [Qwen4-35B-A3B](model-file/qwen4-35b-a3b.md) | `qwen4exp` | Qwen4 checkpoint |
+| [NemoChonk / Mistral 5 Nano](models/mistral5.md) | `mistral5` | Pixtral in the consolidated release |
+| [Muse Glimmer 1.5](models/museglimmer.md) | `museglimmer` | Glimmer vision tower |
 
 Choose **one pair**. Supply local directories as `--tower ASR_DIR --head CTC_DIR`.
 Keep the weights at their trained precision. Use the converter and server from the same checkout.
@@ -33,7 +43,17 @@ python3 tools/convert/patch_audio.py --tower ASR_DIR --head CTC_DIR --out AUDIO.
 python3 tools/convert/patch_audio.py --checkpoint BASE.basalt --audio AUDIO.gguf --out MODEL.basalt
 ```
 
-**Starting with safetensors.** Add the tower and head as an indexed shard in a new checkpoint:
+For a split pack, pass part 1 as `BASE.basalt`. The result is a single new file. Allow space for
+the entire model plus the projector. Copying verifies each retained section against its stored hash.
+
+**Starting with a checkpoint.** Add `--audio AUDIO.gguf` to the standalone `convert.py --checkpoint`
+command in the host's guide. For example:
+
+```sh
+python3 tools/convert/convert.py --checkpoint ./Mistral-5-Nano-Preview --audio AUDIO.gguf --out NEMO.basalt
+```
+
+**Optional Qwen4-Exp safetensors intermediate.** Add the tower and head as an indexed shard:
 
 ```sh
 python3 tools/convert/patch_audio.py --checkpoint FLASH_DIR --tower ASR_DIR --head CTC_DIR --out PATCHED_DIR
@@ -50,7 +70,7 @@ the extra shard automatically:
 python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint PATCHED_DIR --out MODEL.basalt
 ```
 
-**Starting with a quantized GGUF.** For an external GSQ pipeline, quantize the original language
+**Starting with a Qwen4-Exp GGUF.** For an external GSQ pipeline, quantize the original language
 checkpoint as usual. Keep the acoustic tensors out of the language quantizer. Join them at pack time:
 
 ```sh
@@ -115,13 +135,14 @@ CTC head. GLM's Unicode labels validate the mapping; the original byte vocabular
 characters split across labels. OpenBLAS defaults to four
 threads for these short clips; set `OPENBLAS_NUM_THREADS` before starting Basalt to override it.
 
-The decoder sums CTC paths with an eight-prefix beam. It maps donor BPE spellings to Flash Next
+The decoder sums CTC paths with an eight-prefix beam. It maps donor BPE spellings to host token
 rows byte by byte, including partial UTF-8 sequences. This preserves ordinary user tokens even
 when the donor and host assign different IDs. The transcription API decodes the best sequence.
 
 Chat sends host IDs directly. At uncertain positions it also sends a sparse distribution from
 surviving hypotheses with the same token boundaries. For weights `p(i)` and the pack's own
-embedding table `E`, prefill uses `sum(p(i) * E[i])` while PLE reads the best sequence's IDs.
+embedding table `E`, prefill uses `sum(p(i) * E[i])`. Token history and Qwen's PLE use the best
+sequence's IDs. Mistral copies the mixture to its three streams; Glimmer normalizes after mixing.
 The request's embedding stream carries these rows after any image records. Cache keys include
 the alternatives and probabilities. Text and single-candidate positions use normal lookup.
 

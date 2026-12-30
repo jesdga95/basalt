@@ -50,7 +50,8 @@ bool Session::check(std::string& err) {
 
 // A window of `rows` rows at pos0 (rows <= w_.R): its graph by shape, launched once its staging is out. `embeds`
 // (device rows) stand in for the tokens' embeddings, launched direct.
-bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead) {
+bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err,
+                      int vhead, core::TokenMixtures mixtures) {
     batch_logits_ = nullptr;
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
@@ -59,8 +60,9 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     bool ok = true;
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
-        if (embeds) {
-            replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
+        if (embeds || !mixtures.empty()) {
+            if (embeds) replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
+            else embed_prompt(w_, w_.io, rows, pos0, mixtures, stream_);
             body(w_, rows, head, keys, true, -1, vhead);
         } else {
             const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead, adapted_);

@@ -1,4 +1,4 @@
-"""Acoustic projection into Flash Next's own embedding codebook, including its PLE IDs."""
+"""Map CTC hypotheses onto the host's byte vocabulary and embedding rows."""
 from __future__ import annotations
 
 import os
@@ -55,13 +55,13 @@ def codebook(tok, pieces: list[str]) -> list[tuple[int, ...]]:
         if any(p in tok.special_tokens or p not in tok.ids for p in parts):
             parts = list(piece)
         if any(p in tok.special_tokens or p not in tok.ids for p in parts):
-            raise ValueError("speech model needs the Flash Next byte vocabulary")
+            raise ValueError("speech model needs a complete ordinary byte vocabulary")
         table.append(tuple(tok.ids[p] for p in parts))
     return table
 
 
 class SpeechRow(int):
-    """An ordinary PLE token ID with a sparse posterior for its input embedding."""
+    """An ordinary host token ID with a sparse posterior for its input embedding."""
 
     def __new__(cls, token, weights):
         row = super().__new__(cls, token)

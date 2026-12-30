@@ -99,7 +99,7 @@ void TpPromptPath::destroy() {
 }
 
 bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int64_t pos0,
-                            const std::function<bool()>& stop_fn, bool& windows, std::string& err) {
+                            const model::PrefillRequest& request, bool& windows, std::string& err) {
     if (!begin(rows, windows, err)) return false;
     if (windows) return true;
 
@@ -158,11 +158,9 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
             cudaMemcpyAsync(p.w.io, tp_->io_h, (size_t) nr * 4, cudaMemcpyHostToDevice, st);
             cudaMemcpyAsync(p.w.io + p.w.R, tp_->io_h + kMaxChunk, (size_t) nr * 4, cudaMemcpyHostToDevice, st);
             cudaEventRecord(p.staged, st);
-            if (sp)
-                embed_streams(m_.embedding(), p.w.io + sp_plans[(size_t) s].row0(r), sp_plans[(size_t) s].own_rows(r), E,
-                              p.w.streams, st);
-            else
-                embed_streams(m_.embedding(), p.w.io, nr, E, p.w.streams, st);
+            const int offset = sp ? sp_plans[(size_t) s].row0(r) : 0;
+            const int count = sp ? sp_plans[(size_t) s].own_rows(r) : nr;
+            sess.embed_prompt(p.w, p.w.io + offset, count, p0 + offset, request.mixtures, st);
         };
         m_.tp_worker().run_pair([&] { stage_rank(0); }, [&] { stage_rank(1); });
     }
@@ -566,7 +564,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
     };
 
     const bool ok = core::run_tp_prompt_pair(
-        stop_fn,
+        request.stop,
         [&](std::function<void()> fn) { m_.tp_worker().launch(std::move(fn)); },
         [&] { m_.tp_worker().join(); },
         [&](const std::function<bool()>& ss, std::string& e0) { return run_rank(0, ss, e0); },
@@ -609,9 +607,10 @@ bool Session::prefill_tp2(const model::PrefillRequest& r, std::string& err) {
             // End the prompt path (reclaiming VRAM slots) before decode tail windows run promotions.
             if (!prompt_end(err)) return false;
             n = std::min(w_.R, n);
-            if (!forward_tp2(r.tokens + t0, n, at, 0, 0, err)) return false;
+            if (!forward_tp2(r.tokens + t0, n, at, 0, 0, err, false, false, nullptr, core::mixtures_in(r.mixtures, at, at + n)))
+                return false;
         } else {
-            if (!tp_prompt_->run_pass(*this, r.tokens + t0, n, at, r.stop, windows, err)) {
+            if (!tp_prompt_->run_pass(*this, r.tokens + t0, n, at, r, windows, err)) {
                 if (err == "cancelled") {
                     err.clear();
                     break;

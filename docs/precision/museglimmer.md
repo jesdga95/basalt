@@ -45,6 +45,9 @@ which reads long prompts at several times the A16 rate.
 
 ## The prompt path
 
+For uncertain [speech](../audio.md) positions, prefill mixes the gathered embeddings in F32
+after any embedding adapter and before RMS normalization. Ordinary token rows keep their existing path.
+
 Eight prompts: the first 101 tokens through the prompt path, then the next 601 rows scored by A16 decode (teacher-forced):
 
 | Prompt path | vs A16: KLD / top-1 | vs MLP-NVFP4 static: KLD / top-1 | vs BF16: KLD / top-1 |
