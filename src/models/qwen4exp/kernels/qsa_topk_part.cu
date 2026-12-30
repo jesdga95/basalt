@@ -500,11 +500,11 @@ bool qsa_prompt_stream(const float* pooled, int64_t stride, const float* query, 
 
         qs::Data d{pooled, query + q0 * 512, steps + q0 * kStepCount, scores + q0 * pitch, pilot_buf, pairs_buf,
                    states_buf, n, (int) pitch, stride, pilot_cap, pair_cap, shift, sm1, sm1_mul, target};
-        qs::score<qs::Pilot><<<dim3((unsigned) pilot_stripes, (unsigned) tiles), 256, 0, st>>>(d);
+        qs::score<qs::Pilot><<<dim3((unsigned) tiles, (unsigned) pilot_stripes), 256, 0, st>>>(d);
         qs::gate_rows<<<(unsigned) n, 256, 0, st>>>(d);
-        qs::score<qs::Stream><<<dim3((unsigned) stream_stripes, (unsigned) tiles), 256, 0, st>>>(d);
+        qs::score<qs::Stream><<<dim3((unsigned) tiles, (unsigned) stream_stripes), 256, 0, st>>>(d);
         qs::merge_rows<<<(unsigned) n, 512, 0, st>>>(d, ids + q0 * cap);
-        qs::score<qs::Replay><<<dim3((unsigned) stream_stripes, (unsigned) tiles), 256, 0, st>>>(d);
+        qs::score<qs::Replay><<<dim3((unsigned) tiles, (unsigned) stream_stripes), 256, 0, st>>>(d);
         qs::recovery_wide<<<(unsigned) n, 512, 0, st>>>(d.scores, d.step, (int) pitch, ids + q0 * cap, d.state);
     }
     if (const auto e = cudaGetLastError(); e != cudaSuccess) {
