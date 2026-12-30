@@ -146,6 +146,113 @@ __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_
     step<Width>(a, blockIdx.y, blockIdx.x);
 }
 
+// A short write with Q8_1 on the final read. Keep the slices and sum order of step<3072>,
+// but evaluate the gates across lanes and overlap cluster arrival with the local work.
+template <int Reads>
+__device__ __forceinline__ void step_narrow(const StepArgs& a, int r, int sl) {
+    static_assert(Reads == 1 || Reads == 2);
+    static_assert(kStreams == 3 && kSplit == 8 && kThreads == 128);
+    constexpr int W = 3072, per = W / (kSplit * kThreads);
+    constexpr unsigned all = 0xffffffffu;
+    const int lane = threadIdx.x & 31, tt = threadIdx.x;
+    const int base = sl * (W / kSplit) + tt;
+    __shared__ float2 part[kThreads / 32];
+    __shared__ float2 slice_sum[kSplit];
+
+    cg::cluster_group cl = cg::this_cluster();
+    auto started = cl.barrier_arrive();
+    // Lanes 0..3 write, 4..7 retain, 8..11 and 12..15 read. The fourth lane of each group
+    // repeats a valid load. Only the first three feed the shuffles.
+    const int kset = (lane >> 2) & 3, member = lane & 3;
+    const float* source = kset < 2 ? (kset == 0 ? a.write : a.retain)
+                                   : (kset == 2 ? a.read[0].logit : a.read[Reads - 1].logit);
+    const float gate = source[member == 3 ? 0 : member];
+    float norm[Reads][per], f[Reads][kStreams], wr[kStreams], ret[kStreams];
+#pragma unroll
+    for (int j = 0; j < Reads; ++j)
+#pragma unroll
+        for (int k = 0; k < per; ++k) norm[j][k] = a.read[j].norm[base + k * kThreads];
+    const float sig = sigmoidf(kset == 1 ? -gate : gate);
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        wr[s] = 2.0f * __shfl_sync(all, sig, s);
+        ret[s] = 1.0f - a.max_forget * __shfl_sync(all, sig, 4 + s);
+#pragma unroll
+        for (int j = 0; j < Reads; ++j) f[j][s] = __shfl_sync(all, sig, 8 + 4 * j + s);
+    }
+    bk::pdl_wait();
+    const int row = r * W;
+    float* stream = a.streams + row * kStreams;
+    float values[kStreams][per];
+#pragma unroll
+    for (int k = 0; k < per; ++k) {
+        const int i = base + k * kThreads;
+        float u = a.update[row + i];
+        if (a.update2) u += a.update2[row + i];
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            float x = stream[s * W + i];
+            x = x * ret[s] + u * wr[s];
+            stream[s * W + i] = x;
+            values[s][k] = x;
+        }
+    }
+    bk::pdl_launch_dependents();
+    float out[Reads][per], ss[2] = {};
+#pragma unroll
+    for (int k = 0; k < per; ++k)
+#pragma unroll
+        for (int j = 0; j < Reads; ++j) {
+            float t = 0.f;
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) t += f[j][s] * values[s][k];
+            out[j][k] = t;
+            ss[j] += t * t;
+        }
+#pragma unroll
+    for (int d = 16; d; d >>= 1)
+#pragma unroll
+        for (int j = 0; j < Reads; ++j) ss[j] += __shfl_xor_sync(all, ss[j], d);
+
+    // The split barrier guarantees remote blocks exist. The local barrier
+    // publishes all four warp sums before the send to each destination.
+    cl.barrier_wait(static_cast<decltype(started)&&>(started));
+    if (lane == 0) part[tt >> 5] = make_float2(ss[0], ss[1]);
+    __syncthreads();
+    if (tt < kSplit) {
+        float2 t = make_float2(0.f, 0.f);
+#pragma unroll
+        for (int w = 0; w < kThreads / 32; ++w) {
+            t.x += part[w].x;
+            if constexpr (Reads == 2) t.y += part[w].y;
+        }
+        *cl.map_shared_rank(slice_sum + sl, tt) = t;
+    }
+    cl.sync();
+    float tot[Reads] = {};
+#pragma unroll
+    for (int b = 0; b < kSplit; ++b) {
+        tot[0] += slice_sum[b].x;
+        if constexpr (Reads == 2) tot[1] += slice_sum[b].y;
+    }
+#pragma unroll
+    for (int j = 0; j < Reads; ++j) {
+        const float inv = 1.f / sqrtf(tot[j] / (float) W + a.eps);
+#pragma unroll
+        for (int k = 0; k < per; ++k) {
+            const int i = base + k * kThreads;
+            const float y = out[j][k] * inv * norm[j][k];
+            a.read[j].out[row + i] = y;
+            if (j == Reads - 1) q8_1_put(y, static_cast<Q81*>(a.read[j].out_q) + r * (W / 32), i);
+        }
+    }
+}
+
+template <int Reads>
+__global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_narrow_kernel(const StepArgs a) {
+    step_narrow<Reads>(a, blockIdx.y, blockIdx.x);
+}
+
 // step_kernel for many rows: a row a block of kSplit * kThreads threads (no cluster), slice b of it threads b * kThreads ..
 // and the sums in the same order (a slice's warps in order, then the slices in order), so the same bits.
 template <bool MX>
@@ -536,6 +643,12 @@ void stream_step(float* streams, const float* update, const float* update2, cons
             bk::launch_pdl(step_rows_kernel<false>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
         else {
             auto kernel = width == 3072 ? step_kernel<3072> : step_kernel<0>;
+            if (width == 3072 && rows <= 4 && write && retain) {
+                if (n_reads == 1 && reads[0].out && reads[0].out_q)
+                    kernel = step_narrow_kernel<1>;
+                else if (n_reads == 2 && reads[0].out && !reads[0].out_q && reads[1].out && reads[1].out_q)
+                    kernel = step_narrow_kernel<2>;
+            }
             bk::launch_pdl(kernel, dim3(kSplit, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, a);
         }
     }
