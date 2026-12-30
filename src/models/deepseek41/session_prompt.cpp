@@ -44,10 +44,13 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             // prefetches: a gridded continuation slice keeps its live long prefill_, whose chunk() already issued the
             // next slice's reads into ahead_ (cancel + re-issue would expose that SSD wait again and log an adopt at
             // pos > 0).
+            // At pos 0 the hash's prev prefix is empty (q < 0 -> 0) and run_rows clears a stale hist_ from a previous
+            // read on this slot, so hist_.size() == pos is required only past pos 0.
             const int engram_T = (int) std::min<int64_t>(prefillp::kMaxChunk, r.n_tokens);
             const bool want_first_reads = !m_.pack().engram.layers.empty() && plan_tokens > prefillp::kShortPrompt &&
                                           r.tokens != nullptr && engram_T > 0 &&
-                                          (int64_t) hist_.size() == r.pos && (r.pos == 0 || !prefill_ || short_prompt_);
+                                          ((r.pos == 0) || (int64_t) hist_.size() == r.pos) &&
+                                          (r.pos == 0 || !prefill_ || short_prompt_);
             bool first_reads_issued = false;
             struct FirstReadsGuard {   // drains the chunk-1 reads on every early return that does not hand them over
                 DsModel& m;
