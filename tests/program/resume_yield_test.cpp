@@ -37,6 +37,7 @@ struct Shared {
     int read_parks = 0;    // prompt_room_wanted wants room until this many did
     bool copies = false;   // a slot's checkpoint can be copied to another slot
     bool stop_at_back = false;
+    int host_pressure_at = 0;   // >0: kv_back call >= this returns Refused with host_pressure=true
     std::string events;    // what happened to which slot, in order
     void note(const char* what, int slot) { events += what + std::to_string(slot) + " "; }
 };
@@ -52,6 +53,8 @@ struct FakeSession final : basalt::model::ModelSession {
         ++sh->kv_back_calls;
         sh->note("back", slot);
         if (sh->stop_at_back) return {basalt::model::Status::Error, "test seam: stop at the back"};
+        if (sh->host_pressure_at > 0 && sh->kv_back_calls >= sh->host_pressure_at)
+            return {basalt::model::Status::Refused, "host RAM full", true};
         if (sh->small_limit > 0)
             return positions <= sh->small_limit ? basalt::model::Result{}
                                                 : basalt::model::Result{basalt::model::Status::Refused, "no room"};
@@ -427,6 +430,51 @@ void test_request_counts_only_cold_tokens_for_preemption() {
     CHECK(h.rt->bs[0].cached && h.rt->bs[2].cached);
 }
 
+void test_host_pressure_stops_parking_and_swapping_on_retry() {
+    // Immediate host pressure on force_yield parks nothing.
+    {
+        Harness h(3);
+        h.idle(1);
+        h.idle(2);
+        h.sh->host_pressure_at = 1;
+        const basalt::model::Result r = h.rt->pool_back(0, 128, true, true);
+        CHECK(r.status == basalt::model::Status::Refused && r.host_pressure);
+        CHECK(h.sh->kv_back_calls == 1 && h.sh->parks == 0);
+    }
+    // Immediate host pressure on normal pool_back parks nothing.
+    {
+        Harness h(3);
+        h.idle(1);
+        h.idle(2);
+        h.sh->host_pressure_at = 1;
+        const basalt::model::Result r = h.rt->pool_back(0, 128, true, false);
+        CHECK(r.status == basalt::model::Status::Refused && r.host_pressure);
+        CHECK(h.sh->kv_back_calls == 1 && h.sh->parks == 0);
+    }
+    // Transition from VRAM refusal (call 1) to host pressure (call 2) stops after one park on force_yield.
+    {
+        Harness h(3);
+        h.idle(1);
+        h.idle(2);
+        h.sh->parks_needed = 99;
+        h.sh->host_pressure_at = 2;
+        const basalt::model::Result r = h.rt->pool_back(0, 128, true, true);
+        CHECK(r.status == basalt::model::Status::Refused && r.host_pressure);
+        CHECK(h.sh->kv_back_calls == 2 && h.sh->parks == 1);
+    }
+    // Transition from VRAM refusal (call 1) to host pressure (call 2) stops after one park on normal pool_back.
+    {
+        Harness h(3);
+        h.idle(1);
+        h.idle(2);
+        h.sh->parks_needed = 99;
+        h.sh->host_pressure_at = 2;
+        const basalt::model::Result r = h.rt->pool_back(0, 128, true, false);
+        CHECK(r.status == basalt::model::Status::Refused && r.host_pressure);
+        CHECK(h.sh->kv_back_calls == 2 && h.sh->parks == 1);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -443,6 +491,7 @@ int main() {
     test_request_backs_before_copy_without_parking_solo_slot_0();
     test_request_backs_after_copy_and_then_may_park_source();
     test_request_counts_only_cold_tokens_for_preemption();
+    test_host_pressure_stops_parking_and_swapping_on_retry();
     if (g_fail) return 1;
     std::printf("resume_yield_test: ok\n");
     return 0;
