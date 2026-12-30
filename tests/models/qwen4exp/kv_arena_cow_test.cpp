@@ -99,7 +99,7 @@ static void check_host_kv(uint64_t gran) {
         addr[i] = (i < 4 ? a : b).plane((i / 2) % 2, i % 2);
         addr[i][0] = (uint8_t) (i + 1);
     }
-    bool refused = false;
+    uint64_t refused = 0;
     check(a.ensure(boundary, &b, refused, err) && a.backed() == 4 * gran && b.backed() == 4 * gran,
           "a full last page fits the initial host mapping");
     check(a.cells() == boundary && b.cells() == boundary, "only complete pages can be copied");
@@ -107,14 +107,14 @@ static void check_host_kv(uint64_t gran) {
     basalt::platform::set_ram_reserve(UINT64_MAX);
     bool known = false;
     (void) basalt::platform::ram_budget(&known);
-    if (known) check(!a.ensure(boundary + 1, &b, refused, err) && refused, "growth respects the RAM reserve");
+    if (known) check(!a.ensure(boundary + 1, &b, refused, err) && refused == 8 * gran, "growth reports both ranks to RAM admission");
     basalt::platform::set_ram_reserve(reserve);
 #ifdef BASALT_TEST_VMM_FAULTS
     for (int fail = 1; fail <= 8; ++fail) {
         reset_vmm_faults();
         g_host_oom = true;
         g_fail_map_host_at = fail;
-        check(!a.ensure(boundary + 1, &b, refused, err) && refused && g_map_host_hits == 1,
+        check(!a.ensure(boundary + 1, &b, refused, err) && refused == 8 * gran && g_map_host_hits == 1,
               "allocation failure on either rank refuses growth");
         check(a.usable() && b.usable() && a.backed() == 4 * gran && b.backed() == 4 * gran,
               "allocation rollback restores both ranks");

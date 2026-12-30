@@ -24,8 +24,8 @@ bool QsaHostKv::open(int64_t layers, int64_t pages, int64_t page_cells, uint64_t
         }
     }
     // Grow the first granule separately so even a single large prompt can give back its entire tail.
-    bool refused = false;
-    return ensure(1, nullptr, refused, err);
+    uint64_t refused_bytes = 0;
+    return ensure(1, nullptr, refused_bytes, err);
 }
 
 uint64_t QsaHostKv::bytes(int64_t cells) const {
@@ -55,8 +55,8 @@ bool QsaHostKv::trim(int64_t cells) {
     return usable_ && (!planes_[0].reclaimable(keep) || shrink(keep));
 }
 
-bool QsaHostKv::ensure(int64_t cells, QsaHostKv* peer, bool& refused, std::string& err) {
-    refused = false;
+bool QsaHostKv::ensure(int64_t cells, QsaHostKv* peer, uint64_t& refused_bytes, std::string& err) {
+    refused_bytes = 0;
     if (!usable_ || (peer && !peer->usable_)) {
         err = "streamed KV host backing is uncertain";
         return false;
@@ -74,16 +74,18 @@ bool QsaHostKv::ensure(int64_t cells, QsaHostKv* peer, bool& refused, std::strin
     bool known = false;
     const uint64_t budget = platform::ram_budget(&known);
     if (known && extra > budget) {
-        refused = true;
+        refused_bytes = extra;
         err = "insufficient pinned RAM to extend streamed KV within the RAM reserve";
         return false;
     }
+    bool refused = false;
     if (grow(need, refused, err) && (!peer || peer->grow(other, refused, err))) return true;
     const bool restored = shrink(prev);
     const bool peer_restored = !peer || peer->shrink(prev_peer);
     if (!restored || !peer_restored) {
-        refused = false;
         err += " (streamed KV host rollback failed)";
+    } else if (refused) {
+        refused_bytes = extra;
     }
     return false;
 }

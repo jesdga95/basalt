@@ -17,7 +17,7 @@ public:
     bool usable() const { return usable_; }
     int64_t cells() const { return usable_ ? (int64_t) (planes_[0].backed() / page_bytes_) * page_cells_ : 0; }
     // Grow both ranks as one transaction. An allocation refusal leaves the old prefix intact.
-    bool ensure(int64_t cells, QsaHostKv* peer, bool& refused, std::string& err);
+    bool ensure(int64_t cells, QsaHostKv* peer, uint64_t& refused_bytes, std::string& err);
     // The caller has retired the old sequence. Keep the initial mapping for the next one.
     bool trim(int64_t cells);
 

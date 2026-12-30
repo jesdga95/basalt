@@ -119,11 +119,11 @@ Result Engine::back_host_kv(int b, int64_t positions) {
     if (!main) std::swap(main, peer);
     if (!main) return {};
     const uint64_t before = main->backed();
-    bool refused = false;
+    uint64_t refused_bytes = 0;
     std::string err;
-    if (!main->ensure(cells_needed(u, positions), peer, refused, err)) {
-        kv_short = refused;
-        return {refused ? Status::Refused : Status::Error, err};
+    if (!main->ensure(cells_needed(u, positions), peer, refused_bytes, err)) {
+        kv_short = refused_bytes != 0;
+        return {kv_short ? Status::Refused : Status::Error, err, kv_short, refused_bytes};
     }
     if (before != main->backed() && basalt::core::diagnostics().decode_timing)
         basalt::log::info("basalt serve", "slot %d: streamed KV host backing grew to %llu bytes", b,

@@ -92,6 +92,7 @@ struct Result {
     Status status = Status::Ok;
     std::string message;
     bool host_pressure = false;
+    uint64_t host_growth = 0;  ///< Additional host bytes needed by a refused kv_back, when known.
     bool ok() const { return status == Status::Ok; }
 };
 
