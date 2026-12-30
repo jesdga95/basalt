@@ -567,7 +567,7 @@ class Api(unittest.TestCase):
         finally:
             self._restore_config(shared, old)
 
-    def test_a_failed_deletion_leaves_the_config_alone_and_a_retry_completes_it(self):
+    def test_a_failed_unlink_leaves_a_pack_with_no_entry_and_a_retry_deletes_the_file(self):
         from unittest import mock
         from serve import model_catalog
         pack = Path(self.tmp.name) / "Unlink-Retry.basalt"
@@ -579,18 +579,48 @@ class Api(unittest.TestCase):
         config, shared, old = self._with_config([{"model": str(keep), "alias": "unlink-keep"},
                                                  {"model": str(pack), "alias": "unlink-retry"}])
         try:
-            with mock.patch.object(model_catalog, "pack_files", return_value=[pack, junk]):
+            with mock.patch.object(model_catalog, "pack_files", return_value=[junk]):
                 status, body = self._post("/api/model-catalog/delete", {"path": str(pack)})
             self.assertEqual(status, 500, body)
-            self.assertFalse(pack.exists())
-            saved = json.loads(config.read_text(encoding="utf-8"))["models"]
-            self.assertEqual(saved, [{"model": str(keep), "alias": "unlink-keep"},
-                                     {"model": str(pack), "alias": "unlink-retry"}],
-                             "the file's failure leaves the config naming the pack")
+            self.assertIn("its config entries are already removed", body["error"]["message"])
+            self.assertTrue(pack.exists())
+            self.assertEqual(json.loads(config.read_text(encoding="utf-8"))["models"],
+                             [{"model": str(keep), "alias": "unlink-keep"}],
+                             "the entries left before the file, so no entry names a pack that is going")
             status, body = self._post("/api/model-catalog/delete", {"path": str(pack)})
             self.assertEqual(status, 200, body)
+            self.assertFalse(pack.exists())
+            self.assertNotIn(pack.name, [p["file"] for p in body["local"]])
+        finally:
+            self._restore_config(shared, old)
+
+    def test_deleting_a_pack_named_by_two_aliases_passes_the_model_file_checks(self):
+        from unittest import mock
+        from serve.config_edit import ConfigEditor
+        keep, pack = Path(self.tmp.name) / "Real-Keep.basalt", Path(self.tmp.name) / "Real-Pack.basalt"
+        keep.write_bytes(b"k" * 10)
+        pack.write_bytes(b"x" * 10)
+        config = Path(self.tmp.name) / "config-real.json"
+        models = [{"model": str(keep), "alias": "real-keep"},
+                  {"model": str(pack), "alias": "real-a"}, {"model": str(pack), "alias": "real-b"}]
+        config.write_text(json.dumps({"version": 2, "models": models}) + "\n", encoding="utf-8")
+        shared = self.httpd.router.shared
+        old = (getattr(shared, "config_editor", None), getattr(shared, "config_entries", None),
+               getattr(shared, "config_dir", None))
+        # an editor that checks the model files exist, as a server started without --mock-engine does
+        shared.config_editor = ConfigEditor(str(config), ["--config", str(config), "--engine-bin", "basalt"],
+                                            "basalt", lambda: [])
+        shared.config_entries = models
+        shared.config_dir = self.tmp.name
+        try:
+            with mock.patch("serve.config_edit.flag_refused", return_value=False), \
+                    mock.patch("serve.config_check.engine_flags_of", return_value=None):
+                status, body = self._post("/api/model-catalog/delete", {"path": str(pack)})
+            self.assertEqual(status, 200, body)
+            self.assertFalse(pack.exists())
             self.assertEqual(json.loads(config.read_text(encoding="utf-8"))["models"],
-                             [{"model": str(keep), "alias": "unlink-keep"}], "the retry takes the entry out")
+                             [{"model": str(keep), "alias": "real-keep"}],
+                             "both aliases leave while the file is still there")
         finally:
             self._restore_config(shared, old)
 
