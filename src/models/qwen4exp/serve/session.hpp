@@ -39,6 +39,7 @@ public:
     bool prefill_beside_paced() const override { return false; }
     void beside_service() override { e_.mail_.service(); }
     int64_t prefill_between_min_rows() const override;
+    int64_t prefill_burst_rows() const override;
     int64_t prompt_checkpoint_rows() const override;
     std::optional<int64_t> fixed_prompt_prefix_cut(int64_t from, int64_t before) const override {
         if (!e_.tp.active || !e_.pf_parts.empty() || e_.o.prompt_cache_every != 0) return std::nullopt;

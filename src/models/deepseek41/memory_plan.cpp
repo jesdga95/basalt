@@ -124,9 +124,13 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (req.draft && !m.pack_.dspine2.empty()) {
         c.weights += m.pack_.dspine2.bytes;
         token_table = m.pack_.find("token_embd.weight")->bytes;
+        p.host.pinned += token_table;
     } else if (req.draft && !m.pack_.dspark.empty()) {
-        uint64_t dsp = 0;
-        if (dspark_weight_bytes(m.pack_, req.draft_experts, req.profile_dir, dsp, err)) c.weights += dsp;
+        uint64_t dsp = 0, dsp_host = 0;
+        if (dspark_weight_bytes(m.pack_, req.draft_experts, req.profile_dir, dsp, err, &dsp_host)) {
+            c.weights += dsp;
+            p.host.pinned += dsp_host;
+        }
     }
     // ExpertTier::open on what is left, with the tier's spec and reserve
     const core::ExpertTierSpec spec = m.tier_spec(0);
@@ -175,7 +179,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     const uint64_t phys = platform::total_physical_memory();
     t.host_total = hm.capacity(phys).shared_room(true);
-    t.host_buffers = p.host.ple + token_table;
+    t.host_buffers = p.host.ple + p.host.pinned;
     t.ram_reserve = platform::ram_reserve();
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first
     peers.cards = &req.gpus;
