@@ -198,6 +198,7 @@ private:
         int32_t first_now = -1;        // where its buffers are laid out now
         int64_t lent_chunk = 0;
         std::vector<std::pair<int32_t, int32_t>> lent;
+        const basalt::core::WeightTable* wt = nullptr;   // this card's weight table, for per-card STQ prefill sizing
         // A read beside the decoding slots lays its buffers in memory of its own when the card has room for them:
         // then no cache slot is lent, no table entry changes, and every window computes the experts where they lie.
         void* own = nullptr;             // the buffers of a read beside decoding slots, null when the card had no room
@@ -380,7 +381,7 @@ private:
     void vis_table_shift(int32_t off);
     int32_t vis_sel_off_ = 0;          ///< the rows vis_select has moved the table by (0: the identity rows)
     std::vector<VisImg> vis_head_imgs(int b, int64_t pos) const;
-    void size_tp_vision();   ///< tensor mode: vis_max_tokens from the second card's free VRAM
+    void size_vision();   ///< snapshot the room for image encodes after startup allocations
     bool vis_attach(int64_t tokens, std::string& e);
     void vis_detach();
     bool vis_loan_return(std::string& e);
@@ -390,6 +391,7 @@ private:
     basalt::model::Result slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid);
     int64_t vis_attached_tokens = 0;
     int vis_max_tokens = 0;   ///< tensor mode: the merged tokens an image is scaled down to (0: the model's own limit)
+    int vis_cache_limit = 0;  ///< outside tensor mode: refit only canvases that exceed the entire main cache
     void* vis_tp_buf = nullptr;   // TP=2 dynamic vision: on-demand arena on tp.dev, freed on vis_detach()
     void* aux_vis_buf = nullptr;  // CUDA0's paired encoder arena, retained only across one ENC command
     size_t aux_vis_bytes = 0;
@@ -725,6 +727,7 @@ private:
     int32_t solo_draft_[basalt::core::kMtpChainMax + 16] = {};
     float solo_conf_[basalt::core::kMtpChainMax + 16] = {};
     int solo_n_ = 0, solo_chain_ = 0, solo_kept_ = 1;
+    int solo_repair_ = 0;   // the alternate row replacing an early draft commit, if any
     bool solo_early_ = false;   // the block drafter committed the window's rows from its taps (Dflash2Drafter::commit_after)
     std::string solo_early_err_;
     bool solo_own_ = false;

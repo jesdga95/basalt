@@ -12,6 +12,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/memcpy_batch.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -22,6 +23,7 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt_peer_ping.hpp"
+#include "models/mistral5/queued_copy.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include <cublas_v2.h>
@@ -77,7 +79,8 @@ PromptPath::~PromptPath() {
     free_all();
     close_files();
     routed_close();
-    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, pass_ev_[0], pass_ev_[1], link_ev_[0], link_ev_[1], kv_src_ready_, kv_copied_})
+    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, pass_ev_[0], pass_ev_[1], link_ev_[0], link_ev_[1], pass_link_ev_[0], pass_link_ev_[1],
+                          kv_src_ready_, kv_copied_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
@@ -854,7 +857,38 @@ bool PromptPath::issue(int l, int rows, cudaStream_t st, std::string& err) {
             queue(b, x);
         } else if (!x.file || !file_on_) {
             uint8_t* to = staging_ + ((size_t) b * stage_n_ + x.k) * slot;
-            cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+            if (const cudaError_t e = cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+                e != cudaSuccess) {
+                (void) cudaGetLastError();
+                batch_dst_.clear();
+                batch_src_.clear();
+                batch_len_.clear();
+                // A bounced peer's outgoing copies are not yet ordered behind the main device's copy stream.
+                const auto join = [](cudaStream_t stream) {
+                    if (cudaStreamSynchronize(stream) == cudaSuccess) return true;
+                    (void) cudaGetLastError();
+                    return cudaDeviceSynchronize() == cudaSuccess;
+                };
+                const core::OnDevice on_main(m_.device());
+                bool drained = on_main.ok() && join(copy_);
+                for (size_t card = 0; drained && card < n_cards; ++card) {
+                    if (!on_card[card] || direct_of(card)) continue;
+                    const core::OnDevice there(m_.tier()->peers()[card]->device());
+                    drained = there.ok() && join(bounce_.st[card]);
+                }
+                if (!drained) {
+                    // Cleanup cannot release staging or lender homes while a copy may still use them.
+                    platform::arm_hard_exit_deadline(1, core::kEndEngineDeadlineMs);
+                    try {
+                        basalt::log::error("basalt mistral5", "cannot drain prompt transfers after a pageable expert copy failed: %s",
+                                           core::cuda_error_text(e).c_str());
+                        core::end_engine(1);
+                    } catch (...) {
+                        platform::hard_exit(1);
+                    }
+                }
+                require_queued(e, "pageable expert weights");
+            }
         }
     }
     // Both halves are free at the start of a pass. On wide chunks the dense blocks can
@@ -868,7 +902,12 @@ bool PromptPath::issue(int l, int rows, cudaStream_t st, std::string& err) {
             x.ready = true;
         }
     }
+    // One layer's copies are timed for routed_pays(), past the first two, whose copies share a batch. The wait for its half is over by then.
+    const int timed = l == m_.geo().n_moe / 2 && l > 1 && pass_link_ev_[1] && n_cards == 0 && !file_on_ && batch_dst_.size() == ram_[(size_t) l].size()
+                          ? (int) batch_dst_.size() : 0;
+    const bool begun = timed > 0 && cudaEventRecord(pass_link_ev_[0], copy_) == cudaSuccess;
     flush_copies(cudaMemcpyHostToDevice, copy_);   // before the wait below: they run while the second card's leg out is on its link
+    if (begun) pass_link_timed_ = cudaEventRecord(pass_link_ev_[1], copy_) == cudaSuccess ? timed : 0;
     for (size_t card = 0; card < n_cards; ++card) {
         if (!on_card[card]) continue;
         if (direct_of(card)) {   // one hop: the second card's memory into the staging, on the main card's copy stream

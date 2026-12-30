@@ -184,6 +184,7 @@ bool SessionRuntime::next_batch_window() {
     std::vector<uint8_t> was = std::move(pool_ready_);
     pool_ready_.assign(bs.size(), 1);
     int ready = 0, newest = -1, newest_swapped = -1;
+    bool landed = false;   // a pipelined job landed in this pass: its slots are not backed for a next window
     for (const int b : order) {
         if (pipeline_slot_inflight(b)) {   // already backed before stage 0 and currently running on card 1
             ++ready;
@@ -193,6 +194,7 @@ bool SessionRuntime::next_batch_window() {
         if (!sl.active) continue;
         if (sl.swapped) {
             pool_ready_[(size_t) b] = 0;
+            bs[(size_t) b].gap_armed = false;   // a KV wait is not a judged gap, also when this pass ends without a round
             newest_swapped = b;
             continue;
         }
@@ -206,6 +208,7 @@ bool SessionRuntime::next_batch_window() {
             bool job_in_flight = false;
             for (int s = 0; s < (int) bs.size() && !job_in_flight; ++s) job_in_flight = pipeline_slot_inflight(s);
             if (!drain_split_pipeline()) return false;
+            landed = landed || job_in_flight;
             if (job_in_flight) {   // the landed job may have freed the room: ask again before a running slot is swapped out
                 r = pool_back(b, want, true);
                 if (r.status != basalt::model::Status::Refused) continue;
@@ -228,6 +231,7 @@ bool SessionRuntime::next_batch_window() {
             continue;
         }
         pool_ready_[(size_t) b] = 0;
+        bs[(size_t) b].gap_armed = false;
         newest = b;
         if (!waited) basalt::log::info("basalt serve", "KV pool: slot %d waits at %lld positions for room (%s)", b, (long long) sl.p,
                                        r.message.c_str());
@@ -277,7 +281,7 @@ bool SessionRuntime::next_batch_window() {
         sched_note();
         return true;
     }
-    const bool ok = batch_round();
+    const bool ok = landed || batch_round();   // the next pass backs the landed slots before their next window
     sched_note();
     return ok;
 }
