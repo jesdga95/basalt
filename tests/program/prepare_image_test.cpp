@@ -969,6 +969,19 @@ int main() {
         CHECK(h.rt->enc_command(video.str() + " from=1"));
         CHECK(std::filesystem::file_size(out(3)) == 3 * record);
         CHECK(h.sess->video_from == std::vector<int>({0, 1}));
+
+        // A resume needs the exact prefix of completed groups. Never publish only the suffix.
+        std::ostringstream missing;
+        missing << "ENCV " << image << ' ' << out(4) << " from=1";
+        CHECK(h.rt->enc_command(missing.str()));
+        CHECK(!std::filesystem::exists(out(4)));
+        std::filesystem::resize_file(out(3), record - 1);
+        CHECK(h.rt->enc_command(video.str() + " from=1"));
+        CHECK(std::filesystem::file_size(out(3)) == record - 1);
+        CHECK(h.rt->enc_command(video.str()));
+        CHECK(std::filesystem::file_size(out(3)) == 3 * record);
+        CHECK(h.rt->enc_command(video.str() + " from=1"));
+        CHECK(std::filesystem::file_size(out(3)) == 3 * record);
     }
 
     if (g_fail) {

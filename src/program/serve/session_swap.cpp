@@ -4,6 +4,7 @@
 #include "preempt_policy.hpp"
 #include "session_runtime.hpp"
 #include "basalt/model/image_pair.hpp"
+#include "basalt/platform/file.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -359,9 +360,10 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
         return asked;
     };
     const auto ms_since = [](Clock::time_point t) { return (int) std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
+    using RecordHeader = int32_t[5];
     const auto write_record = [&](std::FILE* fo, const std::vector<float>& rows, int n, basalt::model::ImageGrid grid) {
         const int32_t width = n > 0 ? (int32_t) (rows.size() / (size_t) n) : 0;
-        const int32_t hdr[5] = {kEmbeddingsMagic, n, grid.nx, grid.ny, width};
+        const RecordHeader hdr = {kEmbeddingsMagic, n, grid.nx, grid.ny, width};
         return std::fwrite(hdr, sizeof hdr, 1, fo) == 1 && std::fwrite(rows.data(), sizeof(float), rows.size(), fo) == rows.size();
     };
     if (video) {
@@ -375,15 +377,25 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
         if (!session().reads_patches() && !session().reads_video()) fail = "this model reads no video";
         else if (!basalt::vision::parse_encv(cmd, vpath, opath, vo, fail)) {
         } else if (!session().reads_patches()) {   // the model's own processor
-            std::FILE* fo = basalt::platform::open_file_utf8(opath, vo.from > 0 ? "ab" : "wb");
+            std::FILE* fo = basalt::platform::open_file_utf8(opath, vo.from > 0 ? "r+b" : "wb");
             const int we = errno;
             if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
+            uint64_t prefix_bytes = 0;
+            if (fo && vo.from > 0 && (!basalt::platform::file_size(opath, prefix_bytes) || !prefix_bytes ||
+                                      basalt::platform::fseek64(fo, 0, SEEK_END) != 0))
+                fail = "cannot resume video rows in " + opath;
             int groups = 0;
             basalt::model::ImageGrid grid;
             std::vector<double> times;
             groups_done = vo.from;
             using VideoNext = basalt::model::ModelSession::VideoNext;
             const auto put = [&](const std::vector<float>& rows, int n) {
+                // Every group uses the same canvas. Check the saved prefix before appending the first new group.
+                if (n > 0 && vo.from > 0 && groups_done == vo.from &&
+                    prefix_bytes != (uint64_t) vo.from * (sizeof(RecordHeader) + rows.size() * sizeof(float))) {
+                    fail = "incomplete or stale video rows in " + opath;
+                    return VideoNext::Stop;
+                }
                 if (n > 0 && !write_record(fo, rows, n, {0, 0})) fail = "short write to " + opath;
                 if (!fail.empty()) return VideoNext::Stop;
                 if (n > 0) {   // a call without rows only asks: it is no progress
@@ -393,12 +405,14 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
                 yielded = gives_way();
                 return yielded ? VideoNext::Pause : VideoNext::Go;
             };
-            if (fo) {
+            if (fo && fail.empty()) {
                 const basalt::model::Result er = session().encode_video(vpath, vo.fps, vo.max_frames, vo.from, put, groups, grid, times);
-                if (er.ok()) yielded = false;
-                else if (!yielded && fail.empty()) fail = er.message;
-                std::fclose(fo);
+                if (er.ok()) {
+                    yielded = false;
+                    if (fail.empty() && (groups_done != groups || vo.from >= groups)) fail = "invalid video group count";
+                } else if (!yielded && fail.empty()) fail = er.message.empty() ? "video encoding failed" : er.message;
             }
+            if (fo && std::fclose(fo) != 0 && fail.empty()) fail = "short write to " + opath;
             if (fail.empty() && !yielded)
                 replies.push_back("ENC OK " + std::to_string(groups) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) +
                                   " " + std::to_string(ms_since(te)) + " " + basalt::vision::times_text(times));
