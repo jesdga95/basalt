@@ -406,8 +406,8 @@ class Manager:
                 return False
             parts = parts or rec.get("parts") or []
             rec.update(state="cancelled", speed=0, validator=None, parts=parts)
-        for part, _ in parts:
-            _drop_part((folder / part).with_name(part + ".part"))
+            for part, _ in parts:
+                _drop_part((folder / part).with_name(part + ".part"))
         return True
 
     def _unlink_part(self, rec: dict) -> None:

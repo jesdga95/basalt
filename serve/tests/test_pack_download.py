@@ -528,6 +528,45 @@ class FakeOrigin(unittest.TestCase):
             self.assertEqual(out["started"]["state"], "cancelled")
             self.assertFalse(part.exists(), "the retry's cancel drops the part the earlier failure left")
 
+    def test_a_retry_cannot_reserve_while_a_cancel_cleans_up(self):
+        from unittest import mock
+        mgr, out = Manager(), {}
+        with tempfile.TemporaryDirectory() as tmp:
+            part = self._seed_part(tmp, "Clean-Model.basalt", "x/Clean-Basalt", b"p" * 5)
+            mgr.records["Clean-Model"] = {"state": "resolving", "file": None, "done": 0, "total": None,
+                                          "speed": 0, "error": None, "repo": "x/Clean-Basalt", "dir": tmp,
+                                          "paused": False, "cancel": True, "validator": None,
+                                          "parts": [("Clean-Model.basalt", 10)]}
+            entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+            real_drop = pack_download._drop_part
+
+            def slow_drop(path):
+                entered.set()
+                release.wait(10)
+                return real_drop(path)
+
+            def retry():
+                try:
+                    out["started"] = mgr.start("Clean-Model", "x/Clean-Basalt", tmp)
+                except Exception as e:  # noqa: BLE001 - the assertion below reports what the retry did
+                    out["error"] = e
+                finally:
+                    finished.set()
+
+            with mock.patch.object(pack_download, "_drop_part", side_effect=slow_drop), \
+                    mock.patch.object(pack_download, "pick_pack", side_effect=DownloadError("not found", 404)):
+                worker = threading.Thread(target=lambda: mgr._cancel_started("Clean-Model", Path(tmp), []))
+                worker.start()
+                self.assertTrue(entered.wait(5), "the cancel reached its cleanup")
+                retry_worker = threading.Thread(target=retry)
+                retry_worker.start()
+                self.assertFalse(finished.wait(0.3), "the retry waits for the cancel's cleanup")
+                release.set()
+                worker.join(5)
+                retry_worker.join(5)
+            self.assertFalse(part.exists(), "the cancel cleaned the part up")
+            self.assertIn("error", out, "after the cleanup the retry runs and reports its lookup failure")
+
     def test_one_download_at_a_time(self):
         mgr = Manager()
         with tempfile.TemporaryDirectory() as tmp:
