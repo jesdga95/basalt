@@ -636,7 +636,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows%s (the experts off the card copied in once a "
                           "pass)", pass_cap(), rows_, tail.c_str());
     }
-    bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
+    const ExpertLayer& el0 = m_.pack().experts.empty() ? ExpertLayer{kTypeMxfp4, kTypeMxfp4, 0, 0} : m_.pack().experts[0];
+    bk::NativeExpertLayout L = bk::native_expert_layout(el0.gu_type, el0.d_type, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
     // A direct host KV read can stall an entire pass. Give one layer priority over the optional
     // scan buffers, before lent_copy assigns the remaining prefix to displaced experts.

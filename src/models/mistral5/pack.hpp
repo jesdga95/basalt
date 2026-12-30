@@ -3,6 +3,7 @@
 #pragma once
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include <cstdint>
@@ -16,6 +17,37 @@ namespace basalt::models::mistral5 {
 constexpr int kTypeF32 = 0, kTypeBF16 = 30, kTypeMxfp4 = 39, kTypeMxfp8 = 46;
 /// Bytes of an MXFP8 matrix [rows][K] (K a multiple of 128): per 128 values 4 UE8M0 scales, then 128 E4M3 codes.
 inline uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
+/// Whether `type` is a quantized matrix type the single-card mistral5 dense path runs (MXFP8 or native IQ/K-quant).
+inline bool is_native_mat_type(int type) noexcept {
+    if (type == kTypeMxfp8) return true;
+    switch (type) {
+        case 8:   // Q8_0
+        case 10:  // Q2_K
+        case 11:  // Q3_K
+        case 12:  // Q4_K
+        case 13:  // Q5_K
+        case 14:  // Q6_K
+        case 16:  // IQ2_XXS
+        case 17:  // IQ2_XS
+        case 18:  // IQ3_XXS
+        case 19:  // IQ1_S
+        case 20:  // IQ4_NL
+        case 21:  // IQ3_S
+        case 22:  // IQ2_S
+        case 23:  // IQ4_XS
+        case 29:  // IQ1_M
+        case 42:  // Q2_0
+            return true;
+        default:
+            return false;
+    }
+}
+/// Bytes of a quantized matrix [rows][K] of `type` (MXFP8, BF16, or native IQ/K-quant).
+inline uint64_t mat_bytes(int type, int64_t rows, int64_t K) noexcept {
+    if (type == kTypeMxfp8) return mx8_bytes(rows, K);
+    if (type == kTypeBF16) return (uint64_t) rows * (uint64_t) K * 2;
+    return (uint64_t) rows * (uint64_t) kernels::iq_row_bytes(type, K);
+}
 
 /// A sublayer's mixer, by the pattern's letter: M a DeltaProduct, * a sparse attention, - a dense MLP.
 enum class Kind : int { Gdp, Sdsa, Mlp };
