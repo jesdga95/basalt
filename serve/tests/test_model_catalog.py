@@ -509,6 +509,40 @@ class Api(unittest.TestCase):
             front.model = old_model
             shared.config_entries, shared.config_dir = old
 
+    def test_a_failed_later_part_leaves_the_root_and_a_retry_finishes(self):
+        from unittest import mock
+        from serve import model_catalog
+        first, second = Path(self.tmp.name) / "Parts-Order-01.basalt", Path(self.tmp.name) / "Parts-Order-02.basalt"
+        first.write_bytes(b"1" * 10)
+        second.write_bytes(b"2" * 10)
+        old_dir = getattr(shared_dir := self.httpd.router.shared, "model_dir", None)
+        shared_dir.model_dir = Path(self.tmp.name)
+        try:
+            real_unlink = Path.unlink
+
+            def fail_on_second(part, *args, **kwargs):
+                if part == second:
+                    raise PermissionError(13, "Permission denied")
+                return real_unlink(part, *args, **kwargs)
+
+            with mock.patch.object(Path, "unlink", fail_on_second):
+                status, body = self._post("/api/model-catalog/delete", {"path": str(first)})
+            self.assertEqual(status, 500, body)
+            self.assertTrue(first.exists(), "the root stays, so the pack is still listed and addressable")
+            self.assertTrue(second.exists())
+            with urllib.request.urlopen(self.base + "/api/model-catalog", timeout=30) as r:
+                listed = json.loads(r.read())
+            self.assertIn(first.name, [p["file"] for p in listed["local"]])
+            status, body = self._post("/api/model-catalog/delete", {"path": str(first)})
+            self.assertEqual(status, 200, body)
+            self.assertFalse(first.exists())
+            self.assertFalse(second.exists(), "the retry takes the later part and the root")
+        finally:
+            if old_dir is None:
+                shared_dir.__dict__.pop("model_dir", None)
+            else:
+                shared_dir.model_dir = old_dir
+
     def test_the_delete_route_refuses_the_only_model_of_the_config(self):
         pack = Path(self.tmp.name) / "Only-Delete.basalt"
         pack.write_bytes(b"x" * 10)

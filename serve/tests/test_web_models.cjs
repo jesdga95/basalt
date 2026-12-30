@@ -332,6 +332,21 @@ async function main() {
     console.log("models view: a refused folder and the default reset pass");
   }
 
+  // a refused Use default from the view line shows the server's reason there, not in a hidden editor state
+  {
+    const { els, state, view } = boot();
+    state.answer = { status: 200, body: Object.assign(catalog(), { dir: "/mnt/f/packs", custom: true, found: 4 }) };
+    view.start(); await tick();
+    state.dirAnswer = { status: 409, body: { error: { message: "the model folder cannot change while a pack download is running or paused (Beta-27B): finish or cancel it first" } } };
+    for (const fn of els.dir.listeners.click || []) fn({ target: { closest: () => ({ getAttribute: () => "reset" }) } });
+    await tick(); await tick();
+    assert.ok(els.dir.innerHTML.includes("mdir-view"), "no editor is opened by the reset");
+    assert.ok(els.dir.innerHTML.includes("cannot change while a pack download is running"), els.dir.innerHTML);
+    assert.ok(els.dir.innerHTML.includes("mdir-err"), "the refusal is announced");
+    view.stop();
+    console.log("models view: a refused reset shows its reason on the view line");
+  }
+
   // a language switch redraws through BTI18N.onChange
   {
     const { els, state, view } = boot();

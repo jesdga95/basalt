@@ -223,11 +223,12 @@ function dirLine() {
   }
   const reset = catCustom ? `<button type='button' class='btn q sm' data-dir-act='reset'>${esc(BTI18N.t('models.dirReset'))}</button>` : '';
   const ok = dirSaved ? `<span class='mdir-ok'>${esc(BTI18N.t('models.dirScanned', { n: int(dirSaved) }))}</span>` : '';
+  const err = dirError ? `<span class='mdir-err' role='alert'>${esc(dirError)}</span>` : '';
   return `<div class='mdir-view'>
     <span class='mdir-lab'>${label}</span>
     <code class='mdir-path' title='${esc(dir)}'>${esc(dir)}</code>
     <button type='button' class='btn q sm' data-dir-act='edit'>${esc(BTI18N.t('models.dirEdit'))}</button>
-    ${reset}${ok}
+    ${reset}${ok}${err}
   </div>`;
 }
 

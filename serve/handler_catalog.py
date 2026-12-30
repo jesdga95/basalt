@@ -296,7 +296,9 @@ def catalog_routes(router, shared):
                 status, message = refused
                 return self._json(status, {"error": {"message": message}})
             try:
-                for part in model_catalog.pack_files(path):          # a pack in parts goes part by part
+                # the later parts of a pack in parts go first and its root last, so a failed unlink leaves the root
+                # in place: the catalog still lists it and a retry finishes the job
+                for part in reversed(model_catalog.pack_files(path)):
                     part.unlink(missing_ok=True)
             except OSError as e:
                 tail = " (its config entries are already removed)" if had_entries else ""
