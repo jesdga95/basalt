@@ -115,6 +115,7 @@ bool decode_drafter(Model& m, std::string& err) {
     // the workspace for the drafter's calls (each matrix, q + k + v, k + v)
     namespace wg = kernels::wgemm;
     size_t need_p = m.ws.w8.partial_floats, need_t = m.ws.w8.tickets_n;
+    const size_t groups = (size_t) (m.rows / wg::kRows);   // a batch window's row groups each have their own part
     auto need = [&](std::initializer_list<const Linear*> ls) {
         wg::Call c;
         c.fmt = wg::Format::Q8;
@@ -128,8 +129,8 @@ bool decode_drafter(Model& m, std::string& err) {
         if (ls.size() == 2 && c.fmt == wg::Format::Nvfp4) c.epi = wg::Epilogue::SwiGLU;   // the FFN pair
         size_t p, t;
         wg::workspace_need(c, p, t);
-        need_p = std::max(need_p, p);
-        need_t = std::max(need_t, t);
+        need_p = std::max(need_p, p * groups);
+        need_t = std::max(need_t, t * groups);
     };
     for (const BlockDrafter::Layer& D : bd.layers) {
         for (const Linear* l : {&D.q, &D.k, &D.v, &D.o, &D.gate, &D.up, &D.down, &D.conv_a, &D.conv_f}) need({l});
@@ -242,6 +243,7 @@ bool decode_planes(Model& m, std::string& err) {
     }
     // the window gemm's workspace for these calls (each matrix alone and the groups a layer runs together)
     size_t need_p = m.ws.w8.partial_floats, need_t = m.ws.w8.tickets_n;
+    const size_t groups = (size_t) (m.rows / wg::kRows);   // a batch window's row groups each have their own part
     auto need = [&](std::initializer_list<const Linear*> ls) {
         wg::Call c;
         c.fmt = wg::Format::Q8;
@@ -253,8 +255,8 @@ bool decode_planes(Model& m, std::string& err) {
         }
         size_t p, t;
         wg::workspace_need(c, p, t);
-        need_p = std::max(need_p, p);
-        need_t = std::max(need_t, t);
+        need_p = std::max(need_p, p * groups);
+        need_t = std::max(need_t, t * groups);
     };
     auto needs = [&](const Layer& L) {
         for (const Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) need({l});

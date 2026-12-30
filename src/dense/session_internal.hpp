@@ -118,6 +118,7 @@ public:
     static constexpr size_t kHeadBytes = 8 * sizeof(int64_t);
     size_t block_ring_bytes() const { return (size_t) st_.dctx_cap * m_.w.dflash.n_kv * m_.w.dflash.head_dim * sizeof(uint16_t); }
     size_t running_bytes() const override;
+    bool disk_identity_extra(std::string& out) const override;
     // session_state.cpp
     Result running_state(int64_t pos, bool save, core::RunningState& s) override;
     Result running_restored(int64_t pos, const uint8_t* head) override;

@@ -341,7 +341,7 @@ Flow SessionRequest::restore_image() {
         } else if (r.status == basalt::model::Status::Refused && incoming && !incoming_kv) {
             // a refusal is the pool's, not the image's: nothing of it was moved into the session, so it goes
             // back to the cache for a later turn instead of being lost.
-            repark_refused(*rt_.conversations, incoming, rt_.bs.size());
+            repark_refused(*rt_.conversations, incoming, rt_.park_slots());
         } else {
             drop_incoming();
         }
