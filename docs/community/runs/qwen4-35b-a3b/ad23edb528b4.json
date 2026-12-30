@@ -1,0 +1,38 @@
+{
+  "submitter": "KVRZE",
+  "date": "2026-12-30",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070",
+      "vram_gib": 12,
+      "power_w": 250,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 25.6,
+      "sm_mhz": 2910,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 32,
+  "cpu": "12th Gen Intel Core i5-12400F, 6 cores",
+  "ram_gbps": 39.0,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7123.5,
+  "prefill_64k_tps": 8679.7,
+  "decode_tps": 241.7,
+  "decode_conv_tps": 125.5,
+  "decode_struct_tps": 356.8,
+  "decode_prose_tps": 116.4,
+  "accept_conv_pct": 62.1,
+  "accept_struct_pct": 92.8,
+  "accept_prose_pct": 49.1,
+  "draft_len_conv": 2.9,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.2,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}
