@@ -20,11 +20,11 @@ TEMPLATE = Path(__file__).resolve().parents[2] / "serve/chat_template.jinja"
 
 
 @contextmanager
-def server(api_key=""):
+def server(api_key="", store_bytes=1 << 20, max_context=4096):
     tokenizer = ByteTokenizer()
-    service = Service(MockEngine(tokenizer, "Hello.", max_context=4096), tokenizer,
+    service = Service(MockEngine(tokenizer, "Hello.", max_context=max_context), tokenizer,
                       ChatTemplate.from_file(TEMPLATE))
-    service.response_store = ResponseStore(1 << 20)
+    service.response_store = ResponseStore(store_bytes)
     service.cors_origins = [ORIGIN]
     service.api_key = api_key
     httpd = serve(service, port=0)
@@ -110,3 +110,31 @@ def test_delete_preflight_needs_no_credentials_and_only_allows_listed_origin(api
         status, refused, _ = request("OPTIONS", "/v1/responses/resp_a", headers={**headers, "Origin": FOREIGN})
         assert status == 204
         assert "Access-Control-Allow-Origin" not in refused
+
+
+@pytest.mark.parametrize("saved_turns", [0, 3])
+def test_oversized_conversation_turn_invalidates_history(saved_turns):
+    with server(store_bytes=8192, max_context=32768) as request:
+        headers = {"Origin": ORIGIN, "Content-Type": "application/json"}
+
+        def post(path, body):
+            status, _, response = request("POST", path, json.dumps(body), headers)
+            assert status == 200
+            return response
+
+        cid = post("/v1/conversations", {})["id"]
+        sibling = post("/v1/conversations", {})["id"]
+        kept = post("/v1/responses", {"conversation": sibling, "input": "keep this turn"})
+        saved = []
+        for turn in range(saved_turns):
+            saved.append(post("/v1/responses", {"conversation": cid, "input": f"turn {turn}"})["id"])
+        oversized = post("/v1/responses", {"conversation": cid, "input": "x" * 10000})
+        for rid in [*saved, oversized["id"]]:
+            assert request("GET", "/v1/responses/" + rid, headers=headers)[0] == 404
+        for conversation in (cid, {"id": cid}):
+            status, _, error = request("POST", "/v1/responses",
+                                       json.dumps({"conversation": conversation, "input": "continue"}), headers)
+            assert status == 404
+            assert error["error"]["param"] == "conversation"
+        assert request("GET", "/v1/responses/" + kept["id"], headers=headers)[0] == 200
+        assert post("/v1/responses", {"conversation": sibling, "input": "continue"})["status"] == "completed"

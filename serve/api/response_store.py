@@ -115,6 +115,12 @@ class ResponseStore:
         with self.lock:
             self._expire()
             if size > self.max_bytes:
+                # Without this turn, a conversation would silently replay an older history.
+                cid = value["conversation"]
+                if cid:
+                    for old in [k for k, e in self.entries.items()
+                                if k[0] == scope and e[2]["conversation"] == cid]:
+                        self._drop(old)
                 return
             key = (scope, response["id"])
             if key in self.entries:

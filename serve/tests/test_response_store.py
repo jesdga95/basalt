@@ -72,3 +72,29 @@ def test_conversation_busy_and_release():
     assert error.value.status == 409
     store.release("a", request)
     store.prepare("a", request)
+
+
+@pytest.mark.parametrize("conversation", [None, "conv_shared"])
+def test_oversized_turn_preserves_other_histories(conversation):
+    store = ResponseStore(10000)
+    cid = store.create_conversation("a")["id"]
+    # The same conversation id can exist in another authenticated scope.
+    for scope in ("a", "b"):
+        complete(store, scope, {"input": "keep"}, f"resp_{scope}")
+    for scope in ("a", "b"):
+        store.put(scope, {"_response_store": True, "_response_history": [],
+                          "_response_conversation": "conv_shared"},
+                  {"id": "resp_shared", "status": "completed", "output": []})
+    before = {key: entry for key, entry in store.entries.items()}
+    store.put("a", {"_response_store": True, "_response_history": [{"role": "user", "content": "x" * 20000}],
+                    "_response_conversation": conversation},
+              {"id": "resp_large", "status": "completed", "output": []})
+    expected = {key: entry for key, entry in before.items()
+                if not (conversation and key[0] == "a" and entry[2]["conversation"] == conversation)}
+    assert store.entries == expected
+    assert store.bytes == sum(entry[0] for entry in expected.values())
+    assert store.prepare("a", {"conversation": cid, "input": "continue"})["input"][-1]["content"] == "continue"
+    assert store.prepare("a", {"previous_response_id": "resp_a", "input": "continue"})["input"][0]["content"] == "keep"
+    with pytest.raises(ResponsesError) as error:
+        store.prepare("a", {"previous_response_id": "resp_large", "input": "continue"})
+    assert error.value.status == 404
