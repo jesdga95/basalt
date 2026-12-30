@@ -52,7 +52,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         ema_peer_.assign((size_t) n_layers_, 0.0f);
         ema_obs_.assign((size_t) n_layers_, 0u);
         peer_owner_.assign((size_t) n_layers_ * homes_.peer, -1);
-        peer_slot_cap_.assign((size_t) n_layers_ * homes_.peer, 0);
+        peer_slot_bytes_.assign((size_t) n_layers_ * homes_.peer, 0);
         for (size_t c = 0; c < peers_.size(); ++c) {
             std::vector<int64_t> sizes;
             for (int l = split_.on() ? 0 : blocks_.lo[c]; l < (split_.on() ? n_layers_ : blocks_.hi[c]); ++l) {
@@ -63,7 +63,6 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                                            ? (int64_t) blob_bytes_at(l, ranked(l, lead + s))
                                            : (int64_t) s_.layers[(size_t) l].blob_bytes;
                     sizes.push_back(sz);
-                    peer_slot_cap_[(size_t) l * homes_.peer + (size_t) s] = (uint64_t) sz;
                 }
             }
             if (!peers_[c]->open_slots(sizes, err)) return false;
@@ -148,6 +147,8 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     peers_[(size_t) peer_card_of(l, n_peer)]->admit(l, e, local);
                     ++n_peer;
                     peer_owner_[(size_t) slot] = e;
+                    peer_slot_bytes_[(size_t) slot] =
+                        (peer_compact_ && has_per_expert(l)) ? blob_bytes_at(l, e) : s_.layers[(size_t) l].blob_bytes;
                     device_home[idx] = local;   // the load sink finds the card from the expert (home_card)
                     if (peer_ram_backed_) {
                         held.push_back(e);
@@ -428,6 +429,8 @@ bool ExpertTier::attach(std::string& err) {
     }
     promoted_ = 0;
     promoted_home_ = 0;
+    promoted_peer_ = 0;
+    upgraded_peer_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
     open_promo_stage();

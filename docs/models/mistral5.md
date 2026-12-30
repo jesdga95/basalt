@@ -174,7 +174,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   `--kv fp8`, this shrinks the KV pool from `5,581` to `1,361 MiB` (`-4.12 GiB`), freeing VRAM for more resident expert homes
   (e.g., `133` -> `185` experts/layer on a 32 GiB card). Tradeoff: reads over PCIe add latency during long-context prefill
   and decode (~`10%` prefill and ~`14–31%` decode slower depending on placement and context length), so use it when you need
-  more VRAM for experts or longer contexts rather than peak single-slot speed.
+  more VRAM for experts or longer contexts rather than peak single-slot speed. With multiple slots on non-TP2 VMM starts, the
+  shared KV pool cap grows lazily across slots up to `slots × max_context` (startup still reserves one context), so pinned
+  host RAM grows with live conversations within the host RAM budget.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.

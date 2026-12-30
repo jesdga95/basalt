@@ -365,6 +365,8 @@ public:
     void trim_check_pool(bool strides_only = false, uint64_t saved_turn = 0);
     /// Windows run while a conversation's checkpoints are read where they lie (write_beside): no chain is trimmed.
     bool checks_read = false;
+    /// RAM a disk-tier read on a worker is filling: capture_admit counts it as taken.
+    uint64_t restore_reserved = 0;
     /// The checkpoints of the largest running state every chain holds together: the pool --checkpoint-pool-mib fits
     /// (conv_cache::pool_checkpoints), set by the runtime once it knows that state's bytes (check_bytes).  Shorter
     /// conversations' checkpoints take their own bytes: the chains hold up to check_pool x check_bytes, and at most
@@ -729,6 +731,7 @@ public:
     // (up to kAdmitHoldMs) instead of running between the two admissions
     bool admit_hold{};
     static constexpr int kAdmitHoldMs = 20;
+    int64_t burst_held = 0;   ///< prompt rows read since the last batch window (prompt_burst_whole)
     // a slot's conversation held in RAM (`hold_slot`) while its KV cells back the request that continues it, when the
     // two do not fit side by side; copy_from_slot restores from it
     struct SlotHeld {

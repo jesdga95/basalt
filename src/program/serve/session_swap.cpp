@@ -71,7 +71,7 @@ basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions, basa
     for (const int y : order) {
         if (!swap_out(y)) continue;
         r = pool_back(b, positions, b != 0);
-        if (r.status != basalt::model::Status::Refused) break;
+        if (r.status != basalt::model::Status::Refused || r.host_pressure) break;
     }
     return r;
 }
@@ -168,6 +168,7 @@ bool SessionRuntime::next_batch_window() {
         ~InWindow() { on = was; }
     } in_window{in_window_, in_window_};
     in_window_ = true;
+    burst_held = 0;
     std::vector<int> order;
     for (int b = 0; b < (int) bs.size(); ++b)
         if (bs[(size_t) b].active) order.push_back(b);
@@ -201,7 +202,7 @@ bool SessionRuntime::next_batch_window() {
         const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
         basalt::model::Result r = pool_back(b, want, true);
         // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
-        for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && it != order.rend() && *it != b; ++it) {
+        for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && !r.host_pressure && it != order.rend() && *it != b; ++it) {
             const BSlot& y = bs[(size_t) *it];
             if (!y.active || y.swapped) continue;
             // a job in flight on the split pipeline lands before a running slot gives its pages up: the job may hold that slot
@@ -211,7 +212,7 @@ bool SessionRuntime::next_batch_window() {
             landed = landed || job_in_flight;
             if (job_in_flight) {   // the landed job may have freed the room: ask again before a running slot is swapped out
                 r = pool_back(b, want, true);
-                if (r.status != basalt::model::Status::Refused) continue;
+                if (r.status != basalt::model::Status::Refused || r.host_pressure) continue;
             }
             if (!y.active || !swap_out(*it)) continue;   // the drain may have ended this slot
             r = pool_back(b, want, true);

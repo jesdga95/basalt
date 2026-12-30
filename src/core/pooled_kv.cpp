@@ -250,6 +250,14 @@ uint64_t PooledKv::growth(int64_t positions) const {
     return n;
 }
 
+uint64_t PooledKv::host_growth(int64_t positions) const {
+    uint64_t n = 0;
+    for (size_t i = 0; i < arrays_.size(); ++i)
+        if (arrays_[i]->host_vmm())
+            n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
+    return n;
+}
+
 uint64_t PooledKv::pages_growth(int64_t positions) const {
     uint64_t n = 0;
     for (size_t i = 0; i < arrays_.size(); ++i)
@@ -267,6 +275,12 @@ bool PooledKv::usable() const {
 bool PooledKv::out_of_memory() const {
     for (const auto& a : arrays_)
         if (a->out_of_memory()) return true;
+    return false;
+}
+
+bool PooledKv::host_out_of_memory() const {
+    for (const auto& a : arrays_)
+        if (a->host_vmm() && a->out_of_memory()) return true;
     return false;
 }
 
