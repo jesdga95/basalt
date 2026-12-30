@@ -32,7 +32,7 @@ constexpr int64_t kDefaultContext = 8192;
 constexpr int kCheckpointGrid = 2048;
 /// An interval that cuts a full chunk in half keeps the smaller grid throughout the read.
 constexpr int prompt_grid(int64_t interval, int chunk) {
-    return interval % chunk ? kCheckpointGrid : chunk;
+    return chunk > kCheckpointGrid && interval % chunk ? kCheckpointGrid : chunk;
 }
 
 /// A lone DFlash session can check a greedy lookup proposal in more target rows than its neural block has: a full batch
@@ -237,9 +237,8 @@ inline constexpr uint64_t kAutoTableSlack = 80ull << 20;
 bool device_kv_fits(const core::KvFloorShape& dev, int64_t kv_floor, uint64_t workspace, uint64_t reserve, uint64_t conv,
                     uint64_t free_b);
 
-/// The prompt chunk of a `--kv-resident auto` start on one card: kSmallChunk where only its smaller buffers and rings keep
-/// every global layer in VRAM, else kChunk, which reads faster and spills about as much once both spill. `spare`: the reserve without an image
-/// encoder's room; `free_b`: the card's free bytes beside its weights.
+/// Pick the largest prompt chunk that keeps all global layers in VRAM. If all spill, use the fastest chunk.
+/// `spare` excludes the image encoder's room. `free_b` is free VRAM beside the weights.
 int auto_chunk(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t gran, int rows, uint64_t spare,
                uint64_t free_b);
 
