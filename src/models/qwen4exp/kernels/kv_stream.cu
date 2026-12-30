@@ -85,6 +85,9 @@ __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slot
 
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
     const uint64_t rows = (uint64_t) (s.n_head_kv * s.page_size);
+    if (fmt == kKvHybrid)
+        return rows * ((uint64_t) s.head_dim + (uint64_t) (s.head_dim / KV_Q8_GROUP) * 2 +
+                       kv_q4_bytes_per_head((int) s.head_dim));
     if (fmt == kKvK8V5) return rows * kv_k8v5_bytes_per_head((int) s.head_dim);
     if (fmt == kKvQ4) return rows * kv_q4_bytes_per_head((int) s.head_dim) * 2;
     return fmt == kKvInt8 ? rows * (uint64_t) s.head_dim * 2 + rows * (uint64_t) (s.head_dim / KV_Q8_GROUP) * 2 * 2
