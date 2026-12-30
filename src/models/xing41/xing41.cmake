@@ -13,7 +13,12 @@ target_link_libraries(xing41_kernels PUBLIC ${_gpu_runtime_target})
 add_library(model_xing41 STATIC
     src/models/xing41/adapter.cpp
     src/models/xing41/pack.cpp
+    src/models/xing41/cache.cpp
     src/models/xing41/model.cpp
+    src/models/xing41/forward.cpp
+    src/models/xing41/forward_attn.cpp
+    src/models/xing41/forward_mlp.cpp
+    src/models/xing41/session.cpp
 )
 target_include_directories(model_xing41
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -25,6 +30,7 @@ target_link_libraries(model_xing41 PUBLIC
     xing41_kernels
     core
     kernels
+    mmq
     expert_tier
     cublas_library
     warnings
@@ -60,4 +66,13 @@ if(BUILD_TESTING)
     target_link_libraries(xing41_kernels_parity PRIVATE xing41_kernels warnings ${_gpu_runtime_target})
     basalt_gpu_test(NAME xing41_kernels_parity COMMAND xing41_kernels_parity)
     set_tests_properties(xing41_kernels_parity PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(xing41_forward_test
+        src/models/xing41/forward_test.cpp
+    )
+    target_include_directories(xing41_forward_test
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories}
+    )
+    target_link_libraries(xing41_forward_test PRIVATE model_xing41 warnings ${_gpu_runtime_target})
+    basalt_gpu_test(NAME xing41_forward_test COMMAND xing41_forward_test)
 endif()

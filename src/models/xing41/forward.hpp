@@ -1,0 +1,160 @@
+// src/models/xing41/forward.hpp - Xing4.1-Flash single-stream forward pass (MLA + DSA + IndexShare + Dense/MoE).
+#pragma once
+
+#include "models/xing41/pack.hpp"
+
+#include <cublas_v2.h>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace basalt::prefill::mmq {
+class Context;
+}
+
+namespace basalt::models::xing41 {
+
+class XingModel;
+class XingSession;
+struct DevTensor;
+
+inline constexpr int kMaxPrefillChunk = 256;
+inline constexpr int kShortPrefillChunk = 64;
+inline constexpr int kIdxScoreRows = 16;
+
+/// Fixed device bytes held by XingForward outside a per-window scratch allocation.
+uint64_t xing41_forward_footprint_bytes(const Geometry& g, const Pack& pack);
+
+/// Per-window scratch bytes needed for `tokens` rows at `context`.
+uint64_t xing41_window_bytes(const Geometry& g, uint64_t context, int tokens);
+
+class XingForward {
+public:
+    XingForward(XingSession& session, std::string& err);
+    ~XingForward();
+
+    XingForward(const XingForward&) = delete;
+    XingForward& operator=(const XingForward&) = delete;
+
+    /// Runs `n_tokens` starting at `pos0`. If `want_logits`, computes logits for the last row into session.logits().
+    bool run(const int32_t* tokens, int n_tokens, int64_t pos0, bool want_logits, std::string& err);
+
+    /// Copies the last row's logits [n_vocab] from session.logits() to host `out`.
+    bool copy_logits(float* out, std::string& err);
+
+    /// Releases wide prompt scratch back down to decode size.
+    void release_wide_window();
+
+    int window_cap() const { return cap_; }
+    uint64_t held_bytes() const { return held_bytes_; }
+    uint64_t scratch_bytes() const { return scratch_bytes_; }
+
+private:
+    struct Scratch {
+        int32_t* pos = nullptr;
+        float* x = nullptr;
+        float* normed = nullptr;
+        float* sub_out = nullptr;
+        float* ffn_out = nullptr;
+
+        // MLA + DSA
+        float* q_a = nullptr;
+        float* q_resid = nullptr;
+        float* q = nullptr;
+        float* kv_a = nullptr;
+        float* q_nope_ht = nullptr;
+        float* q_lat = nullptr;
+        float* o_lat = nullptr;
+        float* o_ht = nullptr;
+        float* o_th = nullptr;
+        float* iq = nullptr;
+        float* ik = nullptr;
+        float* iw = nullptr;
+        int32_t* sel_idx = nullptr;
+
+        // Dense / Shared / Routed MLP
+        float* ff_g = nullptr;
+        float* ff_u = nullptr;
+        float* ff_h = nullptr;
+        float* sh_out = nullptr;
+        float* rlogits = nullptr;
+        int32_t* rids = nullptr;
+        float* rweights = nullptr;
+    };
+
+    bool grow_scratch(int T, std::string& err);
+    void free_scratch();
+    bool ensure_scores_buf(int rows, int stride, std::string& err);
+    bool ensure_host_rows(int T, std::string& err);
+    bool grow_mmq(int rows, std::string& err);
+    const void* mmq_weight(const DevTensor& w, int K, std::string& err);
+
+    bool embed(const int32_t* tokens, int T, float* out, std::string& err);
+    bool proj(const DevTensor* w, const float* x, float* y, int T, int N, int K, std::string& err,
+              bool q8_ready = false);
+    bool proj_mmq(const DevTensor& w, const float* x, float* y, int T, int N, int K, std::string& err);
+    bool quantize_act(const float* x, int T, int K, std::string& err);
+    const float* f32_weight(int layer, const char* suffix, std::string& err);
+
+    bool attention(int layer, const float* normed, int T, int64_t max_pos, std::string& err);
+    bool mlp(int layer, const float* normed, int T, std::string& err);
+    bool shared_experts(int layer, const float* normed, int T, std::string& err);
+
+    XingSession& session_;
+    const XingModel& model_;
+    const Geometry& geo_;
+
+    cublasHandle_t cublas_ = nullptr;
+    void* cublas_ws_ = nullptr;
+
+    // Reusable per-layer unpacked kv_b_proj buffers: W_UK [H, nope, kv_lora], W_UV [H, v_dim, kv_lora]
+    float* w_uk_ = nullptr;
+    float* w_uv_ = nullptr;
+
+    // Quantized projection activation buffer + MMQ context
+    int kqmax_ = 0;
+    void* dq8_ = nullptr;
+    prefill::mmq::Context* mmq_ = nullptr;
+    void* mmq_xq_ = nullptr;
+    int32_t* mmq_ids_ = nullptr;
+    int32_t* mmq_bounds_ = nullptr;
+    int mmq_cap_ = 0;
+    int mmq_ids_n_ = 0;
+    std::vector<int64_t> mmq_tiles_;
+    std::vector<const void*> mmq_src_;
+    std::vector<void*> mmq_pad_;
+
+    // Routed expert block buffers (kExpertRows wide)
+    void* x_q8_ = nullptr;
+    void* ex_scr_ = nullptr;
+    float* ex_rows_ = nullptr;
+    void* plan_dev_[2] = {nullptr, nullptr};
+    void* h_join_ = nullptr;
+    void* d_join_ = nullptr;
+    uint32_t join_seq_ = 0;
+
+    // Pinned/host staging for router IDs and activations
+    int32_t* h_ids_ = nullptr;
+    float* h_x_ = nullptr;
+    int h_cap_ = 0;
+
+    // Race-free host staging for per-run positions and embeddings
+    cudaEvent_t emb_done_ = nullptr;
+    std::vector<int32_t> h_pos_;
+    std::vector<float> h_emb_;
+    std::vector<int32_t> host_bounds_;
+
+    // Dynamic indexer score scratch
+    float* idx_scores_ = nullptr;
+    size_t idx_scores_floats_ = 0;
+
+    // Per-window scratch
+    Scratch s_{};
+    void* scratch_base_ = nullptr;
+    uint64_t scratch_bytes_ = 0;
+    int cap_ = 0;
+    uint64_t held_bytes_ = 0;
+    bool ok_ = false;
+};
+
+}  // namespace basalt::models::xing41

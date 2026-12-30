@@ -1,0 +1,617 @@
+// src/models/xing41/forward.cpp - Xing4.1-Flash forward lifecycle, scratch sizing, embeddings, projections, and main loop.
+#include "models/xing41/forward.hpp"
+
+#include "basalt/artifact/dequant.hpp"
+#include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/expert_tier.hpp"
+#include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
+#include "models/xing41/kernels/mla_dsa.hpp"
+#include "models/xing41/model.hpp"
+#include "models/xing41/session.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstring>
+
+namespace basalt::models::xing41 {
+namespace {
+
+constexpr int kF32 = 0;
+constexpr int kQ8_0 = 8;
+constexpr int kQ4_K = 12;
+constexpr int kQ5_K = 13;
+constexpr int kQ6_K = 14;
+constexpr int kBF16 = 30;
+constexpr int kMmvqCols = 8;
+constexpr size_t kQ8Slack = 256;
+constexpr size_t kCublasWorkspace = 4ull << 20;
+
+bool ck(cudaError_t e, const char* what, std::string& err) {
+    if (e == cudaSuccess) return true;
+    err = std::string("xing41 forward: ") + what + " failed: " + cudaGetErrorString(e);
+    return false;
+}
+
+uint64_t align256(uint64_t n) { return (n + 255ull) & ~255ull; }
+
+struct ScratchPlan {
+    uint64_t total = 0;
+    uint64_t off_pos = 0, off_x = 0, off_normed = 0, off_sub_out = 0, off_ffn_out = 0;
+    uint64_t off_q_a = 0, off_q_resid = 0, off_q = 0, off_kv_a = 0;
+    uint64_t off_q_nope_ht = 0, off_q_lat = 0, off_o_lat = 0, off_o_ht = 0, off_o_th = 0;
+    uint64_t off_iq = 0, off_ik = 0, off_iw = 0, off_sel_idx = 0;
+    uint64_t off_ff_g = 0, off_ff_u = 0, off_ff_h = 0, off_sh_out = 0;
+    uint64_t off_rlogits = 0, off_rids = 0, off_rweights = 0;
+};
+
+ScratchPlan plan_scratch(const Geometry& g, int T) {
+    ScratchPlan p;
+    auto take = [&](uint64_t bytes) {
+        const uint64_t off = p.total;
+        p.total = align256(p.total + std::max<uint64_t>(bytes, 16));
+        return off;
+    };
+    const uint64_t t = (uint64_t) std::max(T, 1);
+    const uint64_t E = (uint64_t) g.n_embd;
+    const uint64_t H = (uint64_t) g.n_head;
+    const uint64_t max_ff = (uint64_t) std::max(g.n_ff, std::max(1, g.n_shared) * g.n_ff_exp);
+
+    p.off_pos = take(t * sizeof(int32_t));
+    p.off_x = take(t * E * sizeof(float));
+    p.off_normed = take(t * E * sizeof(float));
+    p.off_sub_out = take(t * E * sizeof(float));
+    p.off_ffn_out = take(t * E * sizeof(float));
+
+    p.off_q_a = take(t * (uint64_t) g.q_lora * sizeof(float));
+    p.off_q_resid = take(t * (uint64_t) g.q_lora * sizeof(float));
+    p.off_q = take(t * H * (uint64_t) g.qk_head_dim() * sizeof(float));
+    p.off_kv_a = take(t * (uint64_t) (g.kv_lora + g.qk_rope) * sizeof(float));
+    p.off_q_nope_ht = take(H * t * (uint64_t) g.qk_nope * sizeof(float));
+    p.off_q_lat = take(H * t * (uint64_t) g.kv_lora * sizeof(float));
+    p.off_o_lat = take(H * t * (uint64_t) g.kv_lora * sizeof(float));
+    p.off_o_ht = take(H * t * (uint64_t) g.v_dim * sizeof(float));
+    p.off_o_th = take(t * H * (uint64_t) g.v_dim * sizeof(float));
+    p.off_iq = take(t * (uint64_t) g.idx_heads * (uint64_t) g.idx_dim * sizeof(float));
+    p.off_ik = take(t * (uint64_t) g.idx_dim * sizeof(float));
+    p.off_iw = take(t * (uint64_t) g.idx_heads * sizeof(float));
+    p.off_sel_idx = take(t * (uint64_t) g.idx_top_k * sizeof(int32_t));
+
+    p.off_ff_g = take(t * max_ff * sizeof(float));
+    p.off_ff_u = take(t * max_ff * sizeof(float));
+    p.off_ff_h = take(t * max_ff * sizeof(float));
+    p.off_sh_out = take(t * E * sizeof(float));
+    p.off_rlogits = take(t * (uint64_t) g.n_expert * sizeof(float));
+    p.off_rids = take(t * (uint64_t) g.n_used * sizeof(int32_t));
+    p.off_rweights = take(t * (uint64_t) g.n_used * sizeof(float));
+    return p;
+}
+
+}  // namespace
+
+uint64_t xing41_forward_footprint_bytes(const Geometry& g, const Pack& pack) {
+    uint64_t bytes = kCublasWorkspace;
+    bytes += (uint64_t) g.n_head * (uint64_t) (g.qk_nope + g.v_dim) * (uint64_t) g.kv_lora * sizeof(float);
+
+    int kqmax = 0;
+    for (const auto& [name, t] : pack.tensors) {
+        if (name == "token_embd.weight") continue;
+        if (t.type != kF32 && t.type != kBF16 && !t.shape.empty()) {
+            kqmax = std::max(kqmax, (int) t.shape[0]);
+        }
+    }
+    if (kqmax > 0) bytes += kernels::native_q8_1_bytes(kqmax, kMmvqCols) + kQ8Slack;
+
+    bool any_moe = false;
+    for (const ExpertLayer& e : pack.experts) {
+        if (e.blob_bytes != 0) any_moe = true;
+    }
+    if (any_moe) {
+        bytes += kernels::native_q8_1_bytes(g.n_embd, kExpertRows);
+        bytes += kernels::native_expert_scratch_bytes(kMaxSumRows, g.n_ff_exp);
+        bytes += (uint64_t) kMaxSumRows * (uint64_t) g.n_embd * sizeof(float);
+        bytes += 2 * sizeof(ExpertPlan);
+    }
+    return bytes;
+}
+
+uint64_t xing41_window_bytes(const Geometry& g, uint64_t context, int tokens) {
+    const ScratchPlan p = plan_scratch(g, tokens);
+    const int srows = std::min(std::max(tokens, 1), kIdxScoreRows);
+    const uint64_t scores = (uint64_t) srows * std::max<uint64_t>(context, 1) * sizeof(float);
+    const int kmax = std::max({g.n_embd, g.n_ff, g.n_head * g.v_dim});
+    const uint64_t mmq = (tokens > kMmvqCols) ? prefill::mmq::q8_bytes(tokens, kmax) : 0;
+    return p.total + scores + mmq;
+}
+
+XingForward::XingForward(XingSession& session, std::string& err)
+    : session_(session), model_(session.model()), geo_(session.model().geo()) {
+    const int E = geo_.n_embd;
+    if (E <= 0 || geo_.n_vocab <= 0 || geo_.n_layers <= 0 || geo_.idx_top_k <= 0) {
+        err = "xing41 forward: invalid geometry";
+        return;
+    }
+    if (geo_.kv_lora != 512 || geo_.qk_rope != 64 || geo_.n_head % 8 != 0) {
+        err = "xing41 forward: kernels require kv_lora=512, qk_rope=64, and n_head % 8 == 0";
+        return;
+    }
+    if (geo_.idx_dim != 128 || geo_.idx_heads <= 0 || geo_.idx_heads > 64) {
+        err = "xing41 forward: indexer kernels require idx_dim=128 and 1 <= idx_heads <= 64";
+        return;
+    }
+    if (E % 128 != 0 || geo_.n_used > kMaxExpertsPerToken) {
+        err = "xing41 forward: router requires n_embd % 128 == 0 and expert_used_count <= 8";
+        return;
+    }
+
+    // Validate every device tensor format before running.
+    for (const auto& [name, t] : model_.dev_tensors()) {
+        if (t.type == kF32 || t.type == kBF16) continue;
+        if (!kernels::native_mmvq_supported(t.type)) {
+            err = "xing41 forward: dense tensor '" + name + "' has unsupported type " + ggml_type_name(t.type);
+            return;
+        }
+        if (t.shape.empty()) {
+            err = "xing41 forward: dense tensor '" + name + "' has empty shape";
+            return;
+        }
+        uint64_t out_rows = 1;
+        for (size_t a = 1; a < t.shape.size(); ++a) out_rows *= t.shape[a];
+        const size_t want = kernels::native_mmvq_weight_bytes(t.type, (int) t.shape[0], (int) out_rows);
+        if (want != t.bytes) {
+            err = "xing41 forward: dense tensor '" + name + "' bytes (" + std::to_string(t.bytes) +
+                  ") != expected (" + std::to_string(want) + ")";
+            return;
+        }
+        kqmax_ = std::max(kqmax_, (int) t.shape[0]);
+    }
+
+    if (cublasCreate(&cublas_) != CUBLAS_STATUS_SUCCESS) {
+        err = "xing41 forward: cublasCreate failed";
+        return;
+    }
+    cublasSetStream(cublas_, session_.stream());
+    if (!ck(cudaMalloc(&cublas_ws_, kCublasWorkspace), "cublas workspace", err)) return;
+    cublasSetWorkspace(cublas_, cublas_ws_, kCublasWorkspace);
+    held_bytes_ += kCublasWorkspace;
+
+    const size_t uk_bytes = (size_t) geo_.n_head * (size_t) geo_.qk_nope * (size_t) geo_.kv_lora * sizeof(float);
+    const size_t uv_bytes = (size_t) geo_.n_head * (size_t) geo_.v_dim * (size_t) geo_.kv_lora * sizeof(float);
+    if (!ck(cudaMalloc(reinterpret_cast<void**>(&w_uk_), uk_bytes), "W_UK scratch", err) ||
+        !ck(cudaMalloc(reinterpret_cast<void**>(&w_uv_), uv_bytes), "W_UV scratch", err))
+        return;
+    held_bytes_ += uk_bytes + uv_bytes;
+
+    if (!ck(cudaEventCreateWithFlags(&emb_done_, cudaEventDisableTiming), "embedding event", err)) return;
+
+    if (kqmax_ > 0) {
+        const size_t qbytes = kernels::native_q8_1_bytes(kqmax_, kMmvqCols) + kQ8Slack;
+        if (!ck(cudaMalloc(&dq8_, qbytes), "q8_1 activations", err) ||
+            !ck(cudaMemset(dq8_, 0, qbytes), "q8_1 activations clear", err))
+            return;
+        held_bytes_ += qbytes;
+        if (prefill::mmq::built()) {
+            mmq_ = new prefill::mmq::Context();
+        }
+    }
+
+    if (model_.tier()) {
+        const size_t xq_b = kernels::native_q8_1_bytes(E, kExpertRows);
+        const size_t scr_b = kernels::native_expert_scratch_bytes(kMaxSumRows, geo_.n_ff_exp);
+        const size_t rows_b = (size_t) kMaxSumRows * (size_t) E * sizeof(float);
+        if (!ck(cudaMalloc(&x_q8_, xq_b), "expert q8_1", err) ||
+            !ck(cudaMalloc(&ex_scr_, scr_b), "expert scratch", err) ||
+            !ck(cudaMalloc(reinterpret_cast<void**>(&ex_rows_), rows_b), "expert rows", err) ||
+            !ck(cudaMalloc(&plan_dev_[0], sizeof(ExpertPlan)), "expert plan 0", err) ||
+            !ck(cudaMalloc(&plan_dev_[1], sizeof(ExpertPlan)), "expert plan 1", err))
+            return;
+        held_bytes_ += xq_b + scr_b + rows_b + 2 * sizeof(ExpertPlan);
+        if (!ck(cudaHostAlloc(&h_join_, 64, cudaHostAllocMapped | cudaHostAllocPortable), "join word", err) ||
+            !ck(cudaHostGetDevicePointer(&d_join_, h_join_, 0), "join word map", err))
+            return;
+        std::memset(h_join_, 0, 64);
+    }
+
+    ok_ = true;
+}
+
+XingForward::~XingForward() {
+    free_scratch();
+    if (idx_scores_) cudaFree(idx_scores_);
+    if (h_ids_) cudaFreeHost(h_ids_);
+    if (h_x_) cudaFreeHost(h_x_);
+    if (h_join_) cudaFreeHost(h_join_);
+    if (plan_dev_[0]) cudaFree(plan_dev_[0]);
+    if (plan_dev_[1]) cudaFree(plan_dev_[1]);
+    if (ex_rows_) cudaFree(ex_rows_);
+    if (ex_scr_) cudaFree(ex_scr_);
+    if (x_q8_) cudaFree(x_q8_);
+    for (void* p : mmq_pad_) {
+        if (p) cudaFree(p);
+    }
+    if (mmq_xq_) cudaFree(mmq_xq_);
+    if (mmq_ids_) cudaFree(mmq_ids_);
+    if (mmq_bounds_) cudaFree(mmq_bounds_);
+    delete mmq_;
+    if (dq8_) cudaFree(dq8_);
+    if (emb_done_) cudaEventDestroy(emb_done_);
+    if (w_uk_) cudaFree(w_uk_);
+    if (w_uv_) cudaFree(w_uv_);
+    if (cublas_ws_) cudaFree(cublas_ws_);
+    if (cublas_) cublasDestroy(cublas_);
+}
+
+void XingForward::free_scratch() {
+    if (scratch_base_) {
+        cudaFree(scratch_base_);
+        scratch_base_ = nullptr;
+    }
+    s_ = Scratch{};
+    scratch_bytes_ = 0;
+    cap_ = 0;
+}
+
+bool XingForward::grow_scratch(int T, std::string& err) {
+    if (T <= cap_) return true;
+    const ScratchPlan p = plan_scratch(geo_, T);
+    free_scratch();
+    if (!ck(cudaMalloc(&scratch_base_, (size_t) p.total), "window scratch", err)) return false;
+    uint8_t* base = static_cast<uint8_t*>(scratch_base_);
+    auto at_f = [&](uint64_t off) { return reinterpret_cast<float*>(base + off); };
+    auto at_i = [&](uint64_t off) { return reinterpret_cast<int32_t*>(base + off); };
+
+    s_.pos = at_i(p.off_pos);
+    s_.x = at_f(p.off_x);
+    s_.normed = at_f(p.off_normed);
+    s_.sub_out = at_f(p.off_sub_out);
+    s_.ffn_out = at_f(p.off_ffn_out);
+
+    s_.q_a = at_f(p.off_q_a);
+    s_.q_resid = at_f(p.off_q_resid);
+    s_.q = at_f(p.off_q);
+    s_.kv_a = at_f(p.off_kv_a);
+    s_.q_nope_ht = at_f(p.off_q_nope_ht);
+    s_.q_lat = at_f(p.off_q_lat);
+    s_.o_lat = at_f(p.off_o_lat);
+    s_.o_ht = at_f(p.off_o_ht);
+    s_.o_th = at_f(p.off_o_th);
+    s_.iq = at_f(p.off_iq);
+    s_.ik = at_f(p.off_ik);
+    s_.iw = at_f(p.off_iw);
+    s_.sel_idx = at_i(p.off_sel_idx);
+
+    s_.ff_g = at_f(p.off_ff_g);
+    s_.ff_u = at_f(p.off_ff_u);
+    s_.ff_h = at_f(p.off_ff_h);
+    s_.sh_out = at_f(p.off_sh_out);
+    s_.rlogits = at_f(p.off_rlogits);
+    s_.rids = at_i(p.off_rids);
+    s_.rweights = at_f(p.off_rweights);
+
+    scratch_bytes_ = p.total;
+    cap_ = T;
+    return true;
+}
+
+void XingForward::release_wide_window() {
+    if (cap_ > kExpertRows) {
+        cudaStreamSynchronize(session_.stream());
+        free_scratch();
+    }
+    if (mmq_cap_ > 0) {
+        cudaStreamSynchronize(session_.stream());
+        if (mmq_xq_) { cudaFree(mmq_xq_); mmq_xq_ = nullptr; }
+        if (mmq_ids_) { cudaFree(mmq_ids_); mmq_ids_ = nullptr; }
+        mmq_cap_ = 0;
+        mmq_ids_n_ = 0;
+    }
+}
+
+bool XingForward::ensure_scores_buf(int rows, int stride, std::string& err) {
+    const size_t need = (size_t) rows * (size_t) stride;
+    if (need <= idx_scores_floats_) return true;
+    if (idx_scores_) {
+        cudaFree(idx_scores_);
+        idx_scores_ = nullptr;
+        idx_scores_floats_ = 0;
+    }
+    if (!ck(cudaMalloc(reinterpret_cast<void**>(&idx_scores_), need * sizeof(float)), "indexer scores", err))
+        return false;
+    idx_scores_floats_ = need;
+    return true;
+}
+
+bool XingForward::ensure_host_rows(int T, std::string& err) {
+    if (T <= h_cap_) return true;
+    if (h_ids_) { cudaFreeHost(h_ids_); h_ids_ = nullptr; }
+    if (h_x_) { cudaFreeHost(h_x_); h_x_ = nullptr; }
+    h_cap_ = 0;
+    const size_t ids_b = (size_t) T * (size_t) geo_.n_used * sizeof(int32_t);
+    const size_t x_b = (size_t) T * (size_t) geo_.n_embd * sizeof(float);
+    if (!ck(cudaHostAlloc(reinterpret_cast<void**>(&h_ids_), ids_b, cudaHostAllocDefault), "pinned router ids", err) ||
+        !ck(cudaHostAlloc(reinterpret_cast<void**>(&h_x_), x_b, cudaHostAllocDefault), "pinned router act", err))
+        return false;
+    h_cap_ = T;
+    return true;
+}
+
+bool XingForward::grow_mmq(int rows, std::string& err) {
+    if (rows <= mmq_cap_) return true;
+    void* xq = nullptr;
+    int32_t* ids = nullptr;
+    if (!ck(cudaMalloc(&xq, prefill::mmq::q8_bytes(rows, kqmax_)), "mmq q8 activations", err) ||
+        !ck(cudaMalloc(reinterpret_cast<void**>(&ids), (size_t) rows * sizeof(int32_t)), "mmq row ids", err)) {
+        if (xq) cudaFree(xq);
+        if (ids) cudaFree(ids);
+        return false;
+    }
+    if (!mmq_bounds_ &&
+        !ck(cudaMalloc(reinterpret_cast<void**>(&mmq_bounds_), 2 * sizeof(int32_t)), "mmq bounds", err)) {
+        cudaFree(xq);
+        cudaFree(ids);
+        return false;
+    }
+    if (mmq_xq_) cudaFree(mmq_xq_);
+    if (mmq_ids_) cudaFree(mmq_ids_);
+    mmq_xq_ = xq;
+    mmq_ids_ = ids;
+    mmq_cap_ = rows;
+    mmq_ids_n_ = 0;
+    return true;
+}
+
+const void* XingForward::mmq_weight(const DevTensor& w, int K, std::string& err) {
+    const size_t past = prefill::mmq::read_past_bytes(w.type, K);
+    if (!past) return w.ptr;
+    for (size_t i = 0; i < mmq_src_.size(); ++i) {
+        if (mmq_src_[i] == w.ptr) return mmq_pad_[i];
+    }
+    void* pad = nullptr;
+    if (!ck(cudaMalloc(&pad, (size_t) w.bytes + past), w.name.c_str(), err)) return nullptr;
+    if (!ck(cudaMemcpy(pad, w.ptr, (size_t) w.bytes, cudaMemcpyDeviceToDevice), w.name.c_str(), err) ||
+        !ck(cudaMemset(static_cast<uint8_t*>(pad) + w.bytes, 0, past), w.name.c_str(), err)) {
+        cudaFree(pad);
+        return nullptr;
+    }
+    mmq_src_.push_back(w.ptr);
+    mmq_pad_.push_back(pad);
+    held_bytes_ += w.bytes + past;
+    return pad;
+}
+
+bool XingForward::proj_mmq(const DevTensor& w, const float* x, float* y, int T, int N, int K, std::string& err) {
+    namespace mmq = prefill::mmq;
+    if (!grow_mmq(T, err)) return false;
+    const void* wdev = mmq_weight(w, K, err);
+    if (!wdev) return false;
+    const int64_t tile = ((int64_t) w.type << 32) | (uint32_t) N;
+    if (std::find(mmq_tiles_.begin(), mmq_tiles_.end(), tile) == mmq_tiles_.end()) {
+        mmq::load(w.type, N);
+        mmq_tiles_.push_back(tile);
+    }
+    if (mmq_ids_n_ != T) {
+        if (mmq_ids_n_ != 0 && !ck(cudaStreamSynchronize(session_.stream()), "mmq bounds sync", err)) return false;
+        mmq::iota(mmq_ids_, T, session_.stream());
+        host_bounds_ = {0, T};
+        if (!ck(cudaMemcpyAsync(mmq_bounds_, host_bounds_.data(), 2 * sizeof(int32_t), cudaMemcpyHostToDevice,
+                                session_.stream()),
+                "mmq bounds upload", err))
+            return false;
+        mmq_ids_n_ = T;
+    }
+    mmq::quantize(x, nullptr, mmq_xq_, w.type, K, K, T, session_.stream());
+    mmq::Product p;
+    p.w = wdev;
+    p.type = w.type;
+    p.w_rows = N;
+    p.w_cols = K;
+    p.expert_bytes = mmq::matrix_bytes(w.type, N, K);
+    p.n = 1;
+    p.xq = mmq_xq_;
+    p.bounds = mmq_bounds_;
+    p.ids = mmq_ids_;
+    p.total_rows = T;
+    p.max_rows = T;
+    p.dst = y;
+    p.ld_dst = N;
+    mmq_->run(p, session_.stream());
+    return true;
+}
+
+bool XingForward::quantize_act(const float* x, int T, int K, std::string& err) {
+    (void) err;
+    if (dq8_ && T <= kMmvqCols) {
+        kernels::native_quantize_q8_1(x, dq8_, K, T, session_.stream());
+    }
+    return true;
+}
+
+bool XingForward::proj(const DevTensor* w, const float* x, float* y, int T, int N, int K, std::string& err,
+                       bool q8_ready) {
+    if (!w || !w->ptr) {
+        err = "xing41 forward: missing dense projection tensor";
+        return false;
+    }
+    uint64_t out_rows = 1;
+    for (size_t a = 1; a < w->shape.size(); ++a) out_rows *= w->shape[a];
+    if (w->shape.empty() || w->shape[0] != (uint64_t) K || out_rows != (uint64_t) N) {
+        err = "xing41 forward: shape mismatch on '" + w->name + "'";
+        return false;
+    }
+    if (w->type == kF32) {
+        if (K % 16 != 0) {
+            err = "xing41 forward: F32 projection '" + w->name + "' K=" + std::to_string(K) + " not multiple of 16";
+            return false;
+        }
+        kernels::f32_rows_dot(x, static_cast<const float*>(w->ptr), y, T, N, K, session_.stream());
+        return true;
+    }
+    if (w->type == kBF16) {
+        kernels::bf16_gemv_fp32_mmvf_multi(x, K, static_cast<const uint16_t*>(w->ptr), y, N, K, N, T,
+                                           session_.stream());
+        return true;
+    }
+    if (!dq8_) {
+        err = "xing41 forward: missing q8_1 activation buffer for '" + w->name + "'";
+        return false;
+    }
+    if (T <= kMmvqCols) {
+        if (!q8_ready) kernels::native_quantize_q8_1(x, dq8_, K, T, session_.stream());
+        kernels::native_mmvq(w->type, w->ptr, dq8_, y, K, N, T, session_.stream());
+        return true;
+    }
+    if (mmq_ && prefill::mmq::supported(w->type) && prefill::mmq::fits(w->type, N)) {
+        return proj_mmq(*w, x, y, T, N, K, err);
+    }
+    // Fallback for small synthetic shapes where MMQ tile does not fit N: chunked MMVQ (8 cols at a time).
+    for (int t0 = 0; t0 < T; t0 += kMmvqCols) {
+        const int nt = std::min(kMmvqCols, T - t0);
+        kernels::native_quantize_q8_1(x + (size_t) t0 * K, dq8_, K, nt, session_.stream());
+        kernels::native_mmvq(w->type, w->ptr, dq8_, y + (size_t) t0 * N, K, N, nt, session_.stream());
+    }
+    return true;
+}
+
+const float* XingForward::f32_weight(int layer, const char* suffix, std::string& err) {
+    const DevTensor* t = layer < 0 ? model_.tensor(suffix) : model_.tensor(layer, suffix);
+    if (!t || !t->ptr) {
+        err = "xing41 forward: missing tensor " +
+              (layer < 0 ? std::string(suffix) : ("blk." + std::to_string(layer) + "." + suffix));
+        return nullptr;
+    }
+    if (t->type != kF32) {
+        err = "xing41 forward: tensor '" + t->name + "' expected F32, got " + ggml_type_name(t->type);
+        return nullptr;
+    }
+    return static_cast<const float*>(t->ptr);
+}
+
+bool XingForward::embed(const int32_t* tokens, int T, float* out, std::string& err) {
+    const int E = geo_.n_embd;
+    const TensorRef* te = model_.pack().find("token_embd.weight");
+    if (!te || te->shape.size() < 2 || (int) te->shape[0] != E) {
+        err = "xing41 forward: missing or malformed token_embd.weight";
+        return false;
+    }
+    int blck = 0;
+    uint64_t row = 0;
+    switch (te->type) {
+        case kF32:  blck = 1;   row = 4ull * (uint64_t) E; break;
+        case kBF16: blck = 1;   row = 2ull * (uint64_t) E; break;
+        case kQ8_0: blck = 32;  row = (uint64_t) (E / 32) * 34ull; break;
+        case kQ4_K: blck = 256; row = (uint64_t) (E / 256) * 144ull; break;
+        case kQ5_K: blck = 256; row = (uint64_t) (E / 256) * 176ull; break;
+        case kQ6_K: blck = 256; row = (uint64_t) (E / 256) * 210ull; break;
+        default: break;
+    }
+    if (!row || (E % blck) != 0 || te->bytes < row * te->shape[1]) {
+        err = "xing41 forward: unsupported token_embd.weight layout (" + std::string(ggml_type_name(te->type)) + ")";
+        return false;
+    }
+
+    h_emb_.resize((size_t) T * (size_t) E);
+    std::vector<uint8_t> raw_buf(te->type == kF32 ? 0 : (size_t) row);
+    for (int t = 0; t < T; ++t) {
+        const int32_t v = tokens[t];
+        if (v < 0 || v >= geo_.n_vocab) {
+            err = "xing41 forward: token id " + std::to_string(v) + " outside vocab [0, " +
+                  std::to_string(geo_.n_vocab) + ")";
+            return false;
+        }
+        float* dst = h_emb_.data() + (size_t) t * (size_t) E;
+        void* raw = te->type == kF32 ? static_cast<void*>(dst) : static_cast<void*>(raw_buf.data());
+        if (!platform::pread_all(model_.read_fd(), raw, (size_t) row, te->offset + (uint64_t) v * row)) {
+            err = "xing41 forward: failed reading token_embd row " + std::to_string(v);
+            return false;
+        }
+        const uint8_t* p = raw_buf.data();
+        if (te->type == kBF16) {
+            for (int i = 0; i < E; ++i) {
+                uint16_t u16 = 0;
+                std::memcpy(&u16, p + (size_t) i * 2, 2);
+                const uint32_t bits = static_cast<uint32_t>(u16) << 16;
+                std::memcpy(&dst[i], &bits, 4);
+            }
+        } else if (te->type == kQ8_0) {
+            for (int b = 0; b < E / 32; ++b) dequantize_q8_0(p + b * 34, dst + b * 32);
+        } else if (te->type == kQ4_K) {
+            for (int b = 0; b < E / 256; ++b) dequantize_q4_K(p + b * 144, dst + b * 256);
+        } else if (te->type == kQ5_K) {
+            for (int b = 0; b < E / 256; ++b) dequantize_q5_K(p + b * 176, dst + b * 256);
+        } else if (te->type == kQ6_K) {
+            for (int b = 0; b < E / 256; ++b) dequantize_q6_K(p + b * 210, dst + b * 256);
+        }
+    }
+    return ck(cudaMemcpyAsync(out, h_emb_.data(), h_emb_.size() * sizeof(float), cudaMemcpyHostToDevice,
+                              session_.stream()),
+              "embedding upload", err);
+}
+
+bool XingForward::run(const int32_t* tokens, int n_tokens, int64_t pos0, bool want_logits, std::string& err) {
+    if (!ok_) {
+        err = "xing41 forward: pass is not initialized";
+        return false;
+    }
+    if (n_tokens <= 0 || pos0 < 0 || (uint64_t) (pos0 + n_tokens) > session_.context()) {
+        err = "xing41 forward: token range exceeds session context";
+        return false;
+    }
+    if (!grow_scratch(n_tokens, err)) return false;
+
+    // Wait for any prior run's H2D pos/embedding upload before overwriting h_pos_ / h_emb_.
+    if (!ck(cudaEventSynchronize(emb_done_), "previous embedding sync", err)) return false;
+
+    h_pos_.resize((size_t) n_tokens);
+    for (int t = 0; t < n_tokens; ++t) h_pos_[(size_t) t] = (int32_t) (pos0 + t);
+    if (!ck(cudaMemcpyAsync(s_.pos, h_pos_.data(), (size_t) n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice,
+                            session_.stream()),
+            "pos upload", err))
+        return false;
+    if (!embed(tokens, n_tokens, s_.x, err)) return false;
+    if (!ck(cudaEventRecord(emb_done_, session_.stream()), "embedding event record", err)) return false;
+
+    const int E = geo_.n_embd;
+    const int64_t max_pos = pos0 + n_tokens - 1;
+    cudaStream_t st = session_.stream();
+
+    for (int l = 0; l < geo_.n_layers; ++l) {
+        const float* attn_norm = f32_weight(l, "attn_norm.weight", err);
+        if (!attn_norm) return false;
+        kernels::rms_norm_rows(s_.x, attn_norm, s_.normed, n_tokens, E, geo_.rms_eps, st);
+
+        if (!attention(l, s_.normed, n_tokens, max_pos, err)) return false;
+        kernels::add_inplace(s_.x, s_.sub_out, (int64_t) n_tokens * E, st);
+
+        const float* ffn_norm = f32_weight(l, "ffn_norm.weight", err);
+        if (!ffn_norm) return false;
+        kernels::rms_norm_rows(s_.x, ffn_norm, s_.normed, n_tokens, E, geo_.rms_eps, st);
+
+        if (!mlp(l, s_.normed, n_tokens, err)) return false;
+        kernels::add_inplace(s_.x, s_.ffn_out, (int64_t) n_tokens * E, st);
+    }
+
+    if (want_logits) {
+        const float* out_norm = f32_weight(-1, "output_norm.weight", err);
+        if (!out_norm) return false;
+        const float* last_x = s_.x + (size_t) (n_tokens - 1) * (size_t) E;
+        kernels::rms_norm_rows(last_x, out_norm, s_.normed, 1, E, geo_.rms_eps, st);
+        if (!proj(model_.tensor("output.weight"), s_.normed, session_.logits(), 1, geo_.n_vocab, E, err)) return false;
+    }
+
+    return ck(cudaGetLastError(), "forward launch", err);
+}
+
+bool XingForward::copy_logits(float* out, std::string& err) {
+    if (!ck(core::window_sync::host_sync(session_.stream()), "logits sync", err)) return false;
+    return ck(cudaMemcpy(out, session_.logits(), (size_t) geo_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost),
+              "logits download", err);
+}
+
+}  // namespace basalt::models::xing41

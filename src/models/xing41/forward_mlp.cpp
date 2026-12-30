@@ -1,0 +1,227 @@
+// src/models/xing41/forward_mlp.cpp - Xing4.1-Flash dense SwiGLU and MoE (router + core::ExpertTier + shared experts).
+#include "models/xing41/forward.hpp"
+
+#include "basalt/core/expert_tier.hpp"
+#include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/router.hpp"
+#include "models/xing41/kernels/mla_dsa.hpp"
+#include "models/xing41/model.hpp"
+#include "models/xing41/session.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstring>
+#include <string>
+
+namespace basalt::models::xing41 {
+namespace {
+
+struct PeerArm {
+    core::PeerExperts* peer = nullptr;
+    ~PeerArm() {
+        std::string e;
+        if (peer) peer->raise(0, nullptr, nullptr, e);
+    }
+};
+
+bool ck(cudaError_t e, const char* what, std::string& err) {
+    if (e == cudaSuccess) return true;
+    err = std::string("xing41 mlp: ") + what + " failed: " + cudaGetErrorString(e);
+    return false;
+}
+
+}  // namespace
+
+bool XingForward::shared_experts(int layer, const float* normed, int T, std::string& err) {
+    const int sh = geo_.n_shared * geo_.n_ff_exp;
+    if (sh <= 0) return true;
+    const int E = geo_.n_embd;
+    const bool q8 = (T <= 8);
+    if (q8 && !quantize_act(normed, T, E, err)) return false;
+    if (!proj(model_.tensor(layer, "ffn_gate_shexp.weight"), normed, s_.ff_g, T, sh, E, err, q8)) return false;
+    if (!proj(model_.tensor(layer, "ffn_up_shexp.weight"), normed, s_.ff_u, T, sh, E, err, q8)) return false;
+    swiglu_f32(s_.ff_g, s_.ff_u, (int64_t) T * sh, s_.ff_h, session_.stream());
+    return proj(model_.tensor(layer, "ffn_down_shexp.weight"), s_.ff_h, s_.sh_out, T, E, sh, err);
+}
+
+bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
+    const int E = geo_.n_embd;
+    cudaStream_t st = session_.stream();
+
+    // Leading dense MLP layers (0..n_dense-1).
+    if (geo_.is_dense_mlp(layer)) {
+        const bool q8 = (T <= 8);
+        if (q8 && !quantize_act(normed, T, E, err)) return false;
+        if (!proj(model_.tensor(layer, "ffn_gate.weight"), normed, s_.ff_g, T, geo_.n_ff, E, err, q8)) return false;
+        if (!proj(model_.tensor(layer, "ffn_up.weight"), normed, s_.ff_u, T, geo_.n_ff, E, err, q8)) return false;
+        swiglu_f32(s_.ff_g, s_.ff_u, (int64_t) T * geo_.n_ff, s_.ff_h, st);
+        return proj(model_.tensor(layer, "ffn_down.weight"), s_.ff_h, s_.ffn_out, T, E, geo_.n_ff, err);
+    }
+
+    // MoE layers (n_dense..n_layers-1).
+    core::ExpertTier* tier = model_.tier();
+    if (!tier || !model_.has_experts(layer)) {
+        err = "xing41 mlp: layer " + std::to_string(layer) + " has no opened expert tier";
+        return false;
+    }
+
+    const int K = geo_.n_used;
+    const kernels::NativeExpertLayout& L = model_.expert_layout(layer);
+    const float* gate = f32_weight(layer, "ffn_gate_inp.weight", err);
+    const float* bias = f32_weight(layer, "ffn_exp_probs_b", err);
+    if (!gate || !bias) return false;
+
+    kernels::RouterArgs ra;
+    ra.n_expert = geo_.n_expert;
+    ra.n_embd = E;
+    ra.k = K;
+    ra.weight_scale = geo_.routed_scale;
+    ra.gate = kernels::RouterGate::Sigmoid;
+    kernels::router(normed, gate, bias, T, ra, s_.rlogits, s_.rids, s_.rweights, st);
+
+    if (!ensure_host_rows(T, err) ||
+        !ck(cudaMemcpyAsync(h_ids_, s_.rids, (size_t) T * (size_t) K * sizeof(int32_t), cudaMemcpyDeviceToHost, st),
+            "router ids download", err) ||
+        !ck(cudaMemcpyAsync(h_x_, normed, (size_t) T * (size_t) E * sizeof(float), cudaMemcpyDeviceToHost, st),
+            "router act download", err) ||
+        !ck(core::window_sync::host_sync(st), "router sync", err))
+        return false;
+
+    core::PeerExperts* peer = tier->peer_for(layer);
+    PeerArm armed;
+
+    for (int t0 = 0; t0 < T; t0 += kExpertRows) {
+        const int nt = std::min(kExpertRows, T - t0);
+        if (peer) {
+            std::memcpy(model_.host_act(), h_x_ + (size_t) t0 * (size_t) E, (size_t) nt * (size_t) E * sizeof(float));
+            if (!peer->arm(L, model_.host_act(), nt, K, core::policy::peer_groups(nt), err)) return false;
+            armed.peer = peer;
+        }
+        tier->pump(layer, 2 + nt);
+        kernels::native_quantize_q8_1(normed + (size_t) t0 * (size_t) E, x_q8_, E, nt, st);
+
+        int32_t uniq[kMaxSumRows];
+        int uidx[kMaxSumRows];
+        core::ExpertTier::Use use[kMaxSumRows];
+        int nu = 0;
+        for (int t = 0; t < nt; ++t) {
+            for (int k = 0; k < K; ++k) {
+                const int32_t e = h_ids_[(size_t) (t0 + t) * (size_t) K + (size_t) k];
+                int u = 0;
+                while (u < nu && uniq[u] != e) ++u;
+                if (u == nu) {
+                    uniq[nu] = e;
+                    use[nu] = core::ExpertTier::Use{};
+                    ++nu;
+                }
+                uidx[t * K + k] = u;
+                core::ExpertTier::Use& us = use[u];
+                us.tok[us.nt] = t;
+                us.row[us.nt] = t * K + k;
+                ++us.nt;
+            }
+        }
+
+        core::ExpertTier::Lookup lk;
+        if (!tier->lookup(layer, uniq, nu, lk, err)) return false;
+        const int n_fetched = tier->fetch(layer, lk, use);
+
+        if (peer) {
+            int32_t kind[kMaxSumRows];
+            for (int r = 0; r < nt * K; ++r) {
+                const int i = uidx[r];
+                kind[r] = !lk.peer[i] ? 0 : lk.fetched[i] ? 3 : 2;
+            }
+            if (!peer->raise(layer, h_ids_ + (size_t) t0 * (size_t) K, kind, err)) return false;
+        }
+
+        bool cpu = false;
+        bool reading = false;
+        for (int i = 0; i < nu; ++i) {
+            cpu = cpu || (!lk.dev[i] && !lk.peer[i] && !lk.reading[i] && !lk.dropped[i]);
+            reading = reading || lk.reading[i];
+        }
+        if (cpu) tier->start_cpu_window(layer, h_x_ + (size_t) t0 * (size_t) E, lk, use, model_.host_rows());
+
+        RowPtrs rp{};
+        for (int r = 0; r < nt * K; ++r) {
+            const int i = uidx[r];
+            rp.p[r] = lk.dev[i] ? (ex_rows_ + (size_t) r * (size_t) E)
+                                : lk.dropped[i] ? tier->zero_row()
+                                                : (model_.host_rows_dev() + (size_t) r * (size_t) E);
+        }
+
+        auto run_gpu = [&](ExpertPlan& pl, int ngroups, int nentries, void* dev_plan) {
+            put_words(&pl, dev_plan, kPlanWords, st);
+            const auto* dp = static_cast<const ExpertPlan*>(dev_plan);
+            kernels::native_expert_grouped(L, dp->ptr, dp->start, dp->ng, dp->dst, dp->tok, ngroups, nentries, x_q8_,
+                                           ex_scr_, ex_rows_, st);
+        };
+
+        ExpertPlan held{};
+        ExpertPlan fetched{};
+        int ngh = 0, neh = 0, ngf = 0, nef = 0;
+        for (int i = 0; i < nu; ++i) {
+            if (!lk.dev[i]) continue;
+            ExpertPlan& pl = lk.fetched[i] ? fetched : held;
+            int& ng = lk.fetched[i] ? ngf : ngh;
+            int& ne = lk.fetched[i] ? nef : neh;
+            pl.ptr[ng] = reinterpret_cast<unsigned long long>(lk.dev[i]);
+            pl.start[ng] = ne;
+            for (int j = 0; j < use[i].nt; ++j) {
+                pl.dst[ne] = use[i].row[j];
+                pl.tok[ne] = use[i].tok[j];
+                ++ne;
+            }
+            ++ng;
+        }
+        held.start[ngh] = neh;
+        held.ng[0] = ngh;
+        if (ngh) run_gpu(held, ngh, neh, plan_dev_[0]);
+        if (n_fetched) {
+            fetched.start[ngf] = nef;
+            fetched.ng[0] = ngf;
+            if (!tier->await_fetch(st, err)) return false;
+            if (ngf) run_gpu(fetched, ngf, nef, plan_dev_[1]);
+        }
+
+        if (peer && !peer->run_fetched(err)) return false;
+        if (t0 == 0 && !shared_experts(layer, normed, T, err)) return false;
+
+        core::JoinWord jw;
+        if (cpu || reading || peer) {
+            jw.word = static_cast<uint32_t*>(h_join_);
+            jw.value = ++join_seq_;
+            jw.armed = true;
+            kernels::wait_flag_ge(static_cast<const uint32_t*>(d_join_), jw.value, st);
+        }
+        weighted_sum_block(rp, s_.rweights + (size_t) t0 * (size_t) K, nt, K, E,
+                           s_.ffn_out + (size_t) t0 * (size_t) E, st);
+
+        if (cpu) tier->finish_cpu();
+        if (reading) {
+            if (!tier->await_reads(err)) return false;
+            tier->start_cpu_window(layer, h_x_ + (size_t) t0 * (size_t) E, lk, use, model_.host_rows(),
+                                   /*reading=*/true);
+            tier->finish_cpu();
+        }
+        bool peer_ok = true;
+        if (peer) peer_ok = peer->finish(nullptr, err);
+        jw.raise();
+        if (!peer_ok) return false;
+        if (cpu || reading) tier->promote(layer, lk);
+        tier->mark_gap(st);
+    }
+
+    if (geo_.n_shared * geo_.n_ff_exp > 0) {
+        kernels::add_inplace(s_.ffn_out, s_.sh_out, (int64_t) T * E, st);
+    }
+    return true;
+}
+
+}  // namespace basalt::models::xing41

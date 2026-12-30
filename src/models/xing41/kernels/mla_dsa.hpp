@@ -70,6 +70,31 @@ void swiglu_f32(const float* gate, const float* up, int64_t n, float* out, void*
 void expert_weighted_sum_add(const float* rows, const float* weights, int n_tokens, int top_k, int n_embd,
                              float* out, void* stream);
 
+/// Expert block bounds for mixed GPU / mapped-host / peer routed expert rows.
+inline constexpr int kMaxExpertsPerToken = 8;
+inline constexpr int kExpertRows = 8;
+inline constexpr int kMaxSumRows = kExpertRows * kMaxExpertsPerToken;
+
+struct RowPtrs {
+    const float* p[kMaxSumRows];
+};
+
+struct ExpertPlan {
+    unsigned long long ptr[kMaxSumRows];
+    int32_t start[kMaxSumRows + 1];
+    int32_t ng[1];
+    int32_t dst[kMaxSumRows];
+    int32_t tok[kMaxSumRows];
+};
+
+inline constexpr int kPlanWords = (int) (sizeof(ExpertPlan) / 4);
+
+/// out[t][i] = sum_{k=0..K-1} w[t * K + k] * rows.p[t * K + k][i] (overwrites out).
+void weighted_sum_block(const RowPtrs& rows, const float* w, int n_tokens, int K, int n, float* out, void* stream);
+
+/// Copies n_words (<= kPlanWords) from host src to device dst in stream order via kernel parameters.
+void put_words(const void* src, void* dst, int n_words, void* stream);
+
 /// Unpacks kv_b_proj (F32=0, BF16=30, or Q8_0=8) of shape [n_heads * (qk_nope + v_dim), kv_lora] into
 /// contiguous FP32 W_UK [n_heads, qk_nope, kv_lora] and W_UV [n_heads, v_dim, kv_lora].
 void mla_unpack_kv_b_f32(const void* kv_b, int ggml_type, int n_heads, int qk_nope, int v_dim, int kv_lora,

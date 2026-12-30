@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstring>
 #include <cstdint>
 
 namespace basalt::models::xing41 {
@@ -194,6 +195,46 @@ void mla_transpose_o_f32(const float* o_ht, int n_tokens, int n_heads, int v_dim
     if (n_tokens <= 0 || n_heads <= 0) return;
     const dim3 grid((unsigned) ((v_dim + 127) / 128), (unsigned) n_heads, (unsigned) n_tokens);
     mla_transpose_o_f32_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(o_ht, n_tokens, n_heads, v_dim, o_th);
+}
+
+namespace {
+
+__global__ void k_weighted_sum_block(RowPtrs r, const float* __restrict__ w, int K, int n, float* __restrict__ out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int t = blockIdx.y;
+    float v[kMaxExpertsPerToken];
+#pragma unroll
+    for (int k = 0; k < kMaxExpertsPerToken; ++k) v[k] = k < K ? r.p[t * K + k][i] : 0.0f;
+    float s = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kMaxExpertsPerToken; ++k) {
+        if (k < K) s = fmaf(w[(size_t) t * K + k], v[k], s);
+    }
+    out[(size_t) t * n + i] = s;
+}
+
+struct PutWords {
+    int w[kPlanWords];
+};
+
+__global__ void k_put_words(const PutWords s, int* __restrict__ dst, int n) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = s.w[i];
+}
+
+}  // namespace
+
+void weighted_sum_block(const RowPtrs& rows, const float* w, int n_tokens, int K, int n, float* out, void* stream) {
+    if (n_tokens <= 0 || K <= 0 || n <= 0) return;
+    const dim3 grid((unsigned) ((n + 255) / 256), (unsigned) n_tokens);
+    k_weighted_sum_block<<<grid, 256, 0, (cudaStream_t) stream>>>(rows, w, K, n, out);
+}
+
+void put_words(const void* src, void* dst, int n_words, void* stream) {
+    if (n_words <= 0) return;
+    PutWords s{};
+    std::memcpy(s.w, src, (size_t) n_words * sizeof(int));
+    k_put_words<<<1, 256, 0, (cudaStream_t) stream>>>(s, reinterpret_cast<int*>(dst), n_words);
 }
 
 }  // namespace basalt::models::xing41
