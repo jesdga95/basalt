@@ -413,7 +413,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
     basalt::model::Result r;
     if (force_yield) {
         r = s.kv_back(positions);
-        if (r.status != basalt::model::Status::Refused) return r;
+        if (r.status != basalt::model::Status::Refused || r.host_pressure) return r;
         const double now = busy_now();
         int parked = 0;
         for (const auto& it : pool_idle(b, solo)) {
@@ -424,7 +424,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
             failed = beside_failed;
             if (failed) return {basalt::model::Status::Error, kBesideFailed};
             r = s.kv_back(positions);
-            if (r.status != basalt::model::Status::Refused) {
+            if (r.status != basalt::model::Status::Refused || r.host_pressure) {
                 if (r.ok() && parked > 0) s.kv_room_take();
                 if (parked > 0)
                     basalt::log::info("basalt serve", "KV pool: %d idle conversation%s left VRAM for a resume (%s)", parked,
@@ -440,11 +440,11 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         if (failed) return {basalt::model::Status::Error, kBesideFailed};
         r = s.kv_back(positions);
         if (r.ok() && yielded) s.kv_room_take();
-        if (r.status != basalt::model::Status::Refused) return r;
+        if (r.status != basalt::model::Status::Refused || r.host_pressure) return r;
     }
     if (pool_trim_partials(b)) {
         r = s.kv_back(positions);
-        if (r.status != basalt::model::Status::Refused) return r;
+        if (r.status != basalt::model::Status::Refused || r.host_pressure) return r;
     }
     bool noted = false;
     for (const auto& idle : pool_idle(b, solo)) {
@@ -458,7 +458,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         pool_park(idle.second, false, &beside_failed, b);
         if (beside_failed) return {basalt::model::Status::Error, kBesideFailed};
         r = s.kv_back(positions);
-        if (r.status != basalt::model::Status::Refused) {
+        if (r.status != basalt::model::Status::Refused || r.host_pressure) {
             if (r.ok()) s.kv_room_take();
             return r;
         }
@@ -473,8 +473,8 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
 basalt::model::Result SessionRuntime::pool_admit(int b, int64_t positions, int64_t prompt_tokens) {
     basalt::model::Result r{basalt::model::Status::Refused, "running slots wait for room"};
     if (pool_waiting() == 0) r = pool_back(b, positions, b != 0, false, prompt_tokens);
-    if (r.status == basalt::model::Status::Refused) r = preempt_for(b, positions, r);
-    if (r.status == basalt::model::Status::Refused && !batch_running() && release_partials(b))
+    if (r.status == basalt::model::Status::Refused && !r.host_pressure) r = preempt_for(b, positions, r);
+    if (r.status == basalt::model::Status::Refused && !r.host_pressure && !batch_running() && release_partials(b))
         r = pool_back(b, positions, b != 0, false, prompt_tokens);
     return r;
 }

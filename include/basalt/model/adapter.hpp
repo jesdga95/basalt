@@ -91,6 +91,7 @@ enum class Status { Ok, NotImplemented, Error, Refused };
 struct Result {
     Status status = Status::Ok;
     std::string message;
+    bool host_pressure = false;
     bool ok() const { return status == Status::Ok; }
 };
 
