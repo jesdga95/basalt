@@ -675,12 +675,12 @@ uint8_t e4m3_enc(float x) {
     if (exp < -6) {
         const int m = (int) std::lrintf(ax * 512.0f);
         if (m >= 8) return (uint8_t) (sign | 0x08);
-        return (uint8_t) (sign | m < 0 ? sign : sign | m);
+        return (uint8_t) (sign | m);
     }
     int ef = exp + 7;
     int m = (int) std::lrintf((fr * 2.0f - 1.0f) * 8.0f);
     if (m == 8) { m = 0; ++ef; }
-    if (ef >= 15) return (uint8_t) (sign | 0x7e);
+    if (ef > 15 || (ef == 15 && m == 7)) return (uint8_t) (sign | 0x7e);
     return (uint8_t) (sign | (ef << 3) | m);
 }
 
