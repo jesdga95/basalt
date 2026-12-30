@@ -500,6 +500,67 @@ class Api(unittest.TestCase):
             if old_dir is None:
                 shared.__dict__.pop("model_dir", None)
 
+    def test_a_blocked_pack_lookup_does_not_hold_the_download_routes(self):
+        import threading
+        import time
+        from serve import pack_download
+        shared = self.httpd.router.shared
+        old_manager = getattr(shared, "pack_downloads", None)
+        old_entries = (getattr(shared, "config_entries", None), getattr(shared, "config_dir", None))
+        old_dir = getattr(shared, "model_dir", None)
+        shared.pack_downloads = pack_download.Manager()
+        shared.config_entries = []
+        shared.config_dir = None
+        shared.model_dir = Path(self.tmp.name)
+        entered, release, done = threading.Event(), threading.Event(), threading.Event()
+        answers = {}
+
+        def slow_pick(repo, model_id, timeout=30.0):
+            entered.set()
+            release.wait(10)
+            return [("Slow-Pack.basalt", 10)]
+
+        def lookup():
+            answers["download"] = self._post("/api/model-catalog/download", {"model": "Qwen3.8-Flash-Next"})
+
+        def probe():
+            t0 = time.monotonic()
+            with urllib.request.urlopen(self.base + "/api/model-catalog/downloads", timeout=30) as r:
+                polled = json.loads(r.read())
+            cancel = self._post("/api/model-catalog/download/cancel", {"model": "Qwen3.8-Flash-Next"})
+            folder = self._post("/api/model-catalog/dir", {"dir": str(Path(self.tmp.name) / "other")})
+            answers["probe"] = (time.monotonic() - t0, polled, cancel, folder)
+            done.set()
+
+        try:
+            with mock.patch.object(pack_download, "pick_pack", side_effect=slow_pick), \
+                    mock.patch.object(pack_download.Manager, "_run", lambda *a, **k: None):
+                t1 = threading.Thread(target=lookup)
+                t1.start()
+                self.assertTrue(entered.wait(5), "the pack lookup started")
+                t2 = threading.Thread(target=probe)
+                t2.start()
+                answered = done.wait(2.0)
+                release.set()
+                t2.join(5)
+                t1.join(5)
+            self.assertTrue(answered, "the download routes answer while the pack lookup runs")
+            elapsed, polled, cancel, folder = answers["probe"]
+            self.assertLess(elapsed, 1.0, f"downloads, cancel and dir took {elapsed:.2f}s during the lookup")
+            self.assertEqual(polled["downloads"]["Qwen3.8-Flash-Next"]["state"], "resolving")
+            self.assertEqual(cancel[0], 202, cancel[1])
+            self.assertEqual(folder[0], 409, folder[1])
+        finally:
+            if old_manager is None:
+                shared.__dict__.pop("pack_downloads", None)
+            else:
+                shared.pack_downloads = old_manager
+            shared.config_entries, shared.config_dir = old_entries
+            if old_dir is None:
+                shared.__dict__.pop("model_dir", None)
+            else:
+                shared.model_dir = old_dir
+
     def test_the_delete_route_refuses_a_loading_or_busy_pack(self):
         router = self.httpd.router
         front, shared = router.front, router.shared

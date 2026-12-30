@@ -13,6 +13,7 @@ paused, done, failed or cancelled.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -320,11 +321,15 @@ class Manager:
         threading.Thread(target=self._run, args=args, name=f"pack-download-{model_id}", daemon=True).start()
         return True
 
-    def start(self, model_id: str, repo: str, target_dir) -> dict:
-        """Find the pack and begin streaming it; raises DownloadError with the route's status when it cannot."""
-        with self.lock:
+    def start(self, model_id: str, repo: str, target_dir, folder_lock=None) -> dict:
+        """Find the pack and begin streaming it; raises DownloadError with the route's status when it cannot. `target_dir`
+        may be a callable, read while `folder_lock` is held together with the record's reservation, so the folder
+        cannot change between being read and being used without the lock being held across the pack lookup."""
+        with (folder_lock if folder_lock is not None else contextlib.nullcontext()), self.lock:
             if any(rec.get("state") in RUNNING for rec in self.records.values()):
                 raise DownloadError("another pack download is running", 409)
+            if callable(target_dir):
+                target_dir = target_dir()
             self.records[model_id] = {"state": "resolving", "file": None, "done": 0, "total": None,
                                       "speed": 0, "error": None, "repo": repo, "dir": str(target_dir),
                                       "paused": False, "cancel": False, "validator": None, "parts": []}

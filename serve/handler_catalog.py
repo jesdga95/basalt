@@ -146,9 +146,10 @@ def catalog_routes(router, shared):
                 return self._json(400, {"error": {"message": f"no Hugging Face repository in {row['pack']}"}})
             manager = manager_for(shared)
             try:
-                with lock_for(shared):     # the folder is read and the download reserved together: no change between
-                    started = manager.start(model_id, repo, model_catalog.pack_dir(
-                        entries, base, getattr(shared, "model_dir", None)))
+                # the folder is read and the download reserved together under the lock; the pack lookup that follows
+                # does not hold it, so the other download routes answer while it runs
+                started = manager.start(model_id, repo, lambda: model_catalog.pack_dir(
+                    entries, base, getattr(shared, "model_dir", None)), lock_for(shared))
             except DownloadError as e:
                 return self._json(e.status, {"error": {"message": str(e)}})
             self._json(202, started)
