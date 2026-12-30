@@ -308,6 +308,7 @@ private:
     static constexpr float promote_load = 0.0f;
     std::vector<int32_t> prof_rank{};
     SwapRanker swap_ranker_;
+    std::vector<uint32_t> expert_bytes_, slot_room_;   // [layer * n_expert + e]: the expert's size (empty: one size a layer), and its slot's
     std::vector<Swap> ranked_swaps_;
     // the next round's ranking, made while the lone slot's drafts run, with what it read and its arguments
     SwapRankSnapshot ahead_in_;
@@ -871,6 +872,7 @@ private:
     int init_verify();
     int init_tiers();
     void share_slots();
+    void plan_sized_swaps();
     int init_memory();
     int capture_windows();
 };

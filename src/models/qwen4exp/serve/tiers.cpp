@@ -209,6 +209,16 @@ bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, si
                            std::vector<Swap>& swaps) {
     if (across) return swap_ranker_.across(input, base, cap, saturation, swaps);
     if (xq_pools > 0) return swap_ranker_.by_pool(input, xq_pool_of, xq_pools, cap, saturation, swaps);
+    if (!expert_bytes_.empty()) {
+        const uint64_t* soff = xcache.slot_offsets();
+        const int64_t slots = xcache.full_slots();
+        slot_room_.assign(input.res.size(), 0);
+        for (size_t i = 0; i < input.res.size(); ++i) {
+            const int32_t s = input.res[i];
+            if (s >= 0 && s < slots) slot_room_[i] = (uint32_t) ((s + 1 < slots ? soff[s + 1] : (uint64_t) xcache.full_bytes()) - soff[s]);
+        }
+        return swap_ranker_.sized(input, expert_bytes_, slot_room_, cap, saturation, swaps);
+    }
     return swap_ranker_.by_layer(input, promote_load, cap, saturation, swaps);
 }
 
@@ -913,10 +923,26 @@ int Engine::init_tiers() {
     return 0;
 }
 
+// One card and a pack whose experts differ in size inside a layer: the rounds match each wanted expert to a slot it fits.
+void Engine::plan_sized_swaps() {
+    expert_bytes_.clear();
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    bool per_expert = false;
+    for (int64_t l = 0; l < g.n_layers; ++l) per_expert = per_expert || lay.has_per_expert(l);
+    if (!per_expert || multi_gpu || peer.valid() || !xpeers.empty() || xcache.slot_offsets() == nullptr) return;
+    expert_bytes_.assign((size_t) (g.n_layers * g.n_expert), 0);
+    for (int64_t l = 0; l < g.n_layers; ++l)
+        for (int64_t e = 0; e < g.n_expert; ++e)
+            expert_bytes_[(size_t) (l * g.n_expert + e)] = (uint32_t) lay.blob_size(l, e);
+    if (!drive.d.usage.empty() && o.adapt_every > 0 && o.adapt_swaps > 0)
+        basalt::log::info("basalt serve", "adaptive tier: experts of several sizes, each goes to a slot it fits");
+}
+
 // One card and a pack of several expert sizes, one a layer: the layers of one size share their slots. Not when only the
 // file holds some experts at the start (`tier_spill`): the more frequent swaps can then cost more than their hits save.
 void Engine::share_slots() {
     xq_pools = 0;
+    plan_sized_swaps();
     bool per_layer = !xq_across && !peer.valid() && xpeers.empty() && !multi_gpu && tier_spill.experts == 0;
     for (int64_t l = 0; per_layer && l < g.n_layers; ++l) per_layer = !basalt::kernels::cpu::expert_layout().has_per_expert(l);
     if (per_layer) {

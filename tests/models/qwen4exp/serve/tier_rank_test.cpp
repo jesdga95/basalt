@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <random>
@@ -214,6 +215,50 @@ bool pool_checks(const Fixture& f, int pools, size_t cap, size_t saturation) {
     return ok;
 }
 
+// `sized`: every swap fits its slot, is a gain and uses each expert and each slot once. No wanted expert is left out while a
+// slot it fits holds a clearly less used one. With one size the gains are `across`'s main pass's.
+bool sized_checks(const Fixture& f, std::mt19937& rng, size_t cap, size_t saturation) {
+    const auto input = f.input();
+    constexpr uint32_t sizes[] = {998400, 1047552, 1096704, 1145856, 1195008};
+    std::vector<uint32_t> bytes(f.usage.size()), room(f.usage.size(), 0);
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        const unsigned k = rng() % 5;
+        bytes[i] = sizes[k];
+        if (f.res[i] >= 0) room[i] = sizes[k + rng() % (5 - k)];
+    }
+    SwapRanker ranker;
+    std::vector<Swap> got;
+    const bool sat = ranker.sized(input, bytes, room, cap, saturation, got);
+    std::vector<uint8_t> seen(f.usage.size(), 0);
+    bool ok = got.size() <= cap && (!sat || got.size() >= std::min(cap, saturation));
+    const auto wanted = [&](size_t i) { return input.on_peer(i) ? f.usage[i] - 10.0f : f.usage[i]; };
+    for (size_t k = 0; ok && k < got.size(); ++k) {
+        const Swap& s = got[k];
+        const size_t in = (size_t) s.layer * f.experts + s.in, out = (size_t) s.lout * f.experts + s.out;
+        ok = f.res[in] < 0 && f.res[out] >= 0 && bytes[in] <= room[out] && s.gain == wanted(in) - f.usage[out] &&
+             s.gain >= SwapRanker::kSizedGain && !input.reserved(in) && !input.reserved(out) && !seen[in]++ &&
+             !seen[out]++ && (k == 0 || got[k - 1].gain >= s.gain);
+    }
+    const size_t all = f.usage.size() + 1;
+    (void) ranker.sized(input, bytes, room, all, all, got);
+    std::vector<uint8_t> done(f.usage.size(), 0);
+    for (const Swap& s : got) done[(size_t) s.layer * f.experts + s.in] = done[(size_t) s.lout * f.experts + s.out] = 1;
+    for (size_t i = 0; ok && i < f.usage.size(); ++i) {
+        if (f.res[i] >= 0 || done[i] || input.reserved(i) || f.usage[i] < SwapRanker::kSizedGain) continue;
+        for (size_t j = 0; ok && j < f.usage.size(); ++j)
+            if (f.res[j] >= 0 && !done[j] && !input.reserved(j) && room[j] >= bytes[i])
+                ok = wanted(i) < f.usage[j] + SwapRanker::kSizedGain;
+    }
+    std::fill(bytes.begin(), bytes.end(), sizes[0]);
+    for (size_t i = 0; i < room.size(); ++i) room[i] = f.res[i] >= 0 ? sizes[0] : 0;
+    std::vector<Swap> plain;
+    const bool a = ranker.across(input, 0, cap, saturation, plain), b = ranker.sized(input, bytes, room, cap, saturation, got);
+    ok = ok && a == b && std::equal(plain.begin(), plain.end(), got.begin(), got.end(),
+                                    [](const Swap& x, const Swap& y) { return x.gain == y.gain; });
+    if (!ok) std::printf("tier rank by size: wrong (cap %zu, %zu swaps)\n", cap, got.size());
+    return ok;
+}
+
 void randomize(Fixture& f, std::mt19937& rng, unsigned kind, unsigned resident_percent, bool with_peer) {
     if (with_peer) f.peer.resize(f.res.size(), -1);
     for (size_t i = 0; i < f.usage.size(); ++i) {
@@ -311,6 +356,7 @@ int main() {
         randomize(f, rng, i % 3, residency[i % 6], i % 4 != 0);
         if (!compare.check(f, "random table", base[i % 7], i % 3 == 0 ? 1.0f : 0.0f)) return 1;
         if (!pool_checks(f, 1 + (int) (i % 9), base[(i + 3) % 7] * (1 + i % 4), 2 * base[(i + 3) % 7])) return 1;
+        if (i % 5 == 0 && !sized_checks(f, rng, base[(i + 2) % 7] * (1 + i % 4), 2 * base[(i + 2) % 7])) return 1;
         if (i % 2 == 0 && bench_tables.size() < 16) {
             randomize(f, rng, 0, 45, false);
             f.peer.clear();
