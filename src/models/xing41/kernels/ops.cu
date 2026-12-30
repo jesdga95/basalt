@@ -129,6 +129,191 @@ __global__ void mla_unpack_kv_b_f32_kernel(const void* __restrict__ kv_b, int gg
     }
 }
 
+__global__ void mla_unpack_kv_b_f16_kernel(const void* __restrict__ kv_b, int ggml_type, int qk_nope, int v_dim,
+                                           int kv_lora, uint16_t* __restrict__ w_uk, uint16_t* __restrict__ w_uv) {
+    const int h = blockIdx.y;
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int per_h = qk_nope + v_dim;
+    const size_t src_row = (size_t) h * per_h + r;
+    uint16_t* dst = (r < qk_nope) ? (w_uk + ((size_t) h * qk_nope + r) * kv_lora)
+                                  : (w_uv + ((size_t) h * v_dim + (r - qk_nope)) * kv_lora);
+    for (int c = tid; c < kv_lora; c += blockDim.x) {
+        dst[c] = __half_as_ushort(__float2half_rn(read_row_elem(kv_b, ggml_type, src_row, c, kv_lora)));
+    }
+}
+
+__global__ void mla_pack_q_nope_f16_kernel(const float* __restrict__ q, int n_tokens, int n_heads, int qk_nope,
+                                           int qk_rope, uint16_t* __restrict__ q_nope_ht) {
+    const int h = blockIdx.y;
+    const int t = blockIdx.z;
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= qk_nope) return;
+    const int qd = qk_nope + qk_rope;
+    q_nope_ht[((size_t) h * n_tokens + t) * qk_nope + d] =
+        __half_as_ushort(__float2half_rn(q[((size_t) t * n_heads + h) * qd + d]));
+}
+
+__global__ void f32_to_f16_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[i] = __half_as_ushort(__float2half_rn(src[i]));
+}
+
+// Coalesced warp-level reader for kv_b row `src_row`, block `blk_c = c >> 5`, lane `lane = c & 31`.
+__device__ __forceinline__ float read_kv_b_warp(const void* kv_b, int ggml_type, size_t src_row, int blk_c, int lane,
+                                                int kv_lora) {
+    const int c = (blk_c << 5) + lane;
+    if (ggml_type == 8) {   // Q8_0: 34 B per 32 elems (coalesced 32-byte warp read)
+        const size_t nblk = (size_t) (kv_lora >> 5);
+        const uint8_t* blk = reinterpret_cast<const uint8_t*>(kv_b) + (src_row * nblk + (size_t) blk_c) * 34u;
+        const float sc = __half2float(*reinterpret_cast<const __half*>(blk));
+        return sc * (float) reinterpret_cast<const int8_t*>(blk + 2)[lane];
+    }
+    if (ggml_type == 30) {  // BF16
+        const uint16_t bits = reinterpret_cast<const uint16_t*>(kv_b)[src_row * (size_t) kv_lora + c];
+        return __bfloat162float(__ushort_as_bfloat16(bits));
+    }
+    return reinterpret_cast<const float*>(kv_b)[src_row * (size_t) kv_lora + c];
+}
+
+// Direct decode Q-absorb (T == 1): q_lat[h, 0, c] = sum_d q[0, h, d] * kv_b[h*(qk_nope+v_dim) + d, c].
+// Block: 128 threads (4 warps = 4 Q8_0 blocks = 128 c-columns); grid: (kv_lora/128, n_heads).
+__global__ void mla_q_absorb_direct_t1_kernel(const void* __restrict__ kv_b, int ggml_type, const float* __restrict__ q,
+                                              int n_heads, int qk_nope, int qk_rope, int v_dim, int kv_lora,
+                                              float* __restrict__ q_lat) {
+    extern __shared__ float s_q[];   // [qk_nope]
+    const int h = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int blk_c = blockIdx.x * 4 + wid;
+    const int c = (blk_c << 5) + lane;
+    const int qd = qk_nope + qk_rope;
+
+    const float* qh = q + (size_t) h * qd;
+    for (int d = tid; d < qk_nope; d += blockDim.x) s_q[d] = qh[d];
+    __syncthreads();
+
+    if (c >= kv_lora) return;
+    const size_t base_row = (size_t) h * (size_t) (qk_nope + v_dim);
+    float acc = 0.0f;
+    for (int d = 0; d < qk_nope; ++d) {
+        const float w = read_kv_b_warp(kv_b, ggml_type, base_row + (size_t) d, blk_c, lane, kv_lora);
+        acc = fmaf(s_q[d], w, acc);
+    }
+    q_lat[(size_t) h * kv_lora + c] = acc;
+}
+
+// Direct decode Q-absorb (1 <= T <= 8, unrolled over compile-time kMaxT for zero register spills).
+__global__ void mla_q_absorb_direct_multi_kernel(const void* __restrict__ kv_b, int ggml_type,
+                                                 const float* __restrict__ q, int n_tokens, int n_heads, int qk_nope,
+                                                 int qk_rope, int v_dim, int kv_lora, float* __restrict__ q_lat) {
+    constexpr int kMaxT = 8;
+    extern __shared__ float s_q[];   // [n_tokens * qk_nope]
+    const int h = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int blk_c = blockIdx.x * 4 + wid;
+    const int c = (blk_c << 5) + lane;
+    const int qd = qk_nope + qk_rope;
+
+    for (int t = 0; t < n_tokens; ++t) {
+        const float* qh = q + ((size_t) t * n_heads + h) * qd;
+        for (int d = tid; d < qk_nope; d += blockDim.x) s_q[t * qk_nope + d] = qh[d];
+    }
+    __syncthreads();
+
+    if (c >= kv_lora) return;
+    const size_t base_row = (size_t) h * (size_t) (qk_nope + v_dim);
+    float acc[kMaxT];
+#pragma unroll
+    for (int t = 0; t < kMaxT; ++t) acc[t] = 0.0f;
+
+    for (int d = 0; d < qk_nope; ++d) {
+        const float w = read_kv_b_warp(kv_b, ggml_type, base_row + (size_t) d, blk_c, lane, kv_lora);
+#pragma unroll
+        for (int t = 0; t < kMaxT; ++t) {
+            if (t < n_tokens) acc[t] = fmaf(s_q[t * qk_nope + d], w, acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < kMaxT; ++t) {
+        if (t < n_tokens) q_lat[((size_t) h * n_tokens + t) * kv_lora + c] = acc[t];
+    }
+}
+
+// Direct decode V-unabsorb (T == 1): o_th[0, h, v] = sum_c o_lat[h, 0, c] * kv_b[h*(qk_nope+v_dim) + qk_nope + v, c].
+// Block: 256 threads (8 warps = 8 v-rows); grid: ((v_dim+7)/8, n_heads).
+__global__ void mla_v_unabsorb_direct_t1_kernel(const void* __restrict__ kv_b, int ggml_type,
+                                                const float* __restrict__ o_lat, int qk_nope, int v_dim, int kv_lora,
+                                                float* __restrict__ o_th) {
+    extern __shared__ float s_o[];   // [kv_lora]
+    const int h = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int v = blockIdx.x * 8 + wid;
+
+    const float* oh = o_lat + (size_t) h * kv_lora;
+    for (int c = tid; c < kv_lora; c += blockDim.x) s_o[c] = oh[c];
+    __syncthreads();
+
+    if (v >= v_dim) return;
+    const size_t src_row = (size_t) h * (size_t) (qk_nope + v_dim) + (size_t) (qk_nope + v);
+    const int nblk = kv_lora >> 5;
+    float acc = 0.0f;
+    for (int blk = 0; blk < nblk; ++blk) {
+        const float w = read_kv_b_warp(kv_b, ggml_type, src_row, blk, lane, kv_lora);
+        acc = fmaf(s_o[(blk << 5) + lane], w, acc);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) o_th[(size_t) h * v_dim + v] = acc;
+}
+
+// Direct decode V-unabsorb (1 <= T <= 8, unrolled over compile-time kMaxT for zero register spills).
+__global__ void mla_v_unabsorb_direct_multi_kernel(const void* __restrict__ kv_b, int ggml_type,
+                                                   const float* __restrict__ o_lat, int n_tokens, int n_heads,
+                                                   int qk_nope, int v_dim, int kv_lora, float* __restrict__ o_th) {
+    constexpr int kMaxT = 8;
+    extern __shared__ float s_o[];   // [n_tokens * kv_lora]
+    const int h = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int v = blockIdx.x * 8 + wid;
+
+    for (int t = 0; t < n_tokens; ++t) {
+        const float* oh = o_lat + ((size_t) h * n_tokens + t) * kv_lora;
+        for (int c = tid; c < kv_lora; c += blockDim.x) s_o[t * kv_lora + c] = oh[c];
+    }
+    __syncthreads();
+
+    if (v >= v_dim) return;
+    const size_t src_row = (size_t) h * (size_t) (qk_nope + v_dim) + (size_t) (qk_nope + v);
+    const int nblk = kv_lora >> 5;
+    float acc[kMaxT];
+#pragma unroll
+    for (int t = 0; t < kMaxT; ++t) acc[t] = 0.0f;
+
+    for (int blk = 0; blk < nblk; ++blk) {
+        const float w = read_kv_b_warp(kv_b, ggml_type, src_row, blk, lane, kv_lora);
+        const int c = (blk << 5) + lane;
+#pragma unroll
+        for (int t = 0; t < kMaxT; ++t) {
+            if (t < n_tokens) acc[t] = fmaf(s_o[t * kv_lora + c], w, acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < kMaxT; ++t) {
+        if (t < n_tokens) {
+            const float s = warp_sum(acc[t]);
+            if (lane == 0) o_th[((size_t) t * n_heads + h) * v_dim + v] = s;
+        }
+    }
+}
+
 __global__ void mla_pack_q_nope_f32_kernel(const float* __restrict__ q, int n_tokens, int n_heads, int qk_nope,
                                            int qk_rope, float* __restrict__ q_nope_ht) {
     const int h = blockIdx.y;
@@ -181,6 +366,56 @@ void mla_unpack_kv_b_f32(const void* kv_b, int ggml_type, int n_heads, int qk_no
     const dim3 grid((unsigned) (qk_nope + v_dim), (unsigned) n_heads);
     mla_unpack_kv_b_f32_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(kv_b, ggml_type, n_heads, qk_nope, v_dim,
                                                                         kv_lora, w_uk, w_uv);
+}
+
+void mla_unpack_kv_b_f16(const void* kv_b, int ggml_type, int n_heads, int qk_nope, int v_dim, int kv_lora,
+                         uint16_t* w_uk_f16, uint16_t* w_uv_f16, void* stream) {
+    if (n_heads <= 0) return;
+    const dim3 grid((unsigned) (qk_nope + v_dim), (unsigned) n_heads);
+    mla_unpack_kv_b_f16_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(kv_b, ggml_type, qk_nope, v_dim, kv_lora,
+                                                                        w_uk_f16, w_uv_f16);
+}
+
+void mla_pack_q_nope_f16(const float* q, int n_tokens, int n_heads, int qk_nope, int qk_rope, uint16_t* q_nope_ht_f16,
+                         void* stream) {
+    if (n_tokens <= 0 || n_heads <= 0) return;
+    const dim3 grid((unsigned) ((qk_nope + 127) / 128), (unsigned) n_heads, (unsigned) n_tokens);
+    mla_pack_q_nope_f16_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(q, n_tokens, n_heads, qk_nope, qk_rope,
+                                                                        q_nope_ht_f16);
+}
+
+void f32_to_f16(const float* src, uint16_t* dst, int64_t n, void* stream) {
+    if (n <= 0) return;
+    const unsigned grid = (unsigned) ((n + 255) / 256);
+    f32_to_f16_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(src, dst, n);
+}
+
+void mla_q_absorb_direct(const void* kv_b, int ggml_type, const float* q, int n_tokens, int n_heads, int qk_nope,
+                         int qk_rope, int v_dim, int kv_lora, float* q_lat, void* stream) {
+    if (n_tokens <= 0 || n_heads <= 0 || kv_lora <= 0) return;
+    const dim3 grid((unsigned) ((kv_lora + 127) / 128), (unsigned) n_heads);
+    const size_t smem = (size_t) n_tokens * (size_t) qk_nope * sizeof(float);
+    if (n_tokens == 1) {
+        mla_q_absorb_direct_t1_kernel<<<grid, 128, smem, (cudaStream_t) stream>>>(
+            kv_b, ggml_type, q, n_heads, qk_nope, qk_rope, v_dim, kv_lora, q_lat);
+    } else {
+        mla_q_absorb_direct_multi_kernel<<<grid, 128, smem, (cudaStream_t) stream>>>(
+            kv_b, ggml_type, q, n_tokens, n_heads, qk_nope, qk_rope, v_dim, kv_lora, q_lat);
+    }
+}
+
+void mla_v_unabsorb_direct(const void* kv_b, int ggml_type, const float* o_lat, int n_tokens, int n_heads, int qk_nope,
+                           int v_dim, int kv_lora, float* o_th, void* stream) {
+    if (n_tokens <= 0 || n_heads <= 0 || v_dim <= 0) return;
+    const dim3 grid((unsigned) ((v_dim + 7) / 8), (unsigned) n_heads);
+    const size_t smem = (size_t) n_tokens * (size_t) kv_lora * sizeof(float);
+    if (n_tokens == 1) {
+        mla_v_unabsorb_direct_t1_kernel<<<grid, 256, smem, (cudaStream_t) stream>>>(
+            kv_b, ggml_type, o_lat, qk_nope, v_dim, kv_lora, o_th);
+    } else {
+        mla_v_unabsorb_direct_multi_kernel<<<grid, 256, smem, (cudaStream_t) stream>>>(
+            kv_b, ggml_type, o_lat, n_tokens, n_heads, qk_nope, v_dim, kv_lora, o_th);
+    }
 }
 
 void mla_pack_q_nope_f32(const float* q, int n_tokens, int n_heads, int qk_nope, int qk_rope, float* q_nope_ht,

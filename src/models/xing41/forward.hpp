@@ -47,7 +47,7 @@ public:
 
     int window_cap() const { return cap_; }
     uint64_t held_bytes() const { return held_bytes_; }
-    uint64_t scratch_bytes() const { return scratch_bytes_; }
+    uint64_t scratch_bytes() const { return scratch_bytes_ + prefill_kvb_bytes_; }
 
 private:
     struct Scratch {
@@ -62,7 +62,7 @@ private:
         float* q_resid = nullptr;
         float* q = nullptr;
         float* kv_a = nullptr;
-        float* q_nope_ht = nullptr;
+        uint16_t* q_nope_ht_f16 = nullptr;
         float* q_lat = nullptr;
         float* o_lat = nullptr;
         float* o_ht = nullptr;
@@ -84,6 +84,8 @@ private:
 
     bool grow_scratch(int T, std::string& err);
     void free_scratch();
+    bool ensure_prefill_kvb(std::string& err);
+    void free_prefill_kvb();
     bool ensure_scores_buf(int rows, int stride, std::string& err);
     bool ensure_host_rows(int T, std::string& err);
     bool ensure_emb_host(int T, std::string& err);
@@ -109,9 +111,14 @@ private:
     cublasHandle_t cublas_ = nullptr;
     void* cublas_ws_ = nullptr;
 
-    // Reusable per-layer unpacked kv_b_proj buffers: W_UK [H, nope, kv_lora], W_UV [H, v_dim, kv_lora]
-    float* w_uk_ = nullptr;
-    float* w_uv_ = nullptr;
+    // Prefill-only unpacked FP16 kv_b buffers (lazily allocated for T > 8, freed in release_wide_window).
+    uint16_t* w_uk_f16_ = nullptr;
+    uint16_t* w_uv_f16_ = nullptr;
+    uint64_t prefill_kvb_bytes_ = 0;
+
+    // Fixed low-T Split-K MLA FlashDecoding workspace (~1 MiB for 128 heads).
+    float* mla_split_ws_ = nullptr;
+    int mla_max_splits_ = 0;
 
     // Quantized projection activation buffer + MMQ context
     int kqmax_ = 0;

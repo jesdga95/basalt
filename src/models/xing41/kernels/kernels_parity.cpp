@@ -333,6 +333,110 @@ void test_ops() {
                 if (uv[((size_t) h * VD + r) * LORA + c] != h_kvb[((size_t) h * (NOPE + VD) + NOPE + r) * LORA + c]) exact = false;
     }
     check(exact, "mla_unpack_kv_b_f32 F32 splits W_UK and W_UV bit-exact");
+
+    // Verify direct Q-absorb and V-unabsorb (T=1 and T=5) for F32 against FP64 reference.
+    for (int Tq : {1, 5}) {
+        const int ROPE = 64;
+        auto h_q = rand_vec(rng, (size_t) Tq * NH * (NOPE + ROPE), 0.3f);
+        auto h_olat = rand_vec(rng, (size_t) NH * Tq * LORA, 0.3f);
+        DevBuf<float> d_q(h_q.size()), d_qlat((size_t) NH * Tq * LORA);
+        DevBuf<float> d_ol(h_olat.size()), d_oth((size_t) Tq * NH * VD);
+        d_q.upload(h_q);
+        d_ol.upload(h_olat);
+        mla_q_absorb_direct(d_kvb.p, 0 /* F32 */, d_q.p, Tq, NH, NOPE, ROPE, VD, LORA, d_qlat.p, nullptr);
+        mla_v_unabsorb_direct(d_kvb.p, 0 /* F32 */, d_ol.p, Tq, NH, NOPE, VD, LORA, d_oth.p, nullptr);
+        ck(cudaDeviceSynchronize(), "direct kv_b sync");
+        const auto got_ql = d_qlat.download();
+        const auto got_ot = d_oth.download();
+
+        std::vector<float> ref_ql((size_t) NH * Tq * LORA, 0.0f);
+        std::vector<float> ref_ot((size_t) Tq * NH * VD, 0.0f);
+        for (int h = 0; h < NH; ++h) {
+            for (int t = 0; t < Tq; ++t) {
+                for (int c = 0; c < LORA; ++c) {
+                    double acc = 0.0;
+                    for (int d = 0; d < NOPE; ++d)
+                        acc += (double) h_q[((size_t) t * NH + h) * (NOPE + ROPE) + d] *
+                               (double) h_kvb[((size_t) h * (NOPE + VD) + d) * LORA + c];
+                    ref_ql[((size_t) h * Tq + t) * LORA + c] = (float) acc;
+                }
+                for (int v = 0; v < VD; ++v) {
+                    double acc = 0.0;
+                    for (int c = 0; c < LORA; ++c)
+                        acc += (double) h_olat[((size_t) h * Tq + t) * LORA + c] *
+                               (double) h_kvb[((size_t) h * (NOPE + VD) + NOPE + v) * LORA + c];
+                    ref_ot[((size_t) t * NH + h) * VD + v] = (float) acc;
+                }
+            }
+        }
+        const double eq = rel_l2(got_ql, ref_ql);
+        const double ev = rel_l2(got_ot, ref_ot);
+        std::printf("  direct kv_b (F32, T=%d): q_absorb rel_l2=%.3e, v_unabsorb rel_l2=%.3e\n", Tq, eq, ev);
+        check(eq < 1e-6, "mla_q_absorb_direct F32 matches fp64 ref");
+        check(ev < 1e-6, "mla_v_unabsorb_direct F32 matches fp64 ref");
+    }
+}
+
+void test_mla_split_k(bool fp8) {
+    std::mt19937 rng(fp8 ? 302 : 301);
+    const int SEQ = 300;
+    const int TOPK = 256;
+    const int NH = 32;
+    const int NOPE = 128;
+    const int ROPE = 64;
+    const int LORA = 512;
+    const float attn_scale = yarn_attn_scale(NOPE + ROPE, 32.0f, 1.0f);
+
+    const RopeTable rt = make_yarn_rope_table(ROPE, 100000.0f, 32.0f, 32768, 32.0f, 1.0f);
+    DevBuf<float> d_rope_step(32);
+    d_rope_step.upload(std::vector<float>(rt.step, rt.step + 32));
+
+    // Populate SEQ KV cache entries
+    auto h_kva = rand_vec(rng, (size_t) SEQ * (LORA + ROPE), 0.4f);
+    auto h_kvnw = rand_vec(rng, LORA, 0.1f);
+    for (float& x : h_kvnw) x += 1.0f;
+    std::vector<int32_t> pos_all(SEQ);
+    for (int i = 0; i < SEQ; ++i) pos_all[i] = i;
+    auto h_q_dummy = rand_vec(rng, (size_t) SEQ * NH * (NOPE + ROPE), 0.1f);
+
+    DevBuf<float> d_qd(h_q_dummy.size()), d_kva(h_kva.size()), d_kvnw(LORA);
+    DevBuf<int32_t> d_pos_all(SEQ);
+    const size_t kv_row_bytes = fp8 ? (size_t) kDsaFp8RowBytes : (size_t) (LORA + ROPE) * 2;
+    DevBuf<uint8_t> d_kv_cache((size_t) SEQ * kv_row_bytes);
+    d_qd.upload(h_q_dummy);
+    d_kva.upload(h_kva);
+    d_kvnw.upload(h_kvnw);
+    d_pos_all.upload(pos_all);
+    dsa_qkv_rope_and_store(d_qd.p, d_kva.p, d_kvnw.p, d_pos_all.p, SEQ, NH, NOPE, ROPE, LORA, 1e-6f, d_rope_step.p,
+                           d_kv_cache.p, fp8, nullptr);
+
+    // Test T=1 (full 256 active) and T=3 (mixed: 256 active, 80 active + -1 padding, 10 active + -1 padding)
+    for (int T : {1, 3}) {
+        auto h_q = rand_vec(rng, (size_t) T * NH * (NOPE + ROPE), 0.3f);
+        auto h_qlat = rand_vec(rng, (size_t) NH * T * LORA, 0.25f);
+        std::vector<int32_t> h_sel((size_t) T * TOPK, -1);
+        for (int t = 0; t < T; ++t) {
+            const int active = (t == 0) ? TOPK : (t == 1 ? 80 : 10);
+            for (int j = 0; j < active; ++j) h_sel[(size_t) t * TOPK + j] = (j * 7 + t * 3) % SEQ;
+        }
+        DevBuf<float> d_q(h_q.size()), d_qlat(h_qlat.size());
+        DevBuf<int32_t> d_sel(h_sel.size());
+        DevBuf<float> d_single((size_t) NH * T * LORA), d_split((size_t) NH * T * LORA);
+        DevBuf<float> d_ws(dsa_mla_split_ws_floats(8, NH, T));
+        d_q.upload(h_q);
+        d_qlat.upload(h_qlat);
+        d_sel.upload(h_sel);
+
+        dsa_mla_attention_preabsorbed(d_qlat.p, d_q.p, d_kv_cache.p, d_sel.p, T, NH, NOPE, TOPK, attn_scale, fp8,
+                                      d_single.p, nullptr, nullptr, 0);
+        dsa_mla_attention_preabsorbed(d_qlat.p, d_q.p, d_kv_cache.p, d_sel.p, T, NH, NOPE, TOPK, attn_scale, fp8,
+                                      d_split.p, nullptr, d_ws.p, 8);
+        ck(cudaDeviceSynchronize(), "split_k mla sync");
+        const double diff = rel_l2(d_split.download(), d_single.download());
+        std::printf("  mla_split_k (%s, T=%d, top_k=%d): rel_l2 vs single = %.3e\n", fp8 ? "fp8" : "fp16", T, TOPK,
+                    diff);
+        check(diff < 1e-6, "mla Split-K matches single-pass within 1e-6");
+    }
 }
 
 }  // namespace
@@ -347,6 +451,8 @@ int main() {
     test_indexer_and_mla(false);
     test_indexer_and_mla(true);
     test_ops();
+    test_mla_split_k(false);
+    test_mla_split_k(true);
     if (g_fail) {
         std::printf("xing41_kernels_parity: %d failure(s)\n", g_fail);
         return 1;

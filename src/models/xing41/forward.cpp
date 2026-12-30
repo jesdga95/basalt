@@ -74,7 +74,7 @@ ScratchPlan plan_scratch(const Geometry& g, int T) {
     p.off_q_resid = take(t * (uint64_t) g.q_lora * sizeof(float));
     p.off_q = take(t * H * (uint64_t) g.qk_head_dim() * sizeof(float));
     p.off_kv_a = take(t * (uint64_t) (g.kv_lora + g.qk_rope) * sizeof(float));
-    p.off_q_nope_ht = take(H * t * (uint64_t) g.qk_nope * sizeof(float));
+    p.off_q_nope_ht = take(H * t * (uint64_t) g.qk_nope * sizeof(uint16_t));
     p.off_q_lat = take(H * t * (uint64_t) g.kv_lora * sizeof(float));
     p.off_o_lat = take(H * t * (uint64_t) g.kv_lora * sizeof(float));
     p.off_o_ht = take(H * t * (uint64_t) g.v_dim * sizeof(float));
@@ -94,11 +94,17 @@ ScratchPlan plan_scratch(const Geometry& g, int T) {
     return p;
 }
 
+int mla_splits_for_heads(int n_heads) {
+    const int hb = std::max((n_heads + 7) / 8, 1);
+    return std::clamp(64 / hb, 1, kMlaMaxSplits);
+}
+
 }  // namespace
 
 uint64_t xing41_forward_footprint_bytes(const Geometry& g, const Pack& pack) {
     uint64_t bytes = kCublasWorkspace;
-    bytes += (uint64_t) g.n_head * (uint64_t) (g.qk_nope + g.v_dim) * (uint64_t) g.kv_lora * sizeof(float);
+    const int splits = mla_splits_for_heads(g.n_head);
+    if (splits > 1) bytes += dsa_mla_split_ws_floats(splits, g.n_head, 1) * sizeof(float);
 
     int kqmax = 0;
     for (const auto& [name, t] : pack.tensors) {
@@ -128,7 +134,11 @@ uint64_t xing41_window_bytes(const Geometry& g, uint64_t context, int tokens) {
     const uint64_t scores = (uint64_t) srows * std::max<uint64_t>(context, 1) * sizeof(float);
     const int kmax = std::max({g.n_embd, g.n_ff, g.n_head * g.v_dim});
     const uint64_t mmq = (tokens > kMmvqCols) ? prefill::mmq::q8_bytes(tokens, kmax) : 0;
-    return p.total + scores + mmq;
+    const uint64_t kvb_f16 = (tokens > kMmvqCols)
+                                 ? (uint64_t) g.n_head * (uint64_t) (g.qk_nope + g.v_dim) *
+                                       (uint64_t) g.kv_lora * sizeof(uint16_t)
+                                 : 0;
+    return p.total + scores + mmq + kvb_f16;
 }
 
 XingForward::XingForward(XingSession& session, std::string& err)
@@ -152,7 +162,16 @@ XingForward::XingForward(XingSession& session, std::string& err)
     }
 
     // Validate every device tensor format before running.
+    constexpr std::string_view kKvbSuffix = ".attn_kv_b.weight";
     for (const auto& [name, t] : model_.dev_tensors()) {
+        if (name.size() >= kKvbSuffix.size() &&
+            name.compare(name.size() - kKvbSuffix.size(), kKvbSuffix.size(), kKvbSuffix) == 0) {
+            if (t.type != kF32 && t.type != kQ8_0 && t.type != kBF16) {
+                err = "xing41 forward: '" + name + "' requires F32, BF16, or Q8_0 (got " +
+                      std::string(ggml_type_name(t.type)) + ")";
+                return;
+            }
+        }
         if (t.type == kF32 || t.type == kBF16) continue;
         if (!kernels::native_mmvq_supported(t.type)) {
             err = "xing41 forward: dense tensor '" + name + "' has unsupported type " + ggml_type_name(t.type);
@@ -182,12 +201,12 @@ XingForward::XingForward(XingSession& session, std::string& err)
     cublasSetWorkspace(cublas_, cublas_ws_, kCublasWorkspace);
     held_bytes_ += kCublasWorkspace;
 
-    const size_t uk_bytes = (size_t) geo_.n_head * (size_t) geo_.qk_nope * (size_t) geo_.kv_lora * sizeof(float);
-    const size_t uv_bytes = (size_t) geo_.n_head * (size_t) geo_.v_dim * (size_t) geo_.kv_lora * sizeof(float);
-    if (!ck(cudaMalloc(reinterpret_cast<void**>(&w_uk_), uk_bytes), "W_UK scratch", err) ||
-        !ck(cudaMalloc(reinterpret_cast<void**>(&w_uv_), uv_bytes), "W_UV scratch", err))
-        return;
-    held_bytes_ += uk_bytes + uv_bytes;
+    mla_max_splits_ = mla_splits_for_heads(geo_.n_head);
+    if (mla_max_splits_ > 1) {
+        const size_t split_bytes = dsa_mla_split_ws_floats(mla_max_splits_, geo_.n_head, 1) * sizeof(float);
+        if (!ck(cudaMalloc(reinterpret_cast<void**>(&mla_split_ws_), split_bytes), "MLA split workspace", err)) return;
+        held_bytes_ += split_bytes;
+    }
 
     if (!ck(cudaEventCreateWithFlags(&emb_done_, cudaEventDisableTiming), "embedding event", err) ||
         !ck(cudaHostAlloc(reinterpret_cast<void**>(&h_bounds_), 2 * sizeof(int32_t), cudaHostAllocDefault),
@@ -251,10 +270,29 @@ XingForward::~XingForward() {
     delete mmq_;
     if (dq8_) cudaFree(dq8_);
     if (emb_done_) cudaEventDestroy(emb_done_);
-    if (w_uk_) cudaFree(w_uk_);
-    if (w_uv_) cudaFree(w_uv_);
+    free_prefill_kvb();
+    if (mla_split_ws_) cudaFree(mla_split_ws_);
     if (cublas_ws_) cudaFree(cublas_ws_);
     if (cublas_) cublasDestroy(cublas_);
+}
+
+bool XingForward::ensure_prefill_kvb(std::string& err) {
+    if (w_uk_f16_ && w_uv_f16_) return true;
+    const size_t uk_bytes = (size_t) geo_.n_head * (size_t) geo_.qk_nope * (size_t) geo_.kv_lora * sizeof(uint16_t);
+    const size_t uv_bytes = (size_t) geo_.n_head * (size_t) geo_.v_dim * (size_t) geo_.kv_lora * sizeof(uint16_t);
+    if (!ck(cudaMalloc(reinterpret_cast<void**>(&w_uk_f16_), uk_bytes), "W_UK f16 scratch", err) ||
+        !ck(cudaMalloc(reinterpret_cast<void**>(&w_uv_f16_), uv_bytes), "W_UV f16 scratch", err)) {
+        free_prefill_kvb();
+        return false;
+    }
+    prefill_kvb_bytes_ = uk_bytes + uv_bytes;
+    return true;
+}
+
+void XingForward::free_prefill_kvb() {
+    if (w_uk_f16_) { cudaFree(w_uk_f16_); w_uk_f16_ = nullptr; }
+    if (w_uv_f16_) { cudaFree(w_uv_f16_); w_uv_f16_ = nullptr; }
+    prefill_kvb_bytes_ = 0;
 }
 
 void XingForward::free_scratch() {
@@ -286,7 +324,7 @@ bool XingForward::grow_scratch(int T, std::string& err) {
     s_.q_resid = at_f(p.off_q_resid);
     s_.q = at_f(p.off_q);
     s_.kv_a = at_f(p.off_kv_a);
-    s_.q_nope_ht = at_f(p.off_q_nope_ht);
+    s_.q_nope_ht_f16 = reinterpret_cast<uint16_t*>(base + p.off_q_nope_ht);
     s_.q_lat = at_f(p.off_q_lat);
     s_.o_lat = at_f(p.off_o_lat);
     s_.o_ht = at_f(p.off_o_ht);
@@ -310,12 +348,14 @@ bool XingForward::grow_scratch(int T, std::string& err) {
 }
 
 void XingForward::release_wide_window() {
-    if (cap_ > kExpertRows) {
+    if (cap_ > kExpertRows || mmq_cap_ > 0 || w_uk_f16_ || w_uv_f16_) {
         cudaStreamSynchronize(session_.stream());
+    }
+    if (cap_ > kExpertRows) {
         free_scratch();
     }
+    free_prefill_kvb();
     if (mmq_cap_ > 0) {
-        cudaStreamSynchronize(session_.stream());
         if (mmq_xq_) { cudaFree(mmq_xq_); mmq_xq_ = nullptr; }
         if (mmq_ids_) { cudaFree(mmq_ids_); mmq_ids_ = nullptr; }
         mmq_cap_ = 0;

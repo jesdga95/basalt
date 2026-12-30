@@ -201,19 +201,8 @@ __global__ void store_idx_k_kernel(const float* __restrict__ ik, const int32_t* 
 
 // ---- 3. Causal Indexer Scoring & Radix Top-K (win_size == 0) ----
 
-__device__ __forceinline__ float load_idx_k_elem(const uint8_t* cache, size_t cell, int d, int idx_dim, bool fp8) {
-    if (!fp8) {
-        const __half* src = reinterpret_cast<const __half*>(cache) + cell * (size_t) idx_dim;
-        return __half2float(src[d]);
-    }
-    const uint8_t* row = cache + cell * (size_t) kIdxFp4RowBytes;
-    const uint8_t byte = row[d >> 1];
-    const uint8_t nib = (d & 1) ? (byte >> 4) : (byte & 0x0F);
-    const float sc = ldexpf(1.0f, (int) row[64 + (d >> 5)] - 127);
-    return kE2M1[nib] * sc;
-}
-
-// Fast shared-Q, warp-per-key scorer for idx_dim == 128, idx_heads <= 64.
+// Fast shared-Q, warp-per-key vectorized scorer for idx_dim == 128, idx_heads <= 64.
+// Each lane owns 4 contiguous dimensions [4*lane .. 4*lane+3]: 1 MXFP4 scale per lane, coalesced 64B/256B loads, LDS.128.
 __global__ void dsa_indexer_score_128_kernel(const float* __restrict__ iq, const float* __restrict__ iweights,
                                              const uint8_t* __restrict__ idx_k_cache, const int32_t* __restrict__ pos,
                                              int idx_heads, int top_k, bool fp8, float* __restrict__ scores_buf,
@@ -227,28 +216,44 @@ __global__ void dsa_indexer_score_128_kernel(const float* __restrict__ iq, const
     const int wid = tid >> 5;
     const int lane = tid & 31;
 
-    __shared__ float sq[64][kDim];
+    __shared__ alignas(16) float sq[64][kDim];
     __shared__ float sw[64];
     const float wscale = rsqrtf((float) (kDim * idx_heads));
     if (tid < idx_heads) sw[tid] = iweights[(size_t) t * idx_heads + tid] * wscale;
-    const float* iq_t = iq + (size_t) t * idx_heads * kDim;
-    for (int i = tid; i < idx_heads * kDim; i += blockDim.x) {
-        sq[i >> 7][i & 127] = iq_t[i];
-    }
+    const float4* iq4 = reinterpret_cast<const float4*>(iq + (size_t) t * idx_heads * kDim);
+    float4* sq4 = reinterpret_cast<float4*>(&sq[0][0]);
+    const int n4 = idx_heads * (kDim / 4);
+    for (int i = tid; i < n4; i += blockDim.x) sq4[i] = iq4[i];
     __syncthreads();
 
     float* out = scores_buf + (size_t) t * scores_stride;
     const int n_warps = blockDim.x >> 5;
     const int stride_k = gridDim.x * n_warps;
     for (int k = blockIdx.x * n_warps + wid; k < seq_len; k += stride_k) {
-        const float kv0 = load_idx_k_elem(idx_k_cache, (size_t) k, lane, kDim, fp8);
-        const float kv1 = load_idx_k_elem(idx_k_cache, (size_t) k, lane + 32, kDim, fp8);
-        const float kv2 = load_idx_k_elem(idx_k_cache, (size_t) k, lane + 64, kDim, fp8);
-        const float kv3 = load_idx_k_elem(idx_k_cache, (size_t) k, lane + 96, kDim, fp8);
+        float kv0, kv1, kv2, kv3;
+        if (fp8) {
+            const uint8_t* row = idx_k_cache + (size_t) k * (size_t) kIdxFp4RowBytes;
+            const uint8_t b0 = row[2 * lane];
+            const uint8_t b1 = row[2 * lane + 1];
+            const uint8_t exp_u = row[64 + (lane >> 3)];
+            const float sc = exp_u ? __uint_as_float((uint32_t) exp_u << 23) : 5.87747175e-39f;
+            kv0 = kE2M1[b0 & 0x0Fu] * sc;
+            kv1 = kE2M1[b0 >> 4] * sc;
+            kv2 = kE2M1[b1 & 0x0Fu] * sc;
+            kv3 = kE2M1[b1 >> 4] * sc;
+        } else {
+            const __half2* row2 = reinterpret_cast<const __half2*>(idx_k_cache) + (size_t) k * 64 + 2 * lane;
+            const float2 f01 = __half22float2(row2[0]);
+            const float2 f23 = __half22float2(row2[1]);
+            kv0 = f01.x;
+            kv1 = f01.y;
+            kv2 = f23.x;
+            kv3 = f23.y;
+        }
         float total = 0.0f;
         for (int h = 0; h < idx_heads; ++h) {
-            const float* qh = sq[h];
-            float dot = fmaf(qh[lane], kv0, fmaf(qh[lane + 32], kv1, fmaf(qh[lane + 64], kv2, qh[lane + 96] * kv3)));
+            const float4 q4 = reinterpret_cast<const float4*>(sq[h])[lane];
+            float dot = fmaf(q4.x, kv0, fmaf(q4.y, kv1, fmaf(q4.z, kv2, q4.w * kv3)));
             dot = warp_sum(dot);
             if (dot > 0.0f) total = fmaf(dot, sw[h], total);
         }
@@ -457,6 +462,167 @@ __global__ void dsa_mla_attention_preabsorbed_gqa512_kernel(
     }
 }
 
+// Split-K FlashDecoding pass: each z-block processes a disjoint slice of sel_idx and writes normalized part_o + (m, l).
+__global__ void dsa_mla_attention_split_gqa512_kernel(
+    const float* __restrict__ q_lat_in, const float* __restrict__ q_full, const uint8_t* __restrict__ kv_cache,
+    const int32_t* __restrict__ sel_idx, int n_tokens, int n_heads, int qk_nope, int top_k, int chunk,
+    float attn_scale, bool fp8, float* __restrict__ part_o, float* __restrict__ part_ml) {
+    constexpr int kRope = 64;
+    constexpr int kLora = 512;
+    constexpr int kTile = 8;
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int h = blockIdx.x * 8 + wid;
+    const int t = blockIdx.y;
+    const int s = blockIdx.z;
+    const bool active = h < n_heads;
+
+    const int s_begin = s * chunk;
+    const int s_end = min(top_k, s_begin + chunk);
+    const int32_t* sel = sel_idx + (size_t) t * top_k;
+
+    const size_t slot = ((size_t) s * (size_t) n_heads + (size_t) h) * (size_t) n_tokens + (size_t) t;
+    if (s_begin >= s_end || sel[s_begin] < 0) {
+        if (active && lane == 0) {
+            part_ml[slot * 2u] = -INFINITY;
+            part_ml[slot * 2u + 1u] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ float s_ckv[kTile][kLora];
+    __shared__ float s_kpe[kTile][kRope];
+
+    float q_pe0 = 0.0f, q_pe1 = 0.0f;
+    float q_lat[16];
+    float o_lat[16];
+    if (active) {
+        const float* ql = q_lat_in + ((size_t) h * n_tokens + t) * kLora;
+        const float* qp = q_full + ((size_t) t * n_heads + h) * (qk_nope + kRope) + qk_nope;
+        q_pe0 = qp[lane];
+        q_pe1 = qp[lane + 32];
+#pragma unroll
+        for (int blk = 0; blk < 16; ++blk) {
+            q_lat[blk] = ql[lane + 32 * blk];
+            o_lat[blk] = 0.0f;
+        }
+    } else {
+#pragma unroll
+        for (int blk = 0; blk < 16; ++blk) {
+            q_lat[blk] = 0.0f;
+            o_lat[blk] = 0.0f;
+        }
+    }
+
+    float m = -INFINITY;
+    float l = 0.0f;
+
+    for (int s0 = s_begin; s0 < s_end; s0 += kTile) {
+        int cnt = 0;
+        int32_t cells[kTile];
+#pragma unroll
+        for (int r = 0; r < kTile; ++r) {
+            if (s0 + r < s_end) {
+                const int32_t c = sel[s0 + r];
+                if (c >= 0) {
+                    cells[cnt++] = c;
+                    continue;
+                }
+            }
+            break;
+        }
+        if (cnt == 0) break;
+
+        for (int r = 0; r < cnt; ++r) {
+            const size_t cell = (size_t) cells[r];
+            if (!fp8) {
+                const __half* row = reinterpret_cast<const __half*>(kv_cache) + cell * (size_t) (kLora + kRope);
+                s_ckv[r][tid] = __half2float(row[tid]);
+                s_ckv[r][tid + 256] = __half2float(row[tid + 256]);
+                if (tid < kRope) s_kpe[r][tid] = __half2float(row[kLora + tid]);
+            } else {
+                const uint8_t* row = kv_cache + cell * (size_t) kDsaFp8RowBytes;
+                const float* scales = reinterpret_cast<const float*>(row + kLora);
+                const uint16_t* rope_in = reinterpret_cast<const uint16_t*>(row + kLora + (kLora / 128) * 4);
+                const __nv_fp8_e4m3 q0 = *reinterpret_cast<const __nv_fp8_e4m3*>(row + tid);
+                const __nv_fp8_e4m3 q1 = *reinterpret_cast<const __nv_fp8_e4m3*>(row + tid + 256);
+                s_ckv[r][tid] = (float) q0 * scales[tid >> 7];
+                s_ckv[r][tid + 256] = (float) q1 * scales[(tid + 256) >> 7];
+                if (tid < kRope) s_kpe[r][tid] = __bfloat162float(__ushort_as_bfloat16(rope_in[tid]));
+            }
+        }
+        __syncthreads();
+
+        if (active) {
+            for (int r = 0; r < cnt; ++r) {
+                const float* ck = s_ckv[r];
+                const float* kp = s_kpe[r];
+                float dot = fmaf(q_pe0, kp[lane], q_pe1 * kp[lane + 32]);
+#pragma unroll
+                for (int blk = 0; blk < 16; ++blk) dot = fmaf(q_lat[blk], ck[lane + 32 * blk], dot);
+                const float sc = warp_sum(dot) * attn_scale;
+                const float m_new = fmaxf(m, sc);
+                const float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
+                const float beta = expf(sc - m_new);
+                l = l * alpha + beta;
+                m = m_new;
+#pragma unroll
+                for (int blk = 0; blk < 16; ++blk) o_lat[blk] = fmaf(o_lat[blk], alpha, beta * ck[lane + 32 * blk]);
+            }
+        }
+        __syncthreads();
+        if (cnt < kTile) break;
+    }
+
+    if (active) {
+        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        float* dst = part_o + slot * (size_t) kLora;
+#pragma unroll
+        for (int blk = 0; blk < 16; ++blk) dst[lane + 32 * blk] = o_lat[blk] * inv_l;
+        if (lane == 0) {
+            part_ml[slot * 2u] = m;
+            part_ml[slot * 2u + 1u] = l;
+        }
+    }
+}
+
+__global__ void dsa_mla_combine_gqa512_kernel(const float* __restrict__ part_o, const float* __restrict__ part_ml,
+                                              int n_splits, int n_heads, int n_tokens, float* __restrict__ o_lat_out) {
+    constexpr int kLora = 512;
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;   // 0..255 -> handles elements tid and tid + 256
+
+    float m_max = -INFINITY;
+    for (int s = 0; s < n_splits; ++s) {
+        const size_t slot = ((size_t) s * (size_t) n_heads + (size_t) h) * (size_t) n_tokens + (size_t) t;
+        const float l_s = part_ml[slot * 2u + 1u];
+        if (l_s > 0.0f) m_max = fmaxf(m_max, part_ml[slot * 2u]);
+    }
+
+    float l_tot = 0.0f;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (int s = 0; s < n_splits; ++s) {
+        const size_t slot = ((size_t) s * (size_t) n_heads + (size_t) h) * (size_t) n_tokens + (size_t) t;
+        const float l_s = part_ml[slot * 2u + 1u];
+        if (l_s > 0.0f) {
+            const float w = l_s * expf(part_ml[slot * 2u] - m_max);
+            l_tot += w;
+            const float* po = part_o + slot * (size_t) kLora;
+            acc0 = fmaf(w, po[tid], acc0);
+            acc1 = fmaf(w, po[tid + 256], acc1);
+        }
+    }
+
+    const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    float* dst = o_lat_out + ((size_t) h * n_tokens + t) * (size_t) kLora;
+    dst[tid] = acc0 * inv_l;
+    dst[tid + 256] = acc1 * inv_l;
+}
+
 }  // namespace
 
 void dsa_qkv_rope_and_store(float* q, const float* kv_a, const float* kv_norm_w, const int32_t* pos, int n_tokens,
@@ -503,11 +669,37 @@ void dsa_indexer_topk(const float* iq, const float* iweights, const uint8_t* idx
 
 void dsa_mla_attention_preabsorbed(const float* q_lat, const float* q_full, const uint8_t* kv_cache,
                                    const int32_t* sel_idx, int n_tokens, int n_heads, int qk_nope, int top_k,
-                                   float attn_scale, bool fp8, float* o_lat, void* stream) {
+                                   float attn_scale, bool fp8, float* o_lat, void* stream, float* split_ws,
+                                   int max_splits) {
     if (n_tokens <= 0) return;
-    const dim3 grid((unsigned) ((n_heads + 7) / 8), (unsigned) n_tokens);
-    dsa_mla_attention_preabsorbed_gqa512_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
-        q_lat, q_full, kv_cache, sel_idx, n_tokens, n_heads, qk_nope, top_k, attn_scale, fp8, o_lat);
+    cudaStream_t st = (cudaStream_t) stream;
+    const int head_blocks = (n_heads + 7) / 8;
+    int n_splits = 1;
+    if (split_ws && max_splits > 1 && n_tokens <= 4 && top_k >= 64) {
+        const int base_blocks = head_blocks * n_tokens;
+        n_splits = 64 / (base_blocks > 0 ? base_blocks : 1);
+        if (n_splits > max_splits) n_splits = max_splits;
+        if (n_splits > kMlaMaxSplits) n_splits = kMlaMaxSplits;
+        const int max_by_k = top_k / 32;
+        if (n_splits > max_by_k) n_splits = max_by_k;
+        if (n_splits < 2) n_splits = 1;
+    }
+    if (n_splits <= 1) {
+        const dim3 grid((unsigned) head_blocks, (unsigned) n_tokens);
+        dsa_mla_attention_preabsorbed_gqa512_kernel<<<grid, 256, 0, st>>>(
+            q_lat, q_full, kv_cache, sel_idx, n_tokens, n_heads, qk_nope, top_k, attn_scale, fp8, o_lat);
+        return;
+    }
+    const int chunk = (((top_k + n_splits - 1) / n_splits) + 7) & ~7;
+    n_splits = (top_k + chunk - 1) / chunk;
+    const size_t n_slots = (size_t) n_splits * (size_t) n_heads * (size_t) n_tokens;
+    float* part_o = split_ws;
+    float* part_ml = split_ws + n_slots * 512u;
+    const dim3 sgrid((unsigned) head_blocks, (unsigned) n_tokens, (unsigned) n_splits);
+    dsa_mla_attention_split_gqa512_kernel<<<sgrid, 256, 0, st>>>(
+        q_lat, q_full, kv_cache, sel_idx, n_tokens, n_heads, qk_nope, top_k, chunk, attn_scale, fp8, part_o, part_ml);
+    const dim3 cgrid((unsigned) n_heads, (unsigned) n_tokens);
+    dsa_mla_combine_gqa512_kernel<<<cgrid, 256, 0, st>>>(part_o, part_ml, n_splits, n_heads, n_tokens, o_lat);
 }
 
 }  // namespace basalt::models::xing41

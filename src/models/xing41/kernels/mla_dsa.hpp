@@ -100,6 +100,28 @@ void put_words(const void* src, void* dst, int n_words, void* stream);
 void mla_unpack_kv_b_f32(const void* kv_b, int ggml_type, int n_heads, int qk_nope, int v_dim, int kv_lora,
                          float* w_uk, float* w_uv, void* stream);
 
+/// Unpacks kv_b_proj (F32=0, BF16=30, or Q8_0=8) into FP16 W_UK [n_heads, qk_nope, kv_lora] and W_UV [n_heads, v_dim, kv_lora]
+/// for prefill Tensor Core batched GEMMs (half the VRAM traffic of FP32 unpack).
+void mla_unpack_kv_b_f16(const void* kv_b, int ggml_type, int n_heads, int qk_nope, int v_dim, int kv_lora,
+                         uint16_t* w_uk_f16, uint16_t* w_uv_f16, void* stream);
+
+/// Packs q_nope from q [T, n_heads, qk_nope + qk_rope] into [n_heads, T, qk_nope] FP16 for Tensor Core GEMM.
+void mla_pack_q_nope_f16(const float* q, int n_tokens, int n_heads, int qk_nope, int qk_rope, uint16_t* q_nope_ht_f16,
+                         void* stream);
+
+/// Converts FP32 array of length n to FP16 (IEEE round-to-nearest-even).
+void f32_to_f16(const float* src, uint16_t* dst, int64_t n, void* stream);
+
+/// Direct zero-copy decode Q-absorption (T <= 8, kv_lora % 128 == 0, ggml_type in {F32=0, Q8_0=8, BF16=30}):
+/// q_lat[h, t, c] = sum_d q[t, h, d] * kv_b[h * (qk_nope + v_dim) + d, c].
+void mla_q_absorb_direct(const void* kv_b, int ggml_type, const float* q, int n_tokens, int n_heads, int qk_nope,
+                         int qk_rope, int v_dim, int kv_lora, float* q_lat, void* stream);
+
+/// Direct zero-copy decode V-unabsorption (T <= 8, kv_lora % 32 == 0, ggml_type in {F32=0, Q8_0=8, BF16=30}):
+/// o_th[t, h, v] = sum_c o_lat[h, t, c] * kv_b[h * (qk_nope + v_dim) + qk_nope + v, c].
+void mla_v_unabsorb_direct(const void* kv_b, int ggml_type, const float* o_lat, int n_tokens, int n_heads, int qk_nope,
+                           int v_dim, int kv_lora, float* o_th, void* stream);
+
 /// Packs q_nope from q [T, n_heads, qk_nope + qk_rope] into [n_heads, T, qk_nope] FP32 for strided batched GEMM.
 void mla_pack_q_nope_f32(const float* q, int n_tokens, int n_heads, int qk_nope, int qk_rope, float* q_nope_ht,
                          void* stream);
@@ -129,11 +151,21 @@ void dsa_indexer_topk(const float* iq, const float* iweights, const uint8_t* idx
                       int n_tokens, int idx_heads, int idx_dim, int top_k, bool fp8, float* scores_buf,
                       int scores_stride, int32_t* out_idx, void* stream);
 
+/// Maximum Split-K partitions for pre-absorbed MLA FlashDecoding.
+inline constexpr int kMlaMaxSplits = 8;
+
+/// Workspace floats required by Split-K MLA for `max_splits` splits, `n_heads` heads, and `max_tokens` tokens.
+inline size_t dsa_mla_split_ws_floats(int max_splits, int n_heads, int max_tokens) {
+    return (size_t) max_splits * (size_t) n_heads * (size_t) max_tokens * (512u + 2u);
+}
+
 /// Pre-absorbed sparse MLA attention (kv_lora == 512, qk_rope == 64, NO attention sink):
 /// reads q_lat [n_heads, T, 512], q_full [T, n_heads, qk_nope + 64], kv_cache (FP16 or FP8), sel_idx [T, top_k],
 /// applies explicit `attn_scale`, and writes o_lat [n_heads, T, 512] FP32.
+/// When `split_ws != nullptr && max_splits > 1`, automatically uses Split-K FlashDecoding for low-T high-top_k decode.
 void dsa_mla_attention_preabsorbed(const float* q_lat, const float* q_full, const uint8_t* kv_cache,
                                    const int32_t* sel_idx, int n_tokens, int n_heads, int qk_nope, int top_k,
-                                   float attn_scale, bool fp8, float* o_lat, void* stream);
+                                   float attn_scale, bool fp8, float* o_lat, void* stream,
+                                   float* split_ws = nullptr, int max_splits = 0);
 
 }  // namespace basalt::models::xing41

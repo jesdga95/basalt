@@ -104,39 +104,58 @@ bool XingForward::attention(int layer, const float* normed, int T, int64_t max_p
         }
     }
 
-    // 5. Pre-absorbed Sparse MLA Attention via cuBLAS Strided Batched SGEMM.
+    // 5. Pre-absorbed Sparse MLA Attention.
+    // Decode (T <= 8): zero-copy direct Q-absorb / V-unabsorb from packed kv_b + Split-K FlashDecoding.
+    // Prefill (T > 8): FP16 unpack + cuBLAS Tensor-Core batched GEMM (FP16 inputs, FP32 accumulate/output).
     const DevTensor* kv_b = model_.tensor(layer, "attn_kv_b.weight");
     if (!kv_b || !kv_b->ptr) {
         err = "xing41 attention: missing blk." + std::to_string(layer) + ".attn_kv_b.weight";
         return false;
     }
-    mla_unpack_kv_b_f32(kv_b->ptr, kv_b->type, H, qk_nope, v_dim, kv_lora, w_uk_, w_uv_, st);
-    mla_pack_q_nope_f32(s_.q, T, H, qk_nope, qk_rope, s_.q_nope_ht, st);
-
-    const float alpha = 1.0f;
-    const float beta = 0.0f;
-    // q_lat[h, t, c] = sum_d q_nope_ht[h, t, d] * W_UK[h, d, c]
-    if (!ck_blas(cublasGemmStridedBatchedEx(cublas_, CUBLAS_OP_N, CUBLAS_OP_N, kv_lora, T, qk_nope, &alpha, w_uk_,
-                                            CUDA_R_32F, kv_lora, (long long) qk_nope * kv_lora, s_.q_nope_ht,
-                                            CUDA_R_32F, qk_nope, (long long) T * qk_nope, &beta, s_.q_lat, CUDA_R_32F,
-                                            kv_lora, (long long) T * kv_lora, H, CUBLAS_COMPUTE_32F,
-                                            CUBLAS_GEMM_DEFAULT),
-                 "Q absorption GEMM", err))
-        return false;
-
     const float attn_scale = yarn_attn_scale(qk_hd, geo_.yarn_factor, geo_.yarn_mscale_all_dim);
-    dsa_mla_attention_preabsorbed(s_.q_lat, s_.q, session_.caches().kv(layer), s_.sel_idx, T, H, qk_nope,
-                                  geo_.idx_top_k, attn_scale, fp8, s_.o_lat, st);
+    const bool direct_kvb = (T <= 8) && (kv_lora % 128 == 0) &&
+                            (kv_b->type == 0 || kv_b->type == 8 || kv_b->type == 30);
 
-    // o_ht[h, t, v] = sum_c o_lat[h, t, c] * W_UV[h, v, c]
-    if (!ck_blas(cublasGemmStridedBatchedEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, v_dim, T, kv_lora, &alpha, w_uv_,
-                                            CUDA_R_32F, kv_lora, (long long) v_dim * kv_lora, s_.o_lat, CUDA_R_32F,
-                                            kv_lora, (long long) T * kv_lora, &beta, s_.o_ht, CUDA_R_32F, v_dim,
-                                            (long long) T * v_dim, H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-                 "V unabsorption GEMM", err))
-        return false;
+    if (direct_kvb) {
+        mla_q_absorb_direct(kv_b->ptr, kv_b->type, s_.q, T, H, qk_nope, qk_rope, v_dim, kv_lora, s_.q_lat, st);
+        const int splits = (mla_split_ws_ && T <= 4) ? (mla_max_splits_ / T) : 0;
+        dsa_mla_attention_preabsorbed(s_.q_lat, s_.q, session_.caches().kv(layer), s_.sel_idx, T, H, qk_nope,
+                                      geo_.idx_top_k, attn_scale, fp8, s_.o_lat, st, mla_split_ws_, splits);
+        mla_v_unabsorb_direct(kv_b->ptr, kv_b->type, s_.o_lat, T, H, qk_nope, v_dim, kv_lora, s_.o_th, st);
+    } else {
+        if (!ensure_prefill_kvb(err)) return false;
+        mla_unpack_kv_b_f16(kv_b->ptr, kv_b->type, H, qk_nope, v_dim, kv_lora, w_uk_f16_, w_uv_f16_, st);
+        mla_pack_q_nope_f16(s_.q, T, H, qk_nope, qk_rope, s_.q_nope_ht_f16, st);
 
-    mla_transpose_o_f32(s_.o_ht, T, H, v_dim, s_.o_th, st);
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+        // q_lat[h, t, c] = sum_d q_nope_ht_f16[h, t, d] * W_UK_f16[h, d, c]
+        if (!ck_blas(cublasGemmStridedBatchedEx(cublas_, CUBLAS_OP_N, CUBLAS_OP_N, kv_lora, T, qk_nope, &alpha,
+                                                w_uk_f16_, CUDA_R_16F, kv_lora, (long long) qk_nope * kv_lora,
+                                                s_.q_nope_ht_f16, CUDA_R_16F, qk_nope, (long long) T * qk_nope, &beta,
+                                                s_.q_lat, CUDA_R_32F, kv_lora, (long long) T * kv_lora, H,
+                                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                     "Q absorption FP16 GEMM", err))
+            return false;
+
+        dsa_mla_attention_preabsorbed(s_.q_lat, s_.q, session_.caches().kv(layer), s_.sel_idx, T, H, qk_nope,
+                                      geo_.idx_top_k, attn_scale, fp8, s_.o_lat, st);
+
+        // Reuse s_.q_lat (dead after attention; 2x larger than FP16 o_lat) as FP16 staging for V unabsorption.
+        uint16_t* o_lat_f16 = reinterpret_cast<uint16_t*>(s_.q_lat);
+        f32_to_f16(s_.o_lat, o_lat_f16, (int64_t) H * T * kv_lora, st);
+
+        // o_ht[h, t, v] = sum_c o_lat_f16[h, t, c] * W_UV_f16[h, v, c]
+        if (!ck_blas(cublasGemmStridedBatchedEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, v_dim, T, kv_lora, &alpha,
+                                                w_uv_f16_, CUDA_R_16F, kv_lora, (long long) v_dim * kv_lora, o_lat_f16,
+                                                CUDA_R_16F, kv_lora, (long long) T * kv_lora, &beta, s_.o_ht,
+                                                CUDA_R_32F, v_dim, (long long) T * v_dim, H, CUBLAS_COMPUTE_32F,
+                                                CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                     "V unabsorption FP16 GEMM", err))
+            return false;
+
+        mla_transpose_o_f32(s_.o_ht, T, H, v_dim, s_.o_th, st);
+    }
     return proj(model_.tensor(layer, "attn_output.weight"), s_.o_th, s_.sub_out, T, E, H * v_dim, err);
 }
 
