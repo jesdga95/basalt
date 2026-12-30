@@ -1,4 +1,5 @@
-// The Qwen vision tower's resident and two-slot streamed placements on synthetic weights at the real widths.
+// The shared vision encoder's resident and two-slot streamed placements on synthetic weights at the real widths
+// (Qwen, Hy4-flash, and class-token / Inkling 2 towers).
 #include "basalt/core/model_file.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/vision/encoder_cpu.hpp"
@@ -265,6 +266,212 @@ int run_case(int layers) {
     return failures ? 1 : 0;
 }
 
+void write_hy4_projector(const char* path, int layers) {
+    constexpr int EDGE = 24;
+    Gguf g;
+    g.kv_str("general.architecture", "clip");
+    g.kv_str("clip.projector_type", "hy_v4_flash");
+    g.kv_u32("clip.vision.image_size", 2048);
+    g.kv_u32("clip.vision.patch_size", P);
+    g.kv_u32("clip.vision.embedding_length", E);
+    g.kv_u32("clip.vision.feed_forward_length", F);
+    g.kv_u32("clip.vision.block_count", (uint32_t) layers);
+    g.kv_u32("clip.vision.attention.head_count", H);
+    g.kv_u32("clip.vision.projection_dim", PROJ);
+    g.kv_u32("clip.vision.spatial_merge_size", 2);
+    g.kv_f32("clip.vision.attention.layer_norm_epsilon", 1e-5f);
+    g.kv_f32s("clip.vision.image_mean", {0.5f, 0.5f, 0.5f});
+    g.kv_f32s("clip.vision.image_std", {0.5f, 0.5f, 0.5f});
+    add_f32(g, "v.patch_embd.weight", {P, P, 3, E}, random_values((size_t) E * 768, 0.02f));
+    add_f32(g, "v.patch_embd.bias", {E}, random_values(E, 0.01f));
+    add_f32(g, "v.position_embd.weight", {E, EDGE * EDGE}, random_values((size_t) E * EDGE * EDGE, 0.1f));
+    add_f32(g, "mm.pre_norm.weight", {E}, random_values(E, 0.02f, 1.f));
+    add_f32(g, "mm.0.weight", {2, 2, E, 4 * E}, random_values((size_t) 4 * E * 4 * E, 0.005f));
+    add_f32(g, "mm.0.bias", {4 * E}, random_values(4 * E, 0.01f));
+    add_f32(g, "mm.2.weight", {1, 1, 4 * E, PROJ}, random_values((size_t) PROJ * 4 * E, 0.005f));
+    add_f32(g, "mm.2.bias", {PROJ}, random_values(PROJ, 0.01f));
+    add_f32(g, "v.image_newline", {PROJ}, random_values(PROJ, 0.2f));
+    for (int l = 0; l < layers; ++l) {
+        const std::string p = "v.blk." + std::to_string(l) + ".";
+        add_f32(g, p + "ln1.weight", {E}, random_values(E, 0.02f, 1.f));
+        add_f32(g, p + "ln1.bias", {E}, random_values(E, 0.01f));
+        add_f32(g, p + "ln2.weight", {E}, random_values(E, 0.02f, 1.f));
+        add_f32(g, p + "ln2.bias", {E}, random_values(E, 0.01f));
+        for (const char* n : {"attn_q", "attn_k", "attn_v"}) {
+            add_bf16(g, p + n + ".weight", {E, E}, random_values((size_t) E * E, 0.005f));
+            add_f32(g, p + n + ".bias", {E}, random_values(E, 0.01f));
+        }
+        add_bf16(g, p + "attn_out.weight", {E, E}, random_values((size_t) E * E, 0.005f));
+        add_f32(g, p + "attn_out.bias", {E}, random_values(E, 0.01f));
+        add_bf16(g, p + "ffn_up.weight", {E, F}, random_values((size_t) F * E, 0.005f));
+        add_f32(g, p + "ffn_up.bias", {F}, random_values(F, 0.01f));
+        add_bf16(g, p + "ffn_down.weight", {F, E}, random_values((size_t) E * F, 0.005f));
+        add_f32(g, p + "ffn_down.bias", {E}, random_values(E, 0.01f));
+    }
+    const std::string bytes = g.bytes();
+    std::FILE* f = std::fopen(path, "wb");
+    if (!f || std::fwrite(bytes.data(), 1, bytes.size(), f) != bytes.size()) std::exit(2);
+    std::fclose(f);
+}
+
+void write_cls_projector(const char* path, int layers) {
+    constexpr int CE = 1024, CF = 4096, CP = 20, EDGE = 16;
+    Gguf g;
+    g.kv_str("general.architecture", "clip");
+    g.kv_str("clip.vision.projector_type", "class_token_test");
+    g.kv_u32("clip.vision.image_size", EDGE * CP);
+    g.kv_u32("clip.vision.patch_size", CP);
+    g.kv_u32("clip.vision.embedding_length", CE);
+    g.kv_u32("clip.vision.feed_forward_length", CF);
+    g.kv_u32("clip.vision.block_count", (uint32_t) layers);
+    g.kv_u32("clip.vision.attention.head_count", H);
+    g.kv_u32("clip.vision.projection_dim", PROJ);
+    g.kv_u32("clip.vision.spatial_merge_size", 2);
+    g.kv_f32("clip.vision.attention.layer_norm_epsilon", 1e-5f);
+    g.kv_f32s("clip.vision.image_mean", {0.5f, 0.5f, 0.5f});
+    g.kv_f32s("clip.vision.image_std", {0.5f, 0.5f, 0.5f});
+    add_f32(g, "v.class_embd", {CE}, random_values(CE, 0.1f));
+    add_f32(g, "v.class_position_embd.weight", {CE}, random_values(CE, 0.1f));
+    add_f32(g, "v.patch_embd.weight", {CP, CP, 3, CE}, random_values((size_t) CE * 3 * CP * CP, 0.02f));
+    add_f32(g, "v.position_embd.weight", {CE, EDGE * EDGE}, random_values((size_t) CE * EDGE * EDGE, 0.1f));
+    add_f32(g, "v.pre_ln.weight", {CE}, random_values(CE, 0.02f, 1.f));
+    add_f32(g, "v.pre_ln.bias", {CE}, random_values(CE, 0.01f));
+    add_bf16(g, "mm.1.weight", {4 * CE, 4 * CE}, random_values((size_t) 4 * CE * 4 * CE, 0.005f));
+    add_bf16(g, "mm.2.weight", {4 * CE, PROJ}, random_values((size_t) PROJ * 4 * CE, 0.005f));
+    for (int l = 0; l < layers; ++l) {
+        const std::string p = "v.blk." + std::to_string(l) + ".";
+        add_f32(g, p + "ln1.weight", {CE}, random_values(CE, 0.02f, 1.f));
+        add_f32(g, p + "ln1.bias", {CE}, random_values(CE, 0.01f));
+        add_f32(g, p + "ln2.weight", {CE}, random_values(CE, 0.02f, 1.f));
+        add_f32(g, p + "ln2.bias", {CE}, random_values(CE, 0.01f));
+        add_f32(g, p + "ls1.weight", {CE}, random_values(CE, 0.02f, 0.1f));
+        add_f32(g, p + "ls2.weight", {CE}, random_values(CE, 0.02f, 0.1f));
+        for (const char* n : {"attn_q", "attn_k", "attn_v"}) {
+            add_bf16(g, p + n + ".weight", {CE, CE}, random_values((size_t) CE * CE, 0.005f));
+            add_f32(g, p + n + ".bias", {CE}, random_values(CE, 0.01f));
+        }
+        add_bf16(g, p + "attn_out.weight", {CE, CE}, random_values((size_t) CE * CE, 0.005f));
+        add_f32(g, p + "attn_out.bias", {CE}, random_values(CE, 0.01f));
+        add_bf16(g, p + "ffn_up.weight", {CE, CF}, random_values((size_t) CF * CE, 0.005f));
+        add_f32(g, p + "ffn_up.bias", {CF}, random_values(CF, 0.01f));
+        add_bf16(g, p + "ffn_down.weight", {CF, CE}, random_values((size_t) CE * CF, 0.005f));
+        add_f32(g, p + "ffn_down.bias", {CE}, random_values(CE, 0.01f));
+    }
+    const std::string bytes = g.bytes();
+    std::FILE* f = std::fopen(path, "wb");
+    if (!f || std::fwrite(bytes.data(), 1, bytes.size(), f) != bytes.size()) std::exit(2);
+    std::fclose(f);
+}
+
+int run_hy4_case(int layers) {
+    TempFile fixture;
+    write_hy4_projector(fixture.path.string().c_str(), layers);
+    std::string err;
+    Mmproj mp;
+    if (!mp.open(basalt::core::FileRange(fixture.path.string()), err, "hy_v4_flash")) return 2;
+    CpuEncoder cpu;
+    DeviceBuffer a, b, c;
+    CudaEncoder resident, streamed, fallback;
+    fallback.set_fail_pinned_weights(true);
+    if (!cpu.init(mp, 4, true, false, err) || !resident.stage(mp, true, err) ||
+        !streamed.stage(mp, true, err, true) || !fallback.stage(mp, true, err, true) ||
+        !resident.create(err) || !streamed.create(err) || !fallback.create(err)) {
+        std::printf("hy4 setup failed: %s\n", err.c_str());
+        return 2;
+    }
+    if (!streamed.weights_pinned()) return 77;
+    constexpr int max_tokens = 36;
+    const size_t full_bytes = resident.arena_bytes(max_tokens);
+    const size_t minimum_bytes = streamed.arena_bytes(max_tokens);
+    const size_t fallback_bytes = fallback.arena_bytes(max_tokens);
+    failures += !(minimum_bytes < full_bytes && streamed.resident_arena_bytes(max_tokens) == full_bytes);
+    failures += fallback.weights_pinned() || fallback_bytes != full_bytes;
+    if (!a.allocate(full_bytes) || !b.allocate(full_bytes) || !c.allocate(fallback_bytes)) return 2;
+    if (streamed.attach(b.p, minimum_bytes - 1, max_tokens, err)) ++failures;
+    err.clear();
+    if (!resident.attach(a.p, full_bytes, max_tokens, err) || !streamed.attach(b.p, minimum_bytes, max_tokens, err) ||
+        !fallback.attach(c.p, fallback_bytes, max_tokens, err)) {
+        std::printf("hy4 attach failed: %s\n", err.c_str());
+        return 2;
+    }
+    failures += !streamed.layers_streamed() || resident.layers_streamed() || fallback.layers_streamed();
+    const Size canvas{192, 128};   // 12 x 8 patches = 24 merged tokens
+    std::vector<float> input = random_values((size_t) (canvas.w / P) * (canvas.h / P) * 768, 0.2f);
+    std::vector<float> cpu_out, full, two_slot, two_slot2, pageable;
+    if (!cpu.encode(input, canvas, cpu_out) || !resident.encode(input, canvas, full) ||
+        !streamed.encode(input, canvas, two_slot) || !streamed.encode(input, canvas, two_slot2) ||
+        !fallback.encode(input, canvas, pageable)) return 2;
+    failures += !bitwise(full, two_slot) || !bitwise(full, two_slot2) || !bitwise(full, pageable);
+    compare_cpu(two_slot, cpu_out, "hy4 streamed");
+    streamed.detach();
+    if (!streamed.attach(b.p, full_bytes - 1, max_tokens, err) || !streamed.layers_streamed()) return 2;
+    std::vector<float> near_res, full_res;
+    if (!streamed.encode(input, canvas, near_res) || !bitwise(full, near_res)) return 1;
+    streamed.detach();
+    if (!streamed.attach(b.p, full_bytes, max_tokens, err) || streamed.layers_streamed()) return 2;
+    if (!streamed.encode(input, canvas, full_res) || !bitwise(full, full_res)) return 1;
+    std::printf("hy4 layers=%d minimum=%zu resident=%zu\n", layers, minimum_bytes, full_bytes);
+    streamed.detach(); fallback.detach(); resident.detach();
+    return failures ? 1 : 0;
+}
+
+int run_cls_case(int layers) {
+    TempFile fixture;
+    write_cls_projector(fixture.path.string().c_str(), layers);
+    std::string err;
+    Mmproj mp;
+    if (!mp.open(basalt::core::FileRange(fixture.path.string()), err, "class_token_test")) return 2;
+    CpuEncoder cpu;
+    DeviceBuffer a, b, c, d;
+    CudaEncoder resident, streamed, shared, fallback;
+    fallback.set_fail_pinned_weights(true);
+    if (!cpu.init(mp, 4, true, false, err) || !resident.stage(mp, true, err) ||
+        !streamed.stage(mp, true, err, true) || !shared.share_stage(streamed, err) ||
+        !fallback.stage(mp, true, err, true) ||
+        !resident.create(err) || !streamed.create(err) || !shared.create(err) || !fallback.create(err)) {
+        std::printf("cls setup failed: %s\n", err.c_str());
+        return 2;
+    }
+    if (!streamed.weights_pinned()) return 77;
+    constexpr int max_tokens = 36;
+    const size_t full_bytes = resident.arena_bytes(max_tokens);
+    const size_t minimum_bytes = streamed.arena_bytes(max_tokens);
+    const size_t fallback_bytes = fallback.arena_bytes(max_tokens);
+    failures += !(minimum_bytes < full_bytes && streamed.resident_arena_bytes(max_tokens) == full_bytes);
+    failures += shared.arena_bytes(max_tokens) != minimum_bytes;
+    failures += fallback.weights_pinned() || fallback_bytes != full_bytes;
+    if (!a.allocate(full_bytes) || !b.allocate(full_bytes) || !c.allocate(fallback_bytes) || !d.allocate(minimum_bytes)) return 2;
+    if (streamed.attach(b.p, minimum_bytes - 1, max_tokens, err)) ++failures;
+    err.clear();
+    if (!resident.attach(a.p, full_bytes, max_tokens, err) || !streamed.attach(b.p, minimum_bytes, max_tokens, err) ||
+        !shared.attach(d.p, minimum_bytes, max_tokens, err) || !fallback.attach(c.p, fallback_bytes, max_tokens, err)) {
+        std::printf("cls attach failed: %s\n", err.c_str());
+        return 2;
+    }
+    failures += !streamed.layers_streamed() || !shared.layers_streamed() || resident.layers_streamed() || fallback.layers_streamed();
+    Image img;
+    img.w = 197; img.h = 123;
+    img.rgb.resize((size_t) img.w * img.h * 3);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    for (uint8_t& px : img.rgb) px = (uint8_t) byte_dist(rng);
+    std::vector<float> cpu_out, full, two_slot, two_slot2, shared_out, pageable;
+    if (!cpu.encode_padded(img, cpu_out) || !resident.encode_padded(img, full) ||
+        !streamed.encode_padded(img, two_slot) || !streamed.encode_padded(img, two_slot2) ||
+        !shared.encode_padded(img, shared_out) || !fallback.encode_padded(img, pageable)) return 2;
+    failures += !bitwise(full, two_slot) || !bitwise(full, two_slot2) || !bitwise(full, shared_out) || !bitwise(full, pageable);
+    compare_cpu(two_slot, cpu_out, "cls streamed");
+    streamed.detach();
+    if (!streamed.attach(b.p, full_bytes - 1, max_tokens, err) || !streamed.layers_streamed()) return 2;
+    std::vector<float> near_res, full_res;
+    if (!streamed.encode_padded(img, near_res) || !bitwise(full, near_res)) return 1;
+    streamed.detach();
+    if (!streamed.attach(b.p, full_bytes, max_tokens, err) || streamed.layers_streamed()) return 2;
+    if (!streamed.encode_padded(img, full_res) || !bitwise(full, full_res)) return 1;
+    std::printf("cls layers=%d minimum=%zu resident=%zu\n", layers, minimum_bytes, full_bytes);
+    streamed.detach(); shared.detach(); fallback.detach(); resident.detach();
+    return failures ? 1 : 0;
+}
+
 }  // namespace
 
 int main() {
@@ -272,5 +479,9 @@ int main() {
     const int odd = run_case(5);
     if (odd == 77) return 77;
     if (odd != 0) return odd;
-    return run_case(4);
+    if (const int even = run_case(4); even != 0) return even;
+    if (const int hy5 = run_hy4_case(5); hy5 != 0) return hy5;
+    if (const int hy4 = run_hy4_case(4); hy4 != 0) return hy4;
+    if (const int cls5 = run_cls_case(5); cls5 != 0) return cls5;
+    return run_cls_case(4);
 }

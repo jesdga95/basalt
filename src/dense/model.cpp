@@ -664,7 +664,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
             err = o.arch + ": --vision needs the pack's vision/mmproj section";
             return nullptr;
         }
-        if (!m->mmproj->open(o.mmproj, err) || !m->encoder->stage(*m->mmproj, true, err) || !m->encoder->create(err)) {
+        if (!m->mmproj->open(o.mmproj, err) || !m->encoder->stage(*m->mmproj, true, err, true) || !m->encoder->create(err)) {
             err = o.arch + ": vision: " + err;
             return nullptr;
         }

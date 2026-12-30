@@ -25,7 +25,7 @@ inline bool CudaEncoder::Impl::stage(const Mmproj& m, bool pinned, std::string& 
         e = "unexpected projector hyper-parameters";
         return false;
     }
-    if (cls) return stage_cls(m, pinned, e);
+    if (cls) return stage_cls(m, pinned, e, stream_layers);
     if (pool) return stage_pool(m, pinned, e);
     hy4 = m.projector() == "hy_v4_flash";
     if (hy4) {
@@ -66,7 +66,7 @@ inline bool CudaEncoder::Impl::stage(const Mmproj& m, bool pinned, std::string& 
     if (!alloc_image(pinned, e)) return false;
     // Async host-to-device copies overlap kernels only from actual page-locked memory. A failed pin request uses
     // the resident layout, whose one upload remains correct from pageable memory.
-    streamable = stream_layers && image_pinned && !hy4 && layers > 2;
+    streamable = stream_layers && image_pinned && layers > 2;
     std::memset(image, 0, wbytes);
     std::string er;
     bool ok = true;
@@ -137,7 +137,7 @@ inline bool CudaEncoder::Impl::stage(const Mmproj& m, bool pinned, std::string& 
 
 // The class-token tower's weight image: the patch product and every matrix bf16 (the file's F32 patch convolution holds
 // bf16 values), the class token and its position summed, the merge products' missing biases as zeros.
-inline bool CudaEncoder::Impl::stage_cls(const Mmproj& m, bool pinned, std::string& e) {
+inline bool CudaEncoder::Impl::stage_cls(const Mmproj& m, bool pinned, std::string& e, bool stream_layers) {
     const Hparams& h = m.hp();
     const TensorRef* pt = m.find("v.position_embd.weight");
     const int64_t rows = pt && pt->ne.size() == 2 && pt->ne[0] == E ? pt->ne[1] : 0;
@@ -160,6 +160,7 @@ inline bool CudaEncoder::Impl::stage_cls(const Mmproj& m, bool pinned, std::stri
     o_bm2 = take((size_t) proj * 4);
     o_wm0 = take((size_t) 4 * E * 4 * E * 2);
     o_wm2 = take((size_t) 4 * E * proj * 2);
+    o_layers = cur;
     LO.assign(layers, {});
     for (LayerOff& y : LO) {
         y.ln1w = take(E * 4); y.ln1b = take(E * 4); y.ln2w = take(E * 4); y.ln2b = take(E * 4);
@@ -168,8 +169,10 @@ inline bool CudaEncoder::Impl::stage_cls(const Mmproj& m, bool pinned, std::stri
         y.wqkv = take((size_t) 3 * E * E * 2); y.wo = take((size_t) E * E * 2);
         y.wup = take((size_t) F * E * 2); y.wdown = take((size_t) E * F * 2);
     }
+    layer_bytes = (cur - o_layers) / (size_t) layers;
     wbytes = cur;
     if (!alloc_image(pinned, e)) return false;
+    streamable = stream_layers && image_pinned && layers > 2;
     std::memset(image, 0, wbytes);   // the merge products' biases stay zero
     std::string er;
     bool ok = true;

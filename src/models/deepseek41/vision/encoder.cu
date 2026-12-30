@@ -1,7 +1,9 @@
 // DeepSeek-V4.1 vision encoder on one CUDA device. Weights stay bf16 as stored; the residual stream, attention scores
 // and aligner output are fp32; the inputs of the products are bf16. Attention runs one head at a time as two products
 // around a row softmax. The graph follows llama.cpp's mtmd deepseek4v encoder (MIT).
-#include "basalt/core/device_copy.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/core/progress.hpp"
+#include "basalt/log.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 
 #include <cublas_v2.h>
@@ -11,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::models::deepseek41 {
@@ -149,15 +152,32 @@ __global__ void k_assemble(const float* aligned, const float* start, const float
 }  // namespace
 
 struct VisionEncoder::Impl {
+    static constexpr size_t kAlign = 256;
+    static size_t up(size_t n) { return (n + kAlign - 1) / kAlign * kAlign; }
+
     int layers = 0, proj = 0, cap = 0, ng_cap = 0, tok_cap = 0;
     float eps = 1e-6f;
+    int device = -1;
     cublasHandle_t blas = nullptr;   // borrowed from the VisionBlas
+    cudaStream_t stream = nullptr;
+    cudaStream_t copy_stream = nullptr;
+    cudaEvent_t copied[2] = {}, done[2] = {};
+    struct LayerOff {
+        size_t ln1, ln2, bqkv, bo, wqkv, wo, wgate, wup, wdown;
+    };
     struct Layer {
         float *ln1, *ln2, *bqkv, *bo;
         __nv_bfloat16 *wqkv, *wo, *wgate, *wup, *wdown;
     };
+    std::vector<LayerOff> LO;
     std::vector<Layer> L;
-    std::vector<void*> owned;
+    uint8_t* host_image = nullptr;
+    bool host_pinned = false;
+    bool fail_pinned_weights = false;
+    bool layerwise = false;
+    size_t o_layers = 0, layer_bytes = 0, wbytes = 0;
+    uint8_t* d_weights = nullptr;
+    size_t d_weight_bytes = 0;
     float *wpatch = nullptr, *bpatch = nullptr, *postw = nullptr, *b1 = nullptr, *b2 = nullptr, *start = nullptr, *endv = nullptr, *nl = nullptr;
     __nv_bfloat16 *w1 = nullptr, *w2 = nullptr;
     std::vector<void*> work;
@@ -167,22 +187,67 @@ struct VisionEncoder::Impl {
     std::string err;
 
     ~Impl() {
-        for (void* p : owned) cudaFree(p);
-        for (void* p : work) cudaFree(p);
+        const basalt::core::OnDevice on(device);
+        if (device >= 0 && !on.ok()) {
+            (void) cudaGetLastError();
+            basalt::log::error("basalt deepseek41", "cannot select CUDA%d to destroy image encoder", device);
+            if (host_image && !host_pinned) std::free(host_image);
+            host_image = nullptr;
+            return;
+        }
+        if (stream) (void) cudaStreamSynchronize(stream);
+        if (copy_stream) (void) cudaStreamSynchronize(copy_stream);
+        release_weights();
+        drop_work();
+        destroy_streams();
     }
 
-    // A failed cudaMalloc stays the thread's last error, which the next launch check would read as its own: it is cleared.
-    template <class T>
-    T* upload(const basalt::vision::TensorRef* t) {
-        void* p = nullptr;
-        if (cudaMalloc(&p, t->bytes) != cudaSuccess) {
-            cudaGetLastError();
-            return nullptr;
-        }
-        owned.push_back(p);
-        if (basalt::core::device_copy(p, t->data, t->bytes, cudaMemcpyHostToDevice) != cudaSuccess) return nullptr;
-        return (T*) p;
+    void release_host_image() {
+        if (!host_image) return;
+        if (host_pinned) (void) cudaFreeHost(host_image);
+        else std::free(host_image);
+        host_image = nullptr;
+        host_pinned = false;
     }
+
+    void release_weights() {
+        if (d_weights) {
+            (void) cudaFree(d_weights);
+            d_weights = nullptr;
+        }
+        d_weight_bytes = 0;
+        release_host_image();
+        L.clear();
+        LO.clear();
+        layerwise = false;
+        o_layers = layer_bytes = wbytes = 0;
+        wpatch = bpatch = postw = b1 = b2 = start = endv = nl = nullptr;
+        w1 = w2 = nullptr;
+    }
+
+    void destroy_streams() {
+        if (stream) { (void) cudaStreamDestroy(stream); stream = nullptr; }
+        if (copy_stream) { (void) cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
+        for (cudaEvent_t* ev : {&copied[0], &copied[1], &done[0], &done[1]})
+            if (*ev) { (void) cudaEventDestroy(*ev); *ev = nullptr; }
+    }
+
+    bool ensure_streams(std::string& e) {
+        if (stream && copy_stream) return true;
+        if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&copied[0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&copied[1], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming) != cudaSuccess) {
+            destroy_streams();
+            (void) cudaGetLastError();
+            e = "cannot create the image encoder's streams";
+            return false;
+        }
+        return true;
+    }
+
     template <class T>
     T* alloc(T*& slot, size_t count) {
         void* p = nullptr;
@@ -203,51 +268,185 @@ struct VisionEncoder::Impl {
 
     bool load(const basalt::vision::Mmproj& m, std::string& e) {
         using basalt::vision::TensorRef;
+        if (device >= 0) {
+            const basalt::core::OnDevice prev_on(device);
+            if (!prev_on.ok()) {
+                (void) cudaGetLastError();
+                e = "cannot select the image encoder's previous CUDA device";
+                return false;
+            }
+            if (stream) (void) cudaStreamSynchronize(stream);
+            if (copy_stream) (void) cudaStreamSynchronize(copy_stream);
+            release_weights();
+            drop_work();
+            destroy_streams();
+            device = -1;
+        } else {
+            release_weights();
+            drop_work();
+        }
         const auto& hp = m.hp();
         if (hp.embd != E || hp.heads != H || hp.ffn != F || hp.patch != kVisionPatch || hp.merge != 3 || hp.layers < 1) {
             e = "unexpected projector hyper-parameters";
             return false;
         }
+        int cur_dev = -1;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            e = "cannot query the image encoder's CUDA device";
+            return false;
+        }
+        device = cur_dev;
         layers = hp.layers;
         proj = hp.proj;
         eps = hp.eps;
-        auto need = [&](const std::string& n, uint32_t type, int64_t elems) -> const TensorRef* {
-            return m.need(n, type, elems, e);
-        };
-        auto f32 = [&](const std::string& n, int64_t elems) -> float* {
-            const TensorRef* t = need(n, 0, elems);
-            return t ? upload<float>(t) : nullptr;
-        };
-        auto bf = [&](const std::string& n, int64_t elems) -> __nv_bfloat16* {
-            const TensorRef* t = need(n, 30, elems);
-            return t ? upload<__nv_bfloat16>(t) : nullptr;
-        };
-        wpatch = f32("v.patch_embd.weight", (int64_t) E * kVisionPatchValues);
-        bpatch = f32("v.patch_embd.bias", E);
-        postw = f32("v.post_ln.weight", E);
-        w1 = bf("mm.1.weight", (int64_t) MERGED * proj);
-        b1 = f32("mm.1.bias", proj);
-        w2 = bf("mm.2.weight", (int64_t) proj * proj);
-        b2 = f32("mm.2.bias", proj);
-        start = f32("v.token_embd.img_start", proj);
-        endv = f32("v.token_embd.img_end", proj);
-        nl = f32("v.image_newline", proj);
-        if (!wpatch || !bpatch || !postw || !w1 || !b1 || !w2 || !b2 || !start || !endv || !nl) return false;
-        L.assign(layers, {});
-        for (int i = 0; i < layers; ++i) {
-            const std::string p = "v.blk." + std::to_string(i) + ".";
-            Layer& y = L[i];
-            y.ln1 = f32(p + "ln1.weight", E);
-            y.ln2 = f32(p + "ln2.weight", E);
-            y.bqkv = f32(p + "attn_qkv.bias", QKV);
-            y.bo = f32(p + "attn_out.bias", E);
-            y.wqkv = bf(p + "attn_qkv.weight", (int64_t) QKV * E);
-            y.wo = bf(p + "attn_out.weight", (int64_t) E * E);
-            y.wgate = bf(p + "ffn_gate.weight", (int64_t) F * E);
-            y.wup = bf(p + "ffn_up.weight", (int64_t) F * E);
-            y.wdown = bf(p + "ffn_down.weight", (int64_t) E * F);
-            if (!y.ln1 || !y.ln2 || !y.bqkv || !y.bo || !y.wqkv || !y.wo || !y.wgate || !y.wup || !y.wdown) return false;
+
+        size_t cur = 0;
+        auto take = [&](size_t bytes) { const size_t o = cur; cur += up(bytes); return o; };
+        const size_t o_wpatch = take((size_t) E * kVisionPatchValues * sizeof(float));
+        const size_t o_bpatch = take((size_t) E * sizeof(float));
+        const size_t o_postw = take((size_t) E * sizeof(float));
+        const size_t o_w1 = take((size_t) MERGED * proj * sizeof(__nv_bfloat16));
+        const size_t o_b1 = take((size_t) proj * sizeof(float));
+        const size_t o_w2 = take((size_t) proj * proj * sizeof(__nv_bfloat16));
+        const size_t o_b2 = take((size_t) proj * sizeof(float));
+        const size_t o_start = take((size_t) proj * sizeof(float));
+        const size_t o_endv = take((size_t) proj * sizeof(float));
+        const size_t o_nl = take((size_t) proj * sizeof(float));
+        o_layers = cur;
+        LO.assign(layers, {});
+        for (LayerOff& y : LO) {
+            y.ln1 = take((size_t) E * sizeof(float));
+            y.ln2 = take((size_t) E * sizeof(float));
+            y.bqkv = take((size_t) QKV * sizeof(float));
+            y.bo = take((size_t) E * sizeof(float));
+            y.wqkv = take((size_t) QKV * E * sizeof(__nv_bfloat16));
+            y.wo = take((size_t) E * E * sizeof(__nv_bfloat16));
+            y.wgate = take((size_t) F * E * sizeof(__nv_bfloat16));
+            y.wup = take((size_t) F * E * sizeof(__nv_bfloat16));
+            y.wdown = take((size_t) E * F * sizeof(__nv_bfloat16));
         }
+        layer_bytes = (cur - o_layers) / (size_t) layers;
+        wbytes = cur;
+
+        // Stage into page-locked host RAM for 2-layer async streaming when layers > 2; fall back to pageable + resident
+        // on refusal or when layers <= 2 (where streaming is unused and host_image is freed immediately after upload).
+        if (layers > 2) {
+            void* hbuf = nullptr;
+            const cudaError_t pin_err = fail_pinned_weights ? cudaErrorMemoryAllocation
+                                                            : cudaHostAlloc(&hbuf, wbytes, cudaHostAllocDefault);
+            if (pin_err == cudaSuccess) {
+                host_image = static_cast<uint8_t*>(hbuf);
+                host_pinned = true;
+            } else {
+                (void) cudaGetLastError();
+                basalt::log::warn("basalt deepseek41",
+                                  "cannot pin %.0f MiB for the image encoder weights (%s), falling back to pageable memory",
+                                  (double) wbytes / 1048576.0, cudaGetErrorString(pin_err));
+                host_image = static_cast<uint8_t*>(std::malloc(wbytes));
+                host_pinned = false;
+            }
+        } else {
+            host_image = static_cast<uint8_t*>(std::malloc(wbytes));
+            host_pinned = false;
+        }
+        if (!host_image) {
+            e = "out of host memory for the image encoder weights";
+            release_weights();
+            return false;
+        }
+        std::memset(host_image, 0, wbytes);
+
+        auto copy_t = [&](size_t off, const std::string& n, uint32_t type, int64_t elems, size_t esize) -> bool {
+            const TensorRef* t = m.need(n, type, elems, e);
+            if (!t) return false;
+            std::memcpy(host_image + off, t->data, (size_t) elems * esize);
+            return true;
+        };
+        auto f32 = [&](size_t off, const std::string& n, int64_t elems) { return copy_t(off, n, 0, elems, 4); };
+        auto bf = [&](size_t off, const std::string& n, int64_t elems) { return copy_t(off, n, 30, elems, 2); };
+
+        bool ok = f32(o_wpatch, "v.patch_embd.weight", (int64_t) E * kVisionPatchValues) &&
+                  f32(o_bpatch, "v.patch_embd.bias", E) &&
+                  f32(o_postw, "v.post_ln.weight", E) &&
+                  bf(o_w1, "mm.1.weight", (int64_t) MERGED * proj) &&
+                  f32(o_b1, "mm.1.bias", proj) &&
+                  bf(o_w2, "mm.2.weight", (int64_t) proj * proj) &&
+                  f32(o_b2, "mm.2.bias", proj) &&
+                  f32(o_start, "v.token_embd.img_start", proj) &&
+                  f32(o_endv, "v.token_embd.img_end", proj) &&
+                  f32(o_nl, "v.image_newline", proj);
+        for (int i = 0; ok && i < layers; ++i) {
+            const std::string p = "v.blk." + std::to_string(i) + ".";
+            const LayerOff& y = LO[i];
+            ok = f32(y.ln1, p + "ln1.weight", E) &&
+                 f32(y.ln2, p + "ln2.weight", E) &&
+                 f32(y.bqkv, p + "attn_qkv.bias", QKV) &&
+                 f32(y.bo, p + "attn_out.bias", E) &&
+                 bf(y.wqkv, p + "attn_qkv.weight", (int64_t) QKV * E) &&
+                 bf(y.wo, p + "attn_out.weight", (int64_t) E * E) &&
+                 bf(y.wgate, p + "ffn_gate.weight", (int64_t) F * E) &&
+                 bf(y.wup, p + "ffn_up.weight", (int64_t) F * E) &&
+                 bf(y.wdown, p + "ffn_down.weight", (int64_t) E * F);
+        }
+        if (!ok) {
+            release_weights();
+            return false;
+        }
+        if (!ensure_streams(e)) {
+            release_weights();
+            return false;
+        }
+
+        layerwise = host_pinned && layers > 2;
+        const size_t dev_bytes = layerwise ? (o_layers + 2 * layer_bytes) : wbytes;
+        void* dbuf = nullptr;
+        if (cudaMalloc(&dbuf, dev_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            release_weights();
+            return false;
+        }
+        d_weights = static_cast<uint8_t*>(dbuf);
+        d_weight_bytes = dev_bytes;
+
+        const size_t upload_bytes = layerwise ? o_layers : wbytes;
+        if (cudaMemcpyAsync(d_weights, host_image, upload_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            (void) cudaGetLastError();
+            release_weights();
+            return false;
+        }
+
+        auto at = [&](size_t off) { return d_weights + off; };
+        wpatch = (float*) at(o_wpatch);
+        bpatch = (float*) at(o_bpatch);
+        postw = (float*) at(o_postw);
+        w1 = (__nv_bfloat16*) at(o_w1);
+        b1 = (float*) at(o_b1);
+        w2 = (__nv_bfloat16*) at(o_w2);
+        b2 = (float*) at(o_b2);
+        start = (float*) at(o_start);
+        endv = (float*) at(o_endv);
+        nl = (float*) at(o_nl);
+        L.resize(layerwise ? 2 : layers);
+        for (int i = 0; i < (int) L.size(); ++i) {
+            LayerOff o = LO[layerwise ? 0 : i];
+            if (layerwise) {
+                for (size_t* f : {&o.ln1, &o.ln2, &o.bqkv, &o.bo, &o.wqkv, &o.wo, &o.wgate, &o.wup, &o.wdown})
+                    *f += (size_t) i * layer_bytes;
+            }
+            Layer& y = L[i];
+            y.ln1 = (float*) at(o.ln1);
+            y.ln2 = (float*) at(o.ln2);
+            y.bqkv = (float*) at(o.bqkv);
+            y.bo = (float*) at(o.bo);
+            y.wqkv = (__nv_bfloat16*) at(o.wqkv);
+            y.wo = (__nv_bfloat16*) at(o.wo);
+            y.wgate = (__nv_bfloat16*) at(o.wgate);
+            y.wup = (__nv_bfloat16*) at(o.wup);
+            y.wdown = (__nv_bfloat16*) at(o.wdown);
+        }
+        if (!layerwise) release_host_image();
         return true;
     }
 
@@ -293,6 +492,9 @@ struct VisionEncoder::Impl {
 VisionEncoder::VisionEncoder() : impl_(new Impl) {}
 VisionEncoder::~VisionEncoder() = default;
 int VisionEncoder::width() const { return impl_->proj; }
+bool VisionEncoder::layers_streamed() const { return impl_->layerwise; }
+size_t VisionEncoder::device_weight_bytes() const { return impl_->d_weight_bytes; }
+void VisionEncoder::set_fail_pinned_weights(bool fail) { impl_->fail_pinned_weights = fail; }
 
 struct VisionBlas::Impl {
     cublasHandle_t blas = nullptr;
@@ -348,6 +550,16 @@ bool VisionEncoder::init(const basalt::vision::Mmproj& mp, VisionBlas& blas, std
 
 bool VisionEncoder::reserve(const VisionPlan& pl, std::string& err) {
     Impl& s = *impl_;
+    if (!s.d_weights) {
+        err = "image encoder is not initialized";
+        return false;
+    }
+    const basalt::core::OnDevice on(s.device);
+    if (!on.ok()) {
+        (void) cudaGetLastError();
+        err = "cannot select the image encoder's CUDA device";
+        return false;
+    }
     const int n = pl.n_patches(), ng = pl.lw * pl.lh, ntok = pl.n_tokens();
     if (s.ensure(n, ng, ntok)) return true;
     err = "no device memory for the image encoder's work buffers (" + std::to_string(s.work_bytes(n, ng, ntok) >> 20) + " MiB)";
@@ -358,58 +570,112 @@ static int blocks(size_t n) { return (int) ((n + 255) / 256); }
 
 bool VisionEncoder::encode(const std::vector<float>& rows, const VisionPlan& pl, std::vector<float>& out, std::string& err) {
     Impl& s = *impl_;
+    if (!s.d_weights || !s.blas || !s.stream) {
+        err = "image encoder is not initialized";
+        return false;
+    }
     const int n = pl.n_patches(), ng = pl.lw * pl.lh, ntok = pl.n_tokens();
     if ((size_t) n * kVisionPatchValues != rows.size()) {
         err = "patch rows do not match the plan";
         return false;
     }
     if (!reserve(pl, err)) return false;
-    basalt::core::device_copy(s.d_rows, rows.data(), rows.size() * sizeof(float), cudaMemcpyHostToDevice);
+    const basalt::core::OnDevice on(s.device);
+    if (!on.ok()) {
+        (void) cudaGetLastError();
+        err = "cannot select the image encoder's CUDA device";
+        return false;
+    }
+    struct EncodeGuard {
+        Impl& s;
+        bool stream_bound = false;
+        bool ok = false;
+        ~EncodeGuard() {
+            if (!ok) {
+                if (s.stream) (void) cudaStreamSynchronize(s.stream);
+                if (s.copy_stream) (void) cudaStreamSynchronize(s.copy_stream);
+                (void) cudaGetLastError();
+            }
+            if (stream_bound && s.blas) (void) cublasSetStream(s.blas, nullptr);
+        }
+    } guard{s};
+    if (cublasSetStream(s.blas, s.stream) != CUBLAS_STATUS_SUCCESS) {
+        err = "cannot bind the image encoder's product stream";
+        return false;
+    }
+    guard.stream_bound = true;
+    const cudaError_t copy_err = cudaMemcpyAsync(s.d_rows, rows.data(), rows.size() * sizeof(float), cudaMemcpyHostToDevice, s.stream);
+    if (copy_err != cudaSuccess) {
+        err = std::string("encode failed: ") + cudaGetErrorString(copy_err);
+        return false;
+    }
     // patch embedding (fp32 product) + bias
-    s.gemm(CUDA_R_32F, s.d_rows, kVisionPatchValues, s.wpatch, kVisionPatchValues, s.x, E, n, E, kVisionPatchValues);
-    k_bias_add<<<blocks((size_t) n * E), 256>>>(s.x, s.bpatch, (size_t) n * E, E);
-    bool ok = true;
+    bool ok = s.gemm(CUDA_R_32F, s.d_rows, kVisionPatchValues, s.wpatch, kVisionPatchValues, s.x, E, n, E, kVisionPatchValues);
+    k_bias_add<<<blocks((size_t) n * E), 256, 0, s.stream>>>(s.x, s.bpatch, (size_t) n * E, E);
+    auto issue = [&](int l) -> bool {
+        const int sl = l & 1;
+        return cudaStreamWaitEvent(s.copy_stream, s.done[sl], 0) == cudaSuccess &&
+               cudaMemcpyAsync(s.d_weights + s.o_layers + (size_t) sl * s.layer_bytes,
+                               s.host_image + s.o_layers + (size_t) l * s.layer_bytes, s.layer_bytes,
+                               cudaMemcpyHostToDevice, s.copy_stream) == cudaSuccess &&
+               cudaEventRecord(s.copied[sl], s.copy_stream) == cudaSuccess;
+    };
+    if (s.layerwise)
+        for (int l = 0; l < std::min(s.layers, 2) && ok; ++l)
+            ok &= issue(l);
     for (int l = 0; l < s.layers && ok; ++l) {
-        const Impl::Layer& Ly = s.L[l];
-        k_rmsnorm<<<n, 256>>>(s.x, Ly.ln1, s.act, nullptr, s.eps);
+        basalt::core::progress_beat();
+        if (s.layerwise && cudaStreamWaitEvent(s.stream, s.copied[l & 1], 0) != cudaSuccess) {
+            ok = false;
+            break;
+        }
+        const Impl::Layer& Ly = s.L[s.layerwise ? (l & 1) : l];
+        k_rmsnorm<<<n, 256, 0, s.stream>>>(s.x, Ly.ln1, s.act, nullptr, s.eps);
         ok &= s.gemm(CUDA_R_16BF, s.act, E, Ly.wqkv, E, s.g, QKV, n, QKV, E);
-        k_qkv<<<blocks((size_t) n * E), 256>>>(s.g, Ly.bqkv, s.q, s.k, s.v, n, pl.gx);
+        k_qkv<<<blocks((size_t) n * E), 256, 0, s.stream>>>(s.g, Ly.bqkv, s.q, s.k, s.v, n, pl.gx);
         const float one = 1.f, zero = 0.f;
         for (int h = 0; h < H && ok; ++h) {
             // scores S[i][j] = q_i . k_j, row softmax, then out_i = sum_j S[i][j] v_j (column-major views of row-major data)
             ok &= cublasGemmEx(s.blas, CUBLAS_OP_T, CUBLAS_OP_N, n, n, D, &one, s.k + h * D, CUDA_R_32F, E, s.q + h * D, CUDA_R_32F, E,
                                &zero, s.S, CUDA_R_32F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
-            k_softmax<<<n, 256>>>(s.S, n, 1.0f / 8.0f);
+            k_softmax<<<n, 256, 0, s.stream>>>(s.S, n, 1.0f / 8.0f);
             ok &= cublasGemmEx(s.blas, CUBLAS_OP_N, CUBLAS_OP_N, D, n, n, &one, s.v + h * D, CUDA_R_32F, E, s.S, CUDA_R_32F, n, &zero,
                                s.ao + h * D, CUDA_R_32F, E, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
         }
-        k_to_bf16<<<blocks((size_t) n * E), 256>>>(s.ao, s.act, (size_t) n * E);
+        k_to_bf16<<<blocks((size_t) n * E), 256, 0, s.stream>>>(s.ao, s.act, (size_t) n * E);
         ok &= s.gemm(CUDA_R_16BF, s.act, E, Ly.wo, E, s.g, E, n, E, E);
-        k_residual<<<blocks((size_t) n * E), 256>>>(s.x, s.g, Ly.bo, (size_t) n * E, E);
-        k_rmsnorm<<<n, 256>>>(s.x, Ly.ln2, s.act, nullptr, s.eps);
+        k_residual<<<blocks((size_t) n * E), 256, 0, s.stream>>>(s.x, s.g, Ly.bo, (size_t) n * E, E);
+        k_rmsnorm<<<n, 256, 0, s.stream>>>(s.x, Ly.ln2, s.act, nullptr, s.eps);
         ok &= s.gemm(CUDA_R_16BF, s.act, E, Ly.wgate, E, s.g, F, n, F, E);
         ok &= s.gemm(CUDA_R_16BF, s.act, E, Ly.wup, E, s.g2, F, n, F, E);
-        k_swiglu<<<blocks((size_t) n * F), 256>>>(s.g, s.g2, s.act, (size_t) n * F);
+        k_swiglu<<<blocks((size_t) n * F), 256, 0, s.stream>>>(s.g, s.g2, s.act, (size_t) n * F);
         ok &= s.gemm(CUDA_R_16BF, s.act, F, Ly.wdown, F, s.g, E, n, E, F);
-        k_residual<<<blocks((size_t) n * E), 256>>>(s.x, s.g, nullptr, (size_t) n * E, E);
+        k_residual<<<blocks((size_t) n * E), 256, 0, s.stream>>>(s.x, s.g, nullptr, (size_t) n * E, E);
+        if (s.layerwise) {
+            if (cudaEventRecord(s.done[l & 1], s.stream) != cudaSuccess) ok = false;
+            if (ok && l + 2 < s.layers && !issue(l + 2)) ok = false;
+        }
     }
     if (!ok) {
-        err = "a product failed";
+        err = "a product or layer copy failed";
         return false;
     }
-    k_rmsnorm<<<n, 256>>>(s.x, s.postw, nullptr, s.y, s.eps);
-    k_merge<<<blocks((size_t) ng * MERGED), 256>>>(s.y, s.mrg, pl.gx, pl.gy, pl.lw, pl.lh);
+    k_rmsnorm<<<n, 256, 0, s.stream>>>(s.x, s.postw, nullptr, s.y, s.eps);
+    k_merge<<<blocks((size_t) ng * MERGED), 256, 0, s.stream>>>(s.y, s.mrg, pl.gx, pl.gy, pl.lw, pl.lh);
     ok &= s.gemm(CUDA_R_16BF, s.mrg, MERGED, s.w1, MERGED, s.aout, s.proj, ng, s.proj, MERGED);
-    k_gelu<<<blocks((size_t) ng * s.proj), 256>>>(s.aout, s.b1, s.h1, (size_t) ng * s.proj, s.proj);
+    k_gelu<<<blocks((size_t) ng * s.proj), 256, 0, s.stream>>>(s.aout, s.b1, s.h1, (size_t) ng * s.proj, s.proj);
     ok &= s.gemm(CUDA_R_16BF, s.h1, s.proj, s.w2, s.proj, s.aout, s.proj, ng, s.proj, s.proj);
-    k_bias_add<<<blocks((size_t) ng * s.proj), 256>>>(s.aout, s.b2, (size_t) ng * s.proj, s.proj);
-    k_assemble<<<ntok, 256>>>(s.aout, s.start, s.endv, s.nl, s.dout, pl.lw, pl.lh, s.proj);
+    k_bias_add<<<blocks((size_t) ng * s.proj), 256, 0, s.stream>>>(s.aout, s.b2, (size_t) ng * s.proj, s.proj);
+    k_assemble<<<ntok, 256, 0, s.stream>>>(s.aout, s.start, s.endv, s.nl, s.dout, pl.lw, pl.lh, s.proj);
     out.resize((size_t) ntok * s.proj);
-    const cudaError_t ce = basalt::core::device_copy(out.data(), s.dout, out.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaError_t ce = cudaMemcpyAsync(out.data(), s.dout, out.size() * sizeof(float), cudaMemcpyDeviceToHost, s.stream);
+    if (ce == cudaSuccess) ce = cudaStreamSynchronize(s.stream);
+    if (ce == cudaSuccess) ce = cudaGetLastError();
     if (!ok || ce != cudaSuccess) {
         err = ok ? std::string("encode failed: ") + cudaGetErrorString(ce) : "a product failed";
         return false;
     }
+    guard.ok = true;
     return true;
 }
 

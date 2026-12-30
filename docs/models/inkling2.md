@@ -248,7 +248,8 @@ copies a request routes to back to RAM ends that ([where invariance ends](../arc
 ## Images
 
 `--vision dynamic` ([vision](../running.md#vision---vision)) keeps no card memory, so the context that keeps every expert on
-the card is the same as without it. A request's pictures borrow the encoder's region (up to 1.37 GiB) from the experts: the
+the card is the same as without it. A request's pictures borrow the encoder's region (up to 0.88 GiB, streaming two ViT
+layers at a time from page-locked RAM) from the experts: the
 card copies of RAM experts go back first, then whole layers' experts are copied to RAM and come back byte for byte at the
 same addresses after the pictures (one layer, about 0.3 s a request on an RTX 5090 with every expert on the card). The
 engine's own encoder reads a picture at its size, padded to multiples of 40 pixels, one token per 40 x 40 cell: a 640 x 488

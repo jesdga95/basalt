@@ -176,6 +176,7 @@ struct CudaEncoder::Impl {
             return;
         }
         if (stream) (void) cudaStreamSynchronize(stream);
+        if (copy_stream) (void) cudaStreamSynchronize(copy_stream);
         if (own) {
             cudaFree(own);
             own = nullptr;
@@ -196,6 +197,7 @@ struct CudaEncoder::Impl {
         image = nullptr;
         image_owner.reset();
         image_pinned = false;
+        streamable = false;
     }
     bool alloc_image(bool pinned, std::string& e) {
         release_image();
@@ -210,7 +212,7 @@ struct CudaEncoder::Impl {
         layers = source.layers; proj = source.proj; eps = source.eps;
         E = source.E; F = source.F; D = source.D; DP = source.DP; PV = source.PV;
         hy4 = source.hy4; edge = source.edge; cls = source.cls; patch = source.patch; norm = source.norm;
-        pool = source.pool; o_layers = source.o_layers; layer_bytes = source.layer_bytes;
+        pool = source.pool; streamable = source.streamable; o_layers = source.o_layers; layer_bytes = source.layer_bytes;
         K = source.K; tables = source.tables; theta = source.theta; o_stdb = source.o_stdb; o_stds = source.o_stds;
         wbytes = source.wbytes;
         o_wpatch = source.o_wpatch; o_wpatch2 = source.o_wpatch2; o_bpatch = source.o_bpatch; o_pos = source.o_pos;
@@ -299,7 +301,7 @@ struct CudaEncoder::Impl {
     }
 
     bool stage(const Mmproj& m, bool pinned, std::string& e, bool stream_layers = false);
-    bool stage_cls(const Mmproj& m, bool pinned, std::string& e);
+    bool stage_cls(const Mmproj& m, bool pinned, std::string& e, bool stream_layers = false);
     bool stage_pool(const Mmproj& m, bool pinned, std::string& e);
 
     size_t arena_bytes(int max_tokens) const {
@@ -390,6 +392,7 @@ struct CudaEncoder::Impl {
     void detach() {
         const basalt::core::OnDevice od(device);
         if (stream) cudaStreamSynchronize(stream);
+        if (copy_stream) cudaStreamSynchronize(copy_stream);
         arena = nullptr;
         arena_size = 0;
         nmax = 0;
@@ -541,7 +544,7 @@ struct CudaEncoder::Impl {
         const int cols = (int) cols64, rows = (int) rows64;
         const int gx = 2 * cols, gy = 2 * rows, n = (int) n64, T = n + 1, m = cols * rows;
         const basalt::core::OnDevice od(device);
-        StreamSyncOnFail guard{stream};
+        StreamSyncOnFail guard{stream, layerwise ? copy_stream : nullptr};
         auto host_tap = [&](const std::string& name, const float* dev, size_t count) -> bool {
             if (!tap) return true;
             CK(cudaStreamSynchronize(stream));
@@ -563,9 +566,22 @@ struct CudaEncoder::Impl {
         if (!host_tap("pre_ln", x, (size_t) T * E)) return false;
         launch_rope_axial(rope, T, gx, stream);
         const float scale_log2 = (1.0f / sqrtf((float) D)) * 1.4426950408889634f;
+        auto issue = [&](int l) {
+            const int sl = l & 1;
+            CK(cudaStreamWaitEvent(copy_stream, done[sl], 0));
+            CK(cudaMemcpyAsync(arena + o_layers + (size_t) sl * layer_bytes,
+                               image + o_layers + (size_t) l * layer_bytes, layer_bytes,
+                               cudaMemcpyHostToDevice, copy_stream));
+            CK(cudaEventRecord(copied[sl], copy_stream));
+            return true;
+        };
+        if (layerwise)
+            for (int l = 0; l < std::min(layers, 2); ++l)
+                if (!issue(l)) return false;
         for (int l = 0; l < layers; ++l) {
             basalt::core::progress_beat();
-            const Layer& y = L[l];
+            if (layerwise) CK(cudaStreamWaitEvent(stream, copied[l & 1], 0));
+            const Layer& y = L[layerwise ? (l & 1) : l];
             for (int r0 = 0; r0 < T; r0 += kChunkRows) {   // q, k and v of every row before any row's attention
                 const int c = std::min(kChunkRows, T - r0);
                 launch_layernorm(x + (size_t) r0 * E, y.ln1w, y.ln1b, act, c, E, eps, stream);
@@ -583,6 +599,10 @@ struct CudaEncoder::Impl {
                 launch_bias_gelu_erf(g, y.bup, act, c, F, stream);
                 if (!gemm_bf16(act, y.wdown, g, c, E, F)) return false;
                 launch_bias_scale_residual(xr, g, y.bdown, y.ls2, c, E, stream);
+            }
+            if (layerwise) {
+                CK(cudaEventRecord(done[l & 1], stream));
+                if (l + 2 < layers && !issue(l + 2)) return false;
             }
             if (!host_tap("layer_out." + std::to_string(l), x, (size_t) T * E)) return false;
         }

@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <random>
 #include <string>
 #include <vector>
@@ -74,7 +75,7 @@ uint16_t bf16(float v) {
     return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1)) >> 16);
 }
 
-void write_projector(const char* path) {
+void write_projector(const char* path, int layers = 1) {
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
     Gguf g;
@@ -84,7 +85,7 @@ void write_projector(const char* path) {
     g.kv_u32("clip.vision.patch_size", kVisionPatch);
     g.kv_u32("clip.vision.embedding_length", E);
     g.kv_u32("clip.vision.feed_forward_length", F);
-    g.kv_u32("clip.vision.block_count", 1);
+    g.kv_u32("clip.vision.block_count", (uint32_t) layers);
     g.kv_u32("clip.vision.attention.head_count", 16);
     g.kv_u32("clip.vision.projection_dim", PROJ);
     g.kv_u32("clip.vision.spatial_merge_size", 3);
@@ -112,15 +113,18 @@ void write_projector(const char* path) {
     f32("v.token_embd.img_start", PROJ, 1.f);
     f32("v.token_embd.img_end", PROJ, 1.f);
     f32("v.image_newline", PROJ, 1.f);
-    f32("v.blk.0.ln1.weight", E, 0.05f, 1.f);
-    f32("v.blk.0.ln2.weight", E, 0.05f, 1.f);
-    f32("v.blk.0.attn_qkv.bias", QKV, 0.02f);
-    f32("v.blk.0.attn_out.bias", E, 0.02f);
-    bf("v.blk.0.attn_qkv.weight", (size_t) QKV * E, E);
-    bf("v.blk.0.attn_out.weight", (size_t) E * E, E);
-    bf("v.blk.0.ffn_gate.weight", (size_t) F * E, E);
-    bf("v.blk.0.ffn_up.weight", (size_t) F * E, E);
-    bf("v.blk.0.ffn_down.weight", (size_t) E * F, F);
+    for (int l = 0; l < layers; ++l) {
+        const std::string p = "v.blk." + std::to_string(l) + ".";
+        f32(p + "ln1.weight", E, 0.05f, 1.f);
+        f32(p + "ln2.weight", E, 0.05f, 1.f);
+        f32(p + "attn_qkv.bias", QKV, 0.02f);
+        f32(p + "attn_out.bias", E, 0.02f);
+        bf(p + "attn_qkv.weight", (size_t) QKV * E, E);
+        bf(p + "attn_out.weight", (size_t) E * E, E);
+        bf(p + "ffn_gate.weight", (size_t) F * E, E);
+        bf(p + "ffn_up.weight", (size_t) F * E, E);
+        bf(p + "ffn_down.weight", (size_t) E * F, F);
+    }
     const std::string b = g.bytes();
     std::FILE* f = std::fopen(path, "wb");
     if (!f || std::fwrite(b.data(), 1, b.size(), f) != b.size()) { std::printf("cannot write %s\n", path); std::exit(2); }
@@ -250,15 +254,29 @@ int skip(const std::string& why, const std::string& rest) {
     return g_fail ? 1 : 77;
 }
 
+struct TempDir {
+    std::filesystem::path dir;
+    TempDir() {
+        std::random_device rd;
+        do {
+            dir = std::filesystem::temp_directory_path() /
+                  ("basalt-ds41-vis-" + std::to_string(rd()) + "-" + std::to_string(rd()));
+        } while (!std::filesystem::create_directory(dir));
+    }
+    ~TempDir() { std::error_code ignored; std::filesystem::remove_all(dir, ignored); }
+};
+
 }  // namespace
 
 int main() {
     if (cudaFree(nullptr) != cudaSuccess) { std::printf("no CUDA device\n"); return 77; }
-    const char* path = "ds41_vision_reserve_test.gguf";
+    TempDir tmp;
+    const std::string path_str = (tmp.dir / "ds41_vision_reserve_test.gguf").string();
+    const char* path = path_str.c_str();
     write_projector(path);
     std::string err;
     basalt::vision::Mmproj mp;
-    if (!mp.open(basalt::core::FileRange(path), err, "deepseek41v")) { std::printf("%s\n", err.c_str()); std::remove(path); return 1; }
+    if (!mp.open(basalt::core::FileRange(path), err, "deepseek41v")) { std::printf("%s\n", err.c_str()); return 1; }
     const Picture small = picture(100, 80, 1, mp), large = picture(1800, 1350, 2, mp);
     std::printf("small %d patches, %d rows; large %d patches, %d rows\n", small.plan.n_patches(), small.plan.n_tokens(),
                 large.plan.n_patches(), large.plan.n_tokens());
@@ -271,7 +289,7 @@ int main() {
         err.clear();
         const bool ok = fresh.init(mp, blas, err) && fresh.encode(p->rows, p->plan, p == &small ? ref_small : ref_large, err);
         check("fresh encoder, " + std::string(p == &small ? "small" : "large") + " picture" + (ok ? "" : ": " + err), ok);
-        if (!ok) { std::remove(path); return 1; }
+        if (!ok) return 1;
     }
     check("the reference blocks are finite", finite(ref_small) && finite(ref_large));
 
@@ -284,7 +302,6 @@ int main() {
     Fill fill((size_t) 64 << 20);   // far below the large picture's buffers, above the small one's
     std::printf("card filled: %zu MiB free, %zu MiB held\n", fill.free_after >> 20, fill.held_bytes >> 20);
     if (!fill.engaged()) {
-        std::remove(path);
         return skip(fill.why(), "the card was never filled, so the refusals below would prove nothing");
     }
     err.clear();
@@ -297,13 +314,11 @@ int main() {
     check("no CUDA error left behind", cudaGetLastError() == cudaSuccess);
     fill.release();
     if (!fill.healthy()) {
-        std::remove(path);
         return skip(fill.why(), "the recovery path is not measured");
     }
     Fill tight((size_t) 8 << 20);   // below the projector's weights
     std::printf("card filled: %zu MiB free, %zu MiB held\n", tight.free_after >> 20, tight.held_bytes >> 20);
     if (!tight.engaged()) {
-        std::remove(path);
         return skip(tight.why(), "the card was never filled, so the projector refusal would prove nothing");
     }
     {
@@ -315,7 +330,6 @@ int main() {
     }
     tight.release();
     if (!tight.healthy()) {
-        std::remove(path);
         return skip(tight.why(), "the recovery path is not measured");
     }
     // the room is back: the same encoder grows its buffers again and encodes as a fresh one does
@@ -325,8 +339,40 @@ int main() {
     err.clear();
     const bool ok_small = enc.encode(small.rows, small.plan, out, err);
     check("small picture after the large one" + (ok_small ? std::string() : ": " + err), ok_small && same(out, ref_small));
+
+    // Multi-layer 2-slot streaming parity: 5-layer and 4-layer streamed vs forced-pageable resident must match
+    // bit-for-bit across consecutive encodes and buffer growth, and use strictly fewer device weight bytes.
+    for (int layers : {5, 4}) {
+        const std::string spath = (tmp.dir / ("ds41_vision_stream_" + std::to_string(layers) + ".gguf")).string();
+        write_projector(spath.c_str(), layers);
+        basalt::vision::Mmproj smp;
+        err.clear();
+        const bool opened = smp.open(basalt::core::FileRange(spath), err, "deepseek41v");
+        check(std::to_string(layers) + "-layer projector open", opened);
+        if (!opened) continue;
+        VisionEncoder streamed, resident;
+        resident.set_fail_pinned_weights(true);
+        std::string serr, rerr;
+        const bool init_ok = streamed.init(smp, blas, serr) && resident.init(smp, blas, rerr);
+        check(std::to_string(layers) + "-layer streamed and resident init", init_ok);
+        if (!init_ok) continue;
+        check(std::to_string(layers) + "-layer forced-pageable stays resident", !resident.layers_streamed());
+        if (!streamed.layers_streamed())
+            return skip("page-locked memory unavailable", "cannot exercise deepseek41 2-layer vision streaming");
+        check(std::to_string(layers) + "-layer streamed weights smaller than resident",
+              streamed.device_weight_bytes() < resident.device_weight_bytes());
+        std::vector<float> s_small1, s_small2, r_small, s_large, r_large;
+        const bool enc_ok = streamed.encode(small.rows, small.plan, s_small1, serr) &&
+                            streamed.encode(small.rows, small.plan, s_small2, serr) &&
+                            resident.encode(small.rows, small.plan, r_small, rerr) &&
+                            streamed.encode(large.rows, large.plan, s_large, serr) &&
+                            resident.encode(large.rows, large.plan, r_large, rerr);
+        check(std::to_string(layers) + "-layer streamed multi-encode & growth vs resident bitwise parity",
+              enc_ok && finite(s_small1) && finite(s_large) && same(s_small1, r_small) &&
+                  same(s_small2, r_small) && same(s_large, r_large));
+    }
+
     check("no CUDA error at the end", cudaDeviceSynchronize() == cudaSuccess && cudaGetLastError() == cudaSuccess);
-    std::remove(path);
     std::printf("%s\n", g_fail ? "FAILED" : "all ok");
     return g_fail ? 1 : 0;
 }

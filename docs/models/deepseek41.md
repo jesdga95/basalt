@@ -117,9 +117,11 @@ slots beside them adapt. The engine logs which at the start; no flag.
   or the start is refused with one line (what fits, the free VRAM, the reserve); `auto` takes what fits. `--vram-reserve-mib` or
   `POST /v1/vram` sets what stays free and plans the size again once, from the free memory then. The caches, prompts and images
   take the tier's copies first (homes stay) and halve their chunks to fit above the reserve.
-  `--vision dynamic` has no card memory at rest: a request's pictures borrow the encoder's weights and work buffers from the tier's copies
-  beside the homes (all the copies when those do not hold them), and the tier takes them back and refills them when the pictures are read.
-  The homes keep 1.5 GiB free beside them when the pack carries a projector and vision is on — `dynamic` counts as on, since a
+  `--vision dynamic` has no card memory at rest: a request's pictures borrow the encoder's global weights, two streamed
+  ViT layer slots (copying the next layer from page-locked host memory while the current one runs), and work buffers from
+  the tier's copies beside the homes (all the copies when those do not hold them), and the tier takes them back and
+  refills them when the pictures are read.
+  The homes keep 1,152 MiB free beside them when the pack carries a projector and vision is on — `dynamic` counts as on, since a
   request's pictures can open the encoder at any time. `--vision off` reclaims that room: the homes keep shrinks by it, so where
   homes are live an off start plans more homes per layer than a dynamic one, and in copies-only regimes both flags plan alike.
   Packs with a `Q6_K` output head allocate an optional 2-bit verify-head proxy (`q6k_vhead`, about 197 MiB at `5120 x 129280`) only **after** the expert tier attaches and only on a card where every layer's experts are already GPU-resident with spare headroom above the reserve floor, remaining KV growth reserve, and kernel-module reserve (shared in place by DSpark on the head card, or packed on card 0 in `split` mode when card 0 also meets the headroom gate). Tight or partially GPU-resident cards pay 0 bytes and lose 0 expert slots, staying on full exact `native_mmvq`.

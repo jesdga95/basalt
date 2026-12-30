@@ -1,4 +1,4 @@
-// src/models/deepseek41/vision_room_test.cpp - the vision reserve's gate: the projector's 1536 MiB
+// src/models/deepseek41/vision_room_test.cpp - the vision reserve's gate: the projector's 1152 MiB
 // rides on card 0, the pack carrying a projector and vision being on; every other combination gives the room back to
 // the homes. Hermetic: vision_room.hpp pulls in nothing but cstdint.
 #include "models/deepseek41/vision_room.hpp"
@@ -19,7 +19,7 @@ static int g_fail = 0;
 int main() {
     constexpr uint64_t MiB = 1ull << 20;
     // the room itself: the value the gate reclaims with vision off
-    CHECK(kVisionRoom == 1536 * MiB);
+    CHECK(kVisionRoom == 1152 * MiB);
     // a real pack's projector section; any nonzero count carries one
     const uint64_t projector = 972208288;
     // vision on, pack carries a projector: card 0's homes keep the room -- the plan is what it always was

@@ -8,8 +8,10 @@
 namespace basalt::models::deepseek41 {
 
 // what card 0's homes leave beside them for the pack's projector when vision is on: the room sets the homes-or-copies
-// plan, and the encoder borrows the copies per picture rather than holding any of it at rest
-constexpr uint64_t kVisionRoom = 3ull << 29;
+// plan, and the encoder borrows the copies per picture rather than holding any of it at rest. With 2-layer streaming the
+// encoder holds global weights (142.4 MiB), two ViT layer slots (49.0 MiB), and the picture's work buffers (812.7 MiB at
+// max square 31x31 canvas, 881.7 MiB at worst-case 1x1021 banner -> 1,073.1 MiB total), fitting inside 1,152 MiB.
+constexpr uint64_t kVisionRoom = 9ull << 27;
 
 /// The projector's room in a card's homes reserve: card 0 only -- the image encoder opens with the first card's tier
 /// alone -- and only when the pack carries a projector and vision is on. Every other combination gives the room back

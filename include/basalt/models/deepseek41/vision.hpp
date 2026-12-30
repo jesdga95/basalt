@@ -62,8 +62,11 @@ public:
     VisionEncoder(const VisionEncoder&) = delete;
     VisionEncoder& operator=(const VisionEncoder&) = delete;
 
-    /// Uploads the projector `mp` (a deepseek41v file) to the current device. `blas` is opened here when it is not yet, and
-    /// must outlive the encoder. False when the card has no room for the weights; no CUDA error is left behind.
+    /// Stages the projector `mp` (a deepseek41v file) on the current device. When the tower has more than two layers
+    /// and page-locked host memory is available, only the global weights and two device layer slots reside in VRAM and
+    /// layers stream asynchronously over a copy stream; otherwise all weights upload resident. `blas` is opened here when
+    /// it is not yet, and must outlive the encoder. False when the card has no room for the weights; no CUDA error is
+    /// left behind.
     bool init(const basalt::vision::Mmproj& mp, VisionBlas& blas, std::string& err);
     /// Sizes the work buffers for `plan` (they only grow); false with `err` when the card has no room for them, and the
     /// caller makes room. No CUDA error is left behind.
@@ -71,6 +74,10 @@ public:
     /// `out` = [plan.n_tokens()][width] floats, the embedding block; reserves for `plan` first.
     bool encode(const std::vector<float>& rows, const VisionPlan& plan, std::vector<float>& out, std::string& err);
     int width() const;
+    bool layers_streamed() const;
+    size_t device_weight_bytes() const;
+    /// Test hook: makes the next `init` see the driver refuse page-locked memory and fall back to resident weights.
+    void set_fail_pinned_weights(bool fail);
 
     struct Impl;
 
