@@ -272,6 +272,7 @@ int cache_size(Context& context) {
             const bool integrated = basalt::core::current_device_integrated();
             PinFacts pf;
             pf.integrated = integrated;
+            pf.lent_backed = lent_slots_backed(integrated, o.gpus.mode == basalt::program::GpuMode::One, o.resident_budget_given);
             pf.experts_in_ram = !tp_on && o.resident_cpu_experts;
             pf.pin = o.resident_pin;
             pf.expert_bytes = expert_total_bytes;
