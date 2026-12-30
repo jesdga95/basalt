@@ -348,7 +348,7 @@ class Mistral5Parser:
                 self.buf, self.state = buf[think + len(THINK):], "reasoning"
                 return True
             if call >= 0:
-                self._emit(out, "content", buf[:call].rstrip("\n") if self.lead else buf[:call])
+                self._emit(out, "content", buf[:call])
                 self.buf, self.state = buf[call + len(self._opener):], "call"
                 return True
             keep = frontend.hold_back(buf, HOLD)

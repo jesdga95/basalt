@@ -191,6 +191,30 @@ class ParserTests(unittest.TestCase):
         # at a stop the arguments that do not parse are still the model's own text
         self.assertEqual(content(parse([head + call[:-3]])), 'Looking.[TOOL_CALLS]get_weather[ARGS]{"city": "Pari')
 
+    def test_newlines_before_a_call_stay_invariant_across_chunk_splits(self):
+        from serve.models.mistral5 import ARGS, CALL
+
+        dialect = Mistral5()
+        call_mark, args_mark = dialect.control_mark(CALL), dialect.control_mark(ARGS)
+        cases = (
+            ('Hello\n\n[TOOL_CALLS]f[ARGS]{}', 'Hello\n\n'),
+            ('[THINK]t[/THINK]\n\nHello\n\n[TOOL_CALLS]f[ARGS]{}', 'Hello\n\n'),
+            ('\n\n[TOOL_CALLS]f[ARGS]{}', ''),
+            ('[THINK]t[/THINK]\n\n[TOOL_CALLS]f[ARGS]{}', ''),
+        )
+        for marked in (False, True):
+            for raw, want in cases:
+                text = raw.replace(CALL, call_mark).replace(ARGS, args_mark) if marked else raw
+                for cut in range(len(text) + 1):
+                    with self.subTest(marked=marked, raw=raw, cut=cut):
+                        ev = parse([text[:cut], text[cut:]], marked=marked)
+                        self.assertEqual("".join(e.text for e in ev if e.kind == "content"), want)
+                        self.assertEqual([(e.call.name, e.call.arguments) for e in ev if e.kind == "tool_call"], [("f", {})])
+                with self.subTest(marked=marked, raw=raw, step=1):
+                    ev = parse(list(text), marked=marked)
+                    self.assertEqual("".join(e.text for e in ev if e.kind == "content"), want)
+                    self.assertEqual([(e.call.name, e.call.arguments) for e in ev if e.kind == "tool_call"], [("f", {})])
+
     def test_dialect_is_registered(self):
         self.assertIsInstance(dialect_for("mistral5"), Mistral5)
 
