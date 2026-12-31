@@ -21,6 +21,7 @@
 // launches end without the word turning, the wait for it bounded).  With --bench: its throughput
 // against the commit kernel, the cost of a launch with nothing owed and the read-ahead's rate.
 #include "dec_commit_parity.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 
 using namespace dec_commit_parity_test;
 
@@ -28,13 +29,14 @@ namespace dec_commit_parity_test {
 
 // Build a bytewise reference for each row the normal commit or a logprob request can read.
 // The two KV cells straddle different pages. Reverse the mapping to exercise both translations.
-bool compact_parity(cudaStream_t s, bool measure) {
+bool compact_parity_mode(cudaStream_t s, bool measure, bool nvfp4) {
     ForkRows p{};
     p.layers = 30; p.qsa = 10; p.mt = 8;
     p.first = 29; p.from = 7; p.to = 2;
     p.channels = 8192; p.heads = 32; p.index_dim = 128;
     p.history_dim = 9 * 8192; p.tap_dim = 5 * 2048; p.dim = 2048; p.vocab = 248320;
     p.page = 4; p.kv_heads = 2; p.width = 256;
+    p.nvfp4_row_bytes = nvfp4 ? (int) kv_q4_bytes_per_head(p.width) : 0;
     const int pages = 16;
     std::vector<int32_t> map(pages);
     for (int i = 0; i < pages; ++i) map[i] = pages - 1 - i;
@@ -44,7 +46,7 @@ bool compact_parity(cudaStream_t s, bool measure) {
 
     struct Rows { void* dev; std::vector<uint8_t> expected; };
     std::vector<Rows> rows;
-    std::mt19937 rng(129);
+    std::mt19937 rng(nvfp4 ? 131 : 129);
     size_t moved = 0;
     auto fill = [&](auto*& ptr, int width, int count = 1, bool kv = false) {
         const size_t bytes = width * sizeof(*ptr);
@@ -71,15 +73,20 @@ bool compact_parity(cudaStream_t s, bool measure) {
     for (int i = 0; i < p.qsa; ++i) {
         auto& r = p.pool[i];
         r.table = table;
-        fill(r.k, p.width, p.kv_heads, true); fill(r.v, p.width, p.kv_heads, true);
-        fill(r.ks, p.width / 64, p.kv_heads, true); fill(r.vs, p.width / 64, p.kv_heads, true);
+        if (nvfp4) {
+            fill(r.k4, p.nvfp4_row_bytes, p.kv_heads, true);
+            fill(r.v4, p.nvfp4_row_bytes, p.kv_heads, true);
+        } else {
+            fill(r.k, p.width, p.kv_heads, true); fill(r.v, p.width, p.kv_heads, true);
+            fill(r.ks, p.width / 64, p.kv_heads, true); fill(r.vs, p.width / 64, p.kv_heads, true);
+        }
     }
     CK(cudaDeviceSynchronize());
     compact_fork(p, s);
     CK(cudaStreamSynchronize(s));
     int bad = 0;
     for (const auto& r : rows) bad += host(r.dev, r.expected.size()) != r.expected;
-    std::printf("compact_fork: %d of %zu buffers differ from the host copy\n", bad, rows.size());
+    std::printf("compact_fork (%s): %d of %zu buffers differ from the host copy\n", nvfp4 ? "nvfp4" : "int8", bad, rows.size());
     if (measure) {
         cudaEvent_t b, e;
         CK(cudaEventCreate(&b)); CK(cudaEventCreate(&e));
@@ -88,12 +95,16 @@ bool compact_parity(cudaStream_t s, bool measure) {
         CK(cudaEventRecord(e, s)); CK(cudaEventSynchronize(e));
         float ms = 0;
         CK(cudaEventElapsedTime(&ms, b, e));
-        std::printf("compact_fork hot: %.2f us, %.1f GB/s\n", ms * 1000 / 256, 2.0 * moved * 256 / (ms * 1e6));
+        std::printf("compact_fork (%s) hot: %.2f us, %.1f GB/s\n", nvfp4 ? "nvfp4" : "int8", ms * 1000 / 256, 2.0 * moved * 256 / (ms * 1e6));
         CK(cudaEventDestroy(b)); CK(cudaEventDestroy(e));
     }
     for (const auto& r : rows) CK(cudaFree(r.dev));
     CK(cudaFree(table));
     return bad == 0;
+}
+
+bool compact_parity(cudaStream_t s, bool measure) {
+    return compact_parity_mode(s, measure, false) && compact_parity_mode(s, measure, true);
 }
 
 bool parity(cudaStream_t s) {

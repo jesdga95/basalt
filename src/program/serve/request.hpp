@@ -112,6 +112,7 @@ protected:
     basalt::core::ConversationCache::Match parked{};
     std::optional<basalt::core::SavedConversation> incoming{};
     bool incoming_lent{};   ///< the incoming RAM image remains available to other requests
+    uint64_t incoming_since{};   ///< when the incoming image left its tier: what is parked after it stays while room is made for it
     void return_incoming();
     void put_incoming_back();
     /// The incoming image's K/V while a disk read has left it in its files (see disk_kv_in_files).

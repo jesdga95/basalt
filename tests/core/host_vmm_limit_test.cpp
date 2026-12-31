@@ -98,7 +98,18 @@ int run_host_vmm_limit_test() {
         MappedVram slotted_exhausted{0, card_slots};
         slotted_exhausted.add(0, 64ull << 20, true, 64ull << 20);
         slotted_exhausted.add(1, 1200ull << 20, true, 1200ull << 20);
-        check(!slotted_exhausted.has_headroom(), "card with slots triggers rollback when free CUDA hits 64 MiB");
+        check(!slotted_exhausted.has_headroom(), "card with slots triggers rollback when free VRAM hits 64 MiB");
+
+        // Other programs on the card take the process's budget to nothing while the card has room.
+        MappedVram no_budget{0, card_slots};
+        no_budget.add(0, 0, true, 65ull << 20);
+        check(no_budget.has_headroom(), "card with slots is judged by NVML, not by what CUDA leaves the process");
+        no_budget.add(1, 1200ull << 20, true, 1200ull << 20);
+        check(no_budget.has_headroom(), "a peer card with room leaves that verdict");
+
+        MappedVram no_budget_nvml_less{0, card_slots};
+        no_budget_nvml_less.add(0, 0, false, 0);
+        check(!no_budget_nvml_less.has_headroom(), "without NVML the card with slots keeps the CUDA floor");
 
         MappedVram peer_low{0, card_slots};
         peer_low.add(0, 300ull << 20, true, 300ull << 20);

@@ -214,6 +214,7 @@ struct PrefillCallbacks {
     std::function<void(int)> progress;   ///< called at the end of each chunk
     std::function<void(int)> live;       ///< an estimate from a driver thread inside a chunk
     std::function<bool()> stop;          ///< true ends the read at a chunk's end
+    int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
 };
 
 struct PrefillRequest : PrefillCallbacks {
@@ -223,7 +224,6 @@ struct PrefillRequest : PrefillCallbacks {
     /// Positions between these tokens and the read's stop, -1 unknown. A model may leave rows further back short of its last
     /// layers, which limits where the state can be saved and where the read can go on (ModelSession::can_resume).
     int64_t rows_after = -1;
-    int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
     PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() is true
     int chunk_rows = 0;                  ///< the original chunk partition of a cooperatively resumed part
