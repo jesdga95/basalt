@@ -243,8 +243,8 @@ The rule for these runs, fixed before the first comparison: pass if the mean KLD
 lower bound is at least -0.50 points, the PPL ratio upper bound is at most 1.010, and neither KLD nor top-1 is worse than
 main by more than one standard error. The four PR runs pass. Main's second run does not, so single pairs vary from run to
 run: against main's second run the two width-3 PR runs are held, and the averages of both builds' two runs pass at both
-widths (chosen after the planned results). The frozen row is held: its top-1 lower bound is below -0.50, and its top-1
-mean is more than one standard error below main's. A second frozen run of each build repeats its first bit for bit. The
+widths (chosen after the planned results). The frozen row is held on these 20 windows: its top-1 lower bound is below
+-0.50, and its top-1 mean is more than one standard error below main's. A second frozen run of each build repeats its first bit for bit. The
 two builds also kept one different main-card copy in layer 19: when the prompt workspace borrows the card's copy slots, the
 copies used most recently stay, and routing decides which copy was used last. Diagnostic builds of both revisions, not part
 of this change, keep the lowest expert ids instead, and their placement logs show the same home for every expert in both.
@@ -263,6 +263,19 @@ only one build's copies passes, but it moves 0.19% to 0.22% of routed rows betwe
 so it does not show the PR pair to be placement noise. Neither PR pair meets a REJECT condition. Of the rows where only
 one build picks the reference's top token, main has 148 and the PR 124 with the production copies, and 150 and 132 with
 copies kept by id.
+
+Two larger sets of new windows, fixed before scoring, repeat the frozen comparison with the production copies and the same
+rule:
+
+| Windows | Rows | Mean KLD | Top-1, points | PPL ratio | Verdict |
+|---|---:|---|---|---|---|
+| 36 | 18,396 | +0.000911 (-0.000395 to +0.002179) | -0.011 (-0.261 to +0.245) | 1.00004 (0.99752 to 1.00268) | HOLD |
+| 160 | 81,760 | -0.000219 (-0.000919 to +0.000485) | -0.043 (-0.159 to +0.073) | 0.99958 (0.99825 to 1.00093) | PASS |
+
+The 36 windows are held because mean KLD is 1.36 standard errors above main's. On the 160 windows the split differs from
+main's in 5,811 of 6,240 layer steps, and 1.19% of routed rows run on a different kernel or on the CPU. An earlier run of the
+160 windows also passed (mean KLD +0.000268, -0.000402 to +0.000925), but the two builds had unequal free RAM, so the run in
+the table replaces it. The reference is the released FP4/FP8 weights; these runs do not establish BF16 parity.
 
 ### 1214 STQ packs
 
