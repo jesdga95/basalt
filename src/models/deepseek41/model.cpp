@@ -2,10 +2,12 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/program/flag_rules.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/peer_experts.hpp"
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
@@ -562,6 +564,17 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     path_ = req.paths.front();
     if (!req.adapters.empty()) {   // read before any weight moves
         if (!bank_.read(places(), req.adapters, err)) return {model::Status::Error, core::refuse_settings("--adapter: " + err)};
+        if (bank_.experts() && req.gpus.mode == program::GpuMode::Peer) {
+            for (size_t i = 1; i < req.gpus.cards.size(); ++i) {
+                int major = 0, minor = 0;
+                const int d = req.gpus.cards[i].device;
+                if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+                    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess ||
+                    !core::cuda_cc_is_ours(major, minor))
+                    return {model::Status::Error,
+                            core::refuse_settings("--adapter: the peer card is of an older architecture, which takes no factors for routed experts")};
+            }
+        }
         pack_.geo.adapter_rank = std::max(1, bank_.max_rank());
     }
     cudaGetDevice(&device_);
@@ -649,7 +662,17 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
     for (int c = 0; adapters() != nullptr && c < cards(); ++c) {
         core::OnDevice here(card_device(c));
-        if (!bank_.upload(err) || !bank_.holds(0, g.n_layers, true, err)) return {model::Status::Error, "deepseek41: " + err};
+        const int lo = tier_lo(c), hi = lo + tier_layers(c);
+        if (!bank_.upload(err) || !bank_.upload_experts(lo, hi, err) ||
+            !bank_.holds(0, g.n_layers, false, err) || !bank_.holds(lo, hi, true, err))
+            return {model::Status::Error, "deepseek41: " + err};
+    }
+    if (adapters() != nullptr && bank_.experts() && req.gpus.mode == program::GpuMode::Peer) {
+        for (size_t i = 1; i < req.gpus.cards.size(); ++i) {
+            core::OnDevice here(req.gpus.cards[i].device);
+            if (!bank_.upload_experts(0, g.n_layers, err) || !bank_.holds(0, g.n_layers, true, err))
+                return {model::Status::Error, "deepseek41: " + err};
+        }
     }
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
     // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
@@ -725,6 +748,12 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         if (!shared_tier_[c].tier) continue;
         core::OnDevice here(card_device((int) c));
         if (!shared_tier_[c].tier->attach(err)) return {model::Status::Error, err};
+        if (adapters() != nullptr && bank_.experts()) {
+            const int nl = tier_layers((int) c);
+            for (int l = 0; l < nl; ++l)
+                if (core::PeerExperts* p = shared_tier_[c].tier->peer_for(l); p != nullptr && !p->open_adapters(err))
+                    return {model::Status::Error, err};
+        }
     }
     if (cards() == 1 && !shared_tier_.empty() && shared_tier_[0].tier)
         warm_cpu_prefill_rates(*this, *shared_tier_[0].tier, card_device(0), tier_lo(0), tier_layers(0));

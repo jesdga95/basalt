@@ -143,7 +143,7 @@ public:
     /// finish_split_multi_native (false for n <= 0 or n > kMaxSplitMulti, where the gate is not held). `jobs` and their
     /// buffers stay untouched until finish returns. One driver holds the pool from start to finish; another driver's
     /// batch waits for finish.
-    bool start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
+    bool start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, const AfterDown* after = nullptr);
     void finish_split_multi_native();
 
     /// Runs `fn(ctx, i)` for `i` in `[0, n_tasks)` across the pool's active workers and the calling thread.
@@ -391,6 +391,7 @@ private:
     // a started batch: its epoch, tasks (0: none), experts, gate/up share and start
     uint32_t pend_epoch_ = 0;
     int pend_tasks_ = 0, pend_n_ = 0;
+    const AfterDown* pend_after_ = nullptr;
     double pend_gu_share_ = 0;
     std::chrono::steady_clock::time_point pend_t0_{};
     std::unique_ptr<sectors::Plan[]> sector_plans_;
