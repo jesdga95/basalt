@@ -736,7 +736,6 @@ private:
     bool commit_in_window() const;   // the last window wrote its own commit (a one-row window, every GDN layer in place)
     int fin_blocks_ = 0;
     bool resident_read_ahead_on() const;   // a window reads the next half layer into L2 beside the one that runs
-    uint64_t read_ahead_bytes_ = 0;   // the next layer's weights read into L2 at most: more would evict the first of them
     int mid_max_t_ = 4;
     bool gdn_in_place_ = true;   // a one-row window's mid chain writes the GDN state in place (--exp gdn_in_place=0: the commit replays it)
     bool mid_rec_flags_ = false;   // --exp mid_rec_flags=1: the mid chain's rec heads wait on per-tile flags
