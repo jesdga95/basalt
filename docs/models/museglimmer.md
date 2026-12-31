@@ -70,7 +70,8 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 - **Weights:** every product reads the release's NVFP4 codes, E4M3 scales and FP32 tensor scale as stored.
 - **Decode:** the projections and the head read their weights once per window of up to 16 rows against bf16 activations;
   the attention splits each row's keys in chunks by its own position on the fp16 tensor cores (the query as two fp16 terms)
-  and merges them, so a row's result does not depend on the rows beside it.
+  and merges them, so a row's result does not depend on the rows beside it. A global layer has at most 56 to 64 chunks, the
+  count whose blocks take the fewest waves a chunk on the card; a split over several cards takes its main card's.
 - **Prompt:** chunks of up to 4,096 positions (or 2,048, below), ending on a grid of that size (a piece that ends within its chunk's
   first 16 rows runs as a decode window), so a prompt's rows get the same arithmetic in one call or in parts, unless a
   part ends within a chunk's first 16 rows. Two cards that overlap the chunks of an NVFP4 pack (`--gpu-mode split`) use

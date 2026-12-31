@@ -200,6 +200,7 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
         mg::Attn d;
         d.q = a.q, d.pos = dp, d.gate = a.gate, d.ld_gate = a.ld_gate, d.sh = a.sh;
         d.kv.c[0] = a.kv, d.kv_type = type, d.max_keys = keys;
+        d.max_chunks = mg::attn_max_chunks(d.sh, 84);   // 63 for a full layer, on any card
         d.scratch = scratch, d.act = dout;
         mg::attn_decode(d, n, nullptr);
         std::vector<uint16_t> bits(count);
