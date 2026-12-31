@@ -535,6 +535,9 @@ class Manager:
                     continue
                 if range_total:
                     response_total = range_total
+                elif response.headers.get("Content-Length"):
+                    # a 206 without a total (bytes a-b/*): its Content-Length is the part's remaining bytes
+                    response_total = offset + int(response.headers.get("Content-Length") or 0)
                 if response_total and isinstance(size, int) and response_total != part_total:
                     response.close()
                     raise DownloadError(f"the origin announced {response_total} bytes but the listing says {part_total}")
