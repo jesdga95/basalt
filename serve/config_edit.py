@@ -294,11 +294,14 @@ def entry_name(entry: dict) -> str:
 
 def served_matches(entry, path) -> bool:
     """Whether a served metadata entry — (name, file name[, full pack path]) — names the pack at `path`. The server
-    records the pack's full startup path; metadata without one (a bare name resolved against the working directory)
-    falls back to the file's own name, so the guard errs toward protecting that case."""
+    records the pack's full startup path; an existing full path is compared as the same file (a symlinked folder or
+    link is the same pack), and only metadata without one falls back to the file's own name."""
     full = str(entry[2]) if len(entry) > 2 and entry[2] else ""
     if full and os.path.isabs(full):
-        return os.path.abspath(full) == os.path.abspath(str(path))
+        try:
+            return os.path.samefile(full, path)
+        except OSError:                       # the file is gone: the spelling is all that is left to compare
+            return os.path.abspath(full) == os.path.abspath(str(path))
     file = str(entry[1]) if len(entry) > 1 and entry[1] else ""
     return bool(file) and Path(file).name == Path(str(path)).name
 

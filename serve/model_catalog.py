@@ -54,6 +54,17 @@ def _path(entry: dict, base) -> Path | None:
     return path if path.is_absolute() else Path(base or ".") / path
 
 
+def _file_key(path) -> tuple:
+    """What names one file on disk: its device and inode, or its real absolute name when it is gone."""
+    try:
+        st = os.stat(path)
+        if st.st_ino:
+            return ("file", st.st_dev, st.st_ino)
+    except OSError:
+        pass
+    return ("path", os.path.normcase(os.path.realpath(str(path))))
+
+
 def pack_size(path: Path) -> int | None:
     """The bytes of a pack: its one file's, or every part's of NAME-01.basalt, NAME-02.basalt, ...; None when the
     pack's own file is not there."""
@@ -100,11 +111,11 @@ def _packs(entries, base, model_dir=None, extra=()) -> list[dict]:
     own runtime name — then every pack root in the folder the page chose and the one the configured packs live in
     that no entry names."""
     rows: list[dict] = []
-    seen: set[tuple[str, str]] = set()
-    named: set[str] = set()
+    seen: set[tuple] = set()
+    named: set[tuple] = set()
 
     def row(path: Path, alias, registered: bool) -> None:
-        key = (str(path), str(alias or ""))
+        key = (_file_key(path), str(alias or ""))
         if key in seen:
             return
         seen.add(key)
@@ -117,7 +128,7 @@ def _packs(entries, base, model_dir=None, extra=()) -> list[dict]:
         if isinstance(entry, dict):
             path = _path(entry, base)
             if path is not None:
-                named.add(str(path))
+                named.add(_file_key(path))
                 row(path, entry.get("alias"), True)
     for directory in scan_dirs(entries, base, model_dir, extra):
         try:
@@ -125,7 +136,7 @@ def _packs(entries, base, model_dir=None, extra=()) -> list[dict]:
         except OSError:
             files = []
         for path in files:
-            if not PART_TAIL.search(path.name) and str(path) not in named:
+            if not PART_TAIL.search(path.name) and _file_key(path) not in named:
                 row(path, None, False)
     return rows
 
@@ -139,21 +150,22 @@ def pack_file(entries, base, model_dir, value, extra=()) -> Path | None:
     if (not path.is_absolute() or not path.name.endswith(".basalt") or PART_TAIL.search(path.name)
             or not path.is_file()):
         return None
-    want = os.path.abspath(str(path))
+    want = _file_key(path)
     for directory in scan_dirs(entries, base, model_dir, extra):
-        if os.path.abspath(str(directory / path.name)) == want:
-            return directory / path.name
+        candidate = directory / path.name
+        if _file_key(candidate) == want:
+            return candidate
     return None
 
 
 def naming_entries(entries, base, path) -> list[int]:
     """The indices of the model entries of the config that name the pack file at path."""
-    want = os.path.abspath(str(path))
+    want = _file_key(path)
     out = []
     for i, entry in enumerate(entries or []):
         if isinstance(entry, dict):
             named = _path(entry, base)
-            if named is not None and os.path.abspath(str(named)) == want:
+            if named is not None and _file_key(named) == want:
                 out.append(i)
     return out
 
@@ -161,12 +173,12 @@ def naming_entries(entries, base, path) -> list[int]:
 def pack_aliases(entries, base, path) -> list[str]:
     """The names the config's entries that name the pack file at path load it under: their alias, or the file's own
     name for an entry without one."""
-    want = os.path.abspath(str(path))
+    want = _file_key(path)
     out: list[str] = []
     for entry in entries or []:
         if isinstance(entry, dict):
             named = _path(entry, base)
-            if named is not None and os.path.abspath(str(named)) == want:
+            if named is not None and _file_key(named) == want:
                 name = str(entry.get("alias") or path.name)
                 if name not in out:
                     out.append(name)
