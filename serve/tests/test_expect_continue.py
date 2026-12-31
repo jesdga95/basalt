@@ -3,6 +3,7 @@ route that reads a body. A request that its headers alone refuse gets the refusa
 from __future__ import annotations
 
 import json
+import select
 import socket
 import unittest
 from pathlib import Path
@@ -57,8 +58,8 @@ class ExpectContinue(unittest.TestCase):
                 with self.subTest(path=path, framing=framing):
                     s = self.ask(path, [f"Content-Type: {ctype}", framing, "Expect: 100-continue"])
                     asked = b""
-                    while len(asked) < len(CONTINUE):         # a server that waits for the body ends this with a timeout
-                        asked += s.recv(len(CONTINUE) - len(asked))
+                    while len(asked) < len(CONTINUE) and (piece := s.recv(len(CONTINUE) - len(asked))):      # or a timeout
+                        asked += piece
                     self.assertEqual(asked, CONTINUE)
                     s.sendall(sent)
                     self.assertTrue(self.answer(s).startswith(b"HTTP/1.0 200 "))
@@ -85,6 +86,7 @@ class ExpectContinue(unittest.TestCase):
         for version, headers in (("HTTP/1.0", ["Expect: 100-continue"]), ("HTTP/1.1", ["Expect: something"]), ("HTTP/1.1", [])):
             with self.subTest(version=version, headers=headers):
                 s = self.ask("/v1/chat/completions", ["Content-Type: application/json", f"Content-Length: {len(CHAT)}", *headers], version)
+                self.assertEqual(select.select([s], [], [], 0.2)[0], [])                 # nothing comes before the body is sent
                 s.sendall(CHAT)
                 self.assertTrue(self.answer(s).startswith(b"HTTP/1.0 200 "))
 
