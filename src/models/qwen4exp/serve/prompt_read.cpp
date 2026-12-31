@@ -618,12 +618,24 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             // only this participant's loan goes back: `refill` would return the other participants'
             // loans too, and their buffers are still laid out in their caches - marking those slots
             // resident again would hand the next window a prompt buffer in place of an expert
+            const bool had_back = !p.lent.empty();
             const bool refilled = refill_one(p, e);
             for (const auto& t : again) p.lent.emplace_back(t);
             if (!refilled) return false;
+            // refill_one restores the returned slots in host_res; upload d_res even if the shrunk
+            // tail lends no new slots (all remaining slots in `again` were already kNotResident).
+            if (had_back) any = true;
         }
         const basalt::core::OnDevice on(p.dev);
-        if (beside_ && &p == &rt_.pf_parts[0] && p.lent.empty()) {
+        const bool ram_tail_ok =
+            rt_.srcp != &rt_.src || (rt_.src.complement_ready() && rt_.src.resident_backed_top() > 0);
+        const bool move_routed =
+            beside_ ||
+            (rt_.read_others_ &&
+             keep_between_loan(rt_.o.reproducible, rt_.o.diag_fixed_experts, rt_.o.adapt_swaps, rt_.turns,
+                               !rt_.stages.empty(), rt_.peer.valid(), !rt_.xpeers.empty(), rt_.tp.active, rt_.o.no_pool,
+                               rt_.ver.loan_cpu_misses(), rt_.pf_parts.size(), true, p.own != nullptr, ram_tail_ok));
+        if (move_routed && &p == &rt_.pf_parts[0] && p.lent.empty()) {
             rt_.ba_join();   // no adaptive copy lands in a slot it moves
             if (!rt_.xq_drain()) { e = "an adaptive refill failed"; return false; }
             if (!rt_.move_routed_below(first, "prompt loan", e, &again)) return false;
@@ -749,6 +761,7 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
         basalt::core::progress_beat();
         return true;
     };
+    head.on_chunk_needs_rows = rt_.mtp_on;
     // beside the windows the drafters' prompt lane and the progress run on the serving thread, after the chunk's stream
     if (rt_.mail_.on()) {
         head.on_chunk = [this, &on_chunk](const float* R_rows, int64_t T, int64_t p0, std::string& ce) {
@@ -783,6 +796,7 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
         }
     }
     head.on_chunk = nullptr;
+    head.on_chunk_needs_rows = true;
     return ok;
 }
 

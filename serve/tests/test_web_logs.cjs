@@ -61,7 +61,7 @@ const ctx = {
 // files are wrapped (their code sits between the wrapper line and the final return); the test runs that code at the top level to reach its functions.
 // CRLF checkouts (Windows) keep a \r before every \n; the wrapper lines below are \n-anchored, so unwrap normalizes first.
 const unwrap = src => src.replace(/\r\n/g, "\n").replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");
-const page = () => ["topbar.js", "lock.js", "console-kit.js", "console-panes.js", "app.js"].map(f => { const src = fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"); return /^(?:console-|app)/.test(f) ? unwrap(src) : src; }).join("\n");
+const page = () => ["topbar.js", "lock.js", "console-kit.js", "console-panes.js", "console-experts.js", "app.js"].map(f => { const src = fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"); return /^(?:console-|app)/.test(f) ? unwrap(src) : src; }).join("\n");
 // app.js resolves UI strings through BTI18N; give the vm the English dictionary.
 {
   const enCtx = { window: {} };
@@ -128,8 +128,8 @@ assert.equal(restrictedCtx.restrictedTab, "logs");
   }
 }
 
-// The page loads the console's files one script after another, wrapped as they are: the import lines of console-panes.js and app.js
-// must find what console-kit.js and console-panes.js return. Each tab is opened and drawn with a snapshot that runs every pane builder.
+// The page loads the console's files one script after another, wrapped as they are: the view's imports
+// must find what the earlier scripts return. Each tab is opened and drawn with a snapshot that runs every pane builder.
 {
   const GiB = 1024 ** 3;
   const slot = (id, busy) => ({ id, n_ctx: 8192, ctx_used: 1200, is_processing: busy, state: busy ? "generation" : "idle", api: "openai", tok_s: busy ? 40 : 0,
@@ -152,7 +152,7 @@ assert.equal(restrictedCtx.restrictedTab, "logs");
   for (const tabName of ["req", "stats", "slots", "hw", "logs"]) {
     let finishDraw;  // Flush the console's 120 ms redraw window between snapshots.
     const pageCtx = vm.createContext({ ...ctx, setTimeout(fn, ms) { if (ms === 120) finishDraw = fn; return 1; }, location: { hash: "#tab=" + tabName, host: "localhost" } });
-    for (const f of ["topbar.js", "lock.js", "console-kit.js", "console-panes.js", "app.js"]) vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"), pageCtx, { filename: f });
+    for (const f of ["topbar.js", "lock.js", "console-kit.js", "console-panes.js", "console-experts.js", "app.js"]) vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"), pageCtx, { filename: f });
     vm.runInContext(`BTViews.console.start(); BTViews.console.state(${JSON.stringify(snapshot)});`, pageCtx);
     const pane = { req: "#p-req", stats: "#p-stats", slots: "#p-slots", hw: "#p-hw" }[tabName];
     if (pane) assert.ok(getEl(pane).innerHTML.length > 100, `${tabName}: the pane was not drawn`);
@@ -256,7 +256,7 @@ assert.equal(restrictedCtx.restrictedTab, "logs");
     setTimeout(fn, ms) { if (ms === 120) finishDraw = fn; return 1; },   // the console's 120 ms redraw window
     cancelAnimationFrame: id => { cancelledRafs.push(id); for (const item of rafQueue) if (item.id === id) item.cancelled = true; },
   });
-  for (const f of ["topbar.js", "lock.js", "console-kit.js", "console-panes.js", "app.js"])
+  for (const f of ["topbar.js", "lock.js", "console-kit.js", "console-panes.js", "console-experts.js", "app.js"])
     vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"), visCtx, { filename: f });
 
   const makeSnap = (id, tiers, recent, routed) => ({

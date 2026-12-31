@@ -177,14 +177,18 @@ int32_t ExpertTier::take_home_place(int layer, int incoming_e, uint64_t need_byt
 }
 
 std::vector<uint64_t> ExpertTier::swap_sizes(int layer) const {
+    const bool inc_peer = peer_compact_ && homes_.peer > 0 && !lead_on_;
+    const int copies = homes_.main > 0 ? 0 : (int) base_n(layer);
     return core::policy::swap_sizes_of_ranks(
-        homes_, n_expert_, [&](int r) { return blob_bytes_at(layer, ranked(layer, r)); });
+        homes_, n_expert_, [&](int r) { return blob_bytes_at(layer, ranked(layer, r)); }, copies, inc_peer);
 }
 
 uint64_t ExpertTier::plan_home_swaps(bool any_per_expert, uint64_t base_ram_bytes, uint64_t swap_ram_room) {
     home_swaps_ = false;
+    const bool peer_swap = homes_.peer > 0 && peer_compact_;
     const bool may_swap =
-        any_per_expert && homes_.ram > 0 && homes_.file == 0 && homes_.main > 0 && !split_stage() && !s_.diag_tier_frozen;
+        any_per_expert && homes_.ram > 0 && homes_.file == 0 && (homes_.main > 0 || peer_swap) &&
+        !lead_on_ && !split_stage() && !s_.diag_tier_frozen;
     if (!may_swap) return base_ram_bytes;
     uint64_t swap_ram_bytes = base_ram_bytes;
     for (int l = 0; l < n_layers_; ++l)
@@ -192,14 +196,17 @@ uint64_t ExpertTier::plan_home_swaps(bool any_per_expert, uint64_t base_ram_byte
             for (const uint64_t b : swap_sizes(l)) swap_ram_bytes += b;
     home_swaps_ = swap_ram_bytes > base_ram_bytes && swap_ram_bytes <= swap_ram_room;
     if (home_swaps_)
-        basalt::log::info(s_.area.c_str(), "the main card's homes follow use");
+        basalt::log::info(s_.area.c_str(), "%s follow use",
+                          homes_.main > 0 && peer_swap ? "the main and second card's homes"
+                          : homes_.main > 0            ? "the main card's homes"
+                                                       : "the second card's homes");
     else if (swap_ram_bytes == base_ram_bytes)
         basalt::log::warn(s_.area.c_str(),
-                          "the main card's homes in layers with per-expert sizes stay fixed, which slows decode: "
+                          "the GPU homes in layers with per-expert sizes stay fixed, which slows decode: "
                           "none has the size of an expert in RAM");
     else
         basalt::log::warn(s_.area.c_str(),
-                          "the main card's homes in layers with per-expert sizes stay fixed, which slows decode: "
+                          "the GPU homes in layers with per-expert sizes stay fixed, which slows decode: "
                           "to follow use they need %.1f GiB of RAM for the other experts, %llu MiB more than there is",
                           (double) swap_ram_bytes / 1073741824.0,
                           (unsigned long long) ((swap_ram_bytes - swap_ram_room + 1048575) / 1048576));

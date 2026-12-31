@@ -271,16 +271,20 @@ inline Place place_of_rank(const Homes& h, int copies, int r, double peer_share 
     return r < h.main + h.peer + h.ram ? Place::Ram : Place::File;
 }
 
-/// Distinct expert sizes found among both the start's main-card homes and its RAM experts of a per-expert layer
-/// (ordered by first appearance in RAM), following `place_of_rank(h, 0, r)` so peer-card homes are skipped.
+/// Distinct expert sizes found among both the start's GPU homes (main-card homes, plus peer-card homes when
+/// `include_peer` is set) and its RAM experts of a per-expert layer (ordered by first appearance in RAM),
+/// following `place_of_rank(h, copies, r)`.
 template <class SizeAtRank>
-inline std::vector<uint64_t> swap_sizes_of_ranks(const Homes& h, int n_expert, SizeAtRank size_at_rank) {
+inline std::vector<uint64_t> swap_sizes_of_ranks(const Homes& h, int n_expert, SizeAtRank size_at_rank,
+                                                 int copies = 0, bool include_peer = false) {
     std::vector<uint64_t> homes, both;
-    if (h.main <= 0 || h.ram <= 0) return both;
-    for (int r = 0; r < n_expert; ++r)
-        if (place_of_rank(h, 0, r) == Place::Main) homes.push_back(size_at_rank(r));
+    if ((h.main <= 0 && (!include_peer || h.peer <= 0)) || h.ram <= 0) return both;
     for (int r = 0; r < n_expert; ++r) {
-        if (place_of_rank(h, 0, r) != Place::Ram) continue;
+        const Place at = place_of_rank(h, copies, r);
+        if (at == Place::Main || (include_peer && at == Place::Peer)) homes.push_back(size_at_rank(r));
+    }
+    for (int r = 0; r < n_expert; ++r) {
+        if (place_of_rank(h, copies, r) != Place::Ram) continue;
         const uint64_t b = size_at_rank(r);
         if (std::find(homes.begin(), homes.end(), b) != homes.end() &&
             std::find(both.begin(), both.end(), b) == both.end())
@@ -657,5 +661,37 @@ inline bool resident_budget_limited_by_ram(uint64_t resident_budget, uint64_t av
                                            int file_experts, bool diag_ram_given = false) {
     return resident_budget > 0 && !diag_ram_given && file_experts > 0 && avail_room < resident_budget;
 }
+
+/// Starvation-free round-robin gate for capped peer-move queues across layers.
+/// When `n_layers > cap`, the first layer deferred by `in_flight >= cap` is recorded in `cap_layer`;
+/// on `next_window()`, earlier layers yield until `layer >= gate` is reached and clears the gate.
+struct PeerMoveGate {
+    int gate = -1;
+    int cap_layer = -1;
+
+    void next_window() {
+        gate = cap_layer;
+        cap_layer = -1;
+    }
+
+    void reset() {
+        gate = -1;
+        cap_layer = -1;
+    }
+
+    bool allow(int layer, int n_layers, size_t in_flight, size_t cap, bool layer_busy) {
+        if (n_layers <= (int) cap) return true;
+        if (gate >= 0) {
+            if (layer < gate) return false;
+            gate = -1;
+        }
+        if (layer_busy) return false;
+        if (in_flight >= cap) {
+            if (cap_layer < 0) cap_layer = layer;
+            return false;
+        }
+        return true;
+    }
+};
 
 }  // namespace basalt::core::policy

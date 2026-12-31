@@ -148,6 +148,12 @@ void Request::respell_prompt() {
     n = grown;
 }
 
+Flow Request::load_disk(const basalt::core::ConversationStore::Match& m, uint64_t, bool in_files,
+                        basalt::core::SavedConversation& out, std::string& error, bool& ok) {
+    ok = runtime_.disk.load(m, out, error, in_files ? &incoming_kv : nullptr);
+    return Flow::proceed;
+}
+
 Flow Request::restore() {
     mark_first_phase(FirstTokenTiming::Other);
     runtime_.ckd_finish();   // a save that a request left behind (an error, a cancel) lands before anything moves
@@ -317,11 +323,13 @@ Flow Request::restore() {
     // RAM that stayed low through a whole wait sits there (the machine's steady state): the requests after it start
     // at once, until the guard reads RAM back above its floor.
     mark_first_phase(FirstTokenTiming::Match);
-    const basalt::platform::RamLevel ram_at_start = basalt::platform::ram_guard_level();
+    basalt::platform::RamLevel ram_at_start = basalt::platform::ram_guard_level();
     if (ram_at_start == basalt::platform::RamLevel::Ok) runtime_.ram_low_steady = false;
     if (!runtime_.batch_on() && (ram_at_start != basalt::platform::RamLevel::Ok || basalt::platform::ram_guard_commit_low())) {
         if (from_disk) runtime_.disk.touch(on_disk);   // shedding can spill other conversations to disk
         runtime_.shed_if_low();
+        ram_at_start = basalt::platform::ram_guard_level();
+        if (ram_at_start == basalt::platform::RamLevel::Ok) runtime_.ram_low_steady = false;
     }
     if (!runtime_.batch_on() && ram_at_start != basalt::platform::RamLevel::Ok) {
         if (runtime_.ram_low_steady) {
@@ -353,7 +361,7 @@ Flow Request::restore() {
             // in its prompt read, which hands the slot back)
             if ((runtime_.stop_req.load() || runtime_.stdin_lost.load()) && !in_slot && runtime_.admit_slot < 0) {
                 if (incoming_lent) return_incoming();
-                else if (incoming && incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
+                else if (incoming && incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.park_slots());
                 else if (incoming) (void) runtime_.conversations->put(std::move(*incoming));
                 runtime_.store_spilled();
                 drop_incoming();
@@ -418,11 +426,14 @@ Flow Request::restore() {
             on_disk = runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_adapter);
             admitted = admitted && on_disk.tokens == wanted;
         }
+        bool loaded = false;
+        if (admitted)
+            if (const Flow flow = load_disk(on_disk, need, in_files, image, de, loaded); flow != Flow::proceed) return flow;
         if (!admitted) {
             basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not read: %s", (long long) wanted,
                               why ? "the match left the disk tier while RAM was made for it"
                                   : basalt::core::conversation_refusal(why).c_str());
-        } else if (!runtime_.disk.load(on_disk, image, de, in_files ? &incoming_kv : nullptr)) {
+        } else if (!loaded) {
             incoming_kv.reset();
             basalt::log::warn("basalt serve", "conversation cache: reading from disk failed (%s); the file is "
                               "dropped", de.c_str());

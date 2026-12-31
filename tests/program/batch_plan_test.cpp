@@ -350,6 +350,27 @@ void prompt_yield() {
     check(prompt_first_windows_before_read(true, 8192, 8192, 0, kNoBeside),
           "without a between_min_rows override, window_rows is the floor");
 
+    {
+        using basalt::program::serve::prompt_burst_whole;
+        struct BurstSlot { bool active, swapped; int64_t produced, windows = 0; };
+        const std::vector<BurstSlot> fresh{{true, false, 0}, {true, false, 0}, {false, false, 900}};
+        check(prompt_burst_whole(fresh, 9110, 18220, 16384), "a prompt that arrives with others is read whole before their replies start");
+        check(!prompt_burst_whole(fresh, 9110, 18220, 0), "a model that states no burst rows keeps its other rules");
+        check(!prompt_burst_whole(fresh, 16384, 0, 16384), "a long prompt is not read whole");
+        check(prompt_burst_whole(fresh, 9000, 65536 - 9000, 16384) && !prompt_burst_whole(fresh, 9000, 65536 - 8999, 16384),
+              "the first replies wait for a bounded number of rows");
+        const std::vector<BurstSlot> replying{{true, false, 0}, {true, false, 1, 1}};
+        check(!prompt_burst_whole(replying, 9110, 0, 16384), "a reply past its first window is never held for a burst");
+        const std::vector<BurstSlot> first_drawn{{true, false, 1, 0}, {true, false, 0}};
+        check(prompt_burst_whole(first_drawn, 9110, 9110, 16384), "a first token drawn before the batch does not end the burst");
+        const std::vector<BurstSlot> scoring{{true, false, 40, 0}};
+        check(!prompt_burst_whole(scoring, 9110, 0, 16384), "a scoring slot that has fed rows is not held");
+        const std::vector<BurstSlot> parked{{true, true, 40}, {true, false, 0}};
+        check(prompt_burst_whole(parked, 9110, 0, 16384), "a swapped-out slot does not count");
+        const std::vector<BurstSlot> idle{{false, false, 0}, {true, true, 3}};
+        check(!prompt_burst_whole(idle, 9110, 0, 16384), "with no slot decoding there is no burst");
+    }
+
     using basalt::model::prefill_chunk_rows;
     bool same = true;
     for (int n : {65, 4097, 8193, 108691}) {
@@ -441,6 +462,17 @@ int run_batch_plan_test() {
     check(batch_fair_shares({8, 8}, 8) == Rows{4, 4}, "equal wants split evenly");
     check(batch_fair_shares({8, 8, 8}, 8) == Rows{3, 3, 2}, "a remainder row goes to the earlier slot");
     using basalt::program::serve::full_window_rows;
+    {
+        using basalt::program::serve::packed_neural_rows;
+        const float short_offer[] = {1, 1, 1, 0.4f, 1, 1, 1};
+        const float long_offer[] = {1, 1, 1, 0.5f, 0, 0, 0, 0};
+        check(packed_neural_rows(nullptr, 0, 8) == 1 && packed_neural_rows(short_offer, 2, 8) == 3,
+              "packed windows never verify an absent draft");
+        check(packed_neural_rows(short_offer, 7, 8) == 4 && packed_neural_rows(long_offer, 8, 8) == 8,
+              "a later chance cannot rescue a rejected fourth draft or retract an accepted one");
+        check(packed_neural_rows(long_offer, 4, 8) == 5 && packed_neural_rows(long_offer, 7, 6) == 6,
+              "both the proposal and the backed share bound a packed window");
+    }
     check(full_window_rows(8, 1) == 8 && full_window_rows(8, 2) == 4, "a slot or two split the rows evenly");
     check(full_window_rows(8, 3) == 3, "every slot drafts: the remainder rows go to slots (3, 3, 2 after fair shares)");
     check(full_window_rows(8, 4) == 2 && full_window_rows(12, 6) == 2, "an even split keeps its rows");
