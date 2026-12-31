@@ -70,3 +70,32 @@ These probes measure parts of the forward pass. Check full throughput with
 `basalt-bench` on your own link. Compare the same pack, cache format,
 speculation settings and expert placement. Measure each order separately and include startup time
 for workloads that reload often.
+
+## Two serving slots
+
+Use `--gpu 0,1 --gpu-mode peer --max-running 2 --spec 4 --peer-reserve-mib 1280` to try
+the two-slot paths on a compatible pair. Substitute the visible device indices. Leave
+expert placement on automatic for the engine to size the cache. Each path checks its
+own requirements. A successful projection probe alone does not enable every path.
+
+- **Expert work.** Automatic placement can give more slots to layers where a cold CPU
+  job delays a short window. Layer weights are relative. The memory budget and the
+  per-layer limits still apply. The peer can use the paired CPU down layout, and
+  short windows can combine peer results during latent normalization. This changes
+  where the selected experts run, without reducing their number.
+- **Verification.** With three draft tokens, a lone decoder can verify up to 32 rows
+  for greedy copies in already mapped pages. This needs a peer reserve of at least
+  1,280 MiB, no adapters, no host KV mapping and neither reproducible nor frozen
+  tier mode. A second active or partially admitted slot, or a new admission, keeps
+  the normal 16-row batch limit. Short projection sharing still only covers widths
+  one to four.
+- **Prompt reads.** With projection sharing active and two SM 12.0 devices, eligible
+  text reads of 300 to 14,000 tokens can share work across the pair. Longer reads
+  within this range can pipeline chunks above 2,500 tokens when two staging banks
+  are available. Image input, disk spill, insufficient workspace and unsupported
+  chunk shapes keep the normal prompt path.
+
+For an isolated comparison, pin the same expert placement on both builds with
+`--diag-tier-frozen` and check the reported counts. This suppresses the widened
+two-slot lookup and automatic placement changes. Also test normal serving with
+automatic placement to exercise those paths.
