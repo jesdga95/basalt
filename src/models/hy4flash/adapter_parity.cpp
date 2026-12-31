@@ -199,7 +199,7 @@ struct Synthetic {
             {1, "ffn_routed_up.weight", At::LatUp, true},
             {1, "ffn_down_shexp.output", At::DownAfter, false},
             {1, "ffn_routed_up.output", At::LatUpAfter, false},
-            {1, "engram_kv.weight", At::Engram, false},
+            {1, "engram_kv.weight", At::Engram, true},
         };
         for (size_t idx = 0; idx < specs.size(); ++idx) {
             const Spec& sp = specs[idx];
@@ -230,9 +230,14 @@ struct Synthetic {
         put_f32("blk.0.attn_kv_a_norm.weight", std::vector<float>((size_t) g.kv_lora, 1.f));
         put_f32("blk.0.attn_sinks.weight", std::vector<float>((size_t) H, 0.f));
         put_f32("blk.0.post_attention_norm.weight", std::vector<float>((size_t) g.n_embd, 1.f));
-        // Router on layer 1 (for moe_head)
+        // Router & Engram auxiliary tensors on layer 1
         put_f32("blk.1.ffn_gate_inp.weight", randn((size_t) g.n_expert * g.n_embd, 73, 0.1f));
         put_f32("blk.1.exp_probs_b.bias", std::vector<float>((size_t) g.n_expert, 0.f));
+        put_f32("blk.1.engram_lookup_norm.weight", std::vector<float>((size_t) m.pack_.engram.n_cols() * m.pack_.engram.row_values, 1.f));
+        put_f32("blk.1.engram_kv_b.weight", std::vector<float>((size_t) 5 * g.n_embd, 0.f));
+        put_f32("blk.1.engram_gate.weight", std::vector<float>((size_t) 4 * g.n_embd, 1.f));
+        put_f32("blk.1.engram_pre_gamma.weight", std::vector<float>((size_t) g.n_embd, 1.f));
+        put_f32("blk.1.engram_hc_scale.weight", std::vector<float>((size_t) 4 * g.n_embd, 0.5f));
 
         // Write GGUF files and read bank
         const fs::path dir = fs::temp_directory_path() / ("hy4_adapter_parity_" + std::to_string(std::random_device{}()));
@@ -401,21 +406,49 @@ struct Synthetic {
         for (size_t i = 0; i < syn.mats.size(); ++i) {
             const Matrix& mat = syn.mats[i];
             if (mat.at == At::Engram) {
-                const std::vector<float> in = randn((size_t) kWinRows * mat.in, 51);
-                const std::vector<float> y0 = randn((size_t) kWinRows * mat.out, 52);
-                s.use(s.sc_->dec);
-                s.bsegs_.clear();
-                s.adapter_ = (int) i;
-                s.adapted_ = true;
-                check_cu(core::device_copy(s.erows_, in.data(), in.size() * 4, cudaMemcpyHostToDevice), "copy erows");
-                check_cu(core::device_copy(s.ekv_, y0.data(), y0.size() * 4, cudaMemcpyHostToDevice), "copy ekv");
-                s.adapt(1, {{At::Engram, s.ekv_}}, s.erows_, kWinRows);
-                check_cu(cudaStreamSynchronize(s.stream_), "sync engram");
-                std::vector<float> got(y0.size());
-                check_cu(core::device_copy(got.data(), s.ekv_, got.size() * 4, cudaMemcpyDeviceToHost), "read ekv");
-                const double off = rms_rel(got, cpu_step(mat, in, y0, kWinRows));
-                std::printf("%-28s engram: %.2g\n", mat.name.c_str(), off);
-                expect(off < 1e-5, mat.name.c_str());
+                const EngramInfo& en = syn.m.pack().engram;
+                const size_t row_bytes = (size_t) en.n_cols() * en.row_values;
+                std::vector<uint8_t> raw((size_t) kWinRows * row_bytes);
+                for (size_t k = 0; k < raw.size(); ++k) raw[k] = (uint8_t) (0x38 + (k * 7u + 3u) % 16u);
+                const std::vector<float> x0 = randn((size_t) kWinRows * syn.m.geo().hc_mult * E, 53);
+                const int32_t toks[kWinRows] = {1, 2, 3, 4};
+                auto run_engram = [&](int ad, std::vector<float>& erows_out, std::vector<float>& ekv_out) {
+                    s.use(s.sc_->dec);
+                    s.bsegs_.clear();
+                    s.adapter_ = ad;
+                    s.adapted_ = ad >= 0;
+                    s.pf_.assign(1, {});
+                    s.pf_[0].issued = true;
+                    s.pf_[0].collected = true;
+                    s.pf_[0].valid.assign(kWinRows, 1.f);
+                    s.pf_[0].at = {0, 1, 2, 3};
+                    s.pf_[0].raw = raw;
+                    check_cu(core::device_copy(s.X_, x0.data(), x0.size() * 4, cudaMemcpyHostToDevice), "copy X eng");
+                    if (!s.engram(1, 0, kWinRows, toks, err)) {
+                        std::printf("engram failed: %s\n", err.c_str());
+                        std::exit(1);
+                    }
+                    check_cu(cudaStreamSynchronize(s.stream_), "sync engram");
+                    erows_out.resize((size_t) kWinRows * mat.in);
+                    ekv_out.resize((size_t) kWinRows * mat.out);
+                    std::vector<float> x_out(x0.size());
+                    check_cu(core::device_copy(erows_out.data(), s.erows_, erows_out.size() * 4, cudaMemcpyDeviceToHost), "erows");
+                    check_cu(core::device_copy(ekv_out.data(), s.ekv_, ekv_out.size() * 4, cudaMemcpyDeviceToHost), "ekv");
+                    check_cu(core::device_copy(x_out.data(), s.X_, x_out.size() * 4, cudaMemcpyDeviceToHost), "read X eng");
+                    s.pf_.clear();
+                    return x_out;
+                };
+                std::vector<float> er_p, kv_p, er_g, kv_g, er_m, kv_m;
+                const std::vector<float> x_plain = run_engram(-1, er_p, kv_p);
+                const std::vector<float> x_got = run_engram((int) i, er_g, kv_g);
+                syn.merge(i, true);
+                const std::vector<float> x_merged = run_engram(-1, er_m, kv_m);
+                syn.merge(i, false);
+                const double kv_off = rms_rel(kv_g, cpu_step(mat, er_p, kv_p, kWinRows));
+                const double x_off = rms_rel(x_got, x_merged), x_mv = rms_rel(x_plain, x_got);
+                std::printf("%-28s engram forward: ekv vs CPU %.2g | X beside vs merged %.2g (delta %.2g)\n",
+                            mat.name.c_str(), kv_off, x_off, x_mv);
+                expect(kv_off < 1e-5 && x_off < 0.05 && x_mv > 0.01, mat.name.c_str());
                 continue;
             }
             for (const int R : {kWinRows, kChunkRows}) {
@@ -426,7 +459,10 @@ struct Synthetic {
                     base = is_w ? plain_attn_w : plain_attn_c;
                     got = run_attn(R, (int) i);
                     if (mat.w.empty()) {
-                        // OutAfter acts on attn_raw_ before post_attention_norm; verify directly via adapt()
+                        // OutAfter acts inside Session::attention on attn_raw_ before post_attention_norm; capture
+                        // attn_raw_ straight from run_attn above and verify both attn_raw_ and post-norm attn_ output.
+                        std::vector<float> got_raw((size_t) R * E);
+                        check_cu(core::device_copy(got_raw.data(), s.attn_raw_, got_raw.size() * 4, cudaMemcpyDeviceToHost), "got_raw");
                         s.use(R > kMaxWindow ? s.big_ : s.sc_->dec);
                         s.bsegs_.clear();
                         s.adapter_ = -1;
@@ -436,16 +472,22 @@ struct Synthetic {
                         check_cu(cudaStreamSynchronize(s.stream_), "sync raw");
                         std::vector<float> raw((size_t) R * E);
                         check_cu(core::device_copy(raw.data(), s.attn_raw_, raw.size() * 4, cudaMemcpyDeviceToHost), "raw");
-                        const std::vector<float> ref = cpu_step(mat, raw, raw, R);
-                        s.adapter_ = (int) i;
-                        s.adapted_ = true;
-                        s.adapt(0, {{At::OutAfter, s.attn_raw_}}, s.attn_raw_, R);
-                        check_cu(cudaStreamSynchronize(s.stream_), "sync after");
-                        std::vector<float> got_raw((size_t) R * E);
-                        check_cu(core::device_copy(got_raw.data(), s.attn_raw_, got_raw.size() * 4, cudaMemcpyDeviceToHost), "got_raw");
-                        const double off = rms_rel(got_raw, ref), mv = rms_rel(raw, ref);
-                        std::printf("%-28s %s: beside vs CPU %.2g (delta %.2g)\n", mat.name.c_str(), is_w ? "window" : "prompt", off, mv);
-                        expect(off < 1e-5 && mv > 0.2, mat.name.c_str());
+                        const std::vector<float> ref_raw = cpu_step(mat, raw, raw, R);
+                        std::vector<float> ref_norm((size_t) R * E);
+                        for (int t = 0; t < R; ++t) {
+                            double ss = 0.0;
+                            for (int c = 0; c < E; ++c) {
+                                const double v = ref_raw[(size_t) t * E + c];
+                                ss += v * v;
+                            }
+                            const float inv = (float) (1.0 / std::sqrt(ss / (double) E + (double) syn.m.geo().rms_eps));
+                            for (int c = 0; c < E; ++c) ref_norm[(size_t) t * E + c] = ref_raw[(size_t) t * E + c] * inv;
+                        }
+                        const double raw_off = rms_rel(got_raw, ref_raw), raw_mv = rms_rel(raw, ref_raw);
+                        const double out_off = rms_rel(got, ref_norm), out_mv = rms_rel(base, got);
+                        std::printf("%-28s %s: raw %.2g (delta %.2g) | attn_out %.2g (delta %.2g)\n", mat.name.c_str(),
+                                    is_w ? "window" : "prompt", raw_off, raw_mv, out_off, out_mv);
+                        expect(raw_off < 1e-5 && raw_mv > 0.2 && out_off < 1e-5 && out_mv > 0.1, mat.name.c_str());
                         continue;
                     }
                     syn.merge(i, true);
