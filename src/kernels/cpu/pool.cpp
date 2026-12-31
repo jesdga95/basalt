@@ -511,7 +511,10 @@ void ExpertPool::drain(int id, uint32_t epoch) {
                 if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
                     const ExpertJobMulti& mj = mjobs_[e];
                     if (mj.planes && !mj.planes_fill)
-                        prefetch_until_ready(e, mj.planes + iq_planes_down_offset(jf, r0), (size_t) (r1 - r0) * iq_planes_down_row(jf));
+                        {
+                        const IqPlanesLayout g = iq_planes_layout(jf);
+                        prefetch_until_ready(e, mj.planes + g.down_off + (size_t) r0 * g.down_row, (size_t) (r1 - r0) * g.down_row);
+                    }
                     else if (!jf.sparse_down)
                         prefetch_until_ready(e, mjobs_[e].blob + jf.down_off + (size_t) r0 * jf.d_row,
                                              (size_t) (r1 - r0) * jf.d_row);

@@ -19,29 +19,12 @@ namespace {
 
 #include "iq_avx512_rows.inc"
 
-constexpr bool plane_type(int ty) { return ty == 19 || ty == 16 || ty == 17 || ty == 22; }
 constexpr size_t iq_block(int ty) { return ty == 19 ? 50 : ty == 16 ? 66 : ty == 17 ? 74 : 82; }
-// masks, scales, d
-constexpr size_t plane_block(int ty) { return ty == 19 ? 64 + 8 + 2 : ty == 16 ? 96 + 4 + 2 : 96 + 8 + 2; }
-
-struct Geometry {
-    size_t gu_row, up_off, down_off, down_row, bytes;
-};
-Geometry geometry(const NativeFmt& f) {
-    Geometry g{};
-    g.gu_row = plane_block(f.gu_type) * (size_t) (f.n_embd / QK_K);
-    g.up_off = g.gu_row * (size_t) f.n_ff;
-    g.down_off = 2 * g.up_off;
-    g.down_row = plane_block(f.d_type) * (size_t) (f.n_ffk / QK_K);
-    g.bytes = (g.down_off + g.down_row * (size_t) f.n_embd + 4095) / 4096 * 4096;
-    return g;
-}
-
 inline void put64(uint8_t* p, uint64_t v) { std::memcpy(p, &v, 8); }
 
 template <int TY>
 void fill_row(const uint8_t* w, int nb, uint8_t* o) {
-    for (int i = 0; i < nb; ++i, w += iq_block(TY), o += plane_block(TY)) {
+    for (int i = 0; i < nb; ++i, w += iq_block(TY), o += iq_plane_block(TY)) {
         _mm_prefetch((const char*) w + prefetch_ahead, _MM_HINT_T0);
         if constexpr (TY == 19) {
             for (int j = 0; j < 4; ++j) {
@@ -74,7 +57,7 @@ void fill_row(const uint8_t* w, int nb, uint8_t* o) {
             }
             if constexpr (TY == 17) std::memcpy(o + 96, w + 66, 8);
             if constexpr (TY == 22) std::memcpy(o + 96, w + 74, 8);
-            std::memcpy(o + plane_block(TY) - 2, w, 2);
+            std::memcpy(o + iq_plane_block(TY) - 2, w, 2);
         }
     }
 }
@@ -90,7 +73,7 @@ inline float hsum8(__m256 x) {
 // one row for NT tokens; IQ2_XS and IQ2_S planes are laid out alike
 template <int TY, int NT>
 inline void plane_dot(const uint8_t* row, int nb, const block_q8_K* const* y, float* res) {
-    constexpr size_t B = plane_block(TY);
+    constexpr size_t B = iq_plane_block(TY);
     const __m512i zero = _mm512_setzero_si512();
     const __m512i v8 = _mm512_set1_epi8(8), v25 = _mm512_set1_epi8(25), v43 = _mm512_set1_epi8(43);
     const __m512i halves = _mm512_inserti64x4(zero, _mm256_set1_epi16(1), 1);
@@ -173,7 +156,7 @@ inline void plane_dots(const uint8_t* row, int nb, const block_q8_K* const* y, i
 }
 
 template <int TY>
-void gu_rows(const NativeFmt& f, const Geometry& g, const uint8_t* blob, uint8_t* planes, bool fill, const void* const* act,
+void gu_rows(const NativeFmt& f, const IqPlanesLayout& g, const uint8_t* blob, uint8_t* planes, bool fill, const void* const* act,
              int nt, float* const* ff, int r0, int r1) {
     const block_q8_K* const* y = (const block_q8_K* const*) act;
     const int nb = (int) (f.n_embd / QK_K);
@@ -199,7 +182,7 @@ void gu_rows(const NativeFmt& f, const Geometry& g, const uint8_t* blob, uint8_t
 }
 
 template <int TY>
-void down_rows(const NativeFmt& f, const Geometry& g, const uint8_t* blob, uint8_t* planes, bool fill, const void* const* hq,
+void down_rows(const NativeFmt& f, const IqPlanesLayout& g, const uint8_t* blob, uint8_t* planes, bool fill, const void* const* hq,
                int nt, float* const* out, int r0, int r1) {
     const int nb = (int) (f.n_ffk / QK_K);
     float res[MAXT];
@@ -213,20 +196,9 @@ void down_rows(const NativeFmt& f, const Geometry& g, const uint8_t* blob, uint8
 
 }  // namespace
 
-bool iq_planes_fits(const NativeFmt& f) {
-    // a CPU with VBMI has its own, faster i-quant rows
-    static const bool cpu = cpu_avx512_novbmi_ok() && cpu_bmi2_fast_ok() && !cpu_avx512_ok();
-    return cpu && plane_type(f.gu_type) && plane_type(f.d_type) && f.up_type == f.gu_type && f.n_embd > 0 &&
-           f.n_embd % QK_K == 0 && f.n_ffk > 0 && f.n_ffk % QK_K == 0 && f.tail == 0 && f.gate_softcap <= 0.f &&
-           f.up_softcap <= 0.f && !f.gelu && f.relu2_cap <= 0.f && !f.down_sectors && !f.sparse_down;
-}
-size_t iq_planes_bytes(const NativeFmt& f) { return geometry(f).bytes; }
-size_t iq_planes_down_row(const NativeFmt& f) { return geometry(f).down_row; }
-size_t iq_planes_down_offset(const NativeFmt& f, int r) { return geometry(f).down_off + (size_t) r * geometry(f).down_row; }
-
 void iq_planes_gu_rows(const NativeFmt& f, const uint8_t* blob, uint8_t* planes, bool fill, const void* const* act, int nt,
                        float* const* ff, int r0, int r1) {
-    const Geometry g = geometry(f);
+    const IqPlanesLayout g = iq_planes_layout(f);
     switch (f.gu_type) {
         case 19: gu_rows<19>(f, g, blob, planes, fill, act, nt, ff, r0, r1); break;
         case 16: gu_rows<16>(f, g, blob, planes, fill, act, nt, ff, r0, r1); break;
@@ -237,7 +209,7 @@ void iq_planes_gu_rows(const NativeFmt& f, const uint8_t* blob, uint8_t* planes,
 
 void iq_planes_down_rows(const NativeFmt& f, const uint8_t* blob, uint8_t* planes, bool fill, const void* const* hq, int nt,
                          float* const* out, int r0, int r1) {
-    const Geometry g = geometry(f);
+    const IqPlanesLayout g = iq_planes_layout(f);
     switch (f.d_type) {
         case 19: down_rows<19>(f, g, blob, planes, fill, hq, nt, out, r0, r1); break;
         case 16: down_rows<16>(f, g, blob, planes, fill, hq, nt, out, r0, r1); break;
