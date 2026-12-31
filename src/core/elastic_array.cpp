@@ -222,8 +222,10 @@ bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& e
         const uint64_t chunk = std::min(n - done, chunk_cap);
         std::shared_ptr<Page> p;
         if (host_vmm_) {
-            const unsigned long long h = vmm::map_host(base_ + start + done, chunk, &out_of_memory_, host_all_devices_,
-                                                       has_host_devices_ ? &host_devices_ : nullptr);
+            const unsigned long long h = host_all_devices_
+                ? vmm::map_host(base_ + start + done, chunk, &out_of_memory_, true,
+                                has_host_devices_ ? &host_devices_ : nullptr)
+                : vmm::map_host(base_ + start + done, chunk, &out_of_memory_);
             if (!h) {
                 undo();
                 if (!unusable_) unusable_ = !out_of_memory_;

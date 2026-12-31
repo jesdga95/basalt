@@ -280,6 +280,10 @@ unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* out_of_memory, bo
     return (unsigned long long) h;
 }
 
+unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
+    return map_host(va, bytes, out_of_memory, false, nullptr);
+}
+
 bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     const Fns& v = fns();
     if (!v.ok || va == nullptr || bytes == 0 || handle == 0) return false;
