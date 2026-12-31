@@ -82,8 +82,8 @@ The memory section of that answer on a 16 GB card, two of its five `largest_cont
 | `vision` | The image encoder on the card. |
 | `experts.count`, `experts.full`, `experts.share` | Routed experts on the card at start, once the whole context is in use, and the share of all of them. |
 | `used` | The card's memory the start takes: `weights`, `kv.bytes`, `workspace`, `runtime`, `vision` and the experts. |
-| `host.experts` | Routed experts no card holds once the whole context is in use: the CPU reads them from RAM. |
-| `host.expert_bytes` | RAM that holds experts. The `qwen4exp` page-locked copy is sized up to the whole expert set, and the start refuses a machine whose RAM cannot hold it. |
+| `host.experts` | Routed experts no card holds once the whole context is in use. The CPU can read these from RAM or the mapped file. |
+| `host.expert_bytes` | RAM for expert weights at startup. For `qwen4exp` this is an upper bound. A plain file mapping takes no copy. A resident copy is capped by `--resident-budget-gib` or, without a cap, by the expert set. A single integrated GPU that holds every expert skips the automatic copy. Without mapping, all experts must fit in RAM. |
 | `host.ple_mode`, `host.ple` | For a model with an n-gram table: `--ple-io` (`direct` reads rows from the drive, `ram` holds the table in RAM) and the RAM it takes. |
 | `host.pinned`, `host.total`, `host.available` | Other page-locked buffers (the token embedding, codebooks, the checkpoint pool), the sum, and the RAM available before the start. |
 | `largest_context` | For each `--kv` value the model takes: the largest context (in steps of 1024) that starts, and the largest that is `fits`. 0: none. |

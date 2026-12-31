@@ -76,7 +76,7 @@ void check_stq_sizing(const basalt::model::GpuCards& c) {
             for (const auto kv : {KvType::I8, KvType::N4, KvType::F8}) {
                 basalt::model::MemoryPlan plan;
                 plan_split_memory(ask, ps, 262144, kv, plan);
-                const uint64_t expected = shared_bytes(ps.geo, 0, kv, 1, false, ps.has_stq, false, kRows, false, -1, false, true);
+                const uint64_t expected = attach_bytes(ps, 0, kv, 1, false, kRows, false, 0, false, true);
                 check(plan.cards.size() == 2 && plan.cards[0].workspace == expected,
                       "split workspace also stays bounded at 256K");
             }
@@ -100,7 +100,7 @@ void check_stq_sizing(const basalt::model::GpuCards& c) {
                 return p;
             };
             const auto wide = plan();
-            const uint64_t full = shared_bytes(g, 0, KvType::I8, 1, true, false, false, 64, false, -1, false, true);
+            const uint64_t full = attach_bytes(nv, 0, KvType::I8, 1, true, 64, false, 0, false, true);
             const uint64_t text = full - basalt::core::cuda_malloc_bytes(64 * g.vocab_rows() * sizeof(float));
             check(wide.cards.size() == 2 && wide.cards[0].workspace == text &&
                       wide.cards[1].workspace == later_card_bytes(g, 1, true, false, false, 64),
@@ -126,8 +126,7 @@ void check_stq_sizing(const basalt::model::GpuCards& c) {
             ask.req.spec = 16;
             check(base.cards.size() == 2, "the ordinary split fits at the reference cut");
             if (base.cards.size() == 2 && wide.cards.size() == 2) {
-                const auto bytes = [](const auto& card) { return card.weights + card.workspace + card.kv; };
-                const double share = (double) bytes(base.cards[0]) / (double) (bytes(base.cards[0]) + bytes(base.cards[1]));
+                const double share = (double) base.cards[0].used() / (double) (base.cards[0].used() + base.cards[1].used());
                 ask.req.gpus.diag_cut = 0;
                 ask.req.gpus.given = {share, 1.0 - share};
                 const auto by_share = plan();
@@ -139,9 +138,9 @@ void check_stq_sizing(const basalt::model::GpuCards& c) {
             }
             for (size_t i = 0; i < wide.cards.size(); ++i) {
                 const auto& w = wide.cards[i];
-                ask.cards[i].free = w.weights + w.workspace + w.kv + w.reserve - 1;
+                ask.cards[i].free = w.used() + w.reserve - 1;
                 const auto narrow = plan();
-                check(narrow.cards.size() == 2 && narrow.cards[0].workspace == shared_bytes(g, 0, KvType::I8, 1, true, false, false, kRows, false, -1, false, true) &&
+                check(narrow.cards.size() == 2 && narrow.cards[0].workspace == attach_bytes(nv, 0, KvType::I8, 1, true, kRows, false, 0, false, true) &&
                           narrow.cards[1].workspace == later_card_bytes(g, 1, true) &&
                           wide.cards[0].kv - narrow.cards[0].kv == (uint64_t) 48 * g.n_vocab * 4,
                       "one tight card retains the original cut with 16-row scratch and logits");
@@ -210,6 +209,31 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
         check(split_pipe_bytes(p8.geo, 4, false, true) == split_pipe_bytes(g_wide_ff, 4, false, true),
               "MXFP8 head_mx_q sizes for E rather than n_ff");
 
+        // With a fixed cut each card needs exactly its reported use plus reserve.
+        basalt::model::MemoryAsk pair;
+        pair.req.gpus = c;
+        pair.req.gpus.diag_cut = 2;
+        pair.req.gpus.cards[1].device = 1;
+        pair.req.draft = false;
+        pair.req.sessions = 1;
+        pair.cards.resize(2);
+        for (auto& card : pair.cards) card.free = card.total = 16 * kGiB;
+        const auto pair_plan = [&] {
+            basalt::model::MemoryPlan p;
+            plan_split_memory(pair, p8, 8192, KvType::I8, p);
+            return p;
+        };
+        const auto roomy_pair = pair_plan();
+        check(roomy_pair.cards.size() == 2, "MXFP8 split fits on both cards");
+        for (size_t i = 0; i < roomy_pair.cards.size(); ++i) {
+            const auto& card = roomy_pair.cards[i];
+            pair.cards[i].free = card.used() + card.reserve;
+            check(card.runtime == 256 * kMiB + kSessionGraphs && pair_plan().why.empty(), "split runtime fits inside the reported total");
+            --pair.cards[i].free;
+            check(!pair_plan().why.empty(), "one byte below a split card's reported total is refused");
+            pair.cards[i].free = pair.cards[i].total;
+        }
+
         constexpr int64_t ctx = 8192;
         constexpr KvType kv = KvType::I8;
         basalt::model::MemoryAsk ask;
@@ -261,23 +285,46 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
                    plan.cards[0].weights == expected.gpu_weights && plan.host.pinned == expected.host_embedding &&
                    plan.cards[0].kv_per_token == 2 * gcell;
         };
-        check(agrees(full, fit) && agrees(full - 1, tight), "--gpu-plan agrees with both MXFP8 embedding placements");
+        // plan_memory places against the post-placement free, so the pre-start free is kRuntimeBytes higher.
+        check(agrees(full + kRuntimeBytes, fit) && agrees(full - 1 + kRuntimeBytes, tight),
+              "--gpu-plan agrees with both MXFP8 embedding placements");
 
         ask.req.kv_host_vmm = ask.req.kv_host_vmm_auto = true;
         const uint64_t free = full;   // the window graphs still need room
         const auto automatic = plan_auto_placement(p8, ask.req, ctx, kv, free, true, te_bytes, 0);
-        const auto dev = kv_floor_shape(p8, kv, ctx, 1, false, kRows, 2 * kMiB);
+        const uint64_t gran = basalt::core::vmm::supported() ? basalt::core::vmm::granularity() : 0;
+        const auto dev = kv_floor_shape(p8, kv, ctx, 1, false, kRows, gran);
         const auto fits = [&](uint64_t weights) {
             return device_kv_fits(dev, 0, automatic.workspace, automatic.reserve, automatic.conv, free - weights);
         };
         check(automatic.map_embd_host && automatic.host_embedding == te_bytes && !fits(all_weights) && fits(automatic.gpu_weights),
               "auto moves the MXFP8 embedding before spilling global KV");
-        check(agrees(full - 1, tight), "--gpu-plan keeps all global KV on the card after mapping the MXFP8 embedding");
+        check(agrees(full - 1 + kRuntimeBytes, tight),
+              "--gpu-plan keeps all global KV on the card after mapping the MXFP8 embedding");
+        // The host layout reserves pins for its global KV before considering the embedding.
+        ask.req.kv_host_vmm_auto = false;
+        const bool host = basalt::core::vmm::host_granularity() > 0;
+        const uint64_t runtime = host ? kRuntimeKvHostBytes : kRuntimeBytes;
+        const uint64_t pins = te_bytes + (host ? 2 * gcell * ctx : 0);
+        const auto layout = place(ask.cards[0].total, pins);
+        const uint64_t limit = all_weights + layout.workspace + layout.reserve + layout.conv + runtime;
+        const auto host_agrees = [&](uint64_t free, uint64_t weights) {
+            ask.cards[0].free = free;
+            ask.host_pinnable = pins;
+            basalt::model::MemoryPlan plan;
+            plan_memory(ask, plan);
+            return plan.why.empty() && plan.cards.size() == 1 && plan.cards[0].runtime == runtime &&
+                   plan.cards[0].weights == weights;
+        };
+        check(host_agrees(limit, all_weights) && host_agrees(limit - 1, all_weights - embd_vram),
+              host ? "--gpu-plan accounts for host KV at both embedding boundaries"
+                   : "--gpu-plan falls back to the base runtime term without host VMM");
+        ask.req.kv_host_vmm_auto = true;
 
-        if (basalt::core::vmm::host_granularity() > 0) {
+        if (host) {
             // One byte short of the larger prompt chunk beside the embedding: the embedding leaves for it, and where the pin budget
             // keeps the embedding on the card, the smaller chunk still holds every global layer there.
-            ask.cards[0].free = all_weights - 1 + least_room([&](uint64_t f) {
+            ask.cards[0].free = all_weights - 1 + kRuntimeBytes + least_room([&](uint64_t f) {
                 return device_kv_fits(dev, 0, automatic.workspace, automatic.reserve, automatic.conv, f);
             });
             Pack small = p8;
