@@ -551,7 +551,10 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
     int32_t* ids = off ? ex.choices(mw.layer, rows) : w.ids;
     if (!w.prompt_rows(rows) && bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 &&
         g_.n_expert == 512 && !(reinterpret_cast<uintptr_t>(x) & 7u) && !(reinterpret_cast<uintptr_t>(mw.lat_down.w) & 3u)) {
-        if (ring && rows <= 4 && m_.slots() == 1 && m_.batch_rows() == 0 && !(reinterpret_cast<uintptr_t>(x) & 15u) &&
+        // A lone request keeps its row layout when a second slot is idle. Shared rounds keep the batch router.
+        const bool solo_peer = m_.slots() == 2 && !m_.tp2() && ex.peer() && !m_.adapters() && segs_.empty();
+        if (ring && rows <= 4 && ((m_.slots() == 1 && m_.batch_rows() == 0) || solo_peer) &&
+            !(reinterpret_cast<uintptr_t>(x) & 15u) &&
             !(reinterpret_cast<uintptr_t>(mw.router.w) & 7u))
             bk::router_logits_3072(x, mw.router.w, rows, w.rlog, stream_);
         else
