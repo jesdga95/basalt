@@ -104,9 +104,9 @@ private:
     double neural_rate(int t, double expected) const;  // rank near-tied neural widths with the last measured size
     double best_rate() const;              // the highest q any stated chance gets
     bool unmeasured(int t) const;          // a size measured too few times, or too long ago, to trust its cost
-    bool recent(int t) const;              // measured within the last rounds
+    bool recent(int t) const;              // measured within the last timed rounds
     double base(int t) const;              // a size's cost relative to the scale, measured or inferred
-    double base_from(int t, bool lately) const;   // t's base from the other (recent) sizes; < 0 without any
+    double base_from(int t) const;         // t's base from the other recent sizes; < 0 without any
     double mtp_tokens(int t) const;
     Pick lookup_over(int t, double rate, int lookup_k, int match, bool sampled) const;   // the lookup window, if it beats `rate` at t
     double drafter_tokens(const float* chance, int t) const;               // expected tokens of a drafter window of t
@@ -118,8 +118,10 @@ private:
     std::array<double, kMaxT + 1> shape_{};
     double scale_ = 0.0;                                   // round ms = scale x base(size)
     std::array<double, kMaxT + 1> base_{}, base_n_{};      // by window size; rounds behind it
-    std::array<long, kMaxT + 1> seen_{};                   // the round each size was last measured
+    std::array<long, kMaxT + 1> seen_{};                   // the timed round each size was last measured in
     long round_ = 0;
+    long timed_rounds_ = 0;
+    int last_t_ = 0;                                       // the last round's size, 0 when it had no time
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     bool held_ = false;                                    // the drafter's last window was accepted to its end
     struct LookupCount { std::array<double, kBuckets> ok{}, bad{}; };   // lookup drafts accepted / windows cut short, decayed
