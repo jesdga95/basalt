@@ -633,6 +633,7 @@ int run_grammar_schema_test() {
     test_unordered_nested_objects();
     test_required_key_order();
     test_mixed_union_and_param_close_exclusion();
+    test_tool_choice_and_schema_regressions();
     test_strict_keeps_required_enum();
     test_required_text_or_object();
     if (g_fail) { std::printf("grammar_schema_test: %d failures\n", g_fail); return 1; }

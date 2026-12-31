@@ -52,8 +52,10 @@ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
         }
     }
     auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
-    // tokens [a, b): their rows' ids, then the rows.  A long chunk's share runs on several threads: the first chunk's
-    // gather runs beside layer 0 alone, and one thread's random reads of the table outlast that layer several times
+    // tokens [a, b): their rows' ids, then the rows. Direct mode passes the whole chunk in one gather_rows call so
+    // PleReader deduplicates pages across the entire chunk (and gather_rows parallelizes decoding internally);
+    // RAM-staged/locked tables already parallelize inside gather_rows' shared pool. Only unpinned mmap splits across
+    // threads to hide synchronous page faults.
     auto part = [&](int64_t a, int64_t b, std::string& pe) {
         int32_t pv[2] = {at(c0 + a), at(c0 + a + 1)};
         uint32_t* const ids = m.ple_rows[buf].data();
@@ -67,7 +69,9 @@ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
                                          m.ple_emb_host[buf] + a * N, pe);
     };
     constexpr int64_t kPerThread = 2048;
-    const int nt = (int) std::clamp<int64_t>(T / kPerThread, 1, 8);
+    const bool split_gather = ss.ple.table->mode() == basalt::kernels::PleIo::Mmap &&
+                              !ss.ple.table->locked() && !ss.ple.table->ram_staged();
+    const int nt = split_gather ? (int) std::clamp<int64_t>(T / kPerThread, 1, 8) : 1;
     bool ok = true;
     if (nt == 1) {
         ok = part(0, T, e);

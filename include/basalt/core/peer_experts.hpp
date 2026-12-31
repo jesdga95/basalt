@@ -71,17 +71,17 @@ public:
     void admit(int64_t layer, int64_t expert, int32_t slot) { res_[(size_t) (layer * n_expert_ + expert)] = slot; }
     uint8_t* slot_ptr(int32_t slot) { return cache_.device_slot(slot); }
     /// Queues, in this order, a copy of a slot's blob into `out` and of `in` into the slot (both pinned, portable host
-    /// memory); `read_wait` waits for those queued.
-    void exchange_slot(int32_t slot, uint8_t* out, const uint8_t* in, uint64_t bytes);
+    /// memory); `read_wait` waits for those queued. Each of these returns a refused submission's error.
+    cudaError_t exchange_slot(int32_t slot, uint8_t* out, const uint8_t* in, uint64_t bytes);
     /// One piece of an exchange, queued on the same stream: bytes [off, off + n) of the slot out to `out + off`, or of
     /// `in + off` into the slot.
-    void slot_out(int32_t slot, uint8_t* out, uint64_t off, uint64_t n);
-    void slot_in(int32_t slot, const uint8_t* in, uint64_t off, uint64_t n);
+    cudaError_t slot_out(int32_t slot, uint8_t* out, uint64_t off, uint64_t n);
+    cudaError_t slot_in(int32_t slot, const uint8_t* in, uint64_t off, uint64_t n);
     /// The copies queued from now on start after `ev` (an event of any card).
-    void copies_after(cudaEvent_t ev);
+    cudaError_t copies_after(cudaEvent_t ev);
     bool read_wait(std::string& err);
-    /// A mark behind the pieces queued so far; `read_until` waits until they landed.
-    int64_t mark_in();
+    /// A mark behind the pieces queued so far (-1 without marks); `read_until` waits until they landed.
+    cudaError_t mark_in(int64_t& mark);
     bool read_until(int64_t mark, std::string& err);
     /// open_plain: a share queued on the card before its plan is known, so it starts when the plan does, not a launch
     /// later.  `arm` queues a wait for a word in mapped memory and behind it the quantize of the pinned activations `x`
