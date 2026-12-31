@@ -323,6 +323,11 @@ public:
     prefill::PeerShare* share_for(int layer) const {
         return shares_.empty() ? nullptr : shares_[(size_t) layer_card_[(size_t) layer]].get();
     }
+    /// The `c`-th second card's prompt share (split homes run every layer's share per card); null out of range.
+    prefill::PeerShare* share_card(int c) const {
+        return (c >= 0 && (size_t) c < shares_.size()) ? shares_[(size_t) c].get() : nullptr;
+    }
+    int peer_share_count() const { return (int) shares_.size(); }
     /// Releases any temporary peer-side prompt reduction buffers across all second cards.
     void release_peer_reduce();
     /// How many pinned experts in ram_rows order the peer can take beside its own work at this layer's rates.
