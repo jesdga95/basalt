@@ -38,6 +38,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     capture_ms_ = 0.0;
     stale_ = true;   // until the window is in
     cells_valid_ = std::min(cells_valid_, r.pos);
+    keep_restored(r.pos);
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     bool tp2_synced = false;

@@ -125,10 +125,15 @@ of copying them, with any number of slots. A pending save finishes before the pa
 gets its own copy first. The RAM budget counts a shared state once for each parked checkpoint or live state that holds
 it. The free RAM check adds only the checkpoint entries and their token ids to the capture cost.
 
-Qwen4's outgoing conversation capture can retain host K/V buffers physically restored into the same session.
-Capture reuses complete pages and index rows before the first rewritten token and copies the moving tail and draft.
-The retained buffers count against the conversation RAM budget, and capture admission includes their allocation peak.
-Retained captures reserve at most 256 KiB of spare payload per buffer when extending a loaded tail.
+Qwen4, Muse Glimmer, and Mistral 5 outgoing conversation captures can retain host K/V buffers physically restored into
+the same session. Qwen4 reuses complete pages and index rows before the first rewritten token; Mistral 5 reuses the
+restored prefix up to 16 tokens before the prior tail (covering the MTP row rewritten at `pos - 1`) in both host-VMM
+and packed VRAM layouts and copies only the moving tail.
+The retained buffers count against the conversation RAM budget alongside the capture peak (so keeping reuse requires
+headroom for both the retained image and the capture peak, plus other parked conversations).
+Retained captures reserve at most 256 KiB of spare payload per buffer when extending a loaded tail. If the retained peak
+would exceed the RAM tier budget or host RAM floor, or if `--kv-resident host` growth, idle parking, or disk restore
+hits host RAM pressure, the server drops the optional retained buffers and falls back cleanly.
 When a required RAM-only park would already release retained K/V, its optional stride checkpoints may
 use the room left after that release. The checkpoints cannot cause a release or displace another park.
 Other capture paths save fresh buffers. Disk snapshots keep the same format. After a successful restore, the loaded

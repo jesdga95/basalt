@@ -18,6 +18,7 @@
 #include "basalt/model/batch_driver.hpp"
 
 struct HostKvCopyTestAccess;
+struct SaveReusingCellsTestAccess;
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/adapter/apply.hpp"
 #include "models/mistral5/draft_batch_collect.hpp"
@@ -287,7 +288,11 @@ public:
         }
         return (size_t) positions * (size_t) (cs_ + idx_cs_);
     }
+    size_t cells_capture_bytes(int64_t positions, const core::ConversationKvReuse* reuse) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    bool reuses_restored_cells() const override { return true; }
+    model::Result save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                     core::ConversationKvReuse& reuse, size_t* reused_bytes) override;
     std::vector<size_t> park_prefault_sizes(int64_t positions) const override;
     model::Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
                                   core::ConversationSegmentPool* pool) override;
@@ -344,6 +349,7 @@ protected:
 
 private:
     friend struct ::HostKvCopyTestAccess;
+    friend struct ::SaveReusingCellsTestAccess;
     friend class PromptPath;
     friend class TpPromptPath;
     /// A batch window's segment: its session's rows [row0, row0 + rows) at pos, its keys' bound.
@@ -457,6 +463,13 @@ private:
     void destroy_tp2();
     bool ensure_tp2(int64_t positions, bool& refused, std::string& err);
     void kv_trim_tp2(int64_t positions);
+    int64_t reusable_prefix(int64_t positions, const core::ConversationKvReuse& reuse) const;
+    model::Result save_cells_from(std::vector<core::ConversationKv>& kv, int64_t positions, int64_t copy_from,
+                                  core::ConversationSegmentPool* pool, size_t* reused_bytes);
+    void keep_restored(int64_t pos) {
+        if (pos < restored_tokens_) restored_tokens_ = std::max<int64_t>(0, pos);
+        if (restored_tokens_ == 0) restored_image_ = 0;
+    }
     bool settle_tp2(int64_t pos, std::string& err);
     bool mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h, std::string& err,
                          int mtp_slot = -1);
@@ -534,6 +547,8 @@ private:
     int64_t backed_ = 0;                      // the positions backed
     bool idle_kept_ = false;                  // kv_trim(0) kept fixed state and first cell granule mapped for reuse
     int64_t cells_valid_ = 0;                 // positions with completed cells in VRAM
+    uintptr_t restored_image_ = 0;            // kv.data() of the image last restored into this slot
+    int64_t restored_tokens_ = 0;             // prefix still matching that restored image
     int64_t cs_ = 0;                          // the KV cell stride (single-array path)
     uint8_t* cells_ = nullptr;                // the KV cells' range: position p's at cells_ + p * cs_
     int64_t idx_cs_ = 0;                      // optional split indexer cell stride (0 when interleaved in cells_)
