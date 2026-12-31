@@ -32,6 +32,7 @@
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 #include "models/deepseek41/prefill_reads.hpp"
+#include "basalt/prefill/moe_stq.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
 #include "basalt/core/expert_tier.hpp"
 
@@ -310,6 +311,10 @@ private:
     cudaEvent_t h_done_[2] = {nullptr, nullptr};
     basalt::prefill::mmq::Context ctx_;
     bool has_stq_ = false, all_stq_ = false;
+    bool has_pair1_ = false, need_exl3_dq_ = false;
+    void* stq_scr_ = nullptr;
+    int64_t stq_cap_rows_ = 0;
+    int stq_max_group_ = 0;
     cublasHandle_t blas_ = nullptr;
     cudaStream_t dq_st_ = nullptr;
     uint16_t *dq_gu_[2] = {nullptr, nullptr}, *dq_dn_[2] = {nullptr, nullptr};
