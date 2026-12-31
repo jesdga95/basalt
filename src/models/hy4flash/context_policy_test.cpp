@@ -100,5 +100,16 @@ int main() {
         check(plan_context(1 << 19, 1 << 20, gib / 2, 12, KvRow::Fp16, true).context == (1 << 19),
               "512K fp16 --kv-resident host accepted with 512 MiB free");
     }
+    // Prompt sizing & reopen guard for image-led prompts (#5520)
+    check(prompt_total_rows(38148, 900) == 38148 && prompt_total_rows(0, 900) == 900,
+          "prompt_total_rows uses remaining length or floors at span");
+    check(prompt_kv_need(88719, 38148, 524288) == 126867 && prompt_kv_need(500000, 38148, 524288) == 524288,
+          "prompt_kv_need reserves full remaining tail clamped to context");
+    check(prompt_needs_reopen(900, 900, 12000, 32768),
+          "reopens when workspace was sized for a smaller span");
+    check(!prompt_needs_reopen(2048, 38148, 37248, 32768),
+          "does not reopen when VRAM capped a workspace already sized for the prompt");
+    check(!prompt_needs_reopen(32768, 32768, 65536, 32768) && !prompt_needs_reopen(0, 0, 12000, 32768),
+          "does not reopen at max chunk or when closed");
     return failures ? 1 : 0;
 }

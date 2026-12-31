@@ -96,8 +96,10 @@ public:
     static bool vram_fits(uint64_t need, bool last_resort = false);
     void use(const Bufs& b);
     // session_prompt.cpp
+    bool begin_prompt(int64_t pos, int total, std::string& err);
     bool open_prompt(int total, std::string& err, int forced_rows = 0, int max_rows = 0);
     bool open_prompt_both(int total, std::string& err);
+    int prompt_opened_for_ = 0;   // the remaining-row hint big_ was opened for (0 when closed)
     void release_prompt();
     void release_prompt_card();
     void end_prompt() override;
