@@ -504,7 +504,8 @@ def request_tools(req: dict):
                     for member in members:
                         redeclare(member, ns, desc if isinstance(desc, str) else "")
                 return
-            if entry.get("type") not in (None, "function"):
+            kind = entry.get("type")
+            if kind not in (None, "function", "custom"):
                 return
             name = entry.get("name")
             if not isinstance(name, str) or not name:
@@ -512,8 +513,19 @@ def request_tools(req: dict):
             flat = f"{namespace}.{name}" if namespace else name
             if flat in names:
                 return
-            params = entry.get("parameters", entry.get("inputSchema"))
             desc = entry.get("description")
+            if kind == "custom":
+                redeclared = {"type": "custom", "name": name,
+                              "description": desc if isinstance(desc, str) else ""}
+                fmt = entry.get("format")
+                if isinstance(fmt, dict):
+                    redeclared["format"] = fmt
+                try:
+                    add(redeclared, "input.tool_search_output.tools", namespace, ns_description)
+                except ResponsesError:
+                    return
+                return
+            params = entry.get("parameters", entry.get("inputSchema"))
             redeclared = {"type": "function", "name": name,
                           "description": desc if isinstance(desc, str) else "",
                           "parameters": params if isinstance(params, dict) else None}
