@@ -61,6 +61,7 @@ static int run() {
     const auto check = [&](bool ok, const char* what) {
         std::printf("%s  %s\n", ok ? "PASS" : "FAIL", what);
         failures += ok ? 0 : 1;
+        return ok;
     };
 
     Mistral5Model m;
@@ -97,7 +98,10 @@ static int run() {
     s.idx_cells_ = static_cast<uint8_t*>(idx[0]);
 
     bool refused = false;
-    check(s.pk_.back(kMaxPos, m.kv_pool(), s.stream_, refused, err), "back 40000 positions");
+    if (!check(s.pk_.back(kMaxPos, m.kv_pool(), s.stream_, refused, err), "back 40000 positions")) {
+        std::printf("%s\n", err.c_str());
+        return 1;
+    }
     s.backed_ = s.cells_valid_ = kMaxPos;
 
     check(!s.pk_.host_vmm(0), "host_vmm(0) is false");
@@ -120,8 +124,8 @@ static int run() {
     core::ConversationSegmentPool pool;
     for (const int64_t pos : {int64_t{4095}, int64_t{4096}, int64_t{40000}}) {
         std::vector<core::ConversationKv> kv;
-        check(s.save_park_cells(kv, pos, &pool).ok(), "save_park_cells ok");
-        check(kv.size() == static_cast<size_t>(kLayers + 1), "saved layer count");
+        if (!check(s.save_park_cells(kv, pos, &pool).ok(), "save_park_cells ok") ||
+            !check(kv.size() == static_cast<size_t>(kLayers + 1), "saved layer count")) return 1;
 
         // Compare saved bytes directly against a cudaMemcpy DeviceToHost read.
         for (int i = 0; i < kLayers; ++i) {
