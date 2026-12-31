@@ -7,6 +7,74 @@
 
 namespace basalt::models::mistral5::kernel_test {
 
+// Use dyadic scales so preserving the row order and values can be checked against exact FP64 sums.
+// Every row has independent nonzero positions in all 96 scale groups.
+inline void test_peer_product(void (*expect)(bool, const char*)) {
+    constexpr int k = 3072, n = 18432, take = 4608, stride = k / 128 * 132, qb = k / 32 * 36;
+    int device;
+    asym::check(cudaGetDevice(&device), "projection test device");
+    int coop = 0;
+    asym::check(cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, device), "projection test capability");
+    if (!coop) return;
+    Rng rng(303);
+    std::vector<uint8_t> w(n * stride), tile(take * stride);
+    std::vector<float> x(4 * k);
+    std::vector<double> cpu(4 * n);
+    for (auto& f : x) f = (rng.next() & 1) ? 127.f : -127.f;
+    for (int i = 0; i < n; ++i) {
+        for (int u = 0; u < k / 32; ++u) {
+            uint8_t* b = w.data() + i * stride + 132 * (u / 4);
+            const int c = rng.next() % 32, e = (int) (rng.next() % 3) - 1;
+            const bool minus = (rng.next() & 1) != 0;
+            b[u % 4] = (uint8_t) (127 + e);
+            b[4 + (u % 4) * 32 + c] = minus ? 0xb8 : 0x38;
+            for (int r = 0; r < 4; ++r)
+                cpu[r * n + i] += std::ldexp(minus ? -1.0 : 1.0, e) * x[r * k + u * 32 + c];
+            if (i < n - take) continue;
+            uint8_t* dst = tile.data() + ((i - (n - take)) / 16) * 16 * stride;
+            const int row = i % 16;
+            dst[k * 16 + u * 16 + 2 * (row % 8) + row / 8] = b[u % 4];
+            dst[u * 512 + 64 * (row % 8) + 16 * (c % 16 / 4) + 8 * (row / 8) + 4 * (c / 16) + c % 4] =
+                b[4 + (u % 4) * 32 + c];
+        }
+    }
+    auto *weights = dev(w), *suffix = dev(tile);
+    auto *src = dev(x), *ref = zeros<float>(4 * n), *y = zeros<float>(4 * n), *far = zeros<float>(4 * take);
+    auto *q = zeros<uint8_t>(4 * qb), *copy = zeros<uint8_t>(4 * qb);
+    cudaStream_t stream{};
+    asym::check(cudaStreamCreate(&stream), "projection test stream");
+    kernels::native_quantize_q8_1(src, q, k, 4, stream);
+    for (int rows = 1; rows <= 4; ++rows) {
+        auto full = [&] { kernels::native_mxfp8_mmvq(weights, q, ref, k, n, rows, stream); };
+        full();
+        ck("full projection");
+        const auto all = host(ref, rows * n);
+        for (int cut : {2048, 2560, 3072, 3584, 4096, take}) {
+            auto near_call = [&] { asym::four_grid(weights, q, y, n - cut, n, rows, stream); };
+            auto far_call = [&] { asym::helper_grid(q, copy, suffix + (take - cut) * stride, far, cut, rows, stream); };
+            near_call();
+            far_call();
+            ck("split projection");
+            auto joined = host(y, rows * n);
+            auto tail = host(far, rows * cut);
+            for (int r = 0; r < rows; ++r)
+                std::copy_n(tail.data() + r * cut, cut, joined.data() + (r + 1) * n - cut);
+            expect(std::memcmp(joined.data(), all.data(), all.size() * sizeof(float)) == 0, "peer product vs full");
+            std::vector<double> want(cpu.begin(), cpu.begin() + rows * n);
+            expect(rel_err(joined, want, 1e-2) == 0., "peer product vs FP64");
+            if (cut == take) {
+                report_error("peer product", joined, want);
+                const double base = time_us(full), a = time_us(near_call), b = time_us(far_call);
+                std::printf("bench projection T%d full %.3f us, main %.3f us, helper %.3f us, %.1f/%.1f logical GB/s\n",
+                            rows, base, a, b, (n - cut) * stride / (a * 1000.), cut * stride / (b * 1000.));
+            }
+        }
+    }
+    cudaStreamDestroy(stream);
+    for (auto* p : {weights, suffix, q, copy}) cudaFree(p);
+    for (auto* p : {src, ref, y, far}) cudaFree(p);
+}
+
 inline void test_peer_tiles(void (*expect)(bool, const char*)) {
     constexpr int width = 3072, hidden = 12288;
     constexpr size_t matrix = (size_t) width * hidden / 128 * 132;
@@ -69,7 +137,7 @@ inline void test_peer_tiles(void (*expect)(bool, const char*)) {
                 cpu[r * width + j] = on ? direction[j] * 127. * (129. / 16384.) : 0.;
             }
         }
-        report_error("split MLP vs FP64", got, cpu);
+        report_error("split MLP", got, cpu);
         expect(rel_err(got, cpu, 1e-2) == 0., "MLP split vs exact sparse reference");
         const double whole = time_us(full), near_us = time_us(near_call), far_us = time_us(far_call);
         std::printf("bench split MLP T%d paired %.3f us, main %.3f us, helper %.3f us, %.1f/%.1f effective GB/s (logical weights)\n",
