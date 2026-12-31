@@ -17,6 +17,11 @@ struct Probe {
         if (output) cudaFree(output);
         if (codes) cudaFree(codes);
     }
+    std::vector<uint8_t> snapshot(int count) const {
+        std::vector<uint8_t> bytes(count * sizeof(float));
+        check(cudaMemcpy(bytes.data(), output, bytes.size(), cudaMemcpyDeviceToHost), "probe snapshot");
+        return bytes;
+    }
     template<class F> float time(cudaStream_t stream, F work) {
         check(cudaEventRecord(begin, stream), "sample start");
         for (int i = 0; i < 8; ++i) work(i);
@@ -102,6 +107,32 @@ bool Stripe::calibrate(const Mistral5Model& model, const std::vector<const uint8
         for (int i = 0; i < cuts; ++i) profile.split[i] = median(cost[i]);
         auto& d = plan[rows - 1];
         d = {profile.choose(false), profile.choose(true), use_helper(median(dense_local), median(dense_shared))};
+        // Repeat the winning cuts outside the timed interval. Check the last product using
+        // real weights and the actual mapped return path, with no local result left in its place.
+        const auto clear = [&] {
+            check(cudaMemsetAsync(probe.output, 0xff, rows * N * sizeof(float), edge), "probe clear");
+        };
+        if (d.plain || d.routed) {
+            project(0, 3);
+            const auto reference = probe.snapshot(rows * N);
+            for (int n : {d.plain, d.routed == d.plain ? 0 : d.routed}) {
+                if (!n) continue;
+                clear();
+                project(n, 3);
+                if (probe.snapshot(rows * N) == reference) continue;
+                if (d.plain == n) d.plain = 0;
+                if (d.routed == n) d.routed = 0;
+                basalt::log::info("basalt mistral5", "peer probe mismatch rows=%d suffix=%d, keeping local", rows, n);
+            }
+        }
+        if (d.dense) {
+            feed(false);
+            const auto reference = probe.snapshot(rows * K);
+            clear();
+            feed(true);
+            d.dense = probe.snapshot(rows * K) == reference;
+            if (!d.dense) basalt::log::info("basalt mistral5", "peer dense probe mismatch rows=%d, keeping local", rows);
+        }
         active |= d.active();
         basalt::log::info("basalt mistral5", "peer plan rows=%d plain=%d routed=%d dense=%d cap=%d",
                           rows, d.plain, d.routed, int(d.dense), take);
