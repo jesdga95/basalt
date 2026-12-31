@@ -222,7 +222,9 @@ void test_geometries_and_t_identity(const sk::StqDecodeScratch& sc, cudaStream_t
         const ErrorStats ec = compare_vecs(y_t2.data(), y_cpu.data(), y_t2.size());
         check(e64.agg_rel < 1.0e-3 && ec.agg_rel < 1.2e-3,
               std::string(g.name) + ": vs f64 agg_rel=" + std::to_string(e64.agg_rel) +
-                  " max_rel=" + std::to_string(e64.max_rel) + " vs cpu agg_rel=" + std::to_string(ec.agg_rel));
+                  " max_abs=" + std::to_string(e64.max_abs) + " max_rel=" + std::to_string(e64.max_rel) +
+                  " vs cpu agg_rel=" + std::to_string(ec.agg_rel) + " max_abs=" + std::to_string(ec.max_abs) +
+                  " max_rel=" + std::to_string(ec.max_rel));
 
         // Reference solo row for EVERY position 0..63 via T = 1.
         std::vector<float> solo_all((size_t) 64 * (size_t) g.rows);
@@ -422,13 +424,13 @@ void test_mixed_rate_mlp(const sk::StqDecodeScratch& sc, cudaStream_t st) {
 // window, so cw_mask and cw_mask1 differ).
 void test_w18(const sk::StqDecodeScratch& sc, cudaStream_t st) {
     constexpr int rows = 256, K = 256, E = 512, F = 1024;
-    const int Ts[] = {1, 4, 16, 32};
+    const int Ts[] = {1, 4, 16, 32, 64};
 
     // Single-matrix parity for every W18 rate; row identity across T for n = 48 (a static hot rate).
-    const std::vector<float> x = make_inputs(32, K, 601);
+    const std::vector<float> x = make_inputs(64, K, 601);
     float *d_x = nullptr, *d_y = nullptr;
     need_cuda(cudaMalloc(&d_x, x.size() * 4), "w18 malloc x");
-    need_cuda(cudaMalloc(&d_y, (size_t) 32 * rows * 4), "w18 malloc y");
+    need_cuda(cudaMalloc(&d_y, (size_t) 64 * rows * 4), "w18 malloc y");
     need_cuda(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "w18 copy x");
     double worst = 0.0;
     bool t_eq = true;
@@ -457,7 +459,7 @@ void test_w18(const sk::StqDecodeScratch& sc, cudaStream_t st) {
         }
     }
     check(worst < 1.0e-3, "W18 rates 44..64 match CPU f64 (worst=" + std::to_string(worst) + ")");
-    check(t_eq, "W18 stq_dense_gemm bitwise row identity across T=1, 4, 16, 32");
+    check(t_eq, "W18 stq_dense_gemm bitwise row identity across T=1, 4, 16, 32, 64");
     cudaFree(d_x);
     cudaFree(d_y);
 
