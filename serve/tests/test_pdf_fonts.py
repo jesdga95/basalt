@@ -63,6 +63,7 @@ class OlderCharacterMaps(unittest.TestCase):
         price = b"\\80,000"                  # a Japanese font draws this code as a yen sign, and a table says so
         self.assertEqual(read("90msp-RKSJ-H", price), "\\80,000")
         self.assertEqual(read("90msp-RKSJ-H", price, {b"\\": "¥"}), "¥80,000")
+        self.assertEqual(read("90msp-RKSJ-H", "高".encode("cp932"), {"高".encode("cp932"): "髙"}), "髙")
 
 
 if __name__ == "__main__":
