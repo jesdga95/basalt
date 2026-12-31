@@ -635,10 +635,25 @@ def _text_of_node(node, tag: str) -> str:
 
 
 def _pptx(root) -> str:
-    """A slide's paragraphs, keeping soft line breaks between its text runs."""
-    lines = ("".join("\n" if n.tag == f"{_A}br" else n.text or ""
-                     for n in p.iter() if n.tag in (f"{_A}t", f"{_A}br")) for p in root.iter(f"{_A}p"))
-    return "\n".join(line for line in lines if line.strip())
+    """A slide's paragraphs in order, keeping soft line breaks between text runs, and a line for each table row. A row stores a cell
+    for every column, also for those a merged cell covers."""
+    def words(p) -> str:
+        return "".join("\n" if n.tag == f"{_A}br" else n.text or "" for n in p.iter() if n.tag in (f"{_A}t", f"{_A}br"))
+
+    def cell(tc) -> str:
+        return " ".join(" ".join(map(words, tc.iter(f"{_A}p"))).split())
+
+    def lines(node) -> list[str]:
+        found = []
+        for child in node:
+            if child.tag == f"{_A}p":
+                found.append(words(child))
+            elif child.tag == f"{_A}tbl":
+                found += [" | ".join(map(cell, row.iter(f"{_A}tc"))).rstrip() for row in child.iter(f"{_A}tr")]
+            elif child.tag != f"{_MC}Fallback":          # the same again for old readers
+                found += lines(child)
+        return found
+    return "\n".join(line for line in lines(root) if line.strip())
 
 
 def _docx(root) -> str:
