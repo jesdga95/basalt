@@ -71,14 +71,10 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
         auto up16 = [](size_t n) { return (n + 15) & ~(size_t) 15; };
         constexpr size_t kChunks = kBatchRows / kRows;
         const size_t kv_bytes = (size_t) g.n_layers * sizeof(KvSegs);
-        const size_t grp_off = up16(kv_bytes);
-        const size_t dmeta_off = up16(grp_off + 2 * kChunks * sizeof(AttnGroupDev));
-        const size_t dkv_off = up16(dmeta_off + sizeof(bk::AttnBatchMeta));
-        const size_t dkv_bytes = drafts ? (size_t) bk::kWindowSegsMax * (size_t) g.draft.layers * sizeof(bk::AttnSegKv) : 0;
-        s.batch_dev_grp_off = grp_off;
-        s.batch_dev_dmeta_off = dmeta_off;
-        s.batch_dev_dkv_off = dkv_off;
-        s.batch_dev_bytes = up16(dkv_off + dkv_bytes);
+        s.batch_dev_grp_off = up16(kv_bytes);
+        s.batch_dev_dmeta_off = up16(s.batch_dev_grp_off + 2 * kChunks * sizeof(AttnGroupDev));
+        s.batch_dev_dkv_off = up16(s.batch_dev_dmeta_off + sizeof(bk::AttnBatchMeta));
+        s.batch_dev_bytes = (size_t) batch_dev_bytes(g, drafts);
         s.batch_dev = a(s.batch_dev_bytes);
     }
     // Side prefill runs body with zero head rows and commits the context. It never proposes a block.
@@ -134,6 +130,19 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int 
 }
 
 }  // namespace
+
+uint64_t batch_dev_bytes(const Geometry& g, bool drafter) {
+    auto up16 = [](size_t n) { return (n + 15) & ~(size_t) 15; };
+    constexpr size_t kChunks = kBatchRows / kRows;
+    const size_t kv_bytes = (size_t) g.n_layers * sizeof(KvSegs);
+    const size_t grp_off = up16(kv_bytes);
+    const size_t dmeta_off = up16(grp_off + 2 * kChunks * sizeof(AttnGroupDev));
+    const size_t dkv_off = up16(dmeta_off + sizeof(bk::AttnBatchMeta));
+    const size_t dkv_bytes = (drafter && g.draft.layers > 0)
+        ? (size_t) bk::kWindowSegsMax * (size_t) g.draft.layers * sizeof(bk::AttnSegKv)
+        : 0;
+    return (uint64_t) up16(dkv_off + dkv_bytes);
+}
 
 uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows, bool kv_host_vmm,
                       int kv_stage_slots, bool text_split, bool split) {
