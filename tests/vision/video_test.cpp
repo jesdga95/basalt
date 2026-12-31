@@ -236,8 +236,10 @@ void upright(const std::string& clip) {
 // A clip with fewer frames than samples, as a slide show or a page's recording: a picture that stays gives a pair of samples
 // of its own, at its own time, and ones that change faster are sampled twice a second. slides.mp4, and slides.webm that
 // counts no frames, are six flat pictures on screen from 0, 2, 3, 10, 11 and 20 s to 26 s. page.webm is two that stay from
-// 0 and 2 s, twenty of a tenth of a second each from 3 s, and two that stay from 5 and 20 s. rest.webm changes four times a
-// second for 3 s, and then its thirteenth picture stands until 12 s: its container says so, its stream names no length.
+// 0 and 2 s, twenty of a tenth of a second each from 3 s, and two that stay from 5 and 20 s. still.webm is two pictures from
+// 0 and 7 s to 12 s, each written again every second. hold.mp4 is five pictures a fifth of a second apart, of which the last
+// stays 0.6 s, and one from 1.4 to 26 s. rest.webm changes four times a second for 3 s, and then its thirteenth picture stands
+// until 12 s: its container says so, its stream names no length.
 void still_pictures(const std::string& dir) {
     struct Shown { double at; int picture; };
     // sample k's time, and its picture by its luma (limited range: grey (y - 16) * 255 / 219), 20 + `step` a picture
@@ -249,16 +251,19 @@ void still_pictures(const std::string& dir) {
     };
     const std::vector<Shown> slides = {{0, 0}, {0, 0}, {2, 1}, {2, 1}, {3, 2}, {3, 2}, {10, 3}, {10, 3}, {11, 4}, {11, 4}, {20, 5}, {20, 5}};
     const std::vector<Shown> page = {{0, 0}, {0, 0}, {2, 1}, {2, 1}, {3, 2}, {3.5, 7}, {4, 12}, {4.5, 17}, {5, 22}, {5, 22}, {20, 23}, {20, 23}};
+    const std::vector<Shown> still = {{0, 0}, {0, 0}, {7, 1}, {7, 1}, {11, 1}, {11, 1}};
+    const std::vector<Shown> hold = {{0, 0}, {0.5, 2}, {1, 4}, {1, 4}, {1.4, 5}, {1.4, 5}};
     struct Case { const char* name; int step; const std::vector<Shown>& want; };
     Video v;
     std::string err;
-    for (const Case& c : {Case{"slides.mp4", 30, slides}, Case{"slides.webm", 30, slides}, Case{"page.webm", 9, page}}) {
+    for (const Case& c : {Case{"slides.mp4", 30, slides}, Case{"slides.webm", 30, slides}, Case{"page.webm", 9, page},
+                          Case{"still.webm", 120, still}, Case{"hold.mp4", 30, hold}}) {
         for (const bool own : {false, true}) {   // the rule here, and beside a model's own that takes an even count
             VideoOptions o;
             if (own) o.sample = [](int64_t total, double) { return std::vector<int64_t>{0, total / 3, total * 2 / 3, total - 1}; };
             const std::string what = std::string(c.name) + (own ? ", a model's own rule" : "");
             const bool decoded = read_video(dir + c.name, o, v, err);
-            check(decoded && v.indices.size() == c.want.size(), what + ": twelve samples" + (err.empty() ? "" : ": " + err));
+            check(decoded && v.indices.size() == c.want.size(), what + ": " + std::to_string(c.want.size()) + " samples" + (err.empty() ? "" : ": " + err));
             if (!decoded) continue;
             bool each = true;
             std::string got;
@@ -274,10 +279,10 @@ void still_pictures(const std::string& dir) {
         check(read_video(dir + c.name, few, v, err) && v.indices.size() == 4, std::string(c.name) + ": no more samples than were asked for");
     }
     const bool decoded = read_video(dir + "rest.webm", VideoOptions{}, v, err);
-    check(decoded && v.indices.size() == 24, "rest.webm: two samples a second to its end" + (err.empty() ? "" : ": " + err));
+    check(decoded && v.indices.size() == 8, "rest.webm: two samples after its last frame" + (err.empty() ? "" : ": " + err));
     if (decoded && !v.indices.empty()) {
         const Shown last = shown(v, v.indices.size() - 1, 12);
-        check(last.picture > 12 && last.at > 11, "rest.webm: the last picture is shown");
+        check(last.picture > 12 && last.at > 3.5, "rest.webm: the last picture is shown");
     }
 }
 
@@ -295,6 +300,10 @@ void fixture(const std::string& clip) {
     check(v.total == 25 && v.fps == 10.0, "25 frames at 10 fps");
     check(join(v.indices) == "0,6,12,18,24" && v.canvas.w == 96 && v.canvas.h == 64 && v.groups() == 3,
           "5 frames sampled onto a 96x64 canvas, 3 groups");
+    Video every;
+    VideoOptions quick;
+    quick.fps = 60;
+    check(read_video(clip, quick, every, err) && every.indices.size() == 25, "more samples than frames were asked for: each frame once");
     // what the reference decoded (PyAV, rgb24): every channel's sum over the five frames; one step per pixel at most
     const long long want[3] = {1572831, 1479227, 1484999};
     long long got[3] = {0, 0, 0};

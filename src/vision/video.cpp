@@ -573,20 +573,47 @@ bool read_video(const std::string& path, const VideoOptions& o, Video& out, std:
 }
 
 namespace {
-// The sample times of a clip with fewer frames than samples, as a slide show or a page's recording, from its frames' times
-// and the time between samples. A pair of samples is one picture to the model, and evenly spaced ones would join two
-// pictures in a pair: a frame that stays on screen fills a pair of its own, at its own time. Frames that change faster
-// are sampled every step, as in any other clip.
+// Whether `b` shows another picture than `a`: a 4x4 block of it is brighter or darker by more than coding the same picture
+// again makes it.
+bool another_picture(const ff::AVFrame* a, const ff::AVFrame* b) {
+    const int w = ff::field<int>(a, ff::kFrameWidth), h = ff::field<int>(a, ff::kFrameHeight);
+    if (ff::field<int>(b, ff::kFrameWidth) != w || ff::field<int>(b, ff::kFrameHeight) != h) return true;
+    // as browsers record: 8 bits of brightness come first
+    if (ff::field<int>(a, ff::kFrameFormat) != ff::kPixFmtYuv420p || ff::field<int>(b, ff::kFrameFormat) != ff::kPixFmtYuv420p) return true;
+    const uint8_t *pa = ff::field<const uint8_t*>(a, ff::kFrameData), *pb = ff::field<const uint8_t*>(b, ff::kFrameData);
+    const ptrdiff_t sa = ff::field<int>(a, ff::kFrameLinesize), sb = ff::field<int>(b, ff::kFrameLinesize);
+    for (int y = 0; y + 4 <= h; y += 4)
+        for (int x = 0; x + 4 <= w; x += 4) {
+            int sum = 0;
+            for (int i = 0; i < 16; ++i) sum += pa[(y + i / 4) * sa + x + i % 4] - pb[(y + i / 4) * sb + x + i % 4];
+            if (std::abs(sum) > 16 * 6) return true;
+        }
+    return false;
+}
+
+// The sample times of a clip with fewer frames than samples, as a slide show or a page's recording, from the times of its
+// pictures and the time between samples. A pair of samples is one picture to the model, and evenly spaced ones would join
+// two pictures in a pair: a picture that stays on screen fills a pair of its own, at its own time. Those that change faster
+// are sampled every step, as in any other clip, and the last of them has a pair too when it stayed for a step.
 std::vector<double> slow_samples(const std::vector<double>& at, double step) {
     std::vector<double> out;
     for (size_t i = 0; i < at.size(); ++i) {
         double t = at[i];
         while (i + 1 < at.size() && at[i + 1] - at[i] < 1.5 * step) ++i;
         for (; t + step < at[i]; t += 2 * step) out.insert(out.end(), {t, t + step});
+        if (t < at[i] && at[i] - at[i - 1] >= step) out.insert(out.end(), {t, t});
         out.insert(out.end(), {at[i], at[i]});
     }
     return out;
 }
+
+// A frame held past the next one's decoding, and its turn.
+struct Held {
+    const Ffmpeg& F;
+    ff::AVFrame* f;
+    Turn turn;
+    ~Held() { if (f != nullptr) F.av_frame_free(&f); }
+};
 
 bool read_video_once(const std::string& path, const VideoOptions& o, Video& out, std::string& err) {
     const auto t_start = std::chrono::steady_clock::now();
@@ -637,26 +664,39 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
         if (i == 0) first = pts;
         return first != ff::kNoPts && pts != ff::kNoPts ? ((double) pts - (double) first) * tick : (double) i / fps;
     };
-    // fewer frames than samples
-    const auto slow = [&] { return total < std::min<int64_t>((int64_t) ((double) total / fps * o.fps), o.max_frames); };
-    std::vector<double> at;   // the counted frames' times
+    // Fewer frames than samples, at two a second or fewer: a clip asked for at more than its own rate is no slide show.
+    const auto slow = [&] {
+        return total < std::min<int64_t>((int64_t) (std::max(seconds, (double) total / fps) * std::min(o.fps, 2.0)), o.max_frames);
+    };
+    std::vector<double> at;   // the times of the counted pictures
     if (total <= 0 || slow()) {   // neither the container nor the length gives a count, or it is low: decode once to count
         total = 0;
         Reader count(*F);
         if (!count.open(path, err)) return false;
+        Held kept{*F, F->av_frame_alloc(), {}};
+        if (kept.f == nullptr) { err = "FFmpeg is out of memory"; return false; }
+        double t = 0;
         int r;
         while ((r = count.next(err)) == 1) {
             core::progress_beat();
             const int cw = ff::field<int>(count.frm, ff::kFrameWidth), ch = ff::field<int>(count.frm, ff::kFrameHeight);
             if (frame_over_limit(cw, ch)) return false;
-            at.push_back(time_of(count.frm, total));
+            // A recorder writes the same picture again now and then while nothing changes; that is not another one.
+            const double before = t;
+            t = time_of(count.frm, total);
+            if (total == 0 || t - before < 1.5 / o.fps || another_picture(kept.f, count.frm)) {
+                at.push_back(t);
+                std::swap(kept.f, count.frm);
+            }
             if (++total > o.max_source_frames) break;
             if (!rated && seconds <= 0 && too_long(count.span(tb))) return false;
         }
         if (r < 0) return false;
+        if (total > 0 && at.back() < t) at.push_back(t);   // the last frame tells how long the picture stayed
         const double span = count.span(tb);
         // FFmpeg may also give the rate of a recording's first frames: a rate stays when all the frames keep it, to half a frame.
-        if (total > 1 && (!rated || (span > 0 && std::abs(span * fps - (double) (total - 1)) > 0.5)))
+        // One that comes with a count of the frames is the clip's own, with the time that the last picture stays.
+        if (total > 1 && nb_frames <= 0 && (!rated || (span > 0 && std::abs(span * fps - (double) (total - 1)) > 0.5)))
             fps = span > 0 ? (double) (total - 1) / span : seconds > 0 ? (double) total / seconds : fps;
     }
     if (total <= 0) { err = "the video has no frames"; return false; }
@@ -729,12 +769,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     // frames taken. A recording that writes a frame only when its picture changes is read by its frames' times, which
     // makes the times of the sampled frames the times they were shown at. A frame that carries no time counts as evenly
     // spaced. Times are rounded to the time base, so a frame up to half a frame interval late is on time.
-    struct Held {
-        const Ffmpeg& F;
-        ff::AVFrame* f;
-        Turn turn;
-        ~Held() { if (f != nullptr) F.av_frame_free(&f); }
-    } shown{*F, F->av_frame_alloc(), {}};   // the frame on screen: the one decoded before the frame in `rd.frm`
+    Held shown{*F, F->av_frame_alloc(), {}};   // the frame on screen: the one decoded before the frame in `rd.frm`
     if (shown.f == nullptr) { err = "FFmpeg is out of memory"; return false; }
     const double late = std::max(0.5 * tick, 0.5 / std::max(out.fps, rfr));
     const auto slot_time = [&](size_t s) { return (double) out.indices[s] / out.fps; };
@@ -753,10 +788,12 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
         on_screen = true;
         last = t;
     }
-    // the stream's end: its last frame stays on screen for as long as the stream, or else its container, says it lasts
+    // The stream's end: its last frame stays on screen for as long as the stream says it lasts. The container's length may be
+    // that of the sound: past the stream's it gives the last frame two more samples, a pair, and no more.
     if (err.empty() && r == 0 && on_screen) {
-        const double end = std::max(last, length) + late;
+        const double end = std::max(last, sdur > 0 && sdur != ff::kNoPts ? (double) sdur * tick : 0.0) + late;
         while (k < (size_t) n && slot_time(k) <= end && place(shown.f, shown.turn)) {}
+        for (int more = 0; more < 2 && err.empty() && k < (size_t) n && slot_time(k) <= length + late; ++more) place(shown.f, shown.turn);
     }
     const std::string cerr = conv.finish();
     if (err.empty()) err = cerr;
