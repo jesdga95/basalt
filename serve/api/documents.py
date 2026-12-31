@@ -20,7 +20,7 @@ import time
 import urllib.parse
 import zipfile
 from collections import OrderedDict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from xml.etree import ElementTree
 
 from serve.engine.image_source import _WS, IMAGE_MAX_BYTES, ImageRefused, ImageSources, load_image
@@ -239,7 +239,7 @@ def _read(data: bytes, media: str, name: str, context: str | None, want=None) ->
         raise ValueError(f"document {name!r}: pages are named in PDF documents only")
     office = _office_kind(data) if media in _OFFICE_TYPES or media in ("", "application/octet-stream") else None
     if office:
-        body, count = _read_office(data, name, office)
+        body, count = _read_office(data, name, *office)
         return (_text_item(_wrap(name, None, context, body, count)),)
     if media in _OFFICE_TYPES:
         raise ValueError(f"document {name!r} is not a {_OFFICE_TYPES[media]} file")
@@ -564,6 +564,8 @@ _R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _PR = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 _MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 _M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+# A file saved as Strict Open XML declares all of these but _PR and _MC by another address.
+_STRICT = re.compile(rb"""(xmlns(?::[\w.-]+)?\s*=\s*["'])http://purl\.oclc\.org/ooxml/(\w+)/""")
 
 
 def _archive(data: bytes) -> zipfile.ZipFile:
@@ -575,42 +577,52 @@ def _archive(data: bytes) -> zipfile.ZipFile:
     return zipfile.ZipFile(io.BytesIO(data))
 
 
-def _office_kind(data: bytes) -> str | None:
+def _names(z: zipfile.ZipFile) -> dict[str, str]:
+    """The parts of an archive by their names in lower case: names that differ in case alone mean one part, as xl/SharedStrings.xml."""
+    return {name.lower(): name for name in z.namelist()}
+
+
+def _office_kind(data: bytes) -> tuple[str, str] | None:
+    """An Office file's kind and its main part: the one its list of parts names, word/document2.xml in some files of Word for the web,
+    or else the one with the usual name."""
     if not data.startswith(b"PK\x03\x04"):
         return None
     try:
         with _archive(data) as z:
-            names = {i.filename for i in z.infolist()}
+            names, main = _names(z), ["word/document.xml", "ppt/presentation.xml", "xl/workbook.xml"]
+            with contextlib.suppress(Exception):                       # the list is missing, damaged or larger than 1 MiB
+                main[:0] = [_resolve_ooxml_target("", link.get("Target", ""))
+                            for link in _xml(z, names["_rels/.rels"], [MAX_OFFICE_BYTES - (1 << 20), 0])
+                            if link.get("Type", "").endswith("/officeDocument")]
     except (zipfile.BadZipFile, ValueError) as e:
         if isinstance(e, ValueError) and "too many entries" in str(e):
             raise
         return None
-    for part, kind in (("word/document.xml", "docx"), ("ppt/presentation.xml", "pptx"), ("xl/workbook.xml", "xlsx")):
-        if part in names:
-            return kind
+    for part in main:
+        kind = {"word": "docx", "ppt": "pptx", "xl": "xlsx"}.get(part.lower().partition("/")[0])
+        if kind and part.lower().endswith(".xml") and part.lower() in names:
+            return kind, part
     return None
 
 
-def _read_office(data: bytes, name: str, kind: str) -> tuple[str, str]:
+def _read_office(data: bytes, name: str, kind: str, main: str) -> tuple[str, str]:
     """(text, the frame's count attribute) of a Word, PowerPoint or Excel file."""
     try:
         with _archive(data) as z:
-            names = {i.filename for i in z.infolist()}
-            state = [0, 0]   # [cumulative unpacked bytes read, XML parts read]
-            part = lambda path: _xml(z, path, state)   # noqa: E731
+            names, state = _names(z), [0, 0]   # [cumulative unpacked bytes read, XML parts read]
+            part = lambda path: _xml(z, names.get(path.lower(), path), state)   # noqa: E731
+            rels = "/_rels/".join(main.rsplit("/", 1)) + ".rels"
             if kind == "docx":
-                return _docx(part("word/document.xml")), ""
+                return _docx(part(main)), ""
             if kind == "pptx":
-                slides = _targets(part, "ppt/presentation.xml", "ppt/_rels/presentation.xml.rels", "ppt/",
-                                  f"{_PR}Relationship", "sldIdLst")
+                slides = _targets(part, main, rels, "ppt/", f"{_PR}Relationship", "sldIdLst")
                 body = "\n\n".join(f"[slide {k}]\n" + _pptx(part(path))
                                     for k, (_, path) in enumerate(slides, 1))
                 return body, f'slides="{len(slides)}"'
-            sheets = _targets(part, "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/", f"{_PR}Relationship",
-                              "sheets")
+            sheets = _targets(part, main, rels, "xl/", f"{_PR}Relationship", "sheets")
             shared = [_text_of_node(si, f"{_S}t") for si in part("xl/sharedStrings.xml").iter(f"{_S}si")] \
-                if "xl/sharedStrings.xml" in names else []
-            dates = _dates(part("xl/workbook.xml"), part("xl/styles.xml") if "xl/styles.xml" in names else None)
+                if "xl/sharedstrings.xml" in names else []
+            dates = _dates(part(main), part("xl/styles.xml") if "xl/styles.xml" in names else None)
             room, texts = [MAX_OFFICE_BYTES], []   # characters of cell text still allowed, over all sheets
             for title, path in sheets:
                 texts.append(f"[sheet {title}]\n" + _sheet(part(path), shared, dates, room))
@@ -641,7 +653,7 @@ def _xml(z: zipfile.ZipFile, path: str, state: list[int] | None = None):
         raise ValueError(f"an Office file is larger than {MAX_OFFICE_BYTES >> 20} MiB unpacked")
     if state is not None:
         state[0] += len(raw)
-    return ElementTree.fromstring(raw)
+    return ElementTree.fromstring(_STRICT.sub(rb"\1http://schemas.openxmlformats.org/\2/2006/", raw))
 
 
 def _resolve_ooxml_target(base: str, target: str) -> str:
@@ -806,9 +818,22 @@ def _shows(code: str) -> list[tuple]:
     return found if any(shows for *_, shows in found) else []
 
 
+def _days(moment: str, start: datetime) -> float:
+    """The number a sheet that counts its days from `start` has for a moment as Strict Open XML writes it: 2026-12-31T14:30:00, its date
+    or its time alone, or PT36H0M0S for a time past 24 hours."""
+    length = re.fullmatch(r"PT(\d+)H(\d+)M([\d.]+)S", moment)
+    if length:
+        hours, minutes, seconds = map(float, length.groups())
+        at = datetime(1899, 12, 30) + timedelta(hours=hours, minutes=minutes, seconds=seconds)      # from this day in every sheet
+    else:
+        at = datetime.fromisoformat(moment if "-" in moment else f"{start.date()}T{moment}").replace(tzinfo=None)
+    return (at - start) / timedelta(days=1)
+
+
 def _dates(workbook, styles):
     """A function of a cell's style and number: a date as 2026-12-31, a time as 14:30, both as 2026-12-31 14:30, any other number
-    as it is. A sheet stores all of them as a number, a date as days, and only the cell's style tells which it is."""
+    as it is. A sheet stores all of them as a number, a date as days, and only the cell's style tells which it is. `written` says
+    that the cell has the moment itself."""
     formats, shown = {k: [(operator.ge, -math.inf, shows)] for k, shows in _NAMED_FORMATS.items()}, {}
     if styles is not None:
         formats.update((f.get("numFmtId"), _shows(f.get("formatCode") or "")) for f in styles.iter(f"{_S}numFmt"))
@@ -817,12 +842,12 @@ def _dates(workbook, styles):
     settings = workbook.find(f"{_S}workbookPr")
     from_1904 = settings is not None and settings.get("date1904") in ("1", "true")
 
-    def write(style: str, number: str) -> str:
+    def write(style: str, number: str, written: bool = False) -> str:
         sections = shown.get(style)
         if not sections:
             return number
         try:
-            value = float(number)
+            value = _days(number, datetime(1904, 1, 1) if from_1904 else datetime(1899, 12, 30)) if written else float(number)
             shows = next((shows for test, limit, shows in sections if test(value, limit)), "")
             if not shows:
                 return number
@@ -865,8 +890,8 @@ def _sheet(root, shared: list[str], dates, room: list[int]) -> str:
                 cell = "TRUE" if v.text == "1" else "FALSE"
             else:
                 cell = (v.text or "") if v is not None else ""
-                if kind in (None, "n"):
-                    cell = dates(c.get("s", "0"), cell)
+                if kind in (None, "n", "d"):
+                    cell = dates(c.get("s", "0"), cell, kind == "d")
             if not cell:
                 continue
             blank = at - len(cells)
