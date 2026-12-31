@@ -35,6 +35,18 @@ void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int
     else go(mmvq_multi_kernel<TY, 8>);   // 8 at a time past 8
 }
 
+// One warp per output row, with the single-column reduction unchanged for every head and token.
+__global__ void __launch_bounds__(128) q5_1_heads_kernel(const uint8_t* __restrict__ w, const block_q8_1* __restrict__ x,
+                                                        float* __restrict__ y, size_t rb, int n_in, int n_out, int heads) {
+    pdl_wait();
+    const int row = blockIdx.x * 4 + threadIdx.y;
+    if (row >= n_out) return;
+    const int th = blockIdx.y, h = th % heads;
+    const uint8_t* wr = w + ((size_t) h * n_out + row) * rb;
+    const float sum = row_dot<7>(wr, x + (size_t) th * (n_in / 32), n_in / 32, threadIdx.x);
+    if (threadIdx.x == 0) y[(size_t) th * n_out + row] = sum;
+}
+
 // a block per token, four warps taking its 256-value blocks in turn (a warp a block, as the lane layout of dq_dispatch wants)
 __global__ void __launch_bounds__(128) embed_rows_kernel(int ty, const uint8_t* __restrict__ table, const uint8_t* __restrict__ hot,
                                   int64_t n_hot, size_t row_bytes, const int32_t* __restrict__ tokens, int64_t n_embd,
@@ -48,6 +60,15 @@ __global__ void __launch_bounds__(128) embed_rows_kernel(int ty, const uint8_t* 
 }
 
 }  // namespace
+
+void iq_files::q5_1_heads(const void* w, const void* x_q8_1, float* y, int n_in, int n_out,
+                          int heads, int tokens, void* stream) {
+    load_modules();
+    launch_pdl(q5_1_heads_kernel, dim3((unsigned) ((n_out + 3) / 4), (unsigned) (heads * tokens)), dim3(32, 4), 0,
+               (cudaStream_t) stream, (const uint8_t*) w, (const block_q8_1*) x_q8_1, y,
+               (size_t) (n_in / 32) * 24, n_in, n_out, heads);
+    check("q5_1_heads");
+}
 
 void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     iq_files::load_modules();

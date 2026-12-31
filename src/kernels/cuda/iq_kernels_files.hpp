@@ -19,6 +19,9 @@ void grouped_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, 
                   const int32_t* n_groups, const int32_t* ent_dst, const void* hq, const NativeExpertLayout& L, float* out,
                   bool dep, bool old_kernels, bool v1);
 
+/// Q5_1 block-diagonal products from contiguous [token][head] Q8_1 rows.
+void q5_1_heads(const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int heads, int tokens, void* stream);
+
 void load_experts();
 void load_grouped_down();
 void load_mmvq();

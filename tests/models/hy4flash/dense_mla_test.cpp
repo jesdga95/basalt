@@ -85,7 +85,7 @@ template<class C> void run(KvRow format, int ring, bool mrope) {
     auto* dk = upload(kv);
     auto* dn = upload(norm);
     auto* dp = alloc<int32_t>(T);
-    auto* dxq = alloc<uint8_t>(basalt::kernels::native_q8_1_bytes(K));
+    auto* dxq = alloc<uint8_t>(basalt::kernels::native_q8_1_bytes(K) * H * T);
     auto* dqa = alloc<float>(T * H * N);
     auto* out = alloc<float>(T * H * W);
     auto* ref = alloc<float>(T * H * W);

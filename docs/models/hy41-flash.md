@@ -46,6 +46,11 @@ share its gate/up/down formats and blob size; per-expert native codec variation 
 
 Mixed gate/up layers do not use prompt CPU sharing or the prompt zero-copy optimization. Peer MMQ sharing is refused
 before loading such a model; use one GPU or layer split. Existing uniform-format and E4M3/Q8_0 fast paths remain in use.
+Q5_1 and Q6_K absorbed-attention heads use a shared batched decode product: one strided Q8_1
+quantization and one per-head product launch for the window, rather than two launches per token and head.
+The activation quantizer, codec dot products and reductions are unchanged, including padded token/head strides.
+The Q8_0 path and large-prefill MMQ path are unchanged. Other admitted codecs retain their native per-head products.
+
 Synthetic codec parity does not establish end-to-end quality for an arbitrary quantized checkpoint. MMQ and decode
 use different activation/scale precision: the mixed-format tests check MMQ against its quantized operands, including
 Q5_K tile scales/minima rounded to FP16; they do not assume bitwise prefill/decode equivalence.

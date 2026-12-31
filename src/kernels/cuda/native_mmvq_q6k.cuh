@@ -136,6 +136,16 @@ __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
 }
 template<bool SmallK>
 __launch_bounds__(WARPS * WARP, 1)
+__global__ void native_q6_k_heads_kernel(const Q6KBlock* __restrict__ w, const Q81Block* __restrict__ x,
+                                        float* __restrict__ y, int n_in, int n_out, int heads) {
+    const int th = blockIdx.y, h = th % heads;
+    q6_k_mmvq_body<SmallK, false>(w + (size_t) h * n_out * (n_in / 256),
+                                 x + (size_t) th * (n_in / 32), y + (size_t) th * n_out,
+                                 n_in, n_out, nullptr);
+}
+
+template<bool SmallK>
+__launch_bounds__(WARPS * WARP, 1)
 __global__ void native_q6_k_mmvq_rows_kernel(const Q6KBlock* __restrict__ w, const int32_t* __restrict__ rows,
                                              const Q81Block* __restrict__ x, float* __restrict__ y, int n_in,
                                              int n_out) {
