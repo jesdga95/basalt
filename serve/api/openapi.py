@@ -384,12 +384,12 @@ def _schemas() -> dict:
             "loading": {"type": "boolean"}, "percent": {"type": ["number", "null"]},
             "progress": {"type": ["number", "null"]}, "message": {"type": ["string", "null"]}}},
         "PlacementTier": {"type": "object", "properties": {
-            "experts": {"type": "integer", "description": "routed (layer, expert) pairs whose fastest home is this tier"},
-            "copies": {"type": "integer", "description": "pairs held here that a faster tier holds too"},
-            "bytes": {"type": "integer", "description": "the routed experts' bytes here, copies included"},
-            "weights_bytes": {"type": "integer", "description": "the other weights' bytes here (no KV cache)"}},
+            "experts": {"type": ["integer", "null"], "description": "routed (layer, expert) pairs whose fastest home is this tier; a card's are its open slots"},
+            "copies": {"type": ["integer", "null"], "description": "pairs held here that a faster tier holds too"},
+            "bytes": {"type": ["integer", "null"], "description": "the routed experts' bytes here, copies included"},
+            "weights_bytes": {"type": ["integer", "null"], "description": "the other weights' bytes here (no KV cache)"}},
             "required": ["experts", "copies", "bytes", "weights_bytes"]},
-        "Placement": {"type": ["object", "null"], "description": "where the loaded model lives; null with none loaded",
+        "Placement": {"type": ["object", "null"], "description": "where the loaded model lives, a pool's replicas together; null with none loaded, a figure null when not known",
                       "properties": {
                           "gpus": {"type": "array", "items": {"allOf": [_ref("PlacementTier"), {
                               "type": "object", "properties": {"ordinal": {

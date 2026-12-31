@@ -728,7 +728,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             target.fifo.release()
                         result = "loaded"
                     build = router.build()
-                    self._json(200, {"status": result, **target.v1_status(), "engine": build["version"] if build else None})
+                    self._json(200, {"status": result, **target.v1_status(), "placement": router.placement(target), "engine": build["version"] if build else None})
                     return
                 if path in ("/api/pricing", "/api/totals-reset"):
                     # A model change since the dialog opened must not redirect an edit to another account.

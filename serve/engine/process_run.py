@@ -28,6 +28,7 @@ class EngineRun:
         self.info = {}
         self.load_status = {}
         self.load_shares = {}                           # the start's placement by target, from the log (narrate_start)
+        self.load_homes = []                            # its expert tiers' homes a layer, from the log too
         self.first_cards = None                         # the first INFO cards value: the cards' experts as loaded
         self.cards_smi = []                             # the engine's CUDA ordinals as nvidia-smi numbers them
         self.conversation = {}

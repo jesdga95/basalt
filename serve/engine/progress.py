@@ -496,6 +496,22 @@ def load_share(line: str):
     return (m.group(1), int(m.group(2)), int(m.group(3))) if m else None
 
 
+_HOMES = re.compile(r"expert homes of (\d+) per layer: main card (\d+), second card (\d+), RAM (\d+), file (\d+);")
+_HOMES_GIB = re.compile(r"VRAM expert tier (\d+\.\d+) GiB, ")
+
+
+def load_homes(line: str, homes: list) -> bool:
+    """Add an engine `expert homes of N per layer` line to `homes`, an expert tier's entry, or to the last entry the
+    GiB of the card slots the next line gives; False for any other line."""
+    if (m := _HOMES.search(line)) is not None:
+        homes.append(dict(zip(("of", "main", "peer", "ram", "file"), map(int, m.groups()))))
+    elif homes and (m := _HOMES_GIB.search(line)) is not None:
+        homes[-1]["vram_gib"] = float(m.group(1))
+    else:
+        return False
+    return True
+
+
 def load_into(line: str):
     """Where the engine places now from a `basalt load: into <target>` line (one of the stages), else None."""
     m = _INTO.fullmatch(" ".join(line.split()))
@@ -544,12 +560,12 @@ def start_errors(log: str | None, offset: int) -> list[str]:
 
 
 def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=20.0, out=None, gpus=None,
-                  on_progress=None, kv_rooms=None, kv_floors=None, shares=None) -> None:
+                  on_progress=None, kv_rooms=None, kv_floors=None, shares=None, homes=None) -> None:
     """Show load progress and warnings from the engine log, with a heartbeat while idle. `on_progress(dict)` gets
     LoadBars.progress() after each batch of log lines. `kv_rooms`: the (target, bytes, tokens) the engine's INFO facts
     gave for a session state that grows, which the caller fills before it sets `done`. `kv_floors`: the (target, bytes)
     of the KV floors held from the start, filled the same way. `shares`, a dict, gets each part's bytes of the plan
-    ({target: total})."""
+    ({target: total}), and `homes`, a list, each expert tier's homes (load_homes)."""
     global _active
     bars = _active = LoadBars(out, gpus)
     t0 = last = time.time()
@@ -568,6 +584,9 @@ def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=2
             pos += cut
             for line in map(unstamp, chunk[:cut].decode("utf-8", "replace").splitlines()):
                 if load_planning(line):
+                    for part in (shares, homes):          # a start that tries again plans again
+                        if part is not None:
+                            part.clear()
                     bars.say("[server] planning weight allocation")
                     last = time.time()
                 elif (stages := load_stages(line)) is not None:
@@ -578,6 +597,8 @@ def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=2
                     bars.set_share(*share)
                     if shares is not None:
                         shares[share[0]] = share[2]
+                elif homes is not None and load_homes(line, homes):
+                    pass
                 elif (n := load_total(line)) is not None:
                     bars.set_total(n)
                     last = time.time()

@@ -320,11 +320,12 @@ class ServiceStatus:
         return {"running": max(0, int(base.get("active") or 0) - preempted), "queued": queued, "preempted": preempted,
                 "preemptions": int(info.get("preemptions") or 0)}
 
-    def placement(self, static: dict) -> dict | None:
+    def placement(self) -> dict | None:
         """Where the loaded model lives (serve/engine/placement.py); None while no model is loaded or it sleeps (its GPU
-        state is in host memory until the wake). `static` is the sampler's static reading, for each card's number."""
+        state is in host memory until the wake). The sampler's static reading gives each card's number."""
         if not self.loaded() or self.loading or getattr(self.engine, "asleep", False) is True:
             return None
+        static = self.telemetry.current()[1] if getattr(self, "telemetry", None) else {}
         bus_index = {norm_bus(g.get("bus")): g["index"] for g in static.get("gpus") or []
                      if isinstance(g.get("index"), int) and norm_bus(g.get("bus"))}
 
@@ -333,7 +334,7 @@ class ServiceStatus:
             return v if isinstance(v, kind) else None
 
         return placement(dict(own("info", dict) or {}), dict(own("load_shares", dict) or {}), own("first_cards", str),
-                         own("cards_smi", list), bus_index)
+                         own("cards_smi", list), bus_index, own("load_homes", list))
 
     def v1_status(self) -> dict:
         """GET /v1/status: model, context, APIs, activity and last timings, for clients that poll status."""
@@ -374,7 +375,7 @@ class ServiceStatus:
             "vram": dict(info.get("vram") or {},
                          elastic=bool(info.get("vram_elastic")),
                          **self.vram_state()),
-            "placement": self.placement(static),
+            "placement": self.placement(),
             "machine": {
                 "at": int(time.time()),
                 "gpu": {"name": name, "used_mib": scaled(hw.get("mem_used"), 2 ** 20),

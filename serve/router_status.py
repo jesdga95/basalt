@@ -4,6 +4,7 @@ from __future__ import annotations
 import time
 
 from serve.adapted import base_of
+from serve.engine.placement import pool_placement
 from serve.service_core import REQUESTS_SHOWN
 from serve.service_status import pool_kv
 
@@ -36,6 +37,10 @@ class RouterStatus:
             return svc.slot_table()[0] if svc.loaded() else []
         return [row for replica, offset in self._slot_offsets(svc).items() if replica.loaded()
                 for row in self._rows_at(replica.slot_table()[0], offset)]
+
+    def placement(self, svc) -> dict | None:
+        """GET /v1/status's placement: every replica's of a pool, as its slots and K/V are in /metrics."""
+        return pool_placement([r.placement() for r in self.replicas_for(self.primary.get(base_of(svc), svc))])
 
     def metrics(self, svc, include_slots: bool = False, *, model_queue: bool = False, combined: bool = False) -> dict:
         """Include the router queue for the console or only this model's turns for its Prometheus series. `combined`
