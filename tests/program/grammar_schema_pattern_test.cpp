@@ -227,5 +227,18 @@ void test_pattern_shorthand_classes() {
     CHECK(esc_n && ok(esc_n, "\"n\"") && ok(esc_n, "\"\\nn\"") && !ok(esc_n, "\"\\n\""));
     auto sub_rep = build(R"({"type":"string","pattern":"a\\d{2}b"})");
     CHECK(sub_rep && ok(sub_rep, "\"xxa12byy\"") && !ok(sub_rep, "\"xxa1byy\""));
+
+    // Malformed patterns must report invalid_pattern consistently regardless of leading/per-branch anchors.
+    auto check_invalid = [](const std::string& schema_json, const char* expected_substr) {
+        std::string conv_err;
+        const std::string gbnf = json_schema_to_gbnf(schema_json, conv_err);
+        CHECK(gbnf.empty() && conv_err.find(expected_substr) != std::string::npos);
+    };
+    check_invalid(R"({"type":"string","pattern":"a["})", "unterminated character class");
+    check_invalid(R"({"type":"string","pattern":"^a["})", "unterminated character class");
+    check_invalid(R"({"type":"string","pattern":"a$|b["})", "unterminated character class");
+    check_invalid(R"({"type":"string","pattern":"^foo|^a["})", "unterminated character class");
+    check_invalid(R"({"type":"string","pattern":"^(a"})", "unbalanced parentheses");
+    check_invalid(R"({"type":"string","pattern":"^a\\"})", "trailing backslash");
 }
 }  // namespace grammar_schema_test

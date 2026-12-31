@@ -106,8 +106,10 @@ uint32_t pattern_cp(const std::string& s, size_t& i) {
 }  // namespace
 
 // Scan top-level '|' bars and unescaped '^'/'$' anchors outside character classes and groups.
-// Returns false if quotes/brackets/escapes are unbalanced so the main parser reports invalid_pattern.
-static bool scan_top_level(const std::string& pattern, std::vector<size_t>& bars, std::vector<size_t>& anchors) {
+// Returns false and sets `scan_error` if brackets/parens/escapes are unbalanced so the caller reports invalid_pattern.
+static bool scan_top_level(const std::string& pattern, std::vector<size_t>& bars, std::vector<size_t>& anchors,
+                           const char*& scan_error) {
+    scan_error = nullptr;
     int depth = 0;
     bool in_class = false, escaped = false;
     for (size_t i = 0; i < pattern.size(); ++i) {
@@ -133,19 +135,35 @@ static bool scan_top_level(const std::string& pattern, std::vector<size_t>& bars
             continue;
         }
         if (c == ')') {
-            if (depth == 0) return false;
+            if (depth == 0) {
+                scan_error = "unbalanced parentheses";
+                return false;
+            }
             --depth;
             continue;
         }
         if (c == '^' || c == '$') anchors.push_back(i);
         else if (c == '|' && depth == 0) bars.push_back(i);
     }
-    return !escaped && !in_class && depth == 0;
+    if (escaped) {
+        scan_error = "trailing backslash";
+        return false;
+    }
+    if (in_class) {
+        scan_error = "unterminated character class";
+        return false;
+    }
+    if (depth != 0) {
+        scan_error = "unbalanced parentheses";
+        return false;
+    }
+    return true;
 }
 
 std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, const std::string& name) {
     std::vector<size_t> bars, anchors;
-    const bool scanned = scan_top_level(pattern, bars, anchors);
+    const char* scan_error = nullptr;
+    const bool scanned = scan_top_level(pattern, bars, anchors, scan_error);
     auto has_anchor = [&](size_t idx, char ch) {
         return std::binary_search(anchors.begin(), anchors.end(), idx) && pattern[idx] == ch;
     };
@@ -472,10 +490,18 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
 
     std::string rule;
     if (!scanned) {
-        // Malformed escapes/classes/parens: run on the inner body when outer-anchored to preserve existing diagnostics.
-        rule = parse_sub(pattern.size() >= 2 && pattern.front() == '^' && pattern.back() == '$'
-                             ? pattern.substr(1, pattern.size() - 2)
-                             : pattern);
+        // Malformed escapes/classes/parens: strip outer anchors so a leading '^' (e.g. "^a[") or per-branch anchor
+        // (e.g. "a$|b[") never triggers the unsupported-feature fallback and masks the invalid_pattern diagnostic.
+        const size_t body_begin = !pattern.empty() && pattern.front() == '^' ? 1u : 0u;
+        const size_t body_end =
+            pattern.size() > body_begin && pattern.back() == '$' && has_anchor(pattern.size() - 1, '$')
+                ? pattern.size() - 1
+                : pattern.size();
+        try {
+            rule = parse_sub(pattern.substr(body_begin, body_end - body_begin));
+        } catch (const unsupported_pattern&) {
+            throw invalid_pattern(scan_error ? scan_error : "malformed pattern");
+        }
     } else if (outer_both && !has_internal_anchor) {
         // Both outer endpoints anchored with no internal anchors (preserves ^A|B|C|D$ as full-string alternation).
         rule = parse_sub(pattern.substr(1, pattern.size() - 2));
