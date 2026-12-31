@@ -108,6 +108,7 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/kernels/cuda/iq_grouped_down.cu
     src/kernels/cuda/iq_mmvq.cu
     src/kernels/cuda/expert_plan.cu
+    src/models/mistral5/kernels/peer_projection.cu
     src/models/mistral5/kernels/peer.cu   # a decode window's exchange with a second card, whose chain runs these
     src/kernels/cuda/exl3_kernels.cu
     src/kernels/cuda/exl3_pair_rates.cu

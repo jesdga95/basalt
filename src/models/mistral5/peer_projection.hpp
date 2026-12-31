@@ -7,6 +7,7 @@
 // The existing tier still handles expert routing. The second card also computes independent output rows.
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/graph.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -94,7 +95,7 @@ public:
             size_t free = 0, total = 0;
             check(cudaGetDeviceProperties(&prop, helper), "helper capabilities");
             check(cudaMemGetInfo(&free, &total), "free space");
-            if (prop.major != 12 || prop.minor != 0 || !prop.cooperativeLaunch || !prop.canMapHostMemory) return false;
+            if (!core::cuda_cc_peer_compiled(prop.major, prop.minor) || !prop.cooperativeLaunch || !prop.canMapHostMemory) return false;
             take = capacity(reserve_mib, free);
             if (!take) return false;
             prefetch_blocks = prop.multiProcessorCount * 2;

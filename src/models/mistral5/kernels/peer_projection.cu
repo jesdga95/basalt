@@ -605,3 +605,28 @@ void helper_grid(const void* src, void* local, const uint8_t* w, void* dst, int 
     if (rc != cudaSuccess) basalt::throw_runtime("%s", cudaGetErrorString(rc));
 }
 } // namespace basalt::models::mistral5::asym
+
+// Copies and prefetches run on the helper too. Keep them out of the cluster kernels.
+namespace basalt::models::mistral5::asym {
+namespace {
+__global__ void fetch(const unsigned* p, int n) {
+    // One word per sector. Do not retain a numerically modified copy.
+    for (int i = 8 * (blockIdx.x * blockDim.x + threadIdx.x); i < n; i += 8 * gridDim.x * blockDim.x)
+        asm volatile("{ .reg .u32 tmp; ld.global.cg.u32 tmp, [%0]; }" ::"l"(p + i) : "memory");
+}
+__global__ void move4(const uint4* in, uint4* out, int n, int ld) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col < n) out[blockIdx.y * ld + col] = in[blockIdx.y * n + col];
+}
+} // namespace
+void bring(const void* p, int bytes, int blocks, cudaStream_t st) {
+    fetch<<<blocks, 128, 0, st>>>((const unsigned*)p, bytes / 4);
+    if (cudaPeekAtLastError() != cudaSuccess) basalt::throw_runtime("peer projection prefetch launch");
+}
+void move_rows(const void* a, void* b, int bytes, int stride, int rows, cudaStream_t st) {
+    if (bytes <= 0 || rows <= 0 || stride < bytes || ((uintptr_t(a) | uintptr_t(b) | bytes | stride) & 15))
+        basalt::throw_runtime("peer projection invalid vector span");
+    move4<<<dim3((bytes / 16 + 127) / 128, rows), 128, 0, st>>>((const uint4*)a, (uint4*)b, bytes / 16, stride / 16);
+    if (cudaPeekAtLastError() != cudaSuccess) basalt::throw_runtime("peer projection move launch");
+}
+} // namespace basalt::models::mistral5::asym
