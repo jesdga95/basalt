@@ -748,7 +748,7 @@ def _word(part) -> str:
             text = "; ".join(line.strip() for line in text.split("\n") if line.strip())
             said[kind][f"[{kind}: {text}]"] = None
     counted = not (says("numStart", "1") or says("numRestart", "continuous"))          # from 1 to the end of the file
-    return "\n".join([*said["header"], _docx(root.find(f"{_W}body"), notes, counted), *said["footer"]])
+    return "\n".join(filter(None, (*said["header"], _docx(root.find(f"{_W}body"), notes, counted), *said["footer"])))
 
 
 def _docx(root, notes: dict, counted: bool = True) -> str:

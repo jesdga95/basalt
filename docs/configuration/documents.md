@@ -38,8 +38,8 @@ pages 40-55 of a long manual without parsing it.
   Empty and hidden fields are left out.
 - A Word (`.docx`) file is its paragraphs and tables (cells split by ` | `, the rows of a table in a cell by `; `), with the text of
   content controls and text boxes in place and tracked changes as accepted. Footnotes, endnotes and comments stand where their marks do
-  (`[footnote 2: ...]`, `[comment by NAME: ...]`). What the headers of its pages say comes first and what the footers say last, each
-  text once (`[header: ...]`, `[footer: ...]`).
+  (`[footnote 2: ...]`, `[comment by NAME: ...]`). The headers of its pages come first and the footers last, each text once
+  (`[header: ...]`, `[footer: ...]`).
 - A PowerPoint (`.pptx`) file is its slides' text and tables in presentation order (`[slide K]`, `slides="N"`), an Excel (`.xlsx`) file
   each sheet's rows (`[sheet NAME]`, `sheets="N"`), a blank cell an empty place between its neighbours, a date as `2026-12-31`, a time
   as `14:30` and a time past 24 hours as `36:15`, whatever format the sheet shows them in.

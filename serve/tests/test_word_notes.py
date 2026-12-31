@@ -82,6 +82,7 @@ class BesideTheBody(unittest.TestCase):
                     header1=para("Harbour Office") + para("Pier 4"), header2=para("Harbour Office") + para("Pier 4"),
                     header3=para("Annex 2026"), footer1=para("- 1 -"), footer2=para("Page 2 of 3"))
         self.assertEqual(text, "[header: Harbour Office; Pier 4]\n[header: Annex 2026]\nOne\nTwo\n[footer: Page 2 of 3]")
+        self.assertEqual(read(first, header1=para("Pier 4"), footer1=para("Bergen")), "[header: Pier 4]\n[footer: Bergen]")
 
     def test_a_header_that_no_page_shows_is_left_out(self):
         refs = section(("header", "first", "header1"), ("header", "even", "header2"), more="{}")
