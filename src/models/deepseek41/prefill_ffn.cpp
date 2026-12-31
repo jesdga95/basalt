@@ -19,8 +19,12 @@ PrefillFfnImpl::~PrefillFfnImpl() {
         cudaEventSynchronize(cpu_hrows_done_ev_);
         cpu_hrows_pending_ = false;
     }
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < 2; ++i) {
         if (h_done_[i]) cudaEventSynchronize(h_done_[i]);
+        if (h_done1_[i]) cudaEventSynchronize(h_done1_[i]);
+    }
+    ids1_staged_layer_ = -1;
+    ids1_staged_tokens_ = 0;
     for (int i = 0; i < 2; ++i) {
         if (dq_done_[i]) cudaEventDestroy(dq_done_[i]);
         if (dq_free_[i]) cudaEventDestroy(dq_free_[i]);
@@ -46,6 +50,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     if (x_f16_ev_) cudaEventDestroy(x_f16_ev_);
     if (ids_st_) cudaStreamDestroy(ids_st_);
     if (copy_) cudaStreamDestroy(copy_);
+    release_dual();
     for (void* p : dev_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
 }
@@ -347,6 +352,10 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     if (ids_staged_layer_ >= 0) {
         cudaEventSynchronize(ids_ev_out_);
         ids_staged_layer_ = -1;
+    }
+    if (ids1_staged_layer_ >= 0) {
+        cudaEventSynchronize(ids1_ev_out_);
+        ids1_staged_layer_ = -1;
     }
     run_layers_ = (int) tokens.size();
     layer_tokens_ = tokens;

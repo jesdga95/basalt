@@ -349,6 +349,18 @@ bool KernelOps::open_batch(int max_tokens, std::string& err, void* loan) {
     return true;
 }
 
+bool KernelOps::enable_batch_dual(std::string& err) {
+    return batch_ && batch_->enable_dual(err);
+}
+
+void KernelOps::disable_batch_dual() {
+    if (batch_) batch_->disable_dual();
+}
+
+void KernelOps::set_batch_slot(int slot) {
+    if (batch_) batch_->set_slot(slot);
+}
+
 void KernelOps::close_batch() {
     core::OnDevice here(dev_);
     const bool owned_shared = batch_ && batch_ == m_.shared_attn_batch(card_);

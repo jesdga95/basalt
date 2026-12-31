@@ -25,6 +25,7 @@
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
+#include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
@@ -224,6 +225,7 @@ public:
 
     void open_split_shares(int total_tokens, bool allow_skip = true) override;
     void close_split_shares() override;
+    bool try_enable_dual(uint64_t after_bytes, uint64_t min_free_bytes) override;
 
     int capacity() const override { return cap_; }
 
@@ -235,11 +237,17 @@ public:
         chunk_done = {};
         cut_ = 0;
         left_rows_ = false;
+        dual_ready_ = false;
         err_.clear();
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(dev_[c]);
             if (cd_[c].stage_st) cudaStreamSynchronize(cd_[c].stage_st);
-            if (cd_[c].ffn) cd_[c].ffn->detach();
+            cd_[c].release_dual();
+            if (cd_[c].ffn) {
+                cd_[c].ffn->disable_dual();
+                cd_[c].ffn->detach();
+            }
+            if (op_[c]) op_[c]->disable_batch_dual();
             if (cd_[c].batch_open && op_[c]) op_[c]->close_batch();
             cd_[c].batch_open = false;
             op_[c] = nullptr;
@@ -272,18 +280,10 @@ public:
 
     bool left_rows() const override { return left_rows_; }
 
-    // The first ratio-1 layer when it is the last to own compressed rows and no Engram sits past it, else -1.
+    // The prompt-skip cut layer when enabled and its shape allows it, else -1.
     int skip_layer() const {
-        if (!m_.tiers().prompt_skip) return -1;
-        int yl = -1;
-        for (int il = 0; il < g_.n_layers && yl < 0; ++il)
-            if (g_.compress_ratio[(size_t) il] == 1) yl = il;
-        if (yl <= 0) return -1;
-        for (int il = yl; il < g_.n_layers; ++il)
-            if (g_.compress_ratio[(size_t) il] != 1) return -1;
-        for (int l : m_.pack().engram.layers)
-            if (l >= yl) return -1;
-        return yl;
+        return prefillp::prompt_skip_layer(m_.tiers().prompt_skip, g_.n_layers, g_.compress_ratio,
+                                           m_.pack().engram.layers);
     }
 
     bool run_rows(const int32_t* tokens, const float* embd, int n, int64_t pos0, std::vector<int32_t>& hist,
@@ -298,16 +298,35 @@ public:
             err = "positions must be consecutive from 0 (the session keeps one sequence)";
             return false;
         }
-        for (int off = 0; off < n; off += cap_) {
+        static_assert(prefillp::kDualMinChunkTokens >= kDsparkWindow, "paired tail must hold the draft feature window");
+        const int yl = skip_layer();
+        const prefillp::Dims pd = m_.prompt_dims();
+        for (int off = 0; off < n;) {
             const int T = std::min(cap_, n - off);
             err_.clear();
-            const int rem = n - off - T;
+            // Pair two consecutive chunks layer-major across 0..yl-1 when chunk 0 stops at layer yl, halving cold-expert H2D.
+            const int rem0 = n - off - T;
+            const int T1 = rem0 > 0 ? std::min(cap_, rem0) : 0;
+            const bool pair_ok = dual_ready_ && nc_ == 1 && tokens && !embd && dump_dir_.empty() &&
+                                 prefillp::dual_pair_shape_ok(pd, cap_, T, T1, cut_ - (pos0 + off), yl) &&
+                                 cd_[0].ffn && cd_[0].ffn->can_dual_ahead(T);
+            int step = T;
             const int32_t* next_ptr = nullptr;
             int next_T = 0;
-            if (tokens) {
-                if (rem > 0) {
+            if (pair_ok) {
+                step = T + T1;
+                const int rem1 = n - off - step;
+                if (rem1 > 0) {
+                    next_ptr = tokens + off + step;
+                    next_T = std::min(cap_, rem1);
+                } else if (next_tokens && next_n > 0) {
+                    next_ptr = next_tokens;
+                    next_T = std::min(cap_, next_n);
+                }
+            } else if (tokens) {
+                if (rem0 > 0) {
                     next_ptr = tokens + off + T;
-                    next_T = std::min(cap_, rem);
+                    next_T = std::min(cap_, rem0);
                 } else if (next_tokens && next_n > 0) {
                     next_ptr = next_tokens;
                     next_T = std::min(cap_, next_n);
@@ -319,13 +338,19 @@ public:
                 PrefillImpl* owner;
                 ~DrainOnFailure() { if (owner) owner->sync_streams(); }
             } drain{this};
-            if (!chunk(tokens ? tokens + off : nullptr, embd ? embd + (size_t) off * g_.n_embd : nullptr, T, pos0 + off,
-                       off, hist, next_ptr, next_T, callbacks.live)) {
+            const bool ok = pair_ok
+                                ? chunk_pair(tokens + off, T, pos0 + off, tokens + off + T, T1, pos0 + off + T, off,
+                                             hist, next_ptr, next_T, callbacks.live)
+                                : chunk(tokens ? tokens + off : nullptr,
+                                        embd ? embd + (size_t) off * g_.n_embd : nullptr, T, pos0 + off, off, hist,
+                                        next_ptr, next_T, callbacks.live);
+            if (!ok) {
                 err = err_.empty() ? "deepseek41: prefill failed" : err_;
                 return false;
             }
             drain.owner = nullptr;
-            if (callbacks.progress) callbacks.progress(off + T);
+            off += step;
+            if (callbacks.progress) callbacks.progress(off);
             if (callbacks.stop && callbacks.stop()) {
                 finish_reads(ahead_);
                 ahead_ = EngramReads{};
@@ -785,10 +810,15 @@ private:
     }
 
     // First layer: the collapse input is the stream 0 of each token.
-    void hc_pre_first(const Card& cd, int T, size_t n, cudaStream_t st) {
-        cudaMemcpy2DAsync(cd.cur, n * sizeof(float), cd.x, 4 * n * sizeof(float), n * sizeof(float), (size_t) T,
-                          cudaMemcpyDeviceToDevice, st);
+    void hc_pre_first(const Card& cd, int T, size_t n, cudaStream_t st, const float* x_src = nullptr) {
+        cudaMemcpy2DAsync(cd.cur, n * sizeof(float), x_src ? x_src : cd.x, 4 * n * sizeof(float), n * sizeof(float),
+                          (size_t) T, cudaMemcpyDeviceToDevice, st);
     }
+    void init_reads(EngramReads& r, const EngramReads& other, int T, int64_t pos0, uint64_t hash);
+    void issue_layer_read(EngramReads& r, size_t k, const int32_t* tokens, int T, int64_t pos0,
+                          const std::vector<int32_t>& hist);
+    bool chunk_pair(const int32_t* tok0, int T0, int64_t pos0, const int32_t* tok1, int T1, int64_t pos1, int off0,
+                    std::vector<int32_t>& hist, const int32_t* next, int next_T, const std::function<void(int)>& live);
 
     DsModel& m_;
     const Geometry& g_;
@@ -810,9 +840,11 @@ private:
     float* h_c_ = nullptr;
     std::string err_;
     std::string dump_dir_;
+    bool dual_ready_ = false;
 };
 
 #include "prefill_split_shares.hpp"
+#include "prefill_dual.hpp"
 
 }  // namespace
 
