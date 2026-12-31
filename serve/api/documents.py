@@ -637,25 +637,32 @@ def _text_of_node(node, tag: str) -> str:
 def _pptx(root) -> str:
     """A slide's paragraphs in order, keeping soft line breaks between text runs, and a line for each table row. A row stores a cell
     for every column, also for those a merged cell covers."""
+    # Choose once, even inside a paragraph or cell. Table separators would make a form without readable text look nonempty.
+    def has_text(form) -> bool:
+        return any((t.text or "").strip() for t in form.iter(f"{_A}t"))
+
+    for forms in list(root.iter(f"{_MC}AlternateContent")):
+        first = next(filter(has_text, forms), None)
+        forms[:] = [] if first is None else [first]
+
     def words(p) -> str:
         return "".join("\n" if n.tag == f"{_A}br" else n.text or "" for n in p.iter() if n.tag in (f"{_A}t", f"{_A}br"))
 
     def cell(tc) -> str:
         return " ".join(" ".join(map(words, tc.iter(f"{_A}p"))).split())
 
-    def lines(node) -> list[str]:
-        found = []
-        for child in node:
-            if child.tag == f"{_A}p":
-                found.append(words(child))
-            elif child.tag == f"{_A}tbl":
-                found += [" | ".join(map(cell, row.iter(f"{_A}tc"))).rstrip() for row in child.iter(f"{_A}tr")]
-            elif child.tag == f"{_MC}AlternateContent":  # one content, again for old readers: the first form with text
-                found += next((form for form in map(lines, child) if any(map(str.strip, form))), [])
+    def lines():
+        pending = [root]
+        while pending:
+            node = pending.pop()
+            if node.tag == f"{_A}p":
+                yield words(node)
+            elif node.tag == f"{_A}tbl":
+                for row in node.iter(f"{_A}tr"):
+                    yield " | ".join(map(cell, row.iter(f"{_A}tc"))).rstrip()
             else:
-                found += lines(child)
-        return found
-    return "\n".join(line for line in lines(root) if line.strip())
+                pending.extend(reversed(node))
+    return "\n".join(line for line in lines() if line.strip())
 
 
 def _docx(root) -> str:
