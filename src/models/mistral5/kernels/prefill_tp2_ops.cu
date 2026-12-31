@@ -892,7 +892,7 @@ void idx_prepare_unpack(const uint8_t* packed, const int32_t* pos, int rows, int
                         float* qf, float* qw, void* stream) {
     if (rows <= 0) return;
     if (heads < 0 || heads > 4) basalt::throw_runtime("mistral5 idx_prepare_unpack: heads must be 0..4");
-    const int64_t cs = c.cs ? c.cs : (int64_t) kIdxRowBytes;
+    const int64_t cs = idx_stride(c);
     bk::launch_pdl(idx_prepare_unpack_kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, packed, pos,
                    heads, c.idx, cs, qf, qw);
     check("idx_prepare_unpack");

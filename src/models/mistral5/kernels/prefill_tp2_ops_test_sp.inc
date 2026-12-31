@@ -534,10 +534,11 @@ void test_idx_prepare_pack_unpack() {
     DBuf<int32_t> dpos(0, kR);
     DBuf<uint8_t> dpk(0, (size_t) kR * (size_t) m5::kSpIdxPackBytes);
     dq.up(hq); dkw.up(hkw); dkn.up(hkn); dkb.up(hkb); dpos.up(hpos);
-    for (int64_t cs : {(int64_t) 0, (int64_t) 192}) {
-        const int64_t stride = cs ? cs : (int64_t) m5::kIdxRowBytes;
+    for (auto [cs, idx_cs] : std::vector<std::pair<int64_t, int64_t>>{{0, 0}, {192, 0}, {528, 144}}) {
+        const int64_t stride = idx_cs ? idx_cs : (cs ? cs : (int64_t) m5::kIdxRowBytes);
         DBuf<uint8_t> didx_r(0, (size_t) kCap * (size_t) stride), didx_g(0, (size_t) kCap * (size_t) stride);
-        m5::SdsaCache sc_r{nullptr, didx_r.p, m5::KvFmt::Int8, cs}, sc_g{nullptr, didx_g.p, m5::KvFmt::Int8, cs};
+        m5::SdsaCache sc_r{nullptr, didx_r.p, m5::KvFmt::Int8, cs, idx_cs};
+        m5::SdsaCache sc_g{nullptr, didx_g.p, m5::KvFmt::Int8, cs, idx_cs};
         m5::idx_prepare(dq.p, dkw.p, kLd, dkn.p, dkb.p, eps, dpos.p, kR, kH, hs, sc_r, dqf_r.p, dqw_r.p, st);
         m5::idx_prepare_pack(dq.p, dkw.p, kLd, dkn.p, dkb.p, eps, kR, kH, hs, dpk.p, st);
         m5::idx_prepare_unpack(dpk.p, dpos.p, kR, kH, sc_g, dqf_g.p, dqw_g.p, st);
@@ -549,8 +550,8 @@ void test_idx_prepare_pack_unpack() {
         const size_t dq_d = byte_diffs(qr.data(), qg.data(), qr.size() * 4);
         const size_t dw_d = byte_diffs(wr.data(), wg.data(), wr.size() * 4);
         expect(di == 0 && dq_d == 0 && dw_d == 0,
-               "idx_prepare_pack+unpack bit-exact vs idx_prepare (cs=%lld diffs=%zu/%zu/%zu)",
-               (long long) cs, di, dq_d, dw_d);
+               "idx_prepare_pack+unpack bit-exact vs idx_prepare (cs=%lld idx_cs=%lld diffs=%zu/%zu/%zu)",
+               (long long) cs, (long long) idx_cs, di, dq_d, dw_d);
     }
     CK(cudaStreamDestroy(st));
 }
