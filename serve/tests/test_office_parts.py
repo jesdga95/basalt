@@ -2,6 +2,7 @@
 their parts."""
 from __future__ import annotations
 
+import html
 import io
 import re
 import unittest
@@ -39,14 +40,14 @@ class OfficeParts(unittest.TestCase):
                 usual = self.read(data)
                 self.assertGreater(len(usual), 60)
                 self.assertEqual(self.read(strict(parts(data))), usual)
-        told = "Its cells are in http://purl.oclc.org/ooxml/spreadsheetml/main"         # a text about the format
+        told = 'It starts with &lt;w:document xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main"&gt;'        # a text about the format
         for write in (office, strict):
             text = self.read(write({"word/document.xml": f"<w:document {W}><w:body><w:p><w:r><w:t>{told}</w:t></w:r></w:p></w:body></w:document>"}))
-            self.assertIn(told, text)
+            self.assertIn(told, html.escape(text, quote=False))
 
-    def test_strict_workbooks_write_their_dates_out(self):
-        def read(form: int, moment: str, settings: str = "") -> str:
-            text = self.read(strict({
+    def test_dates_that_are_written_out(self):
+        def read(form: int, moment: str, settings: str = 'dateCompatibility="0"', write=strict) -> str:
+            text = self.read(write({
                 "xl/workbook.xml": f'<workbook {S} {R}><workbookPr {settings}/><sheets><sheet name="S" r:id="rId1"/></sheets></workbook>',
                 "xl/_rels/workbook.xml.rels": f'<Relationships {PR}><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
                 "xl/styles.xml": f'<styleSheet {S}><cellXfs><xf numFmtId="0"/><xf numFmtId="{form}"/></cellXfs></styleSheet>',
@@ -56,7 +57,8 @@ class OfficeParts(unittest.TestCase):
         for form, moment, want in (
                 (14, "2026-12-31", "2026-12-31"), (22, "2026-12-31T14:30:00.00000293366611125", "2026-12-31 14:30"), (22, "2026-12-31T06:00:00Z",
                  "2026-12-31 06:00"), (20, "14:29:59.9999999999968050", "14:30"), (47, "00:01:23.40019200", "00:01:23.4"),
-                (20, "1899-12-30", "00:00"), (46, "PT36H0M0.000S", "36:00"), (46, "PT78H15M30.000S", "78:15:30"),
+                (20, "1899-12-30", "00:00"), (46, "PT36H0M0.000S", "36:00"), (46, "PT78H15M30.000S", "78:15:30"), (46, "PT90M0.000S", "01:30"),
+                (46, "PT5400.000S", "01:30"), (14, "1899-12-31", "1900-01-01"), (14, "1900-02-27", "1900-02-28"), (14, "1900-03-01", "1900-03-01"),
                 # what the cell has where its style shows no date, and what is no date
                 (0, "2026-12-31", "2026-12-31"), (14, "soon", "soon"), (14, "PT9999999999999H0M0S", "PT9999999999999H0M0S")):
             with self.subTest(form=form, moment=moment):
@@ -64,7 +66,10 @@ class OfficeParts(unittest.TestCase):
         for form, moment, want in ((14, "2031-01-01", "2031-01-01"), (22, "2031-01-01T06:00:00.000", "2031-01-01 06:00"), (20, "14:30:00", "14:30"),
                                    (20, "1904-01-01", "00:00"), (46, "PT35124H0M0.000S", "36:00")):
             with self.subTest("from 1904", form=form, moment=moment):
-                self.assertEqual(read(form, moment, 'date1904="1"'), want)
+                self.assertEqual(read(form, moment, 'date1904="1" dateCompatibility="0"'), want)
+        for moment in ("1900-01-01", "1900-02-28", "1900-03-01", "2026-12-31"):     # a usual workbook of a program that writes dates out
+            with self.subTest("usual", moment=moment):
+                self.assertEqual(read(14, moment, "", office), moment)
 
     def test_parts_with_other_names(self):
         def other(data: bytes, **renamed) -> dict:
@@ -79,18 +84,33 @@ class OfficeParts(unittest.TestCase):
                 ("a target from the root", DOCX, names("/word/document2.xml") | word),
                 ("a strict file", DOCX, names("word/document2.xml", "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument") | word),
                 ("PowerPoint", PPTX, names("ppt/presentation2.xml") | slides),
+                ("beside an old one", DOCX, names("word/document2.xml") | word | {"word/document.xml": f"<w:document {W}/>"}),
                 ("Excel", XLSX, names("xl/workbook3.xml") | other(XLSX, workbook="workbook3")),
                 ("a capital letter", XLSX, names("xl/workbook.xml") | other(XLSX, sharedStrings="SharedStrings")),
                 ("other capital letters", XLSX, names("XL/Workbook.xml") | other(XLSX, sheet1="Sheet1", workbook="WorkBook"))):
             with self.subTest(kind):
                 self.assertEqual(self.read(office(files)), self.read(usual))
 
+    def test_a_workbook_names_its_words_and_styles(self):
+        kind = DOCUMENT.rpartition("/")[0]
+        text = self.read(office({
+            "xl/workbook.xml": f'<workbook {S} {R}><sheets><sheet name="S" r:id="rId1"/></sheets></workbook>',
+            "xl/_rels/workbook.xml.rels": f'<Relationships {PR}><Relationship Id="rId1" Type="{kind}/worksheet" Target="worksheets/sheet1.xml"/>'
+            f'<Relationship Id="rId2" Type="{kind}/sharedStrings" Target="/xl/Words.xml"/><Relationship Id="rId3" Type="{kind}/styles" '
+            'Target="styles2.xml"/></Relationships>',
+            "xl/words.xml": f"<sst {S}><si><t>Kim</t></si></sst>", "xl/sharedStrings.xml": f"<sst {S}><si><t>of an older copy</t></si></sst>",
+            "xl/styles2.xml": f'<styleSheet {S}><cellXfs><xf numFmtId="0"/><xf numFmtId="14"/></cellXfs></styleSheet>',
+            "xl/styles.xml": f"<styleSheet {S}/>",
+            "xl/worksheets/sheet1.xml": f'<worksheet {S}><sheetData><row><c t="s"><v>0</v></c><c s="1"><v>46387</v></c></row>'
+            '</sheetData></worksheet>'}))
+        self.assertIn("\nKim | 2026-12-31\n", text)
+
     def test_the_usual_name_is_read_where_the_file_names_no_other(self):
         for kind, start in (("damaged", {"_rels/.rels": "<Relationships"}), ("a part that is not there", names("word/document9.xml")),
                             ("no target", names("")), ("other parts only", names("docProps/app.xml", "extended-properties")),
-                            ("a list as large as a bomb", {"_rels/.rels": names("docProps/app.xml")["_rels/.rels"] + " " * (2 << 20)})):
+                            ("a list as large as a bomb", {"_rels/.rels": names("word/document2.xml")["_rels/.rels"] + " " * (2 << 20)})):
             with self.subTest(kind):
-                self.assertEqual(self.read(office(start | parts(DOCX))), self.read(DOCX))
+                self.assertEqual(self.read(office({"word/document2.xml": f"<w:document {W}/>"} | start | parts(DOCX))), self.read(DOCX))
         with self.assertRaisesRegex(ValueError, "is not a Excel"):                                   # a binary workbook
             self.read(office(names("xl/workbook.bin") | {"xl/workbook.bin": "x"}),
                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")

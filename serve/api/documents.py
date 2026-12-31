@@ -564,7 +564,8 @@ _R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _PR = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 _MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 _M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
-# A file saved as Strict Open XML declares all of these but _PR and _MC by another address.
+# A file saved as Strict Open XML declares all of these but _PR and _MC by another address: a tag with one, and the declaration in it.
+_STRICT_TAG = re.compile(rb"<[^<>]*http://purl\.oclc\.org/ooxml/[^<>]*>")
 _STRICT = re.compile(rb"""(xmlns(?::[\w.-]+)?\s*=\s*["'])http://purl\.oclc\.org/ooxml/(\w+)/""")
 
 
@@ -620,9 +621,11 @@ def _read_office(data: bytes, name: str, kind: str, main: str) -> tuple[str, str
                                     for k, (_, path) in enumerate(slides, 1))
                 return body, f'slides="{len(slides)}"'
             sheets = _targets(part, main, rels, "xl/", f"{_PR}Relationship", "sheets")
-            shared = [_text_of_node(si, f"{_S}t") for si in part("xl/sharedStrings.xml").iter(f"{_S}si")] \
-                if "xl/sharedstrings.xml" in names else []
-            dates = _dates(part(main), part("xl/styles.xml") if "xl/styles.xml" in names else None)
+            listed = {link.get("Type", "").rpartition("/")[2]: _resolve_ooxml_target("xl/", link.get("Target", "")).lower()
+                      for link in part(rels).iter(f"{_PR}Relationship")}
+            strings, styles = (listed[k] if listed.get(k) in names else f"xl/{k.lower()}.xml" for k in ("sharedStrings", "styles"))
+            shared = [_text_of_node(si, f"{_S}t") for si in part(strings).iter(f"{_S}si")] if strings in names else []
+            dates = _dates(part(main), part(styles) if styles in names else None)
             room, texts = [MAX_OFFICE_BYTES], []   # characters of cell text still allowed, over all sheets
             for title, path in sheets:
                 texts.append(f"[sheet {title}]\n" + _sheet(part(path), shared, dates, room))
@@ -653,7 +656,9 @@ def _xml(z: zipfile.ZipFile, path: str, state: list[int] | None = None):
         raise ValueError(f"an Office file is larger than {MAX_OFFICE_BYTES >> 20} MiB unpacked")
     if state is not None:
         state[0] += len(raw)
-    return ElementTree.fromstring(_STRICT.sub(rb"\1http://schemas.openxmlformats.org/\2/2006/", raw))
+    if b"http://purl.oclc.org/ooxml/" in raw:
+        raw = _STRICT_TAG.sub(lambda tag: _STRICT.sub(rb"\1http://schemas.openxmlformats.org/\2/2006/", tag[0]), raw)
+    return ElementTree.fromstring(raw)
 
 
 def _resolve_ooxml_target(base: str, target: str) -> str:
@@ -818,15 +823,17 @@ def _shows(code: str) -> list[tuple]:
     return found if any(shows for *_, shows in found) else []
 
 
-def _days(moment: str, start: datetime) -> float:
-    """The number a sheet that counts its days from `start` has for a moment as Strict Open XML writes it: 2026-12-31T14:30:00, its date
-    or its time alone, or PT36H0M0S for a time past 24 hours."""
-    length = re.fullmatch(r"PT(\d+)H(\d+)M([\d.]+)S", moment)
+def _days(moment: str, start: datetime, leap_1900: bool) -> float:
+    """The number a sheet that counts its days from `start` has for a moment its cell writes out: 2026-12-31T14:30:00, its date or its
+    time alone, or PT36H0M0S for a time past 24 hours. `leap_1900`: the sheet has a 29 February 1900, so the days before count one less."""
+    length = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?", moment)
     if length:
-        hours, minutes, seconds = map(float, length.groups())
+        hours, minutes, seconds = (float(n or 0) for n in length.groups())
         at = datetime(1899, 12, 30) + timedelta(hours=hours, minutes=minutes, seconds=seconds)      # from this day in every sheet
     else:
         at = datetime.fromisoformat(moment if "-" in moment else f"{start.date()}T{moment}").replace(tzinfo=None)
+        if leap_1900 and "-" in moment and at < datetime(1900, 3, 1):
+            at -= timedelta(1)
     return (at - start) / timedelta(days=1)
 
 
@@ -840,14 +847,18 @@ def _dates(workbook, styles):
         cells = styles.find(f"{_S}cellXfs")
         shown = {str(k): formats.get(xf.get("numFmtId")) for k, xf in enumerate(cells if cells is not None else ())}
     settings = workbook.find(f"{_S}workbookPr")
-    from_1904 = settings is not None and settings.get("date1904") in ("1", "true")
+    settings = settings.attrib if settings is not None else {}
+    from_1904, start = settings.get("date1904") in ("1", "true"), datetime(1899, 12, 30)
+    if from_1904:
+        start = datetime(1904, 1, 1)
+    leap_1900 = settings.get("dateCompatibility") not in ("0", "false")
 
     def write(style: str, number: str, written: bool = False) -> str:
         sections = shown.get(style)
         if not sections:
             return number
         try:
-            value = _days(number, datetime(1904, 1, 1) if from_1904 else datetime(1899, 12, 30)) if written else float(number)
+            value = _days(number, start, leap_1900) if written else float(number)
             shows = next((shows for test, limit, shows in sections if test(value, limit)), "")
             if not shows:
                 return number
