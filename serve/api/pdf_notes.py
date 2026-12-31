@@ -16,7 +16,7 @@ from serve.api.documents import MAX_PAGE_FIELDS, _clean, _entry, _pdf_text, _rea
 MAX_NOTE_CHARS = 1 << 20        # characters read from the notes of one page
 MAX_MARKED = 1 << 12            # numbers read of the places a highlight marks
 MAX_PLACE = 1e6                 # points: a note further out stands on no page
-MAX_PLACED = 1 << 16            # characters of a page's text: the notes of a longer one follow it
+MAX_PLACED = 1 << 16            # bytes of a page's text: the notes of a longer one follow it
 MAX_COMPARED = 1 << 21          # notes times words compared on one page
 LINE = 16.0                     # points: the height taken for the first line of a note's box, unless its letters are larger
 GAP = 200                       # thousandths of the font size: a wider gap within a line parts its words
@@ -105,7 +105,7 @@ class _Drawn:
         size = abs(m[0] * m[3] - m[1] * m[2])
         if _entry(thing, "/Subtype") == "/Image" and size > self.size:
             self.picture, self.size = m, size
-        self.at.append(_times([float(v) for v in own], m) if isinstance(own, list) and len(own) == 6 else m)
+        self.at.append(_times([float(v.get_object()) for v in own], m) if isinstance(own, list) and len(own) == 6 else m)
         self.resources.append(_entry(thing, "/Resources") or self.resources[-1])
 
     def after(self, operator, args, cm, tm) -> None:
@@ -154,7 +154,10 @@ def _apart(page, content) -> dict[int, float]:
     from pypdf.generic._font import Font
     resources, known, reach, ops, saved = _entry(_entry(page, "/Resources", True) or {}, "/Font") or {}, {}, {}, [], []
     room, state = MAX_PLACED, {b"Tf": None, b"Tc": 0.0, b"Tw": 0.0, b"Tz": 100.0}
+    x = 0.0                                                 # from the line's start: a text goes on where the last one ended
     for args, operator in content.operations:
+        if operator in (b"BT", b"Td", b"TD", b"Tm", b"T*", b"'", b'"'):
+            x = 0.0
         if operator == b"q":
             saved.append(dict(state))
         elif operator == b"Q" and saved:
@@ -169,7 +172,7 @@ def _apart(page, content) -> dict[int, float]:
             name, size, stretch = state[b"Tf"][0], float(state[b"Tf"][1]), state[b"Tz"] / 100
             if name not in known:
                 known[name] = Font.from_font_resource(_entry(resources, name))
-            codes, chars, starts, x, moved = [], "", [], 0.0, 0.0
+            codes, chars, starts, moved = [], "", [], 0.0
             for part in args[0] if operator == b"TJ" else args[-1:]:
                 if isinstance(part, (int, float)):
                     if part < -GAP:

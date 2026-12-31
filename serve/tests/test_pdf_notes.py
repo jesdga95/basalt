@@ -41,6 +41,13 @@ class InTheText(unittest.TestCase):
         pdf.note(145, 711, "Marta").note(118, 691, "Elm Road 4")
         self.assertEqual(pdf.body(), "Given name: [typed: Marta] Surname:\nStreet: [typed: Elm Road 4]                Town:")
 
+    def test_a_line_shown_by_several_operators(self):
+        # a paragraph in two fonts: each text goes on where the last one ended
+        line = "/F1 10 Tf (Name:) Tj /F1 11 Tf ( __________ ) Tj /F1 10 Tf (Born on:) Tj ( ) Tj [(_____) (_____)] TJ"
+        pdf = Noted(f"BT 72 700 Td {line} 0 -20 Td {line} ET").note(110, 711, "Marta", wide=50).note(212, 711, "3 May", wide=40)
+        self.assertEqual(pdf.note(212, 691, "4 May", wide=40).body(), "Name: [typed: Marta] __________ Born on: [typed: 3 May] __________\n"
+                         "Name: __________ Born on: [typed: 4 May] __________")
+
     def test_a_text_on_a_blank_stands_before_its_dots(self):
         # Word prints such a line with one operator; the third blank stays blank
         line = "Name: ____________________ Born on: ____________________ in: ____________________"
