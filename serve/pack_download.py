@@ -533,10 +533,20 @@ class Manager:
                     response_total = 0
                     self._update(model_id, done=base, validator=None)
                     continue
+                if not range_total and not part_total:
+                    # neither the listing nor the range names the total: this range could stop before the end of
+                    # the file and still look whole, so drop it and ask for the whole part on the next pass
+                    response.close()
+                    _discard(part)
+                    offset = 0
+                    validator = None
+                    response_total = 0
+                    self._update(model_id, done=base, validator=None)
+                    continue
                 if range_total:
                     response_total = range_total
                 elif response.headers.get("Content-Length"):
-                    # a 206 without a total (bytes a-b/*): its Content-Length is the part's remaining bytes
+                    # the listing names the total, so a 206's Content-Length is its remaining bytes
                     response_total = offset + int(response.headers.get("Content-Length") or 0)
                 if response_total and isinstance(size, int) and response_total != part_total:
                     response.close()
