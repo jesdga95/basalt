@@ -12,9 +12,15 @@ order on your system, reverse the list and reload. The feature applies to one ac
 at widths of one to four rows. Larger windows and segmented batches keep their ordinary products.
 
 Direct access in either direction, adapters, reproducible execution or insufficient space
-leave projection sharing off. The peer must support cooperative launch and have compute
-capability 12.0. In particular a direct peer can already be
-polling on the second card while the cooperative projection needs a resident grid.
+leave projection sharing off. The helper needs cooperative launch and a kernel image included in
+the build. A direct peer can already be polling on the second card while the cooperative
+projection needs a resident grid.
+
+The primary must run the full Nano model in this build. For an older helper use the
+[existing peer build options](../configuration/gpus.md#an-older-peer-card). `PEER_ADA`
+adds sm_89 to the helper products and `PEER_AMPERE` adds sm_86 and sm_80. The cluster
+kernel that publishes the residual runs only on the primary. Enabling these options does
+not extend the set of supported primary cards.
 
 The engine limits the copied rows by both the configured peer reserve and the free space it sees
 after expert placement. The default 600 MiB reserve leaves sharing off. At least 945 MiB makes
@@ -36,7 +42,27 @@ local. This is a startup check on one input, not a guarantee about a whole conve
 The log prints one `peer plan` line for each width tested. The `plain` and `routed` values
 are counts of the 18,432 DeltaProduct output rows computed by the peer. Zero keeps that product
 on the primary. The `dense` field is one when the peer takes a subtree of the dense MLP. `cap` is the maximum suffix that fits.
-The choices stay fixed through graph capture and inference. Reloading repeats calibration.
+The loader also checks a lighter routed cut if one is available. Reloading repeats calibration.
+
+## Adjusting during generation
+
+For each width the engine times full replays with the experts running. The profiles are
+the startup plan, a smaller routed share and local projections. A local projection still
+allows experts on the peer. Each profile has its own graph key. An already captured graph
+never changes the dimensions of its work.
+
+After warmup, sample seven replays per eligible profile, reversing the order every round.
+A switch needs at least five wins and a median time improvement over 2% (5% for all local).
+Normally only two profiles are timed. Include the third on the next sweep when the lighter
+cut wins by over 5% or the local plan is already in use. The normal interval is 240 eligible
+windows per width, shortened to 48 under pressure. No direct or capture call is timed.
+If an event is still pending, the engine keeps running without waiting for it. If capture
+runs out of memory the controller stops exploring that width.
+
+The `peer window` log shows median milliseconds for each profile and the new allocation.
+An unmeasured third profile initially reads zero. On later two-profile sweeps its entry
+retains the last measured value. The selected share applies to subsequent full verification
+windows. It does not change model weights, context size, expert count or the sampler.
 
 These probes measure parts of the forward pass. Check full throughput with
 `basalt-bench` on your own link. Compare the same pack, cache format,

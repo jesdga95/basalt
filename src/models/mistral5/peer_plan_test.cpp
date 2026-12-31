@@ -61,6 +61,24 @@ int main() {
         }
         test(completed && b.winner == target, "adapt to a change in helper load");
     }
+    Balance stable;
+    stable.choices[0] = b.choices[0];
+    stable.add(b.choices[0]);
+    stable.add(b.choices[1]);
+    stable.add({});
+    test(stable.used == 3, "deduplicate choices");
+    int measured = 0;
+    for (int n = 0; n < 100; ++n) {
+        const int arm = stable.select();
+        if (!stable.measuring()) continue;
+        test(arm != 2, "no full local capture without pressure");
+        test(!stable.observe(arm, std::numeric_limits<float>::quiet_NaN()), "ignore invalid replay");
+        // A better median without five paired wins must not trigger a move.
+        const float alternate = measured / 2 < 4 ? 5.f : 9.f;
+        ++measured;
+        if (stable.observe(arm, arm ? alternate : 7.f)) break;
+    }
+    test(measured == 14 && stable.winner == 0, "avoid flapping");
     b.disabled = true;
     test(b.select() == 0 && !b.measuring(), "capture pressure keeps the base plan");
     for (int arm = 0; arm < 3; ++arm) {
