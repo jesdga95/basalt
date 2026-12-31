@@ -637,6 +637,13 @@ class OfficeFiles(unittest.TestCase):
                                                  tc(merge=' vMerge="1"') + tc(p("H1")) + tc(p("H2"))), "Region | 2026 |\n | H1 | H2"),
                 ("lines in a cell", table(tc(p("Kim"), p("Lead")) + tc(p("8 GB", "<a:br/>", "of RAM"))), "Kim Lead | 8 GB of RAM"),
                 ("in a group", f"<p:grpSp>{shape(p('a'))}<p:grpSp>{small}</p:grpSp></p:grpSp>", "a\nk | v\nworkers | 6"),
+                ("deep groups", "<p:grpSp>" * 1200 + shape(p("deep")) + "</p:grpSp>" * 1200, "deep"),
+                ("table separators alone are not text", "<mc:AlternateContent><mc:Choice>" + table(tc('<a:p><m:t xmlns:m="m">x=42</m:t></a:p>') + tc())
+                 + "</mc:Choice><mc:Fallback>" + table(tc(p("x=42")) + tc()) + "</mc:Fallback></mc:AlternateContent>", "x=42 |"),
+                ("a literal bar is text", "<mc:AlternateContent><mc:Choice>" + table(tc(p("|")) + tc())
+                 + "</mc:Choice><mc:Fallback>" + shape(p("fallback")) + "</mc:Fallback></mc:AlternateContent>", "| |"),
+                ("an alternative inside a cell", table(tc(p("<mc:AlternateContent><mc:Choice><a:r><a:t>a</a:t></a:r></mc:Choice>"
+                 "<mc:Fallback><a:r><a:t>a</a:t></a:r></mc:Fallback></mc:AlternateContent>")) + tc(p("b"))), "a | b"),
                 ("again for old readers", f"<mc:AlternateContent><mc:Choice>{small}</mc:Choice><mc:Fallback>{small}</mc:Fallback></mc:AlternateContent>",
                  "k | v\nworkers | 6"),
                 ("text in the copy for old readers alone", shape(p("Sum")) + "<mc:AlternateContent><mc:Choice>" + shape('<a:p><m:t xmlns:m="m">x=42</m:t></a:p>')
