@@ -81,7 +81,12 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   it measured (the link, the pool, the card) and the experts its earlier reads chose put it below the time to copy every
   off-card expert in. A pass's copies have their own measured time, as they run back to back, and what the last pass borrowed from the
   card's copies counts among them. A slow link makes that true for most reads, a fast one for short reads only. Until a read was routed
-  the engine has only a pass's time to go by, which holds the copies too: reads that are all of one length can stay passes.
+  the engine has only a pass's time to go by, which holds the copies too. Before any pass, and after a pass that took little
+  more than its copies (under 1.25 times one timed layer's copies over all layers), that says nothing of the card's own work:
+  a read under 4,096 rows then counts half the split for it, so a session's first short reads are routed. A pass the card's
+  work outlasted still bounds it, and longer first reads are judged by the pass's time as before. After short routed reads,
+  the first reads of about 4,000 rows can be routed two or three times before
+  the engine returns to the pass, which is quicker there.
   A length the estimate refuses is tried again now and then. The choices, the rows and the pool's results need about 160 MiB of
   RAM, which the start takes once from what the experts leave above the reserve, and `--gpu-plan` counts there. No expert gives up
   its place for it: with less left the log says so and every read copies the off-card experts in. So does every read of a start

@@ -164,4 +164,20 @@ inline double pass_layer_ms(int off, int staged, double pass_ms, double routed_m
 /// can hide behind but not shorten. On a link fast enough that the card's own work outlasts the copies this is never true.
 inline bool routed_pays(double split, double card, double copies) { return split + (card < 0 ? split : card) < copies; }
 
+/// A read under this many rows is short: before a session's first routed read its card's work may be taken as half the split.
+inline constexpr int kFirstShortRows = 4096;
+/// A pass whose whole time is under this many times its copies was mostly copies: it says little of the card's work.
+inline constexpr double kPassNearCopies = 1.25;
+
+/// The card's work to count for a read of `rows` rows before the first routed read, when a pass is all there is to go by:
+/// `card` as routed_pays takes it (negative: no pass yet) and `pass_over_copies`, the whole time of the pass that bound came
+/// from over that pass's own copies (0: its copies were not timed, then the bound stands).
+/// A short pass is mostly its copies, so its time over-bounds the card's work of a short read and every first short read
+/// would stay a pass: there half the split is counted, unless that pass shows the card's work outlasting its copies.
+/// A longer read keeps what routed_pays does: its card's work grows with the rows and a pass's copies do not.
+inline double first_read_card(double card, double split, int rows, double pass_over_copies) {
+    if (rows >= kFirstShortRows || (card >= 0 && card <= 0.5 * split)) return card;
+    return card < 0 || (pass_over_copies > 0 && pass_over_copies < kPassNearCopies) ? 0.5 * split : card;
+}
+
 }  // namespace basalt::models::mistral5

@@ -359,6 +359,7 @@ private:
     std::vector<int32_t> cnt_, chosen_, job_of_, order_;
     std::vector<char> quant_;
     std::vector<basalt::kernels::cpu::ExpertJobMulti> jobs_;
+    LinkTimes probe_ms_;                            // the link's time an expert as probed at the start, never re-timed: what copy_ms_ fades back to
     LinkTimes copy_ms_;                             // measured: the link's time an expert (-1: the probe failed), at the start and by each routed layer,
     cudaEvent_t link_ev_[2] = {nullptr, nullptr};   // around that layer's copies,
     int link_timed_ = 0;                            // so many of them,
@@ -367,6 +368,7 @@ private:
     double job_ms_ = 0, units_ = 0;                 // the pool's a full job (0 before its first batch; units_: those of its turn),
     double card_ms_ = 0, card_rows_ = 0;            // and the card's a layer until its choices are back, over as many rows
     double pass_ms_ = 0;                            // the least a row and layer took in a pass: the card's part is not longer
+    double pass_over_copies_ = 0;                   // the pass behind pass_ms_: its whole time over its own copies (0: not timed)
     cudaEvent_t pass_ev_[2] = {nullptr, nullptr};   // around a pass's layers,
     bool pass_timed_ = false;                       // whether the first is recorded,
     int pass_rows_ = 0, timed_rows_ = 0;            // its rows so far, and all of them once the second is

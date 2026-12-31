@@ -71,6 +71,7 @@ void PromptPath::routed_measure() {
         cudaEventCreate(&pass_link_ev_[0]) == cudaSuccess && cudaEventCreate(&pass_link_ev_[1]) == cudaSuccess) {
         copy_ms_.probed((double) m_.pack().experts[0].blob_bytes / (gbps * 1e6), all_locked_ ? 0 : held_copy_ms());
         pass_copy_ms_ = copy_ms_.locked;
+        probe_ms_ = copy_ms_;
         choices_.open(g.n_moe, g.n_expert, g.n_used);
     } else {
         cudaGetLastError();
@@ -162,21 +163,27 @@ bool PromptPath::routed_pays(int rows) {
     if (rows < 1 || rows > kMaxChunk || !acts_ || !routed_fits()) return false;   // acts_: the room is open
     const Geometry& g = m_.geo();
     const core::ExpertTier* tier = m_.tier();
-    if (timed_rows_ > 0) {
-        float ms = 0;
-        if (cudaEventQuery(pass_ev_[1]) != cudaSuccess || cudaEventElapsedTime(&ms, pass_ev_[0], pass_ev_[1]) != cudaSuccess) {
-            cudaGetLastError();
-        } else if (ms > 0) {
-            const double each = (double) ms / timed_rows_ / g.n_moe;
-            pass_ms_ = pass_ms_ > 0 ? std::min(pass_ms_, each) : each;
-        }
-        timed_rows_ = 0;
+    // The last pass's whole time, and the time of one layer's copies of that same pass.
+    float span = 0, layer_copies = 0;
+    if (timed_rows_ > 0 &&
+        (cudaEventQuery(pass_ev_[1]) != cudaSuccess || cudaEventElapsedTime(&span, pass_ev_[0], pass_ev_[1]) != cudaSuccess)) {
+        span = 0;
+        cudaGetLastError();
     }
+    if (pass_link_timed_ > 0 && (cudaEventQuery(pass_link_ev_[1]) != cudaSuccess ||
+                                 cudaEventElapsedTime(&layer_copies, pass_link_ev_[0], pass_link_ev_[1]) != cudaSuccess)) {
+        layer_copies = 0;
+        cudaGetLastError();
+    }
+    if (timed_rows_ > 0 && span > 0) {
+        const double each = (double) span / timed_rows_ / g.n_moe;
+        if (pass_ms_ <= 0 || each < pass_ms_)   // the bound and what it was made of come from one pass; 0: its copies were not timed
+            pass_ms_ = each, pass_over_copies_ = layer_copies > 0 ? span / ((double) layer_copies * g.n_moe) : 0;
+    }
+    timed_rows_ = 0;
     if (pass_link_timed_ > 0) {
-        float ms = 0;
-        if (cudaEventQuery(pass_link_ev_[1]) != cudaSuccess || cudaEventElapsedTime(&ms, pass_link_ev_[0], pass_link_ev_[1]) != cudaSuccess)
-            cudaGetLastError();
-        else if (ms > 0)
+        const float ms = layer_copies;
+        if (ms > 0)
             pass_copy_ms_ = routed_retimed(pass_copy_ms_, ms, pass_link_timed_), pass_staged_ = pass_link_timed_;
         pass_link_timed_ = 0;
     }
@@ -202,10 +209,16 @@ bool PromptPath::routed_pays(int rows) {
     double card = card_rows_ > 0 ? card_ms_ / card_rows_ : pass_ms_ > 0 ? pass_ms_ : -1;
     if (pass_ms_ > 0 && rows > card_rows_) card = std::min(card, pass_ms_);
     if (card > 0) card *= (double) rows * g.n_moe;
+    if (card_rows_ <= 0) card = first_read_card(card, split, rows, pass_over_copies_);
     judged_ = mistral5::routed_pays(split, card, copies);
-    // Only routed reads measure the pool and the card's part. One that another load held up would keep every later read out, so what
-    // they measured fades a little with each read they refuse, and one is tried again.
-    if (!judged_ && card_rows_ > 0) job_ms_ *= 0.99, card_ms_ *= 0.99;
+    // Only routed reads measure the pool, the card's part and the link beside the pool. One that another load held up would keep
+    // every later read out, so what they measured fades a little with each read they refuse (the link's time down to the probed
+    // one), and one is tried again.
+    if (!judged_ && card_rows_ > 0) {
+        job_ms_ *= 0.99, card_ms_ *= 0.99;
+        copy_ms_.locked = std::max(std::min(probe_ms_.locked, copy_ms_.locked), 0.99 * copy_ms_.locked);
+        copy_ms_.held = std::max(std::min(probe_ms_.held, copy_ms_.held), 0.99 * copy_ms_.held);
+    }
     return judged_;
 }
 

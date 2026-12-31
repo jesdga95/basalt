@@ -89,6 +89,15 @@ int main() {
     check(pays(256, 0.068, 292, 0.002), "fast link: a short read still pays");
     check(!pays(512, 0.068, 292, -1) && pays(512, 0.068, 292, 292 * 0.068 / 4096), "fast link: the time of a longer pass is enough to try one");
     check(!routed_pays(0, 5, 5), "the card's own work outlasts the copies: never");
+    // before the first routed read: a short read counts half the split where a pass says no more
+    check(first_read_card(-1, 4, 1024, 0) == 2 && first_read_card(-1, 4, kFirstShortRows, 0) == -1,
+          "no pass yet: half the split for a short read, the whole of it for a longer one");
+    check(first_read_card(9, 4, 1024, 1.1) == 2 && first_read_card(9, 4, 1024, 1.3) == 9 && first_read_card(9, 4, 1024, 0) == 9,
+          "a pass that was mostly its copies does not bound a short read, one the card's work outlasted does");
+    check(first_read_card(1.5, 4, 1024, 1.1) == 1.5 && first_read_card(9, 4, 8192, 1.1) == 9,
+          "a bound under half the split is kept, and so is any bound of a longer read");
+    check(routed_pays(4, first_read_card(-1, 4, 1024, 0), 10) && !routed_pays(4, first_read_card(-1, 4, 8192, 0), 8),
+          "so a first short read is routed where split and half of it are under the copies");
 
     // a pass's copies have their own time: 10,034 rows on a fast link, 121 copies of 0.096 ms and 1.3 us a row, 26 ms a layer, against a
     // pass of 21 ms

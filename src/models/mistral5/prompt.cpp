@@ -945,6 +945,7 @@ void PromptPath::start(cudaStream_t st) {
     cudaEventRecord(done_[0], st);   // the previous pass has finished reading both buffers
     cudaEventRecord(done_[1], st);
     timed_rows_ = 0;
+    pass_link_timed_ = 0;
     pass_timed_ = pass_ev_[1] && cudaEventRecord(pass_ev_[0], st) == cudaSuccess;
 }
 
