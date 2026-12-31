@@ -1,6 +1,7 @@
 // src/kernels/cuda/moe_tile.cu - a decode window's routed experts on tensor cores (moe_ffn.hpp): expert_tile.cuh's
-// products over moe_plan's groups, FP32 accumulation. NVFP4 runs on the pipelined kernels of kernels/cuda/expert_tma.cuh
-// with f16 activation rows at xh_pos; MXFP8 on expert_tile.cuh's own kernels with bf16 rows at xh_pos. An entry's bits
+// products over moe_plan's groups, FP32 accumulation. NVFP4 (and discrete-GPU MXFP8 at ff 512, plus MXFP8 gate/up at
+// ff 256) run on the pipelined kernels of kernels/cuda/expert_tma.cuh with f16/bf16 activation rows at xh_pos; compact
+// GPUs, MXFP8 ff 256 down (264-byte rows), and peer-tier layout calls use expert_tile.cuh's kernels. An entry's bits
 // do not depend on the tile shape or the pairs beside it (expert_tile.cuh), so the shapes below serve every window.
 #include "basalt/kernels/moe_ffn.hpp"
 
@@ -38,7 +39,8 @@ void check_err(cudaError_t e, const char* what) {
 
 void check(const char* what) { check_err(cudaGetLastError(), what); }
 
-// a thread a pair of one 16-value group: values j and j + 8 as one f16 word at the group's word j
+// a thread a pair of one 16-value group: values j and j + 8 as one f16 (NVFP4) or bf16 (MXFP8) word at word j
+template<bool BF>
 __global__ void rows_kernel(const float* __restrict__ x, int words, uint32_t* __restrict__ xh, bool pdl) {
     if (pdl) {
         pdl_wait();
@@ -47,19 +49,13 @@ __global__ void rows_kernel(const float* __restrict__ x, int words, uint32_t* __
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= words) return;
     const size_t col = xt::xh_pair_first(i);
-    const __half2 h = __floats2half2_rn(x[col], x[col + 8]);
-    xh[i] = *reinterpret_cast<const uint32_t*>(&h);
-}
-
-// the same pairs as one bf16 word (the MXFP8 products' activations)
-__global__ void rows_bf16_kernel(const float* __restrict__ x, int words, uint32_t* __restrict__ xh) {
-    pdl_wait();
-    pdl_launch_dependents();
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= words) return;
-    const size_t col = xt::xh_pair_first(i);
-    const __nv_bfloat162 h = __floats2bfloat162_rn(x[col], x[col + 8]);
-    xh[i] = *reinterpret_cast<const uint32_t*>(&h);
+    if constexpr (BF) {
+        const __nv_bfloat162 h = __floats2bfloat162_rn(x[col], x[col + 8]);
+        xh[i] = *reinterpret_cast<const uint32_t*>(&h);
+    } else {
+        const __half2 h = __floats2half2_rn(x[col], x[col + 8]);
+        xh[i] = *reinterpret_cast<const uint32_t*>(&h);
+    }
 }
 
 // Gate/up: up to kSmallGateUp pairs on discrete GPUs stages FP32 rows directly (32 gate + 32 up rows by 8 entries over
@@ -117,6 +113,20 @@ template<int K> using MxSmall = xt::Cfg<xt::kMxfp8, K, 8, 128, 3>;
 template<int K> using MxMid = xt::Cfg<xt::kMxfp8, K, 16, 128, 2>;
 template<int K> using MxWide = xt::Cfg<xt::kMxfp8, K, 32, 64, 2>;
 
+// MXFP8 pipelined producer/consumer TMA schedules for discrete GPUs (bitwise identical to expert_tile.cuh):
+// gate/up streams KS=512 (528 B/row, 16-byte aligned) via evict-first cp.async16 (small windows stage FP32 directly,
+// skipping bf16 row packing); down at ff == 512 streams full K=512 (528 B/row) via bulk CTA copies with evict-first
+// over 2 stages. Tensor-parallel ff == 256 has 264-byte down rows (not 16-byte aligned) and keeps expert_tile.cuh.
+constexpr int kMxTmaGuSmall = 24, kMxTmaDownSmall = 32, kMxTmaMid = 128, kMxTmaWide = 512;
+using MxTmaGuSmall = xt::TmaCfg<kHidden, 2, 8, 2, true, 512, 2, false, xt::kMxfp8>;
+using MxTmaGu64 = xt::TmaCfg<kHidden, 4, 8, 2, false, 512, 4, false, xt::kMxfp8>;
+using MxTmaGuMid = xt::TmaCfg<kHidden, 4, 16, 2, false, 512, 4, false, xt::kMxfp8>;
+using MxTmaGuWide = xt::TmaCfg<kHidden, 2, 32, 2, false, 512, 2, false, xt::kMxfp8>;
+using MxTmaDown32 = xt::TmaCfg<kFf, 2, 8, 2, false, kFf, 1, false, xt::kMxfp8>;
+using MxTmaDown64 = xt::TmaCfg<kFf, 4, 8, 2, false, kFf, 1, false, xt::kMxfp8>;
+using MxTmaDown32T16 = xt::TmaCfg<kFf, 2, 16, 2, false, kFf, 1, false, xt::kMxfp8>;
+using MxTmaDown64T16 = xt::TmaCfg<kFf, 4, 16, 2, false, kFf, 1, false, xt::kMxfp8>;
+
 // down_kernel's finish, never run here (fin is false): the pairs' rows are the call's output
 struct NoFinish {
     int* tickets = nullptr;
@@ -168,11 +178,12 @@ void launch_tile(dim3 grid, dim3 block, size_t smem, cudaStream_t s, Args... arg
     launch_tile_sized<Kernel>(grid, block, smem, s, args...);
 }
 
-void launch_rows_f16(const float* x, int rows, int hidden, uint16_t* xh, cudaStream_t s) {
+template<bool BF>
+void launch_rows(const float* x, int rows, int hidden, uint16_t* xh, cudaStream_t s) {
     const int words = rows * hidden / 2;
     if (words <= 0) return;
-    launch_tile<rows_kernel>(dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words,
-                             reinterpret_cast<uint32_t*>(xh));
+    launch_tile<rows_kernel<BF>>(dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words,
+                                 reinterpret_cast<uint32_t*>(xh));
 }
 
 bool compact_sm() { return cuda_launch::is_compact_integrated(-1, kCompactSmMax); }
@@ -238,7 +249,7 @@ void gate_up_nvfp4(const Experts& e, const TilePlan& p, const float* x, int rows
                    cudaStream_t s) {
     constexpr bool bulk = H == kHidden;   // the full-K bulk shapes are 2048 only
     if (compact_sm()) {
-        if (!p.packed_xh) launch_rows_f16(x, rows, H, xh, s);
+        if (!p.packed_xh) launch_rows<false>(x, rows, H, xh, s);
         if constexpr (bulk) {
             if (p.pairs < kCompactGateUp) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
             else gate_up_one<GateUpWideCompact>(e, p, xh, h, s);
@@ -250,7 +261,7 @@ void gate_up_nvfp4(const Experts& e, const TilePlan& p, const float* x, int rows
     } else if (p.pairs <= (bulk ? kSmallGateUp : kBulkGateUp)) {
         gate_up_one<GateUpSmall<H>>(e, p, x, h, s);   // 3072: the FP32-row shape takes the bulk band too
     } else {
-        if (!p.packed_xh) launch_rows_f16(x, rows, H, xh, s);
+        if (!p.packed_xh) launch_rows<false>(x, rows, H, xh, s);
         if (bulk && p.pairs <= kBulkGateUp) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
         else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMid<H>>(e, p, xh, h, s);
         else gate_up_one<GateUp<H>>(e, p, xh, h, s);
@@ -284,9 +295,19 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
     check_shape(e, p, "moe gate_up_tile");
     const cudaStream_t s = (cudaStream_t) stream;
     if (e.type == xt::kMxfp8) {
-        const int words = rows * kHidden / 2;
-        launch_pdl(rows_bf16_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words,
-                   reinterpret_cast<uint32_t*>(xh));
+        if (!compact_sm()) {
+            if (p.pairs <= kMxTmaGuSmall) {
+                gate_up_one<MxTmaGuSmall>(e, p, x, h, s);
+            } else {
+                launch_rows<true>(x, rows, kHidden, xh, s);
+                if (p.pairs <= kMxTmaMid) gate_up_one<MxTmaGu64>(e, p, xh, h, s);
+                else if (p.pairs <= kMxTmaWide) gate_up_one<MxTmaGuMid>(e, p, xh, h, s);
+                else gate_up_one<MxTmaGuWide>(e, p, xh, h, s);
+            }
+            check("moe gate_up_tile");
+            return;
+        }
+        launch_rows<true>(x, rows, kHidden, xh, s);
         if (p.pairs < kMxNarrow) mx_gate_up_one<MxNarrow<kHidden>>(e, p, xh, h, s);
         else if (p.pairs < kMxMid) mx_gate_up_one<MxSmall<kHidden>>(e, p, xh, h, s);
         else if (p.pairs < kMxWide) mx_gate_up_one<MxMid<kHidden>>(e, p, xh, h, s);
@@ -309,6 +330,11 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
             else if (p.pairs < kMxMid) mx_down_one<256, MxSmall<256>>(e, p, h, y, s);
             else if (p.pairs < kMxWide) mx_down_one<256, MxMid<256>>(e, p, h, y, s);
             else mx_down_one<256, MxWide<256>>(e, p, h, y, s);
+        } else if (!compact_sm()) {
+            if (p.pairs <= kMxTmaDownSmall) down_one<kFf, MxTmaDown32>(e, p, h, y, s);
+            else if (p.pairs <= kMxTmaMid) down_one<kFf, MxTmaDown64>(e, p, h, y, s);
+            else if (p.pairs <= kMxTmaWide) down_one<kFf, MxTmaDown32T16>(e, p, h, y, s);
+            else down_one<kFf, MxTmaDown64T16>(e, p, h, y, s);
         } else {
             if (p.pairs < kMxNarrow) mx_down_one<kFf, MxNarrow<kFf>>(e, p, h, y, s);
             else if (p.pairs < kMxMid) mx_down_one<kFf, MxSmall<kFf>>(e, p, h, y, s);
@@ -383,7 +409,7 @@ void layout_down_by_pairs(const NativeExpertLayout& L, int n_expert, const TileP
     }
 }
 
-// rows_kernel / rows_bf16_kernel whose blocks past `rblocks` copy `n_words` words from src to dst instead
+// rows_kernel whose blocks past `rblocks` copy `n_words` words from src to dst instead
 template<bool BF>
 __global__ void rows_xh_copy_kernel(const float* __restrict__ x, int words, unsigned rblocks, const uint32_t* __restrict__ src,
                                     uint32_t* __restrict__ dst, int n_words, uint32_t* __restrict__ xh) {
