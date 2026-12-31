@@ -79,6 +79,8 @@ int main() {
         if (stable.observe(arm, arm ? alternate : 7.f)) break;
     }
     test(measured == 14 && stable.winner == 0, "avoid flapping");
+    test(stable.middle(0) == 7.f && stable.middle(1) == 5.f, "all seven pairs count during a two-profile sweep");
+    test(stable.sample[0][0] == 7.f && stable.sample[1][0] == 5.f, "no unmeasured samples in either median");
     b.disabled = true;
     test(b.select() == 0 && !b.measuring(), "capture pressure keeps the base plan");
     for (int arm = 0; arm < 3; ++arm) {

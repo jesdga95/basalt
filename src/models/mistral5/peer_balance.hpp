@@ -38,7 +38,7 @@ struct Balance {
     float middle(int i) const { return sample[i][repeats / 2]; }
     bool observe(int profile, float ms) {
         if (!measuring() || current != profile || !(ms > 0) || !std::isfinite(ms)) return false;
-        sample[profile][tick / used] = ms;
+        sample[profile][tick / evaluating] = ms;
         if (++tick < evaluating * repeats) return false;
         int wins[limit]{};
         for (int i = 0; i < evaluating; ++i)
