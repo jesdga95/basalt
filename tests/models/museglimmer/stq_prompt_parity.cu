@@ -670,6 +670,7 @@ int main(int argc, char** argv) {
     need_cuda(cudaMalloc(&sc_buf, sc_bytes), "malloc scratch");
     sk::StqPromptScratch sc;
     sk::stq_prompt_scratch_init(sc, sc_buf, 2048, 6656, 19968);
+    sc.async_dequant = true;
 
     test_all_rates(sc, st, sk::StqPromptMode::Fp16, "fp16->f32", 1e-3);
     test_all_rates(sc, st, sk::StqPromptMode::Hybrid, "fp16->f16", 2e-3);
