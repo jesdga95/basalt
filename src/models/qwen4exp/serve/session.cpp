@@ -6,7 +6,6 @@
 #include "basalt/models/qwen4exp/decode/series.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "prompt_chunks.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
 #include "../load/window_rows.hpp"
@@ -718,6 +717,13 @@ Result Session::set_history(const int32_t* tokens, int64_t n) {
 
 // ---- the prompt
 
+void Session::prefill_from(int64_t pos, int64_t end, bool pictures) {
+    read_from_ = pos;
+    read_pictures_ = pictures;
+    const int64_t streamed = basalt::prefill::Prefill::stream_all_min_rows();
+    alone_rows_ = alone_part_rows(e_.read_cap(), integrated_, pos, end, pictures, streamed);
+}
+
 // While other slots decode, a prompt reads in chunks on the serving thread and their windows run between the chunks (as
 // deepseek41's past its grid), each chunk's loan going back before them (read_pause). The prompt path lends the expert
 // cache's tail and the CPU pool the windows use, so a chunk never reads beside them on another thread. A read of two
@@ -739,12 +745,11 @@ int Session::prefill_alone_rows() const {
     // Yield only while the single-card prompt can keep its full-sized inner chunk in memory of its own.
     const int64_t chunk = e_.read_cap();
     if (chunk <= 0 || e_.own_chunk_shortfall(chunk, chunk) != std::optional<uint64_t>(0)) return 0;
-    return alone_part_rows(chunk, integrated_, read_from_, read_pictures_);
+    return alone_rows_;
 }
 
 int Session::prefill_alone_min_rows() const {
-    // Leave at least a whole chunk for the tail on the narrower grid.
-    return std::min(kAloneMinRows, alone_part_rows(e_.read_cap(), integrated_, read_from_, read_pictures_));
+    return std::min(kAloneMinRows, alone_rows_);
 }
 
 // --prompt-cache-every, where the cache holds every expert: a shorter part costs little there. Else each chunk streams the experts
@@ -796,6 +801,7 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
 }
 
 void Session::end_prompt() {
+    alone_rows_ = kAloneRows;
     read_from_ = INT64_MAX;
     read_pictures_ = false;
     prior_rounds_ = e_.ba_rounds;
