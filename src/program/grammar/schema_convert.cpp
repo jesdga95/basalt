@@ -227,7 +227,9 @@ void SchemaConverter::check_errors() {
     }
     // Warn once for the whole grammar using only static failure categories (no request text).
     if (!impl_->skipped_pattern_reasons.empty()) {
-        std::vector<std::string> reasons(impl_->skipped_pattern_reasons.begin(), impl_->skipped_pattern_reasons.end());
+        std::vector<std::string> reasons;
+        reasons.reserve(impl_->skipped_pattern_reasons.size());
+        for (std::string_view r : impl_->skipped_pattern_reasons) reasons.emplace_back(r);
         basalt::log::warn("basalt grammar",
                           "unsupported JSON Schema pattern (%s), accepting any string for affected fields",
                           join(reasons, ", ").c_str());

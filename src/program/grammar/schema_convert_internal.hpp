@@ -123,8 +123,7 @@ struct SchemaConverter::Impl {
     std::unordered_set<std::string> reserved_ref_names;
     std::set<std::pair<const SchemaNode*, size_t>> open_all_of;   // with the number of named $refs on entry
     std::vector<std::string> errors;
-    std::set<const char*, std::function<bool(const char*, const char*)>> skipped_pattern_reasons{
-        [](const char* a, const char* b) { return std::string_view(a) < std::string_view(b); }};
+    std::set<std::string_view> skipped_pattern_reasons;
     size_t max_permute = 1;
     std::vector<uint32_t> excl_tag_pts;
     std::string excl_string_rule, excl_string1_rule, excl_object_rule, excl_array_rule, excl_value_rule;
