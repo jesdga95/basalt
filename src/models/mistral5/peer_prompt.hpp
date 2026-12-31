@@ -53,7 +53,9 @@ private:
     static constexpr int kMaxSubRows = 4096;
     static constexpr int kMinSubRows = 512;
     static constexpr int kAsymMaxRows = 1024;
-    static constexpr int kNoP2pMaxPromptTokens = 24576;
+    // Exact 0..k-1 slot-order return sends [n_active][768] FP32 (~5x the old [rows][768] partial), crossing PCIe twice
+    // without P2P; keep non-P2P peer prefill limited to short prompts where peer weight staging dominates.
+    static constexpr int kNoP2pMaxPromptTokens = 4096;
     static constexpr size_t kPeerMargin = 128ull << 20;
 
     struct Card {
