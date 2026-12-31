@@ -78,6 +78,7 @@ void run(int device, bool sectors) {
         auto launch = [&](bool mapped, bool reply) {
             std::fill_n(out.data, n, -1.f);
             check(peer.launch_layout(0, layout, input, ids.data(), rows, used, kind.data(), err, out.data, mapped, reply), err);
+            check(peer.launched_mapped_down() == (reply && sectors), "unexpected mapped DOWN dispatch");
             check(peer.finish(nullptr, err), err);
         };
         launch(false, false);
@@ -98,7 +99,8 @@ void run(int device, bool sectors) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool sectors = argc == 2 && !std::strcmp(argv[1], "--sectors");
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess) return 77;
     bool ran = false;
@@ -107,11 +109,11 @@ int main() {
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess ||
             !basalt::core::cuda_cc_peer_compiled(prop.major, prop.minor)) continue;
         try {
-            run(d, false);
-            if (prop.major == 12 && prop.minor == 0 && prop.sharedMemPerBlockOptin >= basalt::kernels::cpu::sectors::kParity) {
-                check(cudaSetDevice(d) == cudaSuccess, "select sector device");
-                run(d, true);
-            }
+            if (sectors && (prop.major != 12 || prop.minor != 0 ||
+                            prop.sharedMemPerBlockOptin < basalt::kernels::cpu::sectors::kParity)) continue;
+            check(cudaSetDevice(d) == cudaSuccess, "select device");
+            run(d, sectors);
+            std::printf("peer device %d, sectors %d, mapped DOWN dispatch and rows OK\n", d, int(sectors));
             ran = true;
         } catch (const std::exception& e) {
             std::fprintf(stderr, "peer_mapped_input_test: %s\n", e.what());

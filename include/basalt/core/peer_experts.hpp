@@ -236,6 +236,8 @@ public:
     int64_t resident() const { return resident_; }
     /// the last launch writes its rows into the host rows itself (the caller must not touch them)
     bool launched_direct() const { return launched_direct_; }
+    /// True if the last launch_layout wrote mapped results in the DOWN product itself.
+    bool launched_mapped_down() const { return mapped_down_; }
     double gib() const { return cache_.gib(); }
     int64_t entries() const { return entries_; }      ///< routed entries the peer computed
     int64_t experts() const { return experts_; }      ///< distinct (layer, expert) the peer computed
@@ -297,7 +299,8 @@ private:
     int32_t *h_ad_ = nullptr, *m_ad_ = nullptr;       ///< [kMetaMax] each compact row's expert, then its adapter (mapped)
     bool add_adapters(const kernels::NativeExpertLayout& L, bool tile, void* plan, int64_t cap, const int32_t* ids, int64_t k, int rows,
                       std::string& err);
-    bool launched_direct_ = false;
+    bool launched_direct_ = false, mapped_down_ = false;
+    float* rows_host_ = nullptr;                      ///< host address paired with rows_map_
     int64_t n_embd_ = 0;                              ///< activation width of the launched shares
     int64_t n_ff_ = 0;                                ///< expert intermediate width of the launched shares
     float* rows_map_ = nullptr;                       ///< open_plain's rows as this card addresses them

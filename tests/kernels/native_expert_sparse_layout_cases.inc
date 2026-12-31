@@ -98,12 +98,21 @@ int check_down_sectors(const SpExperts& X, cudaStream_t s) {
             constexpr int calls = 32, replays = 8;
             const int phase = bk::native_expert_phase();
             bk::native_expert_set_mode(-1, 2);
-            auto time_down = [&](const bk::NativeExpertLayout& layout, float* mapped = nullptr) {
+            std::iota(dst.begin(), dst.end(), 0);
+            if (cudaMemcpy(C.ddst, dst.data(), dst.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
+                return 1;
+            // The compact path must deliver its result to the same pinned destination.
+            const auto time_down = [&](bool mapped) {
+                const auto* table = C.dptr + C.cap_g;
                 cudaGraph_t graph = nullptr;
                 cudaGraphExec_t exec = nullptr;
                 cudaEvent_t start = nullptr, end = nullptr;
                 if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return false;
-                for (int i = 0; i < calls; ++i) C.call(layout, s, mapped);
+                for (int i = 0; i < calls; ++i) {
+                    bk::native_expert_grouped(L, table, C.dstart, C.dn, C.ddst, C.dtok, C.G, C.E, C.dxq, C.dscr,
+                                              mapped ? reply : C.dout, s, 0, mapped);
+                    if (!mapped) bk::scatter_rows_f32(C.dout, reply, C.ddst, C.E, X.GH, s);
+                }
                 float ms = 0;
                 bool ok = cudaStreamEndCapture(s, &graph) == cudaSuccess &&
                           cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess &&
@@ -119,14 +128,13 @@ int check_down_sectors(const SpExperts& X, cudaStream_t s) {
                 if (ok) {
                     const double us = ms * 1000.0 / (calls * replays);
                     std::printf("warm DOWN %d rows, %d experts, %d entries, %s: %.3f us/call, %.1f logical GB/s\n",
-                                rows, C.G, C.E, mapped ? "mapped sectors" : layout.down_sectors ? "sectors" : "row-major",
+                                rows, C.G, C.E, mapped ? "mapped sectors" : "sectors + scatter",
                                 us, C.G * kPlane / (1000.0 * us));
                 }
                 return ok;
             };
-            const bool ok = time_down(X.L) && time_down(L);
             const bool saved = bk::native_grouped_set_dependents(false);
-            const bool mapped_ok = ok && time_down(L, reply);
+            const bool mapped_ok = time_down(false) && time_down(true);
             bk::native_grouped_set_dependents(saved);
             bk::native_expert_set_mode(-1, phase);
             if (!mapped_ok) return 1;

@@ -99,7 +99,7 @@ void PeerExperts::close() {
     stream_ = refill_ = nullptr;
     refill_ev_ = evict_ev_ = nullptr;
     fsrc_ = nullptr;
-    rows_map_ = nullptr;
+    rows_host_ = rows_map_ = nullptr;
     p2p_rows_ = nullptr;
     p2p_join_ = nullptr;
     p2p_device_ = -1;
@@ -234,6 +234,7 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
     hold_.assign((size_t) (n_layers * n_expert), 0);
     On on(device);
     device_ = device;
+    rows_host_ = rows;
     const size_t row_bytes = (size_t) n_embd * sizeof(float);
     const size_t scratch = basalt::kernels::native_expert_scratch_bytes((int) g_cap, n_ff);
     constexpr int kMarks = 256;   // marks outstanding at once: a few exchanges per layer of two windows

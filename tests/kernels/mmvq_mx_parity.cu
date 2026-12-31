@@ -243,6 +243,35 @@ void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0)
             std::snprintf(what, sizeof what, "%s [%d x %d]: producer and %d-column product", tn, n_out, n_in, cols);
             check(equal, what);
         }
+        // Move the same token through every position. The single-column references
+        // above have both a frozen hash and an independent FP64 check.
+        if (m.type == 46 && n_in == 4096 && n_out == 3072 && max_cols >= 5) {
+            uint8_t* paired = dev(m.bytes);
+            void* scratch = nullptr;
+            const size_t bytes = m.bytes.size() + sizeof(unsigned);
+            ck(cudaMalloc(&scratch, bytes), "paired scratch");
+            bool packed = false;
+            const bool ok = basalt::kernels::native_mxfp8_pairs(paired, n_in, scratch, bytes, packed) && packed;
+            check(ok, "pack frozen MXFP8 down");
+            for (int cols = 1; ok && cols <= 4; ++cols) {
+                const int first = max_cols - cols;
+                auto* input = static_cast<uint8_t*>(d_q) + first * qrow;
+                ck(cudaMemsetAsync(input, 0, cols * qrow, s), "clear paired activations");
+                ck(cudaMemsetAsync(d_y, 0xff, (cols + 1) * n_out * sizeof(float), s), "paired guard");
+                const basalt::kernels::PdlScope scope(true, true);
+                native_quantize_q8_1(d_x + first * n_in, input, n_in, cols, s);
+                basalt::kernels::native_mxfp8_paired_mmvq(paired, input, d_y, n_in, cols, s);
+                ck(cudaStreamSynchronize(s), "dependent paired down");
+                const auto y = host(d_y, (size_t) (cols + 1) * n_out);
+                bool equal = std::all_of(y.end() - n_out, y.end(), [](float v) { return std::isnan(v); });
+                for (int c = 0; c < cols; ++c)
+                    equal &= std::memcmp(y.data() + c * n_out, single[first + c].data(), n_out * sizeof(float)) == 0;
+                std::snprintf(what, sizeof what, "paired down T=%d matches frozen columns and preserves guard", cols);
+                check(equal, what);
+            }
+            ck(cudaFree(scratch), "free paired scratch");
+            ck(cudaFree(paired), "free paired weights");
+        }
     }
     bool same = true;
     for (int T : {2, 3, 4, 6, 8, 9, 16, 17, 31, 33, 40}) {
@@ -486,7 +515,7 @@ __global__ void ref_relu2_q8_1_kernel(const float* __restrict__ x, uint8_t* __re
     blk[4 + (threadIdx.x & 31)] = (uint8_t) (int8_t) fminf(fmaxf(qv, -127.0f), 127.0f);
 }
 
-void ext_parity_cases() {
+void ext_parity_cases(bool bench) {
     cudaStream_t s = nullptr;
     ck(cudaStreamCreate(&s), "ext stream");
     auto rand_x = [](int n, uint32_t seed) {
@@ -502,9 +531,13 @@ void ext_parity_cases() {
         const size_t qrow = (size_t) (K / 32) * 36;
         auto m = make_matrix(46, M, K, 41 + K / 1024);
         auto x = rand_x(K * 32, 42 + K / 1024);
+        // Independent sparse masks leave entire pairs inactive even at four columns.
+        std::mt19937 mask(91);
         for (int c = 0; c < 32; ++c)
-            for (int i = 0; i < K; ++i)
-                if ((i + c) % 3 == 0) x[(size_t) c * K + i] = 0.0f;
+            for (int i = 0; i < K; ++i) {
+                const bool zero = K == 4096 && c < 4 ? mask() % 5 != 0 : (i + c) % 3 == 0;
+                if (zero) x[(size_t) c * K + i] = 0.0f;
+            }
         uint8_t* dw = dev(m.bytes), *dw_p = dev(m.bytes);
         uint8_t* dq = nullptr, *scr = nullptr;
         float* dx = dev(x), *dy0 = nullptr, *dy1 = nullptr;
@@ -518,12 +551,20 @@ void ext_parity_cases() {
         check(basalt::kernels::native_mxfp8_pairs(dw_p, K, scr, scr_b, packed) && packed,
               "native_mxfp8_pairs [3072 x K]: pack");
         bool pair_ok = true;
-        for (int nc : {1, 4, 8, 16, 32}) {
+        for (int nc : {1, 2, 3, 4, 5, 8, 16, 32}) {
             basalt::kernels::native_mxfp8_mmvq(dw, dq, dy0, K, M, nc, s);
+            ck(cudaMemsetAsync(dy1, 0xff, (size_t) nc * M * sizeof(float), s), "clear paired result");
             basalt::kernels::native_mxfp8_paired_mmvq(dw_p, dq, dy1, K, nc, s);
             ck(cudaStreamSynchronize(s), "pair sync");
             const auto a = host(dy0, (size_t) M * nc), b = host(dy1, (size_t) M * nc);
             pair_ok &= std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
+            if (bench && K == 4096 && nc <= 4) {
+                const double us = cold_us([&] {
+                    basalt::kernels::native_mxfp8_paired_mmvq(dw_p, dq, dy1, K, nc, s);
+                }, s);
+                std::printf("  bench sparse paired down [%d x %d] T=%d %.2f us, %.1f logical weight GB/s (L2 cold)\n",
+                            M, K, nc, us, m.bytes.size() / (us * 1e3));
+            }
         }
         check(pair_ok, "native_mxfp8_paired_mmvq [3072 x K]: bitwise exact (1..32)");
         basalt::kernels::native_mxfp8_mmvq(dw, dq, dy0, K, M, 32, s);
@@ -619,7 +660,7 @@ int main(int argc, char** argv) {
     native_case(make_matrix(46, 3072, 4096, 17), 9, false, 0x28cd5b5d19cbc9c3ULL);
     native_case(make_matrix(46, 3072, 6144, 22), 9, false);
     native_case(make_matrix(46, 3072, 12288, 20), 9, false, 0x4e87363ef64baf9dULL);
-    ext_parity_cases();
+    ext_parity_cases(bench);
     native_case(make_matrix(46, 1280, 5120, 1), 40, bench);
     native_case(make_matrix(46, 512, 5120, 2), 17, bench);
     native_case(make_matrix(46, 5120, 2304, 11), 17, bench);     // 16-warp single-wave path with non-multiple-of-16 nb tail

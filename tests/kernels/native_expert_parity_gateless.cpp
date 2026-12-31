@@ -3,6 +3,7 @@
 // rows, the CPU tier (native_fmt_gateless) and the GPU's grouped kernel (native_expert_gateless). Each differs from the
 // reference by its activation rounding only; each token's rows are the same bits alone and beside the others.
 #include "native_expert_parity.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "../../src/kernels/cpu/sectors/async.hpp"
 

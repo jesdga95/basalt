@@ -664,7 +664,7 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
                                 int64_t n_tok, int64_t k, const int32_t* kind, std::string& err, float* out,
                                 bool mapped_input, bool mapped_reply) {
     const bool direct = out != nullptr;
-    launched_direct_ = false;
+    launched_direct_ = mapped_down_ = false;
     launched_rows_ = 0;
     int groups = 0, rows = 0;
     if (!plan(layer, ids, n_tok, k, kind, groups, rows, err)) return false;
@@ -672,6 +672,8 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
     launched_rows_ = rows;
     On on(device_);
     const cudaStream_t s = stream_;
+    // Use this device's mapping for the reusable reply buffer, including the scatter fallback.
+    if (direct && out == rows_host_) out = rows_map_;
     // With direct output the caller also holds the pinned input until finish.
     if (!direct) std::memcpy(h_x_, x, (size_t) (n_tok * n_embd_) * sizeof(float));
     if (is_exl3_family(L.gu_type) || (L.gu_type <= 0 && is_stq_layer(layer))) {
@@ -715,7 +717,7 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
                                                groups, rows, d_q8_, d_scratch_, reply ? out : d_out_, s, 0, reply);
         basalt::kernels::native_grouped_set_dependents(dep_prev);
         if (reply) {
-            launched_direct_ = true;
+            launched_direct_ = mapped_down_ = true;
             return true;
         }
         if (!add_adapters(L, false, d_meta_, n_tok * k, ids, k, rows, err)) return false;
