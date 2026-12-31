@@ -352,6 +352,11 @@ public:
     /// GPU (attach switches them off then, as nothing would be skipped and a bonus for every expert changes a biased choice).
     int route_tail_skip() const { return route_tail_skip_; }
     float route_prior() const { return route_prior_; }
+    /// Fraction of off-GPU experts homed on disk (0 when all off-GPU experts fit in RAM).
+    float route_file_frac() const {
+        const int64_t off_gpu = homes_.ram + homes_.file;
+        return homes_.file > 0 && off_gpu > 0 ? (float) homes_.file / (float) off_gpu : 0.0f;
+    }
     bool route_lossy() const { return route_tail_skip_ > 0 || route_prior_ > 0.0f; }
     /// A decode window starts: the device table of the experts the GPUs hold now (a main card or second card slot) goes
     /// out on `stream` for the window's routers, the layers that changed since the last window. Copies that land during

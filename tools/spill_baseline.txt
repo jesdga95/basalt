@@ -12,7 +12,6 @@
 24	basalt::kernels::(anonymous namespace)::ple_dev_gather_kernel(basalt::kernels::PleDev, int const*, int const*, float*)
 8	basalt::kernels::(anonymous namespace)::prompt_f16_kernel(float const*, __half const*, __half const*, int, int, long, long, float*, basalt::kernels::KvFar, long)
 112	basalt::kernels::(anonymous namespace)::route_prior(float const*, basalt::kernels::ResidentTabs, float, int*, float*, unsigned long long*)
-40	basalt::kernels::(anonymous namespace)::route_tail_skip_kernel(int*, float*, basalt::kernels::ResidentTabs, int, int, int, int, unsigned long long*)
 576	basalt::kernels::(anonymous namespace)::sampler_one_block_kernel(float const*, int, int const*, int, basalt::kernels::SamplerParams, int*, int const*, int, float*)
 576	basalt::kernels::(anonymous namespace)::sampler_sort64_kernel(float const*, int, int const*, int, basalt::kernels::SamplerParams, int, int, int2*, unsigned int*, int*, int const*, int, float*, basalt::kernels::SamplerParams const*)
 576	basalt::kernels::(anonymous namespace)::sampler_sort_kernel(float const*, int, int const*, int, basalt::kernels::SamplerParams, int, int, int2*, unsigned int*, int*, int const*, int, float*, basalt::kernels::SamplerParams const*)
