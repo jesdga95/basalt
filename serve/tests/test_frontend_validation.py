@@ -306,6 +306,10 @@ class MalformedInputValidation(unittest.TestCase):
                     self.assertEqual(error["type"], "invalid_request_error")
                     self.assertIn(named, error["message"])
 
+            status, raw = post("/v1/responses", b'{"input":"hi","metadata":{"x":1e' + b'9' * 4096 + b'}}')
+            self.assertEqual(status, 400)
+            self.assertLess(len(json.loads(raw)["error"]["message"]), 128)
+
             status, raw = post("/v1/responses", b'{"model":"basalt","input":"hi","metadata":{"x":1}}')
             self.assertEqual(status, 200, raw)
             self.assertEqual(json.loads(raw)["metadata"], {"x": 1})
