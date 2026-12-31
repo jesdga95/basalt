@@ -568,6 +568,22 @@ class OfficeFiles(unittest.TestCase):
         self.assertEqual(self.read(data, name="spec.docx"),
                          '<document name="spec.docx">\nread-only\n2026-12-30\n</document>')
 
+    def test_word_keeps_the_word_without_the_reading_above_it(self):
+        def run(text):
+            return f"<w:r><w:t>{text}</w:t></w:r>"
+
+        def ruby(reading, base):
+            return (f"<w:r><w:ruby><w:rubyPr/><w:rt>{reading}</w:rt>"
+                    f"<w:rubyBase>{base}</w:rubyBase></w:ruby></w:r>")
+
+        name = ruby(run("た") + run("なか"), run("田") + run("中"))
+        cell = ruby(run("カメラ"), run("カメラ"))
+        body = (f'<w:p>{run("担当：")}{name}{run("さん")}</w:p>'
+                f'<w:tbl><w:tr><w:tc><w:p>{cell}</w:p></w:tc><w:tc><w:p>{run("たなか")}</w:p></w:tc></w:tr></w:tbl>')
+        data = office({"word/document.xml": f"<w:document {W}><w:body>{body}</w:body></w:document>"})
+        self.assertEqual(self.read(data, name="names.docx"),
+                         '<document name="names.docx">\n担当：田中さん\nカメラ | たなか\n</document>')
+
     def test_word_text_arrives_once_and_in_place(self):
         def p(text: str) -> str:
             return f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"

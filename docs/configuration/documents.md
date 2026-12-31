@@ -37,8 +37,9 @@ pages 40-55 of a long manual without parsing it.
   order of the page. The name is the field's tooltip when it has one. A ticked box says `checked`, a group of options the one chosen.
   Empty and hidden fields are left out.
 - A Word (`.docx`) file is its paragraphs and tables (cells split by ` | `, the rows of a table in a cell by `; `), with the text of
-  content controls and text boxes in place and tracked changes as accepted, a PowerPoint (`.pptx`) file its slides' text and tables in
-  presentation order (`[slide K]`, `slides="N"`), an Excel (`.xlsx`) file each sheet's rows (`[sheet NAME]`, `sheets="N"`),
+  content controls and text boxes in place and tracked changes as accepted. A word with a pronunciation above it is read without
+  the pronunciation. A PowerPoint (`.pptx`) file gives its slides' text and tables in presentation order (`[slide K]`, `slides="N"`),
+  an Excel (`.xlsx`) file each sheet's rows (`[sheet NAME]`, `sheets="N"`),
   a blank cell an empty place between its neighbours, a date as `2026-12-31`, a time as `14:30` and a time past 24 hours as `36:15`,
   whatever format the sheet shows them in.
 - A text document (`text/*`, JSON, YAML, XML) is its text. A `content` document (Anthropic) is its own text and image blocks.
