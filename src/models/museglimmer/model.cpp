@@ -930,7 +930,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.runtime = runtime_b;
     p.host.pinned = pl.host_embedding;
     // Size the verdict against the post-placement free the load refuses against (see kRuntimeBytes).
-    const uint64_t free_b = c.free > c.weights + c.runtime ? c.free - c.weights - c.runtime : 0;
+    const uint64_t free_b = place_free > c.weights ? place_free - c.weights : 0;
     if (kv_auto) {   // plan()'s choice: every cell in VRAM, else the mixed layout
         kv_host_vmm = !device_kv_fits(kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, gran), req.kv_floor, pl.workspace,
                                       pl.reserve, pl.conv, free_b);
@@ -987,20 +987,6 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.cards.push_back(c);
     p.host.available = ask.host_available;
     p.host.pinned += n_sess * (uint64_t) spilled * 2 * cell_bytes(g, kv, false) * (uint64_t) want;
-}
-
-uint64_t drafter_card_bytes(const Pack& pack) {
-    uint64_t n = 0;
-    DraftSlab slab;
-    const bool packed = make_draft_slab(pack, slab);
-    if (packed) n += core::cuda_malloc_bytes(slab.slab_bytes);
-    for (const auto& [name, t] : pack.tensors) {
-        if (!name.starts_with("dflash.")) continue;
-        int rate_n = 0;
-        if (packed && stq_pair_type(t.type, rate_n)) continue;
-        n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
-    }
-    return n;
 }
 
 }  // namespace basalt::models::museglimmer

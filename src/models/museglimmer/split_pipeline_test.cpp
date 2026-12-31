@@ -60,7 +60,7 @@ void check_split_pipeline(void (*check)(bool, const char*)) {
             ask8.req.sessions = 8;
             plan_split_memory(ask8, pb, 65536, KvType::I8, p8);
             const uint64_t pipe4 = split_pipe_bytes(pb.geo, 4, false, false);
-            const uint64_t base_ws4 = shared_bytes(pb.geo, 0, KvType::I8, 4, false, false, false, kRows, false, 0, true, true);
+            const uint64_t base_ws4 = attach_bytes(pb, 0, KvType::I8, 4, false, kRows, false, 0, true, true);
             check(pipe4 > 0 && p4.cards.size() == 2 && p4.cards[0].workspace == base_ws4 + pipe4,
                   "2-card multi-session workspace includes split_pipe_bytes");
             check(p1.cards.size() == 2 && p4.cards.size() == 2 && p4.cards[0].weights < p1.cards[0].weights,
@@ -78,7 +78,7 @@ void check_split_pipeline(void (*check)(bool, const char*)) {
             }
             const uint64_t expected_kv = fixed_kv + layer_kv_sum;
             const auto non_kv_total = [](const basalt::model::MemoryPlan& mp) {
-                return mp.cards[0].weights + mp.cards[0].workspace + mp.cards[1].weights + mp.cards[1].workspace;
+                return mp.cards[0].used() - mp.cards[0].kv + mp.cards[1].used() - mp.cards[1].kv;
             };
             const uint64_t p1_non_kv = non_kv_total(p1);
             const auto check_breakdown = [&](int n_sess, const basalt::model::MemoryPlan& mp, const char* label) {
@@ -109,7 +109,7 @@ void check_split_pipeline(void (*check)(bool, const char*)) {
                 ask4_host.req.kv_host_vmm = true;
                 basalt::model::MemoryPlan p4_host;
                 plan_split_memory(ask4_host, pb, 65536, KvType::I8, p4_host);
-                const uint64_t base_ws4_host = shared_bytes(pb.geo, 65536, KvType::I8, 4, false, false, false, kRows, true, 1, true, true);
+                const uint64_t base_ws4_host = attach_bytes(pb, 65536, KvType::I8, 4, false, kRows, true, 1, true, true);
                 uint64_t swa_kv_sum = 0;
                 for (int l = 0; l < pb.geo.n_layers; ++l) {
                     if (!pb.geo.swa[(size_t) l]) continue;
