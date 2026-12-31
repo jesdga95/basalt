@@ -27,7 +27,8 @@ class VisionScratch(unittest.TestCase):
 
     def server(self) -> tuple[subprocess.Popen, Path]:
         """Another process with an encoder, and its directory with an embedding in it."""
-        proc = subprocess.Popen([sys.executable, "-c", SERVER, str(self.temp)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        proc = subprocess.Popen([sys.executable, "-c", SERVER, str(self.temp)], cwd=Path(__file__).parents[2],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.addCleanup(lambda: (proc.kill(), proc.communicate()))
         directory = Path(proc.stdout.readline().strip())
         (directory / "picture.sve").write_bytes(b"rows")
@@ -65,6 +66,19 @@ class VisionScratch(unittest.TestCase):
             if os.name == "nt":
                 self.assertEqual(self.left(), [directory, Path(f"{directory}.lock")])
         vision.EngineVision({}).close()
+        self.assertEqual(self.left(), [])
+
+    def test_a_clean_end_with_an_open_file_is_finished_by_the_next_start(self):
+        encoder = vision.EngineVision({})
+        (encoder.dir / "picture.sve").write_bytes(b"rows")
+        with open(encoder.dir / "picture.sve", "rb"):
+            encoder.close()
+        vision.EngineVision({}).close()
+        self.assertEqual(self.left(), [])
+
+    def test_where_files_cannot_be_locked_a_clean_end_leaves_nothing(self):
+        with mock.patch("msvcrt.locking" if os.name == "nt" else "fcntl.flock", side_effect=OSError):
+            vision.EngineVision({}).close()
         self.assertEqual(self.left(), [])
 
     def test_a_directory_that_vanished_is_made_anew_and_kept(self):

@@ -1,7 +1,6 @@
 """The image and video encoder process, and the GPU helpers the engine and encoder environments are built from."""
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import os
@@ -162,9 +161,9 @@ def _vision_dir(exe=None) -> Path:
     return Path(tempfile.mkdtemp(prefix="basalt-vision-"))
 
 
-def _locked(path: Path):
+def _locked(path: Path, mode="ab"):
     """The file, open, and locked until it is closed or this process ends. OSError while another process has it so."""
-    f = open(path, "ab")
+    f = open(path, mode)
     try:
         if os.name == "nt":
             import msvcrt
@@ -183,7 +182,7 @@ def _remove_left() -> None:
     for lock in Path(tempfile.gettempdir()).glob("basalt-vision-*.lock"):
         directory = lock.with_suffix("")
         try:
-            _locked(lock).close()
+            _locked(lock, "r+b").close()
             shutil.rmtree(directory, ignore_errors=True)
             if not directory.exists():                  # else a file in it is still open: the next start tries again
                 lock.unlink()
@@ -250,15 +249,19 @@ class Vision:
         self._new_workdir()
 
     def _new_workdir(self) -> None:
+        directory = _vision_dir(self._workdir_exe)      # keep the encoder's Windows integrity label
         self._let_go()
-        self.dir = _vision_dir(self._workdir_exe)       # keep the encoder's Windows integrity label
-        with contextlib.suppress(OSError):              # without locks there, a killed server's directory stays
-            self._held = _locked(Path(f"{self.dir}.lock"))
+        self.dir, lock = directory, Path(f"{directory}.lock")
+        try:
+            self._held = _locked(lock)
+        except OSError:                                 # without locks there, a killed server's directory stays
+            _unlink_quietly(lock)
 
     def _let_go(self) -> None:
         if self._held is not None:
             self._held.close()
-            _unlink_quietly(Path(self._held.name))
+            if not self.dir.exists():                   # else a file in it is still open: a later start removes both
+                _unlink_quietly(Path(self._held.name))
             self._held = None
 
     def _ensure_workdir(self) -> Path:
