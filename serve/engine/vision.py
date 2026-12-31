@@ -1,6 +1,7 @@
 """The image and video encoder process, and the GPU helpers the engine and encoder environments are built from."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -161,6 +162,35 @@ def _vision_dir(exe=None) -> Path:
     return Path(tempfile.mkdtemp(prefix="basalt-vision-"))
 
 
+def _locked(path: Path):
+    """The file, open, and locked until it is closed or this process ends. OSError while another process has it so."""
+    f = open(path, "ab")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        raise
+    return f
+
+
+def _remove_left() -> None:
+    """Remove the scratch directories of servers that ended without their clean-up: a closed window, a kill, a power cut."""
+    for lock in Path(tempfile.gettempdir()).glob("basalt-vision-*.lock"):
+        directory = lock.with_suffix("")
+        try:
+            _locked(lock).close()
+            shutil.rmtree(directory, ignore_errors=True)
+            if not directory.exists():                  # else a file in it is still open: the next start tries again
+                lock.unlink()
+        except OSError:                                 # its server runs, or it is another user's
+            pass
+
+
 def _normalized_key(raw_keys, raw, remembered=None):
     """Touch the shared entry under the vision lock. The waiting request can outlive that entry."""
     key = raw_keys.pop(raw, None)
@@ -175,6 +205,7 @@ class Vision:
     cached by content hash."""
 
     mode = "cpu"
+    _held = None                                        # the lock beside the scratch directory, open
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True, owns_log: bool = False):
         """`start` false: down until the service restarts it, as an unloaded encoder is."""
@@ -215,14 +246,27 @@ class Vision:
         self._workdir_lock = threading.Lock()
         self._workdir_exe = exe
         self._workdir_closed = False
-        self.dir = _vision_dir(exe)
+        _remove_left()
+        self._new_workdir()
+
+    def _new_workdir(self) -> None:
+        self._let_go()
+        self.dir = _vision_dir(self._workdir_exe)       # keep the encoder's Windows integrity label
+        with contextlib.suppress(OSError):              # without locks there, a killed server's directory stays
+            self._held = _locked(Path(f"{self.dir}.lock"))
+
+    def _let_go(self) -> None:
+        if self._held is not None:
+            self._held.close()
+            _unlink_quietly(Path(self._held.name))
+            self._held = None
 
     def _ensure_workdir(self) -> Path:
         with self._workdir_lock:
             if self._workdir_closed:
                 raise ValueError("the vision encoder has shut down")
             if not self.dir.is_dir():
-                self.dir = _vision_dir(self._workdir_exe)   # keep the encoder's Windows integrity label
+                self._new_workdir()
             return self.dir
 
     def _close_workdir(self) -> None:
@@ -230,6 +274,7 @@ class Vision:
             self._workdir_closed = True
         getattr(self, "_verified_blobs", {}).clear()
         shutil.rmtree(self.dir, ignore_errors=True)
+        self._let_go()
 
     def _cleanup_proc(self, proc=None) -> None:
         """Kill, reap, and close the pipes of a sidecar child process."""
