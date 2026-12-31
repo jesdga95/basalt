@@ -143,9 +143,10 @@ for the rows in the conversation's picture keys, so a picture the engine has rea
 alone: the server neither encodes, reads nor writes its rows, and the engine allocates none. A turn then costs its new
 pictures, however many the history holds.
 
-If the engine rejects a named media file with `bad embeddings file`, check the engine version in `/props`
-(`build_info`). Releases before 0.11.0 cannot read the `SVI1` header. Install the matching release binaries
-or rebuild the engine when updating the Python server.
+If the engine rejects a named media file with `bad embeddings file`, or the model sees portrait photos on their side,
+check the engine version in `/props` (`build_info`). Releases before 0.11.0 cannot read the `SVI1` header, and an engine
+older than the server may not turn a photo by its EXIF tag. Install the matching release binaries or rebuild the engine
+when updating the Python server.
 
 The engine looks for the longest start of the prompt it holds before anything moves. When a picture past it came without its
 rows (the conversation was dropped, or the history changed ahead of it), it answers `ERR media rows needed <place,...>`,
