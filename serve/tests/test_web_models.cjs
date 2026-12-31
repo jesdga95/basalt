@@ -525,6 +525,31 @@ async function main() {
     view.stop();
     console.log("models view: a slow lookup is polled while its POST is in flight");
   }
+  // the idle download poll keeps looking, so a download another page started shows up;
+  // when it leaves the running state the catalog refreshes
+  {
+    const { els, state, view } = boot();
+    view.start(); await tick(); await tick();
+    const downloadPolls = () => state.urls.filter(u => u === "api/model-catalog/downloads").length;
+    const catalogPolls = () => state.urls.filter(u => u === "api/model-catalog").length;
+    const before = downloadPolls();
+    assert.ok(state.timer && state.timer.ms === 15000, "with no download the slow poll is scheduled");
+    state.downloadsAnswer = { status: 200, body: { downloads: {
+      "Beta-27B": { state: "downloading", file: "Beta.basalt", done: 25 * 1024 ** 2, total: 100 * 1024 ** 2, speed: 1048576, error: null } } } };
+    await state.timer.fn(); await tick(); await tick();
+    assert.ok(downloadPolls() > before, "the slow poll asks the server for downloads even when none was running");
+    assert.ok(els.grid.innerHTML.includes(">Pause<") && els.grid.innerHTML.includes(">Cancel<"),
+      "a download another page started is drawn with its controls");
+    assert.equal(state.timer.ms, 1000, "a running download switches the poll to 1 s");
+    const catalogsBefore = catalogPolls();
+    state.downloadsAnswer = { status: 200, body: { downloads: {} } };
+    await state.timer.fn(); await tick(); await tick();
+    assert.ok(catalogPolls() > catalogsBefore, "leaving the running state refreshes the catalog");
+    assert.equal(state.timer.ms, 15000, "the poll goes back to slow when no download runs");
+    view.stop();
+    console.log("models view: downloads started elsewhere are polled and the catalog refreshes when they end");
+  }
+
     console.log("Web models view: passed");
 }
 

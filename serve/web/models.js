@@ -16,6 +16,7 @@ const set = (el, html) => { if (el && el._h !== html) { el.innerHTML = html; el.
 const int = n => BTI18N.num(n);
 const POLL_MS = 15000;
 const DOWNLOAD_POLL_MS = 1000;
+const DOWNLOAD_SLOW_MS = 15000;   // while no transfer runs, another page may start one: look as often as the catalog
 const KIND = { moe: 'models.kindMoe', dense: 'models.kindDense' };
 const INPUT = { text: 'models.inputText', image: 'models.inputImage', video: 'models.inputVideo' };
 /* the image and video marks of the facts line: the model list's own icons (topbar.js), text is the default and stays off it */
@@ -41,7 +42,7 @@ const ICON = {
   warn: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2 14.2 13H1.8z"/><path d="M8 6.4v3.2M8 11.3v.1"/></svg>`,
 };
 let active = false, catalog = null, error = "", timer = null, loaded = new Set(), expanded = new Set();
-let downloads = {}, pending = new Set(), starting = new Set(), progressTimer = null, pollSeq = 0;
+let downloads = {}, pending = new Set(), starting = new Set(), progressTimer = null, pollSeq = 0, downloadsRunning = false;
 let servePend = new Set(), serveErr = {};
 let configing = new Set(), deleting = new Set(), packErr = {};
 let catDir = "", catCustom = false, dirEditing = false, dirBusy = false, dirError = "", dirSaved = 0, dirInput = "";
@@ -332,8 +333,9 @@ async function pollDownloads() {
     for (const id of Array.from(pending)) if (downloads[id] && !starting.has(id)) pending.delete(id);
     draw();
     const running = pending.size > 0 || Object.values(downloads).some(d => d.state === "downloading" || d.state === "resolving");
-    if (running) { progressTimer = setTimeout(pollDownloads, DOWNLOAD_POLL_MS); return; }
-    if (Object.values(downloads).some(d => d.state === "done")) refresh();
+    if (running) { downloadsRunning = true; progressTimer = setTimeout(pollDownloads, DOWNLOAD_POLL_MS); return; }
+    if (downloadsRunning) { downloadsRunning = false; refresh(); }   // the transfer left the running state: the pack list changed
+    progressTimer = setTimeout(pollDownloads, DOWNLOAD_SLOW_MS);
   } catch (e) {
     if (active && seq === pollSeq) progressTimer = setTimeout(pollDownloads, DOWNLOAD_POLL_MS * 3);
   }
@@ -494,7 +496,7 @@ function onAction(ev) {
 
 function resumePolling() { pollDownloads(); }
 function start() { active = true; draw(); refresh(); resumePolling(); }
-function stop() { active = false; pollSeq++; clearTimeout(timer); clearTimeout(progressTimer); progressTimer = null; }
+function stop() { active = false; pollSeq++; downloadsRunning = false; clearTimeout(timer); clearTimeout(progressTimer); progressTimer = null; }
 function unlocked() { refresh(); resumePolling(); }
 function state(data) { loaded = statuses(data); if (active) draw(); }
 BTI18N.onChange(() => { if (active) draw(); });
