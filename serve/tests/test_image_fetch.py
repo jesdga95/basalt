@@ -716,10 +716,10 @@ class LocalReads(unittest.TestCase):
     def test_a_file_that_holds_more_or_less_than_it_says(self):
         for held in (b"", b"1234", b"12345678", b"123456789"):
             self.file.write_bytes(held)
-            for size in (0, 3, 4, 8):
+            for size in (-1, 0, 3, 4, 8, 9):
                 with self.subTest(held=len(held), says=size), self.says(size), \
                         mock.patch.object(image_source, "IMAGE_MAX_BYTES", 8):
-                    if len(held) <= 8:
+                    if max(len(held), size) <= 8:
                         self.assertEqual(load_image(str(self.file), LOCAL), held)
                     else:
                         with self.assertRaisesRegex(ValueError, "larger than"):

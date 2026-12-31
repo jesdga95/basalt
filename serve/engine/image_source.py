@@ -232,7 +232,7 @@ def _read_handle(fd: int, limit: int) -> bytes:
         os.close(fd)
         raise
     with os.fdopen(fd, "rb") as f:
-        data = f.read(info.st_size)                     # not the cap: read(n) allocates n bytes first
+        data = f.read(max(info.st_size, 0))             # not the cap: read(n) allocates n bytes first, read(-1) has no cap
         return data + _read_response(f, limit - len(data))      # more if it grew, or reports no size
 
 
