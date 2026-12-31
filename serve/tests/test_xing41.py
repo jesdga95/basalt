@@ -118,6 +118,39 @@ class TestXing41Dialect(unittest.TestCase):
                 i += step
             self.assertEqual(_summarize(_run(make, chunks)), whole)
 
+    def test_incomplete_param_does_not_steal_next_call_value(self):
+        tools = [
+            {"name": "alpha", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}},
+            {"name": "beta", "parameters": {"type": "object", "properties": {"b": {"type": "string"}}}},
+        ]
+        cases = (
+            (
+                "<tool_call>alpha<param_key>a</param_key></tool_call>"
+                "<tool_call>beta<param_key>b</param_key><param_value>two</param_value></tool_call>",
+                [("alpha", {}), ("beta", {"b": "two"})],
+            ),
+            (
+                "<tool_call>alpha<param_key>a</tool_call>"
+                "<tool_call>beta<param_key>b</param_key><param_value>two</param_value></tool_call>",
+                [("alpha", {}), ("beta", {"b": "two"})],
+            ),
+            (
+                "<tool_call>alpha<param_key>a</param_key><param_key>b</param_key>"
+                "<param_value>two</param_value></tool_call>",
+                [("alpha", {"b": "two"})],
+            ),
+        )
+        for sample, expected_calls in cases:
+            for stream_tools in (True, False):
+                make = lambda st=stream_tools: x41.Xing41Parser(thinking=False, tools=tools, stream_tools=st)
+                whole = _summarize(_run(make, [sample]))
+                self.assertEqual(whole[2], expected_calls)
+                if stream_tools:
+                    self.assertEqual([json.loads(s) for s in whole[3]], [args for _, args in expected_calls])
+                self.assertEqual(_summarize(_run(make, list(sample))), whole)
+                for split in range(1, len(sample)):
+                    self.assertEqual(_summarize(_run(make, [sample[:split], sample[split:]])), whole)
+
     def test_no_tools_keeps_tags_as_plain_text(self):
         text = "Example: <tool_call>ping</tool_call>"
         make = lambda: x41.Xing41Parser(thinking=False, tools=None)

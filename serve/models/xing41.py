@@ -205,12 +205,27 @@ class Xing41Parser:
             return True
         if key_at < 0:
             return False
-        end = buf.find(KEY_END, key_at + len(KEY))
+        limit = call_end_at if call_end_at >= 0 else len(buf)
+        end = buf.find(KEY_END, key_at + len(KEY), limit)
         if end < 0:
+            if call_end_at >= 0:
+                self.buf = buf[call_end_at + len(CALL_END):]
+                self._end_call(out)
+                self.state = "content"
+                return True
             return False
         name = buf[key_at + len(KEY):end].strip()
-        at = buf.find(VALUE, end)
+        next_key = buf.find(KEY, end + len(KEY_END), limit)
+        at = buf.find(VALUE, end + len(KEY_END), next_key if next_key >= 0 else limit)
         if at < 0:
+            if next_key >= 0:
+                self.buf = buf[next_key:]
+                return True
+            if call_end_at >= 0:
+                self.buf = buf[call_end_at + len(CALL_END):]
+                self._end_call(out)
+                self.state = "content"
+                return True
             return False
         self.key = name
         self.schema = (self.props.get(self.call.name) or {}).get(self.key)
