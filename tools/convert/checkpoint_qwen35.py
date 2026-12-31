@@ -110,10 +110,12 @@ class Plan:
     """The pack's `gguf` tensors in checkpoint order, each with how it is made."""
 
     ARCH = ARCH
-    TEXT_TYPE = "qwen3_5_text"
+    TEXT_TYPES = ("qwen3_5_text",)     # the `model_type` / `text_model_type` values this plan may be built from
     RULES, GLOBALS = LAYER, GLOBAL      # the layer tensors (after `layers.N.`) and the global ones
     V_HEADS = S.GDN_V_HEADS             # the GDN value heads the checkpoint has
     DENSE = True                        # a dense FFN: the checkpoint has no experts
+    ALLOW_MTP = True                    # the checkpoint has a next-token block to convert
+    TEXT_ONLY = False                   # no vision tower, no mmproj / text_vocab sections
 
     def keys(self, ck: C.Checkpoint):
         """The checkpoint tensors this plan maps, in order: the shards', then the drafter's in a file beside them."""
@@ -130,8 +132,9 @@ class Plan:
     def __init__(self, ck: C.Checkpoint, head: str | None = None):
         tc = ck.text
         self.ck = ck
-        if tc.get("model_type") != self.TEXT_TYPE:
-            raise S.ConvertError(f"config.json: text model_type {tc.get('model_type')}, expected {self.TEXT_TYPE}")
+        if tc.get("model_type") not in self.TEXT_TYPES and tc.get("text_model_type") not in self.TEXT_TYPES:
+            raise S.ConvertError(f"config.json: text model_type {tc.get('model_type')} / text_model_type "
+                                 f"{tc.get('text_model_type')}, expected one of {self.TEXT_TYPES}")
         for k in ("num_experts", "hc_count") if self.DENSE else ("hc_count",):
             if k in tc:
                 raise S.ConvertError(f"config.json: {k} is not a dense qwen3_5 field")
@@ -223,7 +226,7 @@ class Plan:
 
     def _check_complete(self, tc):
         n_layers, kinds = int(tc["num_hidden_layers"]), tc["layer_types"]
-        need = [r[0] for r in self.GLOBALS.values()]
+        need = [r[0] for k, r in self.GLOBALS.items() if not (k.startswith("mtp.") and not self.ALLOW_MTP)]
         for l in range(n_layers):
             if kinds[l] not in ("linear_attention", "full_attention"):
                 raise S.ConvertError(f"config.json: layer {l} is {kinds[l]}")
@@ -232,7 +235,7 @@ class Plan:
                 if part == "linear_attn" and kinds[l] != "linear_attention" or part == "self_attn" and kinds[l] != "full_attention":
                     continue
                 need.append(f"blk.{l}.{rule[0]}")
-        if int(tc.get("mtp_num_hidden_layers", 0)) == 1:
+        if int(tc.get("mtp_num_hidden_layers", 0)) == 1 and self.ALLOW_MTP:
             need += [f"mtp.{r[0]}" for k, r in self.RULES.items() if not k.startswith("linear_attn")]
         missing = [n for n in need if n not in self.tensors]
         if missing:
@@ -544,14 +547,18 @@ def model_kv(ck: C.Checkpoint, name: str | None, arch: str = ARCH, split: str = 
         A + "ssm.time_step_rank": int(tc["linear_num_value_heads"]),
         A + "ssm.inner_size": int(tc["linear_num_value_heads"]) * int(tc["linear_value_head_dim"]),
         A + "attention.recurrent_layers": [k == "linear_attention" for k in kinds],
-        A + "full_attention_interval": int(tc["full_attention_interval"]),
         A + "nextn_predict_layers": int(tc.get("mtp_num_hidden_layers", 0)),
-        A + "image_token_id": int(c["image_token_id"]),
-        A + "video_token_id": int(c["video_token_id"]),
-        A + "vision_start_token_id": int(c["vision_start_token_id"]),
         "general.file_type": 40,
         "general.quantization_version": 2,
     })
+    if "full_attention_interval" in tc:
+        kv[A + "full_attention_interval"] = int(tc["full_attention_interval"])
+    if "image_token_id" in c:
+        kv[A + "image_token_id"] = int(c["image_token_id"])
+    if "video_token_id" in c:
+        kv[A + "video_token_id"] = int(c["video_token_id"])
+    if "vision_start_token_id" in c:
+        kv[A + "vision_start_token_id"] = int(c["vision_start_token_id"])
     kv.update(C.tokenizer_kv(ck, split=split))
     return kv
 
@@ -834,7 +841,7 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     try:
-        ck = C.Checkpoint(a.checkpoint)
+        ck = C.Checkpoint(a.checkpoint, remap=getattr(plan_cls, "CKPT_REMAP", None))
         plan = plan_cls(ck, getattr(a, "head", None))
         bm = C.front_matter(ck.dir / "README.md").get("base_model")
         base = (bm if isinstance(bm, str) else bm[0]) if bm else "Qwen3.5"
@@ -843,7 +850,8 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
         drafter = Drafter(a.drafter, ck) if getattr(a, "drafter", None) else None
         if drafter:
             kv.update(drafter.kv())
-        image_processor(ck)      # mmproj() reads it after the weights: refuse before anything is written
+        if not getattr(plan_cls, "TEXT_ONLY", False):
+            image_processor(ck)  # mmproj() reads it after the weights: refuse before anything is written
     except S.ConvertError as e:
         die(str(e))
     partial, w = S.stage_pack(out)
@@ -873,12 +881,13 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
                 names.append(n)
             offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
-            mp = pathlib.Path(tmp) / "mmproj.gguf"
-            mmproj(ck, mp, name)
-            job.file("vision/mmproj", mp)
-            tv = pathlib.Path(tmp) / "text_vocab.gguf"
-            text_vocab(kv, tv)
-            job.file("vision/text_vocab", tv)
+            if not getattr(plan, "TEXT_ONLY", False):
+                mp = pathlib.Path(tmp) / "mmproj.gguf"
+                mmproj(ck, mp, name)
+                job.file("vision/mmproj", mp)
+                tv = pathlib.Path(tmp) / "text_vocab.gguf"
+                text_vocab(kv, tv)
+                job.file("vision/text_vocab", tv)
             extra = plan.write_sections(job, w, pool)
             tens = {}
             every = dict(plan.tensors, **(drafter.tensors if drafter else {}))
@@ -899,8 +908,9 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
                 "tensors": tens,
                 "license": {"name": LICENSE.get(lic, lic)},
                 **extra,
-                "vision": {"projector": "qwen3vl_merger", "source": "the checkpoint's BF16 vision tower"},
-                "mtp": {"layers": int(ck.text.get("mtp_num_hidden_layers", 0)), "source": "the checkpoint's BF16 mtp.*, Q8_0"},
+                **({} if getattr(plan, "TEXT_ONLY", False) else
+                   {"vision": {"projector": "qwen3vl_merger", "source": "the checkpoint's BF16 vision tower"},
+                    "mtp": {"layers": int(ck.text.get("mtp_num_hidden_layers", 0)), "source": "the checkpoint's BF16 mtp.*, Q8_0"}}),
                 **({"dflash": {"source": pathlib.Path(a.drafter).name, "files": [source_entry(p) for p in drafter.files],
                                "form": "projections Q8_0 from BF16, norms and conv base kernels F32, selector BF16"}}
                    if drafter else {}),

@@ -29,9 +29,14 @@ CSF_FIXED, CSF_EXC = ".nvfp4_csf_fixed", ".nvfp4_csf_exceptions"
 class Checkpoint:
     """The safetensors files of a checkpoint directory: name -> (path, absolute offset, dtype, shape, bytes)."""
 
-    def __init__(self, d, side: dict[str, str] | None = None, single: bool = False):
+    def __init__(self, d, side: dict[str, str] | None = None, single: bool = False, remap=None):
         """`side`: files beside the shards whose tensor names carry no prefix of their own, each mapped to the prefix
-        its names get here (Inkling's `mtp.safetensors` -> `mtp.`). `single`: the checkpoint is one model.safetensors."""
+        its names get here (Inkling's `mtp.safetensors` -> `mtp.`). `single`: the checkpoint is one model.safetensors.
+        `remap`: a function mapping a checkpoint tensor name to the name it is kept under here, or None to drop it
+        (the multimodal towers of a `minicpmo` checkpoint, whose `llm.*` language-model names are normalized onto the
+        `model.language_model.*` / `lm_head.weight` names the qwen35moe plan reads)."""
+        if remap is not None and not callable(remap):
+            raise S.ConvertError("Checkpoint remap must be a function or None")
         self.dir = pathlib.Path(d)
         cfg = self.dir / "config.json"
         if not cfg.is_file():
@@ -50,13 +55,16 @@ class Checkpoint:
             items = sorted(((side.get(p.name, "") + k, v) for k, v in head.items() if k != "__metadata__"),
                            key=lambda kv: kv[1]["data_offsets"][0])
             for k, v in items:
-                if k in self.t:
-                    raise S.ConvertError(f"{p.name}: duplicate tensor {k}")
+                rk = remap(k) if remap is not None else k
+                if rk is None:
+                    continue
+                if rk in self.t:
+                    raise S.ConvertError(f"{p.name}: duplicate tensor {rk}")
                 a, b = v["data_offsets"]
-                self.t[k] = (p, base + a, v["dtype"], list(v["shape"]), b - a)
-                if p in self.shards or HCSIDE.match(k):
-                    self.order.append(k)
-                elif not SKIP.match(k):
+                self.t[rk] = (p, base + a, v["dtype"], list(v["shape"]), b - a)
+                if p in self.shards or HCSIDE.match(rk):
+                    self.order.append(rk)
+                elif not SKIP.match(rk):
                     raise S.ConvertError(f"{p.name} is not a model-NNNNN-of-NNNNN shard and holds {k}, which would be "
                                          "dropped; only the n-gram table, drafter, vision and hyper-connection tensors may live there")
 

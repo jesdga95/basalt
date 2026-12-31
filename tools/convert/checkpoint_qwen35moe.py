@@ -65,10 +65,11 @@ def _expert_job(args):
 
 class MoePlan(Q.Plan):
     ARCH = ARCH
-    TEXT_TYPE = "qwen3_5_moe_text"
+    TEXT_TYPES = ("qwen3_5_moe_text",)
     RULES = MOE_RULES
     V_HEADS = 32
     DENSE = False
+    MTP_EXPERTS = True                # the checkpoint has a next-token block's experts to convert
 
     def keys(self, ck):
         """Every language-model tensor but the fused experts, the next-token block's (in its own file) after the layers."""
@@ -84,7 +85,7 @@ class MoePlan(Q.Plan):
             raise S.ConvertError("config.json: the routed and shared experts differ in width, which the pack does not hold")
         n_layers = int(tc["num_hidden_layers"])
         for layer, prefix in [(l, f"{LAYER_PREFIX}{l}.") for l in range(n_layers)] + \
-                ([(n_layers, MTP_PREFIX)] if int(tc.get("mtp_num_hidden_layers", 0)) == 1 else []):
+                ([(n_layers, MTP_PREFIX)] if int(tc.get("mtp_num_hidden_layers", 0)) == 1 and self.MTP_EXPERTS else []):
             names = tuple(prefix + k for k in EXPERT_KEYS)
             if names[0] not in ck.t and prefix + "mlp.experts.0.gate_proj.weight" in ck.t:   # the experts one by one
                 for e in range(self.n_expert):
