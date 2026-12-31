@@ -103,8 +103,11 @@ class TpPromptPath;
 struct BatchScratch;
 class Session;
 
+namespace asym { class Stripe; }
+
 class Mistral5Model final : public model::LoadedModel {
 public:
+    std::shared_ptr<asym::Stripe> stripe;
     Mistral5Model();
     ~Mistral5Model() override;
     model::Result plan(const model::LoadRequest& req, core::LoadPlan& reads,

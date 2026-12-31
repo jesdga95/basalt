@@ -26,6 +26,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "basalt/log.hpp"
+#include "models/mistral5/peer_projection.hpp"
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/model/flag_defaults.hpp"
 #include "basalt/models/context_room.hpp"
@@ -747,7 +748,10 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
 }
 
 bool Mistral5Model::pack_paired_downs(int rank, std::string& err) {
-    if (slots_ > 1) return true;   // batch windows can exceed 32 rows; keep paired layout for solo windows
+    // Two small windows also fit the paired projection. A larger batch must keep the original layout.
+    if (slots_ > 1 && (slots_ != 2 || window_rows() > 32 || tp2_ || flags_.reproducible ||
+                       flags_.gpus.mode != program::GpuMode::Peer || flags_.gpus.cards.size()!=2 ||
+                       flags_.peer_reserve_mib < 1280)) return true;
     namespace mx = basalt::prefill::mxfp8;
     auto fits = [](const Mx8& m) {
         if (!m.w || m.rows != 3072 || (m.K != 2048 && m.K != 4096 && m.K != 6144 && m.K != 12288)) return false;
@@ -797,6 +801,18 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, decode_copies, err)))
         return {model::Status::Error, "mistral5: " + err};
     if (!pack_paired_downs(0, err)) return {model::Status::Error, "mistral5: " + err};
+    if (req.gpus.mode == program::GpuMode::Peer && req.gpus.cards.size() == 2 && !req.reproducible &&
+        req.peer_reserve_mib >= 1280 && slots_ == 2) {
+        try {
+            auto split = std::make_shared<asym::Stripe>();
+            if (split->prepare(*this)) {
+                stripe = std::move(split);
+                basalt::log::info("basalt mistral5", "peer projections active for one to four decode rows");
+            }
+        } catch (const std::exception& e) {
+            return {model::Status::Error, std::string("mistral5: peer projections: ") + e.what()};
+        }
+    }
     prompt_peer_windows_ = !tier_->peers().empty() && !req.reproducible && !req.diag_tier_frozen &&
                            prompt_peer_resident(tier_->gpu_slots(), (int64_t) pack_.geo.n_expert * pack_.geo.n_moe,
                                                 tier_->peer_homes(), pack_.geo.n_expert);

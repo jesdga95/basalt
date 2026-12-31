@@ -16,6 +16,7 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
+#include "models/mistral5/peer_projection.hpp"
 
 #include <cmath>
 #include <stdexcept>
@@ -183,7 +184,12 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     const int stride = rows > kRows ? kSoloRows : kRows;
     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * stride * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
-    if (w.prompt_rows(rows)) {
+    const float* remote = nullptr;
+    int remote_n = 0;
+    if (m_.stripe && window && !batch && !w.prompt_rows(rows) && rows >= 1 && rows <= 4 && xq && layer_split_) {
+        remote = m_.stripe->product(b.gdp.in, w.xq, w.proj, rows, stream_, w.xa, b.gdp.ab.w, ab, remote_n);
+        bk::pdl_state().plain = 1;
+    } else if (w.prompt_rows(rows)) {
         prompt_->gdp_input(b.gdp, reinterpret_cast<const uint16_t*>(w.xa), rows, w.proj, ab, lab, stream_);
     } else {
         mx8(w, b.gdp.in, xq ? nullptr : w.xa, rows, w.proj);
@@ -204,8 +210,18 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         } else {
             float* in = rec_in_ + (size_t) b.state * stride * cc;
             float* conv = rec_conv_ + (size_t) b.state * stride * cc;
-            // the records keep the inputs and the prepared rows
-            gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
+            // The helper wrote the suffix of each projected row directly into mapped memory.
+            if (remote && rows == 1) {
+                asym::grid_run(w.proj, remote, remote_n, b.gdp.conv, cst, rows, conv, in, ab, b.gdp.a_log, b.gdp.dt_bias,
+                               st, st, w.go, b.gdp.norm, g_.rms_eps, w.xq, nullptr, w.upd, stream_);
+                bk::pdl_state().plain = 1;
+                mx8(w, b.gdp.out, nullptr, rows, w.upd);
+                return;
+            }
+            if (remote) {
+                asym::fold_prep(w.proj, remote, remote_n, b.gdp.conv, cst, rows, conv, in, ab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+                bk::pdl_state().plain = 1;
+            } else gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
             gdp_scan(conv, ab, abw, st, rows == 1 ? st : gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);   // one row: in place
         }
     } else {
@@ -639,19 +655,29 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     join_pending_ = false;
     void* xq = w.prompt_rows(rows) ? nullptr : w.xq;   // a window's, a batch window's too (w.xq holds its rows)
     const bool fork = !w.prompt_rows(rows);
+    auto* stripe = window && fork && only_block < 0 && segs_.empty() && rows >= 1 && rows <= 4 && xq ? m_.stripe.get() : nullptr;
+    void* mirror = nullptr;
     struct Write {
         const float *u = nullptr, *u2 = nullptr, *write = nullptr, *retain = nullptr;
     } pend;
     const auto step = [&](StreamRead a, StreamRead b, int n) {
         const StreamRead rd[2] = {a, b};
-        stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
+        if (mirror) {
+            asym::publish_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n, eps, rows, mirror, stream_);
+            mirror = nullptr;
+        } else stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
         pend = {};
     };
     // Both dense and shared MLPs consume the read in its product's activation format.
     const auto ffn = [&](const BlockWeights& b, const Mx8& up, const Mx8& down, auto&& mid) {
         if (xq) {
+            const bool cut = stripe && b.b.kind == Kind::Mlp;
+            if (cut) mirror = stripe->mirror();
             step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
-            window_mlp(w, up, down, rows, true);
+            if (cut) {
+                stripe->dense(up, down, xq, w.ffh, w.upd, rows, g_.clamp, stream_);
+                bk::pdl_state().plain = 1;
+            } else window_mlp(w, up, down, rows, true);
         } else if (touched(w, At::Up) || touched(w, At::Down)) {
             step({b.ffn.read, b.ffn_norm, w.xf}, {}, 1);
             mid();
@@ -698,6 +724,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             }
             moe_finish(w, b.moe, rows, true, w.routed, &warm);
         };
+        layer_split_ = stripe && b.b.kind == Kind::Gdp;
+        if (layer_split_) mirror = stripe->mirror();
         StreamRead attn{b.attn.read, b.attn_norm, w.xa, xq};
         if (!fork && b.b.kind == Kind::Gdp) {
             // Both projections read after the routed branch has used the prompt's own input planes.
@@ -719,6 +747,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 routed_rd.out_bf16_lo = routed_rd.out_bf16 + (size_t) rows * E;
             }
             step(routed_rd, attn, 2);
+            if (layer_split_) {
+                stripe->start(b.gdp.in, rows, stream_);
+                bk::pdl_state().plain = 1;
+            }
             if (fork) {
                 const bool route_first = !m_.experts()->all_on_card();
                 // When any expert is off the card, the router, the latent projection and what leaves the card go first,
@@ -746,6 +778,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             }
         } else {
             step(attn, {}, 1);
+            if (layer_split_) {
+                stripe->start(b.gdp.in, rows, stream_);
+                bk::pdl_state().plain = 1;
+            }
         }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state, prompt_end);

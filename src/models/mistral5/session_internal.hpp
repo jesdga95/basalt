@@ -189,6 +189,7 @@ private:
 };
 
 class Session final : public model::BatchSession {
+    bool layer_split_ = false;
 public:
     explicit Session(Mistral5Model& m) : m_(m), g_(m.local_geo()) {}
     ~Session() override;
