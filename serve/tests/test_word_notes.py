@@ -1,7 +1,10 @@
 """Word files whose text is not all in the body: notes, comments, and the headers and footers of the pages."""
 from __future__ import annotations
 
+import io
 import unittest
+import zipfile
+from unittest import mock
 
 from serve.api import documents
 from serve.tests.test_documents import PR, R, W, anthropic_doc, office
@@ -57,6 +60,21 @@ class BesideTheBody(unittest.TestCase):
                     footnotes=note("footnote", 1, "* Bergen") + note("footnote", 2, "gone") + note("footnote", 3, "until May"))
         self.assertEqual(text, "Kim [footnote: * Bergen], Oslo [footnote 1: until May]")
 
+    def test_notes_whose_numbers_start_again_have_none(self):
+        body = f'<w:p><w:pPr>{{}}</w:pPr>{mark("footnote", 1)}</w:p><w:p>{mark("footnote", 2)}</w:p>'
+        notes = note("footnote", 1, "Oslo") + note("footnote", 2, "Bergen")
+        for own, number in (("numRestart", "eachSect"), ("numRestart", "eachPage"), ("numStart", "5")):
+            own = f'<w:footnotePr><w:{own} w:val="{number}"/></w:footnotePr>'
+            for where in ({"body": body.format(section(more=own))}, {"body": body.format(""), "settings": own}):
+                with self.subTest(own=own, where=list(where)):
+                    self.assertEqual(read(**where, footnotes=notes), "[footnote: Oslo]\n [footnote: Bergen]")
+        usual = '<w:footnotePr><w:numRestart w:val="continuous"/><w:numStart w:val="1"/></w:footnotePr>'
+        self.assertEqual(read(body.format(section(more=usual)), footnotes=notes), "[footnote 1: Oslo]\n [footnote 2: Bergen]")
+
+    def test_the_columns_of_a_header_stay_apart(self):
+        columns = '<w:p><w:r><w:t>Office</w:t></w:r><w:r><w:ptab/></w:r><w:r><w:t>Report</w:t></w:r></w:p>'
+        self.assertEqual(read(para("Text") + section(("header", "default", "header1")), header1=columns), "[header: Office\tReport]\nText")
+
     def test_headers_and_footers_are_read_once(self):
         first = section(("header", "default", "header1"), ("footer", "default", "footer1"))
         text = read(f"<w:p><w:pPr>{first}</w:pPr><w:r><w:t>One</w:t></w:r></w:p>{para('Two')}"
@@ -78,9 +96,23 @@ class BesideTheBody(unittest.TestCase):
         self.assertEqual(read(body), "Text")
         self.assertEqual(read(body, footnotes="<broken", comments="<broken", header1="<broken", settings="<broken"), "Text")
 
-    def test_a_note_does_not_lead_back_to_itself(self):
-        loop = f'<w:footnote w:id="1"><w:p><w:r><w:t>see</w:t></w:r>{mark("footnote", 1)}</w:p></w:footnote>'
-        self.assertEqual(read(f'<w:p><w:r><w:t>Text</w:t></w:r>{mark("footnote", 1)}</w:p>', footnotes=loop), "Text [footnote 1: see]")
+    def test_a_mark_in_a_note_leads_to_a_comment_alone(self):
+        notes = "".join(f'<w:footnote w:id="{k}"><w:p><w:r><w:t>see</w:t></w:r>{mark("footnote", k)}{mark("footnote", k + 1)}'
+                        f'{mark("comment", k)}</w:p></w:footnote>' for k in range(500))
+        text = read(f'<w:p><w:r><w:t>Text</w:t></w:r>{mark("footnote", 0)}</w:p>', footnotes=notes, comments=note("comment", 0, "Which?"))
+        self.assertEqual(text, "Text [footnote 1: see [comment: Which?]]")
+
+    def test_a_part_is_unpacked_once_and_counted_when_it_is_damaged(self):
+        body = section(("header", "default", "header1")) * 40 + para("Text")
+        with mock.patch.object(documents, "_xml", wraps=documents._xml) as unpacked:
+            self.assertEqual(read(body, header1="<broken"), "Text")
+        self.assertEqual([call.args[1] for call in unpacked.call_args_list].count("word/header1.xml"), 1)
+        stored, state = io.BytesIO(), [0, 0]
+        with zipfile.ZipFile(stored, "w") as z:
+            z.writestr("a.xml", "<a>the text</a>")
+        with zipfile.ZipFile(io.BytesIO(stored.getvalue().replace(b"the text", b"another."))) as z, self.assertRaises(zipfile.BadZipFile):
+            documents._xml(z, "a.xml", state)
+        self.assertEqual(state, [15, 1])
 
 
 if __name__ == "__main__":
