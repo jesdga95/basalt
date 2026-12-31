@@ -158,6 +158,11 @@ int XingSession::window_cap_card(int card, int want_tokens) {
         if (basalt::core::gpu_mem_info(&free_now, &total_now) != cudaSuccess) return goal;
         const uint64_t free_bytes = (uint64_t) free_now + scratch;
         const uint64_t avail = free_bytes > (own + kWindowMargin) ? (free_bytes - own - kWindowMargin) : 0;
+        // Avoid another pass over streamed experts when the whole larger tile already fits.
+        if (pass == 0 && cards_ == 1 && !peer_share && want_tokens > kMaxPrefillChunk) {
+            const int wide = std::min(want_tokens, kWidePrefillChunk);
+            if (win_need(wide) <= avail) return wide;
+        }
         const int cap = fit_cap(avail);
 
         if (cap >= goal || (cap > 0 && (pass > 0 || goal <= kExpertRows))) return cap;
@@ -195,7 +200,7 @@ int XingSession::window_cap_card(int card, int want_tokens) {
 }
 
 int XingSession::window_cap(int want_tokens) {
-    int cap = std::clamp(want_tokens, 1, kMaxPrefillChunk);
+    int cap = std::clamp(want_tokens, 1, kWidePrefillChunk);
     for (int c = 0; c < cards_; ++c) cap = std::min(cap, window_cap_card(c, want_tokens));
     return cap;
 }

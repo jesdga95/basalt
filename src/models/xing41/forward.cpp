@@ -314,7 +314,7 @@ XingForward::XingForward(const XingModel& model, int card, std::string& err)
         std::memset(h_join_, 0, 64);
         if (prompt_moe_usable(model_.pack(), l_begin_, l_end_)) {
             auto pm = std::make_unique<PromptMoe>(model_, card_, model_.stream(card_));
-            if (!pm->init(kMaxPrefillChunk, cublas_, err)) return;
+            if (!pm->init(kWidePrefillChunk, cublas_, err)) return;
             prompt_moe_ = std::move(pm);
         }
     }

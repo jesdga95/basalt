@@ -27,6 +27,8 @@ class XingSession;
 struct DevTensor;
 
 inline constexpr int kMaxPrefillChunk = 8192;
+// Larger prompt windows use spare memory only. Tier reservations stay at the normal chunk size.
+inline constexpr int kWidePrefillChunk = 16384;
 inline constexpr int kShortPrefillChunk = 256;
 inline constexpr int kAttStripe = 256;
 inline constexpr int kIdxScoreRows = 16;
