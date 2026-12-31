@@ -10,7 +10,7 @@ from unittest import mock
 
 from serve.api import documents
 from serve.tests.test_document_pictures import FULL_PAGE, read, shape
-from serve.tests.test_documents import make_scans
+from serve.tests.test_documents import jpeg, jpeg_xobject, make_scans
 
 GREY, RGB, PALETTE = 0, 2, 3                            # a PNG's numbers for them
 SIZE = WIDTH, HEIGHT = 101, 67
@@ -78,27 +78,40 @@ class StoredPngs(unittest.TestCase):
             rows = some_rows(kind, 8)
             self.check(pdf(picture(kind, 8, rows, "[/ICCBased 5 0 R]"), Profile=stream(b"", f"/N {colors}")), png(kind, 8, rows))
 
-    def test_a_sample_past_the_palettes_end_has_its_last_colour(self):
-        rows = some_rows(PALETTE, 4)
-        self.check(pdf(picture(PALETTE, 4, rows, "[/Indexed /DeviceRGB 1 <000000F0F1F2>]")),
-                   png(PALETTE, 4, rows, bytes(3) + b"\xf0\xf1\xf2" * 15))
+    def test_a_palette_of_another_length(self):
+        """Its last colour is the one that the PDF names, also for samples past it. A colour that is missing is black."""
+        rows, light = some_rows(PALETTE, 4), b"\xf0\xf1\xf2"
+        for last, table, colours in ((1, light * 2, light * 16), (1, bytes(3) + light + b"abc", bytes(3) + light * 15),
+                                     (3, light * 2, light * 2 + bytes(42)), (1, light[:2], light[:2] + bytes(46))):
+            with self.subTest(last=last, table=table):
+                self.check(pdf(picture(PALETTE, 4, rows, f"[/Indexed /DeviceRGB {last} <{table.hex()}>]")), png(PALETTE, 4, rows, colours))
 
     def test_any_other_picture_is_left_to_pypdf(self):
-        rows, plain = some_rows(GREY, 8), zlib.compress(random.Random(0).randbytes(WIDTH * HEIGHT))
-        unpacked, grey, flate = zlib.decompress(rows), "/DeviceGray", "/Filter /FlateDecode"
+        rows, grey, never = some_rows(GREY, 8), "/DeviceGray", zlib.compressobj()
+        unpacked = zlib.decompress(rows)
+
+        def parms(entries: str) -> bytes:
+            return pdf(picture(GREY, 8, rows, grey, filters=f"/Filter /FlateDecode /DecodeParms << {entries} >>"))
         others = {
             "inverted": pdf(picture(GREY, 8, rows, grey, "/Decode [1 0]")),
             "with a soft mask": pdf(picture(GREY, 8, rows, grey, "/SMask 5 0 R"), Mask=picture(GREY, 8, rows, grey)),
             "with a clear colour": pdf(picture(GREY, 8, rows, grey, "/Mask [0 9]")),
             "a stencil": pdf(picture(GREY, 1, some_rows(GREY, 1), grey, "/ImageMask true")),
-            "no rows of a PNG": pdf(picture(GREY, 8, plain, grey, filters=flate)),
-            "TIFF's filter": pdf(picture(GREY, 8, plain, grey, filters=f"{flate} /DecodeParms << /Predictor 2 /Columns {WIDTH} >>")),
-            "rows of another width": pdf(picture(GREY, 8, rows, grey, filters=f"{flate} /DecodeParms << /Predictor 15 /Columns {WIDTH + 1} >>")),
+            "no filters": parms(f"/Predictor 1 /Columns {WIDTH}"),
+            "TIFF's filter": parms(f"/Predictor 2 /Columns {WIDTH}"),
+            "rows of another width": parms(f"/Predictor 15 /Columns {WIDTH + 1}"),
+            "rows in colour": parms(f"/Predictor 15 /Columns {WIDTH} /Colors 3"),
+            "rows of 4 bits": parms(f"/Predictor 15 /Columns {WIDTH} /BitsPerComponent 4"),
+            "colour of 4 bits": pdf(picture(RGB, 4, some_rows(RGB, 4), "/DeviceRGB")),
             "an ink": pdf(picture(GREY, 8, rows, "[/Separation /Black /DeviceGray 5 0 R]"),
                           Tint=b"<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>"),
             "a sixth filter": pdf(picture(GREY, 8, zlib.compress(b"\x05" + unpacked[1:]), grey)),
             "a row missing": pdf(picture(GREY, 8, zlib.compress(unpacked[:-1 - WIDTH]), grey)),
+            "a row too many": pdf(picture(GREY, 8, zlib.compress(unpacked + unpacked[:1 + WIDTH]), grey)),
             "cut off": pdf(picture(GREY, 8, rows[:len(rows) // 2], grey)),
+            "cut off after the last row": pdf(picture(GREY, 8, rows[:-6], grey)),
+            "never finished": pdf(picture(GREY, 8, never.compress(unpacked) + never.flush(zlib.Z_SYNC_FLUSH), grey)),
+            "a sixth filter after 4 MB": pdf(picture(GREY, 8, zlib.compress(bytes(2101 * 2099) + b"\x05" + bytes(2100), 1), grey, size=(2100, 2100))),
         }
         for name, file in others.items():
             with self.subTest(name):
@@ -113,6 +126,16 @@ class StoredPngs(unittest.TestCase):
                 with self.subTest(kind=kind, **limit), mock.patch.multiple(documents, **limit):
                     self.assertEqual([shape(p) for p in read(file)[1]], [("PNG", 51, 34)])
 
+    def test_which_of_two_pictures_is_the_page(self):
+        """The larger one. One over pypdf's limit may be only the background of a smaller one."""
+        def flat(*size):
+            return picture(RGB, 8, zlib.compress(bytes((1 + 3 * size[0]) * size[1]), 1), "/DeviceRGB", size=size)
+        both = FULL_PAGE + b"q 200 0 0 200 20 580 cm /%s Do Q"
+        file = make_scans([both % pair for pair in ((b"Chart", b"Logo"), (b"Logo", b"Chart"), (b"Large", b"Logo"), (b"Large", b"Chart"))],
+                          {"Logo": flat(512, 511), "Chart": jpeg_xobject(jpeg(640, 512)), "Large": flat(4400, 4300)})
+        self.assertEqual([shape(p) for p in read(file)[1]],
+                         [("JPEG", 640, 512), ("JPEG", 640, 512), ("PNG", 4400, 4300), ("JPEG", 640, 512)])
+
     def test_a_colour_page_at_600_dpi_is_read(self):
         """It has more samples than pypdf unpacks."""
         size = 4960, 7016
@@ -123,10 +146,11 @@ class StoredPngs(unittest.TestCase):
 class OtherPictures(unittest.TestCase):
     def test_a_png_that_pypdf_wrote_is_not_written_again(self):
         from PIL import Image
-        samples = random.Random(1).randbytes(WIDTH * HEIGHT * 3)
-        with mock.patch.object(documents, "_png", side_effect=AssertionError):
-            [found] = read(pdf(picture(RGB, 8, zlib.compress(samples), "/DeviceRGB", filters="/Filter /FlateDecode")))[1]
-        self.assertTrue(Image.open(io.BytesIO(found)).tobytes() == samples)
+        for mode, bits, kind, space in (("RGB", 8, RGB, "/DeviceRGB"), ("1", 1, GREY, "/DeviceGray")):
+            image = Image.effect_noise(SIZE, 80).convert(mode)
+            with self.subTest(mode=mode), mock.patch.object(documents, "_png", side_effect=AssertionError):
+                [found] = read(pdf(picture(kind, bits, zlib.compress(image.tobytes()), space, filters="/Filter /FlateDecode")))[1]
+                self.assertTrue(Image.open(io.BytesIO(found)).tobytes() == image.tobytes())
 
 
 if __name__ == "__main__":

@@ -31,8 +31,9 @@ pages 40-55 of a long manual without parsing it.
   (`[page K: scanned, as an image]`). A page with under 200 characters of text (a slide, a stamped scan) gives its text and then its
   largest image, when that has at least 512 x 512 pixels (`[page K, with its image]`). Images need `--vision`; a system prompt cannot
   hold one. An image over the encoder's 64 megapixels or 32 MiB is halved in width and height until it fits. One over 18.75
-  megapixels in colour, or 75 in grey, is read only as a JPEG without a soft mask, in colour up to 64 megapixels, and gives way to an
-  image within those limits that has at least 512 x 512 pixels. A page with neither text nor image says `[page K: no text]`.
+  megapixels in colour, or 75 in grey, is read only as a JPEG or as the rows of a PNG, both without a soft mask, in colour up to 64
+  megapixels, and gives way to an image within those limits that has at least 512 x 512 pixels. A page with neither text nor image
+  says `[page K: no text]`.
 - What a form's fields are filled in with follows their page under `[page K: filled form fields]`, one `name: value` line each in the
   order of the page. The name is the field's tooltip when it has one. A ticked box says `checked`, a group of options the one chosen.
   Empty and hidden fields are left out.

@@ -501,15 +501,17 @@ def _plain_jpeg(stored: dict) -> bool:
     return (kind[-1] if isinstance(kind, list) and kind else kind) == "/DCTDecode" and "/SMask" not in stored
 
 
-def _largest(page, images: dict) -> tuple:
-    """The largest of these images, a PNG's bytes or as pypdf decodes it, its pixels, and the plain JPEGs that are over pypdf's
-    size limit."""
+def _largest(page, images: dict, colour_pixels: int = 75_000_000 // 4) -> tuple:
+    """The largest of these images, a PNG's bytes or as pypdf decodes it, its pixels, and the plain JPEGs and PNGs that are over
+    pypdf's size limit, which is `colour_pixels` in colour."""
     best, size, over = None, 0, {}
     for key, stored in images.items():
         png = stored_png(stored, IMAGE_MAX_PIXELS, IMAGE_MAX_BYTES)
         if png is not None:
             pixels = stored["/Width"] * stored["/Height"]
-            if pixels > size:
+            if pixels > colour_pixels and png[25] == 2:            # the kind of a PNG in colour without a palette
+                over[key] = stored
+            elif pixels > size:
                 best, size = png, pixels
             continue
         try:
@@ -534,9 +536,9 @@ def _png(pil) -> bytes:
 
 
 def _scan_of(page, min_pixels: int) -> str | None:
-    """The largest image a page draws as a data: URL, or None when it has fewer than `min_pixels`. A plain JPEG over pypdf's
-    limit, as a colour photo of 24 megapixels is, counts only where no image within it has MIN_PICTURE_PIXELS: beside one it
-    may be no more than the background. An image the encoder would refuse for its size is halved until it fits."""
+    """The largest image a page draws as a data: URL, or None when it has fewer than `min_pixels`. A plain JPEG or PNG over
+    pypdf's limit, as a colour photo of 24 megapixels is, counts only where no image within it has MIN_PICTURE_PIXELS: beside
+    one it may be no more than the background. An image the encoder would refuse for its size is halved until it fits."""
     try:
         images = _drawn_images(page)
     except Exception:  # noqa: BLE001  content or resources pypdf cannot read
@@ -546,7 +548,7 @@ def _scan_of(page, min_pixels: int) -> str | None:
         with contextlib.suppress(ImportError):         # the pypdf of an externally managed Python may lack the setting
             from pypdf import apply_configuration
             with apply_configuration(image_maximum_buffer_size=4 * IMAGE_MAX_PIXELS):    # 4 bytes for a colour pixel
-                large, pixels, _ = _largest(page, over)
+                large, pixels, _ = _largest(page, over, IMAGE_MAX_PIXELS)
             if pixels > size:
                 best, size = large, pixels
     if best is None or size < min_pixels:
@@ -556,13 +558,12 @@ def _scan_of(page, min_pixels: int) -> str | None:
     img, pil = best
     if (pil.format or "").upper() == "JPEG" and img.data[:2] == b"\xff\xd8":
         raw, media = img.data, "image/jpeg"           # the scan's own bytes, not a second encoding
+    elif img.data[:4] == b"\x89PNG" and size <= IMAGE_MAX_PIXELS and len(img.data) <= IMAGE_MAX_BYTES:
+        raw, media = img.data, "image/png"            # pypdf has written it as one already
     else:
         if pil.mode not in ("RGB", "L", "RGBA", "LA"):
             pil = pil.convert("RGB")
-        if img.data[:4] == b"\x89PNG":
-            raw, media = img.data, "image/png"        # pypdf has written it as one already
-        else:
-            raw, media = _png(pil) if size <= IMAGE_MAX_PIXELS else b"", "image/png"
+        raw, media = _png(pil) if size <= IMAGE_MAX_PIXELS else b"", "image/png"
     while size > 1 and (size > IMAGE_MAX_PIXELS or len(raw) > IMAGE_MAX_BYTES):
         pil = (pil.convert("RGB") if pil.mode == "CMYK" else pil).reduce(2)
         size, raw, media = pil.width * pil.height, _png(pil), "image/png"
