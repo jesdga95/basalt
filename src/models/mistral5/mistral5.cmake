@@ -160,3 +160,6 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME mistral5_tp2_parity COMMAND mistral5_tp2_parity)
   set_tests_properties(mistral5_tp2_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 endif()
+
+target_sources(mistral5_kernels PRIVATE src/models/mistral5/kernels/peer_read.cu)
+target_sources(model_mistral5 PRIVATE src/models/mistral5/peer_read.cpp)

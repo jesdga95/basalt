@@ -38,7 +38,7 @@ void CUDART_CB report_live(void* arg) {
 bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
                            const model::PrefillCallbacks& callbacks, int base,
                            const model::PrefillImageSpan* images, int n_images, const model::PrefillTextSpan* text,
-                           int64_t kv_end) {
+                           int64_t kv_end, int read_tokens) {
     const int E = g_.n_embd;
     const bool grouped = images && n_images > 0;
     const bool tail = !grouped && rows <= chunk_from();
@@ -89,7 +89,9 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 embed_streams(m_.embedding(), w.io, n_of(s), E, w.streams, stream_);
             }
         }
-        prompt_->start(stream_);
+        const bool eligible = tokens && !embeds && !grouped && S > 0 && n_of(S - 1) > kRows &&
+                              (S == 1 || read_tokens > 2500);
+        prompt_->start(stream_, eligible ? n_of(0) : 0, read_tokens);
         // The next block starts after every chunk of the previous block. Count it once,
         // when the stream gets there, rather than when the host enqueues the work.
         const size_t blocks = m_.blocks().size();
@@ -289,7 +291,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
         int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk + (passes_left == 1 ? ride : 0));
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
-        if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err, r, t0, nullptr, 0, nullptr, kv_end)) return {model::Status::Error, "mistral5: " + err};
+        if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err, r, t0, nullptr, 0, nullptr, kv_end,
+                          r.n_images ? 0 : std::max(r.n_tokens, r.total_tokens)))
+            return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;

@@ -62,7 +62,7 @@ struct ExpertBufs {
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down = false, bool down_sectors = false,
-                     const float* rw = nullptr);
+                     const float* rw = nullptr, int planned_blocks = 0);
 
 class PromptPath {
 public:
@@ -139,7 +139,7 @@ public:
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     /// Prepare the staging buffers for a pass.
-    void start(cudaStream_t st);
+    void start(cudaStream_t st, int first_rows = 0, int total = 0);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores. Null x uses input_planes(); `planes`: where x is
     /// rounded to, in place of the path's own choice.
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st, void* planes = nullptr);
@@ -257,6 +257,7 @@ private:
     bool kv_copy_pending_ = false;
     struct Staged {
         int k;
+        int expert = -1;
         const uint8_t* host;      // null: homed on a second card (gpu-mode peer), copied in through bounce_
         uint64_t bytes;
         const uint8_t* peer = nullptr;
@@ -276,6 +277,32 @@ private:
         int n = 0;
     } bounce_;
     bool open_bounce(std::string& err);
+    // While active, peer reads borrow this session's weight bounce and its peer stream.
+    struct PeerRead {
+        struct Pipeline;
+        std::unique_ptr<Pipeline> pipe;
+        ~PeerRead();
+        int device = -1, rows = 0, slots = 0, pending = -1;
+        int layers = 0, main_copies = 0, peer_copies = 0, saved = 0, peer_pairs = 0;
+        cudaStream_t stream = nullptr;
+        std::vector<void*> owned;
+        ExpertBufs eb;
+        int32_t *local = nullptr, *remote = nullptr;
+        unsigned long long* table = nullptr;
+        void* act = nullptr;
+        float *out = nullptr, *main_view = nullptr, *peer_view = nullptr;
+        uint8_t* stage = nullptr;
+    };
+    std::unique_ptr<PeerRead> read_;
+    bool begin_peer_read(int rows, bool pipeline = false);
+    bool pipelined_read() const { return read_ && read_->pipe; }
+    void route_peer_batches(int l, const int32_t* ids, int rows, cudaStream_t st);
+    void run_peer_batches(int l, int rows, float* out, cudaStream_t st, bool peer);
+    void launch_peer_read(int l, const int32_t* ids, int rows, cudaStream_t st);
+    void join_peer_read(int l, int rows, float* out, cudaStream_t st);
+    uint8_t* stage_ptr(int bank, int slot) const {
+        return staging_ + ((size_t) bank * stage_n_ + slot) * m_.stage_slot();
+    }
     uint8_t* bounce_slot(int b, int j) const { return bounce_.host + ((size_t) b * bounce_.n + j) * m_.stage_slot(); }
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
     // ---- the experts only the pack file holds (prompt_files.cpp); nothing of it is allocated without any

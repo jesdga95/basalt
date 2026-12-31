@@ -280,6 +280,7 @@ cudaError_t PromptPath::alloc_all() {
 }
 
 void PromptPath::free_all() {
+    read_.reset();
     // No transfer may outlive the scratch it uses, including the initial clear on an error path.
     if (copy_) cudaStreamSynchronize(copy_);
     if (kv_copy_) cudaStreamSynchronize(kv_copy_);
@@ -685,7 +686,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 if (routed_ && off_host_[(size_t) l * NE + e]) dev = staging_;
             }
             if (!dev) {
-                Staged x{0, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
+                Staged x{0, e, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
                 x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
                 if (x.host && !src.peer && !tier->ram_blob(l, e)) {
                     x.file = true, x.at = m_.pack().experts_range.offset + m_.pack().experts[(size_t) l].offset + (uint64_t) e * x.bytes;
@@ -754,6 +755,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
 }
 
 bool PromptPath::end(cudaStream_t st, std::string& err, bool defer_peer) {
+    read_.reset();
     if (!began_) {
         const bool has_def = m_.tier() && m_.tier()->has_deferred_restore();
         return core::drain_deferred_on_end(began_, defer_peer, has_def,
@@ -938,13 +940,18 @@ bool PromptPath::issue(int l, int rows, cudaStream_t st, std::string& err) {
     return true;
 }
 
-void PromptPath::start(cudaStream_t st) {
+void PromptPath::start(cudaStream_t st, int first_rows, int total) {
+    read_.reset();
     first_pending_ = staging_ && m_.geo().n_moe > 0 && !routed_;
     pass_rows_ = 0;
     if (!first_pending_) return;
     cudaEventRecord(done_[0], st);   // the previous pass has finished reading both buffers
     cudaEventRecord(done_[1], st);
     timed_rows_ = 0;
+    if (first_rows && total >= 300 && total <= 14000 && m_.stripe && begin_peer_read(first_rows, total > 2500)) {
+        pass_timed_ = first_pending_ = false;
+        return;
+    }
     pass_timed_ = pass_ev_[1] && cudaEventRecord(pass_ev_[0], st) == cudaSuccess;
 }
 
