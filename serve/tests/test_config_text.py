@@ -60,6 +60,18 @@ class Text(unittest.TestCase):
         self.assertEqual([line for line, _ in self.problems('"kv": "fp8"', '"port": 1,\n"nonsense-key": 1')], [5, 6])
         self.assertEqual(self.problems('"kv": "fp8"', '"kv": "fp8",\n"kv": "int8"'), [(6, "kv: already set in this block")])
 
+    def test_repeated_top_level_keys_cannot_silently_replace_a_section(self):
+        for key, first, line in (("version", "2", 3), ("server", '{"port": 9000}', 4), ("engine", '{"spec": 3}', 5),
+                                 ("models", '[{"model": "other.basalt"}]', 9)):
+            with self.subTest(key):
+                name = f'"{key}":'
+                self.assertEqual(self.problems(name, f"{name} {first},\n  {name}"), [(line, f"{key}: already set in this block")])
+        got = self.read()
+        text = got["text"].replace('"server":', '"server": {},\n  "s\\u0065rver":')
+        with self.assertRaisesRegex(ValueError, "line 4: server: already set in this block"):
+            self.tab.save(text, got["revision"], True)
+        self.assertEqual(self.path.read_text(), TEXT)
+
     def test_a_missing_model_file(self):
         self.tab.editor.cli, self.tab.editor.engine_bin = ["--engine-bin", "/no/basalt", "--config", str(self.path)], None
         self.assertEqual(self.problems("8080", "8081"), [(9, f"model: file not found: {self.path.parent / 'm.basalt'}")])
