@@ -171,6 +171,7 @@ The server's own API reference is at `/openapi.json`, rendered as Swagger UI at 
 | [Mistral 5 Nano](docs/models/mistral5.md) | 1M | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) | [precision](docs/precision/mistral5.md) |
 | [Muse Glimmer 1.5](docs/models/museglimmer.md) | 1M | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt) ([STQ](docs/models/museglimmer.md#stq-packs)) | [precision](docs/precision/museglimmer.md) |
 | [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | the pack's own | next-n, off by default | no | [convert from Unsloth's GGUFs](docs/models/glm-5-3-flash.md#pack) | [precision](docs/models/glm-5-3-flash.md#against-the-bf16-reference) |
+| [Xing4.1-Flash](docs/models/xing41.md) | the pack's own | MTP | no | [convert from checkpoint](docs/models/xing41.md#pack) | [guide](docs/models/xing41.md) |
 
 Every model reads documents (PDF, text), and its drafter is on by default unless the table says otherwise.
 

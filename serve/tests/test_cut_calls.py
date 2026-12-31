@@ -14,6 +14,7 @@ from serve.models.mistral5 import Mistral5
 from serve.models.museglimmer import MuseGlimmer
 from serve.models.qwen import Qwen
 from serve.models.qwen4 import Qwen4
+from serve.models.xing41 import Xing41
 from serve.tests.test_reasoning_effort import concrete_dialects
 
 ARGS = {"path": "a.txt", "text": 'one "two"\nthree', "mode": 420, "tags": ["x", {"y": None}]}
@@ -50,6 +51,8 @@ def whole_calls():
         (Mistral5(), "[TOOL_CALLS]write[ARGS]" + json.dumps(ARGS)),
         (Qwen(), qwen),
         (Qwen4(), qwen),
+        (Xing41(), "<tool_call>write" + params("<param_key>{k}</param_key><param_value>{v}</param_value>")
+                   + "</tool_call>"),
     ):
         for tag in dialect.marked_controls:         # the control tokens its parser reads by id
             reply = reply.replace(tag, dialect.control_mark(tag))

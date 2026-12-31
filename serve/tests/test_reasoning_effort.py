@@ -22,6 +22,7 @@ from serve.models.inkling2 import Inkling2
 from serve.models.museglimmer import MuseGlimmer
 from serve.models.qwen import Qwen
 from serve.models.qwen4 import Qwen4
+from serve.models.xing41 import Xing41
 from serve.models import Dialect
 from serve.router import Router
 from serve.service import Service
@@ -140,7 +141,8 @@ def dialect_services(effort=None):
         ("hy4flash", Hy4Flash(), fixture("hy4_flash_chat_template.jinja")), ("hy41flash", Hy4Flash(), hy41_template()),
         ("inkling2", Inkling2(), fixture("inkling2_chat_template.jinja")),
         ("gemma4", Gemma4(), fixture("gemma4_chat_template.jinja")),
-        ("museglimmer", MuseGlimmer(), fixture("museglimmer_chat_template.jinja")))]
+        ("museglimmer", MuseGlimmer(), fixture("museglimmer_chat_template.jinja")),
+        ("xing41", Xing41(), "{% for m in messages %}<_user>{{ m.content }}</_user>{% endfor %}<_bot><think>"))]
 
 
 def concrete_dialects():
