@@ -368,6 +368,7 @@ Flow SessionRequest::read_to(int64_t to) {
         sl.partial_imgs = runtime_.req_imgs;
         sl.partial_owner = held_handle;
         sl.idle_busy = runtime_.busy_now();
+        sl.idle_decode_busy = runtime_.decode_busy_s;
         sl.idle_wall = Clock::now();
         sl.adapter = runtime_.adapter_cached;
         sl.imgs = runtime_.imgs_below(runtime_.req_imgs, at);
@@ -852,6 +853,7 @@ bool SessionRequest::yield_admission() {
     sb.partial_owner = held_handle;
     sb.checks = share_chain(runtime_.checks);
     sb.idle_busy = runtime_.busy_now();
+    sb.idle_decode_busy = runtime_.decode_busy_s;
     sb.idle_wall = Clock::now();
     if (b == 0 && runtime_.slot0_solo()) {
         runtime_.live = sb.ids;

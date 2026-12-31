@@ -130,7 +130,7 @@ void SessionRequest::note_grammar_draft(bool pruned, bool added) {
 int SessionRequest::before_window(int T, int64_t at) {
     const int b = rt_.active_slot();
     const int64_t want = std::min<int64_t>(at + T, runtime_.o.max_context);
-    const basalt::model::Result r = rt_.pool_back(b, want, b != 0);
+    const basalt::model::Result r = rt_.pool_back(b, want, b != 0, false, 0, /*decode_window=*/true);
     if (r.ok()) return 0;
     if (r.status != basalt::model::Status::Refused) {
         runtime_.err = r.message;
