@@ -150,6 +150,12 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         s.peer = true;
         s.layer = tl;
         s.peer_share = active_share(tl);
+        if (tier_ && tier_->peer_split().on()) {
+            for (int c = 0; c < tier_->peer_share_count(); ++c)
+                if (auto* sh = tier_->share_card(c)) s.peer_shares.push_back(sh);
+        } else if (s.peer_share) {
+            s.peer_shares.push_back(s.peer_share);
+        }
         s.peer_stream = stream;
     }
     if (s.prefix_rows && s.peer_acc) at = s.cpu_at + T;
@@ -182,14 +188,20 @@ bool PrefillFfnImpl::finish_share(Share& s, void* stream, std::string& err) {
         return false;
     }
     if (s.peer) {
-        s.peer = false;
+        bool joined = true;
+        std::string jerr;
         if (tier_ && tier_->peer_split().on()) {
             for (int c = 0; c < tier_->peer_share_count(); ++c)
                 if (auto* sh = tier_->share_card(c))
-                    if (!sh->join(stream, err)) return false;
-        } else if (!active_share(s.layer)->join(stream, err)) {
-            return false;
+                    if (!sh->join(stream, jerr) && joined) { joined = false; err = jerr; }
+        } else if (!active_share(s.layer)->join(stream, jerr)) {
+            joined = false;
+            err = jerr;
         }
+        s.peer = false;
+        s.peer_share = nullptr;
+        s.peer_shares.clear();
+        if (!joined) return false;
     }
     if (s.cpu.pair.empty()) return true;
     const size_t rows = s.cpu.pair.size(), n = (size_t) g_.n_embd;
@@ -624,13 +636,17 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
             if (!issue_next(err)) return false;
     }
     if (!peer.empty()) {
+        bool joined = true;
+        std::string jerr;
         if (tier_ && tier_->peer_split().on()) {
             for (int c = 0; c < tier_->peer_share_count(); ++c)
                 if (auto* sh = tier_->share_card(c))
-                    if (!sh->join(st, err)) return false;
-        } else if (!active_share(tl_cur)->join(st, err)) {
-            return false;
+                    if (!sh->join(st, jerr) && joined) { joined = false; err = jerr; }
+        } else if (!active_share(tl_cur)->join(st, jerr)) {
+            joined = false;
+            err = jerr;
         }
+        if (!joined) return false;
     }
     if (defer_next) {
         if (tier_ && tier_->peer_split().on()) {

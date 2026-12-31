@@ -181,7 +181,8 @@ inline Staging expert_staging(const DsModel& m) {
     st.scr = kernels::native_expert_scratch_bytes(routed, g.n_ff_exp);
     if (st.exl3) st.scr = std::max(st.scr, kernels::exl3_expert_scratch_bytes(routed, g.n_embd, g.n_ff_exp));
     st.xq = st.gguf ? kernels::native_q8_1_bytes(g.n_embd, rows) : 0;
-    st.rows = (((size_t) routed * g.n_embd * 4 + 255) & ~(size_t) 255) + 64;
+    const size_t join_words = std::max<size_t>(16, m.cards() > 1 ? (size_t) (m.cards() - 1) : 0);
+    st.rows = (((size_t) routed * g.n_embd * 4 + 255) & ~(size_t) 255) + ((join_words * 4 + 63) & ~(size_t) 63);
     return st;
 }
 // The staging's device bytes, each buffer at the driver's 2 MiB rounding.

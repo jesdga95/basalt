@@ -271,7 +271,7 @@ bool KernelOps::ensure_staging(std::string& err) {
         *c.h_join = 0;
         const size_t join_off = ((size_t) routed * g_.n_embd * 4 + 255) & ~(size_t) 255;
         c.d_peer_join = (uint32_t*) ((uint8_t*) c.ex_rows + join_off);
-        if (cudaMemset(c.d_peer_join, 0, 64) != cudaSuccess) {
+        if (cudaMemset(c.d_peer_join, 0, st.rows - join_off) != cudaSuccess) {
             err = "deepseek41: cannot zero peer join word";
             return false;
         }

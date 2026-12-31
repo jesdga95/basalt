@@ -59,9 +59,10 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     if (!peers.empty() && !ed_active) {
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
-        for (auto& u : peers)
+        for (auto& u : peers) {
             if (!u.p->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
-        for (auto& u : peers) armed.peers.push_back(u.p);
+            armed.peers.push_back(u.p);   // registered as armed: a later failure still releases this share
+        }
     }
     await_ids(st, T * K);
     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
@@ -547,9 +548,10 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     if (!peers.empty() && !ed_active) {
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
-        for (auto& u : peers)
+        for (auto& u : peers) {
             if (!u.p->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err)) return false;
-        for (auto& u : peers) armed.peers.push_back(u.p);
+            armed.peers.push_back(u.p);
+        }
     }
     if (shared_out) await_ids(st, K);
     else core::window_sync::host_sync(st);

@@ -56,6 +56,13 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     // --gpu-mode peer / split: a long chunk hands the second card its own experts and/or a priced share of RAM or
     // offloadable experts; under ~64 tokens the per-layer x-copy and return cost more than parallel products save
     StqPeerPrefill* sp = (!ed && T >= 64) ? stq_peer_for(tl) : nullptr;
+    if (sp && tier_ && tier_->peer_split().on()) {
+        // Every engaged second card needs its worker: a missing one would leave its residents' rows unwritten
+        // (they fall back to the main card below when sp is null).
+        if (stq_peers_.empty()) sp = nullptr;
+        for (const auto& w : stq_peers_)
+            if (!w) sp = nullptr;
+    }
     if (sp && T > sp->max_tokens()) sp = nullptr;
     const bool is_split_peer = (sp != nullptr && sp == split_stq_);
     const bool can_reduce = (sp != nullptr && sp->has_reduce());
@@ -555,8 +562,11 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             } else if (src.peer && tier_ && tier_->peer_for(tl)) {
                 int main_dev = 0;
                 cudaGetDevice(&main_dev);
-                const cudaError_t pe =
-                    cudaMemcpyPeerAsync(B.blobs, main_dev, src.peer, tier_->peer_for(tl)->device(), (size_t) ebytes, copy_);
+                const int home = tier_->home_card(tl, e);
+                const int src_dev = (home >= 0 && (size_t) home < tier_->peers().size() && tier_->peers()[(size_t) home])
+                                        ? tier_->peers()[(size_t) home]->device()
+                                        : tier_->peer_for(tl)->device();
+                const cudaError_t pe = cudaMemcpyPeerAsync(B.blobs, main_dev, src.peer, src_dev, (size_t) ebytes, copy_);
                 if (pe != cudaSuccess) {
                     err = std::string("deepseek41: peer copy of an STQ expert blob failed: ") + cudaGetErrorString(pe);
                     return false;

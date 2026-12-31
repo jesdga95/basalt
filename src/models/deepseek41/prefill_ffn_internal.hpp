@@ -165,6 +165,7 @@ private:
         const float* peer_acc = nullptr;         // non-null when PeerShare reduced into [T, n_embd] on main
         int layer = -1;                          // whose (the tier's layer): the share of that card joins it
         prefill::PeerShare* peer_share = nullptr;
+        std::vector<prefill::PeerShare*> peer_shares;   // every share that ran (split homes: one per second card)
         void* peer_stream = nullptr;
         std::thread cpu_thread;
         void join() {
@@ -172,9 +173,10 @@ private:
         }
         ~Share() {
             join();
-            if (peer && peer_share) {
+            if (peer) {
                 std::string ignored;
-                (void) peer_share->join(peer_stream, ignored);
+                for (auto* sh : peer_shares) (void) sh->join(peer_stream, ignored);
+                if (peer_shares.empty() && peer_share) (void) peer_share->join(peer_stream, ignored);
                 peer = false;
             }
         }

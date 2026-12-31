@@ -93,6 +93,7 @@ bool PrefillFfnImpl::start_peer(int il, int T, const float* x, const float* w, c
     red.w_count = (int64_t) T * K;
     red.acc_dst = dst;
     int64_t share_at = at;
+    std::vector<prefill::PeerShare*> submitted;
     for (int c = 0; c < n_sh; ++c) {
         prefill::PeerShare* sh = split_on ? tier_->share_card(c) : active_share(tl);
         if (!sh) continue;
@@ -118,8 +119,14 @@ bool PrefillFfnImpl::start_peer(int il, int T, const float* x, const float* w, c
         if (ex.empty()) continue;
         const bool use_red = !split_on && w != nullptr;
         float* const dst_c = rows_ + (size_t) share_at * (size_t) g_.n_embd;
-        if (!sh->run(share_layer(il), x, T, ex, dst_c, stream, err, use_red ? &red : nullptr, input_ready_event))
+        if (!sh->run(share_layer(il), x, T, ex, dst_c, stream, err, use_red ? &red : nullptr, input_ready_event)) {
+            for (auto* done : submitted) {   // settle shares already started before the caller reuses the buffers
+                std::string jerr;
+                (void) done->join(stream, jerr);
+            }
             return false;
+        }
+        submitted.push_back(sh);
         share_at += share_rows;
         if (use_red && red.active) {
             peer_acc = dst;
