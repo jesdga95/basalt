@@ -24,8 +24,8 @@ inline int64_t prompt_chunk_floor(int64_t expert_floor, int64_t short_read) {
 inline int alone_part_rows(int64_t cap, bool integrated, int64_t from, int64_t end, bool pictures, int64_t minimum) {
     if (!integrated || from != 0 || pictures || (cap != 4096 && cap != 8192 && cap != 16384) || end < 2 * cap)
         return kAloneRows;
-    const auto last_chunk = [end, cap](int64_t grid, int64_t minimum) {
-        const int64_t part = end < minimum ? end : minimum + (end - minimum) % grid;
+    const auto last_chunk = [end, cap](int64_t grid, int64_t min_part) {
+        const int64_t part = end < min_part ? end : min_part + (end - min_part) % grid;
         const int64_t width = basalt::prefill::one_card_chunks(part, cap, false, 0).first;
         return (part - 1) % width + 1;
     };
