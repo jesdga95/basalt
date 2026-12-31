@@ -4,8 +4,6 @@ from __future__ import annotations
 import struct
 import zlib
 
-import numpy as np
-
 _BITS = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8)}      # a PNG's kinds, grey, colour and palette, and their sample sizes
 _PACKED = {"/FlateDecode", "/LZWDecode", "/RunLengthDecode", "/ASCIIHexDecode", "/ASCII85Decode"}     # filters that give the samples
 
@@ -56,6 +54,7 @@ def stored_png(image, max_pixels: int) -> bytes | None:
             data = image.get_data() if _PACKED.issuperset(filters if isinstance(filters, list) else [filters]) else b""
             if len(data) < height * row:                           # another filter, or a damaged one: left to pypdf, which mends some
                 return None
+            import numpy as np
             grid = np.frombuffer(data, np.uint8, height * row).reshape(height, row)
             if bits == 16:
                 grid, bits = grid[:, ::2], 8                       # the upper byte is all that the engine reads

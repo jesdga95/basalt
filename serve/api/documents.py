@@ -504,12 +504,12 @@ def _plain_jpeg(stored: dict) -> bool:
 def _largest(page, images: dict, colour_pixels: int = 75_000_000 // 4) -> tuple:
     """The largest of these images, as a file and as a Pillow image, its pixels, and those left out for their size: plain JPEGs
     over pypdf's limit and PNGs with more than `colour_pixels` in colour."""
-    from PIL import Image
     best, size, over = None, 0, {}
     for key, stored in images.items():
         png = stored if isinstance(stored, bytes) else stored_png(stored, IMAGE_MAX_PIXELS)
         try:
             if png:
+                from PIL import Image
                 data, pil = png, Image.open(io.BytesIO(png))
             else:
                 img = page.images[key]
