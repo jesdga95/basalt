@@ -522,6 +522,23 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
         !start_peer(il, T, x, w, by, peer, (int64_t) tok_n, end, map_h, peer_acc, st, err, input_ready))
         return false;
     if (il + 1 - tier_lo_ < run_layers_) prepare_peer(il + 1);
+    const int tl_cur = il - tier_lo_;
+    bool peer_started = !peer.empty();
+    auto settle_peers = [&]() {   // failure exits settle the started shares before the prompt buffers are reused
+        if (!peer_started) return;
+        peer_started = false;
+        auto settle = [&](prefill::PeerShare* sh) {
+            if (!sh) return;
+            std::string ignored;
+            (void) sh->join(st, ignored);
+            if (void* ev = sh->done_event()) cudaEventSynchronize((cudaEvent_t) ev);
+        };
+        if (tier_ && tier_->peer_split().on()) {
+            for (int c = 0; c < tier_->peer_share_count(); ++c) settle(tier_->share_card(c));
+        } else {
+            settle(active_share(tl_cur));
+        }
+    };
 
     // Precompute every group's sub-range bounds and upload tok_all_, map_ and bnd_all_ together before the loop so the
     // compute stream never stalls behind copy_'s H2D prefetches mid-layer or right before weighted_sum_tokens.
@@ -564,7 +581,6 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
     const bool use_iq = iq_layer(el);
     const bool zero_copy = use_iq || direct_weights(el, g_);
     const bool defer_next = !peer.empty() && peer_acc != nullptr && (int64_t) T * (int64_t) g_.n_embd * 4 >= (128ll << 20);
-    const int tl_cur = il - tier_lo_;
     // On large-token layers where copy_ has slack, hold the next layer's H2D copies behind PeerShare::done_event() so
     // the reduced return transfer into main-card memory gets uncontested PCIe RX bandwidth.
     const int lim_layer = defer_next ? tl_cur : -1;
@@ -575,7 +591,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
 
     for (int g = 0; g < G; ++g) {
         while (issued_ <= consumed_)
-            if (!issue_next(err)) return false;
+            if (!issue_next(err)) { settle_peers(); return false; }
         Stage& D = dstage_[consumed_ % kAheadDesc];
         const int e0 = g * kStageExperts;
         cudaStreamWaitEvent(st, D.copied, 0);
@@ -633,7 +649,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
         cudaEventRecord(D.done, st);
         ++consumed_;
         while (can_issue_next(lim_layer))
-            if (!issue_next(err)) return false;
+            if (!issue_next(err)) { settle_peers(); return false; }
     }
     if (!peer.empty()) {
         bool joined = true;
@@ -646,6 +662,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
             joined = false;
             err = jerr;
         }
+        peer_started = false;
         if (!joined) return false;
     }
     if (defer_next) {
