@@ -3,6 +3,7 @@
 // placement (model::plan_tier) from the tier's own spec and reserve.
 #include "models/hy4flash/model.hpp"
 
+#include "basalt/adapter/adapter.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/elastic_kv.hpp"
@@ -77,6 +78,15 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (req.draft) {
         uint64_t dfly = 0;
         if (dfly_weight_bytes(m.pack_, dfly, err)) c.weights += dfly;
+    }
+    if (!req.adapters.empty()) {
+        adapter::Cost ad_cost;
+        if (!adapter::cost(m.places(), req.adapters, ad_cost, err)) {
+            p.why = "--adapter: " + err;
+            return;
+        }
+        m.pack_.geo.adapter_rank = std::max(1, ad_cost.rank);
+        c.weights += ad_cost.dense;
     }
     if (req.vision) p.host.pinned += m.pack_.vision.bytes;
     if (m.pack_.engram.present) {

@@ -97,6 +97,12 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
     }
     if (cudaHostAlloc(&sc.h_plan, sizeof(WindowPlan), cudaHostAllocPortable) != cudaSuccess) ok = false;
     else sc.pinned.push_back(sc.h_plan);
+    if (g_.adapter_rank > 0) {
+        constexpr int64_t kAdChunkRows = 512;
+        const int64_t ad_rows_cap = std::max<int64_t>((int64_t) rows * g_.hc_mult, kAdChunkRows * g_.hc_mult);
+        sc.ad_rows = (int32_t*) alloc((size_t) rows * 4, ok);
+        sc.ad_z = (float*) alloc(bk::adapter::scratch_floats(2, ad_rows_cap, g_.adapter_rank) * 4, ok);
+    }
     // the STQ / EXL3 prompt path: the FP16 dequant ring (the gate/up and down rows of kStqDqSlots experts), the fused
     // path's scratch and plans, the gate/up GEMM's intermediate, and the stream and events that overlap dequant with GEMMs
     if (m_.has_stq_layers()) {

@@ -4,6 +4,7 @@
 // card 0 runs the first layers, card 1 the rest with the output head and the drafter (cards(), card_of()).
 #pragma once
 
+#include "basalt/adapter/bank.hpp"
 #include "basalt/models/hy4flash/kv_row.hpp"
 
 #include "basalt/model/batch_rows.hpp"
@@ -170,14 +171,19 @@ public:
     /// (the ring, the PeerShare) steps aside only when all of a card's layers are STQ -- a mixed pack still stages
     /// its plain layers through them.
     bool all_stq_layers() const;
+    /// Loaded runtime adapters (null when none were given at start).
+    const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
+    adapter::Places places() const;
 
 private:
+    friend struct Synthetic;
     // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
     model::SplitSpec split_spec(const model::GpuCards& c) const override;
     bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
     std::string split_part(size_t card) const override;
 
     Pack pack_;
+    adapter::Bank bank_;
     model::ModelDesc desc_;
     std::map<std::string, DevTensor> dev_;
     core::LoadPlan* planning_ = nullptr;

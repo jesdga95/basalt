@@ -2,7 +2,7 @@
 
 An adapter changes how a model answers without a second copy of it: a LoRA adapter, or a control vector. The model's weights are
 read once and stay as they are. Each adapter is a small set of numbers beside them, and it gets a model name of its own.
-Qwen3.8-Flash-Next, Qwen4-35B-A3B, Muse Glimmer 1.5, Mistral 5 Nano and DeepSeek 4.1 take adapters.
+Qwen3.8-Flash-Next, Qwen4-35B-A3B, Muse Glimmer 1.5, Mistral 5 Nano, DeepSeek 4.1 and Hy4-flash / Hy4.1-flash take adapters.
 
 ```json
 {
@@ -68,12 +68,13 @@ doesn't tell you how well the LoRA transfers. Compare answers on held-out prompt
 | Muse Glimmer 1.5 | The attention projections with their gate, the MLP, the token embedding |
 | Mistral 5 Nano | The attention and DeltaProduct projections, the dense MLP, the shared expert, the routed experts' two latent projections |
 | DeepSeek 4.1 | The attention's latent, query and output projections, the shared expert, the Engram projection |
+| Hy4-flash, Hy4.1-flash | The attention projections with their gate, the dense MLP, the shared expert, the routed experts' two latent projections, the Engram projection |
 
 A control vector changes the residual stream, on every one of them. One with several directions a layer takes `mode` `project`,
 and they must stand at right angles to each other.
 
 An edit published as `abliteration-edit.npz` or a `.safetensors` file of directions and strengths changes what a projection writes, not
-its weights. For Mistral 5 Nano and DeepSeek 4.1, `python3 tools/edit_to_gguf.py EDIT PACK.basalt OUT.gguf` makes an adapter of it.
+its weights. For Mistral 5 Nano, DeepSeek 4.1 and Hy4-flash / Hy4.1-flash, `python3 tools/edit_to_gguf.py EDIT PACK.basalt OUT.gguf` makes an adapter of it.
 
 A file that changes anything else stops the start with a line that names it: the router, the routed experts' gate and up
 projections, the hyper-connection matrices, normalization layers, the vision encoder. So do DoRA, a trained bias, whole modules
@@ -121,5 +122,5 @@ all replicas, not just requests for that adapter.
 - **Muse Glimmer 1.5** takes adapters on one card with an NVFP4 or STQ pack. The gate, up and down projections
   within a single MLP cannot mix STQ and NVFP4. An 8-bit pack or a split across cards cannot use adapters.
 - **Mistral 5 Nano** takes them on one card and with `gpu-mode` `peer`, not with `tensor`.
-- **DeepSeek 4.1** does not take factors for routed experts yet: a file that has them stops the start. **Mistral 5 Nano** takes none either.
+- **DeepSeek 4.1** does not take factors for routed experts yet: a file that has them stops the start. **Mistral 5 Nano** and **Hy4-flash / Hy4.1-flash** take none either.
 - **Conversations are kept per adapter.** A chat that goes on under another name is read again from its start, except for `decode-only` control vectors, which share the base model's prompt caches and restore the neutral prompt state after each reply.

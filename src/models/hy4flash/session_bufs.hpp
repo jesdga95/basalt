@@ -167,6 +167,8 @@ struct Scratch {
     const float** rowptr_d = nullptr;
     const float** h_rowptr = nullptr;
     void* h_plan = nullptr;
+    int32_t* ad_rows = nullptr;
+    float* ad_z = nullptr;
     ~Scratch() {
         const core::OnDevice on(device);
         for (cudaGraphExec_t& g : gbx)
