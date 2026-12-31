@@ -556,6 +556,13 @@ class OfficeFiles(unittest.TestCase):
         self.assertEqual(self.read(DOCX, name="spec.docx"),
                          '<document name="spec.docx">\nSpec\nPort 9473\tfixed\nkey | value\nworkers | 6\n</document>')
 
+    def test_word_non_breaking_hyphen(self):
+        body = ("<w:p><w:r><w:t>read</w:t><w:noBreakHyphen/><w:t>only</w:t></w:r></w:p>"
+                "<w:p><w:r><w:t>2026</w:t><w:noBreakHyphen/><w:t>12</w:t><w:noBreakHyphen/><w:t>30</w:t></w:r></w:p>")
+        data = office({"word/document.xml": f'<w:document {W}><w:body>{body}</w:body></w:document>'})
+        self.assertEqual(self.read(data, name="spec.docx"),
+                         '<document name="spec.docx">\nread-only\n2026-12-30\n</document>')
+
     def test_word_text_arrives_once_and_in_place(self):
         def p(text: str) -> str:
             return f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"
