@@ -359,12 +359,22 @@ class File(unittest.TestCase):
 
     def test_the_size_of_a_new_pack(self):
         (self.dir / "p").mkdir()
-        for n, gib in (("One.basalt", 3), ("Two-01.basalt", 2), ("Two-02.basalt", 1.5), ("Twofold-02.basalt", 9)):
-            with open(self.dir / "p" / n, "wb") as f:
-                f.truncate(int(gib * 2**30))                                             # sparse: no bytes on disk
+        sizes = {"One.basalt": 3, "Two-01.basalt": 2, "Two-02.basalt": 1.5, "Twofold-02.basalt": 9}
+        for name in sizes:
+            (self.dir / "p" / name).touch()
+        # Keep real part discovery without allocating giant files on non-sparse filesystems.
+        real_stat = Path.stat
+
+        def pack_stat(path, *args, **kwargs):
+            info = real_stat(path, *args, **kwargs)
+            if path.parent == self.dir / "p" and path.name in sizes:
+                return os.stat_result((*info[:6], int(sizes[path.name] * 2**30), *info[7:]))
+            return info
+
         e = self.editor(cards=lambda: self.CARDS)
-        for name, gib in (("One", 3.0), ("Two-01", 3.5)):
-            self.assertEqual(e.propose("new", {"model": f"p/{name}.basalt"}, True)["pack"], {"gib": gib, "cards": self.CARDS})
+        with mock.patch.object(Path, "stat", pack_stat):
+            for name, gib in (("One", 3.0), ("Two-01", 3.5)):
+                self.assertEqual(e.propose("new", {"model": f"p/{name}.basalt"}, True)["pack"], {"gib": gib, "cards": self.CARDS})
         self.assertNotIn("pack", e.propose("new", {"model": "p/One.basalt"}, False))
         self.assertNotIn("pack", e.propose("big", {"spec": 6}, True))
 

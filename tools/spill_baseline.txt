@@ -302,6 +302,7 @@
 8	void basalt::kernels::(anonymous namespace)::native_gu_multi_kernel<40, false, 0>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, basalt::kernels::NativeExpertLayout, float*, float*)
 8	void basalt::kernels::(anonymous namespace)::native_gu_multi_kernel<40, false, 128>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, basalt::kernels::NativeExpertLayout, float*, float*)
 8	void basalt::kernels::(anonymous namespace)::native_gu_multi_kernel<40, false, 144>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, basalt::kernels::NativeExpertLayout, float*, float*)
+8	void basalt::kernels::(anonymous namespace)::native_gu_multi_kernel<40, false, 176>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, basalt::kernels::NativeExpertLayout, float*, float*)
 8	void basalt::kernels::(anonymous namespace)::native_gu_multi_kernel<42, false, 0>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, basalt::kernels::NativeExpertLayout, float*, float*)
 8	void basalt::kernels::(anonymous namespace)::native_gu_multi_kernel<46, false, 0>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, basalt::kernels::NativeExpertLayout, float*, float*)
 8	void basalt::kernels::(anonymous namespace)::native_gu_multi_kernel<46, false, 288>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, basalt::kernels::NativeExpertLayout, float*, float*)

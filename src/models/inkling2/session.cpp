@@ -1,4 +1,5 @@
 // src/models/inkling2/session.cpp - one conversation of Inkling 2: the shared scratch's allocation and the session's setup and teardown.
+#include "basalt/core/card_link.hpp"
 #include "models/inkling2/session_internal.hpp"
 
 namespace basalt::models::inkling2 {
@@ -25,12 +26,17 @@ bool Shared::init(InklingModel& m, cudaStream_t stream, int max_pulls, std::stri
         const bool ok = alloc_scratch(m, x1, m.card_device(1), false, err);
         cudaSetDevice(m.device());
         if (!ok) return false;
-        tap_slot0 = max_pulls;
-        hand_slots = max_pulls + kDsTargets;
-        if (cudaHostAlloc((void**) &hand, (size_t) hand_slots * max_rows * m.geo().n_embd * 4, cudaHostAllocPortable) != cudaSuccess) {
-            cudaGetLastError();
-            err = "cannot pin the layer split's hand-off rows";
-            return false;
+        const int d0 = m.card_device(0), d1 = m.card_device(1);
+        same_dev = d0 == d1;
+        peer = !same_dev && core::enable_peer_access_pair(d0, d1) && core::enable_peer_access_pair(d1, d0);
+        if (!peer && !same_dev) {
+            tap_slot0 = max_pulls;
+            hand_slots = max_pulls + kDsTargets;
+            if (cudaHostAlloc((void**) &hand, (size_t) hand_slots * max_rows * m.geo().n_embd * 4, cudaHostAllocPortable) != cudaSuccess) {
+                cudaGetLastError();
+                err = "cannot pin the layer split's hand-off rows";
+                return false;
+            }
         }
     }
     if (!(cpu = CpuExperts::make(m, err)) && !err.empty()) return false;

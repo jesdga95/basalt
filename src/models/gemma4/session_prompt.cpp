@@ -6,8 +6,9 @@
 namespace basalt::models::gemma4 {
 
 // A prompt read in pieces of the canonical grid (each ends at the next multiple of kChunk of the absolute position): a
-// piece of more rows than a decode window runs the prompt path, a shorter one decode windows, so a prompt's rows take
-// the same arithmetic in one call or one call a piece. A piece read beside batch windows (r.beside, on a worker thread)
+// piece that reaches past its chunk's first decode window of rows runs the prompt path, one within them decode windows,
+// so a prompt's rows take the same arithmetic in one call, one call a piece, or calls cut past a chunk's first window
+// (a conversation resumed at its turn checkpoint). A piece read beside batch windows (r.beside, on a worker thread)
 // runs on the prompt path's stream, paced, or (a decode window's rows) on the side scratch launched direct: it shares
 // no scratch, stream or graph with the windows.
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
@@ -43,7 +44,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
-        if (n > kRows) {   // the prompt path
+        if ((at + n - 1) % kChunk >= kRows) {   // the prompt path
             if (!prompt_active) {
                 if (!sh_->prompt.begin(ps, err)) return {model::Status::Error, "gemma4: " + err};
                 prompt_active = true;

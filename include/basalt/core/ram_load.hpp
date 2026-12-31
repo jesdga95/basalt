@@ -80,29 +80,32 @@ private:
 
 /// WDDM keeps host VMM mapped into a card up to a multiple of the VRAM that is free there, less a headroom.
 inline constexpr uint64_t kNvmlHeadroom = 512ull << 20, kNvmlPinRatio = 24,
-                          kCudaHeadroom = 256ull << 20, kSlotsCudaHeadroom = 64ull << 20;
+                          kCudaHeadroom = 256ull << 20, kSlotsHeadroom = 64ull << 20;
 
 /// The free VRAM of the cards a host VMM span is mapped into: the least of NVML's readings and of cudaMemGetInfo's.
 struct MappedVram {
     int slots_device = -1;   ///< the card that holds the caller's own expert slots
     uint64_t slots = 0;      ///< and their bytes, which NVML counts as used there
     uint64_t nvml = ~uint64_t(0), cuda = ~uint64_t(0), cuda_other = ~uint64_t(0);
+    uint64_t beside_slots = ~uint64_t(0);   ///< NVML's reading of the card with the slots, as it stands
     bool has_nvml = true;    ///< every card has an NVML reading
 
     void add(int device, uint64_t cuda_free, bool nvml_ok, uint64_t nvml_free) {
         cuda = std::min(cuda, cuda_free);
         if (slots == 0 || device != slots_device) cuda_other = std::min(cuda_other, cuda_free);
+        else if (nvml_ok) beside_slots = nvml_free;
         if (nvml_ok) nvml = std::min(nvml, nvml_free + (device == slots_device ? slots : 0));
         else has_nvml = false;
     }
     /// True while every mapped card still keeps the headroom needed for later staging allocations.
-    /// A card that already holds expert slots starts near the 256 MiB reserve, so it uses a lower CUDA floor when
-    /// NVML headroom is tracked; non-slot cards and NVML-less readings keep the full 256 MiB floor.
+    /// A card that already holds expert slots starts near the 256 MiB reserve, so it uses a lower floor, and NVML's reading:
+    /// CUDA's is what WDDM leaves this process, which other programs can bring to 0 before the first span. Non-slot cards
+    /// and NVML-less readings keep the full 256 MiB CUDA floor.
     bool has_headroom() const {
         // nvml stays at UINT64_MAX without readings. Keep every available reading even if another card has none.
         if (nvml <= kNvmlHeadroom) return false;
         if (!has_nvml) return cuda > kCudaHeadroom;
-        return cuda_other > kCudaHeadroom && (slots == 0 || cuda > kSlotsCudaHeadroom);
+        return cuda_other > kCudaHeadroom && beside_slots > kSlotsHeadroom;
     }
     /// The host VMM they allow, from NVML's reading or, where a card has none, from cudaMemGetInfo's.
     uint64_t pin_limit() const {

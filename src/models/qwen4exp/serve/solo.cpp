@@ -18,7 +18,7 @@ using basalt::model::Result;
 using basalt::model::Status;
 
 bool Engine::solo_enter(int b, int64_t pos) {
-    if (!solo_allowed() || (adapter_of(b) >= 0 && peer.valid())) return false;   // (a peer's share of a solo window has no adapter)
+    if (!solo_allowed() || (adapter_of(b) >= 0 && peer.valid() && peer_adapted_)) return false;   // (a peer's share of a solo window has no adapter)
     std::string e;
     if (solo_bound_ != nullptr && solo_b_ == b && solo_bound_->adapter == adapter_of(b) && ver.fold_current(b)) return true;
     clear_solo_proposal();

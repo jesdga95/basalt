@@ -33,7 +33,9 @@ KV cache:
 its context running out. A KV refusal ends a request with `error` and counts in `basalt_kv_refused_total`.
 
 GPU memory: `basalt_gpu_memory_used_bytes{gpu,name}` and `basalt_gpu_memory_total_bytes{gpu,name}` per card,
-sampled once a second.
+sampled once a second while at least one model on that card is loaded and awake. When the last model on a card
+unloads or sleeps, the sampler drops its readings and history. CPU, RAM and disk sampling continues even when
+no model is loaded.
 
 Expert RAM:
 

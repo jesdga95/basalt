@@ -250,10 +250,11 @@ struct ForkRows {
     float *mixed, *logits;
     int dim, vocab;
     int channels, heads, index_dim, history_dim, tap_dim;
-    int layers, qsa, mt, first, from, to, page, kv_heads, width;
+    int layers, qsa, mt, first, from, to, page, kv_heads, width, nvfp4_row_bytes;
     struct Pools {
         int8_t *k, *v;
         uint16_t *ks, *vs;
+        uint8_t *k4, *v4;
         const int32_t* table;
     } pool[16];
 };

@@ -64,7 +64,7 @@ int main() {
         req.gpus.diag_same = false, pack.mx8 = true;
         check(rows() == kRows, "MXFP8 stays narrow");
         pack.mx8 = false, pack.has_stq = true;
-        check(rows() == kRows, "STQ stays narrow");
+        check(rows() == kLookupRows, "STQ uses wide lookup on a pair");
         pack.has_stq = false;
         req.gpus.cards.resize(3);
         check(rows() == kRows, "a longer split stays narrow");
@@ -160,13 +160,16 @@ int main() {
         for (KvType kv : {KvType::F16, KvType::F8, KvType::N4})
             check(stages(kv, SplitStage::None, SplitStage::None), "split staging is limited to INT8 cells");
         weights.has_stq = true;
-        check(stages(KvType::I8, SplitStage::None, SplitStage::None), "STQ keeps its prompt workspace");
+        check(stages(KvType::I8, SplitStage::Slabs, SplitStage::Slabs), "STQ stages long INT8 reads on two devices");
         weights.has_stq = false;
         weights.mx8 = true;
         check(stages(KvType::I8, SplitStage::None, SplitStage::Whole), "MXFP8 has no packed NVFP4 down input");
         weights.mx8 = false;
         pair.devices = {0, 0};
         check(stages(KvType::I8, SplitStage::None, SplitStage::Whole), "a repeated device cannot lend the down input");
+        weights.has_stq = true;
+        check(stages(KvType::I8, SplitStage::None, SplitStage::Whole), "STQ stages whole reads on a repeated device");
+        weights.has_stq = false;
         pair.first.push_back(44);
         pair.devices = {0, 1, 2};
         check(stages(KvType::I8, SplitStage::None, SplitStage::None), "other split widths keep their existing attention");
@@ -512,8 +515,8 @@ int main() {
     cut.first[1] = 50;
     check(split_ahead(pack, cut, true), "no later taps");
     pack.has_stq = true;
-    check(!split_ahead(pack, cut, true) && !split_ahead(pack, cut, false), "STQ keeps its normed inputs");
-    check(prompt_grid(pack, cut, 0) == 4096 && prompt_grid(pack, cut, 2048) == 2048, "chunks that do not overlap keep their length");
+    check(!split_ahead(pack, cut, true) && split_ahead(pack, cut, false), "STQ overlaps plain reads but keeps its normed inputs for drafted taps");
+    check(prompt_grid(pack, cut, 0) == 2048 && prompt_grid(pack, cut, 2048) == 2048, "STQ chunks overlap on two cards");
     pack.has_stq = false;
     pack.mx8 = true;
     check(!split_ahead(pack, cut, true) && !split_ahead(pack, cut, false), "MXFP8 keeps its normed inputs");

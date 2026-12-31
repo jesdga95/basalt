@@ -130,7 +130,7 @@ void SessionRequest::note_grammar_draft(bool pruned, bool added) {
 int SessionRequest::before_window(int T, int64_t at) {
     const int b = rt_.active_slot();
     const int64_t want = std::min<int64_t>(at + T, runtime_.o.max_context);
-    const basalt::model::Result r = rt_.pool_back(b, want, b != 0);
+    const basalt::model::Result r = rt_.pool_back(b, want, b != 0, false, 0, /*decode_window=*/true);
     if (r.ok()) return 0;
     if (r.status != basalt::model::Status::Refused) {
         runtime_.err = r.message;
@@ -368,21 +368,63 @@ Flow SessionRequest::restore_image() {
     // a conversation stored by a build whose running state had another layout is read again, not mounted.
     // an unmeasurable size (the KV pool refused the probe) says nothing about the layout: it mounts and
     // the restore below reports the pool's own refusal.
-    // The parked branch can extend past the admitted prompt. Only restore_cells backs the slot that far.
+    // The parked branch can extend past the admitted prompt: restore_cells backs the slot that far.
     const size_t fixed = rt_.session().fixed_running_bytes();
     const auto fits = [&](const ConvCheckpoint& c) {
         return fixed ? c.state_a.size() == fixed : rt_.running_state_fits((int64_t) c.ids.size(), c.state_a.size());
     };
     bool sized = fits(incoming->live);
     for (const ConvCheckpoint& c : incoming->checkpoints) sized = sized && fits(c);
-    basalt::model::Result r = !sized ? basalt::model::Result{basalt::model::Status::Error, "its running state has another size"}
-                              : incoming_kv ? rt_.session().restore_cells_read(incoming->kv, *incoming_kv, positions)
-                                            : rt_.session().restore_cells(incoming->kv, positions);
+    const auto mount = [&] {
+        return incoming_kv ? rt_.session().restore_cells_read(incoming->kv, *incoming_kv, positions)
+                           : rt_.session().restore_cells(incoming->kv, positions);
+    };
+    basalt::model::Result r = sized ? mount() : basalt::model::Result{basalt::model::Status::Error, "its running state has another size"};
+    // No room for a branch longer than the prompt (an edited or regenerated turn): where it covers most of the prompt, idle
+    // conversations that RAM (beside the branch) or the disk tier keeps, or that are past --conversation-idle-seconds, leave
+    // VRAM for it, and beside running slots the request then waits for one to end (BWAIT, as admit_room's). Its slot is
+    // given back: the branch was to replace what it held.
+    bool wait = false;
+    const bool no_room = r.status == basalt::model::Status::Refused;   // also when a later attempt fails otherwise
+    if (no_room && positions > runtime_.admit_backed && in_tokens > n - in_tokens) {
+        const int b = std::max(slot_b, 0);
+        if (!r.host_pressure) {
+            // unless it is read from the disk tier's files, the branch goes back to RAM beside what was parked since it was taken
+            struct Held {
+                basalt::core::ConversationCache& cache;
+                ~Held() { cache.end_return(); }
+            } room{*rt_.conversations};
+            rt_.conversations->reserve_return(incoming_since, incoming_kv ? 0 : incoming->bytes(), !incoming_kv && incoming->from_slot);
+            for (const auto& idle : rt_.pool_idle(b, b != 0)) {
+                const size_t held = idle.second >= 0 ? rt_.bs[(size_t) idle.second].ids.size() : rt_.live.size();
+                const bool stays = rt_.park_refused(idle.second) || (int64_t) held < rt_.o.conversation_cache_min_tokens;
+                if (stays && !rt_.idle_expired(idle.second)) continue;
+                bool beside_failed = false;
+                const bool parked = rt_.pool_park(idle.second, true, &beside_failed, b);
+                if (beside_failed) {
+                    emit_engine_exit(SessionRuntime::kBesideFailed);
+                    return Flow::error;
+                }
+                if (!parked) {
+                    if (!stays) rt_.clear_park_refusal(idle.second);   // refused beside the branch: without it there may be room
+                    continue;
+                }
+                r = mount();
+                if (r.ok()) rt_.session().kv_room_take();
+                if (r.status != basalt::model::Status::Refused || r.host_pressure) break;
+            }
+        }
+        wait = r.status == basalt::model::Status::Refused && runtime_.admit_slot >= 0 && rt_.batch_running();
+    }
     if (r.ok()) r = rt_.restore_running_from(incoming->live.state_a, positions);
     if (r.ok()) r = rt_.session().set_history(incoming->live.ids.data(), positions);
     rt_.conversations->limit_reuse(0);   // a restore replaced this session's former positional state
     if (!r.ok()) {
-        basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed (%s); reading the prompt from the start", r.message.c_str());
+        if (wait)
+            basalt::log::info("basalt serve", "KV pool: slot %d's request of %lld tokens waits for room to mount its %lld parked tokens (%s)",
+                              slot_b, (long long) n, (long long) positions, r.message.c_str());
+        else
+            basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed (%s); reading the prompt from the start", r.message.c_str());
         if (sized && incoming_lent) {
             return_incoming();
             drop_incoming();
@@ -398,6 +440,17 @@ Flow SessionRequest::restore_image() {
         runtime_.checks.clear();
         resume = 0;
         from_live = false;
+        if (wait) {
+            runtime_.live_ok = false;   // nothing held: the slot's KV goes back to the pool (release_unheld_slots)
+            std::printf("BWAIT %d\n", runtime_.admit_slot);
+            runtime_.admit_slot = -1;
+            return Flow::next;
+        }
+        if (no_room) {   // the refused mount may have given back what admit_room() backed for the prompt
+            runtime_.live_ok = false;
+            admit_reused_ = 0;
+            return admit_room();
+        }
     }
     return Flow::proceed;
 }
