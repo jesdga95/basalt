@@ -217,6 +217,34 @@ class Routing(Base):
             self.assertEqual(row["owned_by"], "basalt")
             self.assertEqual(row["source"], "preset")   # the llama.cpp router name for a configured model
 
+    def test_elastic_ceiling_warns_without_changing_context_or_readiness(self):
+        self.assertEqual(self.chat("A")[0], 200)
+        a = self.engines["A"]
+        a.max_context = 262144
+        a.info["elastic_kv_ceiling"] = 4368
+        self.engines["B"].info["elastic_kv_ceiling"] = 100
+        code, health, _ = self.get("/health")
+        self.assertEqual((code, health["status"], health["max_context"]), (200, "ok", 262144))
+        self.assertIs(health.get("context_limited"), True)
+        self.assertEqual(self.get("/v1/status")[1]["context"]["elastic_kv_ceiling"], 4368)
+        models = self.get("/v1/models")[1]
+        rows = {r["id"]: r for r in models["data"]}
+        self.assertEqual(rows["A"]["context_length"], 262144)
+        self.assertEqual(rows["A"]["elastic_kv_ceiling"], 4368)
+        self.assertEqual(models["models"], models["data"])
+        self.assertNotIn("elastic_kv_ceiling", rows["B"])
+        a.asleep = True
+        self.assertNotIn("elastic_kv_ceiling", self.get("/v1/models/A")[1])
+        self.assertNotIn("context_limited", self.get("/health")[1])
+        a.asleep = False
+        a.info["elastic_kv_ceiling"] = 0
+        self.assertEqual(self.get("/v1/models/A")[1]["elastic_kv_ceiling"], 0)
+        for ceiling in (262144, 300000, None, -1, False):
+            with self.subTest(ceiling=ceiling):
+                a.info["elastic_kv_ceiling"] = ceiling
+                self.assertNotIn("elastic_kv_ceiling", self.get("/v1/models/A")[1])
+                self.assertNotIn("context_limited", self.get("/health")[1])
+
     def test_status_routes_answer_for_the_loaded_model(self):
         self.assertEqual(self.chat("B")[0], 200)
         self.assertEqual(self.get("/health")[1]["model"], "B")

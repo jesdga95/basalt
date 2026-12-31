@@ -170,7 +170,6 @@ private:
     int64_t n_embd_ = 0, n_vocab_ = 0;
     int sliding_ = 0;
     std::vector<void*> allocs_;
-    uint8_t* w_ = nullptr;   // BF16 weights: the section's bytes on the device
     bool loaded_ = false;
     kernels::wgemm::Format big_ = kernels::wgemm::Format::Bf16;    // the interleaved q/gate, k, v, o, gate, up, down
     kernels::wgemm::Format small_ = kernels::wgemm::Format::Bf16;  // fc, the convolutions, the hc mixers, the conditioner
@@ -186,7 +185,7 @@ private:
     // scratch: a lane's taps and commit buffers, lane 0's also the draft's
     struct Lane {
         uint16_t* taps = nullptr;
-        void* act = nullptr;   // bf16 rows for the window gemm, up to kTapRows x (targets * n_embd)
+        void* act = nullptr;
         float *ctx = nullptr, *kb = nullptr, *vb = nullptr;
         int32_t* pos3 = nullptr;
         int32_t* h_pos = nullptr;   // pinned, a ring of kStages * kTapRows rows: the commits between two syncs fit in it

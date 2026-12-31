@@ -18,9 +18,12 @@ check that both pages still render.
 - On `/v1/responses`, replay a `custom_tool_call` with its text `input` and return a `custom_tool_call_output`
   with the same `call_id`. For client-side tool search, replay the `tool_search_call` and a `tool_search_output`
   listing the tools or namespaces found. Keep `tool_search` in `tools` to make discovered tools available
-  to the model. Replay advertises entries with `type: "function"`, `type: "custom"`, or no `type`,
-  including namespace members. Direct declarations in `tools` still take precedence on name collisions.
-  An `additional_tools` item supplies tool definitions only when the top-level `tools` field is absent.
+  to the model. Only initially available tools stay in the leading prompt prefix; discovered schemas (and
+  `defer_loading: true` tools) expand at their `tool_search_output` result (up to 64 MiB per request) while
+  remaining available to the grammar and reply parser. Replay advertises entries with `type: "function"`,
+  `type: "custom"`, or no `type`, including namespace members. Direct declarations in `tools` still take
+  precedence on name collisions. An `additional_tools` item supplies tool definitions only when the top-level
+  `tools` field is absent.
 - On `/v1/responses`, replayed `compaction` or `context_compaction` snapshots leave one
   `[Compacted context unavailable]` notice in the system prompt. Send readable conversation items too.
   A snapshot alone returns HTTP 400.

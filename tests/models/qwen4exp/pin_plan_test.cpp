@@ -65,6 +65,12 @@ static void check_prompt_chunks() {
 int main() {
     check_prompt_chunks();
     constexpr uint64_t MiB = 1ull << 20, GiB = 1ull << 30;
+    check(host_expert_bound(45 * GiB, false, false, 0, false) == 45 * GiB, "the full arena keeps every expert");
+    check(host_expert_bound(45 * GiB, true, false, 0, false) == 0, "mapped experts alone take no arena");
+    check(host_expert_bound(45 * GiB, true, true, GiB, false) == GiB, "an explicit cap bounds the host copy");
+    check(host_expert_bound(45 * GiB, true, true, 0, true) == 0, "a skipped resident copy takes no RAM");
+    check(host_expert_bound(45 * GiB, true, true, 0, false) == 45 * GiB, "unbounded copies keep the full upper bound");
+    check(host_expert_bound(GiB, true, true, 2 * GiB, false) == GiB, "a larger budget holds at most the expert set");
 
     check(resident_arena_budget(13 * GiB, 9 * GiB, true) == 9 * GiB &&
               resident_copy_target(8 * GiB, 13 * GiB, 0, 9 * GiB, true) == 8 * GiB,

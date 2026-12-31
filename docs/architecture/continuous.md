@@ -159,10 +159,10 @@ A step holds two classes of rows, and each class keeps one arithmetic whatever t
 - **Decode rows** run the window path (`decode_window`, `decode_batch`): row-invariant products, per-segment attention and
   recurrences.
 
-A kernel never picks its arithmetic by row count when that would change a row's bits: the dense stack's routed experts run
-grouped FP4 products for prompt rows and W4A16 tensor-core products for decode rows at any count. Gemma 4 reads a prompt in
-pieces of the grid in one call or one call a piece: a piece of a decode window's rows (16) runs decode windows, a longer one
-the prompt path.
+A kernel never picks its arithmetic by row count when that would change a row's bits: the dense stack's routed experts
+run grouped FP4 products for prompt rows and W4A16 tensor-core products for decode rows at any count. Gemma 4 reads a
+prompt in pieces of the grid in one call or one call a piece: a piece that ends within its chunk's first 16 rows runs
+decode windows, one that reaches past them the prompt path.
 
 ## Reading beside decode windows
 

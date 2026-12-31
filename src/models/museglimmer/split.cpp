@@ -57,6 +57,10 @@ namespace {
 constexpr int64_t kStageCells = 0;   // Split inference never expands the prompt's K and V buffers.
 constexpr uint64_t kCardSlack = 256 * kMiB;   // a card's cuBLAS handle and what its first launches load
 
+uint64_t split_runtime(int sessions) {
+    return kCardSlack + (uint64_t) std::max(sessions, 1) * kSessionGraphs;
+}
+
 // The main card's own part: the embedding, the head, the final norm and the drafter when it runs (the image encoder's
 // weights are not on the card: the tower is staged in RAM), the head's scratch and the side scratch beyond a later
 // card's, every session's own buffers and fixed region, and the image encoder's room beyond the prompt path's buffers it
@@ -88,8 +92,7 @@ uint64_t card_fixed_bytes(const Geometry& g, int64_t context, KvType kv, int ses
     return later_card_bytes(g, sessions, draft, has_stq, mx8, rows, stage_cells, kv_stage, kv_stage_slots,
                             has_stq_drafter, drafter_blas) +
            core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) +
-           core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, context) * 4) + kCardSlack +
-           (uint64_t) std::max(sessions, 1) * kSessionGraphs + 2 * gran;
+           core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, context) * 4) + split_runtime(sessions) + 2 * gran;
 }
 
 model::SplitSpec split_space(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv,
@@ -264,10 +267,12 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     model::plan_split(cards, ask.cards, spec, sk, p);
     for (size_t i = 0; i < p.cards.size(); ++i) {
         model::CardMemory& m = p.cards[i];
+        // The cut already includes each card's runtime. Break it out of the total just like the scratch.
+        m.runtime = std::min(split_runtime(n), m.weights);
+        m.weights -= m.runtime;
         m.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, draft, stage_cells, true) : kSplitMargin;
-        const uint64_t ws = i == 0 ? shared_bytes(g, stage_cells, kv, n, draft, pack.stq_trunk(), pack.mx8, rows, kv_host_vmm,
-                                                  stage_slots, !ask.req.vision, true, pack.stq_drafter(), pack.drafter_blas) +
-                                         pipe
+        const uint64_t ws = i == 0 ? attach_bytes(pack, stage_cells, kv, n, draft, rows, kv_host_vmm, stage_slots,
+                                                  !ask.req.vision, true) + pipe
                                    : later_card_bytes(g, n, draft, pack.stq_trunk(), pack.mx8, rows, stage_cells, kv_stage,
                                                       stage_slots, pack.stq_drafter(), pack.drafter_blas);
         m.workspace = std::min(ws, m.weights);

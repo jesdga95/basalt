@@ -177,6 +177,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
         # not here: x-client-request-id, which identifies one request and would give every turn a session of its own.
         SESSION_HEADERS = ("x-opencode-session-id", "x-opencode-session", "x-llm-flow-id", "x-claude-code-session-id",
                            "x-session-id", "x-session-affinity", "x-grok-conv-id", "x-grok-session-id")
+        # Codex names its conversations with these; they are generic names, so anything above wins.  The thread is
+        # one agent of a session, so it comes first
+        CODEX_SESSION_HEADERS = ("thread-id", "session-id")
 
         def _session_id(self, req) -> str | None:
             """The conversation this request belongs to, or None when it names no session (admission is prompt-only)."""
@@ -187,7 +190,13 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if v:
                     return v
             v = req.get("session_id") if isinstance(req, dict) else None
-            return v if isinstance(v, str) and v else None
+            if isinstance(v, str) and v:
+                return v
+            for h in self.CODEX_SESSION_HEADERS:
+                v = (self.headers.get(h) or "").strip()
+                if v:
+                    return v
+            return None
 
         def _pin_session(self) -> bool:
             """Per-request opt-in (`x-session-conversations: 1`): keep this session pinned to a single slot."""

@@ -11,6 +11,8 @@ import contextlib
 import hashlib
 import io
 import logging
+import math
+import operator
 import posixpath
 import re
 import threading
@@ -18,9 +20,11 @@ import time
 import urllib.parse
 import zipfile
 from collections import OrderedDict
+from datetime import date, timedelta
 from xml.etree import ElementTree
 
-from serve.engine.image_source import _WS, ImageRefused, ImageSources, load_image
+from serve.engine.image_source import _WS, IMAGE_MAX_BYTES, ImageRefused, ImageSources, load_image
+from serve.engine.vision import IMAGE_MAX_PIXELS
 
 DOCUMENT_PARTS = ("document", "file", "input_file")
 MAX_DOCUMENT_BYTES = 64 << 20       # one document's bytes after base64
@@ -174,7 +178,7 @@ def _anthropic(part: dict) -> tuple:
             raise ValueError("a url document needs source.url")
         name = _given(part.get("title")) or _url_name(src["url"])
         return _read(_fetch(src["url"], name), "", name, context, part.get("pages"))
-    raise ValueError(f"document source type {kind!r} is not supported (base64, text and content are)")
+    raise ValueError(f"document source type {kind!r} is not supported (base64, text, content and url are)")
 
 
 def _data_url(value, kind: str) -> tuple[str, bytes]:
@@ -462,11 +466,12 @@ def _page_list(want, n: int, name: str) -> tuple[list[int], str | None]:
     return pages, ",".join(runs)
 
 
-def _drawn_images(page) -> list:
-    """The keys pypdf gives the images a page draws: those in its content, inside a form it draws and written into the
-    content itself. The page's resources may name more: jsPDF and FPDF keep one dictionary for the whole file."""
+def _drawn_images(page) -> dict:
+    """The images a page draws, each one's dictionary under the key pypdf gives it: those in its content, inside a form it
+    draws and written into the content itself (an empty dictionary). The page's resources may name more: jsPDF and FPDF
+    keep one dictionary for the whole file."""
     from pypdf.generic import ContentStream
-    keys, forms = [k for k in page.images.keys() if k[0] == "~"], set()
+    images, forms = {k: {} for k in page.images.keys() if k[0] == "~"}, set()
 
     def walk(holder, content, path: tuple) -> None:
         resources = holder["/Resources"] if "/Resources" in holder else {}
@@ -477,7 +482,7 @@ def _drawn_images(page) -> list:
             drawn = named[name] if name in named else {}
             kind = drawn["/Subtype"] if "/Subtype" in drawn else None
             if kind == "/Image":
-                keys.append((*path, name))
+                images[(*path, name)] = drawn
             elif kind == "/Form" and id(drawn) not in forms:   # once: a form may draw itself
                 forms.add(id(drawn))
                 walk(drawn, ContentStream(drawn, page.pdf), (*path, name))
@@ -485,38 +490,69 @@ def _drawn_images(page) -> list:
     content = page.get_contents()
     if content is not None:
         walk(page, content, ())
-    return keys
+    return images
 
 
-def _scan_of(page, min_pixels: int) -> str | None:
-    """The largest image a page draws as a data: URL, or None when it has fewer than `min_pixels`."""
-    try:
-        keys = _drawn_images(page)
-    except Exception:  # noqa: BLE001  content or resources pypdf cannot read
-        return None
-    best, size = None, 0
-    for key in keys:
+def _plain_jpeg(stored: dict) -> bool:
+    """Whether an image is a JPEG without a soft mask. The other kinds, and a soft mask, take pypdf far more time and
+    memory for a pixel."""
+    kind = _entry(stored, "/Filter")
+    return (kind[-1] if isinstance(kind, list) and kind else kind) == "/DCTDecode" and "/SMask" not in stored
+
+
+def _largest(page, images: dict) -> tuple:
+    """The largest of these images as pypdf decodes it, its pixels, and the plain JPEGs that are over pypdf's size limit."""
+    best, size, over = None, 0, {}
+    for key, stored in images.items():
         try:
             img = page.images[key]
             pil = img.image
-        except Exception:  # noqa: BLE001  an image filter pypdf cannot decode
+        except Exception as e:  # noqa: BLE001  over the limit, or an image filter pypdf cannot decode
+            if type(e).__name__ == "LimitReachedError" and _plain_jpeg(stored):
+                over[key] = stored
             continue
         if pil is None:
             continue
         pixels = pil.width * pil.height
         if pixels > size:
             best, size = (img, pil), pixels
+    return best, size, over
+
+
+def _png(pil) -> bytes:
+    out = io.BytesIO()
+    pil.save(out, format="PNG")
+    return out.getvalue()
+
+
+def _scan_of(page, min_pixels: int) -> str | None:
+    """The largest image a page draws as a data: URL, or None when it has fewer than `min_pixels`. A plain JPEG over pypdf's
+    limit, as a colour photo of 24 megapixels is, counts only where no image within it has MIN_PICTURE_PIXELS: beside one it
+    may be no more than the background. An image the encoder would refuse for its size is halved until it fits."""
+    try:
+        images = _drawn_images(page)
+    except Exception:  # noqa: BLE001  content or resources pypdf cannot read
+        return None
+    best, size, over = _largest(page, images)
+    if over and size < MIN_PICTURE_PIXELS:
+        with contextlib.suppress(ImportError):         # the pypdf of an externally managed Python may lack the setting
+            from pypdf import apply_configuration
+            with apply_configuration(image_maximum_buffer_size=4 * IMAGE_MAX_PIXELS):    # 4 bytes for a colour pixel
+                large, pixels, _ = _largest(page, over)
+            if pixels > size:
+                best, size = large, pixels
     if best is None or size < min_pixels:
         return None
     img, pil = best
     if (pil.format or "").upper() == "JPEG" and img.data[:2] == b"\xff\xd8":
         raw, media = img.data, "image/jpeg"           # the scan's own bytes, not a second encoding
     else:
-        out = io.BytesIO()
         if pil.mode not in ("RGB", "L", "RGBA", "LA"):
             pil = pil.convert("RGB")
-        pil.save(out, format="PNG")
-        raw, media = out.getvalue(), "image/png"
+        raw, media = _png(pil) if size <= IMAGE_MAX_PIXELS else b"", "image/png"
+    while size > 1 and (size > IMAGE_MAX_PIXELS or len(raw) > IMAGE_MAX_BYTES):
+        pil = (pil.convert("RGB") if pil.mode == "CMYK" else pil).reduce(2)
+        size, raw, media = pil.width * pil.height, _png(pil), "image/png"
     return f"data:{media};base64,{base64.b64encode(raw).decode()}"
 
 
@@ -527,6 +563,7 @@ _S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _PR = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 _MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+_M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 
 
 def _archive(data: bytes) -> zipfile.ZipFile:
@@ -573,9 +610,10 @@ def _read_office(data: bytes, name: str, kind: str) -> tuple[str, str]:
                               "sheets")
             shared = [_text_of_node(si, f"{_S}t") for si in part("xl/sharedStrings.xml").iter(f"{_S}si")] \
                 if "xl/sharedStrings.xml" in names else []
+            dates = _dates(part("xl/workbook.xml"), part("xl/styles.xml") if "xl/styles.xml" in names else None)
             room, texts = [MAX_OFFICE_BYTES], []   # characters of cell text still allowed, over all sheets
             for title, path in sheets:
-                texts.append(f"[sheet {title}]\n" + _sheet(part(path), shared, room))
+                texts.append(f"[sheet {title}]\n" + _sheet(part(path), shared, dates, room))
             return "\n\n".join(texts), f'sheets="{len(sheets)}"'
     except ValueError:
         raise
@@ -631,14 +669,51 @@ def _targets(part, main: str, rels: str, base: str, rel_tag: str, list_tag: str)
 
 
 def _text_of_node(node, tag: str) -> str:
-    return "".join(t.text or "" for t in node.iter(tag))
+    """The text below `node`, without the phonetic readings Excel keeps beside words, such as the kana of a Japanese name."""
+    readings = {t for reading in node.iter(f"{_S}rPh") for t in reading.iter(tag)}
+    return "".join([t.text or "" for t in node.iter(tag) if t not in readings])
 
 
 def _pptx(root) -> str:
-    """A slide's paragraphs, keeping soft line breaks between its text runs."""
-    lines = ("".join("\n" if n.tag == f"{_A}br" else n.text or ""
-                     for n in p.iter() if n.tag in (f"{_A}t", f"{_A}br")) for p in root.iter(f"{_A}p"))
-    return "\n".join(line for line in lines if line.strip())
+    """A slide's paragraphs in order, keeping soft line breaks between text runs, and a line for each table row. A row stores a cell
+    for every column, also for those a merged cell covers."""
+    # Choose once, even inside a paragraph or cell. Table separators would make a form without readable text look nonempty.
+    def has_text(form) -> bool:
+        return any((t.text or "").strip() for t in form.iter(f"{_A}t"))
+
+    def within(one, other) -> bool:
+        """Whether `other` has every word of `one`, in order."""
+        some, more = (" ".join(t.text or "" for t in form.iter(f"{_A}t")).split() for form in (one, other))
+        rest = iter(more)
+        return all(word in rest for word in some)
+
+    for forms in reversed(list(root.iter(f"{_MC}AlternateContent"))):           # one inside another first
+        readable = list(filter(has_text, forms))
+        forms[:] = readable[:1]
+        if len(readable) > 1 and readable[0].find(f".//{_M}t") is not None:
+            # An equation is not read. The copy for old readers may spell it out, or have a picture there, as PowerPoint's own.
+            first, copy = readable[0], readable[-1]
+            if not within(copy, first):
+                forms[:] = [copy] if within(first, copy) else [first, copy]
+
+    def words(p) -> str:
+        return "".join("\n" if n.tag == f"{_A}br" else n.text or "" for n in p.iter() if n.tag in (f"{_A}t", f"{_A}br"))
+
+    def cell(tc) -> str:
+        return " ".join(" ".join(map(words, tc.iter(f"{_A}p"))).split())
+
+    def lines():
+        pending = [root]
+        while pending:
+            node = pending.pop()
+            if node.tag == f"{_A}p":
+                yield words(node)
+            elif node.tag == f"{_A}tbl":
+                for row in node.iter(f"{_A}tr"):
+                    yield " | ".join(map(cell, row.iter(f"{_A}tc"))).rstrip()
+            else:
+                pending.extend(reversed(node))
+    return "\n".join(line for line in lines() if line.strip())
 
 
 def _docx(root) -> str:
@@ -660,6 +735,8 @@ def _docx(root) -> str:
                 out.append(child.text or "")
             elif child.tag == f"{_W}tab":
                 out.append("\t")
+            elif child.tag == f"{_W}noBreakHyphen":
+                out.append("-")
             elif child.tag in (f"{_W}br", f"{_W}cr"):
                 out.append("\n")
             elif child.tag == f"{_W}p":              # a text box's, anchored in the paragraph: lines of their own
@@ -698,11 +775,82 @@ def _column(ref: str | None) -> int:
     return n - 1 if n <= 16384 else -1
 
 
-def _sheet(root, shared: list[str], room: list[int]) -> str:
+# The number formats a workbook names by an id alone: d shows a date, t a time, e a time that runs past 24 hours, and a dot parts
+# of a second. The ids from 27 on are East Asian; those marked dt show a date in one language and a time in another.
+_NAMED_FORMATS = {str(i): shows for shows, ids in (
+    ("d", (14, 15, 16, 17, 27, 28, 29, 30, 31, 36, 50, 51, 54, 57, 58)), ("t", (18, 19, 20, 21, 32, 33, 45)), ("t.", (47,)),
+    ("e", (46,)), ("dt", (22, 34, 35, 52, 53, 55, 56))) for i in ids}
+
+
+_TESTS = {"=": operator.eq, "<>": operator.ne, "<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
+
+
+def _shows(code: str) -> list[tuple]:
+    """What a number format's code shows numbers as: for each of its sections a test, the test's limit and letters of _NAMED_FORMATS,
+    "" for a number. The first section whose test a number passes shows it. [] where all stay numbers."""
+    def letters(section: str) -> str:
+        parts = "." * bool(re.search(r"s\]?\.0", section))
+        if re.search(r"\[(h+|m+|s+)\]", section):
+            return "e" + parts
+        section = re.sub(r"\[[^][]*\]", "", section)                   # a colour, a condition, a currency, a language
+        clock = bool(re.search(r"[hs]|am/pm", section))                # an m beside a clock's letters is a minute
+        return "d" * bool(re.search(r"[yd]|mmm|aaa" if clock else r"[ydm]|aaa", section)) + "t" * clock + parts
+
+    code = re.sub(r'"[^"]*"|[\\_*].', "", code).lower()                # without literal text
+    sections = [s for s in code.split(";")[:3] if "@" not in s]        # without the one for text
+    own = [re.search(r"\[(<=|>=|<>|[<>=])(-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)\]", s) for s in sections]
+    last = len(sections) - 1                                           # it takes what the others leave: they are for > 0 and < 0
+    usual = [(">=" if last == 1 and not own[1] else ">", 0), ("<", 0)][:last] + [(">=", "-inf")]
+    tests = [test.groups() if test else default for test, default in zip(own, usual)]
+    found = [(_TESTS[sign], float(limit), letters(s)) for (sign, limit), s in zip(tests, sections)]
+    return found if any(shows for *_, shows in found) else []
+
+
+def _dates(workbook, styles):
+    """A function of a cell's style and number: a date as 2026-12-31, a time as 14:30, both as 2026-12-31 14:30, any other number
+    as it is. A sheet stores all of them as a number, a date as days, and only the cell's style tells which it is."""
+    formats, shown = {k: [(operator.ge, -math.inf, shows)] for k, shows in _NAMED_FORMATS.items()}, {}
+    if styles is not None:
+        formats.update((f.get("numFmtId"), _shows(f.get("formatCode") or "")) for f in styles.iter(f"{_S}numFmt"))
+        cells = styles.find(f"{_S}cellXfs")
+        shown = {str(k): formats.get(xf.get("numFmtId")) for k, xf in enumerate(cells if cells is not None else ())}
+    settings = workbook.find(f"{_S}workbookPr")
+    from_1904 = settings is not None and settings.get("date1904") in ("1", "true")
+
+    def write(style: str, number: str) -> str:
+        sections = shown.get(style)
+        if not sections:
+            return number
+        try:
+            value = float(number)
+            shows = next((shows for test, limit, shows in sections if test(value, limit)), "")
+            if not shows:
+                return number
+            unit = 1000 if "." in shows else 1
+            seconds, rest = divmod(round(value * 86400 * unit), unit)
+        except (ValueError, OverflowError):                            # no number after all
+            return number
+        days, seconds = divmod(seconds, 86400)
+        if days < 0:
+            return number
+        hours, minutes = seconds // 3600 + (24 * days if "e" in shows else 0), seconds // 60 % 60
+        clock = f"{hours:02}:{minutes:02}" + (f":{seconds % 60:02}" if seconds % 60 or rest else "")
+        clock += f".{rest:03}".rstrip("0") if rest else ""
+        days += 1462 if from_1904 else 0
+        if "d" not in shows or (days == 0 and "t" in shows):
+            return clock
+        if not 0 < days <= 2958465:                                    # from 1900 to 9999
+            return number
+        day = date(1899, 12, 31) + timedelta(days - (days > 59))       # a sheet counts a 29 February 1900
+        return f"{day} {clock}" if "t" in shows and (seconds or rest) else str(day)
+    return write
+
+
+def _sheet(root, shared: list[str], dates, room: list[int]) -> str:
     """A sheet's rows as text, each value in its column: a sheet stores no blank cell, so a value is put where its cell
-    says, with empty places before it and none after the row's last one. `room[0]` is the characters of cell text still
-    allowed in the whole file: a cell that names a shared string is as long as the string, so the size of the file does
-    not bound it."""
+    says, with empty places before it and none after the row's last one. `dates` writes the numbers that are
+    dates or times. `room[0]` is the characters of cell text still allowed in the whole file: a cell that names a shared
+    string is as long as the string, so the size of the file does not bound it."""
     rows = []
     for row in root.iter(f"{_S}row"):
         cells, at = [], -1
@@ -717,6 +865,8 @@ def _sheet(root, shared: list[str], room: list[int]) -> str:
                 cell = "TRUE" if v.text == "1" else "FALSE"
             else:
                 cell = (v.text or "") if v is not None else ""
+                if kind in (None, "n"):
+                    cell = dates(c.get("s", "0"), cell)
             if not cell:
                 continue
             blank = at - len(cells)
