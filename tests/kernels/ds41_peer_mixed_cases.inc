@@ -161,12 +161,20 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
         std::printf("STQ-v8 /mixed   cross-arch sm_%d vs sm_%d (HMMA.F32): max abs %.3e rel %.3e max_rel %.3e: %s\n",
                     cc1, cc0, max_abs, l2_rel, elem_rel, close ? "ok" : "DIFFER");
     } else {
-        // Self-check the cross-arch comparator on homogeneous pairs so tolerance regressions are caught there too.
+        // Self-check the cross-arch comparator on homogeneous pairs so dropping either bound (L2 or element) or
+        // non-finite rejection is caught there too.
         double ma = 0.0, lr = 0.0, er = 0.0;
-        std::vector<float> bad = main_rows;
-        bad[0] += 1e-3f;
+        const std::vector<float> ones((size_t) NB * H, 1.0f);
+        std::vector<float> pass_4e7 = ones, bad_elem = ones, bad_l2 = ones, bad_nan = ones;
+        for (float& v : pass_4e7) v += 4e-7f;
+        bad_elem[0] += 5e-4f;                           // exceeds element bound (1e-4) while L2 rel stays ~7e-6 (< 1e-5)
+        for (int i = 0; i < H; ++i) bad_l2[i] += 3e-5f; // exceeds L2 bound (1e-5) while elem rel stays 3e-5 (< 1e-4)
+        bad_nan[H - 1] = std::nanf("");
         check(stq_v8_cross_arch_close(main_rows, main_rows, ma, lr, er) && ma == 0.0 &&
-              !stq_v8_cross_arch_close(bad, main_rows, ma, lr, er),
+              stq_v8_cross_arch_close(pass_4e7, ones, ma, lr, er) &&
+              !stq_v8_cross_arch_close(bad_elem, ones, ma, lr, er) && lr < 1e-5 && er > 1e-4 &&
+              !stq_v8_cross_arch_close(bad_l2, ones, ma, lr, er) && lr > 1e-5 && er < 1e-4 &&
+              !stq_v8_cross_arch_close(bad_nan, ones, ma, lr, er),
               "STQ v8 cross-arch comparator self-check");
     }
     const char* const ref_tag = (cc0 == cc1) ? "bitwise same" : "bitwise same (device 1 ref)";
