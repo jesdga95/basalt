@@ -162,7 +162,7 @@ def _vision_dir(exe=None) -> Path:
 
 
 def _locked(path: Path, mode="ab"):
-    """The file, open, and locked until it is closed or this process ends. OSError while another process has it so."""
+    """The file, open, and locked until it is closed or this process ends. OSError while another process holds it."""
     f = open(path, mode)
     try:
         if os.name == "nt":
@@ -177,13 +177,13 @@ def _locked(path: Path, mode="ab"):
     return f
 
 
-def _remove_left() -> None:
-    """Remove the scratch directories of servers that ended without their clean-up: a closed window, a kill, a power cut."""
+def _remove_leftovers() -> None:
+    """Remove the scratch directories of servers that could not do it themselves: a closed window, a kill, a power cut."""
     for lock in Path(tempfile.gettempdir()).glob("basalt-vision-*.lock"):
         directory = lock.with_suffix("")
         try:
-            _locked(lock, "r+b").close()
-            shutil.rmtree(directory, ignore_errors=True)
+            with _locked(lock, "r+b"):
+                shutil.rmtree(directory, ignore_errors=True)
             if not directory.exists():                  # else a file in it is still open: the next start tries again
                 lock.unlink()
         except OSError:                                 # its server runs, or it is another user's
@@ -245,7 +245,7 @@ class Vision:
         self._workdir_lock = threading.Lock()
         self._workdir_exe = exe
         self._workdir_closed = False
-        _remove_left()
+        _remove_leftovers()
         self._new_workdir()
 
     def _new_workdir(self) -> None:
@@ -258,11 +258,11 @@ class Vision:
             _unlink_quietly(lock)
 
     def _let_go(self) -> None:
-        if self._held is not None:
-            self._held.close()
+        held, self._held = self._held, None
+        if held is not None:
+            held.close()
             if not self.dir.exists():                   # else a file in it is still open: a later start removes both
-                _unlink_quietly(Path(self._held.name))
-            self._held = None
+                _unlink_quietly(Path(held.name))
 
     def _ensure_workdir(self) -> Path:
         with self._workdir_lock:

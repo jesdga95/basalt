@@ -1,4 +1,4 @@
-"""The encoder's scratch directory goes with its server: at the end of one that closes, at the next start after one that was killed."""
+"""A server that closes removes its encoder's scratch directory; the next start removes one that a killed server left."""
 from __future__ import annotations
 
 import os
@@ -30,7 +30,9 @@ class VisionScratch(unittest.TestCase):
         proc = subprocess.Popen([sys.executable, "-c", SERVER, str(self.temp)], cwd=Path(__file__).parents[2],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.addCleanup(lambda: (proc.kill(), proc.communicate()))
-        directory = Path(proc.stdout.readline().strip())
+        name = proc.stdout.readline().strip()
+        self.assertTrue(name, "the server did not start")
+        directory = Path(name)
         (directory / "picture.sve").write_bytes(b"rows")
         return proc, directory
 
