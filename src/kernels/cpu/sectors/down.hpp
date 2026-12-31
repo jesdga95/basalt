@@ -95,6 +95,9 @@ inline Pair product(const uint8_t* lane, const Entry* list, int n, int g, int ha
     for (int i = 0; i < n; ++i) {
         const unsigned pos = list[i].index;
         const uint8_t* weights = lane + 4096 + 64 * g;
+        // The plan points at a live half even for an empty low pair.
+        if (i + 8 < n)
+            _mm_prefetch(reinterpret_cast<const char*>(weights + (list[i + 8].index & 65535u)), _MM_HINT_T0);
         auto low = _mm512_load_si512(weights + (pos & 65535u));
         auto high = _mm512_load_si512(weights + (pos >> 16));
         const auto w = _mm512_permutex2var_epi16(low, order, high);

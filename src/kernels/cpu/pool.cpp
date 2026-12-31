@@ -682,6 +682,10 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
         // Each dot product writes one 32-row tile. Share whole tiles between workers.
         fused_d_gran_ = 32;
         fused_d_parts_ = (std::min)(fused_d_parts_, (int) f.n_embd / fused_d_gran_);
+        if (n_groups_ == 0 && f.n_embd % 64 == 0 && f.n_embd / 64 == threads) {
+            fused_d_gran_ = 64;
+            fused_d_parts_ = threads;
+        }
     } else if (f.sparse_down) {   // column-major sparse down runs in 64- or 128-row blocks
         gu_share = 0.78;
         fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));
