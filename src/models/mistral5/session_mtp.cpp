@@ -351,12 +351,13 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
                 evict_graphs(keys);
             }
             const auto cap0 = std::chrono::steady_clock::now();
+            std::chrono::steady_clock::time_point cap1;
             core::CapturedGraph gr;
             const core::CaptureRun ran = core::capture_or_direct(gr, stream_, [&] { draft_chain(n, keys); },
-                                                                 [&](std::string& e) { return core::capture_dropped(stream_, e); }, err);
+                                                                 [&](std::string& e) { return core::capture_dropped(stream_, e); }, err, &cap1);
             if (ran == core::CaptureRun::Failed) return {model::Status::Error, "mistral5: the drafter: " + err};
             if (ran == core::CaptureRun::Captured) {
-                capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap0).count();
+                capture_ms_ += std::chrono::duration<double, std::milli>(cap1 - cap0).count();
                 ds_.graphs.emplace(key, std::move(gr));
             } else {
                 window_cold_ = true;
