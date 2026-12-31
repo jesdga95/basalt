@@ -93,4 +93,19 @@ inline bool chunk_fits(bool paging, uint64_t need, uint64_t avail, bool last_res
 /// rows (`forced`) or refuses them, and the pair opens again at half, so there only `min_rows` itself is the last.
 inline bool last_chunk(int rows, int min_rows, bool forced) { return forced ? rows <= min_rows : rows / 2 < min_rows; }
 
+/// Remaining rows to size a prompt workspace for (`total_tokens` from the caller, floored by the current span).
+inline int prompt_total_rows(int total_tokens, int span_rows) { return std::max(total_tokens, span_rows); }
+
+/// KV positions a prompt read needs reserved upfront before sizing its chunk buffers.
+inline int64_t prompt_kv_need(int64_t pos, int total_rows, int64_t context) {
+    return std::min<int64_t>(context, pos + total_rows);
+}
+
+/// Whether already-open prompt buffers were sized for a smaller request (e.g. a direct prefill_embeddings call with no
+/// remaining-length hint) and should be reopened for a larger following span. Never reopens when VRAM already capped an
+/// open workspace sized for `opened_for >= want_total`.
+inline bool prompt_needs_reopen(int open_rows, int opened_for, int want_total, int max_chunk) {
+    return open_rows > 0 && opened_for > 0 && want_total > opened_for && open_rows < want_total && open_rows < max_chunk;
+}
+
 }  // namespace basalt::models::hy4flash::ctxp

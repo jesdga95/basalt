@@ -109,15 +109,18 @@ inline bool test_moe_ring() {
         int32_t *n0 = zeros<int32_t>(1), *n1 = zeros<int32_t>(1);
         int32_t *d0 = zeros<int32_t>(MP), *d1 = zeros<int32_t>(MP);
         int32_t *t0 = zeros<int32_t>(MP), *t1 = zeros<int32_t>(MP);
+        uint32_t *c0 = zeros<uint32_t>(NE), *c1 = zeros<uint32_t>(NE);   // both tallies run on over the widths
+        std::vector<uint32_t> want(NE, 0);
         cudaStream_t st = nullptr;
         cudaStreamCreate(&st);
         for (int r : {1, 4, 6, 7, 9, 10, 12, 13, 16, 17, 32}) {
             std::vector<int32_t> rids((size_t) r * K);
             for (int i = 0; i < r * K; ++i) rids[(size_t) i] = (i * 37 + r * 13) % NE;
+            for (const int32_t e : rids) want[(size_t) e] += htab[(size_t) e] != 0;
             auto* dr = dev(rids);
             basalt::kernels::native_quantize_q8_1(dlat, q0, W, r, st);
-            basalt::kernels::moe_plan(dr, r, K, NE, dtab, p0, s0, n0, d0, t0, st);
-            moe_plan_q8(dr, r, dtab, dlat, q1, p1, s1, n1, d1, t1, st);
+            basalt::kernels::moe_plan(dr, r, K, NE, dtab, p0, s0, n0, d0, t0, st, c0);
+            moe_plan_q8(dr, r, dtab, dlat, q1, p1, s1, n1, d1, t1, st, c1);
             cudaStreamSynchronize(st);
             const size_t qb = (size_t) r * (W / 32) * 36;
             const auto hq0 = host(q0, qb), hq1 = host(q1, qb);
@@ -127,10 +130,11 @@ inline bool test_moe_ring() {
             const int ent = hs0[(size_t) ng0];
             ok &= hs0 == hs1 && host(p0, (size_t) ng0) == host(p1, (size_t) ng0) &&
                   host(d0, (size_t) ent) == host(d1, (size_t) ent) && host(t0, (size_t) ent) == host(t1, (size_t) ent);
+            ok &= host(c0, NE) == want && host(c1, NE) == want;
             cudaFree(dr);
         }
         cudaStreamDestroy(st);
-        cudaFree(t1), cudaFree(t0), cudaFree(d1), cudaFree(d0), cudaFree(n1), cudaFree(n0);
+        cudaFree(c1), cudaFree(c0), cudaFree(t1), cudaFree(t0), cudaFree(d1), cudaFree(d0), cudaFree(n1), cudaFree(n0);
         cudaFree(s1), cudaFree(s0), cudaFree(p1), cudaFree(p0), cudaFree(q1), cudaFree(q0);
         cudaFree(dtab), cudaFree(dlat);
     }

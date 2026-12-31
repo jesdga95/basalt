@@ -151,6 +151,13 @@ void check_grouped_ref(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, st
             ck(cudaMemcpy(wd.data(), df, wd.size() * 4, cudaMemcpyDeviceToHost), "down");
         }
         ck(cudaStreamSynchronize(s), "dequant");
+        if (gu == 40) {   // an NVFP4 blob's tail scales each matrix's finished dots
+            float t[4];
+            ck(cudaMemcpy(t, blob + G.L.bytes - sizeof t, sizeof t, cudaMemcpyDeviceToHost), "tail");
+            for (float& v : wg) v *= t[0];
+            for (float& v : wu) v *= t[1];
+            for (float& v : wd) v *= t[2];
+        }
         for (int e = G.start[g]; e < G.start[g + 1]; ++e) {
             const double* xv = xd.data() + (size_t) G.tok[e] * H;
             for (int64_t j = 0; j < FF; ++j) {

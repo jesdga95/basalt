@@ -433,6 +433,7 @@ constexpr float kBusShareMin = 0.15f;
 constexpr float kBusShareMax = 0.95f;
 constexpr float kBusShareStep = 0.005f;
 constexpr float kBusShareFastStep = 0.025f;
+constexpr float kBusShareSingle = 0.7975f;  // halfway between 0.795 and 0.80 so ramp-up and ramp-down float paths agree
 constexpr uint32_t kBusShareFastObs = 24;   // first N paired CPU+bus observations per regime
 constexpr int kBusSmallMaxTokens = 2;   // a window of at most this many tokens is the small regime
 constexpr int kBusRegimes = 2;
@@ -444,13 +445,16 @@ inline int bus_regime(int n_tokens) { return n_tokens <= kBusSmallMaxTokens ? 0 
 /// Like bus_count, at `share` instead of the even split: of `pinned + file` misses, `share` of them (rounded down)
 /// would go to the bus, keeping at least 1 probe fetch whenever `pinned > 0` and `m >= 2` so small-K single-token
 /// windows (e.g. K=6 at kBusShareMin=0.15) still observe fetch_ev_ and can recover from the floor; the CPU keeps every
-/// file-backed miss and the bus never takes more than `pinned`. At share == kBusShareInit this is exactly bus_count.
+/// file-backed miss and the bus never takes more than `pinned`. A lone miss (`m == 1`) cannot overlap PCIe copy with
+/// CPU compute, so it stays on the CPU until the learned share reaches `kBusShareSingle`. At share == kBusShareInit
+/// this is exactly bus_count.
 inline int adaptive_bus_count(int pinned, int file, float share) {
     const float s = std::clamp(share, kBusShareMin, kBusShareMax);
     const int m = pinned + file;
+    if (m == 1) return pinned > 0 && s >= kBusShareSingle ? 1 : 0;
     // A measured share above the even split means PCIe has proven faster than the CPU, so round to the nearest miss
-    // instead of flooring: a single pinned miss (m == 1) then goes over the bus instead of blocking the CPU. At or
-    // below the even split the floor keeps adaptive_bus_count(pinned, file, kBusShareInit) == bus_count(pinned, file).
+    // instead of flooring. At or below the even split the floor keeps adaptive_bus_count(pinned, file, kBusShareInit)
+    // equal to bus_count(pinned, file).
     int want_bus = s > 0.55f ? (int) ((float) m * s + 0.5f) : (int) ((float) m * s);
     if (want_bus == 0 && pinned > 0 && m >= 2) want_bus = 1;
     const int cpu = std::max(file, m - want_bus);
@@ -464,10 +468,13 @@ struct BusSplit {
 };
 
 /// The pool keeps the experts it warmed. Split the remaining cold reads, rounding to the nearest copy on a probe.
-/// If the admission rule prevents that split, an early bus finish does not say to increase the share.
+/// If the admission rule prevents that split, an early bus finish does not say to increase the share. A lone cold read
+/// (`n == 1`) follows the same `kBusShareSingle` threshold as `adaptive_bus_count`.
 inline BusSplit cold_bus_split(int copyable, int cpu_only, float share, bool probe) {
+    const float s = std::clamp(share, kBusShareMin, kBusShareMax);
     const int n = copyable + cpu_only;
-    const int want = (int) (n * share + (probe || share > 0.55f ? 0.5f : 0.0f));
+    if (n == 1) return {copyable > 0 && s >= kBusShareSingle ? 1 : 0, false};
+    const int want = (int) (n * s + (probe || s > 0.55f ? 0.5f : 0.0f));
     const bool observe = probe && want > 0 && want <= copyable && n >= 2;
     const int copies = observe && want == n ? n - 1 : std::min(copyable, want);
     return {copies, observe};

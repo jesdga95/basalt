@@ -227,6 +227,7 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
 bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T) {
     const size_t set = (size_t) g_.n_layers * 2 * kMaxWindow, at = (lossy_ ? set : 0) + (adapter_ >= 0 ? 2 * set : 0);
     return run_graph(head_g_[at + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)],
+                     ctxp::graph_use_node_priority(true, T, m_.tiers().reproducible),
                      [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T); });
 }
 
