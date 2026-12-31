@@ -73,7 +73,8 @@ model::SplitKv add_split_sessions(model::SplitSpec& spec, const model::GpuCards&
 }
 
 bool LayerSplit::DenseBytes::read(const basalt::core::PackFiles& pack, const std::vector<std::string>& shards,
-                                  int64_t layers, const DenseI8& i8, const std::set<std::string>* skip) {
+                                  int64_t layers, const DenseI8& i8, const DenseStq* stq,
+                                  const std::set<std::string>* skip) {
     std::vector<uint64_t> native, projections;
     uint64_t native_shared = 0;
     std::string err;
@@ -83,6 +84,13 @@ bool LayerSplit::DenseBytes::read(const basalt::core::PackFiles& pack, const std
     i8.bytes_by_layer(layers, projections, first);
     shared += native_shared;
     for (size_t l = 0; l < layer.size(); ++l) layer[l] += native[l] + projections[l];
+    if (stq != nullptr) {
+        std::vector<uint64_t> stq_l;
+        uint64_t stq_sh = 0;
+        stq->bytes_by_layer(layers, stq_l, stq_sh);
+        first += stq_sh;
+        for (size_t l = 0; l < layer.size(); ++l) layer[l] += stq_l[l];
+    }
     return true;
 }
 

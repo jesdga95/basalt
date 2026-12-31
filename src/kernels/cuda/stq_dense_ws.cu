@@ -19,9 +19,9 @@ namespace bk = basalt::kernels;
 
 // The decode policies of stq_dense.cu's twin kernels here: both take a dual launch's per-matrix (m = 0: w0,
 // m = 1: w1) parameters; the dynamic policy resolves the rate at run time, the static one has it at compile time.
-template<int N>
+template<int N, bool COMPACT = true>
 struct StaticWsPolicy {
-    using LW = StaticPairWin<N>;
+    using LW = StaticPairWin<N, COMPACT>;
     static constexpr bool kStatic = true;
     static constexpr int kN = N;
     static __device__ __forceinline__ LW make(int lane, int) { return LW(lane); }
@@ -133,13 +133,11 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
                     const uint32_t* t0 = cur + i * n;
                     const uint32_t* t1 = t0 + W;
                     uint32_t w0[LW::NW], af[4];
-#pragma unroll
-                    for (int j = 0; j < LW::NW; ++j) w0[j] = t0[lw.idx[j]];
+                    lw.load(t0, w0);
                     Policy::frag(lw, w0, pp, af);
 #pragma unroll
                     for (int g = 0; g < G_MAX; ++g) mma16816_f16(dh0[g], af, hv[g].x, hv[g].y);
-#pragma unroll
-                    for (int j = 0; j < LW::NW; ++j) w0[j] = t1[lw.idx[j]];
+                    lw.load(t1, w0);
                     Policy::frag(lw, w0, pp, af);
 #pragma unroll
                     for (int g = 0; g < G_MAX; ++g) mma16816_f16(dh1[g], af, hv[g].x, hv[g].y);
@@ -213,12 +211,14 @@ void launch_ws_grid(Kernel kernel, dim3 grd, dim3 blk, int blk_per_sm, cudaStrea
 }
 
 struct LaunchWs16 {
+    static constexpr bool kCompact = true;
     template<class Policy>
     static void run(dim3 grd, dim3 blk, int blk_per_sm, cudaStream_t st, const DenseRowsArgs& a) {
         launch_ws_grid(stq_dense_ws16_kernel<Policy>, grd, blk, blk_per_sm, st, a);
     }
 };
 struct LaunchWs32 {
+    static constexpr bool kCompact = false;
     template<class Policy>
     static void run(dim3 grd, dim3 blk, int blk_per_sm, cudaStream_t st, const DenseRowsArgs& a) {
         launch_ws_grid(stq_dense_ws32_kernel<Policy>, grd, blk, blk_per_sm, st, a);
@@ -234,17 +234,19 @@ void dispatch_ws(const DenseRowsArgs& a, dim3 grd, dim3 blk, int blk_per_sm, cud
     } else {
         // Static rates: the hot 40..64 (the -v2 packs' 46..62 among them); every other rate runs dynamic.
         switch (a.n) {
-            case 40: Launcher::template run<StaticWsPolicy<40>>(grd, blk, blk_per_sm, st, a); break;
-            case 46: Launcher::template run<StaticWsPolicy<46>>(grd, blk, blk_per_sm, st, a); break;
-            case 48: Launcher::template run<StaticWsPolicy<48>>(grd, blk, blk_per_sm, st, a); break;
-            case 50: Launcher::template run<StaticWsPolicy<50>>(grd, blk, blk_per_sm, st, a); break;
-            case 52: Launcher::template run<StaticWsPolicy<52>>(grd, blk, blk_per_sm, st, a); break;
-            case 54: Launcher::template run<StaticWsPolicy<54>>(grd, blk, blk_per_sm, st, a); break;
-            case 56: Launcher::template run<StaticWsPolicy<56>>(grd, blk, blk_per_sm, st, a); break;
-            case 58: Launcher::template run<StaticWsPolicy<58>>(grd, blk, blk_per_sm, st, a); break;
-            case 60: Launcher::template run<StaticWsPolicy<60>>(grd, blk, blk_per_sm, st, a); break;
-            case 62: Launcher::template run<StaticWsPolicy<62>>(grd, blk, blk_per_sm, st, a); break;
-            case 64: Launcher::template run<StaticWsPolicy<64>>(grd, blk, blk_per_sm, st, a); break;
+            case 40: Launcher::template run<StaticWsPolicy<40, Launcher::kCompact>>(grd, blk, blk_per_sm, st, a); break;
+            case 42: Launcher::template run<StaticWsPolicy<42, Launcher::kCompact>>(grd, blk, blk_per_sm, st, a); break;
+            case 44: Launcher::template run<StaticWsPolicy<44, Launcher::kCompact>>(grd, blk, blk_per_sm, st, a); break;
+            case 46: Launcher::template run<StaticWsPolicy<46, Launcher::kCompact>>(grd, blk, blk_per_sm, st, a); break;
+            case 48: Launcher::template run<StaticWsPolicy<48, Launcher::kCompact>>(grd, blk, blk_per_sm, st, a); break;
+            case 50: Launcher::template run<StaticWsPolicy<50, Launcher::kCompact>>(grd, blk, blk_per_sm, st, a); break;
+            case 52: Launcher::template run<StaticWsPolicy<52, Launcher::kCompact>>(grd, blk, blk_per_sm, st, a); break;
+            case 54: Launcher::template run<StaticWsPolicy<54, Launcher::kCompact>>(grd, blk, blk_per_sm, st, a); break;
+            case 56: Launcher::template run<StaticWsPolicy<56, Launcher::kCompact>>(grd, blk, blk_per_sm, st, a); break;
+            case 58: Launcher::template run<StaticWsPolicy<58, Launcher::kCompact>>(grd, blk, blk_per_sm, st, a); break;
+            case 60: Launcher::template run<StaticWsPolicy<60, Launcher::kCompact>>(grd, blk, blk_per_sm, st, a); break;
+            case 62: Launcher::template run<StaticWsPolicy<62, Launcher::kCompact>>(grd, blk, blk_per_sm, st, a); break;
+            case 64: Launcher::template run<StaticWsPolicy<64, Launcher::kCompact>>(grd, blk, blk_per_sm, st, a); break;
             default:
                 if (a.n <= 42) Launcher::template run<DynWsPolicy<1>>(grd, blk, blk_per_sm, st, a);
                 else Launcher::template run<DynWsPolicy<2>>(grd, blk, blk_per_sm, st, a);

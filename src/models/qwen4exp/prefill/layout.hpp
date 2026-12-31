@@ -98,6 +98,10 @@ Mx8Ptrs mx8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T);
 
 const MmqPlan& mmq_plan();
 float* grp_scales(uint8_t* grp_d);
+/// The dense STQ-Trellis (meta.dense_stq) tensors of this card's weight table whose layer lies in [lb, le) - and,
+/// at lb == 0, the ones outside every layer (a tensor outside every layer goes with CUDA0) - as their bounds
+/// (StqBounds): the widest input, output rows and gate/up rows among them.  Host only, once at init.
+StqBounds stq_scan(const core::WeightTable& wt, int64_t lb, int64_t le);
 void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::QsaShapes& s,
                 basalt::kernels::KvHostPools& st, bool& ok);
 basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, const int32_t* table);

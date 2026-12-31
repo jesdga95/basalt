@@ -1,7 +1,9 @@
 // src/models/gemma4/prompt.cpp - the prompt path of a Gemma 4 session (prompt.hpp).
 #include "models/gemma4/prompt.hpp"
 
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/model/beside.hpp"
 
 #include "basalt/kernels/dense_ops.hpp"
@@ -17,6 +19,7 @@
 #include "models/gemma4/model.hpp"
 
 #include <algorithm>
+#include <stdexcept>
 
 namespace basalt::models::gemma4 {
 
@@ -290,12 +293,40 @@ void PromptPath::end() {
     if (m_->stage_experts() > 0 && m_->tier()) m_->tier()->grow();
 }
 
-void PromptPath::issue(int l) {
+void PromptPath::check_staging(cudaError_t status, const char* operation, cudaStream_t st) {
+    if (status == cudaSuccess) return;
+    const auto retire = [&](const char* reason) {
+        platform::arm_hard_exit_deadline(1, core::kEndEngineDeadlineMs);
+        try {
+            basalt::log::error("basalt gemma4", "expert staging %s failed (%s), %s",
+                               operation, core::cuda_error_text(status).c_str(), reason);
+            core::end_engine(1);
+        } catch (...) {
+            platform::hard_exit(1);
+        }
+    };
+    // The current layer can have products queued before its join is recorded.
+    (void) cudaGetLastError();
+    for (cudaStream_t pending : {st, moe_, copy_}) {
+        if (cudaStreamSynchronize(pending) == cudaSuccess) continue;
+        (void) cudaGetLastError();
+        if (cudaStreamSynchronize(pending) != cudaSuccess) retire("cannot drain the prompt");
+    }
+    try {
+        end();
+    } catch (...) {
+        retire("cannot release the expert staging");
+    }
+    throw std::runtime_error(std::string("expert staging ") + operation + " failed (" + core::cuda_error_text(status) + ")");
+}
+
+void PromptPath::issue(int l, cudaStream_t st) {
     const int b = l & 1;
-    cudaStreamWaitEvent(copy_, done_[b], 0);
+    check_staging(cudaStreamWaitEvent(copy_, done_[b], 0), "reuse wait", st);
     for (const Staged& x : ram_[(size_t) l])
-        cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * m_->stage_slot(), x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
-    cudaEventRecord(copied_[b], copy_);
+        check_staging(cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * m_->stage_slot(), x.host, x.bytes,
+                                     cudaMemcpyHostToDevice, copy_), "copy", st);
+    check_staging(cudaEventRecord(copied_[b], copy_), "ready record", st);
 }
 
 void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
@@ -330,7 +361,7 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
     const float eps = g.rms_eps;
     const int32_t* pos = io_ + kChunk;
     if (staging_)
-        for (int l = 0; l < std::min(2, g.n_layers); ++l) issue(l);
+        for (int l = 0; l < std::min(2, g.n_layers); ++l) issue(l, st);
     constexpr int kSlice = 2;   // layers a paced slice launches
     for (int l = 0; l < g.n_layers; ++l) {
         if (paced && l % kSlice == 0) {   // the slice's share of the step budget: its rows times its part of the layers
@@ -383,7 +414,7 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             bk::rms_norm_rows(x_, w.pre_ffw2, rows, E, eps, xn_, moe_);
             bk::moe_sort(ids_, rows, k, NE, sort_scr_, bounds_, tok_, dst_, exp_, moe_);
             const unsigned long long* blobs = tabs_ + (size_t) l * NE;
-            if (staging_) cudaStreamWaitEvent(moe_, copied_[l & 1], 0);
+            if (staging_) check_staging(cudaStreamWaitEvent(moe_, copied_[l & 1], 0), "ready wait", st);
             const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, Fe);
             if (w.gu_type == kTypeMxfp8) {   // E4M3 activations per 32 values; H rounded to fp16 between the products
                 const int64_t Fk = (Fe + 127) / 128 * 128;   // the down rows' padded width: H's columns past Fe stay zero
@@ -414,8 +445,8 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
                 fp4::run(dn, moe_);
             }
             if (staging_) {   // the buffer is free for the layer after the next
-                cudaEventRecord(done_[l & 1], moe_);
-                if (l + 2 < g.n_layers) issue(l + 2);
+                check_staging(cudaEventRecord(done_[l & 1], moe_), "reuse record", st);
+                if (l + 2 < g.n_layers) issue(l + 2, st);
             }
             cudaEventRecord(join_ev_, moe_);
             fe.experts = ex_, fe.weights = rw_, fe.k = k, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;

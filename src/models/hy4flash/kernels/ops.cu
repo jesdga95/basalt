@@ -2,6 +2,7 @@
 // Hy4-flash.
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
 #include "basalt/throw.hpp"
@@ -42,6 +43,74 @@ __global__ void mul_sigmoid_kernel(const float* __restrict__ g, float* __restric
     bk::pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] *= sigmoidf(g[i]);
+}
+
+// The projection only needs the Q8_1 codes and scales. Keep them separate so
+// each lane can read 16 contiguous bytes of both the weights and the input.
+__device__ __forceinline__ void output_gate_q8(const float* gate, const float* x, int8_t* codes, half* scales, int i) {
+    const float v = x[i] * sigmoidf(gate[i]);
+    float amax = fabsf(v);
+#pragma unroll
+    for (int d = 16; d; d >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
+    // native_mmvq.cu uses --use_fast_math, whereas the gate sigmoid here must
+    // keep its precise arithmetic. Match the native divisions at half steps.
+    const float scale = bk::q8_1_finite(amax * (1.f / 127.f));
+    const float q = amax == 0.f ? 0.f : roundf(__fdividef(v, scale));
+    codes[i] = int8_t(q > 127.f ? 127.f : q < -127.f ? -127.f : q);
+    if ((i & 31) == 0) scales[i >> 5] = __float2half(scale);
+}
+
+__global__ void output_gate_q8_kernel(const float* gate, const float* x, int8_t* codes, half* scales) {
+    bk::pdl_launch_dependents();
+    bk::pdl_wait();
+    output_gate_q8(gate, x, codes, scales, int(blockIdx.x * blockDim.x + threadIdx.x));
+}
+
+// One warp per output row. Each pair of lanes covers one 32-value
+// block. Preserve the four ordered FMA chains of native_q8_planes_mmvq:
+// lanes 0, 2, 4, 6 accumulate blocks i, i+4, i+8, i+12 at each step.
+template<int N>
+__device__ __forceinline__ void output_dot(const int8_t* w, const half* ws, const int8_t* x, const half* xs,
+                                          float* y, int cols, int row, int lane) {
+    const int nb = cols / 32;
+    const int8_t* wr = w + size_t(row) * cols + lane * 16;
+    const half* sr = ws + size_t(row) * nb;
+    float sums[N] = {};
+    bk::pdl_launch_dependents();
+    bk::pdl_wait();
+#pragma unroll 4
+    for (int k = 0; k < nb; k += 16) {
+        const int j = k + (lane >> 1);
+        const float dw = __half2float(__ldg(sr + j));
+        const int4 a = __ldg(reinterpret_cast<const int4*>(wr + k * 32));
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+            const int4 z = *reinterpret_cast<const int4*>(x + t * cols + k * 32 + lane * 16);
+            int v = DP4A(a.x, z.x, DP4A(a.y, z.y, 0));
+            v = DP4A(a.z, z.z, DP4A(a.w, z.w, v));
+            v += __shfl_xor_sync(0xffffffffu, v, 1);
+            const float sc = __fmul_rn(dw, __half2float(xs[t * nb + j]));
+            sums[t] = fmaf(sc, float(v), sums[t]);
+#pragma unroll
+            for (int i = 8; i < 32; i += 8) {
+                const int vi = __shfl_down_sync(0xffffffffu, v, i);
+                const float si = __shfl_down_sync(0xffffffffu, sc, i);
+                sums[t] = fmaf(si, float(vi), sums[t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+        const float s01 = __fadd_rn(sums[t], __shfl_down_sync(0xffffffffu, sums[t], 2));
+        const float s23 = __shfl_down_sync(0xffffffffu, s01, 4);
+        if (lane == 0) y[t * 3072 + row] = __fadd_rn(s01, s23);
+    }
+}
+
+template<int N>
+__global__ void __launch_bounds__(128) output_dot_kernel(const int8_t* w, const half* ws, const int8_t* x,
+                                                        const half* xs, float* y, int cols) {
+    output_dot<N>(w, ws, x, xs, y, cols, int(blockIdx.x) * 4 + int(threadIdx.x >> 5), int(threadIdx.x & 31));
 }
 
 template <bool SwiGlu>
@@ -323,6 +392,22 @@ __global__ void engram_kernel(const float* __restrict__ kv, const float* __restr
 }
 
 }  // namespace
+
+bool try_output_q8(const void* planes, const float* gate, const float* x, void* scratch, float* y,
+                   int rows, int cols, int outputs, void* stream) {
+    if ((rows != 2 && rows != 3) || (cols != 8192 && cols != 16384) || outputs != 3072 ||
+        ((uintptr_t(planes) | uintptr_t(scratch)) & 15u) != 0 || !stream)
+        return false;
+    const auto* w = static_cast<const int8_t*>(planes);
+    auto* codes = static_cast<int8_t*>(scratch);
+    auto* scales = reinterpret_cast<half*>(codes + rows * cols);
+    const auto* ws = reinterpret_cast<const half*>(w + outputs * cols);
+    auto st = static_cast<cudaStream_t>(stream);
+    bk::launch_pdl(output_gate_q8_kernel, dim3(rows * cols / 256), dim3(256), 0, st, gate, x, codes, scales);
+    bk::launch_pdl(rows == 2 ? output_dot_kernel<2> : output_dot_kernel<3>, dim3(outputs / 4), dim3(128), 0, st,
+                   w, ws, codes, scales, y, cols);
+    return true;
+}
 
 void mul_sigmoid(const float* g, float* x, int n, void* stream) {
     if (n <= 0) return;

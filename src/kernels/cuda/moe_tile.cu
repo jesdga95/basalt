@@ -46,8 +46,8 @@ __global__ void rows_kernel(const float* __restrict__ x, int words, uint32_t* __
     }
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= words) return;
-    const int g = i >> 3, j = i & 7;
-    const __half2 h = __floats2half2_rn(x[(size_t) g * 16 + j], x[(size_t) g * 16 + j + 8]);
+    const size_t col = xt::xh_pair_first(i);
+    const __half2 h = __floats2half2_rn(x[col], x[col + 8]);
     xh[i] = *reinterpret_cast<const uint32_t*>(&h);
 }
 
@@ -57,8 +57,8 @@ __global__ void rows_bf16_kernel(const float* __restrict__ x, int words, uint32_
     pdl_launch_dependents();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= words) return;
-    const int g = i >> 3, j = i & 7;
-    const __nv_bfloat162 h = __floats2bfloat162_rn(x[(size_t) g * 16 + j], x[(size_t) g * 16 + j + 8]);
+    const size_t col = xt::xh_pair_first(i);
+    const __nv_bfloat162 h = __floats2bfloat162_rn(x[col], x[col + 8]);
     xh[i] = *reinterpret_cast<const uint32_t*>(&h);
 }
 
@@ -238,7 +238,7 @@ void gate_up_nvfp4(const Experts& e, const TilePlan& p, const float* x, int rows
                    cudaStream_t s) {
     constexpr bool bulk = H == kHidden;   // the full-K bulk shapes are 2048 only
     if (compact_sm()) {
-        launch_rows_f16(x, rows, H, xh, s);
+        if (!p.packed_xh) launch_rows_f16(x, rows, H, xh, s);
         if constexpr (bulk) {
             if (p.pairs < kCompactGateUp) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
             else gate_up_one<GateUpWideCompact>(e, p, xh, h, s);
@@ -250,7 +250,7 @@ void gate_up_nvfp4(const Experts& e, const TilePlan& p, const float* x, int rows
     } else if (p.pairs <= (bulk ? kSmallGateUp : kBulkGateUp)) {
         gate_up_one<GateUpSmall<H>>(e, p, x, h, s);   // 3072: the FP32-row shape takes the bulk band too
     } else {
-        launch_rows_f16(x, rows, H, xh, s);
+        if (!p.packed_xh) launch_rows_f16(x, rows, H, xh, s);
         if (bulk && p.pairs <= kBulkGateUp) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
         else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMid<H>>(e, p, xh, h, s);
         else gate_up_one<GateUp<H>>(e, p, xh, h, s);
@@ -394,13 +394,13 @@ __global__ void rows_xh_copy_kernel(const float* __restrict__ x, int words, unsi
     }
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= words) return;
-    const int g = i >> 3, j = i & 7;
+    const size_t col = xt::xh_pair_first(i);
     uint32_t v;
     if constexpr (BF) {
-        const __nv_bfloat162 h = __floats2bfloat162_rn(x[(size_t) g * 16 + j], x[(size_t) g * 16 + j + 8]);
+        const __nv_bfloat162 h = __floats2bfloat162_rn(x[col], x[col + 8]);
         v = *reinterpret_cast<const uint32_t*>(&h);
     } else {
-        const __half2 h = __floats2half2_rn(x[(size_t) g * 16 + j], x[(size_t) g * 16 + j + 8]);
+        const __half2 h = __floats2half2_rn(x[col], x[col + 8]);
         v = *reinterpret_cast<const uint32_t*>(&h);
     }
     xh[i] = v;

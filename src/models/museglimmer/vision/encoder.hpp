@@ -17,7 +17,7 @@ namespace basalt::models::museglimmer::vision {
 /// A pack tensor's type id, absolute file offset and bytes; false when the pack has none of that name.
 using TensorFind = std::function<bool(const std::string& name, int& type, uint64_t& offset, uint64_t& bytes)>;
 
-/// --vision dynamic: the tower's weights (v.*) staged once in page-locked RAM; it holds no VRAM at rest. A request's pictures
+/// --vision dynamic: the tower's weights (v.*) staged once in page-locked RAM (or pageable RAM on pin refusal); it holds no VRAM at rest. A request's pictures
 /// open one device region (the tower's global weights, two layers streamed through it, the fc1 weights widened to BF16 for
 /// the layer in hand, and the work buffers for the largest picture), its room lent by the model (set_lender); `release`
 /// gives the region back and the lender its room. The MXFP8 products run on the FP8 block-scaled tensor cores with the rows
@@ -37,12 +37,15 @@ public:
     ImageEncoder(const ImageEncoder&) = delete;
     ImageEncoder& operator=(const ImageEncoder&) = delete;
 
-    /// Reads the pack's v.* tensors (from `fd`) into page-locked RAM.
+    /// Reads the pack's v.* tensors (from `fd`) into page-locked RAM, or pageable RAM when CUDA refuses pinning.
     bool stage(const Geometry& g, int fd, const TensorFind& find, std::string& err);
-    /// Share `source`'s immutable, portable pinned weight image and create execution state on `device`.
+    /// Share `source`'s immutable staged weight image and create execution state on `device`.
     ResourceResult stage_shared(const ImageEncoder& source, int device, std::string& err);
     void clear_shared();
     bool staged() const { return impl_ != nullptr; }
+    bool weights_pinned() const;
+    /// Test hook: when true, `stage` simulates a CUDA pin refusal and falls back to pageable host memory.
+    void set_fail_pinned_weights(bool fail);
     bool region_open() const;
     const Geometry& geometry() const;
     /// Use the supplied device scratch in place until release. Only ask for room when the region outgrows it.
@@ -91,7 +94,13 @@ public:
 
 private:
     std::unique_ptr<Impl> impl_;
+    bool fail_pinned_weights_ = false;
 };
+
+/// Allocates staged vision weights: page-locked first, 4 KiB-aligned pageable fallback only on known CUDA pin refusals.
+bool alloc_staged_weights(uint8_t*& ptr, bool& pinned, uint64_t bytes, std::string& err, int simulated_pin_error = 0);
+/// Releases a buffer from `alloc_staged_weights` and clears `ptr` and `pinned`. Returns the CUDA status code.
+int free_staged_weights(uint8_t*& ptr, bool& pinned);
 
 /// The device bytes of the region for a picture of `cells` cells (0: the largest picture), from the geometry alone.
 uint64_t region_bytes(const Geometry& g, int cells = 0);

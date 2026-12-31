@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <utility>
@@ -195,6 +196,17 @@ int main() {
 
     const std::string os = host_os_name();
     check(gpu_memory_pages() == (os == "Windows" || os == "WSL2"), "gpu_memory_pages: only the Windows driver pages");
+
+    {
+        namespace fs = std::filesystem;
+        const fs::path groups = fs::temp_directory_path() / ("basalt_iommu_groups_" + std::to_string(process_id()));
+        check(!iommu_in_use(groups.string()), "iommu_in_use: no groups directory means no IOMMU");
+        fs::create_directories(groups);
+        check(!iommu_in_use(groups.string()), "an empty one, as in a guest, means none either");
+        fs::create_directories(groups / "0");
+        check(iommu_in_use(groups.string()) == (os != "Windows"), "and one group means an IOMMU, on Linux only");
+        fs::remove_all(groups);
+    }
 
     {
         StayAwake empty;

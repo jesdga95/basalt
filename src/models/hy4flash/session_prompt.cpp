@@ -1,5 +1,6 @@
 // src/models/hy4flash/session_prompt.cpp - Session prompt path: open and release, chunks, images, embeddings, and the turn report.
 #include "models/hy4flash/session_internal.hpp"
+#include "basalt/core/cuda_error.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -353,11 +354,16 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (r.progress) {
             // a split: hand_off already synced card 0's part, and card 1 runs one chunk behind by design - waiting
             // for it here would stop the pipeline, and this call only reports how far the read has got
-            if (!split_) cudaStreamSynchronize(stream_);
+            if (!split_) {
+                if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
+                    return {model::Status::Error,
+                            core::cuda_error_message("hy4flash", "the prompt failed before reporting progress", e)};
+            }
             r.progress(t0 + n);
         }
     }
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the prompt failed"};
+    if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
+        return {model::Status::Error, core::cuda_error_message("hy4flash", "the prompt failed at the final sync", e)};
     cells_valid_ = (int64_t) hist_.size();
     if (!r.more) release_prompt();
     return {};
