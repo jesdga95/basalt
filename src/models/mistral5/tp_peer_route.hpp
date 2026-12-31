@@ -37,7 +37,7 @@ inline int tp_peer_active_sources(uint8_t owner, bool has_peer_copy) noexcept {
 /// matching `build_expert_rank`. When `rank_order` is empty or incomplete, falls back to descending `slot` index.
 inline std::vector<std::pair<int, int>> tp_peer_order_shadow_candidates(
     int n_layers, int n_expert, const std::vector<uint8_t>& owner, uint8_t cpu_owner,
-    const std::vector<uint32_t>& rank_order, const std::vector<int32_t>& slot) {
+    const std::vector<int32_t>& rank_order, const std::vector<int32_t>& slot) {
     const size_t total = (size_t) n_layers * (size_t) n_expert;
     std::vector<std::pair<int, int>> out;
     out.reserve(total / 2);
@@ -49,8 +49,8 @@ inline std::vector<std::pair<int, int>> tp_peer_order_shadow_candidates(
         for (int l = 0; l < n_layers; ++l) {
             const size_t base = (size_t) l * (size_t) n_expert;
             for (int pos = 0; pos < n_expert; ++pos) {
-                const uint32_t e = rank_order[base + (size_t) pos];
-                if (e < (uint32_t) n_expert) pos_of[base + e] = (uint32_t) pos;
+                const int32_t e = rank_order[base + (size_t) pos];
+                if (e >= 0 && e < n_expert) pos_of[base + (size_t) e] = (uint32_t) pos;
             }
         }
         std::sort(out.begin(), out.end(), [&](auto a, auto b) {
