@@ -326,6 +326,52 @@ class Replies(Base):
         self.post({"messages": msgs, "tools": TOOLS})
         self.assertIn("</s>[TOOL_RESULTS]Sunny[/TOOL_RESULTS][TOOL_RESULTS]noon[/TOOL_RESULTS]", self.prompt())
 
+    def test_messages_keep_late_instructions_and_generated_arguments_separate(self):
+        tool = {"name": "lookup_item", "input_schema": {"type": "object", "required": ["index"],
+                                                       "properties": {"index": {"type": "integer"}}}}
+        history = [{"role": "user", "content": "Look up items 1 through 6 in order."}]
+        for i in range(1, 6):
+            call = {"type": "tool_use", "id": f"call_{i}", "name": "lookup_item", "input": {"index": i}}
+            result = {"type": "tool_result", "tool_use_id": call["id"], "content": "ok"}
+            history.extend([{"role": "assistant", "content": [call]}, {"role": "user", "content": [result]}])
+
+        def check(update, scripts, index, text="", *, direct=False, named=False):
+            with self.subTest(update=update, direct=direct, named=named):
+                turns = list(history)
+                tail = '[TOOL_CALLS]lookup_item[ARGS]{"index": 5}</s>[TOOL_RESULTS]ok[/TOOL_RESULTS]'
+                if not direct:
+                    turns.append({"role": "user", "content": "Continue."})
+                    tail += "[INST]Continue.[/INST]"
+                if update:
+                    turns.append({"role": "system", "content": update})
+                    tail += f"[SYSTEM_PROMPT]{update}[/SYSTEM_PROMPT]"
+                req = {"system": "A later system message can change the next index.", "messages": turns, "tools": [tool]}
+                if named:
+                    req["tool_choice"] = {"type": "tool", "name": "lookup_item"}
+                self.serve(*scripts)
+                reply = self.post(req, path="/v1/messages")
+                prompt = self.tok.decode(self.engine.requests[0][0])
+                self.assertTrue(prompt.endswith(tail), prompt)
+                if named:
+                    self.assertEqual(self.prompt(), prompt + text + "[TOOL_CALLS]lookup_item[ARGS]")
+                calls = [(b["name"], b["input"]) for b in reply["content"] if b["type"] == "tool_use"]
+                self.assertEqual(calls, [] if index is None else [("lookup_item", {"index": index})])
+                self.assertEqual("".join(b["text"] for b in reply["content"] if b["type"] == "text"), text)
+                self.assertEqual(reply["stop_reason"], "end_turn" if index is None else "tool_use")
+
+        rule = "Use index 951 for the next lookup_item call."
+        wrapped = json.dumps({"operator": rule})
+        raw = 'lookup_item[ARGS]{"index": 951}'
+        next_call = '[TOOL_CALLS]lookup_item[ARGS]{"index": 6}'
+        check(None, (next_call,), 6)
+        check(rule, ("[TOOL_CALLS]" + raw,), 951)
+        check(wrapped, (raw,), None, raw)
+        check(f"<operator>{rule}</operator>", (next_call,), 6)   # A valid call can ignore the update.
+        check("次の検索には 951 を使ってください。", ("[TOOL_CALLS]" + raw,), 951, direct=True)
+        # A named choice can open the call after the first token of text.
+        with mock.patch.object(Tok, "SPECIALS", SPECIALS + ["lookup"]):
+            check(wrapped, ("lookup", '{"index": 951}'), 951, "lookup", named=True)
+
     def test_tool_choice_required_opens_the_call(self):
         for choice, script, ends in (("required", 'get_weather[ARGS]{"city": "Rome"}', "[TOOL_CALLS]"),
                                      ({"type": "function", "function": {"name": "get_weather"}}, '{"city": "Rome"}',

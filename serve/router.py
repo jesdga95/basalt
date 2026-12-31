@@ -236,6 +236,15 @@ class Router(RouterQueue, RouterStatus):
             target = self.swap["svc"] if self.swap else self.external_sleep or self.current
         return target or self.front
 
+    def limited_context(self, svc) -> int | None:
+        """A live shared KV ceiling below one context. A replica can't speak for the whole pool."""
+        if svc in self.primary or svc.loading or not svc.loaded() or getattr(svc.engine, "asleep", False):
+            return None
+        ceiling = (getattr(svc.engine, "info", None) or {}).get("elastic_kv_ceiling")
+        if type(ceiling) is int and 0 <= ceiling < (svc.engine.max_context or 0):
+            return ceiling
+        return None
+
     def models(self) -> list[dict]:
         """The rows listed by id. Pending and refused rows come from the config."""
         if self.registry is not None:
@@ -247,6 +256,9 @@ class Router(RouterQueue, RouterStatus):
     def _row(self, svc) -> dict:
         model = svc.model_entry()
         svc = base_of(svc)
+        ceiling = self.limited_context(svc)
+        if ceiling is not None:
+            model["elastic_kv_ceiling"] = ceiling
         if svc in self.pools and any(r.loading for r in self.pools[svc]):
             model["status"] = {"value": "loading"}
         elif svc in self.pools and any(r.loaded() for r in self.pools[svc]):

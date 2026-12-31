@@ -2,6 +2,9 @@
 #include "basalt/platform/system.hpp"
 #include "program/cli/tokens.hpp"
 
+#include <filesystem>
+#include <fstream>
+
 using namespace serving_session_test;
 void serving_session_edges();
 void serving_session_lifetime();
@@ -29,6 +32,17 @@ int main(int argc, char** argv) {
         }
         check(!cli::parse_i64_list(" ,\t,", ids, error) && ids.empty() && error == "token list was empty",
               "an empty list has a distinct error");
+        const std::filesystem::path nul_path = std::filesystem::temp_directory_path() / "basalt_tokens_nul_test.txt";
+        {
+            std::ofstream out(nul_path, std::ios::binary);
+            out.write("123\0garbage", 11);
+        }
+        check(cli::load_tokens_file(nul_path.string().c_str(), ids) == 2 && ids.empty(),
+              "load_tokens_file rejects a file containing a NUL byte");
+        check(cli::load_spec_oracle(nul_path.string(), ids) == 2 && ids.empty(),
+              "load_spec_oracle rejects a file containing a NUL byte");
+        std::error_code ec;
+        std::filesystem::remove(nul_path, ec);
     }
     {
         Fixture fixture(false);
