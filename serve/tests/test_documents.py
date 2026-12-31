@@ -638,7 +638,9 @@ class OfficeFiles(unittest.TestCase):
                 ("lines in a cell", table(tc(p("Kim"), p("Lead")) + tc(p("8 GB", "<a:br/>", "of RAM"))), "Kim Lead | 8 GB of RAM"),
                 ("in a group", f"<p:grpSp>{shape(p('a'))}<p:grpSp>{small}</p:grpSp></p:grpSp>", "a\nk | v\nworkers | 6"),
                 ("again for old readers", f"<mc:AlternateContent><mc:Choice>{small}</mc:Choice><mc:Fallback>{small}</mc:Fallback></mc:AlternateContent>",
-                 "k | v\nworkers | 6")):
+                 "k | v\nworkers | 6"),
+                ("text in the copy for old readers alone", shape(p("Sum")) + "<mc:AlternateContent><mc:Choice>" + shape('<a:p><m:t xmlns:m="m">x=42</m:t></a:p>')
+                 + f"</mc:Choice><mc:Fallback>{shape(p('x=42'))}</mc:Fallback></mc:AlternateContent>", "Sum\nx=42")):
             with self.subTest(name):
                 data = office({"ppt/presentation.xml": f'<p:presentation xmlns:p="x" {R}><p:sldIdLst><p:sldId r:id="rId1"/></p:sldIdLst></p:presentation>',
                                "ppt/_rels/presentation.xml.rels": f'<Relationships {PR}><Relationship Id="rId1" Target="slides/slide1.xml"/></Relationships>',
