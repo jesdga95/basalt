@@ -31,6 +31,17 @@ std::string context_no_room_line(long long prompt, long long context);
 /// give room back. `why` is the pool's own reason (the model's, e.g. its elastic KV's figures).
 std::string context_kv_room_line(long long prompt, const std::string& why);
 
+/// `ERR commit_reserve free_mib=N reserve_mib=M: <message>`: the admission-time system commit headroom is below
+/// --commit-reserve-mib.  The line ends with its newline like every other protocol line: the server reads stdout by
+/// lines.
+inline std::string commit_reserve_line(uint64_t free_bytes, uint64_t reserve_bytes) {
+    const std::string free_mib = std::to_string((unsigned long long) (free_bytes >> 20));
+    const std::string reserve_mib = std::to_string((unsigned long long) (reserve_bytes >> 20));
+    return "ERR commit_reserve free_mib=" + free_mib + " reserve_mib=" + reserve_mib +
+           ": the system commit headroom is below the --commit-reserve-mib admission reserve (" + free_mib +
+           " MiB free, " + reserve_mib + " MiB reserved); close applications or lower the reserve\n";
+}
+
 /// The disk tier's figures for the `CONV` line's `disk_*` tail.  `bytes` is this model's files, `counted` every file the
 /// budget holds; `streamed` and `kv_in_files` are the writes and reads that took the streamed path, the only way to tell
 /// them from the whole-image ones after the fact; the `refused_*` are the writes the store would not take, by gate.

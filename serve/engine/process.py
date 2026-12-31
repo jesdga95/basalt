@@ -87,7 +87,8 @@ from serve.engine import lifeline, suspend
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines  # noqa: F401
 from serve.engine.process_run import EngineRun, FATAL_PREFIXES  # noqa: F401
 from serve.engine.flags import flag_int, flag_value
-from serve.engine.errors import SETTINGS_REFUSED_EXIT, EngineDied, EngineSilent, EngineStartError, EngineStuck
+from serve.engine.errors import (RESOURCE_UNAVAILABLE_EXIT, SETTINGS_REFUSED_EXIT, EngineDied, EngineSilent,
+                                 EngineStartError, EngineStuck, GpuBusy)
 from serve.engine.slots import AdmissionQueue
 from serve.prompt import ADAPTER_KEY, CLIP_KEY, REPLY_KEY
 from serve.util.loglevel import unstamp
@@ -278,6 +279,10 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
                 reason = f"{self._format_exit_status(status)} before it was ready"
             else:
                 reason = "the engine closed its output before it was ready (no exit status)"
+            if status == RESOURCE_UNAVAILABLE_EXIT:
+                transient = GpuBusy(reason)
+                transient.transient = True     # a temporary resource shortage: a later start may succeed
+                raise transient
             raise EngineStartError(reason + start_failure_hint(log, log_start), log)
         try:
             self._activate(args)

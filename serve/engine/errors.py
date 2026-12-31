@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 # The ERR codes the engine gives a machine-readable form: `ERR <code> key=N ...: <message>`
-ERR_CODES = ("context_overflow", "context_no_room", "context_kv_room")
+ERR_CODES = ("context_overflow", "context_no_room", "context_kv_room", "commit_reserve")
 
 # The engine's exit code for a start it refused for its settings (what was asked does not fit): the same flags are refused
 # again, so the start is not retried (include/basalt/core/start_refusal.hpp kExitSettingsRefused)
 SETTINGS_REFUSED_EXIT = 78
+# The engine's exit code for a start refused because a temporary resource is short (the commit headroom): the same
+# settings may work later, so the server must not keep this as a permanent start failure.
+RESOURCE_UNAVAILABLE_EXIT = 75
 
 
 def split_err(text: str) -> tuple[str | None, dict[str, int], str]:
@@ -67,6 +70,13 @@ class KvRoomRefused(ValueError):
 class EngineError(ValueError):
     """The engine failed a request for a reason of its own (a CUDA error, a timed-out device wait): a 500, not the
     request's fault. A ValueError, so every path that ends a request on the engine's ERR line still does."""
+    status = 500
+
+
+class ResourceUnavailable(EngineError):
+    """A temporary shortage of a host resource the engine needs (the commit guard's headroom): the same request can pass
+    later, so it is a 503 with its figures rather than a request error or a server failure."""
+    status = 503
 
 
 class ClientGone(Exception):
