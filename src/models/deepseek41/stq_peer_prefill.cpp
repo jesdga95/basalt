@@ -257,7 +257,11 @@ struct StqPeerPrefill::Impl {
         }
         if (ok) {
             stq_cap_rows_ = 0;
-            if (!fp16_x_only_ && (n % 128 == 0) && (ff % 128 == 0)) {
+            int peer_major = 0;
+            const bool peer_blackwell =
+                cudaDeviceGetAttribute(&peer_major, cudaDevAttrComputeCapabilityMajor, peer_device) == cudaSuccess &&
+                peer_major >= 12;
+            if (peer_blackwell && !fp16_x_only_ && (n % 128 == 0) && (ff % 128 == 0)) {
                 const size_t d_gu_bytes = (size_t) cr * 2 * (size_t) ff * 4;
                 for (int64_t cand : {int64_t{512}, int64_t{256}, int64_t{128}, int64_t{64}}) {
                     if (cand <= cr && basalt::prefill::stq::scratch_bytes(cand, 1, n, ff) <= d_gu_bytes) {
