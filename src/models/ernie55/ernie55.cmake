@@ -8,6 +8,7 @@ add_library(ernie55_kernels STATIC
     src/models/ernie55/kernels/dspark.cu
     src/models/ernie55/kernels/q8x.cu
 )
+set_target_properties(ernie55_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 indexer decode
 target_include_directories(ernie55_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(ernie55_kernels PUBLIC $<LINK_ONLY:kernels> ${_gpu_runtime_target})
 
