@@ -1,6 +1,7 @@
 """Text typed onto a PDF page, and comments: each is read where it stands on the page."""
 from __future__ import annotations
 
+import io
 import json
 import re
 import unittest
@@ -15,9 +16,9 @@ NAMES = "BT /F1 12 Tf 72 700 Td (Given name:) Tj 230 0 Td (Surname:) Tj -230 -20
 class Noted(FormPdf):
     """A one-page PDF of the given operators, where /F1 is Helvetica, with notes on it."""
 
-    def __init__(self, content: str):
+    def __init__(self, content: str, page=""):
         from pypdf.generic import DecodedStreamObject, NameObject
-        super().__init__("")
+        super().__init__(page)
         stream = DecodedStreamObject()
         stream.set_data(content.encode("latin-1"))
         self.writer.pages[0][NameObject("/Contents")] = self.writer._add_object(stream)
@@ -53,6 +54,9 @@ class InTheText(unittest.TestCase):
         pdf = Noted("BT /F1 12 Tf 72 700 Td (T) Tj 6 0 Td (own) Tj 26 0 Td (_) Tj 7 0 Td (_) Tj 7 0 Td (_) Tj 7 0 Td (_) Tj ET")
         self.assertEqual(pdf.note(114, 711, "Oslo").body(), "Town [typed: Oslo] ____")
         self.assertEqual(Noted("BT /F1 12 Tf 72 700 Td (T) Tj 6 0 Td (own) Tj ET").note(76, 711, "Oslo").body(), "Town [typed: Oslo]")
+        # small capitals: one word in letters of two sizes
+        pdf = Noted("BT /F1 12 Tf 200 700 Td (N) Tj /F1 9 Tf 8.67 0 Td (AME) Tj ET").note(130, 710, "Basel", wide=74)
+        self.assertEqual(pdf.body(), "[typed: Basel] NAME")
 
     def test_a_tick_goes_to_the_nearer_words(self):
         boxes = "BT /F1 12 Tf 92 700 Td (Vegan) Tj 80 0 Td (No nuts) Tj 80 0 Td (No milk) Tj ET"
@@ -61,6 +65,22 @@ class InTheText(unittest.TestCase):
         self.assertEqual(Noted(boxes).note(152, 711, "Xavier", wide=12).body(), "Vegan [typed: Xavier] No nuts No milk")
         pdf = Noted("BT /F1 12 Tf 72 700 Td (\\( \\) Yes  \\( \\) No) Tj ET").note(113, 711, "X", wide=9)
         self.assertEqual(pdf.body(), "( ) Yes  ( [typed: X] ) No")
+        choice = "BT /F1 12 Tf 72 700 Td (o) Tj 12 0 Td (Yes) Tj 60 0 Td (o) Tj 12 0 Td (No) Tj ET"
+        self.assertEqual(Noted(choice).note(69, 711, "X", wide=13).body(), "o [typed: X] Yes o No")
+
+    def test_a_short_answer_is_no_tick(self):
+        self.assertEqual(Noted(NAMES).note(280, 692, "NY", wide=16).body(), "Given name: Surname:\nStreet: [typed: NY] Town:")
+
+    def test_large_letters_stay_on_their_line(self):
+        lines = "BT /F1 12 Tf 72 700 Td (Name:) Tj 0 -18 Td (Signature:) Tj 0 -18 Td (Date:) Tj ET"
+        pdf = Noted(lines).note(140, 708, "Marta", high=34, **{"/DA": "0 g /Helv 24 Tf"})
+        self.assertEqual(pdf.body(), "Name:\nSignature: [typed: Marta]\nDate:")
+
+    def test_a_cell_that_has_its_name_in_small_letters(self):
+        # the right column's rows stand higher than the left one's: the name of a cell comes before words far off on the line
+        names = "BT /F1 6 Tf 72 712 Td (Town) Tj 150 0 Td (Phone) Tj -150 -36 Td (Country) Tj 150 9 Td (Email) Tj ET"
+        pdf = Noted(names).note(75, 706, "Oslo").note(225, 706, "555 0199").note(75, 670, "Norway").note(225, 679, "a@b.no")
+        self.assertEqual(pdf.body(), "Town [typed: Oslo] Phone [typed: 555 0199]\nCountry [typed: Norway]\nEmail [typed: a@b.no]")
 
     def test_a_text_away_from_every_line_goes_by_the_nearest_words(self):
         lines = "BT /F1 12 Tf 72 700 Td (Remarks) Tj 0 -90 Td (Date and signature) Tj ET"
@@ -93,11 +113,26 @@ class InTheText(unittest.TestCase):
                      NameObject("/Resources"): page["/Resources"]})
         page["/Resources"][NameObject("/XObject")] = pdf_object({"/Fm1": pdf.writer._add_object(form)})
         self.assertEqual(pdf.note(118, 711, "Elm Road 4").note(112, 411, "12.50").body(), "Total: [typed: 12.50]\nStreet: [typed: Elm Road 4]")
+        form[NameObject("/Matrix")] = pdf_object([0.5, 0, 0, 0.5, 0, 100])               # the form's own: half as large
+        documents._cache.clear()
+        self.assertIn("Street: [typed: here]", pdf.note(60, 606, "here").body())
 
     def test_a_comment_names_who_wrote_it(self):
         pdf = Noted("BT /F1 12 Tf 72 700 Td (Payment within 30 days.) Tj 0 -20 Td (No refunds.) Tj ET")
-        pdf.note(215, 712, "Make it\r60 days", kind="/Text", wide=18, high=18, **{"/T": "Ann"}).note(72, 692, "Really?", kind="/Highlight", high=14)
+        pdf.note(215, 712, "Make it\r60 days", kind="/Text", wide=18, high=18, **{"/T": "An\x00n"}).note(72, 692, "Really?", kind="/Highlight", high=14)
         self.assertEqual(pdf.body(), "Payment within 30 days. [comment by Ann: Make it 60 days]\nNo refunds. [comment: Really?]")
+
+    def test_a_comment_follows_the_words_it_marks(self):
+        # the box of a highlight reaches into the next word, the places it marks do not; they can be in any order
+        lines = "BT /F1 12 Tf 72 700 Td (within 30 days of the invoice date) Tj 0 -16 Td (or of delivery) Tj ET"
+        days = [108, 711, 148, 711, 108, 697, 148, 697]
+        both = [72, 695, 96, 695, 72, 681, 96, 681, 171, 711, 256, 711, 171, 697, 256, 697]
+        for left, wide, high, marked, body in ((105, 46, 15, days, "within 30 days [comment: 60] of the invoice date\nor of delivery"),
+                                               (108, 40, 15, [1, "x"], "within 30 days [comment: 60] of the invoice date\nor of delivery"),
+                                               (69, 190, 32, both, "within 30 days of the invoice date\nor of [comment: 60] delivery")):
+            with self.subTest(marked=marked):
+                pdf = Noted(lines).note(left, 712, "60", kind="/Highlight", wide=wide, high=high, **{"/QuadPoints": marked})
+                self.assertEqual(pdf.body(), body)
 
     def test_a_page_without_words_of_its_own_reads_what_was_typed(self):
         self.assertEqual(Noted("0 0 m 100 100 l S").note(300, 500, "second").note(80, 700, "first").body(), "[typed: first]\n[typed: second]")
@@ -142,10 +177,11 @@ class TheText(unittest.TestCase):
                 self.assertEqual("".join(rest.split()), "".join(plain.replace("[page 1: no text]", "[page 1]").split()))
 
 
-class OnAScan(unittest.TestCase):
+class OnAPicture(unittest.TestCase):
+    """A page read as its image: the boxes are in thousandths of that image, whatever its place on the page."""
+
     def test_each_text_is_named_with_its_box(self):
         from pypdf import PdfReader, PdfWriter
-        import io
         pdf = FormPdf()
         pdf.writer = PdfWriter(clone_from=PdfReader(io.BytesIO(make_pdf([jpeg()]))))
         pdf.add({"/Type": "/Annot", "/Subtype": "/FreeText", "/Rect": [306, 396, 459, 415.8], "/Contents": "Märta Okonkwo"})
@@ -158,12 +194,23 @@ class OnAScan(unittest.TestCase):
         self.assertTrue(first["text"].endswith("[page 1: scanned, as an image]\n"))
         self.assertEqual(image["type"], "image_url")
         head, *lines, end = last["text"].split("\n")
-        self.assertEqual(head, "[page 1: typed onto the page, each text with its box (left, top, right, bottom) in thousandths of the page]")
+        self.assertEqual(head, "[page 1: typed onto the page, each text with its box (left, top, right, bottom) in thousandths of the image]")
         self.assertEqual([json.loads(line) for line in lines], [
-            {"bbox_2d": [0, 0, 33, 15], "text_content": "[comment by Ann: sign here]"},
-            {"bbox_2d": [500, 475, 750, 500], "text_content": "Märta Okonkwo"}])
+            {"bbox_2d": [0, 0, 0, 0], "text_content": "[comment by Ann: sign here]"},
+            {"bbox_2d": [500, 474, 827, 507], "text_content": "Märta Okonkwo"}])
         self.assertIn("Märta", last["text"])
         self.assertEqual(end, "</document>")
+
+    def test_a_picture_can_lie_on_its_side(self):
+        pdf = Noted("q 0 400 -500 0 550 100 cm /Im1 Do Q", jpeg()).note(150, 300, "Marta", wide=50, high=100)
+        self.assertIn('{"bbox_2d": [250, 200, 500, 300], "text_content": "Marta"}', pdf.read())
+
+    def test_a_short_page_with_a_picture_keeps_its_notes_in_its_text(self):
+        # a letterhead's logo or a slide's photo: the words the notes are about are in the page's text
+        pdf = Noted("q 200 0 0 50 72 730 cm /Im1 Do Q " + NAMES, ("", jpeg(1200, 300))).note(145, 713, "Marta").note(300, 300, "far off")
+        self.assertIn("[page 1, with its image]\nGiven name: [typed: Marta] Surname:\nStreet: Town:\n", pdf.read())
+        self.assertEqual(pdf.read().count("Marta"), 1)
+        self.assertIn('"text_content": "far off"}', pdf.read())
 
 
 if __name__ == "__main__":

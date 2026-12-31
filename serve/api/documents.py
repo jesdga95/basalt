@@ -295,10 +295,12 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
         form = f"[page {k + 1}: filled form fields]\n" + "\n".join(fields) + "\n" if fields else ""
         image = None if len(body) >= SPARSE_TEXT else _scan_of(page, MIN_PICTURE_PIXELS if body else MIN_SCAN_PIXELS)
         if image is None:
-            body = pdf_notes.read_with(body, page, notes) if notes else body
+            body = pdf_notes.read_with(body, page, notes)[0] if notes else body
             text.append((f"[page {k + 1}]\n{body}\n" if body else f"[page {k + 1}: no text]\n") + form)
             continue
         scans += 1
+        if notes:
+            body, notes = pdf_notes.read_with(body, page, notes, pictured=True)
         text.append(f"[page {k + 1}, with its image]\n{body}\n" if body else f"[page {k + 1}: scanned, as an image]\n")
         items.append(_text_item("\n".join(text)))
         items.append({"type": "image_url", "image_url": image})
