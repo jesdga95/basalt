@@ -90,6 +90,14 @@ struct Shared {
     float* gu = nullptr;                                                 // with adapters: the MLP's gate and up rows [2][R][n_ff]
     float* ad_z = nullptr;                                               // and their steps' scratch
     int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
+    void* batch_dev = nullptr;                                           // device-staged batch segment tables (KvSegs[L], AttnGroupDev[8], draft meta/kv)
+    void* batch_dev_h = nullptr;                                         // pinned host mirror for batch_dev
+    size_t batch_dev_bytes = 0;
+    size_t batch_dev_grp_off = 0;
+    size_t batch_dev_dmeta_off = 0;
+    size_t batch_dev_dkv_off = 0;
+    int batch_rg_win = 1;
+    int batch_rg_glob = 1;
     model::BatchShared batch;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
@@ -182,6 +190,9 @@ protected:
     bool batch_forward(const model::BatchView& v, std::string&) override;
     // A split submits the per-card graphs and optional head in split_window.
     bool batch_captured() const override { return !m_.cut().split(); }
+    bool batch_dev_segs() const { return !m_.cut().split() && !m_.kv_host_vmm() && !adapted_ && sh_ && sh_->batch_dev != nullptr; }
+    bool batch_key_per_seg() const override { return !batch_dev_segs(); }
+    bool batch_key_sessions() const override { return !batch_dev_segs(); }
     bool batch_stage0_capable() const override {
         const bool two = m_.cut().cards() == 2;
         return stage0_capable(adapter_, adapted_, m_.cut().cards(), two ? m_.device_of(0) : 0,

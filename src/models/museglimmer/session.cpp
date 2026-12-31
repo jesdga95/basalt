@@ -13,6 +13,7 @@ Shared::~Shared() {
     }
     if (kv_copy) cudaStreamDestroy(kv_copy);
     if (draft_done) cudaEventDestroy(draft_done);
+    if (batch_dev_h) cudaFreeHost(batch_dev_h);
     for (void* p : bufs) cudaFree(p);
 }
 
@@ -64,6 +65,20 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
         s.ad_z = f((int64_t) bk::adapter::scratch_floats(bk::adapter::kMaxDests, R, g.adapter_rank));
     }
     s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
+    if (main && sessions > 1 && !split) {
+        auto up16 = [](size_t n) { return (n + 15) & ~(size_t) 15; };
+        constexpr size_t kChunks = kBatchRows / kRows;
+        const size_t kv_bytes = (size_t) g.n_layers * sizeof(KvSegs);
+        const size_t grp_off = up16(kv_bytes);
+        const size_t dmeta_off = up16(grp_off + 2 * kChunks * sizeof(AttnGroupDev));
+        const size_t dkv_off = up16(dmeta_off + sizeof(bk::AttnBatchMeta));
+        const size_t dkv_bytes = drafts ? (size_t) bk::kWindowSegsMax * (size_t) g.draft.layers * sizeof(bk::AttnSegKv) : 0;
+        s.batch_dev_grp_off = grp_off;
+        s.batch_dev_dmeta_off = dmeta_off;
+        s.batch_dev_dkv_off = dkv_off;
+        s.batch_dev_bytes = up16(dkv_off + dkv_bytes);
+        s.batch_dev = a(s.batch_dev_bytes);
+    }
     // Side prefill runs body with zero head rows and commits the context. It never proposes a block.
     if (drafts) lay_draft(s.draft, g, R, B, a, battn);
     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n, mx8);
@@ -194,6 +209,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     }
     const bool ping_pong = m.kv_host_vmm() && window && n_slots >= 2;
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
+    if (ok && batch_dev_bytes > 0 && cudaMallocHost(&batch_dev_h, batch_dev_bytes) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (ok && ping_pong) {
         int lo = 0, hi = 0;
