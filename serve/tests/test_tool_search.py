@@ -392,6 +392,49 @@ class PrefixStability(unittest.TestCase):
         self.assertEqual(json.loads(s_msgs[-1]["content"]),
                          [{"type": "tool_reference", "tool_name": "goals.update_goal"}])
 
+    def test_declared_deferred_custom_tool_expands_reference(self):
+        notes_ns = {
+            "type": "namespace", "name": "notes", "description": "Plain notes.", "defer_loading": True,
+            "tools": [{"type": "custom", "name": "write", "description": "Append a plain note.",
+                       "format": {"type": "grammar", "syntax": "lark", "definition": 'start: /[a-z]+/'}}],
+        }
+        top_custom = {"type": "custom", "name": "scratchpad", "description": "Raw scratchpad.", "defer_loading": True}
+        call_item = {"type": "tool_search_call", "call_id": "ts_c", "execution": "client",
+                     "arguments": {"query": "notes"}}
+        ref_tso = tso("ts_c", [{"type": "tool_reference", "tool_name": "notes.write"},
+                               {"type": "tool_reference", "tool_name": "scratchpad"}])
+        req = {"instructions": "Be concise.", "tools": [TS_DECL, notes_ns, top_custom], "input": [
+            {"type": "message", "role": "user", "content": "Save a note."},
+            call_item, ref_tso,
+        ]}
+        tools, names, _ = request_tools(req)
+        self.assertIsInstance(tools, ToolsWithDeferred)
+        self.assertEqual([t["name"] for t in tools.eager], ["tool_search"])
+        self.assertEqual(names["notes.write"], ("notes", "write", "custom"))
+        self.assertEqual(names["scratchpad"], (None, "scratchpad", "custom"))
+
+        msgs = input_messages(req)
+        expanded = json.loads(msgs[-1]["content"])
+        self.assertEqual([t["name"] for t in expanded], ["notes.write", "scratchpad"])
+        self.assertIn("Append a plain note.", expanded[0]["description"])
+        self.assertIn("lark grammar", expanded[0]["description"])
+        self.assertEqual(expanded[0]["parameters"],
+                         {"type": "object",
+                          "properties": {"input": {"type": "string", "description": "the raw input"}},
+                          "required": ["input"]})
+        self.assertEqual(expanded[1]["description"], "Raw scratchpad.")
+
+        for dialect, source in ((DeepSeek41(), ""), (Qwen4(), ""), (MuseGlimmer(), GLIMMER_TEMPLATE)):
+            with self.subTest(dialect=dialect.name):
+                tok = ByteTokenizer()
+                svc = Service(MockEngine(tok, "ok"), tok, dialect.template(source), dialect=dialect)
+                d_msgs = input_messages(req, dialect.late_system)
+                prompt_text = svc.render_text(d_msgs, tools, {"current_date": "2026-01-02"})[0]
+                anchor = prompt_text[:prompt_text.index("Save a note.") + len("Save a note.")]
+                self.assertNotIn("Append a plain note.", anchor)
+                self.assertEqual(prompt_text.count("Append a plain note."), 1)
+                self.assertGreater(prompt_text.index("Append a plain note."), len(anchor))
+
     def test_search_output_expansion_respects_byte_limit(self):
         req = {"tools": [TS_DECL], "input": [TSO1]}
         size = len(input_messages(req)[-1]["content"].encode())
