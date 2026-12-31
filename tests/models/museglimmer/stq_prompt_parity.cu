@@ -464,6 +464,7 @@ void test_w18_prompt(const sk::StqPromptScratch& sc, cudaStream_t st) {
     cudaFree(d_ym);
 }
 
+// Exercise both the packed short read and the multi-strip gate/up path with mixed weight rates.
 void test_mixed_rate_mlp(const sk::StqPromptScratch& sc, cudaStream_t st, const char* tag, double tol) {
     sk::stq_set_prompt_mode(sk::StqPromptMode::Mxfp8All);
     constexpr int E = 512, F = 4608;
@@ -490,7 +491,7 @@ void test_mixed_rate_mlp(const sk::StqPromptScratch& sc, cudaStream_t st, const 
         const int tid_u = c.up_window == 18 ? cpu::kStqPairW18TypeBase + (c.up_n - 44) / 2
                                            : cpu::kStqPairTypeBase + (c.up_n - 24) / 2;
         const int tid_d = cpu::kStqPairTypeBase + (c.down_n - 24) / 2;
-        for (int M : {128, 640, 1024}) {
+        for (int M : {128, 256, 640, 1024, 2048}) {
             const std::vector<float> x = make_inputs(M, E, (uint32_t) (8500 + M));
             float *d_x = nullptr, *d_y = nullptr;
             need_cuda(cudaMalloc(&d_x, x.size() * 4), "malloc x");

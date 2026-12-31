@@ -148,6 +148,12 @@ void Request::respell_prompt() {
     n = grown;
 }
 
+Flow Request::load_disk(const basalt::core::ConversationStore::Match& m, uint64_t, bool in_files,
+                        basalt::core::SavedConversation& out, std::string& error, bool& ok) {
+    ok = runtime_.disk.load(m, out, error, in_files ? &incoming_kv : nullptr);
+    return Flow::proceed;
+}
+
 Flow Request::restore() {
     mark_first_phase(FirstTokenTiming::Other);
     runtime_.ckd_finish();   // a save that a request left behind (an error, a cancel) lands before anything moves
@@ -420,11 +426,14 @@ Flow Request::restore() {
             on_disk = runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_adapter);
             admitted = admitted && on_disk.tokens == wanted;
         }
+        bool loaded = false;
+        if (admitted)
+            if (const Flow flow = load_disk(on_disk, need, in_files, image, de, loaded); flow != Flow::proceed) return flow;
         if (!admitted) {
             basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not read: %s", (long long) wanted,
                               why ? "the match left the disk tier while RAM was made for it"
                                   : basalt::core::conversation_refusal(why).c_str());
-        } else if (!runtime_.disk.load(on_disk, image, de, in_files ? &incoming_kv : nullptr)) {
+        } else if (!loaded) {
             incoming_kv.reset();
             basalt::log::warn("basalt serve", "conversation cache: reading from disk failed (%s); the file is "
                               "dropped", de.c_str());

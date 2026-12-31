@@ -21,11 +21,22 @@ inline __m256 block_scale(const uint8_t* p) {
 
 // 8 bytes of 2-bit codes (value i in byte i/4, bits 2*(i%4)) -> 32 unsigned byte codes in value order.
 inline __m256i unpack32(const uint8_t* codes8) {
+#ifdef BASALT_Q2_GFNI
+    // Repeat each byte four times and keep a different pair in each copy.
+    // Each parity row now sees just one live bit. Gather the even and odd
+    // bits of the pair into output bits 0 and 1 with 0x55 and 0xaa.
+    const __m256i bytes = _mm256_broadcastq_epi64(_mm_loadl_epi64((const __m128i*) codes8));
+    const __m256i copies = _mm256_setr_epi32(0, 0x01010101, 0x02020202, 0x03030303,
+                                             0x04040404, 0x05050505, 0x06060606, 0x07070707);
+    const __m256i pairs = _mm256_and_si256(_mm256_shuffle_epi8(bytes, copies), _mm256_set1_epi32((int) 0xc0300c03u));
+    return _mm256_gf2p8affine_epi64_epi8(pairs, _mm256_set1_epi64x(0x55aa000000000000LL), 0);
+#else
     const __m256i b = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) codes8));
     const __m256i a = _mm256_or_si256(b, _mm256_slli_epi32(b, 12));
     const __m256i even = _mm256_and_si256(a, _mm256_set1_epi32(0x00030003));
     const __m256i odd = _mm256_and_si256(_mm256_slli_epi32(a, 6), _mm256_set1_epi32(0x03000300));
     return _mm256_or_si256(even, odd);
+#endif
 }
 
 // Four-wise sums of u8 x s8 products into int32 lanes.

@@ -274,6 +274,25 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
               "auto moves the MXFP8 embedding before spilling global KV");
         check(agrees(full - 1, tight), "--gpu-plan keeps all global KV on the card after mapping the MXFP8 embedding");
 
+        if (basalt::core::vmm::host_granularity() > 0) {
+            // One byte short of the larger prompt chunk beside the embedding: the embedding leaves for it, and where the pin budget
+            // keeps the embedding on the card, the smaller chunk still holds every global layer there.
+            ask.cards[0].free = all_weights - 1 + least_room([&](uint64_t f) {
+                return device_kv_fits(dev, 0, automatic.workspace, automatic.reserve, automatic.conv, f);
+            });
+            Pack small = p8;
+            small.geo.chunk = kSmallChunk;
+            const auto dry = [&](uint64_t pins, uint64_t pinned, const Pack& p) {
+                ask.host_pinnable = pins;
+                basalt::model::MemoryPlan plan;
+                plan_memory(ask, plan);
+                return plan.why.empty() && plan.host.pinned == pinned && plan.cards[0].kv_per_token == 2 * gcell &&
+                       plan.cards[0].workspace == shared_bytes(p.geo, ctx, kv, 1, false, false, true, kRows, false, 0);
+            };
+            check(dry(te_bytes - 1, 0, small), "an embedding that cannot leave the card costs the larger prompt chunk, not a global layer");
+            check(dry(te_bytes, te_bytes, p8), "the embedding leaves the card before the larger prompt chunk does");
+        }
+
         // Uncounted runtime slack in shared_bytes: 96 MiB for a lone single-card session, 256 MiB for multi-slot or split.
         const auto slack = [&](int sessions, bool split) {
             return shared_bytes(p8.geo, ctx, kv, sessions, false, false, true, kRows, false, -1, false, split) -

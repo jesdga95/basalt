@@ -276,19 +276,15 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
             stays[(size_t) e] = 1;
         }
     } else if (tier_->pool()) {
-        // Take the smallest jobs first, keeping at least as many pinned experts on the bus as the CPU has rows.
         // When a split-mode PeerShare helper GPU is already running in parallel on its own PCIe link, skip the slower CPU
         // fallback once T >= 512 so neither GPU stalls waiting on cpu_thread.join().
         const bool skip_cpu = split_share_ != nullptr && T >= 512;
-        for (int c = 1; !skip_cpu && c <= kCpuRows; ++c) {
-            for (int e : used) {
-                const core::ExpertTier::Source src = tier_->locate(tl, e);
-                if (!src.pinned || (int) by[(size_t) e].size() != c || stays[(size_t) e]) continue;
-                const int rows = (int) cpu.pair.size();
-                if (rows + c > pinned - (int) cpu.jobs.size() - 1 || rows + c > host.share_rows) break;
-                cpu.add(g_, host, src.pinned, by[(size_t) e], tok_row);
-                stays[(size_t) e] = 1;
-            }
+        // Which experts are copied early can depend on earlier reads, so reproducible mode chooses without them.
+        const auto* early = il == early_layer_ && !m_.tiers().reproducible ? &early_ : nullptr;
+        for (int e : prefillp::cpu_small_experts(used, by, pinned, host.share_rows, skip_cpu ? 0 : kCpuRows, early,
+                                                 [&](int x) { return tier_->locate(tl, x).pinned; })) {
+            cpu.add(g_, host, tier_->locate(tl, e).pinned, by[(size_t) e], tok_row);
+            stays[(size_t) e] = 1;
         }
     }
     // the second card's: its own experts, and the RAM ones it reads over its own link where that prices lower
