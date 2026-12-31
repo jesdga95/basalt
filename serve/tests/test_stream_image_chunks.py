@@ -345,7 +345,7 @@ class StreamImageChunks(base.StreamSession):
         self.assertEqual(self.engine.requests, [])
 
     def test_a_wrapper_that_does_not_match_the_image_is_refused(self):
-        pad, start, end = self.wrap
+        start, pad, end = self.wrap
         for ids in ([65, 66],                                   # no pad
                     [65, pad],                                  # a pad not after vision_start is text
                     [65, start, pad, start, pad, end],           # two wrappers, one image
