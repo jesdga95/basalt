@@ -20,7 +20,8 @@ import zipfile
 from collections import OrderedDict
 from xml.etree import ElementTree
 
-from serve.engine.image_source import _WS, ImageRefused, ImageSources, load_image
+from serve.engine.image_source import _WS, IMAGE_MAX_BYTES, ImageRefused, ImageSources, load_image
+from serve.engine.vision import IMAGE_MAX_PIXELS
 
 DOCUMENT_PARTS = ("document", "file", "input_file")
 MAX_DOCUMENT_BYTES = 64 << 20       # one document's bytes after base64
@@ -462,11 +463,12 @@ def _page_list(want, n: int, name: str) -> tuple[list[int], str | None]:
     return pages, ",".join(runs)
 
 
-def _drawn_images(page) -> list:
-    """The keys pypdf gives the images a page draws: those in its content, inside a form it draws and written into the
-    content itself. The page's resources may name more: jsPDF and FPDF keep one dictionary for the whole file."""
+def _drawn_images(page) -> dict:
+    """The images a page draws, each one's dictionary under the key pypdf gives it: those in its content, inside a form it
+    draws and written into the content itself (an empty dictionary). The page's resources may name more: jsPDF and FPDF
+    keep one dictionary for the whole file."""
     from pypdf.generic import ContentStream
-    keys, forms = [k for k in page.images.keys() if k[0] == "~"], set()
+    images, forms = {k: {} for k in page.images.keys() if k[0] == "~"}, set()
 
     def walk(holder, content, path: tuple) -> None:
         resources = holder["/Resources"] if "/Resources" in holder else {}
@@ -477,7 +479,7 @@ def _drawn_images(page) -> list:
             drawn = named[name] if name in named else {}
             kind = drawn["/Subtype"] if "/Subtype" in drawn else None
             if kind == "/Image":
-                keys.append((*path, name))
+                images[(*path, name)] = drawn
             elif kind == "/Form" and id(drawn) not in forms:   # once: a form may draw itself
                 forms.add(id(drawn))
                 walk(drawn, ContentStream(drawn, page.pdf), (*path, name))
@@ -485,38 +487,69 @@ def _drawn_images(page) -> list:
     content = page.get_contents()
     if content is not None:
         walk(page, content, ())
-    return keys
+    return images
 
 
-def _scan_of(page, min_pixels: int) -> str | None:
-    """The largest image a page draws as a data: URL, or None when it has fewer than `min_pixels`."""
-    try:
-        keys = _drawn_images(page)
-    except Exception:  # noqa: BLE001  content or resources pypdf cannot read
-        return None
-    best, size = None, 0
-    for key in keys:
+def _plain_jpeg(stored: dict) -> bool:
+    """Whether an image is a JPEG without a soft mask. The other kinds, and a soft mask, take pypdf far more time and
+    memory for a pixel."""
+    kind = _entry(stored, "/Filter")
+    return (kind[-1] if isinstance(kind, list) and kind else kind) == "/DCTDecode" and "/SMask" not in stored
+
+
+def _largest(page, images: dict) -> tuple:
+    """The largest of these images as pypdf decodes it, its pixels, and the plain JPEGs that are over pypdf's size limit."""
+    best, size, over = None, 0, {}
+    for key, stored in images.items():
         try:
             img = page.images[key]
             pil = img.image
-        except Exception:  # noqa: BLE001  an image filter pypdf cannot decode
+        except Exception as e:  # noqa: BLE001  over the limit, or an image filter pypdf cannot decode
+            if type(e).__name__ == "LimitReachedError" and _plain_jpeg(stored):
+                over[key] = stored
             continue
         if pil is None:
             continue
         pixels = pil.width * pil.height
         if pixels > size:
             best, size = (img, pil), pixels
+    return best, size, over
+
+
+def _png(pil) -> bytes:
+    out = io.BytesIO()
+    pil.save(out, format="PNG")
+    return out.getvalue()
+
+
+def _scan_of(page, min_pixels: int) -> str | None:
+    """The largest image a page draws as a data: URL, or None when it has fewer than `min_pixels`. A plain JPEG over pypdf's
+    limit, as a colour photo of 24 megapixels is, counts only where no image within it has MIN_PICTURE_PIXELS: beside one it
+    may be no more than the background. An image the encoder would refuse for its size is halved until it fits."""
+    try:
+        images = _drawn_images(page)
+    except Exception:  # noqa: BLE001  content or resources pypdf cannot read
+        return None
+    best, size, over = _largest(page, images)
+    if over and size < MIN_PICTURE_PIXELS:
+        with contextlib.suppress(ImportError):         # the pypdf of an externally managed Python may lack the setting
+            from pypdf import apply_configuration
+            with apply_configuration(image_maximum_buffer_size=4 * IMAGE_MAX_PIXELS):    # 4 bytes for a colour pixel
+                large, pixels, _ = _largest(page, over)
+            if large:
+                best, size = large, pixels
     if best is None or size < min_pixels:
         return None
     img, pil = best
     if (pil.format or "").upper() == "JPEG" and img.data[:2] == b"\xff\xd8":
         raw, media = img.data, "image/jpeg"           # the scan's own bytes, not a second encoding
     else:
-        out = io.BytesIO()
         if pil.mode not in ("RGB", "L", "RGBA", "LA"):
             pil = pil.convert("RGB")
-        pil.save(out, format="PNG")
-        raw, media = out.getvalue(), "image/png"
+        raw, media = _png(pil), "image/png"
+    while size > 1 and (size > IMAGE_MAX_PIXELS or len(raw) > IMAGE_MAX_BYTES):
+        pil = (pil.convert("RGB") if pil.mode == "CMYK" else pil).reduce(2)
+        size, raw, media = pil.width * pil.height, _png(pil), "image/png"
     return f"data:{media};base64,{base64.b64encode(raw).decode()}"
 
 
