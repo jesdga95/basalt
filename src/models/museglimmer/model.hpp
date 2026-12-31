@@ -359,6 +359,7 @@ private:
     model::Result split_pools();
     std::vector<uint64_t> split_free_;      ///< each card's free bytes before the load
     int split_rows_ = kRows;
+    mutable std::string split_adapter_err_;   // set when split_spec's adapter cut loop cannot converge
     int64_t split_want_ = 0;
     uint64_t split_vision_ = 0;
 

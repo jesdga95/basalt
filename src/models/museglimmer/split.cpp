@@ -116,20 +116,17 @@ model::SplitSpec split_space(const Pack& pack, const model::LoadRequest& req, in
 bool apply_adapter_cuts(const Pack& pack, const model::LoadRequest& req, const model::GpuCards& cards,
                         const model::SplitSpec& base, model::SplitSpec& spec, std::string& err) {
     if (req.adapters.empty()) return true;
-    const Geometry& g = pack.geo;
-    for (int pass = 0; pass < 3; ++pass) {
-        const model::SplitCut cut = model::split_cut(cards, spec);
-        if (!cut.error.empty()) break;
-        std::vector<adapter::CardRange> ranges;
-        for (size_t i = 0; i < cut.first.size(); ++i)
-            ranges.push_back({cards.cards[i].device, cut.first[i], i + 1 < cut.first.size() ? cut.first[i + 1] : g.n_layers});
-        std::vector<uint64_t> per_card;
-        if (!adapter::cost_for_cuts(adapter_places(g), req.adapters, ranges, per_card, err)) return false;
-        for (size_t i = 0; i < per_card.size() && i < spec.fixed.size(); ++i) spec.fixed[i] = base.fixed[i] + per_card[i];
-        const model::SplitCut next = model::split_cut(cards, spec);
-        if (next.error.empty() && next.first == cut.first) break;
-    }
-    return true;
+    const adapter::Places places = adapter_places(pack.geo);
+    return reconcile_adapter_cuts(
+        cards, base, spec,
+        [&](const std::vector<int>& first, int n_layers, std::vector<uint64_t>& per_card, std::string& e) {
+            std::vector<adapter::CardRange> ranges;
+            ranges.reserve(first.size());
+            for (size_t i = 0; i < first.size(); ++i)
+                ranges.push_back({cards.cards[i].device, first[i], i + 1 < first.size() ? first[i + 1] : n_layers});
+            return adapter::cost_for_cuts(places, req.adapters, ranges, per_card, e);
+        },
+        err);
 }
 
 }  // namespace
@@ -144,7 +141,7 @@ int split_verify_rows(const Pack& pack, const model::LoadRequest& req, int64_t w
     const model::SplitSpec base_raw = split_space(pack, req, want, kv, cards, kRows);
     model::SplitSpec base_spec = base_raw;
     std::string err;
-    (void) apply_adapter_cuts(pack, req, cards, base_raw, base_spec, err);
+    if (!apply_adapter_cuts(pack, req, cards, base_raw, base_spec, err)) return kRows;
     const auto base = model::split_cut(cards, base_spec);
     if (!base.error.empty()) return kRows;
     // More fixed scratch on the main card can round the same gpu-share to a different layer.
@@ -154,7 +151,7 @@ int split_verify_rows(const Pack& pack, const model::LoadRequest& req, int64_t w
     const model::SplitSpec wide_raw = split_space(pack, req, want, kv, cards, rows);
     model::SplitSpec wide_spec = wide_raw;
     err.clear();
-    (void) apply_adapter_cuts(pack, req, at, wide_raw, wide_spec, err);
+    if (!apply_adapter_cuts(pack, req, at, wide_raw, wide_spec, err)) return kRows;
     const auto wide = model::split_cut(at, wide_spec);
     if (!wide.error.empty() || wide.first != base.first) return kRows;
     cards.diag_cut = at.diag_cut;
@@ -162,10 +159,10 @@ int split_verify_rows(const Pack& pack, const model::LoadRequest& req, int64_t w
 }
 
 model::SplitSpec MuseGlimmerModel::split_spec(const model::GpuCards& c) const {
+    split_adapter_err_.clear();
     const model::SplitSpec base = split_space(pack_, flags_, split_want_, kv_, c, split_rows_);
     model::SplitSpec spec = base;
-    std::string err;
-    if (!apply_adapter_cuts(pack_, flags_, c, base, spec, err)) return base;
+    if (!apply_adapter_cuts(pack_, flags_, c, base, spec, split_adapter_err_)) return base;
     return spec;
 }
 

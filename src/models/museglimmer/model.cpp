@@ -381,7 +381,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (std::max(req.sessions, 1) > 1 && split_cards.cards.size() == 2) split_cards.main_first = false;
         split_rows_ = split_verify_rows(pack_, req, want, kv_, split_cards);
         split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0, kv_host_vmm_ ? want : 0, true);
-        if (!split_open(split_cards, err)) return {model::Status::Error, err};
+        if (!split_open(split_cards, err) || !split_adapter_err_.empty()) return {model::Status::Error, err.empty() ? "--adapter: " + split_adapter_err_ : err};
     }
     // `auto` on one card starts as `--kv-resident 0`, every cell in VRAM; the free memory measured beside the placed weights
     // decides below whether global layers spill.
@@ -617,7 +617,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             release_dev_from(dev_mark);
             bank_.clear_cards();
             std::string retry_err;
-            if (!split_open(split_cards, retry_err) || split_placement().first == prev.first) return fit;
+            if (!split_open(split_cards, retry_err) || !split_adapter_err_.empty() || split_placement().first == prev.first) return fit;
             basalt::log::info("basalt museglimmer", "gpu-mode split: %s short by %llu MiB at %s; retrying with %s",
                               split_cards.cards[(size_t) miss.card].label.c_str(),
                               (unsigned long long) ((miss.shortfall() + kMiB - 1) >> 20),
