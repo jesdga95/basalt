@@ -982,17 +982,9 @@ void Engine::dense(const DW& W, const void* y, float* out, CardBuf& b, int T) {
     else mmvq(W, 0, b.dense[T], nullptr, 1, y, out, W.n_out, b.st);
 }
 
-// an attention layer's mixer after its hc read (mixed in b.xq): q/k/v, the window's K/V into kc/vc at ctl[0], the
-// attention, the output projection into b.bo_a
-void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
-                       uint16_t* qsa_ring, uint16_t* qsa_pooled, int call) {
-    // the indexer first (it reads mixed / its q8 copy, which the projections below leave as they are)
-    if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
-    qsa(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
-        b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st, &b.att_ring,
-        (const unsigned*) (ctl + 1), call);
+void Engine::qkv_proj(const LayerW& L, CardBuf& b, int T) {
     if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
-        L.wq.n_out + L.wk.n_out + L.wv.n_out >= 8192) {   // q, k and v in one launch (compiled for 8192 rows and more)
+        L.wq.n_out + L.wk.n_out + L.wv.n_out >= 4096) {
         const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
         const int rows[3] = {L.wq.n_out, L.wk.n_out, L.wv.n_out};
         float* const outs[3] = {b.qg, b.k, b.v};
@@ -1002,6 +994,18 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
         dense(L.wk, b.xq, b.k, b, T);
         dense(L.wv, b.xq, b.v, b, T);
     }
+}
+
+// an attention layer's mixer after its hc read (mixed in b.xq): q/k/v, the window's K/V into kc/vc at ctl[0], the
+// attention, the output projection into b.bo_a
+void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
+                       uint16_t* qsa_ring, uint16_t* qsa_pooled, int call) {
+    // the indexer first (it reads mixed / its q8 copy, which the projections below leave as they are)
+    if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
+    qsa(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
+        b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st, &b.att_ring,
+        (const unsigned*) (ctl + 1), call);
+    qkv_proj(L, b, T);
     attn_prep_append(b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, b.pg, b.att_ring.card, T, ctl, m_.eps, rope_of(b.mrope), b.st);
     attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells);
     quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
@@ -1174,9 +1178,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
             } else {
                 if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
                 else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
-                dense(L.wq, b.xq, b.qg, b, T);
-                dense(L.wk, b.xq, b.k, b, T);
-                dense(L.wv, b.xq, b.v, b, T);
+                qkv_proj(L, b, T);
                 const int mp = max_ctx_ / 4;
                 for (int r = 0; r < T; ++r) {
                     const LaneDev& LD = b.lanes[(size_t) lanes[r]];
@@ -1260,9 +1262,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             } else {
                 if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
                 else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
-                dense(L.wq, b.xq, b.qg, b, T);
-                dense(L.wk, b.xq, b.k, b, T);
-                dense(L.wv, b.xq, b.v, b, T);
+                qkv_proj(L, b, T);
                 const int mp = max_ctx_ / 4;
                 for (int i = 0; i < nl; ++i) {
                     const LaneDev& LD = b.lanes[(size_t) lanes[i]];
@@ -1470,9 +1470,7 @@ void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T) {
         // the attention as a batched window does it, on the draft layer's slot of the pool
         if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
         else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
-        dense(L.wq, b.xq, b.qg, b, T);
-        dense(L.wk, b.xq, b.k, b, T);
-        dense(L.wv, b.xq, b.v, b, T);
+        qkv_proj(L, b, T);
         for (int i = 0; i < nl; ++i) {
             const LaneDev& LD = b.lanes[(size_t) reqs[(size_t) i].lane];
             KvPages pg = b.pg;

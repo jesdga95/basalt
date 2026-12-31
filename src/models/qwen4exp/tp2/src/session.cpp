@@ -376,26 +376,86 @@ CacheStats Session::cache_stats() const {
 // lookup_drafts with this session's LK, after the draft layer's d1
 std::vector<int> Session::lookup(const std::vector<int>& ctx, int d1) const { return lookup_drafts(ctx, LK_, d1); }
 
+namespace {
+inline uint32_t hash3_tokens(int a, int b, int c) noexcept {
+    uint64_t x = (uint32_t) a * 0x9e3779b185ebca87ULL;
+    x ^= (uint32_t) b * 0xc2b2ae3d27d4eb4fULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x ^= (uint32_t) c * 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return (uint32_t) x;
+}
+}  // namespace
+
+void LookupIndex::advance(const std::vector<int>& ctx) noexcept {
+    if (ctx.size() <= LOOKUP_N) return;
+    const size_t n0 = ctx.size() - LOOKUP_N;
+    if (n0 < indexed_ || (indexed_ > 0 && (ctx[0] != h0_ || ctx[indexed_ - 1] != htail_))) reset();
+    if (n0 < kMinBuild || n0 <= indexed_) return;
+    try {
+        if (heads_.empty()) heads_.assign(kBuckets, 0);
+        if (n0 > prev_.capacity()) prev_.reserve(std::max(n0 + 4096, prev_.capacity() * 2));
+        for (size_t s = indexed_; s < n0; ++s) {
+            const uint32_t b = hash3_tokens(ctx[s], ctx[s + 1], ctx[s + 2]) & (kBuckets - 1);
+            prev_.push_back(heads_[b]);
+            heads_[b] = (uint32_t) (s + 1);
+        }
+        indexed_ = n0;
+        h0_ = ctx[0], htail_ = ctx[indexed_ - 1];
+    } catch (...) {
+        reset();
+    }
+}
+
+size_t LookupIndex::find_latest(const std::vector<int>& ctx) noexcept {
+    const size_t n0 = ctx.size() - LOOKUP_N;
+    if (n0 < indexed_ || (indexed_ > 0 && (ctx[0] != h0_ || ctx[indexed_ - 1] != htail_))) reset();
+    const int t0 = ctx[n0], t1 = ctx[n0 + 1], t2 = ctx[n0 + 2];
+    if (n0 >= kMinBuild) {
+        if (indexed_ < n0 || heads_.empty()) advance(ctx);
+        if (indexed_ == n0) {
+            const uint32_t b = hash3_tokens(t0, t1, t2) & (kBuckets - 1);
+            for (uint32_t link = heads_[b]; link; link = prev_[link - 1]) {
+                const size_t s = (size_t) link - 1;
+                if (ctx[s] == t0 && ctx[s + 1] == t1 && ctx[s + 2] == t2) return s;
+            }
+            return n0;
+        }
+    }
+    for (size_t s = n0; s-- > 0;)
+        if (ctx[s] == t0 && ctx[s + 1] == t1 && ctx[s + 2] == t2) return s;
+    return n0;
+}
+
 // A window's cost grows with its rows (Q4: 8 rows ~20 ms, 16 ~34): in a run being copied (a code edit) the match is long
 // and the drafts are kept, a short match (new code) is mostly a coincidence
-std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1) {
+std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1, LookupIndex* idx) {
     std::vector<int> r;
     if (lk == 0 || (int) ctx.size() <= LOOKUP_N) return r;
     const size_t n0 = ctx.size() - LOOKUP_N;
-    for (size_t s = n0; s-- > 0;)
-        if (std::equal(ctx.begin() + s, ctx.begin() + s + LOOKUP_N, ctx.begin() + n0)) {
-            if (s + LOOKUP_N < ctx.size() && (d1 < 0 || ctx[s + LOOKUP_N] == d1)) {
-                int m = LOOKUP_N;
-                while (m < lk && (size_t) (m - LOOKUP_N) < s && ctx[s - 1 - (m - LOOKUP_N)] == ctx[n0 - 1 - (m - LOOKUP_N)]) ++m;
-                const int k = std::min(lk, std::max(LOOKUP_MIN, m));
-                r.assign(ctx.begin() + s + LOOKUP_N, ctx.begin() + std::min(ctx.size(), s + LOOKUP_N + k));
+    size_t s = n0;
+    if (idx) {
+        s = idx->find_latest(ctx);
+    } else {
+        for (size_t j = n0; j-- > 0;)
+            if (ctx[j] == ctx[n0] && ctx[j + 1] == ctx[n0 + 1] && ctx[j + 2] == ctx[n0 + 2]) {
+                s = j;
+                break;
             }
-            break;
+    }
+    if (s < n0) {
+        if (s + LOOKUP_N < ctx.size() && (d1 < 0 || ctx[s + LOOKUP_N] == d1)) {
+            int m = LOOKUP_N;
+            while (m < lk && (size_t) (m - LOOKUP_N) < s && ctx[s - 1 - (m - LOOKUP_N)] == ctx[n0 - 1 - (m - LOOKUP_N)]) ++m;
+            const int k = std::min(lk, std::max(LOOKUP_MIN, m));
+            r.assign(ctx.begin() + s + LOOKUP_N, ctx.begin() + std::min(ctx.size(), s + LOOKUP_N + k));
         }
+    }
     // an image cell is never a draft (nor anything after it)
     r.erase(std::find_if(r.begin(), r.end(), [](int t) { return t >= Engine::IMAGE_TOK; }), r.end());
     return r;
 }
+std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1) { return lookup_drafts(ctx, lk, d1, nullptr); }
 
 void apply_penalties_host(std::vector<float>& logits, const Engine::Penalties::Row& pen) {
     const int n = (int) logits.size();
@@ -483,6 +543,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     const auto t0 = std::chrono::steady_clock::now();
     timing_ = &st;
     std::vector<int> ctx(prompt_);   // every token so far, the next window's first row last
+    LookupIndex lk_idx;
     int x = prompt_.back();
     std::vector<int> drafts;
     std::vector<Dist> qs;   // per draft, the distribution it was drawn from; empty: a fixed draft (lookup, argmax)
@@ -610,26 +671,36 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         int used = 0;
         bool done = false;
         for (int j = 0; j < n && !done; ++j) {
-            emit(o[j]);
             ++used;
-            ++st.generated;
-            ++produced;
             if (is_eos(o[j])) {
                 fin = Finish::stop;
                 done = true;
-            } else if (produced >= max_new) {
+            } else if (produced + used >= max_new) {
                 fin = Finish::length;
                 done = true;
             }
         }
+        // The drafter round only reads the kept rows' taps (written by the window) and the anchor token, so it starts
+        // before the emit callbacks, the context bookkeeping and commit(): its GPU time covers those host costs.
+        std::vector<Engine::Df2Req> rq;
+        if (df2 && use_spec && !done) {
+            rq.resize(1);
+            rq[0].lane = lane_, rq[0].row0 = 0, rq[0].used = used, rq[0].pos0 = p, rq[0].anchor = o[used - 1];
+            e_.df2_launch(rq);
+        }
+        for (int j = 0; j < used; ++j) {
+            emit(o[j]);
+            ++st.generated;
+            ++produced;
+        }
+        ctx.insert(ctx.end(), o.begin(), o.begin() + used);
+        x = o[used - 1];
         const auto tc = std::chrono::steady_clock::now();
         e_.commit(used);
         st.commit_ms += ms_since(tc);
         ++st.rounds;
         st.drafts_offered += (long) drafts.size();
         st.drafts_accepted += used - 1;
-        ctx.insert(ctx.end(), o.begin(), o.begin() + used);
-        x = o[used - 1];
         if (done) break;
         // the draft layer reads the kept rows either way (its cells stay current for later turns)
         std::vector<int> pen_seq;   // the penalty window before the next token: the context's last pen_last_n
@@ -640,12 +711,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 drafts.clear(), qs.clear();
                 continue;
             }
-            std::vector<Engine::Df2Req> rq(1);
-            rq[0].lane = lane_, rq[0].row0 = 0, rq[0].used = used, rq[0].pos0 = p, rq[0].anchor = x;
-            e_.df2_draft(rq);
+            if (LK_ > 0) lk_idx.advance(ctx);   // build the lookup index under the drafter's GPU time
+            e_.df2_finish(rq);
             st.draft_ms += e_.last_df2_ms, ++st.draft_calls;
             const int d1 = rq[0].tokens[0];
-            drafts = lookup(ctx, d1);   // a lookup that begins with the drafter's first draft goes on from there, as it does behind the draft layer's
+            drafts = lookup_drafts(ctx, LK_, d1, &lk_idx);   // a lookup that begins with the drafter's first draft goes on from there, as it does behind the draft layer's
             if (!drafts.empty()) {
                 ++st.lookup_rounds;
                 qs.assign(drafts.size(), Dist{});
@@ -675,7 +745,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             drafts.clear(), qs.clear();
             continue;
         }
-        drafts = lookup(ctx, d1);
+        drafts = lookup_drafts(ctx, LK_, d1, &lk_idx);
         qs.assign(drafts.size(), Dist{});
         if (!drafts.empty()) {   // the tokens after d1 follow from it and the context: fixed
             ++st.lookup_rounds;

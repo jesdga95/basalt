@@ -275,37 +275,44 @@ constexpr int QSA_SEL_BLKS = 32;
 __device__ unsigned g_qsa_bhist[8 * QSA_SEL_BLKS * 256];
 __device__ unsigned g_qsa_meta[8 * 4];
 __device__ unsigned g_qsa_bcnt[8 * QSA_SEL_BLKS];
-__global__ void __launch_bounds__(256) k_idx_sel_h1(const uint16_t* __restrict__ scores, int max_pools, const int* pos0p,
-                                                    unsigned* __restrict__ bhist) {
+// Per-row arrival counters for fusing the two histogram kernels with their single-block picks. Each fused kernel resets
+// its counter in the last-arriving block, so it is zero when the next layer's kernel starts.
+__device__ unsigned g_qsa_sel_done1[8];
+__device__ unsigned g_qsa_sel_done2[8];
+__global__ void __launch_bounds__(256) k_idx_sel_h1_pick1(const uint16_t* __restrict__ scores, int max_pools, const int* pos0p,
+                                                          int* __restrict__ n_cells, unsigned* __restrict__ meta,
+                                                          unsigned* __restrict__ bhist, unsigned* __restrict__ done) {
     const int t = blockIdx.y, bx = blockIdx.x, tid = threadIdx.x, warp = tid >> 5;
     const int p = *pos0p + t, nv = (p + 1) / QSA_POOL;
-    if (nv <= QSA_TOP) return;
-    const uint16_t* key = scores + (size_t) t * max_pools;
     __shared__ unsigned sh[8][256];
+    __shared__ unsigned hist[256];
+    __shared__ bool last;
+    if (nv > QSA_TOP) {
+        const uint16_t* key = scores + (size_t) t * max_pools;
 #pragma unroll
-    for (int w = 0; w < 8; ++w) sh[w][tid] = 0;
-    __syncthreads();
-    const int chunk = ((nv + QSA_SEL_BLKS - 1) / QSA_SEL_BLKS + 255) & ~255;
-    const int j0 = min(nv, bx * chunk), j1 = min(nv, j0 + chunk);
-    for (int j = j0 + tid; j < j1; j += 256) atomicAdd(&sh[warp][((unsigned) key[j]) >> 8], 1u);
-    __syncthreads();
-    unsigned sum = 0;
+        for (int w = 0; w < 8; ++w) sh[w][tid] = 0;
+        __syncthreads();
+        const int chunk = ((nv + QSA_SEL_BLKS - 1) / QSA_SEL_BLKS + 255) & ~255;
+        const int j0 = min(nv, bx * chunk), j1 = min(nv, j0 + chunk);
+        for (int j = j0 + tid; j < j1; j += 256) atomicAdd(&sh[warp][((unsigned) key[j]) >> 8], 1u);
+        __syncthreads();
+        unsigned sum = 0;
 #pragma unroll
-    for (int w = 0; w < 8; ++w) sum += sh[w][tid];
-    bhist[((size_t) t * QSA_SEL_BLKS + bx) * 256 + tid] = sum;
-}
-
-__global__ void __launch_bounds__(256) k_idx_sel_pick1(const unsigned* __restrict__ bhist, const int* pos0p,
-                                                       int* __restrict__ n_cells, unsigned* __restrict__ meta) {
-    const int t = blockIdx.x, tid = threadIdx.x;
-    const int p = *pos0p + t, nv = (p + 1) / QSA_POOL;
+        for (int w = 0; w < 8; ++w) sum += sh[w][tid];
+        bhist[((size_t) t * QSA_SEL_BLKS + bx) * 256 + tid] = sum;
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) last = atomicAdd(&done[t], 1u) == (unsigned) (QSA_SEL_BLKS - 1);
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
     if (nv <= QSA_TOP) {
-        if (tid == 0) n_cells[t] = -1;
+        if (tid == 0) { n_cells[t] = -1; done[t] = 0; }
         return;
     }
     unsigned cnt = 0;
-    for (int bx = 0; bx < QSA_SEL_BLKS; ++bx) cnt += bhist[((size_t) t * QSA_SEL_BLKS + bx) * 256 + tid];
-    __shared__ unsigned hist[256];
+    for (int b = 0; b < QSA_SEL_BLKS; ++b) cnt += bhist[((size_t) t * QSA_SEL_BLKS + b) * 256 + tid];
     hist[tid] = cnt;
     __syncthreads();
     if (tid < 32) {
@@ -334,39 +341,47 @@ __global__ void __launch_bounds__(256) k_idx_sel_pick1(const unsigned* __restric
             meta[t * 4 + 1] = QSA_TOP - acc;
         }
     }
+    __syncthreads();
+    if (tid == 0) done[t] = 0;
 }
 
-__global__ void __launch_bounds__(256) k_idx_sel_h2(const uint16_t* __restrict__ scores, int max_pools, const int* pos0p,
-                                                    const unsigned* __restrict__ meta, unsigned* __restrict__ bhist) {
+__global__ void __launch_bounds__(256) k_idx_sel_h2_pick2(const uint16_t* __restrict__ scores, int max_pools, const int* pos0p,
+                                                          int card, int* __restrict__ cells, int* __restrict__ n_cells,
+                                                          unsigned* __restrict__ meta, unsigned* __restrict__ bhist,
+                                                          unsigned* __restrict__ bcnt, unsigned* __restrict__ done) {
     const int t = blockIdx.y, bx = blockIdx.x, tid = threadIdx.x, warp = tid >> 5;
-    const int p = *pos0p + t, nv = (p + 1) / QSA_POOL;
-    if (nv <= QSA_TOP) return;
-    const unsigned prefix1 = meta[t * 4 + 0], want1 = meta[t * 4 + 1];
-    if (want1 == 0) return;
-    const uint16_t* key = scores + (size_t) t * max_pools;
-    __shared__ unsigned sh[8][256];
-#pragma unroll
-    for (int w = 0; w < 8; ++w) sh[w][tid] = 0;
-    __syncthreads();
-    const int chunk = ((nv + QSA_SEL_BLKS - 1) / QSA_SEL_BLKS + 255) & ~255;
-    const int j0 = min(nv, bx * chunk), j1 = min(nv, j0 + chunk);
-    for (int j = j0 + tid; j < j1; j += 256) {
-        const unsigned k = (unsigned) key[j];
-        if ((k & 0xff00u) == prefix1) atomicAdd(&sh[warp][k & 255u], 1u);
-    }
-    __syncthreads();
-    unsigned sum = 0;
-#pragma unroll
-    for (int w = 0; w < 8; ++w) sum += sh[w][tid];
-    bhist[((size_t) t * QSA_SEL_BLKS + bx) * 256 + tid] = sum;
-}
-
-__global__ void __launch_bounds__(256) k_idx_sel_pick2(const unsigned* __restrict__ bhist, const int* pos0p, int card,
-                                                       int* __restrict__ cells, int* __restrict__ n_cells,
-                                                       unsigned* __restrict__ meta, unsigned* __restrict__ bcnt) {
-    const int t = blockIdx.x, tid = threadIdx.x;
     const int p = *pos0p + t, nv = (p + 1) / QSA_POOL, n_tail = (p + 1) % QSA_POOL;
-    if (nv <= QSA_TOP) return;
+    const unsigned prefix1 = meta[t * 4 + 0], want1 = meta[t * 4 + 1];
+    __shared__ unsigned sh[8][256];
+    __shared__ unsigned hist[256];
+    __shared__ bool last;
+    if (nv > QSA_TOP && want1 != 0) {
+        const uint16_t* key = scores + (size_t) t * max_pools;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sh[w][tid] = 0;
+        __syncthreads();
+        const int chunk = ((nv + QSA_SEL_BLKS - 1) / QSA_SEL_BLKS + 255) & ~255;
+        const int j0 = min(nv, bx * chunk), j1 = min(nv, j0 + chunk);
+        for (int j = j0 + tid; j < j1; j += 256) {
+            const unsigned k = (unsigned) key[j];
+            if ((k & 0xff00u) == prefix1) atomicAdd(&sh[warp][k & 255u], 1u);
+        }
+        __syncthreads();
+        unsigned sum = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sum += sh[w][tid];
+        bhist[((size_t) t * QSA_SEL_BLKS + bx) * 256 + tid] = sum;
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) last = atomicAdd(&done[t], 1u) == (unsigned) (QSA_SEL_BLKS - 1);
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (nv <= QSA_TOP) {
+        if (tid == 0) done[t] = 0;
+        return;
+    }
     if (tid == 0) {
         int n = 0;
         const int jt = p / QSA_POOL;
@@ -377,43 +392,47 @@ __global__ void __launch_bounds__(256) k_idx_sel_pick2(const unsigned* __restric
         n_cells[t] = n;
     }
     if (tid < QSA_SEL_BLKS) bcnt[(size_t) t * QSA_SEL_BLKS + tid] = 0u;
-    const unsigned prefix1 = meta[t * 4 + 0], want1 = meta[t * 4 + 1];
     if (want1 == 0) {
-        if (tid == 0) { meta[t * 4 + 2] = prefix1; meta[t * 4 + 3] = 0; meta[t * 4 + 0] = 0xff00u; }
-        return;
-    }
-    unsigned cnt = 0;
-    for (int bx = 0; bx < QSA_SEL_BLKS; ++bx) cnt += bhist[((size_t) t * QSA_SEL_BLKS + bx) * 256 + tid];
-    __shared__ unsigned hist[256];
-    hist[tid] = cnt;
-    __syncthreads();
-    if (tid < 32) {
-        const int lane = tid, hi = 255 - 8 * lane;
-        unsigned own = 0;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) own += hist[hi - i];
-        unsigned before = own;
-#pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const unsigned v = __shfl_up_sync(0xffffffffu, before, o);
-            if (lane >= o) before += v;
+        if (tid == 0) {
+            meta[t * 4 + 2] = prefix1;
+            meta[t * 4 + 3] = 0;
+            meta[t * 4 + 0] = 0xff00u;
         }
-        before -= own;
-        const unsigned hit = __ballot_sync(0xffffffffu, before + own >= want1);
-        const int first = hit ? __ffs(hit) - 1 : 31;
-        if (lane == first) {
-            unsigned acc = before;
-            int b = hi - 7;
-            for (int i = 0; i < 8; ++i) {
-                const int bb = hi - i;
-                if (bb == 0 || acc + hist[bb] >= want1) { b = bb; break; }
-                acc += hist[bb];
+    } else {
+        unsigned cnt = 0;
+        for (int b = 0; b < QSA_SEL_BLKS; ++b) cnt += bhist[((size_t) t * QSA_SEL_BLKS + b) * 256 + tid];
+        hist[tid] = cnt;
+        __syncthreads();
+        if (tid < 32) {
+            const int lane = tid, hi = 255 - 8 * lane;
+            unsigned own = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) own += hist[hi - i];
+            unsigned before = own;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const unsigned v = __shfl_up_sync(0xffffffffu, before, o);
+                if (lane >= o) before += v;
             }
-            meta[t * 4 + 2] = prefix1 | (unsigned) b;
-            meta[t * 4 + 3] = want1 - acc;
-            meta[t * 4 + 0] = 0xffffu;
+            before -= own;
+            const unsigned hit = __ballot_sync(0xffffffffu, before + own >= want1);
+            const int first = hit ? __ffs(hit) - 1 : 31;
+            if (lane == first) {
+                unsigned acc = before;
+                int b = hi - 7;
+                for (int i = 0; i < 8; ++i) {
+                    const int bb = hi - i;
+                    if (bb == 0 || acc + hist[bb] >= want1) { b = bb; break; }
+                    acc += hist[bb];
+                }
+                meta[t * 4 + 2] = prefix1 | (unsigned) b;
+                meta[t * 4 + 3] = want1 - acc;
+                meta[t * 4 + 0] = 0xffffu;
+            }
         }
     }
+    __syncthreads();
+    if (tid == 0) done[t] = 0;
 }
 
 __global__ void __launch_bounds__(256) k_idx_sel_count(const uint16_t* __restrict__ scores, int max_pools, const int* pos0p,

@@ -90,26 +90,37 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
         const float4* w4 = reinterpret_cast<const float4*>(W + (size_t) row * N) + half * NC * 32;
         float4 wv[NC];
 #pragma unroll
-        for (int i = 0; i < NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
+        for (int i = 0; i < NC; ++i) wv[i] = __ldcs(w4 + i * 32 + lane);
         // unrolled over the tokens: each pair's x loads and sums run beside the others' (rolled, the pairs waited on
         // each other: one wave of blocks, so latency set the time). Each logit's summation order is unchanged
 #pragma unroll
         for (int t = 0; t < T; t += 2) {
             const bool two = t + 1 < T;
             const float4* x4 = reinterpret_cast<const float4*>(x + (size_t) t * N) + half * NC * 32;
-            const float4* y4 = two ? x4 + N / 4 : x4;
-            float a = 0.f, c = 0.f;
+            float a = 0.f;
+            if (two) {
+                const float4* y4 = x4 + N / 4;
+                float c = 0.f;
 #pragma unroll
-            for (int i = 0; i < NC; ++i) {
-                const float4 b = x4[i * 32 + lane], d = y4[i * 32 + lane];
-                a += wv[i].x * b.x + wv[i].y * b.y + wv[i].z * b.z + wv[i].w * b.w;
-                c += wv[i].x * d.x + wv[i].y * d.y + wv[i].z * d.z + wv[i].w * d.w;
-            }
-            a = wsum(a);
-            c = wsum(c);
-            if (lane == 0) {
-                rsum[t][warp] = a;
-                if (two) rsum[t + 1][warp] = c;
+                for (int i = 0; i < NC; ++i) {
+                    const float4 b = x4[i * 32 + lane], d = y4[i * 32 + lane];
+                    a += wv[i].x * b.x + wv[i].y * b.y + wv[i].z * b.z + wv[i].w * b.w;
+                    c += wv[i].x * d.x + wv[i].y * d.y + wv[i].z * d.z + wv[i].w * d.w;
+                }
+                a = wsum(a);
+                c = wsum(c);
+                if (lane == 0) {
+                    rsum[t][warp] = a;
+                    rsum[t + 1][warp] = c;
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < NC; ++i) {
+                    const float4 b = x4[i * 32 + lane];
+                    a += wv[i].x * b.x + wv[i].y * b.y + wv[i].z * b.z + wv[i].w * b.w;
+                }
+                a = wsum(a);
+                if (lane == 0) rsum[t][warp] = a;
             }
         }
     }
@@ -225,7 +236,47 @@ __device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, i
     static_assert(G >= per_block && G % per_block == 0, "G must cover a block");
     constexpr int bpi = G / per_block;
     const int gl = threadIdx.x % G, bpr = ncols / qk;
-    if (live)
+    if (!live) return;
+    // windows past 10 rows keep the plain per-token dot: the hoisted path's extra live weights push those
+    // kernels past the 80 registers a 3-block SM takes
+    if constexpr (type == T_IQ4_XS && TT <= 10) {
+        // the block's qs, scales and table lookups once for all the job's tokens: them only the activations'
+        // dp4a and the same FMA the inlined `tmp += d * x` made (the token order and the kbx order unchanged)
+#pragma unroll 8
+        for (int kbx = gl / per_block; kbx < bpr; kbx += bpi) {
+            const int iqs = vdr * (gl % per_block);
+            const block_iq4_xs* bq4 = reinterpret_cast<const block_iq4_xs*>(wr) + kbx;
+            const uint2 q01 = __ldcs(reinterpret_cast<const uint2*>(bq4->qs + iqs * 4));
+            const uint2 q23 = __ldcs(reinterpret_cast<const uint2*>(bq4->qs + iqs * 4 + 8));
+            const uint32_t qv[4] = {q01.x, q01.y, q23.x, q23.y};
+            int2 vv[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) vv[i] = get_int_from_table_16((int) qv[i], kvalues_iq4nl);
+            const uint16_t* sh_p = reinterpret_cast<const uint16_t*>(bq4);
+            const uint16_t d_h = __ldcs(sh_p + 0);
+            const uint16_t sh = __ldcs(sh_p + 1);
+            const uint8_t sl = __ldcs(reinterpret_cast<const uint8_t*>(bq4->scales_l) + (iqs >> 3));
+            const int ls = ((sl >> (iqs & 0x04)) & 0x0F) | (((sh >> (iqs >> 1)) & 0x03) << 4);
+            const float dhf = __half2float(__ushort_as_half(d_h));
+            const int kby = kbx * (qk / QK8_1);
+#pragma unroll
+            for (int j = 0; j < TT; ++j) {
+                if (j >= n) break;
+                const block_q8_1* yb = y + (size_t) ys[j] * y_stride + kby;
+                const int* yqs = reinterpret_cast<const int*>(yb[iqs >> 2].qs);
+                int sumi = qd_dp4a(vv[0].x, __ldg(yqs + 0), 0);
+                sumi = qd_dp4a(vv[0].y, __ldg(yqs + 4), sumi);
+                sumi = qd_dp4a(vv[1].x, __ldg(yqs + 1), sumi);
+                sumi = qd_dp4a(vv[1].y, __ldg(yqs + 5), sumi);
+                sumi = qd_dp4a(vv[2].x, __ldg(yqs + 2), sumi);
+                sumi = qd_dp4a(vv[2].y, __ldg(yqs + 6), sumi);
+                sumi = qd_dp4a(vv[3].x, __ldg(yqs + 3), sumi);
+                sumi = qd_dp4a(vv[3].y, __ldg(yqs + 7), sumi);
+                const float dy = __low2float(__ldg(&yb[iqs >> 2].ds));
+                tmp[j] = __fmaf_rn(dhf * dy, (float) (sumi * (ls - 32)), tmp[j]);
+            }
+        }
+    } else {
 #pragma unroll 8
         for (int kbx = gl / per_block; kbx < bpr; kbx += bpi) {
             const int kby = kbx * (qk / QK8_1), kqs = vdr * (gl % per_block);
@@ -233,6 +284,7 @@ __device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, i
             for (int j = 0; j < TT; ++j)
                 if (j < n) tmp[j] += vdot<type>(wr, y + (size_t) ys[j] * y_stride + kby, kbx, kqs);
         }
+    }
 }
 
 // TT: the most rows a job has in this launch (the window's T): the loop unrolls that far, not to MAXT
@@ -272,6 +324,43 @@ __device__ __forceinline__ float unit_dot(const char* wrow, int u, const block_q
     return s;
 }
 
+// one vdot call's share of a row's dot (the iqs index): the down kernel gives each chunk its own thread,
+// as the gate|up kernel's lanes do, and sums the chunk partials in unit_dot's order (see k_moe_down's nu)
+template <GgmlType type>
+__device__ __forceinline__ float row_chunk(const char* wrow, const block_q8_1* yrow, int b, int i) {
+    constexpr int qk = qtraits<type>::qk, vdr = vdr_of<type>();
+    const block_q8_1* y = yrow + (size_t) b * (qk / QK8_1);
+    if constexpr (type == T_IQ4_XS) return vec_dot_iq4_xs_q8_1<false>(wrow, y, b, vdr * i);
+    else return vdot<type>(wrow, y, b, vdr * i);
+}
+
+// IQ4_XS: vec_dot_iq4_xs_q8_1 returns d * x before the running sum adds it; inlined into `s += ...` that
+// add contracts to an FMA, so the chunk's two factors go to the reduction and it applies the same FMA.
+__device__ __forceinline__ void iq4xs_chunk(const char* wrow, const block_q8_1* yrow, int b, int i, float& d, float& x) {
+    const int iqs = 4 * i;
+    const block_iq4_xs* bq4 = reinterpret_cast<const block_iq4_xs*>(wrow) + b;
+    const block_q8_1* y = yrow + (size_t) b * 8;
+    int sumi = 0;
+    const uint2 q01 = __ldcs(reinterpret_cast<const uint2*>(bq4->qs + iqs * 4));
+    const uint2 q23 = __ldcs(reinterpret_cast<const uint2*>(bq4->qs + iqs * 4 + 8));
+    const uint32_t qv[4] = {q01.x, q01.y, q23.x, q23.y};
+    const int* yqs = reinterpret_cast<const int*>(y[iqs >> 2].qs);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int2 v = get_int_from_table_16((int) qv[j], kvalues_iq4nl);
+        sumi = qd_dp4a(v.x, yqs[j + 0], sumi);
+        sumi = qd_dp4a(v.y, yqs[j + 4], sumi);
+    }
+    const uint16_t* sh_p = reinterpret_cast<const uint16_t*>(bq4);
+    const uint16_t d_h = __ldcs(sh_p + 0);
+    const uint16_t sh = __ldcs(sh_p + 1);
+    const uint8_t sl = __ldcs(reinterpret_cast<const uint8_t*>(bq4->scales_l) + (iqs >> 3));
+    const int ls = ((sl >> (iqs & 0x04)) & 0x0F) | (((sh >> (iqs >> 1)) & 0x03) << 4);
+    const float dy = __low2float(y[iqs >> 2].ds);
+    d = __half2float(__ushort_as_half(d_h)) * dy;
+    x = (float) (sumi * (ls - 32));
+}
+
 #include "moe_w.cuh"
 
 // gate|up: rows [0, 2 * ffs) of each job [0, *njobs)
@@ -291,14 +380,16 @@ __global__ void __launch_bounds__(MMVQ_THREADS) k_moe_gu(MoeW w, const Job* __re
     job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
 }
 
-// down: one block per (job, rows_per_block rows). The block first makes its tokens' h = silu(gate) * up (gu rows
-// jb.y[j] of [gate (ffs) | up (ffs)]) as q8_1 in shared memory; thread (row, u) then dots its unit u of the row
-// with each token's h, and the block sums a row's units into out row jb.out[j]. A unit is one weight block of the
-// type: 32 columns for the block-32 types, 256 for Q4_K/IQ4_XS/IQ3_S/IQ3_XXS/IQ2_S (the down experts of a K/IQ set)
-// when a card's FF slice is whole 256-value blocks.
+// down: one block per (job, rows_per_block rows). The block first has its tokens' h = silu(gate) * up (gu rows
+// jb.y[j] of [gate (ffs) | up (ffs)]) as q8_1 in shared memory: made by k_moe_h (PRE) or, for the block-32 types,
+// made by the block itself. A unit is one weight block of the type: 32 columns for the block-32 types, 256 for
+// Q4_K/IQ4_XS/IQ3_S/IQ3_XXS/IQ2_S (the down experts of a K/IQ set) when a card's FF slice is whole 256-value blocks.
+// The Q4_K and IQ4_XS rows are split into their vdot chunks (one a lane, as the gate|up rows' lanes) and a row's
+// chunks are summed in unit_dot's order: IQ4_XS by its first lane with shuffles and the FMA chain, Q4_K through
+// shared partials; a block covers 2 * DN_THREADS / nu rows.
 constexpr int DN_THREADS = 256, DN_U = 32, DN_MAXB = FF_CARD_MAX / 32 > 8 ? FF_CARD_MAX / 32 : 8;   // DN_MAXB: ffs / 32 on any card
 
-// every pair's h for k_moe_down, made once by k_moe_h (each of the ~70 down blocks of a job made its own). One MoE runs at
+// every pair's h for k_moe_down, made once by k_moe_h (each block of a job would otherwise make its own). One MoE runs at
 // a time on a card (its window's stream), so one buffer per card
 __device__ block_q8_1 g_moe_hq[MAXT * TOPK][DN_MAXB];
 
@@ -485,21 +576,26 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_iq4_nl_4l(
     }
 }
 
-// PRE: the pairs' h made by k_moe_h (past 8 rows: kbench 16 rows 82.9 -> 70.7 us); else each block makes its own (the
-// extra launch costs more than it saves: 5 rows 30.7 -> 31.7)
-template <GgmlType TA, bool PRE>
+// PRE: the pairs' h made by k_moe_h (Q4_K always: its 128 blocks a job at R=1 made the extra launch save more than it
+// cost; other types past 8 rows: kbench 16 rows 82.9 -> 70.7 us; else each block makes its own). R: rows a thread takes;
+// two rows halve the blocks (and, where the block makes its own h, the h work).
+template <GgmlType TA, bool PRE, int R = 1>
 __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
-                                                        const float* __restrict__ gu, float* __restrict__ out) {
+                                                        const float* __restrict__ gu, float* __restrict__ out, int trows) {
     const int ji = blockIdx.y;
     if (ji >= *njobs) return;
     __shared__ Job jb;
     __shared__ block_q8_1 hq[MAXT][DN_MAXB];
-    extern __shared__ float dn_part[];   // [the window's T][DN_THREADS] (launched with that much): MAXT's would halve the
-    float(*part)[DN_THREADS] = reinterpret_cast<float(*)[DN_THREADS]>(dn_part);   // blocks an SM holds
+    extern __shared__ float dn_part[];   // [the window's T][DN_THREADS * R] (launched with that much): MAXT's would halve the
+    float(*part)[DN_THREADS * R] = reinterpret_cast<float(*)[DN_THREADS * R]>(dn_part);   // blocks an SM holds
+    float(*part2)[DN_THREADS * R] = reinterpret_cast<float(*)[DN_THREADS * R]>(dn_part + (size_t) trows * DN_THREADS * R);   // IQ4_XS: the chunk's FMA factors
     if (threadIdx.x == 0) jb = jobs[ji];
     __syncthreads();
-    constexpr int U = qtraits<TA>::qk;   // columns per unit: one weight block
-    const int ffs = w.ncols, nq = ffs / DN_U, nu = ffs / U, n = jb.n;
+    constexpr int U = qtraits<TA>::qk;   // columns per weight block
+    constexpr int PB = qtraits<TA>::qi / vdr_of<TA>();   // the block's vdot calls (unit_dot's i loop), one per lane
+    constexpr bool CHUNK = TA == T_IQ4_XS || TA == T_Q4_K;
+    static_assert(!CHUNK || U % PB == 0, "chunk width");
+    const int ffs = w.ncols, nq = ffs / DN_U, nu = CHUNK ? (ffs / U) * PB : ffs / U, n = jb.n;
     if constexpr (PRE) {
         static_assert(sizeof(block_q8_1) == 36, "a q8_1 block is 9 words");
         for (int q = threadIdx.x; q < n * nq * 9; q += DN_THREADS) {
@@ -519,20 +615,59 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
         }
     }
     __syncthreads();
-    const int rpb = DN_THREADS / nu, r = threadIdx.x / nu, u = threadIdx.x % nu;
-    const int row = blockIdx.x * rpb + r;
-    const bool live = r < rpb && row < w.nrows;
-    if (live) {
-        const char* wr = moe_expert(w, jb.w) + (size_t) row * w.row_a;
-        for (int j = 0; j < n; ++j) part[j][threadIdx.x] = unit_dot<TA, U>(wr, u, hq[j]);
-    }
-    __syncthreads();
-    for (int e = threadIdx.x; e < n * rpb; e += DN_THREADS) {
-        const int j = e / rpb, rr = e % rpb, orow = blockIdx.x * rpb + rr;
-        if (orow >= w.nrows) continue;
-        float s = 0.f;
-        for (int k = 0; k < nu; ++k) s += part[j][rr * nu + k];
-        out[(size_t) jb.out[j] * w.nrows + orow] = s;
+    static_assert(R == 1 || CHUNK, "a second row only for the chunked types");
+    const int tpr = DN_THREADS / nu, r = threadIdx.x / nu, u = threadIdx.x % nu;
+    const int rpb = tpr * R;
+    if constexpr (CHUNK && TA == T_IQ4_XS) {
+        // a row's chunks sit in nu consecutive lanes of one warp: its first lane sums them in chunk order (the order
+        // and FMA chain unit_dot used) with shuffles and writes the row; no partials in shared memory
+        const int lane = threadIdx.x & 31, base = lane & ~(nu - 1);
+        for (int tt = 0; tt < R; ++tt) {
+            const int row = blockIdx.x * rpb + tt * tpr + r;
+            const bool ok = row < w.nrows;
+            const char* wr = moe_expert(w, jb.w) + (size_t) (ok ? row : 0) * w.row_a;
+            for (int j = 0; j < n; ++j) {
+                float d, x;
+                iq4xs_chunk(wr, hq[j], u / PB, u % PB, d, x);
+                float s = __fmaf_rn(d, x, 0.0f);
+                for (int i = 1; i < nu; ++i) {
+                    const float di = __shfl_sync(0xffffffffu, d, base + i);
+                    const float xi = __shfl_sync(0xffffffffu, x, base + i);
+                    s = __fmaf_rn(di, xi, s);
+                }
+                if (u == 0 && ok) out[(size_t) jb.out[j] * w.nrows + row] = s;
+            }
+        }
+    } else if constexpr (CHUNK) {
+        for (int tt = 0; tt < R; ++tt) {
+            const int row = blockIdx.x * rpb + tt * tpr + r;
+            if (row >= w.nrows) continue;
+            const char* wr = moe_expert(w, jb.w) + (size_t) row * w.row_a;
+            const int pidx = tt * DN_THREADS + threadIdx.x;
+            for (int j = 0; j < n; ++j) part[j][pidx] = row_chunk<TA>(wr, hq[j], u / PB, u % PB);
+        }
+        __syncthreads();
+        for (int e = threadIdx.x; e < n * rpb; e += DN_THREADS) {
+            const int j = e / rpb, rr = e % rpb, orow = blockIdx.x * rpb + rr;
+            if (orow >= w.nrows) continue;
+            float s = 0.f;
+            for (int k = 0; k < nu; ++k) s += part[j][rr * nu + k];
+            out[(size_t) jb.out[j] * w.nrows + orow] = s;
+        }
+    } else {
+        const int row = blockIdx.x * rpb + r;
+        if (row < w.nrows) {
+            const char* wr = moe_expert(w, jb.w) + (size_t) row * w.row_a;
+            for (int j = 0; j < n; ++j) part[j][threadIdx.x] = unit_dot<TA, U>(wr, u, hq[j]);
+        }
+        __syncthreads();
+        for (int e = threadIdx.x; e < n * rpb; e += DN_THREADS) {
+            const int j = e / rpb, rr = e % rpb, orow = blockIdx.x * rpb + rr;
+            if (orow >= w.nrows) continue;
+            float s = 0.f;
+            for (int k = 0; k < nu; ++k) s += part[j][rr * nu + k];
+            out[(size_t) jb.out[j] * w.nrows + orow] = s;
+        }
     }
 }
 
@@ -685,7 +820,7 @@ __global__ void __launch_bounds__(Q8S_THREADS) k_moe_gu_sd(MoeW w, const Job* __
 template <GgmlType TA>
 void gu_sd_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const block_q8_1* y, float* out, cudaStream_t s, const ShexpDown& sd) {
     if (moe_g<TA>(w.ncols) != 32) throw std::runtime_error("moe gate|up: only 32 lanes a row are compiled (rows of N columns)");
-    const int gx = (w.nrows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32), sd_blocks = (sd.rows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32);
+    const int gx = (w.nrows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32), sd_blocks = (sd.rows + Q8S_SHROWS - 1) / Q8S_SHROWS;
     const int sd_rows = sd.rows ? (sd_blocks + gx - 1) / gx : 0;
     const dim3 grid(gx, njobs_max + sd_rows);
 #define FNX_GS(t) case t: k_moe_gu_sd<TA, 32, t><<<grid, Q8S_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
@@ -704,7 +839,11 @@ void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int
         constexpr int U = qtraits<TA>::qk;
         if (w.ncols % U || w.ncols % DN_U || w.ncols / DN_U > DN_MAXB)
             throw std::runtime_error("moe_down: shape or type does not fit the units");
-        const int rpb = DN_THREADS / (w.ncols / U), nh = njobs_max * (w.ncols / DN_U);   // njobs_max: the window's pairs
+        constexpr int PB = qtraits<TA>::qi / vdr_of<TA>();
+        constexpr bool CHUNK = TA == T_IQ4_XS || TA == T_Q4_K;
+        const int nu = CHUNK ? (w.ncols / U) * PB : w.ncols / U;
+        if (nu <= 0 || DN_THREADS % nu) throw std::runtime_error("moe_down: the row's dot does not split over the block's threads");
+        const int tpr = DN_THREADS / nu, nh = njobs_max * (w.ncols / DN_U);   // njobs_max: the window's pairs
         if constexpr (TA == T_Q4_0 || TA == T_IQ4_NL) {
             if (w.ncols == 256) {
                 if (njobs_max > MAXT * TOPK) throw std::runtime_error("moe_down: more pairs than g_moe_hq holds");
@@ -722,15 +861,24 @@ void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int
                 return;
             }
         }
-        const dim3 grid((w.nrows + rpb - 1) / rpb, njobs_max);
-        const size_t smem = sizeof(float) * T * DN_THREADS;
-        if (T > 8) {
+        const bool pre = T > 8 || TA == T_Q4_K;
+        if (pre) {
             if (njobs_max > MAXT * TOPK) throw std::runtime_error("moe_down: more pairs than g_moe_hq holds");
             k_moe_h<<<(nh + 7) / 8, 256, 0, s>>>((const float*) in, w.ncols, njobs_max);
-            k_moe_down<TA, true><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out);
-        } else {
-            k_moe_down<TA, false><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out);
         }
+        if constexpr (TA == T_IQ4_XS || TA == T_Q4_K) {
+            const int rpb = tpr * 2;
+            const dim3 grid((w.nrows + rpb - 1) / rpb, njobs_max);
+            const size_t smem = (TA == T_Q4_K) ? sizeof(float) * T * DN_THREADS * 2 : 0;
+            if (pre) k_moe_down<TA, true, 2><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out, T);
+            else k_moe_down<TA, false, 2><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out, T);
+            return;
+        }
+        const int rpb = tpr;
+        const dim3 grid((w.nrows + rpb - 1) / rpb, njobs_max);
+        const size_t smem = sizeof(float) * T * DN_THREADS;
+        if (pre) k_moe_down<TA, true, 1><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out, T);
+        else k_moe_down<TA, false, 1><<<grid, DN_THREADS, smem, s>>>(w, jobs, njobs, (const float*) in, out, T);
         return;
     }
     // gate|up rows have N columns, where every type's lanes per row come to 32: only that variant is compiled (the

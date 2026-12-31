@@ -389,7 +389,7 @@ void l2_prefetch(const void* p, size_t bytes, void* st);
 void q8s_gemv_segs(const Q8S* w, const int* rows, float* const* out, const int* out_stride, int n, int cols, const void* y, int T,
                    void* st);
 // q8s_gemv(w, rows, cols, y, out, rows) and gemv_f32(W, x, yf, rf <= 160, N) in one launch, the same values; rows
-// 4096..8191 only (q8s_gemv_segs: 8192 rows and more in all)
+// 4096..8191 only (q8s_gemv_segs: 4096 rows and more in all)
 void q8s_gemv_f32(const Q8S& w, int rows, int cols, const void* y, float* out, const float* W, const float* x, float* yf, int rf, int T,
                   void* st);
 

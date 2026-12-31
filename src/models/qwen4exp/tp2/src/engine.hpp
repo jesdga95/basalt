@@ -124,11 +124,15 @@ public:
         int tokens[df2::kDrafts] = {};
         float probs[df2::kDrafts] = {};
     };
-    // one round for each lane in turn (launched together, finished together). Throws on a failure of the drafter
+    // one round for each lane in turn (launched together, finished together). Throws on a failure of the drafter.
+    // df2_launch only enqueues the rounds; df2_finish waits and reads their drafts. Work that does not feed the drafter
+    // (a window's commit, the lookup index) can run between them, hidden under the round's GPU time
     void df2_draft(std::vector<Df2Req>& reqs);
+    void df2_launch(std::vector<Df2Req>& reqs);
+    void df2_finish(std::vector<Df2Req>& reqs);
     // the kept rows' taps (as df2_draft takes them) put by without a drafter round: they wait in the lane's host ring and the next round replays them
     void df2_defer(const Df2Req& r);
-    double last_df2_ms = 0.0;   // the wall time of the last df2_draft
+    double last_df2_ms = 0.0;   // the wall time of the last df2_launch .. df2_finish
     // positions of lane's prompt taps now in its host ring [lo, hi), and what its drafter holds (diagnostics)
     struct Df2Info { long lo = 0, hi = 0, ring_hi = 0; };
     Df2Info df2_info(int lane) const;
@@ -372,6 +376,7 @@ private:
         long lo = 0, hi = 0;         // the positions the ring holds (a contiguous run)
     };
     std::vector<Df2Lane> df2_lane_;
+    std::chrono::steady_clock::time_point df2_t0_;   // df2_launch's start, for last_df2_ms
     int df2_seg_end_ = 0;            // the position one past the current prefill() call's last row
     void df2_tap_window(int l, int T);
     void df2_catch_up(int lane, int pos0);
@@ -417,6 +422,7 @@ private:
     std::vector<int> draft_index_;   // token -> its index in the draft vocabulary, -1 if not in it (mtp_attach)
     // pieces of a layer, for the main layers and the draft layer
     void dense(const DW& W, const void* y, float* out, CardBuf& b, int T);
+    void qkv_proj(const LayerW& L, CardBuf& b, int T);
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
                    uint16_t* qsa_ring, uint16_t* qsa_pooled, int call);
     void ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl);

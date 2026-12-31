@@ -908,11 +908,12 @@ inline void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd,
         return;
     }
     if (mats[0].q4) {
-        // W=2, R=2, UNR=2 (same tuned choice as Shale on sm_75/sm_120); small rows<=640 use W=4, R=1, UNR=2
+        // 32-thread blocks (W=1) with R=2/R=4 rows per warp: the same per-row column sum order (bit-exact), but
+        // more rows share each activation load and the smaller block lets more blocks overlap per SM.
         if (rows <= 640 && (rows % 32) == 0)
-            gemm4_rows_kernel<4, 1, 2><<<(rows / 8) * 8 / 4, 128, 0, s>>>(segs, xqp, xd, n_in, ncols);
+            gemm4_rows_kernel<1, 2, 4><<<(rows / 8) * 4, 32, 0, s>>>(segs, xqp, xd, n_in, ncols);
         else
-            gemm4_rows_kernel<2, 2, 2><<<(rows / 8) * 4 / 2, 64, 0, s>>>(segs, xqp, xd, n_in, ncols);
+            gemm4_rows_kernel<1, 4, 1><<<(rows / 8) * 2, 32, 0, s>>>(segs, xqp, xd, n_in, ncols);
         check("gemm4");
     } else {
         if (rows <= 1024 && (rows % 32) == 0)

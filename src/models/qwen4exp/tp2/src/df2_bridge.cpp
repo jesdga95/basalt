@@ -537,14 +537,17 @@ struct Drafter {
         if (n_new < 0 || n_new > kRows) { err = "dflash2: n_new out of range"; return false; }
         cudaSetDevice(device);
         const int64_t anchor_pos = pos0 + n_new;
-        const bool use_early = early_ready && n_new > 0 && early_n == n_new && early_pos0 == pos0;
+        const bool use_early = early_ready && n_new > 0 && early_n >= n_new && early_pos0 == pos0;
         early_ready = false;
         if (use_early) {
-            // Context slots 0..n_new-1 were already written on cs2 during verify() tail; wait for cs2 before cs reads kring/vring.
+            // Context slots 0..early_n-1 were already written on cs2 during verify() tail; the first n_new rows are the
+            // committed ones (a partial commit can keep fewer rows than the verify window). Wait for cs2 before cs reads
+            // kring/vring; rows >= n_new are never read by the drafter (context range ends at anchor_pos).
             if (cudaStreamWaitEvent(cs, ev_join, 0) != cudaSuccess) {
                 err = "dflash2: early context join failed";
                 return false;
             }
+            for (int i = 0; i < kRows; ++i) m_meta[i] = (int32_t) (pos0 + i);
             for (int i = 0; i < kRows; ++i) m_meta[kRows + i] = (int32_t) (anchor_pos + i);
             m_meta[16] = (int32_t) anchor_pos;
             m_meta[17] = (int32_t) anchor;
@@ -769,7 +772,7 @@ bool Bridge::early_context(int lane, const float* taps_dev, int n, int64_t pos0,
 
 bool Bridge::has_early_context(int lane, int n, int64_t pos0) const {
     const Drafter& dr = *p_->d[(size_t) lane];
-    return dr.early_ready && dr.early_n == n && dr.early_pos0 == pos0;
+    return dr.early_ready && n > 0 && dr.early_n >= n && dr.early_pos0 == pos0;
 }
 
 void Bridge::clear_early_context(int lane) {

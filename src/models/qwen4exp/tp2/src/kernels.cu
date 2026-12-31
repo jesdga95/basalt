@@ -505,6 +505,9 @@ __global__ void k_attn_prep(float* qg, float* k, const float* qn, const float* k
 // (block per local head and row) weighs the splits by exp(max_s - max), divides, and applies sigmoid(gate).
 constexpr int ATT_SPLITS = 16, ATT_CH = 32, ATT_QPK = NQH / NKVH, ATT_MAXH = ATT_QPK, ATT_OWN = NQH / NCARD;
 constexpr int ATT_ROWS = 64;   // rows the attention's scratch and merge ring hold (a prompt group; windows use MAXT)
+constexpr int ATT_KS8 = HD + 16;              // q8 K/V row stride in bytes: 16-byte aligned rows, distinct banks for 16-byte reads
+constexpr int ATT_KS16 = HD + 8;              // f16 K row stride in halves: 16-byte aligned rows
+constexpr int ATT_SSC = HD / KV8_GROUP + 1;   // q8 scale row stride in floats
 struct AttPart {
     float m, z;
 };
@@ -516,9 +519,10 @@ __device__ __forceinline__ int kv_owned(int p, int card) {
     return blocks * 4 + (kv_card(b) == card ? p % 4 + 1 : 0);
 }
 
-__global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half* kc, const __half* vc, KvPages g, float* acc_out,
-                                                  AttPart* mz_out, int nq, int q0, int nkv, int kv0, const int* pos0p,
-                                                  const int* __restrict__ cells, const int* __restrict__ n_cells, int card, LaneRows lr) {
+template <bool Q8>
+__global__ void __launch_bounds__(HD, 2) k_attn_part(const float* qg, const __half* kc, const __half* vc, KvPages g, float* acc_out,
+                                                     AttPart* mz_out, int nq, int q0, int nkv, int kv0, const int* pos0p,
+                                                     const int* __restrict__ cells, const int* __restrict__ n_cells, int card, LaneRows lr) {
     // t: the window's row; its position and pages: its lane's (lr), or the sequence's *pos0p + t
     const int s = blockIdx.x, t = blockIdx.y, kvl = blockIdx.z, i = threadIdx.x, lane = i & 31, warp = i >> 5;
     g = row_pages(g, lr, t);
@@ -530,10 +534,15 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
     const int h0 = g0 - q0, nh = g1 - g0;
     const int len = ((ctx + ATT_SPLITS - 1) / ATT_SPLITS + ATT_CH - 1) / ATT_CH * ATT_CH;
     const int p0 = s * len, p1 = min(ctx, p0 + len);
-    __shared__ float q[ATT_MAXH][HD];
-    __shared__ float kk[ATT_CH][HD + 1];
-    __shared__ float e[ATT_MAXH][ATT_CH];
+    __shared__ __align__(16) float q[ATT_MAXH][HD];
+    __shared__ __align__(16) float e[ATT_MAXH][ATT_CH];
+    __shared__ __align__(16) int8_t kq[Q8 ? ATT_CH * ATT_KS8 : 1];
+    __shared__ __align__(16) int8_t vq[Q8 ? ATT_CH * ATT_KS8 : 1];
+    __shared__ __align__(16) float ks[Q8 ? ATT_CH * ATT_SSC : 1];
+    __shared__ __align__(16) float vs[Q8 ? ATT_CH * ATT_SSC : 1];
+    __shared__ __align__(16) __half kh[Q8 ? 1 : ATT_CH * ATT_KS16];
     __shared__ float scale[ATT_MAXH];
+    __shared__ size_t krow[ATT_CH], ksc[Q8 ? ATT_CH : 1];
     for (int k = i; k < nh * HD; k += HD) q[k / HD][k % HD] = qg[((size_t) t * nq + h0 + k / HD) * 2 * HD + k % HD];
     constexpr int HPW = (ATT_MAXH + HD / 32 - 1) / (HD / 32);   // heads per warp: warp w keeps heads w, w + 8
     float m[HPW], z[HPW];
@@ -547,30 +556,105 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
 #pragma unroll 1
     for (int c0 = p0; c0 < p1; c0 += ATT_CH) {
         const int np = min(ATT_CH, p1 - c0);
-        // the chunk's K rows into shared memory and this thread's dimension of its V rows into registers
-        float vr[ATT_CH];
-#pragma unroll
-        for (int pp = 0; pp < ATT_CH; ++pp) {
-            const int pos = pp < np ? (list ? list[c0 + pp] : c0 + pp) : 0;
-            if (g.q8) {
-                const size_t r = kvq_row(g, pos) + (size_t) kvl * HD + i, sc = kvq_scale(g, pos) + ((size_t) kvl * HD + i) / KV8_GROUP;
-                kk[pp][i] = pp < np ? reinterpret_cast<const int8_t*>(kc)[r] * __half2float(kc[sc]) : 0.f;
-                vr[pp] = pp < np ? reinterpret_cast<const int8_t*>(vc)[r] * __half2float(vc[sc]) : 0.f;
-                continue;
+        // The chunk's row offsets (position list -> page table) are resolved one thread per row, in parallel, so the
+        // copies below have no dependent load chain. K/V stay in their stored form and are dequantized in the same
+        // order and with the same operands as the old f32 shared tile (the int8 * f16-scale f32 product for Q8, the
+        // f16 value for the f16 pages): the dot product and the softmax see exactly the same values.
+        for (int pp = i; pp < ATT_CH; pp += HD) {
+            size_t kb = 0, sb = 0;
+            if (pp < np) {
+                const int pos = list ? list[c0 + pp] : c0 + pp;
+                if constexpr (Q8) {
+                    kb = kvq_row(g, pos) + (size_t) kvl * HD;
+                    sb = kvq_scale(g, pos) + (size_t) kvl * (HD / KV8_GROUP);
+                } else {
+                    kb = kvp_row(g, pos) + (size_t) kvl * HD;
+                }
             }
-            const size_t r = kvp_row(g, pos) + (size_t) kvl * HD + i;   // nkv == NKVH: a row holds both heads
-            kk[pp][i] = pp < np ? __half2float(kc[r]) : 0.f;
-            vr[pp] = pp < np ? __half2float(vc[r]) : 0.f;
+            krow[pp] = kb;
+            if constexpr (Q8) ksc[pp] = sb;
         }
         __syncthreads();
-        // head warp + 8 k: lane = position; its score, then the head's online-softmax step
+        float vr[Q8 ? 1 : ATT_CH];
+        if constexpr (Q8) {
+            for (int e4 = i; e4 < ATT_CH * (HD / KV8_GROUP); e4 += HD) {
+                const int pp = e4 / (HD / KV8_GROUP), grp = e4 % (HD / KV8_GROUP);
+                ks[pp * ATT_SSC + grp] = pp < np ? __half2float(kc[ksc[pp] + grp]) : 0.f;
+                vs[pp * ATT_SSC + grp] = pp < np ? __half2float(vc[ksc[pp] + grp]) : 0.f;
+            }
+            // 16 bytes per thread: G16 groups per row, RSP rows per pass (the warp reads whole consecutive rows)
+            constexpr int G16 = HD / 16, RSP = HD / G16;
+            static_assert(ATT_CH % RSP == 0, "the row pass must divide the chunk");
+#pragma unroll
+            for (int base = 0; base < ATT_CH; base += RSP) {
+                const int pp = base + i / G16, g16 = i % G16;
+                uint4 ku = make_uint4(0, 0, 0, 0), vu = make_uint4(0, 0, 0, 0);
+                if (pp < np) {
+                    const size_t r = krow[pp] + (size_t) g16 * 16;
+                    ku = *reinterpret_cast<const uint4*>(reinterpret_cast<const int8_t*>(kc) + r);
+                    vu = *reinterpret_cast<const uint4*>(reinterpret_cast<const int8_t*>(vc) + r);
+                }
+                *reinterpret_cast<uint4*>(&kq[pp * ATT_KS8 + g16 * 16]) = ku;
+                *reinterpret_cast<uint4*>(&vq[pp * ATT_KS8 + g16 * 16]) = vu;
+            }
+        } else {
+#pragma unroll
+            for (int pp = 0; pp < ATT_CH; ++pp) {
+                if (pp < np) {
+                    const size_t r = krow[pp] + i;
+                    kh[pp * ATT_KS16 + i] = kc[r];
+                    vr[pp] = __half2float(vc[r]);
+                } else {
+                    kh[pp * ATT_KS16 + i] = __ushort_as_half(0);
+                    vr[pp] = 0.f;
+                }
+            }
+        }
+        __syncthreads();
+        // head warp + 8 k: lane = position; its score, then the head's online-softmax step. The dot product keeps the
+        // d = 0, 1, ... order; only the shared loads are wider.
 #pragma unroll
         for (int k = 0; k < HPW; ++k) {
             const int hh = warp + k * (HD / 32);
             if (hh >= nh) break;
             float sacc = 0.f;
-#pragma unroll 8
-            for (int d = 0; d < HD; ++d) sacc = fmaf(q[hh][d], kk[lane][d], sacc);
+            if constexpr (Q8) {
+#pragma unroll
+                for (int grp = 0; grp < HD / KV8_GROUP; ++grp) {
+                    const float scl = ks[lane * ATT_SSC + grp];
+#pragma unroll
+                    for (int h16 = 0; h16 < KV8_GROUP / 16; ++h16) {
+                        const int d = grp * KV8_GROUP + h16 * 16;
+                        const uint4 ku = *reinterpret_cast<const uint4*>(&kq[lane * ATT_KS8 + d]);
+                        const uint32_t ws[4] = {ku.x, ku.y, ku.z, ku.w};
+#pragma unroll
+                        for (int c = 0; c < 4; ++c) {
+                            const float4 qv = *reinterpret_cast<const float4*>(&q[hh][d + c * 4]);
+                            const uint32_t w = ws[c];
+                            sacc = fmaf(qv.x, (float) (int8_t) (uint8_t) (w & 255u) * scl, sacc);
+                            sacc = fmaf(qv.y, (float) (int8_t) (uint8_t) ((w >> 8) & 255u) * scl, sacc);
+                            sacc = fmaf(qv.z, (float) (int8_t) (uint8_t) ((w >> 16) & 255u) * scl, sacc);
+                            sacc = fmaf(qv.w, (float) (int8_t) (uint8_t) ((w >> 24) & 255u) * scl, sacc);
+                        }
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int d8 = 0; d8 < HD / 8; ++d8) {
+                    const int d = d8 * 8;
+                    const uint4 u = *reinterpret_cast<const uint4*>(&kh[lane * ATT_KS16 + d]);
+                    const float4 qa = *reinterpret_cast<const float4*>(&q[hh][d]);
+                    const float4 qb = *reinterpret_cast<const float4*>(&q[hh][d + 4]);
+                    sacc = fmaf(qa.x, f16(u.x & 0xffffu), sacc);
+                    sacc = fmaf(qa.y, f16(u.x >> 16), sacc);
+                    sacc = fmaf(qa.z, f16(u.y & 0xffffu), sacc);
+                    sacc = fmaf(qa.w, f16(u.y >> 16), sacc);
+                    sacc = fmaf(qb.x, f16(u.z & 0xffffu), sacc);
+                    sacc = fmaf(qb.y, f16(u.z >> 16), sacc);
+                    sacc = fmaf(qb.z, f16(u.w & 0xffffu), sacc);
+                    sacc = fmaf(qb.w, f16(u.w >> 16), sacc);
+                }
+            }
             const float sv = lane < np ? sacc * rsqrtf((float) HD) : -INFINITY;
             const float mn = fmaxf(m[k], wmax(sv));
             const float w = sv == -INFINITY ? 0.f : __expf(sv - mn);
@@ -584,11 +668,32 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
 #pragma unroll
         for (int hh = 0; hh < ATT_MAXH; ++hh)
             if (hh < nh) acc[hh] *= scale[hh];
+        // hh outer, pp inner: each head still sees the chunk's positions in order and the heads are independent
+        float vv[Q8 ? ATT_CH : 1];
+        if constexpr (Q8) {
 #pragma unroll
-        for (int pp = 0; pp < ATT_CH; ++pp)
+            for (int pp = 0; pp < ATT_CH; ++pp)
+                vv[pp] = (float) (int8_t) vq[pp * ATT_KS8 + i] * vs[pp * ATT_SSC + i / KV8_GROUP];
+        }
 #pragma unroll
-            for (int hh = 0; hh < ATT_MAXH; ++hh)
-                if (hh < nh) acc[hh] = fmaf(e[hh][pp], vr[pp], acc[hh]);
+        for (int hh = 0; hh < ATT_MAXH; ++hh) {
+            if (hh >= nh) break;
+#pragma unroll
+            for (int pp = 0; pp < ATT_CH; pp += 4) {
+                const float4 ev = *reinterpret_cast<const float4*>(&e[hh][pp]);
+                if constexpr (Q8) {
+                    acc[hh] = fmaf(ev.x, vv[pp], acc[hh]);
+                    acc[hh] = fmaf(ev.y, vv[pp + 1], acc[hh]);
+                    acc[hh] = fmaf(ev.z, vv[pp + 2], acc[hh]);
+                    acc[hh] = fmaf(ev.w, vv[pp + 3], acc[hh]);
+                } else {
+                    acc[hh] = fmaf(ev.x, vr[pp], acc[hh]);
+                    acc[hh] = fmaf(ev.y, vr[pp + 1], acc[hh]);
+                    acc[hh] = fmaf(ev.z, vr[pp + 2], acc[hh]);
+                    acc[hh] = fmaf(ev.w, vr[pp + 3], acc[hh]);
+                }
+            }
+        }
     }
 #pragma unroll
     for (int hh = 0; hh < ATT_MAXH; ++hh) {
@@ -1393,13 +1498,15 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
         unsigned* d_bhist = nullptr;
         unsigned* d_meta = nullptr;
         unsigned* d_bcnt = nullptr;
+        unsigned* d_done1 = nullptr;
+        unsigned* d_done2 = nullptr;
         cudaGetSymbolAddress((void**) &d_bhist, g_qsa_bhist);
         cudaGetSymbolAddress((void**) &d_meta, g_qsa_meta);
         cudaGetSymbolAddress((void**) &d_bcnt, g_qsa_bcnt);
-        k_idx_sel_h1<<<dim3(QSA_SEL_BLKS, T), 256, 0, s>>>(scores, max_pools, pos0, d_bhist);
-        k_idx_sel_pick1<<<T, 256, 0, s>>>(d_bhist, pos0, n_cells, d_meta);
-        k_idx_sel_h2<<<dim3(QSA_SEL_BLKS, T), 256, 0, s>>>(scores, max_pools, pos0, d_meta, d_bhist);
-        k_idx_sel_pick2<<<T, 256, 0, s>>>(d_bhist, pos0, card, cells, n_cells, d_meta, d_bcnt);
+        cudaGetSymbolAddress((void**) &d_done1, g_qsa_sel_done1);
+        cudaGetSymbolAddress((void**) &d_done2, g_qsa_sel_done2);
+        k_idx_sel_h1_pick1<<<dim3(QSA_SEL_BLKS, T), 256, 0, s>>>(scores, max_pools, pos0, n_cells, d_meta, d_bhist, d_done1);
+        k_idx_sel_h2_pick2<<<dim3(QSA_SEL_BLKS, T), 256, 0, s>>>(scores, max_pools, pos0, card, cells, n_cells, d_meta, d_bhist, d_bcnt, d_done2);
         k_idx_sel_count<<<dim3(QSA_SEL_BLKS, T), 256, 0, s>>>(scores, max_pools, pos0, card, d_meta, d_bhist, d_bcnt);
         k_idx_sel_emit<<<dim3(QSA_SEL_BLKS, T), 256, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, d_meta, d_bhist, d_bcnt);
     } else {
@@ -1429,7 +1536,8 @@ void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvP
     const __half* kc = reinterpret_cast<const __half*>(kc16);
     const __half* vc = reinterpret_cast<const __half*>(vc16);
     cudaStream_t s = (cudaStream_t) st;
-    k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
+    if (g.q8) k_attn_part<true><<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
+    else k_attn_part<false><<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
     if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
@@ -1441,9 +1549,12 @@ void attn_part_lanes(const float* qg, const uint16_t* kc16, const uint16_t* vc16
     if (T > ATT_ROWS) throw std::runtime_error("attn: more rows than its buffers hold");
     if (!lr.pos || !lr.pt) throw std::runtime_error("attn_part_lanes: no lane rows");
     AttPart* mz = reinterpret_cast<AttPart*>(scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * HD);
-    k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc16),
-                                                                       reinterpret_cast<const __half*>(vc16), g, scratch, mz, NQH, 0,
-                                                                       NKVH, 0, nullptr, cells, n_cells, card, lr);
+    if (g.q8) k_attn_part<true><<<dim3(ATT_SPLITS, T, NKVH), HD, 0, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc16),
+                                                                                                     reinterpret_cast<const __half*>(vc16), g, scratch, mz, NQH, 0,
+                                                                                                     NKVH, 0, nullptr, cells, n_cells, card, lr);
+    else k_attn_part<false><<<dim3(ATT_SPLITS, T, NKVH), HD, 0, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc16),
+                                                                                                  reinterpret_cast<const __half*>(vc16), g, scratch, mz, NQH, 0,
+                                                                                                  NKVH, 0, nullptr, cells, n_cells, card, lr);
     ck_launch("attn lanes");
 }
 
@@ -2385,10 +2496,11 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
     const block_q8_1* yq = (const block_q8_1*) y;
     cudaStream_t s = (cudaStream_t) st;
     // rows per warp: four for big matrices (activation loads shared by more rows), one when that leaves few blocks. The
-    // segmented variant only for its one use, q/k/v (8192 rows and more): fewer kernels to compile
+    // segmented variant for q/k/v (4096 rows and more across 2-card / 4-card splits): fewer kernels to compile
     if constexpr (SEG) {
-        if (rows < 8192) throw std::runtime_error("q8s_gemv_segs: compiled for 8192 rows or more (q, k and v)");
-        q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
+        if (rows >= 8192) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
+        else if (rows >= 4096) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
+        else throw std::runtime_error("q8s_gemv_segs: compiled for 4096 rows or more (q, k and v)");
     } else {
 #if FNX_27B
         // up to 4 rows by the window (the 27B's windows, bin/s27_run S27_BENCH=1: 1 row 19.4 -> 18.3 ms, 4 rows
@@ -2399,7 +2511,7 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
 #else
         if (rows >= 8192) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
 #endif
-        else if (rows >= 4096) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
+        else if (rows >= 2048) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
         else q8s_launch<1, SEG>(g, rows, cols, yq, T, s);
     }
     ck_launch("q8s_gemv");

@@ -673,10 +673,8 @@ void Engine::commit(int n) {
     const int T = (int) pending_.size();
     if (T == 0) throw std::runtime_error("commit: no window to commit");
     if (n < 1 || n > T) throw std::runtime_error("commit: keep 1..T rows");
-    if (df2_ && n < T) {
-        // Early context precomputed all T rows; discard/overwrite slots >= pos_ + n on next launch.
-        df2_->clear_early_context(cur_);
-    }
+    // Early context precomputed all T rows; a partial commit keeps the first n rows (launch() accepts a smaller
+    // n_new than the early row count), so do not discard it here.
     if (n < T) {
         // the window read history parity tag & 1 and wrote the other: that one becomes the kept count's history. The
         // kept row's states and histories in one copy_many per card (Flash-Next's as cudaMemcpyAsync calls: 73 a card,
@@ -1733,16 +1731,16 @@ void Engine::df2_defer(const Df2Req& r) {
     else L.lo = r.pos0, L.hi = e;
 }
 
-void Engine::df2_draft(std::vector<Df2Req>& reqs) {
-    if (!df2_) throw std::runtime_error("df2_draft: no DFlash2 attached");
-    const auto t0 = std::chrono::steady_clock::now();
+void Engine::df2_launch(std::vector<Df2Req>& reqs) {
+    if (!df2_) throw std::runtime_error("df2_launch: no DFlash2 attached");
+    df2_t0_ = std::chrono::steady_clock::now();
     df2::Bridge& B = *df2_;
     ck(cudaSetDevice(cb_[0]->dev), "set");
     constexpr size_t rowf = (size_t) df2::kTaps * df2::kNEmbd;
     std::string err;
     for (Df2Req& r : reqs) {
-        if (r.used < 1 || r.row0 < 0 || r.row0 + r.used > MAXT) throw std::runtime_error("df2_draft: rows outside the window");
-        if (r.lane < 0 || r.lane >= B.lanes()) throw std::runtime_error("df2_draft: no drafter for this lane");
+        if (r.used < 1 || r.row0 < 0 || r.row0 + r.used > MAXT) throw std::runtime_error("df2_launch: rows outside the window");
+        if (r.lane < 0 || r.lane >= B.lanes()) throw std::runtime_error("df2_launch: no drafter for this lane");
         df2_catch_up(r.lane, r.pos0);
         const float* src = df2_tapw_ + (size_t) r.row0 * rowf;
         int n = r.used;
@@ -1758,9 +1756,15 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
             ck(cudaMemcpyAsync(B.landing(r.lane), src, (size_t) n * rowf * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) B.stream(r.lane)), "df2 taps");
         if (!B.launch(r.lane, n, p0, r.anchor, err)) throw std::runtime_error("dflash2: " + err);
     }
+}
+
+void Engine::df2_finish(std::vector<Df2Req>& reqs) {
+    if (!df2_) throw std::runtime_error("df2_finish: no DFlash2 attached");
+    df2::Bridge& B = *df2_;
+    std::string err;
     for (Df2Req& r : reqs)
         if (!B.finish(r.lane, r.tokens, r.probs, err)) throw std::runtime_error("dflash2: " + err);
-    last_df2_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    last_df2_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - df2_t0_).count();
     static const bool trace = env_flag("FNX_DF2_TRACE");
     if (trace) {   // the mean wall time of a call by the number of lanes in it, every 400 calls
         static double ms[MAXT + 1] = {};
@@ -1775,11 +1779,18 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
         }
     }
 }
+
+void Engine::df2_draft(std::vector<Df2Req>& reqs) {
+    df2_launch(reqs);
+    df2_finish(reqs);
+}
 #else
 void Engine::df2_forget(int) {}
 Engine::Df2Info Engine::df2_info(int) const { return {}; }
 void Engine::df2_catch_up(int, int) {}
 void Engine::df2_draft(std::vector<Df2Req>&) { throw std::runtime_error("this engine was built without DFlash2"); }
+void Engine::df2_launch(std::vector<Df2Req>&) { throw std::runtime_error("this engine was built without DFlash2"); }
+void Engine::df2_finish(std::vector<Df2Req>&) { throw std::runtime_error("this engine was built without DFlash2"); }
 void Engine::df2_defer(const Df2Req&) {}
 #endif
 

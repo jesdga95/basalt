@@ -19,6 +19,7 @@ struct BatchLane {
     Sampling s;
     std::mt19937_64 rng;
     std::vector<int> ctx;      // every token so far; the last is the next window's first row (not in the engine yet)
+    LookupIndex lk_idx;        // incremental 3-gram index over ctx for lookup_drafts
     std::shared_ptr<::basalt::program::grammar::Guard> grammar;   // a grammar request: one token a window, no drafts
     std::vector<int> drafts;   // the next window's rows after its first
     std::vector<Dist> qs;      // per draft, the distribution it was drawn from; empty: a fixed draft (a lookup, an argmax)

@@ -244,8 +244,11 @@ __global__ void __launch_bounds__(Q8S_THREADS) k_q4s(
 }
 
 // The shared expert inside the routed experts' launches (no second stream): its gate|up as extra blocks of the router's
-// launch, its swiglu and down as an extra row of blocks of the routed down's. Both matrices have fewer than 4096 rows:
+// launch, its swiglu and down as extra blocks of the routed gate|up's launch. Both matrices have fewer than 4096 rows:
 // q8s with one row a warp, as q8s_gemv runs them alone. Its FF slice is SH_MAXF at most (model.hpp).
+// Q8S_SHROWS: rows of the shared expert's down in one of its blocks (two a warp): half the blocks and half the
+// per-block swiglu work, each row's sum still the same steps in the same order
+constexpr int Q8S_SHROWS = Q8S_THREADS / 32 * 2;
 struct ShexpUp {               // gate|up: rows 2 * ffs over the hc read's q8_1 rows y (and its split twin tq / td)
     Q8Segs w;
     int rows = 0, cols = 0, blocks = 0;   // blocks: the launch's last `blocks` blocks (0: none)
@@ -277,8 +280,8 @@ template <int T> __device__ void shexp_down_blocks(const ShexpDown& s, int bx0, 
         if (lane == 0) td[t * nb + b] = __half2float(__float2half(d));
     }
     __syncthreads();
-    const int nqb = (s.rows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32);
-    for (int bx = bx0; bx < nqb; bx += nbx) q8s_block<T, 1, true, false>(s.w, s.rows, s.ffs, nullptr, tq, td, bx);
+    const int nqb = (s.rows + Q8S_SHROWS - 1) / Q8S_SHROWS;
+    for (int bx = bx0; bx < nqb; bx += nbx) q8s_block<T, 2, true, false>(s.w, s.rows, s.ffs, nullptr, tq, td, bx);
 }
 
 }  // namespace

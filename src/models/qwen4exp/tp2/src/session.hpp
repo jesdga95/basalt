@@ -61,6 +61,30 @@ int draw(const Dist& d, double u);
 // (d1 < 0: whatever it is), as many as the match is long (the 3 tokens and how far before them the two places still
 // agree), 3 to lk; none when lk is 0. Never an image cell
 std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1);
+// Incremental hash index over committed 3-grams so repeated lookup_drafts calls on long contexts run in O(1) average
+// instead of rescanning the full history on every round.
+class LookupIndex {
+public:
+    void reset() noexcept {
+        heads_.clear();
+        prev_.clear();
+        indexed_ = 0;
+        h0_ = htail_ = 0;
+    }
+    // extend the index to the context's last three tokens; no query (callable during a drafter round so the build
+    // is hidden under its GPU time)
+    void advance(const std::vector<int>& ctx) noexcept;
+    size_t find_latest(const std::vector<int>& ctx) noexcept;
+
+private:
+    static constexpr size_t kMinBuild = 8192;
+    static constexpr size_t kBuckets = 1u << 18;
+    std::vector<uint32_t> heads_;
+    std::vector<uint32_t> prev_;
+    size_t indexed_ = 0;
+    int h0_ = 0, htail_ = 0;
+};
+std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1, LookupIndex* idx);
 
 struct GenStats {
     int prompt_tokens = 0, reused = 0, generated = 0;
