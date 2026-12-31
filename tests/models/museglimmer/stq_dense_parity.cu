@@ -610,7 +610,7 @@ void run_bench(const sk::StqDecodeScratch& sc, cudaStream_t st) {
         {"ffn_down  6656x19968", 6656, 19968},
     };
     // Row-width curve, including both sides of the ws16/ws32 and single/double-weight-pass edges (T=17, 33).
-    const int Ts[] = {1, 8, 16, 17, 24, 32, 33, 48, 64};
+    const int Ts[] = {1, 4, 8, 16, 17, 24, 32, 33, 48, 64};
     uint16_t* d_x16 = nullptr;
     float* d_y = nullptr;
     need_cuda(cudaMalloc(&d_x16, (size_t) 64 * 19968 * 2), "bench x16");
@@ -666,7 +666,7 @@ void run_bench(const sk::StqDecodeScratch& sc, cudaStream_t st) {
         }
         cudaFree(d_nv);
 
-        for (int n : {48, 56, 60, 64}) {
+        for (int n : {40, 48, 56, 60, 64}) {
             HostStqMat m;
             m.fill_random(c.rows, c.K, n, (uint32_t) (9000 + n));
             m.upload();
