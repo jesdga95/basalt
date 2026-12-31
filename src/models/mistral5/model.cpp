@@ -718,7 +718,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     // The final layer is the drafter. Its weights keep the pack layout. A lone second card runs the same kernels.
     const bool sector_cards = req.gpus.cards.size() <= 1 ||
                               (req.gpus.mode == program::GpuMode::Peer && req.gpus.cards.size() == 2);
-    if (slots_ == 1 && mtp_ && sector_cards && g.n_moe == 28 && layers == g.n_moe + 1 &&
+    if (mtp_ && sector_cards && g.n_moe == 28 && layers == g.n_moe + 1 &&
         g.n_expert == 512 && g.n_used == 10 && (req.expert_cache <= 0 || req.diag_tier_frozen))
         s.mxfp4_sector_layers = g.n_moe;
     if (req.gpus.cards.size() <= 1 && req.expert_cache <= 0 && !req.diag_tier_frozen &&
