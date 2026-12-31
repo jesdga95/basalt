@@ -169,6 +169,7 @@ def _schemas() -> dict:
             "messages": {"type": "array", "items": _ref("ChatMessage")},
             "stream": {"type": "boolean", "description": "the reply as server-sent events: one `chat.completion.chunk` per step, a final `usage` chunk under `stream_options`"},
             "stream_options": {"type": "object", "properties": {"include_usage": {"type": "boolean"}}},
+            "stream_tool_args": {"type": "boolean", "description": "Mistral 5: stream tool argument deltas while the call is generated; the final call is still validated"},
             "temperature": {"type": "number"}, "top_p": {"type": "number"}, "top_k": {"type": "integer"},
             "min_p": {"type": "number"}, "seed": {"type": "integer"},
             "max_tokens": {"type": "integer"}, "max_completion_tokens": {"type": "integer"},
@@ -248,6 +249,7 @@ def _schemas() -> dict:
                                        {"type": "array", "items": _ref("ResponsesContentPart")}]},
             "stream": {"type": "boolean", "description": "the reply as server-sent events of typed `response.*` events; a reasoning item's thinking rides one channel: `reasoning_summary_text` when `reasoning.summary` asks for a summary, else `reasoning_text`"},
             "stream_options": {"type": "object"},
+            "stream_tool_args": {"type": "boolean", "description": "Mistral 5: stream tool argument deltas while the call is generated; the final call is still validated"},
             "tools": response_tools,
             "tool_choice": {"description": "as on Chat Completions"},
             "reasoning": {"type": "object", "properties": {
@@ -297,6 +299,7 @@ def _schemas() -> dict:
                 "required": ["role"]},
             "max_tokens": {"type": "integer"},
             "stream": {"type": "boolean", "description": "server-sent events of Anthropic's `message_*` events"},
+            "stream_tool_args": {"type": "boolean", "description": "Mistral 5: stream tool argument deltas while the call is generated; the final call is still validated"},
             "system": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "object"}}]},
             "tools": {"type": "array", "items": {"type": "object"}},
             "tool_choice": {"type": "object", "description": "`disable_parallel_tool_use: true` limits a reply to one tool call, as `parallel_tool_calls: false` does on Chat Completions; both hold only where the reply has a grammar (the `grammar` setting on, or `strict: true`)"},

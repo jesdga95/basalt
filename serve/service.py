@@ -85,6 +85,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
         budget_req = sampling
         budget_ready = False
         sampling = self.with_defaults(sampling)
+        stream_tool_args = bool((sampling or {}).get("stream_tool_args"))
         # A request that runs its thinking at its own temperature needs the tag that ends it: the engine reads the
         # reply's picks, so the serve sends the token id, or the ordinary tokens that spell it. Apply the model and
         # launch defaults first so they get the same IDs as an explicit request.
@@ -97,6 +98,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                 if 1 < len(seq) <= 4:
                     sampling["think_close_seq"] = ",".join(str(i) for i in seq)
         parser = self.dialect.parser_for_prompt(ids, self.tok, thinking, tools, stream_tools=stream_tools, grammar=spec)
+        self.dialect.configure_streaming(parser, stream_tool_args=stream_tool_args)
         if force and hasattr(parser, "set_forced_opening"):
             parser.set_forced_opening(force)
         parallel = (sampling or {}).get("parallel_tool_calls") is not False
@@ -706,6 +708,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                     else:
                                         prompt = prompt + seg + extra
                                     parser = self.dialect.parser(thinking if rewrite else False, tools, stream_tools=stream_tools)
+                                    self.dialect.configure_streaming(parser, stream_tool_args=stream_tool_args)
                                     detok, tail = Detokenizer(self.tok, self.marks), ""
                                     if not rewrite:    # the markup note already closed the thinking block
                                         closed_early, force, budget = True, None, None

@@ -245,6 +245,23 @@ class Replies(Base):
         self.assertEqual((reasoning, content, finish), ("The user wants the weather.", "", "tool_calls"))
         self.assertEqual([(n, json.loads(a)) for n, a in calls], [("get_weather", {"city": "Paris"})])
 
+    def test_stream_tool_args_opt_in_sends_argument_deltas(self):
+        self.serve(ONE)
+        raw = self.post({"messages": self.MSG, "tools": TOOLS, "stream_tool_args": True, "stream": True}, stream=True)
+        args, finish = [], None
+        for line in raw.splitlines():
+            if not line.startswith("data: {"):
+                continue
+            choice = json.loads(line[6:])["choices"][0]
+            finish = choice["finish_reason"] or finish
+            for call in choice["delta"].get("tool_calls") or []:
+                piece = call["function"].get("arguments") or ""
+                if piece:
+                    args.append(piece)
+        self.assertGreater(len(args), 1)
+        self.assertEqual("".join(args), '{"city": "Paris"}')
+        self.assertEqual(finish, "tool_calls")
+
     def test_several_calls_whole_and_streamed(self):
         self.serve(TWO)
         calls = self.post({"messages": self.MSG, "tools": TOOLS})["choices"][0]["message"]["tool_calls"]
