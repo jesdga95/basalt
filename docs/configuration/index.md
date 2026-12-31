@@ -87,6 +87,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `api-key-file` | command line | path | none | Read that key from the first line of this file, which keeps it out of the process list. Not with `api-key`. Command line only. |
 | `allowed-host` | server | string, repeatable | none | Also answer to this `Host` name; `"*"` turns the check off. |
 | `cors-origin` | server | string, repeatable | none | Let web pages from this origin call `/v1/*`. |
+| `fit-prompt` | entry or engine | switch | off | Drop oldest whole turns from long text chats. Keep system messages and the latest user turn. See [prompt fitting](../api.md#prompt-fitting). |
 | `fit-max-tokens` | entry or engine | switch | off | Clamp `max_tokens` to the remaining context instead of a 400. |
 | `open` | server | switch | off | Open the web page when ready. |
 | `lazy` | server | switch | off | Start unloaded; load on the first request. Drops a sidecar encoder. |

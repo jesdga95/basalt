@@ -318,12 +318,13 @@ class ServiceCore:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False, grammar: bool = GRAMMAR_DEFAULT, grammar_engine: bool = True,
                  dialect: Dialect | None = None, video_max_tokens: int = VIDEO_MAX_TOKENS,
-                 more_samplers: bool = False, gbnf_grammar: bool = False):
+                 more_samplers: bool = False, gbnf_grammar: bool = False, fit_prompt: bool = False):
         self.engine, self.model, self.vision = engine, model_name, vision
         # A single engine starting in the background can prepare these early.
         # Lazy and multi-model starts leave them for the first request.
         self._tok, self._template, self._literals, self._marks = tokenizer, template, None, None
         self.dialect = dialect or dialect_for(None)      # how this model's prompts and replies are written
+        self.fit_prompt = fit_prompt
         self.fit_max_tokens = fit_max_tokens          # clamp the output cap instead of a 400
         self.video_max_tokens = video_max_tokens      # one video's merged tokens over all its groups
         self.grammar = grammar                        # the `grammar` option: every tool or JSON request gets one

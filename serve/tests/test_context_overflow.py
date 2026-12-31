@@ -34,9 +34,14 @@ class ContextOverflow(unittest.TestCase):
 
     def setUp(self):
         self.svc.fit_max_tokens = False
+        self.svc.fit_prompt = False
 
     def post(self, path, key, prompt_tokens, max_tokens=None, stream=False):
         body = {"model": "basalt", "input": "hi"} if path == "/v1/responses" else {"model": "basalt", "messages": [{"role": "user", "content": "hi"}]}
+        if self.svc.fit_prompt:
+            body["input" if path == "/v1/responses" else "messages"] = [
+                {"role": "user", "content": "old"}, {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "hi"}]
         body["stream"] = stream
         if max_tokens is not None:
             body[key] = max_tokens
@@ -48,6 +53,40 @@ class ContextOverflow(unittest.TestCase):
                 return r.status, r.getheader("Content-Type"), json.loads(r.read())
         finally:
             c.close()
+
+    def test_fit_prompt_recovers_text_chats_but_never_drops_the_latest_turn(self):
+        self.svc.fit_prompt = True
+        big = "界" * (CTX // 2)
+        for path, key in APIS:
+            for latest in (False, True):
+                messages = [{"role": "user", "content": big}, {"role": "assistant", "content": "old"},
+                            {"role": "user", "content": big if latest else "hello"}]
+                body = {"model": "basalt", key: 32, "stream": latest,
+                        "input" if path == "/v1/responses" else "messages": messages}
+                c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+                try:
+                    c.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+                    reply = c.getresponse()
+                    self.assertEqual(reply.status, 400 if latest else 200, reply.read()[:500])
+                    self.assertIn("application/json", reply.getheader("Content-Type"))
+                finally:
+                    c.close()
+
+    def test_fitting_probe_waits_for_engine_before_streaming(self):
+        self.svc.fit_prompt = True
+
+        def reject(ids, max_new, sampling, cancel, embeddings=None, session=None):
+            self.assertIsNone(ids.n)
+            yield None
+            ids.settle(CTX, max_new, CTX)
+
+        with mock.patch.object(self.engine, "takes_text", True, create=True), \
+                mock.patch.object(self.engine, "generate", reject):
+            for path, key in APIS:
+                status, content_type, body = self.post(path, key, 0, 32, stream=True)
+                self.assertEqual(status, 400, body)
+                self.assertIn("application/json", content_type)
+                self.assertIn("exceeds the context window", body["error"]["message"])
 
     def test_overflow_is_a_recognisable_400_before_streaming(self):
         cases = ((150722, None, False, "no room to answer"), (150722, 16, True, "no room to answer"),

@@ -366,7 +366,7 @@ class BackgroundChecks(unittest.TestCase):
     def test_missing_template_is_reported_only_when_the_fallback_is_used(self):
         from serve.models.qwen4 import QWEN4_PROTOCOL
         a = self.a(mock_engine=True, script=["hello"], max_running=0, sampling_launch={}, more_samplers="off",
-                   gbnf_grammar="off", fit_max_tokens=False, grammar=False, video_max_tokens=None, idle_unload=0)
+                   gbnf_grammar="off", fit_max_tokens=False, fit_prompt=False, grammar=False, video_max_tokens=None, idle_unload=0)
         for arch, files, protocol, reported in (("qwen4exp", {}, None, True),
                                                 ("qwen4exp", {"chat_template.jinja": b"custom"}, None, False),
                                                 ("qwen4exp", {}, QWEN4_PROTOCOL, False),
@@ -445,7 +445,7 @@ class EngineLogTail(unittest.TestCase):
             "engine_bin": "engine", "config": "c.json", "vision": "off", "alias": "X", "skipped": [], "grammar": False,
             "debug": False, "chat_template_file": None, "lazy": False, "more_samplers": "off",
             "gbnf_grammar": "off", "sampling_launch": {}, "media_cache": False, "vision_cache_mib": 0,
-            "fit_max_tokens": False, "video_max_tokens": None, "idle_unload": 0, "idle_sleep": 0,
+            "fit_max_tokens": False, "fit_prompt": False, "video_max_tokens": None, "idle_unload": 0, "idle_sleep": 0,
             "min_free_vram_mib": 0, "reasoning_budget_tokens": 0, "reasoning_wrap_up": "",
             "answer_room": False, "reasoning_effort": None, "terse": False, "thinking_loop_tokens": 0,
             "thinking_cycle_tokens": 0, "thinking_max_codeblocks": 0, "force_call_on_reopen": False,
