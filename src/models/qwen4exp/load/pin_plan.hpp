@@ -107,6 +107,14 @@ inline bool lent_slots_backed(bool integrated, bool one_card, bool budget_given)
     return !integrated || !one_card || budget_given;
 }
 
+/// Upper bound on the host copy. A plain file mapping owns no arena. A fully covered integrated
+/// card with the automatic budget skips that arena as well (resident_load).
+inline uint64_t host_expert_bound(uint64_t bytes, bool mapped, bool resident, uint64_t budget, bool skip_copy) {
+    if (!mapped) return bytes;
+    if (!resident || skip_copy) return 0;
+    return budget ? std::min(bytes, budget) : bytes;
+}
+
 struct PinBytes {
     uint64_t experts = 0, checkpoints = 0;
     uint64_t total() const { return experts + checkpoints; }
