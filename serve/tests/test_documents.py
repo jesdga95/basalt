@@ -556,6 +556,13 @@ class OfficeFiles(unittest.TestCase):
         self.assertEqual(self.read(DOCX, name="spec.docx"),
                          '<document name="spec.docx">\nSpec\nPort 9473\tfixed\nkey | value\nworkers | 6\n</document>')
 
+    def test_word_non_breaking_hyphen(self):
+        body = ("<w:p><w:r><w:t>read</w:t><w:noBreakHyphen/><w:t>only</w:t></w:r></w:p>"
+                "<w:p><w:r><w:t>2026</w:t><w:noBreakHyphen/><w:t>12</w:t><w:noBreakHyphen/><w:t>30</w:t></w:r></w:p>")
+        data = office({"word/document.xml": f'<w:document {W}><w:body>{body}</w:body></w:document>'})
+        self.assertEqual(self.read(data, name="spec.docx"),
+                         '<document name="spec.docx">\nread-only\n2026-12-30\n</document>')
+
     def test_word_text_arrives_once_and_in_place(self):
         def p(text: str) -> str:
             return f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"
@@ -593,6 +600,16 @@ class OfficeFiles(unittest.TestCase):
     def test_powerpoint_in_presentation_order(self):
         self.assertEqual(self.read(PPTX, name="deck.pptx"), '<document name="deck.pptx" slides="2">\n[slide 1]\n'
                          'Roadmap\nShip documents\n\n[slide 2]\nSecond in order\n</document>')
+
+    def test_powerpoint_soft_line_breaks(self):
+        # Shift+Enter within a PowerPoint paragraph is an a:br, not another a:p.
+        data = office({"ppt/presentation.xml": f'<p:presentation xmlns:p="x" {R}><p:sldIdLst><p:sldId r:id="rId1"/></p:sldIdLst></p:presentation>',
+                       "ppt/_rels/presentation.xml.rels": f'<Relationships {PR}><Relationship Id="rId1" Target="slides/slide1.xml"/></Relationships>',
+                       "ppt/slides/slide1.xml": f'<p:sld xmlns:p="x" {A}><a:p><a:r><a:t>Memory: </a:t></a:r>'
+                       '<a:r><a:t>8 GB</a:t></a:r><a:br/><a:r><a:t>System RAM: 32 GB</a:t></a:r></a:p>'
+                       '<a:p><a:r><a:t>Next paragraph</a:t></a:r></a:p></p:sld>'})
+        self.assertEqual(self.read(data, name="spec.pptx"), '<document name="spec.pptx" slides="1">\n[slide 1]\n'
+                         'Memory: 8 GB\nSystem RAM: 32 GB\nNext paragraph\n</document>')
 
     def test_excel(self):
         media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"

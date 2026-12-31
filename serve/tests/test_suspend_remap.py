@@ -25,15 +25,19 @@ class RestoreRemapTest(unittest.TestCase):
                 args = ctypes.cast(arg, ctypes.POINTER(suspend.CheckpointRestoreArgs)).contents
                 calls.append((pid, args.gpuPairsCount,
                               bytes(args.gpuPairs[0].oldUuid.bytes), bytes(args.gpuPairs[0].newUuid.bytes)))
-                return 2
+                return self.rc
 
             def cuCheckpointProcessUnlock(self, *args):
                 raise AssertionError('failed restore must remain checkpointed')
 
-        with patch.object(suspend, '_driver', return_value=Driver()):
-            self.assertIn('CUresult 2', suspend.resume(123, [(old, new)]))
+        for rc, why in ((2, 'CUresult 2'), (100, 'no CUDA device')):
+            with self.subTest(rc=rc):
+                driver = Driver()
+                driver.rc = rc
+                with patch.object(suspend, '_driver', return_value=driver):
+                    self.assertIn(why, suspend.resume(123, [(old, new)]))
         self.assertEqual(calls, [(123, 1, bytes.fromhex(old[4:].replace('-', '')),
-                                 bytes.fromhex(new[4:].replace('-', '')))])
+                                 bytes.fromhex(new[4:].replace('-', '')))] * 2)
 
     def test_device_remap_preflights_target_and_changes_restart_environment(self):
         engine = EngineControl()

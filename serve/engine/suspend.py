@@ -110,6 +110,8 @@ def resume(pid: int, gpu_pairs: list[tuple[str, str]] | None = None) -> str | No
         restore.gpuPairsCount = len(pairs)
         args = ctypes.byref(restore)
     rc = cu.cuCheckpointProcessRestore(int(pid), args)
+    if rc == 100:  # CUDA_ERROR_NO_DEVICE
+        return "the driver sees no CUDA device during restore (CUresult 100)"
     if rc != 0:
         return f"the driver could not restore the engine's GPU state (CUresult {rc})"
     rc = cu.cuCheckpointProcessUnlock(int(pid), None)

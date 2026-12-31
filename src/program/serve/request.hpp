@@ -268,6 +268,10 @@ protected:
     /// Whether a conversation on disk is read with its K/V left in its files, for restore_image to copy into the
     /// session from there (incoming_kv); asked with whether RAM admits its whole image.
     virtual bool disk_kv_in_files(bool) const { return false; }
+    /// Reads the conversation of `m` from the disk tier into `out` (incoming_kv when `in_files`); `ok` as
+    /// ConversationStore::load returns. `bytes`: the RAM the admission allowed the read.
+    virtual Flow load_disk(const basalt::core::ConversationStore::Match& m, uint64_t bytes, bool in_files,
+                           basalt::core::SavedConversation& out, std::string& error, bool& ok);
     virtual void adopt_checkpoints() {}
     virtual void retain_image() {}
     virtual bool session_reset() { return true; }
