@@ -62,6 +62,14 @@ __device__ __forceinline__ uint32_t bf2(float lo, float hi) {
     return r;
 }
 
+__device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
+                                            const void* smem_ptr) {
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(addr));
+}
+
 __device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
@@ -151,9 +159,10 @@ __global__ __launch_bounds__(256, 2) void score(Data d) {
     __shared__ uint2 staging[P == Stream ? 32 * Local : 1];
     __shared__ int used[32];
     const int t = threadIdx.x, warp = t / 32, lane = t % 32, g = lane / 4, l = lane % 4;
-    const int base = 32 * blockIdx.y, end = min(base + 32, d.rows);
+    // Grid launches dim3(tiles, stripes) so all query tiles sharing a key stripe execute together and reuse L2.
+    const int base = 32 * blockIdx.x, end = min(base + 32, d.rows);
     const int hi = extent<P>(d.step[4 * (end - 1) + 2], d);
-    const int first = blockIdx.x * 32, stride = gridDim.x * 32;
+    const int first = blockIdx.y * 32, stride = gridDim.y * 32;
     if (first >= hi) return;
     if constexpr (P == Replay) {
         const bool bad = t < 32 && base + t < end && d.state[base + t].reason > 0 && d.state[base + t].reason != Identity;
@@ -198,6 +207,8 @@ __global__ __launch_bounds__(256, 2) void score(Data d) {
             p[lane] = make_uint2(bf2(x.x, x.y), bf2(x.z, x.w));
         }
     };
+    const int ld_row_off = ((lane >> 4) & 1) * 8 + (lane & 7);
+    const int ld_col_off = ((lane >> 3) & 1) * 8;
     load(first);
     stash(0);
     __syncthreads();
@@ -208,9 +219,11 @@ __global__ __launch_bounds__(256, 2) void score(Data d) {
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
 #pragma unroll
-            for (int f = 0; f < 4; ++f) {
-                const auto* p = reinterpret_cast<const unsigned*>(sm[buf] + (8 * f + g) * 136 + k * 16 + l * 2);
-                mma_bf16(c[f], a[k], p[0], p[4]);
+            for (int p = 0; p < 2; ++p) {
+                uint32_t b0, b1, b2, b3;
+                ldmatrix_x4(b0, b1, b2, b3, sm[buf] + (p * 16 + ld_row_off) * 136 + k * 16 + ld_col_off);
+                mma_bf16(c[p * 2], a[k], b0, b1);
+                mma_bf16(c[p * 2 + 1], a[k], b2, b3);
             }
         }
 #pragma unroll
