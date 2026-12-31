@@ -422,12 +422,17 @@ class WebApp(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("text/html", ctype)
         web = ROOT / "serve" / "web"
-        for name in ("app.js", "favicon.svg", "favicon-32.png", "apple-touch-icon.png", "app.css", "rtl.css"):
+        for name in ("app.js", "favicon.svg", "favicon-32.png", "apple-touch-icon.png",
+                     "app.css", "monitor_share.css", "chat_bench.css", "buddy.css", "rtl.css"):
             with self.subTest(name=name):   # relative (works behind a path-prefixed proxy), versioned by content hash
                 v = hashlib.sha256((web / name).read_bytes()).hexdigest()[:10]
                 self.assertIn(b'"web/' + name.encode() + b'?v=' + v.encode() + b'"', body)
-        self.assertLess(body.index(b'"web/app.css?v='), body.index(b'"web/rtl.css?v='))
-        for path, want in (("/web/app.js", "javascript"), ("/web/app.css", "text/css"), ("/web/rtl.css", "text/css"),
+        self.assertLess(body.index(b'"web/app.css?v='), body.index(b'"web/monitor_share.css?v='))
+        self.assertLess(body.index(b'"web/monitor_share.css?v='), body.index(b'"web/chat_bench.css?v='))
+        self.assertLess(body.index(b'"web/chat_bench.css?v='), body.index(b'"web/buddy.css?v='))
+        self.assertLess(body.index(b'"web/buddy.css?v='), body.index(b'"web/rtl.css?v='))
+        for path, want in (("/web/app.js", "javascript"), ("/web/app.css", "text/css"),
+                           ("/web/monitor_share.css", "text/css"), ("/web/chat_bench.css", "text/css"), ("/web/rtl.css", "text/css"),
                            ("/web/mark.svg", "image/svg+xml"),
                            ("/web/favicon.svg", "image/svg+xml"), ("/web/favicon-32.png", "image/png"),
                            ("/web/apple-touch-icon.png", "image/png"), ("/web/salty-cards.webp", "image/webp"),

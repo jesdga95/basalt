@@ -144,9 +144,31 @@ bool Runtime::capture_admit(uint64_t need, basalt::core::ConversationFloor floor
     return (bool) a;
 }
 
+// Windows keeps a mapped view's read pages in the process and does not count them as available, although the OS can
+// reclaim them, and the RAM guard gives that view back only within 1 GiB of its floor, far below what a long
+// conversation's image needs.
+bool Runtime::capture_admit_reclaiming(uint64_t need, basalt::core::ConversationFloor floor, const char* what,
+                                       basalt::core::Admission* verdict) {
+    basalt::core::Admission why;
+    bool admitted = capture_admit(need, floor, &why);
+    if (!admitted && why.check != basalt::core::AdmitCheck::NoTelemetry) {
+        const uint64_t before = why.available;
+        if (!why.commit) basalt::platform::ram_guard_reclaim_now();   // a view's pages take no commit charge
+        basalt::platform::release_free_heap();
+        basalt::platform::ram_guard_refresh();
+        admitted = capture_admit(need, floor, &why);
+        if (admitted)
+            basalt::log::info("basalt serve", "conversation cache: RAM short for %s (need %llu MiB, %llu MiB free); "
+                              "reclaimable pages given back, %llu MiB free now", what, (unsigned long long) (need >> 20),
+                              (unsigned long long) (before >> 20), (unsigned long long) (why.available >> 20));
+    }
+    if (verdict) *verdict = why;
+    return admitted;
+}
+
 bool Runtime::capture_admit_shedding(uint64_t need, basalt::core::ConversationFloor floor, basalt::core::Admission* verdict) {
     basalt::core::Admission why;
-    if (capture_admit(need, floor, &why)) return true;
+    if (capture_admit_reclaiming(need, floor, "parking", &why)) return true;
     if (!conversations || why.check == basalt::core::AdmitCheck::NoTelemetry) {
         if (verdict) *verdict = why;
         return false;

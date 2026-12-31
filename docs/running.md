@@ -69,7 +69,8 @@ moves the conversation it displaces to RAM, one at a time, if free RAM stays abo
 (default 2560) and `--ram-reserve-mib`. The conversation's
 next turn resumes from it.
 
-A park the RAM tier has no room for sheds parked conversations first, the ones the eviction policy picks, until its own physical-RAM
+A park short of physical RAM first gives back the pages of the mapped experts view, which Windows does not count as free.
+A park the RAM tier still has no room for sheds parked conversations, the ones the eviction policy picks, until its own physical-RAM
 check passes; it is refused only when even an empty tier leaves too little free. The same shed serves an idle slot's conversation
 leaving VRAM. A conversation written to the disk tier is preferred over shedding a park in RAM.
 
@@ -279,8 +280,8 @@ on, the one kept is logged when a newer one replaces it. Its next turn may read 
 
 Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder when they leave
 RAM, a session, or at exit. All checkpoints in each saved conversation stay on disk until eviction. Files are bound to the model and settings
-they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
-write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
+they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first by default,
+or by reuse value under `--conversation-cache-eviction value`), and a write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 A model that goes to sleep writes its conversations first.
 
 The disk budget and the write queue have separate limits. `--conversation-cache-disk-queue-mib` (default 4096)
@@ -315,6 +316,14 @@ After the given seconds without requests, the engine frees its VRAM (the driver 
 RAM copy of the experts stay (a dense model has no cache to give back first: the driver moves all its GPU state, both cards' on two cards). The next request wakes it in seconds. Linux only. The server stays awake when the GPU state would not fit in
 free RAM with 8 GiB to spare. `--idle-unload` ends the process instead. With several models loaded at once, each sleeps or
 unloads after its own idle time.
+
+If a wake reports `CUresult 100`, the driver could not see a device during restore. Basalt ends
+that engine and starts a fresh process. If the new starts still see zero GPUs, requests to that engine
+fail promptly for 15 seconds. The next request after that interval can trigger another start.
+Compare GPU access inside the container with the host. If only the container has lost access,
+[NVIDIA's troubleshooting guide](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/troubleshooting.html)
+describes why recreating it may be necessary. To avoid checkpoint restore while still releasing
+VRAM, set `--idle-sleep 0` and use `--idle-unload`. The next request pays the cold load time.
 
 For a desktop that must release VRAM even when RAM is full, set both timers.
 For example, `--idle-sleep 300 --idle-unload 600` tries to sleep at five minutes

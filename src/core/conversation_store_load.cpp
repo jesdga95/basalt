@@ -290,6 +290,11 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         if (kv_read) *kv_read = std::make_unique<KvQueuedRead>(job, std::move(sizes));
         out = std::move(img);
         std::lock_guard<std::mutex> lk(mu_);
+        if (Entry* e = find_entry_locked(m)) {
+            ++e->hits;
+            e->used = ++clock_;
+            out.hits = e->hits;
+        }
         ++stats_.restored;
         return true;
     }
@@ -565,7 +570,12 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         }
     }
     std::lock_guard<std::mutex> lk(mu_);
-    if (Entry* e = find_entry_locked(m)) e->mtime = basalt::platform::file_time_now();   // touched above
+    if (Entry* e = find_entry_locked(m)) {
+        ++e->hits;
+        e->used = ++clock_;
+        e->mtime = basalt::platform::file_time_now();   // touched above
+        out.hits = e->hits;
+    }
     ++stats_.restored;
     if (kv_read && *kv_read) ++stats_.kv_in_files;   // its K/V came to no image: a ConversationKvRead hands it over
     stats_.read_bytes += read;
