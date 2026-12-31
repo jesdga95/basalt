@@ -125,6 +125,7 @@ struct NoFinish {
     __device__ void finish(int, int, int, int) const {}
 };
 
+template<int TT>
 xt::Plan plan_of(const TilePlan& p) {
     xt::Plan x;
     x.ptr = p.ptr;
@@ -132,6 +133,7 @@ xt::Plan plan_of(const TilePlan& p) {
     x.n_groups = p.n_groups;
     x.dst = p.dst;
     x.tok = p.tok;
+    x.one_tile = p.max_group > 0 && p.max_group <= TT;
     return x;
 }
 
@@ -179,16 +181,16 @@ bool compact_sm() { return cuda_launch::is_compact_integrated(-1, kCompactSmMax)
 
 template<class C>
 void mx_gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, cudaStream_t s) {
-    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * e.ff / C::ROWS);
+    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT, p.max_group) * (2 * e.ff / C::ROWS);
     launch_tile<xt::gate_up_kernel<xt::kMxfp8, kHidden, C>>(
-        dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
+        dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of<C::TT>(p), layout_of(e), xh, h);
 }
 
 template<int K, class C>
 void mx_down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
-    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (kHidden / C::ROWS);
+    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT, p.max_group) * (kHidden / C::ROWS);
     launch_tile<xt::down_kernel<xt::kMxfp8, K, C, NoFinish>>(
-        dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y, NoFinish{}, false);
+        dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of<C::TT>(p), layout_of(e), h, y, NoFinish{}, false);
 }
 
 // Persistent kernel shared-memory attribute and occupancy cache, per (kernel, device).
@@ -201,21 +203,23 @@ int persistent_grid(int items) {
 }
 
 template<class C>
-int gate_up_items(const Experts& e, const TilePlan& p) { return xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * e.ff / C::ROWS); }
+int gate_up_items(const Experts& e, const TilePlan& p) {
+    return xt::max_tiles(p.pairs, e.n_expert, C::TT, p.max_group) * (2 * e.ff / C::ROWS);
+}
 
 template<class C>
 void gate_up_one(const Experts& e, const TilePlan& p, const void* xh, uint16_t* h, cudaStream_t s) {
     constexpr int K = C::KC * C::KS;   // the shape's own width
     constexpr auto kernel = xt::gate_up_tma<K, C>;
     const int grid = persistent_grid<C, kernel>(gate_up_items<C>(e, p));
-    launch_tile_sized<kernel>(dim3((unsigned) grid), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
+    launch_tile_sized<kernel>(dim3((unsigned) grid), dim3(C::NT), (size_t) C::SMEM, s, plan_of<C::TT>(p), layout_of(e), xh, h);
 }
 
 template<int K, class C>
 void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
     constexpr auto kernel = xt::down_tma<K, C>;
-    const int grid = persistent_grid<C, kernel>(xt::max_tiles(p.pairs, e.n_expert, C::TT) * (e.hidden / C::ROWS));
-    launch_tile_sized<kernel>(dim3((unsigned) grid), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y);
+    const int grid = persistent_grid<C, kernel>(xt::max_tiles(p.pairs, e.n_expert, C::TT, p.max_group) * (e.hidden / C::ROWS));
+    launch_tile_sized<kernel>(dim3((unsigned) grid), dim3(C::NT), (size_t) C::SMEM, s, plan_of<C::TT>(p), layout_of(e), h, y);
 }
 
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
@@ -347,16 +351,16 @@ template<int TY, int K> using LWide = xt::Cfg<TY, K, 32, TY == xt::kNvfp4 ? 128 
 template<int TY, int KH, int KF, class C>
 void layout_gate_up_one(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* xh, uint16_t* h,
                         cudaStream_t s) {
-    const int items = xt::max_tiles(p.pairs, n_expert, C::TT) * (2 * KF / C::ROWS);
+    const int items = xt::max_tiles(p.pairs, n_expert, C::TT, p.max_group) * (2 * KF / C::ROWS);
     launch_tile<xt::gate_up_kernel<TY, KH, C>>(
-        dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), L, xh, h);
+        dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of<C::TT>(p), L, xh, h);
 }
 
 template<int TY, int KH, int KF, class C>
 void layout_down_one(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
-    const int items = xt::max_tiles(p.pairs, n_expert, C::TT) * (KH / C::ROWS);
+    const int items = xt::max_tiles(p.pairs, n_expert, C::TT, p.max_group) * (KH / C::ROWS);
     launch_tile<xt::down_kernel<TY, KF, C, NoFinish>>(
-        dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), L, h, y, NoFinish{}, false);
+        dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of<C::TT>(p), L, h, y, NoFinish{}, false);
 }
 
 template<int TY, int KH, int KF>

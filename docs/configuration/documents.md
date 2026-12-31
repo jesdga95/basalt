@@ -37,9 +37,9 @@ pages 40-55 of a long manual without parsing it.
   order of the page. The name is the field's tooltip when it has one. A ticked box says `checked`, a group of options the one chosen.
   Empty and hidden fields are left out.
 - A Word (`.docx`) file is its paragraphs and tables (cells split by ` | `, the rows of a table in a cell by `; `), with the text of
-  content controls and text boxes in place and tracked changes as accepted. Footnotes, endnotes and comments stand where their marks do
-  (`[footnote 2: ...]`, `[comment by NAME: ...]`). The headers of its pages come first and the footers last, each text once
-  (`[header: ...]`, `[footer: ...]`).
+  content controls and text boxes in place and tracked changes as accepted. A word with a pronunciation above it is read without
+  the pronunciation. Footnotes, endnotes and comments stand where their marks do (`[footnote 2: ...]`, `[comment by NAME: ...]`). The
+  headers of its pages come first and the footers last, each text once (`[header: ...]`, `[footer: ...]`).
 - A PowerPoint (`.pptx`) file is its slides' text and tables in presentation order (`[slide K]`, `slides="N"`), an Excel (`.xlsx`) file
   each sheet's rows (`[sheet NAME]`, `sheets="N"`), a blank cell an empty place between its neighbours, a date as `2026-12-31`, a time
   as `14:30` and a time past 24 hours as `36:15`, whatever format the sheet shows them in.
@@ -54,6 +54,9 @@ Each is a 400 that names the document: a password-protected or unreadable PDF, m
 on a text document, more than 64 MiB, a media type
 other than PDF or text, text that is not UTF-8, a URL or path the image rules refuse. The server keeps no files: a `file_id` or a
 `file` source is refused with the field to send instead. Citations are not produced.
+
+For Office files the server reads up to 1,000 XML parts and 64 MiB of unpacked XML in all. An Excel workbook counts once
+for both the sheet list and the date system. Reading the same sheet or slide more than once counts each time.
 
 ## Example
 
