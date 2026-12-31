@@ -159,7 +159,7 @@ bool Session::init_card(int card, std::string& err) {
         for (Stage& b : stq_stage_)
             if (cudaEventCreateWithFlags(&b.copied, cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&b.done, cudaEventDisableTiming) != cudaSuccess) ok = false;
-    if (ok && m_.has_stq_layers() && cublasLtCreate(&stq_lt_) != CUBLAS_STATUS_SUCCESS) {
+    if (ok && m_.has_stq_layers() && !m_.all_stq_pair1() && cublasLtCreate(&stq_lt_) != CUBLAS_STATUS_SUCCESS) {
         stq_lt_ = nullptr;
         err = "cannot create the cuBLASLt handle";
         return false;
