@@ -73,8 +73,12 @@ public:
         size_t up_at = 0;
         size_t blob_bytes = 0, stride = 0;        ///< staging by copies: blob i of a group at stage + i stride
         size_t gu_stride = 0, down_off = 0, d_stride = 0;
+        /// Zero-copy weight-tail copy: when non-zero, `point_group` copies 16 bytes from `blob + tail_off` into
+        /// `stage + tail_at + 16 * q` so `act` can read per-expert scales without copying the weight matrices.
+        /// Callers that also stage host blobs (`!on_peer`) into `stage` must place `tail_at` past the staged blobs.
+        size_t tail_off = 0, tail_at = 0;
         /// Peer-resident blobs can be read in place via Product::w_ptrs without a device-to-device copy when `stage` is
-        /// empty and `act` does not read weight tails out of `Launch::stage`.
+        /// empty (with optional per-expert scale tails copied via `tail_off`/`tail_at`).
         bool zero_copy = false;
         /// Second card: a group's blobs into its staged buffer; empty: copies of blob_bytes each.
         std::function<void(const std::vector<std::pair<const uint8_t*, bool>>& blobs, uint8_t* stage, void* stream)> stage;
