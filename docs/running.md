@@ -67,7 +67,8 @@ can change rounding and the reply when two tokens are nearly tied.
 With one slot and no conversation cache (`--conversation-cache-mib 0`, the default), a request on another prefix
 moves the conversation it displaces to RAM, one at a time, if free RAM stays above the larger of `--conversation-cache-min-free-mib`
 (default 2560) and `--ram-reserve-mib`. The conversation's
-next turn resumes from it.
+next turn resumes from it. `--conversation-cache-untiered off` disables these parks so
+the displaced conversation is dropped instead of saved to RAM.
 
 A park short of physical RAM first gives back the pages of the mapped experts view, which Windows does not count as free.
 A park the RAM tier still has no room for sheds parked conversations, the ones the eviction policy picks, until its own physical-RAM
@@ -79,6 +80,7 @@ and prepare missing allocations during decode or idle time. The spare storage is
 need and the park's free-RAM floor. Idle without a live image drops the spare storage; the RAM guard can also
 release it without losing a conversation. The engine signals the worker to stop before prompt reads and parks,
 without waiting. Park admission accounts for the worker's in-flight segment.
+`--conversation-cache-untiered off` stops this background prefaulting too, with the untiered parking it serves.
 
 With the RAM conversation cache enabled, continuing the latest turn does not
 park the same conversation again. On displacement the RAM cache can reuse an image that covers the outgoing tokens,

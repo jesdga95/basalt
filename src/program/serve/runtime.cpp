@@ -126,7 +126,8 @@ size_t Runtime::park_prefault_segments(int64_t positions) {
 void Runtime::set_park_prefault_target(int64_t positions, bool exact, int slot) {
     if (o.conversation_cache_prefault_mib > 0) {
         if (!conversations || o.prompt_cache <= 0 || park_prefault_disabled_.load() ||
-            positions < o.conversation_cache_min_tokens || positions <= 0) return;
+            positions < o.conversation_cache_min_tokens || positions <= 0 ||
+            (!conversations->enabled() && !disk.enabled() && !o.conversation_cache_untiered)) return;   // no tier and no untiered park: nothing to prepare
         // One reserve across all slots. Its complete plan is charged before the producer starts;
         // the worker never reads mutable cache or slot accounting.
         if (park_prefault_ || conversations->segment_pool().bytes()) {
@@ -172,7 +173,7 @@ void Runtime::set_park_prefault_target(int64_t positions, bool exact, int slot) 
         wake_park_prefault();
         return;
     }
-    if (bs.size() != 1 || !conversations || conversations->enabled() || disk.enabled() ||
+    if (bs.size() != 1 || !conversations || conversations->enabled() || disk.enabled() || !o.conversation_cache_untiered ||
         o.prompt_cache <= 0 || park_prefault_disabled_.load()) return;
     if (!exact && park_prefault_pos_ >= 0 && positions >= park_prefault_pos_ &&
         positions - park_prefault_pos_ < 256) return;

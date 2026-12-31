@@ -241,9 +241,12 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester, b
     };
     bool stored = stream_first && disk_has(ids, imgs, cks, adapter);
     if (stream_first && !stored) stream();
-    const bool try_ram = keep && !skip_ram && !stored && (!stream_first ||
+    // Untiered RAM parking is the only park an idle slot makes when no tier takes it: --conversation-cache-untiered
+    // off keeps that park out of RAM. The configured RAM tier's own parks are unaffected.
+    const bool allow_ram = conversations->enabled() || o.conversation_cache_untiered;
+    const bool try_ram = allow_ram && keep && !skip_ram && !stored && (!stream_first ||
         basalt::program::serve::idle_slot_asks_ram_after_stream(stream_first, written, refused_before));
-    const size_t warm_credit = park_warm_credit(tokens, active_slot());
+    const size_t warm_credit = try_ram ? park_warm_credit(tokens, active_slot()) : 0;
     const bool merge_solo = b == 0 && slot0_solo() && solo_adapter() == adapter;
     // Only the final attempt explains a refusal. A tier miss short-circuits host admission.
     std::optional<size_t> tier_charge;
