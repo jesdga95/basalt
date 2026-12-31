@@ -397,7 +397,9 @@ Flow SessionRequest::read_to(int64_t to) {
                (rt_.batch_running() ? rt_.session().prefill_window_rows() > 0 : rt_.session().prefill_alone_rows() > 0);
     };
     const bool cap_span = can_yield || admission_yieldable() || blocks_.size() > 64;
-    const bool one_part = part_end - part_from < rt_.session().prefill_between_min_rows();
+    if (!rt_.batch_running()) runtime_.burst_held = 0;
+    const bool one_part = part_end - part_from < rt_.session().prefill_between_min_rows() ||
+                          prompt_burst_whole(rt_.bs, n - 1 - at, runtime_.burst_held, rt_.session().prefill_burst_rows());
     bool on_grid = false, between = false, ran = false;   // the last text chunk's
     Clock::time_point chunk_start{};
     while (at < to) {
@@ -609,6 +611,7 @@ Flow SessionRequest::read_to(int64_t to) {
             }
             if (beside && r.ok()) progress_line("PP", end);
             if (!runtime_.halted()) {
+                runtime_.burst_held += end - at;
                 at = end;
                 if (as_text) pass_blocks(true);
                 resumed_chunk = 0;

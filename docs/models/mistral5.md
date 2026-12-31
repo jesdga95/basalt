@@ -79,7 +79,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   pool computes the others from RAM, as it does for a decode window, split by the measured link and pool times so that
   both end together. The expert copies on the card stay where they are. The engine reads a prompt this way when the times
   it measured (the link, the pool, the card) and the experts its earlier reads chose put it below the time to copy every
-  off-card expert in. A slow link makes that true for most reads, a fast one for short reads only. Until a read was routed
+  off-card expert in. A pass's copies have their own measured time, as they run back to back, and what the last pass borrowed from the
+  card's copies counts among them. A slow link makes that true for most reads, a fast one for short reads only. Until a read was routed
   the engine has only a pass's time to go by, which holds the copies too: reads that are all of one length can stay passes.
   A length the estimate refuses is tried again now and then. The choices, the rows and the pool's results need about 160 MiB of
   RAM, which the start takes once from what the experts leave above the reserve, and `--gpu-plan` counts there. No expert gives up
@@ -173,7 +174,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   `--kv fp8`, this shrinks the KV pool from `5,581` to `1,361 MiB` (`-4.12 GiB`), freeing VRAM for more resident expert homes
   (e.g., `133` -> `185` experts/layer on a 32 GiB card). Tradeoff: reads over PCIe add latency during long-context prefill
   and decode (~`10%` prefill and ~`14–31%` decode slower depending on placement and context length), so use it when you need
-  more VRAM for experts or longer contexts rather than peak single-slot speed.
+  more VRAM for experts or longer contexts rather than peak single-slot speed. With multiple slots on non-TP2 VMM starts, the
+  shared KV pool cap grows lazily across slots up to `slots × max_context` (startup still reserves one context), so pinned
+  host RAM grows with live conversations within the host RAM budget.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.

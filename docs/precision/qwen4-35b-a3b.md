@@ -29,6 +29,13 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 - **Prompt attention:** eight adjacent queries walk the union of their selected blocks once (FP16 MMAs, FP32
   accumulation) when that union holds at most 2,048 blocks; any other tile takes split-D per query, which sums in
   another order. A query's bits depend on its tile alone; `qsa_prompt_union_parity` bounds both kernels against FP64.
+- **Verify attention:** for INT8 and NVFP4 KV, both the fused kernel and the separate merge combine spans in
+  order. Each step rescales the running FP32 sum and the next span to their common maximum. With three or more
+  spans this can round differently from scaling every span to one global maximum. The parity test compares
+  batched rows with individual rows bit for bit, including sparse windows of 256 rows.
+  With the Unbound NVFP4 pack, NVFP4 KV and drafting off, the full paired suite (417 conversations, 205,459
+  assistant positions) measured a mean KLD change of −0.000344 ± 0.000342 and a top-1 agreement change of
+  +0.0248 ± 0.0289 percentage points against the previous merge order.
 - **Batching:** every slot's tokens are bitwise its tokens alone (`tools/batch_identity.py` at 2, 8, 16 and 64 slots).
 
 ## Where each stage rounds

@@ -145,10 +145,14 @@ void rows(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float*
                             _mm_shuffle_epi8(values, _mm_and_si128(q1, m4b)),
                             _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(q0, 4), m4b)),
                             _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(q1, 4), m4b))};
-                        for (int v = 0; v < 8; ++v) {
+                        // Constant indices let the compiler keep all eight group sums in registers.
+                        static_assert(NT == 1);
+                        const auto add = [&](int v) {
                             const __m256 wv = cvt8(wq[v >> 1], v & 1);
-                            for (int t = 0; t < NT; ++t) g[t][v] = _mm256_fmadd_ps(wv, a[t], g[t][v]);
-                        }
+                            g[0][v] = _mm256_fmadd_ps(wv, a[0], g[0][v]);
+                        };
+                        add(0); add(1); add(2); add(3);
+                        add(4); add(5); add(6); add(7);
                     } else {
                         const __m128i q = _mm_loadu_si128((const __m128i*) (cp + b0));
                         __m128i nib = hi_half ? _mm_srli_epi16(q, 4) : q;

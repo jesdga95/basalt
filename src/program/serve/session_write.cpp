@@ -474,7 +474,7 @@ bool SessionRuntime::park_untiered(bool handoff) {
     }
     image.recycle_segments = full_segments != 0;
     const size_t bytes = image.bytes();
-    conversations->put_slot(std::move(image), bs.size());
+    conversations->put_slot(std::move(image), park_slots());
     basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
                       live.size(), (double) bytes / 1048576.0, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     if (reused) basalt::log::info("basalt serve", "park KV: reused %zu MiB", reused >> 20);

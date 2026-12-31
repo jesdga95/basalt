@@ -14,4 +14,9 @@ inline std::string cuda_error_text(cudaError_t e) {
     return text ? text : "CUDA error " + std::to_string((int) e);
 }
 
+/// Formats `<scope>: <what>: <cuda_error_text(e)>` so prompt and session CUDA failures keep the driver's error.
+inline std::string cuda_error_message(const char* scope, const char* what, cudaError_t e) {
+    return std::string(scope) + ": " + what + ": " + cuda_error_text(e);
+}
+
 }  // namespace basalt::core
