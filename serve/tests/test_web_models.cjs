@@ -550,6 +550,42 @@ async function main() {
     console.log("models view: downloads started elsewhere are polled and the catalog refreshes when they end");
   }
 
+  // a fast download can finish before any poll sees it running; the catalog still refreshes
+  {
+    const { state, view } = boot();
+    view.start(); await tick(); await tick();
+    const catalogPolls = () => state.urls.filter(u => u === "api/model-catalog").length;
+    const before = catalogPolls();
+    state.downloadsAnswer = { status: 200, body: { downloads: {
+      "Beta-27B": { state: "done", file: "Beta.basalt", done: 100 * 1024 ** 2, total: 100 * 1024 ** 2, speed: 0, error: null } } } };
+    await state.timer.fn(); await tick(); await tick();
+    assert.ok(catalogPolls() > before, "a download already done on the next poll refreshes the catalog");
+    view.stop();
+  }
+  // and when this page's own POST overtakes the first downloads poll before it sees resolving
+  {
+    const { ctx, state, view } = boot();
+    view.start(); await tick(); await tick();
+    const catalogPolls = () => state.urls.filter(u => u === "api/model-catalog").length;
+    const before = catalogPolls();
+    const realFetch = ctx.fetch;
+    let release, held = true;
+    const gate = new Promise(r => { release = r; });
+    ctx.fetch = async (url, opts) => {
+      if (String(url).endsWith("/downloads") && held) { held = false; await gate; }
+      return realFetch(url, opts);
+    };
+    state.downloadsAnswer = { status: 200, body: { downloads: {
+      "Beta-27B": { state: "done", file: "Beta.basalt", done: 100 * 1024 ** 2, total: 100 * 1024 ** 2, speed: 0, error: null } } } };
+    const downloading = view.download("Beta-27B");
+    await tick(); await tick();
+    release();
+    await downloading; await tick(); await tick();
+    assert.ok(catalogPolls() > before, "a pending download that reaches done refreshes the catalog");
+    view.stop();
+    console.log("models view: a fast download reaching done still refreshes the catalog");
+  }
+
     console.log("Web models view: passed");
 }
 

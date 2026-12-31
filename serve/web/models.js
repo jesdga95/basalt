@@ -329,12 +329,18 @@ async function pollDownloads() {
     if (seq !== pollSeq || !active) return;
     if (!r.ok) throw new Error((body.error && body.error.message) || `HTTP ${r.status}`);
     BTLock.hide();
+    const previous = downloads;
     downloads = body.downloads || {};
-    for (const id of Array.from(pending)) if (downloads[id] && !starting.has(id)) pending.delete(id);
+    let settled = Object.keys(downloads).some(id =>
+      downloads[id].state === "done" && (!previous[id] || previous[id].state !== "done"));
+    for (const id of Array.from(pending)) if (downloads[id] && !starting.has(id)) {
+      pending.delete(id);
+      if (downloads[id].state === "done") settled = true;   // the POST can overtake the first poll, which then never sees it running
+    }
     draw();
     const running = pending.size > 0 || Object.values(downloads).some(d => d.state === "downloading" || d.state === "resolving");
     if (running) { downloadsRunning = true; progressTimer = setTimeout(pollDownloads, DOWNLOAD_POLL_MS); return; }
-    if (downloadsRunning) { downloadsRunning = false; refresh(); }   // the transfer left the running state: the pack list changed
+    if (downloadsRunning || settled) { downloadsRunning = false; refresh(); }   // the transfer left the running state: the pack list changed
     progressTimer = setTimeout(pollDownloads, DOWNLOAD_SLOW_MS);
   } catch (e) {
     if (active && seq === pollSeq) progressTimer = setTimeout(pollDownloads, DOWNLOAD_POLL_MS * 3);
