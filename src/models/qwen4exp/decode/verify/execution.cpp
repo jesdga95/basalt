@@ -247,6 +247,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 // The window's staging and launch, and the flags that need no host service.
 bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after) {
     using namespace basalt::kernels;
+    fl_.on_taps = nullptr;
     { std::string pe; (void) ple_async_join(pe); }
     // diag() treats the "verify window" prefix as current ring state. Until
     // stage_inputs has run, the ring can still describe the preceding window.
@@ -403,9 +404,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (tp_sync_ == nullptr) (void) cudaStreamQuery(cs_);
     std::function<void()> on_taps = std::exchange(taps_hook_, nullptr);
     if (df_taps_event() == nullptr) on_taps = nullptr;   // (set before refresh_ar chose the graph: this one may record no event)
-    // the taps come after the layers: where the graph only waits for the n-gram rows, those go first
+    // the taps come after the layers: a zero-doorbell window fires the hook right after launch (and its PLE hand-off
+    // on a single rank); a doorbell window defers it until run_end once every ring is served, so driver calls on the
+    // drafter's stream cannot block behind an active doorbell wait
     const bool rows_first = ar_on() && tp_sync_ == nullptr;
-    if (on_taps && !rows_first) on_taps();
+    if (on_taps && ar_on() && !rows_first) on_taps();
     if (auto f = take_post_launch()) f();
     gm.mark(15);
     fl_.T = T;
@@ -432,6 +435,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
             if (on_taps) on_taps();
         }
     } else {
+    fl_.on_taps = std::move(on_taps);
     // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
     const bool ple_early = (ple_side_[ar_off_ ? 1 : 0][T] || lb_ == 1) && do_ple;
     if (ple_early) {
@@ -612,6 +616,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
             sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_,
                                 probe ? m_q_ : nullptr, probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
     }
+    if (std::function<void()> on_taps = std::exchange(fl_.on_taps, nullptr); on_taps && head_err.empty()) on_taps();
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
     // a window the GPU never finishes (a spin kernel that never sees its flag) holds the host here; the stall watchdog
     // then releases every verifier's GPU waits (release_live_verifiers) before it ends the engine, so no spin kernel

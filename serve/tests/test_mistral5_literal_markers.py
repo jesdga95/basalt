@@ -134,7 +134,7 @@ class QuotedMarkersServed(Base):
 
     def test_a_whole_reply_has_one_call(self):
         self.serve(SERVED)
-        choice = self.post({"messages": ASK, "tools": TOOLS})["choices"][0]
+        choice = self.post({"messages": ASK, "tools": TOOLS, "max_tokens": 400})["choices"][0]
         self.assertEqual(choice["finish_reason"], "tool_calls")
         (call,) = choice["message"]["tool_calls"]
         self.assertEqual((call["function"]["name"], json.loads(call["function"]["arguments"])),
@@ -143,7 +143,7 @@ class QuotedMarkersServed(Base):
 
     def test_a_streamed_reply_has_one_call(self):
         self.serve(SERVED)
-        reasoning, content, calls, finish = self.streamed({"messages": ASK, "tools": TOOLS})
+        reasoning, content, calls, finish = self.streamed({"messages": ASK, "tools": TOOLS, "max_tokens": 400})
         self.assertEqual((reasoning, content, finish), ("Think.", "", "tool_calls"))
         self.assertEqual([(name, json.loads(arguments)) for name, arguments in calls], [("get_weather", {"city": QUOTING})])
 
@@ -151,7 +151,7 @@ class QuotedMarkersServed(Base):
 class RetryRejectedCall(Base):
     bad = CALL + 'get_weather[ARGS]{"wait":"300}' + CALL + 'get_weather[ARGS]{"}'
     good = CALL + 'get_weather[ARGS]{"city":"Rome"}'
-    body = {"messages": ASK, "tools": TOOLS, "max_tokens": 1024}
+    body = {"messages": ASK, "tools": TOOLS, "max_tokens": 1024, "reasoning_budget": -1}
 
     def test_only_the_fresh_call_reaches_the_client(self):
         for stream in (False, True):
@@ -273,8 +273,8 @@ class RetryRejectedCall(Base):
 
     def test_retry_keeps_the_requests_thinking_budget(self):
         self.serve(self.bad, "[THINK]" + "x" * 100 + "[/THINK]Too late.", self.good)
-        thought, text, calls, finish = self.streamed({**self.body, "reasoning_budget_tokens": 16})
-        self.assertLessEqual(len(thought), 16)
+        thought, text, calls, finish = self.streamed({**self.body, "reasoning_budget_tokens": 48})
+        self.assertLessEqual(len(thought), 48)
         self.assertEqual((text, calls, finish), ("", [("get_weather", '{"city":"Rome"}')], "tool_calls"))
 
     def test_no_retry_after_the_server_closed_the_thinking(self):

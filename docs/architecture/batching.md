@@ -132,7 +132,8 @@ conversation, which the next round parks. Cached KV also gives way to experts: b
 `kv_room_wanted` says experts that gave their room to caches (expert copies, an expert tier's slots) want it, or the grow
 would send some back, idle conversations park the same way and `kv_room_take` puts the experts back on the card; a request's
 start also gives the pool the cells past its prompt and first window. For the experts a conversation leaves only after
-`kParkAfterBusy` seconds of work beside it, or earlier ahead of a cold prompt when keeping it would degrade that prompt
+`kParkAfterBusy` seconds of work beside it (measured against decode busy time during decode windows so a long prefill
+does not stall the following decode), or earlier ahead of a cold prompt when keeping it would degrade that prompt
 (`prompt_preempt_wanted`: narrower chunk, cache floor breach, >50% live-cache collapse, or decode-window fallback); one no
 tier keeps stays after its first refusal (dropped after `kDropRefusedAfterBusy` s of busy pressure while experts stay short),
 and a copy's live source (`park_keep`, including solo slot 0) stays until the copy finishes. Nothing parks between backs: an

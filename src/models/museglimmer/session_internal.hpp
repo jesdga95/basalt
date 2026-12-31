@@ -10,6 +10,7 @@
 #pragma once
 
 #include "basalt/adapter/apply.hpp"
+#include "basalt/core/cell_copy.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_map.hpp"
@@ -138,7 +139,7 @@ public:
     /// fp32 rows of n_embd at `x`, projected into the scratch's tap sum (drafter.cpp). A no-op without a drafter.
     void drafter_tap(int j, const float* x, int rows);
     void drafter_tap_into(int j, const float* x, int rows, void* act, float* dacc, float* tmp, const wg::Workspace& ws,
-                          cudaStream_t st);
+                          cudaStream_t st, const StqDecodeScratch* stq = nullptr);
 
     int batch_rows() const override { return sh_->R; }
     static constexpr int kOneRowSlots = 16;
@@ -251,7 +252,7 @@ public:
 
     // ---- conversations: the global layers' cells by position (save_cells / restore_cells), the window rings by checkpoint
     // (running_state). A checkpoint at `pos` holds a ring's cells of the window's positions before `pos`, the only ones a
-    // row at `pos` or later reads; the ring holds them while the session has not run more than kChunk rows past `pos`.
+    // row at `pos` or later reads; the ring holds them while the session has not run more than a chunk past `pos`.
     // session_state.cpp
     size_t running_bytes() const override;
     bool disk_identity_extra(std::string& out) const override;
@@ -265,6 +266,9 @@ public:
     }
     size_t cell_bytes() const { return (size_t) kv_cell_bytes(layer_kv(m_.kv_type(), false), g_.n_kv, g_.hd); }
     size_t cells_bytes(int64_t positions) const override;
+    bool copies_cells() const override { return true; }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
     bool reuses_restored_cells() const override {
         return alone() && !m_.cut().split() && m_.kv_type() == KvType::I8 &&
                m_.kv_host_vmm() && !m_.flags().kv_host_vmm_auto;
@@ -279,17 +283,17 @@ public:
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
-    int prefill_window_rows() const override { return m_.cut().split() ? 0 : prompt_grid(m_.flags().prompt_cache_every); }
+    int prefill_window_rows() const override { return m_.cut().split() ? 0 : prompt_grid(m_.flags().prompt_cache_every, g_.chunk); }
     int64_t prompt_checkpoint_rows() const override { return m_.cut().split() ? 0 : m_.flags().prompt_cache_every; }
     int prefill_beside_rows() const override { return 1; }
     bool prefill_pictures_as_text() const override { return !m_.cut().split(); }   // a split reads a picture as one block
     // an STQ chunk's layers compute long for their tokens while the windows wait on memory: small steps overlap the two
-    int64_t beside_step_tokens() const override { return m_.pack().has_stq ? 256 : model::kStepTokens; }
+    int64_t beside_step_tokens() const override { return m_.pack().stq_trunk() ? 256 : model::kStepTokens; }
     uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
     bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
     void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
-    // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)
-    int64_t checkpoint_lag_rows() const override { return kChunk; }
+    // the rings hold a checkpoint's cells while the session runs no more than a chunk past it (running_state)
+    int64_t checkpoint_lag_rows() const override { return g_.chunk; }
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
 
@@ -376,7 +380,7 @@ private:
     // batch_draft.cpp: a batch window's rows (their tap sums in the main scratch) into each segment's session's rings
     void batch_commit(const model::BatchView& v, float* dacc = nullptr, void* dact = nullptr, float* dk = nullptr,
                       float* dv = nullptr, int32_t* cpos = nullptr, const int32_t* io = nullptr,
-                      const wg::Workspace* ws = nullptr);
+                      const wg::Workspace* ws = nullptr, const StqDecodeScratch* stq = nullptr);
 
     MuseGlimmerModel& m_;
     const Geometry& g_;
@@ -409,10 +413,12 @@ private:
     int64_t restored_tokens_ = 0;
     void keep_before(int64_t pos) { restored_tokens_ = std::clamp(pos, int64_t{0}, restored_tokens_); }
     int64_t reusable_prefix(int64_t positions, const core::ConversationKvReuse& reuse) const;
+    bool cells_plan(const Session& from, int64_t positions, core::CellCopyPlan& plan) const;
     model::Result save_global(std::vector<core::ConversationKv>& kv, int64_t positions,
                               core::ConversationKvReuse* reuse, size_t* reused_bytes);
 
     std::vector<int32_t> hist_;
+    int64_t cells_valid_ = 0;                // completed contiguous cells; history alone does not establish them
     bool stale_ = false;
     core::HeadDraws draws_;                  // the request's bias and the requests on the last window's head rows
     int32_t* d_hist_ = nullptr;

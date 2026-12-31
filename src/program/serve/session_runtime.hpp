@@ -91,7 +91,9 @@ public:
     int64_t preempted_total_ = 0, sched_preemptions_ = 0;   // preemptions since the start; as the last INFO line said
     std::string sched_which_;                                // the preempted slots the last INFO line named
     Clock::time_point swapped_room_since_{};                 // every active slot swapped with no room: grace before `room`
-    bool slot_ready(int b) override { return (size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]; }
+    bool slot_ready(int b) override {
+        return !bs[(size_t) b].swapped && ((size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]);
+    }
     basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override;
     void sleep_command(bool down, std::string& e, std::string& reply) override;
@@ -227,12 +229,13 @@ public:
         }
     }
     uint64_t idle_kv_bytes(int slot) const;
-    bool pool_park(int b, bool yield, bool* failed = nullptr, int requester = -1);
+    bool pool_park(int b, bool yield, bool* failed = nullptr, int requester = -1, bool skip_ram = false);
     bool pool_trim_partials(int b);
     bool release_partials(int b);
     basalt::model::Result pool_admit(int b, int64_t positions, int64_t prompt_tokens = 0);
-    basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false, int64_t prompt_tokens = 0);
-    bool pool_yield(int b, int64_t positions, bool solo, bool& failed, int64_t prompt_tokens = 0);
+    basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false, int64_t prompt_tokens = 0,
+                                    bool decode_window = false);
+    bool pool_yield(int b, int64_t positions, bool solo, bool& failed, int64_t prompt_tokens = 0, bool decode_window = false);
     bool expire_idle_conversations() override;
     bool pool_yield_read(int b, int64_t tokens);
     int pool_waiting() const;
@@ -455,6 +458,8 @@ private:
     Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
     void slot_init(BSlot& sl) override;
     bool disk_kv_in_files(bool whole) const override { return !whole && rt_.session().streams_cells(); }
+    Flow load_disk(const basalt::core::ConversationStore::Match& m, uint64_t bytes, bool in_files,
+                   basalt::core::SavedConversation& out, std::string& error, bool& ok) override;
     Flow restore_image() override;
     void retain_image() override;
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }

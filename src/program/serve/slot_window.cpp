@@ -651,6 +651,7 @@ void Runtime::end_slot(int b, const char* fin) {
         if (!sl.cached) drop_slot(b);
     }
     sl.idle_busy = busy_now();
+    sl.idle_decode_busy = decode_busy_s;
     sl.idle_wall = Clock::now();
     if (sl.guard != nullptr) log_grammar_counts(*sl.guard, sl.grammar_resamples);
     sl.guard.reset();
