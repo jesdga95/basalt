@@ -173,6 +173,61 @@ class SidecarTest(unittest.TestCase):
         self.assertEqual(n_ext, 1)
         self.assertEqual(cov, 8 * 4096)
 
+    def test_default_extent_boundary_phases_are_disjoint(self) -> None:
+        # With the 64 MiB default extent size, 64 MiB and 96 MiB have total_blocks == 1 and must
+        # fall through to the sub-extent phase split so --phase 0/2 and 1/2 stay disjoint (as at
+        # the 60 MiB and 128 MiB controls).
+        mib = 1 << 20
+        for size_mib in (60, 64, 96, 128):
+            with self.subTest(size_mib=size_mib):
+                half = (size_mib // 2) * mib
+                p0 = S.plan_extents(size_mib * mib, 0.5, phase_index=0, num_phases=2)
+                p1 = S.plan_extents(size_mib * mib, 0.5, phase_index=1, num_phases=2)
+                self.assertEqual(sum(length for _, length in p0), half)
+                self.assertEqual(sum(length for _, length in p1), half)
+                m0 = {b for off, length in p0 for b in range(off // mib, (off + length) // mib)}
+                m1 = {b for off, length in p1 for b in range(off // mib, (off + length) // mib)}
+                self.assertEqual(m0 & m1, set())
+                self.assertEqual(m0 | m1, set(range(size_mib)))
+
+                with tempfile.TemporaryDirectory() as td:
+                    tdir = Path(td)
+                    pack = tdir / f"m{size_mib}.basalt"
+                    experts = b"".join(bytes([(i + 1) & 0xFF]) * mib for i in range(size_mib))
+                    w = M.ModelWriter(str(pack))
+                    w.add_bytes("meta", b'{"arch":"test"}')
+                    w.add_bytes("experts", experts)
+                    w.close()
+
+                    sp0 = tdir / "p0.basaltxs"
+                    sp1 = tdir / "p1.basaltxs"
+                    self.assertEqual(S.main(["spill", str(pack), "--out", str(sp0), "--phase", "0/2"]), 0)
+                    self.assertEqual(S.main(["spill", str(pack), "--out", str(sp1), "--phase", "1/2"]), 0)
+                    _, cov0 = S.verify_spill(str(pack), str(sp0))
+                    _, cov1 = S.verify_spill(str(pack), str(sp1))
+                    self.assertEqual(cov0, half)
+                    self.assertEqual(cov1, half)
+
+                    def _payload_marks(path: Path) -> set[int]:
+                        with open(path, "rb") as f:
+                            _, _, n_ext, _, data_off, _ = S.XS_HEADER.unpack(f.read(S.XS_HEADER.size))
+                            self.assertGreater(n_ext, 0)
+                            f.seek(data_off)
+                            marks: set[int] = set()
+                            for _ in range(size_mib // 2):
+                                chunk = f.read(mib)
+                                self.assertEqual(len(chunk), mib)
+                                self.assertEqual(chunk, bytes([chunk[0]]) * mib)
+                                marks.add(chunk[0])
+                            return marks
+
+                    marks0 = _payload_marks(sp0)
+                    marks1 = _payload_marks(sp1)
+                    self.assertEqual(len(marks0), size_mib // 2)
+                    self.assertEqual(len(marks1), size_mib // 2)
+                    self.assertEqual(marks0 & marks1, set())
+                    self.assertEqual(marks0 | marks1, set(range(1, size_mib + 1)))
+
 
 if __name__ == "__main__":
     unittest.main()

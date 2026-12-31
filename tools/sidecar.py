@@ -124,7 +124,7 @@ def plan_extents(
 
     ext_sz = max(ALIGN, _align_down(extent_bytes))
     total_blocks = aligned_total // ext_sz
-    if total_blocks == 0:
+    if total_blocks <= 1:
         target = _align_down(int(aligned_total * ratio))
         if target < ALIGN:
             return []
