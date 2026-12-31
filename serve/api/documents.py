@@ -736,7 +736,7 @@ def _word(part) -> str:
     settings, sections = beside(kinds.get("settings")), [*root.iter(f"{_W}sectPr")]
     for kind in ("comment", "footnote", "endnote"):                    # comments first: one may stand in a note
         notes |= beside(kinds.get(f"{kind}s"), lambda tree, kind=kind: {
-            (kind, n.get(f"{_W}id")): (n.get(f"{_W}author"), re.sub(r"\s+", " ", _docx(n, notes))) for n in tree})
+            (kind, n.get(f"{_W}id")): (n.get(f"{_W}author"), _docx(n, notes).replace("\n", " ")) for n in tree})
     # The headers of first and of even pages stay in the file when its pages no longer show them.
     unseen = {"first": not says("titlePg", "0", "false", "off"), "even": not says("evenAndOddHeaders", "0", "false", "off")}
     said = {"header": {}, "footer": {}}                                # each text once: the sections of a file repeat them
