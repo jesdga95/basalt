@@ -527,6 +527,7 @@ _S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _PR = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 _MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+_M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 
 
 def _archive(data: bytes) -> zipfile.ZipFile:
@@ -641,9 +642,22 @@ def _pptx(root) -> str:
     def has_text(form) -> bool:
         return any((t.text or "").strip() for t in form.iter(f"{_A}t"))
 
+    def within(one, other) -> bool:
+        """Whether `other` has every word of `one`, in order. Forms with alternatives of their own are not compared."""
+        if any(form.find(f".//{_MC}AlternateContent") is not None for form in (one, other)):
+            return False
+        some, more = (" ".join(t.text or "" for t in form.iter(f"{_A}t")).split() for form in (one, other))
+        rest = iter(more)
+        return all(word in rest for word in some)
+
     for forms in list(root.iter(f"{_MC}AlternateContent")):
-        first = next(filter(has_text, forms), None)
-        forms[:] = [] if first is None else [first]
+        readable = list(filter(has_text, forms))
+        forms[:] = readable[:1]
+        if len(readable) > 1 and readable[0].find(f".//{_M}t") is not None:
+            # An equation is not read. The copy for old readers may spell it out, or have a picture there, as PowerPoint's own.
+            first, copy = readable[0], readable[-1]
+            if not within(copy, first):
+                forms[:] = [copy] if within(first, copy) else [first, copy]
 
     def words(p) -> str:
         return "".join("\n" if n.tag == f"{_A}br" else n.text or "" for n in p.iter() if n.tag in (f"{_A}t", f"{_A}br"))

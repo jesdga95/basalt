@@ -617,7 +617,11 @@ class OfficeFiles(unittest.TestCase):
 
         def shape(*paragraphs: str) -> str:
             return f"<p:sp><p:txBody><a:bodyPr/>{''.join(paragraphs)}</p:txBody></p:sp>"
+
+        def either(choice: str, copy: str) -> str:
+            return f"<mc:AlternateContent><mc:Choice>{choice}</mc:Choice><mc:Fallback>{copy}</mc:Fallback></mc:AlternateContent>"
         small = table(tc(p("k")) + tc(p("v")), tc(p("workers")) + tc(p("6")))
+        equation = '<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:r><m:t>x=42</m:t></m:r></m:oMath>'
         for name, body, want in (
                 ("between text, with a blank cell", shape(p("Sales")) + table(tc(p("Region")) + tc(p("Q1")) + tc(p("Q2")), tc(p("South")) + tc() + tc(p("5", "2")))
                  + shape(p("Source: ", "ERP")), "Sales\nRegion | Q1 | Q2\nSouth |  | 52\nSource: ERP"),
@@ -635,7 +639,11 @@ class OfficeFiles(unittest.TestCase):
                 ("again for old readers", f"<mc:AlternateContent><mc:Choice>{small}</mc:Choice><mc:Fallback>{small}</mc:Fallback></mc:AlternateContent>",
                  "k | v\nworkers | 6"),
                 ("text in the copy for old readers alone", shape(p("Sum")) + "<mc:AlternateContent><mc:Choice>" + shape('<a:p><m:t xmlns:m="m">x=42</m:t></a:p>')
-                 + f"</mc:Choice><mc:Fallback>{shape(p('x=42'))}</mc:Fallback></mc:AlternateContent>", "Sum\nx=42")):
+                 + f"</mc:Choice><mc:Fallback>{shape(p('x=42'))}</mc:Fallback></mc:AlternateContent>", "Sum\nx=42"),
+                ("an equation the copy spells out", either(shape(p("Target: ", equation)), shape(p("Target: ", "x=42"))), "Target: x=42"),
+                ("in a cell", either(table(tc(p("k")) + tc(p("just ", equation))), table(tc(p("k")) + tc(p("just ", "x=42")))), "k | just x=42"),
+                ("PowerPoint's copy has a picture there", either(table(tc(p("k")) + tc(p("just ", equation))), table(tc(p("k")) + tc())), "k | just"),
+                ("the copy has the value alone", either(shape(p("Target: ", equation)), shape(p("x=42"))), "Target: \nx=42")):
             with self.subTest(name):
                 data = office({"ppt/presentation.xml": f'<p:presentation xmlns:p="x" {R}><p:sldIdLst><p:sldId r:id="rId1"/></p:sldIdLst></p:presentation>',
                                "ppt/_rels/presentation.xml.rels": f'<Relationships {PR}><Relationship Id="rId1" Target="slides/slide1.xml"/></Relationships>',
