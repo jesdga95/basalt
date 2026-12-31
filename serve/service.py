@@ -59,6 +59,16 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
         self.monitor = primary.monitor
         self.request_ctx = primary.request_ctx
 
+    def _stream_tool_args_enabled(self, sampling) -> bool:
+        value = (sampling or {}).get("stream_tool_args")
+        if value is not None and not isinstance(value, bool):
+            with self.status_lock:
+                if not getattr(self, "_stream_tool_args_warning_emitted", False):
+                    print(f"[server] warning: stream_tool_args must be a boolean, got {value!r}; "
+                          "using buffered tool arguments", flush=True)
+                    self._stream_tool_args_warning_emitted = True
+        return value is True
+
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None, session=None,
             live=None, stream_tools: bool = True, pin_session: bool = False, on_taken=None) -> Iterator[tuple[str, object]]:
         """Yield ("event", Event) as text arrives, ("ping", None) as heartbeat, then ("done", {...}).
@@ -85,7 +95,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
         budget_req = sampling
         budget_ready = False
         sampling = self.with_defaults(sampling)
-        stream_tool_args = (sampling or {}).get("stream_tool_args") is True
+        stream_tool_args = self._stream_tool_args_enabled(sampling)
         # A request that runs its thinking at its own temperature needs the tag that ends it: the engine reads the
         # reply's picks, so the serve sends the token id, or the ordinary tokens that spell it. Apply the model and
         # launch defaults first so they get the same IDs as an explicit request.
