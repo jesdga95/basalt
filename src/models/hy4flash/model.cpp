@@ -6,6 +6,8 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "models/hy4flash/model.hpp"
 
+#include "basalt/prefill/moe_stq.hpp"
+
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/ggml/ggml.h"
@@ -88,6 +90,44 @@ bool Hy4Model::all_stq_layers() const {
         if (!e.present) continue;
         any = true;
         if (!layer_is_exl3(e)) return false;
+    }
+    return any;
+}
+
+bool Hy4Model::has_stq_pair1() const {
+    if (!has_stq_layers()) return false;
+    const Geometry& g = pack_.geo;
+    if ((g.n_latent % 128) != 0 || (g.n_ff_exp % 128) != 0) return false;
+    for (const ExpertLayer& e : pack_.experts) {
+        if (!e.present || !layer_is_exl3(e)) continue;
+        if (e.has_per_expert()) {
+            for (int i = 0; i < g.n_expert; ++i)
+                if (kernels::cpu::stq_pair_supported(e.gu_type_of(i)) &&
+                    kernels::cpu::stq_pair_supported(e.d_type_of(i)))
+                    return true;
+        } else if (kernels::cpu::stq_pair_supported(e.gu_type) && kernels::cpu::stq_pair_supported(e.d_type)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Hy4Model::all_stq_pair1() const {
+    if (!has_stq_layers()) return false;
+    const Geometry& g = pack_.geo;
+    if ((g.n_latent % 128) != 0 || (g.n_ff_exp % 128) != 0) return false;
+    bool any = false;
+    for (const ExpertLayer& e : pack_.experts) {
+        if (!e.present || !layer_is_exl3(e)) continue;
+        any = true;
+        if (e.has_per_expert()) {
+            for (int i = 0; i < g.n_expert; ++i)
+                if (!kernels::cpu::stq_pair_supported(e.gu_type_of(i)) ||
+                    !kernels::cpu::stq_pair_supported(e.d_type_of(i)))
+                    return false;
+        } else if (!kernels::cpu::stq_pair_supported(e.gu_type) || !kernels::cpu::stq_pair_supported(e.d_type)) {
+            return false;
+        }
     }
     return any;
 }
@@ -306,8 +346,10 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
         if (dfly_weight_bytes(pack_, dfly_b, derr)) head_side += dfly_b;   // a broken meta: dfly_plan refuses it with its words
     }
     s.fixed = {kSplitPromptFloor, kSplitPromptFloor + head_side};
-    if (has_stq_layers()) {   // the STQ prompt path's per-card scratch: the FP16 dequant ring, the gate/up intermediate,
-        const uint64_t stq_room = ctxp::stq_split_room_bytes(g.n_latent, g.n_ff_exp);   // the fused path and the staging (session's build_scratch)
+    if (has_stq_layers()) {
+        const uint64_t stq_room = all_stq_pair1()
+            ? (uint64_t) basalt::prefill::stq::scratch_bytes(1024, 32, g.n_latent, g.n_ff_exp) + (32ull << 20)
+            : ctxp::stq_split_room_bytes(g.n_latent, g.n_ff_exp);
         for (uint64_t& f : s.fixed) f += stq_room;
     }
     split_room_.clear();

@@ -635,6 +635,9 @@ private:
     // intermediate, and the stream and events that overlap them
     uint16_t *stq_dq_gu_[kStqDqSlots] = {}, *stq_dq_dn_[kStqDqSlots] = {};
     void *stq_gu_ = nullptr, *stq_fused_scr_ = nullptr;
+    void* stq_pair1_scr_ = nullptr;
+    int64_t stq_pair1_cap_rows_ = 0;
+    int stq_pair1_max_group_ = 0;
     StqFusedPlan *stq_fused_plan_ = nullptr, *h_stq_fused_plan_ = nullptr;
     cudaStream_t stq_dq_stream_ = nullptr;
     cudaEvent_t stq_dq_done_[kStqDqSlots] = {}, stq_dq_free_[kStqDqSlots] = {};

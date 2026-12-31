@@ -170,6 +170,10 @@ public:
     /// (the ring, the PeerShare) steps aside only when all of a card's layers are STQ -- a mixed pack still stages
     /// its plain layers through them.
     bool all_stq_layers() const;
+    /// True when at least one STQ expert uses PAIR1 on a 128-aligned (n_latent, n_ff_exp) geometry.
+    bool has_stq_pair1() const;
+    /// True when every STQ/EXL3 expert across the pack uses PAIR1 on a 128-aligned geometry (no FP16 dequant needed).
+    bool all_stq_pair1() const;
 
 private:
     // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
