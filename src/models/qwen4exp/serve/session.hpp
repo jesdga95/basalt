@@ -13,7 +13,6 @@ class Session final : public basalt::model::BatchSession {
 public:
     static constexpr int kBetweenRows = 8192;   ///< a read's chunk while other slots decode (prefill_window_rows)
     static constexpr int kBetweenRowsPeer = 4096;   ///< with a peer card (= Engine::kBesideChunkFloor)
-    static constexpr int kAloneRows = 65536;    ///< a read's part while none does (prefill_alone_rows)
     static constexpr int kAloneMinRows = 16384; ///< the fewest rows of such a part (prefill_alone_min_rows)
     static constexpr int kBesideMinRows = 2048;   ///< beside the windows, the fewest rows of a longer read's chunk
     static constexpr int kBesideOnePartRows = 1024;   ///< beside the windows, a read shorter than this goes whole
@@ -31,7 +30,7 @@ public:
     // alone, a read goes in parts of whole chunks, so that it can give way to a shorter request (BYIELD) between two
     int prefill_alone_rows() const override;
     // a short part's chunks run the experts below the streamed chunk's size, on another path with other bits
-    int prefill_alone_min_rows() const override { return kAloneMinRows; }
+    int prefill_alone_min_rows() const override;
     int prefill_running_min_rows() const override;
     /// Beside the rounds while Engine::read_beside_ok holds (checked at every chunk), else between them.
     int prefill_beside_rows() const override;
@@ -192,6 +191,7 @@ private:
     friend class Engine;
     Engine& e_;
     const int b_;
+    const bool integrated_;
     // the GDN fold's generation of the slot's state when this session took it (a zero at position 0 or a restore): a keep
     // names it, and the verifier refuses one whose slot changed hands since
     uint32_t gen_ = 0;

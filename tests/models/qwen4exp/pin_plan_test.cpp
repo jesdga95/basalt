@@ -17,9 +17,20 @@ static void check(bool ok, const char* what) {
 
 static void check_prompt_chunks() {
     using basalt::models::qwen4exp::serve::PromptHead;
+    using basalt::models::qwen4exp::serve::alone_part_rows;
     using basalt::models::qwen4exp::serve::can_overlap_ple;
     using basalt::program::GpuMode;
     using basalt::models::qwen4exp::serve::beside_loan_limit;
+
+    for (int cap : {4096, 8192, 16384}) {
+        check(alone_part_rows(cap, true, 0, false) == cap, "a resident read can give way at a full integrated chunk");
+        check(alone_part_rows(cap, true, 16406, false) == 65536, "a restored prefix preserves attention tile boundaries");
+        check(alone_part_rows(cap, true, 0, true) == 65536, "media blocks keep the wide grid");
+        check(alone_part_rows(cap, false, 0, false) == 65536, "a discrete card keeps the wide grid");
+    }
+    for (int cap : {0, 1024, 2048, 4095, 6144, 12288, 32768, 65536})
+        check(alone_part_rows(cap, true, 0, false) == 65536, "other widths keep the wide grid");
+
     check(beside_loan_limit(1216, true, 3000, 0) == 1216, "a backed loan beside decoding slots stops at the cap");
     check(beside_loan_limit(1216, true, 3000, 2500) == 500, "the KV's share leaves the backed slots still live");
     check(beside_loan_limit(1216, true, 3000, 4000) == 0, "no backed slot is left once the KV took them all");
