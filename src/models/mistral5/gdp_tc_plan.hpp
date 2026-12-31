@@ -47,9 +47,10 @@ inline bool gdp_tc_can_own(uint64_t spare, uint64_t own_bytes) {
     return own_bytes > 0 && spare >= own_bytes;
 }
 
-/// Bytes to take from the tail of a protected loan when owned VRAM is unavailable; returns 0 on tight unprotected loans.
-inline uint64_t gdp_tc_loan_take(bool protect, uint64_t loan, uint64_t aligned_bytes) {
-    return protect && aligned_bytes > 0 && loan >= aligned_bytes ? aligned_bytes : 0;
+/// Bytes to take from the tail of `loan`, the part of the tier's loan nothing else uses, when owned VRAM is unavailable. The scratch is
+/// placed after the pass's streams, the host K/V stage and the scan fork, so it never costs the read a chunk.
+inline uint64_t gdp_tc_loan_take(uint64_t loan, uint64_t aligned_bytes) {
+    return aligned_bytes > 0 && loan >= aligned_bytes ? aligned_bytes : 0;
 }
 
 enum class GdpTcMode {
@@ -69,7 +70,7 @@ struct GdpTcPlan {
 
 /// Plans strip scratch placement from spare VRAM above floor + margin, or from the 256-byte-aligned tail of
 /// `loan_pool` (the unused loan prefix remaining after `plan_scan_fork`). Leaves `untouched <= loan_pool`.
-inline GdpTcPlan plan_gdp_tc(bool protect, uint64_t scratch_bytes, uint64_t own_bytes, uint64_t loan_pool, uint64_t spare) {
+inline GdpTcPlan plan_gdp_tc(uint64_t scratch_bytes, uint64_t own_bytes, uint64_t loan_pool, uint64_t spare) {
     GdpTcPlan out;
     out.untouched = loan_pool;
     if (scratch_bytes == 0 || scratch_bytes > std::numeric_limits<uint64_t>::max() - 255u) return out;
@@ -81,7 +82,7 @@ inline GdpTcPlan plan_gdp_tc(bool protect, uint64_t scratch_bytes, uint64_t own_
         return out;
     }
     const uint64_t pool_end = loan_pool & ~uint64_t(255u);
-    const uint64_t take = gdp_tc_loan_take(protect, pool_end, aligned);
+    const uint64_t take = gdp_tc_loan_take(pool_end, aligned);
     if (take > 0) {
         out.mode = GdpTcMode::Loan;
         out.loan_used = take;

@@ -479,6 +479,93 @@ static void test_wait_bounds_and_wakes(unsigned max) {
     f.close();
 }
 
+#if defined(__linux__)
+// This assertion is opt-in: run the test alone in a cgroup v2 unit with I/O PSI enabled.
+static long long io_full_pressure_us() {
+    std::ifstream cgroup("/proc/self/cgroup");
+    std::string line;
+    while (std::getline(cgroup, line)) {
+        if (!line.starts_with("0::")) continue;
+        std::ifstream pressure("/sys/fs/cgroup" + line.substr(3) + "/io.pressure");
+        while (std::getline(pressure, line)) {
+            if (!line.starts_with("full ")) continue;
+            const auto total = line.find("total=");
+            if (total != std::string::npos) return std::stoll(line.substr(total + 6));
+        }
+    }
+    throw std::runtime_error("cgroup v2 I/O pressure unavailable");
+}
+#endif
+
+static long long test_indefinite_idle_wake(DirectFile& f, bool check_psi) {
+    long long delta = 0;
+#if defined(__linux__)
+    long long before = 0;
+    if (check_psi) before = io_full_pressure_us();
+#endif
+    // The delayed wake must release a waiter that had no read to submit.
+    std::jthread waker([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(check_psi ? 500 : 20));
+        f.wake();
+    });
+    Completion c;
+    check(f.wait(&c, 1, -1) == 1 && c.tag == DirectFile::WAKE_TAG && c.ok && c.bytes == 0,
+          "indefinite idle wake lost or corrupt");
+#if defined(__linux__)
+    if (check_psi) delta = io_full_pressure_us() - before;
+#endif
+    waker.join();
+    check(f.wait(&c, 1, 0) == 0, "extra completion after idle wake");
+    return delta;
+}
+
+/// Idle before and after a burst deep enough to start the read shards; every genuine read still completes.
+static void test_indefinite_idle_after_reads(bool check_psi) {
+    using basalt::platform::ReadRequest;
+    constexpr unsigned pages = 300;
+    const uint32_t page = DirectFile::alignment();
+    Fixture fx(pages, 'k');
+    DirectFile f;
+    std::string error;
+    call_ok(f.open(fx.name, error), error, "open for idle test");
+    const long long before = test_indefinite_idle_wake(f, check_psi);
+    std::memset(fx.memory, 0, (size_t) pages * page);
+    std::vector<ReadRequest> reqs(pages);
+    for (unsigned i = 0; i < pages; ++i)
+        reqs[i] = ReadRequest{(uint64_t) i * page, fx.at(i), page, i};
+    check(f.submit_batch(reqs.data(), reqs.size(), error) == pages, "submit idle-test burst");
+    std::vector<bool> seen(pages, false);
+    unsigned received = 0;
+    while (received < pages) {
+        Completion batch[32];
+        const int n = f.wait(batch, 32, -1);
+        check(n > 0, "indefinite read wait lost a completion");
+        for (int i = 0; i < n; ++i) {
+            const Completion& c = batch[i];
+            check(c.ok && c.bytes == page && c.tag < pages && !seen[c.tag], "wrong read completion");
+            seen[c.tag] = true;
+            ++received;
+            for (unsigned k = 0; k < page; ++k) check(fx.at(c.tag)[k] == 'k', "idle-test read data mismatch");
+        }
+    }
+    const long long after = test_indefinite_idle_wake(f, check_psi);
+    f.close();
+    check(!f.is_open(), "idle test close failed");
+    call_ok(f.open(fx.name, error), error, "idle test reopen");
+    std::memset(fx.at(0), 0, page);
+    call_ok(f.submit(0, fx.at(0), page, 1000, error), error, "idle test submit after reopen");
+    Completion c;
+    check(f.wait(&c, 1, -1) == 1 && c.ok && c.bytes == page && c.tag == 1000, "idle test reopen read failed");
+    for (unsigned k = 0; k < page; ++k) check(fx.at(0)[k] == 'k', "idle test reopen read data mismatch");
+    f.close();
+    if (check_psi) {
+        std::printf("500 ms idle waits, I/O full PSI delta: %lld us before, %lld us after %u reads\n",
+                    before, after, pages);
+        check(before >= 0 && before < 100000 && after >= 0 && after < 100000,
+              "idle wake accounted as I/O stall");
+    }
+}
+
 /// Batch submission past the ring capacity (600 pages), partial validation failure, and immediate wake poll.
 static void test_submit_batch_and_overflow() {
     using basalt::platform::ReadRequest;
@@ -736,7 +823,24 @@ static void test_failed_read_names_error() {
     f.close();
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1) {
+#if defined(__linux__)
+        if (argc == 2 && std::string(argv[1]) == "--check-idle-psi") {
+            try {
+                test_indefinite_idle_after_reads(true);
+                return 0;
+            } catch (const std::exception& e) {
+                std::cerr << e.what() << '\n';
+                return 1;
+            }
+        }
+#else
+        (void) argv;
+#endif
+        std::cerr << "unsupported test option\n";
+        return 1;
+    }
     const std::string name = temp_path();
     void* memory = DirectFile::alloc_aligned(4096 * 18);
     try {
@@ -791,6 +895,7 @@ int main() {
         test_close_with_reads_in_flight();
         const unsigned maxes[] = {1u, 2u, 3u, 7u, 17u};   // one slot and a batch across the boundary
         for (unsigned max : maxes) test_wait_bounds_and_wakes(max);
+        test_indefinite_idle_after_reads(false);
         test_submit_batch_and_overflow();
         test_large_reads_beside_small_ones();
 #if defined(__linux__)

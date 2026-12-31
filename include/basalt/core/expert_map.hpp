@@ -116,6 +116,11 @@ public:
         if (n_.empty()) return;
         ++n_[(size_t) layer * (size_t) n_expert_ + (size_t) e];
     }
+    /// Lookups counted elsewhere, per pair; nothing before open() or for another shape.
+    void add(const std::vector<uint32_t>& counts) {
+        if (counts.size() != n_.size()) return;
+        for (size_t p = 0; p < n_.size(); ++p) n_[p] += counts[p];
+    }
     /// The counts since the last take, per pair; they start again from zero.
     void take(std::vector<uint32_t>& lookups) {
         lookups.assign(n_.begin(), n_.end());
