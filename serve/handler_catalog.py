@@ -46,16 +46,22 @@ def catalog_routes(router, shared):
             return [Path(d) for d in dirs]
 
         def _leftover(self, folder: Path, keep: bool) -> None:
+            """Remember (or forget) a failed deletion's folder in the page's settings, so the pack stays listed and a
+            retry can address it, also after a restart."""
+            from serve import model_catalog
             dirs = getattr(shared, "pack_leftovers", None)
             if dirs is None:
                 dirs = set()
                 shared.pack_leftovers = dirs
-            if keep:
-                dirs.add(str(folder))
-            else:
-                from serve.model_catalog import pack_count
-                if not pack_count(folder):
-                    dirs.discard(str(folder))
+            key, changed = str(folder), False
+            if keep and key not in dirs:
+                dirs.add(key)
+                changed = True
+            elif not keep and key in dirs and not model_catalog.pack_count(folder):
+                dirs.discard(key)
+                changed = True
+            if changed:
+                model_catalog.save_leftovers(shared, dirs)
 
         def _catalog_body(self) -> dict:
             """The models page's catalog: every model the docs list, the packs found for it, and — for a pack the

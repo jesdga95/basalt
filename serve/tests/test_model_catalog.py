@@ -10,8 +10,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from serve.model_catalog import (belongs, catalog, checked_dir, clear_dir, load_dir, pack_count, pack_dir,  # noqa: E402
-                                save_dir)
+from serve.model_catalog import (attach, belongs, catalog, checked_dir, clear_dir, load_dir, load_leftovers,  # noqa: E402
+                                pack_count, pack_dir, save_dir, save_leftovers)
 
 
 class Belongs(unittest.TestCase):
@@ -174,6 +174,26 @@ class Folder(unittest.TestCase):
         self.assertIsNone(self.shared.model_dir)
         self.assertIsNone(load_dir(self.shared))
         self.assertFalse(Path(self.shared.settings_file).exists())
+
+    def test_the_leftover_folders_are_kept_in_the_settings_across_restarts(self):
+        leftover = self.dir / "leftover-packs"
+        leftover.mkdir()
+        (leftover / "Left-Pack.basalt").write_bytes(b"l" * 10)
+        save_leftovers(self.shared, {str(leftover)})
+        self.assertEqual(load_leftovers(self.shared), {str(leftover)})
+        self.assertEqual(json.loads(Path(self.shared.settings_file).read_text()), {"pack_leftovers": [str(leftover)]})
+        path = checked_dir(str(self.packs))
+        save_dir(self.shared, path)
+        self.assertEqual(load_leftovers(self.shared), {str(leftover)}, "choosing a folder keeps the leftovers")
+        clear_dir(self.shared)
+        self.assertEqual(load_leftovers(self.shared), {str(leftover)}, "clearing the folder keeps the leftovers")
+        fresh = Shared(self.shared.settings_file)
+        attach(fresh, None)
+        self.assertEqual(fresh.pack_leftovers, {str(leftover)}, "a start scans the leftover folder again")
+        (leftover / "Left-Pack.basalt").unlink()
+        self.assertEqual(load_leftovers(self.shared), set(), "a folder that holds no pack any more is dropped")
+        save_leftovers(self.shared, set())
+        self.assertFalse(Path(self.shared.settings_file).exists(), "no setting left, so the settings file goes")
 
     def test_pack_count_counts_a_pack_in_parts_once(self):
         for n in (1, 2):

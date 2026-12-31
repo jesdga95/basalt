@@ -9,7 +9,8 @@ still listed when it sits in the directory the configured packs live in, as regi
 
 The folder downloads go to is the page's own setting, kept in serve-settings.json beside the --config file (or under
 the user's Basalt cache when the server has no config). That folder is scanned like the configured packs' directory,
-so a pack copied there shows up on the page without a config edit, and the page can show and change the folder.
+so a pack copied there shows up on the page without a config edit, and the page can show and change the folder. The
+same file keeps the folders a failed deletion left a pack with no config entry in, so a restart still scans them.
 """
 from __future__ import annotations
 
@@ -246,12 +247,14 @@ def write_settings(path, data: dict) -> None:
 
 
 def attach(shared, config) -> None:
-    """The models page's starting state on shared: the --config file's model entries and directory, and the folder the
-    page chose for packs. Read once here; the page's routes re-read the config file as the console saves it."""
+    """The models page's starting state on shared: the --config file's model entries and directory, the folder the
+    page chose for packs, and the folders a failed deletion left a pack with no config entry in. Read once here; the
+    page's routes re-read the config file as the console saves it."""
     if config:
         shared.config_entries = copy.deepcopy(read_config(config)["models"])
         shared.config_dir = str(config_dir(config))
     shared.model_dir = load_dir(shared)
+    shared.pack_leftovers = load_leftovers(shared)
 
 
 def load_dir(shared):
@@ -262,9 +265,38 @@ def load_dir(shared):
 
 def save_dir(shared, path: Path) -> Path:
     """Keep path as the download folder, in the settings file and on shared, and return it."""
-    write_settings(settings_path(shared), {"model_dir": str(path)})
+    settings = settings_path(shared)
+    data = read_settings(settings)
+    data["model_dir"] = str(path)
+    write_settings(settings, data)
     shared.model_dir = path
     return path
+
+
+def load_leftovers(shared) -> set[str]:
+    """The folders a failed deletion left a pack with no config entry in, kept across server restarts: a folder that
+    holds no pack root any more is dropped."""
+    value = read_settings(settings_path(shared)).get("pack_leftovers")
+    dirs = {item for item in value if isinstance(item, str) and item} if isinstance(value, list) else set()
+    return {folder for folder in dirs if pack_count(folder)}
+
+
+def save_leftovers(shared, dirs) -> None:
+    """Keep the leftover folders in the settings file beside the chosen folder, so a restart still scans them; when
+    the file cannot be written they stay in memory only."""
+    path = settings_path(shared)
+    data = read_settings(path)
+    if dirs:
+        data["pack_leftovers"] = sorted(dirs)
+    else:
+        data.pop("pack_leftovers", None)
+    try:
+        if data:
+            write_settings(path, data)
+        else:
+            path.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
 
 
 def clear_dir(shared) -> None:
