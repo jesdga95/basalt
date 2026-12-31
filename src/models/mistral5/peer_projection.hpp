@@ -1,11 +1,12 @@
 #pragma once
 #include <cstring>
 #include "basalt/log.hpp"
-#include "models/mistral5/peer_plan.hpp"
+#include "models/mistral5/peer_balance.hpp"
 #include "models/mistral5/kernels/peer_tiles.hpp"
 // One shared model stream, one target window at a time.
 // The existing tier still handles expert routing. The second card also computes independent output rows.
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/graph.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -25,6 +26,9 @@ class Stripe {
     static constexpr int K = input, N = 18432, cap = 4, rowbytes = stride, qbytes = K / 32 * 36;
     int take = 0, prefetch_blocks = 0;
     Division plan[cap]{};
+    Balance feedback[cap]{};
+    cudaEvent_t started = nullptr, finished = nullptr;
+    int measured = -1, variant = 0;
     int primary = -1, helper = -1;
     cudaStream_t edge = nullptr, compute = nullptr;
     cudaEvent_t sent = nullptr, computed = nullptr, joined = nullptr;
@@ -59,6 +63,8 @@ public:
         if (hx) cudaFreeHost(hx);
         if (hy) cudaFreeHost(hy);
         if (edge) cudaStreamDestroy(edge);
+        if (started) cudaEventDestroy(started);
+        if (finished) cudaEventDestroy(finished);
         if (sent) cudaEventDestroy(sent);
         if (joined) cudaEventDestroy(joined);
     }
@@ -249,6 +255,10 @@ public:
         branch_finish(y, odd, (const float*)y0, rows, st);
     }
 
+    void restore(int rows) { plan[rows - 1] = feedback[rows - 1].choices[0]; }
+    int choose(int rows);
+    bool replay(core::CapturedGraph& graph, int rows, cudaStream_t stream, std::string& err);
+    void disable(int rows) { feedback[rows - 1].disabled = true; }
     bool share_dense(int rows) const { return plan[rows - 1].dense; }
     int helper_rows(const void* key, int rows) const {
         const auto& d = plan[rows - 1];

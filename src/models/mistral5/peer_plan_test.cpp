@@ -1,4 +1,5 @@
-#include "peer_plan.hpp"
+#include "peer_balance.hpp"
+#include "residency.hpp"
 
 #include <cstdio>
 #include <limits>
@@ -48,6 +49,25 @@ int main() {
          "small and large reservations");
     test(fit(0) == 0 && fit(~size_t(0)) == 4608, "no unsigned wraparound");
     test(!use_helper(0, 10) && !use_helper(10, 0) && use_helper(100, 91), "dense selection");
+    Balance b;
+    b.choices[0] = {4608, 4096, true};
+    b.add({4608, 2560, true});
+    b.add({});
+    for (int target : {1, 0, 2, 1}) {
+        int completed = 0;
+        for (int n = 0; n < 220 && !completed; ++n) {
+            const int arm = b.select();
+            if (b.measuring()) completed = b.observe(arm, arm == target ? 6.0f : 7.0f);
+        }
+        test(completed && b.winner == target, "adapt to a change in helper load");
+    }
+    b.disabled = true;
+    test(b.select() == 0 && !b.measuring(), "capture pressure keeps the base plan");
+    for (int arm = 0; arm < 3; ++arm) {
+        using namespace basalt::models::mistral5;
+        const auto key = single_window_graph_key(65536, true, 4, 4, 2, true, arm);
+        test(single_window_graph_keys(key) == 65536 && ((key >> 18) & 3) == unsigned(arm), "independent graph key");
+    }
     if (!failures) std::puts("peer projection plan passed");
     return failures ? 1 : 0;
 }

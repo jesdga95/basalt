@@ -64,10 +64,13 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true, -1, vhead);
         } else {
-            const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead, adapted_);
+            auto* share = rows >= 1 && rows <= 4 && !adapted_ && head == rows ? m_.stripe.get() : nullptr;
+            if (!share && m_.stripe && rows >= 1 && rows <= 4) m_.stripe->restore(rows);
+            const int profile = share ? share->choose(rows) : 0;
+            const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead, adapted_, profile);
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
-                ok = it->second.launch(stream_, err);
+                ok = share ? share->replay(it->second, rows, stream_, err) : it->second.launch(stream_, err);
             } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                 body(w_, rows, head, keys, true, -1, vhead);
@@ -92,6 +95,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                     err.clear();
                     (void) cudaStreamSynchronize(stream_);
                     evict_graphs();
+                    if (share) share->disable(rows);
                     nocapture_.insert(key);
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                     body(w_, rows, head, keys, true, -1, vhead);

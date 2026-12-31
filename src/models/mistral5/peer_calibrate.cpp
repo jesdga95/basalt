@@ -37,6 +37,8 @@ struct Probe {
 bool Stripe::calibrate(const Mistral5Model& model, const std::vector<const uint8_t*>& sources) {
     kernels::PdlScope plain(false);
     Probe probe;
+    allocate(cudaEventCreate(&started), "feedback start");
+    allocate(cudaEventCreate(&finished), "feedback end");
     allocate(cudaEventCreate(&probe.begin), "probe begin");
     allocate(cudaEventCreate(&probe.end), "probe end");
     allocate(cudaMalloc(&probe.output, cap * N * sizeof(float)), "probe output");
@@ -133,6 +135,23 @@ bool Stripe::calibrate(const Mistral5Model& model, const std::vector<const uint8
             d.dense = probe.snapshot(rows * K) == reference;
             if (!d.dense) basalt::log::info("basalt mistral5", "peer dense probe mismatch rows=%d, keeping local", rows);
         }
+        auto& balance = feedback[rows - 1];
+        balance.choices[0] = d;
+        if (d.routed) {
+            // The helper also runs experts. Test a smaller suffix on those blocks.
+            int light = 0;
+            for (int i = 0; i < cuts && cut(i) * 3 <= d.routed * 2; ++i)
+                if (profile.split[i] > 0) light = cut(i);
+            if (light) {
+                project(0, 3);
+                const auto reference = probe.snapshot(rows * N);
+                clear();
+                project(light, 3);
+                if (probe.snapshot(rows * N) != reference) light = 0;
+            }
+            balance.add({d.plain, light, d.dense});
+        }
+        balance.add({});
         active |= d.active();
         basalt::log::info("basalt mistral5", "peer plan rows=%d plain=%d routed=%d dense=%d cap=%d",
                           rows, d.plain, d.routed, int(d.dense), take);
@@ -140,4 +159,38 @@ bool Stripe::calibrate(const Mistral5Model& model, const std::vector<const uint8
     return active;
 }
 
+// Timing events live outside graph capture. No device or stream synchronization in the hot path.
+int Stripe::choose(int rows) {
+    if (measured >= 0) {
+        auto status = cudaEventQuery(finished);
+        if (status == cudaSuccess) {
+            float ms = 0;
+            check(cudaEventElapsedTime(&ms, started, finished), "window time");
+            auto& prev = feedback[measured];
+            if (prev.observe(variant, ms)) {
+                const auto& d = prev.choices[prev.winner];
+                basalt::log::info("basalt mistral5", "peer window rows=%d ms=%.3f/%.3f/%.3f plain=%d routed=%d dense=%d",
+                                  measured + 1, prev.middle(0), prev.middle(1), prev.middle(2), d.plain, d.routed, int(d.dense));
+            }
+            measured = -1;
+        } else if (status != cudaErrorNotReady) {
+            check(status, "window query");
+        }
+    }
+    auto& b = feedback[rows - 1];
+    const int choice = measured >= 0 ? b.current : b.select();
+    plan[rows - 1] = b.choices[choice];
+    return choice;
+}
+
+bool Stripe::replay(core::CapturedGraph& graph, int rows, cudaStream_t stream, std::string& err) {
+    auto& b = feedback[rows - 1];
+    if (measured >= 0 || !b.measuring()) return graph.launch(stream, err);
+    check(cudaEventRecord(started, stream), "window start");
+    if (!graph.launch(stream, err)) return false;
+    check(cudaEventRecord(finished, stream), "window finish");
+    measured = rows - 1;
+    variant = b.current;
+    return true;
+}
 }  // namespace basalt::models::mistral5::asym
