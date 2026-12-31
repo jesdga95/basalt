@@ -43,7 +43,7 @@ bool qsa_dec_attn_supported(const QsaAttnPools& pools, const QsaShapes& s) {
 
 void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                   const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream, const float* q_full,
-                  float* attn_gated, void* xq, void* merge_after, bool rotate_out) {
+                  float* attn_gated, void* xq, void* merge_after, bool rotate_out, bool draft_window) {
     if (n_q <= 0) return;
     if (!Q4_NS::qsa_dec_attn_supported(pools, s) || cap <= 0 || !scratch || !ids || !steps || n_q > 65535) {
         basalt::log::error("basalt", "qsa_dec_attn: unsupported geometry, pools or buffers");
@@ -63,7 +63,16 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
     a.rot = rotate_out;
     const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
-    if (mode == 6 && G == 8) {   // NVFP4 stores rotated keys, q arrives rotated; the merge un-turns when asked (rotate_out)
+    // Eight-head NVFP4 already has a 128-cell tensor-core verify kernel, so wide draft only pays once cap reaches
+    // the 256-cell chunk regime (256 * DT = 16384); 12-head NVFP4 beats scalar chunks from 8192 up.
+    constexpr int64_t kNvfp4DraftMinCap = G == 8 ? (int64_t) (256 * DT) : 8192;
+    if (draft_window && mode == 6 && n_q == 1 && cap > qsa_selection_capacity(s) && cap >= kNvfp4DraftMinCap) {
+        a.chunk = 0;
+        a.n_chunks = max_draft_chunks(cap);
+        constexpr size_t bytes = sizeof(DSmem4);
+        opt_in_carveout<28>(draft_attn_chunk_nvfp4);
+        launch_pdl(draft_attn_chunk_nvfp4, dim3((unsigned) a.n_chunks, (unsigned) s.n_head_kv, 1u), dim3(DTHREADS), bytes, st, a);
+    } else if (mode == 6 && G == 8) {   // NVFP4 stores rotated keys, q arrives rotated; the merge un-turns when asked (rotate_out)
         a.n_rows = (int) n_q;
         verify_attn_launch<false, true>(a, (int) n_q, st, merge_after);
         const cudaError_t e = cudaGetLastError();
@@ -107,11 +116,17 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
         opt_in<0>(attn_chunk_v2<0, false>, bytes);
         launch_pdl(attn_chunk_v2<0, false>, grid, dim3(THREADS), bytes, st, a);
     }
-    const size_t mbytes = (size_t) (2 * a.n_chunks + WARPS + HD) * sizeof(float);
+    const size_t mbytes = a.chunk == 0 ? (size_t) (2 * a.n_chunks) * sizeof(float)
+                                       : (size_t) (2 * a.n_chunks + WARPS + HD) * sizeof(float);
     if (merge_after != nullptr) cudaStreamWaitEvent(st, (cudaEvent_t) merge_after, 0);
     if (a.chunk == 0) {
-        opt_in_merge<0>(draft_merge, mbytes);
-        launch_pdl(draft_merge, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(THREADS), mbytes, st, a);
+        if (a.rot) {
+            opt_in_merge<2>(draft_merge<true>, mbytes);
+            launch_pdl(draft_merge<true>, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(THREADS), mbytes, st, a);
+        } else {
+            opt_in_merge<0>(draft_merge<false>, mbytes);
+            launch_pdl(draft_merge<false>, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(THREADS), mbytes, st, a);
+        }
     } else {
         opt_in_merge<1>(attn_merge_v2, mbytes);
         launch_pdl(attn_merge_v2, dim3((unsigned) s.n_head, (unsigned) n_q), dim3(THREADS), mbytes, st, a);

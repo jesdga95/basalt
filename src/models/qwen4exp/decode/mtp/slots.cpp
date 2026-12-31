@@ -720,7 +720,8 @@ bool MtpDrafter::slot_pass(const SlotDraft* s, int n, const int* orig, const int
             pools.page_table = view_tabs_ + (size_t) (s[i].id + 1) * (size_t) np;
             qsa_dec_attn(pb_.qcur + (size_t) i * NH * HD, pools, ident_, pb_.step + (size_t) r * 4, cap_, sh, attn_scratch_,
                          pb_.attn + (size_t) i * NH * HD, 1, cs, pb_.qfull + (size_t) i * NH * 2 * HD,
-                         pb_.attn32 + (size_t) i * NH * HD, (void*) (pb_.xqf + (size_t) i * qA), nullptr, false);
+                         pb_.attn32 + (size_t) i * NH * HD, (void*) (pb_.xqf + (size_t) i * qA), nullptr, false,
+                         /*draft_window=*/true);
         }
         for (int c0 = 0; c0 < n; c0 += 8)
             native_mmvq(GGML_Q8_0, q8("self_attn.o_proj.weight"), pb_.xqf + (size_t) c0 * qA, pb_.bo + (size_t) c0 * N,
