@@ -650,7 +650,9 @@ def _pptx(root) -> str:
                 found.append(words(child))
             elif child.tag == f"{_A}tbl":
                 found += [" | ".join(map(cell, row.iter(f"{_A}tc"))).rstrip() for row in child.iter(f"{_A}tr")]
-            elif child.tag != f"{_MC}Fallback":          # the same again for old readers
+            elif child.tag == f"{_MC}AlternateContent":  # one content, again for old readers: the first form with text
+                found += next((form for form in map(lines, child) if any(map(str.strip, form))), [])
+            else:
                 found += lines(child)
         return found
     return "\n".join(line for line in lines(root) if line.strip())
