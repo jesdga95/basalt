@@ -255,10 +255,11 @@ inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
     return workspace_bytes(d, chunk) + (pairs >= kAheadPairs ? ahead_bytes(d) : 0);
 }
 
-// CPU and peer dispatch keep the original window, including the short tail.
-inline int peer_split(int tokens) {
+// CPU and peer dispatch keep the original boundary even when prompt skip drops the first rows.
+inline int peer_split(int chunk, int rows) {
     static_assert(kMaxChunk == 2 * kHomeChunk);
-    return tokens > kHomeChunk ? kHomeChunk : 0;
+    const int skipped = chunk - rows;
+    return chunk > kHomeChunk && skipped < kHomeChunk ? kHomeChunk - skipped : 0;
 }
 
 inline uint64_t runtime_chunk_bytes(const Dims& d, int cap, int tokens) {

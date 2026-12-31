@@ -531,7 +531,8 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
                  [&](int e) { return !(primed && primed_[e]) && in_file(tl, e); });
     if (!files.experts.empty() && !start_files(files, tl, err)) return false;
     Share leading, share;
-    const int split = peer_windows_ && tier_ ? prefillp::peer_split(T) : 0;
+    // The first layer sees the whole chunk. Later layers can route just its suffix.
+    const int split = peer_windows_ && tier_ ? prefillp::peer_split(layer_tokens_.front(), T) : 0;
     if (split) {
         // Reproduce the two smaller dispatches. Only local products span both windows.
         std::vector<std::vector<int32_t>> local(g_.n_expert);
