@@ -2,6 +2,7 @@
 
     python3 -m unittest tools.test_bench_fixtures
 """
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -22,6 +23,27 @@ class Fixtures(unittest.TestCase):
             for name in ("conv", "struct", "prose"):
                 with self.subTest(dir=d.name, fixture=name):
                     self.assertTrue(all(i >= 0 for i in ids(d / f"{name}.ids")))
+
+    def test_bench_models_accept_the_default_window_log(self):
+        flags = tomllib.loads((BENCH.parent / "flags.toml").read_text())
+        models = flags["engine"]["draft-log"]["flag"]["models"]
+        for folder in BENCH.iterdir():
+            if folder.is_dir():
+                self.assertIn(folder.name, models)
+
+    def test_xing41_uses_its_own_vocabulary_and_generation_header(self):
+        folder = BENCH / "xing41"
+        prefix = ids(folder / "decode-prefix.ids")
+        self.assertEqual(prefix, [5, 3])  # <_system><_user>
+        for name in ("conv", "struct", "prose"):
+            prompt = ids(folder / f"{name}.ids")
+            self.assertEqual(prompt[:len(prefix)], prefix)
+            self.assertEqual(prompt[-2:], [4, 131001])  # <_bot></think>
+            self.assertLess(max(prompt), 131072)
+        before, body, after = (folder / "prefill.ids").read_text().splitlines()
+        self.assertTrue(before.startswith("5,3,"))
+        self.assertEqual(len(body.split(",")), 16384)
+        self.assertTrue(after.endswith(",4,131001"))
 
     def test_deepseek_fixtures_end_at_the_generation_header(self):
         for name in ("conv", "struct", "prose"):

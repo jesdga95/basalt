@@ -11,5 +11,5 @@ No single-file pack is published yet. Convert directly from the release safetens
 - **KV formats (`--kv`):** `fp8` (default) or `fp16`.
 - **Host KV residency (`--kv-resident`):** supports `0`, `host`, or `auto`.
 - **Multi-GPU:** supports `--gpu-mode peer` (up to 6 cards) and `--gpu-mode split` (2 cards).
-- **Drafting:** MTP drafter in the pack (`--spec` default `6` when present, `0` without an `mtp` section).
+- **Drafting** uses `--spec 6` by default with MTP or suffix lookup. A pack without MTP uses prompt lookup alone unless `--suffix-draft 0` disables it. With neither, `--spec` defaults to `0`.
 - **Chat and tools:** `<think>` / `</think>` reasoning and `<tool_call>NAME<param_key>K</param_key><param_value>V</param_value></tool_call>` tool syntax.
