@@ -78,8 +78,9 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   rounded to NVFP4 with the release's static input scales (the SwiGLU and its rounding in one kernel), the attention
   projections' (the normed residual, the gated attention) with per-token scales. The attention runs flash style on the
   fp16 tensor cores. The chunk does not run the head.
-- **Chunk of a `--kv-resident auto` start:** 4,096 positions, or 2,048 where only the smaller chunk's buffers and rings
-  leave room for every global layer in VRAM. The start log says when it takes the smaller one.
+- **Chunk of a `--kv-resident auto` start:** the engine tries 4,096, 2,048 and 1,024 rows in order. It uses the
+  largest chunk that leaves room for every global layer in VRAM. If all three would spill, it uses 4,096
+  rows for throughput. Available VRAM and the reserve still determine whether the full cache fits.
 - **Prompt precision, measured:** rows whose context was read as a prompt (every 32nd assistant row of the quality
   suite's conversations, 10,151 rows, `--kv int8`), against Meta's BF16 model and against the NVFP4 release
   as vLLM serves it (mean KLD over the top 256 / its p99 / same top-1):
