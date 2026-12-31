@@ -407,7 +407,8 @@ bool SessionRuntime::release_partials(int b) {
 /// beside one's write failed (pool_park). `force_yield`: a preempted slot resumes (it needs the cells, not the experts'
 /// room): if the pool already backs it no idle conversation moves; otherwise eligible idle conversations leave one at a
 /// time, stopping as soon as the back fits, before the short path offers every idle conversation.
-basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool solo, bool force_yield, int64_t prompt_tokens) {
+basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool solo, bool force_yield, int64_t prompt_tokens,
+                                                bool decode_window) {
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     bool failed = false;
     basalt::model::Result r;
@@ -439,7 +440,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
                                   parked == 1 ? "" : "s", s.kv_pool_line().c_str());
         }
     } else {
-        const bool yielded = pool_yield(b, positions, solo, failed, prompt_tokens);
+        const bool yielded = pool_yield(b, positions, solo, failed, prompt_tokens, decode_window);
         if (failed) return {basalt::model::Status::Error, kBesideFailed};
         r = s.kv_back(positions);
         if (r.ok() && yielded) s.kv_room_take();
@@ -489,21 +490,28 @@ basalt::model::Result SessionRuntime::pool_admit(int b, int64_t positions, int64
 /// also leave VRAM losslessly ahead of the read. Each leaves to RAM or the disk tier: one neither keeps stays
 /// (pool_park's yield), noted for its idle spell (park_refused). True when one left: the experts then take the room
 /// the back leaves. `failed`: a window beside a write failed (pool_park), and no other conversation leaves.
-bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& failed, int64_t prompt_tokens) {
+bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& failed, int64_t prompt_tokens,
+                                bool decode_window) {
     // An idle conversation keeps its KV until the work beside it has run kParkAfterBusy seconds (state.hpp), unless
     // keeping it would degrade a cold prompt read (prompt_preempt_wanted): short warm turns stay untouched, while a
     // heavy cold prompt reclaims idle KV before starting instead of shrinking the chunk or stalling mid-decode.
+    // Decode windows measure the grace against decode_busy_s rather than busy_now(), so a long prefill does not
+    // immediately stall the following decode with a synchronous park and cache regrow.
     const auto raw = pool_idle(b, solo);
     if (raw.empty()) return false;
     const double now = busy_now();
+    const double yield_now = decode_window ? decode_busy_s : now;
     std::vector<IdleYieldCandidate> candidates;
     candidates.reserve(raw.size());
     for (const auto& it : raw) {
         if (park_keep >= 0 && std::max(it.second, 0) == park_keep) continue;   // (the solo session, -1, is slot 0's)
-        candidates.push_back({it.second, it.first, idle_kv_bytes(it.second), idle_expired(it.second),
+        const double idle_at = decode_window
+            ? (it.second >= 0 ? bs[(size_t) it.second].idle_decode_busy : solo_idle_decode_busy)
+            : it.first;
+        candidates.push_back({it.second, idle_at, idle_kv_bytes(it.second), idle_expired(it.second),
                               park_refused(it.second), park_drop_due(it.second, now)});
     }
-    const IdleYieldPlan plan = plan_idle_yield(candidates, now, kParkAfterBusy);
+    const IdleYieldPlan plan = plan_idle_yield(candidates, yield_now, kParkAfterBusy);
     if (plan.ripe.empty() && plan.drop.empty() && (prompt_tokens <= 0 || plan.preempt.empty())) return false;
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     int parked_ripe = 0;
@@ -626,10 +634,14 @@ bool SessionRuntime::expire_idle_conversations() {
     return left > 0;
 }
 
-/// The active slots that sat out the last round for want of room (none: a new batch request is admitted).
+/// The active slots waiting for KV pool room: either preempted (swapped out) or not backed in the last round
+/// (none: a new batch request may take free room).
 int SessionRuntime::pool_waiting() const {
     int n = 0;
-    for (size_t b = 0; b < pool_ready_.size() && b < bs.size(); ++b) n += bs[b].active && !pool_ready_[b];
+    for (size_t b = 0; b < bs.size(); ++b) {
+        const bool not_ready = b < pool_ready_.size() && !pool_ready_[b];
+        n += bs[b].active && (bs[b].swapped || not_ready);
+    }
     return n;
 }
 

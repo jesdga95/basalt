@@ -55,6 +55,10 @@ struct EngramArgs {
 void engram_apply(const float* kv, const float* gate_w, const float* keep, int n_tokens, const EngramArgs& a,
                   float* x, void* stream);
 
+/// Dequantize `n_values` (a multiple of 32) packed MXFP8 Engram values (33-byte blocks: one UE8M0 scale, then 32
+/// E4M3 codes) from `src` to FP32 `dst` on `stream`. Bit-exact with `engram_row_f32(kEngramMxfp8, ...)`.
+void engram_dequant_mxfp8_f32(const uint8_t* src, int64_t n_values, float* dst, void* stream);
+
 /// Hash constants of the Engram row lookup (the pack's meta.engram and the GGUF's token map).
 struct EngramHashParams {
     int n_gram = 4;                       ///< longest n-gram

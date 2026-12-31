@@ -909,21 +909,28 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         ask.host_pinnable.has_value()
             ? ask.host_pinnable
             : (ask.host_available > 0 ? std::optional<uint64_t>{ask.host_available} : std::nullopt);
+    // Place against the post-placement free (see kRuntimeBytes), so the embedding-spill decision matches the load.
+    // An explicit host-KV start costs more before the load's re-measure (see kRuntimeKvHostBytes); `auto` starts
+    // device-resident and decides spill after that re-measure, so it pays the base term here.
+    const uint64_t runtime_b = kv_host_vmm && !kv_auto ? kRuntimeKvHostBytes : kRuntimeBytes;
+    const uint64_t place_free = c.free > runtime_b ? c.free - runtime_b : 0;
     if (kv_auto) {   // plan()'s chunk, beside the weights without the token table where the RAM can hold it
-        SingleCardPlacement lean = plan_auto_placement(pack, req, want, kv, c.free, true, host_pinnable, adapters.dense);
+        SingleCardPlacement lean = plan_auto_placement(pack, req, want, kv, place_free, true, host_pinnable, adapters.dense);
         if (const TensorRef* t = pack.find("token_embd.weight")) lean.try_map_embedding(*t, host_pinnable);
         const uint64_t w = lean.gpu_weights;
         const uint64_t spare = (uint64_t) program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib,
                                                                         models::kMuseglimmerReserve.mib, 0).mib * kMiB;
-        pack.geo.chunk = auto_chunk(pack, req, want, kv, gran, rows, spare, c.free > w ? c.free - w : 0);
+        pack.geo.chunk = auto_chunk(pack, req, want, kv, gran, rows, spare, place_free > w ? place_free - w : 0);
     }
-    const SingleCardPlacement pl = kv_auto ? plan_auto_placement(pack, req, want, kv, c.free, true, host_pinnable, adapters.dense)
-                                           : plan_single_card_placement(pack, req, want, kv, c.free, true, host_pinnable, adapters.dense);
+    const SingleCardPlacement pl = kv_auto ? plan_auto_placement(pack, req, want, kv, place_free, true, host_pinnable, adapters.dense)
+                                           : plan_single_card_placement(pack, req, want, kv, place_free, true, host_pinnable, adapters.dense);
     c.weights = pl.gpu_weights;
     c.reserve = pl.reserve;
     c.kv_full = pl.conv;
+    c.runtime = runtime_b;
     p.host.pinned = pl.host_embedding;
-    const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
+    // Size the verdict against the post-placement free the load refuses against (see kRuntimeBytes).
+    const uint64_t free_b = place_free > c.weights ? place_free - c.weights : 0;
     if (kv_auto) {   // plan()'s choice: every cell in VRAM, else the mixed layout
         kv_host_vmm = !device_kv_fits(kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, gran), req.kv_floor, pl.workspace,
                                       pl.reserve, pl.conv, free_b);
@@ -980,20 +987,6 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.cards.push_back(c);
     p.host.available = ask.host_available;
     p.host.pinned += n_sess * (uint64_t) spilled * 2 * cell_bytes(g, kv, false) * (uint64_t) want;
-}
-
-uint64_t drafter_card_bytes(const Pack& pack) {
-    uint64_t n = 0;
-    DraftSlab slab;
-    const bool packed = make_draft_slab(pack, slab);
-    if (packed) n += core::cuda_malloc_bytes(slab.slab_bytes);
-    for (const auto& [name, t] : pack.tensors) {
-        if (!name.starts_with("dflash.")) continue;
-        int rate_n = 0;
-        if (packed && stq_pair_type(t.type, rate_n)) continue;
-        n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
-    }
-    return n;
 }
 
 }  // namespace basalt::models::museglimmer

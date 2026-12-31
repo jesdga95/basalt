@@ -527,6 +527,33 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
               "a state in a reserved block is no RAM to reclaim");
     }
     {
+        // While an image is away (reserve_return), a park made since stays, and so does a running state it shares.
+        const size_t one = CheckpointPool::kMinBytes / 2;
+        ConversationCache cache(one * 16, 4);
+        ConversationCheckpoint shared;
+        shared.ids = {1};
+        shared.state_a.assign(one, 1);
+        const auto park = [&](int32_t last) {
+            SavedConversation s;
+            s.live.ids = {1, last};
+            s.live.state_a.assign(one, 2);
+            s.checkpoints = {shared, s.live};
+            s.checkpoints.back().source = ConversationCheckpoint::kPeriodic;
+            check(cache.put(std::move(s)), "kept parks: parked");
+        };
+        park(2);
+        const uint64_t since = after_the_parks();
+        const size_t older = cache.bytes();
+        park(3);
+        shared = {};
+        check(cache.reclaimable_bytes() == cache.evictable_bytes() - 3 * one, "kept parks: each state counts once");
+        cache.reserve_return(since, 0, false);
+        check(cache.evictable_bytes() == older && cache.reclaimable_bytes() == older - 2 * one,
+              "kept parks: the older one gives back its own state, not the shared one");
+        cache.end_return();
+        check(cache.reclaimable_bytes() == cache.evictable_bytes() - 3 * one, "kept parks: both can leave again");
+    }
+    {
         // A tier that holds only idle slots' parks (every park of a shared KV pool is one): the caller's RAM check
         // passes once the longest-parked one is gone, so it goes and the newer one stays.  Budgeted parks go first.
         const size_t one = 1u << 20;

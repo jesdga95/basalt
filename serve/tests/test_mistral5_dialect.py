@@ -160,6 +160,11 @@ class RenderTests(unittest.TestCase):
 
 
 class ParserTests(unittest.TestCase):
+    def test_parser_starts_in_content_until_the_model_opens_thinking(self):
+        self.assertEqual(Mistral5Parser().state, "content")
+        self.assertEqual(Mistral5Parser(thinking=True).state, "content")
+        self.assertEqual(Mistral5Parser(thinking=False).state, "content")
+
     def test_reasoning_content_and_calls_split_at_any_cut(self):
         text = '[THINK]let me think[/THINK]\n\nHello there[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}[TOOL_CALLS]f[ARGS]{}'
         for step in (1, 3, 7, len(text)):

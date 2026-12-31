@@ -22,7 +22,7 @@ namespace {
 int g_fail = 0;
 #define CHECK(c)                                                                         \
     do {                                                                                 \
-        if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } \
+        if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } \
     } while (0)
 
 struct Shared {
@@ -39,9 +39,13 @@ struct Shared {
     uint64_t ripe_kv_keep = 0;
     uint64_t ripe_read_want = 0;        // returned by prompt_room_wanted while live_kv > ripe_read_keep
     uint64_t ripe_read_keep = 0;
+    uint64_t refuse_above_kv = 0;       // >0: kv_back refuses while live_kv + grow > limit, and restore_cells a mount that would pass it
     int64_t short_read_threshold = 256; // prompts <= this never trigger preemptive eviction
     std::vector<uint64_t> slot_kv_bytes;
     uint64_t bytes_per_token = 1024;
+    bool gives_back = true;             // a refused restore leaves the slot without KV
+    bool errs_after_refusal = false;    // the restore after a refused one fails, with nothing backed
+    bool refused_once = false;
     bool keep_slot_cells = true;
     bool copies = false;
 
@@ -49,6 +53,10 @@ struct Shared {
         uint64_t s = 0;
         for (uint64_t b : slot_kv_bytes) s += b;
         return s;
+    }
+    bool room_for(int slot, uint64_t bytes) const {
+        const uint64_t held = slot_kv_bytes[(size_t) slot];
+        return refuse_above_kv == 0 || bytes <= held || total_kv() - held + bytes <= refuse_above_kv;
     }
 };
 
@@ -80,6 +88,8 @@ struct PreemptSession final : basalt::model::ModelSession {
 
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) override {
         sh->events.push_back("prefill:" + std::to_string(slot) + ":" + std::to_string(r.n_tokens));
+        if (needs_backing && sh->refuse_above_kv && sh->slot_kv_bytes[(size_t) slot] < (uint64_t) (r.pos + r.n_tokens) * sh->bytes_per_token)
+            sh->events.push_back("unbacked:" + std::to_string(slot));
         auto res = feed(r.tokens, r.n_tokens, r.pos);
         if (res.ok() && r.progress) r.progress(r.n_tokens);
         return res;
@@ -136,6 +146,13 @@ struct PreemptSession final : basalt::model::ModelSession {
         return {};
     }
     basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override {
+        if (sh->errs_after_refusal && sh->refused_once) return {basalt::model::Status::Error, "not mounted"};
+        if (!sh->room_for(slot, (uint64_t) positions * sh->bytes_per_token)) {
+            sh->refused_once = true;
+            sh->events.push_back("refused:" + std::to_string(slot));
+            if (sh->gives_back) sh->slot_kv_bytes[(size_t) slot] = 0;   // as a model that unmaps a shared prefix first
+            return {basalt::model::Status::Refused, "no room"};
+        }
         ++mounts;
         if (needs_backing) sh->slot_kv_bytes[slot] = (uint64_t) positions * sh->bytes_per_token;
         if (kv.size() != 1 || kv[0].cells < positions) return {basalt::model::Status::Error, "bad kv"};
@@ -151,8 +168,13 @@ struct PreemptSession final : basalt::model::ModelSession {
     basalt::model::Result kv_back(int64_t positions) override {
         ++sh->kv_back_calls;
         sh->events.push_back("kv_back:" + std::to_string(slot) + ":" + std::to_string(positions));
+        const uint64_t need = (uint64_t) positions * sh->bytes_per_token;
+        const uint64_t cur = (size_t) slot < sh->slot_kv_bytes.size() ? sh->slot_kv_bytes[(size_t) slot] : 0;
+        const uint64_t grow = need > cur ? need - cur : 0;
+        if (sh->refuse_above_kv > 0 && sh->total_kv() + grow > sh->refuse_above_kv)
+            return {basalt::model::Status::Refused, "pool short"};
         if ((size_t) slot < sh->slot_kv_bytes.size())
-            sh->slot_kv_bytes[(size_t) slot] = std::max(sh->slot_kv_bytes[(size_t) slot], (uint64_t) positions * sh->bytes_per_token);
+            sh->slot_kv_bytes[(size_t) slot] = std::max(cur, need);
         return {};
     }
     void kv_trim(int64_t positions) override {
@@ -258,6 +280,7 @@ struct Harness {
         sl.ids.resize(n_tok);
         for (size_t i = 0; i < n_tok; ++i) sl.ids[i] = (int32_t) ((b * 17 + i) % 200) + 1;
         sl.idle_busy = idle_busy;
+        sl.idle_decode_busy = rt->decode_busy_s;
         sl.idle_wall = Clock::now();
         sessions[(size_t) b]->cells = sl.ids;
         sessions[(size_t) b]->state = {12345ULL + (uint64_t) b, (int64_t) n_tok};
@@ -309,6 +332,8 @@ void test_parked_branch_longer_than_prompt() {
         CHECK(std::find(events.begin(), events.end(), valid ? "prefill:3:9999" : "prefill:3:39999") != events.end());
     }
 }
+
+#include "preempt_idle_evict_parked_branch.inc"
 
 void test_short_warm_turn_preserves_grace() {
     Harness h(4);
@@ -820,6 +845,84 @@ void test_sustained_pressure_drops_permanently_refused_slot() {
     }
 }
 
+void test_decode_window_uses_decode_busy_grace() {
+    const uint64_t M = 1ull << 20;
+
+    // 1. Long prefill pushes busy_s past kParkAfterBusy while decode_busy_s stays inside the grace:
+    // decode-window pool_back must not park the idle slot, then parks it once decode_busy_s reaches the grace.
+    {
+        Harness h(3);
+        h.sh->ripe_kv_want = 100 * M;
+        h.sh->ripe_kv_keep = 0;
+        h.rt->busy_s = 120.0;
+        h.rt->decode_busy_s = 4.0;
+        h.make_idle(1, 100.0, 2000 * M);   // total busy = 20 s (>= 15 s), idle_decode_busy = 4.0
+        h.rt->decode_busy_s = 5.0;         // decode busy = 1.0 s (< 15 s)
+        CHECK(h.rt->pool_back(2, 4096, true, false, 0, /*decode_window=*/true).ok());
+        CHECK(h.sh->parked_slots.empty());
+        CHECK(h.rt->bs[1].cached);
+        CHECK(h.sh->kv_room_take_calls == 0);
+
+        h.rt->decode_busy_s = 19.0;        // decode busy = 15.0 s (>= 15 s)
+        CHECK(h.rt->pool_back(2, 4096, true, false, 0, /*decode_window=*/true).ok());
+        CHECK((h.sh->parked_slots == std::vector<int>{1}));
+        CHECK(!h.rt->bs[1].cached);
+        CHECK(h.sh->kv_room_take_calls == 1);
+    }
+
+    // 2. Admission (decode_window=false) still uses total busy_s, parking ripe idle slots before a new request.
+    {
+        Harness h(3);
+        h.sh->ripe_kv_want = 100 * M;
+        h.sh->ripe_kv_keep = 0;
+        h.rt->busy_s = 120.0;
+        h.rt->decode_busy_s = 4.0;
+        h.make_idle(1, 100.0, 2000 * M);
+        h.rt->decode_busy_s = 5.0;
+        CHECK(h.rt->pool_admit(2, 4096, 0).ok());
+        CHECK((h.sh->parked_slots == std::vector<int>{1}));
+        CHECK(!h.rt->bs[1].cached);
+    }
+
+    // 3. Genuine VRAM shortage (kv_back Refused) still parks immediately during a decode window.
+    {
+        Harness h(3);
+        h.sh->bytes_per_token = 1024;
+        h.sh->refuse_above_kv = 1000 * M;
+        h.rt->busy_s = 120.0;
+        h.rt->decode_busy_s = 4.0;
+        h.make_idle(1, 100.0, 2000 * M);
+        h.rt->decode_busy_s = 5.0;
+        CHECK(h.rt->pool_back(2, 4096, true, false, 0, /*decode_window=*/true).ok());
+        CHECK((h.sh->parked_slots == std::vector<int>{1}));
+        CHECK(!h.rt->bs[1].cached);
+    }
+
+    // 4. Solo idle session (-1) also uses solo_idle_decode_busy during decode windows.
+    {
+        Harness h(3);
+        h.sh->ripe_kv_want = 100 * M;
+        h.sh->ripe_kv_keep = 0;
+        h.rt->busy_s = 120.0;
+        h.rt->decode_busy_s = 4.0;
+        h.rt->live.assign(64, 7);
+        h.rt->live_ok = true;
+        h.rt->solo_idle_busy = 100.0;
+        h.rt->solo_idle_decode_busy = 4.0;
+        h.rt->solo_idle_wall = Clock::now();
+        h.sessions[0]->cells = h.rt->live;
+        h.sessions[0]->state = {77ULL, 64};
+        h.sh->slot_kv_bytes[0] = 2000 * M;
+        h.rt->decode_busy_s = 5.0;
+        CHECK(h.rt->pool_back(2, 4096, true, false, 0, /*decode_window=*/true).ok());
+        CHECK(h.rt->live_ok);
+        h.rt->decode_busy_s = 19.0;
+        CHECK(h.rt->pool_back(2, 4096, true, false, 0, /*decode_window=*/true).ok());
+        CHECK(!h.rt->live_ok);
+        CHECK(h.sh->kv_room_take_calls == 1);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -838,7 +941,16 @@ int main() {
     test_host_ram_refusal_retry_policy_boundaries();
     test_host_ram_refusal_retries_after_cooldown_while_tier_cap_stays_pinned();
     test_sustained_pressure_drops_permanently_refused_slot();
+    test_decode_window_uses_decode_busy_grace();
+    // last: it reads the protocol's answers back from stdout
+    const auto answers = std::filesystem::temp_directory_path() /
+        ("preempt_idle_evict_test_" + std::to_string(Clock::now().time_since_epoch().count()) + ".txt");
+    if (std::freopen(answers.string().c_str(), "w+b", stdout) == nullptr) return 1;
+    test_parked_branch_past_the_pool();
+    std::fclose(stdout);
+    std::error_code ec;
+    std::filesystem::remove(answers, ec);
     if (g_fail) return 1;
-    std::printf("preempt_idle_evict_test: ok\n");
+    std::fprintf(stderr, "preempt_idle_evict_test: ok\n");
     return 0;
 }

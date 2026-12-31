@@ -182,10 +182,11 @@ public:
     /// the idle slots' conversations among them (put_slot) and their bytes
     size_t slot_size() const { return slot_count_; }
     size_t slot_bytes() const { return slot_bytes_; }
-    /// What dropping every parked conversation, idle slots' included, takes off the budget.  Retained K/V is excluded.
-    size_t evictable_bytes() const { return bytes_; }
-    /// The RAM it gives back: a running state counts once, and not at all while something else holds it too or its
-    /// block is one the checkpoint pool keeps.
+    /// What dropping every parked conversation, idle slots' included, takes off the budget.  Retained K/V is excluded,
+    /// and so is what reserve_return keeps.
+    size_t evictable_bytes() const { return bytes_ - kept_bytes(); }
+    /// The RAM it gives back: a running state counts once, and not at all while something else holds it too (a park
+    /// that reserve_return keeps, for one) or its block is one the checkpoint pool keeps.
     size_t reclaimable_bytes() const;
     size_t evictions() const { return evictions_; }
     /// Called with each park destroyed for room, before its memory goes; one handed to the disk tier is not dropped.
@@ -323,6 +324,14 @@ public:
     /// are already counted as part of the image.
     bool can_fit_slot(size_t incoming, size_t warm_credit = 0) const;
 
+    /// Room for an image that was taken at `since` (conversation_monotonic_ns) and may come back. Until end_return(),
+    /// put_slot counts its `bytes` and, with `place`, a slot place as held, and nothing parked since then is evicted. A
+    /// budgeted put() does not count the reservation: it can take the held room, and one that finds no other room ends
+    /// the protection. Without such a put(), the return evicts none of it either, as long as the count limit leaves the
+    /// image its place.
+    void reserve_return(uint64_t since, size_t bytes, bool place);
+    void end_return() { returning_since_ = returning_ = returning_place_ = 0; }
+
     /// Park an idle slot conversation: up to `keep` slots when disabled, or `max(keep, slots_)` within global `budget_`
     /// when enabled (oldest leaves first, budgeted before slots, to disk when spilling). Returns this park's LockFigures.
     LockFigures put_slot(SavedConversation&& image, size_t keep, size_t recycle_limit = 0);
@@ -399,6 +408,10 @@ private:
     static double eviction_score(const SavedConversation& e);
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, dropped_ = 0, superseded_ = 0, freed_ = 0;
     size_t slot_bytes_ = 0, slot_count_ = 0;
+    uint64_t returning_since_ = 0;                 // reserve_return: what was parked since then stays; 0: nothing is protected
+    size_t returning_ = 0, returning_place_ = 0;   // its bytes and its slot place
+    bool parked_since(const SavedConversation& e) const { return returning_since_ && e.parked_at >= returning_since_; }
+    size_t kept_bytes() const;                     // of the parks that stay until end_return
     const HostRangeLock* range_lock_ = nullptr;   // parks K/V out of the OS's reach while it stays parked
     std::function<size_t()> cap_of_;              // the most bytes held locked at once, read at each park
     size_t locked_ = 0;
