@@ -277,18 +277,19 @@ def catalog_routes(router, shared):
                 return 500, f"the config file can't be written: {e.strerror or e}"
 
         def _hold_pack(self, path, entries, base):
-            """Claim the router models the pack's file is registered under — the config's aliases and the names the
-            started models know it by — for the deletion: (claimed services, None) when none is loaded, loading or
-            busy and none can start loading it while the claims are held, else ([], (409, message))."""
+            """Claim the router models the pack's file is registered under — the names the started models know it by,
+            from the startup metadata — for the deletion: (claimed services, None) when none is loaded, loading or
+            busy and none can start loading it while the claims are held, else ([], (409, message)). The live config's
+            aliases are only a fallback when the startup metadata is unknown: a config entry retargeted to another
+            pack keeps its alias, so the live entries would hold a running model serving a different file."""
             from serve import model_catalog
-            names = model_catalog.pack_aliases(self._named_entries(entries), base, path)
             editor = getattr(shared, "config_editor", None)
-            if editor is not None and callable(getattr(editor, "served", None)):
+            if callable(getattr(editor, "served", None)):
                 # the metadata records a pack's full startup path; only an entry without one (a bare name resolved
                 # against the working directory) falls back to the file's own name — see config_edit.served_matches
-                for entry in editor.served() or []:
-                    if entry[0] not in names and served_matches(entry, path):
-                        names.append(entry[0])
+                names = list(dict.fromkeys(entry[0] for entry in editor.served() or [] if served_matches(entry, path)))
+            else:
+                names = model_catalog.pack_aliases(self._named_entries(entries), base, path)
             why = {"loaded": "is loaded: unload it first", "loading": "is loading: try again in a moment",
                    "busy": "has a request running or queued: try again in a moment"}
             held: list = []

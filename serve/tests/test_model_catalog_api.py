@@ -211,7 +211,8 @@ class Api(unittest.TestCase):
         config.write_text(json.dumps({"version": 2, "models": models}) + "\n", encoding="utf-8")
         old = (getattr(shared, "config_editor", None), getattr(shared, "config_entries", None),
                getattr(shared, "config_dir", None))
-        shared.config_editor = ConfigEditor(str(config), ["--mock-engine", "--config", str(config)], None, lambda: [])
+        served = [(m.get("alias") or Path(m["model"]).name, Path(m["model"]).name, str(m["model"])) for m in models]
+        shared.config_editor = ConfigEditor(str(config), ["--mock-engine", "--config", str(config)], None, lambda: served)
         shared.config_entries = entries if entries is not None else models
         shared.config_dir = self.tmp.name
         return config, shared, old

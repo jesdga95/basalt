@@ -99,6 +99,53 @@ class DeleteGuard(unittest.TestCase):
                 else:
                     setattr(shared, name, value)
 
+    def test_a_retargeted_alias_does_not_hold_the_model_running_another_pack(self):
+        # alias "main" was started on old.basalt; a config edit now names new.basalt under that alias. Deleting the
+        # new pack must not claim (refuse or tombstone) the running model that still serves the old one.
+        from serve.config_edit import ConfigEditor
+        router = self.httpd.router
+        front, shared = router.front, router.shared
+        keep = Path(self.tmp.name) / "Retarget-Keep.basalt"
+        old_pack = Path(self.tmp.name) / "Retarget-Old.basalt"
+        new_pack = Path(self.tmp.name) / "Retarget-New.basalt"
+        for pack in (keep, old_pack, new_pack):
+            pack.write_bytes(b"x" * 10)
+        startup = [{"model": str(keep), "alias": "retarget-keep"},
+                   {"model": str(old_pack), "alias": "retarget-main"}]
+        live = [{"model": str(keep), "alias": "retarget-keep"},
+                {"model": str(new_pack), "alias": "retarget-main"}]
+        config = Path(self.tmp.name) / "config-retarget.json"
+        config.write_text(json.dumps({"version": 2, "models": live}) + "\n", encoding="utf-8")
+        old = (getattr(shared, "config_editor", None), getattr(shared, "config_entries", None),
+               getattr(shared, "config_dir", None), getattr(shared, "model_dir", None), front.model)
+        shared.config_editor = ConfigEditor(str(config), ["--mock-engine", "--config", str(config)], None,
+                                            lambda: [("retarget-keep", keep.name, str(keep)),
+                                                     ("retarget-main", old_pack.name, str(old_pack))])
+        shared.config_entries = startup
+        shared.config_dir = self.tmp.name
+        shared.model_dir = Path(self.tmp.name)
+        front.model = "retarget-main"
+        try:
+            with mock.patch.object(front, "loaded", return_value=True):
+                status, body = self._post("/api/model-catalog/delete", {"path": str(new_pack)})
+            self.assertEqual(status, 200, body)
+            self.assertFalse(new_pack.exists())
+            self.assertTrue(old_pack.exists(), "the pack the running model uses is untouched")
+            self.assertTrue(keep.exists())
+            saved = json.loads(config.read_text(encoding="utf-8"))["models"]
+            self.assertEqual(saved, [startup[0]])
+            self.assertNotIn(front, router._deleted, "the model still serving the old pack is not tombstoned")
+            self.assertNotIn(front, router._deleting)
+        finally:
+            router._deleted.discard(front)
+            router._deleting.discard(front)
+            front.model = old[4]
+            for name, value in zip(("config_editor", "config_entries", "config_dir", "model_dir"), old[:4]):
+                if value is None:
+                    shared.__dict__.pop(name, None)
+                else:
+                    setattr(shared, name, value)
+
     def test_the_leftover_folders_are_snapshotted_before_their_paths_are_built(self):
         from serve import handler_catalog
         shared = self.httpd.router.shared
