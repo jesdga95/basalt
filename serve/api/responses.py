@@ -198,34 +198,33 @@ def _tool_output(item, param):
 
 
 def _normalize_search_entry(entry, namespace=None, ns_description="", deferred_by_name=None):
-    """Expand one `tool_search_output.tools` entry into normalized callable tool dicts (flattening namespaces)."""
+    """Yield each callable schema separately so expansion can stop inside a namespace."""
     if not isinstance(entry, dict):
-        return []
+        return
     kind = entry.get("type")
     if kind == "namespace":
         ns, members = entry.get("name"), entry.get("tools")
         desc = entry.get("description")
         if namespace is None and isinstance(ns, str) and ns and isinstance(members, list):
-            out = []
             ns_desc = desc if isinstance(desc, str) else ""
             for member in members:
-                out.extend(_normalize_search_entry(member, ns, ns_desc, deferred_by_name))
-            return out
-        return []
+                yield from _normalize_search_entry(member, ns, ns_desc, deferred_by_name)
+        return
     if kind == "tool_reference":
         ref_name = entry.get("tool_name")
         if isinstance(ref_name, str) and deferred_by_name and ref_name in deferred_by_name:
-            return [deferred_by_name[ref_name]]
-        return []
+            yield deferred_by_name[ref_name]
+        return
     if kind not in (None, "function"):
-        return []
+        return
     name = entry.get("name")
     if not isinstance(name, str) or not name:
-        return []
+        return
     flat = f"{namespace}.{name}" if namespace else name
     has_params = "parameters" in entry or "inputSchema" in entry
     if not has_params and deferred_by_name and flat in deferred_by_name:
-        return [deferred_by_name[flat]]
+        yield deferred_by_name[flat]
+        return
     desc = entry.get("description")
     description = desc if isinstance(desc, str) else ""
     if ns_description:
@@ -239,7 +238,7 @@ def _normalize_search_entry(entry, namespace=None, ns_description="", deferred_b
     out = {"name": flat, "description": description, "parameters": params}
     if entry.get("strict") is True:
         out["strict"] = True
-    return [out]
+    yield out
 
 
 def _declared_tools(req: dict, strict: bool = False) -> list[tuple]:
@@ -359,6 +358,32 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
     deferred_by_name = None
     search_bytes_left = MAX_TOOL_REFERENCE_BYTES
 
+    def search_result(tools, param):
+        nonlocal deferred_by_name
+
+        def charge(size):
+            nonlocal search_bytes_left
+            search_bytes_left -= size
+            if search_bytes_left < 0:
+                raise ResponsesError("tool_search_output exceeds the 64 MiB limit", param)
+
+        if isinstance(tools, list) and tools:
+            if deferred_by_name is None:
+                deferred_by_name = _deferred_index(req)
+            expanded = []
+            for entry in tools:
+                for schema in _normalize_search_entry(entry, deferred_by_name=deferred_by_name):
+                    text = json.dumps(schema, ensure_ascii=False)
+                    charge(len(text.encode()) + 2)  # brackets or separator
+                    expanded.append(text)
+            if expanded:
+                return "[" + ", ".join(expanded) + "]"
+            content = json.dumps(tools, ensure_ascii=False)
+        else:
+            content = tools if isinstance(tools, str) else "No matching deferred tools were found."
+        charge(len(content.encode()))
+        return content
+
     def turn(content=""):
         nonlocal open_turn
         open_turn = {"role": "assistant", "content": content}
@@ -432,22 +457,7 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
             call_id = item.get("call_id")
             if call_id is not None and not isinstance(call_id, str):
                 raise ResponsesError("call_id must be a string", param + ".call_id")
-            tools = item.get("tools")
-            if isinstance(tools, list) and tools:
-                if deferred_by_name is None:
-                    deferred_by_name = _deferred_index(req)
-                expanded = []
-                for entry in tools:
-                    expanded.extend(_normalize_search_entry(entry, deferred_by_name=deferred_by_name))
-                content = json.dumps(expanded if expanded else tools, ensure_ascii=False)
-            elif isinstance(tools, str):
-                content = tools
-            else:
-                content = "No matching deferred tools were found."
-            size = len(content.encode())
-            if size > search_bytes_left:
-                raise ResponsesError("tool_search_output exceeds the 64 MiB limit", param)
-            search_bytes_left -= size
+            content = search_result(item.get("tools"), param)
             messages.append({"role": "tool", "content": content, "_call_id": call_id})
             open_turn = None
             thinking.clear()

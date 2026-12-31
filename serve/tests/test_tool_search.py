@@ -443,6 +443,27 @@ class PrefixStability(unittest.TestCase):
             with self.assertRaisesRegex(ResponsesError, "64 MiB"):
                 input_messages({"tools": [TS_DECL], "input": [TSO1, tso("ts2", [GOALS_NS])]})
 
+    def test_repeated_references_stop_expanding_at_the_byte_limit(self):
+        tool = {**fn("lookup", "café"), "defer_loading": True}
+        ref = {"type": "tool_reference", "tool_name": "lookup"}
+        req = {"tools": [TS_DECL, tool], "input": [tso("s", [ref])]}
+        size = len(input_messages(req)[-1]["content"].encode())
+
+        class References(list):
+            def __iter__(self):
+                yield from super().__iter__()
+                raise AssertionError("read past the expansion limit")
+
+        ns = {"type": "namespace", "name": "ns", "tools": References([ref, ref])}
+        with patch("serve.api.responses.MAX_TOOL_REFERENCE_BYTES", size - 1):
+            with self.assertRaisesRegex(ResponsesError, "64 MiB"):
+                input_messages(req)
+        for entries in (References([ref, ref]), [ns]):
+            with self.subTest(namespace=entries[0]["type"] == "namespace"), patch(
+                    "serve.api.responses.MAX_TOOL_REFERENCE_BYTES", size):
+                with self.assertRaisesRegex(ResponsesError, "64 MiB"):
+                    input_messages({**req, "input": [tso("s", entries)]})
+
 
 if __name__ == "__main__":
     unittest.main()
