@@ -272,9 +272,19 @@ bool SessionRuntime::park_idle_slot(int b) {
 
     clear_park_refusal(b);
 
-    if (b >= 0) bs[(size_t) b].cached = false;
-    else if (solo_out != nullptr) solo_out->live_ok = false;
-    else live_ok = false;
+    // The proof goes with the cells on BOTH branches. With b >= 0 the cells trimmed below are slot b's; with b < 0
+    // this is the solo session and the active slot was settled on 0 above (set_active(b >= 0 ? b : 0)), so the cells
+    // trim_kv releases are slot 0's - and the else branches used to touch only `live_ok`, leaving bs[0] proved while
+    // its cells were gone. `ids`/`imgs`/`cks` above alias the solo book, never bs[0].*, so they clear nothing there.
+    // The block index keeps this conversation's states: the cells left VRAM, so slot_copy_possible refuses them while
+    // the conversation is parked, but the states are page-locked here and a conversation that comes back to its slot
+    // can be served from them again. The budget and the idle trim bound what is kept.
+    if (b >= 0) { bs[(size_t) b].cached = false; bs[(size_t) b].cells_verified = 0; bs[(size_t) b].cells_owner_key = 0; }
+    else {
+        if (solo_out != nullptr) solo_out->live_ok = false;
+        else live_ok = false;
+        if (!bs.empty()) { bs[0].cells_verified = 0; bs[0].cells_owner_key = 0; }
+    }
     ids.clear();
     imgs.clear();
     cks.clear();

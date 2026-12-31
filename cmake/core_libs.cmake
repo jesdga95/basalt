@@ -365,6 +365,13 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME expert_layout_test COMMAND expert_layout_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/native_experts)
   set_tests_properties(expert_layout_test PROPERTIES TIMEOUT 60)
   endif()
+  # the RAM block index behind --kv-block-index-mib: keys, ownership, the epoch, the budget and the age rule
+  # (block_index.hpp, CPU only; key_of comes from the store's format translation unit). It links only `tiers`, which
+  # every model configuration builds, so it stays outside the model guards.
+  add_executable(block_index_test tests/core/block_index_test.cpp)
+  target_link_libraries(block_index_test PRIVATE tiers)
+  basalt_cpu_test(NAME block_index_test COMMAND block_index_test)
+  set_tests_properties(block_index_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 60)
   # core sizing/retention tests (CPU, no GPU, no file)
   add_executable(core_header_tests
     tests/core/core_header_suite_main.cpp

@@ -81,7 +81,7 @@ struct TestRequest final : Request {
     int place_calls = 0;
     void place_media() override { ++place_calls; }
     std::function<Flow()> on_admit;
-    std::function<bool(const ConvCheckpoint&)> on_mount;
+    std::function<bool(const MountedState&)> on_mount;
     int32_t restored_first = -1;
     Flow admit_room() override { return on_admit ? on_admit() : Flow::proceed; }
     Flow restore_image() override {
@@ -93,7 +93,7 @@ struct TestRequest final : Request {
     Flow set_sampling() override { return Flow::proceed; }
     Flow read_to(int64_t) override { return Flow::proceed; }
     bool release_room() override { return true; }
-    bool checkpoint_mount(const ConvCheckpoint& c) override { return on_mount ? on_mount(c) : true; }
+    bool checkpoint_mount(const MountedState& s) override { return on_mount ? on_mount(s) : true; }
 };
 
 // The request as restore() leaves it before the respell: the prompt in both views, its own current ids.
@@ -601,7 +601,7 @@ int main() {
             h.rt.admit_backed = h.req.n + 4;
             return admit_calls == 2 ? Flow::error : Flow::proceed;
         };
-        h.req.on_mount = [&](const ConvCheckpoint&) {
+        h.req.on_mount = [&](const MountedState&) {
             h.rt.err = "injected mount failure";
             return false;
         };
@@ -635,7 +635,7 @@ int main() {
             h.rt.admit_backed = h.req.n + 4;
             return admit_calls == 2 ? Flow::next : Flow::proceed;
         };
-        h.req.on_mount = [&](const ConvCheckpoint&) {
+        h.req.on_mount = [&](const MountedState&) {
             ++mount_calls;
             h.rt.err = "injected mount failure";
             return false;
@@ -654,7 +654,7 @@ int main() {
         req2.n = 4;
         req2.max_new = 4;
         req2.on_admit = [&] { h.rt.admit_backed = req2.n + 4; return Flow::proceed; };
-        req2.on_mount = [&](const ConvCheckpoint&) { ++mount_calls; return true; };
+        req2.on_mount = [&](const MountedState&) { ++mount_calls; return true; };
         CHECK(req2.prepare_prompt() == Flow::proceed);
         CHECK(req2.restore() == Flow::proceed);
         CHECK(req2.resume == 0 && mount_calls == 1);

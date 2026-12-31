@@ -97,6 +97,12 @@ void Runtime::BSlot::end_partial() {
     partial_prompt.clear();
     partial_imgs.clear();
     partial_owner = 0;
+    // `ids` become this slot's conversation here, so the index no longer needs the proof to know what the cells hold -
+    // and the next request to read into this slot clears it anyway (request_restore.cpp). Clearing it here keeps it
+    // from outliving the read that set it.
+    // `cells_owner_key` goes with it: both describe the cells, and `by_ids` covers the boundary from here on.
+    cells_verified = 0;
+    cells_owner_key = 0;
 }
 
 bool Runtime::sampled_copies(int b) const {

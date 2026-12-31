@@ -6,6 +6,15 @@
 
 namespace basalt::program::serve {
 
+namespace {
+// A chain checkpoint's state as a mountable one. `c` outlives the call, so the no-op deleter over its bytes is safe.
+MountedState mount_of(const ConvCheckpoint& c) {
+    return MountedState{std::shared_ptr<const basalt::core::CheckpointBytes>(
+                            &c.state_a, [](const basalt::core::CheckpointBytes*) {}),
+                        (int64_t) c.ids.size(), 0, 0};
+}
+}  // namespace
+
 // the VRAM share of the experts looked up while decoding; experts a bus copy or another GPU served are in neither
 // count, so that share is said beside it
 void Runtime::log_expert_counts(int64_t hits, int64_t lookups, int64_t offloaded) {
@@ -60,7 +69,7 @@ void Request::restore_decode_only_neutral() {
         if (runtime_.conversations) runtime_.conversations->limit_reuse(0);
     };
     if (runtime_.o.prompt_cache > 0 && neutral_snap.has_value()) {
-        if (checkpoint_mount(*neutral_snap)) {
+        if (checkpoint_mount(mount_of(*neutral_snap))) {
             runtime_.live = std::move(neutral_snap->ids);
             runtime_.live_imgs = std::move(neutral_snap->imgs);
             runtime_.adapter_cached = 0;
@@ -82,7 +91,7 @@ void Request::restore_decode_only_neutral() {
     neutral_snap.reset();
     if (runtime_.o.prompt_cache > 0) {
         if (const ConvCheckpoint* c = stopped_prompt_checkpoint(runtime_.checks)) {
-            if (checkpoint_mount(*c)) {
+            if (checkpoint_mount(mount_of(*c))) {
                 runtime_.live = c->ids;
                 runtime_.live_imgs = c->imgs;
                 runtime_.adapter_cached = 0;
@@ -113,7 +122,7 @@ Flow Request::complete() {
     // slot keeps them, rather than holding those checkpoints with an invalid live conversation (which no park moves out).
     if (cancelled && yielded_at < 0 && runtime_.o.prompt_cache > 0 && !(req_decode_only && decode_adapter_on)) {
         if (const ConvCheckpoint* c = stopped_prompt_checkpoint(runtime_.checks)) {
-            if (!checkpoint_mount(*c)) {
+            if (!checkpoint_mount(mount_of(*c))) {
                 basalt::log::warn("basalt serve", "restoring a stopped prompt checkpoint failed (%s); the slot's prefix is dropped",
                                   runtime_.err.c_str());
                 runtime_.err.clear();

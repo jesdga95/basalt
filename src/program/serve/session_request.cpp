@@ -327,9 +327,14 @@ bool SessionRequest::capture_neutral_snap(int64_t to, ConvCheckpoint& out) {
     return true;
 }
 
-bool SessionRequest::checkpoint_mount(const ConvCheckpoint& c) {
-    basalt::model::Result r = rt_.restore_running_from(c.state_a, (int64_t) c.ids.size());
-    if (r.ok()) r = rt_.session().set_history(c.ids.data(), (int64_t) c.ids.size());
+bool SessionRequest::checkpoint_mount(const MountedState& s) {
+    // An indexed state belongs to an entry that may have left the index or been replaced since the match. The size
+    // check inside restore_running_from is the gate on the session's carve and PLE history; it is not weakened.
+    if (s.key != 0 && !runtime_.blocks.holds(s.key, s.epoch)) return false;
+    basalt::model::Result r = rt_.restore_running_from(*s.state, s.pos);
+    // The history is this prompt's own prefix up to the mounted extent: a chain checkpoint mounted here is that prefix
+    // (restore() only keeps checkpoints that start this prompt), and an indexed state's key is this prompt's tokens.
+    if (r.ok()) r = rt_.session().set_history(ids32.data(), s.pos);
     if (!r.ok()) runtime_.err = r.message;
     return r.ok();
 }

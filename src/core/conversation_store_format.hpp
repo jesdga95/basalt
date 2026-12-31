@@ -1,6 +1,7 @@
 // src/core/conversation_store_format.hpp - the conversation store container format and its readers and writers, shared by the store translation units.
 #pragma once
 
+#include "basalt/core/conversation_hash.hpp"
 #include "basalt/core/conversation_store.hpp"
 
 #include "basalt/core/progress.hpp"
@@ -133,35 +134,9 @@ struct Src {
 
 using Srcs = std::vector<Src>;
 
-// Streaming XXH64 hasher matching conversation_store_hash() at every byte boundary.
-// digest() is non-destructive, so repeated update() + digest() hashes growing prefixes in linear time.
-class Xxh64Stream {
-public:
-    explicit Xxh64Stream(uint64_t seed) noexcept { reset(seed); }
-
-    void reset(uint64_t seed) noexcept;
-    void update(const void* data, size_t n) noexcept;
-    uint64_t digest() const noexcept;
-
-private:
-    uint64_t total_len_ = 0;
-    uint64_t seed_ = 0;
-    uint64_t v1_ = 0;
-    uint64_t v2_ = 0;
-    uint64_t v3_ = 0;
-    uint64_t v4_ = 0;
-    uint8_t buf_[32]{};
-    uint32_t buf_len_ = 0;
-};
-
-uint64_t key_from_ids_hash(uint64_t ids_hash, size_t n, const std::vector<ConversationImageKey>& imgs);
-
-// What the hash of a key's tokens starts from: 1 for the base model, else the adapter's id hashed.
-uint64_t adapter_seed(uint64_t adapter);
-uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, uint64_t adapter);
-
-uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, uint64_t adapter);
-
+// Xxh64Stream, key_from_ids_hash, adapter_seed and key_of are declared in basalt/core/conversation_hash.hpp, which
+// this header includes: the serve layer builds keys too (the block index behind --kv-block-index-mib) and this file is
+// on no target's include path.
 // the images of `all` that start before `tokens`
 std::vector<ConversationImageKey> imgs_below(const std::vector<ConversationImageKey>& all, int64_t tokens);
 

@@ -129,9 +129,9 @@ struct TestRequest final : Request {
         out.state_a.assign(16, (uint8_t) (to & 0xff));
         return true;
     }
-    bool checkpoint_mount(const ConvCheckpoint& c) override {
+    bool checkpoint_mount(const MountedState& s) override {
         ++mount_calls;
-        last_mount_len = (int64_t) c.ids.size();
+        last_mount_len = s.pos;
         return true;
     }
     Flow read_to(int64_t to) override {

@@ -151,6 +151,7 @@ public:
     bool park_current(size_t held, int64_t kept) override;
     bool park_untiered(bool handoff);
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;
+    bool copy_cells_to(int b, int64_t pos, std::string& e) override;
     bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) override;
     bool slots_share_cells() const override { return false; }
     int64_t idle_copy_limit() const override { return sessions_[0]->idle_copy_limit(); }
@@ -170,6 +171,14 @@ public:
     int64_t slot_context(int) const override { return o.max_context; }
     bool slot0_solo() const override { return o.batch > 0; }
     bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt);
+    /// The running state at a stride checkpoint, into the block index (--kv-block-index-mib). Not a chain checkpoint:
+    /// it never enters any chain, so the chains' retention never sees it. `to` must be the read's own end: a GDN state
+    /// cannot be rewound (session_write.cpp, block_checkpoint).
+    /// `read_slot` is the slot this read is filling, the choice slot_bind binds to (request_restore.cpp, slot_b): its
+    /// cells are in VRAM while the read runs, and neither `cached` nor `active` says so yet. `active_slot()` carries
+    /// that slot only on the paths that bind one; park code moves it and restores it (session_park.cpp), so it names
+    /// whichever slot was spilled last elsewhere.
+    bool block_checkpoint(int64_t to, const std::vector<int64_t>& prompt, int read_slot);
     basalt::model::Result save_running_now(basalt::core::CheckpointBytes& to, int64_t pos);
     bool running_state_fits(int64_t pos, size_t saved);
     // session_pool.cpp
@@ -448,7 +457,7 @@ private:
     bool release_room() override;
     void set_adapter(uint64_t id) override { rt_.session().set_adapter(id); }
     bool capture_neutral_snap(int64_t to, ConvCheckpoint& out) override;
-    bool checkpoint_mount(const ConvCheckpoint& c) override;
+    bool checkpoint_mount(const MountedState& s) override;
     Flow set_sampling() override;
     Flow read_to(int64_t to) override;
     void limit_parts() override;

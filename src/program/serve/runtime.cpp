@@ -682,6 +682,15 @@ void Runtime::trim_check_pool(bool strides_only, uint64_t saved_turn) {
     }
 }
 
+// The block index's byte budget and its count cap, after a capture put a state in it. The victim is the record with
+// the lowest lru; its age rule is NOT here, because this runs beside a capture and not from a timer -
+// expire_idle_conversations runs blocks.trim_idle, which commands.cpp reaches on the serve loop.
+void Runtime::trim_block_index() {
+    if (!blocks.enabled()) return;
+    ckd_finish();   // a state whose save is still in flight must not be freed under it
+    blocks.trim(basalt::core::kIndexMaxRecords);
+}
+
 void Runtime::trace_error_dump() {
     auto& rec = basalt::core::trace::Recorder::get();
     if (!rec.running()) return;   // no recorder, or none left: a dump here would push the useful ones out
