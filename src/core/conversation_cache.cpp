@@ -332,6 +332,12 @@ bool ConversationCache::holds(size_t incoming, size_t held, size_t warm_credit) 
     return budget_holds(enabled(), budget_, prefault_bytes(), incoming, held, warm_credit);
 }
 
+bool ConversationCache::keeps_reuse(size_t incoming, size_t held, size_t warm_credit) const {
+    held = budget_room_held(held, warm_credit, prefault_bytes());
+    return enabled() && held <= budget_ && incoming <= budget_ - held &&
+           accounted_bytes() <= budget_ - held - incoming;
+}
+
 bool ConversationCache::make_room(size_t incoming, size_t held, size_t warm_credit) {
     held = budget_room_held(held, warm_credit, prefault_bytes());   // saturates; the budget test below refuses the overflow
     if (!enabled() || held > budget_ || incoming > budget_ - held) return false;

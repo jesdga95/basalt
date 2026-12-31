@@ -422,6 +422,12 @@ Flow Request::restore() {
         std::string de;
         basalt::core::Admission why;
         bool admitted = runtime_.capture_admit_reclaiming(need, floor, "a disk read", &why);
+        if (!admitted && why.check != basalt::core::AdmitCheck::NoTelemetry && runtime_.conversations &&
+            (runtime_.conversations->retained_bytes() > 0 || runtime_.conversations->prefault_bytes() > 0)) {
+            runtime_.conversations->limit_reuse(0);
+            runtime_.shed_park_pool();
+            admitted = runtime_.capture_admit_reclaiming(need, floor, "a disk read", &why);
+        }
         const bool in_files = disk_kv_in_files(admitted);
         const int64_t wanted = on_disk.tokens;
         if (in_files) {   // only the running states come to RAM
