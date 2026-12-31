@@ -168,6 +168,14 @@ refused with the modes it runs.
 - An STQ `v8` layer runs its VRAM-resident experts of 24 rows or fewer in grouped launches, and stages the rest per
   expert: fused over the compressed blob when small, or dequantized to FP16 for the gate/up product, the clamped SwiGLU
   and the down product when large.
+- Dense projections stored as EXL3 mul1 blobs (a hybrid pack's type 224 + k2 tensors, declared in `meta.exl3`) run
+  prompts of 32 rows or more as Q8 planes through `prefill::q8`, and smaller calls as a trellis tensor-core product
+  ([precision](../precision/hy41-flash.md#dense-exl3-projections-and-the-exl3-routed-expert-prompt-path)).
+- On uniform-rate EXL3 layers, card-resident experts of more than 24 pair rows run a grouped block-MXFP8 prompt path: a
+  batch of up to 16 experts decodes its trellises once to E4M3 weight blocks (a power-of-two scale per 32 values), the
+  Hadamard transforms stay on the activations and outputs in fp32, and the gate, up and down products run on the
+  block-scaled FP8 tensor cores. Experts of 24 rows or fewer, RAM and peer-staged experts, and mixed-rate layers keep
+  the fused or FP16 dequant path.
 - The indexer scores every pooled key for every row, so its cost grows with the context. At 1,015,207 tokens with `--kv fp8`
   the prompt read in 486 s (2,090 tok/s, both cards at their default power limits) and a needle at 50 % was found. Needles at
   10, 50 and 90 % of a 253,410-token prompt were found with either cache format.
