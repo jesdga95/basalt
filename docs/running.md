@@ -478,6 +478,9 @@ The Qwen models read a picture's transparent pixels over white.
 `--vision-exe PATH` (config: `"vision-exe"` in a model entry) names the sidecar executable of a GPU-number or `cpu` mode; the
 default is `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary.
 
+Encoded pictures and videos are files in a `basalt-vision-*` folder of the temp directory, up to `vision-cache-mib` (1 GiB) of them.
+The folder goes with its server. A server that is killed leaves its folder, and the next start removes it.
+
 `dynamic` borrows the cache's last slots per image and refills them afterwards, so the cache is identical after. On a
 layer split (`gpu-mode split`) it lends the main card's slots and the later cards keep their own caches; the picture's rows
 then go through the split prompt path. Hy4-flash reads images with `dynamic` only: its main-card expert slots go back for the request's pictures and fill again as after a
