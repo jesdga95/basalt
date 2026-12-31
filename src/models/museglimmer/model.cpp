@@ -910,7 +910,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             ? ask.host_pinnable
             : (ask.host_available > 0 ? std::optional<uint64_t>{ask.host_available} : std::nullopt);
     // Place against the post-placement free (see kRuntimeBytes), so the embedding-spill decision matches the load.
-    const uint64_t place_free = c.free > kRuntimeBytes ? c.free - kRuntimeBytes : 0;
+    // An explicit host-KV start costs more before the load's re-measure (see kRuntimeKvHostBytes).
+    const uint64_t runtime_b = req.kv_host_vmm ? kRuntimeKvHostBytes : kRuntimeBytes;
+    const uint64_t place_free = c.free > runtime_b ? c.free - runtime_b : 0;
     if (kv_auto) {   // plan()'s chunk, beside the weights without the token table where the RAM can hold it
         SingleCardPlacement lean = plan_auto_placement(pack, req, want, kv, place_free, true, host_pinnable, adapters.dense);
         if (const TensorRef* t = pack.find("token_embd.weight")) lean.try_map_embedding(*t, host_pinnable);
@@ -924,7 +926,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.weights = pl.gpu_weights;
     c.reserve = pl.reserve;
     c.kv_full = pl.conv;
-    c.runtime = kRuntimeBytes;
+    c.runtime = runtime_b;
     p.host.pinned = pl.host_embedding;
     // Size the verdict against the post-placement free the load refuses against (see kRuntimeBytes).
     const uint64_t free_b = c.free > c.weights + c.runtime ? c.free - c.weights - c.runtime : 0;
