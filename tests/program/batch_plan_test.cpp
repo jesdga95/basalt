@@ -1,6 +1,7 @@
 // tests/program/batch_plan_test.cpp - a round's windows over a batch's rows: each slot's rows of the cap by its drafts'
 // chances or max-min fair over its own window, and the first-fit groups that run as one batch (CPU).
 #include "program/serve/batch_plan.hpp"
+#include "program/serve/lone_lookup.hpp"
 #include "program/serve/prompt_window.hpp"
 #include "basalt/model/prefill_yield.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -24,6 +25,18 @@ struct TestClock {
     inline static time_point time{};
     static time_point now() { return time; }
 };
+
+void independent_lookup() {
+    using basalt::program::serve::only_decoder;
+    struct Slot { bool active, partial; };
+    bool ok = true;
+    for (int mask = 0; mask < 32; ++mask) {
+        const std::vector<Slot> slots{{bool(mask & 1), bool(mask & 2)}, {bool(mask & 4), bool(mask & 8)}};
+        for (int b = 0; b < 2; ++b)
+            ok &= only_decoder(slots, b, mask & 16) == (mask == (b == 0 ? 1 : 4));
+    }
+    check(ok, "both decoder positions exclude a partial, live or admitting companion");
+}
 
 void prompt_windows() {
     using basalt::program::serve::prompt_window_queue;
@@ -412,6 +425,7 @@ bool sound(const std::vector<int>& rows, const Groups& g, int cap) {
 }  // namespace
 
 int run_batch_plan_test() {
+    independent_lookup();
     prompt_windows();
     prompt_yield();
     tail_window();

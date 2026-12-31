@@ -210,15 +210,16 @@ public:
     std::vector<CardExperts> experts_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
-    int max_verify_window() const override { return w_.R; }
+    int max_verify_window() const override { return m_.slots() > 1 ? kRows : w_.R; }
     int max_lookup_window() const override {
-        return m_.drafts() == kMaxDrafts || (m_.drafts() > 0 && !m_.tp2()) ? w_.R : max_window();
+        return m_.drafts() == kMaxDrafts || (m_.drafts() > 0 && !m_.tp2()) ? max_verify_window() : max_window();
     }
     model::Result round_begin(int running) override {
         m_.batch().alone = running == 1 ? this : nullptr;
         return {};
     }
     int max_greedy_lookup_window() const override {
+        if (m_.slots() == 2 && w_.R == kSoloRows) return w_.R;
         // The verification work buffer already holds the wider window; only a greedy, unconstrained
         // lookup may use it in tensor mode below three drafts.
         return m_.tp2() && m_.slots() == 1 && m_.drafts() > 0 ? w_.R : max_lookup_window();
@@ -230,11 +231,14 @@ public:
         // belongs to the normal reservation.
         const int ceiling = std::max(max_lookup_window(), max_greedy_lookup_window());
         if (ceiling <= max_window()) return 0;
+        if (pos < 0 || pos > m_.context() - w_.R) return max_window();
         return pk_.growth(pos + w_.R) != 0 || (m_.tp2() && r1_.pk.growth(pos + w_.R) != 0) ? max_window() : 0;
     }
     bool window_cold() const override { return window_cold_; }
     double window_capture_ms() const override { return capture_ms_; }
     double off_card_expert_share() const override;
+    double short_row_cost() const override { return m_.stripe ? 0.10 : 0.; }
+    double long_row_cost() const override { return m_.stripe ? 0.225 : 0.; }
     // a short prompt reads as windows of kRows rows beside other requests (the rows of a session window)
     int prompt_fold_window() const override { return kRows; }
     int prompt_fold_rows() const override { return kRows; }

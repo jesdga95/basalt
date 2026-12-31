@@ -62,6 +62,14 @@ DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_s
     }
 }
 
+void DraftPolicy::price_rows(int narrow, double first, double tail) {
+    if (narrow < 1 || first <= 0. || tail <= 0.) return;
+    timed_ = stabilize_width_ = false;
+    fixed_cost_ = true;
+    for (int t = 1; t <= kMaxT; ++t)
+        shape_[t] = 1. + first * (std::min(t, narrow) - 1) + tail * std::max(t - narrow, 0);
+}
+
 int DraftPolicy::bucket(int match) {
     return match < 6 ? 0 : match < 12 ? 1 : match < 24 ? 2 : 3;
 }
@@ -129,6 +137,7 @@ double DraftPolicy::base_from(int t, bool lately) const {
 
 double DraftPolicy::cost_ms(int t) const {
     t = std::clamp(t, 1, kMaxT);
+    if (fixed_cost_) return shape_[t];
     return (scale_ > 0 ? scale_ : 1.0) * base(t);       // before any round: the prior shape
 }
 

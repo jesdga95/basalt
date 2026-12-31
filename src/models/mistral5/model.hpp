@@ -171,11 +171,11 @@ public:
     /// The slots a start runs (--max-running): each a session; with more than one, their windows batch.
     int slots() const { return slots_; }
     /// The rows of a batch window (every running slot's draft window side by side, at least a session window's kRows, at
-    /// most kBatchCap); 0 with one slot. The experts' hand-off (TierExperts) and the peer's take this many rows.
+    /// most kBatchCap); 0 with one slot. The standalone verifier can be wider than this batch.
     int batch_rows() const { return batch_rows_; }
     /// The rows a window of any kind holds at most: the hand-off's size.
-    int window_rows() const { return batch_rows_ ? batch_rows_ : verify_rows_; }
-    /// The rows of a session's verification window (kSoloRows for a single slot drafting kMaxDrafts, else kRows).
+    int window_rows() const { return std::max(batch_rows_, verify_rows_); }
+    /// The rows of a session's verification window (also used by a lone decoder on an eligible pair).
     int verify_rows() const { return verify_rows_; }
     /// What every session shares: one stream (so a slot's work never runs beside another's on the shared buffers), the
     /// prompt path, the batch window's scratch and graphs. Made with the first session.

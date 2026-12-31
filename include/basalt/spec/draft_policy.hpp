@@ -40,6 +40,7 @@ class DraftPolicy {
 public:
     static constexpr int kMaxT = 32;
     static constexpr int kBuckets = 4;
+    void price_rows(int narrow, double first, double tail);
 
     /// `timed` false: round times are not read, every round costs the prior shape of its size, so the picks follow the
     /// drafts' outcomes alone (the same tokens give the same windows on every run). `off_card_share` in [0, 1] blends the
@@ -113,6 +114,7 @@ private:
 
     int max_t_;
     double margin_;
+    bool fixed_cost_ = false;
     bool timed_;
     bool stabilize_width_;
     std::array<double, kMaxT + 1> shape_{};

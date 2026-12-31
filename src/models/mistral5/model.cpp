@@ -74,6 +74,11 @@ bool vmm_lazy_ok(const model::LoadRequest& req) {
 }  // namespace
 
 int verify_window_rows(const model::LoadRequest& req, int drafts) {
+    // Keep the segmented batch at kRows. Its only active decoder may use the independent solo work area.
+    if (req.sessions == 2 && drafts == kMaxDrafts && req.gpus.mode == program::GpuMode::Peer &&
+        req.gpus.cards.size() == 2 && req.peer_reserve_mib >= 1280 && req.adapters.empty() &&
+        !req.reproducible && !req.kv_host_vmm && !req.diag_tier_frozen)
+        return kSoloRows;
     // A single slot drafting kMaxDrafts verifies kSoloRows rows on one card, on a tensor pair and beside a peer alike.
     if (req.sessions <= 1 && drafts == kMaxDrafts &&
         (req.gpus.mode == program::GpuMode::One || req.gpus.mode == program::GpuMode::Tensor ||
