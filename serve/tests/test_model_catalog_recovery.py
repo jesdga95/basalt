@@ -114,5 +114,24 @@ class Recovery(unittest.TestCase):
         finally:
             self._restore(shared, old)
 
+    def test_a_configured_pack_missing_from_disk_can_still_be_removed(self):
+        keep = Path(self.tmp.name) / "Gone-Keep.basalt"
+        gone = Path(self.tmp.name) / "Gone-Pack.basalt"
+        keep.write_bytes(b"k" * 10)
+        config, shared, old = self._config("Gone", [{"alias": "gone-keep", "model": str(keep)},
+                                                    {"alias": "gone-pack", "model": str(gone)}])
+        try:
+            with urllib.request.urlopen(self.base + "/api/model-catalog", timeout=30) as r:
+                listed = json.loads(r.read())
+            row = next(p for p in listed["local"] if p["file"] == gone.name)
+            self.assertEqual((row["registered"], row["size"]), (True, None))
+            status, body = self._post("/api/model-catalog/delete", {"path": str(gone)})
+            self.assertEqual(status, 200, body)
+            saved = json.loads(config.read_text(encoding="utf-8"))["models"]
+            self.assertEqual(saved, [{"alias": "gone-keep", "model": str(keep)}],
+                             "the entry naming the missing pack leaves")
+        finally:
+            self._restore(shared, old)
+
 if __name__ == "__main__":
     unittest.main()

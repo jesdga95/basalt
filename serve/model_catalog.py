@@ -360,7 +360,7 @@ def catalog(entries=None, base=None, docs: Path = DOCS, model_dir=None, extra=()
         used.update(pack["file"] for pack in mine)
         rows.append({**model,
                      "downloaded": any(pack["size"] is not None for pack in mine),
-                     "configured": any(pack["registered"] and pack["size"] is not None for pack in mine),
+                     "configured": any(pack["registered"] for pack in mine),
                      "packs": mine})
     return {"models": rows, "local": [pack for pack in packs if pack["file"] not in used],
             "configured": bool(entries), "dir": str(pack_dir(entries, base, model_dir)), "custom": model_dir is not None}

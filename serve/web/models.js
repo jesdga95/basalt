@@ -100,9 +100,11 @@ function deleteButton(pack) {
    does not serve yet waits for a restart, which the row says. */
 function packRow(pack, live) {
   const acts = [live, serveButton(pack)];
-  if (pack.size != null) {
-    if (!pack.registered && catalog && catalog.configured) acts.push(configButton(pack));   // no --config file: nothing to add it to
-    acts.push(deleteButton(pack));
+  if (pack.size != null && !pack.registered && catalog && catalog.configured) {
+    acts.push(configButton(pack));     // no --config file: nothing to add it to
+  }
+  if (pack.size != null || pack.registered) {
+    acts.push(deleteButton(pack));     // a config entry naming a file that is gone can still leave
   }
   const buttons = acts.filter(Boolean).join("");
   const why = packErr[pack.path];

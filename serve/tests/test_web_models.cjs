@@ -494,6 +494,8 @@ async function main() {
     assert.ok(!html.includes('data-act="load" data-serve="Missing-NVFP4"'), "a missing pack offers no Load");
     assert.ok(html.includes('data-act="unload" data-serve="Loaded-Missing-NVFP4"'), "a loaded pack can still Unload");
     assert.ok(html.includes('data-act="load" data-serve="Delta-NVFP4"'), "a pack on disk still offers Load");
+    assert.ok(html.includes('data-act="delete" data-path="' + M + 'Missing-NVFP4.basalt"'),
+      "a configured pack whose file is gone can still be deleted");
     view.stop();
     console.log("models view: a pack missing from disk offers no Load");
   }

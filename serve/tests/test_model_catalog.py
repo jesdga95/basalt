@@ -125,6 +125,17 @@ class Catalog(unittest.TestCase):
         self.assertEqual([p["file"] for p in out["local"] if p["file"].startswith("Gemma-4-12B")], [],
                          "the parts after the first are no packs of their own")
 
+    def test_a_configured_pack_missing_from_disk_still_counts_as_configured(self):
+        # the config names a pack whose file is gone: the model is configured though nothing is downloaded, as its
+        # pack row (registered: true, size: null) already says
+        out = catalog([{"alias": "G", "model": "packs/Gemma-4-12B-it-Gone.basalt"}], self.dir, docs=self.docs)
+        row = next(m for m in out["models"] if m["id"] == "Gemma-4-12B")
+        self.assertEqual(row["packs"], [{"alias": "G", "file": "Gemma-4-12B-it-Gone.basalt",
+                                         "path": str(self.packs / "Gemma-4-12B-it-Gone.basalt"), "size": None,
+                                         "registered": True}])
+        self.assertFalse(row["downloaded"])
+        self.assertTrue(row["configured"], "the config names the pack even though its file is missing")
+
 
 class Shared:
     """The fields the folder code reads: the --config file directory and the models page settings file."""
