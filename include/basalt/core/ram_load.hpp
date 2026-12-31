@@ -40,7 +40,9 @@ RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const s
                const uint8_t** device = nullptr);
 void unpin_ram(void* base, const RamPin& pin);
 
-/// Owns an expert RAM span. Pinning may come from host VMM, otherwise pin_ram registers it after the read.
+/// Owns an expert RAM span. Pinning may come from host VMM, otherwise pin_ram registers it after the read.  A refused
+/// host VMM mapping (vmm_capped) still leaves the driver's registration budget available for the landed copy, so the
+/// span stays registrable: what the budget does not cover is registered slice by slice and the rest stays pageable.
 /// Ordinary registrations must be removed before reset; allocation-backed pins live until reset.
 class RamAllocation {
 public:
@@ -64,9 +66,7 @@ public:
     uint64_t bytes() const { return bytes_; }
     uint64_t capacity() const { return capacity_; }
     bool allocation_pinned() const { return allocation_pinned_; }
-    bool needs_registration() const {
-        return data_ && !allocation_pinned_ && !(platform::kBoundHostRegistration && vmm_capped_);
-    }
+    bool needs_registration() const { return data_ && !allocation_pinned_; }
 private:
     friend struct RamAllocationFixture;
     uint8_t* data_ = nullptr;
@@ -160,6 +160,19 @@ bool host_vmm_available_budget(uint64_t& limit, std::string& why, bool all_devic
 uint64_t host_vmm_peer_reserve(int device, uint64_t reserve, uint64_t bytes, uint64_t unit);
 /// Page-aligned cuts at whole-object boundaries; no object may span two registrations.
 std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t> starts, uint64_t end, uint64_t page, uint64_t target);
+/// How many leading slices of `bounds` a registration budget of `cap` bytes pays for: the cuts stay contiguous from 0,
+/// page aligned and inside `bytes`. A span whose request exceeds its budget registers these and keeps the rest pageable.
+inline size_t ram_pin_capped_slices(const std::vector<uint64_t>& bounds, uint64_t bytes, uint64_t page, uint64_t cap) {
+    uint64_t at = 0;
+    size_t n = 0;
+    for (size_t i = 0; i + 1 < bounds.size(); ++i) {
+        const uint64_t off = bounds[i], end = bounds[i + 1];
+        if (off != at || end <= off || end > bytes || !page || off % page || end % page || end > cap) break;
+        at = end;
+        ++n;
+    }
+    return n;
+}
 const uint8_t* ram_pin_alias(const std::vector<uint64_t>& starts, const std::vector<const uint8_t*>& devices, uint64_t off);
 
 /// Kernel memory the GPU driver keeps beside `pinned` bytes of page-locked host memory (its per-page tracking): a plan
