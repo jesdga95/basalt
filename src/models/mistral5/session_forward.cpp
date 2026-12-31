@@ -667,6 +667,15 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     void* xq = w.prompt_rows(rows) ? nullptr : w.xq;   // a window's, a batch window's too (w.xq holds its rows)
     const bool fork = !w.prompt_rows(rows);
     auto* stripe = window && fork && only_block < 0 && segs_.empty() && rows >= 1 && rows <= 4 && xq ? m_.stripe.get() : nullptr;
+    // A cold direct launch can load a helper kernel while the primary is already waiting
+    // for a mapped expert reply. Capture both sides before running the shared projection.
+    // The first direct window and the out-of-memory fallback keep the local product.
+    if (stripe) {
+        cudaStreamCaptureStatus status;
+        const auto rc = cudaStreamIsCapturing(stream_, &status);
+        if (rc != cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
+        if (status != cudaStreamCaptureStatusActive) stripe = nullptr;
+    }
     void* mirror = nullptr;
     struct Write {
         const float *u = nullptr, *u2 = nullptr, *write = nullptr, *retain = nullptr;
