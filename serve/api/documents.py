@@ -616,16 +616,18 @@ def _read_office(data: bytes, name: str, kind: str, main: str) -> tuple[str, str
             if kind == "docx":
                 return _docx(part(main)), ""
             if kind == "pptx":
-                slides = _targets(part, main, rels, "ppt/", f"{_PR}Relationship", "sldIdLst")
+                slides = _targets(part(main), part(rels), "ppt/", "sldIdLst")
                 body = "\n\n".join(f"[slide {k}]\n" + _pptx(part(path))
                                     for k, (_, path) in enumerate(slides, 1))
                 return body, f'slides="{len(slides)}"'
-            sheets = _targets(part, main, rels, "xl/", f"{_PR}Relationship", "sheets")
+            workbook, links = part(main), part(rels)
+            sheets = _targets(workbook, links, "xl/", "sheets")
             listed = {link.get("Type", "").rpartition("/")[2]: _resolve_ooxml_target("xl/", link.get("Target", "")).lower()
-                      for link in part(rels).iter(f"{_PR}Relationship")}
+                      for link in links.iter(f"{_PR}Relationship")}
             strings, styles = (listed[k] if listed.get(k) in names else f"xl/{k.lower()}.xml" for k in ("sharedStrings", "styles"))
+            dates = _dates(workbook, part(styles) if styles in names else None)
+            del workbook
             shared = [_text_of_node(si, f"{_S}t") for si in part(strings).iter(f"{_S}si")] if strings in names else []
-            dates = _dates(part(main), part(styles) if styles in names else None)
             room, texts = [MAX_OFFICE_BYTES], []   # characters of cell text still allowed, over all sheets
             for title, path in sheets:
                 texts.append(f"[sheet {title}]\n" + _sheet(part(path), shared, dates, room))
@@ -671,12 +673,12 @@ def _resolve_ooxml_target(base: str, target: str) -> str:
     return norm
 
 
-def _targets(part, main: str, rels: str, base: str, rel_tag: str, list_tag: str) -> list[tuple[str, str]]:
+def _targets(main, rels, base: str, list_tag: str) -> list[tuple[str, str]]:
     """(name, part path) of the slides or sheets `main` lists, in its order, through its relationships."""
-    links = {r.get("Id"): r.get("Target", "") for r in part(rels).iter(rel_tag)
+    links = {r.get("Id"): r.get("Target", "") for r in rels.iter(f"{_PR}Relationship")
              if (r.get("TargetMode") or "").lower() != "external"}
     out = []
-    for node in next((n for n in part(main).iter() if n.tag.endswith("}" + list_tag)), ElementTree.Element("x")):
+    for node in next((n for n in main.iter() if n.tag.endswith("}" + list_tag)), ElementTree.Element("x")):
         target = links.get(node.get(f"{_R}id"), "")
         if target:
             resolved = _resolve_ooxml_target(base, target)
@@ -736,7 +738,8 @@ def _pptx(root) -> str:
 def _docx(root) -> str:
     """The body's paragraphs and tables in order, a content control's in its place."""
     around = (f"{_W}sdt", f"{_W}sdtContent", f"{_W}customXml")          # what may stand around blocks, rows and cells
-    unread = (f"{_MC}Fallback", f"{_W}del", f"{_W}moveFrom")            # a text box again for old readers, and what a change took away
+    # A text box again for old readers, what a change took away, and a pronunciation above a word (keep the ruby base).
+    unread = (f"{_MC}Fallback", f"{_W}del", f"{_W}moveFrom", f"{_W}rt")
 
     def inside(node, tag: str):
         """The children of `node` named `tag`, those in content controls included."""

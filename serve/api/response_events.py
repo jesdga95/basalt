@@ -32,6 +32,9 @@ def _search_arguments(raw) -> dict:
     return {"query": str(raw)} if raw is not None else {}
 
 
+CALL_ITEMS = ("function_call", "custom_tool_call", "tool_search_call")
+
+
 class Assembler:
     """Builds one response's output items and typed events from Service.run's events."""
 
@@ -112,7 +115,7 @@ class Assembler:
         self.item = item
         self._chunks.clear()
         self._call_idx = None
-        if self.want_lp and item["type"] in ("reasoning", "function_call", "custom_tool_call", "tool_search_call"):
+        if self.want_lp and item["type"] in ("reasoning", *CALL_ITEMS):
             item["logprobs"] = []
             if item["type"] != "reasoning":
                 self._call_idx = len(self.calls)
@@ -129,9 +132,11 @@ class Assembler:
     def index(self) -> int:
         return len(self.response["output"]) - 1
 
-    def close(self, status="completed") -> list[dict]:
+    def close(self, status=None) -> list[dict]:
         if self.item is None:
             return []
+        if status is None:      # a call replaced before its "tool_call" event was cut off
+            status = "incomplete" if self.item["type"] in CALL_ITEMS else "completed"
         self._flush_text()
         item, call_idx = self.item, self._call_idx
         self.item, self._call_idx = None, None
@@ -261,7 +266,7 @@ class Assembler:
                 item["input"] = value if isinstance(value, str) else json.dumps(ev.call.arguments, ensure_ascii=False)
                 out.append(self.event("response.custom_tool_call_input.delta", item_id=item["id"],
                                       output_index=self.index, delta=item["input"]))
-            out += self.close()
+            out += self.close("completed")
         return out
 
     def _call_item(self, ev: Event) -> dict:
@@ -284,8 +289,7 @@ class Assembler:
         """Close open items, then complete the response or mark a cut-off reply incomplete."""
         length = done.get("finish") == "length"
         # an open call was cut off: incomplete whatever the finish
-        unfinished = self.item is not None and self.item["type"] in ("function_call", "custom_tool_call",
-                                                                     "tool_search_call")
+        unfinished = self.item is not None and self.item["type"] in CALL_ITEMS
         out = self.close("incomplete" if length or unfinished else "completed")
         if self.lps:                                         # held-back answer tokens after the message item closed
             msg = next((o for o in reversed(self.response["output"]) if o["type"] == "message"), None)
