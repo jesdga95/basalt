@@ -311,6 +311,7 @@ Flow Request::restore() {
         select_sources();
     }
     incoming_lent = false;
+    incoming_since = basalt::core::conversation_monotonic_ns();
     if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) {
         incoming_lent = runtime_.conversations->keep_after_restore(parked, runtime_.bs.size());
         runtime_.conversations->note_hit(parked.index);

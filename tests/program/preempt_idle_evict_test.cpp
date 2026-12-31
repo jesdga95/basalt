@@ -22,7 +22,7 @@ namespace {
 int g_fail = 0;
 #define CHECK(c)                                                                         \
     do {                                                                                 \
-        if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } \
+        if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } \
     } while (0)
 
 struct Shared {
@@ -43,6 +43,9 @@ struct Shared {
     int64_t short_read_threshold = 256; // prompts <= this never trigger preemptive eviction
     std::vector<uint64_t> slot_kv_bytes;
     uint64_t bytes_per_token = 1024;
+    bool gives_back = true;             // a refused restore leaves the slot without KV
+    bool errs_after_refusal = false;    // the restore after a refused one fails, with nothing backed
+    bool refused_once = false;
     bool keep_slot_cells = true;
     bool copies = false;
 
@@ -143,9 +146,11 @@ struct PreemptSession final : basalt::model::ModelSession {
         return {};
     }
     basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override {
+        if (sh->errs_after_refusal && sh->refused_once) return {basalt::model::Status::Error, "not mounted"};
         if (!sh->room_for(slot, (uint64_t) positions * sh->bytes_per_token)) {
+            sh->refused_once = true;
             sh->events.push_back("refused:" + std::to_string(slot));
-            sh->slot_kv_bytes[(size_t) slot] = 0;   // as a model that unmaps a shared prefix before it is refused
+            if (sh->gives_back) sh->slot_kv_bytes[(size_t) slot] = 0;   // as a model that unmaps a shared prefix first
             return {basalt::model::Status::Refused, "no room"};
         }
         ++mounts;
@@ -922,7 +927,6 @@ void test_decode_window_uses_decode_busy_grace() {
 
 int main() {
     test_parked_branch_longer_than_prompt();
-    test_parked_branch_past_the_pool();
     test_short_warm_turn_preserves_grace();
     test_decode_window_preserves_grace();
     test_cold_prefill_preempts_largest_before_kv_back();
@@ -938,7 +942,15 @@ int main() {
     test_host_ram_refusal_retries_after_cooldown_while_tier_cap_stays_pinned();
     test_sustained_pressure_drops_permanently_refused_slot();
     test_decode_window_uses_decode_busy_grace();
+    // last: it reads the protocol's answers back from stdout
+    const auto answers = std::filesystem::temp_directory_path() /
+        ("preempt_idle_evict_test_" + std::to_string(Clock::now().time_since_epoch().count()) + ".txt");
+    if (std::freopen(answers.string().c_str(), "w+b", stdout) == nullptr) return 1;
+    test_parked_branch_past_the_pool();
+    std::fclose(stdout);
+    std::error_code ec;
+    std::filesystem::remove(answers, ec);
     if (g_fail) return 1;
-    std::printf("preempt_idle_evict_test: ok\n");
+    std::fprintf(stderr, "preempt_idle_evict_test: ok\n");
     return 0;
 }
