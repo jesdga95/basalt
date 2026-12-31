@@ -80,6 +80,15 @@ Eight prompts as above, against A16:
 | int8 | 0.0098 | 94.5% |
 | fp8 | 0.0168 | 93.3% |
 
+## Decode attention chunks
+
+Decode splits a global layer's keys into at most 56 to 64 chunks and merges their fp32 sums. The count follows the
+multiprocessors of the card, of the main one in a split, so two models of card can round differently. Against a fixed 64, on a
+card that takes 63: the attention's error against an fp64 reference is the same at 131,072 and 180,000 int8 keys (relative rms
+0.0016 to 0.0017). Over the 322,164 rows of the quality suite, with an STQ pack at about 3 bpw and fp16 KV, mean KLD changes by
+-0.000008 +- 0.000005 and top-1 by -0.0040 +- 0.0036 points. The split differs for 1.5% of those rows, and about a third of all
+rows follow one of them.
+
 ## Quality suite
 
 [Quality suite v2](quality-suite.md) against Meta's BF16 model (meta-models/Muse-Glimmer-1.5-30B; the BF16 model wrote the
