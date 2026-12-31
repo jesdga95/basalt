@@ -29,7 +29,7 @@ PRESET = "community-1"
 ENGINE_FLAGS = {**cb.GPU_FLAGS, "--max-context": re.compile(r"\d{4,7}").fullmatch,
                 "--kv": re.compile("|".join(re.escape(k) for k in cb.KV_FORMATS)).fullmatch}
 # Band: a new row's decode_tps and prefill_16k_tps must lie in [lowest/BAND, highest*BAND] of the earlier rows of the
-# same model, GPU name and GPU count (different quants of one card spread widely).
+# same model and GPU names in order (different quants of one card spread widely).
 BAND = 2.5
 # Hard ceilings, whatever the card: above the best rows of the table.
 CAP_DECODE, CAP_PREFILL = 2000, 40000
@@ -112,16 +112,21 @@ def plausible(row, earlier, label, gate):
     a, b = row.get("prefill_16k_tps"), row.get("prefill_64k_tps")
     if cb.is_pos(a) and cb.is_pos(b) and not RATIO_LOW <= b / a <= RATIO_HIGH:
         gate.fail(f"{label}: prefill_64k_tps / prefill_16k_tps is {b / a:.2f}, outside {RATIO_LOW} to {RATIO_HIGH}")
-    gpus = row.get("gpus")
-    if not isinstance(gpus, list) or not gpus or not isinstance(gpus[0], dict):
-        return
+
     def key_of(r):
-        g = r.get("gpus")
-        return (r.get("model"), g[0].get("name"), len(g)) if isinstance(g, list) and g and isinstance(g[0], dict) else None
+        cards = r.get("gpus")
+        if not isinstance(cards, list) or not cards or not all(isinstance(c, dict) and cb.is_text(c.get("name")) for c in cards):
+            return None
+        return r.get("model"), tuple(c["name"] for c in cards)
+
     mine = key_of(row)
+    if mine is None:
+        return
+    model, names = mine
+    hardware = f"{len(names)}x {names[0]}" if len(set(names)) == 1 else " + ".join(names)
     peers = [r for r in earlier if key_of(r) == mine]
     if not peers:
-        gate.reasons.append(f"{label}: no earlier row of {mine[0]} on {'x'.join([str(mine[2]), mine[1]])}; only a person can judge these numbers")
+        gate.reasons.append(f"{label}: no earlier row of {model} on {hardware}; only a person can judge these numbers")
         if gate.status == "pass":
             gate.status = "human"
         return
@@ -132,8 +137,8 @@ def plausible(row, earlier, label, gate):
             lo, hi = min(xs) / BAND, max(xs) * BAND
             if not lo <= v <= hi:
                 gate.fail(f"{label}: {key} {v} is outside {lo:.1f} to {hi:.1f}, the band around {len(xs)} earlier "
-                          f"row(s) of {mine[0]} on {mine[2]}x {mine[1]} ({min(xs)} to {max(xs)})")
-    gate.notes.append(f"{label}: compared with {len(peers)} earlier row(s) of the same model and card")
+                          f"row(s) of {model} on {hardware} ({min(xs)} to {max(xs)})")
+    gate.notes.append(f"{label}: compared with {len(peers)} earlier row(s) of the same model on {hardware}")
 
 
 def parse_run(text):

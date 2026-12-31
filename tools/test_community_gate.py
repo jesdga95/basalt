@@ -178,6 +178,28 @@ class Gate(unittest.TestCase):
         r["gpus"][0]["name"] = "RTX PRO 9999 Blackwell"
         self.assertEqual(run([r]).status, "human")
 
+    def test_mixed_cards_need_the_same_ordered_pair_for_the_band(self):
+        def pair(first, second, rate=100.0):
+            r = good_row(decode_tps=rate, engine_args="--gpu 0,1 --gpu-mode peer")
+            r["gpus"] = [dict(r["gpus"][0], name=name) for name in (first, second)]
+            return r
+
+        def submit(previous, row):
+            earlier = dict(previous, submitter="earlier")
+            base = {path_of(earlier): cb.canonical_row(earlier)}
+            path = path_of(row)
+            return gate.run_gate(base, {path: cb.canonical_row(row)}, "newuser", [(path, "added")], lambda s: True)
+
+        mixed = pair("RTX 5080", "RTX 5070 Ti")
+        for other in (pair("RTX 5080", "RTX 5080"), pair("RTX 5070 Ti", "RTX 5080")):
+            g = submit(other, mixed)
+            self.assertEqual(g.status, "human", g.reasons)
+            self.assertIn("RTX 5080 + RTX 5070 Ti", g.reasons[0])
+        self.assertEqual(submit(mixed, mixed).status, "pass")
+        g = submit(mixed, pair("RTX 5080", "RTX 5070 Ti", 400.0))
+        self.assertEqual(g.status, "fail")
+        self.assertIn("RTX 5080 + RTX 5070 Ti", g.reasons[0])
+
     def test_files_outside_the_runs_folder_fail(self):
         for extra in ([("src/main.cpp", "modified")], [("README.md", "modified")], [("docs/community/preset.json", "modified")],
                       [("docs/community/runs/readme.md", "added")], [("docs/community/runs/x.json", "added")],
