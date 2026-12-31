@@ -228,10 +228,19 @@ public:
     std::vector<CardKv> kv_unmapped_by_card() const override;
     // A slot's prompt reads in chunks of the canonical grid. The prompt path shares the expert tier, the CPU pool and the
     // second cards' shares with the windows, so every chunk reads on the serving thread and the windows run between chunks.
-    // While no other slot is decoding, keep the wider kHomeChunk grid (8192) so solo reads on slots >= 1 do not stream
-    // RAM experts twice as often while still honouring BYIELD boundaries.
+    // While no other slot is decoding, STQ packs keep the widest kMaxChunk grid so solo reads on slots >= 1 do not stream
+    // RAM experts twice as often while still honouring BYIELD boundaries; other packs stay on kHomeChunk.
     int prefill_window_rows() const override { return prefillp::kGridChunk; }
-    int prefill_alone_rows() const override { return prefillp::kHomeChunk; }
+    int prefill_alone_rows() const override {
+        const auto& ex = m_.pack().experts;
+        bool stq = !ex.empty();
+        for (const auto& e : ex)
+            if (!layer_is_exl3(e)) {
+                stq = false;
+                break;
+            }
+        return stq ? prefillp::kMaxChunk : prefillp::kHomeChunk;
+    }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
 
     // ---- batch windows (docs/architecture/batching.md): several sessions' windows in one pass through the weights, on this

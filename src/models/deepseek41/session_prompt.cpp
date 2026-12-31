@@ -38,7 +38,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         {
             if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
             const bool kept = open_prompt_path(plan_tokens);
-            if (!kept && plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
+            // A long prompt borrows whatever the tier can lend, for the widest chunk this call will run.
+            if (!kept && plan_tokens > prefillp::kShortPrompt)
+                lend_tiers(prefill_lend_bytes(std::min(plan_tokens, r.n_tokens)));
             // the caches take their memory before the prompt workspaces do
             if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
             if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
@@ -59,7 +61,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 }
                 err.clear();
                 short_prompt_ = false;
-                lend_tiers(prefill_lend_bytes(plan_tokens));
+                lend_tiers(prefill_lend_bytes(std::min(plan_tokens, r.n_tokens)));
                 if (!make_prefill_fit(plan_tokens, err)) {
                     err.clear();
                     lend_tiers();
@@ -374,7 +376,7 @@ uint64_t Session::prefill_lend_bytes(int tokens) const {
     const prefillp::Dims d = m_.prompt_dims();
     int c = prefillp::kMaxChunk;
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
-    return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (256ull << 20);
+    return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin;
 }
 
 // Both cards' tiers, and both cards' caches: a split run asks each card for its own layers.
