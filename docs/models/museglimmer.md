@@ -179,9 +179,9 @@ gets alone. The text model reads their rows inside the text's chunks. The encode
 For a larger picture the prompt buffers go back to the driver while the encoder uses their space and the room kept free
 beside the caches. The tower holds no weights in VRAM between requests. What staging its kernels leaves on the
 card comes out of the card's spare (at most half of it), so `--gpu-plan` and the start size the same context. Pictures
-are sized and cut as Meta's processor does (cells of 56 pixels); a video is sampled at 2 frames a second (at most 600), each two-frame group one picture
-with its time in the prompt, each 2 x 2 square of its patches averaged as the release's video compression ratio asks
-([video](../running.md#video)).
+are sized and cut as Meta's processor does (cells of 28 pixels, 56 for a video); a video is sampled at 2 frames a second (at most 600), each two-frame group
+one picture with its time in the prompt, each 2 x 2 square of its patches averaged as the release's video compression ratio asks
+([video](../running.md#video)). The tower's 32 x 32 position table is resampled to the patch grid by row and column (`use_ij_pos_encoding`).
 
 The main card normally reads the pictures. With a single session split across two cards, two consecutive
 pictures that each need a separate pass can run at the same time, one per card. Both cards read the same
