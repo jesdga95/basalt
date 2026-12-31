@@ -112,6 +112,11 @@ slots beside them adapt. The engine logs which at the start; no flag.
 - **Context:** `--max-context` from 1,024 up to the pack's 1,048,576, default 8,192. Caches grow with position (a short chat maps
   a few MiB, a 1M context about 0.97 GiB) into the memory the tier leaves free. A value past the maximum, or whose caches need more
   than half the free memory, is refused; a quarter or more gives a warning.
+- **CPU copies:** on one card with every expert in RAM, a CPU with AVX-512 VNNI and without VBMI keeps a second, lossless copy of
+  the experts it computes most as bit planes, which it reads faster than IQ1_S, IQ2_XXS, IQ2_XS or IQ2_S blocks. The copies take
+  three quarters of the RAM left above `--ram-reserve-mib` once the tier is planned, at most a quarter of each layer's experts (`ready
+  experts: ... a layer as bit planes` at the start), and are written while the CPU computes the expert. The output is the same, bit
+  for bit. The final TIER report gives the share of CPU experts computed from them.
 - **VRAM:** the tier is sized once, at the start, and its size does not change while serving: a prompt borrows slots inside that
   total and gives the same number back. `--expert-cache` is a count per all layers (divided by the layer count): honoured exactly,
   or the start is refused with one line (what fits, the free VRAM, the reserve); `auto` takes what fits. `--vram-reserve-mib` or

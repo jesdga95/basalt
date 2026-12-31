@@ -64,6 +64,7 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
     const size_t n_embd = (size_t) s_.n_embd;
     bool quantized[kMaxRows] = {};
     int n = 0;
+    if (ready_) ready_->begin(layer);
     for (int i = 0; i < lk.k; ++i) {
         if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
         for (int j = start[i]; j < start[i + 1]; ++j) {
@@ -71,6 +72,7 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
                 if (n == kMaxJobs) break;
                 cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
                 cpu_jobs_[n].blob = lk.host[i];
+                if (ready_ && j == start[i]) ready_->use(layer, lk.experts[i], cpu_jobs_[n]);
                 ++n;
             }
             kernels::cpu::ExpertJobMulti& jb = cpu_jobs_[n - 1];

@@ -49,6 +49,10 @@ struct ExpertJobMulti {
     const void* nact[MAXT] = {};
     /// optional per-job format override for v8 per-expert layers (falls back to batch format when null).
     const NativeFmt* fmt = nullptr;
+    /// optional bit planes of the expert (iq_planes.hpp), computed in place of the blob; `planes_fill`: written from the
+    /// blob while the rows are computed.
+    uint8_t* planes = nullptr;
+    bool planes_fill = false;
 };
 
 /// How worker threads are allocated across physical/logical CPU cores.  `All` uses every core and is the default; the
