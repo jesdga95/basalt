@@ -234,7 +234,9 @@ inline constexpr uint64_t kAutoTableSlack = 80ull << 20;
 /// verdict matches the load's re-measure.
 inline constexpr uint64_t kRuntimeBytes = 128ull << 20;
 /// The same, for a host-KV start: the deferred embedding and host-VMM setup cost more before the
-/// re-measure (463 MiB measured for two slots; at most 434 for one, which still starts).
+/// re-measure (463 MiB measured for two slots; at most 434 for one, which still starts). Below the
+/// two-slot measurement on purpose: shared_bytes' uncounted slack (96 MiB lone, 256 MiB multi-slot)
+/// covers the rest, and the load still re-measures and refuses if less is actually free.
 inline constexpr uint64_t kRuntimeKvHostBytes = 384ull << 20;
 
 /// Whether `--kv-resident auto` keeps every global layer in VRAM on one card: what `--kv-resident 0` starts with fits

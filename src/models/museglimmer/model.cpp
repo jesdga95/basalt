@@ -910,8 +910,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             ? ask.host_pinnable
             : (ask.host_available > 0 ? std::optional<uint64_t>{ask.host_available} : std::nullopt);
     // Place against the post-placement free (see kRuntimeBytes), so the embedding-spill decision matches the load.
-    // An explicit host-KV start costs more before the load's re-measure (see kRuntimeKvHostBytes).
-    const uint64_t runtime_b = req.kv_host_vmm ? kRuntimeKvHostBytes : kRuntimeBytes;
+    // An explicit host-KV start costs more before the load's re-measure (see kRuntimeKvHostBytes); `auto` starts
+    // device-resident and decides spill after that re-measure, so it pays the base term here.
+    const uint64_t runtime_b = kv_host_vmm && !kv_auto ? kRuntimeKvHostBytes : kRuntimeBytes;
     const uint64_t place_free = c.free > runtime_b ? c.free - runtime_b : 0;
     if (kv_auto) {   // plan()'s chunk, beside the weights without the token table where the RAM can hold it
         SingleCardPlacement lean = plan_auto_placement(pack, req, want, kv, place_free, true, host_pinnable, adapters.dense);
