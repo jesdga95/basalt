@@ -18,15 +18,18 @@ import copy
 import json
 import os
 import re
+import threading
 from pathlib import Path
 
 from serve.config import config_dir, read_config
+from serve.util.atomic_file import create_temp_file
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = ROOT / "docs" / "models" / "models.json"
 ALIASES = {"qwen3.8-flash-next": ("qwen3.8-fn",)}   # this model's packs abbreviate Flash-Next as FN
 SETTINGS_FILE = "serve-settings.json"               # the models page's own settings, beside the --config file
 PART_TAIL = re.compile(r"-(?!01)\d\d\.basalt$")     # a part after the first: a pack in parts is named by its -01
+_SETTINGS_LOCK = threading.RLock()                  # guards the settings file's read-modify-writes (folder, leftovers)
 
 
 def _squash(text) -> str:
@@ -234,16 +237,32 @@ def read_settings(path) -> dict:
 
 
 def write_settings(path, data: dict) -> None:
-    """Replace the settings file atomically; ValueError when it cannot be written."""
+    """Replace the settings file atomically through a temp name of its own; ValueError when it cannot be written."""
     path = Path(path)
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        fd, name = create_temp_file(path.parent, prefix=f".{path.name}-", suffix=".tmp")
+        tmp = Path(name)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
         os.replace(tmp, path)
     except OSError as e:
-        tmp.unlink(missing_ok=True)
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
         raise ValueError(f"cannot save the model folder: {e.strerror or e}") from None
+
+
+def _change_settings(path: Path, change) -> None:
+    """Read, change and write the settings file as one step under the settings lock, so a folder change and a
+    failed delete's leftover update (different routes, different locks) cannot lose each other's key."""
+    with _SETTINGS_LOCK:
+        data = read_settings(path)
+        change(data)
+        if data:
+            write_settings(path, data)
+        else:
+            path.unlink(missing_ok=True)
 
 
 def attach(shared, config) -> None:
@@ -259,16 +278,14 @@ def attach(shared, config) -> None:
 
 def load_dir(shared):
     """The folder the page chose, or None when it never did: keeps the setting across server restarts."""
-    value = read_settings(settings_path(shared)).get("model_dir")
+    with _SETTINGS_LOCK:
+        value = read_settings(settings_path(shared)).get("model_dir")
     return Path(value) if isinstance(value, str) and value else None
 
 
 def save_dir(shared, path: Path) -> Path:
     """Keep path as the download folder, in the settings file and on shared, and return it."""
-    settings = settings_path(shared)
-    data = read_settings(settings)
-    data["model_dir"] = str(path)
-    write_settings(settings, data)
+    _change_settings(settings_path(shared), lambda data: data.__setitem__("model_dir", str(path)))
     shared.model_dir = path
     return path
 
@@ -276,7 +293,8 @@ def save_dir(shared, path: Path) -> Path:
 def load_leftovers(shared) -> set[str]:
     """The folders a failed deletion left a pack with no config entry in, kept across server restarts: a folder that
     holds no pack root any more is dropped."""
-    value = read_settings(settings_path(shared)).get("pack_leftovers")
+    with _SETTINGS_LOCK:
+        value = read_settings(settings_path(shared)).get("pack_leftovers")
     dirs = {item for item in value if isinstance(item, str) and item} if isinstance(value, list) else set()
     return {folder for folder in dirs if pack_count(folder)}
 
@@ -284,33 +302,23 @@ def load_leftovers(shared) -> set[str]:
 def save_leftovers(shared, dirs) -> None:
     """Keep the leftover folders in the settings file beside the chosen folder, so a restart still scans them; when
     the file cannot be written they stay in memory only."""
-    path = settings_path(shared)
-    data = read_settings(path)
-    if dirs:
-        data["pack_leftovers"] = sorted(dirs)
-    else:
-        data.pop("pack_leftovers", None)
-    try:
-        if data:
-            write_settings(path, data)
+    def change(data: dict) -> None:
+        if dirs:
+            data["pack_leftovers"] = sorted(dirs)
         else:
-            path.unlink(missing_ok=True)
+            data.pop("pack_leftovers", None)
+    try:
+        _change_settings(settings_path(shared), change)
     except (OSError, ValueError):
         pass
 
 
 def clear_dir(shared) -> None:
     """Forget the chosen folder: downloads and the scan go back to the configured packs directory."""
-    path = settings_path(shared)
-    data = read_settings(path)
-    data.pop("model_dir", None)
-    if data:
-        write_settings(path, data)
-    else:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError as e:
-            raise ValueError(f"cannot clear the model folder: {e.strerror or e}") from None
+    try:
+        _change_settings(settings_path(shared), lambda data: data.pop("model_dir", None))
+    except OSError as e:
+        raise ValueError(f"cannot clear the model folder: {e.strerror or e}") from None
     shared.model_dir = None
 
 

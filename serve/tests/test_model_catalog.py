@@ -206,6 +206,49 @@ class Folder(unittest.TestCase):
         save_leftovers(self.shared, set())
         self.assertFalse(Path(self.shared.settings_file).exists(), "no setting left, so the settings file goes")
 
+    def test_a_folder_change_and_a_leftover_update_do_not_lose_each_others_key(self):
+        import threading
+        from unittest import mock
+        from serve import model_catalog
+        leftover = self.dir / "leftover-race"
+        leftover.mkdir()
+        (leftover / "Left-Pack.basalt").write_bytes(b"l" * 10)
+        entered, release = threading.Event(), threading.Event()
+        real_write = model_catalog.write_settings
+        calls = []
+
+        def slow_first_write(path, data):
+            calls.append(dict(data))
+            if len(calls) == 1:
+                entered.set()
+                release.wait(10)
+            return real_write(path, data)
+
+        answers = {}
+
+        def change_dir():
+            answers["dir"] = save_dir(self.shared, checked_dir(str(self.packs)))
+
+        def add_leftover():
+            save_leftovers(self.shared, {str(leftover)})
+            answers["leftover"] = True
+
+        with mock.patch.object(model_catalog, "write_settings", side_effect=slow_first_write):
+            t1 = threading.Thread(target=change_dir)
+            t1.start()
+            self.assertTrue(entered.wait(5), "the folder change reached its write")
+            t2 = threading.Thread(target=add_leftover)
+            t2.start()
+            threading.Event().wait(0.3)
+            self.assertEqual(len(calls), 1, "the leftover update waits for the folder change to write")
+            release.set()
+            t1.join(5)
+            t2.join(5)
+        self.assertTrue(answers.get("leftover"), "the leftover update finished")
+        saved = json.loads(Path(self.shared.settings_file).read_text())
+        self.assertEqual(saved, {"model_dir": str(answers["dir"]), "pack_leftovers": [str(leftover)]},
+                         "both keys are in the settings file, neither lost to the other update")
+
     def test_pack_count_counts_a_pack_in_parts_once(self):
         for n in (1, 2):
             (self.packs / f"Split-Model-{n:02d}.basalt").write_bytes(b"s" * 10)
