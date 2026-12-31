@@ -420,21 +420,21 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             constexpr int kPart = 32 / 16;
 #pragma unroll
             for (int part = 0; part < KS / kPart; ++part) {
-                unsigned d[NK][2] = {};
 #pragma unroll
-                for (int ks = part * kPart; ks < (part + 1) * kPart; ++ks)
+                for (int kb = 0; kb < kKeys / 16; ++kb) {
+                    unsigned d0[2] = {}, d1[2] = {};
 #pragma unroll
-                    for (int kb = 0; kb < kKeys / 16; ++kb) {
+                    for (int ks = part * kPart; ks < (part + 1) * kPart; ++ks) {
                         unsigned b0, b1, b2, b3;
                         ldsm4(b0, b1, b2, b3,
                               Kt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
-                        mma_h(d[2 * kb], qf[ks], b0, b1);
-                        mma_h(d[2 * kb + 1], qf[ks], b2, b3);
+                        mma_h(d0, qf[ks], b0, b1);
+                        mma_h(d1, qf[ks], b2, b3);
                     }
-#pragma unroll
-                for (int n = 0; n < NK; ++n) {
-                    const float2 x = halves(d[n][0]), y = halves(d[n][1]);
-                    s[n][0] += x.x, s[n][1] += x.y, s[n][2] += y.x, s[n][3] += y.y;
+                    const float2 x0 = halves(d0[0]), y0 = halves(d0[1]);
+                    s[2 * kb][0] += x0.x, s[2 * kb][1] += x0.y, s[2 * kb][2] += y0.x, s[2 * kb][3] += y0.y;
+                    const float2 x1 = halves(d1[0]), y1 = halves(d1[1]);
+                    s[2 * kb + 1][0] += x1.x, s[2 * kb + 1][1] += x1.y, s[2 * kb + 1][2] += y1.x, s[2 * kb + 1][3] += y1.y;
                 }
             }
         } else {
@@ -490,7 +490,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
     };
     const auto soft_pv = [&](int tile, const float (&s)[NK][4], const __half* Vt, PromptTile* result) {
         float gain[2] = {};
-        float p[2][NK][2];
+        unsigned pa[kKeys / 16][4];
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
             float v[NK][2], mx = -INFINITY;
@@ -517,12 +517,18 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             const float corr = mn == -INFINITY ? 1.f : ex2(m[e] - mn);
             float sum = 0.f;
 #pragma unroll
-            for (int nt = 0; nt < NK; ++nt)
-#pragma unroll
-                for (int c = 0; c < 2; ++c) {
-                    p[e][nt][c] = v[nt][c] == -INFINITY ? 0.f : ex2(v[nt][c] - mn);
-                    sum += p[e][nt][c];
-                }
+            for (int kb = 0; kb < kKeys / 16; ++kb) {
+                const float p00 = v[2 * kb][0] == -INFINITY ? 0.f : ex2(v[2 * kb][0] - mn);
+                const float p01 = v[2 * kb][1] == -INFINITY ? 0.f : ex2(v[2 * kb][1] - mn);
+                const float p10 = v[2 * kb + 1][0] == -INFINITY ? 0.f : ex2(v[2 * kb + 1][0] - mn);
+                const float p11 = v[2 * kb + 1][1] == -INFINITY ? 0.f : ex2(v[2 * kb + 1][1] - mn);
+                sum += p00;
+                sum += p01;
+                sum += p10;
+                sum += p11;
+                pa[kb][e] = h2(p00, p01);
+                pa[kb][2 + e] = h2(p10, p11);
+            }
             l[e] = l[e] * corr + sum;
             m[e] = mn;
             if constexpr (kPipe || kHalf) gain[e] = corr;
@@ -533,21 +539,12 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             if (tile == t1) result->den[lane] = make_float2(l[0], l[1]);
         }
         if constexpr (kHalf && !kPipe) {
-            unsigned pa[kKeys / 16][4];
-#pragma unroll
-            for (int kb = 0; kb < kKeys / 16; ++kb) {
-                pa[kb][0] = h2(p[0][2 * kb][0], p[0][2 * kb][1]), pa[kb][1] = h2(p[1][2 * kb][0], p[1][2 * kb][1]);
-                pa[kb][2] = h2(p[0][2 * kb + 1][0], p[0][2 * kb + 1][1]);
-                pa[kb][3] = h2(p[1][2 * kb + 1][0], p[1][2 * kb + 1][1]);
-            }
             tile_values(pa, Vt, gain);
         } else {
 #pragma unroll
             for (int kb = 0; kb < kKeys / 16; ++kb) {
-                const unsigned pa[4] = {h2(p[0][2 * kb][0], p[0][2 * kb][1]), h2(p[1][2 * kb][0], p[1][2 * kb][1]),
-                                        h2(p[0][2 * kb + 1][0], p[0][2 * kb + 1][1]), h2(p[1][2 * kb + 1][0], p[1][2 * kb + 1][1])};
-                if constexpr (kPipe) result->weights[kb][lane] = make_uint4(pa[0], pa[1], pa[2], pa[3]);
-                else values(kb, pa, Vt);
+                if constexpr (kPipe) result->weights[kb][lane] = make_uint4(pa[kb][0], pa[kb][1], pa[kb][2], pa[kb][3]);
+                else values(kb, pa[kb], Vt);
             }
         }
     };
