@@ -36,6 +36,7 @@ constexpr int kRefillCopies = 32;
 }  // namespace
 struct TierExperts::Impl {
     core::ExpertTier* tier = nullptr;
+    bool burst_admission = false;
     int n_layers = 0, n_expert = 0, k = 0, width = 0, learn_layers = 0;
     int sm_count = 0, mtp_on_card = 0;
     int rows_cap = 0, pairs = 0;         // a window's rows and (row, slot) pairs at most: the model's batch rows
@@ -115,6 +116,12 @@ struct TierExperts::Impl {
         if (acts) platform::free_aligned(acts);
     }
 
+    kernels::NativeExpertLayout layout_of(int layer) const {
+        kernels::NativeExpertLayout L = layout;
+        L.down_sectors = tier->fmt(layer).down_sectors;
+        return L;
+    }
+
     void fail(const std::string& why) {
         {
             std::lock_guard<std::mutex> lk(err_mu);
@@ -158,7 +165,7 @@ struct TierExperts::Impl {
             }
             if (!any) continue;
             std::string err;
-            if (!ps[c]->launch_layout(layer, layout, x_m, ids_m, rows, k, kind.data(), err, out_m, rows <= kRows)) {
+            if (!ps[c]->launch_layout(layer, layout_of(layer), x_m, ids_m, rows, k, kind.data(), err, out_m, rows <= kRows)) {
                 fail("the second card: " + err);
                 return;
             }
@@ -260,18 +267,28 @@ struct TierExperts::Impl {
         const auto& res = tier->residency_table();
         const auto& ram = tier->ram_table();
         const bool check_ram = !tier->visit_reads();
-        const bool incremental = window && tables && same_backing() &&
+        const auto& peers = tier->peers();
+        const bool delta = window && tables && !pd && peers.size() == 1 && check_ram &&
+                           seen_peer.size() == 1 && peers[0]->residency().size() == tab_n() &&
+                           seen_peer[0].size() == tab_n() && !copies.active() && !tier->keeping_for_prompt() &&
+                           !tier->spill().experts;
+        const bool incremental = window && tables && same_backing(delta) &&
                                  res.size() == tab_n() && seen_res.size() == res.size() &&
                                  (!check_ram || (ram.size() == tab_n() && seen_ram.size() == ram.size()));
-        if (incremental && res == seen_res && (!check_ram || ram == seen_ram)) return true;
+        if (incremental && res == seen_res && (!check_ram || ram == seen_ram) &&
+            (!delta || peers[0]->residency() == seen_peer[0])) return true;
         bool changed = !tables;
         size_t next_on_card = residency.begin_refresh(incremental);
         tables = false;   // a failed rebuild or upload must force a full write on retry
         for (int l = 0; l < n_layers; ++l) {
             const size_t base = (size_t) l * n_expert;
             for (int e = 0; e < n_expert; ++e) {
-                if (incremental && res[base + e] == seen_res[base + e] &&
-                    (!check_ram || ram[base + e] == seen_ram[base + e])) continue;
+                if (incremental && delta) {
+                    const SlotChanges changes{res, seen_res, ram, seen_ram, peers[0]->residency(), seen_peer[0]};
+                    e = (int) (changes.next(base + e, base + n_expert) - base);
+                    if (e == n_expert) break;
+                } else if (incremental && res[base + e] == seen_res[base + e] &&
+                           (!check_ram || ram[base + e] == seen_ram[base + e])) continue;
                 const core::ExpertTier::Source s = tier->locate(l, e);
                 unsigned long long t = 0;
                 const uint8_t* hb = nullptr;
@@ -314,6 +331,7 @@ struct TierExperts::Impl {
         if (incremental) {
             seen_res = res;
             if (check_ram) seen_ram = ram;
+            if (delta) seen_peer[0] = peers[0]->residency();
         } else {
             remember();
         }
@@ -352,11 +370,13 @@ struct TierExperts::Impl {
     // Between windows, when VMM backing, decode copies and peer cards have stayed put, only changed primary/RAM
     // slot indices need a new lookup. Lending, reclaiming or resizing slots bumps backing_epoch() so those paths
     // force a full rebuild.
-    bool same_backing() const {
+    bool same_backing(bool compare_peer_slots = false) const {
         if (tier->tier_failed() != seen_failed || copies.epoch() != seen_copies_epoch ||
             tier->backing_epoch() != seen_epoch)
             return false;
         const auto& ps = tier->peers();
+        // A single mapped peer can move within this backing. The caller compares all three maps.
+        if (compare_peer_slots) return true;
         if (!ps.empty() && !tier->visit_reads() && tier->ram_table() != seen_ram) return false;
         if (ps.size() != seen_peer.size()) return false;
         for (size_t i = 0; i < ps.size(); ++i)
@@ -409,6 +429,22 @@ struct TierExperts::Impl {
                 if (!tier->lookup(l, uniq.data(), nu, lk, e)) return false;
                 if (DecodePlan::has(log_copies, l))
                     for (int i = 0; i < nu; ++i) copy_hits += lk.dev[i] == nullptr;
+                // A burst of CPU jobs can stall the next round. Prefer these for promotion, but do not
+                // displace a useful copy for a one-off speculative miss in a lightly loaded layer.
+                if (burst_admission && !refill && log_rows <= 4 && !copies.held(l)) {
+                    const auto on_cpu = [&](int i) { return !lk.dev[i] && !lk.peer[i] && lk.host[i] && !lk.dropped[i]; };
+                    int jobs = 0;
+                    for (int i = 0; i < nu; ++i) jobs += on_cpu(i);
+                    for (int i = 0; i < nu; ++i) {
+                        if (!on_cpu(i)) continue;
+                        if (jobs >= 4) lk.again[i] = true;
+                        if (jobs <= 2 && lk.again[i]) {
+                            bool kept = false;
+                            for (int j = 0; j < n && !kept; ++j) kept = row_kept[j / k] && ids[j] == uniq[i];
+                            lk.again[i] = kept;
+                        }
+                    }
+                }
                 if (!copies.held(l)) tier->promote(l, lk);
                 tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
                 return true;
@@ -434,6 +470,9 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     std::unique_ptr<TierExperts> out(new TierExperts());
     Impl& p = *out->impl_;
     p.tier = &tier;
+    p.burst_admission = tier.peers().size() == 1 && !tier.frozen() && m.slots() == 2 &&
+                        !m.flags().reproducible && m.flags().expert_cache <= 0 && !m.flags().resident_budget &&
+                        g.n_moe == 28 && g.n_used == 10 && g.n_expert == 512;
     p.n_layers = n_layers;
     p.n_expert = g.n_expert;
     p.k = g.n_used;
@@ -497,6 +536,9 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     std::memset(p.h_tab, 0, 2 * tab_n * sizeof(unsigned long long));
     *p.bell = MoeBell{};
     tier.settle();
+    if (tier.fmt(0).down_sectors)
+        for (const auto& card : tier.peers())
+            if (!card->preload_layout(p.layout_of(0), err)) return nullptr;
     if (!tier.peers().empty()) {
         std::string why;
         p.pd = PeerDirect::make(tier, g, m.batch_rows(), why);
@@ -637,14 +679,18 @@ void TierExperts::merge_peer(int l, int rows, const int32_t* ids, float* out, cu
     moe_merge(ids, rows, p.k, p.d_tab + p.tab_n() + (size_t) l * p.n_expert, p.out_dev, out, p.width, p.bell_dev, p.seq, stream);
 }
 
-void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const void* warm,
-                        size_t warm_bytes) {
+bool TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const void* warm,
+                        size_t warm_bytes, const float* weights, const float* norm, float eps, float* latent) {
     Impl& p = *impl_;
-    if (l >= p.learn_layers || !p.residency.all_on_card || !p.tier->peers().empty())
+    const bool fused = !p.direct_on && !p.tier->peers().empty() && p.k == 10 && p.width == 768 && rows <= 4;
+    if (fused)
+        latent_merge_mapped(out, p.out_dev, choices(l, rows), tab(l), p.bell_dev, p.seq, weights, rows, norm, eps, latent,
+                            stream, warm, warm_bytes == (size_t) 768 * 3072 * 2 ? warm_bytes : 0);
+    else if (l >= p.learn_layers || !p.residency.all_on_card || !p.tier->peers().empty())
         moe_merge(choices(l, rows), rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, warm, warm_bytes,
                   p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{});
-    if (l >= p.learn_layers) return;   // draft experts do not participate in promotions
-    if ((l + 1) % p.layers_per_event && l + 1 < p.learn_layers) return;
+    if (l >= p.learn_layers) return fused;   // draft experts do not participate in promotions
+    if ((l + 1) % p.layers_per_event && l + 1 < p.learn_layers) return fused;
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(stream, &cs);   // a captured window records the event as its own node
     const cudaEvent_t done = p.done_ev[(size_t) (l / p.layers_per_event)];
@@ -652,6 +698,7 @@ void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const 
                                                        cs == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault);
         ce != cudaSuccess)
         p.fail(std::string("merge event: ") + cudaGetErrorString(ce));
+    return fused;
 }
 
 void TierExperts::abort_window(const std::string& err, cudaStream_t stream) {

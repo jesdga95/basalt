@@ -5,12 +5,35 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <initializer_list>
 #include <string>
 #include <vector>
 
 namespace basalt::models::mistral5 {
+
+// A settled host-routed pair has three independently movable slot maps. Compare blocks
+// within one layer, then resolve only changed entries in their original expert order.
+struct SlotChanges {
+    const std::vector<int32_t> &main, &old_main, &ram, &old_ram, &peer, &old_peer;
+
+    size_t next(size_t i, size_t end) const {
+        constexpr size_t block = 16, bytes = block * sizeof(int32_t);
+        while (i < end) {
+            if (end - i >= block &&
+                !std::memcmp(main.data() + i, old_main.data() + i, bytes) &&
+                !std::memcmp(ram.data() + i, old_ram.data() + i, bytes) &&
+                !std::memcmp(peer.data() + i, old_peer.data() + i, bytes)) {
+                i += block;
+                continue;
+            }
+            if (main[i] != old_main[i] || ram[i] != old_ram[i] || peer[i] != old_peer[i]) break;
+            ++i;
+        }
+        return i;
+    }
+};
 
 // A posted job owns the peer's single mailbox even when all experts are resident.
 // Settle it before deciding whether this window needs the off-card choice log.

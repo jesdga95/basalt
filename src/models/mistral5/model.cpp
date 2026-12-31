@@ -707,6 +707,15 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.shared_ram_ok = true;  // pool replicas may share one canonical RAM expert region (ExpertTier gates it)
     if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
+    // With one helper, concentrate the primary's extra copies where a cold CPU job holds up a short window.
+    // These are relative weights. The tier applies its normal byte budget and per-layer caps.
+    const bool paired = req.gpus.mode == program::GpuMode::Peer && req.gpus.cards.size() == 2;
+    if (paired && layers == 29 && g.n_expert == 512 && g.n_used == 10 && slots_ == 2 && !req.reproducible &&
+        !req.diag_tier_frozen && req.expert_cache <= 0 && !req.resident_budget) {
+        s.victim_half_life = 64;
+        s.layer_weights = {276, 276, 276, 216, 257, 152, 96, 73, 128, 20, 30, 39, 73, 22, 104,
+                            30, 87, 20, 114, 102, 70, 20, 20, 36, 20, 20, 58, 107, 187};
+    }
     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
         s.profile_layers = g.n_moe + 1;
         s.profile_layer_lo = 0;
@@ -718,8 +727,11 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         reads.planned_ram_bytes += kv_host;
     }
     s.sparse_down = true;
-    // The final layer is the drafter. Its weights keep the pack layout.
-    if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
+    // The final layer is the drafter. Its weights keep the pack layout. A lone second card runs the same kernels.
+    // One card with several slots keeps the CPU's column-major product, which rounds its hidden rows differently.
+    const bool sector_cards = (req.gpus.cards.size() <= 1 && slots_ == 1) ||
+                              (req.gpus.mode == program::GpuMode::Peer && req.gpus.cards.size() == 2);
+    if (mtp_ && sector_cards && g.n_moe == 28 && layers == g.n_moe + 1 &&
         g.n_expert == 512 && g.n_used == 10 && (req.expert_cache <= 0 || req.diag_tier_frozen))
         s.mxfp4_sector_layers = g.n_moe;
     if (req.gpus.cards.size() <= 1 && req.expert_cache <= 0 && !req.diag_tier_frozen &&

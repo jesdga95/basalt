@@ -165,7 +165,30 @@ void test_resident_routes() {
 
 }  // namespace
 
+void check_slot_changes() {
+    using basalt::models::mistral5::SlotChanges;
+    // Include a tail shorter than a block and changes spanning the boundary.
+    for (int n : {1, 15, 16, 17, 31, 32, 33, 512}) {
+        std::vector<int32_t> old(n, -1), primary(old), ram(old), peer(old);
+        SlotChanges changes{primary, old, ram, old, peer, old};
+        check(changes.next(0, n) == n, "unchanged maps");
+        for (auto* map : {&primary, &ram, &peer}) {
+            for (int j = 0; j < n; ++j) {
+                (*map)[j] = 9;
+                check(changes.next(0, n) == j, "main, RAM or peer slot moved");
+                check(changes.next(j + 1, n) == n, "unchanged tail");
+                (*map)[j] = -1;
+            }
+        }
+        primary[0] = 5;
+        peer[n - 1] = 7;
+        check(changes.next(0, n) == 0, "first entry");
+        if (n > 1) check(changes.next(1, n) == n - 1, "last entry after another change");
+    }
+}
+
 int main() {
+    check_slot_changes();
     test_resident_routes();
     test_peer_window();
     test_decode_plan();

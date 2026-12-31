@@ -545,16 +545,18 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 // `warm`: the next block's first matrix, pulled into L2 while the merge waits on the host.
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
+    bool combined = false;
     if (w.prompt_rows(rows)) prompt_->cpu_merge(w.ex_rows, stream_);   // the pool's rows of a routed read
     if (!w.prompt_rows(rows) && ring && m_.experts()->off_card()) {
-        m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm ? warm->w : nullptr,
-                            warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
+        combined = m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm ? warm->w : nullptr,
+                            warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0,
+                            w.rw, mw.lat_norm, g_.rms_eps, w.latn);
         // When moe_merge is elided on all-resident single-card main layers, keep latent_combine plain across the join.
         if (mw.layer < g_.n_moe && m_.experts()->all_on_card() && !m_.experts()->peer() && bk::pdl_state().on)
             bk::pdl_state().plain = 1;
     } else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
-    latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    if (!combined) latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
     bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
     adapt(w, {{At::LatUp, out}}, E, w.latn, rows, w.ad_zr);
     adapt(w, {{At::LatUpAfter, out}}, E, out, rows, w.ad_zr);
@@ -573,7 +575,10 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
     int32_t* ids = off ? ex.choices(mw.layer, rows) : w.ids;
     if (!w.prompt_rows(rows) && bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 &&
         g_.n_expert == 512 && !(reinterpret_cast<uintptr_t>(x) & 7u) && !(reinterpret_cast<uintptr_t>(mw.lat_down.w) & 3u)) {
-        if (ring && rows <= 4 && m_.slots() == 1 && m_.batch_rows() == 0 && !(reinterpret_cast<uintptr_t>(x) & 15u) &&
+        // A lone request keeps its row layout when a second slot is idle. Shared rounds keep the batch router.
+        const bool solo_peer = m_.slots() == 2 && !m_.tp2() && ex.peer() && !m_.adapters() && segs_.empty();
+        if (ring && rows <= 4 && ((m_.slots() == 1 && m_.batch_rows() == 0) || solo_peer) &&
+            !(reinterpret_cast<uintptr_t>(x) & 15u) &&
             !(reinterpret_cast<uintptr_t>(mw.router.w) & 7u))
             bk::router_logits_3072(x, mw.router.w, rows, w.rlog, stream_);
         else
@@ -721,6 +726,12 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         // After sparse attention the card's experts can finish before the shared MLP. Collect
         // and project the routed rows on their own stream while the mixer writes its update.
         const bool overlap = fork && b.moe.layer >= 0 && b.b.kind == Kind::Sdsa;
+        // For DeltaProduct, only normalize on the expert stream. The latent projection
+        // still needs scratch owned by the shared MLP until the join.
+        const bool early = stripe && b.b.kind == Kind::Gdp && b.moe.layer >= 0 && !w.prompt_rows(rows) &&
+                           !m_.adapters() && w.latn != w.lat && w.latn != w.xf && w.latn != w.upd &&
+                           m_.experts()->off_card() && b.moe.lat_up.w && b.moe.lat_up.rows == E &&
+                           b.moe.lat_up.K == g_.n_latent;
         const auto finish = [&] {
             Mx8 warm;
             if (bi + 1 < blocks.size()) {
@@ -774,6 +785,14 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                     if (route_first) decode_own(w, b.moe, rows, ids);
                     else moe_start(w, b.moe, w.xr, rows, true);
                     if (overlap) finish();
+                    if (early) {
+                        const auto& mw = b.moe;
+                        if (!m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, mw.lat_up.w,
+                                               (size_t) E * g_.n_latent * sizeof(uint16_t), w.rw,
+                                               mw.lat_norm, g_.rms_eps, w.latn))
+                            latent_combine(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, mw.lat_norm,
+                                           g_.rms_eps, w.latn, stream_);
+                    }
                 }
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
@@ -803,7 +822,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (fork) {
             cudaStreamWaitEvent(stream_, join_ev_, 0);
             if (overlap) bk::pdl_state().plain = 1;   // the next residual reads both streams
-            else finish();
+            else if (early) {
+                bk::pdl_state().plain = 1;
+                bf16(w, b.moe.lat_up.w, E, g_.n_latent, w.latn, rows, w.routed, E);
+            } else finish();
         }
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
         steer(bi);
