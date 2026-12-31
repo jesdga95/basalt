@@ -262,16 +262,24 @@ int main(int argc, char** argv) {
             }
             s += "]},\"tensors\":{";
             bool first = true;
-            uint64_t stq_off = 0;
+            uint64_t stq_off = 0, gguf_off = 0;
+            // Give synthetic non-STQ tensors real, non-overlapping ranges in the gguf section.
+            auto gguf_offset = [&](uint64_t bytes) {
+                const uint64_t off = gguf_off;
+                gguf_off = (off + bytes + 255) & ~uint64_t(255);
+                return off;
+            };
             auto add_sep = [&] {
                 if (!first) s += ",";
                 first = false;
             };
             auto add_mx8 = [&](const std::string& name, int64_t rows, int64_t K) {
+                const uint64_t bytes = mg::mx8_bytes(rows, K);
+                const uint64_t off = gguf_offset(bytes);
                 add_sep();
                 s += "\"" + name + "\":{\"type\":\"MXFP8\",\"type_id\":46,\"shape\":[" + std::to_string(K) + "," +
-                     std::to_string(rows) + "],\"bytes\":" + std::to_string(mg::mx8_bytes(rows, K)) +
-                     ",\"offset\":0,\"section\":\"gguf\"}";
+                     std::to_string(rows) + "],\"bytes\":" + std::to_string(bytes) +
+                     ",\"offset\":" + std::to_string(off) + ",\"section\":\"gguf\"}";
             };
             auto add_stq = [&](const std::string& name, int64_t rows, int64_t K, int rate_n) {
                 const uint64_t b = mg::stq_pair_blob_bytes(rows, K, rate_n);
@@ -289,7 +297,10 @@ int main(int argc, char** argv) {
                 add_sep();
                 s += "\"" + name + "\":{\"type\":\"BF16\",\"type_id\":30,\"shape\":[";
                 for (size_t i = 0; i < sh.size(); ++i) s += (i ? "," : "") + std::to_string(sh[i]);
-                s += "],\"bytes\":" + std::to_string(elem * 2) + ",\"offset\":0,\"section\":\"gguf\"}";
+                const uint64_t bytes = elem * 2;
+                const uint64_t off = gguf_offset(bytes);
+                s += "],\"bytes\":" + std::to_string(bytes) + ",\"offset\":" + std::to_string(off) +
+                     ",\"section\":\"gguf\"}";
             };
             if (mx8_trunk) {
                 add_mx8("token_embd.weight", 256, 256);
@@ -324,7 +335,7 @@ int main(int argc, char** argv) {
             const std::string layout =
                 "# stq dense pair1 v1 codebook=pair1-w16-v1 tile_order=pair_major digest=c089b4eb hadamard=128\n";
             return write_model(out_path, {{"meta", s},
-                                          {"gguf", std::string(256, '\0')},
+                                          {"gguf", std::string((size_t) std::max<uint64_t>(gguf_off, 256), '\0')},
                                           {"stq", std::string((size_t) std::max<uint64_t>(stq_off, 256), '\0')},
                                           {"stq.layout", layout}});
         };
