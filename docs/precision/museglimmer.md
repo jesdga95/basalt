@@ -184,6 +184,40 @@ verification path unchanged:
   BF16 release; the remaining 34 drafter tensors (`dflash.selector.pred`, `dflash.selector.succ`, norms, and `*_conv.base`)
   were kept byte-identical from the published NVFP4 release pack.
 
+## Dense EXL3 packs
+
+Dense EXL3 (`mul1` codebook) packs store any of the trunk's dense projections (`attn_qgkv`, `attn_output`, `ffn_gate`,
+`ffn_up`, `ffn_down`) and the output head (`output.weight`) as EXL3 trellis matrices in the pack's `exl3` section; the
+rest stay in their own formats (NVFP4, or `STQ_PAIR1` in a mixed pack). Type ids are 224 + k2; the loader admits k2 8 and 12 only (4.0 and 6.0 bits per weight) and refuses any
+other k2 in the 224..240 block when the pack opens. k2 is per tensor, so gate, up and down may mix bitrates. An 8-bit
+(MXFP8) pack holds no dense EXL3 tensor.
+
+- **Layout:** each matrix is a pair-major trellis `[rows/32][K/16][2][4 k2]` u32 (two output tiles per entry, not flat
+  output-major order), then `n_parts` suh[K] fp16 vectors and svh[rows] fp16. `n_parts` is 1, or 4 only for
+  `attn_qgkv` (parts q, attn-gate, k, v; `part_rows` is `{qd, qd, kd, kd}`). `qd`, `kd` and every part boundary are
+  multiples of 256 rows: the prompt path's MXFP8 TMA tile is 256 rows and takes one activation slot per tile from its
+  first row. Offsets in the section are 256-byte aligned.
+- **Header:** `meta.exl3` (or `meta.hybrid.regions.exl3` in a hybrid pack) must name format `exl3 dense mul1 v1`,
+  codebook `mul1`, tile order `pair_major`, mult `83dcd12d` and hadamard 128. The `exl3.layout` section is read as a
+  header only: line 0 `# exl3 dense mul1 v1` and the `#` comment lines that follow carry the same tokens; the first
+  non-comment, non-empty line ends the header so a data row cannot spoof them.
+- **Decode:** decode windows read dense EXL3 weights through the shared dense STQ kernels (Hadamard-128 rotated FP16
+  activations, trellis block MMA), with the `mul1` codebook; a four-part `attn_qgkv` stages four activation slots.
+- **Prompt:** PAIR1 keeps the packed short-read GEMM path; dense EXL3 always dequantizes its weights to MXFP8 scratch
+  and runs the TMA strip GEMM, with the strip limited by the weight pool so a matrix dequantizes whole in one launch
+  when the pool holds it. The prompt activation scratch is guarded for four activation slots: STQ buffers alias the
+  dead attention projection buffer only when all four slots fit there and the down projection's buffer fits the
+  attention pool, else the layout takes the standalone STQ carve.
+
+Measured on a hybrid pack (EXL3 attention 6.0 bpw, EXL3 MLP 4.0 bpw) at a 575 W power limit, one candidate run (not
+paired): `basalt-bench --kv nvfp4 --max-context 1048576 --spec 16 --seed 1 -r 2`, tok/s:
+
+| Prompt read | 2K | 4K | 8K |
+| --- | ---: | ---: | ---: |
+| tok/s | 11,392 +- 83 | 10,865 +- 235 | 11,029 +- 72 |
+
+Decode (`tg`): conversation 259, structured output 1,300, prose 183 t/s.
+
 ## 8-bit packs
 
 An 8-bit pack rounds the BF16 checkpoint's embedding, head and projections to MXFP8: per 32 values the smallest power of
