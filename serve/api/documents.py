@@ -18,6 +18,7 @@ import time
 import urllib.parse
 import zipfile
 from collections import OrderedDict
+from datetime import date, timedelta
 from xml.etree import ElementTree
 
 from serve.engine.image_source import _WS, ImageRefused, ImageSources, load_image
@@ -573,9 +574,10 @@ def _read_office(data: bytes, name: str, kind: str) -> tuple[str, str]:
                               "sheets")
             shared = [_text_of_node(si, f"{_S}t") for si in part("xl/sharedStrings.xml").iter(f"{_S}si")] \
                 if "xl/sharedStrings.xml" in names else []
+            dates = _dates(part("xl/workbook.xml"), part("xl/styles.xml") if "xl/styles.xml" in names else None)
             room, texts = [MAX_OFFICE_BYTES], []   # characters of cell text still allowed, over all sheets
             for title, path in sheets:
-                texts.append(f"[sheet {title}]\n" + _sheet(part(path), shared, room))
+                texts.append(f"[sheet {title}]\n" + _sheet(part(path), shared, dates, room))
             return "\n\n".join(texts), f'sheets="{len(sheets)}"'
     except ValueError:
         raise
@@ -695,11 +697,65 @@ def _column(ref: str | None) -> int:
     return n - 1 if n <= 16384 else -1
 
 
-def _sheet(root, shared: list[str], room: list[int]) -> str:
+# The number formats a workbook names by an id alone: d shows a date, t a time, e a time that runs past 24 hours, and a dot parts
+# of a second. The ids from 27 on are East Asian; those marked dt show a date in one language and a time in another.
+_NAMED_FORMATS = {str(i): shows for shows, ids in (
+    ("d", (14, 15, 16, 17, 27, 28, 29, 30, 31, 36, 50, 51, 54, 57, 58)), ("t", (18, 19, 20, 21, 32, 33, 45)), ("t.", (47,)),
+    ("e", (46,)), ("dt", (22, 34, 35, 52, 53, 55, 56))) for i in ids}
+
+
+def _shows(code: str) -> str:
+    """What a number format's code shows a number as, in the letters of _NAMED_FORMATS; "" where it stays a number."""
+    code = re.sub(r'"[^"]*"|[\\_*].', "", code).split(";")[0].lower()   # without literal text, and for positive numbers
+    parts = "." * bool(re.search(r"s\]?\.0", code))
+    if re.search(r"\[(h+|m+|s+)\]", code):
+        return "e" + parts
+    code = re.sub(r"\[[^\]]*\]", "", code)                             # a colour, a condition, a currency, a language
+    clock = bool(re.search(r"[hs]|am/pm", code))                       # an m beside a clock's letters is a minute
+    return "d" * bool(re.search(r"[yd]|mmm|aaa" if clock else r"[ydm]|aaa", code)) + "t" * clock + parts
+
+
+def _dates(workbook, styles):
+    """A function of a cell's style and number: a date as 2026-12-31, a time as 14:30, both as 2026-12-31 14:30, any other number
+    as it is. A sheet stores all of them as a number, a date as days, and only the cell's style tells which it is."""
+    formats, shown = dict(_NAMED_FORMATS), {}
+    if styles is not None:
+        formats.update((f.get("numFmtId"), _shows(f.get("formatCode") or "")) for f in styles.iter(f"{_S}numFmt"))
+        cells = styles.find(f"{_S}cellXfs")
+        shown = {str(k): formats.get(xf.get("numFmtId"), "") for k, xf in enumerate(cells if cells is not None else ())}
+    settings = workbook.find(f"{_S}workbookPr")
+    from_1904 = settings is not None and settings.get("date1904") in ("1", "true")
+
+    def write(style: str, number: str) -> str:
+        shows = shown.get(style)
+        if not shows:
+            return number
+        unit = 1000 if "." in shows else 1
+        try:
+            seconds, rest = divmod(round(float(number) * 86400 * unit), unit)
+        except (ValueError, OverflowError):                            # no number after all
+            return number
+        days, seconds = divmod(seconds, 86400)
+        if days < 0:
+            return number
+        hours, minutes = seconds // 3600 + (24 * days if "e" in shows else 0), seconds // 60 % 60
+        clock = f"{hours:02}:{minutes:02}" + (f":{seconds % 60:02}" if seconds % 60 or rest else "")
+        clock += f".{rest:03}".rstrip("0") if rest else ""
+        days += 1462 if from_1904 else 0
+        if "d" not in shows or (days == 0 and "t" in shows):
+            return clock
+        if not 0 < days <= 2958465:                                    # from 1900 to 9999
+            return number
+        day = date(1899, 12, 31) + timedelta(days - (days > 59))       # a sheet counts a 29 February 1900
+        return f"{day} {clock}" if "t" in shows and (seconds or rest) else str(day)
+    return write
+
+
+def _sheet(root, shared: list[str], dates, room: list[int]) -> str:
     """A sheet's rows as text, each value in its column: a sheet stores no blank cell, so a value is put where its cell
-    says, with empty places before it and none after the row's last one. `room[0]` is the characters of cell text still
-    allowed in the whole file: a cell that names a shared string is as long as the string, so the size of the file does
-    not bound it."""
+    says, with empty places before it and none after the row's last one. `dates` writes the numbers that are
+    dates or times. `room[0]` is the characters of cell text still allowed in the whole file: a cell that names a shared
+    string is as long as the string, so the size of the file does not bound it."""
     rows = []
     for row in root.iter(f"{_S}row"):
         cells, at = [], -1
@@ -714,6 +770,8 @@ def _sheet(root, shared: list[str], room: list[int]) -> str:
                 cell = "TRUE" if v.text == "1" else "FALSE"
             else:
                 cell = (v.text or "") if v is not None else ""
+                if kind in (None, "n"):
+                    cell = dates(c.get("s", "0"), cell)
             if not cell:
                 continue
             blank = at - len(cells)
