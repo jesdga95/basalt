@@ -111,7 +111,7 @@ class MoePlan(Q.Plan):
 
     def make_kv(self, name):
         tc = self.ck.text
-        kv = Q.model_kv(self.ck, name, ARCH)
+        kv = Q.model_kv(self.ck, name, ARCH, vision=not self.TEXT_ONLY)
         A = ARCH + "."
         kv.pop(A + "feed_forward_length", None)
         kv.update({
