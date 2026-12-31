@@ -91,7 +91,9 @@ struct Shared {
     float* ad_z = nullptr;                                               // and their steps' scratch
     int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
     void* batch_dev = nullptr;                                           // device-staged batch segment tables (KvSegs[L], AttnGroupDev[8], draft meta/kv)
-    void* batch_dev_h = nullptr;                                         // pinned host mirror for batch_dev
+    void* batch_dev_h = nullptr;                                         // pinned host mirror for batch_dev (kStage ring slots)
+    cudaEvent_t batch_ev[kStage] = {};                                   // completion events for batch_dev_h ring slots
+    uint64_t batch_stage_n = 0;
     size_t batch_dev_bytes = 0;
     size_t batch_dev_grp_off = 0;
     size_t batch_dev_dmeta_off = 0;

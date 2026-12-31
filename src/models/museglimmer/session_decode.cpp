@@ -235,7 +235,9 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     }
     const bool commit = ds_ && !no_context(v);
     if (batch_dev_segs()) {
-        auto* base_h = static_cast<uint8_t*>(sh_->batch_dev_h);
+        const int bslot = (int) (sh_->batch_stage_n++ % kStage);
+        core::window_sync::host_sync(sh_->batch_ev[bslot]);
+        auto* base_h = static_cast<uint8_t*>(sh_->batch_dev_h) + (size_t) bslot * sh_->batch_dev_bytes;
         auto* kv_h = reinterpret_cast<KvSegs*>(base_h);
         const bk::WindowSegs ws = v.w.device_segs();
         for (int l = 0; l < g_.n_layers; ++l) {
@@ -293,10 +295,11 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
             }
         }
         const size_t copy_bytes = commit ? sh_->batch_dev_bytes : sh_->batch_dev_dmeta_off;
-        if (cudaMemcpyAsync(sh_->batch_dev, sh_->batch_dev_h, copy_bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+        if (cudaMemcpyAsync(sh_->batch_dev, base_h, copy_bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
             err = "batch segment staging failed";
             return false;
         }
+        cudaEventRecord(sh_->batch_ev[bslot], stream_);
         key.push_back((uint64_t) rg_win);
         key.push_back((uint64_t) rg_glob);
         key.push_back((uint64_t) commit);

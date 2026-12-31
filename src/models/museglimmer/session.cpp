@@ -13,6 +13,8 @@ Shared::~Shared() {
     }
     if (kv_copy) cudaStreamDestroy(kv_copy);
     if (draft_done) cudaEventDestroy(draft_done);
+    for (cudaEvent_t e : batch_ev)
+        if (e) cudaEventDestroy(e);
     if (batch_dev_h) cudaFreeHost(batch_dev_h);
     for (void* p : bufs) cudaFree(p);
 }
@@ -209,7 +211,11 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     }
     const bool ping_pong = m.kv_host_vmm() && window && n_slots >= 2;
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
-    if (ok && batch_dev_bytes > 0 && cudaMallocHost(&batch_dev_h, batch_dev_bytes) != cudaSuccess) ok = false;
+    if (ok && batch_dev_bytes > 0) {
+        if (cudaMallocHost(&batch_dev_h, (size_t) kStage * batch_dev_bytes) != cudaSuccess) ok = false;
+        for (cudaEvent_t& e : batch_ev)
+            if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    }
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (ok && ping_pong) {
         int lo = 0, hi = 0;
