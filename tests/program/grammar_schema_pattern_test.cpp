@@ -171,6 +171,12 @@ void test_pattern_shorthand_classes() {
     CHECK(sub_ws && ok(sub_ws, "\"a\"") && ok(sub_ws, "\"  a  \"") && !ok(sub_ws, "\"\"") && !ok(sub_ws, "\"   \""));
     auto start_only = build(R"({"type":"string","pattern":"^foo"})");
     CHECK(start_only && ok(start_only, "\"foo\"") && ok(start_only, "\"foobar\"") && !ok(start_only, "\"barfoo\""));
+    auto prefix_ses = build(R"({"type":"string","pattern":"^ses"})");
+    CHECK(prefix_ses && ok(prefix_ses, "\"ses012\"") && !ok(prefix_ses, "\"xses\"") &&
+          ok(prefix_ses, "\"ses\\n1\"") && !ok(prefix_ses, std::string("\"ses") + "\n" + "1\""));
+    auto prefix_art = build(R"({"type":"string","pattern":"^art_"})");
+    CHECK(prefix_art && ok(prefix_art, "\"art_012\"") && !ok(prefix_art, "\"zart_\"") &&
+          ok(prefix_art, "\"art_\\n1\"") && !ok(prefix_art, std::string("\"art_") + "\n" + "1\""));
     auto end_only = build(R"({"type":"string","pattern":"bar$"})");
     CHECK(end_only && ok(end_only, "\"bar\"") && ok(end_only, "\"foobar\"") && !ok(end_only, "\"barfoo\""));
     auto mixed_alt = build(R"({"type":"string","pattern":"^foo|bar$"})");
