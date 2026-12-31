@@ -202,7 +202,8 @@ other k2 in the 224..240 block when the pack opens. k2 is per tensor, so gate, u
   header only: line 0 `# exl3 dense mul1 v1` and the `#` comment lines that follow carry the same tokens; the first
   non-comment, non-empty line ends the header so a data row cannot spoof them.
 - **Decode:** decode windows read dense EXL3 weights through the shared dense STQ kernels (Hadamard-128 rotated FP16
-  activations, trellis block MMA), with the `mul1` codebook; a four-part `attn_qgkv` stages four activation slots.
+  activations, trellis block MMA), with the `mul1` codebook; a four-part `attn_qgkv` stages four activation slots, and
+  a dense output head reads through the same kernels.
 - **Prompt:** PAIR1 keeps the packed short-read GEMM path; dense EXL3 always dequantizes its weights to MXFP8 scratch
   and runs the TMA strip GEMM, with the strip limited by the weight pool so a matrix dequantizes whole in one launch
   when the pool holds it. The prompt activation scratch is guarded for four activation slots: STQ buffers alias the
