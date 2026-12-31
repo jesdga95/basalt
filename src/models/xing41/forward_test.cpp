@@ -832,6 +832,12 @@ bool test_host_vmm_and_multislot_batch() {
                 return fail("solo draft B failed");
         }
 
+        // A rejected suffix releases rows beyond the accepted prefix. Its last hidden row still bridges the next turn.
+        slot.kv_trim(pos + 1);
+        basalt::core::RunningState partial;
+        if (!slot.running_state(pos + 1, true, partial).ok() || partial.bytes() != hidden.size() ||
+            slot.running_state(pos + 2, true, partial).ok()) return fail("partial trim lost the accepted MTP row");
+
         // Trim both slots back to 0 and re-run concurrently via decode_batch (2 + 3 = 5 rows!)
         sessions[0]->kv_trim(0);
         sessions[1]->kv_trim(0);

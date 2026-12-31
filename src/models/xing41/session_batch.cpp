@@ -358,7 +358,10 @@ void XingSession::kv_trim(int64_t positions) {
         caches_[c].trim(keep, model_.kv_pool(c));
     }
     if (keep == 0 || (mtp_state_.keep > 0 && mtp_state_.prev_pos0 + mtp_state_.keep > keep)) {
-        mtp_state_.reset();
+        if (keep > 0 && keep > mtp_state_.prev_pos0)
+            mtp_state_.keep = (int) (keep - mtp_state_.prev_pos0);
+        else
+            mtp_state_.reset();
         draft_armed_ = false;
     }
     if (keep == 0) {
