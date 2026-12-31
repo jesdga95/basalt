@@ -560,7 +560,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
             const auto track_name = [&]() -> std::string {
                 return shared ? "shared" : ("CUDA" + std::to_string(cur_dev));
             };
-            if (track.pinned == 0) {
+            if (track.pinned == 0 && !track.budget_known) {   // once a tier: what a rollback leaves stands until it is freed
                 track.initial_host_cap = host_cap;
                 track.initial_why = why;
                 track.initial_vram_cap = ~uint64_t(0);

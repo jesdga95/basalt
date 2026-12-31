@@ -348,6 +348,7 @@ model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
 bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
     if (m_.tp2()) return false;   // the tensor pair's store keeps no per-card home map
     core::ExpertTier* const t = m_.tier();
+    if (m_.experts()) m_.experts()->note_routes();
     return core::tier_map({&t, 1}, total, homes, routed);
 }
 

@@ -351,6 +351,8 @@ public:
     void report(const char* tag) const;
     /// Fully resident windows can bypass lookup. Count their routes in request and shutdown statistics.
     void record_resident_routes(int64_t routes) { hits_ += routes; }
+    /// The same windows' lookups per pair (layer-major), as the card counted them: the expert map's share of them.
+    void note_resident_routes(const std::vector<uint32_t>& pairs) { map_.add(pairs); }
     /// The routed experts so far: hits of the main card's slots, those plus the CPU's, a bus copy's or the second card's.
     int64_t hits() const { return hits_; }
     int64_t lookups() const { return hits_ + cpu_; }

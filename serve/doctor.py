@@ -35,7 +35,7 @@ PROBLEMS = 3                                # the exit code that says the proble
 
 def serves_basalt(host: str, port: int) -> bool:
     """Whether what listens on host:port is a Basalt server: its /health says `"service": "basalt"` (also while it starts, 503)."""
-    target = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    target = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host).strip("[]")
     url = f"http://[{target}]:{port}/health" if ":" in target else f"http://{target}:{port}/health"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
