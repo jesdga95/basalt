@@ -207,9 +207,11 @@ hold every expert, and the prompt can keep its buffers in its own memory. A part
 one-part behavior.
 
 On an integrated GPU, a fully resident cold text request starting at position zero can give way after a
-full 4,096, 8,192 or 16,384-token chunk. A shorter tail stays with its neighbor. Other chunk widths, restored
-prefixes and media requests keep the 65,536-token grid with its 16,384-token minimum. In particular, a
-restored prefix can shift a cut into an attention tile and change the next token.
+full 4,096, 8,192 or 16,384-token chunk. A shorter tail stays with its neighbor. The engine checks the
+balanced chunks of the final part on both grids. If either would finish below the threshold for streaming
+experts, it keeps the 65,536-token grid and its 16,384-token minimum. Other chunk widths, restored
+prefixes and media requests keep that grid as well. A restored prefix can shift a cut into an attention
+tile and change the next token.
 
 A model whose cost a row is not smooth in a window's rows has its rounds shaped by what they measured (`measured_rounds`,
 `batch_plan.hpp`); every other model keeps one group up to its row limit and drafts every round. When the model also reports

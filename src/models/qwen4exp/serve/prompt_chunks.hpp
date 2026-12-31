@@ -9,11 +9,22 @@ inline constexpr int64_t kHeadChunk = 16384;
 
 enum class PromptHead { None, LongOnly, OverlapPle };
 
-/// A fully resident text prompt from position zero can give way at its normal chunk boundary.
-/// A restored prefix or a media block can put that cut inside an attention tile and change its bits.
-inline int alone_part_rows(int64_t cap, bool integrated, int64_t from, bool pictures) {
-    if (integrated && from == 0 && !pictures && (cap == 4096 || cap == 8192 || cap == 16384)) return (int) cap;
-    return 65536;
+inline constexpr int kAloneRows = 65536;
+inline constexpr int kAloneMinRows = 16384;
+
+/// A restored prefix or media block can put a cut inside an attention tile. For cold text, check the
+/// last part on both grids. Folding a short tail into its neighbor rebalances that part's inner chunks
+/// and can move the last one across the threshold for streaming experts.
+inline int alone_part_rows(int64_t cap, bool integrated, int64_t from, int64_t end, bool pictures, int64_t streamed) {
+    if (!integrated || from != 0 || pictures || (cap != 4096 && cap != 8192 && cap != 16384) || end < 2 * cap)
+        return kAloneRows;
+    const auto last_chunk = [end, cap](int64_t grid, int64_t minimum) {
+        const int64_t part = end < minimum ? end : minimum + (end - minimum) % grid;
+        const int64_t width = basalt::prefill::one_card_chunks(part, cap, false, 0).first;
+        return (part - 1) % width + 1;
+    };
+    if (last_chunk(kAloneRows, kAloneMinRows) < streamed || last_chunk(cap, cap) < streamed) return kAloneRows;
+    return (int) cap;
 }
 
 inline bool can_overlap_ple(program::GpuMode mode, uint64_t resident_bytes, uint64_t pinned_bytes,

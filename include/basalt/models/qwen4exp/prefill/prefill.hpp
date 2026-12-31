@@ -182,6 +182,7 @@ public:
     /// at most this: the largest chunk `auto` reads when experts stream from RAM stays streamed.
     static constexpr int64_t kStreamAllMinCap = 16384;
     static void set_stream_all_min(int64_t tokens);
+    static int64_t stream_all_min_rows();
     /// Some adapter changes routed experts: the layouts made from now on hold the buffers of their unfused path.
     static void set_adapted_experts(bool on);
 
