@@ -54,6 +54,7 @@ AREAS = (
     "hy4flash",
     "museglimmer",
     "ernie55",
+    "xing41",
     "gemma4",
     "glm5next",
     "inkling2",
