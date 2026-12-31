@@ -1,6 +1,7 @@
 #include <vector>
 // src/models/qwen4exp/prefill/gemm.cu - see include/basalt/models/qwen4exp/prefill/gemm.hpp.
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
+#include "gemm_stream.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
@@ -608,10 +609,11 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
     cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
 }
 
-void Gemm::set_stream(void* stream) {
-    stream_ = stream;
-    note(cublasSetStream((cublasHandle_t) handle_, (cudaStream_t) stream), "cublasSetStream");
-    note(cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes_), "cublasSetWorkspace");   // (reset by the call above)
+bool Gemm::set_stream(void* stream, std::string& err) {
+    const auto h = static_cast<cublasHandle_t>(handle_);
+    return detail::bind_gemm_stream(stream_, stream,
+        [&](void* s) { return cublasSetStream(h, static_cast<cudaStream_t>(s)); },
+        [&] { return cublasSetWorkspace(h, workspace_, ws_bytes_); }, err);
 }
 
 bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {

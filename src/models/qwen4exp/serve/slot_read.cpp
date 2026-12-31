@@ -458,7 +458,7 @@ void Engine::split_read_share() {
         xcache.full_slots() < g.n_layers * g.n_expert)
         return;
     std::string why;
-    if (basalt::core::green::init_half(why)) read_share_ = basalt::core::green::stream();
+    if (basalt::core::green::init_half(why)) read_share_.reset(basalt::core::green::stream());
     if (read_share_ != nullptr)
         basalt::log::info("basalt serve", "a prompt read beside the running slots runs on %d of the card's %d SMs",
                           basalt::core::green::sms(), basalt::core::green::card_sms());
@@ -554,8 +554,8 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
         sp.set_ple_warm(read_ids_.data(), r.pos, r.pos + r.n_tokens, last);
         sp.set_beside(true);
         if (read_share_ != nullptr) {   // the chunk's kernels on the share's SMs, the windows' on the whole card
-            if (!sp.set_stream(read_share_, e)) { ok = false; return; }
-            if (df_on) dflash2.set_prompt_stream((cudaStream_t) read_share_);
+            if (!sp.set_stream(read_share_.get(), e)) { ok = false; return; }
+            if (df_on) dflash2.set_prompt_stream(static_cast<cudaStream_t>(read_share_.get()));
         }
         read_others_ = true;   // the lone running slot stays on batch windows (solo_enter)
         loan_part_complete_ = false;
@@ -565,7 +565,6 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
         ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
     }
     mail_.run([&] {
-        loan_part_complete_ = ok;
         if (viewed) {   // else the view is an earlier read's
             slot.ple_prev[0] = view.ple_prev[0];
             slot.ple_prev[1] = view.ple_prev[1];
@@ -576,6 +575,7 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
             if (df_on) dflash2.set_prompt_stream(nullptr);
             if (!sp.set_stream(nullptr, e)) ok = false;
         }
+        loan_part_complete_ = ok;
         read_others_ = false;
         if (!ok && claimed) reading_claims.finish(b);   // a failed read rolls its claim back
         // a read that had to lend cache slots gives them back before the next window

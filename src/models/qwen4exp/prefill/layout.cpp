@@ -653,9 +653,9 @@ bool Prefill::set_stream(void* stream, std::string& err) {
         err = "prefill: set_stream: the stream failed";
         return false;
     }
-    m.cs = to;
-    m.gemm.set_stream(to);
-    return true;
+    const bool ok = m.gemm.set_stream(to, err);
+    m.cs = static_cast<cudaStream_t>(m.gemm.stream());
+    return ok;
 }
 
 void Prefill::set_pinned_share(double share) { g_pinned_share = share; }

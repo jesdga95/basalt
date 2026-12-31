@@ -1,4 +1,5 @@
 #include "models/qwen4exp/serve/slot_read.hpp"
+#include "models/qwen4exp/prefill/gemm_stream.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -9,6 +10,24 @@
 namespace {
 using basalt::models::qwen4exp::serve::prompt_draft_kv_write;
 using basalt::models::qwen4exp::serve::prompt_store;
+
+bool check_prompt_stream() {
+    int home = 0, share = 0;
+    for (bool restore : {false, true}) for (int failure : {0, 1, 2}) {
+        void* from = restore ? &share : &home;
+        void* to = restore ? &home : &share;
+        void* active = from;
+        std::string err;
+        int calls = 0;
+        const bool ok = basalt::prefill::detail::bind_gemm_stream(active, to,
+            [&](void* s) { ++calls; return s != to || failure == 1 ? 7 : 0; },
+            [&] { ++calls; return failure == 2 ? 13 : 0; }, err);
+        if (ok != (failure == 0) || active != (failure == 1 ? from : to) || calls != (failure == 1 ? 1 : 2)) return false;
+        if (failure == 1 && err.find("cublasSetStream: cuBLAS status 7") == std::string::npos) return false;
+        if (failure == 2 && err.find("cublasSetWorkspace: cuBLAS status 13") == std::string::npos) return false;
+    }
+    return true;
+}
 
 // A distinct prefix per prompt, with only the current store in the working buffer.
 struct Draft {
@@ -190,6 +209,10 @@ bool check_keep_between_loan() {
 // Model the row address at capture time, not the contents of the position table.
 // A window supplies the slot offset in its index; prompt kernels supply only the cell.
 int main() {
+    if (!check_prompt_stream()) {
+        std::fprintf(stderr, "prompt stream switch or restore lost the cuBLAS binding\n");
+        return 1;
+    }
     if (!check_prompt_writes()) {
         std::fprintf(stderr, "prompt draft K/V dispatch or store round trip failed\n");
         return 1;

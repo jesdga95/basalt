@@ -177,6 +177,9 @@ private:
     using Context::err;
     using Context::n_vocab;
     using Context::grammar_vocab;
+    // A failed restore can leave the share bound until sp's destructor drains it.
+    struct DestroyReadStream { void operator()(void* stream) const; };
+    std::unique_ptr<void, DestroyReadStream> read_share_;
     basalt::prefill::Prefill sp{};
     void* borrow{};
     uint64_t borrow_bytes{};
@@ -822,7 +825,6 @@ private:
     BesideMail mail_{};                  ///< the chunk's work that runs on the serving thread (beside_mail.hpp)
     std::atomic<bool> beside_busy_{false};   ///< the chunk's worker runs the prompt path's layers, or is about to (set on the serving thread)
     std::string beside_why_ = "unset";    ///< why the last chunk read between rounds ("" beside them): logged when it changes
-    void* read_share_ = nullptr;          ///< the stream such a chunk runs on, on a share of the card's SMs; null: the prompt path's own
     /// Whether this start can read beside windows at all: several slots, the model on one card.
     bool beside_card() const;
     /// Whether the K/V is in host memory (--kv-resident).
