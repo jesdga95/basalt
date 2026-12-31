@@ -32,19 +32,20 @@ constexpr int64_t kDefaultContext = 8192;
 constexpr int kCheckpointGrid = 2048;
 /// An interval that cuts a full chunk in half keeps the smaller grid throughout the read.
 constexpr int prompt_grid(int64_t interval, int chunk) {
-    return interval % chunk ? kCheckpointGrid : chunk;
+    return chunk > kCheckpointGrid && interval % chunk ? kCheckpointGrid : chunk;
 }
 
 /// A lone DFlash session can check a greedy lookup proposal in more target rows than its neural block has: a full batch
-/// on an NVFP4 pack, two blocks on an STQ pack, whose products and decode scratch grow with the rows.
-/// The neural block and the attention scratch keep their own widths.
+/// on an NVFP4 pack or a two-card STQ split, two blocks on a one-card STQ pack, whose products and decode scratch grow
+/// with the rows. The neural block and the attention scratch keep their own widths.
 constexpr int kLookupRows = kBatchRows;
 inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
     if (split && (req.gpus.cards.size() != 2 || req.gpus.diag_same || req.gpus.cards[0].device == req.gpus.cards[1].device))
         return kRows;
     const bool lone = req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows;
-    if (!lone || pack.mx8 || (pack.stq_trunk() && split)) return kRows;   // an 8-bit pack or a split STQ trunk keeps the block width
-    return pack.stq_trunk() ? 2 * kRows : kLookupRows;
+    if (!lone || pack.mx8) return kRows;   // an 8-bit pack keeps the block width
+    if (pack.stq_trunk() && !split) return 2 * kRows;
+    return kLookupRows;
 }
 
 /// The next neural block already needs its pages. Before reserving them, take the widest proposal within
@@ -229,6 +230,10 @@ inline constexpr uint64_t kAutoUncounted = 192ull << 20;
 /// What `auto` keeps free past device_kv_fits' sum when token_embd stays on the card: page rounding and an image encoder's
 /// modules past their estimate. Without it a start at the edge keeps the table and then cannot attach its KV.
 inline constexpr uint64_t kAutoTableSlack = 80ull << 20;
+/// Estimated single-card cost before the load measures free VRAM again after placing weights.
+inline constexpr uint64_t kRuntimeBytes = 128ull << 20;
+/// Explicit host KV uses a larger allowance. The load still checks the actual remaining memory.
+inline constexpr uint64_t kRuntimeKvHostBytes = 384ull << 20;
 
 /// Whether `--kv-resident auto` keeps every global layer in VRAM on one card: what `--kv-resident 0` starts with fits
 /// `free_b`, the card's free bytes beside its weights (no CUDA calls; CPU-testable). As there, several slots share the
@@ -237,9 +242,8 @@ inline constexpr uint64_t kAutoTableSlack = 80ull << 20;
 bool device_kv_fits(const core::KvFloorShape& dev, int64_t kv_floor, uint64_t workspace, uint64_t reserve, uint64_t conv,
                     uint64_t free_b);
 
-/// The prompt chunk of a `--kv-resident auto` start on one card: kSmallChunk where only its smaller buffers and rings keep
-/// every global layer in VRAM, else kChunk, which reads faster and spills about as much once both spill. `spare`: the reserve without an image
-/// encoder's room; `free_b`: the card's free bytes beside its weights.
+/// Pick the largest prompt chunk that keeps all global layers in VRAM. If all spill, use the fastest chunk.
+/// `spare` excludes the image encoder's room. `free_b` is free VRAM beside the weights.
 int auto_chunk(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t gran, int rows, uint64_t spare,
                uint64_t free_b);
 
