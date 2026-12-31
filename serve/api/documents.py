@@ -809,9 +809,10 @@ def _shows(code: str) -> list[tuple]:
 
 
 def _digits(number: str) -> str:
-    """A number without the digits that only its storing adds: 0.415 is stored as 0.41499999999999998 and 0.001 as 1E-3. A whole one
-    keeps all it has, as it may be an id: 2026123100000001 for 2.026123100000001E15."""
-    if not ("E" in number or len(number) > 16 and "." in number) or not re.fullmatch(r"-?\d*\.?\d+(E[+-]?\d\d?)?", number):
+    """A number without what only its storing adds: 0.415 is stored as 0.41499999999999998, 0.001 as 1E-3 and, by some programs, 120
+    as 120.0. A whole one keeps all its digits, as it may be an id: 2026123100000001 for 2.026123100000001E15."""
+    number = number.removesuffix(".0")
+    if not ("E" in number or "e" in number or len(number) > 16 and "." in number) or not re.fullmatch(r"-?\d*\.?\d+([Ee][+-]?\d\d?)?", number):
         return number
     value = float(number)
     return f"{value:.0f}" if value.is_integer() and abs(value) < 1e17 else f"{value:.15G}"
@@ -831,24 +832,23 @@ def _numbers(workbook, styles):
     from_1904 = settings is not None and settings.get("date1904") in ("1", "true")
 
     def write(style: str, number: str) -> str:
-        number = _digits(number)
         sections = shown.get(style)
         if not sections:
-            return number
+            return _digits(number)
         try:
             value = float(number)
             shows = next((shows for test, limit, shows in sections if test(value, limit)), "")
             if shows == "%" and math.isfinite(value * 100):
                 return f"{value * 100:.15G}%"
             if shows in ("", "%"):
-                return number
+                return _digits(number)
             unit = 1000 if "." in shows else 1
             seconds, rest = divmod(round(value * 86400 * unit), unit)
         except (ValueError, OverflowError):                            # no number after all
             return number
         days, seconds = divmod(seconds, 86400)
         if days < 0:
-            return number
+            return _digits(number)
         hours, minutes = seconds // 3600 + (24 * days if "e" in shows else 0), seconds // 60 % 60
         clock = f"{hours:02}:{minutes:02}" + (f":{seconds % 60:02}" if seconds % 60 or rest else "")
         clock += f".{rest:03}".rstrip("0") if rest else ""
@@ -856,7 +856,7 @@ def _numbers(workbook, styles):
         if "d" not in shows or (days == 0 and "t" in shows):
             return clock
         if not 0 < days <= 2958465:                                    # from 1900 to 9999
-            return number
+            return _digits(number)
         day = date(1899, 12, 31) + timedelta(days - (days > 59))       # a sheet counts a 29 February 1900
         return f"{day} {clock}" if "t" in shows and (seconds or rest) else str(day)
     return write
