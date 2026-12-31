@@ -115,6 +115,12 @@ struct TierExperts::Impl {
         if (acts) platform::free_aligned(acts);
     }
 
+    kernels::NativeExpertLayout layout_of(int layer) const {
+        kernels::NativeExpertLayout L = layout;
+        L.down_sectors = tier->fmt(layer).down_sectors;
+        return L;
+    }
+
     void fail(const std::string& why) {
         {
             std::lock_guard<std::mutex> lk(err_mu);
@@ -158,7 +164,7 @@ struct TierExperts::Impl {
             }
             if (!any) continue;
             std::string err;
-            if (!ps[c]->launch_layout(layer, layout, x_m, ids_m, rows, k, kind.data(), err, out_m, rows <= kRows)) {
+            if (!ps[c]->launch_layout(layer, layout_of(layer), x_m, ids_m, rows, k, kind.data(), err, out_m, rows <= kRows)) {
                 fail("the second card: " + err);
                 return;
             }
@@ -497,6 +503,9 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     std::memset(p.h_tab, 0, 2 * tab_n * sizeof(unsigned long long));
     *p.bell = MoeBell{};
     tier.settle();
+    if (tier.fmt(0).down_sectors)
+        for (const auto& card : tier.peers())
+            if (!card->preload_layout(p.layout_of(0), err)) return nullptr;
     if (!tier.peers().empty()) {
         std::string why;
         p.pd = PeerDirect::make(tier, g, m.batch_rows(), why);

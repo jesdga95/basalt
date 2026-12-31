@@ -7,6 +7,7 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/pinned.hpp"
 #include "basalt/core/region_copy.hpp"
 #include "basalt/core/vmm.hpp"
@@ -357,18 +358,28 @@ uint64_t ExpertTier::committed_ram() const {
 
 bool ExpertTier::init_mxfp4_sectors(int target_layers, std::string& err) {
     using namespace kernels::cpu::sectors;
+    // One second card with the VRAM homes: the main card holds copies alone, seeded from the homes after this.
+    const bool on_peer = peers_.size() == 1 && homes_.peer > 0 && homes_.main == 0 && !lead_on_ && !peer_compact_;
+    const bool on_main = peers_.empty() && homes_.main > 0 && homes_.peer == 0;
     if (target_layers < 1 || target_layers >= n_layers_ || s_.n_embd != 768 || s_.n_ff != 4096 ||
-        homes_.file || !homes_.main || !cover_ || homes_.peer || !peers_.empty() || split_stage() || s_.shared_pool ||
+        homes_.file || !cover_ || !(on_main || on_peer) || split_stage() || s_.shared_pool ||
         s_.diag_tier_ram >= 0 || s_.diag_tier_vram >= 0 || !fmt_at_.empty() ||
         !pool_ || pool_->active_workers() < 2 || !kernels::cpu::cpu_avx512_ok())
         return true;
     int device = 0;
-    cudaDeviceProp prop{};
-    if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
+    if (cudaGetDevice(&device) != cudaSuccess) {
         err = "checking the resident MXFP4 device";
         return false;
     }
-    if (prop.major != 12 || prop.minor != 0 || prop.sharedMemPerBlockOptin < kParity) return true;
+    const int homes_device = on_peer ? peers_[0]->device() : device;
+    for (const int d : {device, homes_device}) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) {
+            err = "checking the resident MXFP4 device";
+            return false;
+        }
+        if (prop.major != 12 || prop.minor != 0 || prop.sharedMemPerBlockOptin < kParity) return true;
+    }
     Placement plan;
     // Nothing is rearranged until every plane in every target layer is accounted for.
     for (int l = 0; l < target_layers; ++l) {
@@ -380,10 +391,12 @@ bool ExpertTier::init_mxfp4_sectors(int target_layers, std::string& err) {
             s_.layers[(size_t) l].blob_bytes != f.bytes) return true;
         for (int e = 0; e < n_expert_; ++e) {
             const int32_t slot = res_[(size_t) l * n_expert_ + e];
-            if ((slot >= 0) == pinned(l, e)) return true;   // require exactly one private home
-            auto* p = slot >= 0 ? const_cast<uint8_t*>(slot_ptr(slot)) : ram_ptr(l, e);
+            if (on_peer && slot >= 0) return true;          // a copy would keep the ordinary layout
+            const uint8_t* const vram = on_peer ? peers_[0]->slot_ptr(l, e) : slot >= 0 ? slot_ptr(slot) : nullptr;
+            if ((vram != nullptr) == pinned(l, e)) return true;   // require exactly one private home
+            auto* p = vram ? const_cast<uint8_t*>(vram) : ram_ptr(l, e);
             if (!p) return true;
-            (slot >= 0 ? plan.device : plan.host).push_back(p + kPlane);
+            (vram ? plan.device : plan.host).push_back(p + kPlane);
         }
     }
     auto distinct = [](std::vector<uint8_t*>& planes) {
@@ -398,7 +411,8 @@ bool ExpertTier::init_mxfp4_sectors(int target_layers, std::string& err) {
     };
     if (!distinct(plan.host) || !distinct(plan.device)) return true;
     const auto t0 = std::chrono::steady_clock::now();
-    if (!plan.apply(*pool_, false)) {
+    const OnDevice homes(homes_device);
+    if (!homes.ok() || !plan.apply(*pool_, false)) {
         err = "arranging resident MXFP4 experts";
         return false;
     }
