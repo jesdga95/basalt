@@ -127,7 +127,7 @@ def test_one_entry_per_engine_model():
 
 def test_entries():
     for m in MODELS:
-        assert set(m) - {"recommend", "successor", "packs"} == KEYS, m["id"]
+        assert set(m) - {"recommend", "successor", "packs", "packSources"} == KEYS, m["id"]
         assert m["type"] in ("moe", "dense"), m["id"]
         assert m["input"][0] == "text" and set(m["input"]) <= {"text", "image", "video", "audio"}, m["id"]
         assert m["maxContext"] > 0 and m["maxGpus"] >= 1 and isinstance(m["expertsInRam"], bool), m["id"]
@@ -176,8 +176,8 @@ def test_context_and_pack_follow_the_docs():
 
 
 def test_packs():
-    """`packs`: the file names of the single-file packs published at `pack` (smallest first, plus earlier releases still
-    recognized), one model each. Each list names a pack the guide's column of docs/models/index.md names."""
+    """`packs`: the file names of single-file packs published at `pack` or in `packSources` (smallest first, plus earlier
+    releases still recognized), one model each. Each list names a pack the guide's column of docs/models/index.md names."""
     seen = set()
     columns = index_columns()
     for m in MODELS:
@@ -192,6 +192,20 @@ def test_packs():
             seen.add(name)
         stems = set(re.findall(r"`([^`]+)`", columns[m["guide"]]["Packs"]))
         assert stems & {n.removesuffix(".basalt") for n in names}, m["id"]
+
+
+def test_pack_sources():
+    """`packSources`: optional mapping from a pack file name in `packs` to its Hugging Face `owner/repository`."""
+    for m in MODELS:
+        sources = m.get("packSources")
+        if sources is None:
+            continue
+        assert isinstance(sources, dict) and sources, m["id"]
+        assert set(sources) <= set(m.get("packs", [])), m["id"]
+        guide = read("docs/models/" + m["guide"])
+        for file_name, repo in sources.items():
+            assert isinstance(repo, str) and re.fullmatch(r"[\w-]+/[\w.-]+", repo, re.ASCII), (m["id"], file_name, repo)
+            assert f"https://huggingface.co/{repo}" in guide and f"`{file_name}`" in guide, (m["id"], file_name, repo)
 
 
 def test_input_follows_the_docs():
