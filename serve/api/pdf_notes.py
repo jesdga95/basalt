@@ -1,35 +1,50 @@
 """What people add to a PDF page: text typed onto it, and comments. A viewer draws them over the page, so the page's own text
 has none of them. Which blank a text fills in shows only by its place: it goes into the line of the page's text that it stands
-on, and beside a page read as its image each is named with its box."""
+on. One that stands by no words of a page read as its image is named with its box."""
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import re
 from bisect import bisect_left
 from collections import Counter
+from typing import NamedTuple
 
 from serve.api.documents import MAX_PAGE_FIELDS, _clean, _entry, _pdf_text, _reading_order
 
 MAX_NOTE_CHARS = 1 << 20        # characters read from the notes of one page
+MAX_MARKED = 1 << 12            # numbers read of the places a highlight marks
 MAX_PLACE = 1e6                 # points: a note further out stands on no page
-LINE = 16.0                     # points: the height taken for the first line of a note's box
-GAP = 200                       # thousandths of the font size: a wider gap within a line parts its words
-DOT = r"[_.\u2026\u2025\u00b7]"                 # three or more are a blank to fill in
-WORD, REST = re.compile(rf"{DOT}{{3,}}|(?:(?!{DOT}{{3}})\S)+"), re.compile(rf"(?:(?!{DOT}{{3}})\S){{0,64}}")
-COLUMN = 1.2                    # times the font size: words further apart on a line are in two columns
-FAR = 40.0                      # points: words further from a note than this say no more about it
-MARKUP = ("/Highlight", "/Underline", "/Squiggly", "/StrikeOut")     # their box is the marked words: the note goes after them
 MAX_PLACED = 1 << 16            # characters of a page's text: the notes of a longer one follow it
 MAX_COMPARED = 1 << 21          # notes times words compared on one page
+LINE = 16.0                     # points: the height taken for the first line of a note's box, unless its letters are larger
+GAP = 200                       # thousandths of the font size: a wider gap within a line parts its words
+COLUMN = 1.2                    # times the font size: words further apart on a line are in two columns
+SMALL = 8.0                     # points: the names at the top of a form's cells are in letters of this size or less
+FAR = 40.0                      # points: words further from a note than this say no more about it
+DOTS = "_.\u2026\u2025\u00b7"                  # three or more are a blank to fill in
+WORD, REST = re.compile(rf"[{DOTS}]{{3,}}|(?:(?![{DOTS}]{{3}})\S)+"), re.compile(rf"(?:(?![{DOTS}]{{3}})\S){{0,64}}")
+TICK = re.compile(r"[xXvV\W]{1,2}")            # a cross or a check mark; "7", "F" and "NY" are answers
+MARKUP = ("/Highlight", "/Underline", "/Squiggly", "/StrikeOut")     # the note goes after the words they mark
 
 
-def added(page) -> list[tuple]:
-    """The texts added to a page in reading order, each as (its box, the text, the text as marked): what was typed onto the
-    page, and what a note, a highlight or a stamp says. Links, form fields and hidden ones are left out."""
+class Note(NamedTuple):
+    box: tuple                  # left, bottom, right and top on the page
+    marked: list                # the boxes of the words a highlight marks, one or more a line
+    line: float                 # the height its first line can have
+    text: str                   # as named beside an image
+    mark: str                   # as written into the page's text
+
+
+def added(page) -> list[Note]:
+    """The texts added to a page in reading order: what was typed onto it, and what a note, a highlight or a stamp says. Links,
+    form fields and hidden ones are left out."""
     annots = _entry(page, "/Annots")
     placed, seen, room = [], set(), MAX_NOTE_CHARS
     for ref in (annots if isinstance(annots, list) else [])[:MAX_PAGE_FIELDS]:
+        if room <= 0:
+            break
         try:
             note = ref.get_object()
             kind, flags = _entry(note, "/Subtype"), _entry(note, "/F")
@@ -40,36 +55,81 @@ def added(page) -> list[tuple]:
             if not text:
                 continue
             room -= len(text)
-            x0, y0, x1, y1 = (float(v.get_object()) for v in _entry(note, "/Rect"))
-            if not all(abs(v) < MAX_PLACE for v in (x0, y0, x1, y1)):
-                continue
-            who = " ".join(_pdf_text(_entry(note, "/T"))[:200].split())
-            box = (max(x0, x1) - 1 if kind in MARKUP else min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+            box = _box([float(v.get_object()) for v in _entry(note, "/Rect")])
+            who = " ".join(_clean(_pdf_text(_entry(note, "/T"))[:200]).split())
             mark = f"[typed: {text}]" if kind == "/FreeText" else f"[comment by {who}: {text}]" if who else f"[comment: {text}]"
-            placed.append((box[3], box[0], min(box[3] - box[1], LINE), (box, text if kind == "/FreeText" else mark, mark)))
+            size = re.search(r"(\d*\.?\d+)\s+Tf", _pdf_text(_entry(note, "/DA"))[:1000])
+            line = max(LINE, 1.35 * float(size[1])) if size else LINE
+            placed.append((box[3], box[0], min(box[3] - box[1], line),
+                           Note(box, _marked(note) or [box] if kind in MARKUP else [], line, text if kind == "/FreeText" else mark, mark)))
         except Exception:  # noqa: BLE001  a damaged note is left out; the page still reads
             continue
     return _reading_order(placed)
 
 
-def boxes(page, number: int, notes: list[tuple]) -> str:
-    """The texts added to a page read as its image, one a line, each with its box in thousandths of the page."""
+def _box(at: list[float]) -> tuple:
+    """Left, bottom, right and top of the points whose x and y take turns in `at`."""
+    if len(at) < 4 or not all(abs(v) < MAX_PLACE for v in at):
+        raise ValueError("no place on a page")
+    return min(at[::2]), min(at[1::2]), max(at[::2]), max(at[1::2])
+
+
+def _marked(note) -> list[tuple]:
+    """The boxes of the words a highlight marks; its own box can reach into the next word. Nothing when they are damaged."""
     try:
-        left, bottom, right, top = (float(v) for v in page.mediabox)
-    except Exception:  # noqa: BLE001  a damaged one: the size most pages have
-        left, bottom, right, top = 0.0, 0.0, 612.0, 792.0
-    wide, high, lines = max(right - left, 1.0), max(top - bottom, 1.0), []
-    for (x0, y0, x1, y1), text, _ in notes:
-        box = [round(1000 * min(max(v, 0.0), 1.0)) for v in ((x0 - left) / wide, (top - y1) / high, (x1 - left) / wide, (top - y0) / high)]
-        lines.append(json.dumps({"bbox_2d": box, "text_content": text}, ensure_ascii=False))
-    return (f"[page {number}: typed onto the page, each text with its box (left, top, right, bottom) in thousandths of the page]\n"
-            + "\n".join(lines) + "\n")
+        at = [float(v.get_object()) for v in _entry(note, "/QuadPoints")[:MAX_MARKED]]
+        return [_box(at[k:k + 8]) for k in range(0, len(at) - 7, 8)]
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def _times(m, n) -> tuple:
     """Two of a PDF's matrices, one after the other."""
     return (m[0] * n[0] + m[1] * n[2], m[0] * n[1] + m[1] * n[3], m[2] * n[0] + m[3] * n[2], m[2] * n[1] + m[3] * n[3],
             m[4] * n[0] + m[5] * n[2] + n[4], m[4] * n[1] + m[5] * n[3] + n[5])
+
+
+class _Drawn:
+    """What pypdf's visitors do not tell: where on the page the form stands whose content is read (`at[-1]`), and the matrix of
+    the largest picture drawn so far."""
+
+    def __init__(self, page):
+        self.at, self.resources = [(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)], [_entry(page, "/Resources", True)]
+        self.picture, self.size = None, 1.0
+
+    def before(self, operator, args, cm, tm) -> None:
+        if operator != b"Do":
+            return
+        thing = _entry(_entry(self.resources[-1], "/XObject"), args[0]) if args else None
+        own, m = _entry(thing, "/Matrix"), _times(cm, self.at[-1])
+        size = abs(m[0] * m[3] - m[1] * m[2])
+        if _entry(thing, "/Subtype") == "/Image" and size > self.size:
+            self.picture, self.size = m, size
+        self.at.append(_times([float(v) for v in own], m) if isinstance(own, list) and len(own) == 6 else m)
+        self.resources.append(_entry(thing, "/Resources") or self.resources[-1])
+
+    def after(self, operator, args, cm, tm) -> None:
+        if operator == b"Do":
+            self.at.pop()
+            self.resources.pop()
+
+
+def boxes(page, number: int, notes: list[Note]) -> str:
+    """Texts added to a page that is read as its image, one a line, each with its box in thousandths of that image: on the page
+    it can have margins, or be turned."""
+    drawn, lines = _Drawn(page), []
+    left, bottom, right, top = 0.0, 0.0, 612.0, 792.0       # the size most pages have, for one that is damaged
+    with contextlib.suppress(Exception):
+        left, bottom, right, top = (float(v) for v in page.mediabox)
+        page.extract_text(visitor_operand_before=drawn.before, visitor_operand_after=drawn.after)
+    a, b, c, d, e, f = drawn.picture or (max(right - left, 1.0), 0.0, 0.0, max(top - bottom, 1.0), left, bottom)
+    for note in notes:
+        x0, y0, x1, y1 = note.box
+        at = [(((x - e) * d - (y - f) * c) / (a * d - b * c), 1 - ((y - f) * a - (x - e) * b) / (a * d - b * c)) for x in (x0, x1) for y in (y0, y1)]
+        box = [round(1000 * min(max(v, 0.0), 1.0)) for v in (*map(min, zip(*at)), *map(max, zip(*at)))]
+        lines.append(json.dumps({"bbox_2d": box, "text_content": note.text}, ensure_ascii=False))
+    return (f"[page {number}: typed onto the page, each text with its box (left, top, right, bottom) in thousandths of the image]\n"
+            + "\n".join(lines) + "\n")
 
 
 def _glyphs(raw: bytes, font) -> list[tuple[bytes, str, float]]:
@@ -149,23 +209,18 @@ def _pieces(page) -> list[tuple]:
     from pypdf.generic import ContentStream, NameObject
     content = ContentStream(stream, page.pdf, "bytes")
     reach = _apart(page, content)
-    out, forms, last = [], [(1, 0, 0, 1, 0, 0)], [None]     # a form's text comes with its place in the form, not on the page
+    out, last, drawn = [], [None], _Drawn(page)
 
     def before(operator, args, cm, tm) -> None:
-        if operator == b"Do":
-            forms.append(_times(cm, forms[-1]))
-        elif operator in (b"Tj", b"TJ", b"'", b'"'):
+        drawn.before(operator, args, cm, tm)
+        if operator in (b"Tj", b"TJ", b"'", b'"'):
             last[0] = reach.get(id(args[0])) if args else None
-
-    def after(operator, args, cm, tm) -> None:
-        if operator == b"Do":
-            forms.pop()
 
     whole = page.raw_get("/Contents")
     page[NameObject("/Contents")] = content
     try:
-        page.extract_text(visitor_operand_before=before, visitor_operand_after=after,
-                          visitor_text=lambda text, cm, tm, _, size: out.append((text, _times(_times(tm, cm), forms[-1]), size, last[0])))
+        page.extract_text(visitor_operand_before=before, visitor_operand_after=drawn.after,
+                          visitor_text=lambda text, cm, tm, _, size: out.append((text, _times(_times(tm, cm), drawn.at[-1]), size, last[0])))
     finally:
         page[NameObject("/Contents")] = whole
     return out
@@ -208,47 +263,78 @@ def _column(text: str, spots: list[tuple], near: tuple) -> int:
     return min(ends, default=end if end >= 0 else len(text))
 
 
-def read_with(text: str, page, notes: list[tuple]) -> str:
+def _place(note: Note, turn: int) -> tuple:
+    """The box that says where a note goes, as a reader of the page's text sees it: the end of the last line a highlight marks."""
+    seen = []
+    for x0, y0, x1, y1 in note.marked or [note.box]:
+        (a, c), (b, d) = _turned(x0, y0, turn), _turned(x1, y1, turn)
+        seen.append((min(a, b), min(c, d), max(a, b), max(c, d)))
+    if not note.marked:
+        return seen[0]
+    last = min(seen, key=lambda box: box[1] + box[3])
+    _, low, right, top = max((box for box in seen if 2 * box[1] < last[1] + last[3]), key=lambda box: box[2])
+    return right - 1, low, right, top
+
+
+def read_with(text: str, page, notes: list[Note], pictured: bool = False) -> tuple[str, list[Note]]:
     """A page's text with each note in its place: after the words before it on its line, or by the words it stands under or
-    over. A tick, one or two characters, belongs to the words on its nearer side: a box can stand before them."""
-    try:
-        spots, turn = _spots(text, _pieces(page))
-    except Exception:  # noqa: BLE001  a page only pypdf reads, or one with too much text
-        spots, turn = [], 0
+    over. A tick goes to the words it covers, or on its nearer side: a box can stand before them. Notes that stand by no words
+    follow the text; those of a page read as its image are given back."""
+    spots, turn = [], 0
+    with contextlib.suppress(Exception):                    # a page only pypdf reads, or one with too much text
+        spots, turn = _spots(text, _pieces(page)) if text else ([], 0)
     if len(spots) * len(notes) > MAX_COMPARED:
         spots = []
-    blanks, puts, loose = [m.span() for m in re.finditer(DOT + "{3,}", text)], [], []
-    for (x0, y0, x1, y1), words, mark in notes:
-        (a, c), (b, d) = _turned(x0, y0, turn), _turned(x1, y1, turn)
-        left, right, top, high = min(a, b), max(a, b), max(c, d), min(abs(d - c), LINE)
+    # the first words of a column in small letters can be the name of a cell, over what is filled in
+    names = [s for r, s in zip([None, *spots], spots)
+             if s[5] <= SMALL and (r is None or "\n" in text[r[1]:s[0]] or abs(s[2] - r[3]) > COLUMN * s[5])]
+    blanks, puts, loose, apart = [m.span() for m in re.finditer(f"[{DOTS}]{{3,}}", text)], [], [], []
+    for note in notes:
+        left, low, right, top = _place(note, turn)
+        high, tick, mark = min(top - low, note.line), TICK.fullmatch(note.text), " " + note.mark
         middle = top - high / 2
         on_line = [(2 * abs(s[4] - middle), s) for s in spots if abs(s[4] - middle) <= 0.6 * max(high, s[5])]
         before = min(((off + max(left - s[3], 0.0) / 8, s) for off, s in on_line if s[2] <= left + 2), default=None)
         after = min(((off + max(s[2] - right, 0.0) / 8, s) for off, s in on_line if s[2] > left + 2), default=None)
-        if before and (after is None or len(words) > 2 or before[0] <= after[0]):
+        name = covered = None
+        if on_line and (before is None or left - before[1][3] > 3 * before[1][5]):
+            name = min(((s[4] - middle, s) for s in names if 0.6 * max(high, s[5]) < s[4] - middle <= 1.5 * LINE and -4 <= left - s[2] <= LINE),
+                       default=None)
+        if len(note.text) <= 2:
+            covered = max(((min(right, s[3]) - max(left, s[2]), s) for _, s in on_line if text[s[0]:s[1]].strip(DOTS)), default=None)
+        if name:
+            puts.append((_column(text, spots, name[1]), mark))
+        elif covered and covered[0] > 0:
+            puts.append((REST.match(text, covered[1][1]).end(), mark))
+        elif before and (after is None or not tick or before[0] <= after[0]):
             k = bisect_left(blanks, (before[1][1],)) - 1
             if k >= 0 and before[1][1] <= blanks[k][1]:         # on a blank: before its dots
                 at = blanks[k][0]
-                puts.append((at, ("" if text[:at][-1:].isspace() else " ") + mark + " "))
+                puts.append((at, ("" if text[:at][-1:].isspace() else " ") + note.mark + " "))
             else:
-                puts.append((REST.match(text, before[1][1]).end(), " " + mark))
-        elif after and len(words) <= 2:
-            puts.append((_column(text, spots, after[1]), " " + mark))
+                puts.append((REST.match(text, before[1][1]).end(), mark))
+        elif after and tick:
+            puts.append((_column(text, spots, after[1]), mark))
         elif after:
-            puts.append((after[1][0], mark + " "))
-        elif spots:
-            loose.append((mark, *(min(((abs(s[4] - middle) + max(s[2] - left, left - s[3], 0.0) / 4, s) for s in spots
-                                       if (s[4] > middle) == above), default=(math.inf, None)) for above in (True, False))))
+            at = after[1][0]
+            puts.append((at - len(re.search(r"\S*$", text[max(at - 64, 0):at])[0]), note.mark + " "))
         else:
-            puts.append((len(text), "\n" + mark))
+            above, below = (min(((abs(s[4] - middle) + max(s[2] - left, left - s[3], 0.0) / 4, s) for s in spots if (s[4] > middle) == up),
+                                default=(math.inf, None)) for up in (True, False))
+            if pictured and min(above[0], below[0]) > FAR:
+                apart.append(note)
+            elif spots:
+                loose.append((mark, above, below))
+            else:
+                puts.append((len(text), "\n" + note.mark))
     # the names of a form's blanks stand above them or below, all alike: where a note is about as near to both, the others tell
     lean = sum(min(above[0], FAR) - min(below[0], FAR) for _, above, below in loose)
     for mark, above, below in loose:
         clear = max(above[0], below[0]) > 1.5 * min(above[0], below[0])
         under = above[0] <= below[0] if clear else lean <= 0
-        puts.append((_column(text, spots, (above if under else below)[1]), " " + mark))
+        puts.append((_column(text, spots, (above if under else below)[1]), mark))
     out, at = [], 0
     for where, put in sorted(puts, key=lambda p: p[0]):
         out += [text[at:where], put]
         at = where
-    return ("".join(out) + text[at:]).strip("\n")
+    return ("".join(out) + text[at:]).strip("\n"), apart
