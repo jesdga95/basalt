@@ -115,6 +115,46 @@ class ProcessClearCache(unittest.TestCase):
         self.answer_after_the_send(e, "CACHE conversations=0 ram_mib=0 disk_conversations=0 disk_mib=0\n")
         self.assertEqual(e.clear_cache(timeout=5)["conversations"], 0)
 
+    def test_retry_waits_for_the_outstanding_clear_before_sending(self):
+        e = self.fake()
+        with self.assertRaises(TimeoutError):
+            e.clear_cache(timeout=0.01)
+        with self.assertRaises(TimeoutError):
+            e.clear_cache(timeout=0.01)
+        self.assertEqual(self.writes, ["CACHE CLEAR\n"])
+        self.writes.clear()
+        waiting = threading.Event()
+        get = e.cache_q.get
+
+        def blocked(**kwargs):
+            waiting.set()
+            return get(**kwargs)
+
+        def late():
+            if waiting.wait(5):
+                e.cache_q.put("CACHE conversations=9\n")
+
+        e.cache_q.get = blocked
+        threading.Thread(target=late, daemon=True).start()
+        self.answer_after_the_send(e, "CACHE conversations=0\n")
+        self.assertEqual(e.clear_cache(timeout=5)["conversations"], 0)
+        self.assertEqual(self.writes, ["CACHE CLEAR\n"])
+
+    def test_retry_discards_a_late_error_and_respects_eof(self):
+        for late in ("CACHE ERR earlier refusal\n", None):
+            e = self.fake()
+            with self.assertRaises(TimeoutError):
+                e.clear_cache(timeout=0.01)
+            self.writes.clear()
+            e.cache_q.put(late)
+            if late is None:
+                with self.assertRaises(EngineDied):
+                    e.clear_cache(timeout=1)
+                self.assertFalse(self.writes)
+            else:
+                self.answer_after_the_send(e, "CACHE conversations=0\n")
+                self.assertEqual(e.clear_cache(timeout=1), {"conversations": 0})
+
     def test_the_eof_sentinel_raises_engine_died(self):
         e = self.fake()
         self.answer_after_the_send(e, None)

@@ -1,0 +1,75 @@
+name: Feature request
+description: Suggest an improvement to Basalt or describe a missing capability.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ![Basalt Feature request](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/header-feature.png)
+
+        [![Documentation](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-docs.png)](https://github.com/jesdga95/basalt#readme) [![Search issues](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-issues.png)](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) [![Releases](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-releases.png)](https://github.com/jesdga95/basalt/releases) [![Discord](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-discord.png)](https://discord.gg/HMakYWw9G6)
+
+        Describe the requested capability in the title. Search for duplicates first.
+
+        > [!WARNING]
+        > Remove secrets and private data. [Report vulnerabilities privately](https://github.com/jesdga95/basalt/security/advisories/new).
+
+        <details>
+        <summary>How to describe a proposal</summary>
+
+        **Tip** — Search for related requests first. Describe one concrete task, the current workaround and what should change for the user.
+
+        [Current configuration options](https://github.com/jesdga95/basalt/blob/main/docs/configuration/index.md)
+
+        </details>
+  - type: markdown
+    attributes:
+      value: |
+        ![01. Problem and proposal](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-01-problem-and-proposal.png)
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, and what gets in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the outcome you want and how you would use it.
+      placeholder: |
+        1. When I …
+        2. I want Basalt to …
+        3. This would let me …
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        ![02. Alternatives and scope](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-02-alternatives-and-scope.png)
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: What have you tried and where does it fall short?
+  - type: textarea
+    id: scope
+    attributes:
+      label: Affected setups and references
+      description: >-
+        Mention relevant models or platforms. Link related issues, pull requests, commits or documentation
+        and explain how your use case differs.
+  - type: markdown
+    attributes:
+      value: |
+        ![03. Final checks](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-03-final-checks.png)
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched open and closed issues for duplicates.
+          required: true
+        - label: I removed credentials and private information from this report.
+          required: true

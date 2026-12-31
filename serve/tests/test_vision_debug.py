@@ -12,7 +12,7 @@ from serve import service
 from serve.engine import vision_debug as debug
 from serve.engine.image_source import ImageRefused
 from serve.engine.media_file import Media, VideoRows
-from serve.tests.test_vision_cache import dynamic, sidecar
+from serve.tests.test_vision_cache import dynamic, handed, sidecar
 
 
 def picture(w, h, rotate=False):
@@ -39,6 +39,30 @@ class VisionDebugTests(unittest.TestCase):
             small = debug.encoded(line + " fit=320x240")
             self.assertIn("warning: image 1", debug.image_debug_lines(1, img, small)[1])
             self.assertIn("size=64x32", debug.image_debug_lines(1, picture(32, 64, True), info)[0])
+
+    def test_repeated_images_charge_only_the_first_encode(self):
+        for make in (dynamic, sidecar):
+            with self.subTest(encoder=make.__name__):
+                v = make()
+                self.addCleanup(v._close_workdir)
+                seen = handed(v)
+                info = debug.ImageInfo(7, 5.0, False, (64, 48))
+                with mock.patch.object(debug, "encoded", return_value=info), \
+                        contextlib.redirect_stdout(io.StringIO()) as out, debug.reporting(5):
+                    file, _ = v.encode([b"a", b"b", b"a", b"b", b"a"])
+                file.read()
+                self.assertEqual(seen, [b"a", b"b"])
+                self.assertEqual(out.getvalue().splitlines(), [
+                    f"[server] image {i} size=? canvas=64x48 tokens=7 " +
+                    ("ms=5.0" if i <= 2 else "cache=hit ms=0.0") for i in range(1, 6)])
+
+    def test_named_repeat_does_not_consume_an_encode_or_mask_a_refusal(self):
+        hit = debug.ImageInfo(7, 0.0, True, (64, 48))
+        encoded = hit._replace(ms=5.0, hit=False)
+        media = SimpleNamespace(rows=7, fit=hit.fit)
+        with debug.reporting(0):
+            debug.record_batch(["a", "bad", "a", "a", "bad"], {0: media}, {"a": media}, {"a": encoded})
+            self.assertEqual(debug.current.get().infos, [hit, None, encoded, hit, None])
 
     def test_engine_hits_survive_batch_refusal(self):
         v = dynamic()

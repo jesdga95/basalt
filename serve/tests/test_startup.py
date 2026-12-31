@@ -2,6 +2,7 @@
 tokenizers and the parallel engine probes."""
 from __future__ import annotations
 
+import contextlib
 import http.client
 import io
 import json
@@ -10,14 +11,17 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from serve import config, handler, server
+from serve.adapted import AdaptedService
 from serve.engine.errors import ModelUnavailable, ServerStarting
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
+from serve.prompt import ADAPTER_KEY
 from serve.router import Router
 from serve.service import Service
 from serve.startup import Registry, Shared
@@ -190,6 +194,101 @@ class Waiting(Up):
         self.assertEqual(self.chat("b.basalt")[0], 503)
 
 
+class FileAndAlias(Up):
+    names = [(None, "a.basalt"), ("a.basalt", "b.basalt")]
+
+    def chat(self):
+        return self.call(
+            "POST",
+            "/v1/chat/completions",
+            {"model": "a.basalt", "messages": MSGS, "max_tokens": 32},
+        )
+
+    def test_the_alias_answers_even_when_the_file_registered_first(self):
+        first = service("Alpha")
+        first.engine.model_path = "/packs/a.basalt"
+        self.router.add_service(first, 0)
+        with mock.patch("serve.router.REGISTER_WAIT_S", 0):
+            self.assertEqual(self.chat()[0], 503)
+        self.register(1, "a.basalt")
+        self.registry.finish()
+        status, body, _ = self.chat()
+        self.assertEqual((status, body["model"]), (200, "a.basalt"))
+
+    def test_a_failed_alias_never_sends_the_request_to_the_file(self):
+        self.register(0, "Alpha")
+        self.registry.failed(1, "bad pack")
+        self.registry.finish()
+        status, body, _ = self.chat()
+        self.assertEqual(status, 503)
+        self.assertIn("a.basalt did not start: bad pack", body["error"]["message"])
+        self.assertEqual(self.call("GET", "/props?model=a.basalt")[0], 404)
+
+    def test_a_failed_file_does_not_block_the_alias(self):
+        self.registry.failed(0, "bad pack")
+        self.register(1, "a.basalt")
+        self.registry.finish()
+        self.assertEqual(self.call("GET", "/v1/models/a.basalt")[1]["status"]["value"], "loaded")
+        status, body, _ = self.chat()
+        self.assertEqual((status, body["model"]), (200, "a.basalt"))
+
+
+class SharedFile(Up):
+    names = [("A", "f.basalt"), (None, "f.basalt")]
+
+    def test_a_listed_placeholder_remains_retrievable(self):
+        path = "/v1/models/f.basalt"
+        self.assertEqual(self.call("GET", path)[1]["status"]["value"], "starting")
+        self.register(0, "A")
+        self.registry.failed(1, "bad pack")
+        self.registry.finish()
+        self.assertEqual(self.call("GET", path)[1]["status"], {"value": "failed", "error": "bad pack"})
+
+    def test_props_uses_a_ready_profile_when_the_first_failed(self):
+        self.registry.failed(0, "bad profile")
+        self.register(1, "B")
+        self.registry.finish()
+        self.assertEqual(self.call("GET", "/props?model=f.basalt")[1]["model_alias"], "B")
+
+
+class AdapterAndFile(Up):
+    names = [(None, "tone.basalt"), ("Base", "b.basalt", 0, ["tone.basalt"])]
+
+    def test_a_waiting_request_runs_on_the_adapter_not_the_file(self):
+        self.register(0, "First")
+        base = service("Base")
+        view = AdaptedService(base, "tone.basalt", "tone", {})
+        waiting = threading.Event()
+        wait = self.registry.cv.wait
+
+        def entered(timeout):
+            waiting.set()
+            return wait(timeout)
+
+        replies = []
+        request = {"model": view.model, "messages": MSGS, "max_tokens": 32}
+        with mock.patch.object(self.registry.cv, "wait", entered):
+            thread = threading.Thread(target=lambda: replies.append(self.call("POST", "/v1/chat/completions", request)))
+            thread.start()
+            try:
+                self.assertTrue(waiting.wait(5))
+            finally:
+                self.router.add_service(base, 1, adapted=[view])
+                self.registry.finish()
+                thread.join(5)
+        self.assertEqual(replies[0][0], 200)
+        self.assertEqual(base.engine.requests[-1][1][ADAPTER_KEY], "tone")
+
+    def test_a_pack_name_cannot_take_an_adapter_id(self):
+        with self.assertRaisesRegex(ValueError, "alias"):
+            self.registry.check_name(0, "tone.basalt")
+        self.registry.failed(0, "name collision")
+        self.registry.failed(1, "bad base")
+        rows = self.call("GET", "/v1/models")[1]["data"]
+        self.assertEqual([r["id"] for r in rows], ["Base", "tone.basalt"])
+        self.assertEqual(self.call("GET", "/v1/models/tone.basalt")[1]["status"]["error"], "bad base")
+
+
 class RegistryRules(unittest.TestCase):
     def test_wait_outcomes(self):
         r = Registry([("A", "a"), ("B", "b")])
@@ -293,7 +392,7 @@ class BackgroundChecks(unittest.TestCase):
         return mock.Mock(**{**base, **kw})
 
     def test_a_failed_engine_plan_is_a_model_error_not_an_exit(self):
-        with mock.patch.object(server, "model_plan", side_effect=ValueError("no card")):
+        with mock.patch("serve.start_models.model_plan", side_effect=ValueError("no card")):
             plan = server.plan_of(self.a(), [], [])
         self.assertIsInstance(plan, ValueError)
         with mock.patch("serve.engine.modelfile.model_config", return_value={"args": [], "engine_bin": "/e/basalt"}):
@@ -323,6 +422,78 @@ class BackgroundChecks(unittest.TestCase):
 
     def test_no_model_plan_without_an_engine_to_ask(self):
         self.assertIsNone(server.plan_of(self.a(mock_engine=True), [], []))
+
+
+class EngineLogTail(unittest.TestCase):
+    """Model entries that share one model file share its engine.log: one tail thread follows it, and a warning or
+    error echoes once when any of the log's engines is ready."""
+
+    def setUp(self):
+        server._TAILED_LOGS.clear()
+        server._LOG_ENGINES.clear()
+        self.addCleanup(server._TAILED_LOGS.clear)
+        self.addCleanup(server._LOG_ENGINES.clear)
+
+    def cfg(self, log: Path) -> dict:
+        return {"engine_bin": "engine", "args": ["--model", "/m/x.basalt"], "log": str(log), "model_name": "M",
+                "arch": "qwen35moe", "tokenizer": {n: b"{}" for n in server.TOKENIZER_NEEDED},
+                "items": [], "start_lines": [], "name_width": 2}
+
+    def args(self, d: str):
+        return mock.Mock(**{
+            "gpu": None, "gpu_mode": None, "gpu_share": None, "mock_engine": False, "model": "/m/x.basalt",
+            "engine_bin": "engine", "config": "c.json", "vision": "off", "alias": "X", "skipped": [], "grammar": False,
+            "debug": False, "chat_template_file": None, "lazy": False, "more_samplers": "off",
+            "gbnf_grammar": "off", "sampling_launch": {}, "media_cache": False, "vision_cache_mib": 0,
+            "fit_max_tokens": False, "video_max_tokens": None, "idle_unload": 0, "idle_sleep": 0,
+            "min_free_vram_mib": 0, "reasoning_budget_tokens": 0, "reasoning_wrap_up": "",
+            "answer_room": False, "reasoning_effort": None, "terse": False, "thinking_loop_tokens": 0,
+            "thinking_cycle_tokens": 0, "thinking_max_codeblocks": 0, "force_call_on_reopen": False,
+            "max_running": 0, "script": ["hi"], "tokenizer": d})
+
+    def test_shared_log_is_followed_once_and_any_ready_engine_echoes(self):
+        threads = []
+
+        class FakeThread:
+            def __init__(self, target=None, args=(), kwargs=None, daemon=None):
+                self.args, self.kwargs = args, kwargs or {}
+
+            def start(self):
+                threads.append(self)
+
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "engine.log"
+            log.write_bytes(b"")
+            a = self.args(d)
+            logs = server.LogBuffer()
+            tokmod = types.SimpleNamespace(Tokenizer=lambda *x, **k: ByteTokenizer())
+            key = server._log_key(str(log))
+            with mock.patch.object(server.threading, "Thread", FakeThread), \
+                    mock.patch.dict(sys.modules, {"tokenizer": tokmod}):
+                one = server.build_model(a, self.cfg(log), logs, False, set())
+                two = server.build_model(a, self.cfg(log), logs, False, set())
+                self.assertEqual(len(threads), 1)             # entries sharing one model log follow it once
+                self.assertEqual(server._LOG_ENGINES[key], (one.engine, two.engine))
+                echo = threads[0].kwargs["on_line"]
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    echo("basalt serve: warning: while unloaded", 100)
+                self.assertEqual(out.getvalue(), "")          # neither engine loaded yet
+                two.engine.known_ctx = 4096                   # not the one that started the tail, but sharing its log
+                two.engine.loading = False
+                two.engine.unloaded = False
+                two.engine.log_ready_pos = 0
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    echo("basalt serve: warning: from the second entry", 100)
+                self.assertEqual(out.getvalue(), "basalt serve: warning: from the second entry\n")
+                # Unload keeps known_ctx. The old writer must not echo the next writer's startup warnings.
+                two.engine.unload()
+                one.engine.loading = True
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    echo("basalt serve: warning: loading the first entry", 180)
+                self.assertEqual(out.getvalue(), "")
 
 
 class Lazily(unittest.TestCase):
@@ -481,6 +652,57 @@ class ListFlags(unittest.TestCase):
         self.assertIn("--list-flags", known)
         self.assertIn("--gpu-plan", known)
         self.assertNotIn("--python", known)
+
+
+class CacheHint(unittest.TestCase):
+    """With more than one running conversation and no RAM conversation cache, the server says so once per model."""
+    def startup_warnings(self, entry: dict, pool_cards: int = 1) -> tuple[list[str], list[str | None]]:
+        with tempfile.TemporaryDirectory() as d:
+            cfg_file = Path(d) / "config.json"
+            cfg_file.write_text(json.dumps({"version": 2, "models": [{"model": "/m/x.basalt", **entry}]}),
+                                encoding="utf-8")
+            ((m, _, file_words, cli_words),) = config.model_settings(config.build_parser(), ["--config", str(cfg_file)])
+        base = {"tokenizer": {n: b"{}" for n in server.TOKENIZER_NEEDED}, "args": file_words + cli_words, "items": [],
+                "start_lines": [], "engine_bin": "/e/basalt", "arch": "qwen4exp", "model_name": "My model",
+                "chat_protocol": None, "log": "/tmp/engine.log"}
+        if pool_cards > 1:
+            base["pool_plans"] = [{"devices": str(i), "cards": [{"smi": i, "visible": i}]} for i in range(pool_cards)]
+            if m.max_running_cards:
+                base["max_running_cards"] = list(m.max_running_cards)
+        configs = server.replica_configs(base)
+        with mock.patch.object(server, "tokenizer_of", return_value=ByteTokenizer()), mock.patch("builtins.print") as out:
+            replicas = [server.build_model(m, c, None, len(configs) > 1, set()) for c in configs]
+            server.warn_without_conversation_cache(replicas)
+        warnings = [str(c.args[0]) for c in out.call_args_list if c.args and "conversation cache is off" in str(c.args[0])]
+        slot_flags = [server.flag_value(r.engine.spawn[1], "--max-running") for r in replicas]
+        return warnings, slot_flags
+
+    def test_two_slots_without_a_cache_warn_at_startup(self):
+        warnings, _ = self.startup_warnings({"max-running": 2})
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("displaced conversations", warnings[0])
+        self.assertIn("--conversation-cache-mib", warnings[0])
+
+    def test_one_slot_is_quiet(self):
+        for entry in ({}, {"max-running": 1}):
+            with self.subTest(entry=entry):
+                self.assertEqual(self.startup_warnings(entry)[0], [])
+
+    def test_pool_replicas_warn_once_for_both_spellings(self):
+        for setting, expected_flags in ((1, ["1", "1"]), ("1,1", ["1", "1"]), (2, ["2", "2"]), ("2,2", ["2", "2"])):
+            with self.subTest(max_running=setting):
+                warnings, slot_flags = self.startup_warnings({"gpu": "0,1", "gpu-mode": "pool", "max-running": setting},
+                                                             pool_cards=2)
+                self.assertEqual(slot_flags, expected_flags)
+                self.assertEqual(len(warnings), 1)
+
+    def test_a_ram_cache_silences_it(self):
+        self.assertEqual(self.startup_warnings({"max-running": 4, "conversation-cache-mib": 1024})[0], [])
+        for setting in (1, "1,1", 2, "2,2"):
+            with self.subTest(max_running=setting):
+                warnings, _ = self.startup_warnings({"gpu": "0,1", "gpu-mode": "pool", "max-running": setting,
+                                                     "conversation-cache-mib": 1024}, pool_cards=2)
+                self.assertEqual(warnings, [])
 
 
 if __name__ == "__main__":

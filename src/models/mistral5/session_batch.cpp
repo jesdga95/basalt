@@ -44,6 +44,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 // On the leader: the experts' tables follow the last window's choices, the segments and their keys' bounds (the graph's
 // launches depend on them), every row's token and position to the card.
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) {
+    m_.bump_batch_round_gen();
     for (const int32_t t : v.w.tokens)
         if (t < 0 || t >= g_.n_vocab) {
             err = "token " + std::to_string(t) + " is out of the vocabulary";
@@ -97,13 +98,26 @@ void Session::stage_row_kv(int slot, bool mtp) {
     cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
     if (mtp) return;
     GdpSeg* gs = b.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
+    uint8_t* seg_of = b.seg_of_h + (size_t) slot * kBatchCap;
+    float** tap_row = b.tap_row_h + (size_t) slot * kBatchCap;
+    int end = 0;
     for (size_t i = 0; i < segs_.size(); ++i) {
         const Session& t = *segs_[i].s;
         // a one-row segment cannot be rolled back (the next call keeps its row), so its scan updates the kept state in place
         gs[i] = GdpSeg{t.gconv_, t.rec_in_, t.rec_conv_, t.rec_ab_, t.gs_, segs_[i].rows == 1 ? t.gs_ : t.gs_win_, segs_[i].row0,
                        segs_[i].rows};
+        for (int r = 0; r < segs_[i].rows; ++r) {
+            const int wr = segs_[i].row0 + r;
+            seg_of[wr] = (uint8_t) i;
+            tap_row[wr] = t.tap_ + (size_t) r * g_.n_embd;
+        }
+        end = std::max(end, segs_[i].row0 + segs_[i].rows);
     }
     cudaMemcpyAsync(b.gseg, gs, segs_.size() * sizeof(GdpSeg), cudaMemcpyHostToDevice, stream_);
+    if (end > 0) {
+        cudaMemcpyAsync(b.seg_of, seg_of, (size_t) end, cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(b.tap_row, tap_row, (size_t) end * sizeof(float*), cudaMemcpyHostToDevice, stream_);
+    }
 }
 
 // On the leader: every row through the blocks (launches only), each segment's state its own session's.
@@ -132,16 +146,18 @@ void Session::batch_take(const model::BatchView& v, int i) {
     win_pos_ = r.pos;
     win_rows_ = sg.rows;
     win_inplace_ = sg.rows == 1;
+    win_conv_inplace_ = sg.rows == 1;
     win_row0_ = sg.row0;
     win_tok_.assign(r.tokens, r.tokens + r.n_tokens);
     const int h = v.head[i];
     head_rows_ = h;
     head_exact_ = true;
+    batch_logits_ = nullptr;
     if (h == 0) return;
     const size_t V = (size_t) g_.n_vocab;
-    cudaMemcpyAsync(logits_, m_.batch().logits + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4,
-                    cudaMemcpyDeviceToDevice, v.stream);
-    if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, V * 4, cudaMemcpyDeviceToHost, v.stream);
+    batch_logits_ = m_.batch().logits + (size_t) (sg.row0 + sg.rows - h) * V;
+    batch_logits_gen_ = m_.batch_round_gen();
+    if (r.logits) cudaMemcpyAsync(r.logits, batch_logits_ + (size_t) (h - 1) * V, V * 4, cudaMemcpyDeviceToHost, v.stream);
 }
 
 const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string& err) {
@@ -204,8 +220,9 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
     bk::SamplerParams shared = own[0];
     shared.row_seeds = bs.draw_ids;
     shared.row_counters = bs.draw_ids + kBatchCap;
-    if (cudaMemcpyAsync(bs.draw_ids, ids, sizeof(ids), cudaMemcpyHostToDevice, v.stream) != cudaSuccess) {
-        err = "the pick failed";
+    if (const cudaError_t ce = cudaMemcpyAsync(bs.draw_ids, ids, sizeof(ids), cudaMemcpyHostToDevice, v.stream);
+        ce != cudaSuccess) {
+        err = std::string("the pick failed (draw ids copy): ") + cudaGetErrorString(ce);
         return false;
     }
     float* const logits = bs.logits + (size_t) v.w.segs[0].row0 * g_.n_vocab;
@@ -213,9 +230,13 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
     const bool compact = total > kCompactBatchMinRows && !(shared.greedy || shared.temperature <= 0.0f) &&
                          bk::try_sample_compact(logits, total, g_.n_vocab, shared, bs.picks, bs.w.xa, cs_bytes, v.stream);
     if (compact) {
-        if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) total * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess ||
-            core::window_sync::host_sync(v.stream) != cudaSuccess) {
-            err = "the pick failed";
+        if (const cudaError_t ce = cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) total * 4, cudaMemcpyDeviceToHost, v.stream);
+            ce != cudaSuccess) {
+            err = std::string("the pick failed (compact pick copy): ") + cudaGetErrorString(ce);
+            return false;
+        }
+        if (const cudaError_t se = core::window_sync::host_sync(v.stream); se != cudaSuccess) {
+            err = std::string("the pick failed (compact host sync): ") + cudaGetErrorString(se);
             return false;
         }
         int bad = 0;
@@ -229,29 +250,32 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
                     row_sp.counter += (uint64_t) local_row[t];
                     bk::sample_tokens(logits + (size_t) t * g_.n_vocab, 1, g_.n_vocab, nullptr, 0, row_sp, bs.picks + t,
                                       v.stream);
-                    if (cudaMemcpyAsync(bs.picks_h + t, bs.picks + t, sizeof(int32_t), cudaMemcpyDeviceToHost,
-                                        v.stream) != cudaSuccess) {
-                        err = "the pick failed";
+                    if (const cudaError_t ce = cudaMemcpyAsync(bs.picks_h + t, bs.picks + t, sizeof(int32_t),
+                                                               cudaMemcpyDeviceToHost, v.stream);
+                        ce != cudaSuccess) {
+                        err = std::string("the pick failed (compact redraw pick copy): ") + cudaGetErrorString(ce);
                         return false;
                     }
                 }
             } else {
                 bk::sample_tokens(logits, total, g_.n_vocab, nullptr, 0, shared, bs.picks, v.stream);
-                if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) total * 4, cudaMemcpyDeviceToHost, v.stream) !=
-                    cudaSuccess) {
-                    err = "the pick failed";
+                if (const cudaError_t ce = cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) total * 4,
+                                                           cudaMemcpyDeviceToHost, v.stream);
+                    ce != cudaSuccess) {
+                    err = std::string("the pick failed (compact redraw pick copy): ") + cudaGetErrorString(ce);
                     return false;
                 }
             }
-            if (core::window_sync::host_sync(v.stream) != cudaSuccess) {
-                err = "the pick failed";
+            if (const cudaError_t se = core::window_sync::host_sync(v.stream); se != cudaSuccess) {
+                err = std::string("the pick failed (compact redraw host sync): ") + cudaGetErrorString(se);
                 return false;
             }
         }
     } else {
         bk::sample_tokens(logits, total, g_.n_vocab, nullptr, 0, shared, bs.picks, v.stream);
-        if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) total * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
-            err = "the pick failed";
+        if (const cudaError_t ce = cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) total * 4, cudaMemcpyDeviceToHost, v.stream);
+            ce != cudaSuccess) {
+            err = std::string("the pick failed (pick copy): ") + cudaGetErrorString(ce);
             return false;
         }
     }

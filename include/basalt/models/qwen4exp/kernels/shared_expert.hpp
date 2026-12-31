@@ -69,10 +69,13 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
 /// (n_tok, n_ff) scratch, `g` n_tok floats, `out` (n_tok, n_embd).  `nw.q8_1` must hold n_tok columns of n_embd.
 /// A null `gate_inp_bf16`: `g` already holds the per-token gate inputs (bf16_gemv_fp32_mmvf's, as from the router's
 /// bf16_gemv_fp32_mmvf_pair launch), ready once `g_ready` (an event, optional) is: the stream waits for it before the
-/// gate is applied.  Not with native_shexp_q6k_ok's one-token path, whose kernel dots the gate itself.
+/// gate is applied.  When `xq_ready` is true, `nw.q8_1` already holds `native_quantize_q8_1(x, ...)` for `n_tok` rows.
+/// When `apply_gate` is false (with null `gate_inp_bf16`), the final sigmoid scale is skipped so the caller's combine
+/// kernel can fuse it.  Not with native_shexp_q6k_ok's one-token path, whose kernel dots the gate itself.
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream, void* g_ready = nullptr);
+                         int64_t n_ff, void* stream, void* g_ready = nullptr, bool xq_ready = false,
+                         bool apply_gate = true);
 
 /// shared_expert_multi's projections alone, for a caller that has x's q8_1 rows (native_quantize_q8_1's) in
 /// `nw.q8_1` and applies the per-token gate itself: `out` = down(swiglu(gate, up)), bitwise shared_expert_multi's
@@ -81,6 +84,13 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
 void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, float* out,
                               int64_t n_embd, int64_t n_ff, void* stream, void* stream2 = nullptr,
                               void* join = nullptr);
+
+/// The shared expert's final gate, for a caller whose projections ran elsewhere (the dense STQ path): the same
+/// arithmetic shared_expert_multi's gate step is - with `gate_inp_bf16` the per-token gate is dotted here
+/// (bf16_gemv_fp32_mmvf), null when `g` already holds it and `g_ready` (an event, optional) says when; then
+/// out[t][i] *= sigmoid(g[t]).  Bitwise shared_expert_multi's gate.
+void shared_expert_apply_gate(const float* x, const uint16_t* gate_inp_bf16, float* g, float* out, int64_t n_embd,
+                              int n_tok, void* stream, void* g_ready = nullptr);
 
 /// The MoE block's final combination:
 ///

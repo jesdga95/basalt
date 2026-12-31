@@ -385,6 +385,33 @@ class RestartWindow(unittest.TestCase):
                     gate.touch()
                     eng.unload()
 
+    def test_no_gpu_after_restarts_backs_off_then_reenumerates(self):
+        from serve.engine.errors import EngineStartError
+
+        eng = ProcessEngine("basalt", [], lazy=True)
+        proc = mock.Mock(returncode=2)
+        proc.poll.return_value = 2
+        reason = "gpu 0: CUDA sees 0 of the 1 GPUs chosen (cudaGetDeviceCount: cudaErrorNoDevice)"
+
+        def missing():
+            eng.proc = proc
+            raise EngineStartError(reason, "engine.log")
+
+        with mock.patch.object(eng, "close"), mock.patch.object(eng, "_start", side_effect=missing) as start, \
+                mock.patch("serve.engine.process.time.sleep"), mock.patch("serve.engine.process.time.monotonic", return_value=1) as clock:
+            with self.assertRaisesRegex(EngineStartError, "cudaErrorNoDevice.*recreate the container"):
+                eng.restart(tries=2)
+            self.assertEqual(start.call_count, 2)
+            with self.assertRaisesRegex(EngineStartError, "Retry in"):
+                eng.restart()
+            self.assertEqual(start.call_count, 2)
+            self.assertFalse(eng.starting or eng.loading)
+            clock.return_value += eng.RESTART_RETRY_S
+            start.side_effect = None
+            eng.restart()
+            self.assertEqual(start.call_count, 3)
+            self.assertIsNone(eng._gpu_retry)
+
     def test_restart_retries_a_start_that_fails(self):
         """restart() retries a start that exits before READY (VRAM of a dead engine may not be free yet)."""
         from unittest import mock
@@ -408,7 +435,7 @@ class RestartWindow(unittest.TestCase):
                     self.assertFalse(fail.exists(), "the failing start never ran")
                     warnings = [x for x in out.getvalue().splitlines() if "did not start" in x]
                     self.assertEqual(warnings, ["[server] warning: the engine did not start (try 1 of 3): the engine exited "
-                                                "before it was ready; retrying in 0 s"])
+                                                "(code 1) before it was ready; retrying in 0 s"])
                     self.assertTrue(eng.alive())
                     self.assertEqual(eng.max_context, 4096)
                     self.assertFalse(eng.starting)
@@ -433,8 +460,9 @@ class RestartWindow(unittest.TestCase):
                     refuse.touch()                        # every start from here refuses its settings
                     eng.proc.kill()
                     eng.proc.wait(10)
-                    with mock.patch("sys.stdout", new_callable=io.StringIO) as out, self.assertRaises(EngineStartError):
+                    with mock.patch("sys.stdout", new_callable=io.StringIO) as out, self.assertRaises(EngineStartError) as cm:
                         eng.restart(tries=3)
+                    self.assertEqual(str(cm.exception), "the engine exited (code 78) before it was ready")
                     self.assertEqual(starts.read_text(), "xx", "the refused start was retried")   # the first start and one more
                     self.assertNotIn("did not start", out.getvalue())
                     self.assertFalse(eng.alive())

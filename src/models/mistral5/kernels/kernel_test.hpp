@@ -3,8 +3,9 @@
 
 #include <cuda_runtime.h>
 
+#include "basalt/platform/clock.hpp"
+
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

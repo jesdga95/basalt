@@ -37,6 +37,18 @@ class Tokenize(unittest.TestCase):
         self.assertEqual(out["tokens"], self.svc.tok.encode(text, parse_special=True))
         self.assertEqual(self.post("/detokenize", {"tokens": out["tokens"]}), (200, {"content": text}))
 
+    def test_lone_surrogates_match_the_text_used_for_generation(self):
+        text = "a\ud83d 🚀 \udfff<|im_end|>"
+        clean = "a\ufffd 🚀 \ufffd<|im_end|>"
+        for parse in (False, True):
+            with self.subTest(parse_special=parse):
+                ids = self.svc.tok.encode(clean, parse_special=parse)
+                self.assertEqual(self.post("/tokenize", {"content": text, "parse_special": parse}),
+                                 (200, {"tokens": ids}))
+        count = len(self.svc.tok.encode(clean, parse_special=True))
+        self.assertEqual(self.post("/api/extra/tokencount", {"prompt": text}),
+                         (200, {"results": [{"value": count}]}))
+
     def test_parse_special(self):
         on = self.post("/tokenize", {"content": "<|im_end|>"})[1]["tokens"]
         off = self.post("/tokenize", {"content": "<|im_end|>", "parse_special": False})[1]["tokens"]

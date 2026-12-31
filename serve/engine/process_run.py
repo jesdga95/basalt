@@ -35,6 +35,7 @@ class EngineRun:
         self.lines: queue.Queue = queue.Queue()
         self.prompt_q: queue.Queue = queue.Queue()      # the engine's answers to held prompts
         self.trace_q: queue.Queue = queue.Queue()       # the flight recorder's TRACE answers, never a reply line
+        self.cache_pending = False                     # a timed-out clear still owes one reply on this run
         self.cache_q: queue.Queue = queue.Queue()       # the CACHE CLEAR answers, never a reply line
         self.on_left = None                             # called with the engine's answers to LEFT
         self.slot_ends = 0                              # BDONE lines so far: a request that got BWAIT waits for the next
@@ -124,6 +125,11 @@ class EngineRun:
                 if line.startswith("CACHE "):               # the answer to CACHE CLEAR; never a reply line
                     cache_q.put(line)
                     continue
+                if line.startswith("ERR engine_exit: "):
+                    # The child is exiting, but its teardown can outlast an immediate retry.
+                    # Publish EOF to every queue only after this run is marked ended.
+                    self.silent_note = line.removeprefix("ERR engine_exit: ").strip() or "the engine is exiting"
+                    break
                 if line.startswith(FATAL_PREFIXES):         # before batch routing
                     self.silent_note = "unrecoverable verification failure: " + line[4:].strip()
                     self.ended = True

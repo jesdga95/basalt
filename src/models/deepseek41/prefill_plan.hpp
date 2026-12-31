@@ -11,6 +11,15 @@
 
 namespace basalt::models::deepseek41::prefillp {
 
+// Engram emits five vectors per token before attention needs its one-vector scratch.
+// Preserve whole dense sub-chunks so slicing does not change the matrix products.
+constexpr int kSharedRows = 1024;
+constexpr int engram_stripe(int cap) {
+    return std::min(cap, std::max(1, cap / (5 * kSharedRows)) * kSharedRows);
+}
+
+constexpr int engram_scratch_rows(int cap) { return std::max(cap, 5 * engram_stripe(cap)); }
+
 constexpr int kMaxChunk = 16384;
 constexpr int kHomeChunk = 8192;                   // the chunk a prompt keeps at the full context beside a tier's homes
 constexpr int kMinChunk = 256;
@@ -55,8 +64,12 @@ inline int64_t far_below(int64_t stop, int n_layers, int skip_layer, int window)
 /// resumed only at a read's stop, and one window back from it at most.
 inline int64_t whole_from(int64_t stop, int window) { return stop > window ? stop - window : 0; }
 inline bool may_save(int64_t pos, int64_t whole) { return pos >= whole; }
-/// `held`: the positions read. Forward and the start need nothing behind them.
-inline bool may_resume(int64_t pos, int64_t held, int64_t whole) { return pos == 0 || pos >= held || pos >= whole; }
+inline bool may_decode(int64_t pos, int64_t whole) { return pos == 0 || pos >= whole; }
+/// `held`: the positions read. A read given up before its stop goes on from there only as far as that stop or past it:
+/// before `whole`, a forward read keeps the first read's window margin.
+inline bool may_resume(int64_t pos, int64_t held, int64_t stop, int64_t whole, int window) {
+    return may_decode(pos, whole) || (pos >= held && whole_from(stop, window) >= whole);
+}
 
 // A direct read can land in a pinned slot if both ends round out inside the expert
 // section. Otherwise FileReads handles the unaligned ends in its own scratch.
@@ -73,6 +86,16 @@ inline uint64_t file_stride(uint64_t largest, uint64_t align) {
     return ((largest + align - 1) / align + 1) * align;
 }
 
+// Both pinned buffers are allocated in unpadded slots. Each file read needs room for its aligned ends.
+struct FileStage {
+    size_t stride, places;
+};
+
+inline FileStage file_stage(size_t pieces, size_t slot, size_t align) {
+    const size_t stride = file_stride(slot, align);
+    return {stride, pieces * slot / stride};
+}
+
 // Host pieces use the unpadded stride. Leave enough whole pieces for every aligned read in each bank.
 inline int file_pieces(uint64_t slot, uint64_t align) {
     if (!slot || !align || slot < align || slot > UINT64_MAX / (4 * kFileBanks * kFileBatch)) return kRingPieces;
@@ -80,9 +103,33 @@ inline int file_pieces(uint64_t slot, uint64_t align) {
     return (int) ((need + slot - 1) / slot);
 }
 
-// Single-card all-STQ packs read file-backed experts in aligned banks without a peer or layer split.
+// All-STQ packs read file-backed experts in aligned banks when the tier has no peer card. The cards of a layer split
+// share the banks: each one's copies out of them end with its last layer of a chunk, before the other card's reads start.
 inline bool stq_file_reader_allowed(int cards, bool peer, bool all_stq) {
-    return cards == 1 && !peer && all_stq;
+    return cards >= 1 && !peer && all_stq;
+}
+
+// Split mode (cards > 1) retains MMQ on every stage card; single-card and peer-tier main cards
+// may dispatch uniform non-STQ layers to moe_iq when the kernel supports their format and geometry.
+inline bool iq_prefill_allowed(int cards, bool is_exl3, bool per_expert) {
+    return cards == 1 && !is_exl3 && !per_expert;
+}
+
+// Allow one launch's worth of reads for a full chunk, scaled down with the attention work available to hide them.
+// The previous chunk's first launches are in expert ID order. Fill unused places from the startup ranking.
+template<class Rank, class Issue>
+void prime_iq_experts(int rows, size_t places, const std::vector<int>& recent, int experts, Rank rank, Issue issue) {
+    if (rows < kShortPrompt) return;
+    const size_t limit = std::min(places, (size_t) rows * kStageExperts / kHomeChunk);
+    size_t count = 0;
+    for (int e : recent) {
+        if (count == limit) return;
+        if (issue(e)) ++count;
+    }
+    for (int r = 0; r < experts && count < limit; ++r) {
+        const int e = rank(r);
+        if (!std::binary_search(recent.begin(), recent.end(), e) && issue(e)) ++count;
+    }
 }
 
 // Two launches share these slots. A short layer leaves less time to copy before its first product.
@@ -153,10 +200,10 @@ struct Dims {
 /// with their row map, the chunk's q8 input buffer, and the attention's positions and selected rows.
 inline uint64_t per_token_bytes(const Dims& d) {
     const uint64_t n = (uint64_t) d.n_embd;
-    // 11*n = x (4n) + kv_dev/x2/attn/moe (5n) + cur/sh (1n) + normed/sum (1n), matching prefill.cpp's aliased scratch.
+    // 7*n = x (4n) + attn/moe (1n) + cur/sh (1n) + normed/sum (1n), matching prefill.cpp's aliased scratch.
     // STQ/EXL3 layers take x as FP16 (2*n), MMQ ones as q8_1 (n*36/32); a pack with both kinds holds both buffers.
     const uint64_t tok_act = (d.stq_dq_bytes > 0 ? 2 * n : 0) + (d.native_experts ? n * 36 / 32 : 0);
-    return 4 * (11 * n + (uint64_t) d.hc_coef * 3 + (uint64_t) d.n_expert + 16 + (uint64_t) d.engram_cols +
+    return 4 * (7 * n + (uint64_t) d.hc_coef * 3 + (uint64_t) d.n_expert + 16 + (uint64_t) d.engram_cols +
                 (uint64_t) d.n_used * (n + 2) + (uint64_t) d.hc_splits * (uint64_t) (d.hc_coef + 1)) +
            tok_act + d.attn_token_bytes + d.engram_row_bytes;
 }
@@ -177,7 +224,8 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
     // An all-STQ/EXL3 pack stages one expert per ring slot, MMQ products kStageExperts.
     const uint64_t stage_exp = d.native_experts ? (uint64_t) kStageExperts : 1ull;
-    return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
+    const int extra = engram_scratch_rows(chunk) - chunk;
+    return (uint64_t) extra * d.n_embd * sizeof(float) + q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
            d.stq_dq_bytes;
 }
 
@@ -451,6 +499,26 @@ inline uint64_t stq_peer_reserve_bytes(const StqPeerDims& d) {
 // Zero configured workers selects the startup default. Calibration also checks the live pool size.
 inline bool adaptive_cpu_allowed(int cards, bool peer, bool has_stq, bool reproducible, int workers) {
     return cards == 1 && !peer && !has_stq && !reproducible && workers != 1;
+}
+
+/// The experts the CPU takes from a chunk by the fixed rule: RAM experts (`ram(e)` is the blob, or null), the fewest rows
+/// first, up to `most` rows each and `row_cap` in all, with at least as many of the `pinned` RAM experts left for the bus as
+/// the CPU has rows. One whose copy to the card is under way in `early` (null: none are) stays with the card.
+template <class Ram>
+inline std::vector<int> cpu_small_experts(const std::vector<int>& used, const std::vector<std::vector<int32_t>>& by, int pinned,
+                                          int row_cap, int most, const EarlyExperts* early, Ram ram) {
+    std::vector<int> take;
+    int rows = 0;
+    for (int c = 1; c <= most; ++c)
+        for (int e : used) {
+            if ((int) by[(size_t) e].size() != c) continue;
+            const uint8_t* const src = ram(e);
+            if (!src || (early && early->staged(e, src))) continue;
+            if (rows + c > pinned - (int) take.size() - 1 || rows + c > row_cap) break;
+            take.push_back(e);
+            rows += c;
+        }
+    return take;
 }
 
 struct CpuExpertRows {

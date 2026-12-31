@@ -2,6 +2,8 @@
 #pragma once
 #include <cuda_runtime.h>
 #include <cstdint>
+#include "iq_kernels_files.hpp"
+
 namespace basalt::kernels {
 namespace {
 struct ResidentChunk {
@@ -82,6 +84,7 @@ __global__ void __launch_bounds__(256) resident_kernel(const __grid_constant__ R
 bool resident_mxfp4(uint8_t* const* planes, int n, bool inverse, bool& valid) {
     valid = true;
     if (!n) return true;
+    iq_files::load_modules();
     auto kernel = inverse ? resident_kernel<true> : resident_kernel<false>;
     if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 69632) != cudaSuccess) return false;
     int* flag = nullptr;

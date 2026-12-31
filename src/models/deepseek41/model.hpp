@@ -72,8 +72,10 @@ constexpr uint64_t kDrafterScratch = 1ull << 30;
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t, bool exact_bf16_router = false);
 /// The device bytes the drafter's weights take on its card (its scratch is kDrafterScratch beside them): the dspark
 /// section's tensors at their payload sizes, each expert matrix scaled to the kept experts when a ranking profile trims
-/// it and padded as dspark_load.cpp allocates it.
-bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes, std::string& err);
+/// it and padded as dspark_load.cpp allocates it. `markov_w1.weight` is kept in mapped host RAM and added to
+/// `host_pinned` when provided.
+bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes,
+                         std::string& err, uint64_t* host_pinned = nullptr);
 /// The device bytes of a session's drafter feature rows (DsparkDrafter::feature_floats over its window), 0 for a pack with
 /// no drafter.
 uint64_t dspark_feature_bytes(const Pack& pack);
@@ -124,6 +126,7 @@ public:
     /// first, and a row the cache lacks waits for the disk.
     void warm_token_table() const;
     ngram::PleReader& engram_reader() const { return *engram_; }
+    const char* ple_io() const { return engram_ ? (engram_ram_.data() ? "ram" : "direct") : ""; }
     int experts_fd() const { return experts_fd_; }
     const std::string& path() const { return path_; }
     /// Diagnostics (off by default): replay recorded expert outputs; dump per-layer tensors.

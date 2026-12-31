@@ -8,18 +8,21 @@
 
 #include <cstdint>
 
+// GCC and Clang spell every instruction below as a builtin, so no intrinsics header is included for them: this header
+// reaches most of the engine, and <immintrin.h> costs a file more than all of its own code. A file that uses the vector
+// intrinsics includes <immintrin.h> or <arm_neon.h> itself.
 #if defined(__x86_64__) || defined(_M_X64)
 #define BASALT_ARCH_X86 1
-#include <immintrin.h>
 #if defined(_MSC_VER)
+#include <immintrin.h>
 #include <intrin.h>
 #else
 #include <cpuid.h>
 #endif
 #elif defined(__aarch64__) || defined(_M_ARM64)
 #define BASALT_ARCH_ARM64 1
-#include <arm_neon.h>
 #if defined(_MSC_VER)
+#include <arm_neon.h>
 #include <intrin.h>
 #endif
 #else
@@ -96,8 +99,10 @@ inline int ctz32(unsigned m) {
 /// cycles. Arm64: `isb`, which drains the pipeline and costs about as much; `yield` is a no-op on the cores this runs
 /// on, and a wait that counts its pauses (64 between two driver queries) would spin several times faster with it.
 inline void cpu_relax() {
-#if defined(BASALT_ARCH_X86)
+#if defined(BASALT_ARCH_X86) && defined(_MSC_VER)
     _mm_pause();
+#elif defined(BASALT_ARCH_X86)
+    __builtin_ia32_pause();
 #elif defined(_MSC_VER)
     __isb(_ARM64_BARRIER_SY);
 #else
@@ -109,8 +114,10 @@ inline void cpu_relax() {
 /// the store that publishes them. x86: `sfence`, which also drains non-temporal stores. Arm64 orders no two stores by
 /// itself: `dmb ishst` puts every earlier store before every later one.
 inline void store_fence() {
-#if defined(BASALT_ARCH_X86)
+#if defined(BASALT_ARCH_X86) && defined(_MSC_VER)
     _mm_sfence();
+#elif defined(BASALT_ARCH_X86)
+    __builtin_ia32_sfence();
 #elif defined(_MSC_VER)
     __dmb(_ARM64_BARRIER_ISHST);
 #else
@@ -133,7 +140,7 @@ inline void load_fence() {
 /// A read prefetch of the line at `p` into every cache level (`to_l1`) or into L2 and beyond.  Not `near`: <windows.h>
 /// defines that as an empty macro, and `bool near` would then reach the compiler as `bool`.
 inline void prefetch(const void* p, bool to_l1 = true) {
-#if defined(BASALT_ARCH_X86)
+#if defined(BASALT_ARCH_X86) && defined(_MSC_VER)
     if (to_l1) _mm_prefetch((const char*) p, _MM_HINT_T0);   // the hint is a compile-time constant on MSVC
     else _mm_prefetch((const char*) p, _MM_HINT_T1);
 #elif defined(_MSC_VER)

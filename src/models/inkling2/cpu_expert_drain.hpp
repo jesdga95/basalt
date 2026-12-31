@@ -2,10 +2,10 @@
 
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
-#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <mutex>

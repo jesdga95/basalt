@@ -114,7 +114,9 @@ void hc_read_t(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm,
                uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
     if (T <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
-    if (cb != nullptr)
+    if (F8 && cb != nullptr && cb->k == 8)
+        hc_read_kernel<true, true, F8, 8><<<(unsigned) T, 256 * HC, 0, s>>>(R, nullptr, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, *cb);
+    else if (cb != nullptr)
         hc_read_kernel<true, true, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, nullptr, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, *cb);
     else if (bo != nullptr)
         hc_read_kernel<true, false, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{});
@@ -180,12 +182,6 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
     if (!warp) basalt::kernels::router_top10(logits, (int) T, (int) n_expert, (int) k, ids, weights, stream, norm);
     check("route");
 }
-__global__ void route_count_kernel(const int32_t* __restrict__ ids, int64_t n, uint32_t* __restrict__ hist, int n_expert) {
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
-        const int32_t e = ids[i];
-        if (e >= 0 && e < n_expert) atomicAdd(hist + e, 1u);
-    }
-}
 void route_count(const int32_t* ids, int64_t n, uint32_t* hist, int n_expert, void* stream) {
     route_count_kernel<<<(unsigned) std::min<int64_t>(64, (n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(ids, n, hist, n_expert);
     check("route_count");
@@ -243,16 +239,8 @@ void tp_moe_combine32(const float* Dm, const uint16_t* Dm16, const int32_t* slot
     check("tp_moe_combine32");
 }
 namespace {
-__global__ void copy_i32_kernel(int32_t* __restrict__ dst, const int32_t* __restrict__ src, int64_t n) {
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
-        dst[i] = src[i];
-}
 }  // namespace
 namespace {
-__global__ void copy_f4_kernel(float4* __restrict__ dst, const float4* __restrict__ src, int64_t n4) {
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x)
-        dst[i] = src[i];
-}
 }  // namespace
 void copy_f32_wide(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;

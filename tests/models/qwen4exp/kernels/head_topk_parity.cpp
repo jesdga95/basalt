@@ -141,23 +141,6 @@ int main(int argc, char** argv) {
             }
         }
     std::printf("head_topk: %ld entries, worst relative score error against FP64 %.3g\n", checked, worst);
-    if (!dump.empty()) {
-        FILE* fp = std::fopen(dump.c_str(), "wb");
-        if (fp == nullptr || std::fwrite(record.data(), 4, record.size(), fp) != record.size()) ++fails;
-        if (fp != nullptr) std::fclose(fp);
-        std::printf("dumped %zu values to %s\n", record.size(), dump.c_str());
-    }
-    if (!compare.empty()) {
-        std::vector<float> ref(record.size());
-        FILE* fp = std::fopen(compare.c_str(), "rb");
-        const size_t got = fp != nullptr ? std::fread(ref.data(), 4, ref.size(), fp) : 0;
-        if (fp != nullptr) std::fclose(fp);
-        size_t differ = 0;
-        for (size_t i = 0; i < record.size(); ++i) differ += i >= got || std::memcmp(&ref[i], &record[i], 4) != 0;
-        std::printf("compare with %s: %zu of %zu values differ in bits\n", compare.c_str(), differ, record.size());
-        if (got != record.size() || differ != 0) ++fails;
-    }
-
     // Screened two-stage top-k checks: incremental context packing across a non-32-aligned boundary, batch-size
     // invariance, planted top-16 agreement, >128 ties radix-select repeatability, and all-masked fallback.
     {
@@ -185,6 +168,7 @@ int main(int argc, char** argv) {
                          scratch, s);
         CK(cudaStreamSynchronize(s));
         CK(cudaMemcpy(o7.data(), out, o7.size() * 4, cudaMemcpyDeviceToHost));
+        record.insert(record.end(), o7.begin(), o7.end());
         int batch_diff = 0;
         for (int cols : {14, 28, 35}) {
             CK(cudaMemset(out, 0xff, (size_t) CMAX * stride * 4));
@@ -193,6 +177,7 @@ int main(int argc, char** argv) {
             CK(cudaStreamSynchronize(s));
             std::vector<float> oc((size_t) 7 * stride);
             CK(cudaMemcpy(oc.data(), out, oc.size() * 4, cudaMemcpyDeviceToHost));
+            record.insert(record.end(), oc.begin(), oc.end());
             for (size_t i = 0; i < o7.size(); ++i) batch_diff += std::memcmp(&o7[i], &oc[i], 4) != 0;
         }
         if (batch_diff != 0) ++fails;
@@ -233,6 +218,7 @@ int main(int argc, char** argv) {
         std::vector<float> oe((size_t) 7 * stride), os((size_t) 7 * stride);
         CK(cudaMemcpy(oe.data(), out_ex, oe.size() * 4, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(os.data(), out, os.size() * 4, cudaMemcpyDeviceToHost));
+        record.insert(record.end(), os.begin(), os.end());
         int top1_miss = 0, top4_miss = 0;
         double sworst = 0;
         for (int c = 0; c < 7; ++c) {
@@ -267,6 +253,7 @@ int main(int argc, char** argv) {
                          stride, scratch, s);
         CK(cudaStreamSynchronize(s));
         CK(cudaMemcpy(z7.data(), out, z7.size() * 4, cudaMemcpyDeviceToHost));
+        record.insert(record.end(), z7.begin(), z7.end());
         int tie_diff = 0;
         for (int cols : {7, 14, 35}) {
             CK(cudaMemset(out, 0xff, (size_t) CMAX * stride * 4));
@@ -275,6 +262,7 @@ int main(int argc, char** argv) {
             CK(cudaStreamSynchronize(s));
             std::vector<float> zc((size_t) 7 * stride);
             CK(cudaMemcpy(zc.data(), out, zc.size() * 4, cudaMemcpyDeviceToHost));
+            record.insert(record.end(), zc.begin(), zc.end());
             for (size_t i = 0; i < z7.size(); ++i) tie_diff += std::memcmp(&z7[i], &zc[i], 4) != 0;
         }
         cudaFree(dzero);
@@ -286,6 +274,7 @@ int main(int argc, char** argv) {
                          scratch, s);
         CK(cudaStreamSynchronize(s));
         CK(cudaMemcpy(os.data(), out, os.size() * 4, cudaMemcpyDeviceToHost));
+        record.insert(record.end(), os.begin(), os.end());
         int mask_bad = 0;
         for (int c = 0; c < 7; ++c)
             for (int j = 0; j < ht::kTop; ++j) {
@@ -301,6 +290,23 @@ int main(int argc, char** argv) {
         cudaFree(dpx);
         cudaFree(sc_a);
         cudaFree(sc_b);
+    }
+
+    if (!dump.empty()) {
+        FILE* fp = std::fopen(dump.c_str(), "wb");
+        if (fp == nullptr || std::fwrite(record.data(), 4, record.size(), fp) != record.size()) ++fails;
+        if (fp != nullptr) std::fclose(fp);
+        std::printf("dumped %zu values to %s\n", record.size(), dump.c_str());
+    }
+    if (!compare.empty()) {
+        std::vector<float> ref(record.size());
+        FILE* fp = std::fopen(compare.c_str(), "rb");
+        const size_t got = fp != nullptr ? std::fread(ref.data(), 4, ref.size(), fp) : 0;
+        if (fp != nullptr) std::fclose(fp);
+        size_t differ = 0;
+        for (size_t i = 0; i < record.size(); ++i) differ += i >= got || std::memcmp(&ref[i], &record[i], 4) != 0;
+        std::printf("compare with %s: %zu of %zu values differ in bits\n", compare.c_str(), differ, record.size());
+        if (got != record.size() || differ != 0) ++fails;
     }
 
     if (bench) {

@@ -2,8 +2,9 @@
 // capped credit refills, wait-budget scheduling, yield isolation, and unpaced stop/drain behavior (CPU only).
 #include "basalt/model/beside.hpp"
 
+#include "basalt/platform/clock.hpp"
+
 #include <atomic>
-#include <chrono>
 #include <climits>
 #include <cstdint>
 #include <cstdio>

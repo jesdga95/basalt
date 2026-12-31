@@ -3,6 +3,7 @@
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/dflash2_tap.hpp"
@@ -11,6 +12,7 @@
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cuda_runtime.h>
 #include <string>
 
@@ -27,46 +29,64 @@ static bool hc_read_ok(const core::WeightRef* wn, const core::WeightRef* wi, con
 }
 
 static int64_t hc_slice_tokens(int64_t D, int64_t LR, bool bf) {
-    static std::atomic<int> l2_bytes[64];
+    constexpr int64_t kMinSlice = 256, kMaxSlice = 3072;
+    static std::atomic<int> l2_bytes[64];   // 0 = not asked yet, -1 = a discrete GPU or no answer
     int dev = 0;
     cudaGetDevice(&dev);
-    int l2 = 0;
+    int l2 = -1;
     if (dev >= 0 && dev < 64) {
         l2 = l2_bytes[dev].load(std::memory_order_relaxed);
         if (!l2) {
-            cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+            int integrated = 0;
+            cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
+            if (integrated) cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+            if (l2 <= 0) l2 = -1;
             l2_bytes[dev].store(l2, std::memory_order_relaxed);
         }
     }
+    // A discrete GPU takes the largest slice: small ones cost it more time than the DRAM traffic they save.
+    if (l2 <= 0) return kMaxSlice;
     // Keep R, xq/xn16, lo, lq/lo16, and the hc_down/hc_up weights resident in L2 across
     // hc_read -> hc_down -> gr_up_mix so intermediates do not round-trip through DRAM.
     const int64_t bytes_per_tok = D * (bf ? 4 : 3) + LR * (bf ? 6 : 5);
     const int64_t weight_bytes = 2 * D * LR * (bf ? 2 : 1);
-    int64_t target = l2 > 0 ? ((int64_t) l2 * 17 / 20 - weight_bytes) / bytes_per_tok : 640;
+    int64_t target = ((int64_t) l2 * 17 / 20 - weight_bytes) / bytes_per_tok;
     target = (target / 128) * 128;   // align to gr_up_mix's 128-token tile
-    if (target < 256) target = 256;
-    if (target > 3072) target = 3072;
+    if (target < kMinSlice) target = kMinSlice;
+    if (target > kMaxSlice) target = kMaxSlice;
     return target;
 }
 
-// a QSA layer's attention half reads only the FP16 rows when its five projections all run int8 (qsa.cpp's dense_proj)
+// a QSA layer's attention half reads only the FP16 rows when its five projections all run int8 (qsa.cpp's dense_proj);
+// one holding the dense STQ-Trellis form reads the BF16 image's rows, so the half writes them
 static bool qsa_reads_fp16_only(const core::LayerView& v) {
     std::string e;
     for (const char* n : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "indexer.q_proj.weight", "indexer.k_proj.weight"}) {
         const core::WeightRef* w = need(v, n, e);
-        if (w == nullptr || w->i8 == nullptr || w->ne0 != N) return false;
+        if (w == nullptr || w->has_stq() || w->i8 == nullptr || w->ne0 != N) return false;
     }
     return true;
 }
 
 // The norm or attention epilogue already wrote the int8 plane. Finish every output
 // slice before the next hc read reuses those bytes, so the whole chunk must fit.
+// A dense STQ-Trellis out projection reads the FP16 rows, never the plane: never deferred.
 bool Prefill::Run::Chunk::defer_output(const core::WeightRef* wo) {
-    if (!m.tp_sync || !wo->i8 || wo->ne1 != N || wo->ne0 != ZV ||
+    if (!m.tp_sync || !wo->i8 || wo->has_stq() || wo->ne1 != N || wo->ne0 != ZV ||
         !basalt::kernels::tp_packed_fits(*m.tp_sync, (int) T, (int) N) ||
         basalt::kernels::tp_sliced_count((int) T) < 2) return false;
     sliced_out = wo;
     return true;
+}
+
+bool Prefill::Run::Chunk::skip_last_layer_tail(int64_t l) const {
+    if (std::getenv("BASALT_QSA_DUMP") != nullptr) return false;
+    static const bool tp_check = basalt::core::exp_flag("qsa_select_3x", 0) == 0 &&
+                                 basalt::core::exp_flag("qsa_two_pass_check", 0) != 0;
+    if (tp_check) return false;
+    return last_layer_tail_dead(l, g.n_layers, owner.next_ != nullptr, owner.keep_last_, m.tp_sync != nullptr,
+                                needs_final_rows(), m.hist_on, owner.df_taps_ != nullptr, owner.df_hc_mean_,
+                                owner.df_layers_);
 }
 
 bool Prefill::Run::Chunk::layer(int64_t l) {
@@ -75,7 +95,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     core::progress_at("reading the prompt (batched): layer", l, p0);   // a stall names layer and chunk
     if (!stage_history(l)) return false;
     const core::LayerView v(*m.wt, l);
-    if (l == std::max<int64_t>(LB, 1)) {   // the PLE rows, read from layer 1 on
+    if (l == std::max<int64_t>(c_lb, 1)) {   // the PLE rows, read from layer 1 on
         if (!ple_land()) return false;
         if (ple_wait != nullptr) {   // their upload ran beside the layers before
             const cudaError_t status = cudaStreamWaitEvent(m.cs, ple_wait);
@@ -86,10 +106,11 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             ple_wait = nullptr;
         }
     }
-    if (l == 1 && LB == 0 && ple_on) copy_ahead(1);
+    if (l == 1 && LB == 0 && ple_on && !copy_ahead(1)) return false;
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
     if (!ple_layer(l)) return false;
     const bool block_input = owner.df_taps_ != nullptr && !owner.df_hc_mean_;   // what the block drafter's taps read
+    const bool dead_tail = skip_last_layer_tail(l);
     for (int half = 0; half < 2; ++half) {
         // ---- the hyper-connection read of this half
         const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
@@ -108,15 +129,15 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                   " are not both FP8 rows (hc_fp8), both int8 copies (dense_i8) or both BF16";
             return false;
         }
-        // the attention half reads only the BF16 and FP16 images of the mixed rows; the block drafter's block-input
-        // taps of layer l - 1 are this layer's, so at their layer the fp32 rows too
+        // the attention half reads only the BF16 and FP16 images of the mixed rows, and the block drafter's block-input
+        // taps of layer l - 1 are this layer's BF16 image; where nothing else writes that image, the fp32 rows are rounded
         int tap = -1;
         for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && block_input; ++k)
             if (owner.df_layers_[k] + 1 == l) tap = (int) k;
-        // the FP32 rows: the taps, and the BF16 path's FFN half; the int8 path's FFN half reads mixed_h (m.mixed32())
-        float* mixed32 = tap < 0 ? nullptr : m.mixed;
-        m.mixed32_ok = mixed32 != nullptr;
         uint16_t* const mixed_bf = half == 0 && core::is_qsa_layer(g, l) && qsa_reads_fp16_only(v) ? nullptr : m.mixed_bf;
+        // the FP32 rows: such a tap, and the BF16 path's FFN half; the int8 path's FFN half reads mixed_h (m.mixed32())
+        float* mixed32 = tap < 0 || mixed_bf != nullptr ? nullptr : m.mixed;
+        m.mixed32_ok = mixed32 != nullptr;
         auto run_hc_sliced = [&](const core::WeightRef* r_wn, const core::WeightRef* r_wd, const core::WeightRef* r_wu,
                                  const core::WeightRef* r_wi, const std::string& r_sd, const std::string& r_su,
                                  bool r_write, const uint16_t* r_bo, const HcCombine& r_cb, float* r_m32,
@@ -227,21 +248,31 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         }
         if (tap >= 0) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
-            basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) tap * N, owner.df_ld_,
-                                               m.mixed + (size_t) (T - nt) * N, N, nt, m.cs);
+            uint16_t* const out = owner.df_taps_ + (size_t) tap * N;
+            if (mixed_bf != nullptr)
+                basalt::kernels::copy_2d_bf16(out, owner.df_ld_, mixed_bf + (size_t) (T - nt) * N, N, nt, m.cs);
+            else
+                basalt::kernels::copy_2d_f32_to_bf16(out, owner.df_ld_, m.mixed + (size_t) (T - nt) * N, N, nt, m.cs);
         }
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {
             if (!gdn(v)) return false;
         } else if (half == 0) {
-            if (!qsa(v)) return false;
+            if (!qsa(v, dead_tail)) return false;
         } else {
             if (!moe(l, v)) return false;
+        }
+        // Final layer with no downstream consumer of `R`: session KV/indexer or GDN state is already updated.
+        if (dead_tail) {
+            m.comb = HcCombine{};
+            m.tp_comb = Impl::TpComb{};
+            sliced_out = nullptr;
+            return true;
         }
         // ---- the hyper-connection write of this half; fused with the next half's read when nothing else touches R
         // in between (not the stage's last half, not before the PLE block of layer 1, not under a steered layer)
         const int64_t nl = half == 0 ? l : l + 1;
-        const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
+        const bool fuse = nl < c_le && !(half == 1 && nl == 1 && ple_on) &&
                           !(half == 1 && adapted(l, basalt::models::qwen4exp::Proj::Stream));
         // TP=2: each card holds its half of this half's output, an FP32 partial (tp_bo32, or the MoE half's combine
         // still to run, tp_comb); the sum of the two is rounded to BF16 once, the one card's rounding of the product
@@ -269,14 +300,14 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                 // nothing runs between this half and the next one's down product: the next half of this layer, or
                 // the next layer past its PLE stops (the layer head reads the PLE rows at layer max(LB, 1))
                 tail = wdn->fp8_scales != nullptr && wun->fp8_scales != nullptr &&
-                       (half == 0 || (nl > 1 && nl != std::max<int64_t>(LB, 1)));
+                       (half == 0 || (nl > 1 && nl != std::max<int64_t>(c_lb, 1)));
                 if (tail) {
                     const int next_half = half == 0 ? 1 : 0;
                     bool tapped = false;
                     for (size_t k = 0; next_half == 0 && k < owner.df_layers_.size() && block_input; ++k)
                         if (owner.df_layers_[k] + 1 == nl) tapped = true;
-                    mixed32_n = tapped ? m.mixed : nullptr;
                     mixed_bf_n = next_half == 0 && core::is_qsa_layer(g, nl) && qsa_reads_fp16_only(vn) ? nullptr : m.mixed_bf;
+                    mixed32_n = tapped && mixed_bf_n == nullptr ? m.mixed : nullptr;
                 }
             }
             uint8_t* const plane = (uint8_t*) m.gemm.i8_plane();
@@ -351,15 +382,15 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             const core::WeightRef *wnn = need(vn, nn.c_str(), err), *wdn = need(vn, nd.c_str(), err),
                                   *win = need(vn, ni.c_str(), err), *wun = need(vn, nu.c_str(), err);
             if (!wnn || !wdn || !win || !wun || !hc_read_ok(wnn, win, ni, err)) return false;
-            const bool tail = half == 0 || (nl > 1 && nl != std::max<int64_t>(LB, 1));
+            const bool tail = half == 0 || (nl > 1 && nl != std::max<int64_t>(c_lb, 1));
             if (tail) {
                 const int next_half = half == 0 ? 1 : 0;
                 bool tapped = false;
                 for (size_t k = 0; next_half == 0 && k < owner.df_layers_.size() && block_input; ++k)
                     if (owner.df_layers_[k] + 1 == nl) tapped = true;
-                float* const mixed32_n = tapped ? m.mixed : nullptr;
                 uint16_t* const mixed_bf_n =
                     next_half == 0 && core::is_qsa_layer(g, nl) && qsa_reads_fp16_only(vn) ? nullptr : m.mixed_bf;
+                float* const mixed32_n = tapped && mixed_bf_n == nullptr ? m.mixed : nullptr;
                 if (!run_hc_sliced(wnn, wdn, wun, win, vn.name(nd.c_str()), vn.name(nu.c_str()), true, m.bo, m.comb,
                                    mixed32_n, mixed_bf_n, m.mixed_h))
                     return false;
@@ -442,19 +473,19 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                         m.gemm.i8_multi(nullptr, 2, nt, D, &o, 1);
                     }
                     if (down_ok) {
-                        float* mx = m.mixed + (T - nt) * N;
+                        uint16_t* const mx = m.mixed_bf + (T - nt) * N;
                         if (bf)
                             up_mix(m.gemm, (const uint16_t*) hu->data, m.lo16, m.gated, (const uint16_t*) rb, m.grs,
-                                   (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
+                                   (const float*) hn->data, nullptr, mx, m.mixed_h + (T - nt) * N, nt, m.cs);
                         else if (f8)
                             gr_up_mix_f8(m.lo, (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), nt, LR),
                                          (const uint8_t*) hu->data, (const uint16_t*) hu->fp8_scales, rb, m.grs,
-                                         (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
+                                         (const float*) hn->data, nullptr, mx, m.mixed_h + (T - nt) * N, nt, m.cs);
                         else
                             gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), nt, LR),
                                         (const int8_t*) hu->i8, (const float*) hu->i8_scales, rb, m.grs,
-                                        (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
-                        basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) k * N, owner.df_ld_, mx, N, nt, m.cs);
+                                        (const float*) hn->data, nullptr, mx, m.mixed_h + (T - nt) * N, nt, m.cs);
+                        basalt::kernels::copy_2d_bf16(owner.df_taps_ + (size_t) k * N, owner.df_ld_, mx, N, nt, m.cs);
                     }
                 }
                 break;

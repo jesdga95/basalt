@@ -32,8 +32,11 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 return {model::Status::Error, "gemma4: the window failed"};
             continue;
         }
+        err.clear();
         const int32_t* p = draw(r, t0, head, err, stream_);
-        if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the pick failed"};
+        if (!p) return {model::Status::Error, model::pick_failure_message("gemma4", nullptr, err)};
+        if (const cudaError_t se = core::window_sync::host_sync(stream_); se != cudaSuccess)
+            return {model::Status::Error, model::pick_failure_message("gemma4", "host sync", {}, cudaGetErrorString(se))};
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
         if (last && r.logits &&
@@ -141,7 +144,7 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 
 // the KV format and the experts' placement (a community row reads both); a dense model has no expert to spill
 std::string Session::info_words() const {
-    const std::string kv = m_.kv_type() == KvType::F8 ? "kv=fp8" : "kv=fp16";
+    const std::string kv = m_.kv_type() == KvType::F4 ? "kv=nvfp4" : m_.kv_type() == KvType::F8 ? "kv=fp8" : "kv=fp16";
     const std::string room = m_.elastic_room_bytes() > 0
         ? " " + core::kv_room_word(core::LoadProgress::cuda(m_.device()), m_.elastic_room_bytes(), m_.elastic_room_tokens()) : std::string();
     core::ExpertTier* t = m_.tier();

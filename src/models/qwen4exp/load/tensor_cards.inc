@@ -86,6 +86,18 @@ void tensor_cards(const model::MemoryAsk& ask, const Options& o, const PlanPack&
                        (sessions - 1) * (cuda_malloc_bytes(slot_bytes) - slot_bytes);
         const uint64_t fixed = c.used();
         const uint64_t before_experts = fixed < room.free ? room.free - fixed : 0;
+        // Tensor mode never borrows expert slots for the prompt path: reserve at least the smallest chunk's prompt
+        // and TP sync buffers on each rank so slot admission and init_prompt leave the VRAM reserve intact.
+        uint64_t prompt_min = 0;
+        if (o.prefill_chunk > 0) {
+            const int64_t min_chunk = std::min<int64_t>(o.prefill_chunk, generate::kTensorMinPromptChunk);
+            core::SessionState pss;
+            core::prompt_session_carve(session_g, want, g.n_expert_used, reinterpret_cast<void*>(uint64_t{1} << 20), pss, 0, -1);
+            const uint64_t pf_b = cuda_malloc_bytes(prefill::Prefill::bytes_needed(g, pss, min_chunk, true));
+            delete[] pss.qsa_states;
+            const uint64_t sync_b = generate::tensor_sync_vram_bytes(min_chunk, g.n_embd, g.n_expert_used, rows, false);
+            prompt_min = pf_b + sync_b;
+        }
         generate::LateAsk a;
         a.g = &g;
         a.head = rank ? nullptr : &k.head_form;
@@ -115,7 +127,7 @@ void tensor_cards(const model::MemoryAsk& ask, const Options& o, const PlanPack&
             auto sizing = a;
             sizing.pinned = 0;
             const auto bare = generate::late_bytes(sizing, 0, 0, false);
-            const int64_t left = available - (int64_t) (bare.held() + bare.first);
+            const int64_t left = available - (int64_t) (bare.held() + bare.first) - (int64_t) prompt_min;
             const auto window = [&](int n) { return (int64_t) generate::window_bytes(sizing, n); };
             window_rows = generate::auto_window_rows(o.batch, o.spec, a.k, batch_windows, false, left,
                                                       (int64_t) layout.total, window);
@@ -123,8 +135,9 @@ void tensor_cards(const model::MemoryAsk& ask, const Options& o, const PlanPack&
                                                    batch_windows);
         }
         const uint64_t rings = batch_windows && k.dflash2 ? core::Dflash2Drafter::ring_set_bytes(k.dc) : 0;
-        c.runtime = generate::tensor_runtime_bytes(a, window_rows, graphs, o.batch, rings, core::vmm::granularity(),
-                                                   available - (int64_t) generate::tensor_cache_bytes(stride, (uint64_t) p.experts_total));
+        c.runtime = prompt_min + generate::tensor_runtime_bytes(
+            a, window_rows, graphs, o.batch, rings, core::vmm::granularity(),
+            available - (int64_t) prompt_min - (int64_t) generate::tensor_cache_bytes(stride, (uint64_t) p.experts_total));
         const uint64_t sessions_b = cuda_malloc_bytes(session_bytes) + (sessions - 1) * cuda_malloc_bytes(slot_bytes);
         const generate::TensorBudget budget{early, sessions_b, fixed - early - sessions_b, c.reserve, c.runtime,
                                             half, p.experts_total};
@@ -132,7 +145,7 @@ void tensor_cards(const model::MemoryAsk& ask, const Options& o, const PlanPack&
         // The admission prepares the prompt handle and the kernel tables before it reads the free memory, so what it
         // keeps leaves them out. It leaves out the graphs too, down to their floor: the cache sizing gives those back.
         const uint64_t least = !graphs ? c.runtime : std::min(c.runtime,
-            generate::tensor_runtime_bytes(a, window_rows, 0, o.batch, rings, core::vmm::granularity(), 0));
+            prompt_min + generate::tensor_runtime_bytes(a, window_rows, 0, o.batch, rings, core::vmm::granularity(), 0));
         c.tensor_keep = budget.keep() - serve::kTensorHandleBytes - (c.runtime - least);
         if (o.expert_cache > 0) c.experts = std::min<int64_t>(c.experts, o.expert_cache);
         c.experts_full = c.experts;

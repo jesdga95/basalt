@@ -178,6 +178,7 @@ int main() {
             const uint64_t u_src = src.unique_bytes(seen);
             const uint64_t u_dst = dst.unique_bytes(seen);
             check(u_src == gran * 4 && u_dst == 0, "COW: unique_bytes deduplicates shared physical handles");
+            check(seen.size() == 3, "COW: unique_bytes only tracks shared handles in seen");
         }
         check(read(dst, 0, gran * 3) == std::vector<uint8_t>(init.begin(), init.begin() + (ptrdiff_t) (gran * 3)),
               "COW: destination reads bit-identical bytes via shared physical pages");

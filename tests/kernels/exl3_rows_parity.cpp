@@ -227,7 +227,8 @@ int run_case(const CaseSpec& cs, uint32_t seed, cudaStream_t s) {
     }
     h2d(d_descs, h_descs.data(), (size_t) ng * sizeof(k::Exl3ExpertDesc));
     h2d(d_eids, h_eids.data(), (size_t) ne * 4);
-    {
+    const bool dev = k::exl3_expert_v8_dev_supported(cs.h, cs.ff);
+    if (dev) {
         k::PdlScope pdl(true);
         k::exl3_expert_grouped_v8_dev(cs.h, cs.ff, d_descs, d_eids, d_ptr, d_st, d_ng, d_dst, d_tok, ng, ne, d_x, d_scr,
                                       d_dev, s, cs.grid_groups_dev, kLim);
@@ -247,7 +248,8 @@ int run_case(const CaseSpec& cs, uint32_t seed, cudaStream_t s) {
 
     const bool ok_v8 = (non_finite == 0) && (std::memcmp(href.data(), hv8.data(), href.size() * 4) == 0);
     bool ok_dev = (non_finite == 0);
-    if (cs.inject_neg_eid) {
+    if (!dev) {
+    } else if (cs.inject_neg_eid) {
         // Group 0 had expert id -1: skipped rows stay zero, remaining groups match bit-exact.
         const size_t skip_end = (size_t) start[1] * (size_t) cs.h;
         for (size_t i = 0; i < skip_end; ++i)
@@ -258,7 +260,7 @@ int run_case(const CaseSpec& cs, uint32_t seed, cudaStream_t s) {
         ok_dev = ok_dev && (std::memcmp(href.data(), hdev.data(), href.size() * 4) == 0);
     }
     std::printf("%-34s (%4dx%-4d, %2d grp, %3d ent): v8=%s v8_dev=%s\n", cs.name, cs.h, cs.ff, ng, ne,
-                ok_v8 ? "BIT-EXACT" : "FAIL", ok_dev ? "BIT-EXACT" : "FAIL");
+                ok_v8 ? "BIT-EXACT" : "FAIL", !dev ? "not built" : ok_dev ? "BIT-EXACT" : "FAIL");
 
     for (auto* p : blobs) cudaFree(p);
     cudaFree(d_x); cudaFree(d_ref); cudaFree(d_v8); cudaFree(d_dev); cudaFree(d_scr); cudaFree(d_ptr);
@@ -366,7 +368,8 @@ int check_double_and_invariance(const char* name, int h, int ff, int gu_n, int d
     CK(cudaMemcpy(d_desc, &desc, sizeof(k::Exl3ExpertDesc), cudaMemcpyHostToDevice));
 
     // 1. Device-planned v8_dev across all 7 widths
-    {
+    const bool dev = k::exl3_expert_v8_dev_supported(h, ff);
+    if (dev) {
         k::PdlScope pdl(true);
         k::exl3_expert_grouped_v8_dev(h, ff, d_desc, d_eids, d_ptr, d_st, d_ng, d_dst, d_tok, kGroups, ne, d_x, d_scr,
                                       d_out_dev, s, 0, kLim);
@@ -405,6 +408,7 @@ int check_double_and_invariance(const char* name, int h, int ff, int gu_n, int d
     CK(cudaMemcpyAsync(hsm.data(), d_out_sm, hsm.size() * 4, cudaMemcpyDeviceToHost, s));
     CK(cudaStreamSynchronize(s));
 
+    if (!dev) hdev = hrows;   // the one-rate rows alone face the reference and the other widths
     const float* solo = hdev.data();
     double max_abs = 0, num = 0, den = 0, max_rel = 0;
     size_t nonfin = 0;

@@ -81,9 +81,11 @@ struct Shared {
     float* mx_gu = nullptr;                                              // the MLP's gate and up rows [2][R][n_ff]
     wg::Workspace ws;                                                    // the products' split-K sums
     StqDecodeScratch stq;                                                // dense STQ decode scratch (when pack.has_stq)
-    float* attn_scr = nullptr;
+    float* attn_scr = nullptr;                                           // on one card also hraw and draft.battn (lay_shared)
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
     float* blog = nullptr;                                               // a batch's logits [R][V]
+    bool batch_draw_sampled = false;                                     // batch_draw_together selected sample_rows_sorted
+    bk::SamplerParams batch_row_p[kBatchRows];                           // per-row params for batch_draw_all
     int32_t* io = nullptr;                                               // tokens [R], positions [R]; with adapters each row's [R]
     float* gu = nullptr;                                                 // with adapters: the MLP's gate and up rows [2][R][n_ff]
     float* ad_z = nullptr;                                               // and their steps' scratch
@@ -135,22 +137,39 @@ public:
     /// The drafter's view of the target's states: tap j (0..kTaps-1) is the residual after layer kTapLayers[j], `rows`
     /// fp32 rows of n_embd at `x`, projected into the scratch's tap sum (drafter.cpp). A no-op without a drafter.
     void drafter_tap(int j, const float* x, int rows);
+    void drafter_tap_into(int j, const float* x, int rows, void* act, float* dacc, float* tmp, const wg::Workspace& ws,
+                          cudaStream_t st, const StqDecodeScratch* stq = nullptr);
 
     int batch_rows() const override { return sh_->R; }
-    /// From kOneRowSlots running slots a round takes one row a slot, no drafts: the drafter's passes (a block of 16 rows
-    /// and the head over each of them) cost more than the drafts a slot's share of the rows can take (measured: the slots'
-    /// aggregate at 16 and 32 drafted is about two thirds of undrafted, at 8 about the same).
-    int round_rows(int slots) const override { return slots >= kOneRowSlots ? slots : batch_rows(); }
     static constexpr int kOneRowSlots = 16;
-    /// A batch window of one row a slot from kOneRowSlots slots drafts nothing after it: its rows skip the drafter's taps and
-    /// context (their cost was the gap to undrafted rounds), and a slot's rings start again from the first window that
-    /// commits once it drafts (note_commit), the block reading the context from there.
-    static bool no_context(const model::BatchView& v) { return v.n >= kOneRowSlots && v.w.rows == v.n; }
-    /// Two to kFullWindowSlots running slots each draft and verify their whole window's share of the rows: two slots' full
-    /// windows outrun the confident rule's two to four drafts a slot (measured: two slots +13% together, three +3%, four
-    /// and eight 5-8% below it). A lone slot keeps its own window.
-    bool full_draft_windows(int slots) const override { return slots >= 2 && slots <= kFullWindowSlots; }
+    static constexpr int one_row_slots(bool piped) { return piped ? 2 * kOneRowSlots : kOneRowSlots; }
+    static constexpr bool stage0_capable(int adapter, bool adapted, int cards, int dev0, int dev1, int sessions,
+                                         bool pipe_on, bool pipe_broken) {
+        return adapter < 0 && !adapted && cards == 2 && dev0 != dev1 && sessions > 1 && pipe_on && !pipe_broken;
+    }
+    int one_row_slots() const { return one_row_slots(batch_stage0_capable()); }
+    /// From one_row_slots() running slots a round takes one row a slot, no drafts.
+    int round_rows(int slots) const override {
+        if (slots >= one_row_slots()) return slots;
+        return batch_stage0_capable() ? 2 * batch_rows() : batch_rows();
+    }
+    /// A batch window of one row a slot from one_row_slots() slots drafts nothing after it.
+    bool no_context(const model::BatchView& v) const { return v.n >= one_row_slots() && v.w.rows == v.n; }
+    /// Two to kFullWindowSlots running slots each draft and verify their whole window's share of the rows.
+    bool full_draft_windows(int slots) const override {
+        const int lim = batch_stage0_capable() ? 2 * kFullWindowSlots : kFullWindowSlots;
+        return slots >= 2 && slots <= lim;
+    }
+    bool split_pipeline_worthwhile(int n_slots, int total_rows) const override {
+        return total_rows > n_slots || total_rows > batch_rows() / 2;
+    }
     static constexpr int kFullWindowSlots = 3;
+    int packed_draft_rows(int slots) const override {
+        if ((slots != 3 && slots != 4) || m_.cut().split() || m_.adapters() || m_.pack().mx8 || m_.pack().has_stq ||
+            m_.kv_type() != KvType::N4 || max_window() != kRows || m_.flags().spec != kRows ||
+            g_.draft.block != kRows || batch_rows() < 4 * kRows) return 0;
+        return 2 * kRows / slots;
+    }
 
 protected:
     // the hooks of the shared driver (model/batch_driver.hpp)
@@ -163,10 +182,25 @@ protected:
     bool batch_forward(const model::BatchView& v, std::string&) override;
     // A split submits the per-card graphs and optional head in split_window.
     bool batch_captured() const override { return !m_.cut().split(); }
+    bool batch_stage0_capable() const override {
+        const bool two = m_.cut().cards() == 2;
+        return stage0_capable(adapter_, adapted_, m_.cut().cards(), two ? m_.device_of(0) : 0,
+                              two ? m_.device_of(1) : 0, m_.sessions(), sh_ && sh_->split && sh_->split->pipe_on,
+                              sh_ && sh_->split && sh_->split->pipe_broken.load(std::memory_order_acquire));
+    }
+    bool split_pipeline_overlap_check() const override { return batch_stage0_capable(); }
+    cudaStream_t batch_stream_stage0() const override { return sh_->split->stage0_stream; }
+    cudaStream_t batch_stream_stage1() const override { return sh_->split->head_stream; }
+    bool batch_reserve_stage0(const model::DecodeRequest& r, std::string& err) override;
+    bool batch_reserve_stage1(const model::DecodeRequest&, std::string&) override;
+    bool batch_forward_stage0(const model::BatchView& v, std::string& err) override;
+    bool batch_forward_stage1(const model::BatchView& v, std::string& err) override;
+    bool batch_end(std::optional<cudaError_t> synced) override;
     void batch_take(const model::BatchView& v, int i) override;
     bool batch_draw_together(const model::BatchView& v) override;
     bool batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
+        const core::OnDevice on0(m_.device_of(0));
         return draw(v.reqs[i], 0, v.head[i], err, v.stream);
     }
 public:
@@ -217,7 +251,7 @@ public:
 
     // ---- conversations: the global layers' cells by position (save_cells / restore_cells), the window rings by checkpoint
     // (running_state). A checkpoint at `pos` holds a ring's cells of the window's positions before `pos`, the only ones a
-    // row at `pos` or later reads; the ring holds them while the session has not run more than kChunk rows past `pos`.
+    // row at `pos` or later reads; the ring holds them while the session has not run more than a chunk past `pos`.
     // session_state.cpp
     size_t running_bytes() const override;
     bool disk_identity_extra(std::string& out) const override;
@@ -245,22 +279,25 @@ public:
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
-    int prefill_window_rows() const override { return m_.cut().split() ? 0 : prompt_grid(m_.flags().prompt_cache_every); }
+    int prefill_window_rows() const override { return m_.cut().split() ? 0 : prompt_grid(m_.flags().prompt_cache_every, g_.chunk); }
     int64_t prompt_checkpoint_rows() const override { return m_.cut().split() ? 0 : m_.flags().prompt_cache_every; }
     int prefill_beside_rows() const override { return 1; }
     bool prefill_pictures_as_text() const override { return !m_.cut().split(); }   // a split reads a picture as one block
     // an STQ chunk's layers compute long for their tokens while the windows wait on memory: small steps overlap the two
-    int64_t beside_step_tokens() const override { return m_.pack().has_stq ? 256 : model::kStepTokens; }
+    int64_t beside_step_tokens() const override { return m_.pack().stq_trunk() ? 256 : model::kStepTokens; }
     uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
     bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
     void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
-    // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)
-    int64_t checkpoint_lag_rows() const override { return kChunk; }
+    // the rings hold a checkpoint's cells while the session runs no more than a chunk past it (running_state)
+    int64_t checkpoint_lag_rows() const override { return g_.chunk; }
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
 
 private:
     model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
+    model::Result encode_large_image_pair(const std::vector<uint8_t>& first_file, const std::vector<uint8_t>& second_file,
+                                          int first_patches, int second_patches,
+                                          model::ImageEncoding& first, model::ImageEncoding& second);
     void clear_graphs();
     void evict_graphs(uint64_t keep_bucket);
     static model::Result stale() {
@@ -284,7 +321,8 @@ private:
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
     void layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree = false, int64_t dma_prefix = 0,
-                SplitGraph* share = nullptr);
+                SplitGraph* share = nullptr, const int32_t* pos_override = nullptr, float* dacc = nullptr,
+                float* const* tap_out = nullptr, bool do_taps = true);
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);
@@ -324,6 +362,7 @@ private:
     void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool taps, bool kv_only,
                       bool staged = false, int next = 0, bool next_taps = false);
     bool split_sync() const;
+    void drain_split_prompt_error(const char* reason) const;
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold
     model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);
@@ -335,7 +374,9 @@ private:
     void draft_head(const void* packed, int rows, cudaStream_t s);
     void draft_tree(DraftState& ds, const int32_t* tok, const int32_t* anchor, int B, cudaStream_t s);
     // batch_draft.cpp: a batch window's rows (their tap sums in the main scratch) into each segment's session's rings
-    void batch_commit(const model::BatchView& v);
+    void batch_commit(const model::BatchView& v, float* dacc = nullptr, void* dact = nullptr, float* dk = nullptr,
+                      float* dv = nullptr, int32_t* cpos = nullptr, const int32_t* io = nullptr,
+                      const wg::Workspace* ws = nullptr, const StqDecodeScratch* stq = nullptr);
 
     MuseGlimmerModel& m_;
     const Geometry& g_;
@@ -357,6 +398,10 @@ private:
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)
     cudaEvent_t stage_ev_[kStage] = {};
+    cudaEvent_t pipe_ev_ = nullptr;
+    int pipe_chain_ = 0;
+    bool pipe_active_ = false;
+    float* active_blog_ = nullptr;
     uint64_t stage_n_ = 0;
     // The server can return the buffers just restored by this session. A write, trim or
     // rewind invalidates everything from that position on, including speculative rows.

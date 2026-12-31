@@ -3,17 +3,16 @@
 
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <limits>
 #include <map>
 #include <memory>
@@ -383,6 +382,7 @@ void ram_tier_to_store(const std::string& dir, uint64_t id);
 void put_room_names_the_check(const std::string& dir, uint64_t id);
 void kv_left_in_files(const std::string& dir, uint64_t id);
 void kept_apart_by_adapter(const std::string& dir, uint64_t id);
+void value_eviction_keeps_reused_conversation(const std::string& dir, uint64_t id);
 void read_without_buffers(const std::string& dir, uint64_t id);
 void bad_block_after_its_reader_left(const std::string& dir, uint64_t id);
 void compressed_rows(const std::string& dir);

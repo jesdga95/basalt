@@ -20,9 +20,9 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/kernels/dmtp_ops.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <climits>
 #include <cstring>
 #include <fstream>
@@ -74,11 +74,11 @@ void DmtpDrafter::set_case_dump(std::string path) {
     if (case_path_ == path || case_hist_ != nullptr) return;
     case_path_ = std::move(path);
     const size_t ld = (size_t) tap_ld();
-    bool ok = cudaHostAlloc((void**) &case_hist_, (size_t) kCaseRows * ld * 4, cudaHostAllocDefault) == cudaSuccess &&
+    bool ok = cudaHostAlloc((void**) &case_hist_, (size_t) kCaseRows * ld * 2, cudaHostAllocDefault) == cudaSuccess &&
               cudaHostAlloc((void**) &case_emb_, (size_t) c_.block * (size_t) n_embd_ * 4, cudaHostAllocDefault) == cudaSuccess &&
               cudaHostAlloc((void**) &case_h_, (size_t) n_embd_ * 4, cudaHostAllocDefault) == cudaSuccess &&
               cudaHostAlloc((void**) &case_tok_, (size_t) c_.block * 4, cudaHostAllocDefault) == cudaSuccess;
-    if (ok) std::memset(case_hist_, 0, (size_t) kCaseRows * ld * 4);
+    if (ok) std::memset(case_hist_, 0, (size_t) kCaseRows * ld * 2);
     if (!ok) {
         basalt::log::warn("basalt dmtp", "--exp dmtp_case: the staging buffers failed, no case is written");
         case_path_.clear();
@@ -89,7 +89,7 @@ void DmtpDrafter::set_case_dump(std::string path) {
 void DmtpDrafter::case_note(int lane, int row0, int n, int64_t pos, cudaStream_t s) {
     if (case_path_.empty() || case_dumped_ || n <= 0 || case_n_ + n > kCaseRows) return;
     const size_t ld = (size_t) tap_ld();
-    if (cudaMemcpyAsync(case_hist_ + case_n_ * ld, lane_[lane].taps + (size_t) row0 * ld, (size_t) n * ld * 4,
+    if (cudaMemcpyAsync(case_hist_ + case_n_ * ld, lane_[lane].taps + (size_t) row0 * ld, (size_t) n * ld * 2,
                         cudaMemcpyDeviceToHost, s) != cudaSuccess)
         return;
     for (int t = 0; t < n; ++t) case_pos_.push_back(pos + t);
@@ -216,12 +216,11 @@ bool DmtpDrafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaS
     for (int t = 0; t < n; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = (int32_t) (pos + t);
     cudaMemcpyAsync(ln.pos3, hp, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s);
     const kernels::PdlScope pdl(true, true);
-    wg::pack(ln.taps + (size_t) row0 * K, K, K, n, ln.act, s);
     {
         const Mat w[1] = {fc_};
         const int64_t r[1] = {N};
         float* y[1] = {ln.ctx};
-        gemm(small_, w, r, y, 1, K, ln.act, n, ln.ws, s);
+        gemm(small_, w, r, y, 1, K, ln.taps + (size_t) row0 * K, n, ln.ws, s);
     }
     wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, n, ln.act, nullptr, s);
     kernels::RopeSpec rope;
@@ -277,12 +276,11 @@ bool DmtpDrafter::commit_window(const int* sess, const int* row0, const int* n, 
         }
     cudaMemcpyAsync(ln.pos3, hp, (size_t) T * 3 * 4, cudaMemcpyHostToDevice, s);
     const kernels::PdlScope pdl(true, true);
-    wg::pack(ln.taps, K, K, T, ln.act, s);
     {
         const Mat w[1] = {fc_};
         const int64_t r[1] = {N};
         float* y[1] = {ln.ctx};
-        gemm(small_, w, r, y, 1, K, ln.act, T, ln.ws, s);
+        gemm(small_, w, r, y, 1, K, ln.taps, T, ln.ws, s);
     }
     wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, T, ln.act, nullptr, s);
     kernels::RopeSpec rope;

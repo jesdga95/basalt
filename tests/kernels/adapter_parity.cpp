@@ -21,8 +21,8 @@
 #include <cstring>
 #include <memory>
 #include <random>
+#include <stdexcept>
 #include <string>
-#include <tuple>
 #include <vector>
 
 namespace ka = basalt::kernels::adapter;
@@ -142,7 +142,10 @@ bool same(const std::vector<uint8_t>& a, size_t i, const std::vector<uint8_t>& b
     return std::memcmp(a.data() + i, b.data() + j, n) == 0;
 }
 
-/// 1 and 2: `rows` rows of one adapter at the places `outs`.
+/// The rows a decode window takes; a prompt chunk takes every number format.
+bool window_takes(Num x, Num y) { return x != Num::F16 && y == Num::F32; }
+
+/// 1 and 2: `rows` rows of one adapter at the places `outs`, as a window where one takes them and as a chunk.
 void widths(const char* what, int in, const std::vector<int>& outs, int rank, Num xt, Num yt, bool bias, Num ft = Num::F32) {
     constexpr int kRows = 19, kGap = 3;
     std::vector<std::unique_ptr<Pair>> pairs;
@@ -164,7 +167,7 @@ void widths(const char* what, int in, const std::vector<int>& outs, int rank, Nu
             d.push_back({dt.at<ka::Factors>(k), y[k]->at<uint8_t>((size_t) first * (outs[k] + kGap) * u), outs[k] + kGap, outs[k]});
         }
         const void* row = dx.at<uint8_t>((size_t) first * in * xu);
-        if (chunk) ka::chunk(row, xt, in, in, d.data(), (int) d.size(), yt, n, zs, nullptr);
+        if (chunk || !window_takes(xt, yt)) ka::chunk(row, xt, in, in, d.data(), (int) d.size(), yt, n, zs, nullptr);
         else ka::window(row, xt, in, in, d.data(), (int) d.size(), yt, n, {map.at<int32_t>(), 1, 0}, zs, nullptr);
         std::vector<std::vector<uint8_t>> out;
         for (const auto& b : y) out.push_back(b->get());
@@ -257,12 +260,15 @@ void widened_exact(Num ft) {
         Dev y16(base.raw), y32(base.raw), c16(base.raw), c32(base.raw);
         const ka::Dest d16{t16.at<ka::Factors>(), y16.p, out, out}, d32{t32.at<ka::Factors>(), y32.p, out, out};
         const ka::Dest cd16{t16.at<ka::Factors>(), c16.p, out, out}, cd32{t32.at<ka::Factors>(), c32.p, out, out};
-        ka::window(dx.p, xt, in, in, &d16, 1, yt, kRows, {map.at<int32_t>(), 1, 0}, {dz.at<float>(), rank}, nullptr);
-        ka::window(dx.p, xt, in, in, &d32, 1, yt, kRows, {map.at<int32_t>(), 1, 0}, {dz.at<float>(), rank}, nullptr);
+        const bool window = window_takes(xt, yt);
+        if (window) {
+            ka::window(dx.p, xt, in, in, &d16, 1, yt, kRows, {map.at<int32_t>(), 1, 0}, {dz.at<float>(), rank}, nullptr);
+            ka::window(dx.p, xt, in, in, &d32, 1, yt, kRows, {map.at<int32_t>(), 1, 0}, {dz.at<float>(), rank}, nullptr);
+        }
         ka::chunk(dx.p, xt, in, in, &cd16, 1, yt, kRows, {dz.at<float>(), rank}, nullptr);
         ka::chunk(dx.p, xt, in, in, &cd32, 1, yt, kRows, {dz.at<float>(), rank}, nullptr);
         const auto g16 = y16.get(), g32 = y32.get(), gc16 = c16.get(), gc32 = c32.get();
-        return g16 == g32 && gc16 == gc32 && g16 == gc16;
+        return gc16 == gc32 && (!window || (g16 == g32 && g16 == gc16));
     };
     bool ok = run_dense(2048, 2048, 8, Num::F32, Num::F32) &&
               run_dense(2048, 4096, 64, Num::F16, Num::BF16) &&
@@ -288,39 +294,38 @@ void widened_exact(Num ft) {
 
 void residual() {   // 4: four streams a token, x and y the same rows
     constexpr int kN = 2048, kStreams = 4, kTokens = 9, kRows = kTokens * kStreams;
-    for (Num yt : {Num::F32, Num::BF16}) {
-        Pair v(kN, kN, 1);
-        double len = 0;
-        for (float x : v.a.v) len += (double) x * x;
-        for (int j = 0; j < kN; ++j) {   // h -= (h . v) v
-            const float u = (float) (v.a.v[(size_t) j] / std::sqrt(len));
-            v.a.set((size_t) j, u);
-            v.b.set((size_t) j, -u);
-        }
-        v.scale = 1.0f;
-        v.da.put(v.a.raw);
-        v.db.put(v.b.raw);
-        const Vals h((size_t) kRows * kN, yt, 3.0f);
-        std::vector<int32_t> map((size_t) kTokens, 0);
-        map[4] = -1;
-        const Dev dt(std::vector<ka::Factors>{v.factors()}), dm(map);
-        Dev dh(h.raw), dc(h.raw);
-        const Dev dz(ka::scratch_floats(1, kRows, 1) * 4);
-        const ka::Dest d{dt.at<ka::Factors>(), dh.p, kN, kN}, c{dt.at<ka::Factors>(), dc.p, kN, kN};
-        ka::window(dh.p, yt, kN, kN, &d, 1, yt, kRows, {dm.at<int32_t>(), kStreams, 0}, {nullptr, 1}, nullptr);
-        ka::chunk(dc.p, yt, kN, kN, &c, 1, yt, kRows, {dz.at<float>(), 1}, nullptr);
-        const auto got = dh.get(), chunk = dc.get();
-        bool ok = true, bits = true;
-        Error worst;
-        const size_t row = kN * size_of(yt);
-        for (int t = 0; t < kRows; ++t) {
-            const size_t at = (size_t) t * kN;
-            if (t / kStreams == 4) { bits &= same(got, t * row, h.raw, t * row, row); continue; }
-            bits &= same(got, t * row, chunk, t * row, row);
-            ok &= row_ok(v, 0, 1.0, yt, [&](int i) { return h.v[at + i]; }, [&](int j) { return read(got, yt, at + j); }, [&](int j) { return h.v[at + j]; }, worst);
-        }
-        check(ok && bits, std::string("a direction projected out of a residual stream, ") + name(yt) + told(worst));
+    constexpr Num kNum = Num::F32;
+    Pair v(kN, kN, 1);
+    double len = 0;
+    for (float x : v.a.v) len += (double) x * x;
+    for (int j = 0; j < kN; ++j) {   // h -= (h . v) v
+        const float u = (float) (v.a.v[(size_t) j] / std::sqrt(len));
+        v.a.set((size_t) j, u);
+        v.b.set((size_t) j, -u);
     }
+    v.scale = 1.0f;
+    v.da.put(v.a.raw);
+    v.db.put(v.b.raw);
+    const Vals h((size_t) kRows * kN, kNum, 3.0f);
+    std::vector<int32_t> map((size_t) kTokens, 0);
+    map[4] = -1;
+    const Dev dt(std::vector<ka::Factors>{v.factors()}), dm(map);
+    Dev dh(h.raw), dc(h.raw);
+    const Dev dz(ka::scratch_floats(1, kRows, 1) * 4);
+    const ka::Dest d{dt.at<ka::Factors>(), dh.p, kN, kN}, c{dt.at<ka::Factors>(), dc.p, kN, kN};
+    ka::window(dh.p, kNum, kN, kN, &d, 1, kNum, kRows, {dm.at<int32_t>(), kStreams, 0}, {nullptr, 1}, nullptr);
+    ka::chunk(dc.p, kNum, kN, kN, &c, 1, kNum, kRows, {dz.at<float>(), 1}, nullptr);
+    const auto got = dh.get(), chunk = dc.get();
+    bool ok = true, bits = true;
+    Error worst;
+    const size_t row = kN * size_of(kNum);
+    for (int t = 0; t < kRows; ++t) {
+        const size_t at = (size_t) t * kN;
+        if (t / kStreams == 4) { bits &= same(got, t * row, h.raw, t * row, row); continue; }
+        bits &= same(got, t * row, chunk, t * row, row);
+        ok &= row_ok(v, 0, 1.0, kNum, [&](int i) { return h.v[at + i]; }, [&](int j) { return read(got, kNum, at + j); }, [&](int j) { return h.v[at + j]; }, worst);
+    }
+    check(ok && bits, std::string("a direction projected out of a residual stream, ") + name(kNum) + told(worst));
 }
 
 void embedding() {
@@ -439,8 +444,8 @@ void experts(int in, int out, int count, int rank, Num ft) {   // 6
 
 void decode_tiling_parity() {   // 7: decode tiling across row/rank/width boundaries, solo and mixed, matches chunk bit-for-bit
     constexpr int kIn = 1024, kRows = 19, kPlaces = 2;
-    for (const auto& [out, yt, bias] : std::vector<std::tuple<int, Num, bool>>{
-             {512, Num::F32, false}, {8192, Num::F32, true}, {515, Num::BF16, true}}) {
+    constexpr Num yt = Num::F32;
+    for (const auto& [out, bias] : {std::pair{512, false}, {8192, true}, {515, true}}) {
         const Pair r16(kIn, out, 16, Num::F32, bias), r17(kIn, out, 17, Num::F32, bias);
         const Pair r96(kIn, out, 96, Num::F32, bias), c0(kIn, out, 0, Num::F32, true);
         std::vector<ka::Factors> table(4 * kPlaces);
@@ -521,7 +526,7 @@ int main() {
     {
         constexpr int kIn = 512, kOut = 256, kRows = 19, kRank = 33, kPad = 1;
         const Pair p(kIn, kOut, kRank, Num::BF16, true);
-        const Vals x((size_t) kRows * kIn, Num::BF16, 1.0f), base((size_t) kRows * kOut, Num::BF16, 1.0f);
+        const Vals x((size_t) kRows * kIn, Num::BF16, 1.0f), base((size_t) kRows * kOut, Num::F32, 1.0f);
         auto shift = [](const std::vector<uint8_t>& src, size_t esz, uint8_t canary) {
             std::vector<uint8_t> out(src.size() + 2 * esz, canary);
             std::memcpy(out.data() + esz, src.data(), src.size());
@@ -531,7 +536,7 @@ int main() {
         std::memcpy(bias_raw.data(), p.bias.data(), bias_raw.size());
         const auto a_pad = shift(p.a.raw, 2, 0x5a), b_pad = shift(p.b.raw, 2, 0x5a);
         const auto bias_pad = shift(bias_raw, 4, 0x5a), x_pad = shift(x.raw, 2, 0x5a);
-        const auto y_pad = shift(base.raw, 2, 0xa5);
+        const auto y_pad = shift(base.raw, 4, 0xa5);
         const Dev da(a_pad), db(b_pad), dbias(bias_pad), dx(x_pad);
         ka::Factors pf = p.factors();
         pf.a = (const uint16_t*) da.p + kPad;
@@ -540,20 +545,20 @@ int main() {
         const Dev dt(std::vector<ka::Factors>{pf}), dm(std::vector<int32_t>(kRows, 0));
         const Dev dz(ka::scratch_floats(1, kRows, kRank) * 4);
         Dev yw(y_pad), yc(y_pad);
-        const ka::Dest dw{dt.at<ka::Factors>(), (uint16_t*) yw.p + kPad, kOut, kOut};
-        const ka::Dest dc{dt.at<ka::Factors>(), (uint16_t*) yc.p + kPad, kOut, kOut};
-        ka::window((const uint16_t*) dx.p + kPad, Num::BF16, kIn, kIn, &dw, 1, Num::BF16, kRows, {dm.at<int32_t>(), 1, 0}, {dz.at<float>(), kRank}, nullptr);
-        ka::chunk((const uint16_t*) dx.p + kPad, Num::BF16, kIn, kIn, &dc, 1, Num::BF16, kRows, {dz.at<float>(), kRank}, nullptr);
+        const ka::Dest dw{dt.at<ka::Factors>(), (float*) yw.p + kPad, kOut, kOut};
+        const ka::Dest dc{dt.at<ka::Factors>(), (float*) yc.p + kPad, kOut, kOut};
+        ka::window((const uint16_t*) dx.p + kPad, Num::BF16, kIn, kIn, &dw, 1, Num::F32, kRows, {dm.at<int32_t>(), 1, 0}, {dz.at<float>(), kRank}, nullptr);
+        ka::chunk((const uint16_t*) dx.p + kPad, Num::BF16, kIn, kIn, &dc, 1, Num::F32, kRows, {dz.at<float>(), kRank}, nullptr);
         const auto gw_pad = yw.get(), gc_pad = yc.get();
-        bool ok = gw_pad == gc_pad && gw_pad[0] == 0xa5 && gw_pad[1] == 0xa5 &&
-                  gw_pad[gw_pad.size() - 2] == 0xa5 && gw_pad[gw_pad.size() - 1] == 0xa5;
-        std::vector<uint8_t> gw(gw_pad.begin() + 2, gw_pad.end() - 2);
+        const auto canary = [](uint8_t v) { return v == 0xa5; };
+        bool ok = gw_pad == gc_pad && std::all_of(gw_pad.begin(), gw_pad.begin() + 4, canary) && std::all_of(gw_pad.end() - 4, gw_pad.end(), canary);
+        std::vector<uint8_t> gw(gw_pad.begin() + 4, gw_pad.end() - 4);
         Error worst;
         for (int t = 0; t < kRows; ++t)
-            ok &= row_ok(p, 0, p.scale, Num::BF16, [&](int i) { return x.v[(size_t) t * kIn + i]; },
-                         [&](int j) { return read(gw, Num::BF16, (size_t) t * kOut + j); },
+            ok &= row_ok(p, 0, p.scale, Num::F32, [&](int i) { return x.v[(size_t) t * kIn + i]; },
+                         [&](int j) { return read(gw, Num::F32, (size_t) t * kOut + j); },
                          [&](int j) { return base.v[(size_t) t * kOut + j]; }, worst);
-        check(ok, "misaligned +1 base pointers with canaries (BF16, r=33, 19 rows) match chunk bit-for-bit" + told(worst));
+        check(ok, "misaligned +1 base pointers with canaries (BF16>F32, r=33, 19 rows) match chunk bit-for-bit" + told(worst));
     }
     // Multi-dest fused output buffer with non-multiple-of-4 column offsets.
     {
@@ -663,6 +668,14 @@ int main() {
                          [&](int j) { return read(gw, Num::F32, (size_t) t * kOut + j); },
                          [&](int j) { return base.v[(size_t) t * kOut + j]; }, worst);
         check(ok, "wide head 35 rows (full 32-row tile + tail, unaligned out) matches chunk bit-for-bit" + told(worst));
+    }
+    for (const auto& [xt, yt] : {std::pair{Num::F16, Num::F32}, {Num::F32, Num::BF16}}) {
+        float rows[1] = {};
+        int32_t map[1] = {};
+        const ka::Dest d{nullptr, rows, 1, 1};
+        bool refused = false;
+        try { ka::window(map, xt, 1, 1, &d, 1, yt, 1, {map, 1, 0}, {rows, 1}, nullptr); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, std::string("a window of ") + name(xt) + ">" + name(yt) + " rows is refused");
     }
     widened_exact(Num::BF16);
     widened_exact(Num::F16);
