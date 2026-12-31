@@ -52,6 +52,8 @@ allows experts on the peer. Each profile has its own graph key. An already captu
 never changes the dimensions of its work.
 
 After warmup, sample seven replays per eligible profile, reversing the order every round.
+Changing the context bucket, residency or head path discards a partial sweep. Wait eight eligible
+windows before trying again. Apply the margin to each candidate before choosing the fastest one.
 A switch needs at least five wins and a median time improvement over 2% (5% for all local).
 Normally only two profiles are timed. Include the third on the next sweep when the lighter
 cut wins by over 5% or the local plan is already in use. The normal interval is 240 eligible

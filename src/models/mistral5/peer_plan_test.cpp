@@ -81,6 +81,32 @@ int main() {
     test(measured == 14 && stable.winner == 0, "avoid flapping");
     test(stable.middle(0) == 7.f && stable.middle(1) == 5.f, "all seven pairs count during a two-profile sweep");
     test(stable.sample[0][0] == 7.f && stable.sample[1][0] == 5.f, "no unmeasured samples in either median");
+    Balance reject;
+    reject.choices[0] = b.choices[0];
+    reject.add(b.choices[1]);
+    reject.add({});
+    reject.winner = 1;
+    reject.delay = 0;
+    reject.evaluating = 3;
+    for (int i = 0; i < 21; ++i) {
+        const int arm = reject.select();
+        reject.observe(arm, arm == 0 ? 97.f : (arm == 1 ? 100.f : 96.f));
+    }
+    test(reject.winner == 0, "a rejected local plan must not mask a qualifying shared plan");
+    Balance mixed;
+    mixed.choices[0] = b.choices[0];
+    mixed.add(b.choices[1]);
+    mixed.delay = 0;
+    for (int i = 0; i < 13; ++i) {
+        const int arm = mixed.select(123);
+        mixed.observe(arm, arm ? 5.f : 7.f);
+    }
+    test(mixed.select(124) == 0 && !mixed.measuring() && mixed.tick == 0, "discard an incomplete sweep on a new graph shape");
+    for (int i = 0; i < 30; ++i) {
+        const int arm = mixed.select(124);
+        if (mixed.measuring() && mixed.observe(arm, arm ? 7.f : 5.f)) break;
+    }
+    test(mixed.winner == 0 && mixed.middle(0) == 5.f && mixed.middle(1) == 7.f, "only matching graph shapes count");
     b.disabled = true;
     test(b.select() == 0 && !b.measuring(), "capture pressure keeps the base plan");
     for (int arm = 0; arm < 3; ++arm) {

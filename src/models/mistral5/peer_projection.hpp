@@ -257,7 +257,7 @@ public:
     }
 
     void restore(int rows) { plan[rows - 1] = feedback[rows - 1].choices[0]; }
-    int choose(int rows);
+    int choose(int rows, uint64_t key);
     bool replay(core::CapturedGraph& graph, int rows, cudaStream_t stream, std::string& err);
     void disable(int rows) { feedback[rows - 1].disabled = true; }
     bool share_dense(int rows) const { return plan[rows - 1].dense; }

@@ -60,14 +60,16 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     bool ok = true;
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
+        auto* share = !embeds && rows >= 1 && rows <= 4 && !adapted_ && head == rows ? m_.stripe.get() : nullptr;
+        if (!share && m_.stripe && rows >= 1 && rows <= 4) m_.stripe->restore(rows);
         if (embeds) {
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true, -1, vhead);
         } else {
-            auto* share = rows >= 1 && rows <= 4 && !adapted_ && head == rows ? m_.stripe.get() : nullptr;
-            if (!share && m_.stripe && rows >= 1 && rows <= 4) m_.stripe->restore(rows);
-            const int profile = share ? share->choose(rows) : 0;
-            const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead, adapted_, profile);
+            const bool resident = ex->all_on_card();
+            const auto shape = single_window_graph_key(keys, resident, head, rows, vhead, adapted_);
+            const int profile = share ? share->choose(rows, shape) : 0;
+            const uint64_t key = single_window_graph_key(keys, resident, head, rows, vhead, adapted_, profile);
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = share ? share->replay(it->second, rows, stream_, err) : it->second.launch(stream_, err);

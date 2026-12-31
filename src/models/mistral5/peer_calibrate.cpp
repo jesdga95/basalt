@@ -160,7 +160,7 @@ bool Stripe::calibrate(const Mistral5Model& model, const std::vector<const uint8
 }
 
 // Timing events live outside graph capture. No device or stream synchronization in the hot path.
-int Stripe::choose(int rows) {
+int Stripe::choose(int rows, uint64_t key) {
     if (measured >= 0) {
         auto status = cudaEventQuery(finished);
         if (status == cudaSuccess) {
@@ -178,7 +178,7 @@ int Stripe::choose(int rows) {
         }
     }
     auto& b = feedback[rows - 1];
-    const int choice = measured >= 0 ? b.current : b.select();
+    const int choice = measured >= 0 ? (b.disabled ? 0 : b.winner) : b.select(key);
     plan[rows - 1] = b.choices[choice];
     return choice;
 }
