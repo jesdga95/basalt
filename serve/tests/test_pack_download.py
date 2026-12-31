@@ -156,6 +156,10 @@ class FakeHandler(BaseHTTPRequestHandler):
             return self._json([{"type": "file", "path": "NoRange-Model.basalt", "size": 4096}])
         if url.startswith("/api/models/x/NoSize-Basalt/tree/main"):
             return self._json([{"type": "file", "path": "NoSize-Model.basalt"}])
+        if url.startswith("/api/models/x/Empty-Basalt/tree/main"):
+            return self._json([{"type": "file", "path": "Empty-Model.basalt"}])
+        if url.startswith("/api/models/x/Zero-Basalt/tree/main"):
+            return self._json([{"type": "file", "path": "Zero-Model.basalt", "size": 0}])
         if url.startswith("/api/models/x/Redirect-Basalt/tree/main"):
             return self._json([{"type": "file", "path": "Redirect-Model.basalt", "size": 2}])
         if url.startswith("/api/models/q/Quant-Basalt/tree/main"):
@@ -187,6 +191,10 @@ class FakeHandler(BaseHTTPRequestHandler):
             return self._body(b"n" * 4096)
         if url.startswith("/x/NoSize-Basalt/resolve/main/"):
             return self._body(b"z" * 4096)
+        if url.startswith("/x/Empty-Basalt/resolve/main/"):
+            return self._body(b"")
+        if url.startswith("/x/Zero-Basalt/resolve/main/"):
+            return self._body(b"")
         if url.startswith("/z/Parts-Basalt/resolve/main/Parts-Model-01.basalt"):
             return self._body(b"1" * 64)
         if url.startswith("/z/Parts-Basalt/resolve/main/Parts-Model-02.basalt"):
@@ -764,6 +772,26 @@ class FakeOrigin(unittest.TestCase):
             # it asked for the byte past the end and the unchanged origin confirmed the part is the whole pack
             self.assertEqual([header for _, header in FakeHF.ranges], ["bytes=4096-"])
             self.assertEqual([header for _, header in FakeHF.if_ranges], ['"pack-v1"'])
+
+    def test_a_zero_byte_download_without_a_listing_size_is_not_promoted(self):
+        mgr = Manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr.start("Empty-Model", "x/Empty-Basalt", tmp)
+            rec = wait_state(mgr, "Empty-Model", ("done", "failed"))
+            self.assertEqual(rec["state"], "failed", rec)
+            self.assertIn("no bytes", rec["error"] or "")
+            self.assertFalse((Path(tmp) / "Empty-Model.basalt").exists())
+            mgr.start("Empty-Model", "x/Empty-Basalt", tmp)   # the retry is not refused as "already here"
+            self.assertEqual(wait_state(mgr, "Empty-Model", ("done", "failed"))["state"], "failed")
+
+    def test_a_zero_byte_download_for_a_zero_size_listing_is_not_promoted(self):
+        mgr = Manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr.start("Zero-Model", "x/Zero-Basalt", tmp)
+            rec = wait_state(mgr, "Zero-Model", ("done", "failed"))
+            self.assertEqual(rec["state"], "failed", rec)
+            self.assertIn("no bytes", rec["error"] or "")
+            self.assertFalse((Path(tmp) / "Zero-Model.basalt").exists())
 
     def test_an_origin_without_range_restarts_from_zero(self):
         mgr = Manager()

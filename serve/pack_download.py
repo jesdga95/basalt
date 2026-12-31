@@ -578,6 +578,8 @@ class Manager:
             raise DownloadError(f"the download ended at {done} of {part_total} bytes")
         if response_total and done != response_total:
             raise DownloadError(f"the download ended at {done} of {response_total} bytes")
+        if not done:
+            raise DownloadError("the download ended with no bytes")
         return done
 
 
