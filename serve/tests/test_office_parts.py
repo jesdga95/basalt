@@ -67,9 +67,10 @@ class OfficeParts(unittest.TestCase):
                                    (20, "1904-01-01", "00:00"), (46, "PT35124H0M0.000S", "36:00")):
             with self.subTest("from 1904", form=form, moment=moment):
                 self.assertEqual(read(form, moment, 'date1904="1" dateCompatibility="0"'), want)
-        for moment in ("1900-01-01", "1900-02-28", "1900-03-01", "2026-12-31"):     # a usual workbook of a program that writes dates out
-            with self.subTest("usual", moment=moment):
-                self.assertEqual(read(14, moment, "", office), moment)
+        for form, moment, want in ((14, "1900-01-01", "1900-01-01"), (14, "1900-02-28", "1900-02-28"), (14, "1900-03-01", "1900-03-01"),
+                                   (14, "2026-12-31", "2026-12-31"), (20, "1899-12-30T14:30:00", "14:30"), (20, "1899-12-30", "00:00")):
+            with self.subTest("a usual workbook of a program that writes dates out", form=form, moment=moment):
+                self.assertEqual(read(form, moment, "", office), want)
 
     def test_parts_with_other_names(self):
         def other(data: bytes, **renamed) -> dict:

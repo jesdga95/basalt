@@ -825,14 +825,15 @@ def _shows(code: str) -> list[tuple]:
 
 def _days(moment: str, start: datetime, leap_1900: bool) -> float:
     """The number a sheet that counts its days from `start` has for a moment its cell writes out: 2026-12-31T14:30:00, its date or its
-    time alone, or PT36H0M0S for a time past 24 hours. `leap_1900`: the sheet has a 29 February 1900, so the days before count one less."""
+    time alone, or PT36H0M0S for a time past 24 hours. `leap_1900`: the sheet has a 29 February 1900, so the days of that year before
+    it count one less."""
     length = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?", moment)
     if length:
         hours, minutes, seconds = (float(n or 0) for n in length.groups())
         at = datetime(1899, 12, 30) + timedelta(hours=hours, minutes=minutes, seconds=seconds)      # from this day in every sheet
     else:
         at = datetime.fromisoformat(moment if "-" in moment else f"{start.date()}T{moment}").replace(tzinfo=None)
-        if leap_1900 and "-" in moment and at < datetime(1900, 3, 1):
+        if leap_1900 and "-" in moment and datetime(1900, 1, 1) <= at < datetime(1900, 3, 1):
             at -= timedelta(1)
     return (at - start) / timedelta(days=1)
 
