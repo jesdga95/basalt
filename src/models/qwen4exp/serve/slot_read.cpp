@@ -422,6 +422,11 @@ int Session::prefill_running_min_rows() const {
 int64_t Session::prefill_between_min_rows() const {
     std::string why;
     if (beside_ok(why)) return kBesideOnePartRows;
+    return prefill_burst_rows();
+}
+
+// Two chunks or less: between the windows such a read stays one part anyway.
+int64_t Session::prefill_burst_rows() const {
     const int w = prefill_window_rows();
     return 2 * (int64_t) (w > 0 ? w : kBetweenRows);
 }

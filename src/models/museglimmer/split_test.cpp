@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <random>
 #include <vector>
@@ -33,6 +34,8 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 void check_split_pipeline(void (*check)(bool, const char*));
+void check_prompt_chunk(void (*check)(bool, const char*), const Pack& pack, KvType kv, int64_t ctx, uint64_t gran, int rows);
+uint64_t least_room(const std::function<bool(uint64_t)>& fits);
 
 namespace {
 #include "split_quant_sizing.inc"
@@ -109,6 +112,28 @@ int main() {
         through = std::min(through, p + 3);   // rejected tail, then two ordinary rows
         check(!share_head_window(2, p + 3, through, 8) && share_head_window(6, p + 5, through, 6),
               "a rewind and a narrow window leave the warm prefix usable");
+        // PeerHeads::init pack and session guard: NVFP4 trunk + STQ drafter stays eligible; STQ/MXFP8 trunks do not.
+        CardCut pair;
+        pair.first = {0, 30}, pair.devices = {0, 1}, pair.n_layers = 52;
+        Pack pack;
+        check(peer_heads_eligible(pack, pair, 1, false, KvType::I8), "NVFP4 trunk allows split-head global attention");
+        pack.has_stq = true, pack.has_stq_drafter = true, pack.has_stq_trunk = false;
+        check(peer_heads_eligible(pack, pair, 1, false, KvType::I8),
+              "NVFP4 trunk with STQ drafter keeps split-head global attention");
+        pack.has_stq_trunk = true;
+        check(!peer_heads_eligible(pack, pair, 1, false, KvType::I8), "STQ trunk disables split-head global attention");
+        pack.has_stq_drafter = false, pack.has_stq_trunk = false;
+        check(!peer_heads_eligible(pack, pair, 1, false, KvType::I8),
+              "legacy STQ pack disables split-head global attention");
+        pack = Pack{}, pack.mx8 = true;
+        check(!peer_heads_eligible(pack, pair, 1, false, KvType::I8), "MXFP8 trunk disables split-head global attention");
+        pack.mx8 = false;
+        check(!peer_heads_eligible(pack, pair, 2, false, KvType::I8) &&
+                  !peer_heads_eligible(pack, pair, 1, true, KvType::I8) &&
+                  !peer_heads_eligible(pack, pair, 1, false, KvType::F16),
+              "split-head global attention requires a lone VRAM INT8 session");
+        pair.devices = {0, 0};
+        check(!peer_heads_eligible(pack, pair, 1, false, KvType::I8), "split-head global attention requires distinct cards");
     }
 
     split_check(cudaSuccess, "copy");
@@ -462,8 +487,8 @@ int main() {
     cut.devices = {0, 1};
     cut.n_layers = 4;
     check(cut.split() && cut.card_of(2) == 0 && cut.card_of(3) == 1 && cut.end(0) == 3 && cut.end(1) == 4, "card_of and the ranges");
-    check(prompt_grid(0) == 4096 && prompt_grid(8192) == 4096, "full chunks without a mid-chunk checkpoint");
-    check(prompt_grid(2048) == 2048 && prompt_grid(6144) == 2048, "each checkpoint ends a chunk");
+    check(prompt_grid(0, kChunk) == 4096 && prompt_grid(8192, kChunk) == 4096, "full chunks without a mid-chunk checkpoint");
+    check(prompt_grid(2048, kChunk) == 2048 && prompt_grid(6144, kChunk) == 2048, "each checkpoint ends a chunk");
     CardCut one;
     one.n_layers = 4;
     check(!one.split() && one.card_of(3) == 0 && one.end(0) == 4, "one card runs every layer");
@@ -612,6 +637,8 @@ int main() {
         check(fits(s_dev, 0, shared_edge), "many slots share one pool and one attach margin");
         const uint64_t full_edge = shared_edge + (uint64_t) (sessions - 1) * (dev_c + kSessionGraphs);
         check(fits(s_dev, -1, full_edge) && !fits(s_dev, -1, full_edge - 1), "auto spills when --kv-pool full does not fit in VRAM");
+
+        check_prompt_chunk(check, mp, kv, ctx, gran, rows);
 
         // Once it spills, a lone slot keeps the layers that fit past the margin and puts only the rest in host memory.
         const auto lone_kept = [&](uint64_t free_bytes, uint64_t spare) {

@@ -39,6 +39,7 @@ public:
     bool prefill_beside_paced() const override { return false; }
     void beside_service() override { e_.mail_.service(); }
     int64_t prefill_between_min_rows() const override;
+    int64_t prefill_burst_rows() const override;
     int64_t prompt_checkpoint_rows() const override;
     std::optional<int64_t> fixed_prompt_prefix_cut(int64_t from, int64_t before) const override {
         if (!e_.tp.active || !e_.pf_parts.empty() || e_.o.prompt_cache_every != 0) return std::nullopt;
@@ -110,6 +111,7 @@ public:
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& s) override;
     basalt::model::Result running_restored(int64_t pos, const uint8_t* head) override;
     basalt::model::Result running_restore_begin(int64_t pos) override;
+    bool disk_identity_extra(std::string& out) const override;
     size_t cells_bytes(int64_t positions) const override;
     bool reuses_restored_cells() const override { return true; }
     size_t cells_capture_bytes(int64_t positions, const basalt::core::ConversationKvReuse* reuse) const override;

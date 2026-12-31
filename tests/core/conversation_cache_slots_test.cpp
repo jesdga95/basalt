@@ -564,6 +564,19 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         check(cache.best(std::vector<int32_t>{4, 5, 6, 7}, {}, 0).tokens == (hits == 2 ? 0 : 3),
               "hits: B survives until A has two hits");
     }
+    for (uint64_t high_hits : {0xffffffffULL, 1ULL << 32}) {
+        // RAM-only value eviction must keep a 64-bit hit count above a cold entry across the 32-bit boundary.
+        ConversationCache cache(1u << 20, 2, true);
+        auto hot = image({1, 2, 3}), cold = image({4, 5, 6});
+        hot.hits = high_hits;
+        hot.live.state_a.resize(5 * 1024);
+        cold.live.state_a.resize(2 * 1024);
+        check(cache.put(std::move(hot)), "high hits: park hot");
+        check(cache.put(std::move(cold)), "high hits: park cold");
+        check(cache.make_room(0), "high hits: make room");
+        check(cache.best(std::vector<int32_t>{1, 2, 3, 7}, {}, 0).tokens == 3, "high hits: hot survives");
+        check(cache.best(std::vector<int32_t>{4, 5, 6, 7}, {}, 0).tokens == 0, "high hits: cold evicted");
+    }
     {
         // The value policy picks among slot parks too: once max(keep, slots) is reached, the least valuable park
         // leaves instead of the oldest, so a dense conversation parked long ago outlives a sparse one parked since.
