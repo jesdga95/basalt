@@ -111,6 +111,7 @@ public:
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& s) override;
     basalt::model::Result running_restored(int64_t pos, const uint8_t* head) override;
     basalt::model::Result running_restore_begin(int64_t pos) override;
+    bool disk_identity_extra(std::string& out) const override;
     size_t cells_bytes(int64_t positions) const override;
     bool reuses_restored_cells() const override { return true; }
     size_t cells_capture_bytes(int64_t positions, const basalt::core::ConversationKvReuse* reuse) const override;

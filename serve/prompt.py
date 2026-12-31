@@ -137,8 +137,8 @@ class PromptText:
         self.n, self.max_new = n, max_new
         if self.asked_max_new is not None and ctx is not None:
             room = ctx - CTX_SLACK - n
-            if 0 < max_new == room < self.asked_max_new:
-                log_shortening(self.asked_max_new, max_new, n, ctx)
+            if self.clip and max_new > 0 and 0 < room < self.asked_max_new:
+                log_shortening(self.asked_max_new, room, n, ctx)
             self.asked_max_new = None
 
     def settle(self, n: int, max_new: int, ctx: int) -> int:
