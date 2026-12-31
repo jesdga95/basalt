@@ -599,7 +599,7 @@ def _read_office(data: bytes, name: str, kind: str) -> tuple[str, str]:
             state = [0, 0]   # [cumulative unpacked bytes read, XML parts read]
             part = lambda path: _xml(z, path, state)   # noqa: E731
             if kind == "docx":
-                return _docx(part("word/document.xml")), ""
+                return _word(part), ""
             if kind == "pptx":
                 slides = _targets(part, "ppt/presentation.xml", "ppt/_rels/presentation.xml.rels", "ppt/",
                                   f"{_PR}Relationship", "sldIdLst")
@@ -716,10 +716,40 @@ def _pptx(root) -> str:
     return "\n".join(line for line in lines() if line.strip())
 
 
-def _docx(root) -> str:
-    """The body's paragraphs and tables in order, a content control's in its place."""
+def _word(part) -> str:
+    """A Word file's text: what the headers of its pages say, the body with its notes and comments, and what the footers say."""
+    def beside(path: str | None):
+        """A part that the text can do without."""
+        try:
+            return part(path)
+        except Exception:  # noqa: BLE001  missing, damaged or past a limit
+            return ElementTree.Element("x")
+
+    def on(node, switch: str) -> bool:
+        return any(e.get(f"{_W}val") not in ("0", "false", "off") for e in node.iter(f"{_W}{switch}"))
+
+    root, paths = part("word/document.xml"), {}
+    for link in beside("word/_rels/document.xml.rels"):                # a path by its relationship's id, and by its kind
+        kind = link.get("Type", "").rpartition("/")[2]
+        paths[link.get("Id")] = paths[kind] = _resolve_ooxml_target("word/", link.get("Target", ""))
+    notes = {(n.tag, n.get(f"{_W}id")): n for kind in ("footnotes", "endnotes", "comments") for n in beside(paths.get(kind))}
+    # The headers of first and of even pages stay in the file when its pages no longer show them.
+    unseen = {"first": not on(root, "titlePg"), "even": not on(beside(paths.get("settings")), "evenAndOddHeaders")}
+    said = {"header": {}, "footer": {}}                                # each text once: the sections of a file repeat them
+    for ref in (r for section in root.iter(f"{_W}sectPr") for r in section if not unseen.get(r.get(f"{_W}type"))):
+        kind = ref.tag.removeprefix(_W).removesuffix("Reference")
+        text = _docx(beside(paths.get(ref.get(f"{_R}id"))), {}) if kind in said else ""
+        if not re.fullmatch(r"\d{0,3}", re.sub(r"[\W_]+", "", text)):  # more than the number of a page
+            text = "; ".join(line.strip() for line in text.split("\n") if line.strip())
+            said[kind][f"[{kind}: {text}]"] = None
+    return "\n".join([*said["header"], _docx(root.find(f"{_W}body"), notes), *said["footer"]])
+
+
+def _docx(root, notes: dict) -> str:
+    """The paragraphs and tables of `root` in order, a content control's in its place, and each of `notes` where its mark stands."""
     around = (f"{_W}sdt", f"{_W}sdtContent", f"{_W}customXml")          # what may stand around blocks, rows and cells
     unread = (f"{_MC}Fallback", f"{_W}del", f"{_W}moveFrom")            # a text box again for old readers, and what a change took away
+    marks = {f"{_W}{kind}Reference": 0 for kind in ("footnote", "endnote", "comment")}      # and how many came so far
 
     def inside(node, tag: str):
         """The children of `node` named `tag`, those in content controls included."""
@@ -728,6 +758,16 @@ def _docx(root) -> str:
                 yield child
             elif child.tag in around:
                 yield from inside(child, tag)
+
+    def note(mark) -> str:
+        """What a mark in the text leads to, once: a note must not lead back to itself."""
+        kind = mark.tag.removeprefix(_W).removesuffix("Reference")
+        found = notes.pop((f"{_W}{kind}", mark.get(f"{_W}id")), ElementTree.Element("x"))
+        typed = mark.get(f"{_W}customMarkFollows") in ("1", "true", "on")      # a sign, as an asterisk, in place of a number
+        marks[mark.tag] += not typed
+        author, number = found.get(f"{_W}author"), "" if typed or kind == "comment" else f" {marks[mark.tag]}"
+        text = " ".join("\n".join(lines(found)).split())
+        return f" [{kind}{f' by {author}' if author else number}: {text}]" if text else ""
 
     def words(node, out: list[str]) -> None:
         for child in node:
@@ -739,6 +779,8 @@ def _docx(root) -> str:
                 out.append("-")
             elif child.tag in (f"{_W}br", f"{_W}cr"):
                 out.append("\n")
+            elif child.tag in marks:
+                out.append(note(child))
             elif child.tag == f"{_W}p":              # a text box's, anchored in the paragraph: lines of their own
                 if out and not out[-1].endswith("\n"):
                     out.append("\n")
@@ -762,8 +804,7 @@ def _docx(root) -> str:
                 found += lines(child, in_cell)
         return found
 
-    body = root.find(f"{_W}body")
-    return _clean("\n".join(lines(body) if body is not None else []))
+    return _clean("\n".join(lines(root) if root is not None else []))
 
 
 def _column(ref: str | None) -> int:

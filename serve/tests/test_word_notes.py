@@ -1,0 +1,87 @@
+"""Word files whose text is not all in the body: notes, comments, and the headers and footers of the pages."""
+from __future__ import annotations
+
+import unittest
+
+from serve.api import documents
+from serve.tests.test_documents import PR, R, W, anthropic_doc, office
+
+TYPED = 'w:customMarkFollows="1"'
+PARTS = ("footnotes", "endnotes", "comments", "settings", "header1", "header2", "header3", "footer1", "footer2")
+
+
+def para(text: str) -> str:
+    return f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"
+
+
+def mark(kind: str, key: int, more: str = "") -> str:
+    return f'<w:r><w:{kind}Reference {more} w:id="{key}"/></w:r>'
+
+
+def note(kind: str, key: int, *texts: str, more: str = "") -> str:
+    return f'<w:{kind} {more} w:id="{key}">{"".join(map(para, texts))}</w:{kind}>'
+
+
+def read(body: str, **parts: str) -> str:
+    """What the model is given for a Word file with this body and these parts beside it."""
+    links = "".join(f'<Relationship Id="{name}" Type="http://x/relationships/{name.rstrip("123")}" Target="{name}.xml"/>' for name in PARTS)
+    files = {f"word/{name}.xml": text if text.startswith("<broken") else f"<w:{name} {W}>{text}</w:{name}>" for name, text in parts.items()}
+    files["word/_rels/document.xml.rels"] = f"<Relationships {PR}>{links}</Relationships>"
+    files["word/document.xml"] = f"<w:document {W} {R}><w:body>{body}</w:body></w:document>"
+    documents._cache.clear()
+    item, = documents.expand_documents([anthropic_doc(office(files), "a.docx", "")])
+    return item["text"].removeprefix('<document name="a.docx">\n').removesuffix("\n</document>")
+
+
+def section(*refs: tuple[str, str, str], more: str = "") -> str:
+    marks = "".join(f'<w:{kind}Reference w:type="{pages}" r:id="{name}"/>' for kind, pages, name in refs)
+    return f"<w:sectPr>{marks}{more}</w:sectPr>"
+
+
+class BesideTheBody(unittest.TestCase):
+    def test_notes_and_comments_stand_where_their_marks_do(self):
+        text = read(f'<w:p><w:r><w:t>Deposit: two months</w:t></w:r>{mark("footnote", 7)}<w:r><w:t>.</w:t></w:r></w:p>'
+                    f'<w:p><w:r><w:t>Notice: one month</w:t></w:r>{mark("comment", 0)}{mark("endnote", 1)}</w:p>'
+                    f'<w:tbl><w:tr><w:tc>{para("4b")}</w:tc><w:tc><w:p><w:r><w:t>800</w:t></w:r>{mark("footnote", 2)}</w:p></w:tc>'
+                    "</w:tr></w:tbl>",
+                    footnotes=note("footnote", 0, "a line", more='w:type="separator"') + note("footnote", 2, "Without heating.")
+                    + note("footnote", 7, "Three if furnished.", "Paid at once."),
+                    endnotes=note("endnote", 1, "Of 600 asked."), comments=note("comment", 0, "Three!", more='w:author="Kim"'))
+        self.assertEqual(text, "Deposit: two months [footnote 1: Three if furnished. Paid at once.].\n"
+                               "Notice: one month [comment by Kim: Three!] [endnote 1: Of 600 asked.]\n"
+                               "4b | 800 [footnote 2: Without heating.]")
+
+    def test_a_typed_sign_has_no_number_and_a_deleted_mark_no_note(self):
+        text = read(f'<w:p><w:r><w:t>Kim</w:t></w:r>{mark("footnote", 1, TYPED)}'
+                    f'<w:del>{mark("footnote", 2)}</w:del><w:r><w:t>, Oslo</w:t></w:r>{mark("footnote", 3)}</w:p>',
+                    footnotes=note("footnote", 1, "* Bergen") + note("footnote", 2, "gone") + note("footnote", 3, "until May"))
+        self.assertEqual(text, "Kim [footnote: * Bergen], Oslo [footnote 1: until May]")
+
+    def test_headers_and_footers_are_read_once(self):
+        first = section(("header", "default", "header1"), ("footer", "default", "footer1"))
+        text = read(f"<w:p><w:pPr>{first}</w:pPr><w:r><w:t>One</w:t></w:r></w:p>{para('Two')}"
+                    + section(("header", "default", "header2"), ("header", "default", "header3"), ("footer", "default", "footer2")),
+                    header1=para("Harbour Office") + para("Pier 4"), header2=para("Harbour Office") + para("Pier 4"),
+                    header3=para("Annex 2026"), footer1=para("- 1 -"), footer2=para("Page 2 of 3"))
+        self.assertEqual(text, "[header: Harbour Office; Pier 4]\n[header: Annex 2026]\nOne\nTwo\n[footer: Page 2 of 3]")
+
+    def test_a_header_that_no_page_shows_is_left_out(self):
+        refs = section(("header", "first", "header1"), ("header", "even", "header2"), more="{}")
+        parts = {"header1": para("Cover"), "header2": para("Even")}
+        for cover, even, want in (("", "", ""), ('<w:titlePg w:val="0"/>', '<w:evenAndOddHeaders w:val="false"/>', ""),
+                                  ("<w:titlePg/>", "", "[header: Cover]\n"), ("", "<w:evenAndOddHeaders/>", "[header: Even]\n")):
+            with self.subTest(cover=cover, even=even):
+                self.assertEqual(read(para("Text") + refs.format(cover), settings=even, **parts), want + "Text")
+
+    def test_a_missing_or_damaged_part_leaves_the_body(self):
+        body = f'<w:p><w:r><w:t>Text</w:t></w:r>{mark("footnote", 1)}{mark("comment", 1)}</w:p>' + section(("header", "default", "header1"))
+        self.assertEqual(read(body), "Text")
+        self.assertEqual(read(body, footnotes="<broken", comments="<broken", header1="<broken", settings="<broken"), "Text")
+
+    def test_a_note_does_not_lead_back_to_itself(self):
+        loop = f'<w:footnote w:id="1"><w:p><w:r><w:t>see</w:t></w:r>{mark("footnote", 1)}</w:p></w:footnote>'
+        self.assertEqual(read(f'<w:p><w:r><w:t>Text</w:t></w:r>{mark("footnote", 1)}</w:p>', footnotes=loop), "Text [footnote 1: see]")
+
+
+if __name__ == "__main__":
+    unittest.main()
