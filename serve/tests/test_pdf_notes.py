@@ -48,6 +48,10 @@ class InTheText(unittest.TestCase):
         self.assertEqual(pdf.note(212, 691, "4 May", wide=40).body(), "Name: [typed: Marta] __________ Born on: [typed: 3 May] __________\n"
                          "Name: __________ Born on: [typed: 4 May] __________")
 
+    def test_a_font_of_negative_size(self):
+        pdf = Noted("BT /F1 -12 Tf -1 0 0 -1 72 700 Tm (Given name:) Tj -230 0 Td (Surname:) Tj ET")      # turned about twice
+        self.assertEqual(pdf.note(145, 711, "Marta").body(), "Given name: [typed: Marta]\nSurname:")
+
     def test_a_text_on_a_blank_stands_before_its_dots(self):
         # Word prints such a line with one operator; the third blank stays blank
         line = "Name: ____________________ Born on: ____________________ in: ____________________"
@@ -76,7 +80,10 @@ class InTheText(unittest.TestCase):
         self.assertEqual(Noted(choice).note(69, 711, "X", wide=13).body(), "o [typed: X] Yes o No")
 
     def test_a_short_answer_is_no_tick(self):
-        self.assertEqual(Noted(NAMES).note(280, 692, "NY", wide=16).body(), "Given name: Surname:\nStreet: [typed: NY] Town:")
+        for wide in (16, 24, 90):                           # its box can reach over the next words
+            self.assertEqual(Noted(NAMES).note(280, 692, "NY", wide=wide).body(), "Given name: Surname:\nStreet: [typed: NY] Town:")
+        self.assertEqual(Noted("BT /F1 12 Tf 72 700 Td ([ ] adults  [ ] children) Tj ET").note(119, 712, "12", wide=20).body(),
+                         "[ ] adults  [ [typed: 12] ] children")
 
     def test_large_letters_stay_on_their_line(self):
         lines = "BT /F1 12 Tf 72 700 Td (Name:) Tj 0 -18 Td (Signature:) Tj 0 -18 Td (Date:) Tj ET"
@@ -133,9 +140,12 @@ class InTheText(unittest.TestCase):
         # the box of a highlight reaches into the next word, the places it marks do not; they can be in any order
         lines = "BT /F1 12 Tf 72 700 Td (within 30 days of the invoice date) Tj 0 -16 Td (or of delivery) Tj ET"
         days = [108, 711, 148, 711, 108, 697, 148, 697]
+        space, flat = [108, 711, 151, 711, 108, 697, 151, 697], [108, 700, 148, 700, 108, 700, 148, 700]
         both = [72, 695, 96, 695, 72, 681, 96, 681, 171, 711, 256, 711, 171, 697, 256, 697]
         for left, wide, high, marked, body in ((105, 46, 15, days, "within 30 days [comment: 60] of the invoice date\nor of delivery"),
                                                (108, 40, 15, [1, "x"], "within 30 days [comment: 60] of the invoice date\nor of delivery"),
+                                               (108, 43, 15, space, "within 30 days [comment: 60] of the invoice date\nor of delivery"),
+                                               (108, 40, 15, flat, "within 30 days [comment: 60] of the invoice date\nor of delivery"),
                                                (69, 190, 32, both, "within 30 days of the invoice date\nor of [comment: 60] delivery")):
             with self.subTest(marked=marked):
                 pdf = Noted(lines).note(left, 712, "60", kind="/Highlight", wide=wide, high=high, **{"/QuadPoints": marked})

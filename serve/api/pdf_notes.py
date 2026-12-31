@@ -1,6 +1,6 @@
-"""What people add to a PDF page: text typed onto it, and comments. A viewer draws them over the page, so the page's own text
-has none of them. Which blank a text fills in shows only by its place: it goes into the line of the page's text that it stands
-on. One that stands by no words of a page read as its image is named with its box."""
+"""Text typed onto a PDF page in a viewer, and comments. Both are annotations, which the page's own text leaves out. Only its
+place tells which blank a text fills in, so each goes into the page's text there. On a page that is read as its image, one with
+no words near it is listed with its box."""
 from __future__ import annotations
 
 import contextlib
@@ -167,6 +167,7 @@ def _apart(page, content) -> dict[int, float]:
         elif operator in (b"Tj", b"TJ", b"'", b'"') and args and state[b"Tf"]:
             if operator == b'"' and len(args) > 2:
                 state[b"Tw"], state[b"Tc"] = float(args[0]), float(args[1])
+                ops += [([args[0]], b"Tw"), ([args[1]], b"Tc")]
             if operator in (b"'", b'"'):
                 ops.append(([], b"T*"))
             name, size, stretch = state[b"Tf"][0], float(state[b"Tf"][1]), state[b"Tz"] / 100
@@ -241,6 +242,8 @@ def _spots(text: str, pieces: list[tuple]) -> tuple[list[tuple], int]:
     at = [i for i, c in enumerate(text) if c > " " and not c.isspace()]
     out, turns, n = [], Counter(), 0
     for piece, m, size, reach in pieces:
+        if size < 0:                                        # turned about twice, by its size and by its matrix
+            m, size, reach = (*(-v for v in m[:4]), *m[4:]), -size, None if reach is None else -reach
         words = [c for c in piece if c > " " and not c.isspace()]
         if words and "".join(text[i] for i in at[n:n + len(words)]) != "".join(words):
             return [], 0
@@ -250,6 +253,8 @@ def _spots(text: str, pieces: list[tuple]) -> tuple[list[tuple], int]:
             wide = reach if reach is not None else size * sum(1.0 if c >= "\u2e80" else 0.5 for c in piece)     # about so wide
             out.append((turn, at[n], at[n + len(words) - 1] + 1, m, size * math.hypot(m[2], m[3]), wide * math.hypot(m[0], m[1])))
             n += len(words)
+    if n < len(at):
+        return [], 0
     main, spots = turns.most_common(1)[0][0] if turns else 0, []
     for turn, first, last, m, size, wide in out:
         if turn == main:
@@ -275,8 +280,8 @@ def _place(note: Note, turn: int) -> tuple:
     if not note.marked:
         return seen[0]
     last = min(seen, key=lambda box: box[1] + box[3])
-    _, low, right, top = max((box for box in seen if 2 * box[1] < last[1] + last[3]), key=lambda box: box[2])
-    return right - 1, low, right, top
+    _, low, right, top = max((box for box in seen if 2 * box[1] <= last[1] + last[3]), key=lambda box: box[2])
+    return right - 3, low, right, top                       # it can reach to the next word, over the space
 
 
 def read_with(text: str, page, notes: list[Note], pictured: bool = False) -> tuple[str, list[Note]]:
@@ -294,6 +299,8 @@ def read_with(text: str, page, notes: list[Note], pictured: bool = False) -> tup
     blanks, puts, loose, apart = [m.span() for m in re.finditer(f"[{DOTS}]{{3,}}", text)], [], [], []
     for note in notes:
         left, low, right, top = _place(note, turn)
+        if len(note.text) <= 2:                             # at the left of its box, which can be wide
+            right = min(right, left + (0.4 + 0.5 * len(note.text)) * note.line)
         high, tick, mark = min(top - low, note.line), TICK.fullmatch(note.text), " " + note.mark
         middle = top - high / 2
         on_line = [(2 * abs(s[4] - middle), s) for s in spots if abs(s[4] - middle) <= 0.6 * max(high, s[5])]
@@ -307,7 +314,7 @@ def read_with(text: str, page, notes: list[Note], pictured: bool = False) -> tup
             covered = max(((min(right, s[3]) - max(left, s[2]), s) for _, s in on_line if text[s[0]:s[1]].strip(DOTS)), default=None)
         if name:
             puts.append((_column(text, spots, name[1]), mark))
-        elif covered and covered[0] > 0:
+        elif covered and covered[0] > (0 if tick else (right - left) / 8):
             puts.append((REST.match(text, covered[1][1]).end(), mark))
         elif before and (after is None or not tick or before[0] <= after[0]):
             k = bisect_left(blanks, (before[1][1],)) - 1

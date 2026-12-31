@@ -1,9 +1,9 @@
 """Documents in message content: Anthropic `document` blocks, Chat Completions `file` parts and Responses `input_file`
 parts become the text and image items every API's content is made of. A PDF gives its text layer page by page; a page
 with little or no text gives its main embedded image (a scan, a slide's picture) to the vision encoder too, what a form's
-fields are filled in with follows their page, and what was typed onto a page stands in its text. Plain-text documents give their
-text. Reading the same bytes again is a cache hit, so a document resent on every turn of a conversation renders the same prompt and
-costs no second parse."""
+fields are filled in with follows their page, and text typed onto a page is in its text. Plain-text documents give their
+text. Reading the same bytes again is a cache hit, so a document resent on every turn of a conversation renders the same
+prompt and costs no second parse."""
 from __future__ import annotations
 
 import base64
