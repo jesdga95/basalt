@@ -145,6 +145,8 @@ window.BASALT_LOCALES.zh = {
   "ui.loadFailed": "加载失败",
   "ui.unloading": "卸载…",
   "ui.unloadFailed": "卸载失败",
+  "ui.restarting": "正在重启…",
+  "ui.restartFailed": "重启失败",
   "models.requestRunningOrQueued": "有请求正在运行或排队",
   "ui.wakingUp": "唤醒中",
   "ui.server": "服务器",

@@ -145,6 +145,8 @@ window.BASALT_LOCALES.en = {
   "ui.loadFailed": "Load failed",
   "ui.unloading": "Unloading…",
   "ui.unloadFailed": "Unload failed",
+  "ui.restarting": "Restarting…",
+  "ui.restartFailed": "Restart failed",
   "models.requestRunningOrQueued": "A request is running or queued",
   "ui.wakingUp": "Waking up",
   "ui.server": "server",

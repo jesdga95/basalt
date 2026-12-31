@@ -79,6 +79,37 @@ const page = () => ["topbar.js", "lock.js", "console-kit.js", "console-panes.js"
     tag: "en-US", lang: "en", onChange() {}, apply() {},
   };
 }
+// A state frame from the old server still names its loaded model while a restart is in flight.
+{
+  const posts = [];
+  let click;
+  const top = { innerHTML: "", addEventListener(type, fn) { if (type === "click") click = fn; } };
+  const ui = { ...ctx, BTLock: { key: () => "" }, fetch(path, opts) {
+    posts.push([path, opts.method, JSON.parse(opts.body)]);
+    return new Promise(() => {});
+  } };
+  const bar = vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../web/topbar.js"), "utf8") + "\nBTBar", ui);
+  const press = () => click({ target: { closest: () => ({ dataset: { act: "restartsrv" }, getAttribute: () => null }) } });
+  const state = { engine: { model: "a" }, models: [{ id: "a", status: { value: "loaded" } }] };
+  bar.init(top, "console");
+  bar.update(state);
+  assert.doesNotMatch(top.innerHTML, /data-act="restartsrv"/);
+  bar.update({ ...state, config_restart: true });
+  assert.match(top.innerHTML, /data-act="restartsrv"/);
+  press();
+  bar.update({ ...state, config_restart: true });
+  press();
+  assert.deepEqual(posts, [["v1/restart", "POST", { model: "a" }]]);
+  assert.ok(top.innerHTML.includes(ui.BTI18N.t("ui.restarting")));
+  bar.update(null);
+  bar.update({ ...state, config_restart: true });
+  press();
+  assert.equal(posts.length, 1, "a reconnect to the old server does not release the restart button");
+  bar.update(state);
+  assert.equal(bar.state().pending, null);
+  assert.doesNotMatch(top.innerHTML, /data-act="restartsrv"/);
+}
+
 vm.runInNewContext(page() + `
   clearLog("No log lines yet.");
   append([]);

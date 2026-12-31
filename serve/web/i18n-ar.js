@@ -145,6 +145,8 @@ window.BASALT_LOCALES.ar = {
   "ui.loadFailed": "فشل التحميل",
   "ui.unloading": "جارٍ التفريغ…",
   "ui.unloadFailed": "فشل التفريغ",
+  "ui.restarting": "جارٍ إعادة التشغيل…",
+  "ui.restartFailed": "فشلت إعادة التشغيل",
   "models.requestRunningOrQueued": "يوجد طلب قيد التنفيذ أو في الانتظار",
   "ui.wakingUp": "جارٍ الإيقاظ",
   "ui.server": "الخادم",

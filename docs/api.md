@@ -10,7 +10,7 @@ check that both pages still render.
 - The document names the generation routes (`/v1/chat/completions`, `/v1/completions`, `/v1/completions/stream`,
   `/v1/messages` and `/v1/messages/count_tokens`, `/v1/responses`), the model list (`/v1/models`, `/v1/models/{model}`), the
   tokenizer (`/tokenize`, `/detokenize`), the server's own figures (`/health`, `/metrics`, `/props`, `/slots`,
-  `/status`, `/v1/status`) and the controls (`/v1/load`, `/v1/unload`, `/sleep`, `/wake`, `/pause`, `/v1/vram`,
+  `/status`, `/v1/status`) and the controls (`/v1/load`, `/v1/unload`, `/v1/restart`, `/sleep`, `/wake`, `/pause`, `/v1/vram`,
   `/v1/trace`, `/v1/cache/clear`, `/v1/answer_now`), with the llama.cpp and KoboldCpp compatibility routes
   (`/apply-template`, `/api/v1/generate`, `/api/extra/generate/stream`, `/api/extra/tokencount`).
 - When the engine reports timings, `/v1/responses` includes `timings` next to `usage` in a plain reply.

@@ -74,8 +74,10 @@ OWN_PAGE_ROUTES = {
     "/load": "the model can be loaded or unloaded",
     "/v1/load": "the model can be loaded or unloaded",
     "/v1/unload": "the model can be loaded or unloaded",
+    "/v1/restart": "the server can be restarted",
     "/models/load": "the model can be loaded or unloaded",
     "/models/unload": "the model can be loaded or unloaded",
+    "/models/restart": "the server can be restarted",
     "/api/pricing": "pricing can be changed",
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
@@ -111,8 +113,8 @@ WEB_PATHS = frozenset({
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
     "/api/salty/propose", "/api/salty/save", *CONFIG_ROUTES,
-    "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
-    "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
+    "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload", "/models/restart",
+    "/v1/load", "/v1/unload", "/v1/restart", "/v1/vram", "/v1/trace", "/v1/cache/clear",
 })
 WEB_PREFIXES = ("/web/", "/fonts/")
 BOTH_PATHS = frozenset({"/health", "/api/health", "/openapi.json", "/docs", "/redoc"})
@@ -697,6 +699,17 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if path.startswith("/v1/responses/"):        # nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
+                    return
+                if path in ("/v1/restart", "/models/restart"):
+                    # the whole server, not one model: an empty body restarts as-is; a named model is only checked
+                    if req and set(req) != {"model"}:
+                        raise ValueError('send an empty JSON object, or {"model": NAME}')
+                    if req.get("model") is not None:
+                        router.await_model(req["model"])
+                        if router.service_for(req["model"]) is None:
+                            self._json(404, {"error": {"message": "model not found"}})
+                            return
+                    self._json(200, {"status": router.restart_server()})
                     return
                 if path in ("/v1/load", "/v1/unload", "/models/load", "/models/unload"):
                     if req.get("model") is not None:

@@ -146,9 +146,9 @@ class SplitListeners(unittest.TestCase):
 
 @linux_only
 class ServerOnAPassedSocket(unittest.TestCase):
-    def serve_on(self, sock, *args):
+    def serve_on(self, sock, *args, entry=("-m", "serve.server")):
         """Start a mock-engine server on `sock`; returns it and the lines it printed up to its ready line."""
-        proc = subprocess.Popen([sys.executable, "-m", "serve.server", "--mock-engine", *args, "--listen-fd",
+        proc = subprocess.Popen([sys.executable, *entry, "--mock-engine", *args, "--listen-fd",
                                  str(sock.fileno())], cwd=ROOT, pass_fds=(sock.fileno(),),
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.addCleanup(proc.stdout.close)
@@ -164,6 +164,69 @@ class ServerOnAPassedSocket(unittest.TestCase):
         threading.Thread(target=read, daemon=True).start()
         self.assertTrue(ready.wait(60), "".join(lines))
         return proc, lines
+
+    def request_restart(self, sock):
+        conn = http.client.HTTPConnection("127.0.0.1", sock.getsockname()[1], timeout=10)
+        try:
+            conn.request("POST", "/v1/restart", "{}", {"Content-Type": "application/json"})
+            response = conn.getresponse()
+            self.assertEqual((response.status, json.load(response)), (200, {"status": "restarting"}))
+        finally:
+            conn.close()
+
+    def test_restart_waits_for_engine_quit_before_exec(self):
+        # A child of the engine anchor loses its parent thread at exec, even though the server PID survives.
+        stub = """import sys, time
+from pathlib import Path
+if sys.stdin.readline().strip() == 'QUIT':
+    time.sleep(0.2)
+    Path(sys.argv[1]).write_text('saved')
+"""
+        replacement = """import os, socket, sys
+from pathlib import Path
+sock = socket.socket(fileno=int(sys.argv[2]))
+assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+assert Path(sys.argv[1]).read_text() == 'saved'
+assert os.getpid() == int(sys.argv[3])
+"""
+        with tempfile.TemporaryDirectory() as tmp, listener() as sock:
+            marker = str(Path(tmp) / "saved")
+            entry = f"""import os, subprocess, sys
+from serve import server
+from serve.engine import lifeline
+from serve.engine.mock import MockEngine
+child = lifeline.popen([sys.executable, '-c', {stub!r}, {marker!r}], stdin=subprocess.PIPE, text=True)
+MockEngine.close = lambda self: child.communicate('QUIT\\n', timeout=10)
+server.restart_argv = lambda: [sys.executable, '-c', {replacement!r}, {marker!r}, str({sock.fileno()}), str(os.getpid())]
+sys.exit(server.main())
+"""
+            proc, lines = self.serve_on(sock, entry=("-c", entry))
+            self.request_restart(sock)
+            self.assertEqual(proc.wait(30), 0, "".join(lines))
+
+    def test_stop_during_restart_cancels_exec(self):
+        # Deliver each signal inside close(), without racing a timer against server start-up.
+        for signum, saved in (("SIGTERM", True), ("SIGINT", False)):
+            with self.subTest(signal=signum), tempfile.TemporaryDirectory() as tmp, listener() as sock:
+                marker = Path(tmp) / "close"
+                entry = f"""import signal, sys
+from pathlib import Path
+from serve import server
+from serve.engine.mock import MockEngine
+def close(self):
+    marker = Path({str(marker)!r})
+    marker.write_text("started")
+    signal.raise_signal(signal.{signum})
+    marker.write_text("saved")
+MockEngine.close = close
+server.restart_argv = lambda: [sys.executable, "-c", "raise SystemExit(42)"]
+sys.exit(server.main())
+"""
+                proc, lines = self.serve_on(sock, entry=("-c", entry))
+                self.request_restart(sock)
+                result = proc.wait(30)
+                self.assertEqual(marker.read_text(), "saved" if saved else "started")
+                self.assertEqual(result, 0, "".join(lines))
 
     def test_the_server_answers_on_the_socket_and_binds_nothing(self):
         with listener() as s, listener() as busy:

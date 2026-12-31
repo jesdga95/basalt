@@ -492,6 +492,9 @@ def _paths() -> dict:
                                "responses": {"200": {"description": "the status"}, "401": _err()}}},
         "/v1/load": {"post": post("Control", "loadModel", "load a model ahead of a request", "ControlRequest")},
         "/v1/unload": {"post": post("Control", "unloadModel", "unload a model", "ControlRequest")},
+        "/v1/restart": {"post": post("Control", "restartServer", "restart the server in place", "ControlRequest",
+                                     {"requestBody": {"required": False,
+                                                      "content": {"application/json": {"schema": _ref("ControlRequest")}}}})},
         "/sleep": {"post": post("Control", "sleep", "put the server or a model to sleep", "ControlRequest")},
         "/wake": {"post": post("Control", "wake", "wake the server or a model", "ControlRequest")},
         "/pause": {"post": post("Control", "pause", "pause the server: new requests are refused with 503 and "

@@ -145,6 +145,8 @@ window.BASALT_LOCALES.hu = {
   "ui.loadFailed": "Betöltés sikertelen",
   "ui.unloading": "Kiürítés…",
   "ui.unloadFailed": "Kiürítés sikertelen",
+  "ui.restarting": "Újraindítás…",
+  "ui.restartFailed": "Újraindítás sikertelen",
   "models.requestRunningOrQueued": "Egy kérés fut vagy sorban áll",
   "ui.wakingUp": "Ébredés",
   "ui.server": "szerver",

@@ -106,6 +106,7 @@ const BTBar = (function () {
   // or loaded, or no longer loaded); a failed post restores the controls and the bar says so
   let pending = null, failed = null;
   const ACT = () => ({ "v1/load": [t("ui.loadingEllipsis"), t("ui.loadFailed")], "v1/unload": [t("ui.unloading"), t("ui.unloadFailed")],
+                       "v1/restart": [t("ui.restarting"), t("ui.restartFailed")],
                        "sleep": [t("ui.goingToSleep"), t("ui.sleepFailed")], "wake": [t("ui.wakingUp"), t("ui.wakeFailed")] });
 
   function control(path, id) {
@@ -123,6 +124,11 @@ const BTBar = (function () {
   // whether the models list shows the pending action took; a post that answered ok settles at the next reading anyway
   function settle(models) {
     if (!pending) return;
+    // The old server can still report a loaded model after acknowledging the restart.
+    if (pending.path === "v1/restart") {
+      if (!restart) pending = null;
+      return;
+    }
     const m = models.find(x => x.id === pending.id), v = m ? m.status.value : null;
     const took = pending.path === "v1/unload" ? v !== "loaded" : pending.path === "sleep" ? v === "loaded" && !!m.asleep
       : pending.path === "wake" ? v === "loaded" && !m.asleep : v === "loading" || (v === "loaded" && !m.asleep);
@@ -290,7 +296,7 @@ const BTBar = (function () {
       + `<nav class="nav" aria-label="${esc(t("topbar.pages"))}"><a href="./" data-view="console"${cur("console")}>${esc(t("topbar.console"))}</a><a href="api-monitor" data-view="requests"${cur("requests")}>${esc(t("topbar.requests"))}${n}</a></nav>`
       + `<span class="grow"></span><div class="dd model"${open === "model" ? " data-open" : ""}>${modelBtn}${open === "model" ? modelPop(v) : ""}</div><span class="sep"></span>`
       + `<div class="tools">${icon("chat", t("topbar.chat"), ICO.chat, `data-act="chat" aria-expanded="${chatOpen}" aria-controls="chat"`)}${menu("share", t("topbar.share"), ICO.share, sharePop)}`
-      + (restart ? icon("restart", t("topbar.restart"), ICO.restart, 'data-act="config" aria-haspopup="dialog"', Date.now() - restart < 500 ? " rs in" : " rs") : "")
+      + (restart ? icon("restart", pending && pending.path === "v1/restart" ? t("ui.restarting") : t("topbar.restart"), ICO.restart, 'data-act="restartsrv"', Date.now() - restart < 500 ? " rs in" : " rs") : "")
       + `${icon("config", t("cfg.title"), ICO.cog, 'data-act="config" aria-haspopup="dialog"')}${menu("more", t("topbar.menu"), ICO.dots, morePop)}</div>`;
   }
 
@@ -329,6 +335,11 @@ const BTBar = (function () {
       const m = M && (M.models || []).find(x => x.id === id);
       open = null; render();
       if (m) control(a === "unrow" ? "v1/unload" : a === "rload" || m.parked_mib != null ? "v1/load" : a === "rsleep" ? "sleep" : "wake", id);
+    }
+    else if (a === "restartsrv") {
+      // the server-level restart: one button for the whole stack, not per model; names a loaded model only if one is
+      open = null; render();
+      control("v1/restart", (M && (M.models || []).find(x => x.status.value === "loaded") || {}).id);
     }
     else if (a === "copy") {
       copyText(location.host).then(ok => { if (!ok) return; copied = true; render(); clearTimeout(copyTimer); copyTimer = setTimeout(() => { copied = false; render(); }, 1500); });

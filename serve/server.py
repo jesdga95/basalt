@@ -397,6 +397,22 @@ def _use_utf8_streams() -> None:
                 pass
 
 
+def restart_argv() -> list:
+    """The argv POST /v1/restart re-execs, reproducing this launch. A venv interpreter already running (a `basalt
+    serve --python` pick, or the default) is kept; otherwise the project venv is preferred, since under `uv` the
+    running interpreter can be the base python the venv shim spawned, which lacks the venv's packages. A `-m`
+    launch re-runs `-m serve.server`; a script launch re-runs this file, whose sys.path insertion the `-m` form
+    would not have made yet."""
+    if sys.prefix != sys.base_prefix:
+        python = sys.executable
+    else:
+        venv_python = ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        python = str(venv_python) if venv_python.is_file() else sys.executable
+    if __package__:
+        return [python, "-m", "serve.server"] + sys.argv[1:]
+    return [python, str(Path(__file__).resolve())] + sys.argv[1:]
+
+
 def configured_max_context(cli: list[str], file: list[str]) -> int:
     """The configured --max-context: the command line wins, including an explicit 0; 0 when none is given."""
     value = flag_int(cli, "--max-context")
@@ -445,6 +461,7 @@ def main() -> int:
     shared = Shared(logs)
     shared.image_sources = image_sources
     shared.settings_view = settings_view(a.config, sys.argv[1:])
+    shared.restart_argv = restart_argv()   # POST /v1/restart re-execs this
     shared.build = engine_build_of(engine_bin) if engine_bin else None   # the console shows it before any model loads
     used_argv = settings[0][1]
     if any(x == "--api-key" and i + 1 < len(used_argv) and not used_argv[i + 1].strip() or x.strip() == "--api-key="
@@ -494,6 +511,7 @@ def main() -> int:
         fail(f"port {a.port} is in use (--port N)")
     except ValueError as e:
         fail(str(e))
+    shared.listen_socket = listen   # POST /v1/restart carries it across the exec (None without --listen-fd)
     split = a.web_port is not None
     if shared.allowed_hosts:
         print(tagged("warning", "Host check off, any name is accepted (--allowed-host *)") if "*" in shared.allowed_hosts
@@ -699,9 +717,14 @@ def main() -> int:
 
     threading.Thread(target=register_guarded, daemon=True, name="register").start()
     # SIGTERM takes Ctrl+C's path (QUIT to the engine) so a container stop does not orphan it
+    restarting = False
+
     def on_sigterm(signum, frame):
+        nonlocal restarting
         signal.signal(signal.SIGTERM, signal.SIG_IGN)   # one stop: a later TERM must not cut the engine's QUIT short
-        raise KeyboardInterrupt
+        restarting = False                              # a stop during restart cancels the pending exec
+        if not stopped.is_set():                        # let an engine already saving finish its QUIT
+            raise KeyboardInterrupt
     try:
         signal.signal(signal.SIGTERM, on_sigterm)
         # a shell that starts the server in the background leaves SIGINT ignored, and Python then raises no
@@ -713,6 +736,9 @@ def main() -> int:
     try:
         while True:
             time.sleep(1)                               # a timed wait keeps Ctrl+C deliverable
+            if router.restart_requested.is_set():
+                restarting = True
+                raise KeyboardInterrupt
             first = registry.slots[0].svc
             if registry.fatal is not None:              # the checks of the whole start failed
                 rc = 2
@@ -733,6 +759,7 @@ def main() -> int:
             try:
                 close()
             except KeyboardInterrupt:                   # second Ctrl+C: do not wait for the engine
+                restarting = False
                 for s in router.engines:
                     if getattr(s.engine, "proc", None):
                         s.engine.proc.kill()
@@ -742,6 +769,8 @@ def main() -> int:
         if lifeline.reap():
             print("[server] an engine was still running and was ended", file=sys.stderr, flush=True)
         print("[server] stopped", flush=True)
+    if restarting:
+        router.exec_restart()   # exec ends the lifeline's anchor thread, so QUIT and reap must finish first
     return rc
 
 
