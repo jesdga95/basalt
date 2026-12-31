@@ -4,6 +4,7 @@
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/mxfp8_scale.cuh"
 #include "basalt/throw.hpp"
@@ -136,6 +137,52 @@ __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* _
         const int i = threadIdx.x + c * kThreads;
         o[i] = (Full ? saved[c] : o[i]) * inv * norm[i];
     }
+}
+
+// Mapped peers and the CPU finish under one ticket. A row with only local experts can proceed immediately.
+// Keep the slot order and reduction tree of latent_combine_kernel<true>, including the order of the three columns.
+__device__ __forceinline__ void combine_mapped(int r, int t, const float* local, const float* mapped,
+                                               const int32_t* ids, const unsigned long long* tab, MoeBell* bell,
+                                               const uint32_t* seq, const float* weights, const float* norm,
+                                               float eps, float* out) {
+    constexpr int k = 10, width = 3 * kThreads;
+    unsigned remote = 0;
+    if (t < 32) {
+        const int e = t < k ? ids[r * k + t] : -1;
+        remote = __ballot_sync(0xffffffffu, e >= 0 && !tab[e]);
+    }
+    __shared__ unsigned mask;
+    if (!t) {
+        const bool ready = !remote || bk::doorbell_spin(&bell->done, *seq, &bell->abort, 8);
+        mask = ready ? remote : 0;
+    }
+    __syncthreads();
+    float v[3] = {};
+#pragma unroll
+    for (int j = 0; j < k; ++j) {
+        const int p = r * k + j;
+        const float w = weights[p];
+#pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            const int i = p * width + t + c * kThreads;
+            v[c] += w * ((mask & (1u << j)) ? __ldcv(mapped + i) : local[i]);
+        }
+    }
+    float ss = 0.f;
+#pragma unroll
+    for (int c = 0; c < 3; ++c) ss += v[c] * v[c];
+    const float inv = 1.f / sqrtf(block_sum(ss) / width + eps);
+#pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        const int i = t + c * kThreads;
+        out[r * width + i] = v[c] * inv * norm[i];
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) latent_merge_mapped_kernel(
+    const float* local, const float* mapped, const int32_t* ids, const unsigned long long* tab,
+    MoeBell* bell, const uint32_t* seq, const float* weights, const float* norm, float eps, float* out) {
+    combine_mapped(blockIdx.x, threadIdx.x, local, mapped, ids, tab, bell, seq, weights, norm, eps, out);
 }
 
 __global__ void __launch_bounds__(kThreads) mtp_concat_kernel(const float* __restrict__ e, const float* __restrict__ h,
@@ -496,6 +543,15 @@ void relu2(const float* x, float* y, int64_t n, float cap, void* stream) {
     if (n <= 0) return;
     bk::launch_pdl(relu2_kernel, dim3(elems_grid(n)), dim3(256), 0, (cudaStream_t) stream, x, y, n, cap);
     check("relu2");
+}
+
+void latent_merge_mapped(const float* local, const float* mapped, const int32_t* ids, const unsigned long long* tab,
+                         MoeBell* bell, const uint32_t* seq, const float* weights, int rows, const float* norm,
+                         float eps, float* out, void* stream) {
+    if (rows <= 0) return;
+    latent_merge_mapped_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(
+        local, mapped, ids, tab, bell, seq, weights, norm, eps, out);
+    check("latent_merge_mapped");
 }
 
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
