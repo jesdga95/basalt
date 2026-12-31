@@ -26,6 +26,7 @@ add_library(model_xing41 STATIC
     src/models/xing41/forward_mtp.cpp
     src/models/xing41/session.cpp
     src/models/xing41/session_batch.cpp
+    src/models/xing41/session_state.cpp
 )
 target_include_directories(model_xing41
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src

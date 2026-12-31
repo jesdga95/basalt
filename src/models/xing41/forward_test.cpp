@@ -1,4 +1,6 @@
 // src/models/xing41/forward_test.cpp - CacheLayout sizing check + end-to-end GPU forward & parity harness.
+#include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/model_format.hpp"
@@ -753,6 +755,18 @@ bool test_host_vmm_and_multislot_batch() {
 
         // Solo reference on Slot 0 (prompt A, 2-row window) and Slot 1 (prompt B, 3-row window)
         if (!prefill_slot(*sessions[0], pA)) return fail("solo prefill A failed");
+        auto& slot = *sessions[0];
+        basalt::core::RunningState saved;
+        std::vector<basalt::core::ConversationKv> cells;
+        const auto pos = (int64_t) pA.size();
+        if (!slot.running_state(pos, true, saved).ok() || !slot.save_cells(cells, pos).ok())
+            return fail("cannot park slot A");
+        std::vector<uint8_t> hidden(saved.bytes());
+        if (hidden.empty() || !basalt::core::running_copy_out(saved, hidden.data(), err))
+            return fail("cannot save MTP bridge");
+        size_t payload = 0;
+        for (const auto& cell : cells) payload += cell.k.size() + cell.v.size();
+        if (payload != slot.cells_bytes(pos)) return fail("wrong park size");
         int32_t solo_tokA[2] = {};
         std::vector<float> solo_logA0((size_t) V), solo_logA1((size_t) V);
         {
@@ -807,7 +821,16 @@ bool test_host_vmm_and_multislot_batch() {
             }
         }
 
-        if (!prefill_slot(*sessions[0], pA)) return fail("batch prefill A failed");
+        // Replace the slot's previous contents before resuming. The solo run above is the fresh-read reference.
+        if (!prefill_slot(slot, pB)) return fail("overwrite slot failed");
+        slot.kv_trim(0);
+        cells.back().k.pop_back();
+        if (slot.restore_cells(cells, pos).ok()) return fail("accepted truncated cache");
+        cells.back().k.resize(cells.back().k.size() + 1);
+        basalt::core::RunningState target;
+        if (!slot.restore_cells(cells, pos).ok() || !slot.running_state(pos, false, target).ok() ||
+            target.bytes() != hidden.size() || !basalt::core::running_copy_in(target, hidden.data(), err) ||
+            !slot.running_restored(pos, nullptr).ok()) return fail("cannot resume parked slot A");
         if (!prefill_slot(*sessions[1], pB)) return fail("batch prefill B failed");
 
         int32_t bat_tokA[2] = {};

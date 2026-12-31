@@ -57,6 +57,12 @@ public:
     double window_capture_ms() const override;
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
+    size_t running_bytes() const override;
+    model::Result running_state(int64_t pos, bool save, core::RunningState& state) override;
+    model::Result running_restored(int64_t pos, const uint8_t* head) override;
+    size_t cells_bytes(int64_t positions) const override;
+    model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     void end_prompt() override;
     void between_requests() override;
     void end_serving() override;
