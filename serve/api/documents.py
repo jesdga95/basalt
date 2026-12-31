@@ -660,6 +660,8 @@ def _docx(root) -> str:
                 out.append(child.text or "")
             elif child.tag == f"{_W}tab":
                 out.append("\t")
+            elif child.tag == f"{_W}noBreakHyphen":
+                out.append("-")
             elif child.tag in (f"{_W}br", f"{_W}cr"):
                 out.append("\n")
             elif child.tag == f"{_W}p":              # a text box's, anchored in the paragraph: lines of their own
