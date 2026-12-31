@@ -138,12 +138,18 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         }
         dact_ = d.take<uint16_t>(C * E);
         dacc_ = c.take<float>(C * E), cpos_ = c.take<int32_t>(C * 3);
-        size_t partial = 0, tickets = 0;
-        window_workspace(g, partial, tickets, mx8);
-        d_ws_.partial_floats = partial;
-        d_ws_.tickets_n = tickets;
-        d_ws_.partial = c.take<float>(partial);
-        d_ws_.tickets = c.take<int32_t>(tickets);
+        // Sizing only: a CPU process without a CUDA device (or dry-run tests) keeps the workspace count at zero.
+        int devices = 0;
+        const bool have_cuda = cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0;
+        if (!have_cuda) (void) cudaGetLastError();
+        if (have_cuda) {
+            size_t partial = 0, tickets = 0;
+            window_workspace(g, partial, tickets, mx8);
+            d_ws_.partial_floats = partial;
+            d_ws_.tickets_n = tickets;
+            d_ws_.partial = c.take<float>(partial);
+            d_ws_.tickets = c.take<int32_t>(tickets);
+        }
     }
 }
 
