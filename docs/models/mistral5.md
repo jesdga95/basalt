@@ -217,8 +217,8 @@ apart. A user turn of text and then one picture is rendered with the picture fir
   thinking or answer as text. By default, in a stream, each call is sent when the next call
   starts or the reply ends. A streaming request with `stream_tool_args: true` instead sends `tool_start` and argument
   deltas as the model writes them. The final call is still validated; a malformed or cut call can therefore have
-  speculative deltas without becoming a completed tool call. Non-streaming requests always send the validated call whole.
-  At a normal stop, missing or malformed arguments, including non-finite numbers and a key
+  speculative deltas without becoming a completed tool call. Only JSON `true` enables this; other values leave buffering in place.
+  Non-streaming requests always send the validated call whole. At a normal stop, missing or malformed arguments, including non-finite numbers and a key
   repeated in one object, fall back to answer text, as does a call naming no tool of the request. If all calls were
   rejected and one swallowed a second `[TOOL_CALLS]` and `[ARGS]` control-token
   header, the server leaves the rejected calls out of the retry prompt, keeps the preceding reasoning and prose,
