@@ -473,9 +473,7 @@ bool ConversationCache::evict_oldest(bool from_slot, ConversationDrop cause, siz
 
 double ConversationCache::eviction_score(const SavedConversation& e) {
     const double hours = (double) (conversation_monotonic_ns() - e.last_hit) / 3600e9;
-    const double weight = (double) (1 + e.hits) / (1.0 + hours);
-    const double mib = (double) e.bytes() / (1024.0 * 1024.0);
-    return mib > 0 ? weight * (double) e.live.ids.size() / mib : 0;
+    return conversation_eviction_score(e.live.ids.size(), e.bytes(), e.hits, hours);
 }
 
 }  // namespace basalt::core

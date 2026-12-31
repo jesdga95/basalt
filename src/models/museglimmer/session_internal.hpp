@@ -138,7 +138,7 @@ public:
     /// fp32 rows of n_embd at `x`, projected into the scratch's tap sum (drafter.cpp). A no-op without a drafter.
     void drafter_tap(int j, const float* x, int rows);
     void drafter_tap_into(int j, const float* x, int rows, void* act, float* dacc, float* tmp, const wg::Workspace& ws,
-                          cudaStream_t st);
+                          cudaStream_t st, const StqDecodeScratch* stq = nullptr);
 
     int batch_rows() const override { return sh_->R; }
     static constexpr int kOneRowSlots = 16;
@@ -284,7 +284,7 @@ public:
     int prefill_beside_rows() const override { return 1; }
     bool prefill_pictures_as_text() const override { return !m_.cut().split(); }   // a split reads a picture as one block
     // an STQ chunk's layers compute long for their tokens while the windows wait on memory: small steps overlap the two
-    int64_t beside_step_tokens() const override { return m_.pack().has_stq ? 256 : model::kStepTokens; }
+    int64_t beside_step_tokens() const override { return m_.pack().stq_trunk() ? 256 : model::kStepTokens; }
     uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
     bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
     void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
@@ -376,7 +376,7 @@ private:
     // batch_draft.cpp: a batch window's rows (their tap sums in the main scratch) into each segment's session's rings
     void batch_commit(const model::BatchView& v, float* dacc = nullptr, void* dact = nullptr, float* dk = nullptr,
                       float* dv = nullptr, int32_t* cpos = nullptr, const int32_t* io = nullptr,
-                      const wg::Workspace* ws = nullptr);
+                      const wg::Workspace* ws = nullptr, const StqDecodeScratch* stq = nullptr);
 
     MuseGlimmerModel& m_;
     const Geometry& g_;

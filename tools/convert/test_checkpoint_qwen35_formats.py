@@ -13,6 +13,7 @@ import unittest
 
 import checkpoint as C
 import checkpoint_qwen35 as Q
+import checkpoint_qwen35moe as M
 import model_sections as S
 import numpy as np
 from model_file import ModelFile
@@ -171,6 +172,48 @@ class Qwen35Fp8HeadTest(unittest.TestCase):
     def test_e4m3_rounding(self):
         x = np.array([0.0, -0.0, 1.0625, 1.1875, -1.0625, 448.0, 500.0, -1000.0, 2.0 ** -10, 3 * 2.0 ** -10])
         np.testing.assert_array_equal(E4M3[Q.e4m3_round(x)], [0, 0, 1.0, 1.25, -1.0, 448, 448, -448, 0, 2.0 ** -8])
+
+
+class Qwen35MoeTest(unittest.TestCase):
+    def test_checkpoint_without_a_next_token_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            fx = Fixture(d)
+            # Keep the fixture's full-attention layer, replacing its dense FFN with routed experts and a shared expert.
+            layer = "model.language_model.layers."
+            fx.tens = {k.replace(layer + "1.", layer + "0."): v for k, v in fx.tens.items()
+                       if not k.startswith((layer + "0.", "mtp.")) and not (k.startswith(layer) and ".mlp." in k)}
+            mlp = layer + "0.mlp."
+            fx.bf(mlp + "gate.weight", (2, H))
+            fx.bf(mlp + "shared_expert_gate.weight", (1, H))
+            for name in ("gate", "up", "down"):
+                fx.bf(mlp + f"shared_expert.{name}_proj.weight", (H, FF) if name == "down" else (FF, H))
+            fx.bf(mlp + "experts.gate_up_proj", (2, 2 * FF, H))
+            fx.bf(mlp + "experts.down_proj", (2, H, FF))
+            path = d / "model-00001-of-00001.safetensors"
+            write_safetensors(path, fx.tens)
+            ck = C.Checkpoint(d)
+            ck.text.update(model_type=M.MoePlan.TEXT_TYPE, num_hidden_layers=1, layer_types=["full_attention"],
+                           linear_num_value_heads=32, num_experts=2, num_experts_per_tok=1, moe_intermediate_size=FF,
+                           shared_expert_intermediate_size=FF, mtp_num_hidden_layers=0)
+            plan = M.MoePlan(ck)
+            self.assertEqual(list(plan.experts), [0])
+            self.assertIn("blk.0.ffn_gate_inp.weight", plan.tensors)
+            self.assertFalse(any(k.startswith("mtp.") for k in plan.tensors))
+
+            del ck.text["mtp_num_hidden_layers"]
+            self.assertEqual(list(M.MoePlan(ck).experts), [0])
+
+            # A partial or declared head is still required to be complete.
+            fx.bf("mtp.norm.weight", (H,))
+            write_safetensors(path, fx.tens)
+            partial = C.Checkpoint(d)
+            partial.text.update(ck.text, mtp_num_hidden_layers=0)
+            with self.assertRaisesRegex(S.ConvertError, "mtp.fc.weight"):
+                M.MoePlan(partial)
+            ck.text["mtp_num_hidden_layers"] = 1
+            with self.assertRaisesRegex(S.ConvertError, "mtp.layers.0.mlp.experts"):
+                M.MoePlan(ck)
 
 
 class Qwen35RefusalTest(unittest.TestCase):
