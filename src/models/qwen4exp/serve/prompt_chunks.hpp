@@ -9,6 +9,13 @@ inline constexpr int64_t kHeadChunk = 16384;
 
 enum class PromptHead { None, LongOnly, OverlapPle };
 
+/// A fully resident text prompt from position zero can give way at its normal chunk boundary.
+/// A restored prefix or a media block can put that cut inside an attention tile and change its bits.
+inline int alone_part_rows(int64_t cap, bool integrated, int64_t from, bool pictures) {
+    if (integrated && from == 0 && !pictures && (cap == 4096 || cap == 8192 || cap == 16384)) return (int) cap;
+    return 65536;
+}
+
 inline bool can_overlap_ple(program::GpuMode mode, uint64_t resident_bytes, uint64_t pinned_bytes,
                             int64_t backed_slots, int64_t loan_and_kv_slots) {
     return mode == program::GpuMode::One && resident_bytes > 0 && pinned_bytes == resident_bytes &&

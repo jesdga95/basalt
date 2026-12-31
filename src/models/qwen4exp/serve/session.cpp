@@ -1,13 +1,16 @@
 // src/models/qwen4exp/serve/session.cpp - a slot as a session of the shared engine: its windows on the verifier, its kept
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
 #include "basalt/core/diag.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/series.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "prompt_chunks.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
 #include "../load/window_rows.hpp"
+#include <algorithm>
 #include <utility>
 #include <vector>
 
@@ -41,7 +44,7 @@ bool Session::experts_all_resident() const {
            (int64_t) e_.host_res.size() == experts && experts_home(e_.host_res, 0, experts);
 }
 
-Session::Session(Engine& e, int b) : e_(e), b_(b) {
+Session::Session(Engine& e, int b) : e_(e), b_(b), integrated_(basalt::core::current_device_integrated()) {
     draws_.init((int) e_.n_vocab, [this](size_t bytes) -> void* {
         return cudaMalloc(&bias_buffer_, bytes) == cudaSuccess ? bias_buffer_ : nullptr;
     });
@@ -731,16 +734,17 @@ int Session::prefill_window_rows() const {
 }
 
 int Session::prefill_alone_rows() const {
-    if (prefill_window_rows() <= 0 || !e_.stages.empty() || e_.turns || e_.peer.valid() || !e_.xpeers.empty() ||
-        !e_.ver.zero_doorbell())
-        return 0;
-    const int64_t experts = e_.g.n_layers * e_.g.n_expert;
-    // A forced zero-doorbell verifier or a transient loan is not a guarantee that every expert is resident.
-    if (experts <= 0 || (int64_t) e_.host_res.size() != experts || !experts_home(e_.host_res, 0, experts)) return 0;
+    // A zero-doorbell verifier alone does not guarantee that the full set of experts is resident.
+    if (prefill_window_rows() <= 0 || e_.turns || !experts_all_resident()) return 0;
     // Yield only while the single-card prompt can keep its full-sized inner chunk in memory of its own.
     const int64_t chunk = e_.read_cap();
     if (chunk <= 0 || e_.own_chunk_shortfall(chunk, chunk) != std::optional<uint64_t>(0)) return 0;
-    return kAloneRows;
+    return alone_part_rows(chunk, integrated_, read_from_, read_pictures_);
+}
+
+int Session::prefill_alone_min_rows() const {
+    // Leave at least a whole chunk for the tail on the narrower grid.
+    return std::min(kAloneMinRows, alone_part_rows(e_.read_cap(), integrated_, read_from_, read_pictures_));
 }
 
 // --prompt-cache-every, where the cache holds every expert: a shorter part costs little there. Else each chunk streams the experts

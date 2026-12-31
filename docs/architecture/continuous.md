@@ -206,6 +206,11 @@ change the read's bits. They only advertise the alone grid on one card when the 
 hold every expert, and the prompt can keep its buffers in its own memory. A partial-residency or loaned read retains its
 one-part behavior.
 
+On an integrated GPU, a fully resident cold text request starting at position zero can give way after a
+full 4,096, 8,192 or 16,384-token chunk. A shorter tail stays with its neighbor. Other chunk widths, restored
+prefixes and media requests keep the 65,536-token grid with its 16,384-token minimum. In particular, a
+restored prefix can shift a cut into an attention tile and change the next token.
+
 A model whose cost a row is not smooth in a window's rows has its rounds shaped by what they measured (`measured_rounds`,
 `batch_plan.hpp`); every other model keeps one group up to its row limit and drafts every round. When the model also reports
 its routed experts (`routed_experts`), `DraftCost` fits `t(R) = a + b R + c U(R)` (where `U(R)` is expected unique experts
