@@ -585,6 +585,9 @@ tokenizer.doc = {type = "directory", default = "`pack/full/tokenizer`", text = "
 open.flag = {action = "switch"}
 open.help = "open the local page in the browser once the model is ready"
 open.doc = {type = "switch", default = "off", text = "Open the web page when ready."}
+no-ui.flag = {action = "switch", by_hand = true}
+no-ui.help = "disable the web UI and serve only the API"
+no-ui.doc = {type = "switch", default = "off", text = "Disable the web console and its `/api/*` and `/status` routes; serve only the client APIs (`/v1/*`, Anthropic, Kobold, `/metrics`, `/health`). Cannot be combined with `web-port`, `web-host`, or `open`."}
 fit-max-tokens.flag = {action = "switch", scope = "entry"}
 fit-max-tokens.help = "clamp max_tokens to the remaining context instead of rejecting the request with 400"
 fit-max-tokens.doc = {type = "switch", default = "off", text = "Clamp `max_tokens` to the remaining context instead of a 400."}

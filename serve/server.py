@@ -129,6 +129,14 @@ def check_listener(host: str, port: int, flag: str) -> None:
 
 def check_web_listener(a) -> str:
     """Check the page's own listener when configured and return its bind address, for both serve and doctor."""
+    if getattr(a, "no_ui", False):
+        if a.web_port is not None:
+            raise ValueError("--no-ui cannot be combined with --web-port")
+        if a.web_host is not None:
+            raise ValueError("--no-ui cannot be combined with --web-host")
+        if getattr(a, "open", False):
+            raise ValueError("--no-ui cannot be combined with --open")
+        return "127.0.0.1"
     if a.web_host is not None and a.web_port is None:
         raise ValueError("--web-host needs --web-port N")
     if a.web_port == a.port:
@@ -742,11 +750,13 @@ def main() -> int:
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
                     queue_timeout=a.queue_timeout, pool_spread=a.pool_spread,
                     session_dates_path=modelfile.cache_root() / "session-dates.json")
-    httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port, sock=listen)
+    httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port, sock=listen,
+                  no_ui=bool(getattr(a, "no_ui", False)))
     page_host, page_port = (web_host, a.web_port) if split else (a.host, a.port)
     here, page = url_host(a.host), f"http://{url_host(page_host)}:{page_port}/"
+    stats_part = "" if getattr(a, "no_ui", False) else f"  stats {page}"
     # the one place the addresses and the APIs are printed: the server listens before the models are checked
-    print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats {page}"
+    print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic{stats_part}"
                  + (" api-key=on" if shared.api_key else "") + (f" listen-fd={a.listen_fd}" if listen else "")), flush=True)
     # reachable from other devices: print the addresses
     listeners = [(a.host, a.port, "/v1")] + ([(web_host, a.web_port, "/")] if split else [])
@@ -888,7 +898,7 @@ def main() -> int:
             for s in services:
                 s.on_loaded()
         # A fast engine can finish while the registration thread prepares the tokenizer.
-        if a.open:
+        if a.open and not getattr(a, "no_ui", False):
             open_when_ready(router.front, page, now=bool(a.mock_engine or a.lazy))
         if not a.mock_engine and not a.lazy and first is not None:
             if multi or first in router.pools:

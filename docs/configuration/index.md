@@ -89,6 +89,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `cors-origin` | server | string, repeatable | none | Let web pages from this origin call `/v1/*`. |
 | `fit-max-tokens` | entry or engine | switch | off | Clamp `max_tokens` to the remaining context instead of a 400. |
 | `open` | server | switch | off | Open the web page when ready. |
+| `no-ui` | server | switch | off | Disable the web console and its `/api/*` and `/status` routes; serve only the client APIs (`/v1/*`, Anthropic, Kobold, `/metrics`, `/health`). Cannot be combined with `web-port`, `web-host`, or `open`. |
 | `lazy` | server | switch | off | Start unloaded; load on the first request. Drops a sidecar encoder. |
 | `idle-unload` | entry or engine | seconds | off | Unload after this long idle. Frees VRAM for other programs. |
 | `idle-sleep` | entry or engine | seconds | off | Sleep after this long idle: VRAM freed, RAM kept, wake in seconds. Linux only. [running](../running.md#sleep---idle-sleep) |

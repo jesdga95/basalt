@@ -91,21 +91,24 @@ def _server(address, handler, sock: socket.socket | None) -> Server:
 
 def serve_http(target: Service | Router, *, make_handler, api_origin_script,
                host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None,
-               sock: socket.socket | None = None) -> ThreadingHTTPServer:
+               sock: socket.socket | None = None, no_ui: bool = False) -> ThreadingHTTPServer:
     """The listening server. With `web_port` apart from `port`, two listeners: the page and its data on
     `web_host`/`web_port`, the client APIs on `host`/`port`; the API-side server is returned, its `.web` holding the
-    page-side one, and both end with it. Without `web_port`: one socket. `sock` (--listen-fd), when given, is the
-    API-side socket in place of binding `host`:`port`."""
+    page-side one, and both end with it. Without `web_port`: one socket. With `no_ui`, one API-only socket with
+    no web console or UI state. `sock` (--listen-fd), when given, is the API-side socket in place of binding
+    `host`:`port`."""
     router = target if isinstance(target, Router) else Router([target])
     shared = router.shared
-    split = web_port is not None
+    split = web_port is not None and not no_ui
     names = host_names_for(host, shared.allowed_hosts, shared.trusted_origins)
     if split:
         names |= host_names_for(web_host, shared.allowed_hosts, shared.trusted_origins)
     shared.host_names = names
     if router.services:                                 # with models still to register, they start it
         router.start_telemetry()
-    if not split:
+    if no_ui:
+        httpd = _server((host, port), make_handler(router, surface="api"), sock)
+    elif not split:
         httpd = _server((host, port), make_handler(router), sock)
         httpd.ui_state = UIState(router)
     else:

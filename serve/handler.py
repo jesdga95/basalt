@@ -341,7 +341,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
 
         def _split_page(self, origin) -> bool:
             """On the API listener of split ports: `origin` is this server's own page, on the web port."""
-            return surface == "api" and page_origin(origin, self.headers.get("Host"), shared.host_names, web_port)
+            return surface == "api" and web_port is not None and page_origin(origin, self.headers.get("Host"), shared.host_names, web_port)
 
         def _cors(self):
             """CORS headers, only for /v1/* and a listed origin or, with split ports, the server's own page."""
@@ -913,6 +913,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
     return Handler
 
 
-def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None, sock=None):
+def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None, sock=None,
+          no_ui=False):
     return serve_http(target, make_handler=make_handler, api_origin_script=api_origin_script,
-                      host=host, port=port, web_host=web_host, web_port=web_port, sock=sock)
+                      host=host, port=port, web_host=web_host, web_port=web_port, sock=sock, no_ui=no_ui)
