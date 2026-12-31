@@ -341,6 +341,12 @@ same-origin/trusted-origin checks as `/load`. `/sleep` checkpoints the current m
 suspend path as idle sleep and stops its vision sidecar. `200 {"status": "asleep"}` confirms that both have released
 their VRAM. Its process, RAM and conversations remain. Repeated sleep/wake calls are idempotent.
 
+By default `/sleep` returns `409 busy` as soon as it finds work in progress. To let running and queued requests
+finish first, send `{"wait_s": 30}`. The server refuses new inference and load requests with `503` while it waits.
+If the wait expires, `/sleep` returns `409 busy` and drops that hold without a `/wake`. The limit (0 to 3600 seconds,
+fractions allowed) covers the wait for work to finish, excluding the checkpoint itself. Only `/sleep` of all models
+takes `wait_s`.
+
 A refused control keeps its status and code (`409 busy`, `501 unsupported`, `503 no ram` or `503 not loaded`) and adds a `reason`. `no ram` also returns `ram_free_mib` (free host RAM), `state_mib` (the GPU state to hold) and `keep_mib` (the RAM to keep free). `/wake` gives a reason only when the router is busy; `not loaded` has none.
 
 After explicit sleep, inference, automatic model swaps and `/load` return `503` until `/wake` succeeds. Idle sleep alone

@@ -666,17 +666,23 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if path in CONFIG_ROUTES:
                     return self._config_text(path.rpartition("/")[2], req)
                 if path in ("/sleep", "/wake"):
-                    if req and set(req) != {"model"}:
-                        raise ValueError('send an empty JSON object, or {"model": NAME}')
-                    if req:                                     # one model, as idle-sleep: its next request wakes it
+                    if set(req) == {"model"}:                   # one model, as idle-sleep: its next request wakes it
                         router.await_model(req["model"])
                         target = router.service_for(req["model"])
                         if target is None:
                             self._json(404, {"error": {"message": "model not found"}})
                             return
                         result = router.sleep_model(target, wake=path == "/wake")
-                    else:                                       # every loaded model, held until POST /wake
+                    elif path == "/sleep" and set(req) == {"wait_s"}:
+                        seconds = req["wait_s"]
+                        if type(seconds) not in (int, float) or not 0 <= seconds <= 3600:
+                            raise ValueError("wait_s must be a number of seconds from 0 to 3600")
+                        result = router.sleep_control(wait_s=seconds)
+                    elif not req:                               # every loaded model, held until POST /wake
                         result = router.sleep_control(wake=path == "/wake")
+                    else:
+                        extra = ', {"wait_s": SECONDS}' if path == "/sleep" else ""
+                        raise ValueError('send an empty JSON object' + extra + ', or {"model": NAME}')
                     code = (200 if result in ("asleep", "awake") else 409 if result == "busy"
                             else 501 if result == "unsupported" else 503)
                     body = {"status": str(result)}
