@@ -64,7 +64,7 @@ int main() {
         req.gpus.diag_same = false, pack.mx8 = true;
         check(rows() == kRows, "MXFP8 stays narrow");
         pack.mx8 = false, pack.has_stq = true;
-        check(rows() == kRows, "STQ stays narrow");
+        check(rows() == kLookupRows, "STQ uses wide lookup on a pair");
         pack.has_stq = false;
         req.gpus.cards.resize(3);
         check(rows() == kRows, "a longer split stays narrow");

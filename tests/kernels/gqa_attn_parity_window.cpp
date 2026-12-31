@@ -466,16 +466,23 @@ void decode_frozen_checks(int& fails) {
             cudaFree(dmeta);
             cudaFree(dkv);
         }
-        // std::normal_distribution's draws are the standard library's own, so the inputs differ between libraries: the
-        // first set is the hashes with libstdc++'s draws, the second the same kernel's with MSVC's (first draw 0x3f6d9ae4)
+        // The standard library picks the normal draws. MSVC's first draw agrees on x64 and Arm64, but the
+        // logf rounding in later draws changes three fp16 V entries. Choose by the inputs, before comparing
+        // any output, so an emulated build also checks exactly one set of frozen hashes.
         const unsigned long long frozen_gnu[4] = {0x430a8888287f57faull, 0xb6471ecdf9c79b73ull, 0x1c64ae81d108b6b5ull, 0x24e2ead0c780fabeull};
         const unsigned long long frozen_msvc[4] = {0x4a8675564e19f4f0ull, 0x8d652fcb367e3acdull, 0xac8c3ba3d0ba5e33ull, 0x1d2012ee1b903b97ull};
+        const unsigned long long frozen_msvc_arm64[4] = {0xe35b7690c97ac733ull, 0x8d652fcb367e3acdull, 0xe239e290b91860d0ull, 0x0861fbee7aa145deull};
         std::mt19937 dr(99);
         std::normal_distribution<float> dn(0.f, 1.f);
         const float first = dn(dr);
         uint32_t first_bits = 0;
         std::memcpy(&first_bits, &first, 4);
-        const unsigned long long* frozen = first_bits == 0x3f6d9ae4u ? frozen_msvc : frozen_gnu;
+        const unsigned long long* frozen = frozen_gnu;
+        if (first_bits == 0x3f6d9ae4u) {
+            unsigned long long v_hash = 1469598103934665603ull;
+            for (uint16_t v : hv) v_hash = (v_hash ^ v) * 1099511628211ull;
+            frozen = v_hash == 0xb185e7a2317e51deull ? frozen_msvc_arm64 : frozen_msvc;
+        }
         std::printf("decode hashes: %016llx %016llx %016llx %016llx (dev1 %016llx dev2 %016llx)\n", hash[0], hash[1], hash[2],
                     hash[3], hash_dev, hash_dev2);
         bool frozen_ok = hash_dev == frozen[3] && hash_dev2 == frozen[3];
