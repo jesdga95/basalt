@@ -213,7 +213,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                     std::vector<uint8_t> taken((size_t) NE, 0);
                     for (int i = 0; i < take; ++i) {
                         const int e = plan.order[(size_t) i];
-                        cpu.add(g_, host, tier_->locate(tl, e).pinned, by[(size_t) e], tok_row);
+                        cpu.add(g_, host, tier_->locate(tl, e).pinned, by[(size_t) e], tok_row, &tier_->fmt(tl, e));
                         taken[(size_t) e] = 1;
                     }
                     other.erase(std::remove_if(other.begin(), other.end(),

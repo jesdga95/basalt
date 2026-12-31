@@ -5,11 +5,13 @@
 namespace basalt::models::deepseek41 {
 
 void prefill_ffn_detail::CpuRows::add(const Geometry& g, const PromptHost& host, const uint8_t* blob,
-                                     const std::vector<int32_t>& pairs, std::vector<int32_t>& tok_row) {
+                                     const std::vector<int32_t>& pairs, std::vector<int32_t>& tok_row,
+                                     const kernels::cpu::NativeFmt* fmt_override) {
     int left = 0;
     for (int32_t p : pairs) {
         if (left == 0) {
             jobs.emplace_back().blob = blob;
+            jobs.back().fmt = fmt_override;
             left = kernels::cpu::MAXT;
         }
         --left;
@@ -96,7 +98,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
                                                     host.share_rows, ram.size() == used.size(), kCpuRows);
         for (int i = 0; i < take; ++i) {
             const int e = ram[(size_t) i];
-            cpu.add(g_, host, tier_->locate(tl, e).pinned, by[(size_t) e], tok_row);
+            cpu.add(g_, host, tier_->locate(tl, e).pinned, by[(size_t) e], tok_row, &tier_->fmt(tl, e));
             stays[(size_t) e] = 1;
         }
     } else if (tier_->pool()) {
@@ -107,7 +109,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         const auto* early = il == early_layer_ && !m_.tiers().reproducible ? &early_ : nullptr;
         for (int e : prefillp::cpu_small_experts(used, by, pinned, host.share_rows, skip_cpu ? 0 : kCpuRows, early,
                                                  [&](int x) { return tier_->locate(tl, x).pinned; })) {
-            cpu.add(g_, host, tier_->locate(tl, e).pinned, by[(size_t) e], tok_row);
+            cpu.add(g_, host, tier_->locate(tl, e).pinned, by[(size_t) e], tok_row, &tier_->fmt(tl, e));
             stays[(size_t) e] = 1;
         }
     }

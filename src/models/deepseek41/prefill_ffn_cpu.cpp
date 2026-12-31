@@ -108,10 +108,11 @@ static bool calibrate_cpu_rates(const DsModel& m, core::ExpertTier& tier, int de
 
     const auto probe_start = std::chrono::steady_clock::now();
     const int tl0 = il - tier_lo;
-    const kernels::cpu::NativeFmt& fmt = tier.fmt(tl0);
+    const kernels::cpu::NativeFmt& fmt = tier.fmt(tl0, 0);
     constexpr int kProbeMax = 64;
     constexpr int kMinBlobs = 8;
-    std::vector<const uint8_t*> blobs;
+    struct ProbeBlob { const uint8_t* blob; const kernels::cpu::NativeFmt* fmt; };
+    std::vector<ProbeBlob> blobs;
     blobs.reserve(kProbeMax);
     const int n_scan = run_layers > 0 ? run_layers : 1;
     for (int step = 0; step < n_scan && (int) blobs.size() < kProbeMax; ++step) {
@@ -120,7 +121,7 @@ static bool calibrate_cpu_rates(const DsModel& m, core::ExpertTier& tier, int de
         if (lel.gu_type != el.gu_type || lel.d_type != el.d_type) continue;
         for (int e = 0; e < g.n_expert && (int) blobs.size() < kProbeMax; ++e) {
             // pinned_blob() sees every RAM-backed expert regardless of transient VRAM residency.
-            if (const uint8_t* p = tier.pinned_blob(l, e)) blobs.push_back(p);
+            if (const uint8_t* p = tier.pinned_blob(l, e)) blobs.push_back({p, &tier.fmt(l, e)});
         }
     }
     const int n_probe = std::min<int>((int) blobs.size(), host.share_rows / kernels::cpu::MAXT);
@@ -153,7 +154,8 @@ static bool calibrate_cpu_rates(const DsModel& m, core::ExpertTier& tier, int de
         const size_t n = (size_t) g.n_embd;
         for (int i = 0; i < n_probe; ++i) {
             kernels::cpu::ExpertJobMulti& j = jobs[(size_t) i];
-            j.blob = blobs[(size_t) i];
+            j.blob = blobs[(size_t) i].blob;
+            j.fmt = blobs[(size_t) i].fmt;
             j.nt = nt;
             for (int r = 0; r < nt; ++r) {
                 j.nact[r] = host.act + (size_t) (r % n_q) * host.act_stride;
