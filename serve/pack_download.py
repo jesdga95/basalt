@@ -484,6 +484,7 @@ class Manager:
         part = target.with_name(target.name + ".part")
         url = _source_url(repo, name)
         part_total = size or 0
+        response_total = 0                    # the origin's announced length: Content-Length or Content-Range total
         self._check_stop(model_id)
         offset, validator = _part_state(part, url)
         if validator is None:
@@ -516,6 +517,7 @@ class Manager:
                 offset = 0
                 validator = None
                 part_total = size or 0
+                response_total = 0
                 self._update(model_id, done=base, validator=None)
                 continue
             status = getattr(response, "status", 200)
@@ -528,10 +530,11 @@ class Manager:
                     offset = 0
                     validator = None
                     part_total = size or 0
+                    response_total = 0
                     self._update(model_id, done=base, validator=None)
                     continue
                 if range_total:
-                    part_total = part_total or range_total
+                    response_total = range_total
                 mode = "ab"
                 _save_meta(part, url, validator)
             elif status == 200:
@@ -540,7 +543,7 @@ class Manager:
                     self._update(model_id, done=base, validator=None)
                 offset = 0
                 _discard(part)
-                part_total = part_total or int(response.headers.get("Content-Length") or 0)
+                response_total = int(response.headers.get("Content-Length") or 0)
                 validator = _response_validator(response.headers)
                 if validator:
                     _save_meta(part, url, validator)
@@ -552,8 +555,8 @@ class Manager:
             break
         else:
             raise DownloadError("the origin answered a different range")
-        if total is None and sole and part_total:
-            total = part_total                    # the listing gave no size: one part is the pack, its length is the total
+        if total is None and sole and (part_total or response_total):
+            total = part_total or response_total  # the listing gave no size: the origin's length is the total
         done = offset
         recent = [(time.monotonic(), done)]
         with response, open(part, mode) as f:
@@ -573,6 +576,8 @@ class Manager:
                 self._update(model_id, done=base + done, total=total, speed=speed)
         if part_total and done != part_total:
             raise DownloadError(f"the download ended at {done} of {part_total} bytes")
+        if response_total and done != response_total:
+            raise DownloadError(f"the download ended at {done} of {response_total} bytes")
         return done
 
 

@@ -61,7 +61,7 @@ class FakeHandler(BaseHTTPRequestHandler):
             return value == FakeHF.etag
         return bool(FakeHF.last_modified) and value == FakeHF.last_modified
 
-    def _body(self, body, declared=None, slow=False):
+    def _body(self, body, declared=None, slow=False, span=None):
         header = self.headers.get("Range")
         if_range = self.headers.get("If-Range")
         start = None
@@ -78,16 +78,17 @@ class FakeHandler(BaseHTTPRequestHandler):
             if not FakeHF.honor_range or (if_range and not self._matches_if_range(if_range)):
                 start = None
         if start is not None:
+            total = span if span is not None else len(body)
             if start >= len(body):
                 self.send_response(416)
-                self.send_header("Content-Range", "bytes */" + str(len(body)))
+                self.send_header("Content-Range", "bytes */" + str(total))
                 self._validators()
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             rest = body[start:]
             self.send_response(206)
-            self.send_header("Content-Range", "bytes " + str(start) + "-" + str(len(body) - 1) + "/" + str(len(body)))
+            self.send_header("Content-Range", "bytes " + str(start) + "-" + str(total - 1) + "/" + str(total))
             self._validators()
             self.send_header("Content-Length", str(len(rest)))
             self.end_headers()
@@ -147,6 +148,8 @@ class FakeHandler(BaseHTTPRequestHandler):
             return self._json([{"type": "file", "path": "Broken-Model.basalt", "size": 100000}])
         if url.startswith("/api/models/x/Short-Basalt/tree/main"):
             return self._json([{"type": "file", "path": "Short-Model.basalt", "size": 4096}])
+        if url.startswith("/api/models/x/Loud-Basalt/tree/main"):
+            return self._json([{"type": "file", "path": "Loud-Model.basalt", "size": 4096}])
         if url.startswith("/api/models/x/Range-Basalt/tree/main"):
             return self._json([{"type": "file", "path": "Range-Model.basalt", "size": 4194304}])
         if url.startswith("/api/models/x/NoRange-Basalt/tree/main"):
@@ -176,6 +179,8 @@ class FakeHandler(BaseHTTPRequestHandler):
             return self._body(b"b" * 10, declared=100000)
         if url.startswith("/x/Short-Basalt/resolve/main/"):
             return self._body(b"s" * 1000)
+        if url.startswith("/x/Loud-Basalt/resolve/main/"):
+            return self._body(b"L" * 4096, declared=8192, span=8192)
         if url.startswith("/x/Range-Basalt/resolve/main/"):
             return self._body(FakeHF.range_body, slow=True)
         if url.startswith("/x/NoRange-Basalt/resolve/main/"):
@@ -458,6 +463,28 @@ class FakeOrigin(unittest.TestCase):
             self.assertEqual(rec["state"], "failed", rec)
             self.assertIn("ended at 1000 of 4194304", rec["error"] or "")
             self.assertFalse((Path(tmp) / "Range-Model.basalt").exists())
+
+    def test_a_response_announcing_more_than_the_listing_is_not_promoted(self):
+        # the listing says 4096 bytes; the origin announces 8192 but stops after the listed 4096
+        mgr = Manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr.start("Loud-Model", "x/Loud-Basalt", tmp)
+            rec = wait_state(mgr, "Loud-Model", ("done", "failed"))
+            self.assertEqual(rec["state"], "failed", rec)
+            self.assertIn("ended at 4096 of 8192", rec["error"] or "")
+            self.assertFalse((Path(tmp) / "Loud-Model.basalt").exists())
+            self.assertEqual((Path(tmp) / "Loud-Model.basalt.part").read_bytes(), b"L" * 4096)
+
+    def test_a_resumed_range_announcing_more_than_the_listing_is_not_promoted(self):
+        # the same origin on a resume: its Content-Range total is 8192 while the listing still says 4096
+        mgr = Manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            self._seed_part(tmp, "Loud-Model.basalt", "x/Loud-Basalt", b"L" * 100)
+            mgr.start("Loud-Model", "x/Loud-Basalt", tmp)
+            rec = wait_state(mgr, "Loud-Model", ("done", "failed"))
+            self.assertEqual(rec["state"], "failed", rec)
+            self.assertIn("ended at 4096 of 8192", rec["error"] or "")
+            self.assertFalse((Path(tmp) / "Loud-Model.basalt").exists())
 
     def test_cancel_stops_the_stream_and_drops_the_part_file(self):
         mgr = Manager()
