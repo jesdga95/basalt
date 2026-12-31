@@ -118,9 +118,8 @@ output does not change.
 - **Prompt:** chunks of 64 rows or more scan the DeltaProduct state in BF16 on the tensor cores, 16 rows at a time (about
   3e-3 relative state error against FP64, where one card's FP32 scan is within 1e-6); smaller chunks and strip tails under
   64 rows fall back to the FP32 scalar scan. Over P2P the residual is split by rows: each card adds its own FP32 partial to
-  the other's 8-bit (block-32) partial, one rounding per update; over the host link the partials cross in BF16. The latent
-  scatter-add of the routed experts uses FP32 atomics, so two runs of the same prompt can differ below 2e-6 while both cards
-  stay bitwise the same within a run.
+  the other's 8-bit (block-32) partial, one rounding per update. Over the host link the partials cross in BF16.
+  In sequence-parallel prefill each card sums its weighted expert outputs in FP32 in a fixed order by routing slot.
 - **Drafting:** greedy output is the same with drafting on or off; `mistral5_tp2_parity` checks `--spec 4` against
   `--spec 0` token for token, including a full 32-row verify window, and one card against two on the logits.
 
@@ -131,6 +130,11 @@ Scored on the full 417-conversation suite (`--gpu 0,1 --gpu-mode tensor --kv fp8
 and **0.004842 ± 0.000395** (top-1 97.39 ± 0.21%) on one card; one-card `--kv fp8 --spec 0` with column-major sparse `W_down`
 scores **0.005252 ± 0.000405** (top-1 97.35 ± 0.20%) against **0.005370 ± 0.000414** (top-1 97.32 ± 0.25%) with q8_1 CPU down
 activations.
+
+In a [paired P2P run](https://github.com/jesdga95/basalt/pull/5504#issuecomment-8230071506) with FP8 KV and drafting off,
+27 of 417 conversations used sequence-parallel prefill. Across all 491,059 assistant rows, the fixed order scored
+KLD 0.006045 ± 0.000163, top-1 97.2948 ± 0.0632% and PPL ratio 1.005391 ± 0.000212. Against atomic accumulation
+at the same starting placement, the paired changes were −0.000014 ± 0.000014 KLD and +0.0102 ± 0.0109 percentage points of top-1 agreement.
 
 ### AVX2 CPU experts
 
