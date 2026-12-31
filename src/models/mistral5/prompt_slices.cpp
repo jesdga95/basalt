@@ -3,6 +3,7 @@
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/kernels/expert_plan.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/session_internal.hpp"
