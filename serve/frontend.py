@@ -225,6 +225,10 @@ def _video_item(part: dict) -> dict:
     return item
 
 
+class _ToolDefinitions(dict):
+    """An internally expanded JSON block, distinct from user-supplied text."""
+
+
 def _parts_of(content):
     """The one form of message and tool result content in every API: a string without images or videos, else its list
     of text, image and video items. Documents become their text and page images first."""
@@ -232,23 +236,42 @@ def _parts_of(content):
         content = [content]
     elif content is not None and not isinstance(content, (str, list)):
         raise ValueError("content must be a string, list, or object")
+    original = None
     if has_document(content):
+        # The document reader emits distinct captions, page text and delimiters.
+        original = {id(part) for part in content}
         content = expand_documents(content)
     if not _has_image(content):
         return _text_of(content)
-    items = []
+    items, pending = [], []
+
+    def flush():
+        if pending:
+            items.append({"type": "text", "text": "".join(pending)})
+            pending.clear()
+
     for part in content:
         if not isinstance(part, dict):
             continue
-        if part.get("type") in IMAGE_PARTS:
+        if isinstance(part, _ToolDefinitions):
+            flush()
+            items.append(dict(part))
+        elif part.get("type") in IMAGE_PARTS:
+            flush()
             items.append({"type": "image", "source": _image_source(part)})
         elif part.get("type") in VIDEO_PARTS:
+            flush()
             items.append(_video_item(part))
         elif part.get("type") in ("text", "input_text", None) and "text" in part:
             text = part.get("text")
             if text is not None and not isinstance(text, str):
                 raise ValueError("content text must be a string")
-            items.append({"type": "text", "text": text or ""})
+            if original is not None and id(part) not in original:
+                flush()
+                items.append({"type": "text", "text": text or ""})
+            else:
+                pending.append(text or "")
+    flush()
     return items
 
 
@@ -606,7 +629,7 @@ class ToolsWithDeferred(list):
                     raise ValueError("tool_reference blocks expand to too much text")
                 found.append(text)
             if found:
-                out.append({"type": "text", "text": "[" + ", ".join(found) + "]"})
+                out.append(_ToolDefinitions(type="text", text="[" + ", ".join(found) + "]"))
         return _parts_of(out)
 
 

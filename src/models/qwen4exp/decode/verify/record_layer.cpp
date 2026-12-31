@@ -450,6 +450,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // per token; every row's arithmetic is the single-token call's
     // the zero-doorbell graph's plan written by the router's own launch
     packed_xh = false;
+    dm_fused = false;
     const bool route_planned = !routed && router_multi && !dm && v_.ar_on() && n * (int) K <= kRoutePlanMax;
     // the shared expert's gate input as one more row of the router's launch (the same input, each output's own bits);
     // not where the shared expert's fused one-token kernel dots it
@@ -460,8 +461,13 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                          ((uintptr_t) w_gi->data & 3u) == 0 && w_sg && w_su && w_sd &&
                          !(n == 1 && native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
                                                          (int) N, (int) g.ffn_width()));
+    const bool dm_pair = dm && pk_ring && !glue_on && sh_pair && v_.dm_->pdev < 0 && v_.dm_->xp.empty() &&
+                         v_.route_prior_ == 0.0f && v_.route_tail_skip_ == 0 && v_.hits_.routing == nullptr &&
+                         v_.tile_type(l) != 0 && v_.route_done_ != nullptr &&
+                         native_router_pair_plan_supported((int) N, (int) NE, (int) K, n);
+    dm_fused = dm_pair;
     // the gate those rows give is applied by post's combine where that is a launch of its own (its last branch)
-    sh_gate_late = sh_pair && !dm && v_.tp_sync_ == nullptr && n > 1 && !comb_next(l);
+    sh_gate_late = sh_pair && v_.tp_sync_ == nullptr && ((!dm && n > 1 && !comb_next(l)) || dm_pair);
     if (routed) {
     } else if (router_multi) {
         try {
@@ -473,7 +479,15 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 pa.plan = v_.plan_; pa.capx = (long long) v_.max_t_ * K; pa.plan_err = v_.m_plan_err_;
                 pa.tally = v_.tally_ != nullptr ? v_.tally_ + l * g.n_expert : nullptr;
             }
-            if (sh_pair && route_planned && v_.route_done_ != nullptr && native_router_pair_plan_supported((int) N, (int) NE, (int) K, n)) {
+            if ((sh_pair && route_planned && v_.route_done_ != nullptr &&
+                 native_router_pair_plan_supported((int) N, (int) NE, (int) K, n)) || dm_pair) {
+                if (dm_pair) {
+                    pa.res = v_.dm_->res0 + l * g.n_expert; pa.n_expert = (int) g.n_expert;
+                    pa.cache_base = v_.hits_.cache_base; pa.slot_off = v_.dm_->slot_off;
+                    pa.blob = (long long) v_.hits_.blob;
+                    pa.dm_plan = v_.dm_->plan;
+                    pa.sh_sigmoid = sh_gate_late;
+                }
                 packed_xh = n > 1 && v_.tile_type(l) == 40;
                 if (packed_xh) pa.xh = v_.xh16_;
                 native_router_pair_plan_2048(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_,
@@ -570,7 +584,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ra.mode = 1;
             if (v_.tile_type(l) != 0) ra.xq = nullptr;   // tile layers read mixed_ directly; skip unused q8_1 rows
         }
-        if (!glue_on) dec_moe_route(ra, cs);
+        if (!glue_on && !dm_pair) dec_moe_route(ra, cs);
     } else if (route_planned) {
     } else if (v_.ar_on()) {
         resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import re
 import select
 import selectors
@@ -142,12 +143,27 @@ def _json_depth(value) -> int:
     return deepest
 
 
+def _finite_float(text: str) -> float:
+    """Reject JSON numbers outside the finite range the server can echo."""
+    value = float(text)
+    if not math.isfinite(value):
+        if len(text) > 64:
+            text = text[:64] + "..."
+        raise ValueError(f"{text} is not a finite JSON number")
+    return value
+
+
+def _reject_constant(text: str) -> float:
+    """JSON's parse_constant hook: NaN and Infinity are not JSON."""
+    raise ValueError(f"not valid JSON: {text}")
+
+
 def _json_object(body: bytes) -> dict:
     """A request body as a JSON object: the body's own JSON error (a ValueError, its message as it was),
     "send a JSON object" for JSON that is not an object, or a ValueError for JSON the walkers that read a
     request could not survive."""
     try:
-        req = json.loads(body)
+        req = json.loads(body, parse_float=_finite_float, parse_constant=_reject_constant)
     except RecursionError:
         raise ValueError("the request body nests too deeply") from None
     if not isinstance(req, dict):
