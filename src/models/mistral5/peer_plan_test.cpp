@@ -53,9 +53,9 @@ int main() {
     b.choices[0] = {4608, 4096, true};
     b.add({4608, 2560, true});
     b.add({});
-    for (int target : {1, 0, 2, 1}) {
+    for (int target : {1, 2, 0, 1}) {
         int completed = 0;
-        for (int n = 0; n < 220 && !completed; ++n) {
+        for (int n = 0; n < 300 && !completed; ++n) {
             const int arm = b.select();
             if (b.measuring()) completed = b.observe(arm, arm == target ? 6.0f : 7.0f);
         }
