@@ -80,7 +80,6 @@ static int run() {
         auto* p = static_cast<uint8_t*>(s.pk_.add(kRowBytes, kMaxPos, err, /*host_vmm=*/true));
         if (!p || !s.pk_.arrays_.back()->host_vmm()) {
             std::printf("SKIP  host VMM allocation unavailable: %s\n", err.c_str());
-            cudaStreamDestroy(m.stream_[0]);
             return 77;
         }
         s.kv_layers_.push_back(p);
