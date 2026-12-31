@@ -5,15 +5,19 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/sha256.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <string>
+#include <thread>
 
 namespace basalt::core {
 
@@ -307,6 +311,8 @@ bool parse_json(const char* text, size_t n, Json& out, std::string& err,
 
 namespace {
 
+const uint8_t kZeroDigest[32] = {};   // a section entry with no digest
+
 std::string base_name(const std::string& path) {
     const size_t at = path.find_last_of("/\\");
     return at == std::string::npos ? path : path.substr(at + 1);
@@ -426,6 +432,7 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
         s.name.assign(e.name, strnlen(e.name, sizeof e.name));
         s.offset = e.offset;
         s.bytes = e.bytes;
+        std::memcpy(s.sha256, e.sha256, sizeof s.sha256);
         if (e.part >= n_parts) { err = path + ": section '" + s.name + "' names a part the pack does not have"; return false; }
         s.path = part_paths_[e.part];
         s.part = e.part;
@@ -435,6 +442,98 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
             return false;
         }
         sections_.push_back(std::move(s));
+    }
+    return true;
+}
+
+bool ModelFile::verify_sections(std::string& err) const {
+    const size_t n = sections_.size();
+    for (const Section& s : sections_) {
+        if (std::memcmp(s.sha256, kZeroDigest, 32) == 0) {
+            err = path_ + ": section '" + s.name + "' has no digest in the header";
+            return false;
+        }
+    }
+    if (n == 0) return true;
+
+    uint64_t total_bytes = 0;
+    for (const Section& s : sections_) total_bytes += s.bytes;
+    unsigned workers = std::thread::hardware_concurrency();
+    if (workers > 8) workers = 8;
+    if (workers == 0) workers = 2;
+    if (workers > n) workers = (unsigned) n;
+    if (total_bytes < (4ull << 20)) workers = 1;
+
+    std::atomic<size_t> next{0};
+    std::atomic<bool> failed{false};
+    std::mutex fail_mu;
+    std::string fail_err;
+    const auto fail = [&](std::string text) {
+        std::lock_guard<std::mutex> lock(fail_mu);
+        if (fail_err.empty()) fail_err = std::move(text);
+        failed.store(true, std::memory_order_relaxed);
+    };
+    const auto hex_of = [](const uint8_t digest[32]) {
+        std::string out;
+        out.reserve(64);
+        char b[3];
+        for (int k = 0; k < 32; ++k) {
+            std::snprintf(b, sizeof b, "%02x", (unsigned) digest[k]);
+            out += b;
+        }
+        return out;
+    };
+
+    const auto worker = [&]() {
+        std::vector<uint8_t> buf(4u << 20);
+        while (!failed.load(std::memory_order_relaxed)) {
+            const size_t i = next.fetch_add(1);
+            if (i >= n) return;
+            const Section& s = sections_[i];
+            const int fd = platform::open_fd_utf8(s.path);
+            if (fd < 0) {
+                fail(path_ + ": cannot open section '" + s.name + "' for its digest check: " + s.path);
+                return;
+            }
+            platform::Sha256 h;
+            bool read_ok = true;
+            for (uint64_t done = 0; read_ok && done < s.bytes;) {
+                const uint64_t take = std::min<uint64_t>(buf.size(), s.bytes - done);
+                read_ok = platform::pread_all(fd, buf.data(), take, s.offset + done);
+                if (read_ok) h.update(buf.data(), (size_t) take);
+                done += take;
+            }
+            platform::close_fd(fd);
+            if (!read_ok) {
+                fail(path_ + ": cannot read section '" + s.name + "' for its digest check");
+                return;
+            }
+            uint8_t digest[32];
+            h.finish(digest);
+            if (std::memcmp(digest, s.sha256, 32) != 0) {
+                fail(path_ + ": section '" + s.name + "' does not match its digest (sha256 " + hex_of(digest) +
+                     ", the header holds " + hex_of(s.sha256) + "): the file is damaged or is not the pack it claims to be");
+                return;
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
+    for (unsigned k = 0; k < workers; ++k) {
+        try {
+            threads.emplace_back(worker);
+        } catch (...) {
+            break;
+        }
+    }
+    if (threads.empty()) {
+        worker();
+    } else {
+        for (std::thread& t : threads) t.join();
+    }
+    if (failed.load(std::memory_order_relaxed)) {
+        err = fail_err;
+        return false;
     }
     return true;
 }

@@ -9,6 +9,7 @@ not in it.
 - **Versions:** a pack of one file is written as version 2, so older engines read it; a pack in parts is version 3 in every file, which an older engine refuses with its version error. Version 1 files convert with
   [tools/migrations/basalt_v1_to_v2.py](../tools/migrations/README.md), without a download. What changed:
   [file format changes](basalt-file-changelog.md).
+- **Integrity checks:** the engine checks every section's SHA-256 once at the load boundary, before a loader reads any weight, and refuses a section with no digest or a byte that does not match the header, naming the section and both hashes. Sections hash in parallel. A file longer than its declared `file_bytes`, and a part longer than its table size, are refused when opened. Metadata-only reads and `--gpu-plan` do not hash sections.
 
 ## Packs in parts
 

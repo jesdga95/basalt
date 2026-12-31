@@ -6,8 +6,11 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/sha256.hpp"
 #include "model_file_fixture.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -68,6 +71,7 @@ void write_parts(const fs::path& first, const std::vector<PartSec>& secs, unsign
         e.offset = off;
         e.bytes = ps.data.size();
         e.part = ps.part;
+        basalt::platform::sha256(ps.data.data(), ps.data.size(), e.sha256);
         entries.push_back(e);
     }
     for (unsigned k = 0; k < n_parts; ++k) {
@@ -473,6 +477,108 @@ int main() {
         const bool solo_ok = sm.open(solo, e2);
         check(solo_ok && sm.part_paths().size() == 1 && sm.range("gguf").path == solo && sm.pack_bytes() == sm.file_bytes(),
               "a one-file pack is a one-part pack: " + e2);
+    }
+
+    std::printf("9. section digests and container size\n");
+    {
+        namespace bp = basalt::platform;
+        const auto hex = [](const uint8_t d[32]) {
+            static const char* h = "0123456789abcdef";
+            std::string out;
+            for (int i = 0; i < 32; ++i) {
+                out += h[d[i] >> 4];
+                out += h[d[i] & 15];
+            }
+            return out;
+        };
+        uint8_t dig[32];
+        bp::sha256("abc", 3, dig);
+        check(hex(dig) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sha256: the 'abc' vector");
+        bp::sha256("", 0, dig);
+        check(hex(dig) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "sha256: the empty vector");
+        std::string long_data;
+        for (int i = 0; i < 100000; ++i) long_data += (char) (i * 31 + 7);
+        uint8_t one[32], streamed[32];
+        bp::sha256(long_data.data(), long_data.size(), one);
+        bp::Sha256 h;
+        for (size_t at = 0; at < long_data.size();) {
+            const size_t take = std::min<size_t>((at % 131) + 3, long_data.size() - at);
+            h.update(long_data.data() + at, take);
+            at += take;
+        }
+        h.finish(streamed);
+        check(std::memcmp(one, streamed, 32) == 0, "sha256: streaming equals one-shot");
+        h.update("abc", 3);
+        h.finish(dig);
+        check(std::memcmp(dig, streamed, 32) != 0 && hex(dig) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+              "sha256: finish resets the state");
+
+        std::string e2;
+        check(m.verify_sections(e2), "verify_sections: an intact pack passes: " + e2);
+
+        auto flip = [](const fs::path& p, uint64_t off) {
+            std::fstream f(p, std::ios::in | std::ios::out | std::ios::binary);
+            char c = 0;
+            f.seekg((std::streamoff) off);
+            f.read(&c, 1);
+            c = (char) (c ^ 0x5a);
+            f.seekp((std::streamoff) off);
+            f.write(&c, 1);
+        };
+        auto append = [](const fs::path& p, size_t n) {
+            std::ofstream f(p, std::ios::binary | std::ios::app);
+            f.write(std::string(n, 'x').data(), (std::streamsize) n);
+        };
+
+        const fs::path corrupt = d.path / "corrupt-digest.basalt";
+        fs::copy_file(path, corrupt, fs::copy_options::overwrite_existing);
+        flip(corrupt, m.range("gguf").offset + 12);
+        ModelFile cm;
+        check(cm.open(corrupt.string(), e2), "open reads the table without hashing: " + e2);
+        check(!cm.verify_sections(e2) && e2.find("section 'gguf'") != std::string::npos &&
+                  e2.find("does not match its digest") != std::string::npos && e2.find("sha256 ") != std::string::npos &&
+                  e2.find("the header holds") != std::string::npos,
+              "a tampered section is refused with its name and both hashes: " + e2);
+
+        const fs::path zero = d.path / "zero-digest.basalt";
+        fs::copy_file(path, zero, fs::copy_options::overwrite_existing);
+        {
+            std::fstream f(zero, std::ios::in | std::ios::out | std::ios::binary);
+            const char zeros[32] = {};
+            f.seekp((std::streamoff) (sizeof(FileHeader) + sizeof(SectionEntry) + offsetof(SectionEntry, sha256)));
+            f.write(zeros, sizeof zeros);
+        }
+        ModelFile zm;
+        check(zm.open(zero.string(), e2), "open accepts a zero digest for metadata: " + e2);
+        check(!zm.verify_sections(e2) && e2.find("section 'gguf'") != std::string::npos && e2.find("no digest") != std::string::npos,
+              "a section with no digest is refused: " + e2);
+
+        const fs::path extra = d.path / "trailing.basalt";
+        fs::copy_file(path, extra, fs::copy_options::overwrite_existing);
+        append(extra, 4096);
+        ModelFile tm;
+        check(!tm.open(extra.string(), e2) && e2.find("trailing bytes") != std::string::npos,
+              "bytes appended past the container are refused: " + e2);
+
+        const fs::path vp = d.path / "verify-parts";
+        fs::create_directories(vp);
+        const fs::path pf = vp / "V-01.basalt";
+        const fs::path ps2 = vp / "V-02.basalt";
+        write_parts(pf, {{"meta", meta, 0}, {"gguf", gg, 1}}, 2, 61);
+        ModelFile vm;
+        check(vm.open(pf.string(), e2, true) && vm.verify_sections(e2),
+              "a multi-part pack verifies every section across its parts: " + e2);
+        flip(ps2, fs::file_size(ps2) - 1);
+        ModelFile badp;
+        check(badp.open(pf.string(), e2, true), "open a part pack after a part byte changed: " + e2);
+        check(!badp.verify_sections(e2) && e2.find("section 'gguf'") != std::string::npos &&
+                  e2.find("does not match its digest") != std::string::npos,
+              "a tampered section in part 2 is refused: " + e2);
+        write_parts(pf, {{"meta", meta, 0}, {"gguf", gg, 1}}, 2, 61);
+        append(ps2, 32);
+        ModelFile tp;
+        check(!tp.open(pf.string(), e2, true) && e2.find("V-02.basalt") != std::string::npos && e2.find("trailing bytes") != std::string::npos,
+              "bytes appended past a part are refused: " + e2);
     }
 
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");
