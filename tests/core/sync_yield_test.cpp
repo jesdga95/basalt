@@ -171,6 +171,26 @@ void tail_catches() {
     CHECK(us < 10000.0);
 }
 
+// A query can report an earlier asynchronous failure just once. Never poll past it to a later success.
+void tail_reports_error(int error_at) {
+    const auto kind = wait_stats::WaitKind::kGeneric;
+    for (int i = 0; i < 3; ++i) wait_stats::observe_drain(1000000, kind);
+    wait_stats::observe_drain(2000000, kind);
+    FakeClock::State st;
+    FakeClock clock(&st);
+    int calls = 0;
+    cudaError_t status = cudaErrorNotReady;
+    const auto outcome = predictive_sleep(clock.now(), kind, [&]() {
+        ++calls;
+        if (calls == error_at) status = cudaErrorInvalidResourceHandle;
+        else status = calls < error_at ? cudaErrorNotReady : cudaSuccess;
+        return status;
+    }, clock);
+    CHECK(calls == error_at);
+    CHECK(status == cudaErrorInvalidResourceHandle);
+    CHECK(outcome == PredictResult::QueryError);
+}
+
 // The fallback interval is paced by the sleep phase's own budget: N consecutive intervals take at least N times
 // kSleepPhaseUs - a hot loop that checked the stream on every yield would take far less - and not so long that a
 // window finishing between checks would go unnoticed for milliseconds.  This paces the real fallback_interval
@@ -198,6 +218,8 @@ int main() {
     std::thread(late_wake_boundary, 0, PredictResult::Overshot).join();
     std::thread(late_wake_boundary, 1, PredictResult::LateWake).join();
     std::thread(tail_catches).join();
+    std::thread(tail_reports_error, 1).join();
+    std::thread(tail_reports_error, 3).join();
     fallback_is_paced();
     if (g_fail) return 1;
     std::printf("sync_yield_test: all passed\n");

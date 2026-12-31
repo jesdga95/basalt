@@ -120,8 +120,8 @@ struct SystemWaitClock {
 /// found at the first probe may have landed during the late wake rather than beaten an on-time one - the estimate
 /// is left alone and the lateness feeds the wake-margin monitor), or Mispredicted (the catch-spin hit the live
 /// q_cap quantile cap short - the caller falls back to prompt slivers for the rest of the wait, so the core burn
-/// stays bounded and the wait never parks).
-enum class PredictResult { Caught, Overshot, LateWake, RegimeSkip, Mispredicted };
+/// stays bounded and the wait never parks). QueryError ends the wait with the error from that probe.
+enum class PredictResult { Caught, Overshot, LateWake, RegimeSkip, Mispredicted, QueryError };
 
 template <class Query, class Clock = SystemWaitClock>
 PredictResult predictive_sleep(std::chrono::steady_clock::time_point t_start, wait_stats::WaitKind kind, Query query,
@@ -178,8 +178,10 @@ PredictResult predictive_sleep(std::chrono::steady_clock::time_point t_start, wa
         // the sleep (LateWake).  With no sleep at all - the target was already past - the first probe is just the
         // tail meeting a drain that landed before it started, a plain catch.  Later probes are the tail catching
         // the drain as it lands.
-        if (query() == cudaSuccess) {
+        const cudaError_t status = query();
+        if (status != cudaErrorNotReady) {
             wait_stats::note_predict_spin(duration_cast<nanoseconds>(clock.now() - spin_start).count());
+            if (status != cudaSuccess) return PredictResult::QueryError;
             if (!first || !slept) return PredictResult::Caught;
             return woke_late ? PredictResult::LateWake : PredictResult::Overshot;
         }
@@ -262,7 +264,7 @@ inline cudaError_t stream_sync(cudaStream_t s, wait_stats::WaitKind kind = wait_
             // (detail::predictive_sleep).  A tail that runs short degrades to the prompt slivers below for the
             // rest of the wait - mispredicted bounds the core burn, and the wait never parks.
             if (!mispredicted && wait_stats::predictor_ready(kind) && wait_stats::predictor_past_warmup()) {
-                auto outcome = detail::predictive_sleep(t_start, kind, [s]() { return cudaStreamQuery(s); });
+                auto outcome = detail::predictive_sleep(t_start, kind, [&]() { return queried = cudaStreamQuery(s); });
                 if (outcome == detail::PredictResult::RegimeSkip) {
                     // Wake timing is no more precise than drain timing: stop predictive attempts for this wait and
                     // sliver.  Not a mispredict - no counter, no gradient step - and the wait still feeds the drain
@@ -272,7 +274,7 @@ inline cudaError_t stream_sync(cudaStream_t s, wait_stats::WaitKind kind = wait_
                     if (outcome == detail::PredictResult::Overshot) { predictive_overshot = true; predictive_handled = true; }
                     else if (outcome == detail::PredictResult::Caught) { wait_stats::note_predict_caught(kind); predictive_handled = true; }
                     else if (outcome == detail::PredictResult::LateWake) { wait_stats::note_predict_latewake(kind); predictive_late_wake = true; predictive_handled = true; }
-                    if (outcome != detail::PredictResult::Mispredicted) continue;   // Caught, Overshot, or LateWake: drain landed
+                    if (outcome != detail::PredictResult::Mispredicted) break;   // keep the terminal probe, including any error
                     mispredicted = true;
                     wait_stats::note_predict_mispredict(kind);
                 }
@@ -339,7 +341,7 @@ inline cudaError_t event_sync(cudaEvent_t e) {
             if (!mispredicted && wait_stats::predictor_ready(wait_stats::WaitKind::kGeneric)
                 && wait_stats::predictor_past_warmup()) {
                 auto outcome = detail::predictive_sleep(t_start, wait_stats::WaitKind::kGeneric,
-                                                        [e]() { return cudaEventQuery(e); });
+                                                        [&]() { return queried = cudaEventQuery(e); });
                 if (outcome == detail::PredictResult::RegimeSkip) {
                     // Not a mispredict - no counter, no gradient step; sliver the rest of this wait (as in stream_sync).
                     mispredicted = true;
@@ -347,7 +349,7 @@ inline cudaError_t event_sync(cudaEvent_t e) {
                     if (outcome == detail::PredictResult::Overshot) { predictive_overshot = true; predictive_handled = true; }
                     else if (outcome == detail::PredictResult::Caught) { wait_stats::note_predict_caught(wait_stats::WaitKind::kGeneric); predictive_handled = true; }
                     else if (outcome == detail::PredictResult::LateWake) { wait_stats::note_predict_latewake(wait_stats::WaitKind::kGeneric); predictive_late_wake = true; predictive_handled = true; }
-                    if (outcome != detail::PredictResult::Mispredicted) continue;
+                    if (outcome != detail::PredictResult::Mispredicted) break;
                     mispredicted = true;
                     wait_stats::note_predict_mispredict(wait_stats::WaitKind::kGeneric);
                 }
