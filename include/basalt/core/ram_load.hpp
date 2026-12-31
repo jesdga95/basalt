@@ -40,6 +40,11 @@ RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const s
                const uint8_t** device = nullptr);
 void unpin_ram(void* base, const RamPin& pin);
 
+/// Registers `base` for `bytes` within `remaining` of the driver's pin budget: a span the budget does not cover whole is
+/// registered slice by slice at `bounds`, and a span with no cut stays unregistered.
+RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds,
+                       bool mapped, const uint8_t** device = nullptr, uint64_t remaining = ~uint64_t(0));
+
 /// Owns an expert RAM span. Pinning may come from host VMM, otherwise pin_ram registers it after the read.  A refused
 /// host VMM mapping (vmm_capped) still leaves the driver's registration budget available for the landed copy, so the
 /// span stays registrable: what the budget does not cover is registered slice by slice and the rest stays pageable.

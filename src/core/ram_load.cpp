@@ -168,9 +168,10 @@ cudaError_t register_ram(void* base, size_t bytes, unsigned flags, const uint8_t
     (void) cudaHostUnregister(base);
     return mapped == cudaSuccess ? cudaErrorInvalidValue : mapped;
 }
+}  // namespace
 
 RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds,
-                        bool mapped, const uint8_t** device, uint64_t remaining = ~uint64_t(0)) {
+                        bool mapped, const uint8_t** device, uint64_t remaining) {
     RamPin p;
     if (device) *device = nullptr;
     uint64_t allowance = 0;
@@ -231,7 +232,6 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
     }
     return p;
 }
-}  // namespace
 
 RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds, bool mapped,
                const uint8_t** device) {
