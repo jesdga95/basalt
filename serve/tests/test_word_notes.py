@@ -92,6 +92,18 @@ class BesideTheBody(unittest.TestCase):
             with self.subTest(cover=cover, even=even):
                 self.assertEqual(read(para("Text") + refs.format(cover), settings=even, **parts), want + "Text")
 
+    def test_each_section_shows_its_own_headers(self):
+        """Two sections: the first one's header of first pages, and the second one's."""
+        cover, old = section(("header", "first", "header1"), more="{}"), section(("header", "first", "header2"), more="{}")
+        was = "<w:sectPrChange><w:sectPr><w:titlePg/></w:sectPr></w:sectPrChange>"             # before a tracked change
+        for first, second, more, want in ((cover, old, ("<w:titlePg/>", ""), ["Cover"]), (cover, old, ("", "<w:titlePg/>"), ["Old"]),
+                                          (cover, section(more="{}"), ("", "<w:titlePg/>"), ["Cover"]),
+                                          (cover, old, ("<w:titlePg/>",) * 2, ["Cover", "Old"]), (cover, old, (was, was), [])):
+            with self.subTest(want=want, more=more):
+                body = f"<w:p><w:pPr>{first.format(more[0])}</w:pPr></w:p>{para('Text')}{second.format(more[1])}"
+                text = read(body, header1=para("Cover"), header2=para("Old"))
+                self.assertEqual(text, "".join(f"[header: {name}]\n" for name in want) + "Text")
+
     def test_a_missing_or_damaged_part_leaves_the_body(self):
         body = f'<w:p><w:r><w:t>Text</w:t></w:r>{mark("footnote", 1)}{mark("comment", 1)}</w:p>' + section(("header", "default", "header1"))
         self.assertEqual(read(body), "Text")

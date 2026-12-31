@@ -725,29 +725,37 @@ def _word(part) -> str:
         except Exception:  # noqa: BLE001  missing, damaged or past a limit
             return read(ElementTree.Element("x"))
 
-    def says(tag: str, *usual: str) -> bool:
-        """Whether the settings or a section give `tag` a value that is not one of the usual."""
-        return any(e.get(f"{_W}val") not in usual for tree in (settings, *sections) for e in tree.iter(f"{_W}{tag}"))
+    def on(tree, tag: str) -> bool:
+        """Whether the settings or a section switch `tag` on."""
+        switch = tree.find(f"{_W}{tag}")
+        return switch is not None and switch.get(f"{_W}val") not in ("0", "false", "off")
 
     root, links, kinds, notes = part("word/document.xml"), {}, {}, {}
     for link in beside("word/_rels/document.xml.rels"):                # paths by the id of the relationship, and by its kind
         path = _resolve_ooxml_target("word/", link.get("Target", ""))
         links[link.get("Id")] = kinds[link.get("Type", "").rpartition("/")[2]] = path
-    settings, sections = beside(kinds.get("settings")), [*root.iter(f"{_W}sectPr")]
+    before = {section for change in root.iter(f"{_W}sectPrChange") for section in change}            # a tracked change's
+    settings, sections = beside(kinds.get("settings")), [s for s in root.iter(f"{_W}sectPr") if s not in before]
     for kind in ("comment", "footnote", "endnote"):                    # comments first: one may stand in a note
         notes |= beside(kinds.get(f"{kind}s"), lambda tree, kind=kind: {
             (kind, n.get(f"{_W}id")): (n.get(f"{_W}author"), _docx(n, notes).replace("\n", " ")) for n in tree})
+    said, refs, shown = {"header": {}, "footer": {}}, {}, {}           # each text once: the sections of a file repeat them
     # The headers of first and of even pages stay in the file when its pages no longer show them.
-    unseen = {"first": not says("titlePg", "0", "false", "off"), "even": not says("evenAndOddHeaders", "0", "false", "off")}
-    said = {"header": {}, "footer": {}}                                # each text once: the sections of a file repeat them
-    for tag, path in dict.fromkeys((ref.tag, links.get(ref.get(f"{_R}id"))) for section in sections for ref in section
-                                   if not unseen.get(ref.get(f"{_W}type"))):
-        kind = tag.removeprefix(_W).removesuffix("Reference")
-        text = beside(path, lambda tree: _docx(tree, {})) if kind in said else ""
+    seen = {"default": True, "even": on(settings, "evenAndOddHeaders")}
+    for section in sections:
+        seen["first"] = on(section, "titlePg")
+        for ref in section:                                            # what it does not name is as in the section before
+            kind, pages = ref.tag.removeprefix(_W).removesuffix("Reference"), ref.get(f"{_W}type", "default")
+            if kind in said and pages in seen:
+                refs[kind, pages] = links.get(ref.get(f"{_R}id"))
+        shown |= dict.fromkeys((kind, path) for (kind, pages), path in refs.items() if seen[pages])
+    for kind, path in shown:
+        text = beside(path, lambda tree: _docx(tree, {}))
         if not re.fullmatch(r"[\W_]*(\d[\W_]*){0,3}", text):          # more than the number of a page
             text = "; ".join(line.strip() for line in text.split("\n") if line.strip())
             said[kind][f"[{kind}: {text}]"] = None
-    counted = not (says("numStart", "1") or says("numRestart", "continuous"))          # from 1 to the end of the file
+    usual = {"numStart": "1", "numRestart": "continuous"}              # from 1 to the end of the file
+    counted = not any(e.get(f"{_W}val") != usual[tag] for tag in usual for tree in (settings, *sections) for e in tree.iter(f"{_W}{tag}"))
     return "\n".join(filter(None, (*said["header"], _docx(root.find(f"{_W}body"), notes, counted), *said["footer"])))
 
 
