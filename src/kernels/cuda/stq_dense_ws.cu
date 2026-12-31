@@ -387,7 +387,7 @@ struct LaunchWs32 {
     }
 };
 struct LaunchWs64 {
-    static constexpr bool kCompact = false;
+    static constexpr bool kCompact = true;
     template<class Policy>
     static void run(dim3 grd, dim3 blk, int blk_per_sm, cudaStream_t st, const DenseRowsArgs& a) {
         launch_ws_grid(stq_dense_ws64_kernel<Policy>, grd, blk, blk_per_sm, st, a);
