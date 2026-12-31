@@ -312,6 +312,8 @@ with tempfile.TemporaryDirectory() as d:
                               ("accept_conv_pct", -1, False), ("draft_len_conv", 3.2, True), ("draft_len_prose", 0, False),
                               ("draft_len_struct", True, False), ("engine_args", "--kv int8", True), ("engine_args", "", False),
                               ("engine_args", 5, False), ("engine_args", "x" * 301, False), ("engine_args", "a\nb", False),
+                              ("ple_io", "direct", True), ("ple_io", "ram", True), ("ple_io", "ssd", False),
+                              ("ple_io", "", False), ("ple_io", 1, False),
                               ("decode_other_tps", 1.5, False)):
         r = row()
         r[key] = value

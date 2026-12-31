@@ -53,6 +53,7 @@ __device__ __forceinline__ const float* i8row_scale(const uint8_t* w, int n_out,
 
 // the kernel's argument record
 struct MP {
+    const int32_t* last_depth;
     Geo geo;
     const uint8_t* xq;                   // the first read's q8_1 rows
     const uint8_t *wq, *wz, *wo;
@@ -208,12 +209,19 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     // there are fewer) and a CTA may take several out tiles
     const bool full = MID_TUNED && G == R_CTA0 + R_HV;
     const bool split = G == R_CTA0 + R_HV || (MID_SPLIT == -4 && G >= 2 * R_HV);
-    const PSplit ps = full ? p_split(b, G, -3) : p_split(b, G, split ? MID_SPLIT : -1);
+    // At the full A3B grid the int8 projection leaves enough non-recurrence CTAs to cover the
+    // matrix. Free all the recurrence CTAs from the pair so they can start each head sooner.
+    const bool dedicated = I8R && MID_N == 2048 && G == R_CTA0 + R_HV;
+    const int mode = dedicated ? -2 : full ? -3 : split ? MID_SPLIT : -1;
+    const PSplit ps = p_split(b, G, mode);
     const int mine = ps.n;
     const int rec_n = G < R_HV ? G : R_HV, rec0 = G - rec_n;
     const bool rec_role = b >= rec0;
-    // alpha/beta producers (CTAs holding jobs), the count a rec head waits for
-    const int nab_tot = (R_HV * 2 * T + 7) / 8, nab = full ? (nab_tot < 40 ? nab_tot : 40) : (nab_tot < G ? nab_tot : G);
+    // Use the idle recurrence CTAs for alpha/beta on the dedicated grid. Each head waits
+    // for exactly the producers with work, including when the window has fewer jobs than CTAs.
+    const int ab_ctas = dedicated ? R_HV : G;
+    const int nab_tot = (R_HV * 2 * T + 7) / 8;
+    const int nab = full ? (nab_tot < 40 ? nab_tot : 40) : (nab_tot < ab_ctas ? nab_tot : ab_ctas);
     const int n_heads = rec_role ? (R_HV - (b - rec0) + rec_n - 1) / rec_n : 0;
     constexpr int O_TILES = O_NOUT / 16;
     const int n_out = p.out != 0 && b < O_TILES ? (O_TILES - b + G - 1) / G : 0;
@@ -268,7 +276,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             if (mine > 0 && (lw >> 2) + 2 * j < nchunk) pair_xfrag_cg(xs[j], (lw >> 2) + 2 * j, hb, g, t, p.xq, nb32, T);
         // the rec heads' alpha/beta (job = head * 2T + 2t + beta), dealt over the CTAs of the second group
         auto ab_jobs = [&]() {
-            const int j0 = full ? (b - Q3_0) * 8 : b * 8, js = full ? 320 : G * 8;
+            const int j0 = full ? (b - Q3_0) * 8 : (dedicated ? b - rec0 : b) * 8, js = full ? 320 : ab_ctas * 8;
             for (int j = j0 + lw; j < R_HV * 2 * T; j += js) {
                 const int head = j / (2 * T), r = j % (2 * T);
                 const float v = ab_one_g(P.ra, head, r & 1, r >> 1, lane);
@@ -278,7 +286,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             if (p.rflag != 0 && ltid == 0 && j0 < R_HV * 2 * T) redrel(&flg[P_NTQ]);
         };
         const bool no_qkv = gi >= mine || ps.tile(gi) >= P_NTQ;   // no qkv tile in this group
-        if (!full && gi == 1 && no_qkv) ab_jobs();
+        if (!full && gi == 1 && no_qkv && (!dedicated || rec_role)) ab_jobs();
         if (ltid == 0 && no_qkv) { STP(true, ST_PAIR_REL + gi); redrel(&c[C_PAIR]); }
         for (int k = gi; k < mine; k += 2) {
             const int ns = P.geo.ns, slot = k % ns;
@@ -319,7 +327,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                 }
             }
             barn(2 + gi, 256);
-            if (gi == 1 && (full ? (b >= Q3_0 && b < Q3_0 + 40 && k == 1) : qrel)) ab_jobs();
+            if (gi == 1 && !dedicated && (full ? (b >= Q3_0 && b < Q3_0 + 40 && k == 1) : qrel)) ab_jobs();
             if (ltid == 0 && qrel) { STP(true, ST_PAIR_REL + gi); redrel(&c[C_PAIR]); }
             if (p.rflag != 0 && ltid == 0 && ps.tile(k) < P_NTQ) redrel(&flg[ps.tile(k)]);
             if (ltid == 0 && k + ns < mine && qrel) { pfence(); m_fill<I8R>(p, P, ps, k + ns, sm); }   // after the release
@@ -383,6 +391,10 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                 a.gate[(size_t) tok * a.h_v + head] = v;
             }
         }
+        // The optional last row shares the primary row's history at depth d.
+        constexpr bool forkable = I8R && TM >= 3 && MID_N == 2048;
+        const int depth = forkable && p.last_depth ? *p.last_depth : TM - 1;
+        const int branch = depth < TM - 1 ? depth : TM;
         float xq[TM], xk[TM], xv[TM];
 #pragma unroll
         for (int t = 0; t < TM; ++t) {
@@ -399,8 +411,8 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             for (int i = 0; i < QK_MAX; ++i) {
                 const int t = rank + 4 * i;
                 if (t >= T) break;
-                yq[i] = conv_silu_x_reg(hq, wq, xq, t);
-                yk[i] = conv_silu_x_reg(hk, wk, xk, t);
+                yq[i] = conv_silu_x_reg(hq, wq, xq, t, depth);
+                yk[i] = conv_silu_x_reg(hk, wk, xk, t, depth);
                 float sq = yq[i] * yq[i], sk = yk[i] * yk[i];
                 for (int o = 16; o > 0; o >>= 1) {
                     sq += __shfl_xor_sync(0xffffffffu, sq, o);
@@ -413,7 +425,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
 #pragma unroll
             for (int t = 0; t < TM; ++t) {
                 if (t >= T) break;
-                const float yv = conv_silu_x(hv, wv, xv, t);
+                const float yv = forkable && t == TM - 1 ? conv_silu_x_reg(hv, wv, xv, t, depth) : conv_silu_x(hv, wv, xv, t);
                 RS_.v_oc[rank][t][lane] = yv;
                 a.h[(size_t) t * Cc + cv] = yv;
             }
@@ -451,6 +463,11 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             RS_.r.red_kv[0][rank][rg][lane] = kv0;
             barn(bid, 128);
         }
+        // Evaluate the sibling first from the common state, then resume the primary
+        // chain from that same state. Keep every result in its physical row.
+        auto slot_of = [&](int i) {
+            return i == branch ? TM - 1 : i - (i > branch);
+        };
 #pragma unroll 1
         for (int t = 0; t < T; ++t) {
             if constexpr (TM > RXT) {
@@ -476,29 +493,30 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             }
             const int u = t & 1;
             const int un = u ^ 1;
-            const int ts = (TM > RXT && t >= RXT) ? (t - RXT) : t;
+            const int row = slot_of(t);
+            const int ts = (TM > RXT && t >= RXT) ? t - RXT : row;
             const bool has_prev = (t > 0) && !(TM > RXT && t == RXT);
             const bool has_next = (t + 1 < T) && !(TM > RXT && t + 1 == RXT);
             if (has_prev && rg == 0) {
-                RS_.v_oc[rank][t - 1][lane] =
+                RS_.v_oc[rank][slot_of(t - 1)][lane] =
                     (RS_.r.red_o[un][rank][0][lane] + RS_.r.red_o[un][rank][1][lane] +
                      RS_.r.red_o[un][rank][2][lane] + RS_.r.red_o[un][rank][3][lane]) * rsqrtf((float) S);
             }
-            const float gg = __expf(RS_.g[t]);
+            const float gg = __expf(RS_.g[row]);
             const float kv_col = RS_.r.red_kv[u][rank][0][lane] + RS_.r.red_kv[u][rank][1][lane] +
                                  RS_.r.red_kv[u][rank][2][lane] + RS_.r.red_kv[u][rank][3][lane];
-            const float delta = (RS_.v_oc[rank][t][lane] - gg * kv_col) * RS_.b[t];
+            const float delta = (RS_.v_oc[rank][row][lane] - gg * kv_col) * RS_.b[row];
             float o = 0.0f;
             float nkv = 0.0f;
             const float* kn_t = RS_.kn[ts] + rg * RPG;
             const float* qn_t = RS_.qn[ts] + rg * RPG;
-            const float* kn_next = has_next ? (RS_.kn[ts + 1] + rg * RPG) : nullptr;
+            const float* kn_next = has_next ? (RS_.kn[TM > RXT ? ts + 1 : slot_of(t + 1)] + rg * RPG) : nullptr;
 #pragma unroll
             for (int r = 0; r < RPG; ++r) {
                 const float sn = fmaf(gg, sreg[r], kn_t[r] * delta);
-                sreg[r] = sn;
+                if (t != branch) sreg[r] = sn;
                 o = fmaf(sn, qn_t[r], o);
-                if (has_next) nkv = fmaf(sn, kn_next[r], nkv);
+                if (has_next) nkv = fmaf(sreg[r], kn_next[r], nkv);
             }
             RS_.r.red_o[u][rank][rg][lane] = o;
             if (has_next) RS_.r.red_kv[un][rank][rg][lane] = nkv;
@@ -506,7 +524,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         }
         if (rg == 0) {
             const int lu = (T - 1) & 1;
-            RS_.v_oc[rank][T - 1][lane] =
+            RS_.v_oc[rank][slot_of(T - 1)][lane] =
                 (RS_.r.red_o[lu][rank][0][lane] + RS_.r.red_o[lu][rank][1][lane] +
                  RS_.r.red_o[lu][rank][2][lane] + RS_.r.red_o[lu][rank][3][lane]) * rsqrtf((float) S);
         }
@@ -899,6 +917,7 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
     p.out = a.out ? 1 : 0;
     p.stamps = a.stamps;
     p.lay = a.ord;
+    p.last_depth = a.last_depth;
     p.in_place = a.in_place ? 1 : 0;
     p.rflag = a.rec_flags ? 1 : 0;
     CUtensorMap stm_map;

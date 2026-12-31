@@ -48,6 +48,23 @@ int main() {
     CHECK(hc_read_step(640, 640, false, true, 320, 512) == 640);
     CHECK(hc_read_step(1024, 640, false, true, 256, 64) == 1024);
     CHECK(hc_read_step(rows, slice, false, false) == slice);
+
+    using basalt::prefill::detail::last_layer_tail_dead;
+    // Only the model's final layer with no downstream consumer of R skips its dead tail.
+    CHECK(!last_layer_tail_dead(38, 40, false, false, false, false, false, false, false, df));
+    CHECK(last_layer_tail_dead(39, 40, false, false, false, false, false, false, false, {}));
+    CHECK(last_layer_tail_dead(39, 40, false, false, false, false, false, true, false, df));
+    CHECK(last_layer_tail_dead(39, 40, false, false, false, false, false, true, true, df));
+    CHECK(!last_layer_tail_dead(39, 40, true, false, false, false, false, false, false, {}));
+    CHECK(!last_layer_tail_dead(39, 40, false, true, false, false, false, false, false, {}));
+    CHECK(!last_layer_tail_dead(39, 40, false, false, true, false, false, false, false, {}));
+    CHECK(!last_layer_tail_dead(39, 40, false, false, false, true, false, false, false, {}));
+    CHECK(!last_layer_tail_dead(39, 40, false, false, false, false, true, false, false, {}));
+    CHECK(!last_layer_tail_dead(39, 40, false, false, false, false, false, true, false, last));
+    CHECK(!last_layer_tail_dead(39, 40, false, false, false, false, false, true, true, last));
+    // A drafter tapping layer 38 via block_input reads layer 39's hc_attn output (before QSA), not its dead tail.
+    const std::vector<int> tap38 = {19, 38};
+    CHECK(last_layer_tail_dead(39, 40, false, false, false, false, false, true, false, tap38));
     if (bad) return 1;
     std::printf("prefill_tap_slot_test: ok\n");
     return 0;

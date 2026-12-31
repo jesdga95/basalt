@@ -73,6 +73,10 @@ public:
     }
 
     PreTokenizer pretokenizer() const override { return {"joyai-llm", pretok_joyai}; }
+    // GGUF-converted packs may name the same split `deepseek-v3` or `deepseek3`
+    std::vector<PreTokenizer> pretokenizers() const override {
+        return {pretokenizer(), {"deepseek-v3", pretok_joyai}, {"deepseek3", pretok_joyai}};
+    }
 
     /// Peer: the second cards hold experts, each a contiguous block of layers. Split: the layers divide between two cards.
     int max_slots() const override { return kMaxRows; }   // one row each of a batch window

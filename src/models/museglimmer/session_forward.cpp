@@ -467,8 +467,9 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     sampling_ = sp;
     sp.row_offsets = offsets;
     bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
-    if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
-        err = "the pick failed";
+    if (const cudaError_t ce = cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st);
+        ce != cudaSuccess) {
+        err = std::string("pick copy: ") + cudaGetErrorString(ce);
         return nullptr;
     }
     return pick_h_;

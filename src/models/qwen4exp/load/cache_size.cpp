@@ -318,22 +318,13 @@ int cache_size(Context& context) {
             if (o.prompt_cache > 0) {
                 uint64_t bytes = 0;
                 std::vector<uint64_t> parts;
-                checkpoint_parts(g, ss, stages, bytes, parts);
-                if (tp_on) {
-                    bytes += basalt::core::conversation_checkpoint_bytes(context.tp->ss, g);
-                    basalt::core::ConversationStateSizes z;
-                    std::string ze;
-                    const bool known = basalt::core::conversation_session_sizes(g, context.tp->ss, z, ze);
-                    parts.push_back(known && z.gdn >= basalt::core::CheckpointBytes::allocator_type::kMinBytes
-                                        ? (uint64_t) z.gdn
-                                        : 0);
-                }
-                // the load reserves the solo chain's blocks before the RAM copy plans; the serve start tops the pool up to the
-                // slots' count after it, in running states of its own size (the first card's session with its head, on a
-                // layer split too), and those blocks are mapped too
+                checkpoint_parts(g, ss, stages, tp_on ? &context.tp->ss : nullptr, bytes, parts);
+                // the load reserves the solo chain's whole running-state blocks before the RAM copy plans; the serve
+                // start tops the pool up to the slots' count after it, and those blocks are mapped too
                 const uint64_t limit = (uint64_t) o.checkpoint_pool_mib << 20;
-                pf.checkpoints = checkpoint_blocks(bytes, parts, limit, o.prompt_cache, 0).pinned;
-                pf.checkpoint_topup = checkpoint_topup(pf.checkpoints, lb.checkpoint, limit, o.prompt_cache, o.batch);
+                const CheckpointBlocks cb = checkpoint_blocks(bytes, parts, limit, o.prompt_cache, 0);
+                pf.checkpoints = cb.pinned;
+                pf.checkpoint_topup = checkpoint_topup(parts, cb.keep, bytes, limit, o.prompt_cache, o.batch);
             }
             const PinBytes pb_plan = pinned_after_cache(pf);
             la.pinned = pb_plan.total();

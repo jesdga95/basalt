@@ -11,6 +11,10 @@ struct Options : CommonOptions {
     /// The forms the pack's weights are in, from its sections (engine_run): the prompt path's readers and buffers follow them.
     bool native_dense = false;   ///< the dense projections are native GGUF blocks (no int8 copy)
     bool hc_bf16 = false;        ///< the hyper-connection matrices are BF16 (no int8 or FP8 copy)
+    bool dense_stq = false;      ///< the pack holds dense STQ-Trellis projections (meta.dense_stq)
+    int64_t dense_stq_max_in = 0;    ///< widest input width among meta.dense_stq projections
+    int64_t dense_stq_max_out = 0;   ///< widest output row count among meta.dense_stq projections
+    int64_t dense_stq_max_ff = 0;    ///< widest ffn_gate output width among meta.dense_stq projections
     /// The verifier's window rows, decided when the expert cache is sized (cache_size): the batch slots' whole draft
     /// windows (kernels::verify_window_rows) when that leaves every expert resident, else the most rows that do; 0
     /// before the decision.

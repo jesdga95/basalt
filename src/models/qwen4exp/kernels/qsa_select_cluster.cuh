@@ -155,6 +155,16 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
     __shared__ int s_above;
     const unsigned rank = cl_rank();
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t qi = blockIdx.y;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    int32_t* out = ids + qi * cap;
+    if (n_kv <= width) {                                // the identity, split over the cluster; no remote access
+        for (int64_t j = (int64_t) rank * CL_T + t; j < n_kv; j += (int64_t) CL_N * CL_T) out[j] = (int32_t) j;
+        return;
+    }
     if (t == 0) {
         for (int i = 0; i < 13; ++i) mbar_init(smem_u32(&mbar[i]), 1);
         asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -166,16 +176,6 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
         mbar_expect(smem_u32(&mbar[12]), CL_N * 8);
     }
     cl_arrive();                                        // phase 0: this CTA runs and its barriers exist
-    pdl_launch_dependents();
-    pdl_wait();
-    const int64_t qi = blockIdx.y;
-    const int32_t* st = steps + qi * kStepCount;
-    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
-    int32_t* out = ids + qi * cap;
-    if (n_kv <= width) {                                // the identity, split over the cluster; no remote access
-        for (int64_t j = (int64_t) rank * CL_T + t; j < n_kv; j += (int64_t) CL_N * CL_T) out[j] = (int32_t) j;
-        return;
-    }
     // the tail block n_bid weighs its cells (0..3); with none it is not a candidate (the reference skips w == 0)
     const int wtail = (int) (n_kv - n_bid * R);
     const int64_t nbe = n_bid + (wtail > 0 ? 1 : 0);
