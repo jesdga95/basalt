@@ -1,6 +1,7 @@
-"""Pictures that a PDF holds as the rows of a PNG, as img2pdf and LaTeX put them there."""
+"""Pictures that a PDF holds as samples: as the rows of a PNG, as img2pdf and LaTeX put them there, or plain."""
 from __future__ import annotations
 
+import base64
 import io
 import random
 import struct
@@ -33,6 +34,17 @@ def some_rows(kind: int, bits: int) -> bytes:
     return zlib.compress(b"".join(bytes([y % 5]) + noise.randbytes(row) for y in range(HEIGHT)))
 
 
+def every_kind():
+    """What a PNG can be without transparency: its kind, bits and palette, and how a PDF names its colours."""
+    for bits in (1, 2, 4, 8, 16):
+        yield GREY, bits, b"", "/DeviceGray"
+        if bits >= 8:
+            yield RGB, bits, b"", "/DeviceRGB"
+        if bits <= 8:
+            table = random.Random(bits).randbytes(3 << bits)
+            yield PALETTE, bits, table, f"[/Indexed /DeviceRGB {(1 << bits) - 1} <{table.hex()}>]"
+
+
 def stream(data: bytes, entries: str = "") -> bytes:
     return f"<< {entries} /Length {len(data)} >>\nstream\n".encode() + data + b"\nendstream"
 
@@ -59,13 +71,24 @@ class StoredPngs(unittest.TestCase):
 
     def test_the_png_comes_out_as_it_went_in(self):
         """pypdf gives other pixels for 2, 4 and 16 bits, and for 1 bit where a filter looks to the left."""
-        for bits in (1, 2, 4, 8, 16):
-            table = random.Random(bits).randbytes(3 << bits) if bits <= 8 else b""
-            spaces = {GREY: "/DeviceGray", RGB: "/DeviceRGB", PALETTE: f"[/Indexed /DeviceRGB {(1 << bits) - 1} <{table.hex()}>]"}
-            for kind in {1: (GREY, PALETTE), 2: (GREY, PALETTE), 4: (GREY, PALETTE), 8: (GREY, PALETTE, RGB), 16: (GREY, RGB)}[bits]:
-                with self.subTest(bits=bits, kind=kind):
-                    rows = some_rows(kind, bits)
-                    self.check(pdf(picture(kind, bits, rows, spaces[kind])), png(kind, bits, rows, table if kind == PALETTE else b""))
+        for kind, bits, table, space in every_kind():
+            with self.subTest(bits=bits, kind=kind):
+                rows = some_rows(kind, bits)
+                self.check(pdf(picture(kind, bits, rows, space)), png(kind, bits, rows, table))
+
+    def test_plain_samples_become_the_rows_of_a_png(self):
+        """As Pillow stores a picture with a palette, and programs that make a PDF smaller store any. pypdf gives other pixels for 2, 4
+        and 16 bits, and a black picture for a palette in hex or without a filter."""
+        ways = {" ": bytes, "/Filter /FlateDecode": zlib.compress, "/Filter /ASCIIHexDecode": lambda samples: samples.hex().encode() + b">",
+                "/Filter [/ASCII85Decode /FlateDecode]": lambda samples: base64.a85encode(zlib.compress(samples)) + b"~>",
+                "/Filter [/FlateDecode] /DecodeParms [<< /Predictor 1 >>]": lambda samples: zlib.compress(samples + b"\n")}
+        for kind, bits, table, space in every_kind():
+            row = (WIDTH * bits * (3 if kind == RGB else 1) + 7) // 8
+            samples = random.Random(bits).randbytes(row * HEIGHT)
+            want = png(kind, bits, zlib.compress(b"".join(b"\0" + samples[y * row:(y + 1) * row] for y in range(HEIGHT)), 1), table)
+            for filters, pack in ways.items():
+                with self.subTest(bits=bits, kind=kind, filters=filters):
+                    self.check(pdf(picture(kind, bits, pack(samples), space, filters=filters)), want)
 
     def test_other_ways_to_write_the_same(self):
         table, rows = random.Random(0).randbytes(768), some_rows(PALETTE, 8)
@@ -76,12 +99,13 @@ class StoredPngs(unittest.TestCase):
                     self.check(pdf(picture(PALETTE, 8, rows, space, filters=filters), **objects), png(PALETTE, 8, rows, table))
         for kind, colors in ((GREY, 1), (RGB, 3)):
             rows = some_rows(kind, 8)
-            self.check(pdf(picture(kind, 8, rows, "[/ICCBased 5 0 R]"), Profile=stream(b"", f"/N {colors}")), png(kind, 8, rows))
+            self.check(pdf(picture(kind, 8, rows, "[/ICCBased 5 0 R]", "/ImageMask false"), Profile=stream(b"", f"/N {colors}")),
+                       png(kind, 8, rows))
 
     def test_a_palette_of_another_length(self):
         """Its last colour is the one that the PDF names, also for samples past it. A colour that is missing is black."""
         rows, light = some_rows(PALETTE, 4), b"\xf0\xf1\xf2"
-        for last, table, colours in ((1, light * 2, light * 16), (1, bytes(3) + light + b"abc", bytes(3) + light * 15),
+        for last, table, colours in ((-1, light, light * 16), (1, bytes(3) + light + b"abc", bytes(3) + light * 15),
                                      (3, light * 2, light * 2 + bytes(42)), (1, light[:2], light[:2] + bytes(46))):
             with self.subTest(last=last, table=table):
                 self.check(pdf(picture(PALETTE, 4, rows, f"[/Indexed /DeviceRGB {last} <{table.hex()}>]")), png(PALETTE, 4, rows, colours))
@@ -96,8 +120,8 @@ class StoredPngs(unittest.TestCase):
             "inverted": pdf(picture(GREY, 8, rows, grey, "/Decode [1 0]")),
             "with a soft mask": pdf(picture(GREY, 8, rows, grey, "/SMask 5 0 R"), Mask=picture(GREY, 8, rows, grey)),
             "with a clear colour": pdf(picture(GREY, 8, rows, grey, "/Mask [0 9]")),
-            "a stencil": pdf(picture(GREY, 1, some_rows(GREY, 1), grey, "/ImageMask true")),
-            "no filters": parms(f"/Predictor 1 /Columns {WIDTH}"),
+            "a stencil": pdf(picture(GREY, 1, some_rows(GREY, 1), "/None", "/ImageMask true").replace(b"/ColorSpace /None", b"")),
+            "samples missing": pdf(picture(GREY, 8, zlib.compress(unpacked[:WIDTH * HEIGHT - 1]), grey, filters="/Filter /FlateDecode")),
             "TIFF's filter": parms(f"/Predictor 2 /Columns {WIDTH}"),
             "rows of another width": parms(f"/Predictor 15 /Columns {WIDTH + 1}"),
             "rows in colour": parms(f"/Predictor 15 /Columns {WIDTH} /Colors 3"),
@@ -121,10 +145,11 @@ class StoredPngs(unittest.TestCase):
 
     def test_one_over_the_encoders_limits_is_halved(self):
         for kind, space in ((GREY, "/DeviceGray"), (PALETTE, f"[/Indexed /DeviceRGB 255 <{random.Random(0).randbytes(768).hex()}>]")):
-            file = pdf(picture(kind, 8, some_rows(kind, 8), space))
-            for limit in ({"IMAGE_MAX_PIXELS": 5000}, {"IMAGE_MAX_BYTES": 6000}):
-                with self.subTest(kind=kind, **limit), mock.patch.multiple(documents, **limit):
-                    self.assertEqual([shape(p) for p in read(file)[1]], [("PNG", 51, 34)])
+            for filters in ("", "/Filter /FlateDecode"):
+                file = pdf(picture(kind, 8, some_rows(kind, 8), space, filters=filters))
+                for limit in ({"IMAGE_MAX_PIXELS": 5000}, {"IMAGE_MAX_BYTES": 6000}):
+                    with self.subTest(kind=kind, filters=filters, **limit), mock.patch.multiple(documents, **limit):
+                        self.assertEqual([shape(p) for p in read(file)[1]], [("PNG", 51, 34)])
 
     def test_which_of_two_pictures_is_the_page(self):
         """The larger one. One over pypdf's limit, which grey reaches later, may be only the background of a smaller one."""
@@ -149,10 +174,11 @@ class StoredPngs(unittest.TestCase):
 class OtherPictures(unittest.TestCase):
     def test_a_png_that_pypdf_wrote_is_not_written_again(self):
         from PIL import Image
-        for mode, bits, kind, space in (("RGB", 8, RGB, "/DeviceRGB"), ("1", 1, GREY, "/DeviceGray")):
+        for mode, bits, kind, space, decode in (("RGB", 8, RGB, "/DeviceRGB", "0 1 0 1 0 1"), ("1", 1, GREY, "/DeviceGray", "0 1")):
             image = Image.effect_noise(SIZE, 80).convert(mode)
+            stored = picture(kind, bits, zlib.compress(image.tobytes()), space, f"/Decode [{decode}]", filters="/Filter /FlateDecode")
             with self.subTest(mode=mode), mock.patch.object(documents, "_png", side_effect=AssertionError):
-                [found] = read(pdf(picture(kind, bits, zlib.compress(image.tobytes()), space, filters="/Filter /FlateDecode")))[1]
+                [found] = read(pdf(stored))[1]
                 self.assertTrue(Image.open(io.BytesIO(found)).tobytes() == image.tobytes())
 
 

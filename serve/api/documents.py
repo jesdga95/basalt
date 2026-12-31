@@ -506,11 +506,11 @@ def _largest(page, images: dict, colour_pixels: int = 75_000_000 // 4) -> tuple:
     pypdf's size limit, which is `colour_pixels` in colour."""
     best, size, over = None, 0, {}
     for key, stored in images.items():
-        png = stored_png(stored, IMAGE_MAX_PIXELS, IMAGE_MAX_BYTES)
+        png = stored if isinstance(stored, bytes) else stored_png(stored, IMAGE_MAX_PIXELS, IMAGE_MAX_BYTES)
         if png is not None:
-            pixels = stored["/Width"] * stored["/Height"]
+            pixels = int.from_bytes(png[16:20]) * int.from_bytes(png[20:24])
             if pixels > colour_pixels and png[25] == 2:            # the kind of a PNG in colour without a palette
-                over[key] = stored
+                over[key] = png
             elif pixels > size:
                 best, size = png, pixels
             continue
