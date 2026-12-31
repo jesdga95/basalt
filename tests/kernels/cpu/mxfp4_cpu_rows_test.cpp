@@ -318,22 +318,40 @@ int check_sectors(bool bench) {
         if (check_sector_pool(weights)) return 1;
         std::memcpy(packed->data, weights.data(), kPlane);
         if (!arrange(packed->data)) return 1;
-        std::vector<float> w(n), x(n), out(rows);
-        std::vector<uint8_t> input(ggml_row_size(GGML_TYPE_Q8_0, n));
+        std::vector<float> w(n), x(n), out(rows), whole(rows), halves(rows);
+        std::vector<uint8_t> input(ggml_row_size(GGML_TYPE_Q8_0, n)), sliced(input.size());
         Plan plan;
         double max_abs = 0, max_rel = 0;
         const auto* dot = ggml_get_type_traits_cpu(GGML_TYPE_MXFP4);
         for (int sparsity : {0, 50, 82, 95, 100}) {
             for (float& v : x) v = (int) (rng() % 100) < sparsity ? 0.f : (rng() % 1024) / 1024.f;
+            if (sparsity == 50) {
+                // A maximum of 127/128 makes both half-integer ties exact.
+                x[0] = 127.f / 128.f;
+                x[1] = 0.5f / 128.f;
+                x[2] = 1.5f / 128.f;
+                std::fill(x.begin() + 3, x.begin() + kQ8Block, 0.f);
+            }
             ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(x.data(), input.data(), n);
+            // Complete unequal producer ranges out of order, including a single block.
+            std::fill(sliced.begin(), sliced.end(), 0xff);
+            quantize(x.data(), sliced.data(), 3 * kQ8Block, n);
+            quantize(x.data(), sliced.data(), 0, kQ8Block);
+            if (sliced[kQ8Bytes] != 0xff || sliced[3 * kQ8Bytes - 1] != 0xff) return 1;
+            quantize(x.data(), sliced.data(), kQ8Block, 3 * kQ8Block);
+            if (sliced != input) return 1;
             ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(input.data(), x.data(), n);
             prepare(input.data(), plan);
             if (!plan.valid) return 1;
+            apply(packed->data, plan, whole.data(), 0, rows);
+            for (int r = 0; r < rows; r += 32) apply(packed->data, plan, halves.data(), r, r + 32);
+            if (std::memcmp(whole.data(), halves.data(), rows * sizeof(float))) return 1;
             // An uneven split crosses an output tile. Neither part may write the other's rows.
             std::fill(out.begin(), out.end(), -12345.f);
             apply(packed->data, plan, out.data(), 0, 73);
             if (out[73] != -12345.f) return 1;
             apply(packed->data, plan, out.data(), 73, rows);
+            if (std::memcmp(whole.data(), out.data(), rows * sizeof(float))) return 1;
             for (int r = 0; r < rows; ++r) {
                 const auto* row = weights.data() + r * kStride;
                 float expected = 0;

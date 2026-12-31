@@ -366,6 +366,10 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
     quantize_act(f.gu_act, x, dst, f.n_embd);
 }
 
+void sectors::quantize(const float* hidden, uint8_t* dst, int lo, int hi) {
+    quantize_act(GGML_TYPE_Q8_0, hidden + lo, dst + (lo / kQ8Block) * kQ8Bytes, hi - lo);
+}
+
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     if (f.d_act == kNativeActF32) {
         std::memcpy(dst, h, f.h_bytes);

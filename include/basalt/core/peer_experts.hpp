@@ -185,9 +185,11 @@ public:
                 std::string& err, float* out = nullptr);
     /// `launch` for a model that states its own layout: the entries i with kind[i] == 2 of `layer`, whose blobs the layout describes.
     /// For small windows with direct output, mapped_input lets the quantizer read x in place.
-    /// The caller holds the portable mapped input unchanged through finish.
+    /// The caller holds the portable mapped input unchanged through finish. For short decode
+    /// windows, mapped_reply lets a sector down product write final rows without a scatter.
     bool launch_layout(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids, int64_t n_tok,
-                       int64_t k, const int32_t* kind, std::string& err, float* out, bool mapped_input = false);
+                       int64_t k, const int32_t* kind, std::string& err, float* out, bool mapped_input = false,
+                       bool mapped_reply = false);
     /// What `launch` adds to its rows after the down product: the layer's column of the table on this card, and each token's adapter
     /// (host; -1: none). Holds until the next call; needs open_adapters. For native formats with the plain SwiGLU.
     struct RowAdapters {

@@ -555,13 +555,13 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) mx_vscore_wide_kernel(co
 // Rescore every row at or above its column's threshold exactly (native_mxfp8_mmvq's bits), in 8-column slabs with
 // 16 warps cooperating per 16-row group on FP16 tensor cores.  Each listed row carries an 8-bit column mask in its top
 // byte so unioned candidates share weight loads while untouched columns keep their exact single-column approximate bits.
-template <int N_IN>
+template <int N_IN, bool Striped = false>
 __global__ void __launch_bounds__(VRESCORE) mx_vrescore_kernel(const uint8_t* __restrict__ w,
                                                                const uint32_t* __restrict__ x_u32,
                                                                float* __restrict__ y, int n_out, int ncols,
                                                                const VScratch* __restrict__ vs,
                                                                const int* __restrict__ col_from, int64_t ld_y) {
-    __shared__ uint32_t list[VLIST];
+    __shared__ uint32_t list[Striped ? 4 * VRESCORE : VLIST];
     __shared__ float s_part[8 * 16 * 17];
     __shared__ float thr[8];
     __shared__ unsigned count;
@@ -577,8 +577,11 @@ __global__ void __launch_bounds__(VRESCORE) mx_vrescore_kernel(const uint8_t* __
         if (tid < sc) thr[tid] = __ldcg(&vs->thr[c0 + tid]);
         if (tid == 0) count = 0u;
         __syncthreads();
-        for (int i0 = blockIdx.x * step; i0 < n4; i0 += gridDim.x * step) {
-            const int r4 = i0 + tid;
+        // Short windows fit a single scan across the grid. Interleave runs of four float4s
+        // so a dense neighborhood of candidates cannot serialize one block's dot products.
+        const int start = Striped ? 0 : (int) blockIdx.x * step;
+        for (int i0 = start; i0 < n4; i0 += gridDim.x * step) {
+            const int r4 = Striped ? ((tid / 4) * (int) gridDim.x + (int) blockIdx.x) * 4 + tid % 4 : i0 + tid;
             uint32_t cm0 = 0u, cm1 = 0u, cm2 = 0u, cm3 = 0u;
             if (r4 < n4) {
                 for (int col = sc_from; col < sc; ++col) {
@@ -612,13 +615,18 @@ __global__ void __launch_bounds__(VRESCORE) mx_vrescore_kernel(const uint8_t* __
                 if (cm2 != 0u) list[base++] = (cm2 << 24) | (uint32_t) (4 * r4 + 2);
                 if (cm3 != 0u) list[base++] = (cm3 << 24) | (uint32_t) (4 * r4 + 3);
             }
-            if (__syncthreads_or(full) || i0 + gridDim.x * step >= n4) {
+            if (__syncthreads_or(full) || Striped || i0 + gridDim.x * step >= n4) {
                 const unsigned n = count;
                 const unsigned ng = (n + 15u) >> 4;
                 for (unsigned grp = 0u; grp < ng; ++grp)
                     mx_rescore_group16<N_IN>(w, x_u32, y, ld_y, c0, sc, list, grp, n, tid, s_part);
-                if (tid == 0) count = 0u;
-                __syncthreads();
+                // Only a multi-pass scan reuses the list. Even an empty list needs all
+                // warps to finish reading count before its reset.
+                if constexpr (!Striped) {
+                    __syncthreads();
+                    if (tid == 0) count = 0u;
+                    __syncthreads();
+                }
             }
         }
     }
@@ -730,7 +738,16 @@ void vscore_dispatch(const void* proxy, const void* x_q8_1, float* y, int n_out,
 template <int N_IN>
 void vrescore_launch(const void* weights, const void* x_q8_1, float* y, int n_out, int64_t ld_y, int ncols,
                      const VScratch* vs, const int* col_from, cudaStream_t s) {
-    launch_pdl(mx_vrescore_kernel<N_IN>, dim3((unsigned) (2 * sm_count())), dim3(VRESCORE), 0, s,
+    const int sms = sm_count();
+    if constexpr (N_IN == 3072) {
+        const int blocks = 4 * sms;
+        if (ncols >= 2 && ncols <= 4 && !col_from && n_out / 4 <= blocks * VRESCORE) {
+            launch_pdl(mx_vrescore_kernel<N_IN, true>, dim3((unsigned) blocks), dim3(VRESCORE), 0, s,
+                       (const uint8_t*) weights, (const uint32_t*) x_q8_1, y, n_out, ncols, vs, col_from, ld_y);
+            return;
+        }
+    }
+    launch_pdl(mx_vrescore_kernel<N_IN>, dim3((unsigned) (2 * sms)), dim3(VRESCORE), 0, s,
                (const uint8_t*) weights, (const uint32_t*) x_q8_1, y, n_out, ncols, vs, col_from, ld_y);
 }
 

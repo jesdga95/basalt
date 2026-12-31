@@ -188,8 +188,7 @@ void lay_drafts(Drafts& d, const Geometry& g, int64_t context, A&& a, bool need_
 // ... and each session's own: its chain's positions and tokens, its picks' log probabilities.
 template <class A>
 void lay_draft_own(Drafts& d, A&& a) {
-    d.lp = (float*) a((size_t) kMaxDrafts * bk::kLogprobStride * 4);
-    d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);   // positions [kMaxDrafts], the anchor, the drafts [kMaxDrafts]
+    d.io = (int32_t*) a(Drafts::kBytes);
 }
 // The bytes of a session's fixed region.
 uint64_t fixed_bytes(const Geometry& g, bool mtp, int rows) {
@@ -484,6 +483,7 @@ bool Session::init(std::string& err) {
         const Drafts& d = m_.batch().draft;
         ds_.w = d.w, ds_.hin = d.hin, ds_.cat = d.cat, ds_.x = d.x, ds_.res = d.res, ds_.logits = d.logits, ds_.lp_scr = d.lp_scr, ds_.screen = d.screen;
         lay_draft_own(ds_, b);
+        ds_.lp = (float*) (ds_.io + Drafts::kScores);
     }
     gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
@@ -497,13 +497,13 @@ bool Session::init(std::string& err) {
     io_h_ = (int32_t*) h;
     pick_h_ = io_h_ + (size_t) kStage * 3 * w_.R;
     if (m_.mtp()) {
-        if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4, cudaHostAllocDefault) != cudaSuccess) {
+        if (cudaHostAlloc(&h, Drafts::kBytes, cudaHostAllocDefault) != cudaSuccess) {
             err = "cannot pin the drafter's staging";
             return false;
         }
         pinned_.push_back(h);
         ds_.io_h = (int32_t*) h;
-        ds_.lp_h = (float*) h + 64;
+        ds_.lp_h = (float*) (ds_.io_h + Drafts::kScores);
     }
     draws_.init(g_.n_vocab, [this](size_t bytes) {
         bool k = true;

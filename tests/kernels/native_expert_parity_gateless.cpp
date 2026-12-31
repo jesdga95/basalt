@@ -6,6 +6,7 @@
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "../../src/kernels/cpu/sectors/async.hpp"
 
+#include <memory>
 #include <numeric>
 #include <random>
 
@@ -506,9 +507,10 @@ struct SpCall {
         cudaMemcpy(ddst, dst.data(), E * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dtok, tok.data(), E * 4, cudaMemcpyHostToDevice);
     }
-    void call(const bk::NativeExpertLayout& L, cudaStream_t s) {
+    void call(const bk::NativeExpertLayout& L, cudaStream_t s, float* reply = nullptr) {
         const auto* table = dptr + (L.colmajor_down || L.down_sectors ? cap_g : 0);
-        bk::native_expert_grouped(L, table, dstart, dn, ddst, dtok, cap_g, cap_e, dxq, dscr, dout, s);
+        bk::native_expert_grouped(L, table, dstart, dn, ddst, dtok, cap_g, cap_e, dxq, dscr,
+                                  reply ? reply : dout, s, 0, reply != nullptr);
     }
     std::vector<float> out() const {
         std::vector<float> o((size_t) E * GH);

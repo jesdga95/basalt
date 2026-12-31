@@ -26,6 +26,12 @@ void ExpertPool::prefetch_until_ready(int e, const uint8_t* p, size_t bytes) con
     warm_sink_.fetch_add(acc, std::memory_order_relaxed);
 }
 
+static bool split_sector_quant(const NativeFmt& f, int gran, int groups) {
+    return f.down_sectors && gran == sectors::kQ8Block && groups == 0 &&
+           f.gu_type == GGML_TYPE_MXFP4 && f.d_type == GGML_TYPE_MXFP4 &&
+           f.d_act == GGML_TYPE_Q8_0 && f.n_ffk == f.n_ff;
+}
+
 void ExpertPool::native_gu_range(int e, int r0, int r1, int which) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const ExpertJobMulti& j = mjobs_[e];
@@ -113,6 +119,8 @@ void ExpertPool::native_gu_range(int e, int r0, int r1, int which) {
     float* ff[MAXT];
     for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
     native_gu_rows(jf, j.blob, j.nact, j.nt, ff, r0, r1);
+    if (split_sector_quant(jf, fused_gu_gran_, n_groups_))
+        for (int t = 0; t < j.nt; ++t) sectors::quantize(ff[t], sb.hq[t], r0, r1);
 }
 
 void ExpertPool::native_down_range(int e, int r0, int r1) {
@@ -233,10 +241,12 @@ void ExpertPool::native_quantize(int e) {
             return;
         }
     }
-    for (int t = 0; t < mjobs_[e].nt; ++t)
-        if (q2_native_kernels(jf.d_type) && jf.n_ff <= kActMaxWidth) act_quant_any(sb.ff[t], (int) jf.n_ff, sb.a2[t]);
-        else native_quant_h(jf, sb.ff[t], sb.hq[t]);
-    // This worker owns the quantized activation until the ready store.
+    if (!split_sector_quant(jf, fused_gu_gran_, n_groups_)) {
+        for (int t = 0; t < mjobs_[e].nt; ++t)
+            if (q2_native_kernels(jf.d_type) && jf.n_ff <= kActMaxWidth) act_quant_any(sb.ff[t], (int) jf.n_ff, sb.a2[t]);
+            else native_quant_h(jf, sb.ff[t], sb.hq[t]);
+    }
+    // The last gu_left decrement acquires every producer's blocks before ready is published.
     if constexpr (platform::kX86) {
         if (jf.down_sectors && nfmt_->down_sectors && sector_plans_)
             for (int t = 0; t < mjobs_[e].nt; ++t) sectors::prepare(sb.hq[t], sector_plans_[e * MAXT + t]);

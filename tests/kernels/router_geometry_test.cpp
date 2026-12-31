@@ -8,7 +8,9 @@
 // tie), and the weights must match the host's to float rounding. A second pass hands router_select logits with exact
 // ties and NaNs, where only the rule decides.
 #include "basalt/core/pinned.hpp"
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/router.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 
 #include <cuda_runtime.h>
@@ -170,6 +172,63 @@ bool test_select() {
     cudaEvent_t start, stop;
     cudaEventCreate(&start);
     cudaEventCreate(&stop);
+    // The last token moves through every lane of a narrow window. Use the unchanged wide
+    // router and the independent MMVF above as bit references, including the padded triple.
+    a.n_embd = D;
+    std::vector<uint16_t> router(NE * D);
+    for (auto& code : router) code = bf16_from_f32(sample() / 32.f);
+    Dev<uint16_t> matrix(router);
+    Dev<float> logits(32 * NE);
+    router_logits_bf16(input.p, matrix.p, 32, a, logits.p, st);
+    router_select_latent(logits.p, db.p, 32, a.weight_scale, di.p, dw.p, input.p, gate.p, fused.p, st);
+    if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+    const auto full = logits.down(32 * NE), full_w = dw.down(32 * K);
+    const auto full_ids = di.down(32 * K);
+    ok &= std::memcmp(fused.down(32 * L).data(), expected.data(), 32 * L * sizeof(float)) == 0;
+    double lat_abs = 0., lat_rel = 0.;
+    for (int n = 1; n <= 4; ++n) {
+        const int first = 32 - n;
+        const float* src = input.p + first * D;
+        auto narrow = [&] {
+            const PdlScope pdl(true, true);
+            router_logits_3072(src, matrix.p, n, logits.p, st);
+            router_select_latent(logits.p, db.p, n, a.weight_scale, di.p, dw.p, src, gate.p, fused.p, st);
+        };
+        cudaMemsetAsync(logits.p, 0xff, n * NE * sizeof(float), st);
+        cudaMemsetAsync(di.p, 0xff, n * K * sizeof(int32_t), st);
+        cudaMemsetAsync(dw.p, 0xff, n * K * sizeof(float), st);
+        cudaMemsetAsync(fused.p, 0xff, (n + 1) * L * sizeof(float), st);
+        narrow();
+        if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+        const auto got = fused.down((n + 1) * L);
+        if (std::memcmp(logits.down(n * NE).data(), full.data() + first * NE, n * NE * sizeof(float)) ||
+            std::memcmp(di.down(n * K).data(), full_ids.data() + first * K, n * K * sizeof(int32_t)) ||
+            std::memcmp(dw.down(n * K).data(), full_w.data() + first * K, n * K * sizeof(float)) ||
+            std::memcmp(got.data(), expected.data() + first * L, n * L * sizeof(float)) ||
+            !std::all_of(got.begin() + n * L, got.end(), [](float v) { return std::isnan(v); })) {
+            std::printf("narrow router mismatch at width %d\n", n);
+            return false;
+        }
+        for (int r = 0; r < L; ++r) {
+            double sum = 0.;
+            for (int i = 0; i < D; ++i) sum += (double) x[first * D + i] * f32_from_bf16(lat[r * D + i]);
+            const double err = std::fabs(sum - got[r]);
+            if (!std::isfinite(err)) return false;
+            lat_abs = std::max(lat_abs, err);
+            if (sum != 0.) lat_rel = std::max(lat_rel, err / std::fabs(sum));
+        }
+        constexpr int calls = 500;
+        cudaEventRecord(start, st);
+        for (int i = 0; i < calls; ++i) narrow();
+        cudaEventRecord(stop, st);
+        if (cudaEventSynchronize(stop) != cudaSuccess) return false;
+        float ms = 0.f;
+        if (cudaEventElapsedTime(&ms, start, stop) != cudaSuccess || ms <= 0.f) return false;
+        const double us = ms * 1000. / calls;
+        std::printf("gate + select_latent n=%d %.3f us, %.2f logical weight GB/s\n", n, us, 2. * D * (NE + L) / (1000. * us));
+    }
+    std::printf("latent vs MMVF max abs 0 relative 0, vs FP64 max abs %.3e relative %.3e\n", lat_abs, lat_rel);
+    ok &= lat_abs < 1e-5;
     for (int n : {1, 4, 16, 32, 64}) {
         const int off = T - n;
         run(n, off);

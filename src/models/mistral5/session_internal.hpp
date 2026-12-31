@@ -83,6 +83,11 @@ bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffe
 
 /// The MTP block's chain: its scratch (one row), its inputs and its graphs by draft count.
 struct Drafts {
+    // Solo and peer slots stage positions and the anchor, then read the picks and one score per pick together.
+    // Tensor sessions own a separate layout with full logprob rows.
+    static constexpr int kPicks = kMaxDrafts + 1;
+    static constexpr int kScores = kPicks + kMaxDrafts;
+    static constexpr size_t kBytes = kScores * sizeof(int32_t) + kMaxDrafts * sizeof(float);
     Work w;
     float* hin = nullptr;       // [E] the hidden state the first step reads
     float* cat = nullptr;       // [2E]
@@ -91,7 +96,7 @@ struct Drafts {
     float* logits = nullptr;    // [V]
     float *lp = nullptr, *lp_scr = nullptr;
     void* screen = nullptr;     // the head screen's scratch
-    int32_t* io = nullptr;      // [0] the first step's position, [1] its token, [2..] each draft
+    int32_t* io = nullptr;      // positions, anchor, draft IDs
     int32_t* io_h = nullptr;    // pinned
     float* lp_h = nullptr;      // pinned
     std::map<uint64_t, core::CapturedGraph> graphs;

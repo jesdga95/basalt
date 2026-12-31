@@ -165,7 +165,9 @@ struct TierExperts::Impl {
             }
             if (!any) continue;
             std::string err;
-            if (!ps[c]->launch_layout(layer, layout_of(layer), x_m, ids_m, rows, k, kind.data(), err, out_m, rows <= kRows)) {
+            const bool mapped_reply = !peer_only && layer < learn_layers && rows <= kSoloRows;
+            if (!ps[c]->launch_layout(layer, layout_of(layer), x_m, ids_m, rows, k, kind.data(), err, out_m,
+                                      rows <= kRows, mapped_reply)) {
                 fail("the second card: " + err);
                 return;
             }

@@ -111,11 +111,12 @@ void native_expert_act_rows(const cpu::NativeFmt& f, const float* x, int64_t row
 /// (exl3_kernels.hpp) x_q8_1 is the tokens' float rows instead (native_expert_act_rows writes either).
 /// `grid_groups` (1 .. cap_groups; 0 = cap_groups) groups run side by side, a block row each striding over the rest:
 /// a call that usually has few groups or none (the verify window's PCIe share) launches less for the ones it does
-/// not have.  The results do not depend on it.
+/// not have.  The results do not depend on it. For a plain sector launch into mapped host rows,
+/// `mapped_output` gathers each block's results for a contiguous warp store.
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           int64_t grid_groups = 0);
+                           int64_t grid_groups = 0, bool mapped_output = false);
 /// The second half of a grouped call whose gate and up rows ([cap_entries][n_ff] each, entry e in row e) the caller's own
 /// launch writes: the SwiGLU with the q8_1 blocks into `hq`, then the down rows, each a programmatic dependent of the
 /// launch before it on `stream`.  A group a block row up to a fixed count, striding past it.

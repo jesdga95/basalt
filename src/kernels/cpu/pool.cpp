@@ -679,7 +679,12 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     fused_gu_gran_ = 1;
     fused_d_gran_ = 1;
     if (f.down_sectors) {
-        // Each dot product writes one 32-row tile. Share whole tiles between workers.
+        // Give each producer whole Q8_0 blocks. Grouped workers cut their own ranges.
+        if (n_groups_ == 0 && !any_exl3 && f.n_ff % sectors::kQ8Block == 0) {
+            fused_gu_gran_ = sectors::kQ8Block;
+            fused_gu_parts_ = (std::min)(fused_gu_parts_, (int) f.n_ff / fused_gu_gran_);
+        }
+        // A whole tile shares the weight loads across both 32-row halves.
         fused_d_gran_ = 32;
         fused_d_parts_ = (std::min)(fused_d_parts_, (int) f.n_embd / fused_d_gran_);
         if (n_groups_ == 0 && f.n_embd % 64 == 0 && f.n_embd / 64 == threads) {
