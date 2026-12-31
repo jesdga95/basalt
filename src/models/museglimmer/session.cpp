@@ -234,6 +234,7 @@ Session::~Session() {
     for (cudaEvent_t e : stage_ev_)
         if (e) cudaEventDestroy(e);
     if (pipe_ev_) cudaEventDestroy(pipe_ev_);
+    if (ready_ev_) cudaEventDestroy(ready_ev_);
     if (stream_) cudaStreamDestroy(stream_);
 }
 
@@ -353,6 +354,9 @@ bool Session::init(std::string& err) {
         if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (ok && m_.cut().cards() == 2 && m_.device_of(0) != m_.device_of(1) && m_.sessions() > 1 &&
         cudaEventCreateWithFlags(&pipe_ev_, cudaEventDisableTiming) != cudaSuccess)
+        ok = false;
+    if (ok && m_.sessions() > 1 && m_.has_drafter() &&
+        cudaEventCreateWithFlags(&ready_ev_, cudaEventDisableTiming) != cudaSuccess)
         ok = false;
     if (!ok) {
         cudaGetLastError();

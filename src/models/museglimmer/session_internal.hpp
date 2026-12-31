@@ -399,6 +399,7 @@ private:
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)
     cudaEvent_t stage_ev_[kStage] = {};
     cudaEvent_t pipe_ev_ = nullptr;
+    cudaEvent_t ready_ev_ = nullptr;
     int pipe_chain_ = 0;
     bool pipe_active_ = false;
     float* active_blog_ = nullptr;

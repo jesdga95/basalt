@@ -133,8 +133,12 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     Shared& sh = *sh_;
     DraftScratch& d = sh.draft;
     const cudaStream_t s = ss[act[0].slot]->stream_;
-    for (size_t a = 1; a < act.size(); ++a)
-        if (cudaStreamSynchronize(ss[act[a].slot]->stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: a session's stream failed"};
+    for (size_t a = 1; a < act.size(); ++a) {
+        Session& peer = *ss[act[a].slot];
+        if (cudaEventRecord(peer.ready_ev_, peer.stream_) != cudaSuccess ||
+            cudaStreamWaitEvent(s, peer.ready_ev_, 0) != cudaSuccess)
+            return {model::Status::Error, "museglimmer: a session's stream failed"};
+    }
     cudaStreamWaitEvent(s, sh.draft_done, 0);
     if (sh.split && sh.split->stage0_idle) cudaStreamWaitEvent(s, sh.split->stage0_idle, 0);
     Session& first = *ss[act[0].slot];
