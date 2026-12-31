@@ -607,7 +607,8 @@ void run_bench(const sk::StqDecodeScratch& sc, cudaStream_t st) {
         {"ffn_gate  19968x6656", 19968, 6656},
         {"ffn_down  6656x19968", 6656, 19968},
     };
-    const int Ts[] = {1, 4, 8, 16, 32, 64};
+    // Row-width curve, including both sides of the ws16/ws32 and single/double-weight-pass edges (T=17, 33).
+    const int Ts[] = {1, 8, 16, 17, 24, 32, 33, 48, 64};
     uint16_t* d_x16 = nullptr;
     float* d_y = nullptr;
     need_cuda(cudaMalloc(&d_x16, (size_t) 64 * 19968 * 2), "bench x16");
@@ -663,7 +664,7 @@ void run_bench(const sk::StqDecodeScratch& sc, cudaStream_t st) {
         }
         cudaFree(d_nv);
 
-        for (int n : {40, 48, 56}) {
+        for (int n : {48, 56, 60, 64}) {
             HostStqMat m;
             m.fill_random(c.rows, c.K, n, (uint32_t) (9000 + n));
             m.upload();
@@ -681,6 +682,36 @@ void run_bench(const sk::StqDecodeScratch& sc, cudaStream_t st) {
                 const double us = (double) ms * 1e3 / kIter;
                 std::printf("  STQ%2d  T=%2d: %7.1f us  (%5.1f GB/s, %.2f bpw)\n", n, T, us, bytes / (us * 1e3), n / 16.0);
             }
+        }
+    }
+
+    // Fused MLP (dual gate+up, SwiGLU, down), the per-layer path used by Muse Glimmer decode.
+    {
+        HostStqMat gate, up, down;
+        gate.fill_random(19968, 6656, 56, 9101);
+        up.fill_random(19968, 6656, 56, 9102);
+        down.fill_random(6656, 19968, 56, 9103);
+        gate.upload();
+        up.upload();
+        down.upload();
+        const double bytes = (double) (gate.trellis.size() + up.trellis.size() + down.trellis.size() +
+                                       (gate.suh.size() + up.suh.size() + down.suh.size() +
+                                        gate.svh.size() + up.svh.size() + down.svh.size()) * 2);
+        std::printf("\nFused MLP gate+up+swiglu+down (rate 56, %.1f MiB):\n", bytes / (1024.0 * 1024.0));
+        for (int T : Ts) {
+            for (int w = 0; w < 5; ++w)
+                sk::stq_dense_mlp(gate.dev(), up.dev(), down.dev(), d_x16, true, d_y, 6656, T, sc, st);
+            need_cuda(cudaStreamSynchronize(st), "warm mlp");
+            constexpr int kIter = 40;
+            need_cuda(cudaEventRecord(e0, st), "mlp r0");
+            for (int it = 0; it < kIter; ++it)
+                sk::stq_dense_mlp(gate.dev(), up.dev(), down.dev(), d_x16, true, d_y, 6656, T, sc, st);
+            need_cuda(cudaEventRecord(e1, st), "mlp r1");
+            need_cuda(cudaEventSynchronize(e1), "mlp sync");
+            float ms = 0.f;
+            need_cuda(cudaEventElapsedTime(&ms, e0, e1), "mlp elapsed");
+            const double us = (double) ms * 1e3 / kIter;
+            std::printf("  MLP56  T=%2d: %7.1f us  (%5.1f GB/s)\n", T, us, bytes / (us * 1e3));
         }
     }
 
