@@ -544,11 +544,12 @@ def start_errors(log: str | None, offset: int) -> list[str]:
 
 
 def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=20.0, out=None, gpus=None,
-                  on_progress=None, kv_rooms=None, kv_floors=None) -> None:
+                  on_progress=None, kv_rooms=None, kv_floors=None, shares=None) -> None:
     """Show load progress and warnings from the engine log, with a heartbeat while idle. `on_progress(dict)` gets
     LoadBars.progress() after each batch of log lines. `kv_rooms`: the (target, bytes, tokens) the engine's INFO facts
     gave for a session state that grows, which the caller fills before it sets `done`. `kv_floors`: the (target, bytes)
-    of the KV floors held from the start, filled the same way."""
+    of the KV floors held from the start, filled the same way. `shares`, a dict, gets each part's bytes of the plan
+    ({target: total})."""
     global _active
     bars = _active = LoadBars(out, gpus)
     t0 = last = time.time()
@@ -575,6 +576,8 @@ def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=2
                     bars.set_into(into)
                 elif (share := load_share(line)) is not None:
                     bars.set_share(*share)
+                    if shares is not None:
+                        shares[share[0]] = share[2]
                 elif (n := load_total(line)) is not None:
                     bars.set_total(n)
                     last = time.time()

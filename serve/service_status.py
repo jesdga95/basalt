@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import time
 
-from serve.engine.console import engine_facts, hardware_view
+from serve.engine.console import engine_facts, hardware_view, norm_bus
+from serve.engine.placement import placement
 from serve.service_core import (BEST_MAX_READ_TOK_S, BEST_MIN_OUT, BEST_MIN_READ, RATE_MIN_SPAN_S, RATE_WINDOW_S,
                                 REQUESTS_SHOWN, spill_of)
 
@@ -319,6 +320,21 @@ class ServiceStatus:
         return {"running": max(0, int(base.get("active") or 0) - preempted), "queued": queued, "preempted": preempted,
                 "preemptions": int(info.get("preemptions") or 0)}
 
+    def placement(self, static: dict) -> dict | None:
+        """Where the loaded model lives (serve/engine/placement.py); None while no model is loaded or it sleeps (its GPU
+        state is in host memory until the wake). `static` is the sampler's static reading, for each card's number."""
+        if not self.loaded() or self.loading or getattr(self.engine, "asleep", False) is True:
+            return None
+        bus_index = {norm_bus(g.get("bus")): g["index"] for g in static.get("gpus") or []
+                     if isinstance(g.get("index"), int) and norm_bus(g.get("bus"))}
+
+        def own(name, kind):                            # an engine without the attribute (a mock, another kind) has none
+            v = getattr(self.engine, name, None)
+            return v if isinstance(v, kind) else None
+
+        return placement(dict(own("info", dict) or {}), dict(own("load_shares", dict) or {}), own("first_cards", str),
+                         own("cards_smi", list), bus_index)
+
     def v1_status(self) -> dict:
         """GET /v1/status: model, context, APIs, activity and last timings, for clients that poll status."""
         with self.status_lock:
@@ -358,6 +374,7 @@ class ServiceStatus:
             "vram": dict(info.get("vram") or {},
                          elastic=bool(info.get("vram_elastic")),
                          **self.vram_state()),
+            "placement": self.placement(static),
             "machine": {
                 "at": int(time.time()),
                 "gpu": {"name": name, "used_mib": scaled(hw.get("mem_used"), 2 ** 20),

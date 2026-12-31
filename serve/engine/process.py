@@ -177,6 +177,9 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
     conversation = _run_field("conversation")
     conversation_totals = _run_field("conversation_totals")
     load_status = _run_field("load_status")
+    load_shares = _run_field("load_shares")
+    first_cards = _run_field("first_cards")
+    cards_smi = _run_field("cards_smi")
 
     def __init__(self, engine_bin: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False):
@@ -248,9 +251,10 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
             if log:
                 visible = (env or os.environ).get("CUDA_VISIBLE_DEVICES", "")
                 gpus = [int(x) for x in visible.split(",") if x.strip().isdigit()]
+                self.cards_smi = gpus
                 narrator = threading.Thread(target=narrate_start, args=(log, log_start, loading),
                                             kwargs={"gpus": gpus, "on_progress": self._run.note_load, "kv_rooms": kv_rooms,
-                                                    "kv_floors": kv_floors},
+                                                    "kv_floors": kv_floors, "shares": self._run.load_shares},
                                             daemon=True)
                 narrator.start()
             self.max_context = 0

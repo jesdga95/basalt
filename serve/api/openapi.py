@@ -383,6 +383,21 @@ def _schemas() -> dict:
             "images": {"type": "boolean"}, "api_key": {"type": "boolean"}, "loaded": {"type": "boolean"},
             "loading": {"type": "boolean"}, "percent": {"type": ["number", "null"]},
             "progress": {"type": ["number", "null"]}, "message": {"type": ["string", "null"]}}},
+        "PlacementTier": {"type": "object", "properties": {
+            "experts": {"type": "integer", "description": "routed (layer, expert) pairs whose fastest home is this tier"},
+            "copies": {"type": "integer", "description": "pairs held here that a faster tier holds too"},
+            "bytes": {"type": "integer", "description": "the routed experts' bytes here, copies included"},
+            "weights_bytes": {"type": "integer", "description": "the other weights' bytes here (no KV cache)"}},
+            "required": ["experts", "copies", "bytes", "weights_bytes"]},
+        "Placement": {"type": ["object", "null"], "description": "where the loaded model lives; null with none loaded",
+                      "properties": {
+                          "gpus": {"type": "array", "items": {"allOf": [_ref("PlacementTier"), {
+                              "type": "object", "properties": {"ordinal": {
+                                  "type": "integer", "description": "the card's number as nvidia-smi gives it"}},
+                              "required": ["ordinal"]}]}},
+                          "memory": _ref("PlacementTier"), "disk": _ref("PlacementTier")},
+                      "required": ["gpus", "memory", "disk"]},
+        "Status": {"type": "object", "properties": {"placement": _ref("Placement")}, "additionalProperties": True},
     }
 
 
@@ -489,7 +504,8 @@ def _paths() -> dict:
                             "responses": {"200": {"description": "the state"}, "401": _err()}}},
         "/v1/status": {"get": {"tags": ["Server"], "summary": "the loaded models, queue and engine status",
                                "operationId": "v1Status",
-                               "responses": {"200": {"description": "the status"}, "401": _err()}}},
+                               "responses": {"200": {"description": "the status", "content": {
+                                   "application/json": {"schema": _ref("Status")}}}, "401": _err()}}},
         "/v1/load": {"post": post("Control", "loadModel", "load a model ahead of a request", "ControlRequest")},
         "/v1/unload": {"post": post("Control", "unloadModel", "unload a model", "ControlRequest")},
         "/sleep": {"post": post("Control", "sleep", "put the server or a model to sleep", "ControlRequest")},

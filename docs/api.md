@@ -52,6 +52,13 @@ check that both pages still render.
 - A session identifier also pins Muse Glimmer's `Current date:` line: the date of the session's first render is
   kept for the session, so the prompt prefix survives midnight. An explicit `chat_template_kwargs.current_date`
   wins and becomes the pin; a request with no session identity uses the current date each render.
+- `GET /v1/status` has `placement`: where the loaded model lives, `null` with none loaded or asleep. `gpus` has one
+  entry a card (`ordinal` as nvidia-smi numbers it), then `memory` (host RAM) and `disk` (the model file), each with
+  `experts` (routed layer-expert pairs whose fastest home is there), `copies` (pairs a faster tier holds too; the
+  engine does not report them, so 0), `bytes` (the experts' bytes there) and `weights_bytes` (every other weight
+  there, no KV cache). A dense model has only `weights_bytes`. The figures are the engine's: the cards' expert slots,
+  the RAM tier and the experts only the file holds, and the start's placement less the experts it put on each card.
+  Weights the engine reads from the file as it runs (an n-gram table's rows) are not counted.
 - Streaming is described per route: `stream: true` answers `text/event-stream`, each API in its own event shape.
 - `POST /v1/completions/stream` is a streaming-input session: its NDJSON body's first line is the request
   object, and every line after is one input chunk (`{"prompt": text}` or `{"prompt_tokens": [ids]}`, optionally

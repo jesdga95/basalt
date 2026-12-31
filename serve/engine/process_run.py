@@ -27,6 +27,9 @@ class EngineRun:
         self.silent_note = self.last_err = None
         self.info = {}
         self.load_status = {}
+        self.load_shares = {}                           # the start's placement by target, from the log (narrate_start)
+        self.first_cards = None                         # the first INFO cards value: the cards' experts as loaded
+        self.cards_smi = []                             # the engine's CUDA ordinals as nvidia-smi numbers them
         self.conversation = {}
         self.conversation_totals = None
         self.console = ConsoleLines()
@@ -103,6 +106,8 @@ class EngineRun:
                 if line.startswith("INFO "):                # a fact the engine updates as it runs; never a reply line
                     facts = info_facts(line)
                     self.info.update(facts)
+                    if "cards" in facts and self.first_cards is None:
+                        self.first_cards = facts["cards"]
                     if "preempted" in facts:            # the batch scheduler's line: slots preempted from now on
                         self.preempts.note(facts["preempted"])
                     continue
