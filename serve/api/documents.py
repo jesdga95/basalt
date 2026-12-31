@@ -610,10 +610,10 @@ def _read_office(data: bytes, name: str, kind: str) -> tuple[str, str]:
                               "sheets")
             shared = [_text_of_node(si, f"{_S}t") for si in part("xl/sharedStrings.xml").iter(f"{_S}si")] \
                 if "xl/sharedStrings.xml" in names else []
-            dates = _dates(part("xl/workbook.xml"), part("xl/styles.xml") if "xl/styles.xml" in names else None)
+            numbers = _numbers(part("xl/workbook.xml"), part("xl/styles.xml") if "xl/styles.xml" in names else None)
             room, texts = [MAX_OFFICE_BYTES], []   # characters of cell text still allowed, over all sheets
             for title, path in sheets:
-                texts.append(f"[sheet {title}]\n" + _sheet(part(path), shared, dates, room))
+                texts.append(f"[sheet {title}]\n" + _sheet(part(path), shared, numbers, room))
             return "\n\n".join(texts), f'sheets="{len(sheets)}"'
     except ValueError:
         raise
@@ -775,11 +775,11 @@ def _column(ref: str | None) -> int:
     return n - 1 if n <= 16384 else -1
 
 
-# The number formats a workbook names by an id alone: d shows a date, t a time, e a time that runs past 24 hours, and a dot parts
-# of a second. The ids from 27 on are East Asian; those marked dt show a date in one language and a time in another.
+# The number formats a workbook names by an id alone: % shows a percentage, d a date, t a time, e a time that runs past 24 hours, and
+# a dot parts of a second. The ids from 27 on are East Asian; those marked dt show a date in one language and a time in another.
 _NAMED_FORMATS = {str(i): shows for shows, ids in (
     ("d", (14, 15, 16, 17, 27, 28, 29, 30, 31, 36, 50, 51, 54, 57, 58)), ("t", (18, 19, 20, 21, 32, 33, 45)), ("t.", (47,)),
-    ("e", (46,)), ("dt", (22, 34, 35, 52, 53, 55, 56))) for i in ids}
+    ("e", (46,)), ("dt", (22, 34, 35, 52, 53, 55, 56)), ("%", (9, 10))) for i in ids}
 
 
 _TESTS = {"=": operator.eq, "<>": operator.ne, "<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
@@ -793,6 +793,8 @@ def _shows(code: str) -> list[tuple]:
         if re.search(r"\[(h+|m+|s+)\]", section):
             return "e" + parts
         section = re.sub(r"\[[^][]*\]", "", section)                   # a colour, a condition, a currency, a language
+        if "%" in section:
+            return "%"
         clock = bool(re.search(r"[hs]|am/pm", section))                # an m beside a clock's letters is a minute
         return "d" * bool(re.search(r"[yd]|mmm|aaa" if clock else r"[ydm]|aaa", section)) + "t" * clock + parts
 
@@ -806,9 +808,10 @@ def _shows(code: str) -> list[tuple]:
     return found if any(shows for *_, shows in found) else []
 
 
-def _dates(workbook, styles):
-    """A function of a cell's style and number: a date as 2026-12-31, a time as 14:30, both as 2026-12-31 14:30, any other number
-    as it is. A sheet stores all of them as a number, a date as days, and only the cell's style tells which it is."""
+def _numbers(workbook, styles):
+    """A function of a cell's style and number: a date as 2026-12-31, a time as 14:30, both as 2026-12-31 14:30, a percentage as
+    41.5%, any other number as it is, with the 15 digits a sheet shows. A sheet stores all of them as a number, a date as days, and
+    only the cell's style tells which it is."""
     formats, shown = {k: [(operator.ge, -math.inf, shows)] for k, shows in _NAMED_FORMATS.items()}, {}
     if styles is not None:
         formats.update((f.get("numFmtId"), _shows(f.get("formatCode") or "")) for f in styles.iter(f"{_S}numFmt"))
@@ -818,13 +821,17 @@ def _dates(workbook, styles):
     from_1904 = settings is not None and settings.get("date1904") in ("1", "true")
 
     def write(style: str, number: str) -> str:
+        if len(number) > 16 and re.fullmatch(r"-?\d*\.\d+(E[+-]?\d+)?", number):
+            number = f"{float(number):.15G}"                           # 0.415 is stored as 0.41499999999999998
         sections = shown.get(style)
         if not sections:
             return number
         try:
             value = float(number)
             shows = next((shows for test, limit, shows in sections if test(value, limit)), "")
-            if not shows:
+            if shows == "%" and math.isfinite(value * 100):
+                return f"{value * 100:.15G}%"
+            if shows in ("", "%"):
                 return number
             unit = 1000 if "." in shows else 1
             seconds, rest = divmod(round(value * 86400 * unit), unit)
@@ -846,10 +853,10 @@ def _dates(workbook, styles):
     return write
 
 
-def _sheet(root, shared: list[str], dates, room: list[int]) -> str:
+def _sheet(root, shared: list[str], numbers, room: list[int]) -> str:
     """A sheet's rows as text, each value in its column: a sheet stores no blank cell, so a value is put where its cell
-    says, with empty places before it and none after the row's last one. `dates` writes the numbers that are
-    dates or times. `room[0]` is the characters of cell text still allowed in the whole file: a cell that names a shared
+    says, with empty places before it and none after the row's last one. `numbers` writes a number as its cell's
+    style tells. `room[0]` is the characters of cell text still allowed in the whole file: a cell that names a shared
     string is as long as the string, so the size of the file does not bound it."""
     rows = []
     for row in root.iter(f"{_S}row"):
@@ -866,7 +873,7 @@ def _sheet(root, shared: list[str], dates, room: list[int]) -> str:
             else:
                 cell = (v.text or "") if v is not None else ""
                 if kind in (None, "n"):
-                    cell = dates(c.get("s", "0"), cell)
+                    cell = numbers(c.get("s", "0"), cell)
             if not cell:
                 continue
             blank = at - len(cells)
