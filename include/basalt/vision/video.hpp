@@ -11,7 +11,8 @@
 // An index is a time, index / fps, and its sample is the frame on screen then. A source whose frames are evenly spaced
 // gives the frames at the indices, as the reference does; one whose frames are not (a recording that writes a frame
 // only when its picture changes) gives the frame each sample time shows, so a group's time is when its frames were
-// on screen.
+// on screen. A source with fewer frames than samples, as a slide show, gives each frame that stays a group of its own:
+// evenly spaced samples would put two pictures in one group, and the model mixes them up.
 #pragma once
 
 #include <cstdint>
@@ -74,7 +75,7 @@ struct Video {
     Size canvas;                       ///< every sampled frame's size after the resize
     int src_w = 0, src_h = 0;          ///< the decoded frames' size, upright
     int64_t total = 0;                 ///< the source's frame count
-    double fps = 0;                    ///< the source's frame rate
+    double fps = 0;                    ///< the source's frame rate; its time base's, with fewer frames than samples
     std::vector<int64_t> indices;      ///< the samples: each the frame on screen at index / fps
     std::vector<uint8_t> frames;       ///< indices.size() frames of the canvas, RGB
     std::string decoder;               ///< "nvdec" or "cpu" (with why NVDEC did not, when it was asked)

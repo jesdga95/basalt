@@ -573,6 +573,21 @@ bool read_video(const std::string& path, const VideoOptions& o, Video& out, std:
 }
 
 namespace {
+// The sample times of a clip with fewer frames than samples, as a slide show or a page's recording, from its frames' times
+// and the time between samples. A pair of samples is one picture to the model, and evenly spaced ones would join two
+// pictures in a pair: a frame that stays on screen fills a pair of its own, at its own time. Frames that change faster
+// are sampled every step, as in any other clip.
+std::vector<double> slow_samples(const std::vector<double>& at, double step) {
+    std::vector<double> out;
+    for (size_t i = 0; i < at.size(); ++i) {
+        double t = at[i];
+        while (i + 1 < at.size() && at[i + 1] - at[i] < 1.5 * step) ++i;
+        for (; t + step < at[i]; t += 2 * step) out.insert(out.end(), {t, t + step});
+        out.insert(out.end(), {at[i], at[i]});
+    }
+    return out;
+}
+
 bool read_video_once(const std::string& path, const VideoOptions& o, Video& out, std::string& err) {
     const auto t_start = std::chrono::steady_clock::now();
     std::string why;
@@ -614,7 +629,19 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     };
     if (too_long(seconds)) return false;
     int64_t total = nb_frames > 0 ? nb_frames : seconds > 0 && rated ? (int64_t) std::llround(seconds * fps) : 0;
-    if (total <= 0) {   // neither the container nor the length gives a count: decode once to count
+    const double tick = ff::q2d(tb);
+    int64_t first = ff::kNoPts;
+    // The time of the frame `f`, the `i`th, after the first one's; a frame that carries no time counts as evenly spaced.
+    const auto time_of = [&](ff::AVFrame* f, int64_t i) {
+        const int64_t pts = ff::field<int64_t>(f, ff::kFramePts);
+        if (i == 0) first = pts;
+        return first != ff::kNoPts && pts != ff::kNoPts ? ((double) pts - (double) first) * tick : (double) i / fps;
+    };
+    // fewer frames than samples
+    const auto slow = [&] { return total < std::min<int64_t>((int64_t) ((double) total / fps * o.fps), o.max_frames); };
+    std::vector<double> at;   // the counted frames' times
+    if (total <= 0 || slow()) {   // neither the container nor the length gives a count, or it is low: decode once to count
+        total = 0;
         Reader count(*F);
         if (!count.open(path, err)) return false;
         int r;
@@ -622,6 +649,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
             core::progress_beat();
             const int cw = ff::field<int>(count.frm, ff::kFrameWidth), ch = ff::field<int>(count.frm, ff::kFrameHeight);
             if (frame_over_limit(cw, ch)) return false;
+            at.push_back(time_of(count.frm, total));
             if (++total > o.max_source_frames) break;
             if (!rated && seconds <= 0 && too_long(count.span(tb))) return false;
         }
@@ -641,6 +669,14 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     out.fps = fps;
     out.indices = o.sample ? o.sample(total, fps) : sample_indices(total, fps, o);
     if (out.indices.empty()) { err = "the video has no frames to sample"; return false; }
+    if (slow()) {
+        const std::vector<double> times = slow_samples(at, std::max(1 / o.fps, at.back() / o.max_frames));
+        if ((int64_t) times.size() <= o.max_frames) {
+            out.fps = 1 / tick;
+            out.indices.clear();
+            for (const double t : times) out.indices.push_back(std::llround(t / tick));
+        }
+    }
     const int64_t n = (int64_t) out.indices.size();
     // Sampled frames go to converters on worker threads (to RGB with the frame's own colour matrix, then resized
     // to the canvas); a frame NVDEC decoded is copied to the host first, the others never leave the device.
@@ -700,29 +736,26 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
         ~Held() { if (f != nullptr) F.av_frame_free(&f); }
     } shown{*F, F->av_frame_alloc(), {}};   // the frame on screen: the one decoded before the frame in `rd.frm`
     if (shown.f == nullptr) { err = "FFmpeg is out of memory"; return false; }
-    const double tick = ff::q2d(tb), late = std::max(0.5 * tick, 0.5 / std::max(fps, rfr));
-    const auto slot_time = [&](size_t s) { return (double) out.indices[s] / fps; };
+    const double late = std::max(0.5 * tick, 0.5 / std::max(out.fps, rfr));
+    const auto slot_time = [&](size_t s) { return (double) out.indices[s] / out.fps; };
     bool on_screen = false, sized = pw <= 0;
     double last = 0;
-    int64_t i = 0, first = ff::kNoPts;
+    int64_t i = 0;
     int r = 1;
     while (k < (size_t) n && err.empty() && (r = rd.next(err)) == 1) {
         core::progress_beat();   // decoding can take a full watchdog interval before the first group is encoded
-        const int64_t pts = ff::field<int64_t>(rd.frm, ff::kFramePts);
-        if (i == 0) first = pts;
         // a browser's recording of a tab changes its size a moment after it starts, and the header can have either size
         sized = sized || (ff::field<int>(rd.frm, ff::kFrameWidth) == pw && ff::field<int>(rd.frm, ff::kFrameHeight) == ph);
-        const double t = first != ff::kNoPts && pts != ff::kNoPts ? ((double) pts - (double) first) * tick : (double) i / fps;
-        ++i;
+        const double t = time_of(rd.frm, i++);
         while (on_screen && k < (size_t) n && slot_time(k) + late < t && place(shown.f, shown.turn)) {}
         std::swap(rd.frm, shown.f);
         shown.turn = rd.turn;
         on_screen = true;
         last = t;
     }
-    // the stream's end: its last frame stays on screen for as long as the stream says it lasts
+    // the stream's end: its last frame stays on screen for as long as the stream, or else its container, says it lasts
     if (err.empty() && r == 0 && on_screen) {
-        const double end = std::max(last, sdur > 0 && sdur != ff::kNoPts ? (double) sdur * tick : 0.0) + late;
+        const double end = std::max(last, length) + late;
         while (k < (size_t) n && slot_time(k) <= end && place(shown.f, shown.turn)) {}
     }
     const std::string cerr = conv.finish();

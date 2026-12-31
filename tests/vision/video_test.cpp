@@ -233,6 +233,54 @@ void upright(const std::string& clip) {
     fs::remove(turned, ec);
 }
 
+// A clip with fewer frames than samples, as a slide show or a page's recording: a picture that stays gives a pair of samples
+// of its own, at its own time, and ones that change faster are sampled twice a second. slides.mp4, and slides.webm that
+// counts no frames, are six flat pictures on screen from 0, 2, 3, 10, 11 and 20 s to 26 s. page.webm is two that stay from
+// 0 and 2 s, twenty of a tenth of a second each from 3 s, and two that stay from 5 and 20 s. rest.webm changes four times a
+// second for 3 s, and then its thirteenth picture stands until 12 s: its container says so, its stream names no length.
+void still_pictures(const std::string& dir) {
+    struct Shown { double at; int picture; };
+    // sample k's time, and its picture by its luma (limited range: grey (y - 16) * 255 / 219), 20 + `step` a picture
+    const auto shown = [](const Video& v, size_t k, int step) {
+        const size_t px = (size_t) v.canvas.w * v.canvas.h * 3;
+        double sum = 0;
+        for (size_t j = 0; j < px; ++j) sum += v.frames[k * px + j];
+        return Shown{(double) v.indices[k] / v.fps, (int) std::lround((sum / (double) px * 219.0 / 255.0 - 4.0) / step)};
+    };
+    const std::vector<Shown> slides = {{0, 0}, {0, 0}, {2, 1}, {2, 1}, {3, 2}, {3, 2}, {10, 3}, {10, 3}, {11, 4}, {11, 4}, {20, 5}, {20, 5}};
+    const std::vector<Shown> page = {{0, 0}, {0, 0}, {2, 1}, {2, 1}, {3, 2}, {3.5, 7}, {4, 12}, {4.5, 17}, {5, 22}, {5, 22}, {20, 23}, {20, 23}};
+    struct Case { const char* name; int step; const std::vector<Shown>& want; };
+    Video v;
+    std::string err;
+    for (const Case& c : {Case{"slides.mp4", 30, slides}, Case{"slides.webm", 30, slides}, Case{"page.webm", 9, page}}) {
+        for (const bool own : {false, true}) {   // the rule here, and beside a model's own that takes an even count
+            VideoOptions o;
+            if (own) o.sample = [](int64_t total, double) { return std::vector<int64_t>{0, total / 3, total * 2 / 3, total - 1}; };
+            const std::string what = std::string(c.name) + (own ? ", a model's own rule" : "");
+            const bool decoded = read_video(dir + c.name, o, v, err);
+            check(decoded && v.indices.size() == c.want.size(), what + ": twelve samples" + (err.empty() ? "" : ": " + err));
+            if (!decoded) continue;
+            bool each = true;
+            std::string got;
+            for (size_t k = 0; k < v.indices.size(); ++k) {
+                const Shown s = shown(v, k, c.step);
+                each &= k < c.want.size() && s.picture == c.want[k].picture && std::fabs(s.at - c.want[k].at) < 0.01;
+                got += (k ? ", " : "") + std::to_string(s.picture) + " at " + std::to_string(s.at).substr(0, 4);
+            }
+            check(each, what + ": every picture at its time (" + got + ")");
+        }
+        VideoOptions few;
+        few.max_frames = 4;
+        check(read_video(dir + c.name, few, v, err) && v.indices.size() == 4, std::string(c.name) + ": no more samples than were asked for");
+    }
+    const bool decoded = read_video(dir + "rest.webm", VideoOptions{}, v, err);
+    check(decoded && v.indices.size() == 24, "rest.webm: two samples a second to its end" + (err.empty() ? "" : ": " + err));
+    if (decoded && !v.indices.empty()) {
+        const Shown last = shown(v, v.indices.size() - 1, 12);
+        check(last.picture > 12 && last.at > 11, "rest.webm: the last picture is shown");
+    }
+}
+
 void fixture(const std::string& clip) {
     std::string why;
     if (ffmpeg(why) == nullptr) {
@@ -262,6 +310,7 @@ void fixture(const std::string& clip) {
     uploads(clip);
     own_canvas(clip);
     upright(clip);
+    still_pictures(clip.substr(0, clip.find_last_of("/\\") + 1));
     // Two 3 s browser recordings beside it: no frame count and no frame rate, and in the second no length either. Their
     // frames are counted and the rate is what their times say.
     for (const char* name : {"recording.webm", "recording_slices.webm"}) {
