@@ -6,12 +6,15 @@
 #include "basalt/models/hy4flash/kernels.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
 #include "basalt/throw.hpp"
+#include "kernels/cuda/dequant_blocks.cuh"
+#include "models/hy4flash/engram_rows.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace basalt::models::hy4flash {
 namespace {
@@ -354,6 +357,37 @@ engram_norm_e4m3_kernel(const uint8_t* __restrict__ raw, const float* __restrict
 }
 
 constexpr int kEngramThreads = 256;
+
+template<int TYPE>
+__device__ __forceinline__ void engram_norm_quant_stage(
+    const uint8_t* raw, const float* norm_w, const float* valid_rows, int pairs, int n_cols,
+    int W, uint32_t row_bytes, float* out, int pair, int lane, float* sbuf) {
+    if (pair >= pairs) return;
+    const uint8_t* src = raw + (size_t) pair * row_bytes;
+    // The shared GGUF codec reads half and high bits bytewise, including rows and blocks not aligned to four bytes.
+    if (lane < W / 32) bk::group32<TYPE>(src, lane, sbuf + lane * 32);
+    __syncwarp();
+    float r = 0.f;
+    if (lane == 0) {
+        float ss = 0.f;
+        for (int d = 0; d < W; ++d) ss = __fadd_rn(ss, __fmul_rn(sbuf[d], sbuf[d]));
+        r = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(__fdiv_rn(ss, (float) W), 1.1920929e-07f)));
+    }
+    r = __shfl_sync(0xffffffffu, r, 0);
+    const int t = pair / n_cols, c = pair % n_cols;
+    for (int d = lane; d < W; d += 32)
+        out[(size_t) pair * W + d] = __fmul_rn(__fmul_rn(__fmul_rn(sbuf[d], r), norm_w[(size_t) c * W + d]), valid_rows[t]);
+}
+
+template<int TYPE>
+__global__ void __launch_bounds__(kEngramNormWarps * 32) engram_norm_quant_kernel(
+    const uint8_t* raw, const float* norm_w, const float* valid_rows, int pairs, int n_cols,
+    int W, uint32_t row_bytes, float* out) {
+    __shared__ float sbuf[kEngramNormWarps][kEngramNormMaxW];
+    const int warp = threadIdx.x >> 5;
+    engram_norm_quant_stage<TYPE>(raw, norm_w, valid_rows, pairs, n_cols, W, row_bytes, out,
+                          (int) blockIdx.x * kEngramNormWarps + warp, threadIdx.x & 31, sbuf[warp]);
+}
 
 // A block per stream.
 __global__ void engram_kernel(const float* __restrict__ kv, const float* __restrict__ kv_b, const float* __restrict__ gate_w,
@@ -727,6 +761,29 @@ void engram_norm_e4m3(const uint8_t* raw, const float* norm_w, const float* vali
     if (pairs <= 0) return;
     const int blocks = (pairs + kEngramNormWarps - 1) / kEngramNormWarps;
     engram_norm_e4m3_kernel<<<blocks, kEngramNormWarps * 32, 0, (cudaStream_t) stream>>>(raw, norm_w, valid, n_tok, n_cols, W, out);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void engram_norm(const uint8_t* raw, const float* norm_w, const float* valid, int n_tok, int n_cols, int W,
+                 int type, uint32_t row_bytes, float* out, void* stream) {
+    if (W < 1 || W > kEngramNormMaxW || n_tok < 0 || n_cols <= 0 ||
+        n_tok > (std::numeric_limits<int>::max() - kEngramNormWarps) / n_cols)
+        basalt::throw_invalid("engram_norm: geometry");
+    if (type == 43 && row_bytes == (uint32_t) W) {
+        engram_norm_e4m3(raw, norm_w, valid, n_tok, n_cols, W, out, stream);
+        return;
+    }
+    if (type == 43 || !engram_row_bytes(type, W) || row_bytes != engram_row_bytes(type, W))
+        basalt::throw_invalid("engram_norm: codec or row_bytes");
+    const int pairs = n_tok * n_cols;
+    if (pairs == 0) return;
+    const int blocks = (pairs + kEngramNormWarps - 1) / kEngramNormWarps;
+    if (type == 6)
+        engram_norm_quant_kernel<6><<<blocks, kEngramNormWarps * 32, 0, (cudaStream_t) stream>>>(
+            raw, norm_w, valid, pairs, n_cols, W, row_bytes, out);
+    else
+        engram_norm_quant_kernel<8><<<blocks, kEngramNormWarps * 32, 0, (cudaStream_t) stream>>>(
+            raw, norm_w, valid, pairs, n_cols, W, row_bytes, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

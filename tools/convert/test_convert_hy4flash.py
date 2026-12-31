@@ -129,6 +129,134 @@ class Hy4FlashTest(unittest.TestCase):
         self.assertEqual(arch.default_name("model.gguf", {"general.name": "Hy4.1 Flash"}), "Hy4.1-flash")
         self.assertEqual(arch.default_name("Hy4-flash-Q4_K_M.gguf", {}), "Hy4-flash Q4_K_M")
 
+    def test_q5_0_engram_preserves_storage_geometry(self):
+        from types import SimpleNamespace
+        from gguf_reader import GGUFFile
+        kv = GGUFFile(self.gguf).metadata
+        own = {"per_layer_token_embd.weight": SimpleNamespace(
+            type_id=6, type_name="Q5_0", shape=[WIDTH, ROWS])}
+        arch = Hy4Flash()
+        arch.check(kv, own)
+        e = arch.meta_extra(kv, [], own)["engram"]
+        self.assertEqual((e["type"], e["type_id"], e["row_values"], e["row_bytes"], e["bytes"]),
+                         ("Q5_0", 6, WIDTH, 66, ROWS * 66))
+
+    def test_target_only_quantized_gguf_needs_no_nextn(self):
+        from types import SimpleNamespace
+        from gguf_reader import GGUFFile
+        kv = dict(GGUFFile(self.gguf).metadata)
+        kv.pop(P + "nextn_predict_layers")
+        own = {"per_layer_token_embd.weight": SimpleNamespace(
+            type_id=43, type_name="F8_E4M3_RAW", shape=[WIDTH, ROWS])}
+        arch = Hy4Flash()
+        arch.check(kv, own)
+        self.assertEqual(arch.mtp_layers(kv), [])
+
+    def test_q5_0_target_only_pack_is_byte_exact(self):
+        self._target_only_pack_is_byte_exact("Q5_0", 66)
+
+    def test_q8_0_target_only_pack_is_byte_exact(self):
+        self._target_only_pack_is_byte_exact("Q8_0", 102)
+
+    def _target_only_pack_is_byte_exact(self, codec, row_bytes):
+        from gguf_reader import GGUFFile
+        source = GGUFFile(self.gguf)
+        raw = self.gguf.read_bytes()
+        writer = GGUFWriter()
+        for k, value in source.metadata.items():
+            if k == P + "nextn_predict_layers":
+                continue
+            if k == P + "block_count":
+                value = N_BLOCKS - 1
+            if isinstance(value, int):
+                writer.add(k, value, "u32")
+            elif isinstance(value, list) and value and isinstance(value[0], int):
+                ty = "array:u64" if any(k.endswith(s) for s in ("multipliers", "offsets", "sizes")) else "array:u32"
+                writer.add(k, value, ty)
+            else:
+                writer.add(k, value)
+        engram = bytes(range(row_bytes)) * ROWS
+        for t in source.tensors:
+            if t.name.startswith("blk.3."):
+                continue
+            shape = list(t.shape)
+            while len(shape) > 2 and shape[-1] == 1:
+                shape.pop()
+            if t.name == "per_layer_token_embd.weight":
+                writer.add_raw(t.name, shape, codec, engram)
+            else:
+                start = source.data_start + t.offset
+                writer.add_raw(t.name, shape, t.type_name, raw[start:start + t.expected_bytes()])
+        path = writer.write(self.t / "hy-target-q5.gguf")
+        convert.convert(self.args(gguf=[str(path)]))
+        pack = ModelFile(str(self.t / "out.basalt"))
+        self.assertEqual(pack.read("engram"), engram)
+        meta = json.loads(pack.read("meta"))
+        self.assertIsNone(meta["mtp"])
+        self.assertIsNone(meta["dfly2"])
+        self.assertFalse(any(name.startswith("mtp/") for name in pack.names()))
+        self.assertEqual(meta["engram"]["row_bytes"], row_bytes)
+        self.assertTrue(verify_pack.verify(str(self.t / "out.basalt"), str(path)))
+
+    def test_q5_0_engram_rejects_partial_blocks(self):
+        from types import SimpleNamespace
+        from gguf_reader import GGUFFile
+        from model_sections import ConvertError
+        kv = dict(GGUFFile(self.gguf).metadata)
+        kv[P + "embedding_length_per_layer_input"] = 95
+        own = {"per_layer_token_embd.weight": SimpleNamespace(type_id=6, type_name="Q5_0", shape=[95, ROWS])}
+        with self.assertRaises(ConvertError):
+            Hy4Flash().check(kv, own)
+
+    def test_mixed_expert_codec_matrix_is_byte_exact(self):
+        from gguf_reader import GGUFFile, BLOCK_GEOMETRY, GGML_TYPES
+        source = GGUFFile(self.gguf)
+        raw = self.gguf.read_bytes()
+        formats = (16, 21, 22, 23, 13, 14)
+        for gate in formats:
+            for up in formats:
+                with self.subTest(gate=gate, up=up):
+                    writer = GGUFWriter()
+                    for key, value in source.metadata.items():
+                        if isinstance(value, int):
+                            writer.add(key, value, "u32")
+                        elif isinstance(value, list) and value and isinstance(value[0], int):
+                            ty = "array:u64" if any(key.endswith(x) for x in ("multipliers", "offsets", "sizes")) else "array:u32"
+                            writer.add(key, value, ty)
+                        else:
+                            writer.add(key, value)
+                    expected = {}
+                    for tensor in source.tensors:
+                        shape = list(tensor.shape)
+                        while len(shape) > 2 and shape[-1] == 1:
+                            shape.pop()
+                        start = source.data_start + tensor.offset
+                        data = raw[start:start + tensor.expected_bytes()]
+                        codec = tensor.type_name
+                        if tensor.name.startswith("blk.1.") and tensor.name.endswith("_exps.weight"):
+                            role = tensor.name.split(".")[2]
+                            type_id = {"ffn_gate_exps": gate, "ffn_up_exps": up, "ffn_down_exps": 23}[role]
+                            codec = GGML_TYPES[type_id]
+                            block, size = BLOCK_GEOMETRY[codec]
+                            count = tensor.elements // block * size
+                            data = bytes([type_id]) * count
+                            expected[role] = data
+                        writer.add_raw(tensor.name, shape, codec, data)
+                    path = writer.write(self.t / "matrix.gguf")
+                    (self.t / "out.basalt").unlink(missing_ok=True)
+                    convert.convert(self.args(gguf=[str(path)]))
+                    pack = ModelFile(str(self.t / "out.basalt"))
+                    row = next(line.split() for line in pack.read("experts.layout").decode().splitlines()
+                               if line.startswith("1 "))
+                    self.assertEqual((int(row[1]), int(row[2]), int(row[5]) if len(row) > 5 else int(row[1])), (gate, 23, up))
+                    blob = b"".join(expected[role][e * (len(expected[role]) // N_EXPERT):
+                                                (e + 1) * (len(expected[role]) // N_EXPERT)]
+                                    for e in range(N_EXPERT)
+                                    for role in ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"))
+                    offset = int(row[3])
+                    self.assertEqual(pack.read("experts")[offset:offset + len(blob)], blob)
+                    self.assertTrue(verify_pack.verify(str(self.t / "out.basalt"), str(path)))
+
     def test_sections_and_meta(self):
         m = self.build()
         self.assertEqual(set(m.names()), {

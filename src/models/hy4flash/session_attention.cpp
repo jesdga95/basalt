@@ -133,17 +133,31 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
     const bool swa_steps = swa && !win(R) && R > kSwaStep && (phases & kCells) && (phases & kOutput) && !(phases & kTail);
     const float* kvn = F(l, "attn_kv_a_norm.weight");
     if (phases & kCells) {
-    if (win(R)) {   // a window: the k_b product, the query rows and the cache rows in one launch (a segment's)
-        const void* kb = T(l, "attn_k_b.weight")->ptr;
-        each_seg(pos0, R, [&](const Seg& sg) {
-            uint8_t* cache = sg.s->cache_[(size_t) l];
-            const int32_t* pos_d = meta_d_ + 3 * arows_ + sg.row0;
-            const float *q = q_ + (size_t) sg.row0 * H * g_.qk_dim, *kv = kvraw_ + (size_t) sg.row0 * kRowWidth;
-            float* qc = qcur_ + (size_t) sg.row0 * H * kRowWidth;
-            if (packed) mla_query(kb, q, kv, kvn, a, pos_d, sg.rows, ring, qc, cache, stream_);
-            else if (f32()) mla_query(kb, q, kv, kvn, a, pos_d, sg.rows, ring, qc, (float*) cache, stream_);
-            else mla_query(kb, q, kv, kvn, a, pos_d, sg.rows, ring, qc, (uint16_t*) cache, stream_);
-        });
+    if (win(R)) {   // a window: the k_b product goes straight into qcur for Q8_0, or by the actual-type heads product then prepare
+        const DevTensor* wkb = T(l, "attn_k_b.weight");
+        if (wkb->type == 8) {   // the fused k_b product and query/cache rows in one launch (a segment's): Q8_0 rows only
+            each_seg(pos0, R, [&](const Seg& sg) {
+                uint8_t* cache = sg.s->cache_[(size_t) l];
+                const int32_t* pos_d = meta_d_ + 3 * arows_ + sg.row0;
+                const float *q = q_ + (size_t) sg.row0 * H * g_.qk_dim, *kv = kvraw_ + (size_t) sg.row0 * kRowWidth;
+                float* qc = qcur_ + (size_t) sg.row0 * H * kRowWidth;
+                if (packed) mla_query(wkb->ptr, q, kv, kvn, a, pos_d, sg.rows, ring, qc, cache, stream_);
+                else if (f32()) mla_query(wkb->ptr, q, kv, kvn, a, pos_d, sg.rows, ring, qc, (float*) cache, stream_);
+                else mla_query(wkb->ptr, q, kv, kvn, a, pos_d, sg.rows, ring, qc, (uint16_t*) cache, stream_);
+            });
+        } else {   // Q5_1/Q6_K etc.: dtype-correct heads product, then the unfused prepare over sg.s's cache
+            heads_product(wkb, q_, g_.qk_dim, H * g_.qk_dim, H, rank, a.nope, R, qabs_);
+            each_seg(pos0, R, [&](const Seg& sg) {
+                uint8_t* cache = sg.s->cache_[(size_t) l];
+                const int32_t* pos_d = meta_d_ + 3 * arows_ + sg.row0;
+                const float *q = q_ + (size_t) sg.row0 * H * g_.qk_dim, *qa = qabs_ + (size_t) sg.row0 * H * rank;
+                const float* kv = kvraw_ + (size_t) sg.row0 * kRowWidth;
+                float* qc = qcur_ + (size_t) sg.row0 * H * kRowWidth;
+                if (packed) mla_prepare(q, qa, kv, kvn, a, pos_d, sg.rows, ring, qc, cache, stream_);
+                else if (f32()) mla_prepare(q, qa, kv, kvn, a, pos_d, sg.rows, ring, qc, (float*) cache, stream_);
+                else mla_prepare(q, qa, kv, kvn, a, pos_d, sg.rows, ring, qc, (uint16_t*) cache, stream_);
+            });
+        }
     } else {
         uint8_t* cache = cache_[(size_t) l];
         heads_product(T(l, "attn_k_b.weight"), q_, g_.qk_dim, H * g_.qk_dim, H, rank, a.nope, R, qabs_);

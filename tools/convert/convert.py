@@ -345,7 +345,9 @@ def convert(a) -> None:
         else:
             dense = S.Dense(model, a.compat_bf16, arch)
             # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section
-            experts = S.Experts(model) if any(n.endswith("_exps.weight") for n in model.where) else None
+            expert_layers = sorted({int(n.split(".")[1]) for n in model.where
+                                    if n.startswith("blk.") and n.endswith("_exps.weight")})
+            experts = S.Experts(model, expert_layers) if expert_layers else None
         mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None

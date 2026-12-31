@@ -1,9 +1,12 @@
 // src/models/hy4flash/pack.cpp - reads the Hy4-flash pack's meta section.
 #include "models/hy4flash/pack.hpp"
+#include "models/hy4flash/engram_rows.hpp"
 
 #include "basalt/model/pack_json.hpp"
+#include "basalt/artifact/gguf_reader.hpp"
 
 #include <cstdlib>
+#include <limits>
 #include <sstream>
 
 namespace basalt::models::hy4flash {
@@ -12,6 +15,10 @@ using namespace basalt::model::pack_json;
 
 bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t section_bytes,
                           std::vector<ExpertLayer>& out, std::string& err) {
+    if (g.n_layers <= 0 || g.n_dense < 0 || g.n_dense > g.n_layers || g.n_expert <= 0) {
+        err = "experts.layout: invalid expert geometry";
+        return false;
+    }
     std::istringstream in(text);
     std::string line;
     out.assign((size_t) g.n_layers, ExpertLayer{});
@@ -20,6 +27,12 @@ bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t s
         uint64_t blob;
     };
     std::vector<ELine> elines;
+    // Storage codecs are independent of the runtime's CPU, grouped decode and prompt support.
+    const auto row_type = [](long long t) {
+        int block = 0, bytes = 0;
+        return t >= 0 && t <= std::numeric_limits<int>::max() &&
+               (is_exl3_type((int) t) || block_geometry((uint32_t) t, block, bytes));
+    };
     int seen = 0, version = 0;
     while (std::getline(in, line)) {
         if (line.rfind("# experts v", 0) == 0) version = std::atoi(line.c_str() + 11);
@@ -34,9 +47,9 @@ bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t s
                 err = "experts.layout: bad per-expert line '" + line + "'";
                 return false;
             }
-            if (up != gu) {   // v8: the up rows' type; this model's kernels take one gate/up type per expert
+            if (!row_type(gu) || !row_type(up) || !row_type(d)) {
                 err = "experts.layout: layer " + std::to_string(l) + " expert " + std::to_string(e) +
-                      "'s gate and up differ in type";
+                      " has unknown expert row codecs";
                 return false;
             }
             elines.push_back({(int) l, (int) e, (int) gu, (int) d, (int) up, (uint64_t) by});
@@ -45,15 +58,22 @@ bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t s
         long long l, gu, d, up = -1;
         unsigned long long off, by;
         if (!(ls >> l >> gu >> d >> off >> by) || l < g.n_dense || l >= g.n_layers || by == 0 ||
-            out[(size_t) l].present || (version >= 8 && off > section_bytes) || (version >= 7 && !(ls >> up))) {
+            out[(size_t) l].present || off > section_bytes || (version >= 7 && !(ls >> up))) {
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }
-        if (version >= 7 && up != gu) {   // v7: the up rows' type; this model's kernels take one gate/up type
-            err = "experts.layout: layer " + std::to_string(l) + "'s gate and up differ in type";
+        if (version < 7) up = gu;
+        if (!row_type(gu) || !row_type(up) || !row_type(d)) {
+            err = "experts.layout: layer " + std::to_string(l) + " has unknown expert row codecs";
             return false;
         }
-        out[(size_t) l] = {true, (int) gu, (int) d, off, by, {}, {}, {}, {}};
+        ExpertLayer& el = out[(size_t) l];
+        el.present = true;
+        el.gu_type = (int) gu;
+        el.up_type = (int) up;
+        el.d_type = (int) d;
+        el.offset = off;
+        el.blob_bytes = by;
         ++seen;
     }
     if (seen != g.n_layers - g.n_dense) {
@@ -69,16 +89,16 @@ bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t s
         for (const ELine& x : elines)
             if (x.layer == l) has_e = true;
         if (!has_e) {
-            if (version >= 8) {   // a v8 uniform layer packs n_expert blobs of the layer's bytes from its offset
-                const uint64_t room = section_bytes - el.offset;   // v8: off <= section_bytes is refused above
-                if (el.blob_bytes > room / (uint64_t) g.n_expert || el.blob_bytes * (uint64_t) g.n_expert > room) {
-                    err = "experts.layout: layer " + std::to_string(l) + " runs past the end of experts";
-                    return false;
-                }
+            // Uniform layers pack n_expert blobs from the layer's offset in every layout version.
+            const uint64_t room = section_bytes - el.offset;
+            if (el.blob_bytes > room / (uint64_t) g.n_expert) {
+                err = "experts.layout: layer " + std::to_string(l) + " runs past the end of experts";
+                return false;
             }
             continue;
         }
         el.expert_gu_type.assign((size_t) g.n_expert, 0);
+        el.expert_up_type.assign((size_t) g.n_expert, 0);
         el.expert_d_type.assign((size_t) g.n_expert, 0);
         el.expert_off.assign((size_t) g.n_expert, 0);
         el.expert_bytes.assign((size_t) g.n_expert, 0);
@@ -97,6 +117,7 @@ bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t s
             }
             seen_e[(size_t) x.expert] = 1;
             el.expert_gu_type[(size_t) x.expert] = x.gu;
+            el.expert_up_type[(size_t) x.expert] = x.up;
             el.expert_d_type[(size_t) x.expert] = x.d;
             el.expert_bytes[(size_t) x.expert] = x.blob;
             if (x.blob > max_seen) max_seen = x.blob;
@@ -251,15 +272,30 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         const Json* sj = ej->get("section");
         const core::ModelFile::Section* sec = p.file.find(sj && sj->is_string() ? sj->s : "engram");
         const Json *rj = ej->get("rows"), *rbj = ej->get("row_bytes"), *rvj = ej->get("row_values");
-        if (!sec || num_or(ej->get("type_id"), 0) != 43 || !rj || !rj->is_number() || rj->neg ||
-            !rbj || !rbj->is_number() || rbj->neg || !rvj || !rvj->is_number() || rvj->neg) {
-            err = path + ": meta.engram has no section, missing table geometry, or is not F8_E4M3 rows";
+        const Json* type = ej->get("type_id");
+        const auto uint_json = [](const Json* j) { return j && j->type == Json::Type::Int && !j->neg; };
+        if (!sec || !uint_json(type) || type->u64() > (uint64_t) std::numeric_limits<int>::max() ||
+            !uint_json(rj) || !uint_json(rbj) || !uint_json(rvj)) {
+            err = path + ": meta.engram needs integer geometry and F8_E4M3, Q5_0 or Q8_0 rows";
+            return false;
+        }
+        e.type = (int) type->u64();
+        const uint64_t rb = rbj->u64(), rv = rvj->u64(), rows = rj->u64();
+        const bool codec_ok = rv <= 128 && rb != 0 && rb == engram_row_bytes(e.type, (int) rv);
+        if (rv == 0 || rv > 128 || rv > (uint64_t) g.n_embd || rb == 0 ||
+            rb > std::numeric_limits<uint32_t>::max() || !codec_ok || rows == 0 ||
+            rows > (uint64_t) std::numeric_limits<uint32_t>::max() + 1 ||
+            rows > sec->bytes / rb || rows * rb != sec->bytes) {
+            err = path + ": the Engram codec or section geometry is invalid";
+            return false;
+        }
+        if (const Json* bytes = ej->get("bytes"); bytes && (!uint_json(bytes) || bytes->u64() != sec->bytes)) {
+            err = path + ": meta.engram bytes differ from its section";
             return false;
         }
         e.present = true;
         e.file_offset = sec->offset;
-        e.rows = rj->u64();
-        const uint64_t rb = rbj->u64(), rv = rvj->u64();
+        e.rows = rows;
         e.row_bytes = (uint32_t) rb;
         e.row_values = (int) rv;
         for (double d : numbers(ej->get("ple.layers"))) e.layers.push_back((int) d);
@@ -270,8 +306,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         e.primes = unsigneds(ej->get("ple.head_vocab_sizes"));
         e.offsets = unsigneds(ej->get("ple.head_offsets"));
         const size_t ne = e.layers.size();
-        if (e.rows == 0 || rv == 0 || rv > (uint64_t) g.n_embd || rb != rv ||
-            e.n_gram < 2 || e.n_gram > 3 || e.n_head <= 0 || e.n_head > g.n_embd ||
+        if (e.n_gram < 2 || e.n_gram > 3 || e.n_head <= 0 || e.n_head > g.n_embd ||
+            e.n_head > std::numeric_limits<int>::max() / 2 ||
             (int64_t) e.n_cols() * e.row_values > g.n_embd ||
             e.mult.size() != ne * (size_t) e.n_gram ||
             e.primes.size() != ne * (size_t) e.n_cols() || e.offsets.size() != e.primes.size()) {

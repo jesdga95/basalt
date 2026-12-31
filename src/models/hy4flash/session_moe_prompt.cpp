@@ -1,5 +1,6 @@
 // src/models/hy4flash/session_moe_prompt.cpp - Session prompt MoE: the fp4 and mmq paths, publishing and waiting for ids, read-ahead, expert groups and rows, and the joiner.
 #include "models/hy4flash/session_internal.hpp"
+#include "models/hy4flash/expert_support.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -103,11 +104,15 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
             return true;
         }
     }
-    if (!mmq::fits(el.gu_type, 2 * F) || !mmq::fits(el.d_type, L)) {
-        err = "the prompt MMQ path does not cover this layer's expert formats";
+    const bool mixed = el.up_type != el.gu_type;
+    const int gu_rows = mixed ? F : 2 * F;
+    if (!expert_prompt_supported(el.gu_type, el.up_type, el.d_type, L, F, err)) return false;
+    if (mixed && tier_ && tier_->share_for(tl)) {
+        err = "mixed gate/up prompt experts do not run on the peer MMQ share";
         return false;
     }
-    if (loaded_.insert({el.gu_type + 100 * card_, 2 * F}).second) mmq::load(el.gu_type, 2 * F);
+    if (loaded_.insert({el.gu_type + 100 * card_, gu_rows}).second) mmq::load(el.gu_type, gu_rows);
+    if (mixed && loaded_.insert({el.up_type + 100 * card_, F}).second) mmq::load(el.up_type, F);
     if (loaded_.insert({el.d_type + 100 * card_, L}).second) mmq::load(el.d_type, L);
     cudaStream_t st = stream_;
     const size_t n_pairs = (size_t) R * K;
@@ -166,7 +171,8 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
     int64_t pos = 0;
     // a short chunk: the CPU takes RAM experts with few rows (DeepSeek's prefill_ffn rule), their rows after the second card's
     CpuShare cpu;
-    if (!ringed && !plan_cpu(tl, R, by_off_, by_pairs_, used, cpu, err)) return false;
+    // The short-prompt CPU share uses the tier's uniform format, which has no independent up type.
+    if (!mixed && !ringed && !plan_cpu(tl, R, by_off_, by_pairs_, used, cpu, err)) return false;
     if (!cpu.jobs.empty()) {
         int64_t at = 0;
         for (int e : used) at += by_count(e);
@@ -232,7 +238,7 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
         p.w = w_gu ? nullptr : blobs;
         p.w_ptrs = w_gu;
         p.type = el.gu_type;
-        p.w_rows = 2 * (int64_t) F;
+        p.w_rows = gu_rows;
         p.w_cols = L;
         p.expert_bytes = stride_;
         p.n = nb;
@@ -244,6 +250,15 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
         p.dst = gu_;
         p.ld_dst = p.w_rows;
         mmq_->run(p, st);
+        if (mixed) {
+            // MMQ's activation scale/sum layout depends on the projection's weight type.
+            mmq::quantize(xlat_, B.tok, xq1_, el.up_type, L, L, rows, st);
+            mmq::Product u = p;
+            u.w = blobs + lay.up_off;
+            u.type = el.up_type;
+            u.dst = gu_ + (size_t) rows * F;
+            mmq_->run(u, st);
+        }
         // an NVFP4 blob's per-expert scales (its last 16 bytes), which the MMQ products leave out
         mmq::ClampedTails tails;
         if (el.gu_type == kTypeNvfp4) {
@@ -254,7 +269,8 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
             tails.bounds = B.bounds;
             tails.n = nb;
         }
-        mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rows, F, g_.clamp_exp[(size_t) l], st,
+        mmq::swiglu_clamped_quantize(gu_, mixed ? gu_ + (size_t) rows * F : nullptr,
+                                     xq2_, el.d_type, rows, F, g_.clamp_exp[(size_t) l], st,
                                      el.gu_type == kTypeNvfp4 ? &tails : nullptr, /*exact_exp=*/true);
         mmq::Product d;
         d.w = w_dn ? nullptr : (blobs + lay.down_off);
@@ -337,7 +353,7 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
         used = std::move(rest);
     }
     // Zero-copy VRAM experts: launch directly via device pointer arrays (w_ptrs) with no D2D staging copies.
-    if (!used.empty() && pinned_host && layer_zero_copy(el)) {
+    if (!mixed && !used.empty() && pinned_host && layer_zero_copy(el)) {
         std::vector<int> vram_used, stage_used;
         vram_used.reserve(used.size());
         for (int e : used) {
