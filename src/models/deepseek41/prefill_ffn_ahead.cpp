@@ -654,13 +654,16 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
     if (!peer.empty()) {
         bool joined = true;
         std::string jerr;
+        auto settle_one = [&](prefill::PeerShare* sh) {
+            if (!sh) return;
+            if (!sh->join(st, jerr) && joined) { joined = false; err = jerr; }
+            // a failed join may leave its GPU wait uninstalled: sync the completion event before buffers are reused
+            if (void* ev = sh->done_event()) cudaEventSynchronize((cudaEvent_t) ev);
+        };
         if (tier_ && tier_->peer_split().on()) {
-            for (int c = 0; c < tier_->peer_share_count(); ++c)
-                if (auto* sh = tier_->share_card(c))
-                    if (!sh->join(st, jerr) && joined) { joined = false; err = jerr; }
-        } else if (!active_share(tl_cur)->join(st, jerr)) {
-            joined = false;
-            err = jerr;
+            for (int c = 0; c < tier_->peer_share_count(); ++c) settle_one(tier_->share_card(c));
+        } else {
+            settle_one(active_share(tl_cur));
         }
         peer_started = false;
         if (!joined) return false;

@@ -122,7 +122,8 @@ bool PrefillFfnImpl::start_peer(int il, int T, const float* x, const float* w, c
         if (!sh->run(share_layer(il), x, T, ex, dst_c, stream, err, use_red ? &red : nullptr, input_ready_event)) {
             for (auto* done : submitted) {   // settle shares already started before the caller reuses the buffers
                 std::string jerr;
-                (void) done->join(stream, jerr);
+                (void) done->join(stream, jerr);   // a failed join may leave its GPU wait uninstalled: sync the event too
+                if (void* ev = done->done_event()) cudaEventSynchronize((cudaEvent_t) ev);
             }
             return false;
         }
