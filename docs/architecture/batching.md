@@ -125,7 +125,9 @@ The session runtime (`session_engine.cpp`) backs a request's prompt and first wi
 active slot's next window before each round (`next_batch_window`). A short pool parks idle conversations first, the longest
 idle first, into the RAM tier (`ConversationCache::put_slot`) or only on disk, else they are dropped; then a batch admission
 answers `BWAIT <slot>` and the server asks again after the next `BDONE`, no admission runs while a slot waits, and a slot
-that cannot grow sits out (`slot_ready`). A request the pool cannot back with nothing running that could give room back
+that cannot grow sits out (`slot_ready`). A parked conversation can extend beyond the KV that the
+admission backed: when its restore is refused and it covers more than half of the prompt, the runtime tries to park eligible
+idle conversations for it, and the admission can answer `BWAIT` too, before the prompt is read from its start. A request the pool cannot back with nothing running that could give room back
 ends with `ERR context_kv_room` and the pool's own reason (`protocol.hpp`), which the server answers as it answers a prompt
 over the context: a 400. When every running slot waits, the newest ends with finish `room` and keeps its
 conversation, which the next round parks. Cached KV also gives way to experts: before a session backs cells, while

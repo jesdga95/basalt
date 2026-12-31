@@ -22,7 +22,7 @@ namespace {
 int g_fail = 0;
 #define CHECK(c)                                                                         \
     do {                                                                                 \
-        if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } \
+        if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } \
     } while (0)
 
 struct Shared {
@@ -39,10 +39,13 @@ struct Shared {
     uint64_t ripe_kv_keep = 0;
     uint64_t ripe_read_want = 0;        // returned by prompt_room_wanted while live_kv > ripe_read_keep
     uint64_t ripe_read_keep = 0;
-    uint64_t refuse_above_kv = 0;       // >0: kv_back refuses while live_kv + grow > limit
+    uint64_t refuse_above_kv = 0;       // >0: kv_back refuses while live_kv + grow > limit, and restore_cells a mount that would pass it
     int64_t short_read_threshold = 256; // prompts <= this never trigger preemptive eviction
     std::vector<uint64_t> slot_kv_bytes;
     uint64_t bytes_per_token = 1024;
+    bool gives_back = true;             // a refused restore leaves the slot without KV
+    bool errs_after_refusal = false;    // the restore after a refused one fails, with nothing backed
+    bool refused_once = false;
     bool keep_slot_cells = true;
     bool copies = false;
 
@@ -50,6 +53,10 @@ struct Shared {
         uint64_t s = 0;
         for (uint64_t b : slot_kv_bytes) s += b;
         return s;
+    }
+    bool room_for(int slot, uint64_t bytes) const {
+        const uint64_t held = slot_kv_bytes[(size_t) slot];
+        return refuse_above_kv == 0 || bytes <= held || total_kv() - held + bytes <= refuse_above_kv;
     }
 };
 
@@ -81,6 +88,8 @@ struct PreemptSession final : basalt::model::ModelSession {
 
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) override {
         sh->events.push_back("prefill:" + std::to_string(slot) + ":" + std::to_string(r.n_tokens));
+        if (needs_backing && sh->refuse_above_kv && sh->slot_kv_bytes[(size_t) slot] < (uint64_t) (r.pos + r.n_tokens) * sh->bytes_per_token)
+            sh->events.push_back("unbacked:" + std::to_string(slot));
         auto res = feed(r.tokens, r.n_tokens, r.pos);
         if (res.ok() && r.progress) r.progress(r.n_tokens);
         return res;
@@ -137,6 +146,13 @@ struct PreemptSession final : basalt::model::ModelSession {
         return {};
     }
     basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override {
+        if (sh->errs_after_refusal && sh->refused_once) return {basalt::model::Status::Error, "not mounted"};
+        if (!sh->room_for(slot, (uint64_t) positions * sh->bytes_per_token)) {
+            sh->refused_once = true;
+            sh->events.push_back("refused:" + std::to_string(slot));
+            if (sh->gives_back) sh->slot_kv_bytes[(size_t) slot] = 0;   // as a model that unmaps a shared prefix first
+            return {basalt::model::Status::Refused, "no room"};
+        }
         ++mounts;
         if (needs_backing) sh->slot_kv_bytes[slot] = (uint64_t) positions * sh->bytes_per_token;
         if (kv.size() != 1 || kv[0].cells < positions) return {basalt::model::Status::Error, "bad kv"};
@@ -316,6 +332,8 @@ void test_parked_branch_longer_than_prompt() {
         CHECK(std::find(events.begin(), events.end(), valid ? "prefill:3:9999" : "prefill:3:39999") != events.end());
     }
 }
+
+#include "preempt_idle_evict_parked_branch.inc"
 
 void test_short_warm_turn_preserves_grace() {
     Harness h(4);
@@ -924,7 +942,15 @@ int main() {
     test_host_ram_refusal_retries_after_cooldown_while_tier_cap_stays_pinned();
     test_sustained_pressure_drops_permanently_refused_slot();
     test_decode_window_uses_decode_busy_grace();
+    // last: it reads the protocol's answers back from stdout
+    const auto answers = std::filesystem::temp_directory_path() /
+        ("preempt_idle_evict_test_" + std::to_string(Clock::now().time_since_epoch().count()) + ".txt");
+    if (std::freopen(answers.string().c_str(), "w+b", stdout) == nullptr) return 1;
+    test_parked_branch_past_the_pool();
+    std::fclose(stdout);
+    std::error_code ec;
+    std::filesystem::remove(answers, ec);
     if (g_fail) return 1;
-    std::printf("preempt_idle_evict_test: ok\n");
+    std::fprintf(stderr, "preempt_idle_evict_test: ok\n");
     return 0;
 }
