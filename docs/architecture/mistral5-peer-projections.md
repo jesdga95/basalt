@@ -95,6 +95,23 @@ own requirements. A successful projection probe alone does not enable every path
   are available. Image input, disk spill, insufficient workspace and unsupported
   chunk shapes keep the normal prompt path.
 
+## Short verification windows
+
+The helper can write each routed result into its final row in mapped memory.
+The CPU writes the other rows. The primary waits for both producers before
+reading the result. Row adapters and layouts without the sector kernel keep
+the separate scatter. No expert is dropped to shorten this wait.
+
+A solo draft graph includes its input positions, anchor, output token IDs and
+one score per pick. Its key includes the draft count. The batched path copies
+the selected scores with the row stride of the draft head. The tensor path
+keeps separate staging.
+
+The small-window kernels reuse router inputs and activation masks. At widths
+of two to four, the vocabulary rescore can stripe candidates across the GPU
+when the entire scan fits in one pass. The device's multiprocessor count
+determines the grid. Wider or multi-pass scans use the general kernel.
+
 For an isolated comparison, pin the same expert placement on both builds with
 `--diag-tier-frozen` and check the reported counts. This suppresses the widened
 two-slot lookup and automatic placement changes. Also test normal serving with
