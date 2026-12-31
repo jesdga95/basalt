@@ -23,6 +23,7 @@ from collections import OrderedDict
 from datetime import date, timedelta
 from xml.etree import ElementTree
 
+from serve.api.pdf_fonts import add_character_maps
 from serve.engine.image_source import _WS, IMAGE_MAX_BYTES, ImageRefused, ImageSources, load_image
 from serve.engine.vision import IMAGE_MAX_PIXELS
 
@@ -262,6 +263,7 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
         raise ValueError("this server cannot read PDF documents: pypdf is missing (`uv sync` in the Basalt folder)") \
             from None
     logging.getLogger("pypdf").setLevel(logging.ERROR)     # damaged-but-readable files warn on every object
+    add_character_maps()
     t0 = time.monotonic()
     try:
         reader = PdfReader(io.BytesIO(data), strict=False)
