@@ -653,9 +653,8 @@ bool XingModel::ensure_tiers(core::LoadPlan& reads, std::string& err) {
             } else if (free_head >= (8ull << 30)) {
                 budget = kMtpVramSplit;
             }
-            if (budget > 0) {
-                mtp_vram_exp = (int) std::clamp<uint64_t>(budget / mb, 1ull, (uint64_t) cap_max);
-            }
+            // Even on a small split head, a routed token needs one card slot per selected expert.
+            mtp_vram_exp = std::max(g.n_used, (int) std::min<uint64_t>(budget / mb, (uint64_t) cap_max));
         }
         const uint64_t mtp_room = (uint64_t) mtp_vram_exp * pack_.mtp.experts.blob_bytes;
         core::ExpertTier::Reserve r;
