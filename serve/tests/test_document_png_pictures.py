@@ -1,4 +1,4 @@
-"""Pictures that a PDF holds as the rows of a PNG, as img2pdf, LaTeX and PyMuPDF put them there."""
+"""Pictures that a PDF holds as the rows of a PNG, as img2pdf and LaTeX put them there."""
 from __future__ import annotations
 
 import io

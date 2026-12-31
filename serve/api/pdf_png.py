@@ -1,5 +1,5 @@
-"""A picture that a PDF holds as the rows of a PNG, as that PNG. img2pdf, LaTeX and PyMuPDF copy a PNG's compressed rows
-into a PDF as they are: only its header is missing there."""
+"""A picture that a PDF holds as the rows of a PNG, as that PNG. img2pdf and LaTeX copy a PNG's compressed rows into a PDF as
+they are: only its header is missing there."""
 from __future__ import annotations
 
 import struct
