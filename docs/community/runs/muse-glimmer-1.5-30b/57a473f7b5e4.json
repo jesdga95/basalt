@@ -1,0 +1,39 @@
+{
+  "submitter": "grayexoc",
+  "date": "2027-01-01",
+  "commit": "f0a841c90b",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX 4080",
+      "vram_gib": 16,
+      "power_w": 352,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 26.9,
+      "sm_mhz": 2925,
+      "mem_mhz": 12221
+    }
+  ],
+  "ram_gib": 32,
+  "cpu": "AMD Ryzen 7 7800X3D, 8 cores",
+  "ram_gbps": 63.7,
+  "os": "Windows",
+  "quant": "STQ_PAIR1",
+  "kv": "int8",
+  "prefill_16k_tps": 1663.3,
+  "prefill_64k_tps": 1592.7,
+  "decode_tps": 443.0,
+  "decode_conv_tps": 180.1,
+  "decode_struct_tps": 975.5,
+  "decode_prose_tps": 126.2,
+  "accept_conv_pct": 19.6,
+  "accept_struct_pct": 96.6,
+  "accept_prose_pct": 11.6,
+  "draft_len_conv": 15.0,
+  "draft_len_struct": 24.8,
+  "draft_len_prose": 15.0,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8",
+  "notes": "Basalt-Ada on RTX 4080, tensor unlock enabled, Acro748 KO-DFlash2 pack"
+}
