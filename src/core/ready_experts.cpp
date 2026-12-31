@@ -21,7 +21,7 @@ constexpr size_t kChunk = 64ull << 20;
 std::unique_ptr<ReadyExperts> ReadyExperts::create(const std::vector<kernels::cpu::NativeFmt>& fmt, int n_expert, uint64_t room,
                                                    kernels::cpu::ExpertPool& pool) {
     uint64_t row = 0;
-    for (const auto& f : fmt) row += kernels::cpu::iq_planes_fits(f) ? kernels::cpu::iq_planes_bytes(f) : 0;
+    for (const auto& f : fmt) row += kernels::cpu::iq_planes_fits(f) ? kernels::cpu::iq_planes_layout(f).bytes : 0;
     if (row == 0) return nullptr;
     const int n = (int) std::min<uint64_t>(room / 4 * 3 / row, (uint64_t) (n_expert / kMostShare));
     if (n <= 0) return nullptr;
@@ -45,7 +45,7 @@ std::unique_ptr<ReadyExperts> ReadyExperts::create(const std::vector<kernels::cp
     size_t at = 0;
     for (size_t l = 0; l < fmt.size(); ++l) {
         Layer& L = r->layers_[l];
-        L.bytes = kernels::cpu::iq_planes_fits(fmt[l]) ? kernels::cpu::iq_planes_bytes(fmt[l]) : 0;
+        L.bytes = kernels::cpu::iq_planes_fits(fmt[l]) ? kernels::cpu::iq_planes_layout(fmt[l]).bytes : 0;
         L.offset = at;
         L.owner.assign((size_t) n, -1);
         L.held.assign((size_t) n, 0);

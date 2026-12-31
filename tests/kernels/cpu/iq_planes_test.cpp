@@ -93,7 +93,7 @@ int main() {
         size_t diff = 0, order = 0, outside = 0;
         Error gate_up, down_rows;
         for (int mode = 0; mode < 3; ++mode) {
-            std::vector<uint8_t> blob(f.bytes), planes(cpu::iq_planes_bytes(f));
+            std::vector<uint8_t> blob(f.bytes), planes(cpu::iq_planes_layout(f).bytes);
             fill(blob.data(), f.down_off, gu, 40 + (uint64_t) (gu * 3 + mode), mode);
             fill(blob.data() + f.down_off, f.bytes - f.down_off, down, 90 + (uint64_t) (down * 3 + mode), mode);
             std::mt19937 rng(7 + (unsigned) mode);

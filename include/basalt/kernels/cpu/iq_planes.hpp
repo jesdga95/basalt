@@ -14,11 +14,16 @@ namespace basalt::kernels::cpu {
 /// Whether this CPU has the kernels and the layer is one they take: uniform gate/up, the plain or clamped SwiGLU, types
 /// IQ1_S, IQ2_XXS, IQ2_XS or IQ2_S.
 bool iq_planes_fits(const NativeFmt& f);
-/// Bytes of one expert as planes.
-size_t iq_planes_bytes(const NativeFmt& f);
-/// Where down row `r` starts and the bytes of a down row.
-size_t iq_planes_down_offset(const NativeFmt& f, int r);
-size_t iq_planes_down_row(const NativeFmt& f);
+/// Bytes of 256 values as planes (masks, scales, d); 0 for a type that has none.
+constexpr size_t iq_plane_block(int type) {
+    return type == GGML_TYPE_IQ1_S ? 64 + 8 + 2 : type == GGML_TYPE_IQ2_XXS ? 96 + 4 + 2
+           : type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S ? 96 + 8 + 2 : 0;
+}
+/// One expert as planes: the gate rows, the up rows at `up_off`, the down rows at `down_off`.
+struct IqPlanesLayout {
+    size_t gu_row = 0, up_off = 0, down_off = 0, down_row = 0, bytes = 0;
+};
+IqPlanesLayout iq_planes_layout(const NativeFmt& f);
 
 /// As native_gu_rows and native_down_rows, from the planes.  `fill`: rows [r0, r1) are first written to the planes from
 /// the i-quant blob, so an expert whose rows were all computed once with `fill` is ready.
