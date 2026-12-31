@@ -352,7 +352,7 @@ void fixture(const std::string& clip) {
     // One of a tab can change its size a moment after it starts. These do after 0.05 s, from 96x64 to 96x56 and from 160x96 to
     // 160x64, and have one frame a second from then on. FFmpeg gives the first size for the one and the later for the other,
     // which is H.264. The first sample is the second frame.
-    for (const auto& [name, height] : {std::pair("tab.webm", 56), std::pair("tab_h264.mkv", 64)}) {
+    for (const auto& [name, height] : {std::pair("tab.webm", 56), std::pair("tab_h264.webm", 64)}) {
         const bool tab = read_video(dir + name, VideoOptions{}, v, err);
         check(tab && v.src_h == height && v.indices.size() > 3,
               std::string(name) + ", whose size changes after its first frame, decodes" + (err.empty() ? "" : ": " + err));
