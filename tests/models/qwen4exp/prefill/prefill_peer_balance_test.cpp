@@ -68,9 +68,14 @@ void test_analytical_hardware_scaling() {
     // Short MMQ read (T=128, fp4=false) on equal cards: peer keeps all resident experts instead of spilling to main.
     std::vector<PeerCand> short_cands;
     for (int i = 0; i < 64; ++i) short_cands.push_back({i, 2 + (i % 5), 1'769'488});
+    std::vector<PeerCand> short_cands_100 = short_cands;
     const PeerDecision d_short =
         balance_peer_layer(equal, false, false, 1024, 150, 700, 0, 8192, 128ull * 2304ull, short_cands);
     check(d_short.take == 64, "short MMQ read on equal cards must keep all 64 peer experts on peer");
+    const PeerDecision d_short_100 =
+        balance_peer_layer(equal, false, false, 1024, 100, 700, 0, 8192, 128ull * 2304ull, short_cands_100);
+    check(d_short_100.take == 64,
+          "short MMQ read with 100 main experts on equal cards must keep all 64 peer experts on peer");
 }
 
 void test_high_ram_spill_takes_all_peer() {
