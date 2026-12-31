@@ -36,6 +36,8 @@ static void check_prompt_chunks() {
     check(alone_part_rows(4096, true, 0, 32816, false, 1840) == 4096, "the active threshold admits equality");
     check(alone_part_rows(4096, true, 0, 65536 + 32816, false, 2048) == 65536, "a full leading part keeps the tail");
     check(alone_part_rows(4096, true, 0, 49921, false, 1024) == 65536, "a narrow expert tail keeps its kernel");
+    check(alone_part_rows(4096, true, 0, 66559, false, 1024) == 65536, "a fused tail one row short keeps the grid");
+    check(alone_part_rows(4096, true, 0, 66560, false, 1024) == 4096, "a full fused tail allows the shorter grid");
     check(prompt_chunk_floor(1024, 64) == 1024, "an expert cutoff above the window limit takes precedence");
     check(alone_part_rows(4096, true, 0, 8192, false, prompt_chunk_floor(2048, 4096)) == 65536,
           "a new part must not be read as short windows");
