@@ -43,18 +43,20 @@ inline void test_peer_tiles(void (*expect)(bool, const char*)) {
     uint8_t *q = zeros<uint8_t>(4 * qb), *work = zeros<uint8_t>(16 * qb), *work2 = zeros<uint8_t>(4 * qb);
     float *ref = zeros<float>(4 * width), *y = zeros<float>(4 * width), *odd = zeros<float>(4 * width);
     float* far = zeros<float>(4 * width);
-    kernels::native_quantize_q8_1(src, q, width, 4, nullptr);
+    cudaStream_t stream{};
+    expect(cudaStreamCreate(&stream) == cudaSuccess, "create MLP test stream");
+    kernels::native_quantize_q8_1(src, q, width, 4, stream);
     for (int rows = 1; rows <= 4; ++rows) {
         auto full = [&] {
-            kernels::native_mxfp8_mmvq_relu2_q8_1(a, q, work, width, hidden, rows, 1.f, nullptr);
-            kernels::native_mxfp8_paired_mmvq(b, work, ref, hidden, rows, nullptr);
+            kernels::native_mxfp8_mmvq_relu2_q8_1(a, q, work, width, hidden, rows, 1.f, stream);
+            kernels::native_mxfp8_paired_mmvq(b, work, ref, hidden, rows, stream);
         };
-        auto near_call = [&] { asym::branch_near(a, b, q, work, y, odd, rows, 1.f, nullptr); };
-        auto far_call = [&] { asym::branch_far(small_a, small_b, q, work2, far, rows, 1.f, nullptr); };
+        auto near_call = [&] { asym::branch_near(a, b, q, work, y, odd, rows, 1.f, stream); };
+        auto far_call = [&] { asym::branch_far(small_a, small_b, q, work2, far, rows, 1.f, stream); };
         full();
         near_call();
         far_call();
-        asym::branch_finish(y, odd, far, rows, nullptr);
+        asym::branch_finish(y, odd, far, rows, stream);
         ck("split MLP");
         const auto got = host(y, rows * width), base = host(ref, rows * width);
         expect(std::memcmp(got.data(), base.data(), got.size() * sizeof(float)) == 0, "MLP split bits vs paired product");
@@ -73,6 +75,7 @@ inline void test_peer_tiles(void (*expect)(bool, const char*)) {
         std::printf("bench split MLP T%d paired %.3f us, main %.3f us, helper %.3f us, %.1f/%.1f effective GB/s (logical weights)\n",
                     rows, whole, near_us, far_us, 1.5 * matrix / (near_us * 1000.), 0.5 * matrix / (far_us * 1000.));
     }
+    cudaStreamDestroy(stream);
     for (auto* p : {a, b, small_a, small_b, q, work, work2}) cudaFree(p);
     for (auto* p : {src, ref, y, odd, far}) cudaFree(p);
 }
