@@ -144,7 +144,8 @@ public:
     bool write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                         const std::vector<ConvCheckpoint>& cks, uint64_t adapter, basalt::core::ConversationFloor floor,
                         const char* what, std::string& e,
-                        bool say = true, bool* failed = nullptr, bool* refused_before = nullptr);
+                        bool say = true, bool* failed = nullptr, bool* refused_before = nullptr,
+                        basalt::core::Admission* admit_why = nullptr);
     bool park_current(size_t held, int64_t kept) override;
     bool park_untiered(bool handoff);
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;
@@ -186,12 +187,28 @@ public:
         return idle_park_refused_at(solo_idle_busy, solo_park_noted, solo_park_refusal, solo_park_refused_wall, now,
                                     kParkRetrySeconds);
     }
+    bool park_drop_due(int b, double now_busy) const {
+        if (b >= 0) {
+            const BSlot& sl = bs[(size_t) b];
+            return idle_park_drop_due_at(sl.idle_busy, sl.park_noted, sl.park_refusal, sl.park_refused_busy,
+                                         now_busy, kDropRefusedAfterBusy);
+        }
+        return idle_park_drop_due_at(solo_idle_busy, solo_park_noted, solo_park_refusal, solo_park_refused_busy,
+                                     now_busy, kDropRefusedAfterBusy);
+    }
     bool note_park_refusal(int b, double since, ParkRefusal kind, Clock::time_point now = Clock::now()) {
         double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
         ParkRefusal& prev = b >= 0 ? bs[(size_t) b].park_refusal : solo_park_refusal;
         Clock::time_point& at = b >= 0 ? bs[(size_t) b].park_refused_wall : solo_park_refused_wall;
-        const bool log = noted != since || prev != kind;
+        double& at_busy = b >= 0 ? bs[(size_t) b].park_refused_busy : solo_park_refused_busy;
+        const bool same_spell = noted == since;
+        const bool log = !same_spell || prev != kind;
         noted = since;
+        if (kind == ParkRefusal::Permanent) {
+            if (!same_spell || prev != ParkRefusal::Permanent) at_busy = busy_now();
+        } else {
+            at_busy = -1.0;
+        }
         prev = kind;
         at = kind == ParkRefusal::HostRam ? now : Clock::time_point{};
         return log;
@@ -201,14 +218,16 @@ public:
             bs[(size_t) b].park_noted = -1;
             bs[(size_t) b].park_refusal = ParkRefusal::None;
             bs[(size_t) b].park_refused_wall = {};
+            bs[(size_t) b].park_refused_busy = -1.0;
         } else {
             solo_park_noted = -1;
             solo_park_refusal = ParkRefusal::None;
             solo_park_refused_wall = {};
+            solo_park_refused_busy = -1.0;
         }
     }
     uint64_t idle_kv_bytes(int slot) const;
-    bool pool_park(int b, bool yield, bool* failed = nullptr, int requester = -1);
+    bool pool_park(int b, bool yield, bool* failed = nullptr, int requester = -1, bool skip_ram = false);
     bool pool_trim_partials(int b);
     bool release_partials(int b);
     basalt::model::Result pool_admit(int b, int64_t positions, int64_t prompt_tokens = 0);
@@ -273,6 +292,7 @@ public:
     void decode_stats_begin();
     int max_window() const { return rt_.session().max_window(); }
     int max_lookup_window() const { return rt_.session().max_lookup_window(); }
+    int max_greedy_lookup_window() const { return rt_.session().max_greedy_lookup_window(); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
     int draft_window();
     int64_t most_rows() const;
@@ -435,6 +455,8 @@ private:
     Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
     void slot_init(BSlot& sl) override;
     bool disk_kv_in_files(bool whole) const override { return !whole && rt_.session().streams_cells(); }
+    Flow load_disk(const basalt::core::ConversationStore::Match& m, uint64_t bytes, bool in_files,
+                   basalt::core::SavedConversation& out, std::string& error, bool& ok) override;
     Flow restore_image() override;
     void retain_image() override;
     void drop_stale_reuse() override { rt_.conversations->drop_reuse_unless(&rt_.session()); }

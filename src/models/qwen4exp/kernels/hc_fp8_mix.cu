@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <type_traits>
 #include <unordered_map>
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
@@ -205,19 +206,22 @@ void launch_stream(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
 template <class Sg, int T, int Stages, bool Inject>
 void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream, bool dependent) {
     const int m = r.in.columns;
-    using D = SmallDownSchedule<Sg, T, Stages>;
     const auto launch_down = [&]<bool CompactX>() {
-        constexpr int ActRows = CompactX ? 8 : D::kBlockTokens;
-        const Fp8TmaDescriptors maps{fp8_tma_map(s.codes, m, G::kTotal, ActRows, D::kBlockK),
-                                     fp8_tma_map(r.down.codes, G::kRank, G::kTotal, D::kBlockRows, D::kBlockK)};
-        constexpr auto kernel = down_small<Sg, T, Stages, CompactX>;
-        const int bytes = prepare_shared<down_small_shared_bytes<Sg, T, Stages, CompactX>(), kernel, true>();
+        // Two decode warps stage eight activation rows together. Only the weight tile needs a tensor map.
+        using Shape = std::conditional_t<CompactX, Segment<Sg::kSegmentPartitions, 32>, Sg>;
+        using D = SmallDownSchedule<Shape, T, Stages>;
+        constexpr int threads = down_threads<D, CompactX>();
+        Fp8TmaDescriptors maps{};
+        if constexpr (!CompactX) maps.activation = fp8_tma_map(s.codes, m, G::kTotal, D::kBlockTokens, D::kBlockK);
+        maps.weight = fp8_tma_map(r.down.codes, G::kRank, G::kTotal, D::kBlockRows, D::kBlockK);
+        constexpr auto kernel = down_small<Shape, T, Stages, CompactX>;
+        const int bytes = prepare_shared<down_small_shared_bytes<Shape, T, Stages, CompactX>(), kernel, true>();
         const dim3 grid(G::kRank / D::kBlockRows * Sg::kSegmentPartitions, div_up(m, T));
         if (dependent)
             FP8_TMA_CUDA_CHECK(
-                launch_dependent({grid, dim3(D::kThreads), std::size_t(bytes), stream}, kernel, maps, s.partials, m));
+                launch_dependent({grid, dim3(threads), std::size_t(bytes), stream}, kernel, maps, s.partials, m, s.codes));
         else
-            kernel<<<grid, D::kThreads, bytes, stream>>>(maps, s.partials, m);
+            kernel<<<grid, threads, bytes, stream>>>(maps, s.partials, m, s.codes);
     };
     if constexpr (T == 16 && Stages == 4) {
         if (m <= 8)
@@ -230,7 +234,8 @@ void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream, bool
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     // The reduction consumes only partials and controls: its output replaces down's codes.
     const int controls = down_control_elements<Sg>(m, Inject);
-    FP8_TMA_CUDA_CHECK(launch_dependent({dim3(G::kRank / Sg::kUpGroup, m), dim3(Sg::kUpGroup), 0, stream},
+    const int blocks = G::kRank / Sg::kUpGroup + (Inject ? 1 : 0);
+    FP8_TMA_CUDA_CHECK(launch_dependent({dim3(blocks, m), dim3(Sg::kUpGroup), 0, stream},
                                         finish_small_down<Sg, Inject, T>, (const float*) s.partials,
                                         reinterpret_cast<const Bf*>(r.down.scales), (const float*) s.controls, s.codes,
                                         s.controls + controls, r.inject_out, m));

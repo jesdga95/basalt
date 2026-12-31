@@ -7,6 +7,8 @@
 // (plus an FP64 CPU reference, norm=true/false, ties, negative logits, NaN handling, missing experts, and
 // batch-width/position invariance).
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/expert_rows.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -222,6 +224,8 @@ int main(int argc, char** argv) {
     cudaMemcpy(d_wr, wr.data(), wr.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(d_wsh, wsh.data(), wsh.size() * 2, cudaMemcpyHostToDevice);
 
+    uint16_t* d_xh = nullptr;
+    if (cudaMalloc(&d_xh, 8 * N_IN * sizeof(uint16_t)) != cudaSuccess) return 1;
     long pair_bad = 0, pair_windows = 0;
     double max_abs = 0.0, max_rel = 0.0;
     std::vector<float> x8((size_t) 8 * N_IN);
@@ -259,6 +263,10 @@ int main(int argc, char** argv) {
                 ResidentPlanArgs pa;
                 pa.res = d_res; pa.n_expert = NE2; pa.cache_base = base; pa.blob = 4096; pa.plan = d_p1; pa.capx = capx;
                 pa.plan_err = d_e1;
+                if (norm) {
+                    pa.xh = d_xh;
+                    cudaMemset(d_xh, 0, (size_t) nt * N_IN * sizeof(uint16_t));
+                }
                 native_router_pair_plan_2048(d_x, N_IN, d_wr, d_l2, d_wsh, d_g1, d_i1, d_w1, nt, norm, pa, d_done, s);
                 if (cudaStreamSynchronize(s) != cudaSuccess) { std::printf("route_plan_parity: pair CUDA error\n"); return 1; }
 
@@ -285,6 +293,15 @@ int main(int argc, char** argv) {
                                 i0 == i1 &&
                                 std::memcmp(w0.data(), w1.data(), w0.size() * 4) == 0 &&
                                 p0 == p1 && e0 == e1 && done == 0u;
+                if (pa.xh) {
+                    std::vector<uint16_t> xh((size_t) nt * N_IN);
+                    cudaMemcpy(xh.data(), d_xh, xh.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+                    for (int i = 0; i < nt * N_IN; ++i) {
+                        const uint16_t v = xh[xt::xh_pos(i)];
+                        if (std::isnan(x8[i]) ? !std::isnan(f32_from_f16(v)) : v != f16_from_f32(x8[i]))
+                            ++pair_bad;
+                    }
+                }
                 ++pair_windows;
                 if (!ok) ++pair_bad;
 
@@ -345,5 +362,6 @@ int main(int argc, char** argv) {
         bench_pair_plan(s, d_x, d_wr, d_wsh, d_l, d_l2, d_g0, d_g1, d_i0, d_i1, d_w0, d_w1, d_p0, d_p1, d_res, d_e0,
                         d_e1, d_done, base, capx);
     }
+    cudaFree(d_xh);
     return (bad == 0 && pair_bad == 0) ? 0 : 1;
 }

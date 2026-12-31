@@ -79,7 +79,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   pool computes the others from RAM, as it does for a decode window, split by the measured link and pool times so that
   both end together. The expert copies on the card stay where they are. The engine reads a prompt this way when the times
   it measured (the link, the pool, the card) and the experts its earlier reads chose put it below the time to copy every
-  off-card expert in. A slow link makes that true for most reads, a fast one for short reads only. Until a read was routed
+  off-card expert in. A pass's copies have their own measured time, as they run back to back, and what the last pass borrowed from the
+  card's copies counts among them. A slow link makes that true for most reads, a fast one for short reads only. Until a read was routed
   the engine has only a pass's time to go by, which holds the copies too: reads that are all of one length can stay passes.
   A length the estimate refuses is tried again now and then. The choices, the rows and the pool's results need about 160 MiB of
   RAM, which the start takes once from what the experts leave above the reserve, and `--gpu-plan` counts there. No expert gives up
@@ -112,7 +113,8 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   card, windows skip the host hand-off and the copy of routing choices to the CPU. If the tier gives up slots,
   subsequent windows resume the hand-off as needed. Fully resident windows count one hit per selected
   expert per verification row, including rejected rows. The host path counts each distinct expert once
-  per layer and window. Absolute lookup counts can therefore differ with drafting. Rows routed to the CPU pool go
+  per layer and window. Absolute lookup counts can therefore differ with drafting. The card itself counts the
+  fully resident windows for the console's expert map. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
   For sustained drafting on one discrete GPU with automatic placement, spare VRAM can
@@ -173,7 +175,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   `--kv fp8`, this shrinks the KV pool from `5,581` to `1,361 MiB` (`-4.12 GiB`), freeing VRAM for more resident expert homes
   (e.g., `133` -> `185` experts/layer on a 32 GiB card). Tradeoff: reads over PCIe add latency during long-context prefill
   and decode (~`10%` prefill and ~`14–31%` decode slower depending on placement and context length), so use it when you need
-  more VRAM for experts or longer contexts rather than peak single-slot speed.
+  more VRAM for experts or longer contexts rather than peak single-slot speed. With multiple slots on non-TP2 VMM starts, the
+  shared KV pool cap grows lazily across slots up to `slots × max_context` (startup still reserves one context), so pinned
+  host RAM grows with live conversations within the host RAM budget.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
@@ -284,15 +288,15 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
 
 - `--max-context N`: default 8,192, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
-  and not loaded. With one slot and three drafts, greedy lookup can use a longer window when the KV pages are
-  already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in
-  the reply, including cycles and numbers that advance by a constant step. Unless `--reproducible` is set,
-  a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when the previous
-  three identify a unique next numeric token. For a table with several changing fields, three completed
-  rows can identify the input columns in the last 4,096 prompt tokens. The mapping must be unique and
-  agree with the start of any unfinished row. With one or two drafts (`--spec 2` or `3`, not in tensor mode) such a
-  copy takes up to 15 tokens. The model verifies every token and keeps only the matching prefix. Sampling and
-  grammars keep the ordinary window.
+  and not loaded. With one slot, greedy lookup can use a longer window when the KV pages are already mapped.
+  On one card or beside a peer it can propose up to 31 tokens from a matching suffix or a repeating sequence in the reply,
+  including cycles and numbers that advance by a constant step. In tensor mode at `--spec 2` or `3`, a greedy request
+  without a grammar or script filter can verify up to 15 repeating-series drafts (ordinary suffix copies keep the
+  one- or two-draft cap); at `--spec 4` tensor mode keeps its existing adaptive caps. On one card, unless
+  `--reproducible` is set, a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when
+  the previous three identify a unique next numeric token, and three completed rows can identify a table's input
+  columns in the last 4,096 prompt tokens (the mapping must be unique and agree with the start of any unfinished
+  row). The model verifies every token and keeps only the matching prefix. Sampling and grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).

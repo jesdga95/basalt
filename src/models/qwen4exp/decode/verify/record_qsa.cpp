@@ -20,6 +20,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_mid.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 namespace basalt::core {
 using namespace verify_detail;
@@ -38,9 +39,23 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                     *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
                     *wiqn = need(v, "indexer.q_norm.weight", err), *wikn = need(v, "indexer.k_norm.weight", err);
     if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
-    if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
-        !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
+    // dense STQ-Trellis forms (meta.dense_stq): each projection dispatches on its own, reading the FP32 activation
+    // rows (xm, or attn32_ for the output).  With K or V STQ the wide path's concurrent branches stay off (two STQ
+    // gemms must never run beside each other on the shared decode scratch v_.stq_sc_), and with Q STQ the query
+    // projection's split halves stay off - they would run on two streams at once.
+    const bool stq_k = wk->has_stq(), stq_v = wv->has_stq(), stq_q = wq->has_stq(), stq_o = wo->has_stq();
+    if ((!stq_q && !native_of(wq, v.name("attn_q.weight"), err)) ||
+        (!stq_k && !native_of(wk, v.name("attn_k.weight"), err)) ||
+        (!stq_v && !native_of(wv, v.name("attn_v.weight"), err)) ||
+        (!stq_o && !native_of(wo, v.name("attn_output.weight"), err)))
         return false;
+    // one projection in dense STQ-Trellis form: stq_gemm_chunked in chunks of the shared scratch's rows
+    auto stq_proj = [&](const WeightRef* w, const char* what, const float* x, float* y, int64_t n_in, int64_t n_out,
+                        cudaStream_t stream) -> bool {
+        StqDenseMat m;
+        if (!stq_mat_of(*w, m)) { err = v.name(what) + ": the dense STQ form is incomplete"; return false; }
+        return stq_gemm_chunked(m, x, y, n_in, n_out, n, v_.stq_sc_, stream, err);
+    };
     auto norm_rope = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos) {
         native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, EPS, cs);
         native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), pos, cs);
@@ -53,8 +68,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // indexer appends of the group's rows in one launch, the same bits
     const bool fp16_batch = v_.batch_rec_ && !st.kv_int8 && !st.kv_k8v5 && st.kv_mode == 0;
     const bool k8v5_batch = v_.batch_rec_ && st.kv_k8v5;
-    const bool fused_pre = (((st.kv_int8 || fp16_batch) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4) || k8v5_batch) &&
-                           qsa_dec_fused_supported(s);
+    const bool unrotated = (st.kv_int8 || fp16_batch) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4;
+    const bool fused_pre = (unrotated || k8v5_batch || solo_fp16(st)) && qsa_dec_fused_supported(s);
     // NVFP4 in the same prelude: the rotation and pack live in that launch, so the layer stops paying
     // the per-token norm/rope, two FWHT launches, T appends and T indexer appends. The prelude's append writes the
     // streamed cache's host copy (kp.host) as the per-token append does.
@@ -90,10 +105,12 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     };
     // K, V and the selection each on a branch of their own, beside the query (one row: the multi-row GEMV is the
     // one-row one)
-    const bool qsaf_wide = ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr;
+    // K or V in dense STQ-Trellis form: the wide path's K and V branches run beside each other, so the wide path is
+    // off and K/V take the serial path below
+    const bool qsaf_wide = ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr && !(stq_k || stq_v);
     // the query projection's query rows first; its gate rows, which only the merge reads, beside the selection and the
-    // attention chunks
-    const bool qhalf = qsaf_wide && !v_.batch_rec_ && !touched(l, Proj::Q) && (N == 2560 || N == 2048) &&
+    // attention chunks (never with Q in dense STQ-Trellis form: the two halves would run on two streams at once)
+    const bool qhalf = qsaf_wide && !v_.batch_rec_ && !touched(l, Proj::Q) && !stq_q && (N == 2560 || N == 2048) &&
                        qsa_qproj_half_supported(wq->native_type, wq->native_data, (int) N, (int) (NH * 2 * HD), n);
     // The selection on a branch of its own: both indexer projections in one launch (they read the hc read's output),
     // both posts' indexer halves in one, then the scores and the top-k, each launch after its predecessor. A batch
@@ -142,9 +159,16 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
         } else {
             PdlScope pz(pdl, true);   // the projections plain after the branch's wait, the rest programmatic
+            // Complete blocks consume the budget and the unfinished tail is always included. If the last row
+            // fits, the whole window takes the identity selection. Keep all keys for later sparse windows.
+            QsaDecQPost qp = q_post_args();
+            qp.replay_index = n > 1 && v_.ar_on();
+            qp.skip_identity = ID == 128 && n <= kVerifySegMaxT;   // qsa_block_scores' bounded decode grid
+            const int32_t* last = qp.skip_identity ? v_.step_ + (n - 1) * kStepCount + kStepNKv : nullptr;
             bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, ID,
-                                     (const uint16_t*) wiq->data, v_.qidx_, IQ * ID, IQ * ID, N, n, v_.qs_[2]);
-            qsa_dec_idx_post(kv_post_args(), q_post_args(), n, s, rope_scaling(), v_.qs_[2]);
+                                     (const uint16_t*) wiq->data, v_.qidx_, IQ * ID, IQ * ID, N, n, v_.qs_[2],
+                                     last, (int) qsa_selection_capacity(s));
+            qsa_dec_idx_post(kv_post_args(), qp, n, s, rope_scaling(), v_.qs_[2]);
             qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_,
                              s, v_.scores_, v_.qs_[2], -1, true);
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
@@ -176,7 +200,9 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         cudaEventRecord(v_.qev_[3], v_.qs_[0]);
         {
             PdlScope pq(pdl);   // after the q8_1 kernel
-            if (qhalf)
+            if (stq_q) {
+                if (!stq_proj(wq, "attn_q.weight", xm, v_.qfull_, N, NH * 2 * HD, cs)) return false;
+            } else if (qhalf)
                 qsa_qproj_half(wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, 0,
                                0, cs);
             else
@@ -209,8 +235,16 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         else for (int t = 0; t < T; ++t)
             bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
         stamp(l, 7);
-        dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
-        dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
+        if (stq_k) {
+            if (!stq_proj(wk, "attn_k.weight", xm, v_.kcur_, N, NKV * HD, cs)) return false;
+        } else {
+            dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
+        }
+        if (stq_v) {
+            if (!stq_proj(wv, "attn_v.weight", xm, v_.vcur_, N, NKV * HD, cs)) return false;
+        } else {
+            dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
+        }
         adapt(l, {{Proj::K, v_.kcur_, NKV * HD}, {Proj::V, v_.vcur_, NKV * HD}}, xm, N, kAdMain, cs);
     }
     if (fused_pre || fused_q4) {
@@ -259,8 +293,12 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     stamp(l, 9);
     {
         PdlScope pq(pdl2 && fused_pre && qb);   // PDL2: after the K/V post kernel
-        dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N,
-                   (int) (NH * 2 * HD), n, cs);
+        if (stq_q) {
+            if (!stq_proj(wq, "attn_q.weight", xm, v_.qfull_, N, NH * 2 * HD, cs)) return false;
+        } else {
+            dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N,
+                       (int) (NH * 2 * HD), n, cs);
+        }
         adapt(l, {{Proj::Q, v_.qfull_, NH * 2 * HD}}, xm, N, kAdMain, cs);
         if ((fused_pre || fused_q4) && (qb || fused_q4))
             bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
@@ -350,6 +388,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // staged chunks and the gate in the merge, the same bits. An NVFP4 cache has rotated keys: the
     // merge turns each head's output back by the same Hadamard before gating, so it takes these pools too.
     gated_merge = !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
+    if (v_.fork_offsets(n) && !(gated_merge && st.kv_int8)) v_.fork_ready_[n] = false;
     chunk_attn = gated_merge || (fused_q4 && qsa_dec_attn_supported(pools, s));
     attn_q8 = gated_merge;
     PdlScope pa(pdl);   // the chunks after the top-k, the merge after them
@@ -375,8 +414,12 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     }
     stamp(l, 14);
     PdlScope ps(pdl);   // after the gate kernel
-    if (!attn_q8) native_quantize_q8_1(v_.attn32_, v_.xq_, (int) (NH * HD), n, cs);
-    dense_proj(16, wo->native_type, wo->native_data, v_.xq_, v_.bo_, (int) (NH * HD), (int) N, n, cs);
+    if (stq_o) {   // the dense STQ-Trellis form reads the gate's FP32 output directly
+        if (!stq_proj(wo, "attn_output.weight", v_.attn32_, v_.bo_, NH * HD, N, cs)) return false;
+    } else {
+        if (!attn_q8) native_quantize_q8_1(v_.attn32_, v_.xq_, (int) (NH * HD), n, cs);
+        dense_proj(16, wo->native_type, wo->native_data, v_.xq_, v_.bo_, (int) (NH * HD), (int) N, n, cs);
+    }
     adapt(l, {{Proj::O, v_.bo_, N}}, v_.attn32_, NH * HD, kAdMain, cs);
     return true;
 }
