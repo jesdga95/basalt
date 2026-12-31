@@ -308,6 +308,49 @@ void Synthetic::test_expert_down(dstest::Verdict& v) {
     const double c16_off = dstest::compare(d_c16.down(), chunk_ref).rms_rel;
     std::printf("At::ExpertDown prefill chunk: fp32 %.2g, fp16 %.2g\n", c32_off, c16_off);
     v.expect(c32_off < 1e-5 && c16_off < 1e-3, "At::ExpertDown prefill chunk matches CPU for FP32 and FP16 hidden");
+
+    // Multi-slice prefill check (> ChunkExperts::kMax = 128): 129 experts with 1 row in slots 0..127 and 64 rows in
+    // slot 128, exercising the second slice's nonzero bounds offset and multiple grid-stride iterations.
+    constexpr int kSliceExp = kernels::adapter::ChunkExperts::kMax + 1;
+    constexpr int kTailRows = 64;
+    constexpr int kSliceRows = (kSliceExp - 1) + kTailRows;
+    std::vector<int32_t> eids_s((size_t) kSliceExp), bounds_s((size_t) kSliceExp + 1);
+    for (int q = 0; q < kSliceExp; ++q) {
+        eids_s[(size_t) q] = q == kSliceExp - 1 ? (kExp - 1) : (q % (kExp - 1));
+        bounds_s[(size_t) q] = q;
+    }
+    bounds_s[(size_t) kSliceExp] = kSliceRows;
+    const std::vector<float> h_s = dstest::randn((size_t) kSliceRows * F, 888, 1.f);
+    std::vector<uint16_t> h_s16(h_s.size());
+    for (size_t i = 0; i < h_s.size(); ++i) h_s16[i] = __half_as_ushort(__float2half_rn(h_s[i]));
+    std::vector<float> slice_ref((size_t) kSliceRows * E, 0.f);
+    for (int q = 0; q < kSliceExp; ++q)
+        for (int r = bounds_s[(size_t) q]; r < bounds_s[(size_t) q + 1]; ++r)
+            adapter::add_expert(*m.bank_.host(place, 0), pdesc, eids_s[(size_t) q], &h_s[(size_t) r * F],
+                                &slice_ref[(size_t) r * E]);
+    dstest::Dev<int32_t> d_bs(bounds_s);
+    dstest::Dev<float> d_hs(h_s), d_s32((size_t) kSliceRows * E), d_s16((size_t) kSliceRows * E);
+    dstest::Dev<uint16_t> d_hs16(h_s16);
+    cudaMemsetAsync(d_s32.p, 0, (size_t) kSliceRows * E * 4, st);
+    cudaMemsetAsync(d_s16.p, 0, (size_t) kSliceRows * E * 4, st);
+    ops.adapt_chunk_experts(0, eids_s.data(), kSliceExp, kSliceRows, d_bs.p, d_hs.p, adapter::Num::F32, d_s32.p,
+                            nullptr, st);
+    ops.adapt_chunk_experts(0, eids_s.data(), kSliceExp, kSliceRows, d_bs.p, d_hs16.p, adapter::Num::F16, d_s16.p,
+                            nullptr, st);
+    dstest::check(cudaStreamSynchronize(st), "chunk_experts multi-slice sync");
+    const std::vector<float> got_s32 = d_s32.down(), got_s16 = d_s16.down();
+    const double s32_off = dstest::compare(got_s32, slice_ref).rms_rel;
+    const double s16_off = dstest::compare(got_s16, slice_ref).rms_rel;
+    const size_t tail_off = (size_t) (kSliceExp - 1) * E;
+    const std::vector<float> t32(got_s32.begin() + (ptrdiff_t) tail_off, got_s32.end());
+    const std::vector<float> t16(got_s16.begin() + (ptrdiff_t) tail_off, got_s16.end());
+    const std::vector<float> tref(slice_ref.begin() + (ptrdiff_t) tail_off, slice_ref.end());
+    const double t32_off = dstest::compare(t32, tref).rms_rel;
+    const double t16_off = dstest::compare(t16, tref).rms_rel;
+    std::printf("At::ExpertDown prefill 129-expert slice: all fp32 %.2g fp16 %.2g | tail(64) fp32 %.2g fp16 %.2g\n",
+                s32_off, s16_off, t32_off, t16_off);
+    v.expect(s32_off < 1e-5 && s16_off < 1e-3 && t32_off < 1e-5 && t16_off < 1e-3,
+             "At::ExpertDown 129-expert multi-slice chunk matches CPU including second-slice offset");
     cudaStreamDestroy(st);
 }
 
