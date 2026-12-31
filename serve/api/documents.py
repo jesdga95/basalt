@@ -1,8 +1,9 @@
 """Documents in message content: Anthropic `document` blocks, Chat Completions `file` parts and Responses `input_file`
 parts become the text and image items every API's content is made of. A PDF gives its text layer page by page; a page
-with little or no text gives its main embedded image (a scan, a slide's picture) to the vision encoder too, and what a form's
-fields are filled in with follows their page. Plain-text documents give their text. Reading the same bytes again is a cache
-hit, so a document resent on every turn of a conversation renders the same prompt and costs no second parse."""
+with little or no text gives its main embedded image (a scan, a slide's picture) to the vision encoder too, what a form's
+fields are filled in with follows their page, and what was typed onto a page stands in its text. Plain-text documents give their
+text. Reading the same bytes again is a cache hit, so a document resent on every turn of a conversation renders the same prompt and
+costs no second parse."""
 from __future__ import annotations
 
 import base64
@@ -261,6 +262,7 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
     except ImportError:
         raise ValueError("this server cannot read PDF documents: pypdf is missing (`uv sync` in the Basalt folder)") \
             from None
+    from serve.api import pdf_notes
     logging.getLogger("pypdf").setLevel(logging.ERROR)     # damaged-but-readable files warn on every object
     t0 = time.monotonic()
     try:
@@ -276,31 +278,35 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
     if len(chosen) > MAX_PAGES:
         raise ValueError(f"document {name!r}: {len(chosen)} pages; at most {MAX_PAGES} are read per document "
                          "(name the ones to read with \"pages\")")
-    items, text, scans, chars, filled = [], [], 0, 0, 0
+    items, text, scans, chars, filled, noted = [], [], 0, 0, 0, 0
     for k in chosen:
         try:
             page = reader.pages[k]
             body = _clean(page.extract_text() or "")
+            notes = pdf_notes.added(page)
         except Exception as e:  # noqa: BLE001
             raise ValueError(f"document {name!r}: page {k + 1} could not be read: {e}") from None
         chars += len(body)
+        noted += len(notes)
         fields = _filled_fields(page)
         filled += len(fields)
         form = f"[page {k + 1}: filled form fields]\n" + "\n".join(fields) + "\n" if fields else ""
         image = None if len(body) >= SPARSE_TEXT else _scan_of(page, MIN_PICTURE_PIXELS if body else MIN_SCAN_PIXELS)
         if image is None:
+            body = pdf_notes.read_with(body, page, notes) if notes else body
             text.append((f"[page {k + 1}]\n{body}\n" if body else f"[page {k + 1}: no text]\n") + form)
             continue
         scans += 1
         text.append(f"[page {k + 1}, with its image]\n{body}\n" if body else f"[page {k + 1}: scanned, as an image]\n")
         items.append(_text_item("\n".join(text)))
         items.append({"type": "image_url", "image_url": image})
-        text = [form] if form else []
+        text = [pdf_notes.boxes(page, k + 1, notes)] if notes else []
+        text += [form] if form else []
     if text:
         items.append(_text_item("\n".join(text)))
     print(f"[server] document: {_quoted(name)} {n} pages" + (f", read {read}" if read else "") +
           f", {scans} as images, {chars} chars of text" + (f", {filled} filled form fields" if filled else "") +
-          f", {time.monotonic() - t0:.2f}s", flush=True)
+          (f", {noted} notes" if noted else "") + f", {time.monotonic() - t0:.2f}s", flush=True)
     return n, read, tuple(items)
 
 
