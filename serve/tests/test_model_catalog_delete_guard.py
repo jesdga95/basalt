@@ -99,6 +99,29 @@ class DeleteGuard(unittest.TestCase):
                 else:
                     setattr(shared, name, value)
 
+    def test_the_leftover_folders_are_snapshotted_before_their_paths_are_built(self):
+        from serve import handler_catalog
+        shared = self.httpd.router.shared
+        dirs = {"/leftover-one", "/leftover-two"}
+        old = getattr(shared, "pack_leftovers", None)
+        shared.pack_leftovers = dirs
+        real_path = handler_catalog.Path
+
+        def path_that_changes_the_set(value):
+            dirs.add("/leftover-three")
+            return real_path(value)
+
+        routes = handler_catalog.catalog_routes(None, shared)()
+        try:
+            with mock.patch.object(handler_catalog, "Path", side_effect=path_that_changes_the_set):
+                got = routes._leftover_dirs()
+            self.assertEqual({str(p) for p in got}, {"/leftover-one", "/leftover-two"})
+        finally:
+            if old is None:
+                shared.__dict__.pop("pack_leftovers", None)
+            else:
+                shared.pack_leftovers = old
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -42,7 +42,8 @@ def catalog_routes(router, shared):
         def _leftover_dirs(self) -> list:
             """Folders holding a pack a failed deletion left with no config entry: scanned beside the configured
             folders, so the pack stays listed and a retry can address it."""
-            return [Path(d) for d in getattr(shared, "pack_leftovers", None) or ()]
+            dirs = list(getattr(shared, "pack_leftovers", None) or ())   # snapshot: a delete may add or drop a folder
+            return [Path(d) for d in dirs]
 
         def _leftover(self, folder: Path, keep: bool) -> None:
             dirs = getattr(shared, "pack_leftovers", None)
