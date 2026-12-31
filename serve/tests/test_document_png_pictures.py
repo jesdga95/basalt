@@ -127,14 +127,17 @@ class StoredPngs(unittest.TestCase):
                     self.assertEqual([shape(p) for p in read(file)[1]], [("PNG", 51, 34)])
 
     def test_which_of_two_pictures_is_the_page(self):
-        """The larger one. One over pypdf's limit may be only the background of a smaller one."""
-        def flat(*size):
-            return picture(RGB, 8, zlib.compress(bytes((1 + 3 * size[0]) * size[1]), 1), "/DeviceRGB", size=size)
+        """The larger one. One over pypdf's limit, which grey reaches later, may be only the background of a smaller one."""
+        def flat(kind, *size):
+            rows = zlib.compress(bytes((1 + (3 if kind == RGB else 1) * size[0]) * size[1]), 1)
+            return picture(kind, 8, rows, "/DeviceRGB" if kind == RGB else "/DeviceGray", size=size)
         both = FULL_PAGE + b"q 200 0 0 200 20 580 cm /%s Do Q"
-        file = make_scans([both % pair for pair in ((b"Chart", b"Logo"), (b"Logo", b"Chart"), (b"Large", b"Logo"), (b"Large", b"Chart"))],
-                          {"Logo": flat(512, 511), "Chart": jpeg_xobject(jpeg(640, 512)), "Large": flat(4400, 4300)})
-        self.assertEqual([shape(p) for p in read(file)[1]],
-                         [("JPEG", 640, 512), ("JPEG", 640, 512), ("PNG", 4400, 4300), ("JPEG", 640, 512)])
+        file = make_scans([both % pair for pair in ((b"Chart", b"Logo"), (b"Logo", b"Chart"), (b"Large", b"Logo"), (b"Large", b"Chart"),
+                                                    (b"Grey", b"Chart"))],
+                          {"Logo": flat(RGB, 512, 511), "Chart": jpeg_xobject(jpeg(640, 512)),
+                           "Large": flat(RGB, 4400, 4300), "Grey": flat(GREY, 4400, 4300)})
+        self.assertEqual([shape(p) for p in read(file)[1]], [("JPEG", 640, 512), ("JPEG", 640, 512), ("PNG", 4400, 4300),
+                                                             ("JPEG", 640, 512), ("PNG", 4400, 4300)])
 
     def test_a_colour_page_at_600_dpi_is_read(self):
         """It has more samples than pypdf unpacks."""
