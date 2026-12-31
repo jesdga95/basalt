@@ -55,6 +55,11 @@ Finding check_commit(unsigned long long available_mib, unsigned long long vram_m
 /// `Finding` (no line) on any other host.
 Finding check_wsl(const std::string& os_name);
 
+/// Linux KHO MIGRATE_CMA advisory: when `/proc/meminfo` reports `CmaTotal: 0 kB` alongside >= `kKhoCmaWarnBytes` of
+/// MIGRATE_CMA pageblocks (Linux 6.19+/7.0+ default-on KHO scratch), warn and suggest `kho=off`. Empty otherwise.
+constexpr unsigned long long kKhoCmaWarnBytes = 256ull << 20;
+Finding check_kho_cma(unsigned long long cma_bytes, bool unaccounted);
+
 /// Video input's FFmpeg libraries: `version` ("FFmpeg 8 (libavformat 62.3.100)") and `path`, empty when they did
 /// not load (`why` then says why). Missing FFmpeg is a warning, not a problem: images and text work without it.
 Finding check_video(const std::string& version, const std::string& path, const std::string& why);

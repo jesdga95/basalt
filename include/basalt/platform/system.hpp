@@ -115,6 +115,7 @@ bool stderr_is_terminal();
 /// reading.
 std::string meminfo_path();
 std::string arcstats_path();
+std::string zoneinfo_path();
 std::string self_cgroup_path();
 std::string cgroup_root();
 
