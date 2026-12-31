@@ -668,24 +668,22 @@ class PerGpu(unittest.TestCase):
                     return 0
                 return 6
 
-        saved = (telemetry._nvml_lib, telemetry._nvml_ready)
-        telemetry._nvml_lib, telemetry._nvml_ready = None, False
-        try:
-            with mock.patch.object(ctypes, "CDLL", return_value=FakeLib()) as cdll:
-                reader = telemetry._Nvml(0)
-                self.assertTrue(reader.ok())
-                self.assertTrue(telemetry._Nvml(1).ok())
-                self.assertEqual(vram.gpu_count(), 2)
-                self.assertEqual(cdll.call_count, 1)
-                self.assertEqual(calls["init"], 1)
-                self.assertGreaterEqual(calls["handle"], 4)
-                self.assertNotIn("shutdown", calls)
-                del reader
-                self.assertEqual(calls["shutdown"], 1)
-                self.assertTrue(telemetry._Nvml(0).ok())
-                self.assertEqual((calls["init"], calls["shutdown"]), (2, 2))
-        finally:
-            telemetry._nvml_lib, telemetry._nvml_ready = saved
+        # Keep the fake NVML lifetime independent of other servers in this test process.
+        import runpy
+        reader_type = runpy.run_path(telemetry.__file__)["_Nvml"]
+        with mock.patch.object(vram, "_Nvml", reader_type), mock.patch.object(ctypes, "CDLL", return_value=FakeLib()) as cdll:
+            reader = reader_type(0)
+            self.assertTrue(reader.ok())
+            self.assertTrue(reader_type(1).ok())
+            self.assertEqual(vram.gpu_count(), 2)
+            self.assertEqual(cdll.call_count, 1)
+            self.assertEqual(calls["init"], 1)
+            self.assertGreaterEqual(calls["handle"], 4)
+            self.assertNotIn("shutdown", calls)
+            del reader
+            self.assertEqual(calls["shutdown"], 1)
+            self.assertTrue(reader_type(0).ok())
+            self.assertEqual((calls["init"], calls["shutdown"]), (2, 2))
 
     def test_nvml_prefers_memory_info_v2_and_falls_back_to_v1(self):
         expected_ver = ctypes.sizeof(telemetry._Nvml.MemV2) | (2 << 24)
