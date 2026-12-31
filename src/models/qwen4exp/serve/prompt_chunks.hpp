@@ -15,6 +15,12 @@ inline bool can_overlap_ple(program::GpuMode mode, uint64_t resident_bytes, uint
            backed_slots >= loan_and_kv_slots;
 }
 
+/// The most cache slots a read beside decoding slots may lend: `cap`, and where the RAM copy backs lent slots
+/// (`backed`) no more than its last `backed_slots`, less the `kv_slots` of them the elastic KV has taken.
+inline int64_t beside_loan_limit(int64_t cap, bool backed, int64_t backed_slots, int64_t kv_slots) {
+    return backed ? std::min<int64_t>(cap, std::max<int64_t>(0, backed_slots - kv_slots)) : cap;
+}
+
 inline std::pair<int64_t, int64_t> one_card_chunks(int64_t tokens, int64_t cap, PromptHead head) {
     if (head == PromptHead::OverlapPle && tokens > kHeadChunk && tokens <= cap) {
         const int64_t first = std::min(kHeadChunk, tokens / 2 / 256 * 256);
