@@ -719,7 +719,14 @@ int main() {
     {   // reconcile_adapter_cuts: a two-card oscillation (boundary 1 -> costs (512, 2560) -> boundary 2 -> costs
         // (1536, 1536) -> boundary 1) must be refused instead of returning a cut charged for a different split.
         basalt::model::GpuCards cards;
-        cards.cards = {{"CUDA0", 0, 4 * kMiB}, {"CUDA1", 1, 4 * kMiB}};
+        cards.mode = basalt::program::GpuMode::Split;
+        cards.cards.resize(2);
+        cards.cards[0].device = 0;
+        cards.cards[0].label = "CUDA0";
+        cards.cards[0].free = 4 * kMiB;
+        cards.cards[1].device = 1;
+        cards.cards[1].label = "CUDA1";
+        cards.cards[1].free = 4 * kMiB;
         cards.given = {0.5, 0.5};
         basalt::model::SplitSpec base;
         base.layer = {1 * kMiB, 1 * kMiB, 1 * kMiB};
