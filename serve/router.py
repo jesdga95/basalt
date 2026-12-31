@@ -646,10 +646,17 @@ class Router(RouterQueue, RouterStatus):
         current = getattr(self.shared, "telemetry", None)
         if current is None or current.stopped():
             from serve.util.telemetry import Telemetry
-            cards = list(dict.fromkeys(i for svc in self.engines for i in (getattr(svc, "gpu_indices", None) or [0])))
-            sampler = Telemetry(extra=self.telemetry_extra, gpu_indices=cards, tick=lambda: note_peaks(self))
+            sampler = Telemetry(extra=self.telemetry_extra, active_cards=self.telemetry_cards,
+                                tick=lambda: note_peaks(self))
             for svc in [*self.engines, self.shared]:
                 svc.telemetry = sampler
+
+    def telemetry_cards(self):
+        """Sleeping and parked engines still have a live process."""
+        return sorted({i for svc in self.engines
+                       if not svc.loading and svc.loaded() and not getattr(svc.engine, "asleep", False)
+                       and not getattr(svc.engine, "unloaded", False)
+                       for i in (getattr(svc, "gpu_indices", None) or [0])})
 
     def telemetry_extra(self) -> dict:
         """The speeds the hardware history records: the shown model's, summed with every other loaded model's."""
