@@ -486,6 +486,97 @@ void quantize_amax(const uint16_t* x, const float* rowmax, int64_t rows, int64_t
     ck(cudaGetLastError(), "quantize_amax");
 }
 
+// One block per row, the row staged in shared memory once: the RMS and amax reductions run on warp 0 in
+// quantize_kernel's exact lane order, and the independent 16-value groups are coded by all 256 threads, so the
+// codes and scales are the same bits. Only the no-xn dynamic-scale case.
+__global__ void __launch_bounds__(256) rms_norm_quantize_smem_kernel(const float* __restrict__ x,
+                                                                    const float* __restrict__ w, float eps,
+                                                                    uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+                                                                    float* __restrict__ gs, int cols, int64_t rows) {
+    extern __shared__ __align__(16) float sx[];
+    __shared__ float s_inv[2];
+    const int64_t r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int nb = cols / 16, ktiles = cols / 256;
+    const int64_t tile_base = (r / kBT) * ktiles;
+    uint8_t* srow = scales + (r % kBT) * 16;
+    if (r >= rows) {   // the padded tail of the last token tile: zero scales, as quantize_kernel
+        for (int kt = tid; kt < ktiles; kt += 256)
+            *reinterpret_cast<uint4*>(srow + (tile_base + kt) * kScaleTileBytes) = make_uint4(0, 0, 0, 0);
+        return;
+    }
+    for (int idx = tid; idx < cols / 4; idx += 256) ((float4*) sx)[idx] = ((const float4*) x)[r * (cols / 4) + idx];
+    __syncthreads();
+    if (tid < 32) {
+        const int lane = tid;
+        float ss = 0.0f;
+        for (int b = lane; b < nb; b += 32) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float4 v = *reinterpret_cast<const float4*>(sx + 16 * b + 4 * i);
+                ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+        if (lane == 0) s_inv[0] = rsqrtf(ss / (float) cols + eps);
+    }
+    __syncthreads();
+    const float inv_rms = s_inv[0];
+    if (tid < 32) {
+        const int lane = tid;
+        float amax = 0.0f;
+        for (int b = lane; b < nb; b += 32) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float4 v0 = *reinterpret_cast<const float4*>(sx + 16 * b + 4 * i);
+                const float4 w0 = *reinterpret_cast<const float4*>(w + 16 * b + 4 * i);
+                const float4 v = make_float4(v0.x * inv_rms * w0.x, v0.y * inv_rms * w0.y, v0.z * inv_rms * w0.z,
+                                              v0.w * inv_rms * w0.w);
+                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        if (lane == 0) {
+            s_inv[1] = amax * (1.0f / (6.0f * 448.0f));
+            gs[r] = s_inv[1];
+        }
+    }
+    __syncthreads();
+    const float g = s_inv[1];
+    const float raw_inv_g = g > 0.0f ? 1.0f / g : 0.0f;
+    const float inv_g = isfinite(raw_inv_g) ? raw_inv_g : 0.0f;
+    for (int b = tid; b < nb; b += 256) {
+        float v[16];
+        float m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float4 v0 = *reinterpret_cast<const float4*>(sx + 16 * b + 4 * i);
+            const float4 w0 = *reinterpret_cast<const float4*>(w + 16 * b + 4 * i);
+            const float4 t = make_float4(v0.x * inv_rms * w0.x, v0.y * inv_rms * w0.y, v0.z * inv_rms * w0.z,
+                                          v0.w * inv_rms * w0.w);
+            v[4 * i] = t.x; v[4 * i + 1] = t.y; v[4 * i + 2] = t.z; v[4 * i + 3] = t.w;
+            m = fmaxf(m, fmaxf(fmaxf(fabsf(t.x), fabsf(t.y)), fmaxf(fabsf(t.z), fabsf(t.w))));
+        }
+        const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(m * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
+        const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
+        const float sd_g = sd * g;
+        const float raw_inv = sd_g > 0.0f ? 1.0f / sd_g : 0.0f;
+        const float inv = isfinite(raw_inv) ? raw_inv : 0.0f;
+        uint32_t w2[2] = {0, 0};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            unsigned short c;
+            asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
+                : "=h"(c) : "f"(v[2 * j] * inv), "f"(v[2 * j + 1] * inv));
+            w2[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
+        }
+        *reinterpret_cast<uint2*>(codes + r * (cols / 2) + 8 * b) = make_uint2(w2[0], w2[1]);
+        srow[(tile_base + b / 16) * kScaleTileBytes + (b & 15)] = (uint8_t) sb;
+    }
+}
+
 void rms_norm_quantize(const float* x, const float* w, float eps, int64_t rows, int64_t cols, void* act, float* gs, float* xn,
                        void* stream) {
     if (rows <= 0) return;
@@ -495,6 +586,13 @@ void rms_norm_quantize(const float* x, const float* w, float eps, int64_t rows, 
     }
     uint8_t* codes = (uint8_t*) act;
     uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
+    if (!xn && (size_t) cols * sizeof(float) <= 101376u) {   // the row fits one block's shared memory
+        rms_norm_quantize_smem_kernel<<<(unsigned) ((rows + kBT - 1) / kBT * kBT), 256, (size_t) cols * sizeof(float),
+                                        (cudaStream_t) stream>>>(
+            x, w, eps, codes, scales, gs, (int) cols, rows);
+        ck(cudaGetLastError(), "rms_norm_quantize");
+        return;
+    }
     const RereadShape b = reread_shape(rows, cols);
     quantize_kernel<true><<<b.grid, b.threads, b.smem, (cudaStream_t) stream>>>(
         x, codes, scales, gs, (int) cols, cols, rows, w, eps, xn);

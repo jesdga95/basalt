@@ -466,6 +466,7 @@ bool quantize_1pass_and_fused_add_norm() {
 }
 
 int bench(bool cold);
+int bench_museglimmer();
 
 }  // namespace
 
@@ -474,6 +475,7 @@ int main(int argc, char** argv) {
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0)
         return bench(argc > 2 && std::strcmp(argv[2], "--cold") == 0);
+    if (argc > 1 && std::strcmp(argv[1], "--bench-museglimmer") == 0) return bench_museglimmer();
 
     if (!amax_strided() || !large_chunk() || !quantize_1pass_and_fused_add_norm()) return 1;
     const int64_t R = 512, K = 1280, T = 1100, T2 = 1000;   // R a multiple of 256: the SwiGLU output is quantized again
@@ -870,6 +872,56 @@ int bench(bool cold) {
     }
     if (flush) cudaFree(flush);
     return rc;
+}
+
+// Muse Glimmer 1.5 prompt-chunk shapes (52 layers, 6656 wide, 32 heads, ff 19968), one 4096-token chunk:
+// the attention projections and the MLP as prompt.cpp's nvfp4 path runs them.
+int bench_museglimmer() {
+    constexpr int64_t T = 4096, E = 6656, F = 19968, QD = 4096, QG = 8704;
+    std::mt19937 rng(3);
+    std::normal_distribution<float> nd;
+    const auto tms = [&](auto&& f) { return time_ms(f, 20); };
+    const auto tf = [](double flop, float ms) { return flop / (ms * 1e-3) / 1e12; };
+    const float* sc = dev_copy(std::vector<float>{0.7f, 1.3f, 1.0f, 0.004f});
+    const float* norm_w = dev_copy(std::vector<float>((size_t) E, 1.0f));
+    std::vector<float> xh((size_t) T * E), yh((size_t) T * E), oh((size_t) T * QD);
+    for (auto& v : xh) v = nd(rng);
+    for (auto& v : yh) v = nd(rng);
+    for (auto& v : oh) v = nd(rng);
+    float *dx = dev_copy(xh), *dy = dev_copy(yh), *doh = dev_copy(oh);
+    uint8_t *wq = dev_copy(bench_planes(QG, E)), *wo = dev_copy(bench_planes(E, QD));
+    uint8_t *wg = dev_copy(bench_planes(F, E)), *wu = dev_copy(bench_planes(F, E)), *wd = dev_copy(bench_planes(E, F));
+    void *act = dev_copy(std::vector<uint8_t>(fd::act_bytes(T, E), 0x55));
+    void *act_o = dev_copy(std::vector<uint8_t>(fd::act_bytes(T, QD), 0x55));
+    void *a4d = dev_copy(std::vector<uint8_t>(fd::act_bytes(T, F), 0x55));
+    float *gs = dev_copy(std::vector<float>((size_t) T, 1.0f));
+    float *gs_o = dev_copy(std::vector<float>((size_t) T, 1.0f));
+    float *gsd = dev_copy(std::vector<float>((size_t) T, 1.0f));
+    float *dst = dev_copy(std::vector<float>((size_t) T * QG, 0.0f));
+    float *dst_o = dev_copy(std::vector<float>((size_t) T * E, 0.0f));
+    const float q_attn = tms([&] { fd::rms_norm_quantize(dx, norm_w, 1e-5f, T, E, act, gs, nullptr, nullptr); });
+    const float q_attn_st = tms([&] { fd::rms_norm_quantize_static(dx, norm_w, 1e-5f, T, E, sc + 3, act, gs, nullptr); });
+    const float p_qgkv = tms([&] { fd::product(wq, sc, QG, E, act, gs, T, dst, QG, false, nullptr); });
+    const float q_o = tms([&] { fd::quantize(doh, T, QD, QD, act_o, gs_o, nullptr); });
+    const float p_o = tms([&] { fd::product(wo, sc + 1, E, QD, act_o, gs_o, T, dst_o, E, false, nullptr); });
+    const float q_mlp = tms([&] { fd::add_norm_rms_quantize_static(dx, dy, norm_w, 1e-8f, norm_w, 1e-5f, T, E, sc + 3, act, gs, nullptr); });
+    const float p_gu = tms([&] { fd::swiglu_quantize_static(wg, wu, sc, sc + 1, F, E, act, gs, T, sc + 3, a4d, gsd, nullptr); });
+    const float p_down = tms([&] { fd::product(wd, sc + 2, E, F, a4d, gsd, T, dst_o, E, false, nullptr); });
+    const double f_qgkv = 2.0 * T * QG * E, f_o = 2.0 * T * E * QD, f_gu = 2.0 * T * 2 * F * E, f_down = 2.0 * T * E * F;
+    std::printf("museglimmer T=%lld attn quantize (dynamic): %.1f us (static: %.1f us)\n", (long long) T, q_attn * 1e3f, q_attn_st * 1e3f);
+    std::printf("museglimmer T=%lld qgkv [%lld x %lld]: %.3f ms (%.0f TFLOP/s)\n", (long long) T, (long long) QG, (long long) E, p_qgkv,
+                tf(f_qgkv, p_qgkv));
+    std::printf("museglimmer T=%lld o quantize: %.1f us  o [%lld x %lld]: %.3f ms (%.0f TFLOP/s)\n", (long long) T, q_o * 1e3f,
+                (long long) E, (long long) QD, p_o, tf(f_o, p_o));
+    std::printf("museglimmer T=%lld mlp quantize: %.1f us\n", (long long) T, q_mlp * 1e3f);
+    std::printf("museglimmer T=%lld gate+up swiglu [%lld x %lld]: %.3f ms (%.0f TFLOP/s)\n", (long long) T, (long long) F,
+                (long long) E, p_gu, tf(f_gu, p_gu));
+    std::printf("museglimmer T=%lld down [%lld x %lld]: %.3f ms (%.0f TFLOP/s)\n", (long long) T, (long long) E, (long long) F,
+                p_down, tf(f_down, p_down));
+    const float layer_ms = q_attn + p_qgkv + q_o + p_o + q_mlp + p_gu + p_down;
+    std::printf("museglimmer layer total: %.3f ms -> %.0f tok/s of GEMMs alone\n", layer_ms, T / (layer_ms * 52.0 / 1000.0));
+    if (cudaGetLastError() != cudaSuccess) return 1;
+    return 0;
 }
 
 }  // namespace

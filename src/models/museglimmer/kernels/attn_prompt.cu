@@ -407,24 +407,48 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
     }
     const auto keys_of = [&](int s) { return reinterpret_cast<const __half*>(sm + s * C::kStage); };
     const auto qk = [&](const __half* Kt, float (&s)[NK][4]) {
+        // One key fragment in flight behind the current MMA pair, so its load overlaps the tensor work.
+        unsigned buf[2][4];
+        unsigned* cur = buf[0],* nxt = buf[1];
+        const auto load = [&](int ks, int kb, unsigned* f) {
+            ldsm4(f[0], f[1], f[2], f[3],
+                  Kt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
+        };
+        load(0, 0, cur);
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks)
 #pragma unroll
             for (int kb = 0; kb < kKeys / 16; ++kb) {   // the chains of every key tile in turn
-                unsigned b0, b1, b2, b3;
-                ldsm4(b0, b1, b2, b3,
-                      Kt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
-                mma(s[2 * kb], qf[ks], b0, b1);
-                mma(s[2 * kb + 1], qf[ks], b2, b3);
+                const int nks = kb + 1 < kKeys / 16 ? ks : ks + 1;
+                const int nkb = kb + 1 < kKeys / 16 ? kb + 1 : 0;
+                if (nks < KS) load(nks, nkb, nxt);
+                mma(s[2 * kb], qf[ks], cur[0], cur[1]);
+                mma(s[2 * kb + 1], qf[ks], cur[2], cur[3]);
+                if (nks < KS) {
+                    unsigned* tmp = cur;
+                    cur = nxt;
+                    nxt = tmp;
+                }
             }
     };
     const auto values = [&](int kb, const unsigned (&pa)[4], const __half* Vt) {
+        unsigned buf[2][4];
+        unsigned* cur = buf[0],* nxt = buf[1];
+        const auto load = [&](int dt, unsigned* f) {
+            ldsm4t(f[0], f[1], f[2], f[3],
+                   Vt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, dt * 8 + (lane >> 4) * 8));
+        };
+        load(0, cur);
 #pragma unroll
         for (int dt = 0; dt < NT; dt += 2) {
-            unsigned b0, b1, b2, b3;
-            ldsm4t(b0, b1, b2, b3, Vt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, dt * 8 + (lane >> 4) * 8));
-            mma(o[dt], pa, b0, b1);
-            mma(o[dt + 1], pa, b2, b3);
+            if (dt + 2 < NT) load(dt + 2, nxt);
+            mma(o[dt], pa, cur[0], cur[1]);
+            mma(o[dt + 1], pa, cur[2], cur[3]);
+            if (dt + 2 < NT) {
+                unsigned* tmp = cur;
+                cur = nxt;
+                nxt = tmp;
+            }
         }
     };
     const auto rescale = [&](int e, float corr) {
@@ -544,20 +568,19 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             // the stage of the tile before the last one, which every warp has long left
             if constexpr (C::kSelf)
                 if (tid == 0 && i >= 2 && tile + kStages - 2 <= t1) stage_tile(i + kStages - 2);
-            float sn[NK][4] = {};
-            if (tile < t1) {
-                const int s1 = (i + 1) % kStages;
-                bar_wait(full + s1, (unsigned) (((i + 1) / kStages) & 1));
-                qk(keys_of(s1), sn);
-            }
             soft_pv(tile, sc, keys_of(s) + kKeys * HD, nullptr);
             if constexpr (C::kDirect) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // reads before the refill
             __syncwarp();
             if (lane == 0) bar_arrive(empty + s);
+            if (tile < t1) {
+                const int s1 = (i + 1) % kStages;
+                bar_wait(full + s1, (unsigned) (((i + 1) / kStages) & 1));
 #pragma unroll
-            for (int x = 0; x < NK; ++x)
+                for (int x = 0; x < NK; ++x)
 #pragma unroll
-                for (int y = 0; y < 4; ++y) sc[x][y] = sn[x][y];
+                    for (int y = 0; y < 4; ++y) sc[x][y] = 0.f;
+                qk(keys_of(s1), sc);
+            }
         }
     }
 #pragma unroll
@@ -638,7 +661,7 @@ int shape(PromptArgs& a, int rows, int G, int warps) {
 }
 
 template <int KF, int kKeys, int kStages, int kRawStages = 0, bool kSlabs = false, bool kPipe = false>
-void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
+void launch(PromptArgs a, int rows, int G, cudaStream_t st, int grid_blocks = 0) {
     using C = Cfg<KF, kKeys, kStages, kRawStages>;
     static_assert(C::smem() <= 99 * 1024, "one block an SM");
     static_assert(kPipe == C::kPipe, "only a short read can use the four-stage fp16 tile");
@@ -672,7 +695,18 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
             a.vsmap = encode(u8, 2, static_cast<const uint8_t*>(kv.v) + at, sdim, vss, sbox, CU_TENSOR_MAP_SWIZZLE_NONE);
         }
     }
-    const dim3 grid((unsigned) shape(a, rows, G, C::kCons));
+    int nblocks = shape(a, rows, G, C::kCons);
+    if constexpr (C::kSelf && kKeys == 32 && !kSlabs) {
+        if (grid_blocks == 0 && a.big > 0 && a.split > 0 && a.small == 1) {
+            // The leftover positions would be single-warp blocks in one more wave. The pipelined kernel spreads a
+            // position over three role warps with the same arithmetic order; the big blocks keep the rest.
+            launch<KF, kKeys, 4, 0, false, true>(a, a.split, G, st);
+            launch<KF, kKeys, kStages, 0, false, false>(a, rows, G, st, a.big);
+            return;
+        }
+        if (grid_blocks > 0) nblocks = grid_blocks;
+    }
+    const dim3 grid((unsigned) nblocks);
     const auto kernel = attn_prompt_kernel<KF, kKeys, kStages, kRawStages, kSlabs>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), C::smem(), st, a, rows);
