@@ -722,6 +722,7 @@ bool XingModel::ensure_tiers(core::LoadPlan& reads, std::string& err) {
         ds.lend_segment = 0;
         ds.fetch_scratch = 0;
         ds.diag_tier_vram = mtp_vram_experts_;
+        ds.diag_tier_frozen = req_.diag_tier_frozen;
         ds.admit_uses = 1;
         ds.claims_per_row = 32;
         ds.victim_half_life = 128;

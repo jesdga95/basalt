@@ -1,4 +1,5 @@
 // src/models/xing41/forward_test.cpp - CacheLayout sizing check + end-to-end GPU forward & parity harness.
+#include "basalt/core/expert_tier.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/model_format.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
@@ -725,6 +726,8 @@ bool test_host_vmm_and_multislot_batch() {
             return false;
         }
         if (sessions.size() != 2) return fail("expected 2 sessions for multislot test");
+        if (!model.draft_tier() || !model.draft_tier()->frozen() || !model.tier()->frozen())
+            return fail("frozen placement must cover both target and MTP");
         basalt::core::Loader loader;
         std::string err;
         std::vector<int> devs = (gmode == basalt::program::GpuMode::One) ? std::vector<int>{0} : std::vector<int>{0, 1};
