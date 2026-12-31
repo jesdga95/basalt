@@ -11,6 +11,8 @@ import contextlib
 import hashlib
 import io
 import logging
+import math
+import operator
 import posixpath
 import re
 import threading
@@ -704,35 +706,52 @@ _NAMED_FORMATS = {str(i): shows for shows, ids in (
     ("e", (46,)), ("dt", (22, 34, 35, 52, 53, 55, 56))) for i in ids}
 
 
-def _shows(code: str) -> str:
-    """What a number format's code shows a number as, in the letters of _NAMED_FORMATS; "" where it stays a number."""
-    code = re.sub(r'"[^"]*"|[\\_*].', "", code).split(";")[0].lower()   # without literal text, and for positive numbers
-    parts = "." * bool(re.search(r"s\]?\.0", code))
-    if re.search(r"\[(h+|m+|s+)\]", code):
-        return "e" + parts
-    code = re.sub(r"\[[^\]]*\]", "", code)                             # a colour, a condition, a currency, a language
-    clock = bool(re.search(r"[hs]|am/pm", code))                       # an m beside a clock's letters is a minute
-    return "d" * bool(re.search(r"[yd]|mmm|aaa" if clock else r"[ydm]|aaa", code)) + "t" * clock + parts
+_TESTS = {"=": operator.eq, "<>": operator.ne, "<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
+
+
+def _shows(code: str) -> list[tuple]:
+    """What a number format's code shows numbers as: for each of its sections a test, the test's limit and letters of _NAMED_FORMATS,
+    "" for a number. The first section whose test a number passes shows it. [] where all stay numbers."""
+    def letters(section: str) -> str:
+        parts = "." * bool(re.search(r"s\]?\.0", section))
+        if re.search(r"\[(h+|m+|s+)\]", section):
+            return "e" + parts
+        section = re.sub(r"\[[^][]*\]", "", section)                   # a colour, a condition, a currency, a language
+        clock = bool(re.search(r"[hs]|am/pm", section))                # an m beside a clock's letters is a minute
+        return "d" * bool(re.search(r"[yd]|mmm|aaa" if clock else r"[ydm]|aaa", section)) + "t" * clock + parts
+
+    code = re.sub(r'"[^"]*"|[\\_*].', "", code).lower()                # without literal text
+    sections = [s for s in code.split(";")[:3] if "@" not in s]        # without the one for text
+    own = [re.search(r"\[(<=|>=|<>|[<>=])(-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)\]", s) for s in sections]
+    last = len(sections) - 1                                           # it takes what the others leave: they are for > 0 and < 0
+    usual = [(">=" if last == 1 and not own[1] else ">", 0), ("<", 0)][:last] + [(">=", "-inf")]
+    tests = [test.groups() if test else default for test, default in zip(own, usual)]
+    found = [(_TESTS[sign], float(limit), letters(s)) for (sign, limit), s in zip(tests, sections)]
+    return found if any(shows for *_, shows in found) else []
 
 
 def _dates(workbook, styles):
     """A function of a cell's style and number: a date as 2026-12-31, a time as 14:30, both as 2026-12-31 14:30, any other number
     as it is. A sheet stores all of them as a number, a date as days, and only the cell's style tells which it is."""
-    formats, shown = dict(_NAMED_FORMATS), {}
+    formats, shown = {k: [(operator.ge, -math.inf, shows)] for k, shows in _NAMED_FORMATS.items()}, {}
     if styles is not None:
         formats.update((f.get("numFmtId"), _shows(f.get("formatCode") or "")) for f in styles.iter(f"{_S}numFmt"))
         cells = styles.find(f"{_S}cellXfs")
-        shown = {str(k): formats.get(xf.get("numFmtId"), "") for k, xf in enumerate(cells if cells is not None else ())}
+        shown = {str(k): formats.get(xf.get("numFmtId")) for k, xf in enumerate(cells if cells is not None else ())}
     settings = workbook.find(f"{_S}workbookPr")
     from_1904 = settings is not None and settings.get("date1904") in ("1", "true")
 
     def write(style: str, number: str) -> str:
-        shows = shown.get(style)
-        if not shows:
+        sections = shown.get(style)
+        if not sections:
             return number
-        unit = 1000 if "." in shows else 1
         try:
-            seconds, rest = divmod(round(float(number) * 86400 * unit), unit)
+            value = float(number)
+            shows = next((shows for test, limit, shows in sections if test(value, limit)), "")
+            if not shows:
+                return number
+            unit = 1000 if "." in shows else 1
+            seconds, rest = divmod(round(value * 86400 * unit), unit)
         except (ValueError, OverflowError):                            # no number after all
             return number
         days, seconds = divmod(seconds, 86400)
