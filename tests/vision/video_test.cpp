@@ -346,6 +346,11 @@ void fixture(const std::string& clip) {
     const bool even = read_video(dir + "recording_even.webm", VideoOptions{}, v, err);
     check(even && v.total == 72 && v.groups() == 8 && group_times(v.indices, v.fps).back() > 7,
           "a recording that starts evenly is sampled to its end" + (err.empty() ? "" : ": " + err));
+    VideoOptions short_limit;
+    short_limit.max_seconds = 5;
+    const bool too_long = !read_video(dir + "recording_even.webm", short_limit, bad, err);
+    check(too_long && err.find("the limit is 5 s") != std::string::npos, "and refused past the length limit: " + err);
+    err.clear();
     // The last piece of one: its first nine frames build on a key frame that is not there, the other ten take 0.9 s.
     const bool tail = read_video(dir + "recording_tail.webm", VideoOptions{}, v, err);
     check(tail && v.total == 10 && std::abs(v.fps - 10) < 0.1, "a recording has the rate of the frames that decode" + (err.empty() ? "" : ": " + err));

@@ -709,7 +709,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
                 std::swap(kept.f, count.frm);
             }
             if (++total > o.max_source_frames) break;
-            if (!rated && seconds <= 0 && too_long(count.span(tb))) return false;
+            if (seconds <= 0 && too_long(count.span(tb))) return false;
         }
         if (r < 0) return false;
         if (total > 0 && pictures.back().at < t) pictures.push_back({t, false});   // the last frame tells how long the picture stayed
