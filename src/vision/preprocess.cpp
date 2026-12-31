@@ -64,12 +64,12 @@ Image upright(Image c, const Turn& t) {
     const ptrdiff_t across = t.flip_x ? -3 : 3, along = (ptrdiff_t) c.w * (t.flip_y ? -3 : 3);
     const uint8_t* first = &c.rgb[((size_t) (t.flip_y ? c.h - 1 : 0) * c.w + (t.flip_x ? c.w - 1 : 0)) * 3];
     const ptrdiff_t right = t.transpose ? along : across, down = t.transpose ? across : along;
-    // In small squares: a row of the turned picture is a column of the stored one, and each of its pixels a cache line.
-    constexpr int kSide = 32;
-    for (int y0 = 0; y0 < u.h; y0 += kSide)
-        for (int x0 = 0; x0 < u.w; x0 += kSide)
-            for (int y = y0; y < std::min(y0 + kSide, u.h); ++y)
-                for (int x = x0; x < std::min(x0 + kSide, u.w); ++x)
+    // A row of a picture that lies on its side is a column of the stored one, each pixel in another cache line: in small squares.
+    const int side = t.transpose ? 64 : std::max(u.w, u.h);
+    for (int y0 = 0; y0 < u.h; y0 += side)
+        for (int x0 = 0; x0 < u.w; x0 += side)
+            for (int y = y0; y < std::min(y0 + side, u.h); ++y)
+                for (int x = x0; x < std::min(x0 + side, u.w); ++x)
                     std::memcpy(&u.rgb[((size_t) y * u.w + x) * 3], first + y * down + x * right, 3);
     return u;
 }
