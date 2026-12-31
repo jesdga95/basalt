@@ -143,9 +143,9 @@ adaptive placement (116 main copies, loans and promotions active) stay within no
 
 Split peer homes (every second card holds a share of every layer rather than a block of layers) move each expert's compute
 between the second cards, which rounds as any placement change does. Against the same base (100 chunks, 25,500 rows at `T = 3`,
-`--kv fp8`, `--expert-cache 2560 --diag-tier-frozen`, three cards in peer mode): PPL 3.3862 -> 3.3835 (ratio 0.99914, 95% CI
-0.99591 to 1.00223), KLD mean 0.40034 -> 0.40047 (paired +0.00003, 95% CI -0.00187 to +0.00197), top-1 80.19% -> 80.33%
-(+0.14 points, 95% CI -0.11 to +0.38): within noise.
+`--kv fp8`, `--expert-cache 2560 --diag-tier-frozen`, three cards in peer mode): PPL 3.3862 -> 3.3835 (ratio 0.99919, 95% CI
+0.99606 to 1.00219), KLD mean 0.40034 -> 0.40047 (paired +0.00014, 95% CI -0.00178 to +0.00199), top-1 80.19% -> 80.33%
+(+0.13 points, 95% CI -0.11 to +0.39): within noise.
 
 On one card, letting an STQ pack's main card homes give way to more used RAM experts of the same size also moves experts between the
 CPU and the card. Fixed against moving homes, on the same base, chunks and `T`, with the 1214 STQ 2.75 bpw pack, `--kv fp8` and
