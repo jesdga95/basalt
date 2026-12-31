@@ -306,7 +306,7 @@ set_target_properties(prefill_mxfp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_
 target_include_directories(prefill_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_mxfp8 PUBLIC core ${_gpu_runtime_target})
 add_library(prefill_stq STATIC src/prefill/moe_stq.cu)
-set_target_properties(prefill_stq PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH})
+set_target_properties(prefill_stq PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_stq PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_stq PUBLIC core kernels_cpu ${_gpu_runtime_target})
 # MMQ's MXFP8 products run on this GEMM
