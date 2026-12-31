@@ -60,7 +60,8 @@ private:
     struct Carve;
     void layout(Carve& c, const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8);
     // layer l's RAM experts into staging buffer l % 2, once the layer that read it last is done
-    void issue(int l);
+    void issue(int l, cudaStream_t st);
+    void check_staging(cudaError_t status, const char* operation, cudaStream_t st);
 
     const Gemma4Model* m_ = nullptr;
     void* base_ = nullptr;

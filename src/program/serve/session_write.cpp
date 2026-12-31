@@ -197,8 +197,9 @@ bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::st
 bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                     const std::vector<ConvCheckpoint>& cks, uint64_t adapter, basalt::core::ConversationFloor floor,
                     const char* what, std::string& e,
-                    bool say, bool* failed, bool* refused_before) {
+                    bool say, bool* failed, bool* refused_before, basalt::core::Admission* admit_why) {
     if (refused_before) *refused_before = false;
+    if (admit_why) *admit_why = {};
     if (park_mode_route() == ParkModeRoute::Image) {
         e = "image mode requires a queued snapshot";
         if (refused_before) *refused_before = true;
@@ -221,6 +222,7 @@ bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::
     const uint64_t need = basalt::core::ConversationStore::write_bytes(ids.size()) + session().running_bytes();
     basalt::core::Admission why;
     if (!admit_streamed(need, floor, &why)) {
+        if (admit_why) *admit_why = why;
         if (say) refuse_parking(why, what, ids.size(), need);
         if (refused_before) *refused_before = true;
         return false;
@@ -472,7 +474,7 @@ bool SessionRuntime::park_untiered(bool handoff) {
     }
     image.recycle_segments = full_segments != 0;
     const size_t bytes = image.bytes();
-    conversations->put_slot(std::move(image), bs.size());
+    conversations->put_slot(std::move(image), park_slots());
     basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
                       live.size(), (double) bytes / 1048576.0, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     if (reused) basalt::log::info("basalt serve", "park KV: reused %zu MiB", reused >> 20);

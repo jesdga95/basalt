@@ -65,6 +65,52 @@ set_source_files_properties(src/kernels/cpu/expert.cpp
 set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 # the same Q2_0 rows with the AVX-VNNI instructions, called only behind cpu_avxvnni_ok()
 set_source_files_properties(src/kernels/cpu/q2_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
+if(NOT BASALT_ARM64)
+  include(CheckCXXSourceCompiles)
+  include(CMakePushCheckState)
+  cmake_push_check_state(RESET)
+  set(_gfni_flags ${_isa_avxvnni_flags})
+  if(NOT MSVC)
+    list(APPEND _gfni_flags -mgfni)
+  endif()
+  string(JOIN " " CMAKE_REQUIRED_FLAGS ${_gfni_flags})
+  check_cxx_source_compiles("#include <immintrin.h>
+    int main() {
+      __m256i x = _mm256_setzero_si256();
+      return _mm256_movemask_epi8(_mm256_gf2p8affine_epi64_epi8(x, x, 0));
+    }" BASALT_HAVE_Q2_GFNI)
+  cmake_pop_check_state()
+  if(BASALT_HAVE_Q2_GFNI)
+    target_sources(kernels_cpu PRIVATE src/kernels/cpu/q2_avx2_gfni.cpp)
+    set_source_files_properties(src/kernels/cpu/q2_avx2_gfni.cpp PROPERTIES COMPILE_OPTIONS "${_gfni_flags}")
+    set_property(SOURCE src/kernels/cpu/q2_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS BASALT_HAVE_Q2_GFNI=1)
+  endif()
+  cmake_push_check_state(RESET)
+  set(_ne_flags ${_isa_avxvnni_flags})
+  if(NOT MSVC)
+    list(APPEND _ne_flags -mavxneconvert)
+  endif()
+  string(JOIN " " CMAKE_REQUIRED_FLAGS ${_ne_flags})
+  check_cxx_source_compiles("#include <immintrin.h>
+    int main() {
+      unsigned short d = 0;
+      return _mm256_movemask_ps(_mm256_bcstnesh_ps(&d));
+    }" BASALT_HAVE_AVXNECONVERT)
+  cmake_pop_check_state()
+  if(BASALT_HAVE_AVXNECONVERT)
+    target_sources(kernels_cpu PRIVATE src/kernels/cpu/q2_avx2_ne.cpp)
+    set_source_files_properties(src/kernels/cpu/q2_avx2_ne.cpp PROPERTIES COMPILE_OPTIONS "${_ne_flags}")
+    set_property(SOURCE src/kernels/cpu/q2_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS BASALT_HAVE_AVXNECONVERT=1)
+    if(BASALT_HAVE_Q2_GFNI)
+      set(_gfni_ne_flags ${_gfni_flags})
+      if(NOT MSVC)
+        list(APPEND _gfni_ne_flags -mavxneconvert)
+      endif()
+      target_sources(kernels_cpu PRIVATE src/kernels/cpu/q2_avx2_gfni_ne.cpp)
+      set_source_files_properties(src/kernels/cpu/q2_avx2_gfni_ne.cpp PROPERTIES COMPILE_OPTIONS "${_gfni_ne_flags}")
+    endif()
+  endif()
+endif()
 find_package(Threads REQUIRED)
 target_link_libraries(kernels_cpu PUBLIC Threads::Threads platform trace)
 

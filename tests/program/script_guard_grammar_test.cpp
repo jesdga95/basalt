@@ -199,6 +199,7 @@ struct SoloTestRequest final : Request {
         void seed_tiers() {}
         int max_verify_window() const { return 8; }
         int max_lookup_window() const { return 8; }
+        int max_greedy_lookup_window() const { return max_lookup_window(); }
         void decode_state_begin() {}
         void decode_stats_begin() {}
         int draft_window() const {

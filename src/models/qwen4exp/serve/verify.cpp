@@ -316,6 +316,7 @@ int Engine::init_verify() {
             return 1;
         }
         slot_adapter.assign((size_t) o.batch, -1);
+        peer_adapted_ = models::qwen4exp::touches_peer(*g.adapters, g.n_layers);
     }
     if (turns && o.batch >= 2)
         basalt::log::warn("basalt serve", "--kv %s with %d slots: the slots take turns (no batch kernels for this K/V)",
@@ -383,7 +384,9 @@ int Engine::init_verify() {
     for (int st = 1; st < n_stages; ++st) {
         const int side = st;
         stage_ver(st).graph_room = [this, side](uint64_t bytes, std::string& e) { return graph_room_side(kv_side(side), bytes, e); };
-        stage_verb(st).graph_room = [this, side](uint64_t bytes, std::string& e) { return graph_room_side(kv_side(side), bytes, e); };
+        stage_verb(st).graph_room = [this, side](uint64_t bytes, std::string& e) {
+            return graph_room_side(kv_side(side), bytes, e, "batch window graphs", nullptr, 0, -1, false);
+        };
     }
     // the pool the verify windows call: with a layer split, the wrapper that routes each layer to its stage
     win_pool_fn = n_stages > 1 ? &drive_pool_split : &drive_pool_multi;
@@ -394,7 +397,9 @@ int Engine::init_verify() {
 int Engine::capture_windows() {
 
     ver.graph_room = [this](uint64_t bytes, std::string& e) { return graph_room(bytes, e); };
-    ver_b.graph_room = [this](uint64_t bytes, std::string& e) { return graph_room(bytes, e); };
+    ver_b.graph_room = [this](uint64_t bytes, std::string& e) {
+        return graph_room(bytes, e, "batch window graphs", nullptr, false);
+    };
     // every solo window width's graph is captured before READY, not by the first request that needs it
     if (o.serve && stages.empty() && !ver.warm_graphs(err)) {
         basalt::log::error("basalt serve", "capturing the verify windows failed: %s", err.c_str());

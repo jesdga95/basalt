@@ -136,8 +136,10 @@ struct Req { const char* suf; };    const WeightRef* w_idxk = v.get("indexer.k_p
 // THE TWO BF16 PROJECTIONS: the arena holds them re-rounded to 2 B/elem, which is what `bf16_gemv` wants.  Reading one
 // as f32 would walk 2x its length inside the arena without faulting.
 if (w_idxk->kind != WeightKind::Bf16InF32 || w_idxq->kind != WeightKind::Bf16InF32) {        err = v.name("indexer.*_proj.weight") + " must be engine form 1 (bf16); they are " +              std::to_string((int) w_idxk->kind) + " and " + std::to_string((int) w_idxq->kind);        return false;    }
-// ---- 1. the three activation formats, once each
-if (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data) {
+// ---- 1. the three activation formats, once each (a dense STQ-Trellis projection reads the FP32 activation
+// itself, in `gemv_quantized`)
+if ((!w_attnk->native_data && !w_attnk->has_stq()) || (!w_attnv->native_data && !w_attnv->has_stq()) ||
+    (!w_attnq->native_data && !w_attnq->has_stq())) {
         quantize_q8_K(x, b.x_q8k, g.n_embd, stream);
         quantize_q8_0(x, b.x_q8_0, g.n_embd, stream);
     }
@@ -242,8 +244,8 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
 try {
     native_qsa_gate_apply(b.attn, b.q_full, b.attn32, (int) g.n_head, (int) g.head_dim, stream);
 } catch (const std::exception& error) { err = v.name("qsa_gate") + ": " + error.what(); return false; }
-    if (!w_attno->native_data) quantize_q8_K(b.attn32, b.attn_q8k, g.n_head * g.head_dim, stream);
-    if (w_attno->native_data) {
+    if (!w_attno->native_data && !w_attno->has_stq()) quantize_q8_K(b.attn32, b.attn_q8k, g.n_head * g.head_dim, stream);
+    if (w_attno->has_stq() || w_attno->native_data) {
     if (!gemv_quantized(*w_attno, p_o, f_o, nullptr, b.attn_q8k, out,
         g.n_head * g.head_dim, g.n_embd, v.name("attn_output.weight"), stream, err, b.attn32)) return false;
 } else {

@@ -61,12 +61,12 @@ struct Cfg {
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return ptx::smem_u32(p); }
 
 __device__ __forceinline__ uint64_t evict_first_policy() { return ptx::evict_first_policy(); }
-// (the 8-byte copy takes no L2 cache hint: the hinted form traps on sm_120)
+// (the 8-byte copy takes no eviction policy: its L2::cache_hint form traps on sm_120)
 __device__ __forceinline__ void cp_async8(void* dst, const void* src, uint64_t pol) {
     (void) pol;
-    ptx::cp_async_ca_8(dst, src);
+    ptx::cp_async_ca_8_l2_128(dst, src);
 }
-__device__ __forceinline__ void cp_async16(void* dst, const void* src) { ptx::cp_async_cg_16(dst, src); }
+__device__ __forceinline__ void cp_async16(void* dst, const void* src) { ptx::cp_async_cg_16_l2_128(dst, src); }
 __device__ __forceinline__ void cp_async16_ef(void* dst, const void* src, uint64_t pol) {
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
                  ::"r"(smem_u32(dst)), "l"(src), "l"(pol) : "memory");

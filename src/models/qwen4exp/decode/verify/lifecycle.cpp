@@ -22,6 +22,7 @@
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "basalt/kernels/adapter.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
@@ -196,6 +197,7 @@ Verifier::~Verifier() {
     }
     if (route_done_) cudaFree(route_done_);
     if (arena_) cudaFree(arena_);
+    if (stq_sc_buf_) cudaFree(stq_sc_buf_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
                      h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_};
     for (void* h : hosts)
@@ -222,6 +224,8 @@ void Verifier::give_back() {
     bm_used_.clear();
     if (arena_b_) { cudaFree(arena_b_); arena_b_ = nullptr; }
     if (arena_) { cudaFree(arena_); arena_ = nullptr; }
+    if (stq_sc_buf_) { cudaFree(stq_sc_buf_); stq_sc_buf_ = nullptr; }
+    stq_sc_ = {};
 }
 
 void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t) {
@@ -248,7 +252,7 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
                                                 g.dense() ? (uint64_t) g.n_ff : 0);   // a dense feed-forward's down projection reads its width
     Bump b;
     b.base = base;
-    tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * basalt::kernels::kStepCount);
+    tok_ = b.take<int32_t>(token_words(T)); step_ = b.take<int32_t>(T * basalt::kernels::kStepCount);
     pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T + nG);
     ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
     mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
@@ -420,7 +424,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (why) why->clear();
         return verify_detail::mapped(n, h, d, name, why);
     };
-    bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_, "tok", &err) &&
+    bool ok = mapped(token_words(T) * sizeof(int32_t), (void**) &h_tok_, (void**) &m_tok_, "tok", &err) &&
               mapped(T * basalt::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_, "step", &err) &&
               mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_, "pos", &err) &&
               mapped((3 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_, "commit", &err) &&
@@ -486,6 +490,38 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         else { cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
     }
     carve((uint8_t*) arena_, g, ss.k, max_t);
+    // ---- the dense STQ-Trellis decode scratch (meta.dense_stq): one carve for every STQ projection of this
+    // card's layers' windows.  The rows are the widest window; max_k covers a dual gate+up call (twice the
+    // widest input) and every single-matrix input (the SSM's value and conv widths, the QSA's query width, the
+    // FFNs' and shared experts' widths, the widest STQ input); max_out every output the kernels write through
+    // the scratch (the GDN qkv and QSA query widths, the FFN widths, n_embd, the widest STQ output).
+    {
+        int64_t max_stq_in = 0, max_stq_out = 0;
+        for (const auto& kv : wt.all()) {
+            if (!kv.second.has_stq()) continue;
+            max_stq_in = std::max<int64_t>(max_stq_in, kv.second.ne0);
+            max_stq_out = std::max<int64_t>(max_stq_out, kv.second.ne1);
+        }
+        if (max_stq_in > 0) {
+            const int stq_rows = std::min(max_t_, 64);
+            const int64_t max_k = std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, g.n_ff,
+                                                     g.shared_ff, max_stq_in});
+            const int64_t max_out = std::max<int64_t>({g.ssm_conv_channels, g.n_head * 2 * g.head_dim, g.n_ff, g.shared_ff,
+                                                       g.n_embd, max_stq_out});
+            if (stq_sc_buf_ != nullptr) {
+                cudaFree(stq_sc_buf_);
+                stq_sc_buf_ = nullptr;
+            }
+            if (cudaMalloc(&stq_sc_buf_, basalt::kernels::stq_decode_scratch_bytes(stq_rows, max_k, max_out)) !=
+                cudaSuccess) {
+                cudaGetLastError();
+                err = "verify: the dense STQ decode scratch does not fit";
+                return false;
+            }
+            basalt::kernels::stq_decode_scratch_init(stq_sc_, stq_sc_buf_, stq_rows, max_k, max_out);
+            basalt::kernels::stq_dense_prepare_device();
+        }
+    }
     if (v8_descs_ != nullptr) {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         std::vector<basalt::kernels::Exl3ExpertDesc> hd((size_t) g.n_layers * (size_t) g.n_expert);
@@ -625,15 +661,15 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             tally_ = nullptr;
         }
     }
+    if (tp_sync_ == nullptr && !dm_init(err)) return false;
     // without the counter the router and the plan stay two launches
-    if (all_resident_ && route_done_ == nullptr &&
+    if ((all_resident_ || dm_ != nullptr) && route_done_ == nullptr &&
         (cudaMalloc((void**) &route_done_, sizeof(uint32_t)) != cudaSuccess ||
          cudaMemset(route_done_, 0, sizeof(uint32_t)) != cudaSuccess)) {
         cudaGetLastError();
         if (route_done_) cudaFree(route_done_);
         route_done_ = nullptr;
     }
-    if (tp_sync_ == nullptr && !dm_init(err)) return false;
     basalt::log::info("basalt verify", "window up to %d tokens, %.1f MiB of device buffers%s", max_t,
                  (double) arena_b / 1048576.0,
                  tp_sync_ != nullptr ? (tp_rank_ == 0 ? " (TP=2 rank 0: zero-doorbell graph)" : " (TP=2 rank 1: zero-doorbell graph)")

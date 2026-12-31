@@ -73,4 +73,11 @@ inline int64_t pool_floor_cut(const CacheTail& c, int64_t lack, int64_t free_roo
     return c.start_below(c.mapped - (lack - free_room) + 1);
 }
 
+/// Whether `graph_room_side` should release the split pipeline's chain B (`pipe_give_back`) before shrinking the
+/// expert cache: matches `kv_fit_side`'s last-resort policy so shrinking the cache above `floor_slots` preserves
+/// chain B (allowing pipelining to resume once the cache regrows), and chain B never releases itself.
+inline bool graph_room_needs_pipe_give_back(int64_t slots_after_shrink, int64_t floor_slots, bool allow_pipe_give_back) {
+    return allow_pipe_give_back && slots_after_shrink < floor_slots;
+}
+
 }  // namespace basalt::models::qwen4exp::serve

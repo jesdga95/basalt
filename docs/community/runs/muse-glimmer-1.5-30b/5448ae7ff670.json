@@ -1,0 +1,38 @@
+{
+  "submitter": "BenJoang",
+  "date": "2026-12-29",
+  "commit": "09a63c2896",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 600,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.0,
+      "sm_mhz": 2850,
+      "mem_mhz": 13365
+    }
+  ],
+  "ram_gib": 247,
+  "cpu": "AMD EPYC 7742, 64 cores",
+  "ram_gbps": 75.7,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 16463.7,
+  "prefill_64k_tps": 13886.7,
+  "decode_tps": 913.1,
+  "decode_conv_tps": 364.1,
+  "decode_struct_tps": 2332.3,
+  "decode_prose_tps": 248.3,
+  "accept_conv_pct": 22.9,
+  "accept_struct_pct": 96.2,
+  "accept_prose_pct": 13.4,
+  "draft_len_conv": 15.0,
+  "draft_len_struct": 33.7,
+  "draft_len_prose": 15.0,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8"
+}

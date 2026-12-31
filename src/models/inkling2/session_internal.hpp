@@ -135,7 +135,9 @@ struct Shared {
     int max_rows = kWindowRows;
     uint64_t logits_gen = 0;             // widest forward call this model's sessions run
     float* hand = nullptr;                  // the layer split: page-locked slots of a call's rows crossing between the cards,
-    int hand_slots = 0, tap_slot0 = 0;      // the crossings' first, then one per drafter tap
+    int hand_slots = 0, tap_slot0 = 0;      // the crossings' first, then one per drafter tap (fallback when peer is off)
+    bool peer = false;                      // verified peer access between card 0 and card 1
+    bool same_dev = false;                  // both cards of the split share one CUDA device
     std::unique_ptr<PromptRunner> prompt;   // PROMPT HOOK
     std::unique_ptr<CpuExperts> cpu;        // with a spill: the RAM experts' rows
     std::unique_ptr<DsparkBatch> ds_batch;  // DSPARK HOOK: multi-session batched commit & draft
@@ -315,6 +317,7 @@ public:
     size_t kv_bytes_of(const VisitCache& c) const { return (size_t) kKvHeads * (size_t) c.cap * visit_row_bytes(c.ring); }
     size_t conv_ring_bytes() const { return (size_t) kConvRing * (2 * kKvHeads * kHeadDim + 2 * (size_t) g_.n_embd) * 4; }
     size_t running_bytes() const override;
+    bool disk_identity_extra(std::string& out) const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
 

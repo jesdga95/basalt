@@ -123,7 +123,8 @@ class Replies(Base):
 
         def check(case, script, cap):
             svc = self.service(header + script)
-            req = {"messages": self.MSG, "tools": TOOLS, "stream": True, "max_tokens": cap}
+            req = {"messages": self.MSG, "tools": TOOLS, "stream": True, "max_tokens": cap,
+                   "reasoning_budget": -1}
             messages, tools, kw = svc.dialect.openai_to_messages(req)
             ids, thinking, limit = svc.prepare(messages, tools, kw, cap)
             monitor = svc.monitor
@@ -351,7 +352,7 @@ class Replies(Base):
         for offer in ({}, {"tools": []}, {"tools": TOOLS, "tool_choice": "none"}):
             with self.subTest(offer=offer):
                 self.serve(f"[THINK]{thinking}[/THINK]{answer}")
-                body = {"messages": self.MSG, **offer}
+                body = {"messages": self.MSG, "max_tokens": 400, **offer}
                 c = self.post(body)["choices"][0]
                 self.assertEqual((c["message"]["reasoning_content"], c["message"]["content"], c["finish_reason"]),
                                  (thinking, answer, "stop"))

@@ -39,6 +39,10 @@ struct Verifier::WindowRecorder {
                int rows = 0);
     bool touched(int64_t l, basalt::models::qwen4exp::Proj at) const;
     bool touched_gdn(int64_t l) const;   // one of the DeltaNet's projections
+    // The solo FP16 writer has no streamed or ring host copy.
+    bool solo_fp16(const QsaState& st) const {
+        return !v_.batch_rec_ && st.kv_mode == 0 && !st.kv_int8 && !st.kv_k8v5 && !st.kv_rot && !st.kv_hybrid && !st.kv_q4;
+    }
     /// The residual streams change after layer l (a vector's layer), so its write is not left to the next read.
     bool steered(int64_t l) const { return touched(l, basalt::models::qwen4exp::Proj::Stream); }
     /// What changes them; `write`: the layer's own write first.
@@ -106,6 +110,8 @@ struct Verifier::WindowRecorder {
     bool comb_def = false;   // post left the routed experts' combine to the next layer's first read (or flush_comb)
     void flush_comb();
     int comb_columns(int64_t l) const;
+    bool packed_xh = false;   // the paired router packed the expert input this layer
+    bool dm_fused = false;   // the paired router built this layer's single-GPU DmPlan
     bool sh_read = false;   // the FFN read gave the shared expert its gate and q8_1 rows; post's combine gates it
     bool sh_gate_late = false;   // post's one-launch combine applies the shared expert's gate (sh_g_, the router's extra row)
     bool comb_next(int64_t l) const;   // the next layer's first read forms layer l's combine

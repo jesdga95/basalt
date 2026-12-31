@@ -1,16 +1,45 @@
 #include "serving_session_fixture.hpp"
+#include "basalt/platform/system.hpp"
+#include "program/cli/tokens.hpp"
 
 using namespace serving_session_test;
 void serving_session_edges();
 void serving_session_lifetime();
+void serving_session_greedy_lookup();
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--prompt-protocol") == 0) {
+        basalt::platform::set_stdio_binary();
         Fixture fixture(false);
         check(fixture.runtime->init_protocol() == 0, "the input protocol starts without a device");
         std::string line;
         while (fixture.runtime->next_line(line)) std::printf("MAIN %s\n", line.c_str());
         return 0;
+    }
+    {
+        std::vector<int64_t> ids;
+        std::string error;
+        check(cli::parse_i64_list(" ,01,,\t-0\n2\v3\f4\r2147483647,", ids, error) &&
+                  ids == std::vector<int64_t>{1, 0, 2, 3, 4, 2147483647},
+              "commas and all whitespace separate decimal IDs");
+        for (const char* bad : {"1,2x", "1,-1", "1,+2", "1,2-0", "1,2147483648", "1,0x2"}) {
+            check(!cli::parse_i64_list(bad, ids, error) && ids.empty() &&
+                      error == "invalid token id: expected an integer in [0, 2147483647]",
+                  "a malformed ID rejects the entire list");
+        }
+        check(!cli::parse_i64_list(" ,\t,", ids, error) && ids.empty() && error == "token list was empty",
+              "an empty list has a distinct error");
+    }
+    {
+        Fixture fixture(false);
+        auto& rt = *fixture.runtime;
+        rt.in_lines.emplace_back("BGEN 0 4 unknown=a=b more=1 temperature=0 11,12,13");
+        rt.in_lines.emplace_back(std::string("BGEN 1 3 21,22") + '\0' + " more=1 23");
+        check(rt.dispatch() == Flow::next && rt.admit_hold && rt.line == "GEN 1 unknown=a=b temperature=0 11,12,13" &&
+                  rt.bs[0].active && rt.bs[0].max_new == 4, "the first admission holds for the next command");
+        check(rt.dispatch() == Flow::next && !rt.admit_hold && rt.line == "GEN 1 21,22" &&
+                  rt.bs[1].active && rt.bs[1].max_new == 3, "a marker past the end of the command is ignored");
+        fixture.finish();
     }
     const std::vector<int32_t> prompt(97171, 7);
     for (const bool copying : {true, false}) {
@@ -99,6 +128,7 @@ int main(int argc, char** argv) {
     }
     serving_session_edges();
     serving_session_lifetime();
+    serving_session_greedy_lookup();
     std::printf("serving_session_test: %d checks passed\n", assertions);
     return 0;
 }

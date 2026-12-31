@@ -72,6 +72,7 @@ struct TestRequest final : Request {
     using Request::n;
     using Request::req_reply;
     using Request::reply_drawn;
+    using Request::req_adapter;
     using Request::max_new;
     using Request::resume;
     using Request::resumed_partial;
@@ -741,6 +742,33 @@ int main() {
         CHECK(req0.leave_in_slot());
         h.rt.release_unheld_slots();
         CHECK(!h.rt.live_ok && h.rt.checks.empty() && h.rt.bs[1].cached && !h.rt.bs[1].checks.empty());
+    }
+    {   // A start copied from another slot keeps its checkpoints in a slot that last ran another adapter, or none:
+        // the cells are the source's, and so is the adapter they were read with.
+        Harness h({1, 2, 3, 4}, 0, 1000);
+        h.opts.prompt_cache = 4;
+        h.rt.bs.resize(2);
+        h.rt.bs[0].cached = true;
+        h.rt.bs[0].adapter = 7;
+        h.rt.bs[0].ids = {1, 2, 3, 9};
+        ConvCheckpoint root, ck;
+        root.source = ConvCheckpoint::kRoot;
+        root.ids = {1, 2};
+        root.state_a.resize(64, 1);
+        ck.ids = {1, 2, 3};
+        ck.state_a.resize(64, 1);
+        h.rt.bs[0].checks = {root, ck};
+        h.rt.admit_slot = 1;
+        h.rt.admit_max_new = 4;
+        h.rt.on_copy = [](int, const ConvCheckpoint*, std::string&) { return true; };
+        h.req.req_adapter = 7;
+        h.req.on_admit = [&] { h.rt.admit_backed = h.req.n + 4; return Flow::proceed; };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(h.req.restore() == Flow::proceed);
+        CHECK(h.req.resume == 3 && h.rt.adapter_cached == 7);
+        CHECK(h.rt.checks.size() == 2);
+        CHECK(!h.rt.checks.empty() && h.rt.checks.back().ids == ck.ids);
+        CHECK(h.rt.bs[0].checks.size() == 2);
     }
     {   // Deferred empty second slot at 131072 context with +749-token growing respell: admit_room() must see and
         // back the full post-respell length.

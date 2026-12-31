@@ -19,6 +19,11 @@ static void check_prompt_chunks() {
     using basalt::models::qwen4exp::serve::PromptHead;
     using basalt::models::qwen4exp::serve::can_overlap_ple;
     using basalt::program::GpuMode;
+    using basalt::models::qwen4exp::serve::beside_loan_limit;
+    check(beside_loan_limit(1216, true, 3000, 0) == 1216, "a backed loan beside decoding slots stops at the cap");
+    check(beside_loan_limit(1216, true, 3000, 2500) == 500, "the KV's share leaves the backed slots still live");
+    check(beside_loan_limit(1216, true, 3000, 4000) == 0, "no backed slot is left once the KV took them all");
+    check(beside_loan_limit(1216, false, 0, 4000) == 1216, "an unbacked loan is not cut to RAM copies nobody keeps");
     check(can_overlap_ple(GpuMode::One, 1000, 1000, 2100, 2100), "the pinned copy covers the loan and KV tail");
     check(!can_overlap_ple(GpuMode::One, 1000, 999, 2100, 2100), "a partially registered copy keeps one pass");
     check(!can_overlap_ple(GpuMode::One, 0, 0, 0, 0), "no RAM copy keeps one pass");
@@ -88,20 +93,26 @@ int main() {
     check(small.pool > 0 && small.pinned == 0, "a part too small to pool is not locked");
     check(checkpoint_blocks(63 * MiB, {63 * MiB}, 100 * MiB, 1, 1).pool == 0, "a limit under two checkpoints: no pool");
     check(checkpoint_blocks(63 * MiB, {63 * MiB}, 4096 * MiB, 0, 1).pinned == 0, "checkpoints off");
-    // the serve start's top-up: the load's blocks counted in its own (larger) checkpoints, the rest at that size
-    const CheckpointBlocks solo = checkpoint_blocks(63 * MiB, {60 * MiB}, 4096 * MiB, 1, 0);
+    // the serve start's top-up: counts whole checkpoints fitting in the load's reserved blocks
     const uint64_t sb = 63 * MiB + 4108;
+    const CheckpointBlocks solo_whole = checkpoint_blocks(sb, {sb}, 4096 * MiB, 1, 0);
     const size_t serve_pool = basalt::program::conv_cache::pool_checkpoints(4096 * MiB, sb, 1, 4);
-    const uint64_t have = solo.pinned / sb;
-    check(checkpoint_topup(solo.pinned, sb, 4096 * MiB, 1, 4) == (serve_pool + 1 - have) * sb && have < solo.keep,
-          "the top-up is in the serve's checkpoint size, the load's smaller blocks counted in it");
-    check(checkpoint_topup(1ull << 40, sb, 4096 * MiB, 1, 4) == 0, "a load that holds them all: no top-up");
-    check(checkpoint_topup(0, sb, 100 * MiB, 1, 4) == 0, "a limit under two checkpoints: no pool, no top-up");
-    // a layer split: the load holds every stage's part, the serve's checkpoint is the first card's running state alone
+    check(checkpoint_topup({sb}, solo_whole.keep, sb, 4096 * MiB, 1, 4) == (serve_pool + 1 - solo_whole.keep) * sb,
+          "whole-state blocks reserved by load are credited 1-for-1 in top-up");
+    check(checkpoint_topup({31 * MiB, 31 * MiB}, 7, sb, 4096 * MiB, 1, 4) == (serve_pool + 1) * sb,
+          "half-sized per-rank blocks hold zero whole states and are never overcounted");
+    check(checkpoint_topup({sb}, serve_pool + 1, sb, 4096 * MiB, 1, 4) == 0, "a load that holds them all: no top-up");
+    check(checkpoint_topup({}, 0, sb, 100 * MiB, 1, 4) == 0, "a limit under two checkpoints: no pool, no top-up");
+    // Unaligned split rounding matches CheckpointPool::states_in_piece
+    const uint64_t u = 2 * MiB + 1;
+    const uint64_t u_step = (u + 4095) / 4096 * 4096;
+    check(checkpoint_states_held({2 * u}, 1, u) == 1 && checkpoint_states_held({u_step + u}, 1, u) == 2,
+          "pin_plan held-state count matches CheckpointPool page-rounded splitting");
+    // a layer split under a binding limit: smaller first-card blocks cannot satisfy larger whole-state top-up
     const CheckpointBlocks split_solo = checkpoint_blocks(60 * MiB, {30 * MiB, 30 * MiB}, 100 * MiB, 1, 0);
     const uint64_t first = 30 * MiB + 4108;
-    check(checkpoint_topup(split_solo.pinned, first, 100 * MiB, 1, 4) > 0 &&
-              checkpoint_topup(split_solo.pinned, 60 * MiB + 4108, 100 * MiB, 1, 4) == 0,
+    check(checkpoint_topup({30 * MiB, 30 * MiB}, split_solo.keep, first, 100 * MiB, 1, 4) > 0 &&
+              checkpoint_topup({30 * MiB, 30 * MiB}, split_solo.keep, 60 * MiB + 4108, 100 * MiB, 1, 4) == 0,
           "a split under a binding limit: the first card's checkpoints fit a pool the stages' sum would not");
 
     // the experts: 3000 MiB of them, a profile of 1 MiB blobs that covers them all, 2000 MiB of cache room
@@ -266,20 +277,42 @@ int main() {
         check(pinned_after_cache(explicit_budget).experts == 2 * GiB,
               "integrated GPU honors explicit resident budget when sizing pin plan");
 
-        // partial residency clamps automatic prompt loan to loan_slot_cap and avoids double-charging experts
+        // partial residency copies only the experts no slot holds: neither the prompt loan's nor the elastic KV's slots
         PinFacts partial = uma64;
         partial.cache_room = 8000 * (1688 * 1024ull);
         partial.kv_tail_bytes = 0;
+        partial.lent_backed = lent_slots_backed(true, true, false);
         const PinBytes pb = pinned_after_cache(partial);
-        const uint64_t expected_experts = (2240ull + 1637ull) * (1688 * 1024ull);
+        const uint64_t expected_experts = 2240ull * (1688 * 1024ull);
         check(pb.experts == expected_experts && pb.checkpoints == 632 * MiB &&
                   late_pin_charge(partial, pb, GiB, GiB) == 632 * MiB,
-              "integrated partial fit clamps automatic loan to cap and avoids probe double-charge");
+              "integrated partial fit copies only the experts outside the cache and avoids probe double-charge");
+        PinFacts partial_tail = partial;
+        partial_tail.kv_tail_bytes = 2900 * MiB;
+        check(pinned_after_cache(partial_tail).experts == expected_experts, "integrated partial fit: no copy of the KV's tail");
+        PinFacts partial_explicit = partial;
+        partial_explicit.lend_auto = false;
+        check(pinned_after_cache(partial_explicit).experts == expected_experts,
+              "integrated partial fit: no copy for an explicit prefill chunk's loan");
+        PinFacts partial_budget = partial_tail;
+        partial_budget.resident_budget = 8 * GiB;
+        partial_budget.lent_backed = lent_slots_backed(true, true, true);
+        check(pinned_after_cache(partial_budget).experts == 8 * GiB, "integrated partial fit: an explicit budget is kept whole");
 
-        partial.lend_auto = false;
-        const uint64_t expected_explicit = (2240ull + (uint64_t) lend_slots_most(8000, 100)) * (1688 * 1024ull);
-        check(pinned_after_cache(partial).experts == expected_explicit,
+        // the same placement on a discrete GPU: the loan, clamped to its cap, and the tail keep their copies
+        PinFacts partial_discrete = partial;
+        partial_discrete.integrated = false;
+        partial_discrete.lent_backed = lent_slots_backed(false, true, false);
+        check(pinned_after_cache(partial_discrete).experts == (2240ull + 1637ull) * (1688 * 1024ull),
+              "discrete partial fit clamps automatic loan to cap");
+        partial_discrete.lend_auto = false;
+        check(pinned_after_cache(partial_discrete).experts ==
+                  (2240ull + (uint64_t) lend_slots_most(8000, 100)) * (1688 * 1024ull),
               "explicit prefill chunk is not clamped by automatic loan cap");
+
+        check(!lent_slots_backed(true, true, false) && lent_slots_backed(true, false, false) &&
+                  lent_slots_backed(true, true, true) && lent_slots_backed(false, true, false),
+              "borrowed slots go unbacked only on one integrated GPU without a budget");
     }
 
     // unified 128 GiB with 96 GiB carve-out and 128 GiB without carve-out/commit limit

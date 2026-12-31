@@ -1,5 +1,6 @@
 // src/core/pooled_kv.cpp - a session's per-position caches backed from a model's KV pool (pooled_kv.hpp).
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
@@ -13,7 +14,8 @@ bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, in
     const auto one = [&](uint8_t* h, uint8_t* d, size_t k) {
         return device_copy(to_host ? h : d, to_host ? d : h, k, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice) == cudaSuccess;
     };
-    if (cs == 0) return one(host, dev + at, n);
+    if (to_host) map_copy_target(host, n);
+    if (cs == 0 || (size_t) cs == row) return one(host, dev + at, n);
     const auto addr = [&](size_t x) { return dev + (x / row) * (size_t) cs + x % row; };
     if (at % row != 0) {   // the rest of a cell
         const size_t k = std::min(n, row - at % row);
@@ -21,8 +23,13 @@ bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, in
         host += k, at += k, n -= k;
     }
     if (const size_t rows = n / row; rows > 0) {
-        const cudaError_t e = to_host ? cudaMemcpy2D(host, row, addr(at), (size_t) cs, row, rows, cudaMemcpyDeviceToHost)
-                                      : cudaMemcpy2D(addr(at), (size_t) cs, host, row, row, rows, cudaMemcpyHostToDevice);
+        // An upload of rows that are no multiple of 128 bytes wide runs at a fraction of the link's speed: the rest of each row
+        // goes in a second copy.
+        const size_t rest = to_host || row < 128 ? 0 : row % 128, wide = row - rest;
+        cudaError_t e = to_host ? cudaMemcpy2D(host, row, addr(at), (size_t) cs, row, rows, cudaMemcpyDeviceToHost)
+                                : cudaMemcpy2D(addr(at), (size_t) cs, host, row, wide, rows, cudaMemcpyHostToDevice);
+        if (e == cudaSuccess && rest != 0)
+            e = cudaMemcpy2D(addr(at) + wide, (size_t) cs, host + wide, row, rest, rows, cudaMemcpyHostToDevice);
         if (e != cudaSuccess) return false;
         host += rows * row, at += rows * row, n -= rows * row;
     }
@@ -248,6 +255,14 @@ uint64_t PooledKv::growth(int64_t positions) const {
     return n;
 }
 
+uint64_t PooledKv::host_growth(int64_t positions) const {
+    uint64_t n = 0;
+    for (size_t i = 0; i < arrays_.size(); ++i)
+        if (arrays_[i]->host_vmm())
+            n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
+    return n;
+}
+
 uint64_t PooledKv::pages_growth(int64_t positions) const {
     uint64_t n = 0;
     for (size_t i = 0; i < arrays_.size(); ++i)
@@ -265,6 +280,12 @@ bool PooledKv::usable() const {
 bool PooledKv::out_of_memory() const {
     for (const auto& a : arrays_)
         if (a->out_of_memory()) return true;
+    return false;
+}
+
+bool PooledKv::host_out_of_memory() const {
+    for (const auto& a : arrays_)
+        if (a->host_vmm() && a->out_of_memory()) return true;
     return false;
 }
 
