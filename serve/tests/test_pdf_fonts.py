@@ -56,6 +56,9 @@ class OlderCharacterMaps(unittest.TestCase):
             with self.subTest(cmap=cmap):
                 self.assertEqual(read(f"{cmap}-H", text.encode(codec), {c.encode(codec): c for c in text}), text)
 
+    def test_a_code_that_the_codec_does_not_have_changes_no_other(self):
+        self.assertEqual(read("ETen-B5-H", b"TAX", {b"\xc8\x41": "\u041c"}), "TAX")          # the second byte is an A
+
     def test_the_table_comes_before_the_map(self):
         price = b"\\80,000"                  # a Japanese font draws this code as a yen sign, and a table says so
         self.assertEqual(read("90msp-RKSJ-H", price), "\\80,000")
