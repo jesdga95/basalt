@@ -194,6 +194,34 @@ class Completions(RawApi):
         self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
         self.assertEqual("".join(c["choices"][0]["text"] for c in chunks), SCRIPT)
 
+    def test_the_stream_releases_sent_text_before_the_final_chunk(self):
+        import weakref
+
+        class Piece(str):
+            pass
+
+        run = self.svc.run_raw
+        sent, held = [], []
+
+        def watched(*args, **kwargs):
+            for kind, x in run(*args, **kwargs):
+                if kind == "piece":
+                    x = Piece(x)
+                    sent.append(weakref.ref(x))
+                elif kind == "done":
+                    # Priming can hold the first piece, and the consumer's loop variable the last one.
+                    held.append(sum(p() is not None for p in sent[1:-1]))
+                yield kind, x
+
+        self.svc.run_raw = watched
+        events = self.events("/v1/completions", {"prompt": "hello", "max_tokens": 256, "stream": True, "stop": STOP})
+        self.assertEqual("".join(c["choices"][0]["text"] for c in events[:-1]), BEFORE)
+        self.assertGreater(len(sent), 2)
+        self.assertEqual(held, [0])
+        self.assertEqual(events[-2]["choices"][0]["stop_reason"], STOP)
+        self.assertEqual(events[-2]["usage"]["completion_tokens"], len(BEFORE + STOP))
+        self.assertEqual(events[-1], "[DONE]")
+
     def test_the_stream_stops_at_a_stop_string(self):
         events = self.events("/v1/completions", {"prompt": "Tell me a story.", "max_tokens": 256, "stream": True,
                                                  "stop": STOP})

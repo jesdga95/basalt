@@ -222,7 +222,9 @@ void test_geometries_and_t_identity(const sk::StqDecodeScratch& sc, cudaStream_t
         const ErrorStats ec = compare_vecs(y_t2.data(), y_cpu.data(), y_t2.size());
         check(e64.agg_rel < 1.0e-3 && ec.agg_rel < 1.2e-3,
               std::string(g.name) + ": vs f64 agg_rel=" + std::to_string(e64.agg_rel) +
-                  " max_rel=" + std::to_string(e64.max_rel) + " vs cpu agg_rel=" + std::to_string(ec.agg_rel));
+                  " max_abs=" + std::to_string(e64.max_abs) + " max_rel=" + std::to_string(e64.max_rel) +
+                  " vs cpu agg_rel=" + std::to_string(ec.agg_rel) + " max_abs=" + std::to_string(ec.max_abs) +
+                  " max_rel=" + std::to_string(ec.max_rel));
 
         // Reference solo row for EVERY position 0..63 via T = 1.
         std::vector<float> solo_all((size_t) 64 * (size_t) g.rows);
@@ -422,13 +424,13 @@ void test_mixed_rate_mlp(const sk::StqDecodeScratch& sc, cudaStream_t st) {
 // window, so cw_mask and cw_mask1 differ).
 void test_w18(const sk::StqDecodeScratch& sc, cudaStream_t st) {
     constexpr int rows = 256, K = 256, E = 512, F = 1024;
-    const int Ts[] = {1, 4, 16, 32};
+    const int Ts[] = {1, 4, 16, 32, 64};
 
     // Single-matrix parity for every W18 rate; row identity across T for n = 48 (a static hot rate).
-    const std::vector<float> x = make_inputs(32, K, 601);
+    const std::vector<float> x = make_inputs(64, K, 601);
     float *d_x = nullptr, *d_y = nullptr;
     need_cuda(cudaMalloc(&d_x, x.size() * 4), "w18 malloc x");
-    need_cuda(cudaMalloc(&d_y, (size_t) 32 * rows * 4), "w18 malloc y");
+    need_cuda(cudaMalloc(&d_y, (size_t) 64 * rows * 4), "w18 malloc y");
     need_cuda(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "w18 copy x");
     double worst = 0.0;
     bool t_eq = true;
@@ -457,7 +459,7 @@ void test_w18(const sk::StqDecodeScratch& sc, cudaStream_t st) {
         }
     }
     check(worst < 1.0e-3, "W18 rates 44..64 match CPU f64 (worst=" + std::to_string(worst) + ")");
-    check(t_eq, "W18 stq_dense_gemm bitwise row identity across T=1, 4, 16, 32");
+    check(t_eq, "W18 stq_dense_gemm bitwise row identity across T=1, 4, 16, 32, 64");
     cudaFree(d_x);
     cudaFree(d_y);
 
@@ -607,7 +609,8 @@ void run_bench(const sk::StqDecodeScratch& sc, cudaStream_t st) {
         {"ffn_gate  19968x6656", 19968, 6656},
         {"ffn_down  6656x19968", 6656, 19968},
     };
-    const int Ts[] = {1, 4, 8, 16, 32, 64};
+    // Row-width curve, including both sides of the ws16/ws32 and single/double-weight-pass edges (T=17, 33).
+    const int Ts[] = {1, 4, 8, 16, 17, 24, 32, 33, 48, 64};
     uint16_t* d_x16 = nullptr;
     float* d_y = nullptr;
     need_cuda(cudaMalloc(&d_x16, (size_t) 64 * 19968 * 2), "bench x16");
@@ -617,14 +620,21 @@ void run_bench(const sk::StqDecodeScratch& sc, cudaStream_t st) {
     need_cuda(cudaEventCreate(&e0), "e0");
     need_cuda(cudaEventCreate(&e1), "e1");
 
-    // Also prepare NVFP4 wgemm baseline workspace.
+    // Also prepare NVFP4 wgemm baseline workspace: the slice count is not monotone in rows x K, so size it over
+    // every case (a card with more SMs can pick more slices for a smaller matrix than the largest one).
     wg::Workspace ws{};
     {
-        wg::Call c{};
-        c.fmt = wg::Format::Nvfp4;
-        c.K = 19968;
-        c.m[0].rows = 19968;
-        wg::workspace_need(c, ws.partial_floats, ws.tickets_n);
+        for (const Case& c : cases) {
+            wg::Call wc{};
+            wc.fmt = wg::Format::Nvfp4;
+            wc.K = c.K;
+            wc.m[0] = {nullptr, c.rows, nullptr, nullptr, c.rows};
+            wc.n = 1;
+            std::size_t p = 0, t = 0;
+            wg::workspace_need(wc, p, t);
+            ws.partial_floats = std::max(ws.partial_floats, p);
+            ws.tickets_n = std::max(ws.tickets_n, t);
+        }
         if (ws.tickets_n) {
             need_cuda(cudaMalloc(&ws.partial, ws.partial_floats * 4), "ws partial");
             need_cuda(cudaMalloc(&ws.tickets, ws.tickets_n * 4), "ws tickets");
@@ -663,7 +673,7 @@ void run_bench(const sk::StqDecodeScratch& sc, cudaStream_t st) {
         }
         cudaFree(d_nv);
 
-        for (int n : {40, 48, 56}) {
+        for (int n : {40, 48, 56, 60, 64}) {
             HostStqMat m;
             m.fill_random(c.rows, c.K, n, (uint32_t) (9000 + n));
             m.upload();
@@ -681,6 +691,36 @@ void run_bench(const sk::StqDecodeScratch& sc, cudaStream_t st) {
                 const double us = (double) ms * 1e3 / kIter;
                 std::printf("  STQ%2d  T=%2d: %7.1f us  (%5.1f GB/s, %.2f bpw)\n", n, T, us, bytes / (us * 1e3), n / 16.0);
             }
+        }
+    }
+
+    // Fused MLP (dual gate+up, SwiGLU, down), the per-layer path used by Muse Glimmer decode.
+    {
+        HostStqMat gate, up, down;
+        gate.fill_random(19968, 6656, 56, 9101);
+        up.fill_random(19968, 6656, 56, 9102);
+        down.fill_random(6656, 19968, 56, 9103);
+        gate.upload();
+        up.upload();
+        down.upload();
+        const double bytes = (double) (gate.trellis.size() + up.trellis.size() + down.trellis.size() +
+                                       (gate.suh.size() + up.suh.size() + down.suh.size() +
+                                        gate.svh.size() + up.svh.size() + down.svh.size()) * 2);
+        std::printf("\nFused MLP gate+up+swiglu+down (rate 56, %.1f MiB):\n", bytes / (1024.0 * 1024.0));
+        for (int T : Ts) {
+            for (int w = 0; w < 5; ++w)
+                sk::stq_dense_mlp(gate.dev(), up.dev(), down.dev(), d_x16, true, d_y, 6656, T, sc, st);
+            need_cuda(cudaStreamSynchronize(st), "warm mlp");
+            constexpr int kIter = 40;
+            need_cuda(cudaEventRecord(e0, st), "mlp r0");
+            for (int it = 0; it < kIter; ++it)
+                sk::stq_dense_mlp(gate.dev(), up.dev(), down.dev(), d_x16, true, d_y, 6656, T, sc, st);
+            need_cuda(cudaEventRecord(e1, st), "mlp r1");
+            need_cuda(cudaEventSynchronize(e1), "mlp sync");
+            float ms = 0.f;
+            need_cuda(cudaEventElapsedTime(&ms, e0, e1), "mlp elapsed");
+            const double us = (double) ms * 1e3 / kIter;
+            std::printf("  MLP56  T=%2d: %7.1f us  (%5.1f GB/s)\n", T, us, bytes / (us * 1e3));
         }
     }
 
