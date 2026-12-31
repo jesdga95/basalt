@@ -92,13 +92,20 @@ int main() {
         auto batch = pin_ram_spans(spans, true);
         unpin_ram(span.data(), batch.front());
         for (const auto* p : {&single, &batch.front()}) {
+            // A refused host VMM mapping (vmm_capped) still registers the landed copy up to the driver's pin budget.
             if constexpr (basalt::platform::kBoundHostRegistration) {
-                require(p->capped && !p->registered_bytes && !p->locked_bytes && !alias,
-                        "capped span must stay pageable");
+                require(p->registered_bytes >= chunk && p->registered_bytes <= span.capacity() && alias,
+                        "capped span was not registered");
             } else {
                 require(p->registered_bytes >= chunk && alias, "unbounded registration skipped");
             }
         }
+        // What the registration budget does not cover stays pageable (never locked on WDDM).
+        const RamPin none = pin_ram(span.data(), 0, chunk, {}, true);
+        require(!none.registered_bytes && !none.locked_bytes, "partial pin registered or locked past its budget");
+        if constexpr (basalt::platform::kBoundHostRegistration)
+            require(none.lock_note == "none (kept pageable)", "the unpinned remainder was not left pageable");
+        unpin_ram(span.data(), none);
     }
     auto* host = alloc_ram(3 * chunk);
     require(host != nullptr, "allocate registration fixture");

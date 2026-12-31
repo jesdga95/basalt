@@ -201,10 +201,11 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
     } else if (bytes && bounds.size() >= 2) {
         p.sliced = true;
         const uint64_t page = platform::system_page_size();
-        for (size_t i = 0; i + 1 < bounds.size(); ++i) {
+        // A refused whole range registers what the budget pays for, slice by slice, and leaves the rest pageable.
+        const size_t fits = p.capped ? ram_pin_capped_slices(bounds, bytes, page, p.cap) : bounds.size() - 1;
+        for (size_t i = 0; i < fits; ++i) {
             const uint64_t off = bounds[i], end = bounds[i + 1];
-            if (off != p.registered_bytes || end <= off || end > bytes || !page || off % page || end % page ||
-                (p.capped && end > p.cap)) break;
+            if (off != p.registered_bytes || end <= off || end > bytes || !page || off % page || end % page) break;
             alias = nullptr;
             if (!register_range(off, end - off, alias)) break;
             p.slice_starts.push_back(off);
