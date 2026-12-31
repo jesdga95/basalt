@@ -242,11 +242,46 @@ def _normalize_search_entry(entry, namespace=None, ns_description="", deferred_b
     return [out]
 
 
+def _declared_tools(req: dict, strict: bool = False) -> list[tuple]:
+    """Return declared `(tool, param)` pairs from top-level `tools`, or `additional_tools` input items when omitted."""
+    if "tools" in req:
+        given = req.get("tools") or []
+        if not isinstance(given, list):
+            if strict:
+                raise ResponsesError("tools must be an array", "tools")
+            return []
+        return [(tool, f"tools[{i}]") for i, tool in enumerate(given)]
+    # Some clients (Codex with use_responses_lite) send the live tool set only inside an
+    # additional_tools input item and no top-level `tools` array. With the field omitted,
+    # those declarations are the live set; when a top-level array exists (even an empty one)
+    # they stay replayed history, skipped like any other input item. Exact replays are deduplicated.
+    declared = []
+    seen = set()
+    input_items = req.get("input")
+    if isinstance(input_items, list):
+        for i, item in enumerate(input_items):
+            if not isinstance(item, dict) or item.get("type") != "additional_tools":
+                continue
+            extra = item.get("tools")
+            if not isinstance(extra, list):
+                if strict:
+                    raise ResponsesError("additional_tools tools must be an array", f"input[{i}].tools")
+                continue
+            for j, tool in enumerate(extra):
+                try:
+                    fingerprint = json.dumps(tool, sort_keys=True, default=str)
+                except (TypeError, ValueError):
+                    fingerprint = None
+                if fingerprint is not None:
+                    if fingerprint in seen:
+                        continue
+                    seen.add(fingerprint)
+                declared.append((tool, f"input[{i}].tools[{j}]"))
+    return declared
+
+
 def _deferred_index(req: dict) -> dict[str, dict]:
-    """Map deferred tool names declared in `req["tools"]` to their normalized schemas, for reference expansion."""
-    given = req.get("tools")
-    if not isinstance(given, list):
-        return {}
+    """Map declared deferred tool names (top-level `tools` or `additional_tools`) to normalized schemas."""
     out = {}
 
     def record(tool, namespace=None, ns_description="", defer=False):
@@ -255,7 +290,7 @@ def _deferred_index(req: dict) -> dict[str, dict]:
         for normalized in _normalize_search_entry(tool, namespace, ns_description):
             out.setdefault(normalized["name"], normalized)
 
-    for tool in given:
+    for tool, _ in _declared_tools(req, strict=False):
         if not isinstance(tool, dict):
             continue
         kind = tool.get("type")
@@ -456,34 +491,7 @@ def _order_tool_results(messages):
 def request_tools(req: dict):
     """-> (template tools or None, {template name: (namespace, name, kind)}, names of hosted tools left out)."""
     eager, deferred, names, skipped = [], [], {}, []
-    given = req.get("tools") or []
-    if not isinstance(given, list):
-        raise ResponsesError("tools must be an array", "tools")
-    declared = [(tool, f"tools[{i}]") for i, tool in enumerate(given)]
-    if "tools" not in req:
-        # Some clients (Codex with use_responses_lite) send the live tool set only inside an
-        # additional_tools input item and no top-level `tools` array. With the field omitted,
-        # those declarations are the live set; when a top-level array exists (even an empty one)
-        # they stay replayed history, skipped like any other input item. Exact replays are deduplicated.
-        seen = set()
-        input_items = req.get("input")
-        if isinstance(input_items, list):
-            for i, item in enumerate(input_items):
-                if not isinstance(item, dict) or item.get("type") != "additional_tools":
-                    continue
-                extra = item.get("tools")
-                if not isinstance(extra, list):
-                    raise ResponsesError("additional_tools tools must be an array", f"input[{i}].tools")
-                for j, tool in enumerate(extra):
-                    try:
-                        fingerprint = json.dumps(tool, sort_keys=True, default=str)
-                    except (TypeError, ValueError):
-                        fingerprint = None
-                    if fingerprint is not None:
-                        if fingerprint in seen:
-                            continue
-                        seen.add(fingerprint)
-                    declared.append((tool, f"input[{i}].tools[{j}]"))
+    declared = _declared_tools(req, strict=True)
 
     def add(tool, param, namespace=None, ns_description="", defer=False):
         kind = tool.get("type")

@@ -346,6 +346,52 @@ class PrefixStability(unittest.TestCase):
         self.assertEqual([t["name"] for t in expanded], ["secret_tool", "goals.update_goal"])
         self.assertIn("k", expanded[0]["parameters"]["properties"])
 
+    def test_additional_tools_defer_loading_expands_references_and_respects_empty_tools(self):
+        deferred_ns = {**GOALS_NS, "defer_loading": True}
+        extra_item = {"type": "additional_tools", "tools": [TS_DECL, deferred_ns]}
+        call_item = {"type": "tool_search_call", "call_id": "ts_r", "execution": "client",
+                     "arguments": {"query": "goal"}}
+        ref_tso = tso("ts_r", [{"type": "tool_reference", "tool_name": "goals.update_goal"}])
+
+        # Responses Lite: omitted top-level `tools` reads declarations from `additional_tools` (deduped)
+        lite_req = {"instructions": "Be concise.", "input": [
+            extra_item, extra_item,
+            {"type": "message", "role": "user", "content": "Update my goal."},
+            call_item, ref_tso,
+        ]}
+        tools, names, _ = request_tools(lite_req)
+        self.assertIsInstance(tools, ToolsWithDeferred)
+        self.assertEqual([t["name"] for t in tools.eager], ["tool_search"])
+        self.assertEqual(sorted(t["name"] for t in tools),
+                         ["goals.get_goal", "goals.update_goal", "tool_search"])
+        self.assertEqual(names["goals.update_goal"], ("goals", "update_goal", "function"))
+
+        msgs = input_messages(lite_req)
+        expanded = json.loads(msgs[-1]["content"])
+        self.assertEqual([t["name"] for t in expanded], ["goals.update_goal"])
+        self.assertIn("Update the goal.", expanded[0]["description"])
+
+        # Multi-dialect rendering: description appears once in the history (not in the leading prefix).
+        for dialect, source in ((DeepSeek41(), ""), (Qwen4(), ""), (MuseGlimmer(), GLIMMER_TEMPLATE)):
+            with self.subTest(dialect=dialect.name):
+                tok = ByteTokenizer()
+                svc = Service(MockEngine(tok, "ok"), tok, dialect.template(source), dialect=dialect)
+                d_msgs = input_messages(lite_req, dialect.late_system)
+                prompt_text = svc.render_text(d_msgs, tools, {"current_date": "2026-01-02"})[0]
+                anchor = prompt_text[:prompt_text.index("Update my goal.") + len("Update my goal.")]
+                self.assertNotIn("Update the goal.", anchor)
+                self.assertEqual(prompt_text.count("Update the goal."), 1)
+                self.assertGreater(prompt_text.index("Update the goal."), len(anchor))
+
+        # Explicit top-level `tools: []` suppresses `additional_tools` in both request_tools and _deferred_index.
+        suppressed = {"tools": [], "input": [extra_item, call_item, ref_tso]}
+        s_tools, s_names, _ = request_tools(suppressed)
+        self.assertIsNone(s_tools)
+        self.assertEqual(s_names, {})
+        s_msgs = input_messages(suppressed)
+        self.assertEqual(json.loads(s_msgs[-1]["content"]),
+                         [{"type": "tool_reference", "tool_name": "goals.update_goal"}])
+
     def test_search_output_expansion_respects_byte_limit(self):
         req = {"tools": [TS_DECL], "input": [TSO1]}
         size = len(input_messages(req)[-1]["content"].encode())
