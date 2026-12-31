@@ -286,12 +286,15 @@ private:
                     engram_row_f32(en.type, en.row_values, raw(cur, k) + (p0 + r) * en.row_bytes, rows_f + r * 256);
             };
             const auto dq0 = std::chrono::steady_clock::now();
-            {
-                std::vector<std::thread> th;
+            try {
+                // Join any helpers already running if launching another thread fails.
+                std::vector<std::jthread> th;
                 const size_t step = np / kEngramThreads + 1;
                 for (size_t r0 = step; r0 < np; r0 += step) th.emplace_back(dequant, r0, std::min(np, r0 + step));
                 dequant(0, std::min(np, step));
-                for (std::thread& th0 : th) th0.join();
+            } catch (const std::system_error& e) {
+                err = e.what();
+                return false;
             }
             const auto dq1 = std::chrono::steady_clock::now();
             t.dequant += ms_since(dq0, dq1);

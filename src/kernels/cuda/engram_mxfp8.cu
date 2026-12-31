@@ -1,6 +1,6 @@
 // src/kernels/cuda/engram_mxfp8.cu - see include/basalt/kernels/engram_kernels.hpp: MXFP8 (ggml type 43) Engram rows
 // expanded on the card, bit-exact against the artifact's CPU dequantizer (ue8m0_to_fp32 / e4m3_to_fp32 in
-// basalt/artifact/dequant.hpp and dequantize_mxfp8_scaled in models/deepseek41/engram_rows.hpp).
+// basalt/artifact/dequant.hpp).
 #include "basalt/kernels/engram_kernels.hpp"
 
 #include "basalt/kernels/cuda_launch.hpp"
