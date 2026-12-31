@@ -1,4 +1,4 @@
-"""Pictures that a PDF holds as samples: as the rows of a PNG, as img2pdf and LaTeX put them there, or plain."""
+"""Pictures that a PDF holds as samples: as the rows of a PNG, as img2pdf and pdfTeX put them there, or plain."""
 from __future__ import annotations
 
 import base64
@@ -77,15 +77,16 @@ class StoredPngs(unittest.TestCase):
                 self.check(pdf(picture(kind, bits, rows, space)), png(kind, bits, rows, table))
 
     def test_plain_samples_become_the_rows_of_a_png(self):
-        """As Pillow stores a picture with a palette, and programs that make a PDF smaller store any. pypdf gives other pixels for 2, 4
-        and 16 bits, and a black picture for a palette in hex or without a filter."""
+        """As Pillow stores a picture with a palette, and programs that make a PDF smaller store any. pypdf gives other pixels for grey
+        of 2 and 4 bits and for 16 bits, and a black picture for a palette in hex or without a filter."""
         ways = {" ": bytes, "/Filter /FlateDecode": zlib.compress, "/Filter /ASCIIHexDecode": lambda samples: samples.hex().encode() + b">",
                 "/Filter [/ASCII85Decode /FlateDecode]": lambda samples: base64.a85encode(zlib.compress(samples)) + b"~>",
                 "/Filter [/FlateDecode] /DecodeParms [<< /Predictor 1 >>]": lambda samples: zlib.compress(samples + b"\n")}
         for kind, bits, table, space in every_kind():
             row = (WIDTH * bits * (3 if kind == RGB else 1) + 7) // 8
-            samples = random.Random(bits).randbytes(row * HEIGHT)
-            want = png(kind, bits, zlib.compress(b"".join(b"\0" + samples[y * row:(y + 1) * row] for y in range(HEIGHT)), 1), table)
+            samples, step = random.Random(bits).randbytes(row * HEIGHT), 2 if bits == 16 else 1       # the engine reads 8 of 16 bits
+            rows = b"".join(b"\0" + samples[y * row:(y + 1) * row:step] for y in range(HEIGHT))
+            want = png(kind, min(bits, 8), zlib.compress(rows, 1), table)
             for filters, pack in ways.items():
                 with self.subTest(bits=bits, kind=kind, filters=filters):
                     self.check(pdf(picture(kind, bits, pack(samples), space, filters=filters)), want)
@@ -151,18 +152,30 @@ class StoredPngs(unittest.TestCase):
                     with self.subTest(kind=kind, filters=filters, **limit), mock.patch.multiple(documents, **limit):
                         self.assertEqual([shape(p) for p in read(file)[1]], [("PNG", 51, 34)])
 
+    def test_16_bits_over_the_encoders_limit_are_not_halved_where_8_fit(self):
+        from PIL import Image
+        for kind, space in ((GREY, "/DeviceGray"), (RGB, "/DeviceRGB")):
+            rows = some_rows(kind, 16)
+            stored = png(kind, 16, rows)
+            with self.subTest(kind=kind), mock.patch.object(documents, "IMAGE_MAX_BYTES", len(stored) - 1):
+                [found] = read(pdf(picture(kind, 16, rows, space)))[1]
+                was, now = Image.open(io.BytesIO(stored)), Image.open(io.BytesIO(found))
+                upper = was.tobytes()[1::2] if kind == GREY else was.tobytes()                # Pillow has read colour in 8 bits
+                self.assertTrue(now.convert("L" if kind == GREY else "RGB").tobytes() == upper, "other pixels")
+
     def test_which_of_two_pictures_is_the_page(self):
         """The larger one. One over pypdf's limit, which grey reaches later, may be only the background of a smaller one."""
-        def flat(kind, *size):
-            rows = zlib.compress(bytes((1 + (3 if kind == RGB else 1) * size[0]) * size[1]), 1)
-            return picture(kind, 8, rows, "/DeviceRGB" if kind == RGB else "/DeviceGray", size=size)
+        def flat(kind, space, *size):
+            return picture(kind, 8, zlib.compress(bytes((1 + (3 if kind == RGB else 1) * size[0]) * size[1]), 1), space, size=size)
         both = FULL_PAGE + b"q 200 0 0 200 20 580 cm /%s Do Q"
-        file = make_scans([both % pair for pair in ((b"Chart", b"Logo"), (b"Logo", b"Chart"), (b"Large", b"Logo"), (b"Large", b"Chart"),
-                                                    (b"Grey", b"Chart"))],
-                          {"Logo": flat(RGB, 512, 511), "Chart": jpeg_xobject(jpeg(640, 512)),
-                           "Large": flat(RGB, 4400, 4300), "Grey": flat(GREY, 4400, 4300)})
-        self.assertEqual([shape(p) for p in read(file)[1]], [("JPEG", 640, 512), ("JPEG", 640, 512), ("PNG", 4400, 4300),
-                                                             ("JPEG", 640, 512), ("PNG", 4400, 4300)])
+        pairs = {(b"Chart", b"Logo"): ("JPEG", 640, 512), (b"Logo", b"Chart"): ("JPEG", 640, 512), (b"Large", b"Logo"): ("PNG", 4400, 4300),
+                 (b"Large", b"Chart"): ("JPEG", 640, 512), (b"Palette", b"Logo"): ("PNG", 4400, 4300),
+                 (b"Palette", b"Chart"): ("JPEG", 640, 512), (b"Grey", b"Chart"): ("PNG", 4400, 4300)}
+        file = make_scans([both % pair for pair in pairs],
+                          {"Logo": flat(RGB, "/DeviceRGB", 512, 511), "Chart": jpeg_xobject(jpeg(640, 512)),
+                           "Large": flat(RGB, "/DeviceRGB", 4400, 4300), "Grey": flat(GREY, "/DeviceGray", 4400, 4300),
+                           "Palette": flat(PALETTE, "[/Indexed /DeviceRGB 0 <ffffff>]", 4400, 4300)})
+        self.assertEqual([shape(p) for p in read(file)[1]], list(pairs.values()))
 
     def test_a_colour_page_at_600_dpi_is_read(self):
         """It has more samples than pypdf unpacks."""
