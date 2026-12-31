@@ -222,8 +222,8 @@ model::SplitSpec XingModel::split_spec(const model::GpuCards& c) const {
     }
     if (mtp_enabled()) {
         for (const auto& [name, t] : pack_.mtp.tensors) head_side += t.bytes;
-        const uint64_t mtp_budget =
-            std::min(kMtpVramSplit, (uint64_t) std::min(g.n_expert, kMtpMaxAutoExperts) * pack_.mtp.experts.blob_bytes);
+        const uint64_t mtp_budget = std::max((uint64_t) g.n_used * pack_.mtp.experts.blob_bytes,
+            std::min(kMtpVramSplit, (uint64_t) std::min(g.n_expert, kMtpMaxAutoExperts) * pack_.mtp.experts.blob_bytes));
         head_side += (kv_on_host ? 0 : cl.mtp_bytes(ctx)) + mtp_budget;
     }
     const uint64_t fp = xing41_forward_footprint_bytes(g, pack_);
@@ -237,7 +237,8 @@ model::SplitSpec XingModel::split_spec(const model::GpuCards& c) const {
     for (const model::GpuCards::Card& card : c.cards) {
         const core::OnDevice here(card.device);
         size_t free_b = 0, total_b = 0;
-        const uint64_t raw = core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? (uint64_t) free_b : 0;
+        const uint64_t raw = planning_ ? card.free :
+            (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? (uint64_t) free_b : 0);
         const uint64_t r = raw > vres_bytes ? raw - vres_bytes : 0;
         split_room_.push_back(r);
         room_total += r;
@@ -295,6 +296,7 @@ bool XingModel::split_place(const model::SplitCut& cut, const std::vector<int>& 
     cut_ = cut_l;
     card_dev_[0] = devices[0];
     card_dev_[1] = devices[1];
+    if (planning_) return true;
     if (card_dev_[0] != card_dev_[1]) {
         core::enable_peer_access_pair(card_dev_[0], card_dev_[1]);
         core::enable_peer_access_pair(card_dev_[1], card_dev_[0]);
@@ -551,7 +553,7 @@ core::ExpertTierSpec XingModel::tier_spec(int card) const {
     } else {
         const kernels::cpu::PoolAffinity aff =
             req_.pool_affinity_given ? req_.pool_affinity : kernels::cpu::PoolAffinity::All;
-        if (!split_pool_) {
+        if (!planning_ && !split_pool_) {
             split_pool_ = std::make_shared<kernels::cpu::ExpertPool>(
                 kernels::cpu::start_pool_workers(req_.pool_workers, req_.pool_affinity_given, aff), aff);
         }
@@ -597,13 +599,64 @@ core::ExpertTierSpec XingModel::tier_spec(int card) const {
     return s;
 }
 
+uint64_t XingModel::mtp_start_bytes(uint64_t context) const {
+    const auto& g = geo();
+    const CacheLayout cl = CacheLayout::from_geo(g, kv_fp8_);
+    uint64_t main_dense = 0, mtp_dense = 0, min_copies = 0;
+    for (const auto& [name, t] : pack_.tensors) {
+        if (name != "token_embd.weight") main_dense += t.bytes;
+    }
+    for (const auto& [name, t] : pack_.mtp.tensors) mtp_dense += t.bytes;
+    for (const ExpertLayer& e : pack_.experts) {
+        if (e.blob_bytes != 0) min_copies += (uint64_t) g.n_used * e.blob_bytes;
+    }
+    const uint64_t kv_need = req_.kv_host_vmm ? 0 : (cl.total_bytes((uint64_t) context) + cl.mtp_bytes((uint64_t) context));
+    const uint64_t vres = (uint64_t) std::max(req_.vram_reserve_mib, kScratchReserveMib + 16) << 20;
+    return main_dense + kv_need + min_copies + kModuleRoom + vres + mtp_dense + (768ull << 20);
+}
+
+int XingModel::draft_slots(int card, uint64_t free) const {
+    if (!mtp_enabled() || card != head_card()) return 0;
+    const uint64_t budget = free < (8ull << 30) ? 0 :
+        (split() || free < (12ull << 30) ? kMtpVramSplit : kMtpVramRoomy);
+    const uint64_t blob = std::max<uint64_t>(pack_.mtp.experts.blob_bytes, 1);
+    const int cap = std::min(geo().n_expert, kMtpMaxAutoExperts);
+    return std::max(geo().n_used, (int) std::min<uint64_t>(budget / blob, (uint64_t) cap));
+}
+
+core::ExpertTier::Reserve XingModel::tier_reserve(int c, int mtp_vram_exp) const {
+    const uint64_t ctx = context_;
+    const int win_full = (int) std::min<uint64_t>(kMaxPrefillChunk, ctx);
+    const int win_short = (int) std::min<uint64_t>(kShortPrefillChunk, ctx);
+    const uint64_t split_fetch = (split() && wide_windows_asked()) ? kSplitFetchReserve : 0;
+    const uint64_t mtp_room = (uint64_t) mtp_vram_exp * pack_.mtp.experts.blob_bytes;
+    core::ExpertTier::Reserve r;
+    r.copies = cache_bytes_[c] + kModuleRoom + split_fetch + mtp_room;
+    r.homes = cache_bytes_[c] + xing41_window_bytes(pack_, (uint64_t) ctx, win_full) + kWindowMargin + kModuleRoom +
+              mtp_room;
+    r.beside_homes = xing41_window_bytes(pack_, (uint64_t) ctx, win_short) + kWindowMargin + kFetchScratchReserve +
+                     mtp_room;
+    r.modules = kModuleRoom;
+    r.caches = cache_bytes_[c];
+    return r;
+}
+
+core::KvFloorShape XingModel::tier_floor(int c, const core::ExpertTierSpec& spec, const core::ExpertTier::Reserve& r) const {
+    auto shape = kv_floor_shape(c, core::vmm::supported() ? core::vmm::granularity() : 1);
+    shape.after = core::ExpertTier::least_free(spec, r) - r.caches;
+    return shape;
+}
+
+int XingModel::reserve_mib() const {
+    const int own_mib = (int) (footprint_[0] >> 20);
+    const auto reserve = program::resolve_vram_reserve(req_.vram_reserve_given, req_.vram_reserve_mib, 0, kScratchReserveMib + own_mib);
+    if (!planning_) program::log_vram_reserve("basalt xing41", reserve);
+    return reserve.mib;
+}
+
 bool XingModel::ensure_tiers(core::LoadPlan& reads, std::string& err) {
     const Geometry& g = pack_.geo;
-    const int own_mib = (int) (footprint_[0] / (1ull << 20));
-    const program::VramReserve reserve =
-        program::resolve_vram_reserve(req_.vram_reserve_given, req_.vram_reserve_mib, 0, kScratchReserveMib + own_mib);
-    program::log_vram_reserve("basalt xing41", reserve);
-    req_.vram_reserve_mib = reserve.mib;
+    req_.vram_reserve_mib = reserve_mib();
 
     const int64_t ctx = req_.max_context > 0 ? req_.max_context : std::max<int64_t>(g.context_length, 1024);
     const int win_full = (int) std::min<int64_t>(kMaxPrefillChunk, std::max<int64_t>(ctx, 1));
@@ -613,6 +666,24 @@ bool XingModel::ensure_tiers(core::LoadPlan& reads, std::string& err) {
     total_moe_layers_ = 0;
     for (int l = 0; l < g.n_layers; ++l) {
         if (has_experts(l)) ++total_moe_layers_;
+    }
+    // Decide both cards before either tier opens, so a refusal names the floor the entire split can hold.
+    for (int c = 0; c < cards(); ++c) {
+        const core::OnDevice here(card_device(c));
+        if (mtp_enabled() && c == head_card()) {
+            size_t fb = 0, tb = 0;
+            mtp_vram_experts_ = draft_slots(c, core::gpu_mem_info(&fb, &tb) == cudaSuccess ? fb : 0);
+        }
+        if (!req_.kv_floor) continue;
+        const auto r = tier_reserve(c, c == head_card() ? mtp_vram_experts_ : 0);
+        const auto shape = tier_floor(c, tier_spec(c), r);
+        auto& shared = kv_pool_[c];
+        if (!core::hold_kv_floor(shared, req_.kv_floor, shape, shared.pool.budget(), err, true)) return false;
+    }
+    if (req_.kv_floor) {
+        std::vector<core::KvFloorCheck> floors;
+        for (int c = 0; c < cards(); ++c) floors.push_back({&kv_pool_[c], 0});
+        if (!core::check_kv_floors(floors, err)) return false;
     }
     for (int c = 0; c < cards(); ++c) {
         int next = 0;
@@ -635,41 +706,15 @@ bool XingModel::ensure_tiers(core::LoadPlan& reads, std::string& err) {
             return false;
         }
 
-        tier_[c] = std::make_shared<core::ExpertTier>(tier_spec(c));
-        const uint64_t split_fetch = (split() && wide_windows_asked()) ? kSplitFetchReserve : 0;
-        // Pick a byte-budgeted MTP expert VRAM cap based on head-card free VRAM so 16 GB cards never OOM while
-        // smaller STQ MTP blobs automatically pack 2-3x more resident drafter experts in the same 216/432 MiB budget.
-        int mtp_vram_exp = 0;
-        if (mtp_enabled() && c == head_card()) {
-            size_t fb = 0, tb = 0;
-            const uint64_t free_head = (core::gpu_mem_info(&fb, &tb) == cudaSuccess) ? (uint64_t) fb : 0;
-            const uint64_t mb = std::max<uint64_t>(pack_.mtp.experts.blob_bytes, 1ull);
-            const int cap_max = std::min(g.n_expert, kMtpMaxAutoExperts);
-            uint64_t budget = 0;
-            if (split()) {
-                budget = (free_head >= (8ull << 30)) ? kMtpVramSplit : 0;
-            } else if (free_head >= (12ull << 30)) {
-                budget = kMtpVramRoomy;
-            } else if (free_head >= (8ull << 30)) {
-                budget = kMtpVramSplit;
-            }
-            // Even on a small split head, a routed token needs one card slot per selected expert.
-            mtp_vram_exp = std::max(g.n_used, (int) std::min<uint64_t>(budget / mb, (uint64_t) cap_max));
-        }
-        const uint64_t mtp_room = (uint64_t) mtp_vram_exp * pack_.mtp.experts.blob_bytes;
-        core::ExpertTier::Reserve r;
-        r.copies = cache_bytes_[c] + kModuleRoom + split_fetch + mtp_room;
-        r.homes = cache_bytes_[c] + xing41_window_bytes(pack_, (uint64_t) ctx, win_full) + kWindowMargin + kModuleRoom +
-                  mtp_room;
-        r.beside_homes = xing41_window_bytes(pack_, (uint64_t) ctx, win_short) + kWindowMargin + kFetchScratchReserve +
-                         mtp_room;
-        r.modules = kModuleRoom;
-        r.caches = cache_bytes_[c];
+        const auto r = tier_reserve(c, c == head_card() ? mtp_vram_experts_ : 0);
+        auto spec = tier_spec(c);
+        spec.kv_floor_bytes = kv_pool_[c].reservoir.floor_bytes();
+        spec.kv_floor_one_conv = kv_pool_[c].floor_one_conv;
+        tier_[c] = std::make_shared<core::ExpertTier>(spec);
         if (!tier_[c]->open(r, h_rows_[c], reads, err)) {
             tier_[c].reset();
             return false;
         }
-        if (mtp_enabled() && c == head_card()) mtp_vram_experts_ = mtp_vram_exp;
     }
 
     if (mtp_enabled() && !draft_tier_) {
@@ -723,6 +768,8 @@ bool XingModel::ensure_tiers(core::LoadPlan& reads, std::string& err) {
         ds.fetch_scratch = 0;
         ds.diag_tier_vram = mtp_vram_experts_;
         ds.diag_tier_frozen = req_.diag_tier_frozen;
+        ds.kv_floor_bytes = kv_pool_[hc].reservoir.floor_bytes();
+        ds.kv_floor_one_conv = kv_pool_[hc].floor_one_conv;
         ds.admit_uses = 1;
         ds.claims_per_row = 32;
         ds.victim_half_life = 128;
@@ -799,18 +846,7 @@ model::Result XingModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
         const core::OnDevice here(card_device(head_card()));
         size_t fb = 0, tb = 0;
         if (core::gpu_mem_info(&fb, &tb) == cudaSuccess) {
-            const CacheLayout cl = CacheLayout::from_geo(g, kv_fp8_);
-            uint64_t main_dense = 0, mtp_dense = 0, min_copies = 0;
-            for (const auto& [name, t] : pack_.tensors) {
-                if (name != "token_embd.weight") main_dense += t.bytes;
-            }
-            for (const auto& [name, t] : pack_.mtp.tensors) mtp_dense += t.bytes;
-            for (const ExpertLayer& e : pack_.experts) {
-                if (e.blob_bytes != 0) min_copies += (uint64_t) g.n_used * e.blob_bytes;
-            }
-            const uint64_t kv_need = req_.kv_host_vmm ? 0 : (cl.total_bytes((uint64_t) context) + cl.mtp_bytes((uint64_t) context));
-            const uint64_t vres = (uint64_t) std::max(req_.vram_reserve_mib, kScratchReserveMib + 16) << 20;
-            const uint64_t need = main_dense + kv_need + min_copies + kModuleRoom + vres + mtp_dense + (768ull << 20);
+            const uint64_t need = mtp_start_bytes((uint64_t) context);
             if ((uint64_t) fb < need) {
                 mtp_active_ = false;
                 basalt::log::info("basalt xing41",

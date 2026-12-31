@@ -1,6 +1,7 @@
 // src/models/xing41/model.hpp - loaded Xing4.1-Flash pack: dense tensors, shared KV pools, streams, and ExpertTier.
 #pragma once
 
+#include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/model/adapter.hpp"
@@ -41,6 +42,7 @@ struct DevTensor {
 
 class XingModel final : public model::LoadedModel, public model::SplitHooks {
 public:
+    static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out);
     XingModel();
     ~XingModel() override;
 
@@ -135,9 +137,16 @@ protected:
 
 private:
     bool open_and_check(const std::string& path, std::string& err);
+    bool planning_ = false;  // use the driver's rooms, without activating peers or starting CPU workers
+    int reserve_mib() const;
     bool load_dense_weights(core::LoadPlan& reads, std::string& err);
     bool check_expert_layouts(std::string& err);
-    bool plan_kv_residency(uint64_t context, std::string& err);
+    bool plan_kv_residency(uint64_t context, std::string& err, const uint64_t* available = nullptr);
+    core::KvFloorShape kv_floor_shape(int card, uint64_t gran) const;
+    uint64_t mtp_start_bytes(uint64_t context) const;
+    int draft_slots(int card, uint64_t free) const;
+    core::ExpertTier::Reserve tier_reserve(int card, int draft) const;
+    core::KvFloorShape tier_floor(int card, const core::ExpertTierSpec& spec, const core::ExpertTier::Reserve& r) const;
     bool ensure_handoff_host(int tokens, std::string& err);
     core::ExpertTierSpec tier_spec(int card) const;
     bool ensure_tiers(core::LoadPlan& reads, std::string& err);

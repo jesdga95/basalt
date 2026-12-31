@@ -33,6 +33,10 @@ public:
 
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<XingModel>(); }
 
+    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override {
+        XingModel::plan_memory(ask, out);
+    }
+
     int max_slots() const override { return kExpertRows; }
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     bool reads_beside(const program::CommonOptions&) const override { return false; }

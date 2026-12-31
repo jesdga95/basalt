@@ -4,6 +4,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/model_format.hpp"
+#include "basalt/model/memory_plan.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "models/xing41/cache.hpp"
 #include "models/xing41/model.hpp"
@@ -627,6 +628,7 @@ bool test_host_vmm_and_multislot_batch() {
         req.paths = {path};
         req.max_context = 256;
         req.kv = "fp8";
+        req.kv_floor = auto_vmm ? 17 : basalt::core::kKvFloorFull;
         req.kv_host_vmm = host_vmm;
         req.kv_host_vmm_auto = auto_vmm;
         req.spec = 4;
@@ -653,6 +655,17 @@ bool test_host_vmm_and_multislot_batch() {
             std::printf("FAIL: p6 residency attach failed: %s\n", r.message.c_str());
             return false;
         }
+        basalt::model::MemoryAsk ask;
+        ask.req = req;
+        ask.context = req.max_context;
+        ask.kv = req.kv;
+        ask.cards.push_back({0, 0, 6ull << 30, 8ull << 30});
+        ask.host_available = 16ull << 30;
+        basalt::model::MemoryPlan dry;
+        XingModel::plan_memory(ask, dry);
+        const uint64_t held = model.kv_pool().reservoir.floor_bytes();
+        if (!dry.why.empty() || dry.cards.empty() || dry.cards[0].kv != held ||
+            (!host_vmm && !held) || (host_vmm && !auto_vmm && held)) return fail("KV plan and held pages disagree");
         basalt::model::ModelSession& s = *sessions[0];
         const int V = (int) model.desc().n_vocab;
         std::vector<int32_t> prompt = {3, 11, 23, 37, 51, 67, 79, 97, 103, 113};
@@ -677,6 +690,7 @@ bool test_host_vmm_and_multislot_batch() {
         out_vram_kv = 0;
         for (const auto& ck : s.kv_by_card()) out_vram_kv += ck.bytes;
         s.kv_trim(0);
+        if (model.kv_pool().reservoir.free_bytes() < held) return fail("trim released the requested floor");
         uint64_t after_trim = 0;
         for (const auto& ck : s.kv_by_card()) after_trim += ck.bytes;
         if (after_trim != 0) return fail("kv_trim(0) did not release VRAM KV");
@@ -704,6 +718,7 @@ bool test_host_vmm_and_multislot_batch() {
         req.paths = {path};
         req.max_context = 256;
         req.sessions = 2;
+        req.kv_floor = basalt::core::kKvFloorFull;
         req.kv = "fp8";
         req.spec = 4;
         req.draft = true;
@@ -728,6 +743,11 @@ bool test_host_vmm_and_multislot_batch() {
             return false;
         }
         if (sessions.size() != 2) return fail("expected 2 sessions for multislot test");
+        for (int c = 0; c < model.cards(); ++c) {
+            const auto& shared = model.kv_pool(c);
+            if (!shared.floor_one_conv || shared.reservoir.floor_bytes() != 2 * shared.floor_one_conv)
+                return fail("full floor must hold both slots on every card");
+        }
         if (!model.draft_tier() || !model.draft_tier()->frozen() || !model.tier()->frozen())
             return fail("frozen placement must cover both target and MTP");
         basalt::core::Loader loader;

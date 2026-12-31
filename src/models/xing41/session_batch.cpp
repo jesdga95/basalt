@@ -30,13 +30,9 @@ constexpr int kMtpExpertsSplit = 16;
 constexpr int kAutoExpertExtra = 16;                // keep ~24 experts/layer in VRAM before pinning KV in --kv-resident auto
 constexpr uint64_t kKvBackFreeMargin = 32ull << 20;
 
-uint64_t round_vmm(uint64_t bytes, uint64_t gran) {
-    return (gran > 1 && bytes > 0) ? ((bytes + gran - 1) / gran) * gran : bytes;
-}
-
 uint64_t layer_vram_kv_bytes(const Geometry& g, const CacheLayout& cl, int l, uint64_t context, uint64_t gran) {
-    uint64_t bytes = round_vmm(cl.kv_layer_bytes(context), gran);
-    if (g.is_full_indexer(l)) bytes += round_vmm(cl.idx_layer_bytes(context), gran);
+    uint64_t bytes = core::kv_pages(cl.kv_layer_bytes(context), gran);
+    if (g.is_full_indexer(l)) bytes += core::kv_pages(cl.idx_layer_bytes(context), gran);
     return bytes;
 }
 
@@ -48,8 +44,8 @@ uint64_t card_kv_vram_bytes(const Geometry& g, const CacheLayout& cl, int l_begi
         total += layer_vram_kv_bytes(g, cl, l, context, gran);
     }
     if (include_mtp && !mtp_hv) {
-        total += round_vmm(cl.kv_layer_bytes(context), gran);
-        total += round_vmm(cl.idx_layer_bytes(context), gran);
+        total += core::kv_pages(cl.kv_layer_bytes(context), gran);
+        total += core::kv_pages(cl.idx_layer_bytes(context), gran);
     }
     return total;
 }
@@ -58,7 +54,20 @@ uint64_t card_kv_vram_bytes(const Geometry& g, const CacheLayout& cl, int l_begi
 
 // ---- XingModel: KV residency planning (--kv-resident host|auto) & SharedKvPool budgets ----
 
-bool XingModel::plan_kv_residency(uint64_t context, std::string& err) {
+core::KvFloorShape XingModel::kv_floor_shape(int c, uint64_t gran) const {
+    const auto layout = CacheLayout::from_geo(geo(), kv_fp8_);
+    core::KvFloorShape shape;
+    if (split()) shape.label = "CUDA" + std::to_string(card_device(c));
+    shape.plan.slots = num_slots_;
+    shape.plan.context = (int64_t) context_;
+    shape.plan.conv = [this, layout, c, gran](int64_t pos) {
+        return card_kv_vram_bytes(geo(), layout, layer_begin(c), layer_end(c), (uint64_t) pos, layer_host_vmm_,
+                                  mtp_enabled() && c == head_card(), mtp_host_vmm_, gran);
+    };
+    return shape;
+}
+
+bool XingModel::plan_kv_residency(uint64_t context, std::string& err, const uint64_t* available) {
     const Geometry& g = geo();
     const CacheLayout cl = CacheLayout::from_geo(g, kv_fp8_);
     layer_host_vmm_.assign((size_t) g.n_layers, 0);
@@ -93,7 +102,8 @@ bool XingModel::plan_kv_residency(uint64_t context, std::string& err) {
         const core::OnDevice here(card_device(c));
         const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 1;
         size_t fb = 0, tb = 0;
-        const uint64_t free_b = (core::gpu_mem_info(&fb, &tb) == cudaSuccess) ? (uint64_t) fb : 0;
+        const uint64_t free_b = available ? available[c] :
+            (core::gpu_mem_info(&fb, &tb) == cudaSuccess ? (uint64_t) fb : 0);
 
         uint64_t min_copies = 0;
         uint64_t extra_experts = 0;
@@ -124,8 +134,8 @@ bool XingModel::plan_kv_residency(uint64_t context, std::string& err) {
                 }
             }
             if (mtp_enabled() && c == head_card()) {
-                const uint64_t mtp_kv = slot_factor * (round_vmm(cl.kv_layer_bytes(context), gran) +
-                                                       round_vmm(cl.idx_layer_bytes(context), gran));
+                const uint64_t mtp_kv = slot_factor * (core::kv_pages(cl.kv_layer_bytes(context), gran) +
+                                                       core::kv_pages(cl.idx_layer_bytes(context), gran));
                 mtp_host_vmm_ = (used + mtp_kv > kv_avail);
             }
         }
@@ -135,9 +145,7 @@ bool XingModel::plan_kv_residency(uint64_t context, std::string& err) {
             else ++total_vram_layers;
         }
 
-        const bool inc_mtp = mtp_enabled() && c == head_card();
-        const uint64_t one_conv =
-            card_kv_vram_bytes(g, cl, layer_begin(c), layer_end(c), context, layer_host_vmm_, inc_mtp, mtp_host_vmm_, gran);
+        const uint64_t one_conv = kv_floor_shape(c, gran).plan.conv((int64_t) context);
         cache_bytes_[c] = one_conv;
 
         uint64_t kv_budget = 0;
@@ -152,7 +160,7 @@ bool XingModel::plan_kv_residency(uint64_t context, std::string& err) {
         kv_pool_[c].pool.set_budget(kv_budget);
     }
 
-    if (kv_host_vmm_) {
+    if (kv_host_vmm_ && !planning_) {
         basalt::log::info("basalt xing41",
                           "KV residency (%s): %d/%d layers in host NUMA VMM, %d in VRAM%s (KV VRAM budget %.0f MiB)",
                           kv_host_vmm_auto_ ? "auto" : "host", total_host_layers, g.n_layers, total_vram_layers,
@@ -305,7 +313,9 @@ model::Result XingSession::kv_back(int64_t positions) {
     int64_t prev_backed[2] = {caches_[0].backed(), cards_ > 1 ? caches_[1].backed() : 0};
     for (int c = 0; c < cards_; ++c) {
         const core::OnDevice here(card_dev_[c]);
-        const uint64_t grow = caches_[c].growth(positions);
+        const uint64_t growth = caches_[c].growth(positions);
+        const uint64_t held = model_.kv_pool(c).reservoir.free_bytes();
+        const uint64_t grow = growth > held ? growth - held : 0;
         if (grow > 0) {
             size_t free_now = 0, total_now = 0;
             const uint64_t need_free = grow + kKvBackFreeMargin;
