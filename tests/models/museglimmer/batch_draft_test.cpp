@@ -218,6 +218,53 @@ int main(int argc, char** argv) {
             next[i] = rows[i][last], next[j] = rows[j][last];
         }
     }
+    // Borrowed single-GPU batch logits lifetime: A+B lets A read copy_logits immediately, then staging B+C on the
+    // same shared storage advances blog_gen so A's stale reads fail cleanly while B's stay exact.
+    if (!split) {
+        const int vocab = started.model->desc().n_vocab;
+        std::vector<float> got_a((size_t) vocab), ref_a((size_t) vocab), got_b((size_t) vocab), ref_b((size_t) vocab);
+        model::ModelSession* ab[2] = {s[0], s[1]};
+        int32_t tok_ab[2] = {next[0], next[1]}, pick_ab[2] = {}, pick_t[2] = {};
+        model::DecodeRequest req_ab[2] = {}, req_t[2] = {};
+        for (int k = 0; k < 2; ++k) {
+            req_ab[k].tokens = &tok_ab[k], req_ab[k].n_tokens = 1, req_ab[k].pos = pos[k], req_ab[k].next_token = &pick_ab[k];
+            req_t[k].tokens = &tok_ab[k], req_t[k].n_tokens = 1, req_t[k].pos = pos[kSlots + k], req_t[k].next_token = &pick_t[k];
+        }
+        need(s[0]->decode_batch(ab, req_ab, 2), "lifetime batch A+B");
+        for (int k = 0; k < 2; ++k) need(s[(size_t) (kSlots + k)]->decode_window(req_t[k]), "lifetime twin A+B");
+        need(s[0]->copy_logits(0, got_a.data()), "A copy_logits after A+B");
+        need(s[(size_t) kSlots]->copy_logits(0, ref_a.data()), "twin A copy_logits after A+B");
+        check(std::memcmp(got_a.data(), ref_a.data(), got_a.size() * sizeof(float)) == 0,
+              "A's borrowed batch logits match its solo twin before the next batch stages");
+        for (int k = 0; k < 2; ++k) {
+            next[k] = pick_ab[k], next[kSlots + k] = pick_t[k];
+            ++pos[k], ++pos[kSlots + k];
+        }
+        model::ModelSession* bc[2] = {s[1], s[2]};
+        int32_t tok_bc[2] = {next[1], next[2]}, pick_bc[2] = {}, pick_tbc[2] = {};
+        model::DecodeRequest req_bc[2] = {}, req_tbc[2] = {};
+        for (int k = 0; k < 2; ++k) {
+            const int sl = k + 1;
+            req_bc[k].tokens = &tok_bc[k], req_bc[k].n_tokens = 1, req_bc[k].pos = pos[sl], req_bc[k].next_token = &pick_bc[k];
+            req_tbc[k].tokens = &tok_bc[k], req_tbc[k].n_tokens = 1, req_tbc[k].pos = pos[kSlots + sl], req_tbc[k].next_token = &pick_tbc[k];
+        }
+        need(s[1]->decode_batch(bc, req_bc, 2), "lifetime batch B+C");
+        for (int k = 0; k < 2; ++k) need(s[(size_t) (kSlots + k + 1)]->decode_window(req_tbc[k]), "lifetime twin B+C");
+        float lp_a[kernels::kLogprobStride] = {};
+        int32_t redraw_a = -1;
+        check(!s[0]->copy_logits(0, got_a.data()).ok() && !s[0]->row_logprobs(0, 1, &next[0], 0, lp_a).ok() &&
+                  !s[0]->resample_row(0, nullptr, nullptr, redraw_a).ok(),
+              "staging B+C on shared storage invalidates A's borrowed logits cleanly");
+        need(s[1]->copy_logits(0, got_b.data()), "B copy_logits after B+C");
+        need(s[(size_t) (kSlots + 1)]->copy_logits(0, ref_b.data()), "twin B copy_logits after B+C");
+        check(std::memcmp(got_b.data(), ref_b.data(), got_b.size() * sizeof(float)) == 0,
+              "B's borrowed batch logits match its solo twin after B+C");
+        for (int k = 0; k < 2; ++k) {
+            const int sl = k + 1;
+            next[sl] = pick_bc[k], next[kSlots + sl] = pick_tbc[k];
+            ++pos[sl], ++pos[kSlots + sl];
+        }
+    }
     // Reject per-session row_tokens requests exceeding verify_rows() (16) before batch_take can overflow logits_.
     {
         int32_t over_tok[17];
