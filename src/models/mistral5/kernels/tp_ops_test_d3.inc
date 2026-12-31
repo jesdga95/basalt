@@ -115,10 +115,13 @@ void test_moe_plan_q8(cudaStream_t st) {
             DBuf<unsigned long long> ptr0(0, pairs), ptr1(0, pairs);
             DBuf<int32_t> st0(0, pairs + 2), st1(0, pairs + 2), ng0(0, 1), ng1(0, 1), dst0(0, pairs), dst1(0, pairs),
                 tok0(0, pairs), tok1(0, pairs);
+            DBuf<uint32_t> tal0(0, kExp), tal1(0, kExp);
+            tal0.up(std::vector<uint32_t>(kExp, 0u));
+            tal1.up(std::vector<uint32_t>(kExp, 0u));
             CK(cudaSetDevice(0));
             bk::native_quantize_q8_1(d_lat.p, q0.p, kLat, rows, st);
-            bk::moe_plan(d_ids.p, rows, kTop, kExp, dt.p, ptr0.p, st0.p, ng0.p, dst0.p, tok0.p, st);
-            m5::moe_plan_q8(d_ids.p, rows, dt.p, d_lat.p, q1.p, ptr1.p, st1.p, ng1.p, dst1.p, tok1.p, st);
+            bk::moe_plan(d_ids.p, rows, kTop, kExp, dt.p, ptr0.p, st0.p, ng0.p, dst0.p, tok0.p, st, tal0.p);
+            m5::moe_plan_q8(d_ids.p, rows, dt.p, d_lat.p, q1.p, ptr1.p, st1.p, ng1.p, dst1.p, tok1.p, st, tal1.p);
             CK(cudaStreamSynchronize(st));
             const auto hq0 = q0.down(), hq1 = q1.down();
             const int hng0 = ng0.down()[0], hng1 = ng1.down()[0];
@@ -126,17 +129,19 @@ void test_moe_plan_q8(cudaStream_t st) {
             const auto hptr0 = ptr0.down(), hptr1 = ptr1.down();
             const auto hdst0 = dst0.down(), hdst1 = dst1.down();
             const auto htok0 = tok0.down(), htok1 = tok1.down();
-            int qd = 0, pd = 0, sd = 0, dd = 0, td = 0;
+            const auto htal0 = tal0.down(), htal1 = tal1.down();
+            int qd = 0, pd = 0, sd = 0, dd = 0, td = 0, tald = 0;
             for (size_t i = 0; i < hq0.size(); ++i) qd += hq0[i] != hq1[i];
+            for (int i = 0; i < kExp; ++i) tald += htal0[(size_t) i] != htal1[(size_t) i];
             if (hng0 == hng1) {
                 for (int i = 0; i < hng0; ++i) pd += hptr0[i] != hptr1[i];
                 for (int i = 0; i <= hng0 + 1; ++i) sd += hst0[i] != hst1[i];
                 const int n = hst0[hng0];
                 for (int i = 0; i < n; ++i) dd += hdst0[i] != hdst1[i], td += htok0[i] != htok1[i];
             }
-            expect(qd == 0 && hng0 == hng1 && pd == 0 && sd == 0 && dd == 0 && td == 0,
-                   "moe_plan_q8 rows=%d all_off=%d: q_diff=%d ng=%d/%d ptr=%d start=%d dst=%d tok=%d",
-                   rows, all_off, qd, hng0, hng1, pd, sd, dd, td);
+            expect(qd == 0 && hng0 == hng1 && pd == 0 && sd == 0 && dd == 0 && td == 0 && tald == 0,
+                   "moe_plan_q8 rows=%d all_off=%d: q_diff=%d ng=%d/%d ptr=%d start=%d dst=%d tok=%d tally=%d",
+                   rows, all_off, qd, hng0, hng1, pd, sd, dd, td, tald);
         }
     }
     // Invalid IDs (-1) alongside resident expert 0 in both narrow (rows=4) and wide (rows=7) kernels: checked
@@ -152,11 +157,22 @@ void test_moe_plan_q8(cudaStream_t st) {
         DBuf<float> d_lat(0, (size_t) rows * kLat);
         DBuf<uint8_t> q1(0, (size_t) rows * (kLat / 32) * 36);
         DBuf<unsigned long long> ptr1(0, pairs);
+        DBuf<uint32_t> tal1(0, kExp);
+        tal1.up(std::vector<uint32_t>(kExp, 0u));
         d_ids.up(ids);
         d_lat.up(std::vector<float>((size_t) rows * kLat, 0.f));
         CK(cudaSetDevice(0));
-        m5::moe_plan_q8(d_ids.p, rows, d_tab.p, d_lat.p, q1.p, ptr1.p, st1.p, ng1.p, dst1.p, tok1.p, st);
+        // Capture once and replay 3 times to confirm CUDA graph safety and exact cumulative tallying.
+        cudaGraph_t gr = nullptr;
+        cudaGraphExec_t ex = nullptr;
+        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        m5::moe_plan_q8(d_ids.p, rows, d_tab.p, d_lat.p, q1.p, ptr1.p, st1.p, ng1.p, dst1.p, tok1.p, st, tal1.p);
+        CK(cudaStreamEndCapture(st, &gr));
+        CK(cudaGraphInstantiateWithFlags(&ex, gr, 0));
+        CK(cudaGraphDestroy(gr));
+        for (int rep = 0; rep < 3; ++rep) CK(cudaGraphLaunch(ex, st));
         CK(cudaStreamSynchronize(st));
+        CK(cudaGraphExecDestroy(ex));
         std::vector<std::vector<int>> by_exp(kExp);
         for (int i = 0; i < pairs; ++i)
             if (ids[i] >= 0 && ids[i] < kExp && tab0[(size_t) ids[i]] != 0) by_exp[(size_t) ids[i]].push_back(i);
@@ -173,11 +189,13 @@ void test_moe_plan_q8(cudaStream_t st) {
         const int hng = ng1.down()[0];
         const auto hptr = ptr1.down();
         const auto hst = st1.down(), hdst = dst1.down(), htok = tok1.down();
+        const auto htal = tal1.down();
         int bad = hng != (int) exp_ptr.size();
         for (size_t i = 0; !bad && i < exp_ptr.size(); ++i) bad += hptr[i] != exp_ptr[i];
         for (size_t i = 0; !bad && i < exp_st.size(); ++i) bad += hst[i] != exp_st[i];
         for (size_t i = 0; !bad && i < exp_dst.size(); ++i) bad += hdst[i] != exp_dst[i] || htok[i] != exp_tok[i];
-        expect(bad == 0, "moe_plan_q8 invalid-id rows=%d: bad=%d ng=%d/%zu", rows, bad, hng, exp_ptr.size());
+        for (int e = 0; !bad && e < kExp; ++e) bad += htal[(size_t) e] != (uint32_t) (3 * by_exp[(size_t) e].size());
+        expect(bad == 0, "moe_plan_q8 invalid-id+graph-tally rows=%d: bad=%d ng=%d/%zu", rows, bad, hng, exp_ptr.size());
     }
 }
 
@@ -266,12 +284,14 @@ void bench_d3(cudaStream_t st0) {
             std::printf("  n_out %4d ncols %2d: %7.2f | %7.2f  (%.3fx)\n", n_out, nc, a, b, b / a);
         }
     }
-    std::printf("bench moe_plan_q8 (us a call, graph of %d): separate | fused\n", kD3Calls);
+    std::printf("bench moe_plan_q8 (us a call, graph of %d): separate | fused | fused+tally\n", kD3Calls);
     std::vector<unsigned long long> tab(512, 0);
     for (int e = 0; e < 512; ++e) if (e < 384) tab[e] = 0x10000000ULL + (unsigned long long) e * 4096ULL;
     DBuf<unsigned long long> d_tab(0, 512), ptr(0, 320);
     d_tab.up(tab);
     DBuf<int32_t> ids(0, 320), start(0, 322), ng(0, 1), dst(0, 320), tok(0, 320);
+    DBuf<uint32_t> tally(0, 512);
+    tally.up(std::vector<uint32_t>(512, 0u));
     DBuf<float> lat(0, 32 * 768);
     DBuf<uint8_t> q8(0, 32 * 24 * 36);
     std::vector<int32_t> hids(320);
@@ -285,7 +305,10 @@ void bench_d3(cudaStream_t st0) {
         const double b = d3_time(st0, [&](cudaStream_t st) {
             m5::moe_plan_q8(ids.p, rows, d_tab.p, lat.p, q8.p, ptr.p, start.p, ng.p, dst.p, tok.p, st);
         });
-        std::printf("  rows %2d: %6.2f | %6.2f  (%.3fx)\n", rows, a, b, b / a);
+        const double c = d3_time(st0, [&](cudaStream_t st) {
+            m5::moe_plan_q8(ids.p, rows, d_tab.p, lat.p, q8.p, ptr.p, start.p, ng.p, dst.p, tok.p, st, tally.p);
+        });
+        std::printf("  rows %2d: %6.2f | %6.2f | %6.2f  (%.3fx)\n", rows, a, b, c, c / b);
     }
     std::printf("bench pair_down 80%% zero (us a call, graph of %d): dense | paired\n", kD3Calls);
     for (int K : {2048, 6144}) {

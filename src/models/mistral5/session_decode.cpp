@@ -3,6 +3,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/expert_map.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
@@ -348,7 +349,15 @@ model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
 bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
     if (m_.tp2()) return false;   // the tensor pair's store keeps no per-card home map
     core::ExpertTier* const t = m_.tier();
-    return core::tier_map({&t, 1}, total, homes, routed);
+    if (!t) return false;
+    std::vector<uint8_t> pair_home;
+    std::vector<uint32_t> lookups;
+    t->expert_pairs(pair_home, lookups);
+    // All-on-card windows bypass the doorbell lookup; merge their device route tally into the per-expert counts (#5302).
+    if (TierExperts* const ex = m_.experts()) ex->add_tally_delta(lookups);
+    total = (int64_t) pair_home.size();
+    core::expert_map_build(pair_home, lookups, homes, routed);
+    return true;
 }
 
 // The share of the routed experts no card holds (tensor mode; the start's window policy). One card and peer report none.

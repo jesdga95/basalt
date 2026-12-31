@@ -51,6 +51,10 @@ public:
     bool draft_ram_step0() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
+    /// Layer l's device route tally [n_expert] while every expert is on the card (doorbell standby), else null.
+    uint32_t* tally(int l) const;
+    /// Read the resident device route tally on a non-blocking stream and add the delta since the last call to `lookups`.
+    void add_tally_delta(std::vector<uint32_t>& lookups);
 
     /// The off-card tier's choice log doubles as the window router's output, rows * k IDs per layer.
     int32_t* choices(int l, int rows) const;

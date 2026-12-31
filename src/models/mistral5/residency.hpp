@@ -153,4 +153,16 @@ inline bool automatic_vram_placement(int expert_cache, bool diag_tier_frozen, in
     return expert_cache <= 0 && !diag_tier_frozen && diag_tier_vram < 0 && diag_tier_ram < 0;
 }
 
+/// Add the wrap-safe per-expert delta between two device route-tally snapshots (`prev` -> `cur[0..n)`) into `lookups`,
+/// matching qwen4exp's first-poll baseline semantics (when `prev.size() != n`, establish the baseline and add 0).
+inline void accumulate_tally_delta(std::vector<uint32_t>& prev, const uint32_t* cur, size_t n,
+                                   std::vector<uint32_t>& lookups) {
+    if (!cur || n == 0) return;
+    if (prev.size() == n) {
+        const size_t lim = std::min(n, lookups.size());
+        for (size_t i = 0; i < lim; ++i) lookups[i] += cur[i] - prev[i];
+    }
+    prev.assign(cur, cur + n);
+}
+
 }  // namespace basalt::models::mistral5

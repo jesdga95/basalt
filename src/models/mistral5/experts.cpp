@@ -4,6 +4,7 @@
 #include "models/mistral5/experts_learn.hpp"
 
 #include "basalt/core/doorbell_nap.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -36,7 +37,7 @@ constexpr int kRefillCopies = 32;
 struct TierExperts::Impl {
     core::ExpertTier* tier = nullptr;
     int n_layers = 0, n_expert = 0, k = 0, width = 0, learn_layers = 0;
-    int sm_count = 0, mtp_on_card = 0;
+    int device = 0, sm_count = 0, mtp_on_card = 0;
     int rows_cap = 0, pairs = 0;         // a window's rows and (row, slot) pairs at most: the model's batch rows
     bool off = false;
     ResidencyState residency;            // on-card count, all_on_card flag, and [layer * n_expert + e] mask
@@ -62,9 +63,15 @@ struct TierExperts::Impl {
     // Keep each layer's router output 16-byte aligned. A pending read uses its own window's row count.
     size_t log_stride(int rows) const { return (size_t) ((rows * k + 3) & ~3); }
     size_t log_bytes(int rows) const { return learn_layers * log_stride(rows) * sizeof(int32_t); }
+    size_t tally_n() const { return (size_t) learn_layers * (size_t) n_expert; }
     cudaEvent_t log_done = nullptr;
     int32_t* d_log = nullptr;
     int32_t* h_log = nullptr;
+    uint32_t* d_tally = nullptr;         // [learn_layers][n_expert] routed counts during all-on-card windows
+    uint32_t* h_tally = nullptr;         // lazily allocated pinned staging for add_tally_delta()
+    cudaStream_t tally_stream = nullptr; // non-blocking stream so monitor reads never stall decode
+    std::vector<uint32_t> tally_prev;
+    std::mutex tally_mu;
     int log_rows = 0;
     std::vector<uint64_t> before;        // [pairs] the recency of a layer's distinct choices before their lookup
     std::vector<uint8_t> row_kept;       // [rows_cap] the pending window's rows its sessions kept (0 until they settle)
@@ -104,9 +111,11 @@ struct TierExperts::Impl {
             if (e) cudaEventDestroy(e);
         if (seq) cudaFree(seq);
         if (d_tab) cudaFree(d_tab);
+        if (d_tally) cudaFree(d_tally);
+        if (tally_stream) cudaStreamDestroy(tally_stream);
         if (log_done) cudaEventDestroy(log_done);
         if (d_log) cudaFree(d_log);
-        for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) h_tab, (void*) h_log})
+        for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) h_tab, (void*) h_log, (void*) h_tally})
             if (p) cudaFreeHost(p);
         if (acts) platform::free_aligned(acts);
     }
@@ -438,8 +447,10 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.pairs = rows_cap * g.n_used;
     p.learn_layers = g.n_moe;
     int dev = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess)
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+        p.device = dev;
         (void) cudaDeviceGetAttribute(&p.sm_count, cudaDevAttrMultiProcessorCount, dev);
+    }
     p.quant.assign((size_t) rows_cap, 0);
     p.row_kept.assign((size_t) rows_cap, 0);
     p.before.assign((size_t) p.pairs, 0);
@@ -470,7 +481,9 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         cudaHostAlloc((void**) &p.ids_m, (size_t) p.pairs * sizeof(int32_t), mapped) != cudaSuccess ||
         cudaHostGetDevicePointer((void**) &p.ids_dev, p.ids_m, 0) != cudaSuccess || !(p.out_m = rows) ||
         cudaHostGetDevicePointer((void**) &p.out_dev, p.out_m, 0) != cudaSuccess ||
-        cudaMalloc(&p.seq, sizeof(uint32_t)) != cudaSuccess || cudaMemset(p.seq, 0, sizeof(uint32_t)) != cudaSuccess) {
+        cudaMalloc(&p.seq, sizeof(uint32_t)) != cudaSuccess || cudaMemset(p.seq, 0, sizeof(uint32_t)) != cudaSuccess ||
+        (p.tally_n() > 0 && (cudaMalloc(&p.d_tally, p.tally_n() * sizeof(uint32_t)) != cudaSuccess ||
+                             cudaMemset(p.d_tally, 0, p.tally_n() * sizeof(uint32_t)) != cudaSuccess))) {
         cudaGetLastError();
         err = "mistral5: cannot set up the experts' tables and hand-off";
         return nullptr;
@@ -479,7 +492,6 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     // Keep peer refills, file-backed refills and doorbell order unchanged, with a release at every layer so
     // disk-backed reads start immediately after layer 0 and overlap all but the final layer (with visit_reads, so each
     // layer's RAM places are the lookups' as soon as its visit is over).
-    p.learn_layers = g.n_moe;
     p.layers_per_event = tier.peers().empty() && !tier.reads_open() ? 4 : 1;
     p.done_ev.assign((size_t) ((p.learn_layers + p.layers_per_event - 1) / p.layers_per_event), nullptr);
     for (cudaEvent_t& e : p.done_ev)
@@ -548,6 +560,35 @@ bool TierExperts::draft_ram_step0() const {
     return p.mtp_on_card * 4 < p.n_expert * 3;
 }
 const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
+
+uint32_t* TierExperts::tally(int l) const {
+    const Impl& p = *impl_;
+    return (!p.off && l >= 0 && l < p.learn_layers && p.d_tally) ? p.d_tally + (size_t) l * p.n_expert : nullptr;
+}
+
+void TierExperts::add_tally_delta(std::vector<uint32_t>& lookups) {
+    Impl& p = *impl_;
+    const size_t n = p.tally_n();
+    if (!p.d_tally || n == 0) return;
+    std::lock_guard<std::mutex> lk(p.tally_mu);
+    const core::OnDevice on(p.device);
+    if (!p.tally_stream && cudaStreamCreateWithFlags(&p.tally_stream, cudaStreamNonBlocking) != cudaSuccess) {
+        (void) cudaGetLastError();
+        p.tally_stream = nullptr;
+        return;
+    }
+    if (!p.h_tally && cudaMallocHost((void**) &p.h_tally, n * sizeof(uint32_t)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        p.h_tally = nullptr;
+        return;
+    }
+    if (cudaMemcpyAsync(p.h_tally, p.d_tally, n * sizeof(uint32_t), cudaMemcpyDeviceToHost, p.tally_stream) != cudaSuccess ||
+        cudaStreamSynchronize(p.tally_stream) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    accumulate_tally_delta(p.tally_prev, p.h_tally, n, lookups);
+}
 
 int32_t* TierExperts::choices(int l, int rows) const {
     // Keep the drafter beyond the entire verification log, regardless of the preceding window's width.

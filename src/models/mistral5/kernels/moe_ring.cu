@@ -53,7 +53,8 @@ __device__ __forceinline__ void quantize_latent(const float* lat, Q81* q8, int i
 // Block 0 forms the stable on-card expert plan (9-bit ballot radix count); other blocks quantize latent rows to q8_1.
 __global__ void __launch_bounds__(64) plan_q8_kernel(const int32_t* ids, int pairs, const unsigned long long* tab,
                                                      const float* lat, Q81* q8, unsigned long long* ptr,
-                                                     int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok) {
+                                                     int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok,
+                                                     uint32_t* tally) {
     bk::pdl_launch_dependents();
     bk::pdl_wait();
     const int t = threadIdx.x;
@@ -105,6 +106,7 @@ __global__ void __launch_bounds__(64) plan_q8_kernel(const int32_t* ids, int pai
             const int group = __popc(lt0 & leaders[0]) + __popc(lt1 & leaders[1]);
             ptr[group] = blob;
             start[group] = first;
+            if (tally) atomicAdd(&tally[id], (uint32_t) (__popc(eq0 & active[0]) + __popc(eq1 & active[1])));
         }
         dst[first + rank] = t;
         tok[first + rank] = t / 10;
@@ -116,7 +118,7 @@ template <int W>
 __global__ void __launch_bounds__(32 * W) plan_q8_wide_kernel(const int32_t* ids, int pairs,
                                                               const unsigned long long* tab, const float* lat, Q81* q8,
                                                               unsigned long long* ptr, int32_t* start, int32_t* ng,
-                                                              int32_t* dst, int32_t* tok) {
+                                                              int32_t* dst, int32_t* tok, uint32_t* tally) {
     bk::pdl_launch_dependents();
     bk::pdl_wait();
     const int t = threadIdx.x;
@@ -140,7 +142,7 @@ __global__ void __launch_bounds__(32 * W) plan_q8_wide_kernel(const int32_t* ids
     if (!lane) active[warp] = live;
     __syncthreads();
     unsigned lt[W];
-    int first = 0, rank = 0;
+    int first = 0, rank = 0, hits = 0;
 #pragma unroll
     for (int w = 0; w < W; ++w) {
         unsigned smaller = 0, eq = active[w];
@@ -153,6 +155,7 @@ __global__ void __launch_bounds__(32 * W) plan_q8_wide_kernel(const int32_t* ids
         }
         lt[w] = smaller;
         first += __popc(smaller);
+        hits += __popc(eq);
         const unsigned prior = w < warp ? ~0u : w == warp ? (1u << lane) - 1u : 0u;
         rank += __popc(eq & prior);
     }
@@ -176,6 +179,7 @@ __global__ void __launch_bounds__(32 * W) plan_q8_wide_kernel(const int32_t* ids
             for (int w = 0; w < W; ++w) group += __popc(lt[w] & leaders[w]);
             ptr[group] = blob;
             start[group] = first;
+            if (tally) atomicAdd(&tally[id], (uint32_t) hits);
         }
         dst[first + rank] = t;
         tok[first + rank] = t / 10;
@@ -275,13 +279,14 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
 }  // namespace
 
 void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, const float* lat, void* q8,
-                 unsigned long long* ptr, int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok, void* stream) {
+                 unsigned long long* ptr, int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok, void* stream,
+                 uint32_t* tally) {
     if (rows <= 0) return;
     if (rows > 32) basalt::throw_runtime("mistral5 moe_plan_q8: rows > 32");
     const auto launch = [&](auto kernel, int warps) {
         const int blocks = 1 + (rows * 24 + warps - 1) / warps;
         bk::launch_pdl(kernel, dim3(blocks), dim3(32 * warps), 0, (cudaStream_t) stream, ids, rows * 10, tab, lat,
-                       static_cast<Q81*>(q8), ptr, start, ng, dst, tok);
+                       static_cast<Q81*>(q8), ptr, start, ng, dst, tok, tally);
     };
     if (rows <= 6) launch(plan_q8_kernel, 2);
     else if (rows <= 9) launch(plan_q8_wide_kernel<3>, 3);

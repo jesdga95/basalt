@@ -9,6 +9,7 @@
 namespace {
 using basalt::models::mistral5::DecodePlan;
 using basalt::models::mistral5::ResidencyState;
+using basalt::models::mistral5::accumulate_tally_delta;
 using basalt::models::mistral5::append_batch_graph_key;
 using basalt::models::mistral5::automatic_vram_placement;
 using basalt::models::mistral5::single_window_graph_key;
@@ -294,6 +295,24 @@ int main() {
     check(!automatic_vram_placement(0, true, -1, -1), "--diag-tier-frozen disables automatic VRAM placement");
     check(!automatic_vram_placement(0, false, 0, -1), "--diag-tier-vram disables automatic VRAM placement");
     check(!automatic_vram_placement(0, false, -1, 0), "--diag-tier-ram disables automatic VRAM placement");
+
+    // Resident route-tally delta accumulation (#5302): first snapshot arms baseline, later polls add wrap-safe deltas.
+    {
+        std::vector<uint32_t> prev;
+        const uint32_t snap1[4] = {10u, 0u, 0xFFFFFFFEu, 5u};
+        const uint32_t snap2[4] = {13u, 4u, 2u, 5u};
+        std::vector<uint32_t> look = {1u, 2u, 3u, 4u};
+        accumulate_tally_delta(prev, snap1, 4, look);
+        check(prev.size() == 4 && look[0] == 1u && look[1] == 2u && look[2] == 3u && look[3] == 4u,
+              "tally first poll establishes baseline without spiking lookups");
+        accumulate_tally_delta(prev, snap2, 4, look);
+        check(look[0] == 4u && look[1] == 6u && look[2] == 7u && look[3] == 4u,
+              "tally subsequent poll adds exact wrap-safe per-expert deltas");
+        std::vector<uint32_t> short_look = {0u, 0u};
+        const uint32_t snap3[4] = {15u, 5u, 9u, 8u};
+        accumulate_tally_delta(prev, snap3, 4, short_look);
+        check(short_look[0] == 2u && short_look[1] == 1u, "tally clamps cleanly to lookups.size()");
+    }
 
     std::printf(g_fail ? "FAIL (%d)\n" : "PASS\n", g_fail);
     return g_fail ? 1 : 0;
