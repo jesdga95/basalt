@@ -58,7 +58,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     using namespace basalt::kernels;
     const int n = T;
     stamp(l, 0);
-    if (l == 0 && v_.fork_offsets(n)) v_.fork_ready_[n] = true;
+    if (l == 0 && !v_.q8_on_ && v_.fork_offsets(n)) v_.fork_ready_[n] = true;
     const LayerView v(wt, l);
     const char* pfx[2] = {"hc_attn_", "hc_ffn_"};
     const WeightRef *wn[2], *wd[2], *wu[2], *wi[2];
@@ -206,7 +206,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             mid_ok = mid_chain_supported(ma);
         }
     }
-    if (v_.fork_offsets(n) && !is_qsa_layer(g, l) && (!mid_ok || ma.type_q != kNativeI8Row))
+    if (!v_.q8_on_ && v_.fork_offsets(n) && !is_qsa_layer(g, l) && (!mid_ok || ma.type_q != kNativeI8Row))
         v_.fork_ready_[n] = false;
     if (!v_.batch_rec_ && n == 1 && !is_qsa_layer(g, l)) {   // the commit passes the layers the window wrote in place
         std::vector<uint8_t>& ip = v_.in_place_[v_.ar_off_ ? 1 : 0];

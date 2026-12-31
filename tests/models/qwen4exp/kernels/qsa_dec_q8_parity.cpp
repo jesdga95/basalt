@@ -325,8 +325,9 @@ void run_bench(cudaStream_t st, std::mt19937& rng, int iters) {
             int32_t m[16] = {};
             ck(cudaMemcpy(m, d_scratch, sizeof m, cudaMemcpyDeviceToHost), "meta");
             std::printf("ctx=%6lld nq=%d | base=%7.1f us | q8=%7.1f us | speedup=%5.2fx (save %+6.1f us/lay) "
-                        "[mode=%d cand=%d unc=%d fb=%d]\n",
-                        (long long) ctx, nq, base_us, q8_us, base_us / q8_us, base_us - q8_us, m[6], m[8], m[10], m[11]);
+                        "[minb=%lld mode=%d cand=%d unc=%d fb=%d]\n",
+                        (long long) ctx, nq, base_us, q8_us, base_us / q8_us, base_us - q8_us,
+                        (long long) k::qsa_dec_q8_min_active_blocks(-1, nq), m[6], m[8], m[10], m[11]);
         }
     }
 }

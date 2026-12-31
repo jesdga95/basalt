@@ -755,7 +755,10 @@ bool qsa_state_idx_q8_needs_sync(const QsaState& st, const ModelGeometry& g, int
     if (target < st.idx_q8_synced_h || st.idx_q8_dev_dirty) return true;
     if (target == st.idx_q8_synced_h) return false;
     if (st.idx_q8_arena != nullptr && st.idx_q8_arena->needs_privatize(st.idx_q8_synced_h * s.idx_block)) return false;
-    return force || (target >= basalt::kernels::kQsaDecQ8MinActiveBlocks &&
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); dev = 0; }
+    const int64_t min_sync = basalt::kernels::qsa_dec_q8_min_active_blocks(dev, 1);
+    return force || (target >= min_sync &&
                      (st.idx_q8_synced_h == 0 || target - st.idx_q8_synced_h >= basalt::kernels::kQsaDecQ8SyncStride));
 }
 
@@ -768,8 +771,11 @@ void qsa_state_idx_q8_sync(const QsaState& st, const ModelGeometry& g, int64_t c
     const bool clamped = target < st.idx_q8_synced_h;
     if (clamped) st.idx_q8_synced_h = target;
     const bool writable = st.idx_q8_arena == nullptr || !st.idx_q8_arena->needs_privatize(st.idx_q8_synced_h * s.idx_block);
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); dev = 0; }
+    const int64_t min_sync = basalt::kernels::qsa_dec_q8_min_active_blocks(dev, 1);
     const bool quant = writable && target > st.idx_q8_synced_h &&
-                       (force || (target >= basalt::kernels::kQsaDecQ8MinActiveBlocks &&
+                       (force || (target >= min_sync &&
                                   (st.idx_q8_synced_h == 0 ||
                                    target - st.idx_q8_synced_h >= basalt::kernels::kQsaDecQ8SyncStride)));
     if (quant) {

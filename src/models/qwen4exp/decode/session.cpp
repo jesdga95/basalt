@@ -551,6 +551,21 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     s.ple_token = -1;
 }
 
+bool session_idx_q8_active(const SessionState& s, const ModelGeometry& g, int64_t pos0, int64_t min_active_blocks) {
+    if (s.qsa_states == nullptr || pos0 < 0 || min_active_blocks <= 0) return false;
+    const int64_t blk = pos0 / std::max<int64_t>(g.idx_block, 1);
+    if (blk < min_active_blocks) return false;
+    bool any = false;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
+        if (st.idx_q8 == nullptr || st.idx_q8_synced == nullptr || st.idx_q8_synced_h < min_active_blocks ||
+            st.idx_q8_dev_dirty)
+            return false;
+        any = true;
+    }
+    return any;
+}
+
 bool session_idx_q8_needs_sync(const SessionState& s, const ModelGeometry& g, int64_t pos0) {
     if (s.qsa_states == nullptr || pos0 < 0) return false;
     const int64_t blk = pos0 / std::max<int64_t>(g.idx_block, 1);

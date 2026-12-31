@@ -113,7 +113,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // attention chunks (never with Q in dense STQ-Trellis form: the two halves would run on two streams at once)
     const bool qhalf = qsaf_wide && !v_.batch_rec_ && !touched(l, Proj::Q) && !stq_q && (N == 2560 || N == 2048) &&
                        qsa_qproj_half_supported(wq->native_type, wq->native_data, (int) N, (int) (NH * 2 * HD), n);
-    const bool use_q8 = v_.q8_scratch_ != nullptr && s.idx_dim == 128 && (v_.batch_rec_ || st.idx_q8 != nullptr);
+    const bool q8_sel = v_.batch_rec_ ? v_.q8_batch_on_ : v_.q8_on_;
+    const bool use_q8 = q8_sel && v_.q8_scratch_ != nullptr && s.idx_dim == 128 && (v_.batch_rec_ || st.idx_q8 != nullptr);
     auto select_blocks = [&](cudaStream_t sel_s) {
         if (v_.batch_rec_) {
             if (use_q8) {
@@ -398,7 +399,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // staged chunks and the gate in the merge, the same bits. An NVFP4 cache has rotated keys: the
     // merge turns each head's output back by the same Hadamard before gating, so it takes these pools too.
     gated_merge = !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
-    if (v_.fork_offsets(n) && !(gated_merge && st.kv_int8)) v_.fork_ready_[n] = false;
+    if (!v_.q8_on_ && v_.fork_offsets(n) && !(gated_merge && st.kv_int8)) v_.fork_ready_[n] = false;
     chunk_attn = gated_merge || (fused_q4 && qsa_dec_attn_supported(pools, s));
     attn_q8 = gated_merge;
     PdlScope pa(pdl);   // the chunks after the top-k, the merge after them

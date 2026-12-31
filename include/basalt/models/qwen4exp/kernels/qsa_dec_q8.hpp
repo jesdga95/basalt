@@ -18,7 +18,7 @@ namespace basalt::kernels {
 constexpr int64_t kQsaDecQ8RowBytes = 160;            ///< 128 B INT8-g16 + 16 B 8x fp16 scales + 4 B rn_eff + 12 B pad
 constexpr int64_t kQsaDecQ8ChunkBlocks = 64;          ///< blocks per contiguous per-layer chunk when interleaved (10 KiB)
 constexpr int64_t kQsaDecQ8MinPages = 16384;          ///< allocate idx_q8 when max context >= 65,536 cells
-constexpr int64_t kQsaDecQ8MinActiveBlocks = 8192;    ///< floor activation & sync threshold (>= 32,768 committed cells)
+constexpr int64_t kQsaDecQ8MinActiveBlocks = 8192;    ///< floor activation & sync threshold (>= 32,768 committed cells; raised by Roofline)
 constexpr int kQsaDecQ8SampleM = 2048;                ///< strided blocks sampled per query to choose floor F
 constexpr int kQsaDecQ8CandCap = 16384;               ///< per-query candidate list capacity (fallback on overflow)
 constexpr int64_t kQsaDecQ8SyncStride = 64;           ///< batch incremental decode sync every 64 committed blocks
@@ -34,6 +34,9 @@ constexpr bool qsa_dec_q8_supported(const QsaShapes& s, int64_t pages) {
 constexpr uint64_t qsa_dec_q8_scratch_bytes(int64_t nq, int64_t max_blocks, const QsaShapes& s) {
     return (nq > 0 && qsa_dec_q8_supported(s, max_blocks)) ? (uint64_t) nq * qsa_dec_q8_query_bytes() : 0;
 }
+
+/// Driver-derived Roofline minimum committed blocks before the two-pass INT8-g16 path beats FP32 on `dev` for `nq`.
+int64_t qsa_dec_q8_min_active_blocks(int dev, int nq);
 
 /// Quantize FP32 pooled blocks [b0, b1) into 160 B INT8-g16 rows and publish `new_synced` to `*synced_dev`.
 void qsa_idx_q8_quantize_range(const float* pooled, int64_t pooled_stride, uint8_t* q8, int64_t q8_stride,

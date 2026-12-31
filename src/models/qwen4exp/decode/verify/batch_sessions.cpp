@@ -191,20 +191,25 @@ bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
     if (s == ss_) return true;
     if (!wait_commit(err)) return false;   // the last commit still works on the old session's state
     SoloGraphs cur;
-    std::copy(std::begin(exec_), std::end(exec_), std::begin(cur.exec));
-    std::copy(std::begin(exec_nr_), std::end(exec_nr_), std::begin(cur.exec_nr));
+    for (int q = 0; q < 2; ++q) {
+        std::copy(std::begin(exec_[q]), std::end(exec_[q]), std::begin(cur.exec[q]));
+        std::copy(std::begin(exec_nr_[q]), std::end(exec_nr_[q]), std::begin(cur.exec_nr[q]));
+        std::copy(std::begin(stale_[q]), std::end(stale_[q]), std::begin(cur.stale[q]));
+        std::copy(std::begin(stale_nr_[q]), std::end(stale_nr_[q]), std::begin(cur.stale_nr[q]));
+    }
     for (int f = 0; f < 2; ++f)
         for (int k = 0; k < kCommitBuckets; ++k) cur.commit[f][k] = commit_exec_[f][k];
     std::copy(std::begin(fork_ready_), std::end(fork_ready_), std::begin(cur.fork_ready));
-    std::copy(std::begin(stale_), std::end(stale_), std::begin(cur.stale));
-    std::copy(std::begin(stale_nr_), std::end(stale_nr_), std::begin(cur.stale_nr));
     for (int f = 0; f < 2; ++f)
         for (int k = 0; k < kCommitBuckets; ++k) cur.stale_commit[f][k] = stale_commit_[f][k];
     for (int f = 0; f < 2; ++f) cur.in_place[f] = std::move(in_place_[f]);
     cur.bound = ++bind_tick_;
-    if (std::any_of(std::begin(cur.commit), std::end(cur.commit), [](const auto& row) { return std::any_of(std::begin(row), std::end(row), [](cudaGraphExec_t e) { return e != nullptr; }); }) ||
-        std::any_of(std::begin(cur.exec), std::end(cur.exec), [](cudaGraphExec_t e) { return e != nullptr; }) ||
-        std::any_of(std::begin(cur.exec_nr), std::end(cur.exec_nr), [](cudaGraphExec_t e) { return e != nullptr; }))
+    const auto any_exec = [](const auto& arr) {
+        for (const auto& row : arr)
+            if (std::any_of(std::begin(row), std::end(row), [](cudaGraphExec_t e) { return e != nullptr; })) return true;
+        return false;
+    };
+    if (any_exec(cur.commit) || any_exec(cur.exec) || any_exec(cur.exec_nr))
         solo_sets_[ss_] = cur;   // (a session that captured nothing keeps no set)
     SoloGraphs nx;
     bool other = false;   // the set is another session's: each graph is pointed at `s` before it runs
@@ -218,14 +223,18 @@ bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
         solo_sets_.erase(it);
     }
     for (int f = 0; f < 2; ++f) in_place_[f] = std::move(nx.in_place[f]);
-    std::copy(std::begin(nx.exec), std::end(nx.exec), std::begin(exec_));
-    std::copy(std::begin(nx.exec_nr), std::end(nx.exec_nr), std::begin(exec_nr_));
+    for (int q = 0; q < 2; ++q) {
+        std::copy(std::begin(nx.exec[q]), std::end(nx.exec[q]), std::begin(exec_[q]));
+        std::copy(std::begin(nx.exec_nr[q]), std::end(nx.exec_nr[q]), std::begin(exec_nr_[q]));
+    }
     for (int f = 0; f < 2; ++f)
         for (int k = 0; k < kCommitBuckets; ++k) commit_exec_[f][k] = nx.commit[f][k];
     for (int t = 0; t < basalt::kernels::kVerifySegMaxT + 1; ++t) {
-        stale_[t] = (other || nx.stale[t]) && exec_[t] != nullptr;
-        stale_nr_[t] = (other || nx.stale_nr[t]) && exec_nr_[t] != nullptr;
-        if (t <= kForkMaxT) fork_ready_[t] = exec_[t] && !stale_[t] && nx.fork_ready[t];
+        for (int q = 0; q < 2; ++q) {
+            stale_[q][t] = (other || nx.stale[q][t]) && exec_[q][t] != nullptr;
+            stale_nr_[q][t] = (other || nx.stale_nr[q][t]) && exec_nr_[q][t] != nullptr;
+        }
+        if (t <= kForkMaxT) fork_ready_[t] = exec_[0][t] && !stale_[0][t] && nx.fork_ready[t];
     }
     for (int f = 0; f < 2; ++f)
         for (int k = 0; k < kCommitBuckets; ++k)

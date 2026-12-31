@@ -18,6 +18,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace basalt::kernels {
 namespace {
@@ -574,28 +575,66 @@ __global__ void __launch_bounds__(4 * 32, 2) q8_scan_seg_kernel(QsaSegTable tab,
 
 // ============================= Per-Device SM & L2 Cache Caps =============================
 
-struct DevCaps { int sms, min_active_blocks; };
+struct DevCaps { int sms, l2; double b_eff; };
 
-DevCaps q8_dev_caps() {
-    static std::atomic<int> sms_of[64], minb_of[64];
+int q8_cur_dev() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); dev = 0; }
+    return dev;
+}
+
+DevCaps q8_dev_caps(int dev) {
+    static std::atomic<int> sms_of[64], l2_of[64];
+    static std::atomic<uint64_t> beff_of[64];
+    if (dev < 0 || dev >= 64) dev = 0;
     int sms = sms_of[dev].load(std::memory_order_acquire);
-    int minb = minb_of[dev].load(std::memory_order_acquire);
     if (sms == 0) {
         if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) {
             cudaGetLastError(); sms = 48;
         }
-        int l2 = 0;
+        int l2 = 0, khz = 0, bits = 0, integ = 0;
         if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess || l2 <= 0) {
             cudaGetLastError(); l2 = 0;
         }
-        const int l2_blocks = l2 / 3072;
-        minb = l2_blocks > (int) kQsaDecQ8MinActiveBlocks ? l2_blocks : (int) kQsaDecQ8MinActiveBlocks;
-        minb_of[dev].store(minb, std::memory_order_release);
+        if (cudaDeviceGetAttribute(&khz, cudaDevAttrMemoryClockRate, dev) != cudaSuccess) {
+            cudaGetLastError(); khz = 0;
+        }
+        if (cudaDeviceGetAttribute(&bits, cudaDevAttrGlobalMemoryBusWidth, dev) != cudaSuccess) {
+            cudaGetLastError(); bits = 0;
+        }
+        if (cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev) != cudaSuccess) {
+            cudaGetLastError(); integ = 0;
+        }
+        // Match core::device_mem_bytes(); on integrated LPDDR5X GPUs, cudaDevAttrMemoryClockRate reports the
+        // effective MT/s transfer rate rather than half-clock, so 2*clk*bus/8 is 2x peak bandwidth.
+        double b_peak = (khz > 0 && bits > 0) ? (2.0 * (double) khz * 1e3 * (double) bits / 8.0) : 0.0;
+        if (integ != 0 && b_peak > 0.0) b_peak *= 0.5;
+        const double b_eff = b_peak > 0.0 ? (0.75 * b_peak) : 0.0;
+        uint64_t beff_bits = 0;
+        std::memcpy(&beff_bits, &b_eff, sizeof(beff_bits));
+        l2_of[dev].store(l2, std::memory_order_relaxed);
+        beff_of[dev].store(beff_bits, std::memory_order_relaxed);
         sms_of[dev].store(sms, std::memory_order_release);
+        return DevCaps{sms, l2, b_eff};
     }
-    return DevCaps{sms, minb};
+    const int l2 = l2_of[dev].load(std::memory_order_relaxed);
+    const uint64_t beff_bits = beff_of[dev].load(std::memory_order_relaxed);
+    double b_eff = 0.0;
+    std::memcpy(&b_eff, &beff_bits, sizeof(b_eff));
+    return DevCaps{sms, l2, b_eff};
+}
+
+int64_t q8_min_blocks_for(const DevCaps& dc, int nq) {
+    const int64_t l2_blocks = dc.l2 / 3072;
+    int64_t minb = l2_blocks > kQsaDecQ8MinActiveBlocks ? l2_blocks : kQsaDecQ8MinActiveBlocks;
+    if (dc.b_eff > 0.0) {
+        const int q = nq < 1 ? 1 : (nq > 8 ? 8 : nq);
+        // Fixed 6-launch + per-query overhead vs 352 B/block compulsory DRAM saving (512 - 160 B).
+        const double t_ovh_s = (16.0 + 3.0 * (double) (q - 1)) * 1e-6;
+        const int64_t bw_blocks = (int64_t) std::ceil(t_ovh_s * dc.b_eff / (double) (512 - kQsaDecQ8RowBytes));
+        if (bw_blocks > minb) minb = bw_blocks;
+    }
+    return minb;
 }
 
 int clamp_ctas(int want, int lo, int hi) { return want < lo ? lo : (want > hi ? hi : want); }
@@ -609,6 +648,11 @@ void check_q8_launch(const char* what) {
 }
 
 }  // namespace
+
+int64_t qsa_dec_q8_min_active_blocks(int dev, int nq) {
+    if (dev < 0 || dev >= 64) dev = q8_cur_dev();
+    return q8_min_blocks_for(q8_dev_caps(dev), nq);
+}
 
 void qsa_idx_q8_quantize_range(const float* pooled, int64_t pooled_stride, uint8_t* q8, int64_t q8_stride,
                                int64_t b0, int64_t b1, int32_t* synced_dev, int32_t new_synced, void* stream) {
@@ -640,12 +684,13 @@ void qsa_select_dec_q8_solo(const float* pooled, int64_t pooled_stride, const ui
         core::end_engine(1);
     }
     cudaStream_t cs = (cudaStream_t) stream;
-    const DevCaps dc = q8_dev_caps();
+    const DevCaps dc = q8_dev_caps(q8_cur_dev());
+    const int min_active = (int) std::min<int64_t>(q8_min_blocks_for(dc, (int) nq), INT32_MAX);
     const int gx = 2 * dc.sms, s_ctas = clamp_ctas(gx, 1, kMaxSampleCtas), r_ctas = clamp_ctas(gx / (int) nq, 1, gx);
 
     auto go_samp = [&](auto kernel, dim3 grid, int warps) {
         launch_pdl(kernel, grid, dim3((unsigned) (warps * 32)), 0, cs,
-                   q8, q8_stride, synced_dev, q_idx, steps, (int) nq, max_blocks, dc.min_active_blocks, q8_scratch);
+                   q8, q8_stride, synced_dev, q_idx, steps, (int) nq, max_blocks, min_active, q8_scratch);
     };
     if (nq == 1) go_samp(q8_sample_eval_solo_kernel<1, 8>, dim3((unsigned) s_ctas, 1u), 8);
     else if (nq <= 2) go_samp(q8_sample_eval_solo_kernel<2, 8>, dim3((unsigned) s_ctas, 1u), 8);
@@ -694,13 +739,14 @@ void qsa_select_dec_q8_seg(const QsaSegTable& t, const float* q_idx, const int32
         core::end_engine(1);
     }
     cudaStream_t cs = (cudaStream_t) stream;
-    const DevCaps dc = q8_dev_caps();
+    const DevCaps dc = q8_dev_caps(q8_cur_dev());
     const int gx = 2 * dc.sms, s_ctas = clamp_ctas(gx, 1, kMaxSampleCtas);
     for (int64_t off = 0; off < nq; off += kSegPlanMaxQ8) {
         QsaSegTable sub = t;
         sub.rows = t.rows + off;
         sub.n_rows = t.n_rows - (int) off;
         const int chunk = (int) std::min<int64_t>(nq - off, kSegPlanMaxQ8);
+        const int min_active = (int) std::min<int64_t>(q8_min_blocks_for(dc, chunk), INT32_MAX);
         const float* qi = q_idx + (size_t) off * IDX_HEADS * IDX_DIM;
         const int32_t* st = steps + (size_t) off * kStepCount;
         float* sc = scores + (size_t) off * max_blocks;
@@ -709,7 +755,7 @@ void qsa_select_dec_q8_seg(const QsaSegTable& t, const float* q_idx, const int32
         const int r_ctas = clamp_ctas(gx / chunk, 1, gx);
 
         launch_pdl(q8_sample_eval_seg_kernel, dim3((unsigned) s_ctas), dim3(4 * 32), 0, cs,
-                   sub, qi, st, chunk, max_blocks, dc.min_active_blocks, qs);
+                   sub, qi, st, chunk, max_blocks, min_active, qs);
         check_q8_launch("q8_sample_eval_seg");
 
         launch_pdl(q8_sample_select_kernel, dim3((unsigned) chunk), dim3(kPrepThreads), 0, cs, st, chunk, qs);

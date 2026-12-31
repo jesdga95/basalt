@@ -16,6 +16,7 @@
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/core/progress.hpp"
@@ -77,6 +78,11 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     adapted_ = adapter_of(slots[0]) >= 0;
     for (int s = 1; s < S; ++s)
         if ((adapter_of(slots[s]) >= 0) != adapted_) { err = "verify: a batch window of the base model's rows and an adapter's"; return false; }
+    // Match qsa_select_dec_q8_seg's chunk-based Roofline threshold so all-short batches stay on the 2-launch FP32 graph.
+    const int64_t q8_minb = basalt::kernels::qsa_dec_q8_min_active_blocks(device_, std::min(R, 8));
+    q8_batch_on_ = false;
+    for (int s = 0; s < S; ++s)
+        if (session_idx_q8_active(*slots_[(size_t) slots[s]], g, pos0[s], q8_minb)) { q8_batch_on_ = true; break; }
     // a row count's graphs are captured by its first window, with room made for them first (they are never warmed). The
     // room can send experts out of the cache, which turns the window from the zero-doorbell graph to the doorbell one: the
     // graph is chosen again after it, the doorbell graph's room made in turn, and the choice made last (#1566)

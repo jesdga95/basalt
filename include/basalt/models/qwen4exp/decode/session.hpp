@@ -163,6 +163,8 @@ uint64_t session_kv_reclaimable_bytes(const SessionState& s, int64_t cells);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);
+/// Returns true when every QSA layer's INT8-g16 companion is synced past `min_active_blocks` at `pos0`.
+bool session_idx_q8_active(const SessionState& s, const ModelGeometry& g, int64_t pos0, int64_t min_active_blocks);
 /// Returns true when syncing any QSA layer's INT8-g16 decode indexer companion at `pos0` needs a device launch.
 bool session_idx_q8_needs_sync(const SessionState& s, const ModelGeometry& g, int64_t pos0);
 /// Syncs every QSA layer's INT8-g16 decode indexer companion up to `pos0 / idx_block` on `stream`.
