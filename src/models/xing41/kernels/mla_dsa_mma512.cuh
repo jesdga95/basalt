@@ -121,7 +121,9 @@ __global__ void __launch_bounds__(256) dsa_mla_attention_preabsorbed_mma512_kern
     auto fetch = [&](int j0) {
 #pragma unroll
         for (int k = 0; k < kPer; ++k) {
-            const int i = tid + k * 256, c = i / (D / 8), ch = i - c * (D / 8);
+            // Give each warp homogeneous FP8 or RoPE loads across four rows.
+            const int c = w * 4 + (k < 8 ? k / 2 : lane / 8);
+            const int ch = k < 8 ? (k % 2) * 32 + lane : 64 + lane % 8;
             const int32_t cell = (j0 + c < sel_width) ? sel[j0 + c] : -1;
             pre[k] = cell >= 0 ? dsa_fetch_row8<FP8>(kv_cache, (size_t) cell, ch) : make_uint4(0, 0, 0, 0);
         }
@@ -135,7 +137,9 @@ __global__ void __launch_bounds__(256) dsa_mla_attention_preabsorbed_mma512_kern
         __syncthreads();
 #pragma unroll
         for (int k = 0; k < kPer; ++k) {
-            const int i = tid + k * 256, c = i / (D / 8), ch = i - c * (D / 8);
+            // Give each warp homogeneous FP8 or RoPE loads across four rows.
+            const int c = w * 4 + (k < 8 ? k / 2 : lane / 8);
+            const int ch = k < 8 ? (k % 2) * 32 + lane : 64 + lane % 8;
             *reinterpret_cast<uint4*>(ks + c * kDsaMmaLd + ch * 8) = pre[k];
         }
         __syncthreads();
