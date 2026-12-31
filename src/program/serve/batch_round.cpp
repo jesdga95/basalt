@@ -777,6 +777,8 @@ bool Runtime::batch_round() {
         const int n_next = std::max(1, n_act - round_fin);
         const int next_cap = packed && n_next == n_act ? spec_cap : first.round_rows(n_next);
         const int next_most = std::min(full_window_rows(next_cap, n_next), first.max_window()) - 1;
+        const bool check_copies = packed && n_next == n_act && next_most > 0 &&
+                                  next_most <= basalt::spec::DraftPolicy::kMaxT;
         for (const size_t i : group) {
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
@@ -788,6 +790,23 @@ bool Runtime::batch_round() {
             if (wins[i].want > 0 && full_windows && !dcost_on && next_most > 0) wins[i].want = next_most;
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];
+                // Decide from committed history before drawing neural drafts. A partial copy or
+                // a rejected grammar preview keeps the normal launch and verification path.
+                if (check_copies && sl.sfx && !sl.script_guard.on && sl.max_new - sl.produced > next_most &&
+                    slot_context(act[i]) - sl.p > next_most) {
+                    int32_t proposal[basalt::spec::DraftPolicy::kMaxT];
+                    const int k = sl.sfx->propose(next_most, proposal);
+                    const int match = sl.sfx->last_match();
+                    if (k == next_most && match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER &&
+                        (!sl.guard || !sl.guard->on() ||
+                         sl.guard->refine_drafts(proposal, k, k, false, false, false).kept == k)) {
+                        // Keep a zero ask in the batch: dropping the slot could send another
+                        // request down the solo tree path. All slots still commit kept rows.
+                        wins[i].want = 0;
+                        wins[i].sfx_skip = match;
+                        wins[i].sfx_skip_k = k;
+                    }
+                }
                 ds.push_back(&slot_session(act[i]));
                 anchors.push_back(sl.x);
                 dpos.push_back(sl.p);
