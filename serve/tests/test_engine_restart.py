@@ -166,6 +166,23 @@ class SharingTheGpu(unittest.TestCase):
         self.svc.RAM_RECLAIM_POLL_S = 0.05
         self.svc.RAM_RECLAIM_MAX_S = 2.0
 
+        class FakeVision:
+            running = False
+            restarts = 0
+
+            def alive(self):
+                return self.running
+
+            def restart(self):
+                self.restarts += 1
+                self.running = True
+
+            def unload(self):
+                self.running = False
+
+        vision = FakeVision()
+        self.svc.vision = vision
+
         def rising_ram():
             v = next(readings, 80000)
             if v == 62000:
@@ -177,6 +194,7 @@ class SharingTheGpu(unittest.TestCase):
         from serve.engine.errors import EngineDied
         with self.assertRaises(EngineDied):
             self.svc._ensure_loaded()
+        self.assertEqual(vision.restarts, 0)
         self.assertFalse(self.engine.alive())
 
     def test_before_load_runs_first(self):
