@@ -187,6 +187,7 @@ private:
     /// The next piece of the job at the head of the queue (the urgent one first); null when nothing may start.
     Job* pick(int out, bool& low, bool& patient) {
         std::lock_guard<std::mutex> g(mu_);
+        by_small_ = false;
         Job* const j = choose(out);
         if (j != nullptr) j->begun = true, low = j->low, patient = j->patient;
         return j;
@@ -212,9 +213,10 @@ private:
         }
         if (held_back) return nullptr;
         while (!low_.empty() && low_.front()->next >= low_.front()->bytes) low_.pop_front();
-        const bool held = low_out_ >= (low_most_ > 0 ? low_most_ : low_depth()) || needed().load(std::memory_order_relaxed) > 0 || quiet().load(std::memory_order_relaxed) > 0 ||
-                          platform::lab_small_reads().load(std::memory_order_relaxed) > 0;
-        return low_.empty() || held ? nullptr : low_.front();
+        const bool held = low_out_ >= (low_most_ > 0 ? low_most_ : low_depth()) || needed().load(std::memory_order_relaxed) > 0 || quiet().load(std::memory_order_relaxed) > 0;
+        if (low_.empty() || held) return nullptr;
+        by_small_ = platform::lab_small_reads().load(std::memory_order_relaxed) > 0;
+        return by_small_ ? nullptr : low_.front();
     }
     void run() {
         Piece at[kMost];
@@ -226,6 +228,7 @@ private:
                 if (at[b].j != nullptr) continue;
                 bool low = false, patient = false;
                 Job* j = pick(out, low, patient);
+                if (j == nullptr && by_small_ && platform::lab_small_reads_done()) j = pick(out, low, patient);
                 if (j == nullptr) break;
                 const uint64_t lo = j->off + j->next, from = lo / kAlign * kAlign, hi = std::min(from + kPiece, j->off + j->bytes);
                 const uint64_t len = (hi - from + kAlign - 1) / kAlign * kAlign;
@@ -267,6 +270,7 @@ private:
     std::deque<Job*> q_, low_;
     int low_out_ = 0, patient_out_ = 0;   // the reader's own: pieces of low and of patient jobs in flight
     int low_most_ = 0;
+    bool by_small_ = false;   // the reader's own: a low job would go out now but for the n-gram table's small reads
     Job* urgent_ = nullptr;
     bool quit_ = false;
 };

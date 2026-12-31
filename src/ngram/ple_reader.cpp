@@ -267,8 +267,7 @@ struct PleReader::Impl {
         cv_done.notify_all();
     }
     bool busy() const { return free_slots.size() < max_inflight || !delayed.empty(); }
-    // lab: nothing is out (under `mu`): the large reads nobody waits for may go on
-    void lab_idle() { if (!busy() && queue.empty()) platform::lab_small_reads().store(0, std::memory_order_relaxed); }
+#include "ple_small_reads_lab.inc"
 
     void cancel_queued() {
         for (const Job& job : queue) {
@@ -623,6 +622,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         g_diag_reader = this;
     }
     core::diag_reads_fn().store(&diag_open_reader);
+    platform::lab_take_small_reads().store(&Impl::lab_take, std::memory_order_release);
     return true;
 }
 

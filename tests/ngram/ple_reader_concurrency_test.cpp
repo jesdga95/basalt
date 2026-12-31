@@ -6,6 +6,7 @@
 
 #include "basalt/core/progress.hpp"
 #include "basalt/platform/clock.hpp"
+#include "basalt/platform/lab_small_reads.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -213,6 +214,14 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
             ids.clear();
             total += hammer(rd, rb, 3, 0.3, ids, "delay 4 ms");
             rd.set_injected_delay_us(0);
+            {   // lab: and with a thread beside them that takes in what has landed, as the large reads behind the decode do
+                std::atomic<bool> stop{false};
+                std::thread beside([&] { while (!stop.load()) (void) basalt::platform::lab_small_reads_done(); });
+                ids.clear();
+                total += hammer(rd, rb, 3, 0.3, ids, "taken in from beside");
+                stop.store(true);
+                beside.join();
+            }
             // the hammer's random rows need not repeat in a short run on a slow host: read one window twice
             if (cache > 0) {
                 std::vector<uint32_t> rows(kHeads);
@@ -270,6 +279,28 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
         CHECK(line_has(" 0 queued, 0 out (0 being submitted), " + std::to_string(reads) + " finished, the last "),
               "finished reads: %s", line.c_str());
         rows_match(rows, out.data(), rb, "held reads");
+    }
+
+    // lab: what the small reads hold back learns that they are done though nobody collects them, and not before.
+    {
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(path.string(), kHeader, kRows, 64, 0, err, rb), "open: %s", err.c_str());
+        rd.set_injected_delay_us(60e6);   // held until the delay is taken back below
+        const std::vector<uint32_t> rows = window_rows(rng, 1);
+        std::vector<uint8_t> out(rows.size() * rb);
+        const auto t = rd.issue(rows.data(), rows.size(), out.data());
+        for (int i = 0; i < 50; ++i) {
+            CHECK(!basalt::platform::lab_small_reads_done(), "reads in flight count as done");
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        rd.set_injected_delay_us(0);
+        bool done = false;
+        for (int i = 0; i < 5000 && !(done = basalt::platform::lab_small_reads_done()); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(done, "reads that have landed hold the large ones back until somebody collects them");
+        CHECK(rd.collect(t, err), "collect: %s", err.c_str());
+        rows_match(rows, out.data(), rb, "taken in from beside");
     }
 
     // Closing with tickets in flight (reads held back, nobody collecting) returns, and the reader opens again.
