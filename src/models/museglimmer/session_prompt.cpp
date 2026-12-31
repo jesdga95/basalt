@@ -111,6 +111,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             for (const PromptPath::PictureRows& p : pics) std::fill_n(hist_.end() - n + p.at, p.n, g_.image_token);
             head_rows_ = 0;     // no logits for these rows
+            batch_logits_ = nullptr;
         } else if (r.beside) {   // the side scratch, launched direct (a graph holds the scratch it was captured on)
             if (!sh_->side) return {model::Status::Error, "museglimmer: a chunk beside the windows of a start without them"};
             x_ = sh_->side.get();
@@ -523,6 +524,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         t0 += n;
     }
     head_rows_ = 0;   // no logits for these rows
+    batch_logits_ = nullptr;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the picture failed"};
     stale_ = false;
     return {};
