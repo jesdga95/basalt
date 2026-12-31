@@ -347,8 +347,8 @@ bool pin_reaches_cma(uint64_t bytes) {
     if (m.cma_unaccounted) {
         basalt::log::warn("basalt",
                           "RAM tier (%.2f GiB) approaches %.2f GiB of unaccounted MIGRATE_CMA (CmaTotal=0): "
-                          "disabling transparent huge pages for the pinned copy (boot with kho=off on Linux 6.19+ "
-                          "to reclaim KHO scratch CMA)",
+                          "disabling transparent huge pages for the pinned copy (if KHO scratch is enabled, "
+                          "check whether kho=off is appropriate for this host)",
                           gib, cma_gib);
     } else {
         basalt::log::info("basalt",

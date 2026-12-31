@@ -109,9 +109,9 @@ Finding check_kho_cma(unsigned long long cma_bytes, bool unaccounted) {
     char gib[32];
     std::snprintf(gib, sizeof gib, "%.1f GiB", (double) cma_bytes / (double) (1ull << 30));
     return {false,
-            std::string("Linux KHO CMA: ") + gib +
-                " of unaccounted MIGRATE_CMA pageblocks (CmaTotal=0) cannot be page-locked and may shrink pinnable "
-                "RAM or disable huge pages: boot with kho=off on the kernel command line to reclaim it",
+            std::string("unaccounted CMA: ") + gib +
+                " of MIGRATE_CMA pageblocks (CmaTotal=0) cannot be page-locked and may shrink pinnable "
+                "RAM or disable huge pages; if KHO scratch is enabled, check whether kho=off is appropriate for this host",
             true, "kho_cma"};
 }
 
