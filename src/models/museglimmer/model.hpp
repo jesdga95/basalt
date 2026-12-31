@@ -93,9 +93,10 @@ inline bool peer_heads_eligible(const Pack& pack, const CardCut& cut, int sessio
 
 // Only the main card projects the taps. The second card can hold the last tap in its activation buffer and
 // the others in its unused projection matrix, kCheckpointGrid rows of each (prompt_grid below). STQ and MXFP8 use the
-// second sum buffer for layer inputs.
+// second sum buffer for layer inputs, so only their plain reads overlap.
 inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
-    if (pack.stq_trunk() || pack.mx8 || cut.cards() != 2 || cut.device_of(0) == cut.device_of(1)) return false;
+    if (pack.mx8 || cut.cards() != 2 || cut.device_of(0) == cut.device_of(1)) return false;
+    if (pack.stq_trunk()) return !draft;
     if (!draft) return true;
     if (!pack.drafter_blas) return false;   // pure STQ drafter skips wb_
     int taps = 0;
@@ -230,6 +231,10 @@ inline constexpr uint64_t kAutoUncounted = 192ull << 20;
 /// What `auto` keeps free past device_kv_fits' sum when token_embd stays on the card: page rounding and an image encoder's
 /// modules past their estimate. Without it a start at the edge keeps the table and then cannot attach its KV.
 inline constexpr uint64_t kAutoTableSlack = 80ull << 20;
+/// Estimated single-card cost before the load measures free VRAM again after placing weights.
+inline constexpr uint64_t kRuntimeBytes = 128ull << 20;
+/// Explicit host KV uses a larger allowance. The load still checks the actual remaining memory.
+inline constexpr uint64_t kRuntimeKvHostBytes = 384ull << 20;
 
 /// Whether `--kv-resident auto` keeps every global layer in VRAM on one card: what `--kv-resident 0` starts with fits
 /// `free_b`, the card's free bytes beside its weights (no CUDA calls; CPU-testable). As there, several slots share the

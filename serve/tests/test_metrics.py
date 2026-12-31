@@ -493,6 +493,76 @@ class PerGpu(unittest.TestCase):
         factories = factories or {}
         return self.sampler(gpu_indices=indices, gpu_factory=lambda i: factories.get(i) or FakeGpu(i))
 
+    def test_resident_cards(self):
+        from types import SimpleNamespace
+        from serve.router import Router
+
+        def service(index):
+            return SimpleNamespace(engine=SimpleNamespace(asleep=False, unloaded=True), loading=False,
+                                   loaded=lambda: True, gpu_indices=[index])
+
+        a, b, c = service(0), service(0), service(1)
+        router = SimpleNamespace(engines=[a, b, c])
+        created = []
+
+        def factory(i):
+            created.append(i)
+            return FakeGpu(i)
+
+        tick = threading.Event()
+        tel = Telemetry(active_cards=lambda: Router.telemetry_cards(router), gpu_factory=factory, tick=tick.set)
+        self.addCleanup(tel.stop)
+
+        def check(indices):
+            tick.clear()
+            self.assertTrue(tick.wait(3))
+            snap = tel.snapshot()
+            for section in ("now", "history", "static"):
+                self.assertEqual([g["index"] for g in snap[section]["gpus"]], indices)
+            self.assertIsNotNone(snap["now"]["ram_total"])
+            self.assertIn("cpu", snap["now"])
+            self.assertIn("disk_read_mb", snap["now"])
+
+        check([])
+        self.assertEqual(created, [])
+        a.engine.unloaded = b.engine.unloaded = c.engine.unloaded = False
+        c.loading = True
+        check([0])
+        a.engine.asleep = True
+        c.loading = False
+        check([0, 1])
+        b.loaded = lambda: False
+        check([1])
+        c.engine.asleep = True
+        check([])
+        self.assertIsNone(tel.current()[1]["driver"])
+        a.engine.asleep = False
+        check([0])
+        self.assertEqual(created, [0, 1, 0])
+
+    def test_stop_during_read_releases_cards(self):
+        entered, release = threading.Event(), threading.Event()
+        threads = []
+
+        class BlockingGpu(FakeGpu):
+            def read(self):
+                threads.append(threading.current_thread())
+                entered.set()
+                release.wait(5)
+                return super().read()
+
+        tel = Telemetry(active_cards=lambda: [0], gpu_factory=BlockingGpu)
+        try:
+            self.assertTrue(entered.wait(3))
+            self.assertEqual(tel.snapshot()["now"]["gpus"], [])
+        finally:
+            tel.stop()
+            release.set()
+        threads[0].join(3)
+        self.assertFalse(threads[0].is_alive())
+        self.assertEqual(tel.gpus, [])
+        self.assertEqual(tel.snapshot()["history"]["gpus"], [])
+
     def test_stop_ends_the_sampling_thread(self):
         before = set(threading.enumerate())
         tel = Telemetry(gpu_indices=[0], gpu_factory=FakeGpu)
@@ -576,13 +646,17 @@ class PerGpu(unittest.TestCase):
         self.assertIsNone(nv.cuda_version())
         self.assertIsNone(nv.driver_version())
 
-    def test_nvml_initializes_once_across_repeated_instantiations(self):
+    def test_nvml_shared_until_last_reader(self):
         from unittest import mock
         from serve.util import vram
 
         calls = {"init": 0, "handle": 0}
 
         class FakeLib:
+            def nvmlShutdown(self):
+                calls["shutdown"] = calls.get("shutdown", 0) + 1
+                return 0
+
             def nvmlInit_v2(self):
                 calls["init"] += 1
                 return 0
@@ -594,18 +668,22 @@ class PerGpu(unittest.TestCase):
                     return 0
                 return 6
 
-        saved = (telemetry._nvml_lib, telemetry._nvml_ready)
-        telemetry._nvml_lib, telemetry._nvml_ready = None, False
-        try:
-            with mock.patch.object(ctypes, "CDLL", return_value=FakeLib()) as cdll:
-                self.assertTrue(telemetry._Nvml(0).ok())
-                self.assertTrue(telemetry._Nvml(1).ok())
-                self.assertEqual(vram.gpu_count(), 2)
-                self.assertEqual(cdll.call_count, 1)
-                self.assertEqual(calls["init"], 1)
-                self.assertGreaterEqual(calls["handle"], 4)
-        finally:
-            telemetry._nvml_lib, telemetry._nvml_ready = saved
+        # Keep the fake NVML lifetime independent of other servers in this test process.
+        import runpy
+        reader_type = runpy.run_path(telemetry.__file__)["_Nvml"]
+        with mock.patch.object(vram, "_Nvml", reader_type), mock.patch.object(ctypes, "CDLL", return_value=FakeLib()) as cdll:
+            reader = reader_type(0)
+            self.assertTrue(reader.ok())
+            self.assertTrue(reader_type(1).ok())
+            self.assertEqual(vram.gpu_count(), 2)
+            self.assertEqual(cdll.call_count, 1)
+            self.assertEqual(calls["init"], 1)
+            self.assertGreaterEqual(calls["handle"], 4)
+            self.assertNotIn("shutdown", calls)
+            del reader
+            self.assertEqual(calls["shutdown"], 1)
+            self.assertTrue(reader_type(0).ok())
+            self.assertEqual((calls["init"], calls["shutdown"]), (2, 2))
 
     def test_nvml_prefers_memory_info_v2_and_falls_back_to_v1(self):
         expected_ver = ctypes.sizeof(telemetry._Nvml.MemV2) | (2 << 24)

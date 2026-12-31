@@ -45,6 +45,7 @@ struct StqPromptScratch {
     size_t mlp_pool_bytes = 0;     ///< contiguous bytes available at hi_in during MLP (gate+up+down) calls
     uint8_t* spare = nullptr;      ///< memory dead during single-matrix attention calls, for wider weight strips
     size_t spare_bytes = 0;
+    bool async_dequant = false;    ///< overlap weight-strip dequant with MXFP8 GEMM (two-card split prompt path)
 };
 
 /// Prompt precision mode for dense STQ-Trellis projections (decode T = 1..64 is always FP16).

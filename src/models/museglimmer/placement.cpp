@@ -134,6 +134,20 @@ std::vector<uint64_t> packed_layer_weight_bytes(const Pack& pack) {
     return per_layer;
 }
 
+uint64_t drafter_card_bytes(const Pack& pack) {
+    uint64_t n = 0;
+    DraftSlab slab;
+    const bool packed = make_draft_slab(pack, slab);
+    if (packed) n += core::cuda_malloc_bytes(slab.slab_bytes);
+    for (const auto& [name, t] : pack.tensors) {
+        if (!name.starts_with("dflash.")) continue;
+        int rate_n = 0;
+        if (packed && stq_pair_type(t.type, rate_n)) continue;
+        n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
+    }
+    return n;
+}
+
 uint64_t packed_card_weight_bytes(const Pack& pack, const model::LoadRequest& req, int64_t want) {
     const Geometry& g = pack.geo;
     uint64_t w = 0;

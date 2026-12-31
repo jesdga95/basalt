@@ -273,6 +273,57 @@ class MalformedInputValidation(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_non_finite_json_numbers_are_a_400(self):
+        # Raw bodies keep 1e400 / NaN as text: a decoder hook must refuse them before any request field sees them.
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=4096), tok, TEMPLATE)
+        httpd = serve(svc, port=0)
+        port = httpd.server_address[1]
+
+        def post(path, body: bytes):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                c.request("POST", path, body=body,
+                          headers={"Content-Type": "application/x-ndjson" if path.endswith("/stream")
+                                   else "application/json"})
+                r = c.getresponse()
+                return r.status, r.read().decode()
+            finally:
+                c.close()
+
+        try:
+            cases = [
+                ("/v1/responses", b'{"model":"basalt","input":"hi","metadata":{"x":1e400}}', "1e400"),
+                ("/v1/responses", b'{"model":"basalt","input":"hi","metadata":{"x":NaN}}', "NaN"),
+                ("/v1/chat/completions",
+                 b'{"model":"basalt","messages":[{"role":"user","content":"hi"}],"temperature":1e400}', "1e400"),
+            ]
+            for path, body, named in cases:
+                with self.subTest(path=path, body=body):
+                    status, raw = post(path, body)
+                    self.assertEqual(status, 400, raw)
+                    error = json.loads(raw)["error"]
+                    self.assertEqual(error["type"], "invalid_request_error")
+                    self.assertIn(named, error["message"])
+
+            status, raw = post("/v1/responses", b'{"input":"hi","metadata":{"x":1e' + b'9' * 4096 + b'}}')
+            self.assertEqual(status, 400)
+            self.assertLess(len(json.loads(raw)["error"]["message"]), 128)
+
+            status, raw = post("/v1/responses", b'{"model":"basalt","input":"hi","metadata":{"x":1}}')
+            self.assertEqual(status, 200, raw)
+            self.assertEqual(json.loads(raw)["metadata"], {"x": 1})
+
+            # The streaming-input path decodes its first line before any field is read.
+            status, raw = post("/v1/completions/stream", b'{"max_tokens":1e400}\n')
+            self.assertEqual(status, 400, raw)
+            error = json.loads(raw)["error"]
+            self.assertEqual(error["type"], "invalid_request_error")
+            self.assertIn("not valid JSON", error["message"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
     def test_a_very_deep_grammar_schema_string_is_a_400(self):
         # a grammar_schema string the JSON decoder itself overflows on, and one that parses but nests past the
         # depth bound, are both a 400 rather than a dropped connection (--gbnf-grammar on)

@@ -146,6 +146,7 @@ struct BatchScratch {
     uint64_t stage_n = 0;
     std::vector<void*> bufs;
     model::BatchShared shared;
+    const Session* alone = nullptr;   // the slot whose round no other slot shares (Session::round_begin)
     ~BatchScratch();
 };
 /// The shared scratch, the batch window's of `rows` rows for `context` positions (rows 0: none).
@@ -210,7 +211,11 @@ public:
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
     int max_verify_window() const override { return w_.R; }
     int max_lookup_window() const override {
-        return m_.slots() == 1 && (m_.drafts() == kMaxDrafts || (m_.drafts() > 0 && !m_.tp2())) ? w_.R : max_window();
+        return m_.drafts() == kMaxDrafts || (m_.drafts() > 0 && !m_.tp2()) ? w_.R : max_window();
+    }
+    model::Result round_begin(int running) override {
+        m_.batch().alone = running == 1 ? this : nullptr;
+        return {};
     }
     int max_greedy_lookup_window() const override {
         // The verification work buffer already holds the wider window; only a greedy, unconstrained
@@ -218,6 +223,8 @@ public:
         return m_.tp2() && m_.slots() == 1 && m_.drafts() > 0 ? w_.R : max_lookup_window();
     }
     int window_limit(int64_t pos) const override {
+        // The rows past the drafter's window are a lone slot's: slots that share a round share its rows.
+        if (m_.slots() > 1 && m_.batch().alone != this) return max_window();
         // Use only already mapped KV pages for extra lookup rows, on either rank. Crossing a page
         // belongs to the normal reservation.
         const int ceiling = std::max(max_lookup_window(), max_greedy_lookup_window());
@@ -404,7 +411,7 @@ private:
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
                       const model::PrefillCallbacks& callbacks, int base,
                       const model::PrefillImageSpan* images = nullptr, int n_images = 0,
-                      const model::PrefillTextSpan* text = nullptr);
+                      const model::PrefillTextSpan* text = nullptr, int64_t kv_end = 0);
     bool prompt_end(std::string& err, bool defer_peer = false);
     bool can_resize() const;
     bool sync_experts(std::string& err);
