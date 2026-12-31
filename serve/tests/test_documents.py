@@ -637,6 +637,29 @@ class OfficeFiles(unittest.TestCase):
         self.assertEqual(self.read(XLSX, media, "q3.xlsx"), '<document name="q3.xlsx" sheets="1">\n[sheet Sales]\n'
                          'Region | Units\nSouth | 52 | TRUE | top\n</document>')
 
+    def test_excel_counts_the_workbook_once_against_both_limits(self):
+        with zipfile.ZipFile(io.BytesIO(XLSX)) as z:
+            parts = len(z.infolist())
+            size = sum(p.file_size for p in z.infolist())
+        for limit, total, reason in (("MAX_OFFICE_PARTS", parts, "more than"), ("MAX_OFFICE_BYTES", size, "larger than")):
+            with self.subTest(limit), mock.patch.object(documents, limit, total):
+                self.assertIn("[sheet Sales]\nRegion | Units\nSouth | 52 | TRUE | top\n", self.read(XLSX, name="q3.xlsx"))
+            with self.subTest(limit), mock.patch.object(documents, limit, total - 1):
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.read(XLSX, name="q3.xlsx")
+
+    def test_reading_a_sheet_twice_still_counts_twice(self):
+        data = office({"xl/workbook.xml": f'<workbook {S} {R}><sheets><sheet name="A" r:id="r1"/>'
+                       '<sheet name="B" r:id="r1"/></sheets></workbook>',
+                       "xl/_rels/workbook.xml.rels": f'<Relationships {PR}><Relationship Id="r1" '
+                       'Target="worksheets/sheet1.xml"/></Relationships>',
+                       "xl/worksheets/sheet1.xml": f"<worksheet {S}><sheetData><row><c><v>42</v></c></row></sheetData></worksheet>"})
+        with mock.patch.object(documents, "MAX_OFFICE_PARTS", 4):
+            self.assertIn("[sheet A]\n42\n\n[sheet B]\n42", self.read(data, name="both.xlsx"))
+        with mock.patch.object(documents, "MAX_OFFICE_PARTS", 3):
+            with self.assertRaisesRegex(ValueError, "more than 3 XML parts"):
+                self.read(data, name="both.xlsx")
+
     def test_excel_blank_cells_keep_their_columns(self):
         # As Excel writes a sheet: every cell names its place and a blank cell is not stored. Kim has no Feb, Lee only Mar.
         def sheet(rows: str) -> bytes:

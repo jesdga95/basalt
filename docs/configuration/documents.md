@@ -54,6 +54,9 @@ on a text document, more than 64 MiB, a media type
 other than PDF or text, text that is not UTF-8, a URL or path the image rules refuse. The server keeps no files: a `file_id` or a
 `file` source is refused with the field to send instead. Citations are not produced.
 
+For Office files the server reads up to 1,000 XML parts and 64 MiB of unpacked XML in all. An Excel workbook counts once
+for both the sheet list and the date system. Reading the same sheet or slide more than once counts each time.
+
 ## Example
 
 ```sh
