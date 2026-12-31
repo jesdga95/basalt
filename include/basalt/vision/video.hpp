@@ -77,7 +77,7 @@ struct Video {
     Size canvas;                       ///< every sampled frame's size after the resize
     int src_w = 0, src_h = 0;          ///< the decoded frames' size, upright
     int64_t total = 0;                 ///< the source's frame count
-    double fps = 0;                    ///< the source's frame rate; its time base's where `indices` are times of its pictures
+    double fps = 0;                    ///< the source's frame rate; where `indices` are its pictures' times, its clock's ticks a second
     std::vector<int64_t> indices;      ///< the samples: each the frame on screen at index / fps
     std::vector<uint8_t> frames;       ///< indices.size() frames of the canvas, RGB
     std::string decoder;               ///< "nvdec" or "cpu" (with why NVDEC did not, when it was asked)
