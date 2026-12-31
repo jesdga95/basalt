@@ -68,6 +68,10 @@ With four active slots, single-card Muse Glimmer with NVFP4 weights and KV and a
 rows per slot. With three active slots on the same start, each can use up to ten rows. This keeps both rounds within
 32 rows. A reading slot keeps the ordinary planner.
 
+In a packed round, a slot can skip its next neural draft if a matching suffix of at least 16 committed tokens
+supplies its entire share. A tool grammar must accept every proposed token in a preview that leaves the parse
+state unchanged. The target still verifies each proposed token. Other slots can draft in the same round.
+
 A short text part before a prompt's last token (`Request::kWindowReadMax`, a model with `prompt_fold_window` above 1) is
 read as decode windows of forced rows. A batch admission leaves it to its slot (`BSlot::pend`), so many prompts share
 one pass over the weights. A solo request reads the same windows itself (`read_windows`). When another slot is running
