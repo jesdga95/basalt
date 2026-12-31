@@ -778,6 +778,7 @@ private:
     int64_t plan_i32_ = 0;                                        // int32 words in the plan block
     GpuPlanSink sink_;
     int route_tail_skip_ = 0;
+    float route_file_frac_ = 0.0f;
     float route_prior_ = 0.0f;
     uint32_t cur_layer_ = 0;
     static void publish_plan(void* ctx);
