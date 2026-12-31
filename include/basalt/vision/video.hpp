@@ -60,13 +60,6 @@ std::vector<double> group_times(const std::vector<int64_t>& indices, double src_
 /// itself.
 void patchify_video(const std::vector<uint8_t>& frames, int n, Size canvas, const Geometry& g, std::vector<float>& out);
 
-/// How a stored frame is turned to be upright, to the nearest quarter turn, mirrored or not: its pixel at (x, y) upright is
-/// the stored one at (x, y), or at (y, x) with `transpose`, counted from the right edge with `flip_x` and from the bottom
-/// with `flip_y`.
-struct Turn {
-    bool transpose = false, flip_x = false, flip_y = false;
-};
-
 /// The turn a display matrix asks for: nine numbers that place the stored pixel (x, y) at (m[0] x + m[3] y, m[1] x + m[4] y).
 Turn turn_of(const int32_t m[9]);
 

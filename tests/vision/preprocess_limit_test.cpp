@@ -111,6 +111,29 @@ constexpr uint8_t kProgressiveJpeg[] = {
     0x08, 0x01, 0x01, 0x00, 0x01, 0x3f, 0x10, 0x3f, 0xff, 0xd9,
 };
 
+// A 24x16 grayscale JPEG of six squares: 0, 50, 100 and below them 150, 200, 250.
+constexpr uint8_t kSquares[] = {
+    0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x10, 0x00, 0x18,
+    0x01, 0x01, 0x11, 0x00, 0xff, 0xc4, 0x00, 0x15, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x0b, 0xff, 0xc4, 0x00, 0x14, 0x10,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x9f, 0xf9, 0x90, 0x32, 0x06,
+    0x40, 0xc8, 0x19, 0x07, 0xff, 0xd9,
+};
+
+/// kSquares as the server passes on a photo that is stored turned: with the EXIF Orientation as its first segment.
+std::vector<uint8_t> stored_turned(int orientation) {
+    const uint8_t tag[] = {0xff, 0xe1, 0, 34, 'E', 'x', 'i', 'f', 0, 0, 'M', 'M', 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12,
+                           0, 3, 0, 0, 0, 1, 0, (uint8_t) orientation, 0, 0, 0, 0, 0, 0};
+    std::vector<uint8_t> f(kSquares, kSquares + sizeof kSquares);
+    f.insert(f.begin() + 2, tag, tag + sizeof tag);
+    return f;
+}
+
 int failures = 0;
 
 void check(bool ok, const char* what) {
@@ -169,6 +192,21 @@ int main() {
     check(decode_image(kProgressiveJpeg, sizeof kProgressiveJpeg, img, err) &&
               img.w == 9 && img.h == 1 && img.rgb == expected,
           "a progressive JPEG keeps its last block after marker read-ahead");
+
+    // Orientation 0 to 9 of the six squares, row by row: 2 to 4 mirrored or upside down, 5 to 8 on their side.
+    const std::vector<int> upright[] = {{0, 50, 100, 150, 200, 250}, {0, 50, 100, 150, 200, 250}, {100, 50, 0, 250, 200, 150},
+                                        {250, 200, 150, 100, 50, 0}, {150, 200, 250, 0, 50, 100}, {0, 150, 50, 200, 100, 250},
+                                        {150, 0, 200, 50, 250, 100}, {250, 100, 200, 50, 150, 0}, {100, 250, 50, 200, 0, 150},
+                                        {0, 50, 100, 150, 200, 250}};
+    for (int o = 0; o < 10; ++o) {
+        const std::vector<uint8_t> file = stored_turned(o);
+        const Size want = o >= 5 && o <= 8 ? Size{16, 24} : Size{24, 16};
+        std::vector<int> squares;
+        const bool ok = image_dimensions(file.data(), file.size(), source_size, err) && decode_image(file.data(), file.size(), img, err);
+        for (int y = 4; ok && y < img.h; y += 8)
+            for (int x = 4; x < img.w; x += 8) squares.push_back(img.rgb[((size_t) y * img.w + x) * 3]);
+        check(ok && source_size == want && Size{img.w, img.h} == want && squares == upright[o], "a JPEG stored turned comes out upright");
+    }
 
     // A 4x1 RGBA PNG: clear black, opaque black, a half-clear colour and clear white. Over white the clear pixels are
     // white whatever colour the file stores in them, and the half-clear one is what Pillow's paste gives.

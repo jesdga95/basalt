@@ -30,6 +30,8 @@ VISION_READY_S = 300.0
 VISION_ENCODE_S = 300.0
 VISION_CACHE_BYTES = 1 << 30                    # room for about 64 images
 IMAGE_MAX_PIXELS = 64 << 20                     # matches the decoder's kMaxImagePixels
+EXIF_ORIENTATION = (b"\xff\xe1\0\x22Exif\0\0MM\0\x2a\0\0\0\x08"      # a JPEG segment: EXIF data with one tag
+                    b"\0\x01\x01\x12\0\x03\0\0\0\x01\0%c\0\0\0\0\0\0")
 IMAGE_REQUEST_BYTES = 1 << 30                   # one request's images, as the encoder will get them
 IMAGE_WAITING_BYTES = 2 << 30                   # all requests' read images waiting for their turn to encode
 VIDEO_REQUEST_BYTES = 1 << 30                   # one request's videos, as read
@@ -360,25 +362,28 @@ class Vision:
         return out
 
     @staticmethod
-    def _exif_rotated(data: bytes) -> bool:
-        """A JPEG whose EXIF Orientation says it is stored turned (phones do this for portrait photos): the decoder
-        ignores the tag. False without Pillow, or when the tag is missing, 1 or unreadable."""
+    def _orientation(data: bytes) -> int:
+        """How a JPEG is stored turned (phones do this for portrait photos): its EXIF Orientation, 2 to 8. 1 without
+        Pillow, or when the tag is missing or unreadable."""
         try:
             import io
             from PIL import Image
             with Image.open(io.BytesIO(data), formats=["JPEG"]) as im:
-                return im.getexif().get(0x0112, 1) not in (None, 0, 1)
+                turn = im.getexif().get(0x0112, 1)
+                return next((n for n in range(2, 9) if n == turn), 1)
         except Exception:  # noqa: BLE001 - any failure leaves the image as it was sent
-            return False
+            return 1
 
     @staticmethod
     def normalize(data: bytes) -> bytes:
-        """Formats the decoder reads pass through; others are converted to PNG. A JPEG with an EXIF Orientation
-        other than 1 is turned upright first (needs Pillow). An image past IMAGE_MAX_PIXELS is refused before its
-        pixels are loaded; the decoder enforces the same budget for the formats it reads itself."""
-        jpeg = data[:3] == b"\xff\xd8\xff"
-        if (jpeg and not Vision._exif_rotated(data)) or data[:8] == b"\x89PNG\r\n\x1a\n" or data[:2] == b"BM" or \
-                data[:6] in (b"GIF87a", b"GIF89a"):
+        """Formats the decoder reads pass through; others are converted to PNG. A JPEG stored turned gets its EXIF
+        Orientation as its first segment, where the decoder looks for it (needs Pillow). An image past IMAGE_MAX_PIXELS
+        is refused before its pixels are loaded; the decoder enforces the same budget for the formats it reads itself."""
+        if data[:3] == b"\xff\xd8\xff":
+            turn = Vision._orientation(data)
+            tag = EXIF_ORIENTATION % turn if turn != 1 else b""
+            return data if data.startswith(tag, 2) else data[:2] + tag + data[2:]
+        if data[:8] == b"\x89PNG\r\n\x1a\n" or data[:2] == b"BM" or data[:6] in (b"GIF87a", b"GIF89a"):
             return data
         with _decodes:
             return Vision._converted(data)
