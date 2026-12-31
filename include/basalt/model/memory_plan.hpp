@@ -116,6 +116,11 @@ struct HostMemory {
 /// `bytes` more of host RAM counted free on `ask`, capped at `total` physical RAM when non-zero (0: uncapped).
 void reclaim_host(MemoryAsk& ask, uint64_t bytes, uint64_t total = 0);
 
+/// Populates `ask.host_available`, `ask.host_pinnable`, and `ask.host_reclaimed` from a `HostMemory` snapshot with
+/// `bytes` reclaimed, capped at `total` physical RAM (when non-zero) and every active cgroup/ancestor limit so
+/// `memory.host.available`/`reclaimed` match the effective budget computed by `reclaim_host(HostMemory&, ...)`.
+void reclaim_host(MemoryAsk& ask, const platform::HostMemory& hm, uint64_t bytes, uint64_t total = 0);
+
 /// Applies `bytes` of reclaimed host RAM (--plan-reclaim-mib host:MIB) to a fresh HostMemory reading, capped at
 /// `total` physical RAM (when non-zero) and each active cgroup limit.
 void reclaim_host(platform::HostMemory& hm, uint64_t bytes, uint64_t total = 0);

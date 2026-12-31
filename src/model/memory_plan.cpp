@@ -43,6 +43,18 @@ void reclaim_host(MemoryAsk& ask, uint64_t bytes, uint64_t total) {
     }
 }
 
+void reclaim_host(MemoryAsk& ask, const platform::HostMemory& hm, uint64_t bytes, uint64_t total) {
+    platform::HostMemory probe = hm;
+    const uint64_t avail_before = probe.available;
+    reclaim_host(probe, bytes, total);
+    const uint64_t added = probe.available > avail_before ? probe.available - avail_before : 0;
+    platform::HostMemory applied = hm;
+    reclaim_host(applied, added, total);
+    ask.host_available = applied.available;
+    ask.host_pinnable = applied.pinnable;
+    ask.host_reclaimed += added;
+}
+
 void reclaim_host(platform::HostMemory& hm, uint64_t bytes, uint64_t total) {
     if (bytes == 0) return;
     if (hm.host_available > 0 || hm.host_pinnable > 0) {

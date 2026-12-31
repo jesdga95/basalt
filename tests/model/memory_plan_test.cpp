@@ -68,6 +68,7 @@ public:
         }
         p.host.experts = 64 - c.experts;
         p.host.expert_bytes = (uint64_t) p.host.experts * 32 * kMiB;
+        p.host.available = ask.host_available;
         p.cards.push_back(c);
     }
 };
@@ -866,6 +867,40 @@ int main() {
         reclaim_host(j, 24 * kGiB, 64 * kGiB);
         const std::string out = memory_json(planner, j);
         CHECK(has(out, "\"reclaimed\":" + std::to_string(24 * kGiB)));
+
+        // Cross-path consistency: crediting MemoryAsk from a HostMemory snapshot caps at the cgroup/ancestor
+        // ceiling and reports only the usable delta, matching a fresh HostMemory reading fed ask.host_reclaimed.
+        auto make_cg_hm = [&](uint64_t cg_limit) {
+            basalt::platform::HostMemory m;
+            m.host_available = 50 * kGiB;
+            m.host_pinnable = 46 * kGiB;   // 4 GiB CMA gap
+            m.cgroup_available = 10 * kGiB;
+            m.cgroup_limit = cg_limit;
+            m.ancestor_available = 40 * kGiB;
+            m.ancestor_limit = 48 * kGiB;
+            m.available = 10 * kGiB;
+            m.pinnable = 10 * kGiB;
+            return m;
+        };
+        struct Case { uint64_t cg_lim; uint64_t req; uint64_t want_avail; uint64_t want_rec; };
+        const Case cases[] = {
+            {32 * kGiB, 0,         10 * kGiB, 0},
+            {32 * kGiB, 22 * kGiB, 32 * kGiB, 22 * kGiB},
+            {32 * kGiB, 30 * kGiB, 32 * kGiB, 22 * kGiB},
+            {40 * kGiB, 30 * kGiB, 40 * kGiB, 30 * kGiB},
+        };
+        for (const Case& tc : cases) {
+            const basalt::platform::HostMemory init = make_cg_hm(tc.cg_lim);
+            MemoryAsk ma = ask("fp16", 8192);
+            reclaim_host(ma, init, tc.req, 64 * kGiB);
+            basalt::platform::HostMemory fresh = init;
+            reclaim_host(fresh, ma.host_reclaimed, 64 * kGiB);
+            CHECK(ma.host_available == tc.want_avail && ma.host_reclaimed == tc.want_rec);
+            CHECK(fresh.available == ma.host_available && ma.host_pinnable.has_value() && fresh.pinnable == *ma.host_pinnable);
+            const std::string json = memory_json(planner, ma);
+            CHECK(has(json, "\"available\":" + std::to_string(tc.want_avail)) &&
+                  has(json, "\"reclaimed\":" + std::to_string(tc.want_rec)));
+        }
     }
     if (g_fail == 0) std::printf("memory_plan_test: ok\n");
     return g_fail == 0 ? 0 : 1;
