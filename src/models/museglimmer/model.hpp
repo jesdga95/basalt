@@ -231,13 +231,11 @@ inline constexpr uint64_t kAutoUncounted = 192ull << 20;
 /// modules past their estimate. Without it a start at the edge keeps the table and then cannot attach its KV.
 inline constexpr uint64_t kAutoTableSlack = 80ull << 20;
 /// VRAM the start takes past the weights before the load's re-measure (CUDA context, cuBLAS, kernel
-/// modules), measured 67 MiB on an RTX 5080 for a VRAM-resident start; the plan subtracts it so its
-/// verdict matches the load's re-measure.
+/// modules); the plan subtracts it so its verdict matches the load's re-measure.
 inline constexpr uint64_t kRuntimeBytes = 128ull << 20;
 /// The same, for a host-KV start: the deferred embedding and host-VMM setup cost more before the
-/// re-measure (463 MiB measured for two slots; at most 434 for one, which still starts). Below the
-/// two-slot measurement on purpose: shared_bytes' uncounted slack (96 MiB lone, 256 MiB multi-slot)
-/// covers the rest, and the load still re-measures and refuses if less is actually free.
+/// re-measure. Below the measured two-slot cost on purpose: shared_bytes' uncounted slack covers the
+/// rest, and the load still re-measures and refuses if less is actually free.
 inline constexpr uint64_t kRuntimeKvHostBytes = 384ull << 20;
 
 /// Whether `--kv-resident auto` keeps every global layer in VRAM on one card: what `--kv-resident 0` starts with fits
