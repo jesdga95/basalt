@@ -7,6 +7,7 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "basalt/core/on_device.hpp"
+#include "models/xing41/cache.hpp"
 #include "models/xing41/forward.hpp"
 
 #include <algorithm>
