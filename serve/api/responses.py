@@ -34,8 +34,8 @@ import json
 from serve.api.logprobs import MAX_TOP as MAX_TOP_LOGPROBS
 from serve.api.response_events import (ENCRYPTED_PREFIX, SUMMARY_LEVELS, Assembler as Assembler, _search_arguments,
                                        collect as collect, new_id as new_id)
-from serve.frontend import (IMAGE_PARTS, VIDEO_OPTIONS, VIDEO_PARTS, _parts_of, effort_kwargs, place_late_system,
-                            stable_tool_order)
+from serve.frontend import (IMAGE_PARTS, MAX_TOOL_REFERENCE_BYTES, VIDEO_OPTIONS, VIDEO_PARTS, ToolsWithDeferred,
+                            _parts_of, effort_kwargs, place_late_system, stable_tool_order)
 
 COMPACTION_ITEMS = ("compaction", "context_compaction")
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
@@ -197,6 +197,86 @@ def _tool_output(item, param):
     return out if isinstance(out, str) else _content(out, param + ".output")
 
 
+def _normalize_search_entry(entry, namespace=None, ns_description="", deferred_by_name=None):
+    """Expand one `tool_search_output.tools` entry into normalized callable tool dicts (flattening namespaces)."""
+    if not isinstance(entry, dict):
+        return []
+    kind = entry.get("type")
+    if kind == "namespace":
+        ns, members = entry.get("name"), entry.get("tools")
+        desc = entry.get("description")
+        if namespace is None and isinstance(ns, str) and ns and isinstance(members, list):
+            out = []
+            ns_desc = desc if isinstance(desc, str) else ""
+            for member in members:
+                out.extend(_normalize_search_entry(member, ns, ns_desc, deferred_by_name))
+            return out
+        return []
+    if kind == "tool_reference":
+        ref_name = entry.get("tool_name")
+        if isinstance(ref_name, str) and deferred_by_name and ref_name in deferred_by_name:
+            return [deferred_by_name[ref_name]]
+        return []
+    if kind not in (None, "function"):
+        return []
+    name = entry.get("name")
+    if not isinstance(name, str) or not name:
+        return []
+    flat = f"{namespace}.{name}" if namespace else name
+    has_params = "parameters" in entry or "inputSchema" in entry
+    if not has_params and deferred_by_name and flat in deferred_by_name:
+        return [deferred_by_name[flat]]
+    desc = entry.get("description")
+    description = desc if isinstance(desc, str) else ""
+    if ns_description:
+        description = ns_description + ("\n\n" + description if description else "")
+    key = "inputSchema" if "inputSchema" in entry and "parameters" not in entry else "parameters"
+    params = entry.get(key)
+    if not isinstance(params, dict):
+        params = {"type": "object", "properties": {}}
+    elif not params and entry.get("strict") is not True:
+        params = {"type": "object", "properties": {}}
+    out = {"name": flat, "description": description, "parameters": params}
+    if entry.get("strict") is True:
+        out["strict"] = True
+    return [out]
+
+
+def _deferred_index(req: dict) -> dict[str, dict]:
+    """Map deferred tool names declared in `req["tools"]` to their normalized schemas, for reference expansion."""
+    given = req.get("tools")
+    if not isinstance(given, list):
+        return {}
+    out = {}
+
+    def record(tool, namespace=None, ns_description="", defer=False):
+        if not defer or not isinstance(tool, dict):
+            return
+        for normalized in _normalize_search_entry(tool, namespace, ns_description):
+            out.setdefault(normalized["name"], normalized)
+
+    for tool in given:
+        if not isinstance(tool, dict):
+            continue
+        kind = tool.get("type")
+        if kind == "function":
+            record(tool, defer=tool.get("defer_loading") is True)
+        elif kind == "namespace":
+            ns = tool.get("name")
+            desc = tool.get("description")
+            members = tool.get("tools")
+            if isinstance(ns, str) and ns and isinstance(members, list):
+                ns_defer = tool.get("defer_loading") is True
+                ns_desc = desc if isinstance(desc, str) else ""
+                for member in members:
+                    if not isinstance(member, dict):
+                        continue
+                    m_defer = (member.get("defer_loading") is not False) if ns_defer else (
+                        member.get("defer_loading") is True)
+                    record({"type": "function", **member}, ns, ns_desc, defer=m_defer)
+    return out
+
+
 def input_messages(req: dict, late_system: bool = False) -> list[dict]:
     """`instructions` + `input` -> the chat template's messages. `late_system`: as in frontend.openai_to_messages."""
     messages = []
@@ -215,6 +295,8 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
     open_turn = None                                 # the assistant message the next function_call joins
     skipped_compaction = False
     skipped_agent_history = False
+    deferred_by_name = None
+    search_bytes_left = MAX_TOOL_REFERENCE_BYTES
 
     def turn(content=""):
         nonlocal open_turn
@@ -285,17 +367,26 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
             target.setdefault("tool_calls", []).append({"function": {"name": "tool_search", "arguments": args},
                                                         "_call_id": call_id})
         elif kind == "tool_search_output":
-            # the client's search result: the deferred tools it found, as this call's tool result
+            # the client's search result: expand the discovered schemas here so the leading prompt prefix stays stable
             call_id = item.get("call_id")
             if call_id is not None and not isinstance(call_id, str):
                 raise ResponsesError("call_id must be a string", param + ".call_id")
             tools = item.get("tools")
             if isinstance(tools, list) and tools:
-                content = json.dumps(tools, ensure_ascii=False)
+                if deferred_by_name is None:
+                    deferred_by_name = _deferred_index(req)
+                expanded = []
+                for entry in tools:
+                    expanded.extend(_normalize_search_entry(entry, deferred_by_name=deferred_by_name))
+                content = json.dumps(expanded if expanded else tools, ensure_ascii=False)
             elif isinstance(tools, str):
                 content = tools
             else:
                 content = "No matching deferred tools were found."
+            size = len(content.encode())
+            if size > search_bytes_left:
+                raise ResponsesError("tool_search_output exceeds the 64 MiB limit", param)
+            search_bytes_left -= size
             messages.append({"role": "tool", "content": content, "_call_id": call_id})
             open_turn = None
             thinking.clear()
@@ -364,7 +455,7 @@ def _order_tool_results(messages):
 
 def request_tools(req: dict):
     """-> (template tools or None, {template name: (namespace, name, kind)}, names of hosted tools left out)."""
-    tools, names, skipped = [], {}, []
+    eager, deferred, names, skipped = [], [], {}, []
     given = req.get("tools") or []
     if not isinstance(given, list):
         raise ResponsesError("tools must be an array", "tools")
@@ -394,7 +485,7 @@ def request_tools(req: dict):
                         seen.add(fingerprint)
                     declared.append((tool, f"input[{i}].tools[{j}]"))
 
-    def add(tool, param, namespace=None, ns_description=""):
+    def add(tool, param, namespace=None, ns_description="", defer=False):
         kind = tool.get("type")
         name = tool.get("name")
         if not isinstance(name, str) or not name:
@@ -433,7 +524,7 @@ def request_tools(req: dict):
         entry = {"name": flat, "description": description, "parameters": params}
         if kind == "function" and tool.get("strict") is True:
             entry["strict"] = True
-        tools.append(entry)
+        (deferred if defer else eager).append(entry)
         names[flat] = (namespace, name, kind)
 
     for tool, param in declared:
@@ -441,7 +532,7 @@ def request_tools(req: dict):
             raise ResponsesError("expected a tool object", param)
         kind = tool.get("type")
         if kind in ("function", "custom"):
-            add(tool, param)
+            add(tool, param, defer=tool.get("defer_loading") is True)
         elif kind == "namespace":
             ns_name = tool.get("name")
             if not isinstance(ns_name, str) or not ns_name:
@@ -452,10 +543,13 @@ def request_tools(req: dict):
             ns_tools = tool.get("tools")
             if ns_tools is not None and not isinstance(ns_tools, list):
                 raise ResponsesError("namespace tools must be an array", param + ".tools")
+            ns_defer = tool.get("defer_loading") is True
             for j, member in enumerate(ns_tools or []):
                 if not isinstance(member, dict) or member.get("type", "function") not in ("function", "custom"):
                     raise ResponsesError("a namespace holds function tools", f"{param}.tools[{j}]")
-                add({"type": "function", **member}, f"{param}.tools[{j}]", ns_name, ns_desc or "")
+                m_defer = (member.get("defer_loading") is not False) if ns_defer else (
+                    member.get("defer_loading") is True)
+                add({"type": "function", **member}, f"{param}.tools[{j}]", ns_name, ns_desc or "", defer=m_defer)
         elif kind == "tool_search":
             # Codex loads its deferred tool namespaces (goals, apps, MCP) through tool_search and
             # serves the call itself. The declaration goes to the model as a plain function tool,
@@ -519,7 +613,7 @@ def request_tools(req: dict):
                           "parameters": params if isinstance(params, dict) else None}
             if entry.get("strict") is True:
                 redeclared["strict"] = True
-            add(redeclared, "input.tool_search_output.tools", namespace, ns_description)
+            add(redeclared, "input.tool_search_output.tools", namespace, ns_description, defer=True)
 
         for item in input_items:
             if isinstance(item, dict) and item.get("type") == "tool_search_output":
@@ -527,7 +621,13 @@ def request_tools(req: dict):
                 if isinstance(found, list):
                     for entry in found:
                         redeclare(entry)
-    return (stable_tool_order(tools, lambda t: t["name"]) if tools else None), names, skipped
+    # Keep only initially available tools in the leading prompt prefix so discovery turns reuse the KV cache;
+    # the grammar and reply parser still see every eager and discovered tool through ToolsWithDeferred.
+    eager = stable_tool_order(eager, lambda t: t["name"])
+    if deferred:
+        deferred = stable_tool_order(deferred, lambda t: t["name"])
+        return ToolsWithDeferred(eager, deferred), names, skipped
+    return (eager or None), names, skipped
 
 
 def allowed_tool_choice(choice, tools, names):
@@ -557,6 +657,11 @@ def allowed_tool_choice(choice, tools, names):
     filtered = [tool for tool in tools or [] if tool["name"] in selected]
     if len(filtered) != len(selected):
         raise ResponsesError("allowed tool names must be unambiguous", "tool_choice.tools")
+    if isinstance(tools, ToolsWithDeferred):
+        eager_names = {t["name"] for t in (tools.eager or [])}
+        filtered_eager = [t for t in filtered if t["name"] in eager_names]
+        filtered_deferred = [t for t in filtered if t["name"] not in eager_names]
+        filtered = ToolsWithDeferred(filtered_eager, filtered_deferred) if filtered_deferred else filtered_eager
     return filtered, mode
 
 
