@@ -174,7 +174,7 @@ def _anthropic(part: dict) -> tuple:
             raise ValueError("a url document needs source.url")
         name = _given(part.get("title")) or _url_name(src["url"])
         return _read(_fetch(src["url"], name), "", name, context, part.get("pages"))
-    raise ValueError(f"document source type {kind!r} is not supported (base64, text and content are)")
+    raise ValueError(f"document source type {kind!r} is not supported (base64, text, content and url are)")
 
 
 def _data_url(value, kind: str) -> tuple[str, bytes]:
