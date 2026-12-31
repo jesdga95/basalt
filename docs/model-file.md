@@ -76,6 +76,10 @@ EXL3 (converted from an ExLlamaV3 checkpoint): [Flash-Next EXL3 pack](model-file
 
 Sections, both checkpoints and the `NVFP4_PLANES` tensor type: [Qwen3.8-27B pack](model-file/qwen38-27b.md).
 
+## MiniCPM-o 5.5 text conversion
+
+[Experimental text-only conversion](model-file/minicpm-o-5-5.md) uses the Qwen3.5 MoE pack layout.
+
 ## Qwen3.6-35B-A3B pack
 
 Built from the BF16 checkpoint with GPU-quantized NVFP4 routed experts: [Qwen3.6-35B-A3B pack](model-file/qwen36-35b-a3b.md).

@@ -68,6 +68,17 @@ class MiniCPMOPlan(M.MoePlan):
     def __init__(self, ck, head=None):
         super().__init__(text_checkpoint(ck), head)
 
+    def make_kv(self, name):
+        kv = super().make_kv(name)
+        if not kv.get("tokenizer.chat_template", "").strip():
+            raise S.ConvertError("MiniCPM-o 5.5 needs its chat_template.jinja")
+        for token, role in (("bos", "bos"), ("eos", "eos"), ("pad", "padding")):
+            key = token + "_token_id"
+            expected = self.ck.text.get(key)
+            if expected is None or expected != kv.get(f"tokenizer.ggml.{role}_token_id"):
+                raise S.ConvertError(f"MiniCPM-o 5.5: tokenizer and config.json disagree on {key}")
+        return kv
+
 
 def build(ap, a, Job, fingerprint, die):
     if not a.no_vision:
