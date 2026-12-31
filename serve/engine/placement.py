@@ -85,7 +85,7 @@ def _cards(info: dict, buses: list[str]) -> dict[str, dict]:
 def _memory(info: dict, experts: int | None, slots: int | None, total: int, shares: dict, homes: list[dict]) -> dict:
     held = _int(info.get("ram_experts_mib")) << 20
     copies = 0 if not held or slots == 0 else None
-    if copies is None and slots is not None and homes and not any(h["peer"] for h in homes):
+    if copies is None and experts is not None and slots is not None and homes and not any(h["peer"] for h in homes):
         if all(not h["main"] for h in homes):
             copies = slots
         elif len(homes) == 1:
@@ -143,7 +143,9 @@ def placement(info: dict, shares: dict | None = None, first_cards: str | None = 
         on_cards = sum(g["experts"] for g in gpus)
     else:                                               # the word adds the cards up
         on_cards = None if gpus[0]["experts"] is None else _int(info.get("expert_slots"))
-    in_ram = None if on_cards is None else max(0, total - on_cards - spilled)
+    in_ram = None if on_cards is None else total - on_cards - spilled
+    if in_ram is not None and in_ram < 0:               # more copy slots than RAM has experts: some are empty, or hold
+        in_ram = None                                   # an expert whose RAM place went to one read from the file
     return {"gpus": gpus,
             "memory": _memory(info, in_ram, on_cards, total, shares, homes),
             "disk": _tier(spilled, 0, _int(info.get("spill_bytes")), 0)}

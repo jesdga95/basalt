@@ -90,6 +90,16 @@ class Builder(unittest.TestCase):
         del homes[0]["vram_gib"]
         self.assertIsNone(placement(info, {"cuda0": 90 << 30}, info["cards"], homes=homes)["gpus"][0]["weights_bytes"])
 
+    def test_more_copy_slots_than_ram_experts_leaves_ram_open(self):
+        """20 of 384 experts a layer have their home on the card, which has 25 more slots for copies of RAM's 24."""
+        info = {"gpus": MAIN, "cards": f"{MAIN}/1800/-/12591/-", "ram_experts_mib": 8392, "spill_experts": 13600,
+                "spill_total": 15360, "spill_bytes": 119676518400}
+        homes = [{"of": 384, "main": 20, "peer": 0, "ram": 24, "file": 340, "vram_gib": 5.49}]
+        got = placement(info, {"cuda0": 16703570120, "ram": 6819655680}, info["cards"], homes=homes)
+        self.assertEqual(got["gpus"][0]["experts"], 1800)
+        self.assertEqual(got["memory"], tier(None, None, 8392 * MIB, None))
+        self.assertEqual(got["disk"]["experts"], 13600)
+
     def test_a_tier_a_card_is_known_only_when_all_slots_are_copies(self):
         info = {"gpus": f"{MAIN},{PEER}", "cards": f"{MAIN}/300/-/900/-;{PEER}/200/-/600/-", "ram_experts_mib": 9000,
                 "spill_experts": 0, "spill_total": 3840, "spill_bytes": 0}
