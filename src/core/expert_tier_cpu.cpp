@@ -1,6 +1,8 @@
-// src/core/expert_tier_cpu.cpp - the processor's share of a lookup: started beside the card's, joined by finish_cpu.
+// src/core/expert_tier_cpu.cpp - the processor's share of a lookup: started beside the card's, joined by finish_cpu; and the
+// reads of the experts that no card and no place in RAM holds.
 #include "basalt/core/lab_clock.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/ram_classes.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/log.hpp"
@@ -209,6 +211,172 @@ void ExpertTier::finish_cpu() {
         const uint32_t obs = bus_obs_[reg].fetch_add(1, std::memory_order_relaxed);
         bus_share_[reg].store(core::policy::update_bus_share(cur, bus_busy, obs), std::memory_order_relaxed);
     }
+}
+
+bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
+    // Shared canonical RAM backing every expert (homes file == 0, so reads_ never opens): a victim picked here
+    // would overwrite another expert's canonical slot in the shared region. Unreachable while that holds; refuse
+    // the eviction refill rather than corrupt the region if the invariant ever breaks.
+    if (shared_held_) {
+        err = s_.name + ": shared RAM expert tier invariant broken (file refill reached with complete RAM backing)";
+        return false;
+    }
+    if (!finish_reads(err)) return false;
+    const size_t base = (size_t) layer * n_expert_;
+    const std::vector<uint64_t>& used = visit_reads_ ? visited_ : stamp_;
+    const uint16_t* looks = ram_looks(base);
+    const uint64_t recent_span = core::policy::recent_look_span(n_layers_);
+    // With size classes: a place that holds the blob, from a failed read, from the free ones past the spare the homes
+    // leave to, from a fitting victim, or the spare itself. -1: the CPU reads the blob from the mapped file.
+    const auto class_place = [&](int e) -> int32_t {
+        const uint64_t need = blob_bytes_at(layer, e);
+        const auto cap_of = [&](int32_t s) { return place_cap(layer, s); };
+        const auto take = [&](std::vector<int32_t>& places) -> int32_t {
+            const size_t i = core::policy::pick_tightest_place(places, need, cap_of);
+            if (i == places.size()) return -1;
+            const int32_t s = places[i];
+            places.erase(places.begin() + (ptrdiff_t) i);
+            return s;
+        };
+        std::vector<int32_t>& free = free_places_[(size_t) layer];
+        int32_t s = (size_t) layer < vacant_ram_.size() ? take(vacant_ram_[(size_t) layer]) : -1;
+        if (s < 0 && free.size() > 1) s = take(free);
+        if (s >= 0) return s;
+        const int v = looks
+            ? core::policy::pick_fitting_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k,
+                                                       tick_, recent_span, need, cap_of)
+            : core::policy::pick_fitting_victim(&ram_idx_[base], &used[base], n_expert_, ids, k, need, cap_of);
+        return v >= 0 ? std::exchange(ram_idx_[base + v], -1) : take(free);
+    };
+    read_layer_ = layer;
+    if (!looks_ahead())
+        for (const auto& b : later_)   // needed now and already on its way: that read is waited for, not a second one
+            if (b->layer == layer && std::find(ids, ids + k, b->expert) != ids + k) (void) later_reads_->wait(&b->job);
+    later_land(false);
+    blobs_.clear();
+    n_early_ = 0;
+    if (!named_.empty())
+        for (int i = 0; i < k; ++i)
+            if (ids[i] >= 0 && ids[i] < n_expert_ && named_[base + ids[i]]) named_[base + ids[i]] = 0, ++early_used_;
+    for (int i = 0; i < k; ++i) {
+        reading[i] = false;
+        const int e = ids[i];
+        if (e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(layer, e) || guest_at(layer, e, false) || (!peers_.empty() && peer_blob(layer, e))) {
+            for (int j = 0; j < i; ++j) {
+                if (!reading[j] || ids[j] != e) continue;
+                reading[i] = true;
+                read_index_[i] = read_index_[j];
+                break;
+            }
+            continue;
+        }
+        if (looks_ahead()) {   // on its way already: the lookup waits for that read
+            Later* on = nullptr;
+            for (const auto& b : later_)
+                if (b->layer == layer && b->expert == e) on = b.get();
+            if (on != nullptr) {
+                const int at = kMaxK - 1 - n_early_++;
+                on->layer = -2;   // taken: its place is the expert's from here on
+                ram_idx_[base + e] = on->slot;
+                early_[at] = on;
+                read_states_[at].store(FileReads::State::Pending, std::memory_order_relaxed);
+                read_index_[i] = at;
+                reading[i] = true;
+                on->job.first.store(true, std::memory_order_relaxed);
+                later_reads_->raise(&on->job, /*now=*/true);
+                ++early_met_;
+                continue;
+            }
+        }
+        // An expert that a card holds as well leaves its place in RAM first: nothing has to be read again for it. Its
+        // copy has landed (res_ is set then), so no transfer still reads the place.
+        static const bool keep_twice = std::getenv("LAB_KEEP_TWICE") != nullptr;   // lab: as before, for comparisons
+        const int32_t slot = tiered_ram(layer) ? class_place(e) : take_place(layer, ids, k, keep_twice);
+        if (slot < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
+        ram_idx_[base + e] = slot;
+        const auto read = (int) blobs_.size();
+        read_index_[i] = read;
+        read_experts_[read] = e;
+        blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
+                          place_ptr(layer, slot, e), &read_states_[read], slack_ > 0});
+        reading[i] = true;
+    }
+    if (n_early_ > 0 && core::LabQueueReads::beside() >= 0) core::LabQueueReads::blocking().store(1, std::memory_order_relaxed);
+    if (n_early_ > 0 || !blobs_.empty()) core::LabQueueReads::needed().store(1, std::memory_order_relaxed);
+    if (blobs_.empty()) return true;
+    read_ += (int64_t) blobs_.size();
+    static const bool share = std::getenv("LAB_GHOST_SHARE") != nullptr;   // lab: reads ahead go on beside the ones a layer waits for
+    if (!later_.empty() && (!share || core::LabQueueReads::beside() >= 0)) core::LabQueueReads::blocking().store(1, std::memory_order_relaxed);
+    reads_.start(blobs_);
+    return true;
+}
+
+bool ExpertTier::visit(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
+    const size_t base = (size_t) layer * n_expert_;
+    ++visits_;
+    for (int i = 0; i < k; ++i) visited_[base + (size_t) ids[i]] = visits_;
+    if (!read_misses(layer, ids, k, reading, err)) return false;
+    for (int i = 0; i < k; ++i)
+        if (core::policy::file_lookup(pinned(layer, ids[i]), reading[i])) from_file_[base + (size_t) ids[i]] = 1;
+    return true;
+}
+
+int ExpertTier::next_landed(bool* reading, bool* landed, int k, std::string& err) {
+    early_land(reading, k);   // lab
+    const int n = reads_.next_landed(read_states_, read_index_, reading, landed, k);
+    return (n > 0 || finish_reads(err)) ? n : -1;
+}
+
+bool ExpertTier::finish_reads(std::string& err) {
+    bool early_ok = true;
+    for (int j = 0; j < n_early_; ++j) {   // read early and asked for by the last lookup
+        const int at = kMaxK - 1 - j;
+        if (early_[at] == nullptr) continue;
+        if (!later_reads_->wait(&early_[at]->job)) {
+            const int e = early_[at]->expert;
+            if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
+            vacant_ram_[(size_t) read_layer_].push_back(early_[at]->slot);
+            ram_idx_[(size_t) read_layer_ * n_expert_ + e] = -1;
+            err = s_.name + ": an expert could not be read";
+            early_ok = false;
+        }
+        early_[at]->layer = -1;
+        early_[at] = nullptr;
+    }
+    n_early_ = 0;
+    const bool all = reads_.wait(err) && early_ok;
+    if (direct_vram_ssd_ && direct_pending_.empty()) finish_dispatch(all);
+    if (!later_.empty()) core::LabQueueReads::blocking().store(0, std::memory_order_relaxed), core::LabQueueReads::needed().store(0, std::memory_order_relaxed);
+    if (all) return true;
+    if (direct_vram_ssd_) return false;   // staging slots have no RAM-tier mapping to invalidate
+    // A failed blob may have partially overwritten its place. Invalidate its mapping after the whole batch settles.
+    if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
+    for (size_t i = 0; i < blobs_.size(); ++i) {
+        if (read_states_[i].load(std::memory_order_acquire) == FileReads::State::Ready) continue;
+        int32_t& slot = ram_idx_[(size_t) read_layer_ * n_expert_ + read_experts_[i]];
+        vacant_ram_[(size_t) read_layer_].push_back(slot);
+        slot = -1;
+    }
+    return false;
+}
+
+bool ExpertTier::run_reading_cpu(int layer, const float* x, const Lookup& lk, const int* start, const int* tok,
+                                 const int* row, float* rows, std::string& err) {
+    bool left[kMaxK];
+    std::copy(lk.reading, lk.reading + lk.k, left);
+    Lookup sub = lk;
+    auto& lab = lab::Clock::get();
+    auto lap = lab::Clock::C::now();
+    int n;
+    while ((n = next_landed(left, sub.reading, lk.k, err)) > 0) {
+        lab.lap(lab::kReadWait, lap);
+        if (start) start_cpu_rows(layer, x, sub, start, tok, row, rows, /*reading=*/true);
+        else start_cpu(layer, x, sub, rows, /*reading=*/true);
+        finish_cpu();
+        lab.lap(lab::kReadCpu, lap);
+    }
+    lab.lap(lab::kReadWait, lap);
+    return n == 0;
 }
 
 }  // namespace basalt::core
