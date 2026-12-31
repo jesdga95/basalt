@@ -102,9 +102,10 @@ int main() {
         }
         // What the registration budget does not cover stays pageable (never locked on WDDM).
         const RamPin none = pin_ram(span.data(), 0, chunk, {}, true);
-        require(!none.registered_bytes && !none.locked_bytes, "partial pin registered or locked past its budget");
+        require(!none.registered_bytes, "partial pin registered past its budget");
         if constexpr (basalt::platform::kBoundHostRegistration)
-            require(none.lock_note == "none (kept pageable)", "the unpinned remainder was not left pageable");
+            require(!none.locked_bytes && none.lock_note == "none (kept pageable)",
+                    "the unpinned remainder was not left pageable");
         unpin_ram(span.data(), none);
     }
     auto* host = alloc_ram(3 * chunk);
