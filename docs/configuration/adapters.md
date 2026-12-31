@@ -105,7 +105,8 @@ all replicas, not just requests for that adapter.
   hold every expert, that can change a word of the plain model's answers too, as any other cache size does. With `gpu-mode` `split`, Muse Glimmer 1.5 puts on each card only the factors for the places it runs (each layer's projections on the card that runs that layer, the token embedding on the first card, and a head on the last card), and `--gpu-plan` prices each card from its actual layer range plus its adapter scratch, re-cutting the layers until the plan is stable. Other models under `split` hold a copy of dense factors on each card, except that factors for routed experts live only on the card that has their layers.
 - **A request with an adapter is slower than one without.** The adapter adds work to each layer it changes, more with a higher rank. A
   small one usually costs 5 to 15 percent. Rank 64 on every projection can halve both the reading and the writing speed. With `gpu-mode` `peer`, a
-  single request with an adapter also does not use the fastest path the plain model has when it runs alone.
+  single request with an adapter also does not use the fastest path the plain model has when it runs alone, if any loaded adapter
+  changes routed experts or a DeltaNet layer's projections. A control vector changes neither.
 - **Plain and adapted requests take turns.** They run at the same time, but not in one batch, so a mix of both is slower than the same
   number of either. Requests with different adapters do share a batch.
 - **With `gpu-mode` `peer`, an adapter that changes routed experts slows down every adapter on that model**, also those that leave the

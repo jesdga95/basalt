@@ -426,6 +426,7 @@ Flow SessionRequest::read_to(int64_t to) {
             progress_line("PL", base + k);
         };
         pr.stop = [this] { return runtime_.halted(); };
+        pr.total_tokens = (int) (n - 1 - at);
         if (coalesce_mixed) {
             std::vector<basalt::model::PrefillImageSpan> spans;
             int64_t last_img_end = at;
@@ -454,7 +455,6 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.tokens = ids32.data() + at;
             pr.n_tokens = (int) (end - at);
             pr.pos = at;
-            pr.total_tokens = (int) (n - 1 - at);
             pr.rows_after = to - end;
             pr.more = end < n - 1;
             pr.images = spans.data();
@@ -542,7 +542,6 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.tokens = ids32.data() + at;
             pr.n_tokens = (int) (end - at);
             pr.pos = at;
-            pr.total_tokens = (int) (n - 1 - at);
             pr.rows_after = to - end;
             pr.more = end < n - 1;
             if (as_text || next_block_ >= blocks_.size()) pr.rows_after = part_end - end;   // a stride does not end the part

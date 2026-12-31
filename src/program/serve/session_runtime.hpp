@@ -91,7 +91,9 @@ public:
     int64_t preempted_total_ = 0, sched_preemptions_ = 0;   // preemptions since the start; as the last INFO line said
     std::string sched_which_;                                // the preempted slots the last INFO line named
     Clock::time_point swapped_room_since_{};                 // every active slot swapped with no room: grace before `room`
-    bool slot_ready(int b) override { return (size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]; }
+    bool slot_ready(int b) override {
+        return !bs[(size_t) b].swapped && ((size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]);
+    }
     basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override;
     void sleep_command(bool down, std::string& e, std::string& reply) override;

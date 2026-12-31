@@ -626,10 +626,14 @@ bool SessionRuntime::expire_idle_conversations() {
     return left > 0;
 }
 
-/// The active slots that sat out the last round for want of room (none: a new batch request is admitted).
+/// The active slots waiting for KV pool room: either preempted (swapped out) or not backed in the last round
+/// (none: a new batch request may take free room).
 int SessionRuntime::pool_waiting() const {
     int n = 0;
-    for (size_t b = 0; b < pool_ready_.size() && b < bs.size(); ++b) n += bs[b].active && !pool_ready_[b];
+    for (size_t b = 0; b < bs.size(); ++b) {
+        const bool not_ready = b < pool_ready_.size() && !pool_ready_[b];
+        n += bs[b].active && (bs[b].swapped || not_ready);
+    }
     return n;
 }
 

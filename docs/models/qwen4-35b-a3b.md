@@ -233,7 +233,7 @@ out of pinned memory during startup, Basalt tries to move the full tables to the
 NVFP4 pack) and retries the failed allocation once. The table values stay the same. It is
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose.
 
-On one card with all experts resident and an INT8 cache, a short DFlash 2 window can use a spare row to
+On one card with all experts resident and an INT8 or NVFP4 cache, a short DFlash 2 window can use a spare row to
 verify a second choice. The selector ranks alternatives by joint probability along the proposed prefix,
 with a discount for each extra step. The target evaluates both continuations at the same logical position
 and samples with the usual counter.

@@ -30,14 +30,17 @@ pages 40-55 of a long manual without parsing it.
 - A page with no text whose content is an image (a scan) is that image, read by the vision encoder like any image in a message
   (`[page K: scanned, as an image]`). A page with under 200 characters of text (a slide, a stamped scan) gives its text and then its
   largest image, when that has at least 512 x 512 pixels (`[page K, with its image]`). Images need `--vision`; a system prompt cannot
-  hold one. A page with neither text nor image says `[page K: no text]`.
+  hold one. An image over the encoder's 64 megapixels or 32 MiB is halved in width and height until it fits. One over 18.75
+  megapixels in colour, or 75 in grey, is read only as a JPEG without a soft mask, in colour up to 64 megapixels, and gives way to an
+  image within those limits that has at least 512 x 512 pixels. A page with neither text nor image says `[page K: no text]`.
 - What a form's fields are filled in with follows their page under `[page K: filled form fields]`, one `name: value` line each in the
   order of the page. The name is the field's tooltip when it has one. A ticked box says `checked`, a group of options the one chosen.
   Empty and hidden fields are left out.
 - A Word (`.docx`) file is its paragraphs and tables (cells split by ` | `, the rows of a table in a cell by `; `), with the text of
-  content controls and text boxes in place and tracked changes as accepted, a PowerPoint (`.pptx`) file its slides' text in
+  content controls and text boxes in place and tracked changes as accepted, a PowerPoint (`.pptx`) file its slides' text and tables in
   presentation order (`[slide K]`, `slides="N"`), an Excel (`.xlsx`) file each sheet's rows (`[sheet NAME]`, `sheets="N"`),
-  a blank cell an empty place between its neighbours.
+  a blank cell an empty place between its neighbours, a date as `2026-12-31`, a time as `14:30` and a time past 24 hours as `36:15`,
+  whatever format the sheet shows them in.
 - A text document (`text/*`, JSON, YAML, XML) is its text. A `content` document (Anthropic) is its own text and image blocks.
 
 The same bytes give the same text every time, and a parsed PDF is kept, so a conversation that resends its document on every turn keeps

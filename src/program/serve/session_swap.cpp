@@ -47,6 +47,7 @@ bool SessionRuntime::swap_out(int b) {
     }
     s.kv_trim(0);
     sl.swapped = true;
+    if ((size_t) b < pool_ready_.size()) pool_ready_[(size_t) b] = 0;
     ++preempted_total_;
     basalt::log::info("basalt serve", "KV pool: slot %d preempted at %lld positions, its cells in RAM (%s)", b, (long long) sl.p,
                       s.kv_pool_line().c_str());
