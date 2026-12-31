@@ -3,6 +3,7 @@
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/deferred_restore.hpp"
+#include "basalt/core/ram_classes.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/log.hpp"
 
@@ -341,13 +342,147 @@ bool ExpertTier::lend_ext(uint64_t base_need, int main_layers, uint64_t slot_byt
     return true;
 }
 
+bool ExpertTier::lend_unique(uint64_t miss) {
+    if (tier_failed_ || !unique_lent_.empty() || unique_swap_ <= 0 || homes_.main <= 0 || homes_.file <= 0) return false;
+    if (miss == 0) return true;
+    const int64_t seg = cache_.segment_bytes();
+    if (seg <= 0 || phys_.empty()) return false;
+    const int64_t mapped = cache_.mapped_bytes();
+    const int64_t mapped_slots = cache_.slots_within(mapped);
+    // The keep boundary is a prefix of the arena; its tail is the deepest slot of every layer in turn. Keep the most
+    // slots that still free `miss`, but never more per layer than the runway's places hold: a request larger than the
+    // runway can lend is lent in part, and the caller plans its chunk from the room that freed.
+    int64_t keep_b = (mapped - (int64_t) ((miss + (uint64_t) seg - 1) / (uint64_t) seg) * seg) / seg * seg;
+    if (keep_b < seg) keep_b = seg;
+    std::vector<int> moved;
+    uint64_t freed = 0;
+    int64_t kept_slots = 0;
+    for (;;) {
+        kept_slots = cache_.slots_within(keep_b);
+        moved.assign((size_t) n_layers_, 0);
+        freed = 0;
+        bool fits = true;
+        for (int l = 0; l < n_layers_ && fits; ++l) {
+            const int64_t lo = base_lo_[(size_t) l];
+            for (int64_t s = lo; s < lo + base_n(l); ++s) {
+                if ((int64_t) phys_[(size_t) s] < kept_slots) continue;
+                const int32_t e = owner_[(size_t) s];
+                if (e < 0) continue;
+                if (++moved[(size_t) l] > (int) unique_swap_places_[(size_t) l].size()) {
+                    fits = false;
+                    break;
+                }
+                freed += blob_bytes_at(l, e);
+            }
+        }
+        if (fits) break;
+        if (keep_b >= mapped) return false;   // not even the deepest slots fit their places: lend nothing
+        keep_b += seg;
+        if (keep_b > mapped) keep_b = mapped;
+    }
+    if (freed == 0 || kept_slots >= mapped_slots) return false;
+    for (int l = 0; l < n_layers_; ++l) {
+        const int64_t lo = base_lo_[(size_t) l];
+        for (int64_t s = lo; s < lo + base_n(l); ++s) {
+            if ((int64_t) phys_[(size_t) s] < kept_slots) continue;
+            const int32_t e = owner_[(size_t) s];
+            if (e < 0) continue;
+            const uint64_t bytes = blob_bytes_at(l, e);
+            auto& swap = unique_swap_places_[(size_t) l];
+            const size_t pick = core::policy::pick_tightest_place(swap, bytes, [&](int32_t p) { return place_cap(l, p); });
+            if (pick >= swap.size()) {
+                std::string err;
+                (void) restore_unique_lent(err);
+                return false;
+            }
+            const int32_t place = swap[pick];
+            swap.erase(swap.begin() + (ptrdiff_t) pick);
+            if (const cudaError_t ce = cudaMemcpyAsync(place_ptr(l, place), slot_ptr((int32_t) s), (size_t) bytes,
+                                                       cudaMemcpyDeviceToHost, copy_stream_); ce != cudaSuccess) {
+                basalt::log::error(s_.area.c_str(), "tier unique lend copy: %s", cudaGetErrorString(ce));
+                tier_failed_ = true;
+                return false;
+            }
+            unique_lent_.push_back({l, e, (int32_t) s, place});
+        }
+    }
+    if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess) {
+        basalt::log::error(s_.area.c_str(), "tier unique lend sync: %s", cudaGetErrorString(ce));
+        tier_failed_ = true;
+        return false;
+    }
+    for (const UniqueLent& u : unique_lent_) {
+        const size_t idx = (size_t) u.layer * n_expert_ + (size_t) u.expert;
+        owner_[(size_t) u.slot] = -1;
+        res_[idx] = -1;
+        ram_idx_[idx] = u.place;
+    }
+    std::string err;
+    ++backing_epoch_;
+    if (!cache_.shrink(keep_b, err)) {
+        basalt::log::error(s_.area.c_str(), "tier unique lend shrink: %s", err.c_str());
+        tier_failed_ = true;
+        return false;
+    }
+    count_live();
+    basalt::log::info(s_.area.c_str(), "VRAM expert tier lends %.2f GiB of unique homes to RAM; %zu homes stay off-card%s",
+                      (double) freed / 1073741824.0, unique_lent_.size(),
+                      freed >= miss ? "" : " (short of the prompt's ask; the chunk plans from what freed)");
+    return freed >= miss;
+}
+
+bool ExpertTier::restore_unique_lent(std::string& err) {
+    if (unique_lent_.empty()) return true;
+    if (cache_.mapped_bytes() < cache_.full_mapped_bytes()) {
+        std::string why;
+        ++backing_epoch_;
+        if (!cache_.grow(cache_.full_mapped_bytes(), why)) {
+            err = s_.name + ": failed to remap lent unique homes: " + why;
+            tier_failed_ = true;
+            return false;
+        }
+        count_live();
+    }
+    for (const UniqueLent& u : unique_lent_) {
+        const uint64_t bytes = blob_bytes_at(u.layer, u.expert);
+        if (const cudaError_t ce = cudaMemcpyAsync(const_cast<uint8_t*>(slot_ptr(u.slot)), place_ptr(u.layer, u.place),
+                                                   (size_t) bytes, cudaMemcpyHostToDevice, copy_stream_); ce != cudaSuccess) {
+            err = s_.name + ": failed to restore a lent unique home: " + cudaGetErrorString(ce);
+            tier_failed_ = true;
+            return false;
+        }
+    }
+    if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess) {
+        err = s_.name + ": failed to synchronize lent unique homes: " + cudaGetErrorString(ce);
+        tier_failed_ = true;
+        return false;
+    }
+    for (const UniqueLent& u : unique_lent_) {
+        const size_t idx = (size_t) u.layer * n_expert_ + (size_t) u.expert;
+        owner_[(size_t) u.slot] = u.expert;
+        res_[idx] = u.slot;
+        ram_idx_[idx] = -1;
+        unique_swap_places_[(size_t) u.layer].push_back(u.place);
+    }
+    unique_lent_.clear();
+    return true;
+}
+
 bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int staged_layers) {
-    if (tier_failed_ || (!scratch && lent_bytes_) || ext_lent_bytes_ || !partial_lend() || lent_per_layer_ > 0 || !cache_.valid())
+    if (tier_failed_ || (!scratch && (lent_bytes_ || !unique_lent_.empty())) || ext_lent_bytes_ || !partial_lend() ||
+        lent_per_layer_ > 0 || !cache_.valid())
         return false;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return false;
     free_b += lent_bytes_;
+    if (uses_unique_homes()) {
+        // Unique homes have no RAM copy: the generic copies lend would drop them off the card with nowhere to go.
+        // Only the RAM runway lends them, and without one the prompt keeps its chunk beside the homes instead.
+        if (unique_swap_ <= 0 || homes_.file <= 0) return false;
+        const uint64_t need = bytes + free_floor_ > free_b ? bytes + free_floor_ - free_b : 0;
+        return lend_unique(need);
+    }
     return core::lend_with_deferred_cancel(
         has_deferred_restore(), [&] { return finish_deferred_restore(/*cancel_queued=*/true); },
         [&] { return free_b >= bytes + free_floor_; },
@@ -519,6 +654,10 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
         err = s_.name + ": failed to finish restoring the VRAM expert tier";
         return false;
     }
+    if (!unique_lent_.empty()) {
+        if (!restore_unique_lent(err)) return false;
+        return true;
+    }
     if (lent_bytes_) {
         ++backing_epoch_;
         lent_bytes_ = 0;
@@ -625,7 +764,11 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
                                   (double) (now_mapped - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
                                   ok ? "" : ": ", e.c_str());
         }
-        if (restore_lent && !restore(true)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
+        if (restore_lent) {
+            if (!restore(true)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
+        } else if (uses_unique_homes() && homes_.file > 0) {
+            if (!restore(false)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
+        }
         if (ext_tail_zeroed && cudaStreamSynchronize(copy_stream_) != cudaSuccess) {
             err = s_.name + ": cannot sync reclaimed ext tail zeroing";
             return false;

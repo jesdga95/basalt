@@ -34,7 +34,7 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
             return false;
         };
         const auto place = [&](int e) {
-            if (!pinned(l, e) || held(e)) return true;
+            if ((!pinned(l, e) && !(uses_unique_homes() && homes_.file > 0)) || held(e)) return true;
             if (!bulk_place(l, e, lead_on_ ? core::policy::seed_stamp(top, put) : 0)) return false;
             if (lead_on_) ++put;
             --empty;
@@ -52,10 +52,10 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
             // Multi-class slots: sort missing candidates largest-first and relocate smaller resident copies via BFS
             // augmenting paths (copy slots only; main-homed slots are never touched) so oversized kept slots never
             // strand larger experts on CPU.
-            const bool allow_base = homes_.main == 0;
+            const bool allow_base = homes_.main == 0 || uses_unique_homes();
             std::vector<int32_t> rec_cands, keep_rem;
             for (int32_t e : r) {
-                if (!pinned(l, e) || held(e)) continue;
+                if ((!pinned(l, e) && !(uses_unique_homes() && homes_.file > 0)) || held(e)) continue;
                 if ((int64_t) rec_cands.size() < empty) rec_cands.push_back(e);
                 else keep_rem.push_back(e);
             }
@@ -76,7 +76,8 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
                 rk_cands.reserve((size_t) std::min<int64_t>(empty, n_expert_));
                 for (int k = 0; k < n_expert_ && (int64_t) rk_cands.size() < empty; ++k) {
                     const int e = ranked(l, k);
-                    if (pinned(l, e) && !held(e)) rk_cands.push_back(e);
+                    if ((!pinned(l, e) && !(uses_unique_homes() && homes_.file > 0)) || held(e)) continue;
+                    rk_cands.push_back(e);
                 }
                 std::stable_sort(rk_cands.begin(), rk_cands.end(), [&](int32_t a, int32_t b) {
                     return blob_bytes_at(l, a) > blob_bytes_at(l, b);
@@ -85,7 +86,8 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
                     if (empty > 0 && place_with_reloc(l, e, allow_base)) --empty;
                 for (int k = 0; k < n_expert_ && empty > 0; ++k) {
                     const int e = ranked(l, k);
-                    if (pinned(l, e) && !held(e) && place_with_reloc(l, e, allow_base)) --empty;
+                    if ((!pinned(l, e) && !(uses_unique_homes() && homes_.file > 0)) || held(e)) continue;
+                    if (place_with_reloc(l, e, allow_base)) --empty;
                 }
             }
         }
@@ -174,7 +176,7 @@ bool ExpertTier::restore_deferred(bool ranked_too) {
             return false;
         };
         const auto place = [&](int e) {
-            if (!pinned(l, e) || held(e)) return true;
+            if ((!pinned(l, e) && !(uses_unique_homes() && homes_.file > 0)) || held(e)) return true;
             const uint64_t st = lead_on_ ? core::policy::seed_stamp(top, put) : 0;
             if (should_defer_slot(ram_homed(l, e), peer_blob(l, e) != nullptr)) {
                 uint64_t best = ~0ull;

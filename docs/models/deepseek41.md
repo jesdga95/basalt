@@ -75,17 +75,18 @@ bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mo
 
 On one card or in `--gpu-mode peer` with every other expert in RAM, the main card's homes follow use: in layers with per-expert
 sizes a main-card home gives way to an expert of its own size, which takes one free RAM place per layer for each size found both on
-the main card and in RAM (compact peer-card homes stay fixed). Without the RAM for those, such homes stay fixed and only the copy
-slots beside them adapt. The engine logs which at the start; no flag.
+the main card and in RAM (compact peer-card homes stay fixed). Without the RAM for those, such homes stay fixed; missing experts are
+read from the pack. The engine logs which at the start; no flag.
 
 ## Memory
 
 - **Start:** experts are dealt out in routing order and loaded once per start, the same way on one card and two. A peer card
-  ([cards](#cards)) holds experts nowhere else has. When RAM cannot take the rest, the main
-  card holds the most routed ones too (homes, sized to stay through a prompt at the full context); then RAM, most routed first; the
-  rest are read from the pack by the CPU. When RAM takes them all, the main card's slots copy the RAM tier's head instead. Either way
-  the main card fills the rest of its memory with copies, down to what a short prompt needs. The start line
-  `expert homes of 384 per layer: ...` gives the split.
+  ([cards](#cards)) holds experts nowhere else has. When the pack would spill, the main card holds unique expert homes: the
+  routed experts that fit there are homes, and the experts a copies-only tier would duplicate from the RAM head become homes
+  of their own. RAM holds the next most routed; the rest are read from the pack by the CPU. A per-layer runway of RAM places
+  lends the deepest homes to a prompt and restores them after, so a prompt can use the full card without keeping copies beside
+  the homes. When every expert fits in RAM, the tier keeps the baseline homes or copies and the prompt room beside them, with
+  no runway. The start line `expert homes of 384 per layer: ...` gives the split.
 - **RAM:** the checkpoint blocks (`--prompt-cache` + 1 per slot, about 3 MB each) are allocated page-locked at start, with a
   spare VRAM buffer of the same size, before the RAM tier is sized. The prompt path's host buffers are allocated at
   start, before the RAM tier: the pinned ring of file
@@ -115,10 +116,11 @@ slots beside them adapt. The engine logs which at the start; no flag.
 - **VRAM:** the tier is sized once, at the start, and its size does not change while serving: a prompt borrows slots inside that
   total and gives the same number back. `--expert-cache` is a count per all layers (divided by the layer count): honoured exactly,
   or the start is refused with one line (what fits, the free VRAM, the reserve); `auto` takes what fits. `--vram-reserve-mib` or
-  `POST /v1/vram` sets what stays free and plans the size again once, from the free memory then. The caches, prompts and images
-  take the tier's copies first (homes stay) and halve their chunks to fit above the reserve.
-  `--vision dynamic` has no card memory at rest: a request's pictures borrow the encoder's weights and work buffers from the tier's copies
-  beside the homes (all the copies when those do not hold them), and the tier takes them back and refills them when the pictures are read.
+  `POST /v1/vram` sets what stays free and plans the size again once, from the free memory then. A long prompt on a unique-home
+  tier borrows the deepest homes through the runway and restores them after; a prompt too large for the runway halves its chunks
+  to fit above the reserve. On a copies tier prompts take the copies first (homes stay).
+  `--vision dynamic` has no card memory at rest: a request's pictures borrow room from the tier and give it back when the pictures
+  are read.
   The homes keep 1.5 GiB free beside them when the pack carries a projector and vision is on — `dynamic` counts as on, since a
   request's pictures can open the encoder at any time. `--vision off` reclaims that room: the homes keep shrinks by it, so where
   homes are live an off start plans more homes per layer than a dynamic one, and in copies-only regimes both flags plan alike.

@@ -41,6 +41,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_idx_.assign((size_t) n_layers_ * n_expert_, -1);
     place_off_.assign((size_t) n_layers_, {});
     free_places_.assign((size_t) n_layers_, {});
+    unique_swap_places_.assign((size_t) n_layers_, {});
     last_miss_.assign((size_t) n_layers_ * n_expert_, 0);
     ema_main_.clear();
     ema_peer_.clear();
@@ -206,6 +207,20 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                 std::vector<uint64_t>& off = place_off_[(size_t) l];
                 off.push_back(0);
                 for (const uint64_t cap : plan_l.slot_caps) off.push_back(off.back() + cap);
+                if (unique_swap_ > 0) {
+                    // Each place takes the capacity of the slot it may lend (the deepest slots of this layer). A home
+                    // swap can replace a slot's expert with one of the slot's full size, so the slot's capacity is the
+                    // bound, not the blob it held at the load.
+                    const int64_t bn = base_n(l);
+                    const int64_t take = std::min<int64_t>(unique_swap_, bn);
+                    for (int64_t i = 0; i < take; ++i) {
+                        const int64_t k = bn - 1 - i;
+                        const int32_t slot = (int32_t) (base_lo_[(size_t) l] + (size_t) k);
+                        const uint64_t cap = slot_cap(l, slot);
+                        unique_swap_places_[(size_t) l].push_back((int32_t) (off.size() - 1));
+                        off.push_back(off.back() + cap);
+                    }
+                }
                 for (size_t i = 0; i < held_experts.size(); ++i)
                     if (held_sizes[i] > place_cap(l, (int) i)) {
                         err = s_.name + ": no RAM place fits expert " + std::to_string(held_experts[i]) + " in layer " +
@@ -220,6 +235,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                 uniform_experts += std::max<int64_t>(0, same_room - (ram_moves() ? 1 : 0));
             } else if (ram_moves()) {
                 free_places_[(size_t) l].push_back(cover_);
+                for (int i = 0; i < unique_swap_; ++i) unique_swap_places_[(size_t) l].push_back(cover_ + 1 + i);
             }
         }
         if (n_tiered > 0) {
@@ -653,6 +669,45 @@ bool ExpertTier::land_ram(std::string& err) {
 
 int ExpertTier::ranked(int layer, int r) const {
     return rank_.empty() ? r : rank_[(size_t) layer * n_expert_ + r];
+}
+
+// Unique homes keep the main card's original homes first, then take the RAM-head experts the old copy slots held.
+// That preserves the hot GPU set while freeing the duplicate RAM places for file experts.
+uint64_t ExpertTier::unique_swap_bytes(const core::policy::Homes& h) const {
+    if (unique_swap_ <= 0) return 0;
+    uint64_t sum = 0;
+    if (place_off_.size() == (size_t) n_layers_ && unique_swap_places_.size() == (size_t) n_layers_) {
+        for (int l = 0; l < n_layers_; ++l)
+            for (int32_t p : unique_swap_places_[(size_t) l]) sum += place_cap(l, p);
+        return sum;
+    }
+    // Before load_ram(): size the runway from the deepest ranks the base slots hold (set_base is uniform here).
+    const std::vector<int64_t> counts = base_counts_for(h.main, /*allow_weighted=*/false);
+    for (int l = 0; l < n_layers_; ++l) {
+        const int64_t bn = counts[(size_t) l];
+        const int64_t take = std::min<int64_t>(unique_swap_, bn);
+        for (int64_t i = 0; i < take; ++i)
+            sum += (blob_bytes_at(l, ranked(l, (int) (bn - 1 - i))) + 255) / 256 * 256;
+    }
+    return sum;
+}
+
+void ExpertTier::reorder_unique_ranks(const core::policy::Homes& homes) {
+    if (!uses_unique_homes() || unique_main_extra_ <= 0) return;
+    const int base_main = unique_main_base_, extra = unique_main_extra_, peer = homes.peer;
+    if (homes.main != base_main + extra || base_main + peer + extra > n_expert_) return;
+    std::vector<int32_t> old((size_t) n_layers_ * n_expert_);
+    for (int l = 0; l < n_layers_; ++l)
+        for (int r = 0; r < n_expert_; ++r) old[(size_t) l * n_expert_ + r] = ranked(l, r);
+    rank_.assign(old.size(), 0);
+    for (int l = 0; l < n_layers_; ++l) {
+        const size_t base = (size_t) l * n_expert_;
+        size_t out = base;
+        for (int r = 0; r < base_main; ++r) rank_[out++] = old[base + r];
+        for (int r = 0; r < extra; ++r) rank_[out++] = old[base + base_main + peer + r];
+        for (int r = 0; r < peer; ++r) rank_[out++] = old[base + base_main + r];
+        for (int r = base_main + peer + extra; r < n_expert_; ++r) rank_[out++] = old[base + r];
+    }
 }
 
 void ExpertTier::append_profile(std::vector<std::pair<int32_t, int32_t>>& pairs) const {
