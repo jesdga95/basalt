@@ -28,6 +28,27 @@ def picture(w, h, rotate=False):
 
 
 class VisionDebugTests(unittest.TestCase):
+    def test_mpo_first_frame_orientation(self):
+        from PIL import ImageOps
+        from serve.engine.vision import Vision
+
+        image = Image.new("RGB", (48, 30), "navy")
+        image.paste("red", (3, 7, 26, 16))
+        for orientation in (2, 6):  # mirroring preserves size, rotation swaps it
+            with self.subTest(orientation=orientation):
+                buf = io.BytesIO()
+                exif = Image.Exif()
+                exif[274] = orientation
+                image.save(buf, format="MPO", save_all=True, append_images=[image.resize((16, 10))], exif=exif)
+                data = buf.getvalue()
+                with Image.open(io.BytesIO(data)) as first:
+                    self.assertEqual(first.format, "MPO")
+                    expected = ImageOps.exif_transpose(first).convert("RGB")
+                with Image.open(io.BytesIO(Vision.normalize(data))) as result:
+                    self.assertEqual(result.size, expected.size)
+                    self.assertEqual(result.convert("RGB").tobytes(), expected.tobytes())
+                self.assertEqual(debug.image_geometry(data), (expected.size, True))
+
     def test_canvas(self):
         with debug.reporting(0):
             img = picture(1920, 1080)

@@ -86,7 +86,7 @@ def image_geometry(data: bytes, *, jpeg_only=False) -> tuple[tuple[int, int] | N
         import io
         from PIL import Image
         with Image.open(io.BytesIO(data), formats=["JPEG"] if jpeg_only else None) as im:
-            orientation = im.getexif().get(274, 1) if im.format == "JPEG" else 1
+            orientation = im.getexif().get(274, 1) if im.format in ("JPEG", "MPO") else 1
             size = im.size[::-1] if orientation in (5, 6, 7, 8) else im.size
             return size, orientation not in (None, 0, 1)
     except Exception:  # noqa: BLE001 - a missing decoder or unreadable header leaves the size unknown
