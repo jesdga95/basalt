@@ -445,6 +445,107 @@ int main(int argc, char** argv) {
         }
     }
 
+    // synthetic dense-EXL3 packs: open_pack's dense EXL3 branch sets has_stq_trunk (pack.cpp:420), so a pack
+    // whose only dense tensors are EXL3 trunk matrices still reads stq_trunk()
+    {
+        auto build_exl3_pack = [&](const fs::path& out_path, bool hybrid, bool with_stq_drafter) -> std::string {
+            const uint64_t attn_bytes = mg::dense_exl3_blob_bytes(256, 256, 8, 1);
+            const uint64_t head_bytes = mg::dense_exl3_blob_bytes(256, 256, 12, 1);
+            std::string s =
+                R"({"format":"basalt","arch":"museglimmer","gguf_kv":{)"
+                R"("museglimmer.block_count":1,"museglimmer.embedding_length":256,"museglimmer.feed_forward_length":256,)"
+                R"("museglimmer.attention.head_count":2,"museglimmer.attention.head_count_kv":1,)"
+                R"("museglimmer.attention.key_length":128,"museglimmer.attention.sliding_window":2048,)"
+                R"("museglimmer.attention.sliding_window_pattern":[true],)"
+                R"("museglimmer.attention.layer_norm_rms_epsilon":1e-05,"museglimmer.attention.post_norm_epsilon":1e-08,)"
+                R"("museglimmer.attention.q_scale":1.0,"museglimmer.rope.freq_base":500000.0,)"
+                R"("museglimmer.output_multiplier":1.0,"museglimmer.final_logit_softcapping":30.0,)"
+                R"("museglimmer.image_token_id":0,"museglimmer.context_length":4096,)"
+                R"("tokenizer.ggml.tokens":[)";
+            for (int i = 0; i < 256; ++i) {
+                if (i) s += ",";
+                s += "\"t" + std::to_string(i) + "\"";
+            }
+            s += "]},\"tensors\":{"
+                 R"("blk.0.attn_output.weight":{"type":"EXL3","type_id":232,"shape":[256,256],"bytes":)" +
+                 std::to_string(attn_bytes) + R"(,"offset":0,"section":"exl3","n_parts":1},)"
+                 R"("output.weight":{"type":"EXL3","type_id":236,"shape":[256,256],"bytes":)" +
+                 std::to_string(head_bytes) + R"(,"offset":)" + std::to_string(attn_bytes) +
+                 R"(,"section":"exl3","n_parts":1})";
+            if (with_stq_drafter) {
+                s += R"(,"dflash.fc.0.weight":{"type":"STQ_PAIR1","type_id":192,"shape":[256,128],"bytes":)" +
+                     std::to_string(mg::stq_pair_blob_bytes(128, 256, 24)) +
+                     R"(,"offset":0,"section":"stq","rate_n":24})";
+            }
+            const std::string exl3_region =
+                R"({"format":"exl3 dense mul1 v1","codebook":"mul1","tile_order":"pair_major","mult":"83dcd12d","hadamard":128})";
+            if (hybrid) {
+                s += R"(},"hybrid":{"regions":{"exl3":)" + exl3_region;
+                if (with_stq_drafter)
+                    s += R"(,"stq":{"format":"stq dense pair1 v1","codebook":"pair1-w16-v1","codebook_digest":"c089b4eb","tile_order":"pair_major","hadamard":128})";
+                s += "}}";
+            } else {
+                s += "},\"exl3\":" + exl3_region;
+            }
+            s += "}";
+            std::vector<Sec> secs = {{"meta", s},
+                                     {"gguf", std::string(256, '\0')},
+                                     {"exl3", std::string((size_t) (attn_bytes + head_bytes), '\0')},
+                                     {"exl3.layout",
+                                      "# exl3 dense mul1 v1 codebook=mul1 tile_order=pair_major hadamard=128 mult=83dcd12d\n"}};
+            if (with_stq_drafter) {
+                secs.push_back({"stq", std::string(8192, '\0')});
+                secs.push_back({"stq.layout",
+                                "# stq dense pair1 v1 codebook=pair1-w16-v1 tile_order=pair_major digest=c089b4eb "
+                                "hadamard=128\n"});
+            }
+            return write_model(out_path, secs);
+        };
+        auto exl3_trunk_checks = [](const mg::Pack& p) {
+            check(p.has_stq_trunk && p.stq_trunk(), "dense EXL3 pack sets has_stq_trunk and stq_trunk()");
+            check(!p.stq_drafter(), "dense EXL3 pack without dflash tensors is not a drafter pack");
+            check(p.has_stq && mg::has_dense_exl3(p) && mg::dense_head(p), "dense EXL3 pack reports has_stq/dense");
+            check(mg::dense_exl3_head_k2(p) == 12, "dense EXL3 head k2 is 12");
+            const mg::TensorRef* a = p.find("blk.0.attn_output.weight");
+            check(a && a->section == "exl3" && a->k2 == 8 && a->n_parts == 1, "attn_output reads EXL3 k2=8 n_parts=1");
+            const mg::TensorRef* h = p.find("output.weight");
+            check(h && h->section == "exl3" && h->k2 == 12 && h->n_parts == 1, "output.weight reads EXL3 k2=12 n_parts=1");
+        };
+        // 1. top-level meta.exl3, no drafter tensors
+        {
+            mg::Pack p;
+            std::string err;
+            const bool ok = mg::open_pack(build_exl3_pack(d.path / "exl3_top.basalt", false, false), p, err);
+            check(ok, "dense EXL3 pack with top-level meta.exl3 opens");
+            if (!ok) std::printf("open_pack error: %s\n", err.c_str());
+            else exl3_trunk_checks(p);
+        }
+        // 2. hybrid meta.hybrid.regions.exl3, no drafter tensors
+        {
+            mg::Pack p;
+            std::string err;
+            const bool ok = mg::open_pack(build_exl3_pack(d.path / "exl3_hybrid.basalt", true, false), p, err);
+            check(ok, "dense EXL3 pack with hybrid regions.exl3 opens");
+            if (!ok) std::printf("open_pack error: %s\n", err.c_str());
+            else exl3_trunk_checks(p);
+        }
+        // 3. hybrid regions.exl3 + regions.stq with an STQ dflash tensor: has_stq_trunk must come from the
+        //    dense EXL3 branch, not from a non-dflash STQ tensor (none exists here)
+        {
+            mg::Pack p;
+            std::string err;
+            const bool ok = mg::open_pack(build_exl3_pack(d.path / "exl3_hybrid_drafter.basalt", true, true), p, err);
+            check(ok, "dense EXL3 pack with hybrid regions.stq drafter opens");
+            if (!ok) std::printf("open_pack error: %s\n", err.c_str());
+            else {
+                check(p.has_stq_trunk, "EXL3 trunk + STQ dflash: has_stq_trunk set by the dense EXL3 branch");
+                check(p.stq_trunk() && p.stq_drafter(), "EXL3 trunk + STQ dflash: stq_trunk() and stq_drafter()");
+                const mg::TensorRef* a = p.find("blk.0.attn_output.weight");
+                check(a && a->k2 == 8, "EXL3 trunk + STQ dflash: attn_output still reads k2=8");
+            }
+        }
+    }
+
     // a real pack, when one is given (argument or BASALT_MUSEGLIMMER_STQ_PACK)
     const char* env = std::getenv("BASALT_MUSEGLIMMER_STQ_PACK");
     const std::string pack = argc > 1 ? argv[1] : env ? env : "";
