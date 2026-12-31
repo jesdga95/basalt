@@ -12,7 +12,8 @@
 // gives the frames at the indices, as the reference does; one whose frames are not (a recording that writes a frame
 // only when its picture changes) gives the frame each sample time shows, so a group's time is when its frames were
 // on screen. A source with fewer frames than samples, as a slide show, gives each picture that stays a group of its own
-// where max_frames allows: evenly spaced samples would put two pictures in one group, and the model mixes them up.
+// where max_frames allows: evenly spaced samples would put two pictures in one group, and the model mixes them up. Two that
+// differ as little as by a clock's digits share a group where groups of their own would be more than even spacing gives.
 #pragma once
 
 #include <cstdint>

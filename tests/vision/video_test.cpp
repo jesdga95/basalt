@@ -238,7 +238,9 @@ void upright(const std::string& clip) {
 // counts no frames, are six flat pictures on screen from 0, 2, 3, 10, 11 and 20 s to 26 s. page.webm is two that stay from
 // 0 and 2 s, twenty of a tenth of a second each from 3 s, and two that stay from 5 and 20 s. still.webm is two pictures from
 // 0 and 7 s to 12 s, each written again every second. hold.mp4 is five pictures a fifth of a second apart, of which the last
-// stays 0.6 s, and one from 1.4 to 26 s. rest.webm changes four times a second for 3 s, and then its thirteenth picture stands
+// stays 0.6 s, and one from 1.4 to 26 s. clock.mp4 is two pictures from 0 and 3 s to 6 s, with a small square on them that
+// changes every 0.6 s. colours.mp4 (4:4:4) is three pictures of one brightness, each bluer than the last, from 0, 3 and 6 s to
+// 9 s, written again every second. rest.webm changes four times a second for 3 s, and then its thirteenth picture stands
 // until 12 s: its container says so, its stream names no length.
 void still_pictures(const std::string& dir) {
     struct Shown { double at; int picture; };
@@ -253,11 +255,13 @@ void still_pictures(const std::string& dir) {
     const std::vector<Shown> page = {{0, 0}, {0, 0}, {2, 1}, {2, 1}, {3, 2}, {3.5, 7}, {4, 12}, {4.5, 17}, {5, 22}, {5, 22}, {20, 23}, {20, 23}};
     const std::vector<Shown> still = {{0, 0}, {0, 0}, {7, 1}, {7, 1}, {11, 1}, {11, 1}};
     const std::vector<Shown> hold = {{0, 0}, {0.5, 2}, {1, 4}, {1, 4}, {1.4, 5}, {1.4, 5}};
+    const std::vector<Shown> clock = {{0, 0}, {0.6, 0}, {1.2, 0}, {1.8, 0}, {2.4, 0}, {2.9, 0}, {3, 1}, {3.6, 1}, {4.2, 1}, {4.8, 1}, {5.4, 1}, {5.4, 1}};
+    const std::vector<Shown> colours = {{0, 4}, {0, 4}, {3, 5}, {3, 5}, {6, 6}, {6, 6}, {8, 6}, {8, 6}};
     struct Case { const char* name; int step; const std::vector<Shown>& want; };
     Video v;
     std::string err;
     for (const Case& c : {Case{"slides.mp4", 30, slides}, Case{"slides.webm", 30, slides}, Case{"page.webm", 9, page},
-                          Case{"still.webm", 120, still}, Case{"hold.mp4", 30, hold}}) {
+                          Case{"still.webm", 120, still}, Case{"hold.mp4", 30, hold}, Case{"clock.mp4", 120, clock}, Case{"colours.mp4", 19, colours}}) {
         for (const bool own : {false, true}) {   // the rule here, and beside a model's own that takes an even count
             VideoOptions o;
             if (own) o.sample = [](int64_t total, double) { return std::vector<int64_t>{0, total / 3, total * 2 / 3, total - 1}; };

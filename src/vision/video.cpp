@@ -573,36 +573,54 @@ bool read_video(const std::string& path, const VideoOptions& o, Video& out, std:
 }
 
 namespace {
-// Whether `b` shows another picture than `a`: a 4x4 block of it is brighter or darker by more than coding the same picture
-// again makes it.
-bool another_picture(const ff::AVFrame* a, const ff::AVFrame* b) {
-    const int w = ff::field<int>(a, ff::kFrameWidth), h = ff::field<int>(a, ff::kFrameHeight);
-    if (ff::field<int>(b, ff::kFrameWidth) != w || ff::field<int>(b, ff::kFrameHeight) != h) return true;
-    // as browsers record: 8 bits of brightness come first
-    if (ff::field<int>(a, ff::kFrameFormat) != ff::kPixFmtYuv420p || ff::field<int>(b, ff::kFrameFormat) != ff::kPixFmtYuv420p) return true;
-    const uint8_t *pa = ff::field<const uint8_t*>(a, ff::kFrameData), *pb = ff::field<const uint8_t*>(b, ff::kFrameData);
-    const ptrdiff_t sa = ff::field<int>(a, ff::kFrameLinesize), sb = ff::field<int>(b, ff::kFrameLinesize);
-    for (int y = 0; y + 4 <= h; y += 4)
-        for (int x = 0; x + 4 <= w; x += 4) {
-            int sum = 0;
-            for (int i = 0; i < 16; ++i) sum += pa[(y + i / 4) * sa + x + i % 4] - pb[(y + i / 4) * sb + x + i % 4];
-            if (std::abs(sum) > 16 * 6) return true;
-        }
-    return false;
+// How much of the picture differs between two frames, from 0 to 1: the share of its blocks of 4x4 pixels that are brighter,
+// darker or of another colour by more than coding the same picture again makes them.
+double changed(const Ffmpeg& F, const ff::AVFrame* a, const ff::AVFrame* b) {
+    const int w = ff::field<int>(a, ff::kFrameWidth), h = ff::field<int>(a, ff::kFrameHeight), pf = ff::field<int>(a, ff::kFrameFormat);
+    if (ff::field<int>(b, ff::kFrameWidth) != w || ff::field<int>(b, ff::kFrameHeight) != h || ff::field<int>(b, ff::kFrameFormat) != pf) return 1;
+    const int bw = std::max(w / 4, 1), bh = std::max(h / 4, 1), row = (bw + 31) & ~31;   // swscale writes whole blocks of pixels
+    const size_t plane = (size_t) row * bh;
+    ff::SwsContext* sws = F.sws_getContext(w, h, pf, bw, bh, ff::kPixFmtYuv444p, ff::kSwsArea, nullptr, nullptr, nullptr);
+    if (sws == nullptr) return 1;
+    std::vector<uint8_t> means[2];
+    for (const ff::AVFrame* f : {a, b}) {
+        std::vector<uint8_t>& m = means[f == b];
+        m.resize(3 * plane);
+        uint8_t* const to[4] = {m.data(), m.data() + plane, m.data() + 2 * plane, nullptr};
+        const int rows[4] = {row, row, row, 0};
+        F.sws_scale(sws, (const uint8_t* const*) ((const unsigned char*) f + ff::kFrameData),
+                    (const int*) ((const unsigned char*) f + ff::kFrameLinesize), 0, h, to, rows);
+    }
+    F.sws_freeContext(sws);
+    const auto off = [&](size_t i) { return std::abs(means[0][i] - means[1][i]); };
+    int64_t n = 0;
+    for (int y = 0; y < bh; ++y)
+        for (size_t i = (size_t) y * row; i < (size_t) y * row + bw; ++i) n += off(i) > 6 || off(plane + i) > 20 || off(2 * plane + i) > 20;
+    return (double) n / ((double) bw * bh);
 }
 
-// The sample times of a clip with fewer frames than samples, as a slide show or a page's recording, from the times of its
-// pictures and the time between samples. A pair of samples is one picture to the model, and evenly spaced ones would join
-// two pictures in a pair: a picture that stays on screen fills a pair of its own, at its own time. Those that change faster
-// are sampled every step, as in any other clip, and the last of them has a pair too when it stayed for a step.
-std::vector<double> slow_samples(const std::vector<double>& at, double step) {
+// A picture of a clip with fewer frames than samples: when it comes on screen, and whether it is nearly the one before it.
+struct Picture {
+    double at;
+    bool near;
+};
+
+// The sample times of such a clip, as a slide show or a page's recording, with `step` between samples. A pair of samples is
+// one picture to the model, and evenly spaced ones would join two pictures in a pair: a picture that stays on screen fills a
+// pair of its own, at its own time. With `join` two that are nearly the same share one. Those that change faster are sampled
+// every step, as in any other clip, and the last of them has a pair too when it stayed for a step.
+std::vector<double> slow_samples(const std::vector<Picture>& pictures, bool join, double step) {
+    std::vector<std::pair<double, double>> at;
+    for (const Picture& p : pictures)
+        if (join && p.near && at.back().first == at.back().second) at.back().second = p.at;
+        else at.push_back({p.at, p.at});
     std::vector<double> out;
     for (size_t i = 0; i < at.size(); ++i) {
-        double t = at[i];
-        while (i + 1 < at.size() && at[i + 1] - at[i] < 1.5 * step) ++i;
-        for (; t + step < at[i]; t += 2 * step) out.insert(out.end(), {t, t + step});
-        if (t < at[i] && at[i] - at[i - 1] >= step) out.insert(out.end(), {t, t});
-        out.insert(out.end(), {at[i], at[i]});
+        double t = at[i].first;
+        while (i + 1 < at.size() && at[i + 1].first - at[i].first < 1.5 * step) ++i;
+        for (; t + step < at[i].first; t += 2 * step) out.insert(out.end(), {t, t + step});
+        if (t < at[i].first && at[i].first - at[i - 1].first >= step) out.insert(out.end(), {t, t});
+        out.insert(out.end(), {at[i].first, at[i].second});
     }
     return out;
 }
@@ -668,7 +686,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     const auto slow = [&] {
         return total < std::min<int64_t>((int64_t) (std::max(seconds, (double) total / fps) * std::min(o.fps, 2.0)), o.max_frames);
     };
-    std::vector<double> at;   // the times of the counted pictures
+    std::vector<Picture> pictures;   // the counted ones
     if (total <= 0 || slow()) {   // neither the container nor the length gives a count, or it is low: decode once to count
         total = 0;
         Reader count(*F);
@@ -681,18 +699,20 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
             core::progress_beat();
             const int cw = ff::field<int>(count.frm, ff::kFrameWidth), ch = ff::field<int>(count.frm, ff::kFrameHeight);
             if (frame_over_limit(cw, ch)) return false;
-            // A recorder writes the same picture again now and then while nothing changes; that is not another one.
+            // A recorder writes the same picture again now and then while nothing changes; that is not another one. One with
+            // a change as small as a clock's is nearly the same.
             const double before = t;
             t = time_of(count.frm, total);
-            if (total == 0 || t - before < 1.5 / o.fps || another_picture(kept.f, count.frm)) {
-                at.push_back(t);
+            const double part = total == 0 || t - before < 1 / o.fps ? 1 : changed(*F, kept.f, count.frm);
+            if (part > 0) {
+                pictures.push_back({t, part < 1.0 / 400});
                 std::swap(kept.f, count.frm);
             }
             if (++total > o.max_source_frames) break;
             if (!rated && seconds <= 0 && too_long(count.span(tb))) return false;
         }
         if (r < 0) return false;
-        if (total > 0 && at.back() < t) at.push_back(t);   // the last frame tells how long the picture stayed
+        if (total > 0 && pictures.back().at < t) pictures.push_back({t, false});   // the last frame tells how long the picture stayed
         const double span = count.span(tb);
         // FFmpeg may also give the rate of a recording's first frames: a rate stays when all the frames keep it, to half a frame.
         // One that comes with a count of the frames is the clip's own, with the time that the last picture stays.
@@ -710,7 +730,11 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     out.indices = o.sample ? o.sample(total, fps) : sample_indices(total, fps, o);
     if (out.indices.empty()) { err = "the video has no frames to sample"; return false; }
     if (slow()) {
-        const std::vector<double> times = slow_samples(at, std::max(1 / o.fps, at.back() / o.max_frames));
+        // Nearly the same pictures share pairs if ones of their own would be more than evenly spaced samples give.
+        const double step = 1 / o.fps, wide = std::max(step, pictures.back().at / o.max_frames);
+        std::vector<double> times = slow_samples(pictures, false, step);
+        if (times.size() > out.indices.size()) times = slow_samples(pictures, true, step);
+        if ((int64_t) times.size() > o.max_frames) times = slow_samples(pictures, true, wide);
         if ((int64_t) times.size() <= o.max_frames) {
             out.fps = 1 / tick;
             out.indices.clear();
