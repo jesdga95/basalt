@@ -5,8 +5,10 @@
 #include "request.hpp"
 
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <cstdio>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -359,6 +361,42 @@ int main() {
                 CHECK(h.req.place_calls == 1);
             }
         }
+    }
+    {   // A fork passes a disk checkpoint in a different spelling and leaves the stored live end behind.
+        const auto dir = std::filesystem::temp_directory_path() /
+                         ("basalt-respell-disk-checkpoint-" + std::to_string(basalt::platform::process_id()));
+        struct Cleanup {
+            std::filesystem::path path;
+            ~Cleanup() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+        } cleanup{dir};
+        const auto utf8 = dir.u8string();
+        const std::vector<int32_t> prompt{10, 3, 12, 11, 12, 6}, respelled{10, 1, 2, 12, 11, 12, 6};
+        const std::vector<ImgKey> moved{{3, 42}, {5, 43}};
+        Harness h(prompt, 16);
+        h.opts.image_pad_id = 12;
+        h.req.geni = true;
+        h.rt.live_ok = false;
+        h.rt.req_imgs = {{2, 42}, {4, 43}};
+        constexpr uint64_t budget = 8u << 20;
+        CHECK(h.rt.disk.open(std::string(utf8.begin(), utf8.end()), 1, budget, h.err_s));
+        basalt::core::SavedConversation saved;
+        saved.live.ids = {10, 1, 2, 12, 11};
+        saved.live.imgs = {{3, 42}};
+        saved.live.state_a.resize(64, 7);
+        saved.checkpoints = {saved.live};
+        saved.live.ids.insert(saved.live.ids.end(), 4097, 11);  // Beyond the writer's live slack.
+        saved.live.ids.back() = 12;
+        saved.live.imgs.push_back({(int64_t) saved.live.ids.size() - 1, 44});
+        CHECK(h.rt.disk.put(basalt::core::SavedConversation(saved), budget));
+        h.rt.disk.flush();
+        CHECK(h.rt.disk.stats().written == 1);
+        CHECK(h.rt.disk.holds(saved.live.ids, saved.live.imgs, 0));
+        CHECK(h.rt.disk.best(prompt.data(), prompt.size(), h.rt.req_imgs, 0).tokens == 0);
+        CHECK(h.rt.disk.best(respelled.data(), respelled.size(), moved, 0).tokens == 5);
+        h.req.respell_prompt();
+        CHECK(h.req.ids32 == respelled);
+        CHECK(h.rt.req_imgs == moved);
+        CHECK(h.rt.disk.best(h.req.ids32.data(), h.req.ids32.size(), h.rt.req_imgs, 0).tokens == 5);
     }
     {   // Another picture in the held one's place, or a prompt that has one fewer: the prompt stays as it is.
         for (const std::vector<ImgKey>& imgs : {std::vector<ImgKey>{{1, 99}, {3, 43}}, std::vector<ImgKey>{}}) {

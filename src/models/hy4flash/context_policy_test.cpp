@@ -80,5 +80,11 @@ int main() {
               "STQ: the FP16 latent rows count");
         check(pick(true, need(8192), 0, false, gib) == 4096 && pick(true, need(8192) + gib, 0, false, gib) == 8192, "the expert ring counts beside the chunk");
     }
+    // STQ prompt FP16 dequant ring & split-mode scratch accounting: each slot allocates gate/up (2*F*L*2) and down
+    // (L*F*2) separately via cudaMalloc, so at 1536 x 1536 each slot rounds to 10 + 6 = 16 MiB (64 MiB for 4 slots).
+    check(kStqDqSlots == 4, "STQ dequant ring depth is 4 slots");
+    check(stq_dequant_ring_bytes(1536, 1536) == (64ull << 20), "STQ dequant ring: 4 slots at 1536x1536 map 64 MiB");
+    check(stq_dequant_ring_bytes(1536, 1536, 2) == (32ull << 20), "STQ dequant ring: 2 slots at 1536x1536 map 32 MiB");
+    check(stq_split_room_bytes(1536, 1536) == (152ull << 20), "STQ split room: 64 MiB ring + 24 MiB gu + 64 MiB base");
     return failures ? 1 : 0;
 }

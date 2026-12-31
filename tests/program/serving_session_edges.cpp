@@ -3,9 +3,81 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
+#include "basalt/core/progress.hpp"
+#include "../platform/file_lease.hpp"
+
 #include <filesystem>
+#include <thread>
 
 using namespace serving_session_test;
+
+namespace {
+
+template <class F>
+bool within(int ms, F&& done) {
+    for (; ms > 0 && !done(); --ms) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return done();
+}
+
+// A restore from disk that hangs beside a decoding slot. A write lease on the state's file holds the read at its open().
+void restore_that_hangs(const std::string& dir, bool stop) {
+    const std::vector<int32_t> prompt(8193, 17), prefix(8192, 17);
+    uint64_t counted = 0;
+    for (const bool sizing : {true, false}) {
+        Fixture fixture(false, 0, 2);
+        auto& rt = *fixture.runtime;
+        auto& store = rt.disk;
+        check(store.open(dir, 17, sizing ? 16 << 20 : counted * 3 / 2, fixture.error), "the hanging read's disk tier opens");
+        if (sizing) {
+            check(store.put(fixture.image(prefix), 16 << 20), "the hanging read's image queues to disk");
+            store.flush();
+            counted = store.stats().counted;
+            continue;
+        }
+        std::filesystem::path state;
+        for (const auto& file : std::filesystem::directory_iterator(dir))
+            if (file.path().filename().string().find("-s") != std::string::npos) state = file.path();
+        check(!state.empty(), "the image has a state file");
+        file_lease::Lease lease(state);
+        check(lease.opened(), "the state file opens");
+        if (!lease.held()) {
+            std::puts("SKIP: no file lease here");
+        } else {
+            fixture.admit(0, fixture.hold(std::vector<int32_t>(128, 5)), true, stop ? 100000 : 64);
+            auto second = fixture.image(std::vector<int32_t>(8192, 23));
+            const auto beats = [] { return basalt::core::progress().beats.load(); };
+            bool waits = false, kept = false, as_meant = false;
+            std::thread other([&] {
+                waits = within(10000, [&] { return lease.wanted(); });
+                kept = !store.put(std::move(second), 16 << 20);   // room for one image, and that one is being read
+                if (stop) {
+                    rt.stop_req.store(true);
+                    const uint64_t from = beats();
+                    as_meant = within(5000, [&] { return beats() > from + 100; });
+                } else {
+                    as_meant = within(50, [&] {   // the slot ends; then nothing moves
+                        const uint64_t from = beats();
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                        return beats() == from;
+                    });
+                }
+                lease.release();
+            });
+            const int64_t from = fixture.admit(1, fixture.hold(prompt), false);
+            other.join();
+            check(waits, "the read waits for the lease");
+            check(kept, "an image being read is not evicted");
+            check(as_meant, stop ? "a STOP leaves the decoding slot its windows" : "a read that hangs gives the watchdog no beat");
+            if (!stop) check(from == 8192, "the read goes on and restores the image");
+            rt.bs[0].stop = true;
+            fixture.finish();
+        }
+    }
+    std::error_code error;
+    std::filesystem::remove_all(dir, error);
+}
+
+}  // namespace
 
 void serving_session_edges() {
     const std::vector<int32_t> prompt(8193, 17);
@@ -199,6 +271,28 @@ void serving_session_edges() {
     }
     const std::string dir = basalt::platform::temp_dir() + "/basalt-serving-state-" +
                             std::to_string(basalt::platform::process_id());
+    const std::string spill_dir = dir + "-spill";
+    {
+        size_t bytes = 0;
+        { Fixture sized(false); bytes = sized.image(prefix).bytes(); }
+        Fixture fixture(false, bytes * 3 / 2, 2);   // room for one image beside the few cells of the other tier's figures
+        auto& rt = *fixture.runtime;
+        check(rt.disk.open(spill_dir, 17, 16 << 20, fixture.error), "the spill test's disk tier opens");
+        rt.conversations->set_spill(true);
+        check(rt.conversations->put(fixture.image(prefix)), "the borrowed image parks");
+        // another conversation takes the borrowed image's room while the restore runs, so its return pushes that one out
+        fixture.sessions[0]->on_restore = [&] {
+            check(rt.conversations->put(fixture.image(std::vector<int32_t>(8192, 23))), "a second image parks meanwhile");
+        };
+        check(fixture.admit(0, fixture.hold(prompt)) == 8192, "the receiver restores the borrowed image");
+        fixture.sessions[0]->on_restore = {};
+        check(rt.conversations->take_spilled().empty(), "no conversation waits unseen between the two tiers");
+        rt.disk.flush();
+        check(rt.disk.stats().written == 1, "the conversation pushed out by a returning image reaches the disk");
+        fixture.finish();
+    }
+    std::error_code gone;
+    std::filesystem::remove_all(std::filesystem::path(reinterpret_cast<const char8_t*>(spill_dir.c_str())), gone);
     {
         Fixture fixture(false, 0);
         auto& store = fixture.runtime->disk;
@@ -228,6 +322,31 @@ void serving_session_edges() {
             reader.reset();
         }
     }
+    {
+        // A restore from disk beside a decoding slot: the slot's windows run during the read, before the restore.
+        Fixture fixture(false, 0, 2);
+        auto& store = fixture.runtime->disk;
+        check(store.open(dir + "-beside", 17, 16 << 20, fixture.error), "the beside-read disk tier opens");
+        check(store.put(fixture.image(prefix), 16 << 20), "the beside-read image queues to disk");
+        store.flush();
+        std::vector<int32_t> other(128, 5);
+        fixture.admit(0, fixture.hold(other), true, 64);
+        const int64_t before = fixture.runtime->bs[0].p;
+        int64_t at_restore = -1;
+        fixture.sessions[1]->on_restore = [&] { at_restore = fixture.runtime->bs[0].p; };
+        check(fixture.admit(1, fixture.hold(prompt), false) == 8192, "the second slot restores from disk");
+        check(at_restore > before, "the decoding slot's windows run while the disk tier is read");
+        check(fixture.runtime->restore_reserved == 0 && !fixture.runtime->checks_read,
+              "the read's holds end with it");
+        check(store.landed() > 0, "what the read brought in is counted as it lands");
+        fixture.finish();
+    }
+    {
+        std::error_code error;
+        std::filesystem::remove_all(std::filesystem::path(reinterpret_cast<const char8_t*>((dir + "-beside").c_str())), error);
+        check(!error, "the beside-read directory is removed");
+    }
+    for (const bool stop : {false, true}) restore_that_hangs(dir + "-hang", stop);
     {
         // Concurrent read_beside pacing: a fresh admission reads chunks beside an active decoding slot,
         // runs decode rounds across both chunks, and leaves shared pacing atomics cleanly reset.
@@ -266,6 +385,92 @@ void serving_session_edges() {
                   !basalt::model::beside_unpaced().load() && !basalt::model::batch_capture_held().load(),
               "mid-chunk drain leaves all shared pacing atomics cleanly reset");
         fixture.finish();
+    }
+    {
+        // Short prompts that arrive together are read whole whichever slot the first one takes: slot 0's request draws its
+        // first token before it joins the batch, the other slots' first tokens come from their first window.
+        const auto beside_reads = [](const std::vector<int>& order, int64_t burst_rows, int windows_after_first) {
+            Fixture fixture(false, 0, 6);
+            for (auto* s : fixture.sessions) {
+                s->window_rows_ = 8192;
+                s->between_min_rows_ = 1024;
+                s->burst_rows_ = burst_rows;
+            }
+            for (size_t i = 0; i < order.size(); ++i) {
+                const std::vector<int32_t> ids(9110, 20 + (int32_t) i);
+                check(fixture.admit(order[i], fixture.hold(ids), false, 64) == 0, "each prompt of the burst is read from its start");
+                for (int w = 0; i == 0 && w < windows_after_first; ++w)
+                    check(fixture.runtime->next_batch_window(), "the first reply goes on before the others arrive");
+            }
+            int calls = 0;
+            for (auto* s : fixture.sessions) calls += s->beside_calls.load();
+            for (int round = 0; fixture.runtime->batch_running() && round < 100; ++round)
+                check(fixture.runtime->next_batch_window(), "the replies of the burst go on");
+            check(!fixture.runtime->batch_running(), "every reply of the burst ends");
+            return calls;
+        };
+        for (const std::vector<int>& order : {std::vector<int>{0, 1, 2, 3, 4, 5}, {1, 2, 0, 3, 4, 5}, {1, 2, 3, 4, 5, 0}}) {
+            check(beside_reads(order, 16384, 0) == 0, "a burst is read whole whichever slot comes first");
+            check(beside_reads(order, 0, 0) > 0, "without burst rows the later prompts are read beside the first replies");
+            check(beside_reads(order, 16384, 1) > 0, "a reply past its first window is not held for later prompts");
+        }
+    }
+    for (const int slot : {0, 1}) {
+        // A read that gave way with rows left short of its stop: its own request goes on from it, also past a cut another
+        // held prompt adds before that stop; once that request has gone, a prompt that ends sooner is read from the start.
+        for (const bool gone : {false, true}) {
+            Fixture fixture(true, 0, 2);
+            auto& rt = *fixture.runtime;
+            auto* session = fixture.sessions[(size_t) slot];
+            session->window_rows_ = 2048;
+            session->leaves_rows = true;
+            const std::vector<int32_t> long_prompt(20001, 9);
+            const auto owner = fixture.hold(long_prompt);
+            session->on_read = [&] { rt.in_lines.push_back("BYIELD " + std::to_string(slot)); };
+            fixture.admit(slot, owner);
+            session->on_read = {};
+            check(rt.bs[(size_t) slot].partial && rt.bs[(size_t) slot].ids.size() == 2048, "the read gives way after a chunk");
+            std::vector<int32_t> other(long_prompt.begin(), long_prompt.begin() + 6000);
+            other.insert(other.end(), 100, 8);
+            const auto handle = fixture.hold(other);
+            if (gone) {
+                rt.prompt_command("PFREE " + std::to_string(owner));
+                check(fixture.admit(slot, handle) == 0, "a sooner stop does not go on from the part read");
+            } else {
+                check(fixture.admit(slot, owner) == 2048, "the request goes on from its part");
+            }
+            check(rt.bs[(size_t) slot].active, "the prompt is read and decodes");
+            fixture.finish();
+        }
+        // What may go on from the part once its request has gone, by the tokens after it: a stop as far as the read's own, or
+        // past it. One token more is decoded with no read before it. An earlier checkpoint stays usable.
+        struct Case { int64_t more; bool checkpoint, goes_on; };
+        for (const Case c : {Case{1, false, false}, Case{2, false, false}, Case{17953, false, true}, Case{18053, false, true},
+                             Case{1, true, false}, Case{500, true, false}}) {
+            Fixture fixture(true, 0, 2);
+            auto& rt = *fixture.runtime;
+            auto* session = fixture.sessions[(size_t) slot];
+            session->window_rows_ = 2048;
+            session->leaves_rows = true;
+            if (c.checkpoint) {
+                fixture.admit(slot, fixture.hold(std::vector<int32_t>(1000, 9)));
+                fixture.finish();
+            }
+            const auto owner = fixture.hold(std::vector<int32_t>(20001, 9));
+            session->on_read = [&] { rt.in_lines.push_back("BYIELD " + std::to_string(slot)); };
+            const int64_t kept = fixture.admit(slot, owner);
+            session->on_read = {};
+            check((kept > 0) == c.checkpoint, "the long read starts at the checkpoint, when there is one");
+            const auto held = rt.bs[(size_t) slot].ids;
+            check(rt.bs[(size_t) slot].partial && held.size() == 2048, "the read gives way after a chunk");
+            rt.prompt_command("PFREE " + std::to_string(owner));
+            std::vector<int32_t> next(held);
+            next.insert(next.end(), (size_t) c.more, 100);
+            check(fixture.admit(slot, fixture.hold(next)) == (c.goes_on ? (int64_t) held.size() : kept),
+                  "only a stop as far as the read's own goes on from the part");
+            check(rt.bs[(size_t) slot].active, "the prompt after a part is read and decodes");
+            fixture.finish();
+        }
     }
     std::error_code error;
     check(std::filesystem::remove_all(std::filesystem::path(reinterpret_cast<const char8_t*>(dir.c_str())), error) > 0 && !error,

@@ -611,7 +611,7 @@ int main(int argc, char** argv) {
     }
 
     {   // the cluster top-k against the reference top-k
-        const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, S_);
+        const int64_t cap = k::qsa_selection_capacity(S_);
         int64_t same_n = 0, total = 0;
         float* d_sc = dalloc<float>((size_t) 16 * MAXB);
         int32_t* d_st = dalloc<int32_t>(16 * k::kStepCount);
@@ -666,7 +666,7 @@ int main(int argc, char** argv) {
         up(d_steps, steps);
         const size_t flush_n = 256u << 20;
         char* flush = dalloc<char>(flush_n);
-        const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, S_);
+        const int64_t cap = k::qsa_selection_capacity(S_);
         int32_t* d_ids = dalloc<int32_t>((size_t) 3 * cap);
         const double bytes = 12501.0 * ID * 4;
         for (int cold = 0; cold < 2; ++cold) {

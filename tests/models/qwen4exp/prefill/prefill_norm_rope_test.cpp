@@ -1,6 +1,7 @@
 // Prompt query/key normalization and rotation, including the split query projection and in-place keys.
 #include "basalt/kernels/rope_scaling.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 
 #include <cuda_runtime.h>
@@ -104,6 +105,61 @@ int main() {
     basalt::models::qwen4exp::active_shape_index_ref() = basalt::models::qwen4exp::kA3bShape;
     for (int dim = 64; dim <= 256; dim += 32)
         if (!check<float>(5, dim, false) || !check<uint16_t>(5, dim, true)) return 1;
-    return check<uint16_t>(16, 256, true) && check<uint16_t>(2, 256, false) && check<float>(4, 128, false) &&
-           check<float>(24, 256, true) ? 0 : 1;
+    const bool ok = check<uint16_t>(16, 256, true) && check<uint16_t>(2, 256, false) && check<float>(4, 128, false) &&
+                    check<float>(24, 256, true);
+    if (!ok) return 1;
+    // Regression check: hand-off buffers pin when possible, fall back to 4 KiB-aligned pageable memory only on
+    // known pin refusals, and propagate non-pin CUDA runtime errors with their diagnostic.
+    {
+        constexpr size_t kFloats = 16384;
+        constexpr size_t kBytes = kFloats * sizeof(float);
+        std::vector<float> src(kFloats), dst(kFloats, 0.0f);
+        for (size_t i = 0; i < kFloats; ++i) src[i] = (float) ((int) (i % 97) - 48) * 0.125f;
+        float *d_in = nullptr, *d_out = nullptr;
+        ck(cudaMalloc((void**) &d_in, kBytes));
+        ck(cudaMalloc((void**) &d_out, kBytes));
+        ck(cudaMemcpy(d_in, src.data(), kBytes, cudaMemcpyHostToDevice));
+        int bad = 0;
+        for (const int sim : {(int) cudaSuccess, (int) cudaErrorMemoryAllocation, (int) cudaErrorOperatingSystem}) {
+            float* hand = nullptr;
+            bool pinned = false;
+            std::string err;
+            if (!basalt::prefill::alloc_hand_off_buffer(hand, pinned, kBytes, sim != 0 ? 1 : 0, err, sim) ||
+                hand == nullptr) {
+                std::fprintf(stderr, "hand-off buffer alloc failed (sim=%d): %s\n", sim, err.c_str());
+                return 1;
+            }
+            if (sim != 0 && (pinned || ((uintptr_t) hand % 4096) != 0)) {
+                std::fprintf(stderr, "pageable fallback hand-off buffer invalid (sim=%d pinned=%d)\n", sim, (int) pinned);
+                return 1;
+            }
+            ck(cudaMemcpyAsync(hand, d_in, kBytes, cudaMemcpyDeviceToHost, nullptr));
+            ck(cudaStreamSynchronize(nullptr));
+            ck(cudaMemcpyAsync(d_out, hand, kBytes, cudaMemcpyHostToDevice, nullptr));
+            ck(cudaStreamSynchronize(nullptr));
+            ck(cudaMemcpy(dst.data(), d_out, kBytes, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < kFloats; ++i) bad += dst[i] != src[i];
+            basalt::prefill::free_hand_off_buffer(hand, pinned);
+            if (hand != nullptr || pinned) {
+                std::fprintf(stderr, "hand-off buffer free did not clear state\n");
+                return 1;
+            }
+        }
+        for (const int sim : {(int) cudaErrorInvalidValue, (int) cudaErrorNoDevice}) {
+            float* hand = nullptr;
+            bool pinned = false;
+            std::string err;
+            if (basalt::prefill::alloc_hand_off_buffer(hand, pinned, kBytes, 0, err, sim) || hand != nullptr || pinned ||
+                err.empty()) {
+                std::fprintf(stderr, "hand-off buffer unexpectedly recovered from non-pin error %d (err='%s')\n", sim,
+                             err.c_str());
+                return 1;
+            }
+        }
+        ck(cudaFree(d_in));
+        ck(cudaFree(d_out));
+        std::printf("hand-off buffer pinned + pageable fallback + non-pin error guard: %d differences\n", bad);
+        if (bad != 0) return 1;
+    }
+    return 0;
 }

@@ -1,0 +1,38 @@
+{
+  "submitter": "bishuyuan1998",
+  "date": "2026-12-28",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Laptop GPU",
+      "vram_gib": 8,
+      "power_w": 50,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 27.7,
+      "sm_mhz": 2715,
+      "mem_mhz": 9001
+    }
+  ],
+  "ram_gib": 64,
+  "cpu": "Intel Core 7 240H, 10 cores",
+  "ram_gbps": 74.9,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 4450.5,
+  "prefill_64k_tps": 5074.0,
+  "decode_tps": 172.8,
+  "decode_conv_tps": 103.0,
+  "decode_struct_tps": 211.3,
+  "decode_prose_tps": 96.3,
+  "accept_conv_pct": 54.7,
+  "accept_struct_pct": 94.5,
+  "accept_prose_pct": 51.4,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

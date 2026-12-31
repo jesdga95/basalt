@@ -23,6 +23,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/hy4flash/context_policy.hpp"
+#include "models/hy4flash/session_bufs.hpp"
 
 #include <cuda_runtime.h>
 
@@ -306,8 +307,7 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     }
     s.fixed = {kSplitPromptFloor, kSplitPromptFloor + head_side};
     if (has_stq_layers()) {   // the STQ prompt path's per-card scratch: the FP16 dequant ring, the gate/up intermediate,
-        const uint64_t stq_room =                               // the fused path and the staging (session's build_scratch)
-            6ull * (uint64_t) g.n_latent * (uint64_t) g.n_ff_exp * 2ull + 2ull * (uint64_t) 2048 * (uint64_t) g.n_ff_exp * 4ull + (64ull << 20);
+        const uint64_t stq_room = ctxp::stq_split_room_bytes(g.n_latent, g.n_ff_exp);   // the fused path and the staging (session's build_scratch)
         for (uint64_t& f : s.fixed) f += stq_room;
     }
     split_room_.clear();

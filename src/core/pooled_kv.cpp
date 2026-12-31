@@ -1,5 +1,6 @@
 // src/core/pooled_kv.cpp - a session's per-position caches backed from a model's KV pool (pooled_kv.hpp).
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
@@ -13,6 +14,7 @@ bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, in
     const auto one = [&](uint8_t* h, uint8_t* d, size_t k) {
         return device_copy(to_host ? h : d, to_host ? d : h, k, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice) == cudaSuccess;
     };
+    if (to_host) map_copy_target(host, n);
     if (cs == 0) return one(host, dev + at, n);
     const auto addr = [&](size_t x) { return dev + (x / row) * (size_t) cs + x % row; };
     if (at % row != 0) {   // the rest of a cell
@@ -248,6 +250,14 @@ uint64_t PooledKv::growth(int64_t positions) const {
     return n;
 }
 
+uint64_t PooledKv::host_growth(int64_t positions) const {
+    uint64_t n = 0;
+    for (size_t i = 0; i < arrays_.size(); ++i)
+        if (arrays_[i]->host_vmm())
+            n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
+    return n;
+}
+
 uint64_t PooledKv::pages_growth(int64_t positions) const {
     uint64_t n = 0;
     for (size_t i = 0; i < arrays_.size(); ++i)
@@ -265,6 +275,12 @@ bool PooledKv::usable() const {
 bool PooledKv::out_of_memory() const {
     for (const auto& a : arrays_)
         if (a->out_of_memory()) return true;
+    return false;
+}
+
+bool PooledKv::host_out_of_memory() const {
+    for (const auto& a : arrays_)
+        if (a->host_vmm() && a->out_of_memory()) return true;
     return false;
 }
 

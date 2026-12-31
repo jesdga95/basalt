@@ -301,7 +301,6 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     } end_on_first{*this};
     set_card(0);
     void* st = stream_;
-    if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return fail(kSkippedRows);
     if (T > 1 && !dump_dir_.empty()) return fail("deepseek41: a decode window cannot run with tensor dumps");
     if (pos > 0 && (int64_t) hist_.size() < pos)
         return fail("positions must be consecutive from 0 (the session keeps one sequence)");

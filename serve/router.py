@@ -61,7 +61,8 @@ class Router(RouterQueue, RouterStatus):
     clock = staticmethod(time.time)                     # when a request arrived and how long it waited (tests set it)
 
     def __init__(self, services: list, cache_mib: int = 0, ram_floor_mib: int = 0, shared=None, registry=None, *, pools=None,
-                 max_loaded: int = 1, max_queue: int = 0, queue_timeout: float = 0, pool_spread: bool = False):
+                 max_loaded: int = 1, max_queue: int = 0, queue_timeout: float = 0, pool_spread: bool = False,
+                 session_dates_path=None):
         """`cache_mib` is the model cache's budget (0: off); `ram_floor_mib` the available RAM under which the least
         recently used parked model is ended. With a `registry` the services come later, one `add_service` each, while
         `shared` (the settings every model shares) is all the router has; without one the first service holds them.
@@ -106,7 +107,7 @@ class Router(RouterQueue, RouterStatus):
         self.worker = None
         self.live = LiveRequests()                      # the running requests, for answer now
         self.peaks = Peaks()                            # each model's high-water marks since start, for /metrics
-        self.session_dates = SessionDates(POOL_SESSION_LIMIT)   # one pin per session, shared by all replicas
+        self.session_dates = SessionDates(POOL_SESSION_LIMIT, session_dates_path)   # one pin per session, shared by all replicas
 
     def replicas_for(self, svc):
         return self.pools.get(base_of(svc), (base_of(svc),))
@@ -427,6 +428,8 @@ class Router(RouterQueue, RouterStatus):
             result = "not loaded"
             if wake:
                 for replica in replicas:
+                    if replica in self.primary and not replica.external_sleep and not replica.loaded():
+                        continue
                     result = replica.wake()
                     if result != "awake":
                         break

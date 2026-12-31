@@ -337,6 +337,21 @@ void Runtime::shed_if_low() {
     }
     if (drop == shed_drop) return;
     shed_drop = drop;
+    // Reclaim clean file-mapped model pages before evicting parked conversations: returning those pages to the OS
+    // loses no cached state and can lift the guard back to Ok on its own.
+    {
+        const uint64_t pre_view = basalt::platform::available_memory();
+        basalt::platform::ram_guard_reclaim_now();
+        basalt::platform::ram_guard_refresh();
+        const uint64_t post_view = basalt::platform::available_memory();
+        if (post_view > pre_view && post_view - pre_view > (32ull << 20))
+            basalt::log::info("basalt serve", "RAM guard: reclaimed %llu MiB of mapped model view (%llu MiB free now)",
+                              (unsigned long long) ((post_view - pre_view) >> 20),
+                              (unsigned long long) (post_view >> 20));
+        if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok &&
+            !basalt::platform::ram_guard_commit_low())
+            return;
+    }
     if (conversations) {
         const size_t parked = conversations->size();
         const size_t freed = conversations->clear();
@@ -356,9 +371,16 @@ void Runtime::shed_if_low() {
                           pooled >> 20);
     const uint64_t before = basalt::platform::available_memory();
     basalt::platform::release_free_heap();
+    basalt::platform::ram_guard_refresh();
     const uint64_t after = basalt::platform::available_memory();
     basalt::log::info("basalt serve", "RAM guard: free heap returned to the OS, %lld MiB free now (%+lld MiB)",
                       (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
+}
+
+void Runtime::store_spilled() {
+    if (!conversations) return;
+    for (auto& sc : conversations->take_spilled())
+        if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
 }
 
 void Runtime::release_park_heap() {
@@ -750,11 +772,11 @@ int Runtime::shutdown() {
     // the conversations this process holds go to the disk tier before it ends
     if (disk.enabled()) {
         const auto t0 = Clock::now();
-        const size_t written = spill_to_disk(true, SIZE_MAX);
+        const size_t submitted = spill_to_disk(true, SIZE_MAX);
         const auto st = disk.stats();
-        basalt::log::info("basalt serve", "conversation cache: %zu conversations written to disk at exit in %.0f ms; "
+        basalt::log::info("basalt serve", "conversation cache: submitted %zu to the disk tier at exit in %.0f ms; "
                           "on disk %zu (%.2f GiB); since the start written %zu (%.2f GiB, %.2f GiB with the shared "
-                          "files they reuse), read back %zu (%.2f GiB), evicted %zu, dropped %zu", written,
+                          "files they reuse), read back %zu (%.2f GiB), evicted %zu, dropped %zu", submitted,
                           std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), st.files,
                           (double) st.bytes / 1073741824.0, st.written, (double) st.written_bytes / 1073741824.0,
                           (double) st.whole_bytes / 1073741824.0, st.restored, (double) st.read_bytes / 1073741824.0,

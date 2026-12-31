@@ -181,6 +181,24 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
         other_small_n = (size_t) (split - other.begin());
         std::stable_partition(file_exps.begin(), file_exps.end(), is_staged_small);
     }
+    if (other.size() > other_small_n + 3) {
+        // Interleave largest and smallest large Phase-2 experts after the small staged prefix so wide GEMMs hide
+        // dequant ring latency without breaking up the partitioned small-expert groups.
+        auto tail_begin = other.begin() + (std::ptrdiff_t) other_small_n;
+        std::sort(tail_begin, other.end(), [](const ActiveExp& a, const ActiveExp& b) { return a.ne > b.ne; });
+        const size_t n_tail = other.size() - other_small_n;
+        std::vector<ActiveExp> inter;
+        inter.reserve(n_tail);
+        size_t lo = 0, hi = n_tail - 1;
+        while (lo <= hi) {
+            inter.push_back(other[other_small_n + lo]);
+            if (lo < hi) inter.push_back(other[other_small_n + hi]);
+            ++lo;
+            if (hi == 0) break;
+            --hi;
+        }
+        std::copy(inter.begin(), inter.end(), tail_begin);
+    }
     struct FileGuard {
         core::FileReads& reads;
         std::unique_lock<std::mutex> lk;
@@ -468,12 +486,11 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                 if (staged) cudaEventRecord(staged->done, st);
                 continue;
             }
-            // large: FP16 dequant in the double-buffered ring on the dequant stream, the clamped-SwiGLU GEMMs on st
-            const int d = (int) (stq_dq_seq_++ & 1);
+            // large: FP16 dequant in the ring on the dequant stream, the clamped-SwiGLU GEMMs on st
+            const int d = (int) (stq_dq_seq_++ % (uint64_t) kStqDqSlots);
             if (staged) cudaStreamWaitEvent(stq_dq_stream_, staged->copied, 0);
             cudaStreamWaitEvent(stq_dq_stream_, stq_dq_free_[d], 0);
-            kernels::exl3_dequant_gu_f16(ae.Lb, blob_dev, stq_dq_gu_[d], stq_dq_stream_);
-            kernels::exl3_dequant_down_f16(ae.Lb, blob_dev, stq_dq_dn_[d], stq_dq_stream_);
+            kernels::exl3_dequant_expert_f16(ae.Lb, blob_dev, stq_dq_gu_[d], stq_dq_dn_[d], stq_dq_stream_);
             cudaEventRecord(stq_dq_done_[d], stq_dq_stream_);
             if (staged) cudaEventRecord(staged->done, stq_dq_stream_);
             cudaStreamWaitEvent(st, stq_dq_done_[d], 0);

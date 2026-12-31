@@ -70,7 +70,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
         for (int64_t b = b0; b < b1; ++b) {
             const int w = weight(b);
             if (w == 0) continue;
-            const uint32_t k = order_key(sc[b]);
+            const uint32_t k = block_order_key(sc[b], b == n_bid);
             if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[(k >> shift) & 255], w);
         }
         __syncthreads();
@@ -95,7 +95,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
     for (int64_t b = b0; b < b1; ++b) {
         const int w = weight(b);
         if (w == 0) continue;
-        const uint32_t k = order_key(sc[b]);
+        const uint32_t k = block_order_key(sc[b], b == n_bid);
         if (k > thr) gt += w;
         else if (k == thr) eq += w;
     }
@@ -129,7 +129,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
     for (int64_t b = b0; b < b1; ++b) {
         const int w = weight(b);
         if (w == 0) continue;
-        const uint32_t k = order_key(sc[b]);
+        const uint32_t k = block_order_key(sc[b], b == n_bid);
         if (k > thr) {
             for (int c = 0; c < w; ++c) out[wpos++] = (int32_t) (b * R + c);
         } else if (k == thr) {

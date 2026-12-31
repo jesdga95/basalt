@@ -37,11 +37,7 @@ bool ExpertTier::shared_try_open(uint64_t host_room) {
     // The deferred rendezvous (owner populates after attacher maps) needs platform semantics not everywhere
     // available yet; where unsupported the private tier path below is unchanged.
     if (!platform::SharedMemoryRegion::deferred_rendezvous_supported()) return false;
-    if (!s_.shared_ram_ok || any_per_expert() || !peers_.empty()) return false;
-    // Registration rounds each per-layer span up to 2 MiB; canonical offsets advance by unpadded layer sizes,
-    // so a layer size that is not a 2 MiB multiple would make neighbouring registrations overlap.
-    for (int l = 0; l < n_layers_; ++l)
-        if (((uint64_t) n_expert_ * s_.layers[(size_t) l].blob_bytes) % (2ull << 20) != 0) return false;
+    if (!s_.shared_ram_ok || !peers_.empty()) return false;
     if (s_.gpus.mode != program::GpuMode::One || s_.gpus.cards.size() > 1) return false;
     if ((s_.profile_layers > 0 && s_.profile_layers != n_layers_) || s_.mxfp4_sector_layers) return false;
     // Diagnostic placement controls are refused only where they would break the complete-RAM requirement:
@@ -52,16 +48,32 @@ bool ExpertTier::shared_try_open(uint64_t host_room) {
     if (s_.resident_budget != 0 || (s_.diag_tier_ram >= 0 && s_.diag_tier_ram < n_expert_)) return false;
     const std::string group = core::SharedRamRegion::env_group();
     if (group.empty()) return false;
+    // Canonical layout: every layer starts on a 2 MiB boundary (registration rounds each layer's span up to
+    // 2 MiB, so a padded start keeps neighbouring registrations apart whatever the layer's exact size is) and
+    // its experts follow one another at their exact sizes: the same offsets in every replica, for uniform and
+    // per-expert layers alike.
     uint64_t region = 0;
-    for (int l = 0; l < n_layers_; ++l)
-        region += (uint64_t) n_expert_ * s_.layers[(size_t) l].blob_bytes;
+    for (int l = 0; l < n_layers_; ++l) region += core::ram_padded(layer_bytes(l));
     if (region == 0) return false;
     uint64_t fp = 1469598103934665603ull;
     const auto mix = [&](uint64_t v) { fp = core::fnv1a64((const uint8_t*) &v, sizeof(v), fp); };
-    mix(2);  // representation version: canonical pack bytes, sparse-down transformed by the owner before ready
+    mix(3);  // representation version: canonical pack bytes, sparse-down transformed by the owner before ready
     mix((uint64_t) n_layers_);
     mix((uint64_t) n_expert_);
     mix(region);
+    mix(any_per_expert() ? 1 : 0);
+    for (int l = 0; l < n_layers_; ++l) {
+        mix(layer_bytes(l));
+        if (has_per_expert(l)) {
+            const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
+            for (int e = 0; e < n_expert_; ++e) {
+                mix(blob_bytes_at(l, e));
+                // v8 packs: the expert types pick the CPU kernels a replica runs; bind them beside the sizes.
+                if ((int) el.expert_gu_type.size() > e) mix((uint64_t) (uint32_t) el.expert_gu_type[(size_t) e]);
+                if ((int) el.expert_d_type.size() > e) mix((uint64_t) (uint32_t) el.expert_d_type[(size_t) e]);
+            }
+        }
+    }
     mix(s_.sparse_down ? 1 : 0);
     // Bind the effective transformed representation, not only the requested flag: mix exactly the capability
     // gate init_sparse_down applies (avx512_novbmi or avx2) plus the geometry predicate, so two replicas whose
@@ -118,7 +130,7 @@ bool ExpertTier::shared_try_open(uint64_t host_room) {
     uint64_t at = 0;
     for (int l = 0; l < n_layers_; ++l) {
         shared_layer_off_[(size_t) l] = at;
-        at += (uint64_t) n_expert_ * s_.layers[(size_t) l].blob_bytes;
+        at += core::ram_padded(layer_bytes(l));
     }
     shared_region_bytes_ = region;
     shared_held_ = true;
@@ -137,7 +149,7 @@ bool ExpertTier::shared_pin(std::string& err) {
     std::vector<uint64_t> bytes((size_t) n_layers_, 0);
     for (int l = 0; l < n_layers_; ++l) {
         spans[(size_t) l] = ram_[(size_t) l];
-        bytes[(size_t) l] = (uint64_t) n_expert_ * s_.layers[(size_t) l].blob_bytes;
+        bytes[(size_t) l] = layer_bytes(l);
     }
     ram_pins_ = core::pin_ram_spans(spans, bytes, /*mapped=*/true);
     uint64_t registered = 0;
@@ -226,6 +238,16 @@ bool ExpertTier::load_shared_ram(core::LoadPlan& plan) {
             ram_[(size_t) l] = shared_ram_.data() + shared_layer_off_[(size_t) l];
             for (int e = 0; e < n_expert_; ++e)
                 ram_idx_[(size_t) l * (size_t) n_expert_ + (size_t) e] = e;
+        }
+        // A per-expert layer's places take the experts' own sizes: every expert is in the region, so place e
+        // is expert e and its offset is the cumulative size of the layer's experts (the canonical packing).
+        place_off_.assign((size_t) n_layers_, {});
+        for (int l = 0; l < n_layers_; ++l) {
+            if (!has_per_expert(l)) continue;
+            std::vector<uint64_t>& off = place_off_[(size_t) l];
+            off.reserve((size_t) n_expert_ + 1);
+            off.push_back(0);
+            for (int e = 0; e < n_expert_; ++e) off.push_back(off.back() + blob_bytes_at(l, e));
         }
         ram_allocations_.resize((size_t) n_layers_);
         ram_queued_ = true;

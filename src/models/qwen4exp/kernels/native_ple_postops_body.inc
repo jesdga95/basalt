@@ -282,7 +282,7 @@ __device__ __forceinline__ void ple_win_rows_dev(const PleWinRows& a, int h, int
 __global__ void __launch_bounds__(1024) ple_win_rows_kernel(PleWinRows a) { ple_win_rows_dev(a, blockIdx.x, blockIdx.y); }
 // channel c: the T rows' conv and residual in order, each row's advanced history copied out, the last kept
 __device__ __forceinline__ void ple_win_conv_dev(float* R, const float* gated, const float* normalized,
-                                                 const uint16_t* weights, float* history, float* snap, int T, int c) {
+                                                 const uint16_t* weights, float* history, float* snap, int T, int c, const int32_t* depth = nullptr) {
     if (c >= D) return;
     float hist[HISTORY], wk[4];
 #pragma unroll
@@ -291,10 +291,11 @@ __device__ __forceinline__ void ple_win_conv_dev(float* R, const float* gated, c
     for (int k = 0; k < 4; ++k) wk[k] = __half2float(__ushort_as_half(weights[c * 4 + k]));
     float last[HISTORY];
     for (int t = 0; t < T; ++t) {
+        const int d = depth && t == T - 1 ? *depth : t;
         float sum = 0;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            const int p = t - 9 + 3 * k;
+            const int p = k == 3 ? t : d - 9 + 3 * k;
             const float x = p >= 0 ? normalized[size_t(p) * D + c] : hist[9 + p];
             const float term = __fmul_rn(x, wk[k]);
             sum = k == 0 ? term : __fadd_rn(sum, term);
@@ -304,8 +305,8 @@ __device__ __forceinline__ void ple_win_conv_dev(float* R, const float* gated, c
         R[i] = __fadd_rn(R[i], __fadd_rn(gated[i], activation));
 #pragma unroll
         for (int r = 0; r < HISTORY; ++r) {
-            const int p = t - (HISTORY - 1) + r;
-            last[r] = p >= 0 ? normalized[size_t(p) * D + c] : hist[t + 1 + r];
+            const int p = r == HISTORY - 1 ? t : d - (HISTORY - 1) + r;
+            last[r] = p >= 0 ? normalized[size_t(p) * D + c] : hist[d + 1 + r];
             snap[size_t(t) * HISTORY * D + size_t(c) * HISTORY + r] = last[r];
         }
     }
@@ -313,8 +314,8 @@ __device__ __forceinline__ void ple_win_conv_dev(float* R, const float* gated, c
     for (int r = 0; r < HISTORY; ++r) history[size_t(c) * HISTORY + r] = last[r];
 }
 __global__ void __launch_bounds__(128) ple_win_conv_kernel(float* R, const float* gated, const float* normalized,
-                                                          const uint16_t* weights, float* history, float* snap, int T) {
-    ple_win_conv_dev(R, gated, normalized, weights, history, snap, T, blockIdx.x * blockDim.x + threadIdx.x);
+                                                          const uint16_t* weights, float* history, float* snap, int T, const int32_t* depth) {
+    ple_win_conv_dev(R, gated, normalized, weights, history, snap, T, blockIdx.x * blockDim.x + threadIdx.x, depth);
 }
 
 // the rows are segments of different sequences: a segment's first row runs its rows' conv in order over the history
@@ -390,7 +391,7 @@ void native_ple_window(const PleWindowArgs& a, const PleWeights& w, void* stream
         ple_win_conv_seg_kernel<<<dim3(D / 128, unsigned(a.T)), 128, 0, st>>>(a.R, r.gated, r.normalized, w.conv1d_f16,
                                                                               a.history, a.hist_snap, a.segs);
     else
-        ple_win_conv_kernel<<<D / 128, 128, 0, st>>>(a.R, r.gated, r.normalized, w.conv1d_f16, a.history, a.hist_snap, a.T);
+        ple_win_conv_kernel<<<D / 128, 128, 0, st>>>(a.R, r.gated, r.normalized, w.conv1d_f16, a.history, a.hist_snap, a.T, a.last_depth);
     launch_check();
 }
 

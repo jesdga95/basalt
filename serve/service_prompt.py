@@ -10,9 +10,10 @@ from serve.api.grammar import tool_grammar_enabled
 from serve.engine.errors import EngineStarting, ModelBusy
 from serve.frontend import (EFFORT_TIERS, VIDEO_SAMPLING, ToolsWithDeferred, effort_kwargs, forced_call, images_of,
                             mark_think_literals, media_of, unmark_think_literals)
-from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, room_error
+from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, replace_surrogates, room_error
 from serve.prompt_prefix_cache import PromptPrefixCache
 from serve.engine.image_source import POLICY, USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
+from serve.engine.media_file import image_memo
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES, _unlink_quietly
 from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
 
@@ -54,7 +55,7 @@ class ServicePrompt:
     def chat_tools(self, choice, tools, raw_tools=None):
         """Resolve tool choice once for prompt rendering, reply parsing and the forced opening."""
         def opening(name):
-            if name and not (self.grammar_engine and tool_grammar_enabled(self.grammar, raw_tools)):
+            if name and not (self.grammar_engine and tool_grammar_enabled(self.grammar, raw_tools, tools)):
                 return self.dialect.unguarded_opening(name, tools)
             return self.dialect.forced_opening(name)
 
@@ -164,6 +165,10 @@ class ServicePrompt:
         prompt is tokenized whole.
         A reply the request has begun (continued_reply) follows the reply's header as plain text, tokenized afresh from
         its start as the model's own reply would be: the model goes on writing it."""
+        prompt, plain, cuts = self._render_segments(messages, tools, kwargs)
+        return replace_surrogates(prompt), plain, cuts
+
+    def _render_segments(self, messages, tools, kwargs) -> tuple[str, list, list]:
         messages, lead = continued_reply(messages, self.thinking_on(kwargs))
         disabled = isinstance(tools, _DisabledTools)
         if disabled:
@@ -185,7 +190,8 @@ class ServicePrompt:
         if not lead:
             return prompt, plain, cuts
         start = len(prompt)
-        return prompt + lead, list(plain) + [(start, start + len(lead))], list(cuts) + ([start] if start else [])
+        return (prompt + lead, list(plain) + [(start, start + len(lead))],
+                list(cuts) + ([start] if start else []))
 
     def thinking_on(self, kwargs: dict, force=None) -> bool:
         """Whether the reply may open a thinking block. A request's thinking off bans it, except on a template with
@@ -308,7 +314,8 @@ class ServicePrompt:
     def _prepare_text(self, messages, tools, kwargs, max_new, force):
         """The text path: the engine tokenizes, so the server sends the rendered prompt as it is and settles the
         answer cap with the engine (clip: cut to the room the context leaves)."""
-        text, plain, cuts = self.render_text(messages, tools, kwargs)
+        # PromptText handles any surrogates when it measures the wire payload.
+        text, plain, cuts = self._render_segments(messages, tools, kwargs)
         tail = self.dialect.nothink_lead + force if force and kwargs.get("enable_thinking", True) is False else ""
         ctx = self.engine.max_context
         if ctx <= 0:
@@ -637,10 +644,7 @@ class ServicePrompt:
 
     def _encode_items(self, media, images, videos, image_access):
         # before the fifo: a slow source must not hold the turn
-        hlocal = getattr(self.vision, "_hash_local", None)
-        if hlocal is not None:
-            hlocal.memo = {}
-        try:
+        with image_memo(self.vision):
             read = iter(self.vision.read(images, image_access)) if images else iter(())
             datas, video_bytes = [], 0
             for item in media:
@@ -675,6 +679,3 @@ class ServicePrompt:
                 with self.images_lock:
                     self.images_waiting -= held
             return results, ms
-        finally:
-            if hlocal is not None:
-                hlocal.memo = None

@@ -1,5 +1,6 @@
 // tests/program/serve_err_line_test.cpp - emit_err writes the protocol ERR line to stdout and
 // the same text to engine.log.
+#include "busy_scope.hpp"
 #include "err_line.hpp"
 
 #include "basalt/platform/clock.hpp"
@@ -70,5 +71,24 @@ int main() {
     std::error_code ec;
     std::filesystem::remove(out_path, ec);
     std::filesystem::remove(err_path, ec);
+
+    // BusyScope arms the stall watchdog over encode commands and restores idle on exit.
+    {
+        auto& p = basalt::core::progress();
+        const uint64_t beats_before = p.beats.load();
+        const bool busy_before = p.busy.load();
+        {
+            const basalt::program::serve::BusyScope scope("encode");
+            if (!p.busy.load()) ++failures;
+            if (std::string(p.where.load()) != "encode") ++failures;
+            if (p.beats.load() <= beats_before) ++failures;
+            const uint64_t mid = p.beats.load();
+            basalt::core::progress_beat();
+            if (p.beats.load() != mid + 1) ++failures;
+        }
+        if (p.busy.load() != busy_before) ++failures;
+        if (!busy_before && std::string(p.where.load()) != "idle") ++failures;
+    }
+
     return failures == 0 ? 0 : 1;
 }

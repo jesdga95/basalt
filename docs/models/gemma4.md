@@ -62,7 +62,8 @@ The `gemma4` architecture (code in `src/models/gemma4`):
   over the chunk in fp32, the experts on the FP4 tensor cores (two FP4 terms per activation, about 8 bits), an MXFP8
   layer's on the MXFP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values), with the GELU between the
   two products, the attention flash style on the fp16 tensor cores. A full layer's keys are rotated from its values once
-  a chunk into an fp16 buffer the attention reads in place.
+  a chunk into an fp16 buffer the attention reads in place; with `--kv fp8` in passes, as many keys at a time as the chunk's
+  spent buffers hold, so no buffer grows with the context.
 - **Decode:** the projections and the head read their FP8 (or the MLP's NVFP4) weights once per window of up to 16 rows;
   the experts run grouped by expert; the attention splits each row's keys in chunks by its own position, each chunk on the
   fp16 tensor cores (the query as two fp16 terms, so the scores keep its fp32 precision), then merges them, so a row's

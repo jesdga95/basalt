@@ -98,6 +98,12 @@ Each distinct input is quantized once, even when several experts use it. The spl
 cached per model instance, format and active worker count. Recalibration can change the split and hence rounding.
 `--reproducible` skips calibration and retains the fixed limit of eight rows per CPU expert.
 
+Other prompts use that fixed limit, except that a split read of 512 tokens or more with a helper card gives the CPU none. The
+limit passes over an expert whose copy to the main card is already under way, so the card rounds that expert instead of the CPU;
+`--reproducible` does not. Against `dsv41-bf16-base.kld` (100 chunks, 25,500 rows, two cards in peer mode, placement pinned),
+compared with the parent build, whose rule ignores the copies: mean KLD 0.398248 to 0.400129, paired +0.001881 (95% CI -0.000261 to
++0.004093), top-1 80.33% to 80.34% (+0.02 points, -0.20 to +0.24), PPL ratio 0.99976 (0.99648 to 1.00298).
+
 ### Prompt skip
 
 Past layer 20, a row reads only its own 127-position window and layer 20's compressed rows. A row more than 2,668 positions from the
@@ -106,7 +112,8 @@ read's end (20 × 127 + 128) therefore stops at layer 20's compressor. `--no-pro
 - The math is the same: an 8K read matches a full read bit for bit in the layer outputs, the last prompt token and 60 generated tokens.
 - In a real read the rounding moves. The last prompt row against a full read: KL 2.4e-6, 1.7e-4 and 7.7e-5 at 8K, 32K and 64K. Another
   chunk size on a full read moves the same row by KL 3.2e-5, 8.4e-4 and 1.2e-3.
-- State is saved or resumed only at a read's end.
+- After skipping rows toward a read's end, state can be saved and a reply decoded from 128 positions before that end onward. A read
+  that gave way sooner can go on only to that end or a later one.
 
 ## Verify windows
 
@@ -231,6 +238,8 @@ On a single card while spilling (`fetch_spill_hits`), staging ready pinned RAM h
 ```sh
 basalt-bench --model DeepSeek-V4.1-Flash-1214-STQ-3.250bpw.basalt --kld 100 --kld-t 1 --kld-base dsv41-bf16-base.kld -- --kv fp8 --vram-reserve-mib 1536 --expert-cache 1200 --resident-budget-gib 24 --gpu 0
 ```
+
+Ranking spilling RAM tier victims by decayed lookup count (`look_score`, active only when `homes_.file > 0` and `!visit_reads_`) shifts which experts stay resident in RAM versus refilling from disk without changing expert arithmetic. On the same pinned spilling `1214` STQ setup (`30` VRAM / `76` RAM / `278` file homes per layer, `6,120,000` lookups, `647,397 -> 610,664` file reads, `file 10.6% -> 10.0%`), a 100-chunk (`25,500`-row) paired check against `dsv41-bf16-base.kld` (SHA-256 `f3b1a7e2d6d9ab47b98f7c18de8558a2455f907aae2f26dd53144f484aa63608`, base PPL `2.7314`) shows statistically zero delta: mean KLD `0.44464 -> 0.44480` (paired `+0.00016 ± 0.00059`, 2,000 whole-chunk bootstrap 95% CI `-0.00105` to `+0.00128`), median `0.10721 -> 0.10738`, p99 `4.0706 -> 4.0740`, top-1 `78.65% -> 78.63%` (`-0.03 ± 0.08` pp, 95% CI `-0.17` to `+0.12`, net `-7` of `25,500` rows), and PPL `3.5072 -> 3.5085` (ratio `1.00038`, 95% CI `0.99859` to `1.00204`).
 
 ## Lossy routing flags
 

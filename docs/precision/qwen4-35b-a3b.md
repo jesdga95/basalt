@@ -29,6 +29,13 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 - **Prompt attention:** eight adjacent queries walk the union of their selected blocks once (FP16 MMAs, FP32
   accumulation) when that union holds at most 2,048 blocks; any other tile takes split-D per query, which sums in
   another order. A query's bits depend on its tile alone; `qsa_prompt_union_parity` bounds both kernels against FP64.
+- **Verify attention:** for INT8 and NVFP4 KV, both the fused kernel and the separate merge combine spans in
+  order. Each step rescales the running FP32 sum and the next span to their common maximum. With three or more
+  spans this can round differently from scaling every span to one global maximum. The parity test compares
+  batched rows with individual rows bit for bit, including sparse windows of 256 rows.
+  With the Unbound NVFP4 pack, NVFP4 KV and drafting off, the full paired suite (417 conversations, 205,459
+  assistant positions) measured a mean KLD change of −0.000344 ± 0.000342 and a top-1 agreement change of
+  +0.0248 ± 0.0289 percentage points against the previous merge order.
 - **Batching:** every slot's tokens are bitwise its tokens alone (`tools/batch_identity.py` at 2, 8, 16 and 64 slots).
 
 ## Where each stage rounds
@@ -40,6 +47,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212 and 213..216, 1.00 to 4.00 bpw): fp32 activations with fp16x2 codebook decode and fp32 accumulation on GPU (`exl3_expert_grouped_v8_dev`), Hadamard-128 rotated integer activations on CPU, fp16 dequant and fp16 GEMM on prompt |
 | Routed experts (GGUF packs) | GGUF blocks kept as stored (e.g. `IQ4_XS` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0`): `q8_1` activations on the GPU grouped and device-planned decode tail kernels (`Q4_K` down covered on the tail at `2048 x 512`), fused int8 v2 prompt kernels (`IQ2`..`IQ4_XS`, `Q4_K`, `Q8_0` gate/up and `Q2_0`, `IQ4_NL`, `Q4_K`, `Q8_0` down) or MMQ, and `ggml` dot products on the CPU tier |
 | Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0. The prompt path runs Q8_0 on the int8 tensor cores, its 16-bit activations rounded per 32 values (amax / 127), and Q6_K as FP16 products |
+| Dense projections (STQ PAIR1, optional `meta.dense_stq`) | Optional pack-gated STQ-PAIR1 dense trunk (`attn_qkv`, `attn_gate`, `ssm_out`, `attn_q`, `attn_output`, `ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp`, W16/W18) sharing `libstq_dense_kernels`: FP32/BF16 decode & verify, FP16 dequant + FP16 GEMM on prompt; reduces dense trunk weights by `658.0 MiB` (`2,606.0 -> 1,948.0 MiB`) at a measured paired cost of `+0.00565 ± 0.00059` KLD and `-0.263 ± 0.048` pp top-1 against `dense_i8` on the 417-conversation suite (`--kv fp16`, same `3.000 bpw` STQ experts). Refused in `--gpu-mode tensor`; single-GPU and `--gpu-mode peer` supported |
 | Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored |
 | Hyper-connection down and up matrices | E4M3 rows with one BF16 scale each (`hc_fp8`), rounded once from BF16, their only copy; the prompt path rounds its activations to E4M3 per token (amax / 448) |
 | n-gram table (PLE) | IQ4_NL (`--ple-q iq4_nl`): one signed fp16 scale per 32 values, the best of 16 candidates by least squares weighted by x², so a positive peak can take the codebook's -127 end; else Q8_0 |

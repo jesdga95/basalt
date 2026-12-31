@@ -116,6 +116,18 @@ class Completions(RawApi):
         status, body = self.completion(echo=True)
         self.assertEqual(body["choices"][0]["text"], "Tell me a story." + SCRIPT)
 
+    def test_echo_uses_the_repaired_prompt_and_suffix(self):
+        req = {"prompt": "a\ud83d🚀", "suffix": "\udfffz", "echo": True, "max_tokens": 3}
+        expected = "a�🚀" + SCRIPT[:3] + "�z"
+        with self.subTest(stream=False):
+            status, body = self.completion(**req)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["choices"][0]["text"], expected)
+        with self.subTest(stream=True):
+            events = self.events("/v1/completions", {**req, "stream": True})
+            self.assertEqual(events[-1], "[DONE]")
+            self.assertEqual("".join(c["choices"][0]["text"] for c in events[:-1]), expected)
+
     def test_the_prompt_may_be_a_list_of_one(self):
         status, body = self.completion(prompt=["Tell me a story."])
         self.assertEqual((status, body["choices"][0]["text"]), (200, SCRIPT))

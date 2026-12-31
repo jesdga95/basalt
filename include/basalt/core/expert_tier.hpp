@@ -1,16 +1,10 @@
 // include/basalt/core/expert_tier.hpp - where the routed experts of a pack live while a token runs.
-//
-// An expert's home is a slot of the main card, a slot of a second card, the pinned RAM tier or the pack file mapped
-// read-only (core::policy::Homes); the routing order deals them out at the start. With experts left in the file, the RAM tier
-// is also a cache of it: a lookup (or ExpertTier::visit) reads the file experts it routes to into the places of the layer's
-// least recently used pinned ones (FileReads), and the CPU computes them from there. The main card's other slots (shared
-// core::ExpertCache storage) hold copies of pinned experts; its homes and copies share a per-layer LRU, and a home that
-// loses its slot, on either card, goes to a free RAM place, and the expert taking the slot leaves its own place free. The GPUs compute the experts they
-// hold; the CPU pool computes the rest from RAM or the mapped file while the GPUs work, and the pinned experts it
-// computed are copied into the main card's LRU on a side stream so the next token finds them there.
+// Each expert lives on a card, in RAM or in the mapped file. RAM caches file reads by decayed use and recency,
+// or by visit order when a worker reads ahead. The CPU pool computes misses while the cards run.
+// Card slots can also hold RAM copies. A displaced card home takes a RAM place and the promoted expert
+// releases its old place once both copies land.
 #pragma once
 #include <algorithm>
-#include <vector>
 
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_map.hpp"
@@ -46,8 +40,7 @@ namespace basalt::core {
 
 // The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
 // host writes it once the CPU pool's and any second card's rows landed - or on any way out of the block, so a stream
-// never waits for good. The fence matters: what the host wrote before the word must be visible to the work queued
-// behind it.
+// never waits for good. The release publishes the rows to the waiting kernel.
 struct JoinWord {
     uint32_t* word = nullptr;
     uint32_t value = 0;
@@ -55,8 +48,7 @@ struct JoinWord {
     ~JoinWord() { raise(); }
     void raise() {
         if (!armed) return;
-        std::atomic_thread_fence(std::memory_order_release);   // the rows before the word
-        *(volatile uint32_t*) word = value;
+        std::atomic_ref<uint32_t>(*word).store(value, std::memory_order_release);
         armed = false;
     }
 };
@@ -89,13 +81,9 @@ public:
         int row[kMaxWindow] = {};
     };
 
-    /// Which of a wide window's missed experts go over the bus (a row-aware split, model-independent). Missed expert i has
-    /// `rows[i]` window rows; `copyable[i]` says its blob can be copied (pinned). The pool takes about as long for a missed
-    /// expert whatever its rows (it streams the weights: `cpu_us`), the bus takes the blob's bytes over the link (`bus_us`),
-    /// so both finish together when the bus has the share cpu_us / (cpu_us + bus_us) of the misses, counted in groups (all of
-    /// them with `all_bus`). The experts with the MOST rows go first: their weights cross once and the card computes all their rows.
-    /// An expert of more rows than `group_rows` is several groups of one blob; `groups_cap` bounds the groups the bus
-    /// takes (the staging blobs). Sets `to_bus[i]`; returns the groups used.
+    /// Set to_bus for pinned misses, most rows first. The bus takes cpu_us / (cpu_us + bus_us) of the groups
+    /// (all with all_bus) to overlap the pool. Each group_rows rows need a staging blob, up to groups_cap.
+    /// Return the number of groups used.
     static int bus_by_rows(const int* rows, const uint8_t* copyable, int n, double cpu_us, double bus_us, bool all_bus,
                            int group_rows, int groups_cap, uint8_t* to_bus);
 
@@ -140,13 +128,8 @@ public:
     /// True when every expert's MXFP4 down matrix is stored in the unified column-major sparse layout.
     bool sparse_down() const { return sparse_down_; }
 
-    /// The tier's size is planned once, at the start (`attach`); nothing reads the free VRAM afterwards. A prompt
-    /// borrows slots inside that total and gives the same number back.
-    ///
-    /// Gives the VRAM slots that the prompt path's workspaces occupy back to the driver (call before they are
-    /// allocated); `grow` opens the planned slots beside the base arena again once they are free, with the experts a
-    /// shrink or lend took off the card (most recently used first) and then the profile's ranked ones.
-    /// Returns false only on a fatal CUDA transfer/sync failure (capacity shortfalls leave ext_ closed and return true).
+    /// Before allocating prompt workspaces, release extension slots. grow restores the planned slots,
+    /// most recent displaced experts first, then profile order. Capacity shortfalls leave the extension closed.
     void shrink();
     /// Keep a direct extension's mapped prefix for locate() while a prompt needs `bytes` above the floor.
     /// With insufficient room or no direct tier, return false for the usual shrink/lend path.
@@ -164,10 +147,8 @@ public:
     bool grow_async(bool live_fit = false);
     bool ext_grow_in_flight() const { return ext_grow_async_; }
     bool poll_bulk();
-    /// A long prompt streams every expert to the main card and needs the card for its chunks: the slots that are
-    /// copies go back whole, and reclaim() opens the same number again (an error if the card cannot hold them any
-    /// more): empty, or with `restore` holding the experts the lend took off the card, the most recently used first,
-    /// copied before it returns. Homes stay.
+    /// Release all copy slots for a long prompt. Homes stay. reclaim reopens the same count, optionally
+    /// restoring the displaced copies in recency order before returning.
     void lend_all();
     /// On failure no_room distinguishes a lend that can safely stay out from a query, allocation or restore error.
     bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr, bool defer_peer = false);
@@ -196,8 +177,7 @@ public:
     /// During an external loan, even the free VRAM can already be promised. Borrow scratch entirely from the
     /// remaining copies and restore only up to the saved segmented arena boundary when the scratch is released.
     int64_t mapped_base() const { return cache_.mapped_bytes() + (ext_partial_lend() ? ext_.mapped_bytes() : 0); }
-    /// Behind a window's launch: queues at most `n` copies, with the promotions already queued, of displaced experts into free
-    /// slots. They land with the next settle().
+    /// Queue up to n displaced copies for free slots after launch. They land at the next settle().
     void refill(int n);
     int64_t mapped_ext() const { const int64_t m = ext_.mapped_bytes(); return m > (int64_t) ext_lent_bytes_ ? m - (int64_t) ext_lent_bytes_ : 0; }
     bool lend_bytes(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0);
@@ -216,91 +196,66 @@ public:
     /// --diag-tier-frozen: the start's placement holds, so a cache that grows never takes the tier's slots.
     bool frozen() const { return s_.diag_tier_frozen; }
 
-    /// Called before each token or window. The copies queued during the previous one (promotions, second card exchanges)
-    /// land layer by layer: each before its layer's next lookup (`pump`), so what a lookup finds depends only on the
-    /// routing history, as if every copy had landed at the window's start.
+    /// Age the counters before a token or window. Queued copies land before their layer's next lookup.
     void begin_token(int n_tokens = 1);
-    /// A prompt starts, which may change the topic: the use counts that pick the main card's victims start again (with
-    /// ExpertTierSpec::victim_half_life; the slots keep their experts).
+    /// At prompt start, reset lookup counts for both tiers while keeping placements and recency stamps.
     void forget_use();
-    /// Looks up `ids[0..k)` of `layer` and stamps them as used; `layer`'s queued copies land first. The file experts
-    /// among them start reading into the RAM tier (`reading`), unless visit_reads(). An id of -1 (route_tail_skip dropped
-    /// it) is `dropped`: no source, no stamp, and fetch, promote and the CPU's share pass it by.
+    /// Land queued copies, stamp and count picks, and start file reads unless visit_reads(). A dropped id
+    /// (-1 with route_tail_skip) has no source or stamp and skips fetch, promotion and CPU work.
     bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
     /// The recency of `n` experts of a layer, for stamp_rows to give back.
     void stamps_of(int layer, const int32_t* experts, int n, uint64_t* out) const;
-    /// After the layer's lookup of the window's experts `seen` (their recency before it: `before`): an expert's recency is
-    /// the last of the `keep`-marked rows of `ids` ([rows][k]) that chose it, and unchanged when none did, so it follows
-    /// the order of the rows kept and not how they were grouped into windows.
+    /// Restore the stamps of seen experts from before lookup, then replay only kept rows of ids in row order.
     void stamp_rows(int layer, const int32_t* ids, int rows, int k, const uint8_t* keep, const int32_t* seen, int n_seen,
                     const uint64_t* before);
     /// The reads the last lookup started have landed. (A visit ends its own.)
     bool await_reads(std::string& err) { return visit_reads_ || finish_reads(err); }
     /// Whether `visit`, not `lookup`, reads the file experts: ExpertTierSpec::visit_reads, where it applies.
     bool visit_reads() const { return visit_reads_; }
-    /// With visit_reads(), on the thread that computes `layer`'s CPU share: the file experts among the distinct `ids[0..k)`
-    /// (none of them on a card) start reading into the RAM places of the layer's experts visited longest ago, and `reading`
-    /// marks them. host_blob has each expert's address from then on. The visit ends when next_landed returns 0 or less.
-    /// The layer's RAM places belong to that thread from a window's launch until the window's merge of the layer, and to the
-    /// thread that calls lookup, promote and settle from there until the next launch.
+    /// The CPU worker owns the layer's RAM places from launch to merge, then lookup owns them until launch.
+    /// For distinct off-card ids, reuse the least recently visited places and mark reading. host_blob gives each
+    /// destination. The visit ends when next_landed returns zero or less.
     bool visit(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
-    /// Waits until more of the experts that the last lookup, fetch or visit marked in `reading` have landed, and moves their
-    /// marks to `landed`. How many; 0 when none was left, -1 when one could not be read: the whole batch is over then.
+    /// Move completed reads to landed. Return the count, zero at the end, or -1 on a failed batch.
     int next_landed(bool* reading, bool* landed, int k, std::string& err);
     /// Run the reading experts on the CPU as each blob lands. `start`/`tok`/`row` are null for single-token decode.
     bool run_reading_cpu(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
                          float* rows, std::string& err);
-    /// The CPU's share: the experts of `lk` without a device blob, over the activation `x` (n_embd floats, host).
-    /// Row i of `rows` (n_embd floats each) gets expert i's output. Started here, it runs on the pool's workers while
-    /// the caller launches the GPUs' shares; finish_cpu joins it. `lk` and `rows` stay as they are until then.
-    /// `reading` picks the experts being read instead of the others: they start once finish_cpu and await_reads returned.
+    /// Run off-card experts on the pool, writing n_embd floats per expert. Keep lk and rows until finish_cpu.
+    /// Start the reading subset only after finish_cpu and await_reads.
     void start_cpu(int layer, const float* x, const Lookup& lk, float* rows, bool reading = false);
-    /// The same over a window: `x` holds a row per token and each expert i runs over the rows `use[i]` names, into those
-    /// rows of `rows`.
+    /// One input row per token, with use[i] naming expert i's input and output rows.
     void start_cpu_window(int layer, const float* x, const Lookup& lk, const Use* use, float* rows, bool reading = false);
     /// The same over a window of up to kMaxRows rows: expert i runs over the entries [start[i], start[i + 1]), entry j being
     /// token tok[j]'s row and output row row[j]. An expert of more rows than a CPU job takes is several jobs of one blob.
     void start_cpu_rows(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row, float* rows,
                         bool reading = false);
     void finish_cpu();
-    /// The promotions' copies, and the second card's exchanges, wait for the bus to idle: mark_gap notes the point of
-    /// `main` (a layer's sum) they start behind, and pump issues up to `pieces` promotion pieces there (and at most
-    /// core::policy::kPeerGapPieces exchange pieces on the second card's bus), after the next launches went out (the next
-    /// layer's head; at the window's end, its output), so they do not take the host memory's bandwidth from the CPU's
-    /// share and the bus copies of a layer's misses. A copy queued after them on another stream (a layer's bus fetch)
-    /// waits for one piece at most. With `layer` >= 0 (called before the layer's lookup) that layer's queued copies first
-    /// go out whole and land.
+    /// Mark the layer sum on main. After the next launch pump can issue pieces of queued promotions and
+    /// up to kPeerGapPieces of peer exchanges without delaying a bus fetch by more than one piece.
+    /// With layer >= 0, first issue and land that layer's copies before lookup.
     void mark_gap(cudaStream_t main);
     void pump(int layer, int pieces);
-    /// `layer`'s queued copies (promotions, second card moves) go out whole once `ev` (an event of any card) is reached:
-    /// a model whose windows read the places from tables of their own, which keep the experts where they were until
-    /// the copies land, issues them behind the layer's experts in the next window and lands them (settle) after it.
+    /// Issue queued copies after ev on any card. Callers with their own placement tables settle them later.
     void issue_after(int layer, cudaEvent_t ev);
     void issue_after_layers(int layer_lo, int layer_hi, cudaEvent_t ev);
     static constexpr int kAllPieces = 1 << 20;
-    /// Starts the bus copy of the pinned misses of `lk` beyond the CPU's half (core::policy::bus_count) into the VRAM tier; those
-    /// experts get a device blob in `lk`, marked `fetched`, so the GPU computes them while the CPU does the rest. With a
-    /// second card, core::policy::peer_bus_count of them cross its own link into its scratch slots instead (`peer`, marked
-    /// `fetched`); their VRAM tier copies follow off the token path. How many the main card's link started; `await_fetch`
-    /// makes `main` wait for them. A direct file fetch also marks cold CPU misses in `reading`: wait
-    /// with await_reads() and finish the CPU batch before the next lookup reuses the staging ring.
-    /// With a read-ahead list the pool keeps the experts it warmed. Fetch from all remaining pinned misses,
-    /// most used first. The fetches themselves populate the cache, so the caller skips CPU promotions.
+    /// Fetch selected pinned misses into main or peer slots, mark them fetched and return the main-link count.
+    /// await_fetch orders the main stream. For direct reads, await_reads and finish the CPU batch before
+    /// the next lookup reuses staging. With read-ahead, leave warm experts to the pool and fetch the rest
+    /// by use. Those fetches populate the cache, so skip CPU promotions.
     int fetch(int layer, Lookup& lk, const Use* use = nullptr, const std::vector<int>* warm = nullptr);
     /// fetch over a window of up to kMaxRows rows: expert i has the rows [start[i], start[i + 1]) of the window's entries.
-    int fetch_rows(int layer, Lookup& lk, const int* start);
+    int fetch_rows(int layer, Lookup& lk, const int* start, const std::vector<int>* warm = nullptr);
     bool await_fetch(cudaStream_t main, std::string& err);
-    /// Marks the point on `main` after which the last fetch()'s non-evicting scratch slots may be overwritten by a
-    /// subsequent layer's fetch(). No-op when fetch_scratch is 0 or the last fetch used no scratch slot.
+    /// Mark when the next layer can reuse fetch scratch on main. No effect if the fetch used none.
     void release_fetch(cudaStream_t main);
-    /// Queues the pinned misses the CPU computed that missed before within kPromoteWindow tokens for a copy into the
-    /// VRAM tier (side stream, off the token path, in pieces).
+    /// Queue admitted pinned misses for background promotion.
     void promote(int layer, const Lookup& lk);
 
     /// The copies under way land: every expert is in its place. A prompt reads the places, so it comes first.
     void settle(bool drain_restore = true);
-    /// Where a resident copy of (layer, e) lives: a main card slot, a second card slot or the pinned RAM tier; all null
-    /// when only the file has it. Read-only: no stamp, no promotion.
+    /// Resident sources without stamping or promoting. All null for a file-only expert.
     struct Source {
         const uint8_t* dev = nullptr;
         const uint8_t* peer = nullptr;
@@ -312,8 +267,7 @@ public:
     bool retain_staged(int layer, int e, const uint8_t* staged, const std::vector<int32_t>& offsets, cudaStream_t stream);
     /// The expert at a position in this layer's startup profile, for read-ahead only.
     int ranked(int layer, int r) const;
-    /// The host bytes of (layer, e): its RAM place (possibly pageable), else the mapped file when it holds experts; null when
-    /// neither has it (it is on a card).
+    /// RAM bytes, else the mapped file, or null for a card-only expert without a file mapping.
     const uint8_t* host_blob(int layer, int e) const;
     /// The RAM bytes of (layer, e) only when the tier has confirmed CUDA pinning for that layer, else null.
     const uint8_t* pinned_blob(int layer, int e) const;
@@ -346,9 +300,7 @@ public:
     int peer_homes() const { return homes_.peer; }
     /// Main card homes per layer (the same in every layer).
     int main_card_homes() const { return homes_.main; }
-    /// The tables `locate` and `host_blob` answer from: each [layer * n_expert + e]'s card slot (or -1) and pinned RAM slot
-    /// (or -1), and whether the tier failed. A model that keeps its own view of the places compares them with the copy
-    /// it took when it last rebuilt that view.
+    /// Card and RAM tables indexed by layer * n_expert + e, with -1 for absent experts. Compare to detect moves.
     const std::vector<int32_t>& residency_table() const { return res_; }
     /// Borrow the prompt ring for overflow only after the prompt finishes. The caller
     /// must settle the tier before reusing it for the next prompt.
@@ -367,15 +319,12 @@ public:
     }
     /// Releases any temporary peer-side prompt reduction buffers across all second cards.
     void release_peer_reduce();
-    /// Of a prompt layer's experts in pinned RAM (`ram_rows`, in the order the second card takes them), how many the second
-    /// card computes beside its own experts' `peer_rows`, against the main card's `main_rows` and bus bytes `main_bytes`, at
-    /// the layer's prices (prefill::peer_take). In a ringed chunk of `tokens` rows the main card's link reads ahead while
-    /// the layer's attention runs, `pre_route_cycles` main card SM-cycles a row.
+    /// How many pinned experts in ram_rows order the peer can take beside its own work at this layer's rates.
+    /// For ringed chunks pre_route_cycles is the main card's read-ahead time per row in SM cycles.
     int peer_take(int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
                   int tokens, double pre_route_cycles) const;
     kernels::cpu::ExpertPool* pool() const { return pool_.get(); }
-    /// The pool itself, shared: a second tier opens with ExpertTierSpec::shared_pool set to this and joins it (the
-    /// split's two cards run one CPU worker budget).
+    /// Pass as shared_pool to share one CPU worker budget across split stages.
     const std::shared_ptr<kernels::cpu::ExpertPool>& pool_shared() const { return pool_; }
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
 
@@ -384,8 +333,7 @@ public:
     uint64_t ext_bytes() const { return ext_per_layer_ > 0 ? (uint64_t) ext_.bytes() : 0; }
     int64_t ext_per_layer() const { return ext_per_layer_; }
     int64_t ext_live_slots() const;
-    /// The experts the GPUs hold now: the main card's (the caller's device) and each second card's slots and the VRAM their
-    /// slots take; and the slots' sum, what the engine reports as its expert slots.
+    /// Open slots and bytes by card, main card first. gpu_slots sums the counts.
     struct CardSlots { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
     std::vector<CardSlots> slots_by_card() const;
     int64_t gpu_slots() const;
@@ -436,7 +384,7 @@ private:
         int device = 0;
         uint64_t one_each = 0, one_each_ram = 0, max_blob = 0, compact_ram_total = 0;
         uint64_t free_b = 0, ram_reserve = 0, eff_ram_reserve = 0, vram_floor = 0, unified_gpu_reserve = 0;
-        uint64_t planned_vram_bytes = 0, swap_ram_room = 0;
+        uint64_t planned_vram_bytes = 0, avail_ram_room = 0, swap_ram_room = 0;
         bool unified = false, any_per_expert = false;
         int copies = 0, main_homes = 0, uniform_peer_slots = 0, peer_slots = 0;
         void* early_vram_guard = nullptr;
@@ -487,6 +435,7 @@ private:
         uint64_t in_bytes, out_bytes, out_off = 0, in_off = 0;
         int64_t in_mark = -1;   ///< the second card's mark behind its last piece
         int card = 0;           ///< the second card the slot is on
+        bool upgrade_hint = false; ///< when true, seed last_miss_[out] on landing so main card admits it immediately
     };
     /// Issues what is left of `layer`'s queued copies (>= 0), then up to `pieces` pieces of the others, oldest first:
     /// the main card's and the second card's.
@@ -552,9 +501,7 @@ private:
     /// RAM place `place` of `layer`, and the place of pinned expert `e`.
     uint8_t* place_ptr(int layer, int place) const;
     uint8_t* ram_ptr(int layer, int e) const { return place_ptr(layer, ram_idx_[(size_t) layer * n_expert_ + e]); }
-    /// Whether `layer`'s RAM places differ in size (place_off_): exact_places have the sizes of their experts, so only an
-    /// expert of the same size takes one; tiered_ram, with experts in the file, has size classes (ram_class_caps_), whose
-    /// places take any expert that fits.
+    /// Exact places swap like sizes. File-backed size classes accept any blob that fits.
     bool has_place_off(int layer) const { return !place_off_.empty() && !place_off_[(size_t) layer].empty(); }
     bool exact_places(int layer) const { return homes_.file == 0 && has_place_off(layer); }
     bool tiered_ram(int layer) const { return homes_.file > 0 && has_place_off(layer); }
@@ -569,12 +516,11 @@ private:
     bool ram_in_flight(int layer, int e) const;
     /// Whether pinned expert `v` can leave tiered `layer`'s RAM for a home: the file still has it, and nothing reads it now.
     bool ram_evictable(int layer, int v) const;
-    /// The largest home that tiered `layer`'s RAM can take now, 0 when none; take_home_place reserves a place for one of
-    /// `need_bytes` that `incoming_e` replaces: a free or vacant one, else the least recently used evictable expert's. -1: none.
+    /// The largest home that fits now, or zero if no place is available.
     uint64_t max_home_place_cap(int layer) const;
+    /// Reserve a fitting free or vacant place, else an evictable expert's place. Return -1 if none fits.
     int32_t take_home_place(int layer, int incoming_e, uint64_t need_bytes);
-    /// Whether experts move in and out of the RAM tier, a home leaving a card or a read from the file: a layer whose places
-    /// take any expert then has a free one.
+    /// Uniform layers need a spare RAM place when homes move or the tier reads from the file.
     bool ram_moves() const { return homes_.ram > 0 && (homes_.file > 0 || homes_.main > 0 || homes_.peer > 0); }
     /// The bytes of `layer`'s RAM places: the ones that hold experts, or with the free ones.
     uint64_t held_bytes(int layer) const;
@@ -584,8 +530,7 @@ private:
     /// A free RAM place of `layer` for a home of `bytes` leaving a card, or -1; take_place reserves it.
     int32_t free_place(int layer, uint64_t bytes) const;
     int32_t take_place(int layer, uint64_t bytes);
-    /// The expert sizes of `layer` found among both the start's main card homes and its RAM experts: with a free
-    /// exact-size place of each, those homes can move.
+    /// Exact swap sizes common to the initial main card and RAM homes.
     std::vector<uint64_t> swap_sizes(int layer) const;
     /// Plans exact-size RAM free places for v8 main-card home swaps after `homes_` settles; returns the updated RAM bytes.
     uint64_t plan_home_swaps(bool any_per_expert, uint64_t base_ram_bytes, uint64_t swap_ram_room);
@@ -593,26 +538,25 @@ private:
     /// `start` null: one entry per expert, token 0, output row i; else entries [start[i], start[i + 1)).
     void cpu_start_grouped(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
                            float* rows, bool reading);
-    /// Gives the file experts of `ids` the RAM places of the layer's least recently used pinned experts outside `ids`
-    /// and starts reading them there; `reading[i]` marks those of `ids`.
+    /// Visit reads follow their own clock. Frozen tiers retain stamp order even with VRAM counters.
+    const uint16_t* ram_looks(size_t base) const {
+        return visit_reads_ || frozen() || looks_.empty() ? nullptr : &looks_[base];
+    }
+    /// Start file reads into RAM, protecting every expert in ids. Mark the reads in reading.
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
     /// Every read of the last batch has landed. A failed one leaves its RAM place vacant.
     bool finish_reads(std::string& err);
     const uint8_t* blob_of(int layer, int e) const;
     const uint8_t* slot_ptr(int32_t slot) const;
     uint64_t slot_total() const { return (uint64_t) (base_slots() + ext_slots()); }   ///< slot numbers in use
-    /// Copies (layer, e) from `src` into the least recently used free slot of the layer; the slot, or -1. With `homes_too`
-    /// that slot may be a home's, when the layer has a free RAM place for it. `whole`: one copy, for a layer that waits
-    /// on it; else pieces, which let a waited copy pass. With `later` the pieces wait in the queue for pump.
+    /// Claim a slot or return -1. Replacing a home needs a RAM place. Copy whole or in pieces, queued if later.
     int32_t claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too = false, bool whole = false,
                   bool later = false, uint64_t recent_span = 0);
-    /// The free slot of the layer's main card share that gives way first (the least recently used; with victim_half_life the
-    /// least looked up, skipping experts this very lookup uses), or -1; `best` gets its last use (the current tick when
-    /// every slot is in use by this lookup). When `need_bytes > 0`, only slots with capacity >= `need_bytes` qualify, and
-    /// beside exact-size RAM places only homes of `need_bytes`: each swap then frees a place of the size it took.
-    /// A nonzero recent_span protects slots used within that many layer lookups.
+    bool vram_by_use() const { return s_.victim_half_life > 0; }
+    /// Pick a fitting VRAM victim by recency or use, returning its stamp in best. Exact swaps must preserve size.
+    /// A nonzero recent_span boosts recent hits. A stamp of tick_ protects the current lookup.
     int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0, uint64_t recent_span = 0,
-                        const int32_t* logical = nullptr) const;
+                        const int32_t* logical = nullptr, const uint8_t* prompt_hits = nullptr) const;
     /// Byte capacity of a main-card slot (exact multi-class size when base_cap_ is active, else layer max blob_bytes).
     uint64_t slot_cap(int layer, int32_t slot) const;
     /// Computes per-layer base slot counts (weighted by layer_weights when copies-only + weighted, else uniform per_layer).
@@ -643,12 +587,19 @@ private:
     int64_t fit_tiered_ext_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const;
     /// Extension slots per layer that fit the card's current free memory, bounded by `cap`.
     int64_t fit_ext_slots(int64_t cap, bool live_fit = false) const;
-    /// Least-used idle peer slot in `layer` (global slot index, or -1 if every slot is in use this tick).
-    int32_t oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& best_looks) const;
+    /// Least-used idle peer slot in `layer` (global slot index, or -1 if every fitting slot is busy or in use this tick).
+    /// When `exact_size` is true, restricts victims to peer slots whose exact capacity and resident blob equal `need_bytes`.
+    int32_t oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& best_looks,
+                             uint64_t need_bytes = 0, bool exact_size = false) const;
+    bool peer_slot_busy(int layer, int card, int32_t local_slot) const;
+    bool peer_layer_busy(int layer) const;
     /// Moves (layer, e) into the second card when peer promotion beats the main card by age, bandwidth, and load.
     bool move_to_peer(int layer, int e, const uint8_t* src);
     /// Background swap of one hot expert across main and peer when `layer` has sustained load skew.
     void rebalance_peer(int layer, const int32_t* ids, int k);
+    /// When a slower peer is overloaded, stage one super-hot peer expert back to RAM (swapping in a warm
+    /// same-size RAM expert) so the faster main card immediately admits it on its next lookup.
+    void upgrade_peer_to_main(int layer, const int32_t* ids, int k);
     /// Memory bandwidth (GB/s) of the main card and the peer owning `layer` (0 when unknown).
     void peer_bandwidths(int layer, double& main_gbps, double& peer_gbps) const;
 
@@ -708,7 +659,7 @@ private:
     int64_t planned_per_layer_ = 0;         ///< the base slots a reclaim opens again when they fit (the largest lent)
     std::vector<int32_t> res_;              ///< [layer * n_expert + e] VRAM slot or -1
     std::vector<uint64_t> stamp_;           ///< [layer * n_expert + e] last use
-    std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] lookups, halved every victim_half_life tokens (empty when 0)
+    std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] decayed lookup counts shared by RAM and VRAM
     std::vector<uint64_t> profile_looks_;   ///< cumulative since startup, only when saving profiles
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
@@ -725,6 +676,8 @@ private:
     std::vector<Queued> queue_;             ///< promotions not yet fully issued, oldest first
     std::vector<PeerMove> peer_moves_;      ///< second card exchanges not landed yet, oldest first
     std::vector<int32_t> peer_owner_;       ///< [second card slot] expert it holds or is receiving
+    std::vector<uint64_t> peer_slot_bytes_; ///< [second card slot] exact byte capacity when compact peer slots are active
+    core::policy::PeerMoveGate peer_gate_;  ///< starvation-free round-robin gate for capped compact peer moves
     std::vector<float> ema_main_;           ///< [layer] smoothed main-card hits per window (non-empty with peers)
     std::vector<float> ema_peer_;           ///< [layer] smoothed peer-card hits per window (non-empty with peers)
     std::vector<uint32_t> ema_obs_;         ///< [layer] lookup observations since start / prompt reset
@@ -768,7 +721,9 @@ private:
 
     /// Shared canonical RAM region (pool replicas): valid when shared_held_. The owner populates it once
     /// (including the in-place sparse-down transform) and publishes readiness; attachers map the same region.
-    /// Every expert lives at shared_layer_off_[layer] + e * blob_bytes, for the tier's whole lifetime.
+    /// A uniform layer's expert e lives at shared_layer_off_[layer] + e * blob_bytes; a per-expert layer's at
+    /// shared_layer_off_[layer] + place_off_[layer][e] (the cumulative size of its experts), for the tier's whole
+    /// lifetime.
     core::SharedRamRegion shared_ram_;
     bool shared_held_ = false;
     bool shared_owner_ = false;
@@ -790,9 +745,7 @@ private:
     std::atomic<bool> ram_backing_stop_{false};
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
     std::vector<uint8_t*> ram_;             ///< [layer] its pinned RAM places
-    /// [layer] where each RAM place starts, and the end: a v8 layer with nothing in the file, and every layer of a
-    /// lead-copies tier, has places of its experts' exact sizes; a v8 layer with experts in the file, places of its size
-    /// classes. Empty: places of the layer's blob_bytes, which take any expert.
+    /// [layer] RAM place offsets and end, empty for uniform places of blob_bytes.
     std::vector<std::vector<uint64_t>> place_off_;
     std::vector<std::vector<uint64_t>> ram_class_caps_;   ///< [layer] its size classes' capacities, ascending; empty: one size
     bool home_swaps_ = false;               ///< a v8 tier with nothing in the file has the RAM for a free place of each swap size
@@ -862,9 +815,7 @@ private:
     void close_promo_stage();
     int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, const std::vector<int>* warm = nullptr);
 
-    // Unified-memory direct file->VRAM staging ring: bypasses the per-layer RAM LRU when file experts spill on a
-    // unified-memory GPU by reading misses via FileReads into a small shared device-accessible host ring and copying
-    // them inline on the caller's stream into permanent VRAM slots via copy_spans_sm.
+    // Direct file reads bypass the RAM cache, staging in a shared ring for inline copies to permanent slots.
     struct DirectPending { int layer = 0, expert = 0; int32_t vram_slot = -1; int stage_slot = 0; uint64_t bytes = 0; };
     static constexpr int kStageSlots = 16;
     bool direct_vram_ssd_ = false;
@@ -877,6 +828,8 @@ private:
     std::vector<RetainedSlot> retained_;
     std::vector<DispatchChange> dispatch_changes_;
     std::vector<int32_t> logical_owner_, logical_res_;
+    std::vector<uint8_t> prompt_hits_;       ///< latest prompt chunk, for cold physical ties only
+    std::vector<uint64_t> prompt_until_;     ///< last eligible verification row per layer
     std::vector<int> mapped_reads_;
     uint8_t* overflow_host_ = nullptr;
     const uint8_t* overflow_dev_ = nullptr;
@@ -913,7 +866,7 @@ private:
     float* zero_row_ = nullptr;
 
     core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_pairs()
-    int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, promoted_home_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
+    int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, promoted_home_ = 0, promoted_peer_ = 0, upgraded_peer_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
 };
 
 // (inline: the models that do not link the tier's other code call it too)

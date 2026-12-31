@@ -103,7 +103,7 @@ void qsa_select_checks(QsaCtx& c) {
         const std::vector<double> sc_want =
             ref_indexer_scores(pool64, p_nbid, q_idx64, IDXN, IDXD, {}, T, Alt{});
         const std::vector<int32_t> sel_want = ref_select(sc_want, T, TOPK, false);
-        require("the selected set matches the reference (2100 cells, width 2051)", sel_sparse == sel_want,
+        require("the selected set matches the reference (2100 cells)", sel_sparse == sel_want,
                 std::to_string(width) + " ids");
 
         // HOW CLOSE IS THE CUT?  `indexer_ids` is an EXACT capture key, so a boundary gap of a few fp32 ulp

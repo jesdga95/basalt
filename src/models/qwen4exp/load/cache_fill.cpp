@@ -7,6 +7,7 @@
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "pin_plan.hpp"
 #include "split_budget.hpp"
 #include <atomic>
 #include <condition_variable>
@@ -123,12 +124,12 @@ int cache_fill(Context& context) {
         (void) cudaGetLastError();
         return room;
     };
-    if (model_bytes > 0 && o.mmap_experts) {
+    const bool tp_moe = context.tp != nullptr && context.tp->active;
+    if (check_file_tier_ssd_warning(model_bytes, o.mmap_experts, tp_moe)) {
         const auto free_ram = basalt::core::conversation_available_memory();
         if (free_ram) {
             uint64_t cache_bytes_now = 0;
-            const bool tp_moe = context.tp != nullptr && context.tp->active;
-    if (!tp_moe && !profile.empty() && srcp != nullptr) {
+            if (!profile.empty() && srcp != nullptr) {
                 const int64_t n = xcache.per_layer_admission()
                                       ? (int64_t) profile.size()
                                       : std::min<int64_t>((int64_t) profile.size(), xcache.slots());
@@ -160,7 +161,6 @@ int cache_fill(Context& context) {
             }
         }
     }
-    const bool tp_moe = context.tp != nullptr && context.tp->active;
     if (!tp_moe && !profile.empty() && srcp != nullptr) {
         // per layer, a full layer skips only its own pairs - each layer takes its hottest experts until its range is
         // full
