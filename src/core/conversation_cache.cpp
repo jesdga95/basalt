@@ -112,7 +112,7 @@ size_t ConversationCache::prefault_bytes() const {
 }
 
 size_t ConversationCache::prefault_room() const {
-    const size_t held = bytes() + prefault_bytes();
+    const size_t held = bytes() + prefault_bytes() + returning_;
     return held < budget_ ? budget_ - held : 0;
 }
 
@@ -265,14 +265,28 @@ bool ConversationCache::make_room(size_t incoming, size_t held, size_t warm_cred
     while (entries_.size() - slot_count_ >= slots_ || accounted_bytes() > budget_ - held - incoming) {
         const auto cause = accounted_bytes() > budget_ - held - incoming ? ConversationDrop::Budget : ConversationDrop::Count;
         if (evict_oldest(false, cause)) continue;
-        if (evict_oldest(true, cause)) continue;
-        break;
+        if (cause == ConversationDrop::Budget && evict_oldest(true, cause)) continue;
+        if (!returning_since_) break;
+        returning_since_ = 0;   // only what reserve_return keeps is left: the budget comes first
     }
     return true;
 }
 
 bool ConversationCache::can_fit_slot(size_t incoming, size_t warm_credit) const {
-    return !enabled() || holds(incoming, 0, warm_credit);
+    return !enabled() || holds(incoming, returning_ + kept_bytes(), warm_credit);
+}
+
+void ConversationCache::reserve_return(uint64_t since, size_t bytes, bool place) {
+    returning_since_ = since;
+    returning_ = bytes;
+    returning_place_ = place;
+}
+
+size_t ConversationCache::kept_bytes() const {
+    size_t n = 0;
+    if (returning_since_)
+        for (const auto& e : entries_) n += parked_since(e) ? e.bytes() : 0;
+    return n;
 }
 
 ConversationCache::LockFigures ConversationCache::put_slot(SavedConversation&& image, size_t keep, size_t recycle_limit) {
@@ -300,8 +314,8 @@ ConversationCache::LockFigures ConversationCache::insert_slot(SavedConversation&
         return {};
     }
     // Count limit evicts idle slots; global budget drops retained K/V first, then budgeted before slots.
-    while (slot_count_ >= limit && evict_oldest(true, ConversationDrop::Count, recycle_limit)) {}
-    const size_t room = enabled() ? budget_ - n - prefault_bytes() : 0;
+    while (slot_count_ + returning_place_ >= limit && evict_oldest(true, ConversationDrop::Count, recycle_limit)) {}
+    const size_t room = enabled() ? budget_ - n - prefault_bytes() - returning_ : 0;
     if (enabled() && accounted_bytes() > room) drop_reuse();
     while (enabled() && accounted_bytes() > room) {
         if (evict_oldest(false, ConversationDrop::Budget, recycle_limit)) continue;
@@ -450,13 +464,13 @@ bool ConversationCache::evict_oldest(bool from_slot, ConversationDrop cause, siz
     double best = 0;
     if (value_eviction_) {
         for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].from_slot != from_slot) continue;
+            if (entries_[i].from_slot != from_slot || parked_since(entries_[i])) continue;
             const double score = eviction_score(entries_[i]);
             if (pick == entries_.size() || score < best) { pick = i; best = score; }
         }
     } else {
         for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].from_slot != from_slot) continue;
+            if (entries_[i].from_slot != from_slot || parked_since(entries_[i])) continue;
             pick = i;
             break;
         }

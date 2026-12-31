@@ -123,6 +123,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     } else {
         stq_ = StqPromptScratch{};
     }
+    stq_.async_dequant = split && has_stq;
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
     if (use_draft) {
         // A tap and the commit run at a layer's end, where the attention's rows (qp_, qg_, att_) are dead. A split's first

@@ -278,9 +278,11 @@ int resident_plan(Context& context) {
         const uint64_t spares_excl =
             adapt_fast_on ? (uint64_t) (o.adapt_swaps * kSatBoost + std::max(o.peer_adapt_swaps, o.adapt_swaps)) * blob : 0;
         // the lent slots' copies and the spares are kept as far as RAM allows: they do not decide whether the complement fits;
-        // on an integrated GPU that already holds every expert in VRAM, duplicate copies and swap spares are omitted
-        in.extra_full = skip_uma_resident ? 0 : lent_bytes + spares_full;
-        in.extra_peer_excl = skip_uma_resident ? 0 : lent_bytes + spares_excl;
+        // on an integrated GPU the lent slots have no copies (lent_slots_backed), and one that already holds every expert
+        // in VRAM needs no swap spares either
+        const uint64_t lent_copies = o.lent_backed ? lent_bytes : 0;
+        in.extra_full = skip_uma_resident ? 0 : lent_copies + spares_full;
+        in.extra_peer_excl = skip_uma_resident ? 0 : lent_copies + spares_excl;
         const uint64_t ram_res = basalt::platform::ram_reserve();
         const uint64_t headroom =
             std::max(o.resident_headroom, basalt::core::plan_reserve(ram_res)) +
