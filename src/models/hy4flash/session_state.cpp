@@ -9,7 +9,8 @@ model::Result Session::kv_back(int64_t positions) {
     const core::OnDevice on(m_.device());
     if (positions > m_.context()) return {model::Status::Refused, "hy4flash: positions past the context"};
     std::string e;
-    if (!ensure_positions(positions, e)) return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + e};
+    if (!ensure_positions(positions, e))
+        return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + e, grow_host_pressure_};
     if (positions > 0 && !ensure_slot_active(e)) return {model::Status::Error, "hy4flash: " + e};
     return {};
 }
@@ -29,10 +30,17 @@ void Session::kv_trim(int64_t positions) {
 }
 
 std::string Session::kv_pool_line() const {
-    char line[200];
+    char line[240];
     const core::KvPool& p = m_.kv_pool(0).pool;
-    std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
-                  (double) p.budget() / 1048576.0, (double) (pk_[0].backing() + pk_[1].backing()) / 1048576.0);
+    const uint64_t dev = pk_[0].device_backing() + pk_[1].device_backing();
+    const uint64_t all = pk_[0].backing() + pk_[1].backing();
+    const uint64_t host = all > dev ? all - dev : 0;
+    if (host > 0)
+        std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB VRAM + %.0f MiB host VMM",
+                      (double) p.free() / 1048576.0, (double) p.budget() / 1048576.0, (double) dev / 1048576.0, (double) host / 1048576.0);
+    else
+        std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
+                      (double) p.budget() / 1048576.0, (double) dev / 1048576.0);
     return line;
 }
 
@@ -99,10 +107,10 @@ double Session::off_card_expert_share() const {
     return std::clamp((double) (total - resident) / (double) total, 0.0, 1.0);
 }
 
-// the conversation's memory as its pools back it now
+// the conversation's memory as its pools back it now (VRAM only; host-VMM latent rows live in pinned RAM)
 std::vector<Session::CardKv> Session::kv_by_card() const {
     std::vector<CardKv> out;
-    for (int c = 0; c < m_.cards(); ++c) out.push_back({m_.card_device(c), pk_[(size_t) c].backing()});
+    for (int c = 0; c < m_.cards(); ++c) out.push_back({m_.card_device(c), pk_[(size_t) c].device_backing()});
     return out;
 }
 
@@ -296,15 +304,17 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
         k.pooled.resize_for_overwrite(pools * pb);
         // the pooled keys as far as the positions back them (the partial group's key past them is never read: zeros)
         const size_t pooled_backed = std::min(k.pooled.size(), pool_backed_bytes(backed_));
-        const auto down = [&](const uint8_t* dev, core::ConversationBuffer& to, size_t bytes) {
+        const auto down = [&](const uint8_t* dev, core::ConversationBuffer& to, size_t bytes, cudaMemcpyKind kind) {
             return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
                 if (at >= bytes) { std::memset(p, 0, n); return true; }
                 const size_t c = std::min(n, bytes - at);
                 if (c < n) std::memset(p + c, 0, n - c);
-                return basalt::core::device_copy(p, dev + at, c, cudaMemcpyDeviceToHost) == cudaSuccess;
+                return basalt::core::device_copy(p, dev + at, c, kind) == cudaSuccess;
             });
         };
-        if (!down(cache_[(size_t) l], k.k, k.k.size()) || !down((const uint8_t*) ipool_[(size_t) l], k.pooled, pooled_backed))
+        const cudaMemcpyKind cache_kind = m_.kv_host_vmm() ? cudaMemcpyDefault : cudaMemcpyDeviceToHost;
+        if (!down(cache_[(size_t) l], k.k, k.k.size(), cache_kind) ||
+            !down((const uint8_t*) ipool_[(size_t) l], k.pooled, pooled_backed, cudaMemcpyDeviceToHost))
             return {model::Status::Error, "hy4flash: reading a cache back failed"};
         kv.push_back(std::move(k));
     }
@@ -316,7 +326,8 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "hy4flash: positions past the context"};
     std::string e;
     if (!ensure_slot_active(e)) return {model::Status::Error, "hy4flash: " + e};
-    if (!ensure_positions(positions, e)) return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + e};
+    if (!ensure_positions(positions, e))
+        return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + e, grow_host_pressure_};
     cudaStreamSynchronize(stream_);
     if (split_) cudaStreamSynchronize(cs_[1].stream);   // both cards' caches take the restored rows
     const int64_t pools = positions / g_.idx_pool + 1;
@@ -331,11 +342,12 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             kv[i].pooled_rows != pools || kv[i].idx_dim != g_.idx_dim ||
             kv[i].k.size() < k_bytes || kv[i].pooled.size() < p_bytes)
             return {model::Status::Error, "hy4flash: a parked conversation has other caches"};
-        const auto up = [&](uint8_t* dev, const core::ConversationBuffer& from, size_t bytes) {
-            return from.visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) { return basalt::core::device_copy(dev + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess; });
+        const auto up = [&](uint8_t* dev, const core::ConversationBuffer& from, size_t bytes, cudaMemcpyKind kind) {
+            return from.visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) { return basalt::core::device_copy(dev + at, p, n, kind) == cudaSuccess; });
         };
-        if (!up(cache_[(size_t) l], kv[i].k, k_bytes) ||
-            !up((uint8_t*) ipool_[(size_t) l], kv[i].pooled, std::min(p_bytes, pool_backed_bytes(backed_))))
+        const cudaMemcpyKind cache_kind = m_.kv_host_vmm() ? cudaMemcpyDefault : cudaMemcpyHostToDevice;
+        if (!up(cache_[(size_t) l], kv[i].k, k_bytes, cache_kind) ||
+            !up((uint8_t*) ipool_[(size_t) l], kv[i].pooled, std::min(p_bytes, pool_backed_bytes(backed_)), cudaMemcpyHostToDevice))
             return {model::Status::Error, "hy4flash: writing a cache back failed"};
         ++i;
     }
