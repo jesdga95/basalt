@@ -536,7 +536,7 @@ def _scan_of(page, min_pixels: int) -> str | None:
             from pypdf import apply_configuration
             with apply_configuration(image_maximum_buffer_size=4 * IMAGE_MAX_PIXELS):    # 4 bytes for a colour pixel
                 large, pixels, _ = _largest(page, over)
-            if large:
+            if pixels > size:
                 best, size = large, pixels
     if best is None or size < min_pixels:
         return None
@@ -546,7 +546,7 @@ def _scan_of(page, min_pixels: int) -> str | None:
     else:
         if pil.mode not in ("RGB", "L", "RGBA", "LA"):
             pil = pil.convert("RGB")
-        raw, media = _png(pil), "image/png"
+        raw, media = _png(pil) if size <= IMAGE_MAX_PIXELS else b"", "image/png"
     while size > 1 and (size > IMAGE_MAX_PIXELS or len(raw) > IMAGE_MAX_BYTES):
         pil = (pil.convert("RGB") if pil.mode == "CMYK" else pil).reduce(2)
         size, raw, media = pil.width * pil.height, _png(pil), "image/png"
