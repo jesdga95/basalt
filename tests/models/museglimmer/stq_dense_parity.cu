@@ -620,14 +620,21 @@ void run_bench(const sk::StqDecodeScratch& sc, cudaStream_t st) {
     need_cuda(cudaEventCreate(&e0), "e0");
     need_cuda(cudaEventCreate(&e1), "e1");
 
-    // Also prepare NVFP4 wgemm baseline workspace.
+    // Also prepare NVFP4 wgemm baseline workspace: the slice count is not monotone in rows x K, so size it over
+    // every case (a card with more SMs can pick more slices for a smaller matrix than the largest one).
     wg::Workspace ws{};
     {
-        wg::Call c{};
-        c.fmt = wg::Format::Nvfp4;
-        c.K = 19968;
-        c.m[0].rows = 19968;
-        wg::workspace_need(c, ws.partial_floats, ws.tickets_n);
+        for (const Case& c : cases) {
+            wg::Call wc{};
+            wc.fmt = wg::Format::Nvfp4;
+            wc.K = c.K;
+            wc.m[0] = {nullptr, c.rows, nullptr, nullptr, c.rows};
+            wc.n = 1;
+            std::size_t p = 0, t = 0;
+            wg::workspace_need(wc, p, t);
+            ws.partial_floats = std::max(ws.partial_floats, p);
+            ws.tickets_n = std::max(ws.tickets_n, t);
+        }
         if (ws.tickets_n) {
             need_cuda(cudaMalloc(&ws.partial, ws.partial_floats * 4), "ws partial");
             need_cuda(cudaMalloc(&ws.tickets, ws.tickets_n * 4), "ws tickets");
