@@ -18,6 +18,7 @@ static void check(bool ok, const char* what) {
 static void check_prompt_chunks() {
     using basalt::models::qwen4exp::serve::PromptHead;
     using basalt::models::qwen4exp::serve::alone_part_rows;
+    using basalt::models::qwen4exp::serve::prompt_chunk_floor;
     using basalt::models::qwen4exp::serve::can_overlap_ple;
     using basalt::program::GpuMode;
     using basalt::models::qwen4exp::serve::beside_loan_limit;
@@ -34,6 +35,11 @@ static void check_prompt_chunks() {
     check(alone_part_rows(4096, true, 0, 66599, false, 2048) == 65536, "the existing short last chunk keeps its path");
     check(alone_part_rows(4096, true, 0, 32816, false, 1840) == 4096, "the active threshold admits equality");
     check(alone_part_rows(4096, true, 0, 65536 + 32816, false, 2048) == 65536, "a full leading part keeps the tail");
+    check(alone_part_rows(4096, true, 0, 49921, false, 1024) == 65536, "a narrow expert tail keeps its kernel");
+    check(prompt_chunk_floor(1024, 64) == 1024, "an expert cutoff above the window limit takes precedence");
+    check(alone_part_rows(4096, true, 0, 8192, false, prompt_chunk_floor(2048, 4096)) == 65536,
+          "a new part must not be read as short windows");
+    check(prompt_chunk_floor(2048, INT64_MAX) > 16384, "a large window limit disables all narrow grids");
     check(alone_part_rows(4096, true, 0, 0, false, 2048) == 65536, "an empty part has no cut");
 
     check(beside_loan_limit(1216, true, 3000, 0) == 1216, "a backed loan beside decoding slots stops at the cap");
