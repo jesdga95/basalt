@@ -65,6 +65,10 @@ inline void ref_attn(const float* q, const std::vector<uint16_t>& kc, const std:
 struct Err {
     double abs = 0, rel = 0;
     void add(double got, double want) {
+        if (!std::isfinite(got) || !std::isfinite(want)) {
+            abs = rel = INFINITY;
+            return;
+        }
         abs = std::max(abs, std::fabs(got - want));
         rel = std::max(rel, std::fabs(got - want) / std::max(std::fabs(want), 1e-2));
     }
@@ -171,6 +175,7 @@ inline float f32_from_bf16(uint16_t h) {
 
 void nvfp4_qk_prepare_checks(std::normal_distribution<float>& nd, int& fails);
 void nvfp4_to_int8_checks(int& fails, int argc, char** argv);
+void nvfp4_decode_extra_checks(int& fails);
 void decode_frozen_checks(int& fails);
 
 }  // namespace gqa_attn_parity_test

@@ -1,4 +1,5 @@
 #include "gqa_attn_parity.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 namespace gqa_attn_parity_test {
 
@@ -482,6 +483,380 @@ void decode_frozen_checks(int& fails) {
         for (int i = 0; i < 4; ++i) frozen_ok = frozen_ok && hash[i] == frozen[i];
         std::printf("decode kernel bits against the frozen hashes: %s\n", frozen_ok ? "identical" : "DIFFERENT");
         if (!frozen_ok) ++fails;
+        cudaFree(dk);
+        cudaFree(dv);
+        cudaFree(c8.k);
+        cudaFree(c8.v);
+        cudaFree(c8.ks);
+        cudaFree(c8.vs);
+        cudaFree(dq);
+        cudaFree(dout);
+        cudaFree(dscr);
+        cudaFree(dpos);
+    }
+    // ---- NVFP4 decode bits frozen (platform-independent integer draws from mt19937, so one hash set spans all STLs):
+    // covers pre == 0, 0 < pre < CHUNK, pre == CHUNK, NTL=1 and NTL=2, pos_dev, gqa_decode_attn_segs and _segs_dev.
+    {
+        std::mt19937 fr(199);
+        const int64_t cap = 4096;
+        const size_t n = (size_t) cap * NKV * HD;
+        std::vector<uint8_t> ck4(n / 2), cv4(n / 2), sk4(n / 16), sv4(n / 16);
+        for (auto& x : ck4) x = (uint8_t) fr();
+        for (auto& x : cv4) x = (uint8_t) fr();
+        for (auto& x : sk4) x = (uint8_t) (fr() % 0x7f);   // all finite positive E4M3 codes (0, subnormals, normals)
+        for (auto& x : sv4) x = (uint8_t) (fr() % 0x7f);
+        const basalt::kernels::KvInt8 f4 = alloc4(n);
+        ck(cudaMemcpy(f4.k, ck4.data(), ck4.size(), cudaMemcpyHostToDevice), "copy");
+        ck(cudaMemcpy(f4.v, cv4.data(), cv4.size(), cudaMemcpyHostToDevice), "copy");
+        ck(cudaMemcpy(f4.ks, sk4.data(), sk4.size(), cudaMemcpyHostToDevice), "copy");
+        ck(cudaMemcpy(f4.vs, sv4.data(), sv4.size(), cudaMemcpyHostToDevice), "copy");
+        constexpr int TW2 = basalt::kernels::kGqaMaxWindow;
+        std::vector<float> hq((size_t) TW2 * NH * HD);
+        for (auto& x : hq) x = (float) ((int32_t) (fr() & 0xffffu) - 32768) * (1.0f / 8192.0f);
+        float *dq = dev<float>(hq.size()), *dout = dev<float>(hq.size());
+        float* dscr = dev<float>(basalt::kernels::gqa_decode_scratch_floats(cap, TW2, NH));
+        int32_t* dpos = dev<int32_t>(1);
+        ck(cudaMemcpy(dq, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice), "copy");
+        std::vector<float> got(hq.size());
+        const auto fold = [&](unsigned long long& h, size_t floats) {
+            ck(cudaMemcpy(got.data(), dout, floats * 4, cudaMemcpyDeviceToHost), "copy");
+            for (size_t i = 0; i < floats; ++i) {
+                unsigned u;
+                std::memcpy(&u, &got[i], 4);
+                h = (h ^ u) * 1099511628211ull;
+            }
+        };
+        unsigned long long h4[3] = {1469598103934665603ull, 1469598103934665603ull, 1469598103934665603ull};
+        unsigned long long h4_dev1 = 1469598103934665603ull, h4_dev2 = 1469598103934665603ull;
+        const int64_t starts[] = {0, 1, 31, 32, 33, 500, 1999, 2047, 3000, 4000};
+        for (int T : {1, 2, 5, 8, 12, 16})
+            for (int64_t p0 : starts) {
+                if (p0 + T > cap) continue;
+                basalt::kernels::gqa_decode_attn(dq, nullptr, nullptr, NH, NKV, p0, T, dscr, cap, dout, nullptr, nullptr, f4);
+                fold(h4[0], (size_t) T * NH * HD);
+            }
+        for (int p0 : {1500, 3000}) {
+            ck(cudaMemcpy(dpos, &p0, 4, cudaMemcpyHostToDevice), "copy");
+            basalt::kernels::gqa_decode_attn(dq, nullptr, nullptr, NH, NKV, 0, 3, dscr, cap, dout, nullptr, dpos, f4);
+            fold(h4[1], (size_t) 3 * NH * HD);
+        }
+        basalt::kernels::GqaSeg sg[2];
+        sg[0].T = 5;
+        sg[0].pos0 = 1000;
+        sg[0].q8 = f4;
+        sg[1] = sg[0];
+        sg[1].T = 7;
+        sg[1].pos0 = 3333;
+        basalt::kernels::gqa_decode_attn_segs(dq, NH, NKV, sg, 2, dscr, cap, dout, nullptr);
+        fold(h4[2], (size_t) 12 * NH * HD);
+        const int G = NH / NKV;
+        basalt::kernels::AttnSegKv hkv[2] = {{nullptr, nullptr, f4, {}}, {nullptr, nullptr, f4, {}}};
+        basalt::kernels::AttnBatchMeta* dmeta = nullptr;
+        basalt::kernels::AttnSegKv* dkv = nullptr;
+        ck(cudaMalloc(&dmeta, sizeof(basalt::kernels::AttnBatchMeta)), "malloc meta");
+        ck(cudaMalloc(&dkv, sizeof hkv), "malloc kv");
+        ck(cudaMemcpy(dkv, hkv, sizeof hkv, cudaMemcpyHostToDevice), "copy kv");
+        for (int ntl : {1, 2}) {
+            const int R = 16 * ntl;
+            basalt::kernels::AttnBatchMeta hmeta{};
+            hmeta.n = 2;
+            hmeta.row0[1] = 5;
+            hmeta.row0[2] = 12;
+            hmeta.tile0[1] = (5 * G + R - 1) / R;
+            hmeta.tile0[2] = hmeta.tile0[1] + (7 * G + R - 1) / R;
+            hmeta.pos0[0] = 1000;
+            hmeta.pos0[1] = 3333;
+            ck(cudaMemcpy(dmeta, &hmeta, sizeof hmeta, cudaMemcpyHostToDevice), "copy meta");
+            ck(cudaMemset(dout, 0x7f, (size_t) 12 * NH * HD * 4), "poison out");
+            ck(cudaMemset(dscr, 0x7f, basalt::kernels::gqa_decode_scratch_floats(cap, TW2, NH) * 4), "poison scr");
+            basalt::kernels::gqa_decode_attn_segs_dev(dq, NH, NKV, 12, hmeta.tile0[2], dmeta, dkv, 1, true, true, dscr, cap, dout,
+                                                      nullptr, nullptr, nullptr, ntl);
+            fold(ntl == 1 ? h4_dev1 : h4_dev2, (size_t) 12 * NH * HD);
+        }
+        // Forced NTL=1 and NTL=2 over chunk-0 / prefix-boundary starts (including pre == 0 and pos0=29, T=6 where tile 0
+        // finishes at cell 32 while tile 1 remains active in chunk 1): both must match host gqa_decode_attn bit for bit.
+        unsigned long long h4_edge_host = 1469598103934665603ull, h4_edge_dev1 = 1469598103934665603ull,
+                           h4_edge_dev2 = 1469598103934665603ull;
+        const int64_t edge_starts[] = {0, 1, 15, 16, 29, 31, 32, 33};
+        for (const int T : {1, 5, 6, 8, 16})
+            for (const int64_t p0 : edge_starts) {
+                ck(cudaMemset(dout, 0x7f, (size_t) T * NH * HD * 4), "poison host edge");
+                basalt::kernels::gqa_decode_attn(dq, nullptr, nullptr, NH, NKV, p0, T, dscr, cap, dout, nullptr, nullptr, f4);
+                fold(h4_edge_host, (size_t) T * NH * HD);
+                for (const int ntl : {1, 2}) {
+                    const int R = 16 * ntl;
+                    basalt::kernels::AttnBatchMeta hmeta{};
+                    hmeta.n = 1;
+                    hmeta.row0[1] = T;
+                    hmeta.tile0[1] = (T * G + R - 1) / R;
+                    hmeta.pos0[0] = (int32_t) p0;
+                    ck(cudaMemcpy(dmeta, &hmeta, sizeof hmeta, cudaMemcpyHostToDevice), "copy edge meta");
+                    ck(cudaMemset(dout, 0x7f, (size_t) T * NH * HD * 4), "poison edge out");
+                    ck(cudaMemset(dscr, 0x7f, basalt::kernels::gqa_decode_scratch_floats(cap, TW2, NH) * 4), "poison edge scr");
+                    basalt::kernels::gqa_decode_attn_segs_dev(dq, NH, NKV, T, hmeta.tile0[1], dmeta, dkv, 1, true, true, dscr, cap,
+                                                              dout, nullptr, nullptr, nullptr, ntl);
+                    fold(ntl == 1 ? h4_edge_dev1 : h4_edge_dev2, (size_t) T * NH * HD);
+                }
+            }
+        cudaFree(dmeta);
+        cudaFree(dkv);
+        free4(f4);
+        cudaFree(dq);
+        cudaFree(dout);
+        cudaFree(dscr);
+        cudaFree(dpos);
+        const unsigned long long frozen_f4[4] = {0x7545bab56f2bd98dull, 0x6c1b7db9b4590806ull, 0xa68e22d996ce9692ull,
+                                                 0xf2c6ed3b272a191bull};
+        std::printf("nvfp4 decode hashes: %016llx %016llx %016llx (dev1 %016llx dev2 %016llx; edge host %016llx dev1 %016llx "
+                    "dev2 %016llx)\n",
+                    h4[0], h4[1], h4[2], h4_dev1, h4_dev2, h4_edge_host, h4_edge_dev1, h4_edge_dev2);
+        const bool f4_ok = h4[0] == frozen_f4[0] && h4[1] == frozen_f4[1] && h4[2] == frozen_f4[2] && h4_dev1 == frozen_f4[2] &&
+                           h4_dev2 == frozen_f4[2] && h4_edge_host == frozen_f4[3] && h4_edge_dev1 == frozen_f4[3] &&
+                           h4_edge_dev2 == frozen_f4[3];
+        std::printf("nvfp4 decode kernel bits against the frozen hashes: %s\n", f4_ok ? "identical" : "DIFFERENT");
+        if (!f4_ok) ++fails;
+    }
+}
+
+void nvfp4_decode_extra_checks(int& fails) {
+    // ---- NVFP4 decode edge cases: small & split-boundary capacities, nonzero aligned cell stride cs, gated BF16 output
+    // with null FP32 output, and producer-to-decode overlap inside an enabled PdlScope.
+    std::mt19937 rng(271);
+    const auto rf = [&]() { return (float) ((int32_t) (rng() & 0xffffu) - 32768) * (1.0f / 8192.0f); };
+    // 1) Small capacities (1, 17, 31, 32, 33) and split-boundary capacities (2047, 2048, 2049), NTL=1 and NTL=2
+    {
+        bool ok_cap = true;
+        Err ec;
+        for (const int64_t cap : {1, 17, 31, 32, 33, 2047, 2048, 2049}) {
+            const size_t n = (size_t) cap * NKV * HD;
+            std::vector<uint8_t> ck4(n / 2), cv4(n / 2), sk4(n / 16), sv4(n / 16);
+            std::vector<uint16_t> dk(n), dv(n);
+            for (auto& x : ck4) x = (uint8_t) rng();
+            for (auto& x : cv4) x = (uint8_t) rng();
+            for (auto& x : sk4) x = (uint8_t) (rng() % 0x30);   // zero, subnormals, and normal scales up to 0.46875 (0x2f)
+            for (auto& x : sv4) x = (uint8_t) (rng() % 0x30);
+            for (size_t i = 0; i < n; ++i) {
+                dk[i] = basalt::kernels::f16_from_f32(e2m1_value(code_at(ck4, i)) * e4m3_value(sk4[i / 16]));
+                dv[i] = basalt::kernels::f16_from_f32(e2m1_value(code_at(cv4, i)) * e4m3_value(sv4[i / 16]));
+            }
+            const basalt::kernels::KvInt8 f4 = alloc4(n);
+            ck(cudaMemcpy(f4.k, ck4.data(), ck4.size(), cudaMemcpyHostToDevice), "cap k");
+            ck(cudaMemcpy(f4.v, cv4.data(), cv4.size(), cudaMemcpyHostToDevice), "cap v");
+            ck(cudaMemcpy(f4.ks, sk4.data(), sk4.size(), cudaMemcpyHostToDevice), "cap ks");
+            ck(cudaMemcpy(f4.vs, sv4.data(), sv4.size(), cudaMemcpyHostToDevice), "cap vs");
+            const int T = (int) std::min<int64_t>(cap, 8);
+            const int64_t p0 = cap - T;
+            std::vector<float> hq((size_t) T * NH * HD);
+            for (auto& x : hq) x = 0.5f * rf();
+            float *dq = dev<float>(hq.size()), *dout = dev<float>(hq.size());
+            float* dscr = dev<float>(basalt::kernels::gqa_decode_scratch_floats(cap, T, NH));
+            ck(cudaMemcpy(dq, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice), "cap q");
+            basalt::kernels::gqa_decode_attn(dq, nullptr, nullptr, NH, NKV, p0, T, dscr, cap, dout, nullptr, nullptr, f4);
+            std::vector<float> host_out(hq.size()), dev_out(hq.size());
+            ck(cudaMemcpy(host_out.data(), dout, host_out.size() * 4, cudaMemcpyDeviceToHost), "cap out");
+            std::vector<double> ref((size_t) NH * HD);
+            ref_attn(&hq[(size_t) (T - 1) * NH * HD], dk, dv, cap, ref.data());
+            for (int j = 0; j < NH * HD; ++j) ec.add(host_out[(size_t) (T - 1) * NH * HD + j], ref[(size_t) j]);
+            const int G = NH / NKV;
+            basalt::kernels::AttnBatchMeta* dmeta = dev<basalt::kernels::AttnBatchMeta>(1);
+            basalt::kernels::AttnSegKv* dkv = dev<basalt::kernels::AttnSegKv>(1);
+            const basalt::kernels::AttnSegKv hkv{nullptr, nullptr, f4, {}};
+            ck(cudaMemcpy(dkv, &hkv, sizeof hkv, cudaMemcpyHostToDevice), "cap kv");
+            for (const int ntl : {1, 2}) {
+                const int R = 16 * ntl;
+                basalt::kernels::AttnBatchMeta hmeta{};
+                hmeta.n = 1;
+                hmeta.row0[1] = T;
+                hmeta.tile0[1] = (T * G + R - 1) / R;
+                hmeta.pos0[0] = (int32_t) p0;
+                ck(cudaMemcpy(dmeta, &hmeta, sizeof hmeta, cudaMemcpyHostToDevice), "cap meta");
+                ck(cudaMemset(dout, 0x7f, dev_out.size() * 4), "cap poison");
+                basalt::kernels::gqa_decode_attn_segs_dev(dq, NH, NKV, T, hmeta.tile0[1], dmeta, dkv, 1, true, true, dscr, cap,
+                                                          dout, nullptr, nullptr, nullptr, ntl);
+                ck(cudaMemcpy(dev_out.data(), dout, dev_out.size() * 4, cudaMemcpyDeviceToHost), "cap dev out");
+                if (std::memcmp(host_out.data(), dev_out.data(), host_out.size() * 4) != 0) ok_cap = false;
+            }
+            cudaFree(dmeta);
+            cudaFree(dkv);
+            free4(f4);
+            cudaFree(dq);
+            cudaFree(dout);
+            cudaFree(dscr);
+        }
+        std::printf("nvfp4 cache: small and boundary capacities (1..2049), max abs %.3g rel %.3g vs double, ntl=1,2 bitwise host: %s\n",
+                    ec.abs, ec.rel, ok_cap ? "yes" : "NO");
+        if (ec.abs > 1e-3 || !ok_cap) ++fails;
+    }
+    // 2) Nonzero 16-byte-aligned cell stride cs (interleaved pooled layout) + gated BF16 output with null FP32 out
+    {
+        const int64_t cap = 512;
+        const size_t n = (size_t) cap * NKV * HD;
+        const size_t k_row = (size_t) NKV * (HD / 2), s_row = (size_t) NKV * (HD / 16);
+        const int64_t cs = (int64_t) (2 * k_row + 2 * s_row + 16);   // 1168 B: 16-byte aligned with extra gap
+        std::vector<uint8_t> ck4(n / 2), cv4(n / 2), sk4(n / 16), sv4(n / 16), pool((size_t) cap * (size_t) cs, 0xee);
+        for (auto& x : ck4) x = (uint8_t) rng();
+        for (auto& x : cv4) x = (uint8_t) rng();
+        for (auto& x : sk4) x = (uint8_t) (rng() % 0x7f);
+        for (auto& x : sv4) x = (uint8_t) (rng() % 0x7f);
+        for (int64_t c = 0; c < cap; ++c) {
+            uint8_t* dst = pool.data() + (size_t) c * (size_t) cs;
+            std::memcpy(dst, ck4.data() + (size_t) c * k_row, k_row);
+            std::memcpy(dst + k_row, cv4.data() + (size_t) c * k_row, k_row);
+            std::memcpy(dst + 2 * k_row, sk4.data() + (size_t) c * s_row, s_row);
+            std::memcpy(dst + 2 * k_row + s_row, sv4.data() + (size_t) c * s_row, s_row);
+        }
+        const basalt::kernels::KvInt8 tight = alloc4(n);
+        ck(cudaMemcpy(tight.k, ck4.data(), ck4.size(), cudaMemcpyHostToDevice), "cs tk");
+        ck(cudaMemcpy(tight.v, cv4.data(), cv4.size(), cudaMemcpyHostToDevice), "cs tv");
+        ck(cudaMemcpy(tight.ks, sk4.data(), sk4.size(), cudaMemcpyHostToDevice), "cs tks");
+        ck(cudaMemcpy(tight.vs, sv4.data(), sv4.size(), cudaMemcpyHostToDevice), "cs tvs");
+        uint8_t* dpool = dev<uint8_t>(pool.size());
+        ck(cudaMemcpy(dpool, pool.data(), pool.size(), cudaMemcpyHostToDevice), "cs pool");
+        basalt::kernels::KvInt8 strided;
+        strided.k = reinterpret_cast<int8_t*>(dpool);
+        strided.v = reinterpret_cast<int8_t*>(dpool + k_row);
+        strided.ks = reinterpret_cast<uint16_t*>(dpool + 2 * k_row);
+        strided.vs = reinterpret_cast<uint16_t*>(dpool + 2 * k_row + s_row);
+        strided.fp4 = true;
+        strided.cs = cs;
+        const int T = 8;
+        std::vector<float> hq((size_t) T * NH * HD), hgate((size_t) T * NH * 2 * HD);
+        for (auto& x : hq) x = rf();
+        for (auto& x : hgate) x = rf();
+        float *dq = dev<float>(hq.size()), *dg = dev<float>(hgate.size()), *do1 = dev<float>(hq.size()), *do2 = dev<float>(hq.size());
+        uint16_t* dg16 = dev<uint16_t>(hq.size());
+        float* dscr = dev<float>(basalt::kernels::gqa_decode_scratch_floats(cap, T, NH));
+        ck(cudaMemcpy(dq, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice), "cs q");
+        ck(cudaMemcpy(dg, hgate.data(), hgate.size() * 4, cudaMemcpyHostToDevice), "cs gate");
+        basalt::kernels::gqa_decode_attn(dq, nullptr, nullptr, NH, NKV, cap - T, T, dscr, cap, do1, nullptr, nullptr, tight);
+        basalt::kernels::gqa_decode_attn(dq, nullptr, nullptr, NH, NKV, cap - T, T, dscr, cap, do2, nullptr, nullptr, strided);
+        std::vector<float> o1(hq.size()), o2(hq.size());
+        ck(cudaMemcpy(o1.data(), do1, o1.size() * 4, cudaMemcpyDeviceToHost), "cs o1");
+        ck(cudaMemcpy(o2.data(), do2, o2.size() * 4, cudaMemcpyDeviceToHost), "cs o2");
+        bool cs_ok = std::memcmp(o1.data(), o2.data(), o1.size() * 4) == 0;
+        // Also check NTL=2 strided + gated BF16 output with null FP32 out
+        const int G = NH / NKV;
+        basalt::kernels::AttnBatchMeta* dmeta = dev<basalt::kernels::AttnBatchMeta>(1);
+        basalt::kernels::AttnSegKv* dkv = dev<basalt::kernels::AttnSegKv>(1);
+        basalt::kernels::AttnBatchMeta hmeta{};
+        hmeta.n = 1;
+        hmeta.row0[1] = T;
+        hmeta.tile0[1] = (T * G + 31) / 32;
+        hmeta.pos0[0] = (int32_t) (cap - T);
+        const basalt::kernels::AttnSegKv hkv{nullptr, nullptr, strided, {}};
+        ck(cudaMemcpy(dmeta, &hmeta, sizeof hmeta, cudaMemcpyHostToDevice), "cs meta");
+        ck(cudaMemcpy(dkv, &hkv, sizeof hkv, cudaMemcpyHostToDevice), "cs kv");
+        ck(cudaMemset(dg16, 0xab, hq.size() * 2), "cs g16 poison");
+        basalt::kernels::gqa_decode_attn_segs_dev(dq, NH, NKV, T, hmeta.tile0[1], dmeta, dkv, 1, true, true, dscr, cap, nullptr,
+                                                  nullptr, dg, dg16, 2);
+        std::vector<uint16_t> g16(hq.size());
+        ck(cudaMemcpy(g16.data(), dg16, g16.size() * 2, cudaMemcpyDeviceToHost), "cs g16");
+        bool gate_ok = true;
+        for (int t = 0; t < T; ++t)
+            for (int h = 0; h < NH; ++h)
+                for (int d = 0; d < HD; ++d) {
+                    const size_t idx = ((size_t) t * NH + h) * HD + d;
+                    const float gv = hgate[((size_t) t * NH + h) * 2 * HD + HD + d];
+                    const float want = o1[idx] / (1.0f + std::exp(-gv));
+                    const float got_f = f32_from_bf16(g16[idx]);
+                    if (!std::isfinite(got_f) || std::fabs(got_f - want) > std::max(1e-2f, 2e-2f * std::fabs(want)))
+                        gate_ok = false;
+                }
+        std::printf("nvfp4 cache: strided cs=%lld bitwise tight (%s) and gated BF16 with null out (%s)\n", (long long) cs,
+                    cs_ok ? "yes" : "NO", gate_ok ? "yes" : "NO");
+        if (!cs_ok || !gate_ok) ++fails;
+        cudaFree(dmeta);
+        cudaFree(dkv);
+        free4(tight);
+        cudaFree(dpool);
+        cudaFree(dq);
+        cudaFree(dg);
+        cudaFree(do1);
+        cudaFree(do2);
+        cudaFree(dg16);
+        cudaFree(dscr);
+    }
+    // 3) PDL-enabled producer-to-decode parity under PdlScope: attn_qk_prepare -> gqa_decode_attn across chunk
+    // boundaries at both cap=4096 (NTL=1) and cap=8192 (NTL=2 for T >= 5), poisoning producer outputs before PDL.
+    {
+        const int Tmax = 16;
+        std::vector<float> hqf((size_t) Tmax * NH * 2 * HD), hk((size_t) Tmax * NKV * HD), hv(hk.size()), hn(HD, 1.0f);
+        for (auto& x : hqf) x = rf();
+        for (auto& x : hk) x = rf();
+        for (auto& x : hv) x = rf();
+        float *dqf = dev<float>(hqf.size()), *dk = dev<float>(hk.size()), *dv = dev<float>(hv.size()), *dn = dev<float>(HD),
+              *dqo = dev<float>((size_t) Tmax * NH * HD), *do1 = dev<float>((size_t) Tmax * NH * HD),
+              *do2 = dev<float>((size_t) Tmax * NH * HD);
+        int32_t* dpos = dev<int32_t>((size_t) Tmax * 3);
+        ck(cudaMemcpy(dqf, hqf.data(), hqf.size() * 4, cudaMemcpyHostToDevice), "pdl qf");
+        ck(cudaMemcpy(dk, hk.data(), hk.size() * 4, cudaMemcpyHostToDevice), "pdl k");
+        ck(cudaMemcpy(dv, hv.data(), hv.size() * 4, cudaMemcpyHostToDevice), "pdl v");
+        ck(cudaMemcpy(dn, hn.data(), hn.size() * 4, cudaMemcpyHostToDevice), "pdl n");
+        basalt::kernels::RopeSpec rope;
+        rope.rot = ROT;
+        rope.theta = 1e7f;
+        cudaStream_t st = nullptr;
+        ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "pdl stream");
+        bool pdl_ok = true;
+        long total_pdl = 0, expected_pdl = 0;
+        for (const int64_t cap : {4096, 8192}) {
+            const size_t n = (size_t) cap * NKV * HD;
+            const size_t scr_floats = basalt::kernels::gqa_decode_scratch_floats(cap, Tmax, NH);
+            float* dscr = dev<float>(scr_floats);
+            const basalt::kernels::KvInt8 f4_plain = alloc4(n), f4_pdl = alloc4(n);
+            ck(cudaMemset(f4_plain.k, 0x35, n / 2), "pdl pk");
+            ck(cudaMemset(f4_plain.v, 0x24, n / 2), "pdl pv");
+            ck(cudaMemset(f4_plain.ks, 0x30, n / 16), "pdl pks");
+            ck(cudaMemset(f4_plain.vs, 0x30, n / 16), "pdl pvs");
+            ck(cudaMemcpy(f4_pdl.k, f4_plain.k, n / 2, cudaMemcpyDeviceToDevice), "pdl ck");
+            ck(cudaMemcpy(f4_pdl.v, f4_plain.v, n / 2, cudaMemcpyDeviceToDevice), "pdl cv");
+            ck(cudaMemcpy(f4_pdl.ks, f4_plain.ks, n / 16, cudaMemcpyDeviceToDevice), "pdl cks");
+            ck(cudaMemcpy(f4_pdl.vs, f4_plain.vs, n / 16, cudaMemcpyDeviceToDevice), "pdl cvs");
+            ck(cudaDeviceSynchronize(), "pdl init sync");
+            for (const int T : {1, 5, 16})
+                for (const int64_t p0 : {0, 1, 31, 32, 33, 63, 64}) {
+                    std::vector<int32_t> pos((size_t) T * 3);
+                    for (int t = 0; t < T; ++t) pos[(size_t) t * 3] = pos[(size_t) t * 3 + 1] = pos[(size_t) t * 3 + 2] = (int32_t) (p0 + t);
+                    ck(cudaMemcpyAsync(dpos, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice, st), "pdl pos");
+                    basalt::kernels::attn_qk_prepare(dqf, dk, dv, dn, dn, 1e-6f, rope, dpos, T, NH, NKV, dqo, nullptr, nullptr, p0, st,
+                                                     256, true, 0, nullptr, f4_plain);
+                    basalt::kernels::gqa_decode_attn(dqo, nullptr, nullptr, NH, NKV, p0, T, dscr, cap, do1, st, nullptr, f4_plain);
+                    // Poison intermediate producer/scratch/output buffers on st so premature reads cannot inherit plain results
+                    ck(cudaMemsetAsync(dqo, 0x7f, (size_t) T * NH * HD * 4, st), "pdl poison q");
+                    ck(cudaMemsetAsync(dscr, 0x7f, scr_floats * 4, st), "pdl poison scr");
+                    ck(cudaMemsetAsync(do2, 0x7f, (size_t) T * NH * HD * 4, st), "pdl poison out");
+                    {
+                        basalt::kernels::pdl_count() = 0;
+                        basalt::kernels::PdlScope scope(true, true);
+                        basalt::kernels::attn_qk_prepare(dqf, dk, dv, dn, dn, 1e-6f, rope, dpos, T, NH, NKV, dqo, nullptr, nullptr, p0,
+                                                         st, 256, true, 0, nullptr, f4_pdl);
+                        basalt::kernels::gqa_decode_attn(dqo, nullptr, nullptr, NH, NKV, p0, T, dscr, cap, do2, st, nullptr, f4_pdl);
+                        if (basalt::kernels::pdl_count() != 2) pdl_ok = false;
+                        total_pdl += basalt::kernels::pdl_count();
+                        expected_pdl += 2;
+                    }
+                    ck(cudaStreamSynchronize(st), "pdl sync");
+                    std::vector<float> a((size_t) T * NH * HD), b((size_t) T * NH * HD);
+                    ck(cudaMemcpy(a.data(), do1, a.size() * 4, cudaMemcpyDeviceToHost), "pdl a");
+                    ck(cudaMemcpy(b.data(), do2, b.size() * 4, cudaMemcpyDeviceToHost), "pdl b");
+                    if (std::memcmp(a.data(), b.data(), a.size() * 4) != 0) pdl_ok = false;
+                }
+            free4(f4_plain);
+            free4(f4_pdl);
+            cudaFree(dscr);
+        }
+        std::printf("nvfp4 cache: PDL-enabled producer-to-decode parity bitwise plain (%ld/%ld PDL launches, cap=4096,8192): %s\n",
+                    total_pdl, expected_pdl, (pdl_ok && total_pdl == expected_pdl) ? "yes" : "NO");
+        if (!pdl_ok || total_pdl != expected_pdl) ++fails;
+        cudaStreamDestroy(st);
+        cudaFree(dqf);
+        cudaFree(dk);
+        cudaFree(dv);
+        cudaFree(dn);
+        cudaFree(dqo);
+        cudaFree(do1);
+        cudaFree(do2);
+        cudaFree(dpos);
     }
 }
 

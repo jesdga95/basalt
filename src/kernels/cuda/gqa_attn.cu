@@ -90,17 +90,19 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
 }
 
 int gqa_decode_segs_dev_ntl(int tiles1, int tiles2, int64_t max_cells, bool i8, bool f4) {
-    // Two-tile CTAs pay extra per-CTA work, so only switch when NTL=2 cuts total batch tiles by more than a quarter
-    // (4 * tiles2 < 3 * tiles1: always true for a single wide segment, while keeping narrow-dominated mixed batches on NTL=1).
-    if (tiles1 < 1 || tiles2 < 1 || 4 * tiles2 >= 3 * tiles1 || max_cells < 1) return 1;
+    // Two-tile CTAs pay extra per-CTA work and run at lower occupancy than NTL=1. For FP16/INT8 switch when NTL=2 cuts
+    // total tiles by more than a quarter (4 * tiles2 < 3 * tiles1); for raw-fragment NVFP4 (higher NTL=1 occupancy)
+    // require cutting tiles by more than two-fifths (5 * tiles2 < 3 * tiles1).
+    if (tiles1 < 1 || tiles2 < 1 || max_cells < 1) return 1;
+    if (i8 && f4 ? 5 * tiles2 >= 3 * tiles1 : 4 * tiles2 >= 3 * tiles1) return 1;
     const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
     const int gx = decode_splits(n_chunks);
     if (n_chunks < 4 * gx) return 1;
     constexpr size_t smem2 = decode_mma_dyn_smem<256, 2>();
     bool ok = false;
-    if (i8 && f4) ok = ensure_decode_dyn_smem<256, true, true, DevDecSegs>(smem2);
-    else if (i8) ok = ensure_decode_dyn_smem<256, true, false, DevDecSegs>(smem2);
-    else ok = ensure_decode_dyn_smem<256, false, false, DevDecSegs>(smem2);
+    if (i8 && f4) ok = true;   // NVFP4 raw-fragment NTL=2 fits in static shared memory
+    else if (i8) ok = ensure_decode_dyn_smem<256, true, DevDecSegs>(smem2);
+    else ok = ensure_decode_dyn_smem<256, false, DevDecSegs>(smem2);
     return ok ? 2 : 1;
 }
 
@@ -120,25 +122,31 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
     const dim3 grid((unsigned) gx, (unsigned) n_kv, (unsigned) total_tiles);
     const cudaStream_t s = (cudaStream_t) stream;
     constexpr size_t smem2 = decode_mma_dyn_smem<256, 2>();
-    if (ntl == 2) {
-        const bool ok = (i8 && f4) ? ensure_decode_dyn_smem<256, true, true, DevDecSegs>(smem2)
-                        : i8       ? ensure_decode_dyn_smem<256, true, false, DevDecSegs>(smem2)
-                                   : ensure_decode_dyn_smem<256, false, false, DevDecSegs>(smem2);
+    const bool need_dyn = ntl == 2 && !(i8 && f4);
+    if (need_dyn) {
+        const bool ok = i8 ? ensure_decode_dyn_smem<256, true, DevDecSegs>(smem2)
+                           : ensure_decode_dyn_smem<256, false, DevDecSegs>(smem2);
         if (!ok) {
             basalt::log::error("basalt", "gqa_decode_attn_segs_dev: NTL=2 dynamic shared-memory opt-in failed");
             std::exit(1);
         }
     }
-    const size_t dyn_smem = ntl == 2 ? smem2 : 0;
+    const size_t dyn_smem = need_dyn ? smem2 : 0;
     const auto run = [&](auto kernel) {
         launch_pdl(kernel, grid, dim3(128), dyn_smem, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
     };
     if (ntl == 2) {
-        if (i8 && f4) run(decode_mma_kernel<256, true, true, 2, DevDecSegs>);
+        if (i8 && f4) {
+            ensure_nv4_carveout<2, DevDecSegs>(decode_mma_kernel<256, true, true, 2, DevDecSegs>, s);
+            run(decode_mma_kernel<256, true, true, 2, DevDecSegs>);
+        }
         else if (i8) run(decode_mma_kernel<256, true, false, 2, DevDecSegs>);
         else run(decode_mma_kernel<256, false, false, 2, DevDecSegs>);
     } else {
-        if (i8 && f4) run(decode_mma_kernel<256, true, true, 1, DevDecSegs>);
+        if (i8 && f4) {
+            ensure_nv4_carveout<1, DevDecSegs>(decode_mma_kernel<256, true, true, 1, DevDecSegs>, s);
+            run(decode_mma_kernel<256, true, true, 1, DevDecSegs>);
+        }
         else if (i8) run(decode_mma_kernel<256, true, false, 1, DevDecSegs>);
         else run(decode_mma_kernel<256, false, false, 1, DevDecSegs>);
     }
@@ -225,12 +233,14 @@ void gqa_prompt_plan_device(int device) { plan_device.store(device, std::memory_
 
 void gqa_warmup() {
     constexpr size_t smem2 = decode_mma_dyn_smem<256, 2>();
-    (void) ensure_decode_dyn_smem<256, false, false, DecSegs>(smem2);
-    (void) ensure_decode_dyn_smem<256, true, false, DecSegs>(smem2);
-    (void) ensure_decode_dyn_smem<256, true, true, DecSegs>(smem2);
-    (void) ensure_decode_dyn_smem<256, false, false, DevDecSegs>(smem2);
-    (void) ensure_decode_dyn_smem<256, true, false, DevDecSegs>(smem2);
-    (void) ensure_decode_dyn_smem<256, true, true, DevDecSegs>(smem2);
+    (void) ensure_decode_dyn_smem<256, false, DecSegs>(smem2);
+    (void) ensure_decode_dyn_smem<256, true, DecSegs>(smem2);
+    (void) ensure_decode_dyn_smem<256, false, DevDecSegs>(smem2);
+    (void) ensure_decode_dyn_smem<256, true, DevDecSegs>(smem2);
+    ensure_nv4_carveout<1, DecSegs>(decode_mma_kernel<256, true, true, 1, DecSegs>);
+    ensure_nv4_carveout<2, DecSegs>(decode_mma_kernel<256, true, true, 2, DecSegs>);
+    ensure_nv4_carveout<1, DevDecSegs>(decode_mma_kernel<256, true, true, 1, DevDecSegs>);
+    ensure_nv4_carveout<2, DevDecSegs>(decode_mma_kernel<256, true, true, 2, DevDecSegs>);
 }
 
 size_t gqa_prompt_split_floats(int64_t T, int n_head, int splits) {

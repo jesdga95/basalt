@@ -31,7 +31,9 @@ constexpr int kGqaMaxGroup = 16;
 /// amax / 127, codes rounded to nearest).  `k` null: the fp16 cache.
 /// `fp4`: the same four buffers hold NVFP4 instead: E2M1 codes [cell][n_kv][128] bytes (value 2i in byte i's low nibble),
 /// E4M3 scales [cell][n_kv][16] bytes (one per 16 values, amax / 6) in `ks` / `vs`.  K (and every query read against it)
-/// is turned by the normalized 256-point Hadamard transform before it is rounded; V is stored as it is.
+/// is turned by the normalized 256-point Hadamard transform before it is rounded; V is stored as it is.  NVFP4 decode
+/// requires every active storage region (`q8` when `far_kv.at > 0`, `far_kv.q8` when `far_kv.at < max_cells`) to have
+/// non-null, 16-byte-aligned `k`, `v`, `ks`, `vs` bases and a 16-byte-aligned `cs`.
 struct KvInt8 {
     int8_t* k = nullptr;
     int8_t* v = nullptr;
@@ -71,8 +73,8 @@ void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
 /// (gate_q, gated16: also each head's output times sigmoid of its gate, q_full [T][n_head][512]'s second half, as bf16
 /// rows [T][n_head * 256] into gated16 (bitwise attn_gate, then rounded); `out` may then be null.)
 /// One window of each of several sequences (a batch window's segments) in one launch: segment k's rows follow segment
-/// k - 1's in q, out, gate_q and gated16, with its own cache and position; every row is what gqa_decode_attn of its
-/// segment alone gives.  At most kGqaMaxWindow rows in all.
+/// k - 1's in q, out, gate_q and gated16, with its own cache and position (all segments share one cache format); every
+/// row is what gqa_decode_attn of its segment alone gives.  At most kGqaMaxWindow rows in all.
 struct GqaSeg {
     int T = 0;
     const uint16_t* k_cache = nullptr;
@@ -107,6 +109,7 @@ struct AttnSegKv {
 int gqa_decode_segs_dev_ntl(int tiles1, int tiles2, int64_t max_cells, bool i8, bool f4);
 /// gqa_decode_attn_segs reading segment bounds, positions and cache addresses from device memory (`meta`, `kv[k * kv_stride]`),
 /// so captured graphs depend only on `(rows, total_tiles, ntl)` rather than session composition. Bitwise gqa_decode_attn_segs.
+/// When `i8 && f4`, every active NVFP4 buffer base and `cs` in `kv` must be 16-byte aligned.
 void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, int total_tiles, const AttnBatchMeta* meta,
                               const AttnSegKv* kv, int kv_stride, bool i8, bool f4, float* scratch, int64_t max_cells,
                               float* out, void* stream, const float* gate_q = nullptr, uint16_t* gated16 = nullptr,

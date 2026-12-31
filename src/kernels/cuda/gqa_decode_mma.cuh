@@ -3,6 +3,7 @@
 #pragma once
 
 #include "gqa_decode.cuh"
+#include "gqa_decode_nvfp4.cuh"
 #include "gqa_mma.cuh"
 
 #include "basalt/kernels/gqa_attn.hpp"
@@ -27,11 +28,12 @@ namespace {
 
 // ---------------------------------------------------------------- decode on the tensor cores
 // Block (split b, KV head, NTL tiles of 16 query rows): the rows are the window's (row, head) pairs of the KV group,
-// m = t G + h.  Its chunks b, b + gx, ... of CHUNK cells: K and V decoded to fp16 in shared memory once for every tile,
-// S = Q K^T on mma m16n8k16 (fp16 in, fp32 accumulate), an online softmax per row over its cells, O = O alpha + P V (P in
-// fp16) on mma; the rows' partials {max, sum, O} go to the merge.  A tile stops at its own rows' last chunk.  Every row's
-// arithmetic is its own (mma columns and rows never meet, a row keeps its place in its tile), the chunks follow positions
-// and the splits the capacity, so a row's bits are the same at any window width and any NTL.
+// m = t G + h.  Its chunks b, b + gx, ... of CHUNK cells: FP16/INT8 caches stage fp16 K and V tiles in shared memory
+// while NVFP4 stages raw packed rows and decodes MMA B fragments in registers (gqa_decode_nvfp4.cuh); S = Q K^T on mma
+// m16n8k16 (fp16 in, fp32 accumulate), online softmax per row, O = O alpha + P V (P in fp16) on mma; the rows' partials
+// {max, sum, O} go to the merge.  A tile stops at its own rows' last chunk.  Every row's arithmetic is its own (mma
+// columns and rows never meet, a row keeps its place in its tile), the chunks follow positions and the splits the
+// capacity, so a row's bits are the same at any window width and any NTL.
 template <int HD, int NTL>
 struct DecodeDynSmem {
     __half qs[16 * NTL][HD];
@@ -65,14 +67,22 @@ template <int HD, int NTL>
 struct DecodeStaticSmem<HD, NTL, true> {};
 
 template <int HD, bool I8, bool F4, int NTL, class SegView = DecSegs>
-// Two tiles: warp w takes tile w / 2 and the dims (w % 2) HD / 2 .. of its P V; S, the softmax and P of the tile's rows
-// stay in its registers (the tile's two warps compute them alike), each row's sum taken in the order of the one-tile
-// path's warp sum over the cell index, so a chunk needs two block barriers and the bits are the one-tile path's.
-// (launched through launch_pdl: q and the cache come from the kernels before, read after pdl_wait, so not __restrict__;
+// Two tiles: warp w takes tile w / 2 and the dims (w % 2) HD / 2 .. of its P V; for FP16/INT8 the tile's two warps
+// compute S, softmax and P alike in registers, while NVFP4 splits QK 16/16 keys across the tile's warps and exchanges
+// scores across the post-QK barrier; each row's sum follows the one-tile warp-sum order, so the bits match NTL=1.
+// (launched through launch_pdl: q and the current window's cache cells come from the kernels before and are read after
+// pdl_wait, while immutable prefix cells below own may be staged before it, so pointer arguments are not __restrict__;
 // three blocks an SM at head width 128, two blocks an SM at head width 256 with NTL=2 swizzled dynamic shared memory)
-// F4 (with I8): the quantized cache is NVFP4 (KvInt8::fp4), each 8 values from 4 code bytes and their group's scale byte
-__global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
+// F4 (with I8, HD=256): NVFP4 cache staged raw into compact static shared memory and decoded in registers (gqa_decode_nvfp4.cuh).
+__global__ void __launch_bounds__(128, HD == 128 ? 3 : (F4 ? (NTL == 1 ? 4 : 2) : (NTL == 2 ? 2 : 1)))
     decode_mma_kernel(const float* q_all, int n_head, int n_kv, const SegView segs, int n_chunks, float scale, float* part_all) {
+    static_assert(!F4 || (HD == 256 && I8), "NVFP4 decode requires I8 and HD == 256");
+    if constexpr (F4) {
+        decode_mma_nvfp4_dev<NTL, SegView>(q_all, n_head, n_kv, segs, n_chunks, scale, part_all,
+                                           (int) blockIdx.x, (int) blockIdx.y, (int) blockIdx.z, (int) gridDim.x,
+                                           (int) threadIdx.x);
+        return;
+    } else {
     constexpr bool kDyn = (HD == 256 && NTL == 2);
     constexpr int LD = kDyn ? HD : (HD + 8);   // kDyn uses XOR bank-swizzle so two blocks fit in 100 KiB shared memory
     constexpr int NT = HD / 32;                // P V: a warp's 8-dim tiles
@@ -136,14 +146,6 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                     }
                     kw = *reinterpret_cast<uint4*>(kh);
                     vw = *reinterpret_cast<uint4*>(vh);
-                } else if constexpr (F4) {
-                    const KvInt8& c8 = far_kv ? fr.q8 : q8;
-                    const uint8_t* kb = kv_head(reinterpret_cast<const uint8_t*>(c8.k), c8.cs, ce, n_kv, kvh, HD / 2) + d8 / 2;
-                    const uint8_t* vb = kv_head(reinterpret_cast<const uint8_t*>(c8.v), c8.cs, ce, n_kv, kvh, HD / 2) + d8 / 2;
-                    kw = kv4_decode8(*reinterpret_cast<const uint32_t*>(kb),
-                                     kv_head(reinterpret_cast<const uint8_t*>(c8.ks), c8.cs, ce, n_kv, kvh, HD / 16)[d8 / 16]);
-                    vw = kv4_decode8(*reinterpret_cast<const uint32_t*>(vb),
-                                     kv_head(reinterpret_cast<const uint8_t*>(c8.vs), c8.cs, ce, n_kv, kvh, HD / 16)[d8 / 16]);
                 } else if constexpr (I8) {
                     const KvInt8& c8 = far_kv ? fr.q8 : q8;
                     const float sk = __half2float(__ushort_as_half(kv_head((const uint16_t*) c8.ks, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64]));
@@ -185,13 +187,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                 int64_t ce = cell0 + cell;
                 if (ce >= r.cap) ce -= r.cap;
                 const bool far_kv = kv_far(fr, ce);
-                if constexpr (F4) {
-                    const KvInt8& c8 = far_kv ? fr.q8 : q8;
-                    psk[j] = kv_head(reinterpret_cast<const uint8_t*>(c8.ks), c8.cs, ce, n_kv, kvh, HD / 16)[d8 / 16];
-                    psv[j] = kv_head(reinterpret_cast<const uint8_t*>(c8.vs), c8.cs, ce, n_kv, kvh, HD / 16)[d8 / 16];
-                    pk[j].x = *reinterpret_cast<const uint32_t*>(kv_head(reinterpret_cast<const uint8_t*>(c8.k), c8.cs, ce, n_kv, kvh, HD / 2) + d8 / 2);
-                    pv[j].x = *reinterpret_cast<const uint32_t*>(kv_head(reinterpret_cast<const uint8_t*>(c8.v), c8.cs, ce, n_kv, kvh, HD / 2) + d8 / 2);
-                } else if constexpr (I8) {
+                if constexpr (I8) {
                     const KvInt8& c8 = far_kv ? fr.q8 : q8;
                     psk[j] = kv_head((const uint16_t*) c8.ks, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64];
                     psv[j] = kv_head((const uint16_t*) c8.vs, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64];
@@ -211,10 +207,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
             const int idx = tid + j * 128, cell = idx / (HD / 8), d8 = (idx - cell * (HD / 8)) * 8;
             uint4 kw = make_uint4(0, 0, 0, 0), vw = make_uint4(0, 0, 0, 0);
             if ((pmask >> j) & 1u) {
-                if constexpr (F4) {
-                    kw = kv4_decode8(pk[j].x, psk[j]);
-                    vw = kv4_decode8(pv[j].x, psv[j]);
-                } else if constexpr (I8) {
+                if constexpr (I8) {
                     const float sk = __half2float(__ushort_as_half(psk[j]));
                     const float sv = __half2float(__ushort_as_half(psv[j]));
                     int8_t kb[8], vb[8];
@@ -264,9 +257,9 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
     if (first_c0 >= hi_max) return;   // a split past every row's cells: the merge reads none of its rows
     const int pre = (int) max((int64_t) 0, min((int64_t) CHUNK, own - first_c0));
     // An fp16 cache in device memory stages the first chunk and the queries with every load of a thread in flight at
-    // once. The int8 and nvfp4 instances and a cache split into host memory keep the one-at-a-time staging: their chunk
-    // loop is bound by how its reads are issued, and the code around it changes how the compiler schedules them.
-    const bool burst = !I8 && !F4 && fr.at == INT64_MAX;
+    // once. The int8 instance and a cache split into host memory keep the one-at-a-time staging: their chunk loop is
+    // bound by how its reads are issued, and the code around it changes how the compiler schedules them.
+    const bool burst = !I8 && fr.at == INT64_MAX;
     if ((int) blockIdx.x < n_chunks && first_c0 < hi_max && pre > 0) {
         if (q8.k8v5 || !burst) {
             load_kv(first_c0, hi_max, 0, pre);
@@ -279,7 +272,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
     // the float4 query loads need a 16-byte aligned base (the rows' offsets are whole multiples of 4 floats)
     // Two tiles of INT8-cache queries benefit from wide loads too. The
     // cache itself keeps the original one-at-a-time staging above.
-    const bool vector_q = burst || (kDyn && I8 && !F4);
+    const bool vector_q = burst || (kDyn && I8);
     if (!vector_q || reinterpret_cast<uintptr_t>(q) % 16 != 0) {
         for (int idx = tid; idx < R * HD; idx += 128) {
             const int i = idx / HD, d = idx - i * HD, m = m0 + i;
@@ -548,9 +541,10 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                 }
             }
     }
+    }
 }
 
-template <int HD, bool I8, bool F4, class SegView = DecSegs>
+template <int HD, bool I8, class SegView = DecSegs>
 bool ensure_decode_dyn_smem(size_t smem) {
     if (smem == 0) return true;
     static std::atomic<int> state[64];   // 0 = unknown, 1 = ok, -1 = unsupported (per specialization and device)
@@ -570,7 +564,7 @@ bool ensure_decode_dyn_smem(size_t smem) {
         state[dev].store(-1, std::memory_order_release);
         return false;
     }
-    const cudaError_t err = cudaFuncSetAttribute(decode_mma_kernel<HD, I8, F4, 2, SegView>,
+    const cudaError_t err = cudaFuncSetAttribute(decode_mma_kernel<HD, I8, false, 2, SegView>,
                                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     if (err == cudaSuccess) {
         state[dev].store(1, std::memory_order_release);
@@ -582,10 +576,32 @@ bool ensure_decode_dyn_smem(size_t smem) {
     return false;
 }
 
+inline bool nv4_kv_aligned(const KvInt8& q) {
+    auto ok = [](const void* p) { return p != nullptr && (reinterpret_cast<uintptr_t>(p) & 15u) == 0; };
+    return ok(q.k) && ok(q.v) && ok(q.ks) && ok(q.vs) && (q.cs & 15) == 0;
+}
+
+template <int HD, int Ntl>
+void launch_decode_mma(dim3 grid, size_t dyn_smem, cudaStream_t s, bool i8, bool f4, const float* q, int n_head, int n_kv,
+                       const DecSegs& segs, int n_chunks, float scale, float* scratch) {
+    const auto run = [&](auto kernel) {
+        launch_pdl(kernel, grid, dim3(128), dyn_smem, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
+    };
+    if constexpr (HD == 256) {
+        if (f4) {
+            ensure_nv4_carveout<Ntl, DecSegs>(decode_mma_kernel<256, true, true, Ntl, DecSegs>, s);
+            run(decode_mma_kernel<256, true, true, Ntl, DecSegs>);
+            return;
+        }
+    }
+    if (i8) run(decode_mma_kernel<HD, true, false, Ntl, DecSegs>);
+    else run(decode_mma_kernel<HD, false, false, Ntl, DecSegs>);
+}
+
 // segs.n and segs.row0 set: the blocks' tiles from the rows, then both kernels over every segment.  A block takes two
 // tiles of a segment (K and V staged once for 32 rows) when its split holds at least 4 chunks: below that the second
-// tile's latency costs more than the reads it saves.  At head width 256, NTL=2 uses XOR-swizzled dynamic shared memory
-// so two blocks fit per SM and wider decode windows share one KV pass.
+// tile's latency costs more than the reads it saves.  At head width 256, FP16/INT8 NTL=2 uses XOR-swizzled dynamic
+// shared memory while NVFP4 NTL=2 fits in static shared memory.
 // `wide` (a drafter's call, whose rows need not match gqa_window_attn's bits): a split takes four chunks at least
 // and a block both tiles of a segment's rows, reading their keys once; the splits follow n_chunks alone, so at a fixed
 // n_chunks a segment's rows are the same in a launch of any segments.
@@ -598,14 +614,27 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
     int tiles_max = 0;
     for (int k = 0; k < segs.n; ++k)
         tiles_max = std::max(tiles_max, ((segs.row0[k + 1] - segs.row0[k]) * (n_head / n_kv) + 15) / 16);
-    const bool i8 = segs.q8[0].k != nullptr, f4 = i8 && segs.q8[0].fp4;
+    const KvInt8& q0 = segs.far_kv[0].at == 0 ? segs.far_kv[0].q8 : segs.q8[0];
+    const bool i8 = q0.k != nullptr, f4 = i8 && q0.fp4;
+    if constexpr (HD == 256) {
+        if (f4) {
+            for (int k = 0; k < segs.n; ++k) {
+                const bool near_active = segs.far_kv[k].at > 0;
+                const bool far_active = segs.far_kv[k].at < segs.r[k].cap;
+                if ((near_active && !nv4_kv_aligned(segs.q8[k])) || (far_active && !nv4_kv_aligned(segs.far_kv[k].q8))) {
+                    basalt::log::error("basalt",
+                                       "gqa decode attention: active NVFP4 KV bases must be non-null and 16-byte aligned with 16-byte cell stride");
+                    std::exit(1);
+                }
+            }
+        }
+    }
     const size_t smem2 = decode_mma_dyn_smem<HD, 2>();
     bool want_ntl2 = (HD == 128 || HD == 256) && tiles_max > 1 && (wide || n_chunks >= 4 * gx);
     if constexpr (HD == 256) {
-        if (want_ntl2 && smem2 > 0) {
-            if (f4) want_ntl2 = ensure_decode_dyn_smem<HD, true, true>(smem2);
-            else if (i8) want_ntl2 = ensure_decode_dyn_smem<HD, true, false>(smem2);
-            else want_ntl2 = ensure_decode_dyn_smem<HD, false, false>(smem2);
+        if (want_ntl2 && !f4 && smem2 > 0) {
+            if (i8) want_ntl2 = ensure_decode_dyn_smem<HD, true>(smem2);
+            else want_ntl2 = ensure_decode_dyn_smem<HD, false>(smem2);
         }
     }
     // At width 128 let both query tiles run in parallel if they fit in a single wave.
@@ -618,22 +647,11 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
         segs.tile0[k + 1] = segs.tile0[k] + (tiles + ntl - 1) / ntl;
     }
     const dim3 grid((unsigned) gx, (unsigned) n_kv, (unsigned) segs.tile0[segs.n]);
-    const size_t dyn_smem = ntl == 2 ? smem2 : 0;
-    const auto run = [&](auto kernel) {
-        launch_pdl(kernel, grid, dim3(128), dyn_smem, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
-    };
+    const size_t dyn_smem = (ntl == 2 && !f4) ? smem2 : 0;
     if constexpr (HD == 128 || HD == 256) {
-        if (ntl == 2) {
-            if (HD == 256 && f4) run(decode_mma_kernel<256, true, true, 2, DecSegs>);   // a drafter's cache is not NVFP4
-            else if (i8) run(decode_mma_kernel<HD, true, false, 2, DecSegs>);
-            else run(decode_mma_kernel<HD, false, false, 2, DecSegs>);
-        }
+        if (ntl == 2) launch_decode_mma<HD, 2>(grid, dyn_smem, s, i8, f4, q, n_head, n_kv, segs, n_chunks, scale, scratch);
     }
-    if (ntl == 1) {
-        if (HD == 256 && f4) run(decode_mma_kernel<256, true, true, 1, DecSegs>);
-        else if (i8) run(decode_mma_kernel<HD, true, false, 1, DecSegs>);
-        else run(decode_mma_kernel<HD, false, false, 1, DecSegs>);
-    }
+    if (ntl == 1) launch_decode_mma<HD, 1>(grid, dyn_smem, s, i8, f4, q, n_head, n_kv, segs, n_chunks, scale, scratch);
     check("gqa decode attention");
     launch_pdl(decode_merge_kernel<HD, DecSegs>, dim3((unsigned) n_head, (unsigned) segs.row0[segs.n]), dim3(HD), 0, s,
                (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
