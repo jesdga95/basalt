@@ -1,6 +1,8 @@
 """A thinking budget on the text path: the pass that reaches it ends on the budget's token, so the next pass extends what
 the engine holds (the engine decodes whole windows and cannot take back a token it has written)."""
+import contextlib
 import http.client
+import io
 import json
 import threading
 import unittest
@@ -210,6 +212,39 @@ class BudgetWrap(unittest.TestCase):
         code, b = self.chat()
         self.assertEqual(code, 200, b)
         self.assertEqual(b["choices"][0]["message"]["content"], WindowEngine.ANSWER)
+
+    def test_clipped_text_prompt_logs_shortening_when_pass_cap_is_below_room(self):
+        # Pass 0 capped by a thinking budget returns PT cap < room < asked_max_new; shortening must still log.
+        tok = ByteTokenizer()
+        pt = PromptText(tok, "hello", clip=True)
+        pt.asked_max_new = 1500
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            pt.set_counted(1000, 800, ctx=CTX)
+        self.assertIn("max_tokens 1500 shortened to 1040", out.getvalue())
+        self.assertIsNone(pt.asked_max_new)
+
+        # When room still holds asked_max_new, no shortening occurred.
+        pt2 = PromptText(tok, "hello", clip=True)
+        pt2.asked_max_new = 900
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2):
+            pt2.set_counted(1000, 800, ctx=CTX)
+        self.assertEqual(out2.getvalue(), "")
+
+    def test_settle_text_cap_resets_budget_when_clip_lowers_max_new(self):
+        self.start(WindowEngine)
+        pt = PromptText(self.svc.tok, "hello", clip=True)
+        pt.n = 1000
+        pt.max_new = 800
+        max_new, cap, budget, ready = self.svc._settle_text_cap(
+            pt, thinking=True, max_new=1500, cap=800, n_pass0=0,
+            budget=800, budget_ready=True, budget_asked=None,
+        )
+        self.assertEqual(max_new, CTX - CTX_SLACK - 1000)
+        self.assertEqual(cap, 800)
+        self.assertIsNone(budget)
+        self.assertFalse(ready)
 
 
 if __name__ == "__main__":

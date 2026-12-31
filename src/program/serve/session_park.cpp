@@ -202,7 +202,7 @@ bool SessionRuntime::park_idle_slot(int b) {
                     });
             }
             bytes = image.bytes();
-            conversations->put_slot(std::move(image), std::max<size_t>(bs.size(), 1));
+            conversations->put_slot(std::move(image), park_slots());
             for (auto& sc : conversations->take_spilled())
                 if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
             // the park's evictions and sheds freed host memory the allocator holds; hand it to the OS once

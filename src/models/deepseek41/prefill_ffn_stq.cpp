@@ -22,7 +22,8 @@ const uint8_t* PrefillFfnImpl::file_request(int il, int expert, size_t index, st
 }
 
 bool PrefillFfnImpl::prime_files(int il, int rows, std::string& err) {
-    if (!file_stride_ || rows < prefillp::kShortPrompt) return true;
+    if (rows < prefillp::kShortPrompt) return true;
+    if (!file_stride_) return prime_iq_files(il, rows, err);
     constexpr size_t batch = prefillp::kFileBatch;
     const int tl = il - tier_lo_;
     std::vector<core::FileReads::Blob> reads;

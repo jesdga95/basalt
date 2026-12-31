@@ -64,6 +64,10 @@ With more slots than rows each may take the cap and the windows are packed first
 one for batch windows, whose rounds cost differently. A runtime may hold a slot out of a round (`slot_ready`, Flash-Next's
 elastic KV beside a prompt read); it keeps its place.
 
+With four active slots, single-card Muse Glimmer with NVFP4 weights and KV and a full DFlash block packs up to eight
+rows per slot. With three active slots on the same start, each can use up to ten rows. This keeps both rounds within
+32 rows. A reading slot keeps the ordinary planner.
+
 A short text part before a prompt's last token (`Request::kWindowReadMax`, a model with `prompt_fold_window` above 1) is
 read as decode windows of forced rows. A batch admission leaves it to its slot (`BSlot::pend`), so many prompts share
 one pass over the weights. A solo request reads the same windows itself (`read_windows`). When another slot is running

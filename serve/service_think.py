@@ -133,8 +133,10 @@ class ServiceThink:
         if ids.clip:
             ctx_now = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
             room = ctx_now - CTX_SLACK - ids.n
-            if room >= 1:
-                max_new = min(max_new, n_pass0 + room)
+            if room >= 1 and n_pass0 + room < max_new:
+                max_new = n_pass0 + room
+                if thinking and budget_ready:
+                    budget, budget_ready = budget_asked, False
         return max_new, cap, budget, budget_ready
 
     def _continuation(self, *, ended_thinking, wrap, resumed, quoted, force, room_left, parser, tail, n, thought,

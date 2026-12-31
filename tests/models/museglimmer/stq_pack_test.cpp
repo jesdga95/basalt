@@ -4,7 +4,10 @@
 // hold (W16 only, W18 only, or both), and the stq.layout header must carry the same codebook, pair_major and the
 // digest.  A real pack given as argument or in BASALT_MUSEGLIMMER_STQ_PACK is checked on top of that.
 #include "models/museglimmer/pack.hpp"
+#include "models/museglimmer/model.hpp"
+#include "models/museglimmer/prompt.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/model_format.hpp"
 #include "basalt/platform/clock.hpp"
 
@@ -225,6 +228,198 @@ int main(int argc, char** argv) {
             check(!ok, sc.what);
             check(!err.empty(), "the refusal carries an error");
             if (!err.empty()) std::printf("  refused: %s\n", err.c_str());
+        }
+    }
+
+    // synthetic STQ drafter packs: trunk-format independence (NVFP4, MXFP8, STQ), slab packing, and memory accounting
+    {
+        auto draft_kv = []() -> std::string {
+            return R"("museglimmer.dflash.block_count":1,"museglimmer.dflash.block_size":16,)"
+                   R"("museglimmer.dflash.mask_token_id":1,"museglimmer.dflash.target_layers":[1,13,25,37,49],)"
+                   R"("museglimmer.dflash.conv_kernel":2,"museglimmer.dflash.conv_group":16,)"
+                   R"("museglimmer.dflash.selector_rank":128,"museglimmer.dflash.selector_top_k":16,)"
+                   R"("museglimmer.dflash.sliding_window":2048,"museglimmer.dflash.attention.head_count":2,)"
+                   R"("museglimmer.dflash.attention.head_count_kv":1,"museglimmer.dflash.attention.key_length":128,)"
+                   R"("museglimmer.dflash.feed_forward_length":256,"museglimmer.dflash.rope.freq_base":500000.0,)"
+                   R"("museglimmer.dflash.attention.layer_norm_rms_epsilon":1e-05,)";
+        };
+        auto build_drafter_pack = [&](const fs::path& out_path, bool mx8_trunk, bool stq_trunk, bool all_ctx_stq,
+                                      bool bad_conv_shape) -> std::string {
+            std::string s =
+                R"({"format":"basalt","arch":"museglimmer","gguf_kv":{)" + draft_kv() +
+                R"("museglimmer.block_count":1,"museglimmer.embedding_length":256,"museglimmer.feed_forward_length":256,)"
+                R"("museglimmer.attention.head_count":2,"museglimmer.attention.head_count_kv":1,)"
+                R"("museglimmer.attention.key_length":128,"museglimmer.attention.sliding_window":2048,)"
+                R"("museglimmer.attention.sliding_window_pattern":[true],)"
+                R"("museglimmer.attention.layer_norm_rms_epsilon":1e-05,"museglimmer.attention.post_norm_epsilon":1e-08,)"
+                R"("museglimmer.attention.q_scale":1.0,"museglimmer.rope.freq_base":500000.0,)"
+                R"("museglimmer.output_multiplier":1.0,"museglimmer.final_logit_softcapping":30.0,)"
+                R"("museglimmer.image_token_id":0,"museglimmer.context_length":4096,)"
+                R"("tokenizer.ggml.tokens":[)";
+            for (int i = 0; i < 256; ++i) {
+                if (i) s += ",";
+                s += "\"t" + std::to_string(i) + "\"";
+            }
+            s += "]},\"tensors\":{";
+            bool first = true;
+            uint64_t stq_off = 0;
+            auto add_sep = [&] {
+                if (!first) s += ",";
+                first = false;
+            };
+            auto add_mx8 = [&](const std::string& name, int64_t rows, int64_t K) {
+                add_sep();
+                s += "\"" + name + "\":{\"type\":\"MXFP8\",\"type_id\":46,\"shape\":[" + std::to_string(K) + "," +
+                     std::to_string(rows) + "],\"bytes\":" + std::to_string(mg::mx8_bytes(rows, K)) +
+                     ",\"offset\":0,\"section\":\"gguf\"}";
+            };
+            auto add_stq = [&](const std::string& name, int64_t rows, int64_t K, int rate_n) {
+                const uint64_t b = mg::stq_pair_blob_bytes(rows, K, rate_n);
+                const int tid = 192 + (rate_n - 24) / 2;
+                add_sep();
+                s += "\"" + name + "\":{\"type\":\"STQ_PAIR1\",\"type_id\":" + std::to_string(tid) + ",\"shape\":[" +
+                     std::to_string(K) + "," + std::to_string(rows) + "],\"bytes\":" + std::to_string(b) +
+                     ",\"offset\":" + std::to_string(stq_off) + ",\"section\":\"stq\",\"rate_n\":" +
+                     std::to_string(rate_n) + "}";
+                stq_off = (stq_off + b + 255) & ~uint64_t(255);
+            };
+            auto add_bf16 = [&](const std::string& name, const std::vector<int64_t>& sh) {
+                uint64_t elem = 1;
+                for (int64_t v : sh) elem *= (uint64_t) v;
+                add_sep();
+                s += "\"" + name + "\":{\"type\":\"BF16\",\"type_id\":30,\"shape\":[";
+                for (size_t i = 0; i < sh.size(); ++i) s += (i ? "," : "") + std::to_string(sh[i]);
+                s += "],\"bytes\":" + std::to_string(elem * 2) + ",\"offset\":0,\"section\":\"gguf\"}";
+            };
+            if (mx8_trunk) {
+                add_mx8("token_embd.weight", 256, 256);
+                add_mx8("output.weight", 256, 256);
+                add_mx8("blk.0.attn_qgkv.weight", 768, 256);
+                add_mx8("blk.0.attn_output.weight", 256, 256);
+                add_mx8("blk.0.ffn_gate_up.weight", 512, 256);
+                add_mx8("blk.0.ffn_down.weight", 256, 256);
+            }
+            if (stq_trunk) add_stq("blk.0.attn_output.weight", 256, 256, 48);
+            for (int j = 0; j < mg::kTaps; ++j) {
+                if (all_ctx_stq || j > 0) add_stq("dflash.fc." + std::to_string(j) + ".weight", 256, 256, 44);
+                else add_bf16("dflash.fc.0.weight", {256, 256});   // stand-in non-STQ tensor to exercise mixed ctx
+            }
+            add_stq("dflash.blk.0.attn_q.weight", 256, 256, 44);
+            add_stq("dflash.blk.0.attn_k.weight", 128, 256, 44);
+            add_stq("dflash.blk.0.attn_v.weight", 128, 256, 44);
+            add_stq("dflash.blk.0.attn_output.weight", 256, 256, 44);
+            add_stq("dflash.blk.0.ffn_gate.weight", 256, 256, 32);
+            add_stq("dflash.blk.0.ffn_up.weight", 256, 256, 32);
+            add_stq("dflash.blk.0.ffn_down.weight", 256, 256, 32);
+            if (bad_conv_shape)
+                add_stq("dflash.blk.0.attn_conv.weight", 64, 256, 44);   // 64 not divisible by 128 -> must refuse
+            else
+                add_stq("dflash.blk.0.attn_conv.weight", 128, 256, 44);
+            add_stq("dflash.selector.hidden.weight", 128, 256, 48);
+            add_bf16("dflash.selector.pred", {128, 256});
+            add_bf16("dflash.selector.succ", {128, 256});
+            add_bf16("dflash.hidden_norm.weight", {256});
+            s += R"(},"stq":{"format":"stq dense pair1 v1","codebook":"pair1-w16-v1",)"
+                 R"("codebook_digest":"c089b4eb","tile_order":"pair_major","hadamard":128}})";
+            const std::string layout =
+                "# stq dense pair1 v1 codebook=pair1-w16-v1 tile_order=pair_major digest=c089b4eb hadamard=128\n";
+            return write_model(out_path, {{"meta", s},
+                                          {"gguf", std::string(256, '\0')},
+                                          {"stq", std::string((size_t) std::max<uint64_t>(stq_off, 256), '\0')},
+                                          {"stq.layout", layout}});
+        };
+
+        // 1. NVFP4 trunk + pure STQ drafter
+        {
+            mg::Pack p;
+            std::string err;
+            const bool ok = mg::open_pack(build_drafter_pack(d.path / "nvfp4_stqd.basalt", false, false, true, false), p, err);
+            check(ok, "NVFP4 trunk + STQ drafter opens");
+            check(p.has_stq && !p.has_stq_trunk && !p.stq_trunk() && p.has_stq_drafter && !p.drafter_blas,
+                  "NVFP4 trunk + pure STQ drafter flags separate trunk and drafter");
+            model::LoadRequest req;
+            req.sessions = 1;
+            req.draft = true;
+            req.spec = mg::kRows;
+            check(mg::verify_rows(p, req, false) == mg::kLookupRows,
+                  "NVFP4 trunk + STQ drafter keeps full 64-row lookup window");
+            mg::DraftSlab slab;
+            check(mg::make_draft_slab(p, slab) && slab.offsets.size() == 14 && slab.slab_bytes > 0,
+                  "make_draft_slab packs all 14 STQ drafter tensors into one slab");
+            // Drafter off (--spec 0): zero extra PromptPath bytes vs non-STQ pack
+            check(mg::PromptPath::bytes(p.geo, false, false, 0, false, 0, false, true, false) ==
+                      mg::PromptPath::bytes(p.geo, false, false, 0, false, 0, false, false, true),
+                  "STQ drafter costs zero extra PromptPath bytes when drafting is disabled");
+            // Pure STQ drafter on split PromptPath skips wb_ and blas_ws_ (saves VRAM vs NVFP4 drafter)
+            const uint64_t pp_nv_split = mg::PromptPath::bytes(p.geo, true, false, 0, false, 0, true, false, true);
+            const uint64_t pp_stq_split = mg::PromptPath::bytes(p.geo, true, false, 0, false, 0, true, true, false);
+            check(pp_stq_split < pp_nv_split, "pure STQ drafter PromptPath skips cuBLAS workspace and wb_ on split cards");
+            // Single-card STQ drafter keeps dact_ outside qp_at so stq_.hi_in never aliases dact_, while still skipping wb_/blas_ws_
+            const uint64_t pp_stq_single = mg::PromptPath::bytes(p.geo, true, false, 0, false, 0, false, true, false);
+            check(pp_stq_single == pp_stq_split && pp_stq_single < pp_nv_split,
+                  "pure STQ drafter skips wb_/blas_ws_ and keeps dact_ separate from STQ prompt scratch");
+            // DraftSlab accounting matches exact slab + non-STQ sum, and saves 2 MiB rounding on >1 MiB matrices
+            uint64_t non_stq = 0;
+            for (const auto& [nm, t] : p.tensors) {
+                if (!nm.starts_with("dflash.")) continue;
+                int rn = 0;
+                if (mg::stq_pair_type(t.type, rn)) continue;
+                non_stq += core::cuda_malloc_bytes(t.type == mg::kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
+            }
+            check(mg::drafter_card_bytes(p) == core::cuda_malloc_bytes(slab.slab_bytes) + non_stq,
+                  "drafter_card_bytes matches DraftSlab plus non-STQ drafter tensors exactly");
+            mg::Pack big;
+            big.has_stq = big.has_stq_drafter = true;
+            for (int j = 0; j < 5; ++j) {
+                mg::TensorRef r;
+                r.name = "dflash.fc." + std::to_string(j) + ".weight";
+                r.type = 202;   // W16 n=44
+                r.rate_n = 44;
+                r.section = "stq";
+                r.shape = {6656, 6656};
+                r.bytes = mg::stq_pair_blob_bytes(6656, 6656, 44);   // ~14.53 MiB each -> 16 MiB unslabbed
+                big.tensors.emplace(r.name, std::move(r));
+            }
+            const uint64_t big_unslabbed = 5 * core::cuda_malloc_bytes(mg::stq_pair_blob_bytes(6656, 6656, 44));
+            check(mg::drafter_card_bytes(big) < big_unslabbed,
+                  "DraftSlab saves 2 MiB page-rounding overhead on real-sized STQ drafter matrices");
+        }
+        // 2. MXFP8 (8-bit) trunk + pure STQ drafter
+        {
+            mg::Pack p;
+            std::string err;
+            const bool ok = mg::open_pack(build_drafter_pack(d.path / "mx8_stqd.basalt", true, false, true, false), p, err);
+            check(ok, "MXFP8 8-bit trunk + STQ drafter opens");
+            check(p.mx8 && p.has_stq && !p.stq_trunk() && p.stq_drafter() && !p.drafter_blas,
+                  "MXFP8 trunk + STQ drafter keeps mx8 trunk flag and pure STQ drafter");
+        }
+        // 3. STQ trunk + pure STQ drafter
+        {
+            mg::Pack p;
+            std::string err;
+            const bool ok = mg::open_pack(build_drafter_pack(d.path / "stq_stqd.basalt", false, true, true, false), p, err);
+            check(ok, "STQ trunk + STQ drafter opens");
+            check(p.has_stq && p.stq_trunk() && p.stq_drafter() && !p.drafter_blas,
+                  "STQ trunk + STQ drafter sets both trunk and drafter flags");
+            model::LoadRequest req;
+            req.sessions = 1;
+            req.draft = true;
+            req.spec = mg::kRows;
+            check(mg::verify_rows(p, req, false) == 2 * mg::kRows, "STQ trunk + STQ drafter keeps 32-row lookup window");
+        }
+        // 4. Mixed context drafter (one non-STQ fc) keeps drafter_blas = true
+        {
+            mg::Pack p;
+            std::string err;
+            const bool ok = mg::open_pack(build_drafter_pack(d.path / "mix_stqd.basalt", false, false, false, false), p, err);
+            check(ok && p.stq_drafter() && p.drafter_blas, "partial STQ drafter keeps drafter_blas enabled");
+        }
+        // 5. Malformed STQ conv shape (64 not divisible by 128) cleanly refused
+        {
+            mg::Pack p;
+            std::string err;
+            const bool ok = mg::open_pack(build_drafter_pack(d.path / "bad_stqd.basalt", false, false, true, true), p, err);
+            check(!ok && !err.empty(), "STQ drafter tensor with shape not divisible by 128 is refused");
         }
     }
 

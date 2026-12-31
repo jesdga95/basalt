@@ -82,6 +82,22 @@ bool make_layer_slab(const Pack& pack, int l, LayerSlab& out) {
     return true;
 }
 
+bool make_draft_slab(const Pack& pack, DraftSlab& out) {
+    out.offsets.clear();
+    out.slab_bytes = 0;
+    if (!pack.has_stq_drafter) return false;
+    uint64_t off = 0;
+    for (const auto& [name, t] : pack.tensors) {
+        if (!name.starts_with("dflash.")) continue;
+        int rate_n = 0;
+        if (!stq_pair_type(t.type, rate_n) || t.section != "stq" || t.bytes == 0) continue;
+        out.offsets.emplace(name, off);
+        off = align4k(off + t.bytes);
+    }
+    out.slab_bytes = off;
+    return !out.offsets.empty();
+}
+
 bool mlp_formats_mixed(const Pack& pack) {
     for (int l = 0; l < pack.geo.n_layers; ++l) {
         int stq = 0, rate_n = 0;
@@ -197,7 +213,7 @@ bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv) {
     const size_t min_b = host_vmm_alias_bytes(g, context, kv);
     const size_t min_floats = (min_b + sizeof(float) - 1) / sizeof(float);
     const size_t stage_bytes =
-        std::max({(size_t) kChunk * (size_t) g.n_embd, ((size_t) context * kd + 1) / 2, min_floats}) * sizeof(float);
+        std::max({(size_t) g.chunk * (size_t) g.n_embd, ((size_t) context * kd + 1) / 2, min_floats}) * sizeof(float);
     const size_t cell_b = (size_t) kv_cell_bytes(kv, g.n_kv, g.hd);
     const size_t stride = (((size_t) context * cell_b) + 255) & ~(size_t) 255;
     return stride + (size_t) context * cell_b <= stage_bytes;
@@ -225,7 +241,8 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
             const uint64_t free_b0 = vram_known && free_vram > packed_w ? free_vram - packed_w : 0;
             const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows,
                                                             core::vmm::supported() ? core::vmm::granularity() : 0, 0, -1, true, kv_host_vmm);
-            const uint64_t need2 = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, 2) + res_b + conv_b;
+            const uint64_t need2 = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.stq_trunk(), pack.mx8, rows, kv_host_vmm, 2,
+                                                false, false, pack.stq_drafter(), pack.drafter_blas) + res_b + conv_b;
             alloc_slots = staging_fits(need2, free_b0, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 ? 0 : 1);
         }
     }
@@ -237,7 +254,8 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
     return decide_single_card_placement(
         pack,
         packed_w,
-        shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, alloc_slots),
+        shared_bytes(g, want, kv, (int) n_sess, drafter, pack.stq_trunk(), pack.mx8, rows, kv_host_vmm, alloc_slots, false, false,
+                     pack.stq_drafter(), pack.drafter_blas),
         res_b,
         conv_b,
         free_vram,
@@ -258,6 +276,21 @@ SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadReque
     device.kv_host_vmm = device.kv_host_vmm_auto = false;
     return plan_single_card_placement(pack, device, want, kv, free_vram > past ? free_vram - past : 0, vram_known, host_pinnable,
                                       adapter_bytes);
+}
+
+int auto_chunk(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t gran, int rows, uint64_t spare,
+               uint64_t free_b) {
+    Pack p = pack;
+    const bool drafter = req.draft && p.geo.draft.layers > 0;
+    const int n = std::max(req.sessions, 1);
+    const auto fits = [&](int chunk) {
+        p.geo.chunk = chunk;
+        return device_kv_fits(kv_floor_shape(p, kv, want, n, drafter, rows, gran), req.kv_floor,
+                              shared_bytes(p.geo, want, kv, n, drafter, p.stq_trunk(), p.mx8, rows, false, 0,
+                                           false, false, p.stq_drafter(), p.drafter_blas),
+                              spare + vision_room(p, req.vision, drafter), kSessionOwn + conv_bytes(p.geo, want, kv, drafter, rows), free_b);
+    };
+    return !fits(kChunk) && fits(kSmallChunk) ? kSmallChunk : kChunk;
 }
 
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows,

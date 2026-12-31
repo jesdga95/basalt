@@ -1,6 +1,7 @@
 // src/models/gemma4/session_prompt.cpp - a Gemma 4 session's prompt: the chunks of the canonical grid, an image's encoding
 // and its rows.
 #include "models/gemma4/session_internal.hpp"
+#include "basalt/core/cuda_error.hpp"
 
 namespace basalt::models::gemma4 {
 
@@ -22,8 +23,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     std::string err;
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
-    if (r.beside && cudaStreamSynchronize(stream_) != cudaSuccess)
-        return {model::Status::Error, "gemma4: the session stream failed"};
+    if (r.beside) {
+        if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
+            return {model::Status::Error, core::cuda_error_message("gemma4", "the session stream failed", e)};
+    }
     int windows = 0, t0 = 0;
     bool prompt_active = false;
     struct PromptGuard {
@@ -51,7 +54,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 return {model::Status::Error, std::string("gemma4: the prompt: ") + e.what()};
             }
             if (!check(err)) return {model::Status::Error, "gemma4: " + err};
-            if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
+            if (const cudaError_t e = cudaStreamSynchronize(ps); e != cudaSuccess)
+                return {model::Status::Error, core::cuda_error_message("gemma4", "the prompt failed", e)};
             if (r.beside) {
                 sh_->prompt.end();
                 prompt_active = false;
@@ -65,7 +69,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const int64_t keys = stage(r.tokens + t0, n, at, nullptr);
             body(n, 0, keys, logits_, tap_);
             x_ = sh_.get();
-            if (!check(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
+            if (!check(err)) return {model::Status::Error, "gemma4: " + err};
+            if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
+                return {model::Status::Error, core::cuda_error_message("gemma4", "the prompt failed", e)};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             win_pos_ = at;
             win_rows_ = n;
@@ -82,12 +88,15 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
         t0 += n;
         if (r.progress && (n > kRows || windows % 64 == 0 || t0 == r.n_tokens)) {
-            if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
+            if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
+                return {model::Status::Error,
+                        core::cuda_error_message("gemma4", "the prompt failed before reporting progress", e)};
             cells_valid_ = r.pos + t0;
             r.progress(t0);
         }
     }
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
+    if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
+        return {model::Status::Error, core::cuda_error_message("gemma4", "the prompt failed at the final sync", e)};
     cells_valid_ = r.pos + t0;
     stale_ = false;
     return {};
