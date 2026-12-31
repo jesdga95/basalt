@@ -563,9 +563,9 @@ template <class Fn> bool each_layer(size_t n, size_t workers, const Fn& fn) {
     return ok;
 }
 
-// Host-VMM rows copy on a few threads; a device copy stays on the caller's thread, whose card is current.
+// Host-VMM rows copy on a few threads from 8192 positions; shorter rows and device copies stay on cudaMemcpy on the caller's thread.
 size_t copy_workers(bool host, int64_t positions) {
-    return host && positions >= 4096 ? std::clamp<size_t>(std::thread::hardware_concurrency(), 1, 8) : 1;
+    return host && positions >= 8192 ? std::clamp<size_t>(std::thread::hardware_concurrency(), 1, 8) : 1;
 }
 }  // namespace
 
@@ -592,8 +592,8 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
     const size_t n_kv = kv_layers_.size();
     for (const int64_t cs : kv_layer_cs_) room(cs);
     // KV layers are registered in pk_ first, in order (see session.cpp).
-    const bool host = pk_.host_vmm(n_kv);
-    if (!each_layer(n_kv, copy_workers(host, positions), [&](size_t i) { return save(i, kv_layers_[i], host); }))
+    const size_t workers = copy_workers(pk_.host_vmm(n_kv), positions);
+    if (!each_layer(n_kv, workers, [&](size_t i) { return save(i, kv_layers_[i], workers > 1); }))
         return {model::Status::Error, "mistral5: reading the cells failed"};
     if (n_kv > 0 && !idx_cells_) return {};
     room(n_kv > 0 ? idx_cs_ : cs_);
@@ -626,7 +626,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         if (!ok1) return {model::Status::Error, "mistral5: the second card's stream failed"};
     }
     cells_valid_ = 0;
-    const bool host = pk_.host_vmm(kv_layers_.size());
+    const size_t workers = copy_workers(pk_.host_vmm(kv_layers_.size()), positions);
     auto load = [&](size_t idx, uint8_t* ptr, int64_t stride, bool host_rows) {
         return kv[idx].k.visit(0, (size_t) positions * (size_t) stride, [&](const uint8_t* p, size_t n, size_t at) {
             if (host_rows) return std::memcpy(ptr + at, p, n) != nullptr;
@@ -638,8 +638,8 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         });
     };
     if (!kv_layers_.empty()) {
-        if (!each_layer(kv_layers_.size(), copy_workers(host, positions),
-                        [&](size_t i) { return load(i, kv_layers_[i], kv_layer_cs_[i], host); }))
+        if (!each_layer(kv_layers_.size(), workers,
+                        [&](size_t i) { return load(i, kv_layers_[i], kv_layer_cs_[i], workers > 1); }))
             return {model::Status::Error, "mistral5: writing the cells back failed"};
         if (idx_cells_ && !load(kv_layers_.size(), idx_cells_, idx_cs_, false))
             return {model::Status::Error, "mistral5: writing the indexer cells back failed"};
