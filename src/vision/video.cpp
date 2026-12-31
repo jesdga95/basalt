@@ -351,22 +351,6 @@ struct Reader {
     }
 };
 
-// The stored frame `c`, turned to be upright.
-Image upright(Image c, const Turn& t) {
-    if (!t.transpose && !t.flip_x && !t.flip_y) return c;
-    Image u;
-    u.w = t.transpose ? c.h : c.w;
-    u.h = t.transpose ? c.w : c.h;
-    u.rgb.resize(c.rgb.size());
-    uint8_t* up = u.rgb.data();
-    for (int y = 0; y < u.h; ++y)
-        for (int x = 0; x < u.w; ++x, up += 3) {
-            const int cx = t.transpose ? y : x, cy = t.transpose ? x : y;
-            std::memcpy(up, &c.rgb[((size_t) (t.flip_y ? c.h - 1 - cy : cy) * c.w + (t.flip_x ? c.w - 1 - cx : cx)) * 3], 3);
-        }
-    return u;
-}
-
 // The sampled frames' conversion: worker threads, each with its own swscale context, take (frame, slot) jobs from a
 // short queue (a few frames in flight bound the memory), convert to RGB with the frame's colour matrix and range as
 // PyAV does, resize to the canvas and write the slot, upright. The first error stops the rest.

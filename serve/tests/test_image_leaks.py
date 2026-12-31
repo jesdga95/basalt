@@ -170,7 +170,7 @@ class Decoder(unittest.TestCase):
             seen.append(kw.get("formats"))
             return real(fp, *a, **kw)
         with mock.patch.object(Image, "open", spying):
-            self.assertFalse(Vision._exif_rotated(b"\xff\xd8\xff" + b"\0" * 200))
+            self.assertEqual(Vision._orientation(b"\xff\xd8\xff" + b"\0" * 200), 1)
         self.assertEqual(seen, [["JPEG"]])
 
     def test_a_non_image_gives_no_content_back(self):
