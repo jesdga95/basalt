@@ -20,7 +20,7 @@ void Session::draft_layers(const int32_t* tok, const int32_t* bpos, const spec::
     spec::dflash2::Scratch<float> sc;
     sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
     sc.battn = d.battn, sc.tmp = d.tmp, sc.bpos = bpos;
-    DraftOps ops{w, g_, d.act, d.xn, sh_->ws, s, d.act_h};
+    DraftOps ops{w, g_, d.act, d.xn, sh_->ws, s, d.act_h, &sh_->stq};
     spec::dflash2::block_layers(ops, w.g.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
 }
 
@@ -34,6 +34,10 @@ void Session::draft_head(const void* packed, int rows, cudaStream_t s) {
     // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
     // the selector's walk weighs the logprobs' spread: more drafts from the plain rows are kept); the logprobs
     // read them in place, their first n_vocab of each row
+    if (w.stq_sel_h.blob) {
+        stq_dense_gemm(dense_of(w.stq_sel_h), packed, true, sh.draft.sel, w.g.rank, rows, sh.stq, s);
+        return;
+    }
     wg::Call cs;
     cs.fmt = wg::Format::Bf16;
     cs.K = g_.n_embd;
@@ -336,7 +340,7 @@ model::Result Session::draft_blocks_offload(Session* const* ss, const int32_t* a
 // depend on the rows beside it and the launch is bitwise one a segment, so each ring holds what its session's own commit of
 // the segment writes. The rows' positions [R][3] were staged by batch_stage; batch_take notes each ring's new end.
 void Session::batch_commit(const model::BatchView& v, float* dacc_o, void* dact_o, float* dk_o, float* dv_o, int32_t* cpos_o,
-                           const int32_t* io_o, const wg::Workspace* ws_o) {
+                           const int32_t* io_o, const wg::Workspace* ws_o, const StqDecodeScratch* stq_o) {
     const DraftWeights& w = m_.drafter();
     const DraftGeometry& dg = w.g;
     const int R = v.w.rows, E = g_.n_embd;
@@ -379,8 +383,10 @@ void Session::batch_commit(const model::BatchView& v, float* dacc_o, void* dact_
     int32_t* cpos = cpos_o ? cpos_o : d.cpos;
     const int32_t* io = io_o ? io_o : x_->io;
     const wg::Workspace& ws = ws_o ? *ws_o : sh_->ws;
+    const StqDecodeScratch* stq = stq_o ? stq_o : &sh_->stq;
+    bk::PdlScope pdl(w.has_stq, true);
     wg::norm_pack(dacc, w.hidden_norm, dg.eps, E, R, dact, nullptr, s);
-    DraftOps ops{w, g_, dact, nullptr, ws, s};
+    DraftOps ops{w, g_, dact, nullptr, ws, s, nullptr, stq};
     const spec::dflash2::Shape sh = draft_shape(g_);
     kernels::PrepSegs ps{};
     ps.n = v.n;

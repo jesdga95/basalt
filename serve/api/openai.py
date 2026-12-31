@@ -184,13 +184,19 @@ def openai_collect(chunks) -> dict:
     append_reasoning = reasoning.append
     by_index: dict = {}
     last = None
+    trailing_usage = None
     lps = None                                     # the tokens' logprobs, when the request asked
     lps_reasoning: list[dict] = []
     lps_tools: dict[int, list[dict]] = {}
     for c in chunks:
         if c is None:                              # a heartbeat
             continue
-        ch = c["choices"][0]
+        choices = c["choices"]
+        if not choices:                            # stream_options.include_usage's trailing chunk
+            if c.get("usage") is not None:
+                trailing_usage = c["usage"]
+            continue
+        ch = choices[0]
         if "logprobs" in ch:
             part = ch["logprobs"]
             if lps is None:
@@ -250,7 +256,8 @@ def openai_collect(chunks) -> dict:
                 "choices": [{"index": 0, "message": msg, "finish_reason": "stop",
                              **({"logprobs": logprobs_part(lps, lps_reasoning, lps_tools)} if lps is not None else {})}],
                 "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}
-    usage = last["usage"] if "usage" in last else {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    usage = trailing_usage if trailing_usage is not None else (
+        last["usage"] if "usage" in last else {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
     out = {"id": last["id"], "object": "chat.completion", "created": last["created"], "model": last["model"],
            "choices": [{"index": 0, "message": msg, "finish_reason": finish or "stop",
                         **({"logprobs": logprobs_part(lps, lps_reasoning, lps_tools)} if lps is not None else {})}],

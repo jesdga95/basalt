@@ -40,8 +40,7 @@ PeerHeads::~PeerHeads() {
 }
 
 bool PeerHeads::init(const MuseGlimmerModel& m) {
-    if (m.sessions() != 1 || m.kv_host_vmm() || m.kv_type() != KvType::I8 || m.pack().has_stq || m.pack().mx8 ||
-        m.cut().cards() != 2 || m.device_of(0) == m.device_of(1)) return false;
+    if (!peer_heads_eligible(m.pack(), m.cut(), m.sessions(), m.kv_host_vmm(), m.kv_type())) return false;
     const int layers = m.geo().n_layers;
     int groups[2] = {};
     for (int l = 0; l < layers; ++l) {

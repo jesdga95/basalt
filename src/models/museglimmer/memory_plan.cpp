@@ -60,6 +60,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.total = ask.cards[0].total;
     const bool drafter = req.draft && g.draft.layers > 0;
     const bool drafter_off = drafter && req.drafter_gpu >= 0 && req.drafter_gpu != ask.cards[0].device;
+    if (drafter_off && pack.stq_drafter()) {
+        p.why = "museglimmer: --drafter-gpu does not support the STQ_PAIR1 DFlash 2 drafter";
+        return;
+    }
     const bool draft_rings = drafter && !drafter_off;
     const bool vision_on_main = req.vision_device < 0 || req.vision_device == ask.cards[0].device;
     bool kv_host_vmm = req.kv_host_vmm && core::vmm::host_granularity() > 0;
@@ -118,14 +122,16 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         }
     }
     const auto need_with = [&](int alloc_slots) {
-        const uint64_t sh = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, alloc_slots);
+        const uint64_t sh = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.stq_trunk(), pack.mx8, rows, kv_host_vmm,
+                                         alloc_slots, false, false, pack.stq_drafter(), pack.drafter_blas);
         return sh + c.reserve + c.kv_full;
     };
     core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, draft_rings, rows, gran, 0, -1, true, kv_host_vmm);
     const int alloc_slots = !kv_host_vmm ? 0
                           : (n_sess == 1 && prompt_aliases_two(g, want, kv)) ? 0
                           : (staging_fits(need_with(2), free_b, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 ? 0 : 1));
-    const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, alloc_slots);
+    const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.stq_trunk(), pack.mx8, rows, kv_host_vmm,
+                                         alloc_slots, false, false, pack.stq_drafter(), pack.drafter_blas);
     c.workspace = shared;
     const uint64_t need = shared + c.reserve + c.kv_full;
     const int globals = global_layers(g);

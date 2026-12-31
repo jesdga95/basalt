@@ -168,9 +168,10 @@ void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* ta
                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm = nullptr,
                size_t warm_bytes = 0, const PeerLink& link = PeerLink{});
 /// Fused on-card expert plan (k=10, 512 experts, rows <= 32) and latent q8_1 quantization (width 768), bit-identical
-/// to native_quantize_q8_1 followed by moe_plan.
+/// to native_quantize_q8_1 followed by moe_plan. `tally` [512] as moe_plan's: each expert on the card adds its pairs.
 void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, const float* lat, void* q8,
-                 unsigned long long* ptr, int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok, void* stream);
+                 unsigned long long* ptr, int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok, void* stream,
+                 uint32_t* tally = nullptr);
 
 // ---- the gated DeltaProduct ---------------------------------------------------------------------------------------------
 

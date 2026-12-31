@@ -566,7 +566,7 @@ def _read_office(data: bytes, name: str, kind: str) -> tuple[str, str]:
             if kind == "pptx":
                 slides = _targets(part, "ppt/presentation.xml", "ppt/_rels/presentation.xml.rels", "ppt/",
                                   f"{_PR}Relationship", "sldIdLst")
-                body = "\n\n".join(f"[slide {k}]\n" + _paragraphs(part(path), f"{_A}p", f"{_A}t")
+                body = "\n\n".join(f"[slide {k}]\n" + _pptx(part(path))
                                     for k, (_, path) in enumerate(slides, 1))
                 return body, f'slides="{len(slides)}"'
             sheets = _targets(part, "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/", f"{_PR}Relationship",
@@ -634,8 +634,11 @@ def _text_of_node(node, tag: str) -> str:
     return "".join(t.text or "" for t in node.iter(tag))
 
 
-def _paragraphs(root, p_tag: str, t_tag: str) -> str:
-    return "\n".join(line for line in (_text_of_node(p, t_tag) for p in root.iter(p_tag)) if line.strip())
+def _pptx(root) -> str:
+    """A slide's paragraphs, keeping soft line breaks between its text runs."""
+    lines = ("".join("\n" if n.tag == f"{_A}br" else n.text or ""
+                     for n in p.iter() if n.tag in (f"{_A}t", f"{_A}br")) for p in root.iter(f"{_A}p"))
+    return "\n".join(line for line in lines if line.strip())
 
 
 def _docx(root) -> str:
@@ -657,6 +660,8 @@ def _docx(root) -> str:
                 out.append(child.text or "")
             elif child.tag == f"{_W}tab":
                 out.append("\t")
+            elif child.tag == f"{_W}noBreakHyphen":
+                out.append("-")
             elif child.tag in (f"{_W}br", f"{_W}cr"):
                 out.append("\n")
             elif child.tag == f"{_W}p":              # a text box's, anchored in the paragraph: lines of their own

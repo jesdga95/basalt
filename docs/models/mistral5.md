@@ -113,7 +113,8 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   card, windows skip the host hand-off and the copy of routing choices to the CPU. If the tier gives up slots,
   subsequent windows resume the hand-off as needed. Fully resident windows count one hit per selected
   expert per verification row, including rejected rows. The host path counts each distinct expert once
-  per layer and window. Absolute lookup counts can therefore differ with drafting. Rows routed to the CPU pool go
+  per layer and window. Absolute lookup counts can therefore differ with drafting. The card itself counts the
+  fully resident windows for the console's expert map. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
   For sustained drafting on one discrete GPU with automatic placement, spare VRAM can
