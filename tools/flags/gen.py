@@ -6,27 +6,36 @@
 """
 from __future__ import annotations
 
-import hashlib
+import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from serve.flag_table import PATH, load  # noqa: E402
+from serve.flag_table import PATH, SECTIONS, load  # noqa: E402
 from tools.flags import cpp_out, docs_out, schema_out  # noqa: E402
 from tools.flags.table import built_in_models, problems  # noqa: E402
 
 
-def table_stamp(path: Path = PATH) -> str:
-    """The table's SHA-256, which cmake/flag_table.cmake compares with the one in flag_table.inc."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def table_sections(path: Path = PATH) -> dict[str, bytes]:
+    """The bytes before the first header, then each header up to but excluding the next."""
+    data = path.read_bytes()
+    headers = list(re.finditer(rb"^[ \t]*\[([^]\r\n]+)\]", data, re.M))
+    if [m[1].strip() for m in headers] != [name.encode() for name in SECTIONS]:
+        raise ValueError("data/flags.toml: expected sections in order: " + " ".join(f"[{name}]" for name in SECTIONS))
+    bounds = [0, *(m.start() for m in headers), len(data)]
+    return {name: data[start:end] for name, start, end in zip(("preamble", *SECTIONS), bounds, bounds[1:])}
 
 
 def outputs(table: dict, root: Path) -> dict[str, str]:
     """{path under the repository: its text} for every file written from the table."""
+    sections = table_sections()
     models = built_in_models(root)
+    bad = problems(table, models)
+    if bad:
+        raise ValueError("\n".join(f"data/flags.toml: {line}" for line in bad))
     return {
-        "include/basalt/model/flag_table.inc": cpp_out.flag_rows(table, models, table_stamp()),
+        "include/basalt/model/flag_table.inc": cpp_out.flag_rows(table, models, sections),
         "include/basalt/model/flag_defaults.hpp": cpp_out.flag_defaults(table),
         "src/program/cli/flag_help.inc": cpp_out.engine_help(table),
         "src/program/bench_help.inc": cpp_out.bench_help(table),
@@ -48,10 +57,6 @@ def stale(table: dict, root: Path) -> list[str]:
 
 def main(argv: list[str]) -> int:
     table = load()
-    bad = problems(table, built_in_models(ROOT))
-    if bad:
-        print("\n".join(f"data/flags.toml: {line}" for line in bad), file=sys.stderr)
-        return 1
     if "--check" in argv:
         lines = stale(table, ROOT)
         print("\n".join(lines), file=sys.stderr, end="\n" if lines else "")
@@ -65,4 +70,7 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except ValueError as e:
+        sys.exit(str(e))

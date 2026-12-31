@@ -43,5 +43,13 @@ inline SavedConversation kv_image(std::initializer_list<int32_t> ids, size_t kv_
     return s;
 }
 
+/// A time later than every park so far, also on a coarse clock.
+inline uint64_t after_the_parks() {
+    const uint64_t t = conversation_monotonic_ns();
+    uint64_t now = t;
+    while (now == t) now = conversation_monotonic_ns();
+    return now;
+}
+
 void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vector<int64_t>& b);
 }  // namespace conversation_cache_test

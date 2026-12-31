@@ -71,7 +71,7 @@ int main() {
         check(!no_path.problem && !no_path.warn && !has(no_path.text, " from "), "video loaded without a path: passes");
         const Finding off = check_video("", "", "no FFmpeg libraries found (tried libavformat.so.62)");
         check(!off.problem && off.warn && off.id == "video" && has(off.text, "video input is off") &&
-              has(off.text, "libavformat.so.62") && has(off.text, "FFmpeg 6, 7, 8 or 9") &&
+              has(off.text, "libavformat.so.62") && has(off.text, "shared FFmpeg 6, 7, 8 or 9 build") &&
               has(off.text, "docs/platforms.md#ffmpeg-for-video"), "video off: a warning with the reason and the fix");
         const Finding blank = check_video("", "", "");
         check(!blank.problem && blank.warn && has(blank.text, "did not load"), "video off with no reason: still a warning");

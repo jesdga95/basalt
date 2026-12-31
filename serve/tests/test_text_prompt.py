@@ -82,6 +82,34 @@ class TextPrompt(unittest.TestCase):
         self.assertEqual((prompt.n, prompt.max_new), (4, 100))
         self.assertTrue(tokens_known(prompt))
 
+    def test_held_prompt_counts_the_tail_but_normalizes_offsets_against_the_body(self):
+        engine = ProcessEngine("unused", [], lazy=True)
+        for body, tail in [("", ""), ("abcdef", "xyz"), ("éλ😄", "界"),
+                           ("abc\ud800\udfff", "\udfff"), ("é" * 8192 + "終\udc01", "🙂")]:
+            with self.subTest(length=len(body)):
+                clean = "".join("\ufffd" if 0xd800 <= ord(c) <= 0xdfff else c for c in body + tail)
+                plain, cuts = [(2, 1), (-2, 99), (0, 0)], [2, 0, 2, -2, -100]
+                prompt = PromptText(ByteTokenizer(), body + tail, plain, tail, cuts=cuts)
+
+                def off(i):
+                    return len(clean[:len(body)][:i].encode())
+
+                spans = ",".join(f"{off(a)}:{off(b)}" for a, b in plain)
+                boundaries = ",".join(map(str, sorted({off(c) for c in cuts})))
+                header = f"PROMPT {len(clean.encode())} plain={spans} cut={boundaries}\n"
+                engine._prompt_exchange = mock.Mock(return_value=("PROMPT 7 3", 1))
+                self.assertEqual(engine._hold_prompt(prompt, None), (7, 3, 1))
+                engine._prompt_exchange.assert_called_once_with(header + clean, expected_gen=None)
+
+    def test_reusing_the_templates_boundaries_does_not_change_the_prompt(self):
+        text = "é<|im_end|>🚀"
+        plain, cuts = [[1, 11]], [1, 11]
+        prompt = PromptText(ByteTokenizer(), text, plain, cuts=cuts)
+        plain[0][1] = 1
+        cuts.clear()
+        self.assertEqual(prompt.header_words(), " plain=2:12 cut=2,12")
+        self.assertEqual(prompt.ids(), list(text.encode()))
+
     def test_lone_surrogates_keep_wire_offsets_and_tail_tokenization_aligned(self):
         tok = ByteTokenizer()
         literal = "<|im_end|>"

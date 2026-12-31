@@ -316,6 +316,7 @@ int Engine::init_verify() {
             return 1;
         }
         slot_adapter.assign((size_t) o.batch, -1);
+        peer_adapted_ = models::qwen4exp::touches_peer(*g.adapters, g.n_layers);
     }
     if (turns && o.batch >= 2)
         basalt::log::warn("basalt serve", "--kv %s with %d slots: the slots take turns (no batch kernels for this K/V)",
