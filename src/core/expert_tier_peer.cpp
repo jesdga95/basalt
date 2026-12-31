@@ -397,7 +397,7 @@ void ExpertTier::upgrade_peer_to_main(int layer, const int32_t*, int) {
     if (place < 0) return;
     const int rank = (int) (best_slot - lo);
     const int32_t local = peer_local_of(layer, rank);
-    PeerMove mv{layer, rep_e, best_e, local, place, place_ptr(layer, place), ram_ptr(layer, rep_e), in_bytes, out_bytes};
+    PeerMove mv{layer, rep_e, best_e, local, place, place_ptr(layer, place, best_e), ram_ptr(layer, rep_e), in_bytes, out_bytes};
     mv.card = peer_card_of(layer, rank);
     mv.upgrade_hint = true;
     peer_moves_.push_back(mv);
