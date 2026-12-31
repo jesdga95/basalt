@@ -165,6 +165,10 @@ class ServicePrompt:
         prompt is tokenized whole.
         A reply the request has begun (continued_reply) follows the reply's header as plain text, tokenized afresh from
         its start as the model's own reply would be: the model goes on writing it."""
+        prompt, plain, cuts = self._render_segments(messages, tools, kwargs)
+        return replace_surrogates(prompt), plain, cuts
+
+    def _render_segments(self, messages, tools, kwargs) -> tuple[str, list, list]:
         messages, lead = continued_reply(messages, self.thinking_on(kwargs))
         disabled = isinstance(tools, _DisabledTools)
         if disabled:
@@ -184,9 +188,9 @@ class ServicePrompt:
             prompt, plain = unmark_think_literals(prompt, self.literals) if changed else (prompt, [])
             cuts = []
         if not lead:
-            return replace_surrogates(prompt), plain, cuts
+            return prompt, plain, cuts
         start = len(prompt)
-        return (replace_surrogates(prompt + lead), list(plain) + [(start, start + len(lead))],
+        return (prompt + lead, list(plain) + [(start, start + len(lead))],
                 list(cuts) + ([start] if start else []))
 
     def thinking_on(self, kwargs: dict, force=None) -> bool:
@@ -310,7 +314,8 @@ class ServicePrompt:
     def _prepare_text(self, messages, tools, kwargs, max_new, force):
         """The text path: the engine tokenizes, so the server sends the rendered prompt as it is and settles the
         answer cap with the engine (clip: cut to the room the context leaves)."""
-        text, plain, cuts = self.render_text(messages, tools, kwargs)
+        # PromptText handles any surrogates when it measures the wire payload.
+        text, plain, cuts = self._render_segments(messages, tools, kwargs)
         tail = self.dialect.nothink_lead + force if force and kwargs.get("enable_thinking", True) is False else ""
         ctx = self.engine.max_context
         if ctx <= 0:
