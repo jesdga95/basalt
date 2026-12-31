@@ -168,6 +168,7 @@ bool SessionRuntime::next_batch_window() {
         ~InWindow() { on = was; }
     } in_window{in_window_, in_window_};
     in_window_ = true;
+    burst_held = 0;
     std::vector<int> order;
     for (int b = 0; b < (int) bs.size(); ++b)
         if (bs[(size_t) b].active) order.push_back(b);

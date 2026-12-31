@@ -148,6 +148,12 @@ void Request::respell_prompt() {
     n = grown;
 }
 
+Flow Request::load_disk(const basalt::core::ConversationStore::Match& m, uint64_t, bool in_files,
+                        basalt::core::SavedConversation& out, std::string& error, bool& ok) {
+    ok = runtime_.disk.load(m, out, error, in_files ? &incoming_kv : nullptr);
+    return Flow::proceed;
+}
+
 Flow Request::restore() {
     mark_first_phase(FirstTokenTiming::Other);
     runtime_.ckd_finish();   // a save that a request left behind (an error, a cancel) lands before anything moves
@@ -396,20 +402,8 @@ Flow Request::restore() {
         const auto t0 = Clock::now();
         basalt::core::SavedConversation image;
         std::string de;
-        // Short of RAM for the image: give the mapped experts view back and read the RAM again before the request is
-        // sent back to a re-read. Windows keeps a mapped view's read pages in the process and does not count them as
-        // available, although the OS can reclaim them, and the RAM guard gives that view back only within 1 GiB of its
-        // floor, far below what a long conversation's image needs.
         basalt::core::Admission why;
-        bool admitted = runtime_.capture_admit(need, floor, &why);
-        if (!admitted) {
-            basalt::platform::ram_guard_reclaim_now();
-            basalt::platform::release_free_heap();
-            admitted = runtime_.capture_admit(need, floor, &why);
-            if (admitted)
-                basalt::log::info("basalt serve", "conversation cache: RAM short for a %lld-token image; the mapped "
-                                  "experts view given back, and it fits", (long long) on_disk.tokens);
-        }
+        bool admitted = runtime_.capture_admit_reclaiming(need, floor, "a disk read", &why);
         const bool in_files = disk_kv_in_files(admitted);
         const int64_t wanted = on_disk.tokens;
         if (in_files) {   // only the running states come to RAM
@@ -420,11 +414,14 @@ Flow Request::restore() {
             on_disk = runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_adapter);
             admitted = admitted && on_disk.tokens == wanted;
         }
+        bool loaded = false;
+        if (admitted)
+            if (const Flow flow = load_disk(on_disk, need, in_files, image, de, loaded); flow != Flow::proceed) return flow;
         if (!admitted) {
             basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not read: %s", (long long) wanted,
                               why ? "the match left the disk tier while RAM was made for it"
                                   : basalt::core::conversation_refusal(why).c_str());
-        } else if (!runtime_.disk.load(on_disk, image, de, in_files ? &incoming_kv : nullptr)) {
+        } else if (!loaded) {
             incoming_kv.reset();
             basalt::log::warn("basalt serve", "conversation cache: reading from disk failed (%s); the file is "
                               "dropped", de.c_str());
@@ -517,6 +514,7 @@ Flow Request::restore() {
             room_admitted_ = false;
         } else {
             runtime_.checks.clear();   // the main session's checkpoints were of the conversation it held before
+            runtime_.adapter_cached = want_adapter;   // ... and so was its adapter: the source was read with this one
             runtime_.conversations->limit_reuse(0);   // its cells now hold the slot's conversation, not the retained buffers'
             // a read that gave way, the same request again (into its own slot): on with it - its segments and
             // checkpoints as if it had not stopped
