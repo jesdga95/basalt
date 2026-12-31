@@ -39,7 +39,7 @@ struct CardCut {
 enum class SplitStage { None, Whole, Slabs };
 
 inline SplitStage split_stage(const Pack& pack, const CardCut& cut, int l0, KvType kv) {
-    if (cut.cards() != 2 || pack.has_stq || kv != KvType::I8) return SplitStage::None;
+    if (cut.cards() != 2 || pack.stq_trunk() || kv != KvType::I8) return SplitStage::None;
     if (!pack.mx8 && cut.device_of(0) != cut.device_of(1)) return SplitStage::Slabs;
     return l0 == 0 ? SplitStage::None : SplitStage::Whole;
 }
@@ -103,6 +103,6 @@ inline int64_t cap_kv_pool_positions(int64_t raw_positions, int64_t sessions, in
 void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t want, KvType kv, model::MemoryPlan& p);
 
 /// Extra device bytes on card 0 for the double-buffered 2-card split pipeline when running multiple sessions.
-uint64_t split_pipe_bytes(const Geometry& g, int sessions, bool drafter, bool mx8);
+uint64_t split_pipe_bytes(const Geometry& g, int sessions, bool drafter, bool mx8, bool has_stq_drafter = false);
 
 }  // namespace basalt::models::museglimmer
