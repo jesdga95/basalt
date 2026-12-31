@@ -303,11 +303,11 @@ __device__ __forceinline__ void ws8_stage(const DenseRowsArgs& a, unsigned bx, i
                     for (int g = 0; g < 4; ++g) hv[g] = __ldg(xh_i + t_off[g]);
                     xh_i += kt_stride;
                     const uint4 a0 = *reinterpret_cast<const uint4*>(&sm.k.dec[slice][i][0][lane][0]);
-                    const uint4 a1 = *reinterpret_cast<const uint4*>(&sm.k.dec[slice][i][1][lane][0]);
                     const uint32_t (&af0)[4] = *reinterpret_cast<const uint32_t (*)[4]>(&a0);
-                    const uint32_t (&af1)[4] = *reinterpret_cast<const uint32_t (*)[4]>(&a1);
 #pragma unroll
                     for (int g = 0; g < 4; ++g) mma16816_f16(dh0[g], af0, hv[g].x, hv[g].y);
+                    const uint4 a1 = *reinterpret_cast<const uint4*>(&sm.k.dec[slice][i][1][lane][0]);
+                    const uint32_t (&af1)[4] = *reinterpret_cast<const uint32_t (*)[4]>(&a1);
 #pragma unroll
                     for (int g = 0; g < 4; ++g) mma16816_f16(dh1[g], af1, hv[g].x, hv[g].y);
                 }
