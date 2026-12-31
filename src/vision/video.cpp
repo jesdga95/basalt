@@ -623,7 +623,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
             const int cw = ff::field<int>(count.frm, ff::kFrameWidth), ch = ff::field<int>(count.frm, ff::kFrameHeight);
             if (frame_over_limit(cw, ch)) return false;
             if (++total > o.max_source_frames) break;
-            if (!rated && seconds <= 0 && too_long(count.span(tb))) return false;
+            if (seconds <= 0 && too_long(count.span(tb))) return false;
         }
         if (r < 0) return false;
         const double span = count.span(tb);
