@@ -144,9 +144,11 @@ def _json_depth(value) -> int:
 
 
 def _finite_float(text: str) -> float:
-    """JSON's parse_float hook: a number that overflows a float is not a JSON number."""
+    """Reject JSON numbers outside the finite range the server can echo."""
     value = float(text)
     if not math.isfinite(value):
+        if len(text) > 64:
+            text = text[:64] + "..."
         raise ValueError(f"{text} is not a finite JSON number")
     return value
 
