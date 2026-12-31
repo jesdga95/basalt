@@ -91,6 +91,10 @@ static int run() {
 
     std::vector<void*> idx;
     s.idx_cs_ = s.pk_.add_cells({kIdxBytes, kIdxBytes}, kMaxPos, idx, err, /*host_vmm=*/false);
+    if (s.idx_cs_ == 0 || idx.empty() || !idx[0]) {
+        std::printf("FAIL  indexer allocation failed: %s\n", err.c_str());
+        return 1;
+    }
     s.idx_cells_ = static_cast<uint8_t*>(idx[0]);
 
     bool refused = false;
@@ -109,7 +113,7 @@ static int run() {
         check(cudaMemcpy(s.kv_layers_[i], expect_kv[i].data(), expect_kv[i].size(), cudaMemcpyHostToDevice) == cudaSuccess,
               "seed KV layer");
     }
-    std::vector<uint8_t> expect_idx(static_cast<size_t>(kMaxPos * kIdxBytes));
+    std::vector<uint8_t> expect_idx(static_cast<size_t>(kMaxPos * s.idx_cs_));
     fill_pattern(expect_idx, 9);
     check(cudaMemcpy(s.idx_cells_, expect_idx.data(), expect_idx.size(), cudaMemcpyHostToDevice) == cudaSuccess,
           "seed indexer layer");
@@ -129,7 +133,7 @@ static int run() {
             check(got == ref, "saved KV layer matches cudaMemcpy byte-for-byte");
         }
         {
-            const size_t bytes = static_cast<size_t>(pos * kIdxBytes);
+            const size_t bytes = static_cast<size_t>(pos * s.idx_cs_);
             std::vector<uint8_t> ref(bytes);
             check(cudaMemcpy(ref.data(), s.idx_cells_, bytes, cudaMemcpyDeviceToHost) == cudaSuccess, "ref read indexer");
             const std::vector<uint8_t> got = read_saved(kv[kLayers], bytes);
@@ -139,7 +143,7 @@ static int run() {
         // Zero live buffers, restore, and compare cudaMemcpy reads against the original pattern.
         for (int i = 0; i < kLayers; ++i)
             check(cudaMemset(s.kv_layers_[i], 0, static_cast<size_t>(pos * kRowBytes)) == cudaSuccess, "clear KV");
-        check(cudaMemset(s.idx_cells_, 0, static_cast<size_t>(pos * kIdxBytes)) == cudaSuccess, "clear indexer");
+        check(cudaMemset(s.idx_cells_, 0, static_cast<size_t>(pos * s.idx_cs_)) == cudaSuccess, "clear indexer");
 
         check(s.restore_cells(kv, pos).ok(), "restore_cells ok");
         for (int i = 0; i < kLayers; ++i) {
@@ -149,7 +153,7 @@ static int run() {
             check(std::memcmp(after.data(), expect_kv[i].data(), bytes) == 0, "restored KV matches original bytes");
         }
         {
-            const size_t bytes = static_cast<size_t>(pos * kIdxBytes);
+            const size_t bytes = static_cast<size_t>(pos * s.idx_cs_);
             std::vector<uint8_t> after(bytes);
             check(cudaMemcpy(after.data(), s.idx_cells_, bytes, cudaMemcpyDeviceToHost) == cudaSuccess, "read back indexer");
             check(std::memcmp(after.data(), expect_idx.data(), bytes) == 0, "restored indexer matches original bytes");
