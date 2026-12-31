@@ -805,6 +805,38 @@ class Mxfp8DenseTest(unittest.TestCase):
         with self.assertRaisesRegex(S.ConvertError, "out_proj\\.weight is F32"):
             self.dense()
 
+    def fp8_alpha(self, code, scale_bits):
+        codes = np.full((48, 256), code, dtype=np.uint8)
+        scales = np.full((48, 1), scale_bits, dtype="<u4").view("<f4")
+        self.tens[self.L + "linear_attn.in_proj_a.weight"] = ("F8_E4M3", codes.shape, codes.tobytes())
+        self.tens[self.L + "linear_attn.in_proj_a.weight_scale"] = ("F32", scales.shape, scales.tobytes())
+        small_checkpoint(self.d, self.tens)
+        return self.dense().bytes("blk.0.ssm_alpha.weight").view("<u2")
+
+    def test_fp8_per_channel_bf16_tensor_rounds_to_nearest_even(self):
+        # E4M3 +1 times two halfway scales (tie down, tie up) and the last scale below overflow.
+        for scale, want in ((0x3f808000, 0x3f80), (0x3f818000, 0x3f82), (0x7f7f7fff, 0x7f7f)):
+            with self.subTest(scale=hex(scale)):
+                np.testing.assert_array_equal(self.fp8_alpha(0x38, scale), np.full(48 * 256, want, dtype="<u2"))
+
+    def test_fp8_per_channel_bf16_overflow_is_refused(self):
+        for code in (0x38, 0xb8):  # E4M3 +1 and -1
+            with self.subTest(code=hex(code)), self.assertRaisesRegex(S.ConvertError, "ssm_alpha.*BF16"):
+                self.fp8_alpha(code, 0x7f7f8000)
+
+    def test_model_q_model_shards_are_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "config.json").write_text("{}")
+            write_safetensors(d / "model-q-model-00001-of-00002.safetensors",
+                              {"a": ("BF16", (2, 2), bytes(8))})
+            write_safetensors(d / "model-q-model-00002-of-00002.safetensors",
+                              {"b": ("BF16", (2, 2), bytes(8))})
+            ck = C.Checkpoint(d)
+            self.assertEqual([p.name for p in ck.shards],
+                             ["model-q-model-00001-of-00002.safetensors", "model-q-model-00002-of-00002.safetensors"])
+            self.assertEqual(ck.order, ["a", "b"])
+
 
 class PleNvfp4Test(unittest.TestCase):
     """The NVFP4 n-gram table as Q8_0 rows, its two shards in two files."""

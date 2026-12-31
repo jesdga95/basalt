@@ -501,6 +501,26 @@ inline bool adaptive_cpu_allowed(int cards, bool peer, bool has_stq, bool reprod
     return cards == 1 && !peer && !has_stq && !reproducible && workers != 1;
 }
 
+/// The experts the CPU takes from a chunk by the fixed rule: RAM experts (`ram(e)` is the blob, or null), the fewest rows
+/// first, up to `most` rows each and `row_cap` in all, with at least as many of the `pinned` RAM experts left for the bus as
+/// the CPU has rows. One whose copy to the card is under way in `early` (null: none are) stays with the card.
+template <class Ram>
+inline std::vector<int> cpu_small_experts(const std::vector<int>& used, const std::vector<std::vector<int32_t>>& by, int pinned,
+                                          int row_cap, int most, const EarlyExperts* early, Ram ram) {
+    std::vector<int> take;
+    int rows = 0;
+    for (int c = 1; c <= most; ++c)
+        for (int e : used) {
+            if ((int) by[(size_t) e].size() != c) continue;
+            const uint8_t* const src = ram(e);
+            if (!src || (early && early->staged(e, src))) continue;
+            if (rows + c > pinned - (int) take.size() - 1 || rows + c > row_cap) break;
+            take.push_back(e);
+            rows += c;
+        }
+    return take;
+}
+
 struct CpuExpertRows {
     int64_t pairs;
     int new_inputs;   // distinct tokens not already needed by smaller experts
