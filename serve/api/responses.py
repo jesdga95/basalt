@@ -280,12 +280,38 @@ def _declared_tools(req: dict, strict: bool = False) -> list[tuple]:
     return declared
 
 
+def _custom_tool_entry(tool: dict, namespace=None, ns_description="") -> dict | None:
+    """Build the normalized callable tool dict for a directly declared `type: "custom"` tool."""
+    name = tool.get("name")
+    if not isinstance(name, str) or not name:
+        return None
+    flat = f"{namespace}.{name}" if namespace else name
+    desc = tool.get("description")
+    description = desc if isinstance(desc, str) else ""
+    if ns_description:
+        description = ns_description + ("\n\n" + description if description else "")
+    fmt = tool.get("format") or {}
+    if isinstance(fmt, dict) and fmt.get("type") == "grammar" and fmt.get("definition"):
+        syntax = fmt.get("syntax", "")
+        defn = fmt["definition"]
+        if isinstance(defn, str) and (syntax is None or isinstance(syntax, str)):
+            description += f"\n\nThe input must follow this {syntax or ''} grammar:\n{defn}"
+    params = {"type": "object", "properties": {"input": {"type": "string", "description": "the raw input"}},
+              "required": ["input"]}
+    return {"name": flat, "description": description, "parameters": params}
+
+
 def _deferred_index(req: dict) -> dict[str, dict]:
     """Map declared deferred tool names (top-level `tools` or `additional_tools`) to normalized schemas."""
     out = {}
 
     def record(tool, namespace=None, ns_description="", defer=False):
         if not defer or not isinstance(tool, dict):
+            return
+        if tool.get("type") == "custom":
+            entry = _custom_tool_entry(tool, namespace, ns_description)
+            if entry is not None:
+                out.setdefault(entry["name"], entry)
             return
         for normalized in _normalize_search_entry(tool, namespace, ns_description):
             out.setdefault(normalized["name"], normalized)
@@ -294,7 +320,7 @@ def _deferred_index(req: dict) -> dict[str, dict]:
         if not isinstance(tool, dict):
             continue
         kind = tool.get("type")
-        if kind == "function":
+        if kind in ("function", "custom"):
             record(tool, defer=tool.get("defer_loading") is True)
         elif kind == "namespace":
             ns = tool.get("name")
