@@ -56,6 +56,9 @@ public:
     /// Start recording everything the caller launches into `stream`.
     bool begin(void* stream, std::string& err);
 
+    /// End a failed capture on its recording thread without instantiating or launching partial work.
+    static void discard(void* stream) noexcept;
+
     /// Launch uses the replay stream's priority for all kernels. Captured keeps each kernel's stream priority.
     enum class Priority { Launch, Captured };
 

@@ -16,7 +16,13 @@ template <class Graph, class Stream, class Body, class Recover>
 CaptureRun capture_or_direct(Graph& graph, Stream stream, Body&& body, Recover&& recover, std::string& err) {
     bool captured = graph.begin(stream, err);
     if (captured) {
-        body();
+        try {
+            body();
+        } catch (...) {
+            // A failed copy can throw while the shared stream is still recording.
+            graph.discard(stream);
+            throw;
+        }
         captured = graph.end(stream, err);
     }
     if (captured) return graph.launch(stream, err) ? CaptureRun::Captured : CaptureRun::Failed;

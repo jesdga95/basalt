@@ -51,6 +51,12 @@ bool CapturedGraph::begin(void* stream, std::string& err) {
     return true;
 }
 
+void CapturedGraph::discard(void* stream) noexcept {
+    cudaGraph_t partial = nullptr;
+    (void) cudaStreamEndCapture((cudaStream_t) stream, &partial);
+    if (partial) cudaGraphDestroy(partial);
+}
+
 bool CapturedGraph::end(void* stream, std::string& err, Priority priority) {
     cudaError_t e = cudaStreamEndCapture((cudaStream_t) stream, &graph_);
     if (e != cudaSuccess) { graph_ = nullptr; status_ = e; return fail(err, "cudaStreamEndCapture", e); }
@@ -118,9 +124,7 @@ bool GraphRegistry::record(LayerType type, int n_tokens, const std::function<voi
     const cudaError_t body_err = cudaGetLastError();
     if (body_err != cudaSuccess) {
         // Abandon the capture without instantiating anything.
-        cudaGraph_t junk = nullptr;
-        cudaStreamEndCapture((cudaStream_t) stream_, &junk);
-        if (junk) cudaGraphDestroy(junk);
+        CapturedGraph::discard(stream_);
         return fail(err, "the capture body left a CUDA error", body_err);
     }
     if (!g.end(stream_, err)) return false;
