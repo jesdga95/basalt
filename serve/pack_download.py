@@ -535,6 +535,9 @@ class Manager:
                     continue
                 if range_total:
                     response_total = range_total
+                if response_total and isinstance(size, int) and response_total != part_total:
+                    response.close()
+                    raise DownloadError(f"the origin announced {response_total} bytes but the listing says {part_total}")
                 mode = "ab"
                 _save_meta(part, url, validator)
             elif status == 200:
@@ -544,6 +547,9 @@ class Manager:
                 offset = 0
                 _discard(part)
                 response_total = int(response.headers.get("Content-Length") or 0)
+                if response_total and isinstance(size, int) and response_total != part_total:
+                    response.close()
+                    raise DownloadError(f"the origin announced {response_total} bytes but the listing says {part_total}")
                 validator = _response_validator(response.headers)
                 if validator:
                     _save_meta(part, url, validator)

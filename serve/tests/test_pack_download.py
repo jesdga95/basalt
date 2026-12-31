@@ -438,15 +438,15 @@ class FakeOrigin(unittest.TestCase):
             self.assertFalse((Path(tmp) / "Broken-Model.basalt").exists())
 
     def test_a_200_shorter_than_the_listed_size_is_not_promoted(self):
-        # the listing promised 4096 bytes; an origin that sends 1000 must not leave that as the whole pack
+        # the listing promised 4096 bytes; an origin announcing 1000 is refused before it streams into a part
         mgr = Manager()
         with tempfile.TemporaryDirectory() as tmp:
             mgr.start("Short-Model", "x/Short-Basalt", tmp)
             rec = wait_state(mgr, "Short-Model", ("done", "failed"))
             self.assertEqual(rec["state"], "failed", rec)
-            self.assertIn("ended at 1000 of 4096", rec["error"] or "")
+            self.assertIn("announced 1000 bytes but the listing says 4096", rec["error"] or "")
             self.assertFalse((Path(tmp) / "Short-Model.basalt").exists())
-            self.assertEqual((Path(tmp) / "Short-Model.basalt.part").read_bytes(), b"s" * 1000)
+            self.assertFalse((Path(tmp) / "Short-Model.basalt.part").exists())
 
     def test_a_resumed_range_shorter_than_the_listing_fails(self):
         # the part's validator still matches, but the origin's range total is shorter than the listing promised
@@ -457,8 +457,9 @@ class FakeOrigin(unittest.TestCase):
             mgr.start("Range-Model", "x/Range-Basalt", tmp)
             rec = wait_state(mgr, "Range-Model", ("done", "failed"))
             self.assertEqual(rec["state"], "failed", rec)
-            self.assertIn("ended at 1000 of 4194304", rec["error"] or "")
+            self.assertIn("announced 1000 bytes but the listing says 4194304", rec["error"] or "")
             self.assertFalse((Path(tmp) / "Range-Model.basalt").exists())
+            self.assertEqual((Path(tmp) / "Range-Model.basalt.part").read_bytes(), b"r" * 100)
 
     def test_a_416_whole_part_shorter_than_the_listing_fails(self):
         # a complete-looking part confirmed by a 416 is still not promoted when its length is not the listed size
@@ -469,19 +470,20 @@ class FakeOrigin(unittest.TestCase):
             mgr.start("Range-Model", "x/Range-Basalt", tmp)
             rec = wait_state(mgr, "Range-Model", ("done", "failed"))
             self.assertEqual(rec["state"], "failed", rec)
-            self.assertIn("ended at 1000 of 4194304", rec["error"] or "")
+            self.assertIn("announced 1000 bytes but the listing says 4194304", rec["error"] or "")
             self.assertFalse((Path(tmp) / "Range-Model.basalt").exists())
+            self.assertFalse((Path(tmp) / "Range-Model.basalt.part").exists())
 
     def test_a_response_announcing_more_than_the_listing_is_not_promoted(self):
-        # the listing says 4096 bytes; the origin announces 8192 but stops after the listed 4096
+        # the listing says 4096 bytes; the origin announces 8192 and is refused before it streams into a part
         mgr = Manager()
         with tempfile.TemporaryDirectory() as tmp:
             mgr.start("Loud-Model", "x/Loud-Basalt", tmp)
             rec = wait_state(mgr, "Loud-Model", ("done", "failed"))
             self.assertEqual(rec["state"], "failed", rec)
-            self.assertIn("ended at 4096 of 8192", rec["error"] or "")
+            self.assertIn("announced 8192 bytes but the listing says 4096", rec["error"] or "")
             self.assertFalse((Path(tmp) / "Loud-Model.basalt").exists())
-            self.assertEqual((Path(tmp) / "Loud-Model.basalt.part").read_bytes(), b"L" * 4096)
+            self.assertFalse((Path(tmp) / "Loud-Model.basalt.part").exists())
 
     def test_a_resumed_range_announcing_more_than_the_listing_is_not_promoted(self):
         # the same origin on a resume: its Content-Range total is 8192 while the listing still says 4096
@@ -491,8 +493,9 @@ class FakeOrigin(unittest.TestCase):
             mgr.start("Loud-Model", "x/Loud-Basalt", tmp)
             rec = wait_state(mgr, "Loud-Model", ("done", "failed"))
             self.assertEqual(rec["state"], "failed", rec)
-            self.assertIn("ended at 4096 of 8192", rec["error"] or "")
+            self.assertIn("announced 8192 bytes but the listing says 4096", rec["error"] or "")
             self.assertFalse((Path(tmp) / "Loud-Model.basalt").exists())
+            self.assertEqual((Path(tmp) / "Loud-Model.basalt.part").read_bytes(), b"L" * 100)
 
     def test_cancel_stops_the_stream_and_drops_the_part_file(self):
         mgr = Manager()
