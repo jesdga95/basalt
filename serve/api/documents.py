@@ -631,7 +631,9 @@ def _targets(part, main: str, rels: str, base: str, rel_tag: str, list_tag: str)
 
 
 def _text_of_node(node, tag: str) -> str:
-    return "".join(t.text or "" for t in node.iter(tag))
+    """The text below `node`, without the phonetic readings Excel keeps beside words, such as the kana of a Japanese name."""
+    readings = {t for reading in node.iter(f"{_S}rPh") for t in reading.iter(tag)}
+    return "".join([t.text or "" for t in node.iter(tag) if t not in readings])
 
 
 def _pptx(root) -> str:
