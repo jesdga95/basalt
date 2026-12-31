@@ -75,11 +75,17 @@ struct CpuJoin {
 // Raises an armed second-card share on every way out before its plan, so the card never waits for good (the share
 // then has nothing to do).
 struct PeerArm {
-    core::PeerExperts* peer = nullptr;
+    std::vector<core::PeerExperts*> peers;
+    bool raised = false;
     ~PeerArm() {
         std::string e;
-        if (peer) peer->raise(0, nullptr, nullptr, e);
+        if (!raised)
+            for (auto* p : peers)
+                if (p) p->raise(0, nullptr, nullptr, e);
     }
+    PeerArm() = default;
+    PeerArm(const PeerArm&) = delete;
+    PeerArm& operator=(const PeerArm&) = delete;
 };
 
 // A window's plan: the distinct experts of its rows, each with the rows it computes.

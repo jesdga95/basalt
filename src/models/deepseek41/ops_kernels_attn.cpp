@@ -329,8 +329,9 @@ bool KernelOps::ensure_tier(std::string& err) {
         return false;
     }
     if (!t->open(r, h_rows_, *reads, err)) return false;
-    for (const auto& peer : t->peers()) {
-        if (peer && peer->enable_p2p_output(dev_, ex_rows_, d_peer_join_)) {
+    for (size_t pi = 0; pi < t->peers().size(); ++pi) {
+        const auto& peer = t->peers()[pi];
+        if (peer && peer->enable_p2p_output(dev_, ex_rows_, d_peer_join_ + pi)) {
             basalt::log::info("basalt deepseek41", "peer GPU %d: direct P2P expert output scatter enabled", peer->device());
         }
     }
