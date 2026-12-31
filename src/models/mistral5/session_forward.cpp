@@ -671,7 +671,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     // Both dense and shared MLPs consume the read in its product's activation format.
     const auto ffn = [&](const BlockWeights& b, const Mx8& up, const Mx8& down, auto&& mid) {
         if (xq) {
-            const bool cut = stripe && b.b.kind == Kind::Mlp;
+            const bool cut = stripe && b.b.kind == Kind::Mlp && stripe->share_dense(rows);
             if (cut) mirror = stripe->mirror();
             step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
             if (cut) {
@@ -724,7 +724,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             }
             moe_finish(w, b.moe, rows, true, w.routed, &warm);
         };
-        layer_split_ = stripe && b.b.kind == Kind::Gdp;
+        layer_split_ = stripe && b.b.kind == Kind::Gdp && stripe->helper_rows(b.gdp.in.w, rows) > 0;
         if (layer_split_) mirror = stripe->mirror();
         StreamRead attn{b.attn.read, b.attn_norm, w.xa, xq};
         if (!fork && b.b.kind == Kind::Gdp) {

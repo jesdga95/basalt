@@ -1,7 +1,6 @@
 # src/models/mistral5/mistral5.cmake - the Mistral 5 model: its kernels, its library and its tests.
 add_library(mistral5_kernels STATIC src/models/mistral5/kernels/peer_projection.cu
   src/models/mistral5/kernels/peer_publish.cu src/models/mistral5/kernels/peer_fold.cu
-  src/models/mistral5/kernels/peer_publish.cu src/models/mistral5/kernels/peer_fold.cu
   src/models/mistral5/kernels/ops.cu src/models/mistral5/kernels/moe_ring.cu src/models/mistral5/kernels/peer.cu
   src/models/mistral5/kernels/sdsa.cu
   src/models/mistral5/kernels/streams.cu src/models/mistral5/kernels/vision.cu
@@ -22,7 +21,7 @@ add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mis
   src/models/mistral5/session_tp2_settle.cpp src/models/mistral5/session_tp2_draft.cpp
   src/models/mistral5/session_forward.cpp src/models/mistral5/session_mtp.cpp src/models/mistral5/session_batch.cpp src/models/mistral5/session_state.cpp
   src/models/mistral5/session_prompt.cpp src/models/mistral5/session_image_group.cpp src/models/mistral5/memory_plan.cpp
-  src/models/mistral5/vision.cpp)
+  src/models/mistral5/vision.cpp src/models/mistral5/peer_calibrate.cpp)
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_mistral5 PUBLIC adapter_bank model tokenizer spec engine_session mistral5_kernels expert_tier tiers session_core kernels
@@ -71,6 +70,11 @@ if(BUILD_TESTING)
   add_executable(mistral5_tp_limits_test src/models/mistral5/tp_limits_test.cpp)
   target_include_directories(mistral5_tp_limits_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_cpu_test(NAME mistral5_tp_limits_test COMMAND mistral5_tp_limits_test)
+  add_executable(mistral5_peer_plan_test src/models/mistral5/peer_plan_test.cpp)
+  target_link_libraries(mistral5_peer_plan_test PRIVATE warnings)
+  basalt_embed_manifest(mistral5_peer_plan_test)
+  basalt_cpu_test(NAME mistral5_peer_plan_test COMMAND mistral5_peer_plan_test)
+
   add_executable(mistral5_pass_plan_test src/models/mistral5/pass_plan_test.cpp)
   target_include_directories(mistral5_pass_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME mistral5_pass_plan_test COMMAND mistral5_pass_plan_test)

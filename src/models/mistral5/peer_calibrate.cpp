@@ -1,0 +1,112 @@
+// Once per model load, before decode graphs are captured.
+#include "models/mistral5/model.hpp"
+#include "models/mistral5/peer_projection.hpp"
+
+namespace basalt::models::mistral5::asym {
+// Time on the primary timeline, including the hand-off and the read back from mapped memory.
+// These buffers are private to attach. No request, KV, expert placement or graph is used for calibration.
+namespace {
+struct Probe {
+    cudaEvent_t begin = nullptr, end = nullptr;
+    float* output = nullptr;
+    uint8_t* codes = nullptr;
+    uint8_t* temp = nullptr;
+    ~Probe() {
+        if (begin) cudaEventDestroy(begin);
+        if (end) cudaEventDestroy(end);
+        if (output) cudaFree(output);
+        if (codes) cudaFree(codes);
+    }
+    template<class F> float time(cudaStream_t stream, F work) {
+        check(cudaEventRecord(begin, stream), "sample start");
+        for (int i = 0; i < 8; ++i) work(i);
+        check(cudaEventRecord(end, stream), "sample end");
+        check(cudaEventSynchronize(end), "sample sync");
+        float ms = 0;
+        check(cudaEventElapsedTime(&ms, begin, end), "sample elapsed");
+        return ms;
+    }
+};
+}  // namespace
+
+bool Stripe::calibrate(const Mistral5Model& model, const std::vector<const uint8_t*>& sources) {
+    kernels::PdlScope plain(false);
+    Probe probe;
+    allocate(cudaEventCreate(&probe.begin), "probe begin");
+    allocate(cudaEventCreate(&probe.end), "probe end");
+    allocate(cudaMalloc(&probe.output, cap * N * sizeof(float)), "probe output");
+    allocate(cudaMalloc(&probe.codes, cap * qbytes * 5), "probe codes");
+    probe.temp = probe.codes + cap * qbytes;
+    std::vector<float> signal(K * cap);
+    for (size_t i = 0; i < signal.size(); ++i) signal[i] = float(int((i * 73) % 257) - 128) / 128.f;
+    check(cudaMemcpy(probe.output, signal.data(), signal.size() * sizeof(float), cudaMemcpyHostToDevice), "probe input");
+    kernels::native_quantize_q8_1(probe.output, probe.codes, K, cap, edge);
+    check(cudaStreamSynchronize(edge), "probe quantization");
+    check(cudaMemcpy(hx, probe.codes, cap * qbytes, cudaMemcpyDeviceToHost), "probe mirror");
+
+    std::array<const BlockWeights*, 4> mlp{};
+    int count = 0;
+    for (const auto& b : model.blocks())
+        if (b.b.kind == Kind::Mlp) mlp[count++] = &b;
+    bool active = false;
+    for (int rows = 1; rows <= cap; ++rows) {
+        const auto project = [&](int n, int phase) {
+            return probe.time(edge, [&](int i) {
+                const auto* w = sources[phase * 8 + i];
+                if (!n) {
+                    kernels::native_mxfp8_mmvq(w, probe.codes, probe.output, K, N, rows, edge);
+                    return;
+                }
+                check(cudaEventRecord(sent, edge), "probe publish");
+                {
+                    core::OnDevice on(helper);
+                    check(cudaStreamWaitEvent(compute, sent), "probe activation");
+                    helper_grid(x1, dx, far.at(w) + (size_t)(take - n) * rowbytes, y1, n, rows, compute);
+                    check(cudaEventRecord(computed, compute), "probe result");
+                }
+                four_grid(w, probe.codes, probe.output, N - n, N, rows, edge);
+                check(cudaStreamWaitEvent(edge, computed), "probe reply");
+                move_rows(y0, probe.output + N - n, n * 4, N * 4, rows, edge);
+            });
+        };
+        const auto feed = [&](bool share) {
+            return probe.time(edge, [&](int i) {
+                const auto& b = *mlp[i % mlp.size()];
+                if (share) {
+                    dense(b.up, b.down, probe.codes, probe.temp, probe.output, rows, model.geo().clamp, edge);
+                    return;
+                }
+                kernels::native_mxfp8_mmvq_relu2_q8_1(b.up.w, probe.codes, probe.temp, K, 4 * K, rows, model.geo().clamp, edge);
+                kernels::native_mxfp8_paired_mmvq(b.down.w, probe.temp, probe.output, 4 * K, rows, edge);
+            });
+        };
+        // Warm both devices, reverse sweep order and rotate the weights to avoid timing one cached matrix.
+        project(0, 3);
+        project(take, 3);
+        feed(false);
+        feed(true);
+        Samples local{}, dense_local{}, dense_shared{};
+        std::array<Samples, cuts> cost{};
+        for (int r = 0; r < 3; ++r) {
+            if (r != 1) local[r] = project(0, r);
+            for (int j = 0; j < cuts; ++j) {
+                const int i = r == 1 ? cuts - j - 1 : j;
+                if (cut(i) <= take) cost[i][r] = project(cut(i), r);
+            }
+            if (r == 1) local[r] = project(0, r);
+            dense_local[r] = feed(false);
+            dense_shared[r] = feed(true);
+        }
+        Profile profile;
+        profile.local = median(local);
+        for (int i = 0; i < cuts; ++i) profile.split[i] = median(cost[i]);
+        auto& d = plan[rows - 1];
+        d = {profile.choose(false), profile.choose(true), use_helper(median(dense_local), median(dense_shared))};
+        active |= d.active();
+        basalt::log::info("basalt mistral5", "peer plan rows=%d plain=%d routed=%d dense=%d cap=%d",
+                          rows, d.plain, d.routed, int(d.dense), take);
+    }
+    return active;
+}
+
+}  // namespace basalt::models::mistral5::asym

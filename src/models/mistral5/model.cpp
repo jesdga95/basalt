@@ -747,11 +747,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     return true;
 }
 
-bool Mistral5Model::pack_paired_downs(int rank, std::string& err) {
-    // Two small windows also fit the paired projection. A larger batch must keep the original layout.
-    if (slots_ > 1 && (slots_ != 2 || window_rows() > 32 || tp2_ || flags_.reproducible ||
-                       flags_.gpus.mode != program::GpuMode::Peer || flags_.gpus.cards.size()!=2 ||
-                       flags_.peer_reserve_mib < 1280)) return true;
+bool Mistral5Model::pack_paired_downs(int rank, std::string& err, bool peer_windows) {
+    if (slots_ > 1 && !peer_windows) return true;
     namespace mx = basalt::prefill::mxfp8;
     auto fits = [](const Mx8& m) {
         if (!m.w || m.rows != 3072 || (m.K != 2048 && m.K != 4096 && m.K != 6144 && m.K != 12288)) return false;
@@ -769,8 +766,9 @@ bool Mistral5Model::pack_paired_downs(int rank, std::string& err) {
     if (max_b == 0) return true;
     void* scr = nullptr;
     const size_t sb = max_b + 64;
-    if (cudaMalloc(&scr, sb) != cudaSuccess) {
+    if (auto rc = cudaMalloc(&scr, sb); rc != cudaSuccess) {
         (void) cudaGetLastError();
+        if (peer_windows && slots_ > 1 && rc == cudaErrorMemoryAllocation) return true;
         err = "out of device memory packing paired MXFP8 down weights";
         return false;
     }
@@ -800,18 +798,20 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     const bool decode_copies = automatic_copies(req) && !req.reproducible;
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, decode_copies, err)))
         return {model::Status::Error, "mistral5: " + err};
-    if (!pack_paired_downs(0, err)) return {model::Status::Error, "mistral5: " + err};
-    if (req.gpus.mode == program::GpuMode::Peer && req.gpus.cards.size() == 2 && !req.reproducible &&
-        req.peer_reserve_mib >= 1280 && slots_ == 2) {
-        try {
-            auto split = std::make_shared<asym::Stripe>();
-            if (split->prepare(*this)) {
-                stripe = std::move(split);
-                basalt::log::info("basalt mistral5", "peer projections active for one to four decode rows");
-            }
-        } catch (const std::exception& e) {
-            return {model::Status::Error, std::string("mistral5: peer projections: ") + e.what()};
+    try {
+        std::shared_ptr<asym::Stripe> split;
+        if (req.gpus.mode == program::GpuMode::Peer && req.gpus.cards.size() == 2 && !req.reproducible && window_rows() <= 32) {
+            split = std::make_shared<asym::Stripe>();
+            const int reserve = req.peer_reserves_mib.empty() ? req.peer_reserve_mib : req.peer_reserves_mib.front();
+            if (!split->eligible(*this, reserve)) split.reset();
         }
+        if (!pack_paired_downs(0, err, split != nullptr)) return {model::Status::Error, "mistral5: " + err};
+        if (split && split->prepare(*this)) {
+            stripe = std::move(split);
+            basalt::log::info("basalt mistral5", "peer projections active for calibrated decode widths");
+        }
+    } catch (const std::exception& e) {
+        return {model::Status::Error, std::string("mistral5: peer projections: ") + e.what()};
     }
     prompt_peer_windows_ = !tier_->peers().empty() && !req.reproducible && !req.diag_tier_frozen &&
                            prompt_peer_resident(tier_->gpu_slots(), (int64_t) pack_.geo.n_expert * pack_.geo.n_moe,
