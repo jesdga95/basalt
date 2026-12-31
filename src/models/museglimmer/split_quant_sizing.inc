@@ -282,7 +282,6 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
         // Explicit host-KV (not auto) pays kRuntimeKvHostBytes before the re-measure: the embedding
         // decision lands on the same place_free inputs as place(full) / place(full - 1). All global
         // layers spill to host VMM, so only the weights and refusal are comparable here.
-        ask.req.kv_host_vmm_auto = false;
         const auto host_weights = [&](uint64_t free) {
             ask.cards[0].free = free;
             ask.host_pinnable = te_bytes;
@@ -290,14 +289,21 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
             plan_memory(ask, plan);
             return plan.why.empty() && plan.cards.size() == 1 ? plan.cards[0].weights : (uint64_t) -1;
         };
-        // Host-KV placement fits the embedding against the smaller host-VMM KV, so its own
-        // exact-fit boundary is recomputed with kv_host_vmm on.
         ask.req.kv_host_vmm_auto = false;
-        const auto host_fit = plan_single_card_placement(p8, ask.req, ctx, kv, full, true, te_bytes);
-        const auto host_tight = plan_single_card_placement(p8, ask.req, ctx, kv, full - 1, true, te_bytes);
-        check(host_weights(full + kRuntimeKvHostBytes) == host_fit.gpu_weights &&
-                  host_weights(full - 1 + kRuntimeKvHostBytes) == host_tight.gpu_weights,
-              "--gpu-plan agrees with both MXFP8 embedding placements at host-KV runtime");
+        if (basalt::core::vmm::host_granularity() > 0) {
+            // Host-KV placement fits the embedding against the smaller host-VMM KV, so its own
+            // exact-fit boundary is recomputed with kv_host_vmm on.
+            const auto host_fit = plan_single_card_placement(p8, ask.req, ctx, kv, full, true, te_bytes);
+            const auto host_tight = plan_single_card_placement(p8, ask.req, ctx, kv, full - 1, true, te_bytes);
+            check(host_weights(full + kRuntimeKvHostBytes) == host_fit.gpu_weights &&
+                      host_weights(full - 1 + kRuntimeKvHostBytes) == host_tight.gpu_weights,
+                  "--gpu-plan agrees with both MXFP8 embedding placements at host-KV runtime");
+        } else {
+            // No host VMM: plan_memory falls back to device KV and the base term.
+            check(host_weights(full + kRuntimeBytes) == fit.gpu_weights &&
+                      host_weights(full - 1 + kRuntimeBytes) == tight.gpu_weights,
+                  "--gpu-plan falls back to the base runtime term without host VMM");
+        }
         ask.req.kv_host_vmm_auto = true;
 
         if (basalt::core::vmm::host_granularity() > 0) {
