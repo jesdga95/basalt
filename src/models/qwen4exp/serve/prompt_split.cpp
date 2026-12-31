@@ -249,6 +249,7 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         });
         return true;
     };
+    last.sp.on_chunk_needs_rows = rt_.mtp_on;
     last.sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& ce) -> bool {
         const int64_t HCN = rt_.g.hc * rt_.g.n_embd;
         const int64_t r0 = std::max<int64_t>(0, first_cell - p0);
@@ -326,6 +327,7 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
     for (PromptStage* st : run) {
         st->sp.on_stage_chunk = nullptr;
         st->sp.on_chunk = nullptr;
+        st->sp.on_chunk_needs_rows = true;
         st->sp.set_stage(st->l0, -1, nullptr);   // alone again: its routed entries are taken on their own
     }
     const double ms_stages = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();

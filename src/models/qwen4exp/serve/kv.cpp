@@ -5,6 +5,7 @@
 #include "../load/split_budget.hpp"
 #include "admission.hpp"
 #include "engine.hpp"
+#include "pool_floor_room.hpp"
 #include "regrow_refill.hpp"
 
 #include <optional>
@@ -297,6 +298,12 @@ bool Engine::kv_drain(std::string& e) {
     apply_pending(true);
     if (!xq_drain()) { e = "elastic KV: an adaptive swap failed"; return false; }
     if (!vis_loan_return(e)) return false;
+    bool any_lent = false;
+    for (const PfPart& p : pf_parts) any_lent = any_lent || !p.lent.empty();
+    if (any_lent) {
+        loan_part_complete_ = false;
+        if (!loan_release({}, false, e)) return false;
+    }
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty()) { e = "elastic KV: a prompt's loan is still out"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) {
@@ -808,12 +815,14 @@ int Engine::resident_peers(const basalt::core::SessionState& self) { return resi
 
 // A batch window's graphs take `bytes` of device memory: with less than that above the reserve the cache's tail segments go,
 // as for a KV grow, so the graphs are counted in the same budget
-bool Engine::graph_room(uint64_t bytes, std::string& e, const char* what, const basalt::core::SessionState* self) {
-    return graph_room_side(kv_side(0), bytes, e, what, self);
+bool Engine::graph_room(uint64_t bytes, std::string& e, const char* what, const basalt::core::SessionState* self,
+                        bool allow_pipe_give_back) {
+    return graph_room_side(kv_side(0), bytes, e, what, self, 0, -1, allow_pipe_give_back);
 }
 
 bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, const char* what,
-                                const basalt::core::SessionState* self, int64_t keep_free, int64_t cut) {
+                                const basalt::core::SessionState* self, int64_t keep_free, int64_t cut,
+                                bool allow_pipe_give_back) {
     basalt::core::ExpertCache& xc = *sd.cache;
     kv_short = false;
     if (kv_floor <= 0) return true;
@@ -851,30 +860,35 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
     }
     if (mail_.on()) mail_.drain(beside_busy_);   // a chunk beside the windows reads the experts the shrink takes (as kv_fit_side)
     if (!kv_drain(e)) return false;
-    std::string ge;
-    if (pipe_give_back(ge)) {   // chain B's memory is free now: the room is read again
-        reserve = ((int64_t) o.vram_reserve_mib << 20) + keep_free;
-        if (const cudaError_t me = read_live_free(free_b); me != cudaSuccess) {
-            (void) cudaGetLastError();
-            e = std::string(what) + ": the free VRAM recheck failed (" + cudaGetErrorString(me) + ")";
-            return false;
-        }
-        budget_room = kv_vram_room(sd.idx, (int64_t) free_b, reserve);
-        room = planned ? budget_room : std::max<int64_t>(0, budget_room);
-        if (add <= room) return true;
-    }
     const auto t0 = Clock::now();
     const int64_t before = xc.slots();
     const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
-    int64_t keep = cut;
-    if (keep < 0) {
+    auto compute_keep = [&](int64_t avail_room, int64_t forced_cut) -> int64_t {
+        if (forced_cut >= 0) return forced_cut;
         // shrink() keeps every segment with start < keep: snap down to a mapped segment start so a cut
-        // inside a multi-granule segment (--vram-elastic or head segment) still releases at least `add - room`.
-        const int64_t raw_keep = std::max<int64_t>(0, (xc.mapped_bytes() - (add - room)) / gran * gran);
+        // inside a multi-granule segment (--vram-elastic or head segment) still releases at least `add - avail_room`.
+        const int64_t raw_keep = std::max<int64_t>(0, (xc.mapped_bytes() - (add - avail_room)) / gran * gran);
         const int64_t snapped = raw_keep > 0 ? xc.seg_start_below(raw_keep + 1) : 0;
-        keep = snapped >= 0 ? snapped : 0;
+        return snapped >= 0 ? snapped : 0;
+    };
+    int64_t keep = compute_keep(room, cut);
+    const int64_t floor_slots = cache_floor_slots_side(sd);
+    if (graph_room_needs_pipe_give_back(xc.slots_after_shrink(keep), floor_slots, allow_pipe_give_back)) {
+        std::string ge;
+        if (pipe_give_back(ge)) {   // last resort: chain B's memory is free now, re-read room and recompute cut
+            reserve = ((int64_t) o.vram_reserve_mib << 20) + keep_free;
+            if (const cudaError_t me = read_live_free(free_b); me != cudaSuccess) {
+                (void) cudaGetLastError();
+                e = std::string(what) + ": the free VRAM recheck failed (" + cudaGetErrorString(me) + ")";
+                return false;
+            }
+            budget_room = kv_vram_room(sd.idx, (int64_t) free_b, reserve);
+            room = planned ? budget_room : std::max<int64_t>(0, budget_room);
+            if (add <= room) return true;
+            keep = compute_keep(room, -1);
+        }
     }
-    if (xc.slots_after_shrink(keep) < cache_floor_slots_side(sd)) {
+    if (xc.slots_after_shrink(keep) < floor_slots) {
         e = std::string(what) + " would take the expert cache" + card + " below the slots the next prompt chunk needs";
         kv_short = true;
         return false;

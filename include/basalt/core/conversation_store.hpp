@@ -89,12 +89,15 @@ public:
     ConversationStore& operator=(const ConversationStore&) = delete;
 
     /// Creates `dir` if needed and indexes the files written under `identity`.  `budget` bytes of files at most (every
-    /// identity's files count).  False with `error` when the directory cannot be used.
+    /// identity's files count).  When `value_eviction` is true, evictions drop the lowest-value conversation
+    /// (expected prefill saved per MiB, damped by idle time) instead of least recently used.  False with `error` when
+    /// the directory cannot be used.
     /// Several processes may store in one directory: each indexes what the others write and remove (at most once a
     /// second when it looks for a prefix, and always before it removes anything), what removes files holds the
     /// directory's lock file, and while another process writes a conversation no file that nothing refers to is removed:
     /// the write may be about to refer to it.
-    bool open(const std::string& dir, uint64_t identity, uint64_t budget, std::string& error);
+    bool open(const std::string& dir, uint64_t identity, uint64_t budget, std::string& error,
+              bool value_eviction = false);
     bool enabled() const { return open_; }
     uint64_t budget() const { return budget_; }
 
@@ -130,6 +133,8 @@ public:
     /// bytes later (the store outlives it; one load or K/V read runs at a time).
     bool load(const Match& m, SavedConversation& out, std::string& error,
               std::unique_ptr<ConversationKvRead>* kv = nullptr);
+    /// Bytes the loads have read from files so far, counted as they land: whether a load on another thread moves.
+    uint64_t landed() const { return landed_.load(std::memory_order_relaxed); }
 
     /// Queues `image` for the writer thread. Older checkpoint sets stay until evicted, least recently used first.
     /// Returns false without queuing if the image exceeds the budget or `queue_cap`, the queue cannot take it now
@@ -226,13 +231,15 @@ private:
     void refresh_locked();
     std::unique_ptr<Entry> entry_of(const ConversationSource& c, uint64_t bytes) const;
     void stamp_entry_locked(Entry& e);
-    void drop_previous_locked(const Entry& fresh, bool keep_file);
+    void inherit_prefix_hits_locked(Entry& fresh) const noexcept;
+    void drop_previous_locked(Entry& fresh, bool keep_file);
     bool write_now(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole, std::string& why,
                    std::string* staged, bool background, const std::function<void()>& progress);
     bool write_job(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole, std::string& error,
                    std::string* staged, bool background, const std::function<void()>& progress);
     Entry* find_entry_locked(const Match& m) const;
-    void evict_locked(uint64_t need = 0);   ///< evicts least recently used jobless entries until counted bytes plus `need` fit `budget_`
+    void evict_locked(uint64_t need = 0, uint64_t protect_id = 0);   ///< evicts jobless entries (LRU or lowest value) until counted bytes plus `need` fit `budget_`
+    uint64_t entry_total_bytes_locked(const Entry& e) const;
     void drop_locked(size_t index, bool keep_file = false);
     void drop_read(const std::string& name, uint64_t entry_id, const std::string& part, std::string& error);
     bool load_checked(const Match& m, SavedConversation& out, std::string& error,
@@ -267,12 +274,13 @@ private:
     mutable std::atomic<uint64_t> refused_budget_{0}, refused_volume_{0}, refused_queue_{0};
     uint64_t identity_ = 0, budget_ = 0;
     bool open_ = false;
+    bool value_eviction_ = false;
     mutable std::mutex mu_;
     std::shared_mutex publish_mu_;            ///< shared by a load opening its files, held by a write() to publish
     std::timed_mutex write_mu_;               ///< held while a conversation's files are written
     int direct_waiting_ = 0;                  ///< write() calls waiting for write_mu_
     std::condition_variable cv_, idle_;
-    std::map<std::string, int> reading_;      ///< files a ConversationKvRead holds open: removed once it closed them
+    std::map<std::string, int> reading_;      ///< files a load or a ConversationKvRead is reading: removed once it is done
     std::map<std::string, uint64_t> unlinked_; ///< dropped files whose removal waits for a read or the OS
     std::vector<std::unique_ptr<Entry>> entries_;
     std::map<std::string, PartFile> parts_;   ///< block and state files of this identity, by name
@@ -282,6 +290,7 @@ private:
     uint64_t revision_ = 0;                   ///< counts the entries indexed and dropped
     bool stop_ = false, busy_ = false;
     Stats stats_;
+    std::atomic<uint64_t> landed_{0};
     std::vector<std::unique_ptr<ConversationStoreBuffer>> read_bufs_;   ///< the loads' aligned read buffers, kept
     std::thread thread_;
     int64_t row_cells_ = 1;

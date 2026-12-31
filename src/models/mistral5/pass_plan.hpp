@@ -55,6 +55,12 @@ inline int grid_lead(int64_t pos, int rows, int grid) {
     return in == 0 ? 0 : (int) std::min<int64_t>(rows, grid - in);
 }
 
+/// Whether a read that has just taken `n` rows, `done` of its `total` in all, says so: after every chunk, at the end, and in windows (at
+/// most `window` rows) whenever they pass a multiple of `every`. They need not end on one: a lead before the grid can have any length.
+inline bool progress_due(int done, int n, int total, int window, int every) {
+    return n > window || done == total || done / every > (done - n) / every;
+}
+
 /// Whether open buffers of `chunk` rows serve `rows` more rows of a read without being opened anew: their pass holds the full chunks that
 /// come (`held` chunks, `asked` when it was opened: fewer held for want of room is no reason to ask again), and a short last piece of up
 /// to `ride` rows was asked for as well when one comes (`rode`).

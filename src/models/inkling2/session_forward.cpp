@@ -1,5 +1,6 @@
 // src/models/inkling2/session_forward.cpp - a session's forward: scratch allocation, layer visits, the side lanes, the head and the batch's admit and complete.
 #include "models/inkling2/session_internal.hpp"
+#include "basalt/core/cuda_error.hpp"
 
 namespace basalt::models::inkling2 {
 
@@ -719,7 +720,7 @@ bool Session::complete(cudaError_t synced) {
 model::Result Session::end_call(const char* failed) {
     const cudaError_t synced = core::window_sync::host_sync(stream_);
     const bool kept = complete(synced);
-    if (synced != cudaSuccess) return {model::Status::Error, std::string("inkling2: ") + failed};
+    if (synced != cudaSuccess) return {model::Status::Error, core::cuda_error_message("inkling2", failed, synced)};
     if (!kept) return {model::Status::Error, "inkling2: the CPU experts were stopped"};
     return {};
 }
@@ -727,7 +728,7 @@ model::Result Session::end_call(const char* failed) {
 bool Session::check(std::string& err) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        err = std::string("CUDA: ") + cudaGetErrorString(e);
+        err = "CUDA: " + core::cuda_error_text(e);
         return false;
     }
     return true;
