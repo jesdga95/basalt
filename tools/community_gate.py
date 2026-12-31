@@ -7,7 +7,7 @@ or modifies, the PR author and the list of changed files, so the same code runs 
 data: nothing in them is executed.
 
 Status: "pass" (every check holds and the row has comparable rows to be judged against), "fail" (a check failed, the
-reasons say which), "human" (every check holds but nothing comparable exists, e.g. a card with no earlier row, so only
+reasons say which), "human" (too little comparable data, e.g. a card with no earlier row, so only
 a person can judge the numbers).
 """
 import json
@@ -126,9 +126,7 @@ def plausible(row, earlier, label, gate):
     hardware = f"{len(names)}x {names[0]}" if len(set(names)) == 1 else " + ".join(names)
     peers = [r for r in earlier if key_of(r) == mine]
     if not peers:
-        gate.reasons.append(f"{label}: no earlier row of {model} on {hardware}; only a person can judge these numbers")
-        if gate.status == "pass":
-            gate.status = "human"
+        human(gate, f"{label}: no earlier row of {model} on {hardware}; only a person can judge these numbers")
         return
     for key in ("decode_tps", "prefill_16k_tps"):
         xs = [r[key] for r in peers if cb.is_pos(r.get(key))]
@@ -136,8 +134,12 @@ def plausible(row, earlier, label, gate):
         if xs and cb.is_pos(v):
             lo, hi = min(xs) / BAND, max(xs) * BAND
             if not lo <= v <= hi:
-                gate.fail(f"{label}: {key} {v} is outside {lo:.1f} to {hi:.1f}, the band around {len(xs)} earlier "
-                          f"row(s) of {model} on {hardware} ({min(xs)} to {max(xs)})")
+                msg = (f"{label}: {key} {v} is outside {lo:.1f} to {hi:.1f}, the band around {len(xs)} earlier "
+                       f"row(s) of {model} on {hardware} ({min(xs)} to {max(xs)})")
+                if len(names) > 1 and len(xs) == 1:
+                    human(gate, f"{msg}; only one multi-GPU reference, please check the setup")
+                else:
+                    gate.fail(msg)
     gate.notes.append(f"{label}: compared with {len(peers)} earlier row(s) of the same model on {hardware}")
 
 

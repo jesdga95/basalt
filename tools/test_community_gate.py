@@ -184,9 +184,11 @@ class Gate(unittest.TestCase):
             r["gpus"] = [dict(r["gpus"][0], name=name) for name in (first, second)]
             return r
 
-        def submit(previous, row):
-            earlier = dict(previous, submitter="earlier")
-            base = {path_of(earlier): cb.canonical_row(earlier)}
+        def submit(previous, row, count=1):
+            base = {}
+            for i in range(count):
+                earlier = dict(previous, submitter=f"earlier{i}")
+                base[path_of(earlier)] = cb.canonical_row(earlier)
             path = path_of(row)
             return gate.run_gate(base, {path: cb.canonical_row(row)}, "newuser", [(path, "added")], lambda s: True)
 
@@ -196,9 +198,21 @@ class Gate(unittest.TestCase):
             self.assertEqual(g.status, "human", g.reasons)
             self.assertIn("RTX 5080 + RTX 5070 Ti", g.reasons[0])
         self.assertEqual(submit(mixed, mixed).status, "pass")
-        g = submit(mixed, pair("RTX 5080", "RTX 5070 Ti", 400.0))
-        self.assertEqual(g.status, "fail")
-        self.assertIn("RTX 5080 + RTX 5070 Ti", g.reasons[0])
+        outlier = pair("RTX 5080", "RTX 5070 Ti", 400.0)
+        g = submit(mixed, outlier)
+        self.assertEqual(g.status, "human", g.reasons)
+        self.assertIn("only one multi-GPU reference", g.reasons[0])
+        self.assertEqual(submit(mixed, outlier, count=2).status, "fail")
+        # A request for review must not override a ceiling or ratio failure.
+        self.assertEqual(submit(mixed, dict(outlier, decode_tps=2100.0)).status, "fail")
+        self.assertEqual(submit(mixed, dict(outlier, prefill_64k_tps=1.0)).status, "fail")
+
+        same = pair("RTX 5070", "RTX 5070")
+        slow = dict(same, prefill_16k_tps=707.3, prefill_64k_tps=709.2)
+        fast = dict(same, prefill_16k_tps=3323.9, prefill_64k_tps=4272.0)
+        self.assertEqual(submit(slow, fast).status, "human")
+        single = good_row(decode_tps=100.0)
+        self.assertEqual(submit(single, dict(single, decode_tps=400.0)).status, "fail")
 
     def test_files_outside_the_runs_folder_fail(self):
         for extra in ([("src/main.cpp", "modified")], [("README.md", "modified")], [("docs/community/preset.json", "modified")],
