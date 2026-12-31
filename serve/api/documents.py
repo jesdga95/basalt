@@ -643,14 +643,12 @@ def _pptx(root) -> str:
         return any((t.text or "").strip() for t in form.iter(f"{_A}t"))
 
     def within(one, other) -> bool:
-        """Whether `other` has every word of `one`, in order. Forms with alternatives of their own are not compared."""
-        if any(form.find(f".//{_MC}AlternateContent") is not None for form in (one, other)):
-            return False
+        """Whether `other` has every word of `one`, in order."""
         some, more = (" ".join(t.text or "" for t in form.iter(f"{_A}t")).split() for form in (one, other))
         rest = iter(more)
         return all(word in rest for word in some)
 
-    for forms in list(root.iter(f"{_MC}AlternateContent")):
+    for forms in reversed(list(root.iter(f"{_MC}AlternateContent"))):           # one inside another first
         readable = list(filter(has_text, forms))
         forms[:] = readable[:1]
         if len(readable) > 1 and readable[0].find(f".//{_M}t") is not None:
