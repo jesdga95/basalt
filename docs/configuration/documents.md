@@ -36,11 +36,11 @@ pages 40-55 of a long manual without parsing it.
 - What a form's fields are filled in with follows their page under `[page K: filled form fields]`, one `name: value` line each in the
   order of the page. The name is the field's tooltip when it has one. A ticked box says `checked`, a group of options the one chosen.
   Empty and hidden fields are left out.
-- Text typed onto a page in a PDF viewer, and comments, stand where they are on the page: after the words before them on their line
-  (`Given name: [typed: Marta]`) or the words they mark (`within 30 days [comment by Ann: Make it 60]`), or by the nearest words when
-  they are on no line. On a page read as its image, one that is by no words is a line after it with its box in thousandths of the
-  image (`{"bbox_2d": [left, top, right, bottom], "text_content": "Marta"}`). Hidden ones are left out. A page with over 65,536 bytes
-  of text, or with Hebrew or Arabic, has them after its text.
+- Text typed onto a page in a PDF viewer, and comments, are put into the page's text at their place: after the words before them on
+  their line (`Given name: [typed: Marta]`), after the words a comment marks (`within 30 days [comment by Ann: Make it 60]`), or beside
+  the nearest words when they are on no line. On a page read as its image, one with no words near it follows the image on a line of
+  its own, with its box in thousandths of the image (`{"bbox_2d": [left, top, right, bottom], "text_content": "Marta"}`). Hidden ones
+  are left out. On a page with over 65,536 bytes of text, or with Hebrew or Arabic, all of them follow the text.
 - A Word (`.docx`) file is its paragraphs and tables (cells split by ` | `, the rows of a table in a cell by `; `), with the text of
   content controls and text boxes in place and tracked changes as accepted. A word with a pronunciation above it is read without
   the pronunciation. A PowerPoint (`.pptx`) file gives its slides' text and tables in presentation order (`[slide K]`, `slides="N"`),
