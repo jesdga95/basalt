@@ -7,6 +7,7 @@
 #include "models/xing41/kernels/mla_dsa.hpp"
 #include "models/xing41/kernels/mla_dsa_mma512.cuh"
 
+#include <cub/block/block_scan.cuh>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -325,79 +326,57 @@ __global__ void dsa_indexer_select_causal_kernel(const float* __restrict__ score
     }
 
     const float* sc = scores_buf + (size_t) t * scores_stride;
-    __shared__ uint32_t s_hist[2048];
-    __shared__ uint32_t s_prefix;
-    __shared__ uint32_t s_mask;
-    __shared__ int32_t s_gt;
-    __shared__ int32_t s_gt_cnt;
-
+    using Scan = cub::BlockScan<uint32_t, 256>;
+    __shared__ Scan::TempStorage scratch;
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t prefix;
+    __shared__ uint32_t greater;
     if (tid == 0) {
-        s_prefix = 0u;
-        s_mask = 0u;
-        s_gt = 0;
+        prefix = 0;
+        greater = 0;
     }
     __syncthreads();
 
-    // 3-pass radix (11 + 11 + 10 = 32 bits) descending on ordered IEEE-754 float bits
-    const int shifts[3] = {21, 10, 0};
-    const int nbins[3] = {2048, 2048, 1024};
-    for (int pass = 0; pass < 3; ++pass) {
-        const int shift = shifts[pass];
-        const int bins = nbins[pass];
-        const uint32_t bmask = (uint32_t) (bins - 1);
-        for (int i = tid; i < bins; i += blockDim.x) s_hist[i] = 0u;
+    // One descending byte bin per thread. Only the bin straddling rank K extends the prefix.
+    uint32_t mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        const uint32_t pref = prefix;
+        const uint32_t rank = (uint32_t) top_k - greater;
+        hist[tid] = 0;
         __syncthreads();
-
-        const uint32_t pref = s_prefix;
-        const uint32_t msk = s_mask;
         for (int k = tid; k < seq_len; k += blockDim.x) {
-            const uint32_t o = fp32_to_ordered(sc[k]);
-            if ((o & msk) == pref) {
-                const uint32_t b = (o >> shift) & bmask;
-                atomicAdd(&s_hist[b], 1u);
-            }
+            const uint32_t key = fp32_to_ordered(sc[k]);
+            if ((key & mask) == pref) atomicAdd(&hist[(key >> shift) & 255u], 1u);
         }
         __syncthreads();
 
-        if (tid == 0) {
-            int32_t acc = s_gt;
-            int chosen = 0;
-            for (int b = bins - 1; b >= 0; --b) {
-                const int32_t c = (int32_t) s_hist[b];
-                if (acc + c >= top_k) {
-                    chosen = b;
-                    break;
-                }
-                acc += c;
-            }
-            s_gt = acc;
-            s_prefix |= ((uint32_t) chosen) << shift;
-            s_mask |= bmask << shift;
+        const uint32_t bin = 255u - tid;
+        const uint32_t count = hist[bin];
+        uint32_t before;
+        Scan(scratch).ExclusiveSum(count, before);
+        if (before < rank && rank <= before + count) {
+            greater += before;
+            prefix = pref | (bin << shift);
         }
+        mask |= 255u << shift;
         __syncthreads();
     }
 
-    if (tid == 0) s_gt_cnt = 0;
-    __syncthreads();
-
-    // Emit strictly greater elements first, then equal-threshold elements in ascending index order (deterministic tie-break)
-    const uint32_t thresh = s_prefix;
-    for (int k = tid; k < seq_len; k += blockDim.x) {
-        const uint32_t o = fp32_to_ordered(sc[k]);
-        if (o > thresh) {
-            const int slot = atomicAdd(&s_gt_cnt, 1);
-            if (slot < top_k) dst[slot] = k;
-        }
-    }
-    __syncthreads();
-
-    // Deterministic tie-breaking: thread 0 picks the first `s_eq_allowed` indices with o == thresh
-    if (tid == 0) {
-        int slot = s_gt_cnt;
-        for (int k = 0; k < seq_len && slot < top_k; ++k) {
-            if (fp32_to_ordered(sc[k]) == thresh) dst[slot++] = k;
-        }
-        while (slot < top_k) dst[slot++] = -1;
+    // Pack two counts into one scan. Each 256-key tile fits in either halfword.
+    // Strict winners occupy the front, then threshold ties take the lowest remaining indices.
+    const uint32_t threshold = prefix;
+    uint32_t gt = 0, eq = greater;
+    for (int base = 0; base < seq_len; base += blockDim.x) {
+        const int k = base + tid;
+        const uint32_t key = k < seq_len ? fp32_to_ordered(sc[k]) : 0u;
+        const uint32_t flags = (uint32_t) (key > threshold) | ((uint32_t) (k < seq_len && key == threshold) << 16);
+        uint32_t before, total;
+        Scan(scratch).ExclusiveSum(flags, before, total);
+        if (flags == 1u) dst[gt + (before & 65535u)] = k;
+        if (flags == 65536u && eq + (before >> 16) < (uint32_t) top_k) dst[eq + (before >> 16)] = k;
+        gt += total & 65535u;
+        eq += total >> 16;
+        __syncthreads();
     }
 }
 

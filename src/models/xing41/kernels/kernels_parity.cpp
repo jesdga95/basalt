@@ -88,6 +88,38 @@ void test_yarn_math() {
     check(std::fabs((double) rt.step[31] - want31) / want31 < 1e-5, "YaRN low-freq pair 31 interpolated by 1/32");
 }
 
+void test_indexer_select_ties() {
+    constexpr int T = 6, stride = 4099, top_k = 257;
+    const std::vector<int32_t> pos = {30, top_k - 1, top_k, 1028, 4096, stride - 1};
+    std::vector<float> scores(T * stride, 1000.0f);
+    std::vector<int32_t> expected;
+    for (int t = 0; t < T; ++t) {
+        float* row = scores.data() + t * stride;
+        std::vector<int32_t> ids;
+        for (int k = 0; k <= pos[t]; ++k) {
+            row[k] = t == 3 ? -1.0f : (float) ((k * 37) % 19 - 9);
+            if (t == 5) row[k] = 1.0f + (float) ((k * 71) % 521) * 0x1p-23f;
+            ids.push_back(k);
+        }
+        if ((int) ids.size() > top_k) {
+            std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return row[a] > row[b]; });
+            ids.resize(top_k);
+            const float threshold = row[ids.back()];
+            const auto ties = std::find_if(ids.begin(), ids.end(), [&](int k) { return row[k] == threshold; });
+            std::sort(ids.begin(), ties);
+        }
+        ids.resize(top_k, -1);
+        expected.insert(expected.end(), ids.begin(), ids.end());
+    }
+
+    DevBuf<float> d_scores(scores.size());
+    DevBuf<int32_t> d_pos(T), d_sel(expected.size());
+    d_scores.upload(scores);
+    d_pos.upload(pos);
+    dsa_indexer_select_cached(d_scores.p, stride, d_pos.p, T, top_k, d_sel.p, nullptr);
+    check(d_sel.download() == expected, "causal top-k exact winners, lower-index ties and padding");
+}
+
 void test_indexer_and_mla(bool fp8) {
     std::mt19937 rng(fp8 ? 102 : 101);
     const int T = 28;        // > top_k so both seq_len <= top_k and seq_len > top_k are exercised
@@ -800,6 +832,7 @@ int main() {
         return 77;
     }
     test_yarn_math();
+    test_indexer_select_ties();
     test_indexer_and_mla(false);
     test_indexer_and_mla(true);
     test_ops();
