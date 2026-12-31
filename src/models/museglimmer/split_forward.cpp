@@ -14,7 +14,7 @@ namespace basalt::models::museglimmer {
 namespace {
 
 template <class A>
-void lay_pipe_card0(SplitShared& sp, const Geometry& g, int64_t R, bool drafter, bool mx8, A&& a) {
+void lay_pipe_card0(SplitShared& sp, const Geometry& g, int64_t R, bool drafter, bool mx8, bool has_stq_drafter, A&& a) {
     const int64_t E = g.n_embd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     auto i = [&](int64_t n) { return (int32_t*) a((size_t) n * 4); };
@@ -36,6 +36,11 @@ void lay_pipe_card0(SplitShared& sp, const Geometry& g, int64_t R, bool drafter,
         sp.pipe[1].cpos = i(R * 3);
         sp.head_dk = f(R * kd);
         sp.head_dv = f(R * kd);
+        if (has_stq_drafter) {
+            const int64_t max_out = std::max<int64_t>(E, kd);
+            void* p = a(stq_decode_scratch_bytes((int) R, E, max_out));
+            stq_decode_scratch_init(sp.head_stq, p, (int) R, E, max_out);
+        }
     }
     window_workspace(g, sp.head_ws.partial_floats, sp.head_ws.tickets_n, mx8);
     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;
@@ -49,7 +54,7 @@ void lay_pipe_card0(SplitShared& sp, const Geometry& g, int64_t R, bool drafter,
 
 }  // namespace
 
-uint64_t split_pipe_bytes(const Geometry& g, int sessions, bool drafter, bool mx8) {
+uint64_t split_pipe_bytes(const Geometry& g, int sessions, bool drafter, bool mx8, bool has_stq_drafter) {
     if (sessions <= 1) return 0;
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
@@ -58,7 +63,7 @@ uint64_t split_pipe_bytes(const Geometry& g, int sessions, bool drafter, bool mx
         return mark;
     };
     SplitShared sp;
-    lay_pipe_card0(sp, g, window_rows(sessions), drafter, mx8, count);
+    lay_pipe_card0(sp, g, window_rows(sessions), drafter, mx8, has_stq_drafter, count);
     return sum;
 }
 
@@ -198,7 +203,7 @@ bool SplitShared::init(const MuseGlimmerModel& m, Shared& main_sh, int rows, std
         pipe_bufs.push_back(q);
         return q;
     };
-    lay_pipe_card0(*this, m.geo(), rows, m.has_drafter(), m.pack().mx8, alloc0);
+    lay_pipe_card0(*this, m.geo(), rows, m.has_drafter(), m.pack().mx8, m.pack().stq_drafter(), alloc0);
     if (ok && head_ws.tickets_n && cudaMemset(head_ws.tickets, 0, head_ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (!ok) {
         cudaGetLastError();
@@ -481,7 +486,8 @@ bool Session::batch_forward_stage1(const model::BatchView& v, std::string& err) 
             for (int j = 0; j < kTaps; ++j)
                 if (pc.tap[(size_t) j]) {
                     bk::copy_from_mapped(sp.head_xn, pc.tap[(size_t) j], n, hst);
-                    drafter_tap_into(j, sp.head_xn, pc.rows, sp.head_act, pc.dacc, sp.head_hraw, sp.head_ws, hst);
+                    bk::PdlScope pdl(m_.drafter().has_stq, true);
+                    drafter_tap_into(j, sp.head_xn, pc.rows, sp.head_act, pc.dacc, sp.head_hraw, sp.head_ws, hst, &sp.head_stq);
                 }
         }
         if (pc.head > 0) {
@@ -497,7 +503,7 @@ bool Session::batch_forward_stage1(const model::BatchView& v, std::string& err) 
             softcap_rows(sp.head_hraw, hm.rows, pc.head, g_.n_vocab, g_.out_mult, g_.softcap, pc.blog, hst);
         }
         if (pc.commit)
-            batch_commit(v, pc.dacc, sp.head_act, sp.head_dk, sp.head_dv, pc.cpos, pc.io0, &sp.head_ws);
+            batch_commit(v, pc.dacc, sp.head_act, sp.head_dk, sp.head_dv, pc.cpos, pc.io0, &sp.head_ws, &sp.head_stq);
         view_ = nullptr;
         if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
             err = std::string("split stage 1 launch: ") + cudaGetErrorString(e);

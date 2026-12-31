@@ -2,7 +2,7 @@
 // without AVX-512.
 //
 // Compiled with AVX2 only, so nothing here can fault on those CPUs.  The rows are q2_avx2_rows.inc, built here with
-// `maddubs` and `madd` and with AVX-VNNI, optionally broadcasting half scales directly. This file picks one at
+// `maddubs` and `madd` and with AVX-VNNI, optional GFNI unpacking and direct half broadcasts. This file picks one at
 // run time.  The quantizer is the scalar rule, bit for bit.
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -18,6 +18,12 @@
 
 namespace basalt::kernels::cpu {
 
+#ifdef BASALT_HAVE_Q2_GFNI
+decltype(q2_0_gguf_rows_multi_avx2) q2_0_gguf_rows_multi_avx2_gfni;
+#ifdef BASALT_HAVE_AVXNECONVERT
+decltype(q2_0_gguf_rows_multi_avx2) q2_0_gguf_rows_multi_avx2_gfni_ne;
+#endif
+#endif
 #ifdef BASALT_HAVE_AVXNECONVERT
 decltype(q2_0_gguf_rows_multi_avx2) q2_0_gguf_rows_multi_avx2_ne;
 #endif
@@ -26,6 +32,14 @@ void q2_0_gguf_rows_multi_avx2(const uint8_t* w, size_t row_bytes, int nblocks, 
                                float* const* out, int r0, int r1) {
     static const auto run = [] {
         if (!cpu_avxvnni_ok()) return q2_0_gguf_rows_multi_avx2_base;
+#ifdef BASALT_HAVE_Q2_GFNI
+        if (cpu_gfni_ok()) {
+#ifdef BASALT_HAVE_AVXNECONVERT
+            if (cpu_avxneconvert_ok()) return q2_0_gguf_rows_multi_avx2_gfni_ne;
+#endif
+            return q2_0_gguf_rows_multi_avx2_gfni;
+        }
+#endif
 #ifdef BASALT_HAVE_AVXNECONVERT
         if (cpu_avxneconvert_ok()) return q2_0_gguf_rows_multi_avx2_ne;
 #endif
