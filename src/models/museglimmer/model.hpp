@@ -229,9 +229,13 @@ inline constexpr uint64_t kAutoUncounted = 192ull << 20;
 /// What `auto` keeps free past device_kv_fits' sum when token_embd stays on the card: page rounding and an image encoder's
 /// modules past their estimate. Without it a start at the edge keeps the table and then cannot attach its KV.
 inline constexpr uint64_t kAutoTableSlack = 80ull << 20;
-/// VRAM the start takes past the weights (CUDA context, cuBLAS, kernel modules, vision stage), measured
-/// 0.94-1.28 GiB on an RTX 5080; the plan subtracts it so its verdict matches the load's re-measure.
-inline constexpr uint64_t kRuntimeBytes = 1024ull << 20;
+/// VRAM the start takes past the weights before the load's re-measure (CUDA context, cuBLAS, kernel
+/// modules), measured 67 MiB on an RTX 5080 for a VRAM-resident start; the plan subtracts it so its
+/// verdict matches the load's re-measure.
+inline constexpr uint64_t kRuntimeBytes = 128ull << 20;
+/// The same, for a host-KV start: the deferred embedding and host-VMM setup cost more before the
+/// re-measure (463 MiB measured for two slots; at most 434 for one, which still starts).
+inline constexpr uint64_t kRuntimeKvHostBytes = 384ull << 20;
 
 /// Whether `--kv-resident auto` keeps every global layer in VRAM on one card: what `--kv-resident 0` starts with fits
 /// `free_b`, the card's free bytes beside its weights (no CUDA calls; CPU-testable). As there, several slots share the
