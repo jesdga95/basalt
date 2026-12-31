@@ -180,10 +180,12 @@ class ServiceLoad:
                               f"{self.min_free_vram_mib} (min_free_vram_mib)" + (f"; held by {held}" if held else "") +
                               " - it stays unloaded until that is free")
         self._wait_for_ram_reclaim()
+        if self.stopping.is_set():                      # shutdown began during the hook, VRAM wait or RAM reclaim wait
+            raise EngineDied("the server is stopping")
         if self._vision_down():                         # first: a GPU encoder takes its VRAM before the engine sizes its cache
             print("[server] restarting the vision encoder", flush=True)
             self.vision.restart()
-        if self.stopping.is_set():                      # shutdown began while the hook or the VRAM wait ran
+        if self.stopping.is_set():                      # shutdown began while the vision encoder restarted
             raise EngineDied("the server is stopping")
         again = bool(getattr(self.engine, "known_ctx", 0))   # a first load says nothing: the load bars do
         if not again or not woke:                            # (nor the load after a failed wake: _wake said it)
