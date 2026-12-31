@@ -1,4 +1,4 @@
-// tests/models/mistral5/host_kv_copy_test.cpp - byte-exact host-VMM save/restore across the 4096-position parallel
+// tests/models/mistral5/host_kv_copy_test.cpp - byte-exact host-VMM save/restore across the 8192-position parallel
 // threshold and across 16 MiB ConversationBuffer segments, compared against cudaMemcpy reads.
 #include <cuda_runtime.h>
 
@@ -122,7 +122,7 @@ static int run() {
           "seed indexer layer");
 
     core::ConversationSegmentPool pool;
-    for (const int64_t pos : {int64_t{4095}, int64_t{4096}, int64_t{40000}}) {
+    for (const int64_t pos : {int64_t{8191}, int64_t{8192}, int64_t{40000}}) {
         std::vector<core::ConversationKv> kv;
         if (!check(s.save_park_cells(kv, pos, &pool).ok(), "save_park_cells ok") ||
             !check(kv.size() == static_cast<size_t>(kLayers + 1), "saved layer count")) return 1;
