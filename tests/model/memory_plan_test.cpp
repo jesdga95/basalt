@@ -5,6 +5,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_split_plan.hpp"
+#include "basalt/platform/memory.hpp"
 #include "peer_keep.hpp"
 
 #include <algorithm>
@@ -828,6 +829,43 @@ int main() {
         a.unmapped = 8 * kMiB;   // the slots' buffers out of the budget: 192 MiB for the floor
         CHECK(has(plan_kv_floor(basalt::core::kKvFloorFull, {a, b}, laid), "CUDA0: --kv-pool full (4x65536) needs 256 MiB of KV, 192 MiB available"));
         CHECK(plan_kv_floor(192 * 1024, {a, b}, laid).empty() && !plan_kv_floor(192 * 1024 + 1, {a, b}, laid).empty());
+    }
+    // --plan-reclaim-mib host:MIB: credits host available/pinnable up to physical RAM and cgroup ceilings,
+    // preserves CMA gap, and reports host.reclaimed in memory_json
+    {
+        MemoryAsk a = ask("fp16", 8192);
+        a.host_available = 10 * kGiB;
+        a.host_pinnable = 6 * kGiB;   // 4 GiB CMA gap
+        reclaim_host(a, 0, 64 * kGiB);
+        CHECK(a.host_available == 10 * kGiB && *a.host_pinnable == 6 * kGiB && a.host_reclaimed == 0);
+        reclaim_host(a, 32 * kGiB, 64 * kGiB);
+        CHECK(a.host_available == 42 * kGiB && *a.host_pinnable == 38 * kGiB && a.host_reclaimed == 32 * kGiB);
+        // Further reclaim caps at physical total (64 GiB) and pinnable cap (64 - 4 = 60 GiB).
+        reclaim_host(a, 40 * kGiB, 64 * kGiB);
+        CHECK(a.host_available == 64 * kGiB && *a.host_pinnable == 60 * kGiB && a.host_reclaimed == 54 * kGiB);
+
+        // HostMemory variant respects physical RAM, CMA gap, and cgroup/ancestor limits.
+        basalt::platform::HostMemory hm;
+        hm.host_available = 12 * kGiB;
+        hm.host_pinnable = 8 * kGiB;   // 4 GiB CMA gap
+        hm.cgroup_available = 10 * kGiB;
+        hm.cgroup_limit = 32 * kGiB;
+        hm.ancestor_available = 20 * kGiB;
+        hm.ancestor_limit = 40 * kGiB;
+        hm.available = 10 * kGiB;
+        hm.pinnable = 8 * kGiB;
+        reclaim_host(hm, 30 * kGiB, 64 * kGiB);
+        CHECK(hm.host_available == 42 * kGiB && hm.host_pinnable == 38 * kGiB);
+        CHECK(hm.cgroup_available == 32 * kGiB && hm.ancestor_available == 40 * kGiB);
+        CHECK(hm.available == 32 * kGiB && hm.pinnable == 32 * kGiB);
+
+        // memory_json serializes host.reclaimed from ask.host_reclaimed.
+        Planner planner;
+        MemoryAsk j = ask("fp16", 8192);
+        j.host_available = 16 * kGiB;
+        reclaim_host(j, 24 * kGiB, 64 * kGiB);
+        const std::string out = memory_json(planner, j);
+        CHECK(has(out, "\"reclaimed\":" + std::to_string(24 * kGiB)));
     }
     if (g_fail == 0) std::printf("memory_plan_test: ok\n");
     return g_fail == 0 ? 0 : 1;

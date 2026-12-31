@@ -450,6 +450,7 @@ std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::mo
     ask.context = o.max_context;
     ask.host_available = basalt::platform::available_memory();
     ask.host_pinnable = basalt::platform::known_pinnable_memory();
+    basalt::model::reclaim_host(ask, basalt::program::reclaim_host(o.plan_reclaim), basalt::platform::total_physical_memory());
     for (const basalt::model::GpuCards::Card& c : o.gpus.cards) {
         basalt::model::CardRoom r;
         r.device = c.device;
