@@ -195,17 +195,7 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
             constexpr uint64_t kShadowMargin = 768ull << 20;
             size_t shadow_n = 0;
             if (used_b + kShadowMargin < room) {
-                std::vector<std::pair<int, int>> main_ex;
-                main_ex.reserve((size_t) p.NM * p.NE / 2);
-                for (int l = 0; l < p.NM; ++l)
-                    for (int e = 0; e < p.NE; ++e)
-                        if (p.owner[(size_t) l * p.NE + e] != kCpu) main_ex.emplace_back(l, e);
-                std::sort(main_ex.begin(), main_ex.end(), [&](auto a, auto b) {
-                    const size_t ia = (size_t) a.first * p.NE + a.second, ib = (size_t) b.first * p.NE + b.second;
-                    const uint32_t ra = ia < p.rank.size() ? p.rank[ia] : (uint32_t) p.slot[ia];
-                    const uint32_t rb = ib < p.rank.size() ? p.rank[ib] : (uint32_t) p.slot[ib];
-                    return ra > rb;
-                });
+                const auto main_ex = tp_peer_order_shadow_candidates(p.NM, p.NE, p.owner, kCpu, p.rank, p.slot);
                 int sh_i = 0;
                 for (const auto& [l, e] : main_ex) {
                     if ((sh_i++ % np) != pi) continue;

@@ -85,6 +85,37 @@ int main() {
         CHECK(m_no == 3 && p_no == 0 && c_no == 2);
     }
 
+    // Phase 4: Shadow selection order under non-identity profile (`rank_pos -> expert_id`, hottest first).
+    {
+        constexpr int kNE = 512;
+        std::vector<uint8_t> own(kNE, kCpu);
+        std::vector<int32_t> sl(kNE, -1);
+        for (int e = 0; e < 4; ++e) {
+            own[(size_t) e] = (uint8_t) (e & 1);
+            sl[(size_t) e] = e;
+        }
+        std::vector<uint32_t> prof(kNE);
+        for (int i = 0; i < kNE; ++i) prof[(size_t) i] = (uint32_t) i;
+        // Specific non-identity profile [2, 0, 3, 1, 4, ...]: coldest resident is 1, then 3, 0, 2.
+        prof[0] = 2; prof[1] = 0; prof[2] = 3; prof[3] = 1;
+        const auto cands = tp_peer_order_shadow_candidates(1, kNE, own, kCpu, prof, sl);
+        CHECK(cands.size() == 4);
+        CHECK(cands[0].second == 1 && cands[1].second == 3 && cands[2].second == 0 && cands[3].second == 2);
+
+        // Exhaustively verify all 24 permutations of the 4 resident experts.
+        std::vector<uint32_t> perm = {0, 1, 2, 3};
+        do {
+            for (int i = 0; i < 4; ++i) prof[(size_t) i] = perm[(size_t) i];
+            const auto ord = tp_peer_order_shadow_candidates(1, kNE, own, kCpu, prof, sl);
+            CHECK(ord.size() == 4);
+            for (int i = 0; i < 4; ++i) CHECK((uint32_t) ord[(size_t) i].second == perm[(size_t) (3 - i)]);
+        } while (std::next_permutation(perm.begin(), perm.end()));
+
+        // Fallback with empty profile orders by descending slot index.
+        const auto fb = tp_peer_order_shadow_candidates(1, kNE, own, kCpu, {}, sl);
+        CHECK(fb.size() == 4 && fb[0].second == 3 && fb[3].second == 0);
+    }
+
     if (g_fail) {
         std::printf("mistral5_tp_peer_shadow_test: %d failed\n", g_fail);
         return 1;
