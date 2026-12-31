@@ -3,6 +3,7 @@ import io
 import unittest
 
 from serve.engine.vision import Vision
+from serve.engine.vision_debug import image_debug_lines
 
 try:
     from PIL import Image
@@ -43,6 +44,14 @@ class ExifOrientation(unittest.TestCase):
         for tag in (None, 0, 1, 9):
             data = jpeg((40, 20), tag)
             self.assertIs(Vision.normalize(data), data)
+
+    def test_the_debug_line_has_the_upright_size(self):
+        """Also for a photo that holds a second picture, such as a phone's preview or depth map."""
+        exif, out = Image.Exif(), io.BytesIO()
+        exif[0x0112] = 6
+        Image.new("RGB", (40, 20)).save(out, format="MPO", exif=exif, save_all=True, append_images=[Image.new("RGB", (8, 4))])
+        for photo in (jpeg((40, 20), 6), out.getvalue()):
+            self.assertIn(" size=20x40 ", image_debug_lines(1, Vision.normalize(photo), None)[0])
 
     def test_png_passes_through(self):
         out = io.BytesIO()

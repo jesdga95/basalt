@@ -363,8 +363,8 @@ class Vision:
 
     @staticmethod
     def _orientation(data: bytes) -> int:
-        """How a JPEG is stored turned (phones do this for portrait photos): its EXIF Orientation, 2 to 8. 1 without
-        Pillow, or when the tag is missing or unreadable."""
+        """How a JPEG is stored turned (phones do this for portrait photos): its EXIF Orientation, 2 to 8, or the one in its
+        XMP data. 1 without Pillow, or when there is none that can be read."""
         try:
             import io
             from PIL import Image

@@ -8,6 +8,7 @@
 #include "basalt/vision/mmproj.hpp"
 #include "basalt/vision/preprocess.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -206,6 +207,20 @@ int main() {
         for (int y = 4; ok && y < img.h; y += 8)
             for (int x = 4; x < img.w; x += 8) squares.push_back(img.rgb[((size_t) y * img.w + x) * 3]);
         check(ok && source_size == want && Size{img.w, img.h} == want && squares == upright[o], "a JPEG stored turned comes out upright");
+    }
+    // Every pixel of a picture larger than the squares that it is turned in.
+    Image photo{150, 70, std::vector<uint8_t>(150 * 70 * 3)};
+    for (size_t i = 0; i < photo.rgb.size(); ++i) photo.rgb[i] = (uint8_t) (i % 251);
+    for (int k = 0; k < 8; ++k) {
+        const Turn t{(k & 4) != 0, (k & 2) != 0, (k & 1) != 0};
+        const Image turned = basalt::vision::upright(photo, t);
+        bool same = turned.w == (t.transpose ? photo.h : photo.w) && turned.rgb.size() == photo.rgb.size();
+        for (int i = 0; same && i < photo.w * photo.h; ++i) {
+            const int x = i % turned.w, y = i / turned.w, across = t.transpose ? y : x, along = t.transpose ? x : y;
+            const int from = (t.flip_y ? photo.h - 1 - along : along) * photo.w + (t.flip_x ? photo.w - 1 - across : across);
+            same = std::equal(&photo.rgb[(size_t) from * 3], &photo.rgb[(size_t) from * 3] + 3, &turned.rgb[(size_t) i * 3]);
+        }
+        check(same, "a turned picture has every pixel in its place");
     }
 
     // A 4x1 RGBA PNG: clear black, opaque black, a half-clear colour and clear white. Over white the clear pixels are
