@@ -89,6 +89,8 @@ struct Call {
 /// The device whose SM count plans every call (its K slices, so its rounding); -1 (the default): the current one.  A card
 /// that runs some of the main card's layers plans as the main card, so its rows are the main card's.
 void plan_device(int device);
+/// Plans every call as a card of so many SMs would (0, the default: plan_device's count), so a test sees the plans of cards it does not have.
+void plan_sms(int sms);
 
 /// The workspace a call needs for each group of kRows rows (its shape and the planning device).
 void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tickets);

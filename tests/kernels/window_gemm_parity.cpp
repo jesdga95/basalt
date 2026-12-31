@@ -856,6 +856,22 @@ void bench_layer(int T, double seconds) {
 
 }  // namespace
 
+// The rows that may go early (early_rows) of a tensor card's half of Glimmer's MLP down, as cards of several sizes plan them: whole tiles in
+// whole rounds on 36 and 46 SMs; every tile in slices on 70, 84 and 110, where the tiles count whose slices all run before the last round.
+void early_plans() {
+    wg::Call c;
+    c.fmt = wg::Format::Nvfp4, c.rounds = true, c.K = 9984, c.m[0].rows = 6656;
+    const struct { int sms; int64_t rows; } plans[] = {{36, 4608}, {46, 5888}, {70, 4480}, {84, 3584}, {110, 0}};
+    for (const auto& p : plans) {
+        wg::plan_sms(p.sms);
+        const int64_t got = wg::early_rows(c);
+        if (got != p.rows) ++fails;
+        std::printf("%s early rows of FP4 down 6656x9984 on %3d SMs: %lld, %lld expected\n", got == p.rows ? "ok" : "FAIL", p.sms,
+                    (long long) got, (long long) p.rows);
+    }
+    wg::plan_sms(0);
+}
+
 int main(int argc, char** argv) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
@@ -910,6 +926,7 @@ int main(int argc, char** argv) {
         bench_call("Q8 gate 17408x5120", wg::Format::Q8, 17408, 5120, false);
         return 0;
     }
+    early_plans();
     for (const Shape& sh : kShapes) parity(sh);
     parity_swiglu(17408, 5120);
     parity_swiglu(19968, 6656);   // Glimmer

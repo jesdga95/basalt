@@ -228,9 +228,11 @@ struct Plan {
 };
 
 std::atomic<int> plan_dev{-1};   // plan_device
+std::atomic<int> plan_count{0};  // plan_sms
 
 // the SM count of the device that plans (plan_device's, else the current one)
 int sm_count() {
+    if (const int n = plan_count.load(std::memory_order_relaxed); n > 0) return n;
     const int dev = plan_dev.load(std::memory_order_relaxed);
     const int sms = cuda_launch::device_sms(dev);
     return sms > 0 ? sms : 1;
@@ -487,6 +489,7 @@ void norm_pack(const uint16_t* x, const float* w, float eps, int64_t K, int T, v
 }
 
 void plan_device(int device) { plan_dev.store(device, std::memory_order_relaxed); }
+void plan_sms(int sms) { plan_count.store(sms, std::memory_order_relaxed); }
 
 void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tickets) {
     const Plan p = plan_for(c);
