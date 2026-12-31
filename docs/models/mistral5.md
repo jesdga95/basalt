@@ -214,8 +214,11 @@ apart. A user turn of text and then one picture is rendered with the picture fir
 - Tool calls: one `[TOOL_CALLS]name[ARGS]{json}` per call, several in one reply; the reply's thinking comes back as
   `reasoning_content` and the calls as `tool_calls`, whole or streamed. `tool_choice` `required` or a named function opens the
   call for the model; `none` leaves the tools out of the prompt. When the request offers no tools, a call stays in the
-  thinking or answer as text. In a stream, each call is sent when the next call
-  starts or the reply ends. At a normal stop, missing or malformed arguments, including non-finite numbers and a key
+  thinking or answer as text. By default, in a stream, each call is sent when the next call
+  starts or the reply ends. A streaming request with `stream_tool_args: true` instead sends `tool_start` and argument
+  deltas as the model writes them. The final call is still validated; a malformed or cut call can therefore have
+  speculative deltas without becoming a completed tool call. Non-streaming requests always send the validated call whole.
+  At a normal stop, missing or malformed arguments, including non-finite numbers and a key
   repeated in one object, fall back to answer text, as does a call naming no tool of the request. If all calls were
   rejected and one swallowed a second `[TOOL_CALLS]` and `[ARGS]` control-token
   header, the server leaves the rejected calls out of the retry prompt, keeps the preceding reasoning and prose,
@@ -226,6 +229,7 @@ apart. A user turn of text and then one picture is rendered with the picture fir
   as ordinary text is fine.
   The server drops a call cut short by the token cap. A call with no parameters needs an explicit `{}`.
   While a call is buffered, Chat Completions sends empty deltas and Messages sends `ping` events to keep the stream alive.
+  With `stream_tool_args: true`, the argument deltas themselves keep the stream alive.
 - Structured output: a `json_schema` response format writes the request's schema into `[MODEL_SETTINGS]` beside the effort,
   and `json_object` the schema of any object or array, as the release's tokenizer does. The grammar holds the reply to the
   format as before.
