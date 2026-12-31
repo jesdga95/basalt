@@ -60,7 +60,7 @@ int64_t draft_head_rows0(const Geometry& g) {
 
 bool draft_mlp_shared(const Geometry& g) {
     const int64_t half = g.draft.n_ff / 2;
-    return g.draft.layers > 0 && half % 256 == 0 && kernels::nvfp4p::fits(half, g.n_embd) && kernels::nvfp4p::fits(g.n_embd, half);
+    return g.tensor && g.draft.layers > 0 && half % 256 == 0 && kernels::nvfp4p::fits(half, g.n_embd) && kernels::nvfp4p::fits(g.n_embd, half);
 }
 
 uint64_t draft_head_bytes1(const Geometry& g, int rows) {
@@ -69,6 +69,14 @@ uint64_t draft_head_bytes1(const Geometry& g, int rows) {
     const uint64_t R = (uint64_t) std::max(rows, kBatchRows), chunks = (uint64_t) (kernels::row_logprobs_chunks(g.n_vocab) - r0 / kernels::kLogprobChunk);
     return core::cuda_malloc_bytes(R * (uint64_t) (g.vocab_rows() - r0) * 4) +
            core::cuda_malloc_bytes(R * chunks * (uint64_t) kernels::logprob_part_floats(g.draft.top_k) * 4);
+}
+
+const char* tensor_refusal(const Pack& pack, bool kv_host_vmm) {
+    if (pack.stq_trunk()) return "gpu-mode tensor: STQ-Trellis packs run on one card or split mode";
+    if (pack.stq_drafter()) return "gpu-mode tensor: a pack with an STQ_PAIR1 drafter runs on one card or split mode";
+    if (pack.mx8) return "gpu-mode tensor: 8-bit (MXFP8) packs run on one card or split mode";
+    if (kv_host_vmm) return "gpu-mode tensor: --kv-resident host runs on one card or split mode";
+    return nullptr;
 }
 
 bool tensor_fits(const Geometry& g, std::string& err) {
@@ -95,16 +103,8 @@ bool tensor_fits(const Geometry& g, std::string& err) {
 }
 
 bool MuseGlimmerModel::tensor_open(const model::GpuCards& cards, std::string& err) {
-    if (pack_.has_stq) {
-        err = "gpu-mode tensor: STQ-Trellis packs run on one card or split mode";
-        return false;
-    }
-    if (pack_.mx8) {
-        err = "gpu-mode tensor: 8-bit (MXFP8) packs run on one card or split mode";
-        return false;
-    }
-    if (kv_host_vmm_) {
-        err = "gpu-mode tensor: --kv-resident host runs on one card or split mode";
+    if (const char* why = tensor_refusal(pack_, kv_host_vmm_)) {
+        err = why;
         return false;
     }
     if (cards.cards.size() != kTensorCards) {
@@ -324,8 +324,8 @@ model::Result MuseGlimmerModel::tensor_fit(int64_t want, uint64_t vision_extra, 
                                                   g.n_kv / 2);
         shape.label = "CUDA" + std::to_string(device_of(c));
         const uint64_t own = lane_bytes(g, has_drafter()) +
-                             (c == 0 ? main_shared_bytes(g, 0, kv_, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, rows) + kSessionOwn
-                                     : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, wr, 0, 0, 0) + kCardSlack +
+                             (c == 0 ? main_shared_bytes(g, 0, kv_, n_sess, has_drafter(), pack_.stq_trunk(), pack_.mx8, rows) + kSessionOwn
+                                     : later_card_bytes(g, n_sess, has_drafter(), pack_.stq_trunk(), pack_.mx8, wr, 0, 0, 0) + kCardSlack +
                                            (has_drafter() ? draft_head_bytes1(g, wr) : 0));
         const uint64_t need = own + spare + shape.plan.conv(want);
         if (need > free_b) {
@@ -361,16 +361,8 @@ std::string MuseGlimmerModel::tensor_report(int card) const {
 
 void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t want, KvType kv, model::MemoryPlan& p) {
     const Geometry& g = pack.geo;
-    if (pack.has_stq) {
-        p.why = "gpu-mode tensor: STQ-Trellis packs run on one card or split mode";
-        return;
-    }
-    if (pack.mx8) {
-        p.why = "gpu-mode tensor: 8-bit (MXFP8) packs run on one card or split mode";
-        return;
-    }
-    if (ask.req.kv_host_vmm && core::vmm::host_granularity() > 0) {
-        p.why = "gpu-mode tensor: --kv-resident host runs on one card or split mode";
+    if (const char* why = tensor_refusal(pack, ask.req.kv_host_vmm && core::vmm::host_granularity() > 0)) {
+        p.why = why;
         return;
     }
     std::string fit_err;
@@ -428,8 +420,8 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
         c.total = ask.cards[(size_t) i].total;
         c.weights = sharded_layer_w + replicated_norm_w + rope_w + (i == 0 ? main_only_w : head1_w + draft1_w);
         c.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, drafter) : kSplitMargin;
-        c.workspace = lane_bytes(g, drafter) + (i == 0 ? main_shared_bytes(g, 0, kv, n_sess, drafter, pack.has_stq, pack.mx8, rows)
-                                                      : later_card_bytes(g, n_sess, drafter, pack.has_stq, pack.mx8, wr, 0, 0, 0) +
+        c.workspace = lane_bytes(g, drafter) + (i == 0 ? main_shared_bytes(g, 0, kv, n_sess, drafter, pack.stq_trunk(), pack.mx8, rows)
+                                                      : later_card_bytes(g, n_sess, drafter, pack.stq_trunk(), pack.mx8, wr, 0, 0, 0) +
                                                             (drafter ? draft_head_bytes1(g, wr) : 0));
         core::KvFloorShape shape = kv_floor_shape(pack, kv, want, n_sess, drafter, rows, gran, 0, g.n_layers, i == 0, false, -1,
                                                   g.n_kv / 2);

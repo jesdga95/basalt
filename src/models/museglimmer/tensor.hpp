@@ -30,6 +30,9 @@ constexpr int kTensorCards = 2;
 /// True when `g` divides evenly across two cards on NVFP4 tile boundaries.
 bool tensor_fits(const Geometry& g, std::string& err);
 
+/// Why `pack` cannot run on two cards at once, whatever they hold, or null: only NVFP4 products are divided, the drafter's too.
+const char* tensor_refusal(const Pack& pack, bool kv_host_vmm);
+
 /// The dry run of a tensor-parallel start (memory_plan.hpp).
 void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t want, KvType kv, model::MemoryPlan& p);
 
@@ -57,7 +60,8 @@ struct PromptLane {
 /// The head's first rows, card 0's when both cards score the drafts (0: the geometry has no drafter or too small a head for
 /// two): whole chunks of row_logprobs, somewhat more than half, for the other card's rows cross both ways.
 int64_t draft_head_rows0(const Geometry& g);
-/// Whether the cards run half of each of the drafter's MLPs (its width divides on tile boundaries).
+/// Whether two cards run half of each of the drafter's MLPs: tensor mode, whose drafters are all NVFP4 (tensor_refusal), and a
+/// width that divides on tile boundaries. The loader, the memory plan and the products' workspace ask here.
 bool draft_mlp_shared(const Geometry& g);
 /// Card 1's device bytes for its share of the drafts' head beside its rows: a pass's logits and their chunks' results.
 uint64_t draft_head_bytes1(const Geometry& g, int rows);

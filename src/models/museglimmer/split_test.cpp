@@ -112,6 +112,28 @@ int main() {
         through = std::min(through, p + 3);   // rejected tail, then two ordinary rows
         check(!share_head_window(2, p + 3, through, 8) && share_head_window(6, p + 5, through, 6),
               "a rewind and a narrow window leave the warm prefix usable");
+        // PeerHeads::init pack and session guard: NVFP4 trunk + STQ drafter stays eligible; STQ/MXFP8 trunks do not.
+        CardCut pair;
+        pair.first = {0, 30}, pair.devices = {0, 1}, pair.n_layers = 52;
+        Pack pack;
+        check(peer_heads_eligible(pack, pair, 1, false, KvType::I8), "NVFP4 trunk allows split-head global attention");
+        pack.has_stq = true, pack.has_stq_drafter = true, pack.has_stq_trunk = false;
+        check(peer_heads_eligible(pack, pair, 1, false, KvType::I8),
+              "NVFP4 trunk with STQ drafter keeps split-head global attention");
+        pack.has_stq_trunk = true;
+        check(!peer_heads_eligible(pack, pair, 1, false, KvType::I8), "STQ trunk disables split-head global attention");
+        pack.has_stq_drafter = false, pack.has_stq_trunk = false;
+        check(!peer_heads_eligible(pack, pair, 1, false, KvType::I8),
+              "legacy STQ pack disables split-head global attention");
+        pack = Pack{}, pack.mx8 = true;
+        check(!peer_heads_eligible(pack, pair, 1, false, KvType::I8), "MXFP8 trunk disables split-head global attention");
+        pack.mx8 = false;
+        check(!peer_heads_eligible(pack, pair, 2, false, KvType::I8) &&
+                  !peer_heads_eligible(pack, pair, 1, true, KvType::I8) &&
+                  !peer_heads_eligible(pack, pair, 1, false, KvType::F16),
+              "split-head global attention requires a lone VRAM INT8 session");
+        pair.devices = {0, 0};
+        check(!peer_heads_eligible(pack, pair, 1, false, KvType::I8), "split-head global attention requires distinct cards");
     }
 
     split_check(cudaSuccess, "copy");
@@ -486,6 +508,11 @@ int main() {
     check(!split_ahead(pack, cut, true) && !split_ahead(pack, cut, false), "a tensor pair is no split");
     check(prompt_grid(pack, cut, 0) == 2048 && prompt_grid(pack, cut, 2048) == 2048 && prompt_grid(pack, cut, 8192) == 2048 &&
               prompt_grid(pack, one, 0) == 2048, "tensor mode keeps its chunks at every checkpoint interval");
+    Pack stq;
+    stq.has_stq = stq.has_stq_drafter = true;
+    check(tensor_refusal(stq, false) != nullptr && std::string(tensor_refusal(stq, false)).find("drafter") != std::string::npos,
+          "tensor mode refuses an STQ drafter by name");
+    check(tensor_refusal(pack, false) == nullptr && tensor_refusal(pack, true) != nullptr, "and takes an NVFP4 pack with its KV on the cards");
     pack.geo.tensor = false, pack.geo.chunk = kChunk;
     cut.first[1] = 1;
     check(!split_ahead(pack, cut, true) && split_ahead(pack, cut, false), "without projection room only plain reads overlap");

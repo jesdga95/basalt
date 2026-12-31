@@ -79,7 +79,14 @@ struct Pack {
     Geometry geo;
     std::map<std::string, TensorRef> tensors;
     bool has_stq = false;            ///< at least one STQ_PAIR1 tensor in the `stq` section
+    bool has_stq_trunk = false;      ///< at least one STQ_PAIR1 tensor outside `dflash.*`
+    bool has_stq_drafter = false;    ///< at least one STQ_PAIR1 tensor under `dflash.*`
+    bool drafter_blas = true;        ///< whether any drafter prompt context projection (fc, k, v) needs NVFP4/cuBLAS
     bool mx8 = false;                ///< an 8-bit pack: the text matrices are MXFP8 (text_table, from the embedding's type)
+
+    /// Whether the text trunk holds STQ_PAIR1 tensors (also true when a synthetic pack sets `has_stq` directly).
+    bool stq_trunk() const { return has_stq_trunk || (has_stq && !has_stq_drafter); }
+    bool stq_drafter() const { return has_stq_drafter; }
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);
