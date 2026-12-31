@@ -288,7 +288,7 @@ int beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng, int plan,
             for (uint8_t& b : h) b = (uint8_t) rng();
             for (size_t i = np::scale_offset(kWidth, K); i < wb; ++i) h[i] = (uint8_t) (0x30 + (h[i] & 15));
             check_cuda(cudaMalloc(&w[r], wb), "malloc w");
-            check_cuda(cudaMemcpy(w[r], h.data(), wb, cudaMemcpyHostToDevice), "copy w");
+            check_cuda(cudaMemcpyAsync(w[r], h.data(), wb, cudaMemcpyHostToDevice, st[r]), "copy w");
             check_cuda(cudaMalloc(&act[r], wg::act_bytes(K)), "malloc act");
             check_cuda(cudaMalloc(&y[r], h_x.size() * 4), "malloc y");
             check_cuda(cudaMalloc(&x[r], h_x.size() * 4), "malloc x");
@@ -297,8 +297,8 @@ int beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng, int plan,
             check_cuda(cudaMalloc(&out[r], h_x.size() * 2), "malloc out");
             check_cuda(cudaMalloc(&ready[r], kWidth / 128 * 4), "malloc ready");
             check_cuda(cudaMemset(ready[r], 0, kWidth / 128 * 4), "memset ready");
-            check_cuda(cudaMemcpy(nw[r], h_w.data(), kWidth * 4, cudaMemcpyHostToDevice), "copy weights");
-            check_cuda(cudaMemcpy(next[r], h_w.data(), kWidth * 4, cudaMemcpyHostToDevice), "copy weights");
+            check_cuda(cudaMemcpyAsync(nw[r], h_w.data(), kWidth * 4, cudaMemcpyHostToDevice, st[r]), "copy weights");
+            check_cuda(cudaMemcpyAsync(next[r], h_w.data(), kWidth * 4, cudaMemcpyHostToDevice, st[r]), "copy weights");
             wg::workspace_need(call(r), ws[r].partial_floats, ws[r].tickets_n);
             if (ws[r].tickets_n) {
                 check_cuda(cudaMalloc(&ws[r].partial, ws[r].partial_floats * 4), "malloc partial");
@@ -307,7 +307,7 @@ int beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng, int plan,
             }
             float* d_a;
             check_cuda(cudaMalloc(&d_a, h_a.size() * 4), "malloc a");
-            check_cuda(cudaMemcpy(d_a, h_a.data(), h_a.size() * 4, cudaMemcpyHostToDevice), "copy a");
+            check_cuda(cudaMemcpyAsync(d_a, h_a.data(), h_a.size() * 4, cudaMemcpyHostToDevice, st[r]), "copy a");   // before the pack
             wg::pack(d_a, K, K, kMost, act[r], st[r]);
             check_cuda(cudaStreamSynchronize(st[r]), "pack");
             cudaFree(d_a);
