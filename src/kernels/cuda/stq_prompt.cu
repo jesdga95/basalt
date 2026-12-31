@@ -239,9 +239,9 @@ __device__ __forceinline__ void prompt_gemm_stage(const PromptGemmArgs& a, unsig
     const __half* hi_m = a.hi + (size_t) m * (size_t) a.M * (size_t) a.K;
     const int load_tok_local = tid >> 1;
     const int load_half = tid & 1;
-    // A token slot at or past M loads row (slot % M): the unused slots of a tile spread over the rows that exist.
-    // All of them loading the last row made a short tile slower than a full one. Nothing is written for those
-    // slots, so their sums meeting row M - 1's scale below (c0, c1) is intended.
+    // A token slot at or past M loads row (slot % M): unused slots spread over the rows that exist, which is faster
+    // than one row for all of them. Nothing is written for those slots, so their sums meeting row M - 1's scale
+    // below (c0, c1) is intended.
     const int load_tok_tile = 128 * block_m + load_tok_local;
     const int load_tok_global = load_tok_tile < a.M ? load_tok_tile : load_tok_tile % a.M;
     const __half* load_hi_row = hi_m + (size_t) load_tok_global * (size_t) a.K;

@@ -136,6 +136,14 @@ void test_all_rates(const sk::StqPromptScratch& sc, cudaStream_t st, sk::StqProm
     cudaFree(d_y);
 }
 
+// A hash of an output as the card wrote it: two builds whose lines match gave the same bits.
+unsigned long long out_hash(const std::vector<float>& v) {
+    const uint8_t* b = (const uint8_t*) v.data();
+    unsigned long long h = 14695981039346656037ull;   // FNV-1a, 64 bits
+    for (size_t i = 0; i < v.size() * sizeof(float); ++i) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
+
 void test_row_and_chunk_invariance(const sk::StqPromptScratch& sc, cudaStream_t st, sk::StqPromptMode mode,
                                    const char* tag, double tol) {
     sk::stq_set_prompt_mode(mode);
@@ -183,16 +191,19 @@ void test_row_and_chunk_invariance(const sk::StqPromptScratch& sc, cudaStream_t 
         // Row invariance across M = 1, 16, 17, 64, 128, 129, 513.
         bool inv_ok = true;
         int bad_M = 0;
+        std::printf("  [%s] %s output hashes: full %016llx, M", tag, g.name, out_hash(y_full));
         for (int M : Ms) {
             std::vector<float> yM((size_t) M * (size_t) g.rows);
             sk::stq_prompt_gemm(m.dev(), d_x, false, d_y, g.rows, M, sc, st);
             need_cuda(cudaStreamSynchronize(st), "sync M");
             need_cuda(cudaMemcpy(yM.data(), d_y, yM.size() * 4, cudaMemcpyDeviceToHost), "copy M");
+            std::printf(" %d %016llx", M, out_hash(yM));
             if (std::memcmp(yM.data(), y_full.data(), yM.size() * 4) != 0) {
                 inv_ok = false;
                 if (!bad_M) bad_M = M;
             }
         }
+        std::printf("\n");
 
         // Chunk-split invariance: 2048 vs (500 + 1548).
         constexpr int kSplit = 500;
