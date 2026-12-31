@@ -23,6 +23,7 @@ from collections import OrderedDict
 from datetime import date, timedelta
 from xml.etree import ElementTree
 
+from serve.api.pdf_png import stored_png
 from serve.engine.image_source import _WS, IMAGE_MAX_BYTES, ImageRefused, ImageSources, load_image
 from serve.engine.vision import IMAGE_MAX_PIXELS
 
@@ -501,9 +502,16 @@ def _plain_jpeg(stored: dict) -> bool:
 
 
 def _largest(page, images: dict) -> tuple:
-    """The largest of these images as pypdf decodes it, its pixels, and the plain JPEGs that are over pypdf's size limit."""
+    """The largest of these images, a PNG's bytes or as pypdf decodes it, its pixels, and the plain JPEGs that are over pypdf's
+    size limit."""
     best, size, over = None, 0, {}
     for key, stored in images.items():
+        png = stored_png(stored, IMAGE_MAX_PIXELS, IMAGE_MAX_BYTES)
+        if png is not None:
+            pixels = stored["/Width"] * stored["/Height"]
+            if pixels > size:
+                best, size = png, pixels
+            continue
         try:
             img = page.images[key]
             pil = img.image
@@ -543,13 +551,18 @@ def _scan_of(page, min_pixels: int) -> str | None:
                 best, size = large, pixels
     if best is None or size < min_pixels:
         return None
+    if isinstance(best, bytes):
+        return f"data:image/png;base64,{base64.b64encode(best).decode()}"
     img, pil = best
     if (pil.format or "").upper() == "JPEG" and img.data[:2] == b"\xff\xd8":
         raw, media = img.data, "image/jpeg"           # the scan's own bytes, not a second encoding
     else:
         if pil.mode not in ("RGB", "L", "RGBA", "LA"):
             pil = pil.convert("RGB")
-        raw, media = _png(pil) if size <= IMAGE_MAX_PIXELS else b"", "image/png"
+        if img.data[:4] == b"\x89PNG":
+            raw, media = img.data, "image/png"        # pypdf has written it as one already
+        else:
+            raw, media = _png(pil) if size <= IMAGE_MAX_PIXELS else b"", "image/png"
     while size > 1 and (size > IMAGE_MAX_PIXELS or len(raw) > IMAGE_MAX_BYTES):
         pil = (pil.convert("RGB") if pil.mode == "CMYK" else pil).reduce(2)
         size, raw, media = pil.width * pil.height, _png(pil), "image/png"
