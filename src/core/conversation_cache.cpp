@@ -196,14 +196,8 @@ bool ConversationCache::reclaim_loan(const void* owner, const std::vector<int32_
     const Loan loan = found->second;
     loans_.erase(found);
     const auto at = std::find_if(entries_.begin(), entries_.end(), [&](const auto& e) { return e.loan == loan.image; });
-    if (at == entries_.end() || at->adapter != adapter) return false;
-    // The image's checkpoints may have rotated out of a long chain. If the session still holds every cell of the image and
-    // no other session borrowed it, the outgoing conversation replaces it all the same.
-    const auto& start = at->live.ids;
-    const bool continues = loan.unchanged_tokens >= (int64_t) start.size() && ids.size() >= start.size() &&
-                           std::equal(start.begin(), start.end(), ids.begin()) &&
-                           std::none_of(loans_.begin(), loans_.end(), [&](const auto& l) { return l.second.image == loan.image; });
-    if (!continues && !supersedes(*at, ids, images, checkpoints, adapter)) return false;
+    // Admission can still refuse the outgoing park. Take only an image drop_superseded would discard anyway.
+    if (at == entries_.end() || !supersedes(*at, ids, images, checkpoints, adapter)) return false;
     SavedConversation image = take((size_t) (at - entries_.begin()));
     auto kv = std::move(image.kv);
     image.kv.clear();

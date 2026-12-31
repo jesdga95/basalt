@@ -276,7 +276,7 @@ static void slot_retention_cases(const std::vector<int64_t>& a, const std::vecto
             if (mode == 6) other.limit_reuse(3, &s0);           // the session left the image before its end
             const bool taken = other.reclaim_loan(mode == 3 ? &s1 : &s0, next, {},
                                                   mode >= 4 ? std::vector<ConversationCheckpoint>{} : chain, 0);
-            check(taken == (mode == 1 || mode == 4), "the borrower's own cells are taken over, of an image nobody else needs");
+            check(taken == (mode == 1), "only the borrower superseding a parked image may take its cells");
             check(taken || (other.size() == 1 && other.retained_bytes() == 0), "otherwise the image stays parked");
         }
     }

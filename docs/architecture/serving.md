@@ -140,7 +140,7 @@ each session was restored from and the first token the session has rewritten sin
 conversation from its slot, the park reuses the image's buffers up to that token instead of dropping them. The park copies
 the whole conversation in these cases:
 
-- The image has left the cache, or it may still serve another conversation.
+- The image has left the cache or its deepest checkpoint has rotated out of the outgoing chain.
 - The session's cells were overwritten.
 - The RAM budget or the free RAM needs the image's bytes for the new capture.
 - The slot was idle when it was parked.

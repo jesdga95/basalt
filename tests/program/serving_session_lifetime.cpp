@@ -3,6 +3,30 @@
 using namespace serving_session_test;
 
 void serving_session_lifetime() {
+    {   // A continuation outgrows the RAM tier after the original checkpoint leaves the chain.
+        Fixture fixture(false, 16 << 20, 2);
+        auto& cache = fixture.runtime->conversations;
+        for (auto* session : fixture.sessions) session->reuse_cells = true;
+        const std::vector<int32_t> original(4000, 17);
+        auto saved = fixture.image(original);
+        auto root = fixture.image(std::vector<int32_t>(1000, 17)).live;
+        root.source = ConvCheckpoint::kRoot;
+        saved.checkpoints.insert(saved.checkpoints.begin(), std::move(root));
+        cache.emplace(saved.bytes(), 8);
+        check(cache->put(std::move(saved)), "the original image fits exactly");
+        auto talk = original;
+        for (int turn = 0; turn < 12; ++turn) {
+            talk.insert(talk.end(), 512, 40 + turn);
+            check(fixture.admit(0, fixture.hold(talk)) >= 4000, "each turn extends the restored conversation");
+            fixture.finish();
+            talk = fixture.runtime->bs[0].ids;
+        }
+        check(std::none_of(fixture.runtime->bs[0].checks.begin(), fixture.runtime->bs[0].checks.end(),
+                           [&](const auto& c) { return c.ids == original; }), "the old checkpoint has rotated out");
+        fixture.admit(0, fixture.hold(std::vector<int32_t>(3000, 23)));
+        fixture.finish();
+        check(cache->best(talk, {}, 0).tokens == 4000, "a refused oversized park preserves the older checkpoint");
+    }
     const std::vector<int32_t> prompt(8193, 17);
     for (const bool evicted : {false, true}) {
         Fixture fixture(true);
@@ -129,7 +153,8 @@ void serving_session_lifetime() {
         const int64_t restored = go_on(1, 60);   // from the end of the parked image
         for (int turn = 0; turn < 12; ++turn) check(go_on(1, 61 + turn) > restored, "the conversation stays in the slot");
         go_on(0, 80);
-        check(fixture.counts.reused_cells == restored, "a park after many turns still keeps the restored cells");
+        check(fixture.counts.reused_cells == (slots == 1 ? restored : 0),
+              "a shared park keeps the older checkpoint available once it rotates out");
         if (slots == 1) continue;   // a sole slot holds the image it was restored from while it runs
         // Without RAM for the capture beside the retained buffers, they are given back.
         rt.o.conversation_cache_min_free_mib = 1LL << 30;
