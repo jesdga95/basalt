@@ -94,6 +94,7 @@ struct Shared {
     float* attn_scr = nullptr;                                           // on one card also hraw and draft.battn (lay_shared)
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
     float* blog = nullptr;                                               // a batch's logits [R][V]
+    uint64_t blog_gen = 0;                                               // incremented on each single-GPU batch_stage
     bool batch_draw_sampled = false;                                     // batch_draw_together selected sample_rows_sorted
     bk::SamplerParams batch_row_p[kBatchRows];                           // per-row params for batch_draw_all
     int32_t* io = nullptr;                                               // tokens [R], positions [R]; with adapters each row's [R]
@@ -360,7 +361,10 @@ private:
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);
-    core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }
+    float* active_logits() const {
+        return batch_logits_ ? (batch_logits_gen_ == sh_->blog_gen ? batch_logits_ : nullptr) : logits_;
+    }
+    core::HeadRows head_rows() const { return {active_logits(), stream_, d_hist_, history_len_}; }
     // A window may return with its drafter commit still running when the model has one session: no other session's call
     // can touch the shared scratch, and the next call on this stream (the drafter's block) queues behind it. With more
     // sessions every call syncs its stream before it returns (Shared). The picks are read after their own sync.
@@ -428,6 +432,8 @@ private:
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;
     float* logits_ = nullptr;
+    float* batch_logits_ = nullptr;
+    uint64_t batch_logits_gen_ = 0;
     float* lp_ = nullptr;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)
