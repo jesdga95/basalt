@@ -338,18 +338,36 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     auto* const x_f16 = (uint16_t*) xq1_;
     auto* const h_f16 = (uint16_t*) xq2_;
     const bool peer_needs_f16 = (sp != nullptr && !peer_list.empty() && (need_exl3_dq_ || sp->fp16_x_only()));
-    if (x_f16_ && !x_pre_staged && ((need_exl3_dq_ && !other.empty()) || peer_needs_f16))
+    bool any_peer_needs_f16 = peer_needs_f16;
+    if (!any_peer_needs_f16 && tier_ && tier_->peer_split().on())
+        for (const auto& spc : stq_peers_)
+            if (spc && spc->fp16_x_only()) any_peer_needs_f16 = true;
+    if (x_f16_ && !x_pre_staged && ((need_exl3_dq_ && !other.empty()) || any_peer_needs_f16))
         cast_f32_to_f16(x, x_f16_, (int64_t) T * (int64_t) n, st);
 
     // The second card starts on its experts before the main card's phases queue, so its copies and products run
     // beside them; when x_f16_ was pre-staged before shared(), pass x_f16_ev_ so the peer starts during shared().
-    StqPeerGuard pj;
+    std::vector<std::unique_ptr<StqPeerGuard>> pjs;
     float* const peer_acc_dev = reduce_out ? (rows_ + (size_t) peer_pos * (size_t) n) : nullptr;
     if (sp && !peer_list.empty()) {
-        std::vector<StqPeerPrefill::Expert> peer_ex;
-        peer_ex.reserve(peer_list.size());
-        for (const ActiveExp& ae : peer_list) {
-            StqPeerPrefill::Expert pe;
+        // Split homes: every second card holds residents of every layer, so each card runs its own
+        // residents; RAM experts priced to the peer stay with the block owner's card.
+        const bool split_on = tier_ && tier_->peer_split().on();
+        const size_t n_cards = split_on ? stq_peers_.size() : 1;
+        const int block_card = tier_ ? tier_->peer_card_index(tl) : 0;
+        for (size_t c = 0; c < n_cards; ++c) {
+            StqPeerPrefill* sp_c = split_on ? stq_peers_[c].get() : sp;
+            if (!sp_c) continue;
+            std::vector<StqPeerPrefill::Expert> peer_ex;
+            for (const ActiveExp& ae : peer_list) {
+                if (split_on) {
+                    if (ae.src.peer) {
+                        if (tier_->home_card(tl, ae.e) != (int) c) continue;
+                    } else if ((int) c != block_card) {
+                        continue;
+                    }
+                }
+                StqPeerPrefill::Expert pe;
             if (ae.src.peer) {
                 pe.blob = ae.src.peer;
                 pe.on_peer = true;
@@ -365,15 +383,19 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             pe.pair = reduce_out ? (peer_pair.data() + ae.pos) : nullptr;
             pe.n = (int) ae.ne;
             pe.out_off = reduce_out ? 0 : (ae.pos - peer_pos);
-            peer_ex.push_back(pe);
+                peer_ex.push_back(pe);
+            }
+            if (peer_ex.empty()) continue;
+            if (!sp_c->run(x, T, limit, peer_ex, rows_ + (size_t) peer_pos * (size_t) n, st, err,
+                           (need_exl3_dq_ || sp_c->fp16_x_only()) ? x_f16_ : nullptr,
+                           reduce_out ? w : nullptr, reduce_out ? T * K : 0, x_pre_staged ? (void*) x_f16_ev_ : nullptr))
+                return false;
+            auto guard = std::make_unique<StqPeerGuard>();
+            guard->sp = sp_c;
+            guard->stream = st;
+            guard->armed = true;
+            pjs.push_back(std::move(guard));
         }
-        if (!sp->run(x, T, limit, peer_ex, rows_ + (size_t) peer_pos * (size_t) n, st, err,
-                     peer_needs_f16 ? x_f16_ : nullptr, reduce_out ? w : nullptr, reduce_out ? T * K : 0,
-                     x_pre_staged ? (void*) x_f16_ev_ : nullptr))
-            return false;
-        pj.sp = sp;
-        pj.stream = st;
-        pj.armed = true;
     }
 
     // Phase 1a: VRAM-resident STQ-PAIR1 experts (all row counts) via fused on-the-fly FP16 block-MMA without
@@ -646,10 +668,10 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         }
         cudaEventRecord(dq_free_[d], st);
     }
-    if (pj.armed) {
-        // the peer's rows must land before the weighted sum reads them
-        if (!sp->join(st, err)) return false;
-        pj.disarm();
+    for (auto& guard : pjs) {
+        // the peers' rows must land before the weighted sum reads them
+        if (!guard->sp->join(st, err)) return false;
+        guard->disarm();
     }
     if (fill.tier) {
         const bool ok = tier_->finish_retained(copy_, true);

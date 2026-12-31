@@ -183,7 +183,13 @@ bool PrefillFfnImpl::finish_share(Share& s, void* stream, std::string& err) {
     }
     if (s.peer) {
         s.peer = false;
-        if (!active_share(s.layer)->join(stream, err)) return false;
+        if (tier_ && tier_->peer_split().on()) {
+            for (int c = 0; c < tier_->peer_share_count(); ++c)
+                if (auto* sh = tier_->share_card(c))
+                    if (!sh->join(stream, err)) return false;
+        } else if (!active_share(s.layer)->join(stream, err)) {
+            return false;
+        }
     }
     if (s.cpu.pair.empty()) return true;
     const size_t rows = s.cpu.pair.size(), n = (size_t) g_.n_embd;
@@ -617,10 +623,23 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
         while (can_issue_next(lim_layer))
             if (!issue_next(err)) return false;
     }
-    if (!peer.empty() && !active_share(tl_cur)->join(st, err)) return false;
+    if (!peer.empty()) {
+        if (tier_ && tier_->peer_split().on()) {
+            for (int c = 0; c < tier_->peer_share_count(); ++c)
+                if (auto* sh = tier_->share_card(c))
+                    if (!sh->join(st, err)) return false;
+        } else if (!active_share(tl_cur)->join(st, err)) {
+            return false;
+        }
+    }
     if (defer_next) {
-        if (void* ev = active_share(tl_cur)->done_event())
+        if (tier_ && tier_->peer_split().on()) {
+            for (int c = 0; c < tier_->peer_share_count(); ++c)
+                if (auto* sh = tier_->share_card(c))
+                    if (void* ev = sh->done_event()) cudaStreamWaitEvent(copy_, (cudaEvent_t) ev, 0);
+        } else if (void* ev = active_share(tl_cur)->done_event()) {
             cudaStreamWaitEvent(copy_, (cudaEvent_t) ev, 0);
+        }
         const int next_lim =
             (tl_cur + 1 < run_layers_ &&
              (int64_t) layer_tokens_[(size_t) (tl_cur + 1)] * (int64_t) g_.n_embd * 4 >= (128ll << 20))
