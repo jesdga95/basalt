@@ -429,7 +429,8 @@ class Router(RouterQueue, RouterStatus):
                 # After the wait we hold the lock through the busy check and the handoff to the checkpoint.
                 self._sleep_control = True
                 try:
-                    self.cv.wait_for(lambda: self.stopping or not (self.swap or self.running or self.queue), wait_s)
+                    self.cv.wait_for(lambda: self.stopping or not (
+                        self.swap or self.running or self.queue or self._unloading), wait_s)
                 finally:
                     self._sleep_control = False
                     self.cv.notify_all()

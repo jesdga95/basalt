@@ -167,6 +167,38 @@ class SleepControl(unittest.TestCase):
                 self.router.leave(turn)
                 worker.join(5)
 
+    def test_sleep_waits_for_an_unload_started_during_the_drain(self):
+        other = Service(ControlledEngine(self.svc.tok), self.svc.tok, self.svc.template, model_name="B")
+        router = Router([self.svc, other], max_loaded=2)
+        router.active.update({self.svc: None, other: None})
+        turn = router.join(self.svc)
+        self.assertTrue(router.wait(turn, 0))
+        result, draining, checked = [], threading.Event(), threading.Event()
+        wait_for = router.cv.wait_for
+
+        def drain(predicate, timeout):
+            def check():
+                done = predicate()
+                (draining if router.running else checked).set()
+                return done
+            return wait_for(check, timeout)
+
+        def unload():
+            router.leave(turn)
+            self.assertTrue(checked.wait(2))   # sleep saw the last turn leave while B was still unloading
+
+        worker = threading.Thread(target=lambda: result.append(router.sleep_control(wait_s=4)))
+        with mock.patch.object(router.cv, "wait_for", side_effect=drain), \
+                mock.patch.object(other.engine, "unload", side_effect=unload):
+            worker.start()
+            try:
+                self.assertTrue(draining.wait(2))
+                self.assertEqual(router.unload(other), "unloaded")
+            finally:
+                worker.join(5)
+        self.assertEqual(result, ["asleep"])
+        self.assertEqual((self.engine.sleeps, other.engine.sleeps), (1, 0))
+
     def test_sleep_checks_service_queue_and_control_lock(self):
         self.svc.status["queued"] = 1
         self.assertEqual(self.post("/sleep")[0], 409)
