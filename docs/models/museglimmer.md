@@ -73,8 +73,9 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   and merges them, so a row's result does not depend on the rows beside it.
 - **Prompt:** chunks of up to 4,096 positions (or 2,048, below), ending on a grid of that size (a piece that ends within its chunk's
   first 16 rows runs as a decode window), so a prompt's rows get the same arithmetic in one call or in parts, unless a
-  part ends within a chunk's first 16 rows. Two cards that overlap the chunks of an NVFP4 pack (`--gpu-mode split`) use
-  chunks and a grid of 2,048. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
+  part ends within a chunk's first 16 rows. Two cards that overlap the chunks of an NVFP4 or STQ pack (`--gpu-mode split`) use
+  chunks and a grid of 2,048; STQ overlaps its plain reads, while chunks that take drafter taps do not start the next
+  chunk early. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
   rounded to NVFP4 with the release's static input scales (the SwiGLU and its rounding in one kernel), the attention
   projections' (the normed residual, the gated attention) with per-token scales. The attention runs flash style on the
   fp16 tensor cores. The chunk does not run the head.
@@ -94,7 +95,9 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 - **STQ packs (`PAIR1`):** decode windows (`T = 1..64`) decode trellis weights on the fly against FP16 activations using
   overflow-safe FP16 block-MMA accumulation with FP32 outer folding, preserving exact 32-bit row identity across batch and
   window widths, CUDA graph replay, and `--gpu-mode split`. Prompt chunks run block-scaled MXFP8 (`mxf8f6f4`, FP32
-  accumulation) with row-invariant chunk splits and alias STQ activation scratch onto dead attention buffers.
+  accumulation) with row-invariant chunk splits and alias STQ activation scratch onto dead attention buffers. On a two-card
+  split, INT8 prompt reads stage the cache to fp16 as the NVFP4 pack does, and a longer read unpacks weight strips on a
+  side stream into two scratch banks, overlapping the next strip's unpack with the current MXFP8 product.
 
 ## Memory
 

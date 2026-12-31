@@ -93,9 +93,10 @@ inline bool peer_heads_eligible(const Pack& pack, const CardCut& cut, int sessio
 
 // Only the main card projects the taps. The second card can hold the last tap in its activation buffer and
 // the others in its unused projection matrix, kCheckpointGrid rows of each (prompt_grid below). STQ and MXFP8 use the
-// second sum buffer for layer inputs.
+// second sum buffer for layer inputs, so only their plain reads overlap.
 inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
-    if (pack.stq_trunk() || pack.mx8 || cut.cards() != 2 || cut.device_of(0) == cut.device_of(1)) return false;
+    if (pack.mx8 || cut.cards() != 2 || cut.device_of(0) == cut.device_of(1)) return false;
+    if (pack.stq_trunk()) return !draft;
     if (!draft) return true;
     if (!pack.drafter_blas) return false;   // pure STQ drafter skips wb_
     int taps = 0;

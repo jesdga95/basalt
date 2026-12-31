@@ -201,7 +201,7 @@ bool SessionRuntime::next_batch_window() {
             continue;
         }
         const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
-        basalt::model::Result r = pool_back(b, want, true);
+        basalt::model::Result r = pool_back(b, want, true, false, 0, /*decode_window=*/true);
         // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
         for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && !r.host_pressure && it != order.rend() && *it != b; ++it) {
             const BSlot& y = bs[(size_t) *it];
@@ -212,11 +212,11 @@ bool SessionRuntime::next_batch_window() {
             if (!drain_split_pipeline()) return false;
             landed = landed || job_in_flight;
             if (job_in_flight) {   // the landed job may have freed the room: ask again before a running slot is swapped out
-                r = pool_back(b, want, true);
+                r = pool_back(b, want, true, false, 0, /*decode_window=*/true);
                 if (r.status != basalt::model::Status::Refused || r.host_pressure) continue;
             }
             if (!y.active || !swap_out(*it)) continue;   // the drain may have ended this slot
-            r = pool_back(b, want, true);
+            r = pool_back(b, want, true, false, 0, /*decode_window=*/true);
         }
         const bool waited = (size_t) b < was.size() && !was[(size_t) b];
         if (r.ok()) {
