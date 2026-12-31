@@ -808,21 +808,30 @@ def _shows(code: str) -> list[tuple]:
     return found if any(shows for *_, shows in found) else []
 
 
+def _digits(number: str) -> str:
+    """A number without the digits that only its storing adds: 0.415 is stored as 0.41499999999999998 and 0.001 as 1E-3. A whole one
+    keeps all it has, as it may be an id: 2026123100000001 for 2.026123100000001E15."""
+    if not ("E" in number or len(number) > 16 and "." in number) or not re.fullmatch(r"-?\d*\.?\d+(E[+-]?\d\d?)?", number):
+        return number
+    value = float(number)
+    return f"{value:.0f}" if value.is_integer() and abs(value) < 1e17 else f"{value:.15G}"
+
+
 def _numbers(workbook, styles):
     """A function of a cell's style and number: a date as 2026-12-31, a time as 14:30, both as 2026-12-31 14:30, a percentage as
-    41.5%, any other number as it is, with the 15 digits a sheet shows. A sheet stores all of them as a number, a date as days, and
-    only the cell's style tells which it is."""
+    41.5%, any other number by its _digits. A sheet stores all of them as a number, a date as days, and only the cell's style tells
+    which it is."""
     formats, shown = {k: [(operator.ge, -math.inf, shows)] for k, shows in _NAMED_FORMATS.items()}, {}
     if styles is not None:
-        formats.update((f.get("numFmtId"), _shows(f.get("formatCode") or "")) for f in styles.iter(f"{_S}numFmt"))
+        # not those of a table's or a condition's formats, whose ids are their own
+        formats.update((f.get("numFmtId"), _shows(f.get("formatCode") or "")) for f in styles.iterfind(f"{_S}numFmts/{_S}numFmt"))
         cells = styles.find(f"{_S}cellXfs")
         shown = {str(k): formats.get(xf.get("numFmtId")) for k, xf in enumerate(cells if cells is not None else ())}
     settings = workbook.find(f"{_S}workbookPr")
     from_1904 = settings is not None and settings.get("date1904") in ("1", "true")
 
     def write(style: str, number: str) -> str:
-        if len(number) > 16 and re.fullmatch(r"-?\d*\.\d+(E[+-]?\d+)?", number):
-            number = f"{float(number):.15G}"                           # 0.415 is stored as 0.41499999999999998
+        number = _digits(number)
         sections = shown.get(style)
         if not sections:
             return number
