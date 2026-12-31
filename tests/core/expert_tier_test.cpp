@@ -103,6 +103,7 @@ struct Model {
 
 }  // namespace
 #include "expert_tier_spill.hpp"
+#include "expert_tier_test_adaptive_spill.inc"
 #include "expert_tier_test_bounded_lend.inc"
 #include "expert_tier_test_peer_homes.inc"
 
@@ -319,6 +320,9 @@ int main() {
         run_two_prompt_case(/*call_forget=*/true, /*expect_evicted=*/0, /*expect_kept=*/1);
         std::printf("expert_tier_test: adaptive two-prompt forget_use ok\n");
     }
+#ifdef BASALT_TEST_INJECTION
+    check_adaptive_spill_race(path, fd, data, blob);
+#endif
 
     if (n_dev >= 2) check_peer_homes(path, fd, data, L);
 

@@ -303,6 +303,19 @@ public:
     uint64_t backing_epoch() const { return backing_epoch_; }
     bool tier_failed() const { return tier_failed_; }
     bool reads_open() const { return reads_.is_open(); }
+#ifdef BASALT_TEST_INJECTION
+    bool test_spill_path_ready(int l, uint64_t bytes) const {
+        return adaptive_tier_ && !s_.diag_tier_frozen && !direct_vram_ssd_ && s_.fetch_spill_hits &&
+               fetch_scratch_ && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0 &&
+               !cuda_pinned(l) && promo_stage_ && !free_stage_.empty() &&
+               promo_stage_stride_ >= bytes && !free_events_.empty();
+    }
+    bool test_pinned_spill_path_ready(int l) const {
+        return adaptive_tier_ && !s_.diag_tier_frozen && !direct_vram_ssd_ && s_.fetch_spill_hits &&
+               fetch_scratch_ && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0 &&
+               cuda_pinned(l) && !free_events_.empty();
+    }
+#endif
     bool peer_compact() const { return peer_compact_; }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
@@ -508,6 +521,8 @@ private:
     int tiered_ram_places(uint64_t room, int dev_homes) const;
     /// Whether a copy on its way to a card reads (layer, e)'s RAM place.
     bool ram_in_flight(int layer, int e) const;
+    /// Whether a lookup-driven file read is still filling (layer, e)'s RAM place.
+    bool file_read_in_flight(int layer, int e) const;
     /// Whether pinned expert `v` can leave tiered `layer`'s RAM for a home: the file still has it, and nothing reads it now.
     bool ram_evictable(int layer, int v) const;
     /// The largest home that fits now, or zero if no place is available.

@@ -31,6 +31,11 @@ public:
         ReadState* state = nullptr;
     };
 
+#ifdef BASALT_TEST_INJECTION
+    using BatchHook = bool (*)(const std::vector<Blob>&);
+    inline static std::atomic<BatchHook> before_batch_for_test{nullptr};
+#endif
+
     FileReads() = default;
     ~FileReads();
     FileReads(const FileReads&) = delete;

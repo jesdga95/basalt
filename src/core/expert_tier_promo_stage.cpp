@@ -150,23 +150,34 @@ void ExpertTier::close_promo_stage() {
 
 void ExpertTier::promote_adaptive(int layer, const Lookup& lk) {
     if (s_.diag_tier_frozen || promo_eval_step_[(size_t) layer]) return;
-    promo_eval_step_[(size_t) layer] = 1;
     const bool pin_ok = cuda_pinned(layer);
-    if (!pin_ok && promo_stage_ == nullptr) return;
+    if (!pin_ok && promo_stage_ == nullptr) {
+        promo_eval_step_[(size_t) layer] = 1;
+        return;
+    }
     const size_t base = (size_t) layer * n_expert_;
     int cands[kMaxK];
     int nc = 0;
+    bool skipped_reading = false;
     for (int i = 0; i < lk.k; ++i) {
         const int e = lk.experts[i];
         if (lk.dropped[i] || e < 0 || res_[base + e] >= 0 || !pinned(layer, e)) continue;
+        if (file_read_in_flight(layer, e)) {
+            skipped_reading = true;
+            continue;
+        }
         cands[nc++] = e;
     }
-    if (nc == 0) return;
+    if (nc == 0) {
+        if (!skipped_reading) promo_eval_step_[(size_t) layer] = 1;
+        return;
+    }
     if (nc > 1)
         std::stable_sort(cands, cands + nc, [&](int a, int b) { return freq_[base + a] > freq_[base + b]; });
     const float adapt  = 0.5f + hit_ema_;
     const float t_gate = 2.8f * avg_inc_ * adapt;
     const float m_gate = 1.4f * avg_inc_ * adapt;
+    bool claimed = false;
     for (int idx = 0; idx < nc; ++idx) {
         const int e = cands[idx];
         const uint64_t bytes = blob_bytes_at(layer, e);
@@ -178,8 +189,12 @@ void ExpertTier::promote_adaptive(int layer, const Lookup& lk) {
             const float fc = freq_[base + e], fv = freq_[base + vo];
             if (!(fc >= t_gate && fc > fv + m_gate)) continue;
         }
-        if (claim(layer, e, blob_of(layer, e), copy_stream_, /*homes_too=*/pin_ok, /*whole=*/false, /*later=*/true) >= 0) break;
+        if (claim(layer, e, blob_of(layer, e), copy_stream_, /*homes_too=*/pin_ok, /*whole=*/false, /*later=*/true) >= 0) {
+            claimed = true;
+            break;
+        }
     }
+    if (claimed || !skipped_reading) promo_eval_step_[(size_t) layer] = 1;
 }
 
 void ExpertTier::promote(int layer, const Lookup& lk) {

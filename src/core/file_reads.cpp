@@ -132,7 +132,18 @@ void FileReads::run() {
         if (quit_) return;
         ready_ = false;
         lk.unlock();
+#ifdef BASALT_TEST_INJECTION
+        bool hook_ok = true;
+        if (auto hook = before_batch_for_test.exchange(nullptr)) hook_ok = hook(batch_);
+        bool ok = false;
+        if (hook_ok) {
+            ok = direct_.is_open() ? read_direct(batch_) : read_buffered(batch_);
+        } else {
+            for (const Blob& b : batch_) complete(b, false);
+        }
+#else
         const bool ok = direct_.is_open() ? read_direct(batch_) : read_buffered(batch_);
+#endif
         lk.lock();
         ok_ = ok;
         done_ = true;

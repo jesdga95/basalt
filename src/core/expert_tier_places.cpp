@@ -134,6 +134,13 @@ bool ExpertTier::ram_in_flight(int layer, int e) const {
     return false;
 }
 
+bool ExpertTier::file_read_in_flight(int layer, int e) const {
+    if (visit_reads_ || direct_vram_ssd_ || !reads_.busy() || layer != read_layer_) return false;
+    for (size_t i = 0; i < blobs_.size(); ++i)
+        if (read_experts_[i] == e) return true;
+    return false;
+}
+
 bool ExpertTier::ram_evictable(int layer, int v) const {
     const size_t idx = (size_t) layer * n_expert_ + (size_t) v;
     return ram_idx_[idx] >= 0 && stamp_[idx] != tick_ && !(visit_reads_ && visited_[idx] == visits_) && !ram_in_flight(layer, v);

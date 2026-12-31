@@ -301,7 +301,8 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         });
     // Bounded registrations need the whole tier's ordered budget. Otherwise register each
     // completed layer while the other workers are already reading the following layers.
-    const bool pipeline = device_known && cover_ > 0 && !platform::kBoundHostRegistration && huge;
+    const bool pipeline = device_known && cover_ > 0 && !platform::kBoundHostRegistration && huge &&
+                          (s_.diag_tier_pin_layers < 0 || s_.diag_tier_pin_layers >= n_layers_);
     if (pipeline) ram_pins_.resize(ram_allocations_.size());
     for (int l = 0; l < n_layers_; ++l) {
         core::LoadItem::Completion ready;

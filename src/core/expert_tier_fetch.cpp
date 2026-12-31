@@ -516,7 +516,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
             }
             lk.peer[i] = pc->fetch(lk.experts[i], lk.host[i], e_bytes);
             if (!lk.peer[i]) continue;
-            if (spilling || defer_home_promo) promote_pinned(layer, lk, i);
+            if (!adaptive_tier_ && (spilling || defer_home_promo)) promote_pinned(layer, lk, i);
             --far;
             ++far_started;
         } else {
@@ -584,7 +584,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         --cpu_;
         ++fetched_;
     }
-    if (adaptive_tier_ && (spilling || defer_home_promo)) promote_adaptive(layer, lk);
+    if (adaptive_tier_ && (spilling || defer_home_promo) && (visit_reads_ || direct_vram_ssd_ || !reads_.busy()))
+        promote_adaptive(layer, lk);
     fetch_scratch_used_ = scratch_off > 0;
     if (started) {
         // Without the event nothing marks the end of these copies: wait for them here (await_fetch() then errors).
