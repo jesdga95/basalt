@@ -46,7 +46,7 @@ bool PrefillFfnImpl::own_read_ahead() const {
     return on;
 }
 
-// lab: LAB_CPU_ROW_MS: the processor computes the rows of its experts while the cards work; they come behind the others at `at`.
+// lab: LAB_CPU_MANY: the processor computes the rows of its experts while the cards work; they come behind the others at `at`.
 bool PrefillFfnImpl::start_many(Share& s, int tl, int T, const float* x, int64_t at, int32_t* map_h) {
     const int K = g_.n_used;
     const size_t n = (size_t) g_.n_embd;

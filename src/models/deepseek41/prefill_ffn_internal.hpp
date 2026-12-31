@@ -202,7 +202,7 @@ private:
                     std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err,
                     void* input_ready_event = nullptr);
     bool finish_share(Share& s, void* stream, std::string& err, void* rows_over = nullptr);
-    bool start_many(Share& s, int tl, int T, const float* x, int64_t at, int32_t* map_h);   // lab: LAB_CPU_ROW_MS (prefill_ffn_lab.cpp)
+    bool start_many(Share& s, int tl, int T, const float* x, int64_t at, int32_t* map_h);   // lab: LAB_CPU_MANY (prefill_ffn_lab.cpp)
     bool finish_many(Share& s, void* rows_over, std::string& err);
     bool lab_skip(int il, int T, const float* w, bool staged, std::vector<std::vector<int32_t>>& by, std::vector<int>& used, int32_t* map_h,
                   cudaStream_t st, std::string& err);
