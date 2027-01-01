@@ -700,8 +700,9 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
             visited_.assign((size_t) n_layers_ * n_expert_, 0);
             from_file_.assign((size_t) n_layers_ * n_expert_, 0);
         }
-    } else if (!s_.spill_paths.empty() && homes_.file == 0) {
-        basalt::log::info(s_.area.c_str(), "--expert-spill-path unused: every expert fits in VRAM/RAM");
+    } else if (!s_.spill_paths.empty()) {
+        basalt::log::info(s_.area.c_str(), "--expert-spill-path: decode does not use it, %s",
+                          homes_.file == 0 ? "every expert fits in VRAM/RAM" : "the CPU computes the file's experts from the pack's mapping");
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
     if (!s_.shared_pool) {

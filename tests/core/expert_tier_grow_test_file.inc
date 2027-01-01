@@ -46,7 +46,7 @@
         write_mirror();
         {
             core::ExpertTier tier(spec);
-            CHECK(!open_with_ext(tier, 0, /*keep_homes=*/true));
+            CHECK(!open_with_ext(tier, 0, /*keep_homes=*/true) && open_err.find("stale or different copy") != std::string::npos);
         }
         platform::remove_file(mirror);
     }

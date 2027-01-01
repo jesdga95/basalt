@@ -249,6 +249,7 @@ int main() {
     // The tiny tiers below reserve all but their target base from device_memory(). On a shared
     // pool the default RAM floor would be charged on top, leaving no room even for one slot.
     platform::set_ram_reserve(0);
+    std::string open_err;
     auto open_with_ext = [&](core::ExpertTier& tier, int dev, bool keep_homes) -> bool {
         CHECK(cudaSetDevice(dev) == cudaSuccess);
         uint64_t free_b = 0, total_b = 0;
@@ -267,6 +268,7 @@ int main() {
         const bool opened = tier.open(res, h_rows, plan, oerr);
         open_events = events_made.load();
         if (!opened) {
+            open_err = oerr;
             std::fprintf(stderr, "open dev %d failed: %s\n", dev, oerr.c_str());
             return false;
         }
