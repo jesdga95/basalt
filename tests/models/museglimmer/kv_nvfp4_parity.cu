@@ -457,7 +457,8 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
                 for (int i = 0; i < KV * HD; ++i) {
                     const float scale = __half2float(__ushort_as_half(scales[i / mg::kKvGroup]));
                     const int code = cell[i] < 128 ? cell[i] : cell[i] - 256;
-                    dst[i] = code * scale;
+                    // Match the decoded tile input so the comparison isolates accumulation error.
+                    dst[i] = __half2float(__float2half_rn(code * scale));
                 }
             }
             return values;
