@@ -338,7 +338,10 @@ inline bool check_ext_cow_constrained_regrow(basalt::core::ExpertTier& tier, uin
         const uint8_t v = (uint8_t) ((i * 37u + (i >> 12) * 19u + 7u) & 0xffu);
         ref0[i] = ref1[i] = v;
     }
-    if (cudaMemcpy(slot0.data(), ref0.data(), (size_t) prefix_b, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    // A copy from pageable memory can return before its last bytes land, and sharing makes their pages read-only.
+    if (cudaMemcpy(slot0.data(), ref0.data(), (size_t) prefix_b, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaDeviceSynchronize() != cudaSuccess)
+        return false;
     if (slot1.share_prefix_from(slot0, prefix_b, err) != prefix_b || !err.empty()) return false;
     if (slot0.read_only_end() != prefix_b || slot1.read_only_end() != prefix_b || slot1.shared_bytes() != prefix_b)
         return false;

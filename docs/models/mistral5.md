@@ -64,14 +64,14 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 ## Prompt and decode
 
 - **Prompt:** a read longer than 320 rows on one card or with off-card experts, 1,024 rows beside a peer when the cards start
-  with most of the experts (at least 75% of all, and at least 25% of a layer's on the peers), or 32 rows on fully resident TP2
+  with most of the experts (at least 75% of all, and at least 25% of a layer's on the peers), or 96 rows on fully resident TP2
   runs in chunks of up to 16,384 rows. A pass takes the rows of up to three full chunks, in as many chunks as the room beside the buffers
   (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk cannot fit,
   more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
   streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
   again at that width.
-  A final tail of up to that many rows stays on the decode windows. `--reproducible` and `--diag-tier-frozen` keep the 320 rows
-  beside a peer too.
+  A final tail of up to that many rows stays on the decode windows. `--reproducible` keeps the 320 rows on fully resident TP2
+  and, with `--diag-tier-frozen`, beside a peer too.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
   With every off-card expert in RAM on one card, a read of at most one chunk (also a tail that joins no pass) can be a
@@ -181,6 +181,9 @@ the other (the hot ones, half the drafter's layer on each), every expert stays i
 computes the ones neither card holds. Both cards read every token; the sums cross over P2P, or pinned host memory when CUDA
 reports no peer access (`--diag-tensor-link host|p2p` picks one). It runs one slot (`--max-running 1`), no batch windows,
 no `--vision` and no `--kv-pool`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`).
+For an unseeded sampled request the drafter draws its drafts from the draft-head distribution (top-4 screened
+candidates per shard) and the verifier accepts them by speculative sampling; seeded and greedy requests keep the
+top-1 draft path, so replay stays reproducible.
 `mistral5_tp2_parity <pack>` checks it against one card (it skips without two GPUs).
 
 On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory
@@ -198,11 +201,11 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
 
 - `--max-context N`: default 8,192, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
-  and not loaded. With one slot, greedy lookup can use a longer window when the KV pages are already mapped.
-  On one card or beside a peer it can propose up to 31 tokens from a matching suffix or a repeating sequence in the reply,
-  including cycles and numbers that advance by a constant step. In tensor mode at `--spec 2` or `3`, a greedy request
-  without a grammar or script filter can verify up to 15 repeating-series drafts (ordinary suffix copies keep the
-  one- or two-draft cap); at `--spec 4` tensor mode keeps its existing adaptive caps. On one card, unless
+  and not loaded. A request that runs alone can use a longer window for greedy lookup when the KV pages are already mapped.
+  On one card or beside a peer it can propose up to 31 tokens (15 with several slots) from a matching suffix or a repeating
+  sequence in the reply, including cycles and numbers that advance by a constant step. In tensor mode at `--spec 2` or `3`,
+  a greedy request without a grammar or script filter can verify up to 15 repeating-series drafts (ordinary suffix copies
+  keep the one- or two-draft cap); at `--spec 4` tensor mode keeps its existing adaptive caps. On one card, unless
   `--reproducible` is set, a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when
   the previous three identify a unique next numeric token, and three completed rows can identify a table's input
   columns in the last 4,096 prompt tokens (the mapping must be unique and agree with the start of any unfinished

@@ -20,7 +20,7 @@ FORWARDING_PREFIXES = ("x-forwarded-", "x-original-", "x-envoy-", "x-amzn-", "x-
 
 def exposed_without_key(host: str, api_key: str) -> bool:
     """True when the server listens beyond this PC without an API key."""
-    return host not in LOOPBACK_NAMES and not api_key
+    return host_name(host) not in LOOPBACK_NAMES and not api_key
 
 
 def api_key_of(value) -> str:

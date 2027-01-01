@@ -24,13 +24,14 @@ on, the one kept is logged when a newer one replaces it. Its next turn may read 
 
 Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder when they leave
 RAM, a session, or at exit. All checkpoints in each saved conversation stay on disk until eviction. Files are bound to the model and settings
-they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
-write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
+they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first by default,
+or by reuse value under `--conversation-cache-eviction value`), and a write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 A model that goes to sleep writes its conversations first.
 
 The disk budget and the write queue have separate limits. `--conversation-cache-disk-queue-mib` (default 4096)
 caps the RAM held by all queued snapshots, including the one being written. A whole snapshot must fit in the
-queue and in free RAM above the guard. The writer releases that RAM after the write. For example, a million
+queue. The part it does not share with the session must also fit in free RAM above the guard. The writer releases that
+RAM after the write. For example, a million
 Qwen4-35B-A3B tokens with int8 KV take about 12 GiB. A queue of 16384 MiB can hold one such snapshot if enough
 RAM and disk space are available. The limit reserves no memory.
 
@@ -60,6 +61,14 @@ RAM copy of the experts stay (a dense model has no cache to give back first: the
 free RAM with 8 GiB to spare. `--idle-unload` ends the process instead. With several models loaded at once, each sleeps or
 unloads after its own idle time.
 
+If a wake reports `CUresult 100`, the driver could not see a device during restore. Basalt ends
+that engine and starts a fresh process. If the new starts still see zero GPUs, requests to that engine
+fail promptly for 15 seconds. The next request after that interval can trigger another start.
+Compare GPU access inside the container with the host. If only the container has lost access,
+[NVIDIA's troubleshooting guide](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/troubleshooting.html)
+describes why recreating it may be necessary. To avoid checkpoint restore while still releasing
+VRAM, set `--idle-sleep 0` and use `--idle-unload`. The next request pays the cold load time.
+
 For a desktop that must release VRAM even when RAM is full, set both timers.
 For example, `--idle-sleep 300 --idle-unload 600` tries to sleep at five minutes
 and unloads at ten minutes of uninterrupted inactivity, even if sleep succeeded.
@@ -74,6 +83,12 @@ Send an empty JSON object (`{}`) to hold every loaded model (a model name sleeps
 same-origin/trusted-origin checks as `/load`. `/sleep` checkpoints the current model through the same Linux driver
 suspend path as idle sleep and stops its vision sidecar. `200 {"status": "asleep"}` confirms that both have released
 their VRAM. Its process, RAM and conversations remain. Repeated sleep/wake calls are idempotent.
+
+By default `/sleep` returns `409 busy` as soon as it finds work in progress. To let running and queued requests
+finish first, send `{"wait_s": 30}`. The server refuses new inference and load requests with `503` while it waits.
+If the wait expires, `/sleep` returns `409 busy` and drops that hold without a `/wake`. The limit (0 to 3600 seconds,
+fractions allowed) covers the wait for work to finish, excluding the checkpoint itself. Only `/sleep` of all models
+takes `wait_s`.
 
 A refused control keeps its status and code (`409 busy`, `501 unsupported`, `503 no ram` or `503 not loaded`) and adds a `reason`. `no ram` also returns `ram_free_mib` (free host RAM), `state_mib` (the GPU state to hold) and `keep_mib` (the RAM to keep free). `/wake` gives a reason only when the router is busy; `not loaded` has none.
 

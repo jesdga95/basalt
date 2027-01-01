@@ -15,7 +15,8 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   card, windows skip the host hand-off and the copy of routing choices to the CPU. If the tier gives up slots,
   subsequent windows resume the hand-off as needed. Fully resident windows count one hit per selected
   expert per verification row, including rejected rows. The host path counts each distinct expert once
-  per layer and window. Absolute lookup counts can therefore differ with drafting. Rows routed to the CPU pool go
+  per layer and window. Absolute lookup counts can therefore differ with drafting. The card itself counts the
+  fully resident windows for the console's expert map. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
   For sustained drafting on one discrete GPU with automatic placement, spare VRAM can
@@ -63,12 +64,16 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   copy of the running state to host memory even if the document is never edited. The server also keeps the
   prefix IDs. After an edit beyond that point the unchanged prefix can be restored and the revised document
   reused for another question. With the option off, ordinary document checkpoints work as before.
-- **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
-  one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
+- **Context:** the cache is small: the DeltaProduct state does not grow, each sparse attention layer keeps one FP8 row
+  of 528 bytes and one indexer row of 132 bytes a position, and the MTP block keeps one BF16 row of 1,024 bytes and one
+  indexer row. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With one slot on one card,
-  beside a peer, or in tensor mode, automatic expert copies can use the space for cells beyond 32768 positions until
-  the conversation needs it (a peer primary only when its card supports lazy VMM backing for the KV array). The
+  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. When parking a
+  conversation previously restored into the same slot and retained buffers fit the cache budget and host RAM floor,
+  Mistral 5 reuses the restored cell buffers up to 16 tokens before the prior tail (covering the MTP row rewritten at
+  `pos - 1`) and copies only the tail delta, in both `--kv-resident host` and packed VRAM layouts. With one slot on one card or
+  in tensor mode, or beside a peer, automatic expert copies can use the space for cells beyond 32768 positions a slot until
+  a conversation needs it (a peer primary only when its card supports lazy VMM backing for the KV array). The
   engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
   Extra copies can speed up decode, but reclaiming their space for a long prompt can delay the first token.
 - **Host KV (`--kv-resident host`):** keeps the small indexer keys in VRAM and backs the larger SDSA KV rows in pinned host
@@ -78,7 +83,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   and decode (~`10%` prefill and ~`14–31%` decode slower depending on placement and context length), so use it when you need
   more VRAM for experts or longer contexts rather than peak single-slot speed. With multiple slots on non-TP2 VMM starts, the
   shared KV pool cap grows lazily across slots up to `slots × max_context` (startup still reserves one context), so pinned
-  host RAM grows with live conversations within the host RAM budget.
+  host RAM grows with live conversations within the host RAM budget. It is also accepted with `--gpu-mode peer` (where the
+  peer holds only experts, with indexer keys on the main GPU and SDSA rows in pinned host RAM), with the same
+  speed-for-VRAM tradeoff.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
