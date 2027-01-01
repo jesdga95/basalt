@@ -482,7 +482,10 @@ struct DirectFile::Impl {
                 std::lock_guard<std::mutex> lk(s.mu);
                 if (s.stop || !s.in.empty()) continue;
             }
-            if (u.arm_evfd_poll()) {
+            // Blocking GETEVENTS accounts the waiter as I/O-stalled even with only an eventfd poll SQE.
+            // A shard with no submitted/pending read must sleep in poll; a new submission or stop nudges evfd.
+            // Keep the combined submit/wait path for actual reads, including reads just queued by pump_overflow.
+            if (u.inflight_io > 0 && u.arm_evfd_poll()) {
                 (void) u.submit_and_wait();
                 if (u.submit_error != 0) s.failed.store(true, std::memory_order_relaxed);
             } else {
@@ -842,7 +845,9 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
                 u.submit_pending();
                 return 0;
             }
-            if (timeout_ms < 0 && u.arm_evfd_poll()) {
+            // An eventfd-only indefinite GETEVENTS wait is not physical I/O, yet Linux charges it as I/O PSI.
+            // Shard-only work and idle wake() use the existing poll fallback; actual local reads retain GETEVENTS.
+            if (timeout_ms < 0 && u.inflight_io > 0 && u.arm_evfd_poll()) {
                 if (!u.submit_and_wait()) return 0;
                 continue;
             }
