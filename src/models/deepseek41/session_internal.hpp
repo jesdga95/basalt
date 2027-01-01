@@ -334,8 +334,6 @@ private:
     bool before_out_ = false;                      ///< asked, not taken yet
     long before_n_[4] = {};                        ///< asked, names, not at hand, reads begun
     void teach_maps(int64_t pos);   ///< lab: LAB_SEE_LEARN: at a window's start: what the last window's rows that stayed really chose
-    std::vector<int32_t> to_invite_[2];   // lab: LAB_SEE_GUESTS: named experts that RAM holds, for each card's guest places
-    long invited_ = 0;
     long seen_[6] = {};     // windows asked, names, not at hand, reads begun, of them for the first card, answers that came after layer +4
     bool foresee(int il, int T, void* stream);
     bool wide_ = false;   // lab: the read at work may take every row through all layers

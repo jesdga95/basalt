@@ -189,7 +189,6 @@ void ExpertTier::settle(bool drain_restore) {
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
     wait_stage_all();
     land_all();
-    if (guest_stream_) cudaStreamSynchronize(guest_stream_);   // lab: a prompt may give their sources' places to other experts
     if (drain_restore) finish_deferred_restore(/*cancel_queued=*/false);
 }
 
@@ -236,7 +235,6 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         lk.experts[i] = e;
         lk.again[i] = false;
         lk.fetched[i] = false;
-        lk.guest[i] = false;
         lk.dropped[i] = e == -1 && route_tail_skip_ > 0;
         if (lk.dropped[i]) {
             lk.dev[i] = lk.peer[i] = lk.host[i] = nullptr;
@@ -264,12 +262,6 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             lk.host[i] = nullptr;
             ++peer_hits_;
             ++n_peer_hits;
-        } else if (const uint8_t* g = guest_at(layer, e, /*keep=*/true)) {   // lab: copied while an earlier layer waited
-            lk.dev[i] = g;
-            lk.guest[i] = true;
-            lk.host[i] = nullptr;
-            ++ram_hits_;
-            ++guests_met_;
         } else {
             lk.dev[i] = nullptr;
             lk.host[i] = blob_of(layer, e);

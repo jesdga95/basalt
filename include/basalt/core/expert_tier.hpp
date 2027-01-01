@@ -60,7 +60,6 @@ public:
         bool fetched[kMaxK] = {};          ///< `dev` or `peer` is being copied in by `fetch`
         bool reading[kMaxK] = {};          ///<  is a RAM place a file read is filling (await_reads)
         bool dropped[kMaxK] = {};          ///< id -1: --route-tail-skip dropped the entry; nothing computes it
-        bool guest[kMaxK] = {};            ///< lab: `dev` is a guest place (LAB_GUESTS); RAM holds the expert
     };
 
     /// The window rows that use one looked-up expert: row i of token tok[i] is `row[i]` of the output rows.

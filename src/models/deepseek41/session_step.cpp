@@ -338,24 +338,8 @@ bool Session::foresee(int il, int T, void* stream) {
     std::string err;
     core::ExpertTier* tier[2] = {nullptr, nullptr};
     static const int most = [] { const char* v = std::getenv("LAB_FORESEE_MOST"); return v != nullptr ? std::clamp(std::atoi(v), 1, 32) : 8; }();
-    // LAB_FORESEE_READ=x: from this score on a name is worth a read (the map names from LAB_FORESEE_FROM on). LAB_SEE_GUESTS=N: up to N a window of the ones that RAM holds for the second card's layers are copied to
-    // its guest places (LAB_GUESTS), two at a time; while the first card runs none shortly before the window crosses: the rows that cross would stand behind them. LAB_SEE_GUESTS0=N: the same for the first card's own
-    // layers, one at a time, the nearest layer first: a copy takes a quarter of a millisecond there.
+    // LAB_FORESEE_READ=x: from this score on a name is worth a read (the map names from LAB_FORESEE_FROM on).
     static const float read_from = [] { const char* v = std::getenv("LAB_FORESEE_READ"); return v != nullptr ? (float) std::atof(v) : -100.0f; }();
-    static const int guests[2] = {[] { const char* v = std::getenv("LAB_SEE_GUESTS0"); return v != nullptr ? std::atoi(v) : 0; }(), [] { const char* v = std::getenv("LAB_SEE_GUESTS"); return v != nullptr ? std::atoi(v) : 0; }()};
-    if (guests[0] + guests[1] > 0 && nc_ > 1) {
-        if (il == 0) to_invite_[0].clear(), to_invite_[1].clear();
-        for (int c = card_; c < 2; ++c) {
-            if (to_invite_[c].empty() || (c != card_ && il >= xcut_ - 2)) continue;
-            if (tier[0] == nullptr) tier[0] = op_[0]->expert_tier(err), tier[1] = op_[1]->expert_tier(err);
-            ToCard there(*this, c);
-            while (!to_invite_[c].empty() && tier[c]->guests_moving() < (c == 0 ? 1 : 2)) {
-                const int l = to_invite_[c].back() / g_.n_expert, e = to_invite_[c].back() % g_.n_expert;
-                to_invite_[c].pop_back();
-                if ((c != card_ || l > il + 1) && tier[c]->in_ram_only(l - m_.tier_lo(c), e)) tier[c]->invite(l - m_.tier_lo(c), e), ++invited_;
-            }
-        }
-    }
     for (const auto& see : m_.see()->maps) {
         if (half_ != Half::Whole && m_.card_of(see->layer()) != card_) continue;
         if (il == see->layer()) {
@@ -370,8 +354,7 @@ bool Session::foresee(int il, int T, void* stream) {
         if (tier[0] == nullptr) tier[0] = op_[0]->expert_tier(err), tier[1] = nc_ > 1 ? op_[1]->expert_tier(err) : nullptr;
         int32_t pick[32];
         int k = 0;
-        std::vector<int32_t> ask[2];
-        for (int i = 0; i < n && (k < most || guests[0] + guests[1] > 0); ++i) {
+        for (int i = 0; i < n && k < most; ++i) {
             const int l = names[i].id / g_.n_expert, e = names[i].id % g_.n_expert, c = m_.card_of(l);
             if (half_ == Half::First && c != card_) {
                 sent.push_back(names[i]);
@@ -380,16 +363,9 @@ bool Session::foresee(int il, int T, void* stream) {
             if (l <= il || tier[c] == nullptr) continue;
             if (tier[c]->at_hand_or_coming(l - m_.tier_lo(c), e)) {
                 tier[c]->keep_for_now(l - m_.tier_lo(c), e, c != card_);
-                if (guests[c] > (int) ask[c].size() && nc_ > 1 && l > il + 1 && tier[c]->in_ram_only(l - m_.tier_lo(c), e)) ask[c].push_back(names[i].id);
                 continue;
             }
-            if (l > il + 1 && k < most && names[i].score >= read_from) pick[k++] = names[i].id;
-        }
-        for (int c = 0; c < 2; ++c) {   // taken from the end: on the card that runs the nearest layer first, for the other one the best score
-            if (ask[c].empty()) continue;
-            if (c == card_) std::sort(ask[c].begin(), ask[c].end(), std::greater<int32_t>());
-            else std::reverse(ask[c].begin(), ask[c].end());
-            to_invite_[c] = std::move(ask[c]);   // (a later map's names replace what is left of the earlier one's)
+            if (l > il + 1 && names[i].score >= read_from) pick[k++] = names[i].id;
         }
         seen_[2] += k;
         std::sort(pick, pick + k);
@@ -405,8 +381,8 @@ bool Session::foresee(int il, int T, void* stream) {
         m_.see()->sent = std::move(sent);
     }
     if (il == g_.n_layers - 1 && seen_[0] > 0 && seen_[0] % 200 == 0)
-        basalt::log::info("basalt deepseek41", "lab foresee: %ld windows; a window %.1f names, %.2f of them not at hand, %.2f reads begun (%.2f for the first card), %.2f guests, %.0f%% of the answers late, %.0f experts in a lesson", seen_[0],
-                          (double) seen_[1] / seen_[0], (double) seen_[2] / seen_[0], (double) seen_[3] / seen_[0], (double) seen_[4] / seen_[0], (double) invited_ / seen_[0], 100.0 * (double) seen_[5] / (double) seen_[0], (double) m_.see()->maps.front()->lessons() / (double) seen_[0]);
+        basalt::log::info("basalt deepseek41", "lab foresee: %ld windows; a window %.1f names, %.2f of them not at hand, %.2f reads begun (%.2f for the first card), %.0f%% of the answers late, %.0f experts in a lesson", seen_[0],
+                          (double) seen_[1] / seen_[0], (double) seen_[2] / seen_[0], (double) seen_[3] / seen_[0], (double) seen_[4] / seen_[0], 100.0 * (double) seen_[5] / (double) seen_[0], (double) m_.see()->maps.front()->lessons() / (double) seen_[0]);
     return true;
 }
 

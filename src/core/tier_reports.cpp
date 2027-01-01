@@ -107,9 +107,6 @@ void ExpertTier::report(const char* tag) const {
     }
     if (swapped_ + not_kept_ > 0)
         basalt::log::info(s_.area.c_str(), "TIER %s: lab swap: %lld experts went from the card to RAM, %lld were worth less than all there", tag, (long long) swapped_, (long long) not_kept_);
-    if (!guests_.empty())
-        basalt::log::info(s_.area.c_str(), "TIER %s: lab guests: %lld experts copied ahead, %lld uses, %lld found no place", tag, (long long) guests_in_,
-                          (long long) guests_met_, (long long) guests_late_);
     if (learning())
         basalt::log::info(s_.area.c_str(), "TIER %s: lab learn: %lld experts read behind the decode, %lld wishes found every reader busy", tag,
                           (long long) learned_, (long long) unlearned_);

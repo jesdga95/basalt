@@ -154,7 +154,7 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
     const bool pin_ok = cuda_pinned(layer);
     if (!pin_ok && promo_stage_ == nullptr) return;
     for (int i = 0; i < lk.k; ++i) {
-        if ((lk.dev[i] && !lk.guest[i]) || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i])) continue;
+        if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i])) continue;
         promote_pinned(layer, lk, i);
     }
 }
@@ -177,7 +177,7 @@ void ExpertTier::promote_pinned(int layer, const Lookup& lk, int i) {
         const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
         if ((int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) return;
     }
-    claim(layer, lk.experts[i], lk.guest[i] ? blob_of(layer, lk.experts[i]) : lk.host[i], copy_stream_, /*homes_too=*/pin_ok, /*whole=*/false, /*later=*/true);
+    claim(layer, lk.experts[i], lk.host[i], copy_stream_, /*homes_too=*/pin_ok, /*whole=*/false, /*later=*/true);
 }
 
 }  // namespace basalt::core

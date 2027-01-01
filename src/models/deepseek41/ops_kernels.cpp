@@ -617,7 +617,6 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     static const char* const lab_room = std::getenv("LAB_MODULE_ROOM");
     uint64_t mod_room = lab_room != nullptr ? (uint64_t) std::atoll(lab_room) << 20 : d.stq_dq_bytes > 0 ? kStqModuleRoom : kModuleRoom;
     if (lab_vhead() && card == head_card()) mod_room += 224ull << 20;
-    if (core::ExpertTier::lab_ghost()) mod_room += (uint64_t) core::ExpertTier::lab_guests() * d.expert_blob_bytes;
     // lab: LAB_CTX_ROOM=N: only the caches of N positions stay free from the start. A conversation that grows past them takes the
     // memory from the tier's copies then (ensure_positions), which hold experts until that day
     static const int64_t lab_ctx = [] { const char* v = std::getenv("LAB_CTX_ROOM"); return v != nullptr ? (int64_t) std::atoll(v) : (int64_t) 0; }();

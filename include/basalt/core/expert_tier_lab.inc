@@ -16,14 +16,9 @@
     bool early(int layer, int expert, const int32_t* busy = nullptr, int n_busy = 0, int patient = 0);
     /// lab: LAB_FORESEE: the same for a layer further on (`patient` 1; 2: for the layers that run first): the read makes way for every read a layer waits for.
     bool at_hand_or_coming(int layer, int e) const; void note_wait(double ms);    ///< lab: a layer has waited so long for what the last read_misses asked for
-    int guests_moving() const;    ///< lab: LAB_SEE_GUESTS: copies to guest places on their way
-    int64_t guests_in() const { return guests_in_; }
-    bool in_ram_only(int layer, int e) const { return res_[(size_t) layer * n_expert_ + e] < 0 && pinned(layer, e); }
     void land_reads() { later_land(false); }   ///< what was read ahead and has landed counts from now on
     /// ... and one that is at hand and will likely be asked for in this window: nothing takes its place before that. `ahead`: this store's part of the window has not begun (begin_token), its lookups are still to come.
     void keep_for_now(int layer, int e, bool ahead, int windows = 1) { uint64_t& s = stamp_[(size_t) layer * n_expert_ + e]; s = std::max(s, tick_ + (ahead ? (uint64_t) (n_layers_ * windows) : 0)); }
-    /// lab: LAB_GUESTS=N: N places of the card beside its slots, for experts that RAM holds and a look ahead has named: they are copied there while a layer waits for the file, and the card computes them instead of the processor when their layer comes. An expert is the same bytes wherever it stands, so nothing else changes.
-    static int lab_guests(); void invite(int layer, int expert); void invite_landed();   ///< the experts read ahead that have landed in RAM meanwhile
     /// lab: the experts a look ahead found at hand stay until the layer comes.
     void touch(int layer, const int32_t* ids, int k);
     /// lab: LAB_WARM=N (with LAB_EARLY=1 and LAB_CPU_GROUPS=1): up to N experts of the next layer that only RAM holds and that its router names one layer early are read into the processor's cache between two batches. `warm` puts one on the list, `warm_start` begins once the layer's own batch is done; the next batch ends it. A wrong guess costs nothing but the read.

@@ -1,5 +1,5 @@
 // include/basalt/core/expert_tier_lab_own.inc - the lab switches' part of ExpertTier's own members (included inside the class, expert_tier.hpp; their order counts: later_reads_ ends before later_).
-    using Later = LabLater; using Wish = LabWish; using Guest = LabGuest;   ///< lab: a read behind the decode or ahead of a layer, an expert left out, a guest place
+    using Later = LabLater; using Wish = LabWish;   ///< lab: a read behind the decode or ahead of a layer, an expert left out
     std::vector<std::unique_ptr<Later>> later_; std::unique_ptr<core::LabQueueReads> later_reads_;   // after later_: it ends first
     /// lab: LAB_POOL=1: the layers share the RAM places, so that a layer with more need holds more experts; the one that was used longest ago in any layer leaves. A place is then `span_` * the layer whose span holds it + its slot there (0: each layer has its own).
     int32_t span_ = 0; void pool_open();
@@ -39,11 +39,8 @@ private:
     std::vector<uint8_t> named_;             ///< [layer * n_expert + e] read early and not asked for yet
     struct { long n = 0, experts = 0; double ms = 0; } wait_[3];   ///< lab: waits for the drive: for an expert nobody had named, for one a learned map had named (late), for one a look ahead had named
     std::vector<float> wait_by_;   ///< lab: [layer * 2 + (0: nobody had named it, 1: somebody had)] ms
-    std::vector<Guest> guests_; uint8_t* guest_mem_ = nullptr; cudaStream_t guest_stream_ = nullptr;
-    uint64_t guest_stride_ = 0; size_t guest_next_ = 0; int64_t guests_in_ = 0, guests_met_ = 0, guests_late_ = 0; void guests_open(); void guests_close();
     void lab_close();                       ///< the destructor's part for all of the lab's
-    /// The place that holds the expert, landed (with `keep` it stays until the token is through its layer); null: none.
-    const uint8_t* guest_at(int layer, int expert, bool keep); std::vector<uint64_t> heat_at_;         ///< lab: [layer] the token its heat stands at (LAB_HEAT_ALL)
+    std::vector<uint64_t> heat_at_;         ///< lab: [layer] the token its heat stands at (LAB_HEAT_ALL)
     std::vector<float> heat_;               ///< lab: [layer * n_expert + e]
     int64_t heated_ = 0, heated_card_ = 0; bool open_later(std::string& err); void later_land(bool wait); bool lands_late() const;   ///< lab: LAB_LAZY
     void land_arrived(int layer); std::vector<uint8_t> arrived_;   ///< lab: ... the copies that are there take their places

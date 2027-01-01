@@ -439,7 +439,6 @@ bool ExpertTier::attach(std::string& err) {
     open_promo_stage();
     for (size_t c = 0; c < shares_.size(); ++c) tune_share(c);
     pool_open();   // lab
-    guests_open();
     return true;
 }
 

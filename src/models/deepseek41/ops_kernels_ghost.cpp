@@ -121,7 +121,6 @@ bool KernelOps::ghost_wait(int il, int T, core::ExpertTier::Lookup& lk, const in
 // Another layer takes about 0.4 ms, and the true pass can only go on after it: none is begun when the reads should land before its half.
 bool KernelOps::ghost_go() {
     if (tier_->reads_landed()) return false;
-    tier_->invite_landed();
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gh_t0_).count() < gh_ms_ - 0.4;
 }
 
@@ -160,8 +159,6 @@ bool KernelOps::ghost_window(int il, int T, bool compute, const float* w, float*
     tier_->touch(tl, uniq, nu);
     for (int u = 0; u < nu; ++u)
         if (lk.dropped[u] && uniq[u] >= 0) tier_->early(tl, uniq[u], uniq, nu);
-    for (int u = 0; u < nu; ++u)
-        if (lk.host[u]) tier_->invite(tl, uniq[u]);
     if (!compute || tier_->reads_landed()) return true;
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, n, g_.n_ff_exp);
@@ -214,8 +211,6 @@ bool KernelOps::ghost_layer(int il, int T, bool compute, const float* w, float* 
     tier_->touch(tl, id, K);
     for (int k = 0; k < K; ++k)
         if (lk.dropped[k] && id[k] >= 0) tier_->early(tl, id[k], id, K);
-    for (int k = 0; k < K; ++k)
-        if (lk.host[k]) tier_->invite(tl, id[k]);
     if (!compute || tier_->reads_landed()) return true;
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, n, g_.n_ff_exp);
