@@ -897,6 +897,7 @@ struct Server {
             char ppb[96];
             std::snprintf(ppb, sizeof ppb, "PP %d %d %.0f %.1f", done, total, pp_ms, pp_rate);
             say(ppb);
+            emit_xmap();   // keep the expert heatmap live during prompt reads (throttled <=2/s inside; no-op when console off)
             if (in.stop_now) throw Interrupted{done};
             if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
             if (!any_decoding()) return;
