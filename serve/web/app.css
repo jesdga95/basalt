@@ -217,7 +217,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100
 .v.big, .v.mid { margin-top: calc(var(--hgap) * .6); font-size: var(--fs-hero); line-height: .9; letter-spacing: -.045em; }
 .v.idle { color: var(--fg); }
 .ch { position: relative; height: 52px; margin-top: 18px; }
-.ch.big { height: auto; min-height: 70px; margin-top: var(--hgap); }
+.ch.big { height: 70px; align-self: start; margin-top: var(--hgap); }
 .ch svg { position: absolute; left: 0; top: 0; width: calc(100% - 34px); height: 100%; overflow: visible; }
 .ch.big { touch-action: pan-y; }
 .ch .hv { position: absolute; top: 0; bottom: 0; width: 0; pointer-events: none; }
