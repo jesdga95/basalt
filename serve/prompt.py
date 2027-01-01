@@ -12,6 +12,7 @@ from itertools import chain
 from serve.engine.errors import KvRoomRefused, split_err
 
 
+FIT_PROMPT_RESERVE = 4096
 CTX_SLACK = 8               # the engine rejects prompt + max_new + 8 > context
 REPLY_KEY = "_reply"        # sampling key: the prompt's token count where the reply this request continues begins
 ADAPTER_KEY = ("adapter",)  # an adapter entry's engine name; no string, so that no request body can hold it
@@ -97,6 +98,14 @@ class PromptText:
         self.asked_max_new: int | None = None   # an explicit cap eligible for fitting, for the shortening log
         self._ids: list[int] | None = None
 
+    def encode_ids(self) -> list[int]:
+        """Tokenize without marking the engine's prompt count as settled (primed still awaits PT)."""
+        ids = self.tok.encode(self.body, parse_special=True, plain=self.plain, cuts=self.cuts) \
+            if self.plain or self.cuts else self.tok.encode(self.body, parse_special=True)
+        if self.tail:
+            ids = ids + self.tok.encode(self.tail, parse_special=True)
+        return ids
+
     @property
     def text(self) -> str:
         """The exact text the header's byte count describes."""
@@ -104,12 +113,8 @@ class PromptText:
 
     def ids(self) -> list[int]:
         if self._ids is None:
-            ids = self.tok.encode(self.body, parse_special=True, plain=self.plain, cuts=self.cuts) \
-                if self.plain or self.cuts else self.tok.encode(self.body, parse_special=True)
-            if self.tail:
-                ids = ids + self.tok.encode(self.tail, parse_special=True)
-            self._ids = ids
-            self.n = len(ids)
+            self._ids = self.encode_ids()
+            self.n = len(self._ids)
         return self._ids
 
     def __len__(self) -> int:
@@ -201,6 +206,38 @@ class PromptText:
             self.n = f["prompt"]
             return str(kv_room_error(message))
         return message
+
+
+def fit_turns(messages, ctx: int, render) -> PromptText:
+    """Find a recent suffix of whole turns. Render every candidate with the same tools and template."""
+    prompt = render(messages)
+    starts = [i for i, m in enumerate(messages) if m["role"] == "user"]
+    if len(starts) < 2:
+        return prompt
+    available = ctx - CTX_SLACK
+    # On small contexts the full reserve would discard all history even on a short chat.
+    budget = available - (FIT_PROMPT_RESERVE if available > FIT_PROMPT_RESERVE else 1)
+    if len(prompt.encode_ids()) <= budget:
+        return prompt
+
+    # Try one turn first. Exponential search and then bisection avoid reencoding a long history once per turn.
+    last = len(starts) - 1
+    lo, hi = 0, None
+    while hi is None or hi > lo + 1:
+        drop = min(last, max(1, 2 * lo)) if hi is None else (lo + hi) // 2
+        start = starts[drop]
+        kept = [m for m in messages[:start] if m["role"] in ("system", "developer")] + messages[start:]
+        candidate = render(kept)
+        n = len(candidate.encode_ids())
+        if n <= budget or drop == last:
+            prompt, count, removed = candidate, n, len(messages) - len(kept)
+            hi = drop
+        else:
+            lo = drop
+    if count < available:
+        print(f"[server] fit-prompt: dropped {removed} oldest message(s); prompt {count} tokens "
+              f"leaves room in the context ({ctx})", flush=True)
+    return prompt
 
 
 def tokens_known(prompt) -> bool:

@@ -65,6 +65,16 @@ class Config(Files):
         self.assertEqual([x for x in start_items(words, []) if x.startswith("adapter")], [f"adapter={self.here / 'always'}"])
         self.assertEqual((a.temperature, a.adapter_files), (0.9, [str(self.here / "always")]))
 
+    def test_fit_prompt_uses_engine_defaults_with_independent_overrides(self):
+        path = self.file({**BASE, "fit-prompt": False},
+                         {"alias": "inherit", "base": "Qwen4", "adapter": "a"},
+                         {"alias": "disable", "base": "Qwen4", "adapter": "b", "fit-prompt": False},
+                         engine={"fit-prompt": True})
+        (a, _, words, _), = model_settings(build_parser(), ["--config", path])
+        self.assertFalse(a.fit_prompt)
+        self.assertEqual([own.fit_prompt for _, own in a.adapters], [True, False])
+        self.assertNotIn("--fit-prompt", words)
+
     def test_routes_belong_to_one_base(self):
         child = {"alias": "code", "adapter": "a", "base": "Qwen4"}
         rule = {"adapter": "code", "match": ["write code", "исправ*"]}

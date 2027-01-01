@@ -11,7 +11,7 @@ from serve.api.grammar import tool_grammar_enabled
 from serve.engine.errors import EngineStarting, ModelBusy
 from serve.frontend import (EFFORT_TIERS, VIDEO_SAMPLING, ToolsWithDeferred, effort_kwargs, forced_call, images_of,
                             mark_think_literals, media_of, unmark_think_literals)
-from serve.prompt import (CTX_SLACK, ContextOverflow, PromptText, log_shortening, overflow_error, pictures_error,
+from serve.prompt import (CTX_SLACK, ContextOverflow, PromptText, fit_turns, log_shortening, overflow_error, pictures_error,
                           replace_surrogates, room_error)
 from serve.prompt_prefix_cache import PromptPrefixCache
 from serve.engine.image_source import POLICY, USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
@@ -321,8 +321,6 @@ class ServicePrompt:
     def _prepare_text(self, messages, tools, kwargs, max_new, force):
         """The text path: the engine tokenizes, so the server sends the rendered prompt as it is and settles the
         answer cap with the engine (clip: cut to the room the context leaves)."""
-        # PromptText handles any surrogates when it measures the wire payload.
-        text, plain, cuts = self._render_segments(messages, tools, kwargs)
         tail = self.dialect.nothink_lead + force if force and kwargs.get("enable_thinking", True) is False else ""
         ctx = self.engine.max_context
         if ctx <= 0:
@@ -334,8 +332,15 @@ class ServicePrompt:
         unset = max_new is None or max_new <= 0
         if unset:
             max_new = ctx - CTX_SLACK
+
+        def render(turns):
+            text, plain, cuts = self._render_segments(turns, tools, kwargs)
+            return PromptText(self.tok, text + tail, plain, tail, clip=unset or self.fit_max_tokens, cuts=cuts)
+
+        prompt = fit_turns(messages, ctx, render) if self.fit_prompt else render(messages)
+        if not getattr(self.engine, "takes_text", False):
+            return self._fit(prompt.ids(), kwargs, None if unset else max_new, force=force)
         max_new = self.output_cap(max_new)
-        prompt = PromptText(self.tok, text + tail, plain, tail, clip=unset or self.fit_max_tokens, cuts=cuts)
         prompt.max_new = max_new
         if self.fit_max_tokens and not unset:
             prompt.asked_max_new = max_new
@@ -360,7 +365,7 @@ class ServicePrompt:
 
     def _prepare(self, messages, tools, kwargs, max_new, force, image_access):
         media = media_of(messages)
-        if not media and getattr(self.engine, "takes_text", False):
+        if not media and (self.fit_prompt or getattr(self.engine, "takes_text", False)):
             return self._prepare_text(messages, tools, kwargs, max_new, force)
         ids = self._prompt_ids(messages, tools, kwargs, force, image_access, media)
         return self._fit(ids, kwargs, max_new, force=force)

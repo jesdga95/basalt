@@ -10,7 +10,7 @@ from serve.prompt import ADAPTER_KEY
 from serve.service import Service
 from serve.util.console import tagged
 
-SETTINGS = ("sampling_defaults", "max_output_tokens", "fit_max_tokens", "reasoning_budget_tokens", "reasoning_wrap_up_mode",
+SETTINGS = ("sampling_defaults", "max_output_tokens", "fit_max_tokens", "fit_prompt", "reasoning_budget_tokens", "reasoning_wrap_up_mode",
             "answer_room", "reasoning_effort", "thinking_loop_tokens", "thinking_max_codeblocks")
 
 
@@ -78,6 +78,7 @@ def adapted_services(svc: Service, a, cfg: dict) -> list:
             raise ValueError(f"{entry.alias}: a default that sets {', '.join(more_samplers_on(sampling))} needs --more-samplers on")
         out.append(AdaptedService(svc, entry.alias, entry.name, {
             "sampling_defaults": sampling, "fit_max_tokens": own.fit_max_tokens, "max_output_tokens": own.max_output_tokens,
+            "fit_prompt": own.fit_prompt,
             "reasoning_budget_tokens": own.reasoning_budget_tokens or 0, "reasoning_wrap_up_mode": own.reasoning_wrap_up,
             "answer_room": own.answer_room, "reasoning_effort": own.reasoning_effort,
             "thinking_loop_tokens": own.thinking_loop_tokens, "thinking_max_codeblocks": own.thinking_max_codeblocks},

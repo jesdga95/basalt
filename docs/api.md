@@ -122,6 +122,22 @@ check that both pages still render.
 `serve/tests/test_openapi.py` holds the routes the document must name, so a route added without a word in the
 document fails a test.
 
+## Prompt fitting
+
+By default, a chat that exceeds the context window returns HTTP 400. To let Basalt drop old turns instead,
+start the server with `--fit-prompt` or set `"fit-prompt": true` in the config's `engine`, model or adapter entry.
+This applies to text chats on `/v1/chat/completions`, `/v1/messages` and `/v1/responses`. It leaves raw prompts,
+token counting and requests with images or video unchanged.
+
+Basalt counts the rendered text with the model tokenizer, including tools and any forced opening. It removes
+oldest user turns together with their replies and tool results until the prompt leaves 4,096 tokens for the
+answer, or only the latest turn and system instructions remain. Contexts too small for that reserve target
+one answer token. If the remaining prompt leaves no answer room, the request still fails. An explicit output
+cap must also fit unless you enable `--fit-max-tokens`.
+
+Fitting costs extra tokenization and can reduce prefix cache reuse. Each trim logs the number of messages
+removed. The model cannot use facts or instructions from discarded turns.
+
 ## Output ceiling
 
 Set `max-output-tokens` in `engine` or on a model entry. The entry overrides the engine setting.
