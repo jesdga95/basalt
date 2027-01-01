@@ -13,9 +13,13 @@
 python3 tools/convert/convert.py --dspark DRAFTER.gguf --into PACK.basalt --undo-dir DIR
 ```
 
-Add `--replace-dspark` to replace an existing drafter in a single-file pack. The new drafter is appended, and the old
-bytes stay in the file for rollback. `--roll-back --into PACK.basalt --undo-dir DIR` restores the previous drafter
-and file size. It checks the old drafter against its saved digest before writing and leaves the pack unchanged if the check fails.
+Add `--replace-dspark` to replace an existing drafter in a single-file pack. Before writing, the converter checks
+that the GGUF data starts inside the file and that tensors with known byte counts fit. It appends the new drafter
+and keeps the old bytes for rollback.
+
+`--roll-back --into PACK.basalt --undo-dir DIR` restores the previous drafter and file size. It checks the saved
+section ranges and the old drafter's digest before restoring a committed replacement. If writing the replacement
+record was interrupted, rollback can discard the partial append only while the original pack header is intact.
 Use a separate undo directory for each attachment or replacement and roll them back in reverse order.
 When making a new pack, `tools/resplit.py --out DIR` compacts the gaps left by a replacement.
 

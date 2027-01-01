@@ -20,7 +20,7 @@ from convert_job import Job, die, source_record  # noqa: E402
 
 
 def check_dspark(path: Path) -> None:
-    """Stops on what the engine's drafter cannot read: another architecture, or dense tensors no decode kernel reads."""
+    """Reject a foreign architecture, truncated weights or a dense type no decode kernel reads."""
     from gguf_reader import GGUFFile
     if not path.is_file():
         die(f"missing input: {path}")
@@ -30,7 +30,12 @@ def check_dspark(path: Path) -> None:
         die(f"{path}: {e}")
     if g.metadata.get("general.architecture") != "dflash":
         die(f"{path} is not a DSpark (dflash) drafter GGUF")
+    size = path.stat().st_size
+    if g.data_start > size:
+        die(f"{path}: truncated GGUF before the tensor data")
     for t in g.tensors:
+        if g.data_start + t.offset + (t.expected_bytes() or 0) > size:
+            die(f"{path}: truncated tensor {t.name}")
         if t.name == "fc.weight" and t.type_name in ("BF16", "F16", "F32"):
             die(f"{path}: {t.name} is {t.type_name}, which no decode kernel reads; take the Q8_0 drafter")
 

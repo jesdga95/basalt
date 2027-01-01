@@ -354,6 +354,23 @@ class DeepSeek41Test(unittest.TestCase):
             convert.add_dspark(self.into_args(dspark=str(d)))
         self.assertFalse((self.t / "undo").exists())
 
+    def test_replace_dspark_rejects_truncated_gguf_before_writing(self):
+        from gguf_reader import GGUFFile
+        convert.convert(self.args(dspark=str(self.drafter())))
+        pack = self.t / "out.basalt"
+        original = pack.read_bytes()
+        drafter = self.drafter(name="corrected.gguf", fill=b"\x13")
+        data = drafter.read_bytes()
+        start = GGUFFile(drafter).data_start
+        for size in (start - 1, start, len(data) - 1):
+            with self.subTest(size=size):
+                drafter.write_bytes(data[:size])
+                undo = self.t / f"undo-{size}"
+                with self.assertRaisesRegex(SystemExit, "truncated"):
+                    convert.add_dspark(self.into_args(dspark=str(drafter), undo_dir=str(undo), replace_dspark=True))
+                self.assertEqual(pack.read_bytes(), original)
+                self.assertFalse(undo.exists())
+
     def test_replace_dspark_cli_and_rollback(self):
         old_drafter = self.drafter()
         new_drafter = self.drafter(name="corrected.gguf", fill=b"\x13")
