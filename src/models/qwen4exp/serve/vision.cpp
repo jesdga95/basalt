@@ -621,6 +621,12 @@ Result prepare_image(const uint8_t* data, size_t bytes, const basalt::vision::Ge
 
 }  // namespace
 
+int Session::image_tokens(int w, int h) const {
+    const auto geo = image_geometry(vision_geometry(), e_.vis_max_tokens);
+    const basalt::vision::Size size = basalt::vision::fit_size(w, h, geo);
+    return size.w / (geo.patch * geo.merge) * (size.h / (geo.patch * geo.merge));
+}
+
 Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, basalt::model::ImageGrid& grid) {
     if (!e_.o.vision_in_engine) return {Status::NotImplemented, "qwen4exp: started without --vision"};
     PreparedImage image;
