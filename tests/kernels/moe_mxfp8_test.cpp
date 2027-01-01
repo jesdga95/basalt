@@ -539,6 +539,16 @@ int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
 
+    // Every section below feeds E2M1 codes through the block-scaled warp MMA (kind::mxf4nvf4, scale_vec::2X). Where
+    // the card has no such instruction the library refuses the product rather than guess a substitute, so there is
+    // nothing to compare against a reference here.
+    int cc_major = 0;
+    if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess) return 77;
+    if (cc_major < 12) {
+        std::printf("SKIP: no block-scaled warp MMA on this card: no E2M1 products to check\n");
+        return 77;
+    }
+
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
         const int E = 2304, F = 1152, n = 128, rows = 4096, k_used = 8, pairs = rows * k_used;
         const size_t gu_bytes = (size_t) (2 * F) * (E / 128) * sizeof(block_mxfp8);

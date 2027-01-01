@@ -1,6 +1,7 @@
 // Parity test of the DeepSeek-V4.1 attention index side (window ring, compressor, indexer) at the real geometry:
 // random inputs against a double-precision host reference with the cache roundings, the packed window rows against the
 // CPU packing byte for byte, independence from the call width T and the position, and a microbench.
+#include <cuda_runtime.h>
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "test_util.hpp"
 
@@ -712,19 +713,33 @@ void test_kv_window_batch(Verdict& v) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // The FP8 indexer runs on the block-scaled tensor-core score kernels. Where a card has no such instruction the
+    // library refuses that product, so running the section there would check the refusal and not the scores.
+    const bool block_scaled_here = [] {
+        int dev = 0, major = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return true;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return true;
+        return major >= 12;
+    }();
+
     Verdict v;
     for (CacheFormat f : {CacheFormat::Fp8, CacheFormat::Fp16}) {
         g_fmt = f;
         test_kv_window(v);
         test_kv_window_batch(v);
         test_compress(v);
-        test_indexer(v);
+        if (f == CacheFormat::Fp8 && !block_scaled_here)
+            std::printf("skip fp8 indexer: no block-scaled warp MMA on this card\n");
+        else
+            test_indexer(v);
     }
     test_frozen(v);
     g_fmt = CacheFormat::Fp8;
     test_top_rows(v);
-    bench();
-    bench_top_rows();
+    if (block_scaled_here) {   // the benches score through the FP8 tensor-core kernels: the product refused here
+        bench();
+        bench_top_rows();
+    }
     (void) argc; (void) argv;
     std::printf(v.failures ? "FAILED (%d)\n" : "PASS\n", v.failures);
     return v.failures ? 1 : 0;

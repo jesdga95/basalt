@@ -1,5 +1,6 @@
 // Parity test of the batched prompt index side (gemm_bf16, kv_window_stage, compress_batch, indexer_select_batch)
 // against the decode-width kernels at the real geometry, plus microbench lines.
+#include <cuda_runtime.h>
 #include "basalt/models/deepseek41/prefill_index.hpp"
 #include "test_util.hpp"
 
@@ -334,16 +335,30 @@ void bench() {
 }  // namespace
 
 int main() {
+    // The FP8 indexer runs on the block-scaled tensor-core score kernels. Where a card has no such instruction the
+    // library refuses that product, so running the section there would check the refusal and not the scores.
+    const bool block_scaled_here = [] {
+        int dev = 0, major = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return true;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return true;
+        return major >= 12;
+    }();
+
     Verdict v;
     test_gemm(v);
     for (CacheFormat f : {CacheFormat::Fp8, CacheFormat::Fp16}) {
         g_fmt = f;
         test_window(v);
         test_compress(v);
-        test_indexer(v);
+        if (f == CacheFormat::Fp8 && !block_scaled_here)
+            std::printf("skip fp8 indexer: no block-scaled warp MMA on this card\n");
+        else
+            test_indexer(v);
     }
-    g_fmt = CacheFormat::Fp8;
-    bench();
+    if (block_scaled_here) {   // the bench scores through the FP8 indexer: the same product the library refuses here
+        g_fmt = CacheFormat::Fp8;
+        bench();
+    }
     std::printf(v.failures ? "FAILED\n" : "PASS\n");
     return v.failures ? 1 : 0;
 }
