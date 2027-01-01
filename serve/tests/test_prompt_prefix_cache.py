@@ -121,6 +121,19 @@ class TestPromptPrefixCache(unittest.TestCase):
         svc = Service(_StubEngine(), tok, tmpl, dialect=Mistral5())
         return svc, tok
 
+    def test_branching_from_a_complete_entry_keeps_the_original_ids(self):
+        cache = PromptPrefixCache()
+        tok = ByteTokenizer()
+        root = cache.encode(tok, "root", (), ())
+        for suffix in ("left", "right"):
+            branch = cache.encode(tok, "root" + suffix, (), (4,))
+            expected = tok.encode("root" + suffix)
+            self.assertEqual(branch, expected)
+            self.assertEqual(branch.geni_str, ",".join(map(str, expected)))
+            branch.clear()
+            self.assertEqual(cache.encode(tok, "root", (), ()), root)
+        self.assertEqual(cache.misses, 1)
+
     def test_multiturn_append_byte_identical_and_incremental(self):
         svc, tok = self._service()
         msgs = [
