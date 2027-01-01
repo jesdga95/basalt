@@ -188,8 +188,13 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                                   !kernels::cpu::stq_pair_supported(el.gu_type);
         const bool mx_ok = m_.exl3_mxfp8_prompt() && uniform_exl3 && stq_mx_w_ && stq_mx_z_ && stq_mx_blobs_[0] && stq_mx_gact_ &&
                            stq_mx_uact_ && stq_mx_hact_ && h_stq_mx_blobs_[0];
+        // the batch decodes every expert of it with the layer line's rate (k2) and vec offset (blob_bytes): a v8 expert
+        // whose own pair or blob differs from the layer line keeps the per-expert path
+        const auto mx_ae = [&](const ActiveExp& ae) {
+            return mx_ok && ae.Lb.gu_type == el.gu_type && ae.Lb.d_type == el.d_type && ae.ebytes == el.blob_bytes;
+        };
         for (const ActiveExp& ae : other) {
-            if (mx_ok && ae.src.dev && ae.ne > kStqFusedRows) {
+            if (mx_ae(ae) && ae.src.dev && ae.ne > kStqFusedRows) {
                 // a hot expert (a 32k chunk's) is split into contiguous pieces of <= kStqMxRows rows: the pieces
                 // stay on the MXFP8 path and keep their rows contiguous in the pair order (assign_rows below)
                 for (int64_t off = 0; off < ae.ne; off += (int64_t) kernels::kStqMxRows) {

@@ -597,6 +597,9 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     if (req.kv_host_vmm && !kv_host_vmm_)
         basalt::log::warn("basalt hy4flash", "--kv-resident host requested, but host NUMA VMM is unavailable; using VRAM KV cells");
     exl3_mxfp8_prompt_ = req.exl3_mxfp8_prompt;
+    if (exl3_mxfp8_prompt_ && g.n_latent != g.n_ff_exp)
+        return {model::Status::Error, "hy4flash: --exl3-mxfp8-prompt needs n_latent == n_ff_exp (this pack has n_latent " +
+                                      std::to_string(g.n_latent) + ", n_ff_exp " + std::to_string(g.n_ff_exp) + ")"};
     diag_rows_ = req.diag_rows;
     if (!req.adapters.empty()) {
         if (!bank_.read(places(), req.adapters, err)) return {model::Status::Error, "hy4flash: " + err};
