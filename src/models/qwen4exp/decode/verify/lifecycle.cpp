@@ -17,6 +17,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
@@ -239,7 +240,25 @@ void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_
     plan_i32_ = ((4 + (cap + 1) + cap + cap + 1) & ~1ll) + 4 * cap + (cap + 1) + 1;
 }
 
-uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int max_t) {
+// On one card dm_init builds the tail even when every expert starts resident. Uniform NVFP4 never needs
+// the peer-coverage fallback, so after a loan every row still writes directly into parts_ (record_moe).
+static bool device_window(const ModelGeometry& g, int64_t k, int rows) {
+    using namespace basalt::kernels;
+    if (basalt::models::qwen4exp::shape_index() != basalt::models::qwen4exp::kA3bShape ||
+        rows < 2 || rows > kVerifyDmMaxRows || k <= 0 || k > kDmCap / rows || diagnostics().zero_doorbell)
+        return false;
+    const auto& lay = cpu::expert_layout();
+    if (!lay.native || g.dense() || lay.fmt.size() != (size_t) g.n_layers) return false;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        const auto& f = lay.fmt[(size_t) l];
+        if (lay.has_per_expert(l) || f.gu_type != GGML_TYPE_NVFP4 || f.up_type != f.gu_type || f.d_type != f.gu_type ||
+            !dec_moe_layer_ok(f, false))
+            return false;
+    }
+    return true;
+}
+
+uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int max_t, bool solo) {
     const basalt::kernels::QsaShapes s = shapes_of(g);
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) k;
     const uint64_t C = (uint64_t) g.ssm_conv_channels, ZV = (uint64_t) g.ssm_value_dim, HV = (uint64_t) g.ssm_v_heads;
@@ -275,10 +294,12 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
     tail_snap_ = b.take<float>(nQ * TS);
     logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
-    shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
+    const bool device_only = solo && device_window(g, k, max_t);
+    shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N);
+    hit_out_ = device_only ? nullptr : b.take<float>(T * K * N);
     hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
     plan_ = b.take<int32_t>((uint64_t) plan_i32_ + 16);
-    staging_ = b.take<uint8_t>((uint64_t) kStagingHost * basalt::kernels::cpu::expert_layout().max_blob);
+    staging_ = device_only ? nullptr : b.take<uint8_t>((uint64_t) kStagingHost * basalt::kernels::cpu::expert_layout().max_blob);
     hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
     uint64_t nat_act = (N / 32) * 36, nat_scratch = basalt::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff);
     for (const auto& f : basalt::kernels::cpu::expert_layout().fmt) {   // the EXL3 types need more of both
@@ -338,13 +359,13 @@ int Verifier::plan_rows(const ModelGeometry& g, int64_t k, int max_t) {
 }
 
 uint64_t Verifier::arena_bytes(const ModelGeometry& g, const NativeHead::Form* head, int64_t n_vocab, int64_t k,
-                               int64_t max_cells, int max_t) {
+                               int64_t max_cells, int max_t, bool solo) {
     max_t = plan_rows(g, k, max_t);
     Verifier v;
     v.head_on_ = head != nullptr;
     if (head != nullptr) v.head_form_ = *head;
     v.size_window(n_vocab, g, max_cells, k, max_t);
-    return v.carve(nullptr, g, k, max_t);
+    return v.carve(nullptr, g, k, max_t, solo);
 }
 
 void Verifier::prepare_device() {
@@ -355,7 +376,7 @@ void Verifier::prepare_device() {
 }
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
-                    const NativeHead* head, int max_t, std::string& err, int max_seg, int max_solo, Dflash2Drafter* drafter) {
+                    const NativeHead* head, int max_t, std::string& err, int max_seg, int max_solo, Dflash2Drafter* drafter, bool solo) {
     g_diag_verifier.store(this);
     diag_verify_fn().store(&diag_active_verifier);
     for (auto& slot : g_live) {
@@ -469,7 +490,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
 
     // ---- the device arena: the same sequence counted, then carved
-    const uint64_t arena_b = carve(nullptr, g, ss.k, max_t);
+    solo = solo && hits.h_res != nullptr && !peer_ && xpeers_.empty() && !tp_sync_ && lb_ == 0 && le_ == g.n_layers;
+    const uint64_t arena_b = carve(nullptr, g, ss.k, max_t, solo);
     arena_held_ = arena_b;
     if (cudaMalloc(&arena_, arena_b) != cudaSuccess) {
         err = "verify: the device arena (" + std::to_string(arena_b >> 20) + " MiB) does not fit";
@@ -489,7 +511,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (cudaMalloc((void**) &prof_, np * 8) != cudaSuccess) { prof_on_ = false; prof_ = nullptr; cudaGetLastError(); }
         else { cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
     }
-    carve((uint8_t*) arena_, g, ss.k, max_t);
+    carve((uint8_t*) arena_, g, ss.k, max_t, solo);
     // ---- the dense STQ-Trellis decode scratch (meta.dense_stq): one carve for every STQ projection of this
     // card's layers' windows.  The rows are the widest window; max_k covers a dual gate+up call (twice the
     // widest input) and every single-matrix input (the SSM's value and conv widths, the QSA's query width, the

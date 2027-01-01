@@ -229,6 +229,8 @@ struct PackRead {
 };
 
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
+KvType kv_type_of(const std::string& kv);
+const char* no_adapters(const Pack& pack, const model::LoadRequest& req);
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
 /// Room for allocations after auto placement, when attach can no longer spill. A lone device session is covered by

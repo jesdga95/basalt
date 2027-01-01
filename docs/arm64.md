@@ -54,8 +54,9 @@ itself. Serve it with an Arm64 Python.
 - **Memory ordering.** x86 keeps loads and stores in order; Arm64 does not. The platform layer (`compiler.hpp`) has `store_fence`,
   `load_fence`, `prefetch` and `cpu_relax` (`isb`); a host thread that polls a word the GPU or another thread wrote takes a load
   fence before it reads what the word covers, and one that publishes takes a store fence first.
-- **Synchronous copies.** On an integrated GPU a `cudaMemcpy` from pageable memory can return before the bytes reach the device, so
-  every synchronous copy of the engine goes through `core/device_copy.hpp`, which synchronizes the default stream after it.
+- **Synchronous copies.** A `cudaMemcpy` from pageable memory can return before the bytes reach the device, on a discrete card as on
+  an integrated GPU, and a non-blocking stream does not wait for them. A synchronous copy whose bytes such a stream reads must go through
+  `core/device_copy.hpp`, which synchronizes the default stream after it.
 
 ## Memory
 
