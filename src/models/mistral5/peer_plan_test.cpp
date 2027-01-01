@@ -1,6 +1,7 @@
 #include "peer_balance.hpp"
 #include "residency.hpp"
 
+#include <array>
 #include <cstdio>
 #include <limits>
 
@@ -109,7 +110,40 @@ int main() {
     test(mixed.winner == 0 && mixed.middle(0) == 5.f && mixed.middle(1) == 7.f, "only matching graph shapes count");
     b.disabled = true;
     test(b.select() == 0 && !b.measuring(), "capture pressure keeps the base plan");
-    for (int arm = 0; arm < 3; ++arm) {
+    Balance staged({4608, 4096, true}, 2560);
+    test(staged.used == 4 && staged.choices[1].routed == 2560 && staged.choices[2].plain == 4608 &&
+             !staged.choices[2].routed && staged.choices[2].dense && !staged.choices[3].active(),
+         "keep plain and dense work before trying the fully local graph");
+    test(Balance({4608, 2048, true}, 0).used == 3 && Balance({0, 4096, false}, 2560).used == 3 &&
+             Balance({0, 0, true}, 0).used == 2 && Balance({}, 0).used == 1,
+         "missing cuts and duplicate local plans need no extra graphs");
+    const auto sweep = [&](int count, std::array<float, 4> times, int expected, uint64_t key = 123) {
+        int visits[Balance::limit]{};
+        for (int n = 0; n < 300; ++n) {
+            const int arm = staged.select(key);
+            if (!staged.measuring()) continue;
+            if (arm < 0 || arm >= count) {
+                test(false, "unexpected graph capture");
+                return;
+            }
+            ++visits[arm];
+            if (!staged.observe(arm, times[arm])) continue;
+            for (int i = 0; i < count; ++i) test(visits[i] == Balance::repeats, "complete paired sweep");
+            test(staged.winner == expected && staged.winner < staged.evaluating, "retain the winner in the next sweep");
+            return;
+        }
+        test(false, "sweep did not finish");
+    };
+    sweep(2, {100, 101}, 0);
+    sweep(2, {100, 97}, 1);
+    sweep(3, {100, 97, 94}, 2);
+    sweep(4, {100, 99, 96, 92}, 2);  // Local misses its larger margin.
+    sweep(3, {100, 99, 91}, 2);
+    sweep(4, {100, 97, 91, 80}, 3);
+    sweep(4, {70, 95, 96, 100}, 0);
+    sweep(2, {100, 90}, 1);
+    sweep(2, {90, 100}, 0, 124);  // Pressure from another shape cannot trigger a new capture.
+    for (int arm = 0; arm < Balance::limit; ++arm) {
         using namespace basalt::models::mistral5;
         const auto key = single_window_graph_key(65536, true, 4, 4, 2, true, arm);
         test(single_window_graph_keys(key) == 65536 && ((key >> 18) & 3) == unsigned(arm), "independent graph key");

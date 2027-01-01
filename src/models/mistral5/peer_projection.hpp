@@ -1,5 +1,6 @@
 #pragma once
 #include <cstring>
+#include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/log.hpp"
 #include "models/mistral5/peer_balance.hpp"
 #include "models/mistral5/kernels/peer_tiles.hpp"
@@ -39,6 +40,15 @@ class Stripe {
     std::unordered_set<const void*> routed;
     const void* pending = nullptr;
     void *x0 = nullptr, *x1 = nullptr, *y0 = nullptr, *y1 = nullptr;
+    // Shard the vocabulary proxy on complete output rows. The primary
+    // keeps the entire table for prompt, fallback, batches and constrained draws.
+    uint8_t* vocab = nullptr;
+    float *scores = nullptr, *transit = nullptr;
+    cudaStream_t collect = nullptr;
+    cudaEvent_t collected = nullptr;
+    int kept = 0, send[cap]{};
+    void* aux = nullptr;
+    void prepare_vocab(const Mistral5Model& m);
     uint8_t* slab = nullptr;
     void* hidden = nullptr;
     float* odd = nullptr;
@@ -52,6 +62,9 @@ public:
         if (helper >= 0) {
             core::OnDevice on(helper);
             if (compute) cudaStreamSynchronize(compute);
+            if (aux) cudaFree(aux);
+            if (vocab) cudaFree(vocab);
+
             if (slab) cudaFree(slab);
             if (hidden) cudaFree(hidden);
             if (buf) cudaFree(buf);
@@ -60,9 +73,12 @@ public:
             if (compute) cudaStreamDestroy(compute);
             if (computed) cudaEventDestroy(computed);
         }
+        if (transit) cudaFreeHost(transit);
         if (odd) cudaFree(odd);
         if (hx) cudaFreeHost(hx);
         if (hy) cudaFreeHost(hy);
+        if (collect) cudaStreamDestroy(collect);
+        if (collected) cudaEventDestroy(collected);
         if (edge) cudaStreamDestroy(edge);
         if (started) cudaEventDestroy(started);
         if (finished) cudaEventDestroy(finished);
@@ -202,7 +218,8 @@ private:
             check(cudaStreamSynchronize(compute), "warmup sync");
         }
         if (!prepare_branch(m)) return false;
-        return calibrate(m, sources);
+        if (!calibrate(m, sources)) return false;
+        return true;
     }
     bool calibrate(const Mistral5Model& model, const std::vector<const uint8_t*>& sources);
 
@@ -238,6 +255,44 @@ private:
     }
 
 public:
+    void tune_proxy(const Mistral5Model& m) {
+        try { prepare_vocab(m); }
+        catch (const NoSpace&) { for (int& n : send) n = 0; }
+    }
+    bool share_vocab(int cols) const { return cols > 0 && cols <= cap && send[cols - 1] > 0; }
+    void readout(const Mistral5Model& m, const void* q, float* out, int cols, float depth, cudaStream_t stream, bool probe = false) {
+        const auto& head = m.head();
+        kernels::PdlScope plain(false);
+        const int n = send[cols - 1], pitch = (int)head.rows;
+        const size_t bytes = size_t(n) * sizeof(float);
+        // Only a few KiB of readout codes. Keep both halves on the same
+        // paths as the peer projection, with the original publish event.
+        static_assert(qbytes % 16 == 0);
+        const bool tiled = (reinterpret_cast<uintptr_t>(q) & 15u) == 0;
+        if (tiled) move_rows(q, x0, qbytes, qbytes, cols, stream);
+        else check(cudaMemcpyAsync(hx, q, qbytes * cols, cudaMemcpyDeviceToHost, stream), "vocab input");
+        check(cudaEventRecord(sent, stream), "vocab publish");
+        {
+            core::OnDevice on(helper);
+            check(cudaStreamWaitEvent(compute, sent), "vocab wait");
+            if (tiled) move_rows(x1, dx, qbytes, qbytes, cols, compute);
+            else check(cudaMemcpyAsync(dx, hx, qbytes * cols, cudaMemcpyHostToDevice, compute), "vocab receive");
+            kernels::mx_vhead_slab(vocab, kept, kept - n, dx, scores, n, n, cols, aux, compute);
+
+            check(cudaEventRecord(computed, compute), "vocab result");
+        }
+        // The helper's result occupies a disjoint suffix in each column.
+        // Transfer it as soon as the peer finishes, beside the main scan.
+        check(cudaStreamWaitEvent(collect, computed), "readout team");
+        check(cudaMemcpy2DAsync(out + pitch - n, pitch * sizeof(float), transit, bytes, bytes, cols,
+                                cudaMemcpyHostToDevice, collect), "vocab collect");
+        check(cudaEventRecord(collected, collect), "readout suffix");
+        kernels::mx_vhead_slab(m.vproxy(), pitch, 0, q, out, pitch - n, pitch, cols, m.vhead_scratch(), stream);
+        check(cudaStreamWaitEvent(stream, collected), "vocab join");
+        kernels::mx_vhead_recut(out, pitch, cols, m.vhead_scratch(), depth, stream);
+        if (!probe) kernels::mx_vhead_rescore(head.w, q, out, K, pitch, cols, m.vhead_scratch(), stream);
+
+    }
     void* mirror() const { return x0; }
     void dense(const Mx8& up, const Mx8& down, const void* q, void* temp, float* y, int rows, float clamp, cudaStream_t st) {
         auto* tile = shards.at(up.w);

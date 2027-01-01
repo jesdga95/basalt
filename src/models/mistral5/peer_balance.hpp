@@ -8,13 +8,24 @@ namespace basalt::models::mistral5::asym {
 // A small set of immutable graph shapes. Compare whole replayed windows of the same width.
 // Profile zero is the startup winner. Other profiles reduce contention or keep all work local.
 struct Balance {
-    static constexpr int limit = 3, repeats = 7;
+    static constexpr int limit = 4, repeats = 7;  // Two profile bits in single_window_graph_key.
     Division choices[limit]{};
     int used = 1, winner = 0, current = 0;
     int delay = 32, tick = 0, evaluating = 0;
     float sample[limit][repeats]{};
     uint64_t shape = 0;
     bool disabled = false;
+
+    Balance() = default;
+    Balance(Division base, int light) {
+        choices[0] = base;
+        if (base.routed) {
+            if (light) add({base.plain, light, base.dense});
+            // Leave the helper free for experts on routed blocks only.
+            add({base.plain, 0, base.dense});
+        }
+        add({});
+    }
 
     void add(Division d) {
         for (int i = 0; i < used; ++i)
@@ -32,23 +43,23 @@ struct Balance {
         }
         // Never compare different context buckets, residency or output head paths.
         // On repeated shape changes let the incumbent run before attempting a fresh sweep.
-        if (tick && shape != key) {
-            tick = 0;
-            delay = 8;
-            return current = winner;
+        if (!evaluating || shape != key) {
+            evaluating = std::max(2, winner + 1);
+            shape = key;
+            if (tick) {
+                tick = 0;
+                delay = 8;
+                return current = winner;
+            }
         }
-        shape = key;
         // Rotate the order so one profile does not always pay the first-window cost.
-        // The fully local graph costs memory and time to capture. Probe it only after
-        // observing pressure on the helper or when it is the only alternative.
-        if (evaluating == 0) evaluating = std::min(used, 2);
         int round = tick / evaluating, i = tick % evaluating;
         return current = (round & 1) ? evaluating - 1 - i : i;
     }
 
     float middle(int i) const { return sample[i][repeats / 2]; }
     bool observe(int profile, float ms) {
-        if (!measuring() || current != profile || !(ms > 0) || !std::isfinite(ms)) return false;
+        if (!measuring() || current != profile || profile < 0 || profile >= evaluating || !(ms > 0) || !std::isfinite(ms)) return false;
         sample[profile][tick / evaluating] = ms;
         if (++tick < evaluating * repeats) return false;
         int wins[limit]{};
@@ -57,15 +68,20 @@ struct Balance {
                 wins[i] += sample[i][r] < sample[winner][r];
         for (int i = 0; i < evaluating; ++i) std::sort(sample[i], sample[i] + repeats);
         int best = winner;
+        bool pressure = false;
         for (int i = 0; i < evaluating; ++i) {
             const float margin = choices[i].active() ? 0.98f : 0.95f;
+            if (choices[i].active() && middle(i) < 0.95f * middle(0)) pressure = true;
             if (wins[i] >= 5 && middle(i) < margin * middle(winner) && middle(i) < middle(best)) best = i;
         }
+        // A winning smaller suffix warrants trying zero routed rows. Add at most one graph
+        // per sweep, reserving the fully local probe for stronger pressure. Keep the incumbent.
+        const bool lighter = used == 4 && evaluating == 2 && winner == 0 && best == 1;
+        const int next = pressure || lighter ? std::min(used, evaluating + 1) : std::max(2, best + 1);
+        delay = next > evaluating ? 48 : 240;
+        evaluating = next;
         winner = best;
-        const bool pressure = used == 3 && middle(1) < 0.95f * middle(0);
-        evaluating = (pressure || winner == 2) ? used : std::min(used, 2);
         tick = 0;
-        delay = pressure && winner != 2 ? 48 : 240;
         return true;
     }
 };

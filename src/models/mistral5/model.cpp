@@ -859,6 +859,10 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         const bool zeroed = cudaMemset(vhead_scr_, 0, basalt::kernels::mx_vhead_scratch_bytes()) == cudaSuccess;
         basalt::kernels::mx_vproxy_pack(head_[0].w, (int) pack_.geo.n_embd, head_[0].rows, vproxy_[0], nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess || !zeroed) return {model::Status::Error, "mistral5: the verify head's copy failed"};
+        if (stripe) {
+            try { stripe->tune_proxy(*this); }
+            catch (const std::exception& e) { return {model::Status::Error, std::string("mistral5: proxy calibration: ") + e.what()}; }
+        }
     }
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
     for (int i = 0; i < slots_; ++i) {

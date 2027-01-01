@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
@@ -759,6 +760,67 @@ void vproxy_pack_dispatch(const void* mxfp8_rows, int64_t n, void* proxy, cudaSt
         (const uint8_t*) mxfp8_rows, n, (uint32_t*) proxy, (__half*) ((char*) proxy + vlevels_bytes(N_IN, n)));
 }
 
+
+// Preserve the primary kernel's disjoint groups, including the last partial group.
+// Per-shard estimates have already been written, but neither local cutoff is used.
+__global__ void recut_proxy(const float* y, int n_out, int NC, VScratch* vs, float depth, int primary_grid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int WARPS = 4;
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int n_tiles = n_out / 16, chunk = max(1, n_tiles / VTARGET), ocol = tid >> 4;
+    float vmax = __int_as_float(0xff800000);
+    // Each CTA reproduces one whole histogram chunk of the original
+    // persistent scan. Keep the primary grid stride, even for the short tail.
+    int first = (blockIdx.x / primary_grid) * (chunk * primary_grid) + blockIdx.x % primary_grid;
+    for (int j = 0, tile = first; j < chunk && tile < n_tiles; ++j, tile += primary_grid) {
+        if (ocol < NC) vmax = fmaxf(vmax, y[(size_t) ocol * n_out + 16 * tile + (tid & 15)]);
+    }
+    if (first < n_tiles) emit_vscore_max<4>(vmax, lane, ocol, vs);
+    __shared__ bool last;
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        last = atomicInc(&vs->done_score, gridDim.x - 1) == gridDim.x - 1;
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    for (int c = warp; c < NC; c += WARPS) {
+        unsigned v[VHIST / 32], tot[VHIST / 32];
+#pragma unroll
+        for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
+#pragma unroll
+        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
+        unsigned run = 0, row_v = 0, top_v = 0;
+        int row = -1, top = -1;
+#pragma unroll
+        for (int i = VHIST / 32 - 1; i >= 0; --i)
+            if (row < 0) {
+                if (top < 0 && tot[i] > 0) { top = i; top_v = v[i]; }
+                if (run + tot[i] >= (unsigned) VKEEP) { row = i; row_v = v[i]; }
+                else run += tot[i];
+            }
+        int bin = -1;
+        if (row >= 0) {
+            unsigned suf = row_v;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const unsigned u = __shfl_down_sync(0xffffffffu, suf, o);
+                if (lane + o < 32) suf += u;
+            }
+            const unsigned m = __ballot_sync(0xffffffffu, run + suf >= (unsigned) VKEEP);
+            bin = row * 32 + 31 - __clz((int) m);
+        }
+        if (depth > 0.0f && bin > 0) {   // every row within `depth` of the best one too
+            const int best = top * 32 + 31 - __clz((int) __ballot_sync(0xffffffffu, top_v > 0u));
+            bin = min(bin, max(0, best - (int) ((depth + VDEPTH_DELTA - VDELTA) * VBIN)));
+        }
+        if (lane == 0)
+            vs->thr[c] = bin > 0 ? (float) (bin - VHIST / 2) / VBIN - VDELTA : __int_as_float(0xff800000);
+        for (int i = lane; i < VHIST; i += 32) vs->hist[c][i] = 0u;
+    }
+#endif
+}
 constexpr bool supported_width(int n_in) { return n_in == 2048 || n_in == 3072 || n_in == 4096; }
 
 }  // namespace
@@ -815,6 +877,29 @@ void vhead_check(const char* what) {
 }
 
 }  // namespace
+
+void mx_vhead_slab(const void* proxy, int total, int start, const void* x, float* out, int rows, int pitch,
+                   int cols, void* scratch, void* stream) {
+    const auto* wq = (const uint4*)((const char*)proxy + (size_t)start * 768);
+    const auto* sc = (const uint4*)((const char*)proxy + (size_t)total * 768 + (size_t)start * 192);
+    const unsigned grid = vscore_grid<3072>(rows);
+    const auto st = (cudaStream_t) stream;
+#define PEER_VS(N) launch_pdl(mx_vscore_kernel<3072, N>, dim3(grid), dim3(256), 0, st, wq, sc, (const Q81Block*)x, out, rows, (VScratch*)scratch, (const int*)nullptr, (int64_t)pitch, 0.f)
+    switch (cols) {
+        case 1: PEER_VS(1); break;
+        case 2: PEER_VS(2); break;
+        case 3: PEER_VS(3); break;
+        case 4: PEER_VS(4); break;
+    }
+#undef PEER_VS
+    vhead_check("peer score");
+}
+void mx_vhead_recut(const float* out, int rows, int cols, void* scratch, float depth, void* stream) {
+    const int g = vscore_grid<3072>(rows), tiles = rows / 16;
+    const int per = g * std::max(1, tiles / VTARGET);
+    recut_proxy<<<g * ((tiles + per - 1) / per),128,0,(cudaStream_t)stream>>>(out, rows, cols, (VScratch*)scratch, depth,g);
+    vhead_check("peer histogram");
+}
 
 void mx_vhead_score(const void* proxy, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* scratch,
                     void* stream, const int* col_from, int64_t ld_y, float depth) {

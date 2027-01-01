@@ -34,6 +34,93 @@ struct Probe {
 };
 }  // namespace
 
+void Stripe::prepare_vocab(const Mistral5Model& m) {
+    if (!m.vproxy() || !m.vhead_scratch()) return;
+    const auto& head = m.head();
+    constexpr size_t proxy_row = K / 4 + K / 16;
+    if (head.paired || !head.w || head.K != K || head.rows < 65536 || head.rows > 1048576 || head.rows % 2048) return;
+    kernels::PdlScope plain(false);
+    const int v = (int)head.rows;
+    {
+        core::OnDevice on(helper);
+        size_t free, total;
+        check(cudaMemGetInfo(&free, &total), "vocab headroom");
+        constexpr size_t margin = 640ull << 20;
+        if (free <= margin) return;
+        kept = int(std::min<size_t>(v / 2, (free - margin) / (proxy_row + cap * sizeof(float)))) / 2048 * 2048;
+        if (kept < 16384) return;
+        allocate(cudaMalloc(&vocab, size_t(kept) * proxy_row), "vocab suffix");
+        allocate(cudaMalloc(&aux, kernels::mx_vhead_scratch_bytes()), "helper histogram");
+        check(cudaMemsetAsync(aux, 0, kernels::mx_vhead_scratch_bytes(), compute), "zero helper histogram");
+
+    }
+    allocate(cudaStreamCreateWithFlags(&collect, cudaStreamNonBlocking), "readout copy stream");
+    allocate(cudaEventCreateWithFlags(&collected, cudaEventDisableTiming), "readout joined");
+    allocate(cudaHostAlloc(&transit, cap * kept * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "vocab staging");
+    {
+        core::OnDevice on(helper);
+        check(cudaHostGetDevicePointer(&scores, transit, 0), "map score mirror");
+    }
+    std::vector<uint8_t> copy(size_t(kept) * proxy_row);
+    const size_t codes = K / 4, scales = K / 16;
+    check(cudaMemcpy(copy.data(), m.vproxy() + size_t(v-kept) * codes, kept * codes, cudaMemcpyDeviceToHost), "vocab codes");
+    check(cudaMemcpy(copy.data() + kept * codes, m.vproxy() + v * codes + (v-kept) * scales, kept * scales,
+                     cudaMemcpyDeviceToHost), "vocab scales");
+    {
+        core::OnDevice on(helper);
+        check(cudaMemcpy(vocab, copy.data(), copy.size(), cudaMemcpyHostToDevice), "vocab mirror");
+        check(cudaStreamSynchronize(nullptr), "vocab upload");
+    }
+    Probe p;
+    allocate(cudaEventCreate(&p.begin), "readout begin");
+    allocate(cudaEventCreate(&p.end), "readout end");
+    allocate(cudaMalloc(&p.output, cap * v * sizeof(float)), "readout probe");
+    allocate(cudaMalloc(&p.codes, cap * qbytes), "readout codes");
+    std::vector<float> signal(K * cap);
+    for (size_t i = 0; i < signal.size(); ++i) signal[i] = float(int((i * 197) % 257) - 128) / 128.f;
+    check(cudaMemcpy(p.output, signal.data(), signal.size() * sizeof(float), cudaMemcpyHostToDevice), "readout signal");
+    kernels::native_quantize_q8_1(p.output, p.codes, K, cap, edge);
+    for (int cols = 1; cols <= cap; ++cols) {
+        auto run = [&](int) {
+            if (share_vocab(cols)) readout(m, p.codes, p.output, cols, kVheadDepth, edge, true);
+            else kernels::mx_vhead_score(m.vproxy(), p.codes, p.output, K, v, cols, m.vhead_scratch(), edge, nullptr, 0, kVheadDepth);
+        };
+        auto measure = [&]() {
+            Samples s{};
+            for (float& x : s) x = p.time(edge, run);
+            return median(s) / 8;
+        };
+        const float local = measure();
+        auto snapshot = [&]() {
+            auto bytes = p.snapshot(cols * v);
+            const size_t n = bytes.size();
+            bytes.resize(n + cols * sizeof(float));
+            check(cudaMemcpy(bytes.data() + n, kernels::mx_vhead_cutoffs(m.vhead_scratch()), cols * sizeof(float),
+                             cudaMemcpyDeviceToHost), "probe cutoffs");
+            return bytes;
+        };
+        const auto golden = snapshot();
+        int chosen = 0;
+        float best = local;
+        for (int part = 1; part <= 6; ++part) {
+            int n = (kept * (part + 4) / 16) / 2048 * 2048;
+            if (n == 0 || n == send[cols - 1]) continue;
+            send[cols - 1] = n;
+            // Do not allow a stale last column to pass the parity test.
+            check(cudaMemsetAsync(p.output, 0xff, size_t(cols) * v * sizeof(float), edge), "poison output");
+            const float ms = measure();
+            const bool exact = snapshot() == golden;
+            basalt::log::info("basalt mistral5", "peer score test cols=%d n=%d ms=%.4f exact=%d", cols,n,ms,int(exact));
+            if (ms < best && use_helper(local, ms) && exact) {
+                best = ms; chosen = n;
+            }
+        }
+        send[cols - 1] = chosen;
+        basalt::log::info("basalt mistral5", "peer proxy cols=%d cap=%d chosen=%d local=%.4f ms result=%.4f ms",
+                          cols, kept, chosen, local, best);
+    }
+}
+
 bool Stripe::calibrate(const Mistral5Model& model, const std::vector<const uint8_t*>& sources) {
     kernels::PdlScope plain(false);
     Probe probe;
@@ -135,11 +222,9 @@ bool Stripe::calibrate(const Mistral5Model& model, const std::vector<const uint8
             d.dense = probe.snapshot(rows * K) == reference;
             if (!d.dense) basalt::log::info("basalt mistral5", "peer dense probe mismatch rows=%d, keeping local", rows);
         }
-        auto& balance = feedback[rows - 1];
-        balance.choices[0] = d;
+        int light = 0;
         if (d.routed) {
             // The helper also runs experts. Test a smaller suffix on those blocks.
-            int light = 0;
             for (int i = 0; i < cuts && cut(i) * 3 <= d.routed * 2; ++i)
                 if (profile.split[i] > 0) light = cut(i);
             if (light) {
@@ -149,9 +234,8 @@ bool Stripe::calibrate(const Mistral5Model& model, const std::vector<const uint8
                 project(light, 3);
                 if (probe.snapshot(rows * N) != reference) light = 0;
             }
-            balance.add({d.plain, light, d.dense});
         }
-        balance.add({});
+        feedback[rows - 1] = Balance(d, light);
         active |= d.active();
         basalt::log::info("basalt mistral5", "peer plan rows=%d plain=%d routed=%d dense=%d cap=%d",
                           rows, d.plain, d.routed, int(d.dense), take);
@@ -167,10 +251,12 @@ int Stripe::choose(int rows, uint64_t key) {
             float ms = 0;
             check(cudaEventElapsedTime(&ms, started, finished), "window time");
             auto& prev = feedback[measured];
+            const int sampled = prev.evaluating;
             if (prev.observe(variant, ms)) {
                 const auto& d = prev.choices[prev.winner];
-                basalt::log::info("basalt mistral5", "peer window rows=%d ms=%.3f/%.3f/%.3f plain=%d routed=%d dense=%d",
-                                  measured + 1, prev.middle(0), prev.middle(1), prev.middle(2), d.plain, d.routed, int(d.dense));
+                basalt::log::info("basalt mistral5", "peer window rows=%d ms=%.3f/%.3f/%.3f/%.3f plain=%d routed=%d dense=%d",
+                                  measured + 1, prev.middle(0), prev.middle(1), sampled > 2 ? prev.middle(2) : 0.f,
+                                  sampled > 3 ? prev.middle(3) : 0.f, d.plain, d.routed, int(d.dense));
             }
             measured = -1;
         } else if (status != cudaErrorNotReady) {
