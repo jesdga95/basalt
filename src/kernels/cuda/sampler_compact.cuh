@@ -1,11 +1,15 @@
 // src/kernels/cuda/sampler_compact.cuh - filter before sorting for solo windows.
 #pragma once
-#include "sampler_wide.cuh"
+#include "sampler_common.cuh"
+#include "philox.cuh"
+#include <cmath>
+#include <climits>
 #include "basalt/kernels/sampler_compact.hpp"
 
 namespace basalt::kernels {
 namespace {
 
+constexpr unsigned kCompactFullMask = 0xFFFFFFFFu;
 constexpr int kCompactVocab = 262144;
 constexpr int kCompactThreads = 128;
 constexpr int kCompactGroups = 512;
@@ -36,7 +40,7 @@ __device__ __forceinline__ T compact_sort(T x, T* shared, int n) {
                 other = shared[i ^ off];
                 __syncthreads();
             } else {
-                other = __shfl_xor_sync(kFullMask, x, off);
+                other = __shfl_xor_sync(kCompactFullMask, x, off);
             }
             const bool low = ((i & size) == 0) == ((i & off) == 0);
             if (low ? other < x : other > x) x = other;
@@ -47,7 +51,7 @@ __device__ __forceinline__ T compact_sort(T x, T* shared, int n) {
 
 __device__ __forceinline__ unsigned compact_min(unsigned x) {
 #pragma unroll
-    for (int d = 16; d; d >>= 1) x = min(x, __shfl_xor_sync(kFullMask, x, d));
+    for (int d = 16; d; d >>= 1) x = min(x, __shfl_xor_sync(kCompactFullMask, x, d));
     return x;
 }
 
@@ -97,12 +101,12 @@ compact_limit(CompactRow* rows, const SamplerParams p) {
 }
 
 __device__ __forceinline__ void compact_append(CompactRow& r, unsigned k, unsigned cut, int id) {
-    const unsigned mask = __ballot_sync(kFullMask, k <= cut && k != 0xff800000u);
+    const unsigned mask = __ballot_sync(kCompactFullMask, k <= cut && k != 0xff800000u);
     if (!mask) return;
     const int lane = threadIdx.x & 31;
     int base = 0;
     if (!lane) base = atomicAdd(&r.n, __popc(mask));
-    base = __shfl_sync(kFullMask, base, 0);
+    base = __shfl_sync(kCompactFullMask, base, 0);
     const unsigned bit = 1u << lane;
     const int at = base + __popc(mask & (bit - 1));
     if ((mask & bit) && (unsigned) at < kCompactCap)
@@ -151,14 +155,14 @@ compact_mass(const float* __restrict__ logits, const SamplerParams p, CompactRow
         compact_append(r, k, cut, id);
     }
 #pragma unroll
-    for (int off = 16; off; off >>= 1) sum += __shfl_xor_sync(kFullMask, sum, off);
+    for (int off = 16; off; off >>= 1) sum += __shfl_xor_sync(kCompactFullMask, sum, off);
     __shared__ double parts[kMassThreads / 32];
     if (!lane) parts[i >> 5] = sum;
     __syncthreads();
     if (i < 32) {
         sum = lane < kMassThreads / 32 ? parts[lane] : 0.;
 #pragma unroll
-        for (int off = 16; off; off >>= 1) sum += __shfl_xor_sync(kFullMask, sum, off);
+        for (int off = 16; off; off >>= 1) sum += __shfl_xor_sync(kCompactFullMask, sum, off);
         if (!lane) {
             r.peak[2 * b] = __double2loint(sum);
             r.peak[2 * b + 1] = __double2hiint(sum);
@@ -181,9 +185,9 @@ __device__ __forceinline__ int compact_nucleus(const CompactRow& r, const Sample
     double cum = i < n ? exp((double) wide_value((unsigned) (item >> 32)) - (double) mx) : 0.;
 #pragma unroll
     for (int off = 1; off < 32; off <<= 1) {
-        const double v = __shfl_up_sync(kFullMask, cum, off);
+        const double v = __shfl_up_sync(kCompactFullMask, cum, off);
         if (lane >= off) cum += v;
-        a += __shfl_xor_sync(kFullMask, a, off);
+        a += __shfl_xor_sync(kCompactFullMask, a, off);
     }
     if (lane == 31) {
         parts[w] = a;
@@ -194,9 +198,9 @@ __device__ __forceinline__ int compact_nucleus(const CompactRow& r, const Sample
         double sum = parts[lane], c = ends[lane];
 #pragma unroll
         for (int off = 1; off < 32; off <<= 1) {
-            const double v = __shfl_up_sync(kFullMask, c, off);
+            const double v = __shfl_up_sync(kCompactFullMask, c, off);
             if (lane >= off) c += v;
-            sum += __shfl_xor_sync(kFullMask, sum, off);
+            sum += __shfl_xor_sync(kCompactFullMask, sum, off);
         }
         if (!lane) total = sum;
         ends[lane] = c;
@@ -312,17 +316,17 @@ compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __
         double incl = term;
 #pragma unroll
         for (int off = 1; off < 32; off <<= 1) {
-            const double o = __shfl_up_sync(kFullMask, incl, off);
+            const double o = __shfl_up_sync(kCompactFullMask, incl, off);
             if (lane >= off) incl = incl + o;
         }
-        const double lane_excl = __shfl_up_sync(kFullMask, incl, 1);
+        const double lane_excl = __shfl_up_sync(kCompactFullMask, incl, 1);
         if (lane == 31) warp_incl[w] = incl;
         __syncthreads();
         if (w == 0) {
             double z = warp_incl[lane];
 #pragma unroll
             for (int off = 1; off < 32; off <<= 1) {
-                const double o = __shfl_up_sync(kFullMask, z, off);
+                const double o = __shfl_up_sync(kCompactFullMask, z, off);
                 if (lane >= off) z = z + o;
             }
             warp_incl[lane] = z;
@@ -331,7 +335,7 @@ compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __
         const double prefix = (w > 0 ? warp_incl[w - 1] : 0.) + (lane > 0 ? lane_excl : 0.);
         const double thr = (double) philox_uniform(row_seed(p, t), row_counter(p, t)) * warp_incl[31];
         const bool hit = i < n && thr < prefix + term;
-        const unsigned hits = __ballot_sync(kFullMask, hit);
+        const unsigned hits = __ballot_sync(kCompactFullMask, hit);
         if (lane == 0 && hits) atomicMin(&pi, w * 32 + __ffs(hits) - 1);
         __syncthreads();
         if (i == pi) out[t] = (int) item;
