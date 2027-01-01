@@ -22,7 +22,7 @@ int ExpertTier::limit_decode_homes(int homes, int peer_slots) const {
     if (cudaGetDevice(&main_dev) != cudaSuccess) return homes;
     const double main_rate = core::calibrate_decode_expert_rate(main_dev, s_.n_embd, s_.n_ff);
     const double peer_rate = core::calibrate_decode_expert_rate(s_.gpus.cards[1].device, s_.n_embd, s_.n_ff);
-    basalt::log::info(s_.area.c_str(), "decode calibration: main %.0f GB/s, fastest peer %.0f GB/s (main homes %d)",
+    basalt::log::info(s_.area.c_str(), "decode calibration: main %.0f GB/s, peer %.0f GB/s (main homes %d)",
                       main_rate / 1e9, peer_rate / 1e9, homes);
     const int target = policy::decode_homes(n_expert_, s_.top_k, homes, peer_slots, main_rate, peer_rate);
     if (target >= homes) return homes;
