@@ -343,7 +343,7 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
     using EncodeTurns = basalt::model::ModelSession::EncodeTurns;
     const EncodeTurns turns = session().encode_turns();
     if (turns == EncodeTurns::InsideImage) session().set_encode_turn(windows);
-    const auto before_picture = [&] {
+    const auto before_picture = [&](size_t left) {
         if (turns != EncodeTurns::BetweenImages || !read_window_ready()) {
             part = Clock::now();
             return true;
@@ -351,6 +351,7 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
         session().images_done();
         if (!windows()) return false;
         images_begin();
+        if (left > 1) session().images_expect((int) left);
         return true;
     };
     // EYIELD: another request waits. The encode ends with the pictures or groups under way, and the server asks for the rest.
@@ -507,7 +508,8 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
                               std::to_string(image.grid.ny) + " " + std::to_string(elapsed()) + fit +
                               (handle.empty() ? "" : " media=" + handle));
         };
-        for (size_t i = 0; i + 1 < words.size() && fail.empty() && !(yielded = i > 0 && gives_way()) && before_picture();) {
+        for (size_t i = 0; i + 1 < words.size() && fail.empty() && !(yielded = i > 0 && gives_way()) &&
+                           before_picture((words.size() - i) / 2);) {
             basalt::core::progress_beat();
             std::vector<uint8_t> first_bytes;
             if (!read_image(i, first_bytes)) { fail = "cannot read the image " + words[i]; break; }
