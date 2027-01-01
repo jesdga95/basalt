@@ -98,15 +98,22 @@ inline basalt::prefill::mmq::ClampedTails clamped_tails_of(const ExpertLayer& el
     return t;
 }
 
-inline ExpertTails tails_of(const ExpertLayer& el, const uint8_t* blobs, const int32_t* bounds, int n) {
+inline ExpertTails tails_of(const ExpertLayer& el, const void* const* w_ptrs, const uint8_t* blobs,
+                            const int32_t* bounds, int n, bool scale_down = true) {
     ExpertTails t;
     if (el.gu_type != kNvfp4) return t;
+    t.ptrs = reinterpret_cast<const uint8_t* const*>(w_ptrs);
     t.blobs = blobs;
     t.stride = staged_stride(el);
     t.tail_off = el.blob_bytes - kernels::cpu::kNvfp4Tail;
     t.bounds = bounds;
     t.n = n;
+    t.scale_down = scale_down;
     return t;
+}
+
+inline ExpertTails tails_of(const ExpertLayer& el, const uint8_t* blobs, const int32_t* bounds, int n) {
+    return tails_of(el, nullptr, blobs, bounds, n, true);
 }
 
 }  // namespace prefill_ffn_detail
@@ -307,7 +314,7 @@ private:
     void *xq1_ = nullptr, *xq2_ = nullptr, *xq_tok_ = nullptr;
     uint16_t* x_f16_ = nullptr;
     int32_t *ident_ = nullptr, *sbnd_ = nullptr;
-    float *gu_ = nullptr, *rows_ = nullptr;
+    float *gu_ = nullptr, *rows_ = nullptr, *h_ad_ = nullptr;
     size_t gu_bytes_ = 0;
     bool has_iq_ = false;
     void* iq_scr_ = nullptr;

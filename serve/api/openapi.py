@@ -379,7 +379,7 @@ def _schemas() -> dict:
                        "description": "seconds for running and queued requests to finish before sleeping all models"}},
             "maxProperties": 1, "additionalProperties": False},
         "WakeRequest": {"type": "object", "properties": {
-            "model": {"type": "string"},
+            "model": {"type": "string", "description": "wake this model alone"},
             "gpu": {"type": "integer", "minimum": 0,
                     "description": "Explicitly migrate one sleeping engine to this physical NVIDIA GPU index"}},
             "additionalProperties": False},

@@ -33,7 +33,8 @@ def page_routes(router, shared):
         def _sleep_request(self, path, req):
             allowed = {"model", "gpu"} if path == "/wake" else {"model", "wait_s"}
             if set(req) - allowed or ("wait_s" in req and len(req) != 1):
-                raise ValueError('send {}, {"model": NAME}, for /sleep {"wait_s": SECONDS}, or for /wake {"gpu": PHYSICAL_INDEX}')
+                raise ValueError('send {}, {"model": NAME}, for /sleep {"wait_s": SECONDS}, '
+                                 'or for /wake {"gpu": PHYSICAL_INDEX}')
             if "wait_s" in req:
                 seconds = req["wait_s"]
                 if type(seconds) not in (int, float) or not 0 <= seconds <= 3600:
@@ -171,6 +172,7 @@ def page_routes(router, shared):
             timeout = self.connection.gettimeout()
             try:
                 self.connection.settimeout(2.0)
+                self.rfile.raw.deadline = time.monotonic() + 2.0
                 if chunked:
                     self._read_chunked(CONTROL_BODY_MAX, keep=False)
                     complete = True
@@ -184,6 +186,7 @@ def page_routes(router, shared):
             except OSError:
                 complete = False
             finally:
+                self.rfile.raw.deadline = None
                 self.connection.settimeout(timeout)
             if not complete:
                 self.close_connection = True
