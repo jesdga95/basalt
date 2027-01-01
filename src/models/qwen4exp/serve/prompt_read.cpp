@@ -183,6 +183,9 @@ bool Engine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
     job.state.begin(std::move(entries), host_res.size());
     job.recorded.store(0, std::memory_order_relaxed);
     job.done.store(false, std::memory_order_relaxed);
+    job.stop_after_batch.store(false, std::memory_order_relaxed);
+    job.lent_chunk = p.lent_chunk;
+    job.part = &p;
     job.windows = 0;
     try {
         job.worker = std::thread([this, blobs = std::move(blobs)] {
@@ -224,6 +227,7 @@ void Engine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
     };
     size_t batch = 0;
     while (batch * kLoanReturnBatch < job.state.entries.size()) {
+        if (job.stop_after_batch.load(std::memory_order_acquire)) break;
 #ifdef BASALT_TEST_INJECTION
         if (static_cast<long>(batch) == fail_batch) {
             job.copy_error = "injected loan copy failure (BASALT_TEST_LOAN_FAIL_BATCH)";
@@ -252,7 +256,7 @@ void Engine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
     }
 }
 
-bool Engine::finish_loan_return(bool wait, std::string& e) {
+bool Engine::finish_loan_return(bool wait, std::string& e, bool allow_reloan) {
     LoanReturn& job = loan_return_;
     if (auto latched = latched_loan_return_error(wait, o.batch > 1, job.failed)) {
         e = *latched;
@@ -260,6 +264,8 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
     }
     if (!job.state.active() && !job.residency_pending) return true;
     const basalt::core::OnDevice on(0);
+    if (wait && allow_reloan)
+        if (const auto r = try_reloan_loan_return(e)) return *r;
     cudaError_t upload_error = cudaSuccess;
     auto upload = [&] {
         const cudaError_t status = res_put(d_res);
@@ -927,6 +933,47 @@ bool PromptRead::finish(const std::vector<uint32_t>& hist, std::string& e, bool 
     // a read's own memory goes back: the elastic KV prices its ceiling on the free VRAM, so between requests it must not hold any
     if (release_own && !rt_.keep_own_)
         for (PfPart& p : rt_.pf_parts) free_own(p);
+    return true;
+}
+
+std::optional<bool> Engine::try_reloan_loan_return(std::string& e) {
+    LoanReturn& job = loan_return_;
+    if (o.batch > 1 || !job.state.active() || job.residency_pending || pf_parts.size() != 1 ||
+        job.part == nullptr || job.part != &pf_parts[0] || job.lent_chunk <= 0 || !job.failed.empty() ||
+        !job.copy_error.empty())
+        return std::nullopt;
+    const int64_t chunk = job.lent_chunk;
+    const size_t total = job.state.entries.size();
+    job.stop_after_batch.store(true, std::memory_order_release);
+    if (job.worker.joinable()) job.worker.join();
+    const cudaError_t sync = cudaStreamSynchronize(job.stream);
+    if (sync != cudaSuccess && job.copy_error.empty()) job.copy_error = cudaGetErrorString(sync);
+    if (sync != cudaSuccess || !job.copy_error.empty()) {
+        (void) cudaGetLastError();
+        job.stop_after_batch.store(false, std::memory_order_release);
+        return std::nullopt;
+    }
+    const size_t landed =
+        serve_loans::loan_return_landed_entries(job.recorded.load(std::memory_order_acquire), total);
+    std::vector<LentEntry> keep = job.state.finish_partial(landed, host_res, pf_parts[0].cache->slots());
+    const cudaError_t up = res_put(d_res);
+    job.residency_pending = up != cudaSuccess;
+    pf_parts[0].lent = std::move(keep);
+    pf_parts[0].lent_chunk = pf_parts[0].lent.empty() ? 0 : chunk;
+    const size_t kept = pf_parts[0].lent.size();
+    job.recorded.store(0, std::memory_order_relaxed);
+    job.windows = 0;
+    job.tail = nullptr;
+    job.lent_chunk = 0;
+    job.part = nullptr;
+    job.stop_after_batch.store(false, std::memory_order_release);
+    if (job.residency_pending) {
+        (void) cudaGetLastError();
+        e = std::string("expert loan residency: ") + cudaGetErrorString(up);
+        return false;
+    }
+    basalt::log::info("basalt batch", "async loan return: published %zu/%zu slots at batch boundary, %zu left lent",
+                      landed, total, kept);
     return true;
 }
 
