@@ -72,6 +72,9 @@ void check_least_waste() {
     CHECK((least_waste_classes({{10, 0}, {30, 5}}, 4) == Bytes{30}));
     // the repeats of a size count together: one class goes to the size with many blobs
     CHECK((least_waste_classes({{10, 1}, {20, 1}, {20, 1}, {20, 8}, {30, 1}}, 2) == Bytes{20, 30}));
+    // six distinct sizes stay exact under the six spill classes
+    CHECK((least_waste_classes({{530, 1}, {640, 1}, {770, 1}, {910, 1}, {1000, 1}, {1100, 1}},
+                              kSpillRamClasses) == Bytes{530, 640, 770, 910, 1000, 1100}));
 
     Lcg rng{2468};
     for (int round = 0; round < 300; ++round) {
@@ -84,7 +87,7 @@ void check_least_waste() {
         }
         Sizes shuffled = sizes;
         for (size_t i = m; i > 1; --i) std::swap(shuffled[i - 1], shuffled[rng.next() % i]);
-        for (size_t most = 1; most <= 4; ++most) {
+        for (size_t most = 1; most <= 6; ++most) {
             const Bytes caps = least_waste_classes(shuffled, most);
             const auto [least, fewest] = brute_force(sizes, most);
             CHECK(!caps.empty() && caps.size() <= most && caps.back() == sizes.back().first);
@@ -137,7 +140,7 @@ void check_layer(const Bytes& ranked, size_t on_card) {
 
 void check_plans() {
     constexpr size_t kExperts = 48;
-    const uint64_t size_of[] = {530, 770, 1000, 640, 910};
+    const uint64_t size_of[] = {530, 640, 770, 910, 1000, 1100, 700, 850};
     for (const size_t on_card : {(size_t) 0, (size_t) 16, (size_t) 24, kExperts - 1}) {
         Bytes hot, cold, turns;
         for (size_t r = 0; r < kExperts; ++r) {
@@ -151,7 +154,7 @@ void check_plans() {
         Lcg rng{97531 + on_card};
         for (int round = 0; round < 60; ++round) {
             Bytes any{530, 1000};   // two sizes at least
-            while (any.size() < kExperts) any.push_back(size_of[rng.next() % (2 + (size_t) round % 4)]);
+            while (any.size() < kExperts) any.push_back(size_of[rng.next() % (2 + (size_t) round % 7)]);
             for (size_t i = kExperts; i > 1; --i) std::swap(any[i - 1], any[rng.next() % i]);
             check_layer(any, on_card);
         }

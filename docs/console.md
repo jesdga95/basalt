@@ -120,8 +120,9 @@ The cogwheel in the top bar opens the server's `--config` file as text, over the
 new line with a `+`, the old one dim above it. Save writes the file, and the line beside it says how
 things stand. The X, Escape or a click outside closes the editor, after a question when there is an unsaved edit.
 
-- **Checks while you type:** the ones a start makes, each with its line, and the closest real name for an unknown key. Key names
-  complete as you type them. Save is off while something is wrong.
+- **Checks while you type:** the ones a start makes, each with its line, and the closest real name for an unknown key. The editor
+  also flags a repeated key in a block or at the top of the file, such as a second `models` list. Key names complete as you type
+  them. Save is off while something is wrong.
 - **Salty's changes:** Apply on his card opens the file with his lines marked, beside the chat where the window has room for both.
   Save writes them. Closing leaves the file as it is and the card in the chat. With an unsaved edit in the editor his change is
   put on that, and Save writes both.

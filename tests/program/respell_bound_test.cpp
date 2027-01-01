@@ -27,6 +27,11 @@ int g_fail = 0;
 struct FakeSession final : basalt::model::ModelSession {
     int trim_zero_calls = 0;
     void kv_trim(int64_t pos) override { if (pos == 0) ++trim_zero_calls; }
+    bool pool_short = false;   // kv_back refuses
+    basalt::model::Result kv_back(int64_t) override {
+        if (pool_short) return {basalt::model::Status::Refused, "the KV pool has no room"};
+        return {};
+    }
     basalt::model::Result decode_window(const basalt::model::DecodeRequest&) override { return {}; }
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest&) override { return {}; }
 };
@@ -52,7 +57,7 @@ struct TestRuntime final : Runtime {
     bool copy_to_slot(int, const std::vector<int32_t>&, std::string&) override { return false; }
     bool solo0 = false;
     bool slot0_solo() const override { return solo0; }
-    void enc_command(const std::string&) override {}
+    bool enc_command(const std::string&) override { return true; }
     size_t spill_to_disk(bool, size_t) override { return 0; }
     bool park_idle_engine(std::string&) override { return false; }
     int64_t disk_min_tokens() const override { return 0; }
@@ -72,6 +77,7 @@ struct TestRequest final : Request {
     using Request::n;
     using Request::req_reply;
     using Request::reply_drawn;
+    using Request::req_adapter;
     using Request::max_new;
     using Request::resume;
     using Request::resumed_partial;
@@ -741,6 +747,71 @@ int main() {
         CHECK(req0.leave_in_slot());
         h.rt.release_unheld_slots();
         CHECK(!h.rt.live_ok && h.rt.checks.empty() && h.rt.bs[1].cached && !h.rt.bs[1].checks.empty());
+    }
+    {   // A start copied from another slot keeps its checkpoints in a slot that last ran another adapter, or none:
+        // the cells are the source's, and so is the adapter they were read with.
+        Harness h({1, 2, 3, 4}, 0, 1000);
+        h.opts.prompt_cache = 4;
+        h.rt.bs.resize(2);
+        h.rt.bs[0].cached = true;
+        h.rt.bs[0].adapter = 7;
+        h.rt.bs[0].ids = {1, 2, 3, 9};
+        ConvCheckpoint root, ck;
+        root.source = ConvCheckpoint::kRoot;
+        root.ids = {1, 2};
+        root.state_a.resize(64, 1);
+        ck.ids = {1, 2, 3};
+        ck.state_a.resize(64, 1);
+        h.rt.bs[0].checks = {root, ck};
+        h.rt.admit_slot = 1;
+        h.rt.admit_max_new = 4;
+        h.rt.on_copy = [](int, const ConvCheckpoint*, std::string&) { return true; };
+        h.req.req_adapter = 7;
+        h.req.on_admit = [&] { h.rt.admit_backed = h.req.n + 4; return Flow::proceed; };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(h.req.restore() == Flow::proceed);
+        CHECK(h.req.resume == 3 && h.rt.adapter_cached == 7);
+        CHECK(h.rt.checks.size() == 2);
+        CHECK(!h.rt.checks.empty() && h.rt.checks.back().ids == ck.ids);
+        CHECK(h.rt.bs[0].checks.size() == 2);
+    }
+    // An empty slot's start is copied from another slot. 0: the pool holds both, so the copy comes before the admission.
+    // 1: it does not, so the room is made and the copy made again, instead of the prompt read. 2: no room yet, so the request waits.
+    for (int mode = 0; mode < 3; ++mode) {
+        Harness h({1, 2, 3, 4}, 0, 1000);
+        h.opts.prompt_cache = 4;
+        h.rt.solo_slot = -1;
+        h.rt.solo0 = true;
+        h.rt.bs.resize(2);
+        h.rt.bs[0].cached = true;
+        h.rt.bs[0].adapter = 0;
+        h.rt.bs[0].ids = {1, 2, 3, 9};
+        ConvCheckpoint ck;
+        ck.ids = {1, 2, 3};
+        ck.state_a.resize(64, 1);
+        h.rt.bs[0].checks = {ck};
+        h.rt.admit_slot = 1;
+        h.rt.admit_max_new = 4;
+        h.rt.sess.pool_short = mode != 0;
+        std::string order;
+        h.req.on_admit = [&] {
+            order += 'a';
+            if (mode == 2) return Flow::next;
+            h.rt.sess.pool_short = false;
+            h.rt.admit_backed = h.req.n + 4;
+            return Flow::proceed;
+        };
+        h.rt.on_copy = [&](int src, const ConvCheckpoint*, std::string& e) {
+            order += 'c';
+            CHECK(src == 0);
+            if (h.rt.sess.pool_short) e = "the KV pool has no room";
+            return !h.rt.sess.pool_short;
+        };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(h.req.restore() == (mode == 2 ? Flow::next : Flow::proceed));
+        CHECK(order == (mode == 0 ? "ca" : mode == 1 ? "cac" : "ca"));
+        if (mode != 2) CHECK(h.req.resume == 3);
+        CHECK(h.rt.bs[0].cached && !h.rt.bs[0].checks.empty());
     }
     {   // Deferred empty second slot at 131072 context with +749-token growing respell: admit_room() must see and
         // back the full post-respell length.

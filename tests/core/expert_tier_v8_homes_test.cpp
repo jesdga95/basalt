@@ -833,14 +833,20 @@ int main() {
             CHECK(ok && fetched_25 == 2 * kLayers);
             std::vector<uint8_t> buf(l_xl.bytes);
             for (int l = 0; l < kLayers; ++l) {
-                const core::ExpertTier::Source src = tier8->locate(l, 25);
-                CHECK(src.dev != nullptr);
-                if (src.dev) {
-                    const auto& ly = layers[(size_t) l];
-                    const uint64_t sz = ly.expert_bytes[25];
-                    const uint8_t* want = data.data() + ly.offset + ly.expert_offset[25];
-                    CHECK(cudaMemcpy(buf.data(), src.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
-                    CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                // Both sides of each swap must survive reuse of the scratch banks by the next layers.
+                const auto& ly = layers[(size_t) l];
+                for (int e = 0; e < kExperts; ++e) {
+                    const auto src = tier8->locate(l, e);
+                    if (e == 25) CHECK(src.dev != nullptr);
+                    CHECK((src.dev != nullptr) + (src.pinned != nullptr) == 1);
+                    const uint64_t sz = ly.expert_bytes[(size_t) e];
+                    const uint8_t* want = data.data() + ly.offset + ly.expert_offset[(size_t) e];
+                    if (src.dev) {
+                        CHECK(cudaMemcpy(buf.data(), src.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                        CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                    } else if (src.pinned) {
+                        CHECK(std::memcmp(src.pinned, want, sz) == 0);
+                    }
                 }
             }
             std::printf("expert_tier_v8_homes_test: %s ok (fetched_25=%d, promoted expert 25 into main-card homes)\n",
