@@ -60,8 +60,9 @@ Flow SessionRequest::admit_room() {
 // gets the slot it would be copied from (-1: none).
 int64_t SessionRequest::held_tokens(int* source) {
     if (source != nullptr) *source = -1;
-    if (runtime_.o.prompt_cache <= 0) return 0;
+    if (runtime_.o.prompt_cache <= 0 || req_mk.active()) return 0;
     const uint64_t adapter = adapter_wanted();
+    const std::string& salt = req_cache_salt;
     const int own = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot;
     const bool in_own = runtime_.slot0_solo() && own > 0;
     const bool copies = runtime_.slots_copy_checkpoints();
@@ -91,28 +92,29 @@ int64_t SessionRequest::held_tokens(int* source) {
         for (const ConvCheckpoint& c : checks) offer(c.ids, c.imgs, copied_from, copied_from < 0);
     };
     const auto offer_parked = [&](std::span<const int32_t> held, const std::vector<ImgKey>& imgs) { offer(held, imgs, -1, true); };
-    if (runtime_.adapter_cached == adapter) {
+    if (runtime_.adapter_cached == adapter && runtime_.cache_salt == salt && !runtime_.swa_sparse) {
         if (!in_own && runtime_.live_ok) offer(runtime_.live, runtime_.live_imgs, -1, true);
         if (!in_own || copies) chain(runtime_.checks, in_own ? 0 : -1);
     }
     for (int b = 0; b < (int) runtime_.bs.size(); ++b) {
         const BSlot& sl = runtime_.bs[(size_t) b];
         const bool mine = in_own ? b == own : runtime_.slot0_solo() && b == 0;
-        if (sl.adapter != adapter || !(mine ? sl.cached && !sl.active : copies && (sl.cached || sl.active))) continue;
+        if (sl.adapter != adapter || sl.cache_salt != salt || sl.swa_sparse ||
+            !(mine ? sl.cached && !sl.active : copies && (sl.cached || sl.active))) continue;
         if (mine || (!in_own && !sl.active && runtime_.slots_share_cells())) offer(sl.ids, sl.imgs, mine ? -1 : b, true);
         chain(sl.checks, mine ? -1 : b);
     }
     int64_t tiers = 0;
     if (runtime_.conversations) {
-        tiers = runtime_.conversations->best(ids32, runtime_.req_imgs, adapter).tokens;
-        runtime_.conversations->each_live(adapter, offer_parked);
+        tiers = runtime_.conversations->best(ids32, runtime_.req_imgs, adapter, salt).tokens;
+        runtime_.conversations->each_live(adapter, offer_parked, salt);
     }
-    if (runtime_.disk.enabled()) {
+    if (runtime_.disk.enabled() && salt.empty()) {
         tiers = std::max(tiers, runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, adapter).tokens);
         runtime_.disk.each_live(adapter, offer_parked);
     }
-    if (runtime_.conversations) runtime_.conversations->each_checkpoint(adapter, offer_parked);
-    if (runtime_.disk.enabled()) runtime_.disk.each_checkpoint(adapter, offer_parked);
+    if (runtime_.conversations) runtime_.conversations->each_checkpoint(adapter, offer_parked, salt);
+    if (runtime_.disk.enabled() && salt.empty()) runtime_.disk.each_checkpoint(adapter, offer_parked);
     // The held ids replace the prompt's: what matched it by ids past them no longer does.
     if (spelled.respelled()) {
         if (source != nullptr) *source = spelled_from;

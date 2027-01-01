@@ -64,6 +64,10 @@ struct SegKv {
     /// Bytes from one cell to the next in `k` and in `v`: a conversation's caches in one range, a position's cells side by
     /// side (core::PooledKv::add_cells). 0: [cap][n_kv][hd] alone.
     int64_t cs = 0, vcs = 0;
+    /// Sparse global-only MongrelKV empty-SWA span [swa_skip_lo, swa_skip_hi): keys in this span are masked out
+    /// on sliding-window layers so continuation tokens never attend to unpopulated or zero-padded SWA cells.
+    /// Zero when disabled (zero overhead on normal requests).
+    int32_t swa_skip_lo = 0, swa_skip_hi = 0;
 };
 /// Head `h`'s byte offset in cell `cell` of a cache of n_kv heads of `row_bytes` bytes each, cells `cs` bytes apart
 /// (0: end to end).

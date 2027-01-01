@@ -85,6 +85,8 @@ from pathlib import Path
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY, engine_key as grammar_key, gprompt_key
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, engine_key as bias_key
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, engine_key as logprobs_key
+from serve.api.mongrelkv import (CACHE_SALT_KEY, REQUEST_KEY as MONGREL_KV_KEY,
+                                 engine_key as mongrel_kv_key)
 from serve.engine import lifeline, suspend
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines  # noqa: F401
 from serve.engine.process_run import EngineRun, FATAL_PREFIXES  # noqa: F401
@@ -753,7 +755,8 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
         sf_mode = sampling.get("script_filter")
         sfk = f" script_filter={sf_mode}" if sf_mode in ("off", "auto", "ban-cjk", "ban-latin") else ""
         out = keys + bias_key(sampling.get(BIAS_KEY)) \
-            + gram + gp + rk + sfk + logprobs_key(sampling.get(LOGPROBS_KEY))
+            + gram + gp + rk + sfk + logprobs_key(sampling.get(LOGPROBS_KEY)) \
+            + mongrel_kv_key(sampling.get(MONGREL_KV_KEY), sampling.get(CACHE_SALT_KEY))
         if "\r" in out or "\n" in out or "\0" in out:
             raise ValueError("engine sampling keys must not contain line breaks or NUL bytes")
         return out

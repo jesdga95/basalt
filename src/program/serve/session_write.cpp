@@ -327,18 +327,19 @@ bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::
 // no room in it.  One written from the session has the batch slots decode beside it (write_beside).
 bool SessionRuntime::park_current(size_t held, int64_t kept) {
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
-    if (!live_ok || live.empty()) return true;
+    if (!live_ok || live.empty() || swa_sparse) return true;
     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
     if (basalt::core::conversation_keeps_latest_turn(checks, kept)) return true;
     const bool ram_on = conversations->enabled();
-    if (!ram_on && !disk.enabled()) return park_untiered();
+    const bool disk_allowed = disk.enabled() && cache_salt.empty();
+    if (!ram_on && !disk_allowed) return park_untiered();
     const auto t0 = ram_on ? Clock::now() : Clock::time_point{};
     if (ram_on) {
-        const auto cover = conversations->covers_park(live, live_imgs, checks, adapter_cached);
-        if (!cover) (void) conversations->reclaim_loan(&session(), live, live_imgs, checks, adapter_cached);
+        const auto cover = conversations->covers_park(live, live_imgs, checks, adapter_cached, cache_salt);
+        if (!cover) (void) conversations->reclaim_loan(&session(), live, live_imgs, checks, adapter_cached, cache_salt);
         const size_t dropped = cover
-            ? conversations->refresh_park(*cover, live, live_imgs, checks, adapter_cached)
-            : conversations->drop_superseded(live, live_imgs, checks, adapter_cached);
+            ? conversations->refresh_park(*cover, live, live_imgs, checks, adapter_cached, cache_salt)
+            : conversations->drop_superseded(live, live_imgs, checks, adapter_cached, 0, false, cache_salt);
         if (dropped)
             basalt::log::info("basalt serve", "conversation cache: dropped %zu superseded cop%s of this "
                               "conversation; parked=%zu", dropped, dropped == 1 ? "y" : "ies", conversations->size());
@@ -348,7 +349,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
             return true;
         }
     }
-    const bool disk_wants = disk.enabled() && !disk_has(live, live_imgs, checks, adapter_cached);
+    const bool disk_wants = disk_allowed && !disk_has(live, live_imgs, checks, adapter_cached);
     bool to_disk = !ram_on;
     if (to_disk && !disk_wants) return true;
     const int64_t positions = (int64_t) live.size();
@@ -505,8 +506,10 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         err.clear();
         return true;
     }
+    image.cache_salt = cache_salt;
+    image.swa_sparse = swa_sparse;
     if (to_disk) {
-        (void) disk.put(std::move(image), disk_queue_cap());
+        if (image.cache_salt.empty() && !image.swa_sparse) (void) disk.put(std::move(image), disk_queue_cap());
     } else {
         const size_t bytes = image.bytes();
         if (conversations->put(std::move(image), held))
@@ -516,7 +519,8 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     }
     report_conversations();
     for (auto& s : conversations->take_spilled())
-        if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.adapter)) disk.put(std::move(s), disk_queue_cap());
+        if (s.cache_salt.empty() && !s.swa_sparse && !disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.adapter))
+            disk.put(std::move(s), disk_queue_cap());
     release_park_heap();
     return true;
 }
@@ -577,6 +581,8 @@ bool SessionRuntime::park_untiered() {
         else report_park_pool();
         return true;
     }
+    image.cache_salt = cache_salt;
+    image.swa_sparse = swa_sparse;
     image.recycle_segments = full_segments != 0;
     const size_t bytes = image.bytes();
     conversations->put_slot(std::move(image), park_slots());

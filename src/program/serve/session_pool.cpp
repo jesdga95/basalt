@@ -217,6 +217,8 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester, b
     std::vector<ImgKey>& imgs = b >= 0 ? bs[(size_t) b].imgs : live_imgs;
     std::vector<ConvCheckpoint>& cks = b >= 0 ? bs[(size_t) b].checks : checks;
     const uint64_t adapter = b >= 0 ? bs[(size_t) b].adapter : adapter_cached;
+    const std::string salt = b >= 0 ? bs[(size_t) b].cache_salt : cache_salt;
+    const bool sparse = b >= 0 ? bs[(size_t) b].swa_sparse : swa_sparse;
     const std::string who = b >= 0 ? "slot " + std::to_string(b) : std::string("the solo session");
     const int active = active_;
     set_active(b >= 0 ? b : 0);
@@ -225,9 +227,9 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester, b
                        imgs.size() * sizeof(ImgKey);
     const auto floor = basalt::core::ConversationFloor::combine(
         untiered_park_floor(), disk.enabled() ? disk_floor : basalt::core::ConversationFloor{});
-    const bool keep = o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens;
-    if (!keep) ++park_figures.not_stored;   // below the token minimum: never stored, and until now silent
-    const bool disk_wants = keep && disk.enabled() && tokens >= disk_min_floor();
+    const bool keep = !sparse && (o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens);
+    if (!keep) ++park_figures.not_stored;   // below the token minimum or sparse SWA: never stored
+    const bool disk_wants = keep && disk.enabled() && salt.empty() && tokens >= disk_min_floor();
     const bool can_stream = disk_wants && session().streams_cells();
     const bool stream_first = basalt::program::serve::idle_slot_prefers_stream(park_mode_route(), can_stream, integrated_gpu);
     const auto guard = guard_park_floor();
@@ -254,7 +256,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester, b
         if (cell_peak == SIZE_MAX || cell_peak > SIZE_MAX - overhead) conversations->limit_reuse(0, &session());
         else ram_est = overhead + cell_peak;
     }
-    const bool merge_solo = b == 0 && slot0_solo() && solo_adapter() == adapter;
+    const bool merge_solo = b == 0 && slot0_solo() && solo_adapter() == adapter && solo_cache_salt() == salt && !solo_swa_sparse();
     // Only the final attempt explains a refusal. A tier miss short-circuits host admission.
     std::optional<size_t> tier_charge;
     basalt::core::Admission ram_why;
@@ -286,6 +288,8 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester, b
                         return basalt::core::conversation_ids_equal(a, n_ids, d);
                     });
             }
+            image.cache_salt = salt;
+            image.swa_sparse = sparse;
             bytes = image.bytes();
             const auto lock = conversations->put_slot(std::move(image), park_slots());
             if (lock.skipped)
@@ -294,7 +298,8 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester, b
                                   (unsigned long long) ((lock.locked + lock.skipped) >> 20),
                                   (unsigned long long) (lock.skipped >> 20));
             for (auto& sc : conversations->take_spilled())
-                if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
+                if (sc.cache_salt.empty() && !sc.swa_sparse && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter))
+                    disk.put(std::move(sc), disk_queue_cap());
             release_park_heap();
         } else {
             if (!e.empty()) basalt::log::warn("basalt serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
@@ -305,7 +310,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester, b
     // the session; any other captures its image, held only until the writer has it. Either needs only the RAM guard's
     // floor, not the RAM tier's.
     bool to_disk = false;
-    if (!stream_first && !to_ram && keep && disk.enabled()) stored = disk_has(ids, imgs, cks, adapter);
+    if (!stream_first && !to_ram && keep && disk.enabled() && salt.empty()) stored = disk_has(ids, imgs, cks, adapter);
     if (!to_ram && !stored && disk_wants) {
         if (!stream_first && can_stream) stream();
         // a model that copies its cells gets the image, and so does a stream refused before it began: the route of
@@ -353,11 +358,19 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester, b
     }
     if (conversations) conversations->limit_reuse(0, &session());
     limit_disk_prefix(active_slot(), 0);
+    if (sparse) session().clear_mongrel_kv_state();
     session().kv_trim(0);
     set_active(active);
     clear_park_refusal(b);
-    if (b >= 0) bs[(size_t) b].cached = false;
-    else live_ok = false;
+    if (b >= 0) {
+        bs[(size_t) b].cached = false;
+        bs[(size_t) b].cache_salt.clear();
+        bs[(size_t) b].swa_sparse = false;
+    } else {
+        live_ok = false;
+        cache_salt.clear();
+        swa_sparse = false;
+    }
     ids.clear();
     imgs.clear();
     cks.clear();

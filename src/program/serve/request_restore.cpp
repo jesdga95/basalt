@@ -86,23 +86,25 @@ void Request::respell_prompt() {
     const auto slot_name = [](int slot) {
         return [slot] { return slot < 0 ? std::string("the live conversation") : "slot " + std::to_string(slot); };
     };
-    if (runtime_.live_ok && runtime_.adapter_cached == want_adapter)
+    if (runtime_.live_ok && runtime_.adapter_cached == want_adapter && runtime_.cache_salt == req_cache_salt && !runtime_.swa_sparse)
         offer(runtime_.live, runtime_.live_imgs, slot_name(own_slot));
     // the live chain's checkpoints: a prompt that leaves the conversation at an earlier turn (a client's fork that
     // shares its history up to there) meets one of them, not the live end
-    if (runtime_.adapter_cached == want_adapter)
+    if (runtime_.adapter_cached == want_adapter && runtime_.cache_salt == req_cache_salt && !runtime_.swa_sparse)
         for (const ConvCheckpoint& c : runtime_.checks)
             offer(c.ids, c.imgs, [&] { return "a checkpoint of " + slot_name(own_slot)(); });
     if (!in_slot && runtime_.slots_share_cells())
         for (int b = 0; b < (int) runtime_.bs.size(); ++b) {
             const BSlot& sl = runtime_.bs[(size_t) b];
-            if (b != own_slot && !sl.active && sl.cached && sl.adapter == want_adapter) offer(sl.ids, sl.imgs, slot_name(b));
+            if (b != own_slot && !sl.active && sl.cached && sl.adapter == want_adapter &&
+                sl.cache_salt == req_cache_salt && !sl.swa_sparse)
+                offer(sl.ids, sl.imgs, slot_name(b));
         }
     // the parked tiers: the RAM cache's entries stay put until the restore below takes one; a stored conversation's
     // ids live under the disk store's lock, so the one that meets the prompt is copied out
     runtime_.conversations->each_live(want_adapter, [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs) {
         offer(held, imgs, [] { return std::string("a conversation parked in RAM"); });
-    });
+    }, req_cache_salt);
     std::vector<int32_t> stored;
     std::vector<ImgKey> stored_imgs;
     const auto offer_disk = [&](std::span<const int32_t> held, const std::vector<ImgKey>& imgs) {
@@ -113,11 +115,11 @@ void Request::respell_prompt() {
             best_imgs = &stored_imgs;
         }
     };
-    if (runtime_.disk.enabled()) runtime_.disk.each_live(want_adapter, offer_disk);
+    if (runtime_.disk.enabled() && req_cache_salt.empty()) runtime_.disk.each_live(want_adapter, offer_disk);
     runtime_.conversations->each_checkpoint(want_adapter, [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs) {
         offer(held, imgs, [] { return std::string("a checkpoint parked in RAM"); });
-    });
-    if (runtime_.disk.enabled()) runtime_.disk.each_checkpoint(want_adapter, offer_disk);
+    }, req_cache_salt);
+    if (runtime_.disk.enabled() && req_cache_salt.empty()) runtime_.disk.each_checkpoint(want_adapter, offer_disk);
     if (left.held > meet.held)
         basalt::log::info("basalt serve",
                           "a held spelling of %s was left: the respell grows the prompt to %lld tokens, "
@@ -154,11 +156,14 @@ int64_t Request::find_picture_gone() const {
     const auto look = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs) {
         at = std::max(at, picture_left_out(ids32, runtime_.req_imgs, held, imgs, runtime_.o.turn_token));
     };
-    look(runtime_.live, runtime_.live_imgs);
-    look(solo_book.live, solo_book.live_imgs);
+    if (runtime_.cache_salt == req_cache_salt && !runtime_.swa_sparse)
+        look(runtime_.live, runtime_.live_imgs);
+    if (solo_book.cache_salt == req_cache_salt && !solo_book.swa_sparse)
+        look(solo_book.live, solo_book.live_imgs);
     for (const BSlot& slot : runtime_.bs)
-        if (slot.cached || slot.active) look(slot.ids, slot.imgs);
-    runtime_.conversations->each_live(want_adapter, look);
+        if ((slot.cached || slot.active) && slot.cache_salt == req_cache_salt && !slot.swa_sparse)
+            look(slot.ids, slot.imgs);
+    runtime_.conversations->each_live(want_adapter, look, req_cache_salt);
     return at;
 }
 
@@ -177,6 +182,28 @@ Flow Request::restore() {
     ids32 = std::vector<int32_t>(ids.begin(), ids.end());
     r0 = Clock::now();
     want_adapter = adapter_wanted();
+    staged_mk_.reset();
+    mk_pending_inject_ = false;
+    if (req_mk.active()) {
+        req_mk.prefix_tokens = ids32;
+        basalt::core::StagedMongrelKv staged;
+        std::string mk_err;
+        if (!basalt::core::mongrelkv_load_and_stage(runtime_.o.mongrel_kv, req_mk, staged, mk_err)) {
+            std::printf("ERR mongrelkv: %s\n", mk_err.c_str());
+            return Flow::next;
+        }
+        const int64_t page_tokens = staged.format == MK_FORMAT_MKKV
+            ? (int64_t) staged.mkkv.n_tokens
+            : (int64_t) staged.mhsp.envelope.n_pos;
+        const int64_t inject_end = req_mk.pos_offset + page_tokens;
+        if (inject_end >= n) {
+            std::printf("ERR mongrelkv: prompt length %lld must exceed pos_offset + page n_tokens (%lld)\n",
+                        (long long) n, (long long) inject_end);
+            return Flow::next;
+        }
+        req_cache_salt = staged.cache_salt;
+        staged_mk_.emplace(std::move(staged));
+    }
     if (!restore_begin()) {
         emit_err("%s", runtime_.err.c_str());
         return Flow::error;
@@ -213,7 +240,8 @@ Flow Request::restore() {
     };
     if (in_slot) {
         slot_draft_out();
-        solo_book = {std::move(runtime_.live), std::move(runtime_.live_imgs), runtime_.live_ok, runtime_.adapter_cached, std::move(runtime_.checks)};
+        solo_book = {std::move(runtime_.live), std::move(runtime_.live_imgs), runtime_.live_ok, runtime_.adapter_cached,
+                     std::move(runtime_.cache_salt), runtime_.swa_sparse, std::move(runtime_.checks)};
         runtime_.solo_out = &solo_book;   // idle while this request works in its slot
         slot_swapped = true;
         BSlot& sb = runtime_.bs[(size_t) slot_b];
@@ -222,6 +250,8 @@ Flow Request::restore() {
         runtime_.checks.clear();
         runtime_.live_ok = false;
         runtime_.adapter_cached = sb.adapter;
+        runtime_.cache_salt = sb.cache_salt;
+        runtime_.swa_sparse = sb.swa_sparse;
         if (sb.cached) {
             runtime_.live = sb.ids;
             runtime_.live_imgs = sb.imgs;
@@ -246,6 +276,8 @@ Flow Request::restore() {
         runtime_.live_imgs = std::move(s0.imgs);
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
         runtime_.adapter_cached = s0.adapter;
+        runtime_.cache_salt = std::move(s0.cache_salt);
+        runtime_.swa_sparse = s0.swa_sparse;
         merge_slot_checkpoints(s0.checks, runtime_.checks,
                                [](const int32_t* a, size_t n_ids, const int32_t* b) {
                                    return basalt::core::conversation_ids_equal(a, n_ids, b);
@@ -258,9 +290,10 @@ Flow Request::restore() {
     from_live = false;
     // the slot this request reads into: its own conversation is `live` already
     own_slot = in_slot ? slot_b : runtime_.slot0_solo() ? 0 : -1;
-    // every source checks its own adapter: a parked conversation may hold the wanted one when the live
-    // conversation does not
-    if (runtime_.o.prompt_cache > 0) {
+    picture_gone = -1;
+    // every source checks its own adapter and cache salt: a parked conversation may hold the wanted one when the live
+    // conversation does not. MongrelKV page injection never respells token boundaries.
+    if (runtime_.o.prompt_cache > 0 && !staged_mk_) {
         respell_prompt();
         picture_gone = find_picture_gone();
     }
@@ -279,10 +312,11 @@ Flow Request::restore() {
         // the slots: an idle slot that holds the start of this prompt (the conversation it served last) is a
         // source too - its sessions are copied back below, so only the new part is read
         SlotStart<ConvCheckpoint> from;
-        if (runtime_.o.prompt_cache > 0 && runtime_.slots_copy_checkpoints()) {
-            from = slot_start(runtime_.bs, own_slot, want_adapter, resume, runtime_.slots_share_cells() && !in_slot, eligible);
+        if (runtime_.o.prompt_cache > 0 && !staged_mk_ && runtime_.slots_copy_checkpoints()) {
+            from = slot_start(runtime_.bs, own_slot, want_adapter, resume, runtime_.slots_share_cells() && !in_slot, eligible, req_cache_salt);
             // The solo session's chain is slot 0's conversation, a source for requests in another slot.
-            if (in_slot && runtime_.slot0_solo() && solo_book.adapter == want_adapter)
+            if (in_slot && runtime_.slot0_solo() && solo_book.adapter == want_adapter &&
+                solo_book.cache_salt == req_cache_salt && !solo_book.swa_sparse)
                 from = chain_or_slot(from, 0, solo_book.checks, resume, eligible);
         }
         // Do not replace a better local or tiered match. Retain the original checkpoint and root on the new branch.
@@ -294,7 +328,20 @@ Flow Request::restore() {
     const auto select_sources = [&] {
         resume = 0;
         from_live = false;
-        if (runtime_.o.prompt_cache > 0 && want_adapter == runtime_.adapter_cached) {
+        if (staged_mk_) {
+            slot_source = -1;
+            slot_tokens = 0;
+            slot_ck = nullptr;
+            slot_chain = nullptr;
+            parked = {};
+            in_tokens = 0;
+            in_live = false;
+            on_disk = {};
+            from_disk = false;
+            return;
+        }
+        if (runtime_.o.prompt_cache > 0 && want_adapter == runtime_.adapter_cached &&
+            req_cache_salt == runtime_.cache_salt && !runtime_.swa_sparse) {
             // a read given up part-way serves its own request again, not every prompt that starts with it
             if (runtime_.live_ok && starts_with(runtime_.live, runtime_.live_imgs) &&
                 runtime_.slot_session(std::max(own_slot, 0)).can_resume((int64_t) runtime_.live.size(), n - 1)) {
@@ -308,13 +355,13 @@ Flow Request::restore() {
                 }
         }
         match_slots();
-        parked = runtime_.conversations->best(ids32, runtime_.req_imgs, want_adapter);
+        parked = runtime_.conversations->best(ids32, runtime_.req_imgs, want_adapter, req_cache_salt);
         in_tokens = parked.tokens;   // where the incoming image continues: the RAM tier's match or the disk's
         in_live = parked.live;
-        // the disk tier, when it holds a longer start than every other source: read back cut at its match, after the
-        // RAM guard's wait below (the read takes RAM)
-        on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_adapter)
-                           : basalt::core::ConversationStore::Match{};
+        // the disk tier does not store cache salts, so salted requests never read from disk
+        on_disk = (runtime_.disk.enabled() && req_cache_salt.empty())
+            ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_adapter)
+            : basalt::core::ConversationStore::Match{};
         from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
     };
     select_sources();
@@ -469,7 +516,7 @@ Flow Request::restore() {
             in_live = true;
         }
         if (!incoming) {   // not read: the RAM tier's match, when the shed left one
-            const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_adapter);
+            const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_adapter, req_cache_salt);
             if (again.tokens > std::max(resume, slot_tokens)) {
                 incoming_lent = runtime_.conversations->keep_after_restore(again, runtime_.bs.size());
                 runtime_.conversations->note_hit(again.index);
@@ -498,7 +545,9 @@ Flow Request::restore() {
     // or incoming restore overwrites the positional state it requires.
     if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
     const bool untiered = runtime_.bs.size() == 1 && !runtime_.conversations->enabled() && !runtime_.disk.enabled();
-    const bool skip_untiered = untiered && incoming && runtime_.live_ok && incoming->adapter == runtime_.adapter_cached &&
+    const bool skip_untiered = untiered && incoming && runtime_.live_ok &&
+        incoming->adapter == runtime_.adapter_cached && incoming->cache_salt == runtime_.cache_salt &&
+        !runtime_.swa_sparse && !incoming->swa_sparse &&
         basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
     if (!skip_untiered && (!from_live || incoming || slot_source >= 0) &&
         !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
@@ -633,6 +682,9 @@ Flow Request::restore() {
                 slot_tokens = (int64_t) source.ids.size();
             }
             runtime_.live_imgs = slot_ck != nullptr ? slot_ck->imgs : runtime_.bs[(size_t) slot_source].imgs;
+            runtime_.adapter_cached = source.adapter;
+            runtime_.cache_salt = source.cache_salt;
+            runtime_.swa_sparse = source.swa_sparse;
             resume = slot_tokens;
             from_live = true;
             basalt::log::info("basalt batch", "slot %d gave back %lld tokens of this conversation (%s) in "
@@ -676,6 +728,8 @@ Flow Request::restore() {
         for (const ConvCheckpoint& c : incoming->checkpoints)
             if (is_stride(c) ? (int64_t) c.ids.size() == in_tokens : (int64_t) c.ids.size() <= in_tokens) runtime_.checks.push_back(c);
         runtime_.adapter_cached = incoming->adapter;
+        runtime_.cache_salt = incoming->cache_salt;
+        runtime_.swa_sparse = incoming->swa_sparse;
         resume = in_tokens;
         from_live = in_live;
         lend_image();
@@ -685,6 +739,8 @@ Flow Request::restore() {
         runtime_.live_imgs = std::move(incoming->live.imgs);
         adopt_checkpoints();
         runtime_.adapter_cached = incoming->adapter;
+        runtime_.cache_salt = incoming->cache_salt;
+        runtime_.swa_sparse = incoming->swa_sparse;
         resume = in_tokens;
         from_live = in_live;
         retain_image();
@@ -702,10 +758,15 @@ Flow Request::restore() {
     }
     runtime_.release_park_heap();
     runtime_.ckd_finish();
-    if (want_adapter != runtime_.adapter_cached) {
+    if (want_adapter != runtime_.adapter_cached || req_cache_salt != runtime_.cache_salt || runtime_.swa_sparse || staged_mk_) {
         runtime_.live_ok = false;
         runtime_.checks.clear();
         runtime_.adapter_cached = want_adapter;
+        runtime_.cache_salt = req_cache_salt;
+        if (runtime_.swa_sparse) {
+            clear_mongrel_kv_hook();
+            runtime_.swa_sparse = false;
+        }
     }
     set_adapter(want_adapter);
     // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
@@ -743,7 +804,39 @@ Flow Request::restore() {
     if (resume == 0) {
         runtime_.limit_disk_prefix(std::max(own_slot, 0), 0);
         if (!session_reset()) return Flow::error;
+        if (runtime_.conversations)
+            runtime_.conversations->limit_reuse(0, &runtime_.slot_session(std::max(slot_b, 0)));
         runtime_.checks.clear();
+        clear_mongrel_kv_hook();
+        runtime_.swa_sparse = false;
+    }
+    if (staged_mk_) {
+        if (staged_mk_->pos_offset == 0) {
+            basalt::model::ModelSession::MongrelKvInjectResult inj;
+            const basalt::model::Result mr = inject_mongrel_kv_hook(*staged_mk_, inj);
+            if (!mr.ok()) {
+                clear_mongrel_kv_hook();
+                (void) session_reset();
+                runtime_.live.clear();
+                runtime_.live_imgs.clear();
+                runtime_.checks.clear();
+                runtime_.live_ok = false;
+                runtime_.cache_salt.clear();
+                runtime_.swa_sparse = false;
+                std::printf("ERR mongrelkv: %s\n", mr.message.c_str());
+                return Flow::next;
+            }
+            resume = inj.injected_tokens;
+            from_live = true;
+            runtime_.cache_salt = staged_mk_->cache_salt;
+            runtime_.swa_sparse = inj.swa_sparse;
+            runtime_.checks.clear();
+            staged_mk_.reset();
+            mk_pending_inject_ = false;
+        } else {
+            // pos_offset > 0: read_prompt() will prefill [0, pos_offset), then call inject_mongrel_kv_hook().
+            mk_pending_inject_ = true;
+        }
     }
     runtime_.trim_check_pool(/*strides_only=*/true);   // the copies a slot or a parked conversation gave count too
     draft_begin();

@@ -85,6 +85,9 @@ class ServiceStream:
                 cap = max_new
                 own = chunk.sampling
                 if own is not None:
+                    for k in own:
+                        if not isinstance(k, str) or k.startswith("_") or k in ("mongrel_kv", "cache_salt"):
+                            raise ValueError(f"sampling.{k}: disallowed override key in input chunk")
                     if own.get("max_new") is not None:
                         cap = int(own["max_new"])
                         own = {k: v for k, v in own.items() if k != "max_new"}

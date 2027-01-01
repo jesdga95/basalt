@@ -57,6 +57,7 @@ from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file,
 from serve.router import Router  # noqa: E402
 from serve.startup import Registry, Shared  # noqa: E402
 from serve.service_sleep import meminfo_mib  # noqa: E402
+from serve.api.mongrelkv import MongrelKvConfig  # noqa: E402
 from serve.service import Service  # noqa: E402
 from serve.engine.progress import load_progress                             # noqa: E402
 from serve.util.logbuf import ColorStream, LogBuffer, TeeStream, tail_file  # noqa: E402
@@ -254,6 +255,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         tok = tokenizer_of(files)
     has_grammar = False
     more_samplers, gbnf_grammar = a.more_samplers == "on", a.gbnf_grammar == "on"
+    mk_cfg = MongrelKvConfig.from_args(a)
     if not a.mock_engine:
         vision = None
         env = child_env(cfg)
@@ -301,8 +303,9 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         # --debug turns the engine's decode-gap warnings and flight recorder on, unless the model's args carry one
         margs = engine_args(cfg)
         gwarn_words = debug_gap_words(a.debug, known, margs) + debug_trace_words(a.debug, known, margs)
+        mk_words = mk_cfg.engine_flags()
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
-        engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True)
+        engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words + mk_words, log=cfg.get("log"), env=env, lazy=True)
         if cfg.get("log"):                              # follow the engine's log file
             log_key = _log_key(cfg["log"])
             with _LOG_LOCK:
@@ -336,6 +339,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                   video_max_tokens=a.video_max_tokens or dialect.video_max_tokens or VIDEO_MAX_TOKENS,
                   more_samplers=more_samplers, gbnf_grammar=gbnf_grammar)
     svc.logs = logs
+    svc.mongrel_kv = mk_cfg
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0
     svc.min_free_vram_mib = a.min_free_vram_mib or 0

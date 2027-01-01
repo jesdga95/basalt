@@ -77,6 +77,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/serve/session_cells.cpp
   src/models/qwen4exp/serve/slots.cpp
   src/models/qwen4exp/serve/slot_cells.cpp
+  src/models/qwen4exp/serve/mongrelkv.cpp
   src/models/qwen4exp/serve/slot_read.cpp
   src/models/qwen4exp/serve/prompt_read.cpp
   src/models/qwen4exp/serve/serve.cpp

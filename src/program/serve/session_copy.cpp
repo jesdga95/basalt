@@ -5,7 +5,7 @@ namespace basalt::program::serve {
 
 bool SessionRuntime::slot_copy_possible(int b, int64_t positions) {
     if (b < 0 || (size_t) b >= sessions_.size() || b == active_slot() ||
-        (size_t) b >= bs.size() || bs[(size_t) b].swapped || positions <= 0) return false;
+        (size_t) b >= bs.size() || bs[(size_t) b].swapped || bs[(size_t) b].swa_sparse || positions <= 0) return false;
     const auto& source = *sessions_[(size_t) b];
     return session().can_copy_cells_from(source, positions) ||
            (conversations && conversations->enabled() && source.cells_bytes(positions) > 0);
@@ -59,9 +59,10 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
 
     // Reuse an existing host image before capturing the same source again.
     const uint64_t adapter = b == 0 && solo_out != nullptr ? solo_out->adapter : bs[(size_t) b].adapter;
+    const std::string& salt = b == 0 && solo_out != nullptr ? solo_out->cache_salt : bs[(size_t) b].cache_salt;
     std::vector<int32_t> prompt = at->ids;
     prompt.push_back(0);   // matching leaves one token for the continuation
-    const auto match = conversations->best(prompt, at->imgs, adapter);
+    const auto match = conversations->best(prompt, at->imgs, adapter, salt);
     std::optional<basalt::core::SavedConversation> image;
     if (match.tokens == pos) {
         conversations->note_hit(match.index);
@@ -90,6 +91,7 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
         image->live = *at;
         image->checkpoints.push_back(*at);
         image->adapter = adapter;
+        image->cache_salt = salt;
         result = source.save_cells(image->kv, pos);
         if (!result.ok()) { e = result.message; return false; }
     }

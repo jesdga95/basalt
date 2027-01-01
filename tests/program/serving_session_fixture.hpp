@@ -60,6 +60,8 @@ struct Session final : basalt::model::ModelSession {
     static constexpr int64_t kWindow = 128;   // window width including the current row
     bool leaves_rows = false;   // a read's rows are whole only from one window before its stop
     int64_t whole_from = 0;
+    bool inject_sparse = false;
+    int clear_mk_calls = 0;
 
     Session(const void* owner, Counts& counts, bool copying) : owner(owner), counts(counts), copying(copying) {}
     static uint64_t step(uint64_t h, int32_t token) { return h * 6364136223846793005ULL + uint32_t(token) + 1; }
@@ -260,6 +262,16 @@ struct Session final : basalt::model::ModelSession {
         }
         return {};
     }
+    Result inject_mongrel_kv(const basalt::core::StagedMongrelKv& staged, MongrelKvInjectResult& out) override {
+        const int64_t n_tok = staged.format == MK_FORMAT_MKKV ? (int64_t) staged.mkkv.n_tokens
+                                                              : (int64_t) staged.mhsp.envelope.n_pos;
+        std::vector<int32_t> dummy((size_t) n_tok, 7);
+        if (const Result r = feed(dummy.data(), (int) n_tok, staged.pos_offset); !r.ok()) return r;
+        out.injected_tokens = n_tok;
+        out.swa_sparse = inject_sparse;
+        return {};
+    }
+    void clear_mongrel_kv_state() override { ++clear_mk_calls; }
 };
 
 struct Model final : basalt::model::LoadedModel {
@@ -327,11 +339,13 @@ struct Fixture {
         check(source.save_cells(saved.kv, (int64_t) ids.size()).ok(), "the fixture image has all positional cells");
         return saved;
     }
-    int64_t admit(int slot, uint64_t handle, bool more = false, int outputs = 4, const char* adapter = "") {
+    int64_t admit(int slot, uint64_t handle, bool more = false, int outputs = 4, const char* adapter = "",
+                  const std::string& extra_args = "") {
         {
             std::lock_guard<std::mutex> lock(runtime->in_mu);
             runtime->in_lines.push_back("BGEN " + std::to_string(slot) + " " + std::to_string(outputs) +
                 (more ? " more=1" : "") + (adapter[0] ? std::string(" adapter=") + adapter : "") +
+                (extra_args.empty() ? std::string() : " " + extra_args) +
                 " #" + std::to_string(handle));
         }
         check(runtime->dispatch() == Flow::next, "a real batch request returns to dispatch");

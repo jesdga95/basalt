@@ -48,6 +48,10 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
 bool Session::launch_window(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err) {
     const int64_t keys = stage(tokens, rows, pos0, nullptr);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_layers;
+    if (swa_skip_hi_ > swa_skip_lo_) {
+        body(rows, head, keys, logits_, tap_);
+        return check(err);
+    }
     const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);

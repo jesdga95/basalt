@@ -57,7 +57,11 @@
     "cost-in": {"type": ["string", "number"], "description": "Price of a million input and output tokens, for the dollar figure in the totals."},
     "cost-out": {"type": ["string", "number"], "description": "Price of a million input and output tokens, for the dollar figure in the totals."},
     "cost-cache-write": {"type": ["string", "number"], "description": "Price of a million new (written) and reused (cache-hit) input tokens. A price given on the command line wins over the one saved in the totals file; `POST /api/pricing` changes them while the server runs."},
-    "cost-cache-hit": {"type": ["string", "number"], "description": "Price of a million new (written) and reused (cache-hit) input tokens. A price given on the command line wins over the one saved in the totals file; `POST /api/pricing` changes them while the server runs."}
+    "cost-cache-hit": {"type": ["string", "number"], "description": "Price of a million new (written) and reused (cache-hit) input tokens. A price given on the command line wins over the one saved in the totals file; `POST /api/pricing` changes them while the server runs."},
+    "enable-mongrel-kv-dir": {"anyOf": [{"type": ["string", "number"]}, {"type": "array", "items": {"type": ["string", "number"]}}], "description": "Allowlist directory for confined MongrelKV binary page loading (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, `S_ISREG`). Disk loading fails closed unless explicitly configured."},
+    "mongrel-kv-hmac-key-file": {"type": ["string", "number"], "description": "Secret key file for RFC 2104 HMAC-SHA256 manifest verification on MongrelKV pages (empty key fails closed)."},
+    "mongrel-kv-base-fingerprint": {"type": ["string", "number"], "description": "Companion `mindfall_base_fingerprint.json` pinning `vo_basis_sha256` and strict boolean `is_oscar_rv_folded` for MongrelKV provenance."},
+    "mongrel-kv-allow-inline": {"type": "boolean", "description": "Permit opt-in bounded inline base64 MongrelKV page payloads (disabled by default per spec/SECURITY.md)."}
    }
   },
   "engine": {"description": "What applies to every model that takes it.", "type": "object", "allOf": [{"$ref": "#/$defs/modelSettings"}, {"$ref": "#/$defs/engineFlags"}], "unevaluatedProperties": false},

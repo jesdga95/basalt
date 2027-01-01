@@ -79,6 +79,14 @@ kv-resident.doc = {type = "cells (Flash-Next and Qwen4-35B-A3B: min 20,480; from
 kv-disk.flag = {value = "DIR", type = "string", models = ["qwen4exp"], by_hand = false}
 kv-disk.help = "disk-backed KV streaming (int8, fp16 or nvfp4): store committed K/V blocks in DIR\ninstead of holding the full K/V in RAM (requires --kv int8, fp16 or nvfp4, explicit\n--kv-resident N covering the verify window, conversation parking disabled)"
 kv-disk.doc = {type = "directory", default = "none (off)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Back streamed K/V blocks on disk in `DIR` (unbuffered `DirectFile` I/O), keeping only VRAM resident slots, the format's scale tables (none for `fp16` and `nvfp4`, whose scales are raw or inline), and a small staging ring in RAM. Supports `--kv int8` (codes + scales), unquantized `--kv fp16` (raw FP16 blocks) and `--kv nvfp4` (1152 + 1152 B packed blocks with inline E4M3 scales in one 4096 B sector with 1792 B of zero padding, so every block offset stays sector aligned). Requires an explicit positive `--kv-resident N` covering at least 20,480 cells and 2,056 cells per verify row across the batch. All active slots share one VRAM pool per layer. Disable conversation parking."}
+enable-mongrel-kv-dir.flag = {value = "DIR", type = "string", by_hand = true}
+enable-mongrel-kv-dir.help = "allowlist directory for MongrelKV binary page loading (MKKV/MHSP; repeatable; off by default)"
+mongrel-kv-hmac-key-file.flag = {value = "FILE", type = "string", by_hand = true}
+mongrel-kv-hmac-key-file.help = "secret key file for MongrelKV manifest HMAC-SHA256 verification (empty key fails closed)"
+mongrel-kv-base-fingerprint.flag = {value = "FILE", type = "string", by_hand = true}
+mongrel-kv-base-fingerprint.help = "companion mindfall_base_fingerprint.json declaring vo_basis_sha256 and is_oscar_rv_folded"
+mongrel-kv-allow-inline.flag = {by_hand = true}
+mongrel-kv-allow-inline.help = "permit opt-in bounded inline base64 MongrelKV page payloads (default off)"
 serve.flag = {by_hand = true}
 serve.help = "stay resident and take requests on stdin (the server's mode)"
 exp.flag = {value = "NAME=VALUE[,...]", type = "custom", models = ["qwen4exp"], by_hand = true}
@@ -714,6 +722,18 @@ cost-cache-write.doc = {type = "USD per million tokens, at least 0", default = "
 cost-cache-hit.flag = {value = "USD", type = "cost"}
 cost-cache-hit.help = "price per million reused (cache-hit) input tokens (default: same as --cost-in)"
 cost-cache-hit.doc_in = "cost-cache-write"
+enable-mongrel-kv-dir.flag = {value = "DIR", action = "append", path = true, by_hand = true}
+enable-mongrel-kv-dir.help = "allowlist directory for MongrelKV binary page loading (repeatable; disabled by default)"
+enable-mongrel-kv-dir.doc = {type = "directory (repeatable)", default = "off (disabled)", text = "Allowlist directory for confined MongrelKV binary page loading (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, `S_ISREG`). Disk loading fails closed unless explicitly configured."}
+mongrel-kv-hmac-key-file.flag = {value = "FILE", default = "", path = true, by_hand = true}
+mongrel-kv-hmac-key-file.help = "secret key file for MongrelKV manifest HMAC-SHA256 verification"
+mongrel-kv-hmac-key-file.doc = {type = "file path", default = "off", text = "Secret key file for RFC 2104 HMAC-SHA256 manifest verification on MongrelKV pages (empty key fails closed)."}
+mongrel-kv-base-fingerprint.flag = {value = "FILE", default = "", path = true, by_hand = true}
+mongrel-kv-base-fingerprint.help = "companion mindfall_base_fingerprint.json declaring vo_basis_sha256 and is_oscar_rv_folded"
+mongrel-kv-base-fingerprint.doc = {type = "file path", default = "off", text = "Companion `mindfall_base_fingerprint.json` pinning `vo_basis_sha256` and strict boolean `is_oscar_rv_folded` for MongrelKV provenance."}
+mongrel-kv-allow-inline.flag = {action = "switch", by_hand = true}
+mongrel-kv-allow-inline.help = "permit opt-in bounded inline base64 MongrelKV page payloads (default off)"
+mongrel-kv-allow-inline.doc = {type = "switch", default = "off", text = "Permit opt-in bounded inline base64 MongrelKV page payloads (disabled by default per spec/SECURITY.md)."}
 
 [bench]
 "-t".flag = {value = "LIST", type = "custom", section = "run"}

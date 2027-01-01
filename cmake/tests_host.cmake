@@ -844,6 +844,17 @@ basalt_gpu_test(NAME kv_arena_cow_test COMMAND kv_arena_cow_test)
 set_tests_properties(kv_arena_cow_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 endif()
 
+# MongrelKV wire conformance (MKKV/MHSP/CHSP v1/v2), RoPE rebasing, security, layouts, and prefix-cache isolation (CPU only)
+add_executable(mongrelkv_test tests/core/mongrelkv_test.cpp tests/core/mongrelkv_layouts_test.cpp)
+target_include_directories(mongrelkv_test PRIVATE include)
+target_link_libraries(mongrelkv_test PRIVATE core mongrelkv_core warnings)
+if(MONGRELKV_CONFORMANCE_DIR)
+    target_compile_definitions(mongrelkv_test PRIVATE BASALT_MONGRELKV_CONFORMANCE_DIR="${MONGRELKV_CONFORMANCE_DIR}")
+endif()
+basalt_embed_manifest(mongrelkv_test)
+basalt_cpu_test(NAME mongrelkv_test COMMAND mongrelkv_test)
+set_tests_properties(mongrelkv_test PROPERTIES TIMEOUT 120)
+
 # The GPU test runs ON THE TARGET PC. `--selftest` allocates
 # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -
 # which is correct: an engine that targets one GPU should not report a pass for having no GPU.

@@ -1,6 +1,7 @@
 // src/program/serve/request_base.hpp - one request's state and the phases every model shares.
 #pragma once
 
+#include "basalt/core/mongrelkv.hpp"
 #include "prefix_anchor.hpp"
 #include "state.hpp"
 
@@ -56,6 +57,10 @@ protected:
     /// that continues in a new run (a batch slot, the solo path again) draws what it would have drawn without the move.
     int64_t reply_drawn() const { return req_reply > 0 && req_reply < n ? n - req_reply : 0; }
     std::string req_grammar_text{};   // grammar=<compact ASCII JSON, spaces as \u0020>: the request's grammar (--grammar on)
+    basalt::core::MongrelKvRequest req_mk{};
+    std::string req_cache_salt{};
+    std::optional<basalt::core::StagedMongrelKv> staged_mk_{};
+    bool mk_pending_inject_{};
     uint64_t req_adapter{};        ///< the adapter it runs with (ModelSession::adapter_id)
     bool req_decode_only{};        ///< adapter applies only during decode (prompts run neutrally on base)
     bool decode_adapter_on{};      ///< true while req_adapter is active on the session for decode
@@ -284,6 +289,13 @@ protected:
     /// `incoming` was restored and goes back to the cache: the park of this conversation may take its K/V over.
     virtual void lend_image() {}
     virtual bool session_reset() { return true; }
+    virtual basalt::model::Result inject_mongrel_kv_hook(const basalt::core::StagedMongrelKv& staged,
+                                                         basalt::model::ModelSession::MongrelKvInjectResult& out) {
+        (void) staged;
+        (void) out;
+        return {basalt::model::Status::NotImplemented, "this model does not support MongrelKV injection"};
+    }
+    virtual void clear_mongrel_kv_hook() {}
     virtual void draft_begin() {}
     virtual void prompt_parts_reset() {}
 };

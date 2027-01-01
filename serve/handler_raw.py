@@ -10,6 +10,8 @@ from contextlib import closing
 
 from serve.api.grammar import GBNF_MAX_GROUP_DEPTH, REQUEST_KEY as GRAMMAR_KEY, gbnf_group_depth
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
+from serve.api.mongrelkv import (CACHE_SALT_KEY, REQUEST_KEY as MONGREL_KV_KEY,
+                                 checked as checked_mongrel_kv, tenant_from_headers)
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
 from serve.frontend import anthropic_to_messages, media_of
 from serve.api.openai import checked_n, finish_reason
@@ -80,6 +82,10 @@ def _chunks_of(lines):
         sampling = obj.get("sampling")
         if sampling is not None and not isinstance(sampling, dict):
             raise ValueError("sampling: a JSON object")
+        if sampling is not None:
+            for k in sampling:
+                if not isinstance(k, str) or k.startswith("_") or k in ("mongrel_kv", "cache_salt"):
+                    raise ValueError(f"sampling.{k}: disallowed key in input chunk")
         own = dict(sampling) if sampling else None
         if obj.get("max_tokens") is not None:
             own = {**(own or {}), "max_new": _checked_max_tokens(obj, "max_tokens")}
@@ -208,6 +214,14 @@ class RawRoutes:
         if stop is not None:
             sampling["stop"] = stop
         sampling[BIAS_KEY] = checked_bias(req, self.svc.engine)
+        mk_meta, cache_salt = checked_mongrel_kv(
+            req, getattr(self.svc, "mongrel_kv", None), messages=None,
+            page_store=getattr(self.svc, "mongrel_kv_pages", None),
+            tenant_header=tenant_from_headers(self.headers))
+        if mk_meta is not None:
+            sampling[MONGREL_KV_KEY] = mk_meta
+        if cache_salt:
+            sampling[CACHE_SALT_KEY] = cache_salt
         self._open_live("cmpl-" + uuid.uuid4().hex[:24], req)
         self._take_turn(bool(req.get("stream")), prompt=prompt)
         self.svc.load()
@@ -283,6 +297,12 @@ class RawRoutes:
         if stop is not None:
             sampling["stop"] = stop
         sampling[BIAS_KEY] = checked_bias(req, self.svc.engine)
+        if any(req.get(k) is not None for k in ("mongrel_kv", "mongrel_kv_page_handle", "mongrelkv_page_handle")):
+            raise ValueError("mongrel_kv: not supported on /v1/completions/stream")
+        if req.get("cache_salt") is not None:
+            _, cache_salt = checked_mongrel_kv({"cache_salt": req["cache_salt"]}, None)
+            if cache_salt:
+                sampling[CACHE_SALT_KEY] = cache_salt
         stream = bool(req.get("stream", True))
         self._open_live("strm-" + uuid.uuid4().hex[:24], req)
         self._take_turn(stream, prompt="")
@@ -396,6 +416,12 @@ class RawRoutes:
         trim_stop = req.get("trim_stop")
         if trim_stop is not None and not isinstance(trim_stop, bool):
             raise ValueError("trim_stop: true or false")
+        if any(req.get(k) is not None for k in ("mongrel_kv", "mongrel_kv_page_handle", "mongrelkv_page_handle")):
+            raise ValueError("mongrel_kv: not supported on KoboldAI generate routes")
+        if req.get("cache_salt") is not None:
+            _, cache_salt = checked_mongrel_kv({"cache_salt": req["cache_salt"]}, None)
+            if cache_salt:
+                sampling[CACHE_SALT_KEY] = cache_salt
         self._open_live("kcpp-" + uuid.uuid4().hex[:24], req)
         self._take_turn(kobold_stream, prompt=prompt)
         self.svc.load()

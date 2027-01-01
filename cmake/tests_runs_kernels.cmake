@@ -836,3 +836,12 @@ target_link_libraries(gdn_prompt_ref_parity PRIVATE kernels ${_gpu_runtime_targe
 basalt_gpu_test(NAME gdn_prompt_ref_parity COMMAND gdn_prompt_ref_parity 64)
 basalt_gpu_test(NAME gdn_prompt_ref_parity_32 COMMAND gdn_prompt_ref_parity 32)
 set_tests_properties(gdn_prompt_ref_parity gdn_prompt_ref_parity_32 PROPERTIES SKIP_RETURN_CODE 77)
+
+if(BASALT_MODEL_GEMMA4)
+add_executable(gemma4_mongrelkv_gpu_test tests/models/gemma4/mongrelkv_gpu_test.cpp)
+target_include_directories(gemma4_mongrelkv_gpu_test PRIVATE include ${_gpu_include_directories})
+target_link_libraries(gemma4_mongrelkv_gpu_test PRIVATE gemma4_kernels core mongrelkv_core warnings ${_gpu_runtime_target})
+basalt_embed_manifest(gemma4_mongrelkv_gpu_test)
+basalt_gpu_test(NAME gemma4_mongrelkv_gpu_test COMMAND gemma4_mongrelkv_gpu_test)
+set_tests_properties(gemma4_mongrelkv_gpu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+endif()

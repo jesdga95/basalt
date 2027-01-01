@@ -6,9 +6,42 @@
 #include "logprobs.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstring>
 
 namespace basalt::program::serve {
+
+namespace {
+
+bool percent_decode_serve_param(std::string_view raw, std::string& out) {
+    out.clear();
+    out.reserve(raw.size());
+    auto hex_nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (size_t i = 0; i < raw.size(); ++i) {
+        char c = raw[i];
+        if (c == '\0') return false;
+        if (c == '%') {
+            if (i + 2 >= raw.size()) return false;
+            int hi = hex_nibble(raw[i + 1]);
+            int lo = hex_nibble(raw[i + 2]);
+            if (hi < 0 || lo < 0) return false;
+            unsigned char b = (unsigned char) ((hi << 4) | lo);
+            if (b == 0) return false;
+            out.push_back((char) b);
+            i += 2;
+        } else {
+            out.push_back(c);
+        }
+    }
+    return true;
+}
+
+}  // namespace
 
 Flow Request::parse() {
     {
@@ -71,6 +104,12 @@ Flow Request::parse() {
     req_score_top = 20;
     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
     req_clip = 0;   // clip=1: the cap follows the room left after tokenizing or respelling the prompt
+    req_mk = {};
+    req_cache_salt.clear();
+    staged_mk_.reset();
+    mk_pending_inject_ = false;
+    bool mk_any_key = false;
+    std::string mk_parse_err;
     std::string adapter_name;   // adapter=NAME: the adapter this request runs with
     auto req_script_filter = runtime_.o.script_filter;
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
@@ -138,8 +177,81 @@ Flow Request::parse() {
             else if (key == "ppl_force") req_ppl_force = std::atoi(tok.c_str() + eq + 1);
             else if (key == "score") req_score = std::atoll(tok.c_str() + eq + 1);
             else if (key == "score_top") req_score_top = std::atoi(tok.c_str() + eq + 1);
+            else if (key == "mk_page") {
+                mk_any_key = true;
+                if (!percent_decode_serve_param(std::string_view(tok).substr(eq + 1), req_mk.page_path))
+                    mk_parse_err = "invalid percent-encoding or NUL byte in mk_page";
+            } else if (key == "mk_inline_b64") {
+                mk_any_key = true;
+                req_mk.inline_b64 = tok.substr(eq + 1);
+            } else if (key == "mk_manifest") {
+                mk_any_key = true;
+                if (!percent_decode_serve_param(std::string_view(tok).substr(eq + 1), req_mk.manifest_path))
+                    mk_parse_err = "invalid percent-encoding or NUL byte in mk_manifest";
+            } else if (key == "mk_pos") {
+                mk_any_key = true;
+                const std::string_view sv = std::string_view(tok).substr(eq + 1);
+                uint32_t pos = 0;
+                const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), pos);
+                if (sv.empty() || ec != std::errc{} || ptr != sv.data() + sv.size())
+                    mk_parse_err = "mk_pos must be a nonnegative 32-bit integer";
+                else
+                    req_mk.pos_offset = pos;
+            } else if (key == "mk_sha256") {
+                mk_any_key = true;
+                req_mk.expected_sha256_hex = tok.substr(eq + 1);
+            } else if (key == "mk_crc32") {
+                mk_any_key = true;
+                const std::string_view sv = std::string_view(tok).substr(eq + 1);
+                uint32_t crc = 0;
+                const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), crc, 16);
+                if (sv.empty() || sv.size() > 8 || ec != std::errc{} || ptr != sv.data() + sv.size())
+                    mk_parse_err = "mk_crc32 must be an 8-digit hex uint32";
+                else
+                    req_mk.expected_crc32 = crc;
+            } else if (key == "mk_sys_sha256") {
+                mk_any_key = true;
+                req_mk.expected_system_prompt_sha256 = tok.substr(eq + 1);
+            } else if (key == "mk_base_fp") {
+                mk_any_key = true;
+                req_mk.expected_base_fingerprint_hex = tok.substr(eq + 1);
+            } else if (key == "mk_folded") {
+                mk_any_key = true;
+                const std::string val = tok.substr(eq + 1);
+                if (val == "1" || val == "true") req_mk.expected_is_oscar_rv_folded = true;
+                else if (val == "0" || val == "false") req_mk.expected_is_oscar_rv_folded = false;
+                else mk_parse_err = "mk_folded must be 0/1 or false/true";
+            } else if (key == "mk_tenant") {
+                mk_any_key = true;
+                if (!percent_decode_serve_param(std::string_view(tok).substr(eq + 1), req_mk.tenant_id))
+                    mk_parse_err = "invalid percent-encoding or NUL byte in mk_tenant";
+            } else if (key == "cache_salt") {
+                if (!percent_decode_serve_param(std::string_view(tok).substr(eq + 1), req_cache_salt))
+                    mk_parse_err = "invalid percent-encoding or NUL byte in cache_salt";
+            }
             // unknown keys are skipped: the ids start at the first token without '='
         }
+    }
+
+    if (!mk_parse_err.empty()) {
+        std::printf("ERR mongrelkv: %s\n", mk_parse_err.c_str());
+        return Flow::next;
+    }
+    if (mk_any_key && !req_mk.active()) {
+        std::printf("ERR mongrelkv: mk_* parameters require mk_page or mk_inline_b64\n");
+        return Flow::next;
+    }
+    if (req_mk.active()) {
+        if (geni) {
+            std::printf("ERR mongrelkv: multimodal GENI requests are not supported with MongrelKV injection\n");
+            return Flow::next;
+        }
+        if (req_ppl >= 0 || req_score >= 0) {
+            std::printf("ERR mongrelkv: quality-gate ppl/score requests are not supported with MongrelKV injection\n");
+            return Flow::next;
+        }
+    } else if (!req_cache_salt.empty()) {
+        req_cache_salt = basalt::core::mongrelkv_escape_standard_cache_salt(req_cache_salt);
     }
 
     bool known = true;

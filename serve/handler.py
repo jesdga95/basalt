@@ -30,6 +30,7 @@ from serve.util.console import tagged
 from serve.util.ui_state import stream_state
 from serve.handler_body import HTTP_HEAD_S, BadBody, _json_object, body_reading
 from serve.handler_chat import ChatRoutes, json_bytes
+from serve.handler_mongrelkv import mongrelkv_routes
 from serve.handler_pages import CONFIG_ROUTES, CONTROL_BODY_MAX, page_routes
 from serve.handler_raw import RawRoutes, stream_request
 from serve.handler_server import Server, _server, listen_socket, serve_http
@@ -50,7 +51,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
     router = target if isinstance(target, Router) else Router([target])
     shared = router.shared                                  # the settings every model shares
 
-    class Handler(ChatRoutes, RawRoutes, page_routes(router, shared), body_reading(shared), BaseHTTPRequestHandler):
+    class Handler(ChatRoutes, RawRoutes, mongrelkv_routes(router), page_routes(router, shared),
+                  body_reading(shared), BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
         timeout = HTTP_BODY_S                               # StreamRequestHandler.setup puts it on the connection:
         # every header, body read and write carries the deadline, so no half-open client holds a thread forever
@@ -180,9 +182,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.connection.settimeout(KEEP_ALIVE_S)
                 self.rfile.raw.deadline = time.monotonic() + HTTP_HEAD_S
 
-        def _foreign_page(self) -> bool:
-            """Without an API key, refuse a /v1 or MODEL_PATHS POST from another site's page: its Origin must be
-            allowed (no Origin is fine) and, with one, the body must be JSON."""
+        def _foreign_page(self, *, require_json: bool = True) -> bool:
+            """Without an API key, refuse a /v1 or MODEL_PATHS write from another site's page: its Origin must be
+            allowed (no Origin is fine) and, with one and require_json, the body must be JSON."""
             origin = self.headers.get("Origin")
             if shared.api_key or not origin:
                 return False
@@ -194,7 +196,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                                  f"web pages of {origin} may not use this server without an API key; start the server with --api-key KEY, "
                                  f"or add the page's host with --allowed-host (or its origin with --cors-origin)"}})
                 return True
-            if not self._is_json_content_type():
+            if require_json and not self._is_json_content_type():
                 self._json(415, {"error": {"message": "send application/json"}})
                 return True
             return False
@@ -287,7 +289,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             else:
                 return
             self.send_header("Access-Control-Allow-Origin", allow)
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
             # echo the requested headers: "*" does not cover Authorization
             asked = (self.headers.get("Access-Control-Request-Headers") or "").strip()
             if not asked or len(asked) > 4096 or not _CORS_HEADER_RE.fullmatch(asked):
@@ -741,7 +743,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 # llama.cpp's tokenizer and template routes name no model: the shown one's tokenizer, as /props describes it
                 raw_model_optional = requested is None and path in (
                     "/tokenize", "/detokenize", "/apply-template", "/v1/completions", "/v1/completions/stream",
-                    "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount")
+                    "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount", "/v1/mongrelkv/pages")
                 router.await_model(requested)                # a model still being registered is waited for, bounded
                 self.svc = router.shown() if raw_model_optional else router.service_for(requested)
                 if self.svc is None and router.one_name and isinstance(requested, str) and requested.strip():
@@ -790,6 +792,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         self._detokenize(req)
                     elif path == "/apply-template":
                         self._apply_template(req)
+                    elif path == "/v1/mongrelkv/pages":
+                        self._mongrelkv_register_page(req)
                     else:
                         family = unimplemented_family(path)   # a family with no route here is not an unknown URL
                         if family is not None:
@@ -835,6 +839,19 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 pass
             finally:
                 self._end_request()
+
+        @starting_guard
+        def do_DELETE(self):
+            path = request_path(self.path)
+            if not _serves(path, surface):
+                return self._json(404, {"error": {"message": "not found"}})
+            if not self._authorized():
+                return
+            if path.startswith("/v1/") and self._foreign_page(require_json=False):
+                return
+            if path.startswith("/v1/mongrelkv/pages/"):
+                return self._mongrelkv_delete_page(path)
+            self._json(404, {"error": {"message": "not found"}})
 
         def _end_request(self) -> None:
             if getattr(self, "svc", None) is not None:

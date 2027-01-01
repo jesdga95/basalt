@@ -473,6 +473,11 @@ private:
     Flow make_room() override;
     bool release_room() override;
     void set_adapter(uint64_t id) override { rt_.session().set_adapter(id); }
+    basalt::model::Result inject_mongrel_kv_hook(const basalt::core::StagedMongrelKv& staged,
+                                                 basalt::model::ModelSession::MongrelKvInjectResult& out) override {
+        return rt_.session().inject_mongrel_kv(staged, out);
+    }
+    void clear_mongrel_kv_hook() override { rt_.session().clear_mongrel_kv_state(); }
     bool capture_neutral_snap(int64_t to, ConvCheckpoint& out) override;
     bool checkpoint_mount(const ConvCheckpoint& c) override;
     Flow set_sampling() override;

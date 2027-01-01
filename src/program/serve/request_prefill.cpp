@@ -45,16 +45,69 @@ Flow Request::read_prompt() {
     req_sp.counter = 0;
     if (const Flow flow = set_sampling(); flow != Flow::proceed) return flow;
     cancelled = false;
+    if (mk_pending_inject_ && staged_mk_) {
+        const int64_t pos_off = (int64_t) staged_mk_->pos_offset;
+        at = read_from;
+        turn_at = root_at = document_at = media_at = media_prefix_at = -1;
+        shared_at.clear();
+        stride_at.clear();
+        fold_p0 = n - 1;
+        defer_read = -1;
+        if (pos_off > at) {
+            part_from = at;
+            part_end = pos_off;
+            const Flow flow = read_to(pos_off);
+            if (flow == Flow::quit) {
+                cancelled = true;
+                mk_pending_inject_ = false;
+                staged_mk_.reset();
+                return Flow::proceed;
+            }
+            if (flow != Flow::proceed) {
+                mk_pending_inject_ = false;
+                staged_mk_.reset();
+                return flow;
+            }
+        }
+        basalt::model::ModelSession::MongrelKvInjectResult inj;
+        const basalt::model::Result mr = inject_mongrel_kv_hook(*staged_mk_, inj);
+        if (!mr.ok()) {
+            clear_mongrel_kv_hook();
+            (void) session_reset();
+            runtime_.live.clear();
+            runtime_.live_imgs.clear();
+            runtime_.checks.clear();
+            runtime_.live_ok = false;
+            runtime_.cache_salt.clear();
+            runtime_.swa_sparse = false;
+            mk_pending_inject_ = false;
+            staged_mk_.reset();
+            std::printf("ERR mongrelkv: %s\n", mr.message.c_str());
+            return Flow::next;
+        }
+        const int64_t inject_end = pos_off + inj.injected_tokens;
+        resume = inject_end;
+        read_from = inject_end;
+        at = inject_end;
+        runtime_.pp_from = read_from;
+        runtime_.pp_reached = read_from;
+        runtime_.cache_salt = staged_mk_->cache_salt;
+        runtime_.swa_sparse = inj.swa_sparse;
+        runtime_.checks.clear();
+        mk_pending_inject_ = false;
+        staged_mk_.reset();
+    }
     // The prompt is read in two parts when it has a turn boundary past `resume` (turn_boundary): up to the conversation
     // so far, a checkpoint there, then the rest - the new turn's header (the last <|im_start|>), or a session model's last
     // token where the template writes no header.  The next request of the same chat renders the same history - but not
     // always the same header or the thinking of this reply - so that checkpoint is the one it reuses.
     // The ids past `reply=N` are the reply this request continues (a thinking budget closed, the reply goes on): no turn
     // begins in them, and a checkpoint there would push out the turn boundary the next turn of the chat needs.
+    const bool allow_checks = runtime_.o.prompt_cache > 0 && !runtime_.swa_sparse;
     const int64_t turn_end = req_reply > 0 && req_reply < n ? req_reply : n;
-    turn_at = runtime_.o.prompt_cache > 0 ? turn_boundary(ids, turn_end, resume, runtime_.o.turn_token, runtime_.o.reply_role_token,
-                                                          turn_checkpoint_at_last_token())
-                                          : -1;
+    turn_at = allow_checks ? turn_boundary(ids, turn_end, resume, runtime_.o.turn_token, runtime_.o.reply_role_token,
+                                           turn_checkpoint_at_last_token())
+                           : -1;
     // (opt-in) a short turn of --tail-role-token's role right before the new assistant turn (the server's
     // trailing reasoning-effort turn) stays out of the checkpoint, so the next request - another effort, or the
     // next turn of the chat - finds the conversation without it
@@ -69,7 +122,7 @@ Flow Request::read_prompt() {
         return root_boundary(ids, below, runtime_.o.turn_token, runtime_.o.reply_role_token, runtime_.o.prompt_cache_root,
                              runtime_.o.system_role_token);
     };
-    root_at = runtime_.o.prompt_cache > 0 && (read_from == 0 || resumed_from0) ? system_root(turn_at) : -1;
+    root_at = allow_checks && (read_from == 0 || resumed_from0) ? system_root(turn_at) : -1;
     // Resumed at a stride, the chain may lack the boundaries from there on: a system prompt that changed inside is still to
     // end, and a stride where a boundary lies now stands for it.
     const auto& held = runtime_.checks;
@@ -86,7 +139,7 @@ Flow Request::read_prompt() {
     }
     // Keep the pinned root and the normal turn checkpoint. The extra stop uses an ordinary slot.
     document_at = -1;
-    if (!from_live && !resumed_partial && !resumed_from0 && runtime_.o.batch == 1 &&
+    if (allow_checks && !from_live && !resumed_partial && !resumed_from0 && runtime_.o.batch == 1 &&
         runtime_.o.prompt_cache >= 4 && runtime_.check_pool >= 4 &&
         runtime_.o.prompt_cache_root > 0 && runtime_.o.prompt_cache_root <= 256 &&
         !runtime_.o.reproducible && !geni && !ppl && req_score < 0 && !reply_drawn() && !req_bias_present &&
@@ -121,7 +174,7 @@ Flow Request::read_prompt() {
     const auto is_pad = [&](int64_t id) {
         return id == runtime_.o.image_pad_id || (runtime_.o.video_pad_id >= 0 && id == runtime_.o.video_pad_id);
     };
-    if (runtime_.o.prompt_cache > 0 && !runtime_.req_imgs.empty()) {
+    if (allow_checks && !runtime_.req_imgs.empty()) {
         int64_t end = runtime_.req_imgs.back().start;
         while (end < n && is_pad(ids[(size_t) end])) ++end;
         const int64_t last = turn_at > 0 ? turn_at : n - 1;
@@ -132,7 +185,7 @@ Flow Request::read_prompt() {
     }
     if (user_at == media_at || user_at == media_prefix_at) user_at = -1;
     limit_parts();
-    shared_at = runtime_.shared_prompt_cuts(ids32);
+    shared_at = allow_checks ? runtime_.shared_prompt_cuts(ids32) : std::vector<int64_t>{};
     // A checkpoint cannot split projected rows. Keep its boundary before that block.
     for (int64_t& cut : shared_at) {
         for (const auto& image : runtime_.req_imgs) {
@@ -149,7 +202,7 @@ Flow Request::read_prompt() {
     // stop before the change instead of at the turn boundary before all of it. Only past the last picture, and never in
     // a scored prompt, whose parts are its window's.
     stride_at.clear();
-    if (runtime_.o.prompt_cache > 0 && ppl == nullptr) {
+    if (allow_checks && ppl == nullptr) {
         const int64_t last = turn_at > 0 ? turn_at : n - 1;
         const int64_t pictures = media_end_boundary(runtime_.req_imgs, ids, runtime_.o.image_pad_id, runtime_.o.video_pad_id);
         const int64_t from = std::max(at, pictures);
@@ -186,7 +239,7 @@ Flow Request::read_prompt() {
                 }), stops.end());
     // A TP model can approve a cut on its fixed native chunk grid before changed media. Use the span that the
     // existing stops will actually read: an earlier turn or shared-prefix stop starts a new native chunk sequence.
-    if (!from_live && !resumed_from0 && runtime_.o.prompt_cache > 0 &&
+    if (allow_checks && !from_live && !resumed_from0 &&
         runtime_.o.prompt_cache_every == 0 && runtime_.o.batch == 1 &&
         runtime_.check_pool > (size_t) runtime_.o.prompt_cache && ppl == nullptr && req_score < 0 &&
         !reply_drawn() && !req_decode_only && !req_bias_present && !runtime_.req_imgs.empty() &&
