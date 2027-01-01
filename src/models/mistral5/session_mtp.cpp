@@ -402,6 +402,11 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
                     er = std::string("CUDA: ") + cudaGetErrorString(ce);
                     return false;
                 }
+                if (const cudaError_t qe = cudaStreamQuery(st); qe != cudaSuccess && qe != cudaErrorNotReady) {
+                    m_.tp_abort_all();
+                    er = std::string("CUDA: ") + cudaGetErrorString(qe);
+                    return false;
+                }
                 return true;
             };
             m_.tp_worker().run_pair([&] { ok0 = stage_and_run(0, b0, stream_, e0); },

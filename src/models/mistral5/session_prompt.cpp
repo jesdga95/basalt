@@ -515,6 +515,10 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
             if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
             if (!forward_tp2(nullptr, n, pos + t0, 0, 0, err, false, false, rows + (size_t) t0 * E))
                 return {model::Status::Error, "mistral5: " + err};
+            if (m_.tp_timed_out_any()) {
+                m_.tp_recover_or_exit(2000);
+                return {model::Status::Error, "mistral5: the picture timed out"};
+            }
             hist_.insert(hist_.end(), (size_t) n, g_.img_token);
             t0 += n;
         }
@@ -523,7 +527,10 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         bool s0 = false, s1 = false;
         m_.tp_worker().run_pair([&] { s0 = cudaStreamSynchronize(stream_) == cudaSuccess; },
                                 [&] { s1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
-        if (!s0 || !s1) return {model::Status::Error, "mistral5: the picture failed"};
+        if (!s0 || !s1 || m_.tp_timed_out_any()) {
+            m_.tp_recover_or_exit(2000);
+            return {model::Status::Error, "mistral5: the picture failed"};
+        }
         stale_ = false;
         return {};
     }

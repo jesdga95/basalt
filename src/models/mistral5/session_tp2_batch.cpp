@@ -704,6 +704,11 @@ bool Session::batch_forward_tp2(const model::BatchView& v, std::string& err) {
             er = std::string("CUDA: ") + cudaGetErrorString(ce);
             return false;
         }
+        if (const cudaError_t qe = cudaStreamQuery(st); qe != cudaSuccess && qe != cudaErrorNotReady) {
+            m_.tp_abort_all();
+            er = std::string("CUDA: ") + cudaGetErrorString(qe);
+            return false;
+        }
         return true;
     };
     m_.tp_worker().run_pair([&] { ok0 = run_rank(0, e0); }, [&] { ok1 = run_rank(1, e1); });

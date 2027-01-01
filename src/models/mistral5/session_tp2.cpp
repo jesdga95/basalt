@@ -929,6 +929,13 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
             er = std::string("CUDA: ") + cudaGetErrorString(ce);
             return false;
         }
+        // Flush WDDM user-mode command submission on both ranks so neither GPU can spin in an all-reduce
+        // waiting on tail kernels or graph launches still buffered on the peer (e.g. when retire()/learn() syncs rank 0).
+        if (const cudaError_t qe = cudaStreamQuery(st); qe != cudaSuccess && qe != cudaErrorNotReady) {
+            m_.tp_abort_all();
+            er = std::string("CUDA: ") + cudaGetErrorString(qe);
+            return false;
+        }
         return true;
     };
     m_.tp_worker().run_pair([&] { ok0 = run_rank(0, e0); }, [&] { ok1 = run_rank(1, e1); });

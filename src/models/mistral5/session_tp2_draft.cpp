@@ -368,7 +368,17 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
             if (mode == Mode::Replay) { if (!ds.graphs.at(key).launch(st, er)) { m_.tp_abort_all(); return false; } }
             else draft_chain_tp2(rank, steps, keys);
         } catch (const std::exception& e) { m_.tp_abort_all(); er = e.what(); return false; }
-        return cudaGetLastError() == cudaSuccess;
+        if (const cudaError_t ce = cudaGetLastError(); ce != cudaSuccess) {
+            m_.tp_abort_all();
+            er = std::string("CUDA: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        if (const cudaError_t qe = cudaStreamQuery(st); qe != cudaSuccess && qe != cudaErrorNotReady) {
+            m_.tp_abort_all();
+            er = std::string("CUDA: ") + cudaGetErrorString(qe);
+            return false;
+        }
+        return true;
     };
     if (steps > 0) m_.tp_worker().run_pair([&] { ok0 = run_rank(0, e0); }, [&] { ok1 = run_rank(1, e1); });
     if (steps > 0 && (!ok0 || !ok1)) {
