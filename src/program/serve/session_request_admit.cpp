@@ -255,5 +255,4 @@ Flow SessionRequest::prepare_image() {
     return Flow::proceed;
 }
 
-// next_block_ past the pictures read before `at`: with `rows`, those whose last row is; else those that start before it.
 }  // namespace basalt::program::serve
