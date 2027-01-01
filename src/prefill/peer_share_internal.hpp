@@ -33,8 +33,34 @@ inline int64_t max_launches(const PeerShare::Dims& d) {
     return (d.max_rows + min_r - 1) / min_r + d.n_expert + 1;
 }
 
+inline size_t act_row_stride(const PeerShare::Dims& d) {
+    return d.act_row_bytes > 0 ? d.act_row_bytes
+                               : (mmq::q8_bytes(1, d.n_embd) - mmq::q8_bytes(0, d.n_embd));
+}
+
+inline size_t main_dxq_bytes(const PeerShare::Dims& d) {
+    return d.act_row_bytes > 0 ? (size_t) kQuantRows * d.act_row_bytes
+                               : mmq::q8_bytes(kQuantRows, d.n_embd);
+}
+
+inline int64_t p2p_ret_rows(const PeerShare::Dims& d) {
+    return std::min<int64_t>(d.launch_rows, 1024);
+}
+
+inline size_t main_p2p_ret_bytes(const PeerShare::Dims& d) {
+    return d.custom_products ? (size_t) p2p_ret_rows(d) * (size_t) d.n_embd * 4 : 0;
+}
+
+inline size_t main_w_bounce_bytes(const PeerShare::Dims& d) {
+    return d.custom_products ? (size_t) d.max_rows * 4 : 0;
+}
+
 inline size_t launch_scratch_bytes(const PeerShare::Dims& d, int64_t rows) {
     if (rows <= 0) return 0;
+    if (d.custom_products) {
+        return (size_t) core::cuda_malloc_bytes((size_t) rows * (size_t) d.n_ff * sizeof(uint16_t)) +
+               (size_t) core::cuda_malloc_bytes((size_t) rows * (size_t) d.n_embd * 4);
+    }
     return (size_t) core::cuda_malloc_bytes(mmq::q8_bytes(rows, d.n_embd)) +
            (size_t) core::cuda_malloc_bytes((size_t) rows * (size_t) d.n_embd * 4) +
            (size_t) core::cuda_malloc_bytes((size_t) rows * (size_t) d.n_ff * 2 * 4) +
@@ -56,16 +82,24 @@ inline void layout(const PeerShare::Dims& d, Peer&& peer, Host&& host) {
         peer(d.group_bytes);                                         // stage
         peer((size_t) (3 * mmq::kGatherGroupMax) * sizeof(void*));   // w_ptrs
     }
-    peer(mmq::q8_bytes(R, d.n_embd));                                // xq
     const int peer_out_bufs = d.reduce_primary ? 1 : d.bufs;
-    for (int b = 0; b < d.bufs; ++b) {
-        if (b < peer_out_bufs) peer((size_t) R * (size_t) d.n_embd * 4);   // out
-        host((size_t) R * (size_t) d.n_embd * 4);                    // hrows
+    if (d.custom_products) {
+        peer((size_t) R * (size_t) d.n_ff * sizeof(uint16_t));           // h_scratch
+        for (int b = 0; b < d.bufs; ++b) {
+            if (b < peer_out_bufs) peer((size_t) R * (size_t) d.n_embd * 4);   // out
+            host((size_t) R * (size_t) d.n_embd * 4);                    // hrows
+        }
+    } else {
+        peer(mmq::q8_bytes(R, d.n_embd));                                // xq
+        for (int b = 0; b < d.bufs; ++b) {
+            if (b < peer_out_bufs) peer((size_t) R * (size_t) d.n_embd * 4);   // out
+            host((size_t) R * (size_t) d.n_embd * 4);                    // hrows
+        }
+        peer((size_t) R * (size_t) d.n_ff * 2 * 4);                      // gu
+        if (!d.fused_act) peer((size_t) R * (size_t) d.n_ff * 4);        // h
+        peer(mmq::q8_bytes(R, d.n_ff));                                  // hq
     }
-    peer((size_t) R * (size_t) d.n_ff * 2 * 4);                      // gu
-    if (!d.fused_act) peer((size_t) R * (size_t) d.n_ff * 4);        // h
-    peer(mmq::q8_bytes(R, d.n_ff));                                  // hq
-    peer((size_t) R * 4);                                            // ident
+    peer((size_t) std::max<int64_t>(R, (int64_t) d.launch_experts + 1) * 4);  // ident (ident[n] == n for n <= launch_experts)
     peer((size_t) d.max_rows * 4);                                   // tok
     peer((size_t) d.max_rows * 4);                                   // pair
     peer((size_t) d.max_rows * 4);                                   // w_dev
@@ -83,6 +117,7 @@ inline void layout(const PeerShare::Dims& d, Peer&& peer, Host&& host) {
 struct PeerShare::Impl {
     int main = -1, peer = -1;
     bool p2p_m2p = false;
+    bool p2p_p2m = false;
     Dims d;
     std::vector<void*> dev_peer, host;
     // main card
@@ -91,7 +126,7 @@ struct PeerShare::Impl {
     // second card
     cudaStream_t s_stage = nullptr, s_prod = nullptr, s_out = nullptr;
     cudaEvent_t ev_xin = nullptr, ev_acc_out = nullptr;
-    cudaEvent_t ev_done[kMaxBufs] = {}, ev_out[kMaxBufs] = {};
+    cudaEvent_t ev_done[kMaxBufs] = {}, ev_out[kMaxBufs] = {}, ev_p2p_ret[kMaxBufs] = {};
     cudaEvent_t ev_staged[kMaxStageBufs] = {}, ev_free[kMaxStageBufs] = {};
     uint8_t* stage[kMaxStageBufs] = {};
     const void** w_ptrs[kMaxStageBufs] = {};
@@ -101,6 +136,7 @@ struct PeerShare::Impl {
     int64_t active_launch_rows = 0;
     void* xq = nullptr;
     void* hq = nullptr;
+    void* h_scratch = nullptr;
     float *gu = nullptr, *h = nullptr, *out[kMaxBufs] = {};
     bool h_lazy = false;
     bool out_lazy[kMaxBufs] = {};
@@ -114,6 +150,10 @@ struct PeerShare::Impl {
     void* hxq = nullptr;
     float* hw = nullptr;
     void* dxq = nullptr;                    // main card: kQuantRows rows of q8_1 on their way to peer or hxq
+    float* dw_main = nullptr;               // main card: cudaMalloc bounce for w_main (VMM-safe P2P source)
+    float* d_ret[kMaxBufs] = {};            // main card: cudaMalloc bounce for P2P return (VMM-safe P2P destination)
+    int64_t ret_rows = 0;
+    uint64_t ret_seq = 0;
     float* hrows[kMaxBufs] = {};
     int32_t *tok_h[2] = {}, *pair_h[2] = {}, *bounds_h[2] = {};
     int set = 0;

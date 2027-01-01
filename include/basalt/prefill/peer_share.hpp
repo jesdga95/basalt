@@ -39,6 +39,8 @@ public:
         bool reduce_primary = false;   ///< pre-allocate only `out[0]` on peer (allocate `out[1..]` lazily only when `!use_reduce`)
         int reduce_tokens = 0;         ///< pre-allocate [reduce_tokens, n_embd] FP32 reduction buffer in `open` (fixed; off with `reduce_primary`)
         size_t peer_reserve_bytes = 0; ///< peer VRAM kept free during dynamic staging and optional fallback growth
+        size_t act_row_bytes = 0;      ///< non-zero: contiguous activation row bytes (replaces strided q8_1 rows)
+        bool custom_products = false;  ///< true: omit MMQ scratch (`xq`/`gu`/`h`/`hq`) and allocate BF16/FP16 `h_scratch` for `Layer::custom_products`
     };
     /// Device bytes on each card, and pinned host bytes, `open` takes.
     static uint64_t main_bytes(const Dims& d);
@@ -63,6 +65,9 @@ public:
         const void* act = nullptr;                ///< the layer's activations (second card)
         int n_tokens = 0;
         float* out = nullptr;                     ///< rows x n_embd results
+        const void* const* w_ptrs = nullptr;      ///< zero-copy blob pointers for this launch's experts (second card)
+        const int32_t* ident = nullptr;           ///< device iota [0..launch_rows-1]; `ident + n` holds `n`
+        void* scratch = nullptr;                  ///< peer-side custom_products scratch ([launch_rows][n_ff] uint16_t)
     };
     /// One layer's formats and steps. The MMQ products read expert q of a launch's group at stage + q gu_stride (gate/up)
     /// and stage + down_off + q d_stride (down).  A layer whose up rows have their own type (`up_type` >= 0, not
@@ -87,6 +92,10 @@ public:
         /// Optional fused step between the MMQ products: gu [rows][2 n_ff] -> hq (q8_1 for d_type).
         /// When set, replaces `act` + `mmq::quantize`.
         std::function<void(const float* gu, void* hq, const Launch& l, void* stream)> act_quant;
+        /// Optional main-card activation packer for contiguous `Dims::act_row_bytes`: x [rows][n_embd] -> dst.
+        std::function<void(const float* x, int rows, void* dst, void* stream)> prep_act;
+        /// Optional peer-card custom product launcher (replaces MMQ gate/up + act + down when set; returns false on error).
+        std::function<bool(const Launch& l, void* stream)> custom_products;
     };
     /// An expert (or a piece of one) the second card computes: its blob on the second card, or in pinned portable host
     /// memory; its row i reads row tok[i] of x (it may have none). `group`: it starts a new group, and so a new launch.
@@ -129,7 +138,7 @@ public:
     bool join(void* stream, std::string& err);
     /// Main-card event recorded when the last `run`'s return transfer into main-card memory completes (opaque cudaEvent_t).
     void* done_event() const;
-    /// True when verified main-to-peer P2P transfers are active (false on the mapped-host fallback).
+    /// True when verified P2P transfers are active (bidirectional for custom_products, main-to-peer otherwise).
     bool p2p_active() const;
 
 private:
