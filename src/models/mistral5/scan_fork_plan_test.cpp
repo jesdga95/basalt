@@ -144,6 +144,31 @@ void test_host_kv_loan() {
     check(kv_stage_loan_bytes(0, 528, pool, 0) == 0 && kv_stage_loan_bytes(1, 0, pool, 0) == 0, "empty layer");
     check(kv_stage_loan_bytes(UINT64_MAX, 528, pool, 0) == 0, "reject size overflow");
     check(kv_stage_loan_bytes(UINT64_MAX, 1, pool, 0) == 0, "reject alignment overflow");
+
+    using basalt::models::mistral5::kv_stage_loan_bytes_for;
+    using basalt::models::mistral5::kv_stage_loan_fits;
+    constexpr uint64_t full_1m = 1048576, prompt_192k = 192230;
+    const uint64_t stage_192k = (prompt_192k * 528 + 255) & ~uint64_t(255);
+    check(kv_stage_loan_bytes_for(393216, prompt_192k, 528, pool, 0) == stage,
+          "prefer full context loan when it fits");
+    check(kv_stage_loan_bytes_for(full_1m, prompt_192k, 528, 285 * mib, 0) == stage_192k,
+          "fall back to prompt-end loan when full context does not fit");
+    check(kv_stage_loan_bytes_for(full_1m, prompt_192k, 528, stage_192k - 1, 0) == 0,
+          "return zero when neither full context nor prompt end fits");
+    check(kv_stage_loan_bytes_for(full_1m, 0, 528, 285 * mib, 0) == 0,
+          "skip fallback when kv_end is zero");
+    check(kv_stage_loan_bytes_for(full_1m, full_1m, 528, 285 * mib, 0) == 0,
+          "skip fallback when kv_end equals full context");
+    check(kv_stage_loan_bytes_for(full_1m, prompt_192k, 528, 285 * mib, stage_192k) == 0,
+          "skip fallback when prompt end fits in spare VRAM");
+    check(kv_stage_loan_fits(0, 528, stage_192k) && kv_stage_loan_fits(prompt_192k, 528, stage_192k),
+          "loan fits exact prompt end and zero");
+    check(kv_stage_loan_fits(prompt_192k / 2, 528, stage_192k),
+          "shrinking prompt reuses larger loan");
+    check(!kv_stage_loan_fits(prompt_192k + 1, 528, stage_192k),
+          "growing prompt rejects undersized loan");
+    check(!kv_stage_loan_fits(UINT64_MAX, 528, stage_192k),
+          "overflow-safe fit check rejects huge kv_end");
 }
 
 }  // namespace

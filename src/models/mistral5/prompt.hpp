@@ -87,8 +87,9 @@ public:
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Already begun with buffers that wide, it only picks between a routed read
     /// and a pass; after decode windows (windows_ran()) it opens again. A group of pictures asks for pass_chunks streams of that width.
+    /// When full context does not fit in the host-KV stage loan, kv_end sizes a prompt-end fallback loan.
     /// On a memory shortage, restore the tier and set windows for the rest of this read.
-    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0);
+    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0, int64_t kv_end = 0);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
     /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by

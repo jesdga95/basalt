@@ -44,6 +44,9 @@ float* d_alloc(size_t bytes) {
     return (float*) p;
 }
 
+// The larger one; a NaN stays (fmax would drop it).
+float worse(float a, float b) { return b > a || std::isnan(b) ? b : a; }
+
 }  // namespace
 
 int main() {
@@ -124,7 +127,7 @@ int main() {
                 if (ai != bi) vis_bad = true;
                 else if (!ai) {
                     const float d = std::fabs(a - b);
-                    worst = std::fmax(worst, d);
+                    worst = worse(worst, d);
                     if (std::fabs(b) > 1e-3f) worst_rel = std::fmax(worst_rel, d / std::fabs(b));
                 }
             }
@@ -151,8 +154,8 @@ int main() {
             }
             cudaMemcpy(one.data(), d_one, n_pool * 4, cudaMemcpyDeviceToHost);
             for (int p = 0; p < n_pool; ++p)
-                if (!std::isinf(one[p]))
-                    alone = std::fmax(alone, std::fabs(one[p] - gpu[(size_t) t * n_pool + p]));
+                if (one[p] != gpu[(size_t) t * n_pool + p])
+                    alone = worse(alone, std::fabs(one[p] - gpu[(size_t) t * n_pool + p]));
         }
         std::printf("heads=%d dim=%d pool=%d: lone token against its window row: %.3e\n", g.n_head, g.head_dim,
                     g.pool, alone);

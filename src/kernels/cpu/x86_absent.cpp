@@ -9,6 +9,7 @@
 #include "basalt/kernels/cpu/iq_avx2.hpp"
 #include "basalt/kernels/cpu/iq1_avx2.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
+#include "basalt/kernels/cpu/iq_planes.hpp"
 #include "basalt/kernels/cpu/kq_avx2.hpp"
 #include "basalt/kernels/cpu/kq_avx512.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
@@ -51,6 +52,12 @@ void iq512_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*,
 }
 void iq512_novbmi_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("iq512_novbmi_gu_rows");
+}
+void iq_planes_gu_rows(const NativeFmt&, const uint8_t*, uint8_t*, bool, const void* const*, int, float* const*, int, int) {
+    absent("iq_planes_gu_rows");
+}
+void iq_planes_down_rows(const NativeFmt&, const uint8_t*, uint8_t*, bool, const void* const*, int, float* const*, int, int) {
+    absent("iq_planes_down_rows");
 }
 void iq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { absent("iq512_rows"); }
 void iq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {

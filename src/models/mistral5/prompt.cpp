@@ -347,7 +347,7 @@ bool PromptPath::ping_direct_peers(std::string& err) {
     return true;
 }
 
-bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks) {
+bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks, int64_t kv_end) {
     if (!ping_direct_peers(err)) return false;
     last_peer_ping_ = std::chrono::steady_clock::now();
     rows = std::max(rows, expect_);
@@ -355,8 +355,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     const int total_rows = pass_chunks > 1 ? pass_chunks * want : rows;
+    if (m_.context() > 0 && kv_end > m_.context()) kv_end = m_.context();
+    const bool kv_fits = !kv_stage_loan_ || kv_end <= 0 ||
+                         kv_stage_loan_fits((uint64_t) kv_end, kv_row_bytes(m_.kv_fmt()), kv_stage_cap_);
     // An image pass needs a full stream for each independent image.
-    if (began_ && !aged_ && tier_epoch_ == m_.tier()->backing_epoch()) {
+    if (began_ && !aged_ && kv_fits && tier_epoch_ == m_.tier()->backing_epoch()) {
         if (tile_ && pass_chunks <= 1 && (int64_t) rows_ * pass_cap() >= want) return true;
         if (!tile_ && rows_ >= want && (pass_chunks <= 1 || pass_cap() >= pass_chunks) &&
             take_open(st, total_rows)) return true;
@@ -645,7 +648,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         if (mem != cudaSuccess) (void) cudaGetLastError();
         const uint64_t keep = tier->free_floor() + kKvStageMargin;
         const uint64_t spare = mem == cudaSuccess && free_b > keep ? free_b - keep : 0;
-        const uint64_t bytes = kv_stage_loan_bytes((uint64_t) m_.context(), kv_row_bytes(m_.kv_fmt()), bufs_.left, spare);
+        const uint64_t bytes = kv_stage_loan_bytes_for((uint64_t) m_.context(), kv_end > 0 ? (uint64_t) kv_end : 0,
+                                                       kv_row_bytes(m_.kv_fmt()), bufs_.left, spare);
         if (bytes) {
             bufs_.left -= bytes;
             kv_stage_ = bufs_.base + bufs_.left;

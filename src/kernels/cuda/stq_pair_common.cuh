@@ -107,6 +107,11 @@ __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
 }
 
+__device__ __forceinline__ void cp_async_ca_8(void* smem_ptr, const void* glob_ptr) {
+    const unsigned smem_addr = (unsigned) __cvta_generic_to_shared(smem_ptr);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(smem_addr), "l"(glob_ptr));
+}
+
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 
 template<int N_WAIT>
