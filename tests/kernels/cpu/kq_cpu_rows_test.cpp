@@ -235,7 +235,7 @@ int test_rows_type(const char* tag, KqRowsFn fn, ggml_type type, int rows, int c
 // All-zero or all-one Q6_K codes give -32 and +31. Exercise both signs of the four-byte dot
 // and the signed scale, including the largest possible positive partial sum, 4 * 32 * 128.
 int test_q6_k_extremes(const char* tag, KqRowsFn fn) {
-    constexpr int cols = 256, rows = 4;
+    constexpr int cols = 256, rows = 8;
     const size_t rb = ggml_row_size(GGML_TYPE_Q6_K, cols);
     std::vector<uint8_t> w(rows * rb);
     const uint16_t one_h = 0x3c00u;
@@ -246,29 +246,36 @@ int test_q6_k_extremes(const char* tag, KqRowsFn fn) {
         std::memcpy(row + 208, &one_h, sizeof(one_h));
     }
     std::vector<uint8_t> act[2];
-    const void* ap[2];
-    float out[2][rows] = {};
-    float* op[] = {out[0], out[1]};
+    const void* ap[8];
+    float out[8][rows] = {};
+    float* op[8];
     for (int t = 0; t < 2; ++t) {
         const int a = t ? 127 : -128;
         const float one = 1.f;
         act[t].resize(ggml_row_size(GGML_TYPE_Q8_K, cols));
-        ap[t] = act[t].data();
         std::memcpy(act[t].data(), &one, sizeof(one));
         std::memset(act[t].data() + 4, a, cols);
         const int16_t sum = (int16_t) (16 * a);
         for (int j = 0; j < 16; ++j) std::memcpy(act[t].data() + 4 + cols + 2 * j, &sum, sizeof(sum));
     }
-    for (int nt : {1, 2}) {
-        fn(GGML_TYPE_Q6_K, w.data(), rb, cols, ap, nt, op, 0, rows);
-        for (int t = 0; t < nt; ++t)
-            for (int r = 0; r < rows; ++r) {
-                const float want = (float) (cols * (r & 1 ? 31 : -32) * (r & 2 ? 127 : -128) * (t ? 127 : -128));
-                if (out[t][r] != want) {
-                    std::printf("FAIL q6_K[%s] nt=%d row=%d got %g expected %g\n", tag, nt, r, out[t][r], want);
-                    return 1;
+    for (int t = 0; t < 8; ++t) {
+        ap[t] = act[t & 1].data();
+        op[t] = out[t];
+    }
+    for (int span : {4, rows}) {
+        for (int nt : {1, 2, 8}) {
+            std::memset(out, 0, sizeof(out));
+            fn(GGML_TYPE_Q6_K, w.data(), rb, cols, ap, nt, op, 0, span);
+            for (int t = 0; t < nt; ++t)
+                for (int r = 0; r < span; ++r) {
+                    const float want = (float) (cols * (r & 1 ? 31 : -32) * (r & 2 ? 127 : -128) * ((t & 1) ? 127 : -128));
+                    if (out[t][r] != want) {
+                        std::printf("FAIL q6_K[%s] span=%d nt=%d row=%d got %g expected %g\n", tag, span, nt, r, out[t][r],
+                                    want);
+                        return 1;
+                    }
                 }
-            }
+        }
     }
     return 0;
 }
@@ -717,6 +724,11 @@ int main(int argc, char** argv) {
     if (vnni) failures += test_q6_k_extremes("vnni", kq256_rows_vnni);
     if (vnni8) failures += test_q6_k_extremes("vnni_int8", kq256_rows_vnni_int8);
     failures += test_q6_k_extremes("disp", kq256_rows);
+    for (int cols : {4096, 4352}) {  // nb=16 (16*8=128 exact cap) and nb=17 (17*8=136 fallback)
+        failures += test_rows_type("base", kq256_rows_base, GGML_TYPE_Q6_K, 29, cols, 90 + (uint32_t) cols);
+        if (vnni) failures += test_rows_type("vnni", kq256_rows_vnni, GGML_TYPE_Q6_K, 29, cols, 90 + (uint32_t) cols);
+        failures += test_rows_type("disp", kq256_rows, GGML_TYPE_Q6_K, 29, cols, 90 + (uint32_t) cols);
+    }
 
     failures += test_q8_0_extremes("base", kq256_rows_base);
     if (vnni) failures += test_q8_0_extremes("vnni", kq256_rows_vnni);

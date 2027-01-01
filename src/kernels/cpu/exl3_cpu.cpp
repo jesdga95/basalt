@@ -211,7 +211,6 @@ void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3A
             }
             int16_t* qp = a.qp[8 * b + kt];
             for (int s = 0; s < 32; ++s) qp[s] = q[kExl3Slot[s]];
-            std::memcpy(a.qi + 16 * (8 * b + kt), q, 32);
         }
         a.qs[b] = qs;
         sum = std::fma((float) qs, a.d[b], sum);

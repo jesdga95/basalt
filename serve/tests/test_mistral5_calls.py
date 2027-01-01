@@ -276,6 +276,38 @@ class Replies(Base):
         self.assertEqual((reasoning, content, finish), ("The user wants the weather.", "", "tool_calls"))
         self.assertEqual([(n, json.loads(a)) for n, a in calls], [("get_weather", {"city": "Paris"})])
 
+    def test_stream_tool_args_opt_in_sends_argument_deltas(self):
+        for value, expected in ((True, None), (False, 1), ("false", 1), ("true", 1), (1, 1), (0, 1)):
+            with self.subTest(value=value):
+                self.serve(ONE)
+                raw = self.post({"messages": self.MSG, "tools": TOOLS, "stream_tool_args": value, "stream": True}, stream=True)
+                args, finish = [], None
+                for line in raw.splitlines():
+                    if not line.startswith("data: {"):
+                        continue
+                    choice = json.loads(line[6:])["choices"][0]
+                    finish = choice["finish_reason"] or finish
+                    for call in choice["delta"].get("tool_calls") or []:
+                        piece = call["function"].get("arguments") or ""
+                        if piece:
+                            args.append(piece)
+                if expected is None:
+                    self.assertGreater(len(args), 1)
+                else:
+                    self.assertEqual(len(args), expected)
+                self.assertEqual("".join(args), '{"city": "Paris"}')
+                self.assertEqual(finish, "tool_calls")
+
+    def test_invalid_stream_tool_args_warns_once(self):
+        svc = self.service(ONE)
+        with mock.patch("serve.service.print") as warning:
+            for value in ("false", "true", 1, 0):
+                self.assertFalse(svc._stream_tool_args_enabled({"stream_tool_args": value}))
+            self.assertTrue(svc._stream_tool_args_enabled({"stream_tool_args": True}))
+            self.assertFalse(svc._stream_tool_args_enabled({"stream_tool_args": False}))
+        warning.assert_called_once()
+        self.assertIn("stream_tool_args must be a boolean", warning.call_args.args[0])
+
     def test_several_calls_whole_and_streamed(self):
         self.serve(TWO)
         calls = self.post({"messages": self.MSG, "tools": TOOLS})["choices"][0]["message"]["tool_calls"]
