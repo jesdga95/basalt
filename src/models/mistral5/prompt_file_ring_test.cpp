@@ -359,7 +359,7 @@ void test_spill_sidecar(const std::string& path, int fd) {
         const Banks host(PromptFileRing::kBanks);
         PromptFileRing ring;
         std::string err;
-        CHECK(ring.open(path, fd, {sc_path}, 0, g_file.size(), nullptr, host.host, PromptFileRing::kBanks, kLargest, err));
+        CHECK(ring.open(path, fd, g_file.size(), host.host, PromptFileRing::kBanks, kLargest, err, {sc_path}));
         if (ring.is_open()) {
             std::mt19937 rng(12);
             Card card(Lag::Random);
@@ -376,7 +376,7 @@ void test_spill_sidecar(const std::string& path, int fd) {
             std::fclose(fb);
         }
         err.clear();
-        CHECK(!ring.open(path, fd, {sc_path}, 0, g_file.size(), nullptr, host.host, PromptFileRing::kBanks, kLargest, err));
+        CHECK(!ring.open(path, fd, g_file.size(), host.host, PromptFileRing::kBanks, kLargest, err, {sc_path}));
         CHECK(!err.empty());
     }
     std::remove(sc_path.c_str());

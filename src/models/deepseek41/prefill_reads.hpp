@@ -11,33 +11,28 @@ namespace basalt::models::deepseek41::prefillp {
 template<class Reader>
 class PromptFileReads {
 public:
-    template<class... Extra>
-    Reader* open(const std::string& path, int fd, Extra&&... extra) {
+    /// `args` go on to the reader's own open: its sidecars, then the error.
+    template<class... Args>
+    Reader* open(const std::string& path, int fd, Args&&... args) {
         if (reader_) return &*reader_;
-        if (reader_.emplace().open(path, fd, std::forward<Extra>(extra)...)) return &*reader_;
+        if (reader_.emplace().open(path, fd, std::forward<Args>(args)...)) return &*reader_;
         reader_.reset();   // release any buffers acquired before the worker failed to start
         return nullptr;
     }
 
-    template<class OpenReader, class WaitCopies>
-    bool prime_with(int layer, OpenReader open_reader, const std::vector<typename Reader::Blob>& blobs,
-                    WaitCopies wait_copies, std::string& err) {
+    template<class WaitCopies, class... Sidecars>
+    bool prime(int layer, const std::string& path, int fd, const std::vector<typename Reader::Blob>& blobs,
+               WaitCopies wait_copies, std::string& err, const Sidecars&... sidecars) {
         finish();
         if (blobs.empty()) return true;
         // Only a routed miss needs the reader. A failed copy fence still makes the stage unsafe.
         std::string ignored;
-        Reader* reader = open_reader(ignored);
+        Reader* reader = open(path, fd, sidecars..., ignored);
         if (!reader) return true;
         if (!wait_copies(err)) return false;
         reader->start(blobs);
         primed_layer_ = layer;
         return true;
-    }
-
-    template<class WaitCopies>
-    bool prime(int layer, const std::string& path, int fd, const std::vector<typename Reader::Blob>& blobs,
-               WaitCopies wait_copies, std::string& err) {
-        return prime_with(layer, [&](std::string& e) { return open(path, fd, e); }, blobs, wait_copies, err);
     }
 
     // Drain even a mismatched batch. Only a successful read for this layer can supply its experts.

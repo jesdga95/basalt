@@ -11,24 +11,17 @@ int PromptFileRing::banks_in(uint64_t room, uint64_t largest) {
     return (int) std::min<uint64_t>(room / bytes(largest, 1), (uint64_t) kBanks);
 }
 
-bool PromptFileRing::open(const std::string& path, int fd, uint64_t end, uint8_t* host, int banks, uint64_t largest, std::string& err) {
-    return open(path, fd, {}, 0, end, nullptr, host, banks, largest, err);
-}
-
-bool PromptFileRing::open(const std::string& path, int fd, const std::vector<std::string>& spill_paths, uint64_t section_offset,
-                          uint64_t section_bytes, const uint8_t* section_sha256, uint8_t* host, int banks, uint64_t largest,
-                          std::string& err) {
+bool PromptFileRing::open(const std::string& path, int fd, uint64_t end, uint8_t* host, int banks, uint64_t largest, std::string& err,
+                          const std::vector<std::string>& spill_paths, uint64_t begin, const uint8_t* sha256) {
     close();
     if (!host || banks < 1 || reinterpret_cast<uintptr_t>(host) % kAlign != 0) {
         err = "no aligned banks for the file reads";
         return false;
     }
     auto reads = std::make_unique<core::FileReads>();
-    if (!reads->open(path, fd, spill_paths, section_offset, section_bytes, section_sha256, err,
-                     platform::FileCache::BypassOnLinux))
-        return false;
+    if (!reads->open(path, fd, spill_paths, begin, end - begin, sha256, err, platform::FileCache::BypassOnLinux)) return false;
     states_ = std::make_unique<core::FileReads::ReadState[]>((size_t) banks * kBatch);
-    host_ = host, banks_ = banks, stride_ = stride(largest), end_ = section_offset + section_bytes;
+    host_ = host, banks_ = banks, stride_ = stride(largest), end_ = end;
     reads_ = std::move(reads);
     return true;
 }

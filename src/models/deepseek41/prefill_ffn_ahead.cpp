@@ -704,13 +704,9 @@ bool PrefillFfnImpl::prime_iq_files(int il, int rows, std::string& err) {
     prefillp::prime_iq_experts(rows, stage.places, recent_[(size_t) tl], g_.n_expert,
                                [&](int r) { return tier_->ranked(tl, r); }, issue);
     const auto& range = m_.pack().experts_range;
-    return blob_reads_.prime_with(
-        il,
-        [&](std::string& e) {
-            return blob_reads_.open(range.path, m_.experts_fd(), m_.expert_spill_paths(),
-                                    range.offset, range.bytes, m_.experts_sha256(), e);
-        },
-        reads, [this](std::string& e) { return wait_file_copies(e); }, err);
+    return blob_reads_.prime(il, range.path, m_.experts_fd(), reads,
+                             [this](std::string& e) { return wait_file_copies(e); }, err, m_.expert_spill_paths(),
+                             range.offset, range.bytes, m_.experts_sha256());
 }
 
 bool PrefillFfnImpl::wait_file_copies(std::string& err) {
