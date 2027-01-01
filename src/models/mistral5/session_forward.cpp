@@ -264,6 +264,12 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
         mx8(w, s.idx_q, w.xln, rows, w.iq);
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
+    if (!segs_.empty() && state >= 0) {
+        auto* table = m_.batch().row_kv + (size_t) (2 * state) * kBatchCap;
+        sdsa_store_batch(w.proj + k_off, ld, w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H,
+                         head_scale, c, table, table + kBatchCap, w.qf, w.qw, stream_);
+        return;
+    }
     const auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
         const float* key = w.proj + (size_t) r0 * ld + k_off;
         kv_store(key, key + g_.head_dim, ld, pos + r0, n, sc, stream_);
@@ -461,18 +467,21 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     if (segs_.empty() || state == -1) {
         attend(c, 0, rows, keys);
     } else {
-        // The graph key already includes the ordered sessions, widths and key buckets. Positions remain staged
-        // device data, including each step of a batched MTP chain. Only the indexer tiles; attention stays whole.
-        IdxSeg index[kBatchCap];
-        int count = 0;
-        int64_t most = 1;
-        for (const Seg& sg : segs_) {
-            index[count++] = {&seg_cache(sg, state), sg.row0, sg.rows, sg.keys};
-            most = std::max(most, sg.keys);
+        const BatchScratch& b = m_.batch();
+        const int layer = state == kMtpState ? g_.sdsa_layers() : state;
+        auto* table = b.row_kv + (size_t) (2 * layer) * kBatchCap;
+        if (state == kMtpState) {
+            // The drafter stages only KV. Its graph key includes the individual index caches and buckets.
+            IdxSeg index[kBatchCap];
+            int count = 0;
+            for (const Seg& sg : segs_) index[count++] = {&sg.s->mtp_cache_, sg.row0, sg.rows, sg.keys};
+            idx_select_segs(w.qf, w.qw, pos, index, count, H, g_.top_k, w.scores, w.score_cap, w.sel, w.top_scr, stream_);
+        } else if (keys > g_.top_k) {
+            idx_select_batch(w.qf, w.qw, pos, rows, b.gseg, (int) segs_.size(), table + kBatchCap, idx_stride(c),
+                             H, g_.top_k, keys, w.scores, w.score_cap, w.sel, w.top_scr, stream_);
         }
-        idx_select_segs(w.qf, w.qw, pos, index, count, H, g_.top_k, w.scores, w.score_cap, w.sel, w.top_scr, stream_);
-        const SdsaCache& c0 = seg_cache(segs_[0], state);
-        window_attend(0, rows, c0, most, m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
+        // Only the layout is common to all sessions. The row table supplies the cache itself.
+        window_attend(0, rows, {nullptr, nullptr, c.fmt, c.cs}, keys, table);
     }
     mx8(w, s.out, rows_f32 ? att : nullptr, rows, out);
     adapt(w, {{At::Out, out}}, g_.n_embd, att, rows, w.ad_z);
@@ -853,9 +862,34 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cu
         cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice,
                         st);
     }
+    // Drawn MTP drafts (TP=2): authenticate this window against the chain record by token prefix. Every row
+    // whose draft matches the window token is verified by rejection sampling against its published proposal;
+    // a mismatch (lookup substitution, clipped/replaced window, other request) stops the prefix there.
+    bool wired = false;
+    if (drawn_active_ && rec_valid_ && rec_drawn_ && t0 == 0 && rows >= 2 && r.tokens && rec_pos_ == r.pos &&
+        rec_anchor_ == r.tokens[0] && ds_.q_ids && ds_.q_p && !sp.logit_bias && !sp.allow_mask) {
+        int ok = 0;
+        while (ok < rec_drafts_ && ok < rows - 1 && r.tokens[1 + ok] == ds_.io_h[kMaxDrafts + 1 + ok]) ++ok;
+        if (ok > 0) {
+            sp.drafts = ds_.io + kMaxDrafts + 1;
+            sp.q_ids = ds_.q_ids;
+            sp.q_p = ds_.q_p;
+            sp.q_n = 4;
+            sp.n_drawn = ok;
+            wired = true;
+        }
+    }
+    rec_valid_ = false;   // single-use record: consumed by this draw() whether wired or not
     sampling_ = sp;
+    if (wired) {   // proposal pointers never persist in sampling_ (a masked redraw reuses it by value)
+        sampling_.drafts = nullptr;
+        sampling_.q_ids = nullptr;
+        sampling_.q_p = nullptr;
+        sampling_.q_n = 0;
+        sampling_.n_drawn = 0;
+    }
     if (compact) {
-        *compact = m_.slots() == 1 && m_.batch_rows() == 0 && !history_len_ &&
+        *compact = !wired && m_.slots() == 1 && m_.batch_rows() == 0 && !history_len_ &&
                    bk::try_sample_compact(logits_, rows, g_.n_vocab, sp, pick_, w_.xa,
                                           (size_t) w_.R * g_.n_embd * sizeof(float), st);
     }

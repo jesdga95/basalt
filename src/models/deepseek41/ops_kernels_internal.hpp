@@ -3,7 +3,9 @@
 // gpu-mode split one instance runs one card: it allocates only its own layers' state, on that card's device.
 #pragma once
 
+#include "basalt/adapter/apply.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/adapter.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
@@ -283,6 +285,7 @@ public:
     void set_staged_act(const float* x) override { staged_x_ = x; }
 
     void stage_ids(int T, const int32_t* ids, void* stream) override {
+        staged_ids_ = ids;
         copy_words(ids, d_ids_host_, T * g_.n_used, stream);   // after the rows: the host goes on once all of them landed
     }
     bool routed_experts(int il, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
@@ -310,8 +313,14 @@ public:
     void adapt_window(int il, At at, const float* x, float* y, int rows, void* stream) override { adapt(il, {{at, y}}, x, rows, 0, stream); }
     bool adapts_chunk(int il, At at) const override { return adapter_ >= 0 && m_.adapters()->host(place_of(il, at), adapter_) != nullptr; }
     void adapt_chunk(int il, At at, const float* x, float* y, int64_t rows, void* stream) override;
+    void adapt_chunk_experts(int il, const int32_t* experts, int n, int64_t rows, const int32_t* bounds,
+                             const void* h, adapter::Num h_num, float* down, const float* const* down_scale,
+                             void* stream) override;
 
 private:
+    void adapt_routed_gpu(int il, int T, const kernels::NativeExpertLayout& L, bool exl3_v8,
+                          const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                          const int32_t* ent_dst, const uint32_t* grp_vec_off, int cap_entries, void* stream);
     /// The rows layer `il`'s caches hold for `positions` positions.
     int64_t rows_of(int il, int64_t positions) const { return (int64_t) ctxp::cache_rows(positions, g_.compress_ratio[(size_t) il]); }
     /// What `to` queues from now on runs after what `from` has queued so far (a branch's fork or join).
@@ -355,6 +364,7 @@ private:
     float *kvraw_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr, *mws_ = nullptr;
     void *ex_plan_ = nullptr, *d_plan_host_ = nullptr, *ex_xq_ = nullptr, *ex_scr_ = nullptr;
     const float* staged_x_ = nullptr;
+    const int32_t* staged_ids_ = nullptr;
     void* ex_plan2_ = nullptr;
     float* ex_rows_ = nullptr;
     ExpertPlan* h_plan_ = nullptr;
@@ -371,6 +381,7 @@ private:
     int staged_T_ = 1;
     int adapter_ = -1;       // the conversation's
     bool adapted_ = false;   // the window's rows have adapters
+    int32_t h_ad_rows_[kMaxRows] = {};   // host copy of staged window row adapters (for CPU/peer experts)
     int win_n_ = 0;
     int64_t win_pos0_ = 0;
     int32_t *dpos_ = nullptr, *ids_ = nullptr, *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr;

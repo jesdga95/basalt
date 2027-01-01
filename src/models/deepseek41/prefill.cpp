@@ -866,9 +866,6 @@ private:
         cudaMemcpy2DAsync(cd.cur, n * sizeof(float), x_src ? x_src : cd.x, 4 * n * sizeof(float), n * sizeof(float),
                           (size_t) T, cudaMemcpyDeviceToDevice, st);
     }
-    void init_reads(EngramReads& r, const EngramReads& other, int T, int64_t pos0, uint64_t hash);
-    void issue_layer_read(EngramReads& r, size_t k, const int32_t* tokens, int T, int64_t pos0,
-                          const std::vector<int32_t>& hist);
     bool chunk_pair(const int32_t* tok0, int T0, int64_t pos0, const int32_t* tok1, int T1, int64_t pos1, int off0,
                     std::vector<int32_t>& hist, const int32_t* next, int next_T, const std::function<void(int)>& live);
 
