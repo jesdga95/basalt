@@ -161,7 +161,7 @@ inline bool wide() {
 }
 // whether L's gate and up rows are of the staged shape; `tokens`: the most a window has
 inline bool gu_takes(const NativeExpertLayout& L, int tokens) {
-    return iq_files::iq1_window_on() && tokens >= 1 && (tokens <= kTok || (tokens <= kTokWide && wide())) && L.n_embd == 32 * kCalls && L.n_ff % 2 == 0 && L.up_row == L.gu_row && L.up_off == (size_t) L.n_ff * L.gu_row && sms() > 0;
+    return tokens >= 1 && (tokens <= kTok || (tokens <= kTokWide && wide())) && L.n_embd == 32 * kCalls && L.n_ff % 2 == 0 && L.up_row == L.gu_row && L.up_off == (size_t) L.n_ff * L.gu_row && sms() > 0;
 }
 
 }  // namespace iq1w

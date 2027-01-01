@@ -9,7 +9,6 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <cstdlib>
 
 namespace basalt::kernels::iq_files {
 
@@ -19,12 +18,6 @@ namespace basalt::kernels::iq_files {
 void grouped_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                   const int32_t* n_groups, const int32_t* ent_dst, const void* hq, const NativeExpertLayout& L, float* out,
                   bool dep, bool old_kernels, bool v1);
-
-/// lab: LAB_IQ1=0: IQ1_S experts by Basalt's own row kernels instead of iq1_window.cuh's and iq1_window_down.cuh's (the same bits).
-inline bool iq1_window_on() {
-    static const bool v = [] { const char* e = std::getenv("LAB_IQ1"); return e == nullptr || e[0] != '0'; }();
-    return v;
-}
 
 void load_experts();
 void load_grouped_down();

@@ -299,7 +299,6 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                     return fail("layer " + std::to_string(il) + " has no Engram tensors");
                 engram_apply(s->ekv_on(k, (int) card), (const float*) gw->ptr, nullptr, rows(i), ea, x_ + row0(i) * kHcMult * n, st);
             }
-            if (!allow_cross_stage) core::LabQueueReads::quiet(2, false);   // lab: they are here
         }
         if (drafter_) {
             // the batch's first taps on this card's rows wait for the last staging to have read them, and for the
@@ -378,8 +377,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     // lab: may layer il's head stand behind the sum of the layer before it, before the host joins the processor's share? As Session::head_follows; and only once a whole window has
     // run on this card without it: a kernel's first launch may wait for the card, which would wait for the word that the host has yet to raise.
     static bool ran[2] = {};
-    static const bool lab_follow = [] { const char* e = std::getenv("LAB_NEXT_HEAD"); return e == nullptr || e[0] != '0'; }();
-    const auto follows = [&](int il) { return lab_follow && ran[card_] && il < il_hi && !(split_ && il == xcut_) && !engram_at(il); };
+    const auto follows = [&](int il) { return ran[card_] && il < il_hi && !(split_ && il == xcut_) && !engram_at(il); };
     bool went = false;
     for (int il = il_lo; il < il_hi; ++il) {
         if (allow_cross_stage && split_ && il == xcut_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross

@@ -182,7 +182,7 @@ public:
     /// Registers a one-shot host callback fired inside the next routed_shared_window / routed_and_shared_staged once
     /// the GPU, peer, and CPU expert work is in flight and before waiting on peer/CPU joins.
     virtual void set_routed_overlap(bool (*fn)(void*), void* ctx) { (void) fn; (void) ctx; }
-    /// lab (LAB_NEXT_HEAD): the same, for a layer that waits for no read: called once its sum is queued, before the host joins the processor's
+    /// lab: the same, for a layer that waits for no read: called once its sum is queued, before the host joins the processor's
     /// share, and only when it may put the next layer's head behind that sum. Returns whether it did.
     virtual void set_next_head(bool (*fn)(void*), void* ctx) { (void) fn; (void) ctx; }
     static constexpr int kEarlyIds = 8;   ///< lab (LAB_WARM): the first choices of a row that are named one layer early

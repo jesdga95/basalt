@@ -288,15 +288,11 @@ protected:
     cudaStream_t batch_stream() const override { return stream_on(head_); }
     bool batch_captured() const override { return false; }
     bool batch_stage0_capable() const override {
-        // lab: LAB_TWO_WINDOWS=1: with the drafter on the head card as well. All the rows it reads come from layers of that card, and it drafts before the next window's second
+        // lab: LAB_PAIR: with the drafter on the head card as well. All the rows it reads come from layers of that card, and it drafts before the next window's second
         // half goes there (split_pipeline_draft_on_stage1)
-        static const bool lab = two_windows_wanted() || std::getenv("LAB_PAIR") != nullptr;
+        static const bool lab = std::getenv("LAB_PAIR") != nullptr;
         const bool beside = !drafter_ || drafter_card_ == 0 || (lab && drafter_card_ == head_ && feat_first_on_[0] < 0);
         return split_ && beside && cs_[0].dev != cs_[(size_t) head_].dev;
-    }
-    static bool two_windows_wanted() {
-        static const bool on = [] { const char* v = std::getenv("LAB_TWO_WINDOWS"); return v != nullptr && v[0] == '1'; }();
-        return on;
     }
     bool lone_stages() const override { return pairs(); }   // session_pair.cpp
     model::Result lone_stage0(const model::DecodeRequest& r) override;

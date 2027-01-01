@@ -30,25 +30,9 @@ static bool draft_cost_on() {
     return on;
 }
 
-// lab: LAB_JOB_ROWS=N: the rows of one of two windows in flight, at most (0: as many as the batch takes). The kernels for few rows read a matrix once for all of them and are
-// hardly slower with 8 than with 3; past 8 others take over that need two to three times as long.
-static int lab_job_rows() {
-    static const int n = [] { const char* v = std::getenv("LAB_JOB_ROWS"); return v != nullptr ? std::atoi(v) : 0; }();
-    return n;
-}
-
-// lab: when each slot last went into one of two windows in flight. The two groups form as the chats come and would stay as they are, three chats in one and one in the other: a job
-// takes half of the busy slots at most, those that have waited longest, and the one left over joins the other group a round later.
+// lab: LAB_PAIR: when each slot's window last went to the cards, as a count: of the chats that could go next the one that has waited longest does.
 static std::vector<uint64_t> job_turn;
 static uint64_t job_turns = 0;
-static void lab_even(std::vector<int>& avail, size_t in_flight) {
-    const size_t half = (avail.size() + in_flight + 1) / 2;
-    if (lab_job_rows() <= 0 || avail.size() <= half) return;
-    const auto turn = [](int b) { return (size_t) b < job_turn.size() ? job_turn[(size_t) b] : 0; };
-    std::stable_sort(avail.begin(), avail.end(), [&](int a, int b) { return turn(a) < turn(b); });
-    avail.resize(half);
-    std::sort(avail.begin(), avail.end());
-}
 
 void Runtime::SplitPipeDeleter::operator()(SplitPipe* p) const { delete p; }
 
@@ -425,14 +409,11 @@ bool Runtime::batch_round() {
     {
         static const double wait_ms = [] { const char* v = std::getenv("LAB_GROUP_WAIT"); return v != nullptr ? std::atof(v) : 2500.0; }();
         const Clock::time_point now = Clock::now();
-        static const bool joint = [] { const char* v = std::getenv("LAB_TURNS_READ"); return v != nullptr && v[0] == '1'; }();
-        std::vector<int> rd, also;
+        std::vector<int> rd;
         int writing = 0;
         double longest = 0.0, youngest = 1e9;
         for (int b = 0; b < (int) bs.size(); ++b) {
             BSlot& sl = bs[(size_t) b];
-            // lab: LAB_TURNS_READ=1: when the chat whose turn it is has text to read, the others' unread text goes with it in one pass: an expert that several need is fetched once
-            if (sl.active && !sl.stop && waits[(size_t) b] && joint && slot_session(b).prefill_groups() && slot_ready(b) && unread(sl) > slot_session(b).max_window()) also.push_back(b);
             if (!sl.active || waits[(size_t) b]) continue;
             if (sl.stop || !slot_session(b).prefill_groups() || unread(sl) <= slot_session(b).max_window()) {
                 ++writing;
@@ -443,10 +424,9 @@ bool Runtime::batch_round() {
             youngest = std::min(youngest, std::chrono::duration<double, std::milli>(now - sl.waits_from).count());
             rd.push_back(b);
         }
-        if (!rd.empty()) rd.insert(rd.end(), also.begin(), also.end());
-        // chats that start together arrive some milliseconds apart: a pass takes seconds, so it begins only when nobody new has come for LAB_GROUP_GATHER ms
-        static const double gather_ms = [] { const char* v = std::getenv("LAB_GROUP_GATHER"); return v != nullptr ? std::atof(v) : 8.0; }();
-        if (turns <= 0 && !rd.empty() && writing == 0 && rd.size() < bs.size() && youngest < gather_ms && longest < 6 * gather_ms) {
+        // chats that start together arrive some milliseconds apart: a pass takes seconds, so it begins only when nobody new has come for 8 ms
+        constexpr double kGatherMs = 8.0;
+        if (turns <= 0 && !rd.empty() && writing == 0 && rd.size() < bs.size() && youngest < kGatherMs && longest < 6 * kGatherMs) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             return true;
         }
@@ -554,7 +534,6 @@ bool Runtime::batch_round() {
                 if (!bs[(size_t) b].pend.empty()) any_reading = true;
             }
         }
-        if (!any_reading) lab_even(avail, split_pipe_->cur ? split_pipe_->cur->slots.size() : 0);
         const auto all_pipe_ok = [&](const std::vector<int>& ss) {
             return !ss.empty() && std::all_of(ss.begin(), ss.end(), [&](int b) { return slot_session(b).split_pipeline_capable() && !slot_session(b).pairs(); });
         };
@@ -597,7 +576,7 @@ bool Runtime::batch_round() {
             const bool full = slot_session(avail[0]).full_draft_windows(total_act);
             const int round_cap = std::max(cap, slot_session(avail[0]).round_rows(total_act));
             const PipelineJobBudget budget = pipeline_continuation_budget(cap, round_cap, (int) avail.size(), total_act, full);
-            const int micro_cap = lab_job_rows() > 0 ? std::max((int) avail.size(), std::min(cap, lab_job_rows())) : budget.micro_cap;
+            const int micro_cap = budget.micro_cap;
             const int share = budget.share_slots;
             plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, share, false);
             int next_rows = 0;
@@ -740,9 +719,7 @@ bool Runtime::batch_round() {
     // whenever drafts do not pay), so it supersedes both the coarse SpecPolicy on/off switch and GroupPolicy splitting.
     const bool bandits = measured && !dcost_on;
     const bool spec = !bandits || slot_session(act[0]).full_draft_windows(n_act) || spolicy.draft(n_act);
-    const bool two = n_act >= 2 && !any_reading && lab_job_rows() > 0 && all_act_pipe_ok();   // lab
-    const int job_cap = two ? std::max((n_act + 1) / 2, std::min(batch_cap, lab_job_rows())) : batch_cap;
-    const int cap = !spec ? std::min(batch_cap, n_act) : two ? std::min(2 * job_cap, slot_session(act[0]).round_rows(n_act)) : slot_session(act[0]).round_rows(n_act);
+    const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
     std::vector<SlotWin> wins;
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
@@ -772,17 +749,7 @@ bool Runtime::batch_round() {
     int total_rows = 0;
     for (int r : rows) total_rows += r;
     if (pipe_ready && slot_session(act[0]).split_pipeline_worthwhile(n_act, total_rows)) {
-        std::vector<std::vector<size_t>> pgroups = split_pipeline_groups(rows, job_cap);
-        while (two && pgroups.size() != 2) {   // lab: windows that do not fit into two jobs give a draft up each, the longest first
-            size_t most = 0;
-            for (size_t i = 1; i < rows.size(); ++i)
-                if (rows[i] >= rows[most]) most = i;
-            if (rows[most] < 2) break;
-            slot_window_begin(act[most], wins[most], rows[most] - 1);
-            if (wins[most].T >= rows[most]) break;
-            rows[most] = wins[most].T;
-            pgroups = split_pipeline_groups(rows, job_cap);
-        }
+        const std::vector<std::vector<size_t>> pgroups = split_pipeline_groups(rows, batch_cap);
         if (pgroups.size() == 2) {
             if (!split_pipe_) split_pipe_.reset(new SplitPipe());
             auto job_a = make_job(act, wins, pgroups[0], spec_cap, per_slot_cap, n_act, confident);

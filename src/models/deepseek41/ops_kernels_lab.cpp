@@ -219,8 +219,7 @@ void KernelOps::learn_wants(int tl, int T, const int32_t* ids, int k) {
 // What is out has to land by then: it goes for the last layer, and for one more for every 3 pieces in flight.
 void KernelOps::lab_quiet(int il) const {
     static const int last = 1 + core::LabQueueReads::low_depth() / 3;
-    core::LabQueueReads::quiet(1, !two_windows_ && (il == 0 || il >= g_.n_layers - last));
-    if (!two_windows_ && il > 0) core::LabQueueReads::quiet(2, false);   // nothing stays behind of two windows in flight
+    core::LabQueueReads::quiet(!two_windows_ && (il == 0 || il >= g_.n_layers - last));
 }
 
 void KernelOps::take_choices(int T) {
@@ -247,10 +246,9 @@ void KernelOps::take_wants(int T) {
 }
 
 // lab: layer il's rows were shown to the router of the layer LAB_EARLY further on. The experts it would choose there (their biased score at
-// least LAB_EARLY_BORDER above the middle between the last chosen and the first left out), and that only the file holds, are read ahead, the
+// least the middle between the last chosen and the first left out), and that only the file holds, are read ahead, the
 // surest first, at most LAB_EARLY_MOST a row. A guess never changes the output: the layer's own router decides.
 void KernelOps::ask_early(int il, int T) {
-    static const float border = [] { const char* v = std::getenv("LAB_EARLY_BORDER"); return v != nullptr ? (float) std::atof(v) : 0.0f; }();
     static const int most = [] { const char* v = std::getenv("LAB_EARLY_MOST"); return v != nullptr ? std::atoi(v) : 2; }();
     const int to = il + core::ExpertTier::lab_early(), E = g_.n_expert, K = g_.n_used, warm = core::ExpertTier::lab_warm();
     kernels::cpu::ExpertPool* const pool = warm > 0 && tier_->pool() != nullptr && tier_->pool()->groups() > 1 ? tier_->pool() : nullptr;   // both cards' tiers share it
@@ -300,7 +298,7 @@ void KernelOps::ask_early(int il, int T) {
         for (int e = 0; e < E; ++e) s[e] = std::sqrt(x[e] > 20.0f ? x[e] : std::log1p(std::exp(x[e]))) + bias[(size_t) e];
         std::copy(s, s + E, o);
         std::nth_element(o, o + K, o + E, std::greater<float>());
-        const float next = o[K], last = *std::min_element(o, o + K), line = 0.5f * (last + next) + border;
+        const float next = o[K], last = *std::min_element(o, o + K), line = 0.5f * (last + next);
         for (int e = 0; e < E; ++e) near[e] = std::max(near[e], s[e] - 0.5f * (last + next));
         for (int m = 0; m < most; ++m) {
             int b = -1;

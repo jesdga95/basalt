@@ -99,7 +99,7 @@ __global__ void __launch_bounds__(256, 3) down_kernel(const unsigned long long* 
 }
 
 // whether L's down rows are of that shape
-inline bool down_takes(const NativeExpertLayout& L) { return iq_files::iq1_window_on() && L.n_ff == 32 * kDownSub8Calls; }
+inline bool down_takes(const NativeExpertLayout& L) { return L.n_ff == 32 * kDownSub8Calls; }
 
 }  // namespace iq1w
 }  // namespace

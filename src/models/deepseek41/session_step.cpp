@@ -367,8 +367,7 @@ bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, 
 // lab: may layer il's head stand behind the sum of the layer before it, before the host joins the processor's share? Not where something else comes between
 // the two (the cut, an Engram, the drafter's first row), and not the first time, when the graph is still to be made.
 bool Session::head_follows(int il, int T) {
-    static const bool on = [] { const char* v = std::getenv("LAB_NEXT_HEAD"); return v == nullptr || v[0] != '0'; }();
-    if (!on || il >= g_.n_layers || (split_ && il == xcut_) || engram_at(il) || (drafter_ && il == feat_first_on_[(size_t) card_])) return false;
+    if (il >= g_.n_layers || (split_ && il == xcut_) || engram_at(il) || (drafter_ && il == feat_first_on_[(size_t) card_])) return false;
     return head_graph(il, true, T) != nullptr;
 }
 

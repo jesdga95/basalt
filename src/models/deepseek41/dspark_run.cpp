@@ -71,11 +71,6 @@ void DsparkDrafter::Impl::run_body() {
         hc_pre_rms_norm(x2, coef_a, kHcCoef, s.ffn_norm, kT, kN, kEps, nullptr, normed, st);
         ra.n_expert = s.n_exp;
         router(normed, s.router, s.router_bias, kT, ra, rlogits, ids, rw, st);
-        if (wanted != nullptr) {   // lab: LAB_DRAFT_COUNT
-            kernels::f32_rows_dot(normed, s.router_all, all_logits, kT, kExperts, kN, st);
-            kernels::route_wants(all_logits, s.bias_all, kernels::ResidentTabs{}, kT, kExperts, kUsed, all_ids, st);
-            dspark_count(all_ids, kT * kUsed, wanted + l * kExperts, st);
-        }
         kernels::native_quantize_q8_1(normed, sh_q1, kN, kT, st);   // the routed and the shared experts' input
         after(st, br_st, ev_br[0]);
         // the last stage's routed experts run for the rows the head reads only: its other rows feed nothing
@@ -134,13 +129,11 @@ void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
         }
     }
     if (n > 0) after(br_st, st, ev_br[1]);
-    static const float least = [] { const char* v = std::getenv("LAB_CHAIN_LEAST"); return v != nullptr ? (float) std::atof(v) : 0.f; }();   // lab
     for (int i = 0; i < n; ++i) {
         const float* chp = conf_hp + (size_t) i * kMarkovR;
         if (w2_bytes != nullptr) {
             if (draw_stochastic && i > 0) dspark_markov_stage_w1(w1, dtok, kT + 1, i, 1, markov_ws, st);
-            dspark_markov_bytes(!draw_stochastic && i + 1 < n ? w1 : nullptr, w2_bytes, w2_scale, logits + (size_t) i * V, conf_w + kN, chp, (int) V, dconf, i,
-                                least, draw_stochastic ? col : nullptr, dtok + i + 1, dconf + i, markov_ws, st);
+            dspark_markov_bytes(!draw_stochastic && i + 1 < n ? w1 : nullptr, w2_bytes, w2_scale, logits + (size_t) i * V, conf_w + kN, chp, (int) V, draw_stochastic ? col : nullptr, dtok + i + 1, dconf + i, markov_ws, st);
             if (draw_stochastic)
                 dspark_sample_row(col, (int) V, d_draw_meta, i, dtok + i + 1, d_q_ids + (size_t) i * kDsparkQMax, d_q_p + (size_t) i * kDsparkQMax, sample_ws, st);
             continue;

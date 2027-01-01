@@ -214,9 +214,8 @@ bool KernelOps::ghost_layer(int il, int T, bool compute, const float* w, float* 
     if (!compute || tier_->reads_landed()) return true;
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, n, g_.n_ff_exp);
-    static const bool with_cpu = [] { const char* v = std::getenv("LAB_GHOST_CPU"); return v == nullptr || v[0] != '0'; }();
     bool cpu = false;
-    for (int k = 0; k < K; ++k) cpu = cpu || (with_cpu && lk.host[k]);
+    for (int k = 0; k < K; ++k) cpu = cpu || lk.host[k] != nullptr;
     if (cpu) tier_->start_cpu(tl, h_x_, lk, h_rows_);
     int nhits = 0;
     const bool ok = launch_share(il, L, lk, ex_xq_, nhits, stream, err);
