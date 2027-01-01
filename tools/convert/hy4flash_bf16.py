@@ -667,9 +667,13 @@ def verify(pack: str, first_gguf, workers: int = 16, hf_dir=None) -> bool:
                 bad(f"{n}: wrong length")
         print("  gguf compared", flush=True)
         h = [None]
-        compare(view(ENGRAM_SECTION), 0, plan.engram_chunks(pool, h), "engram", bad)
-        if engram_error(h[0]) != {k: v for k, v in q["engram"].items() if k in engram_error(h[0])}:
-            bad("meta's Engram rounding error differs from a repeat")
+        if compare(view(ENGRAM_SECTION), 0, plan.engram_chunks(pool, h), "engram", bad) != -1:
+            if h[0] is None:
+                bad("engram: no source values")
+            else:
+                got = engram_error(h[0])
+                if got != {k: v for k, v in q["engram"].items() if k in got}:
+                    bad("meta's Engram rounding error differs from a repeat")
         print("  engram compared", flush=True)
     kv = meta.get("gguf_kv", {})
     toks = kv.get("tokenizer.ggml.tokens") or []
