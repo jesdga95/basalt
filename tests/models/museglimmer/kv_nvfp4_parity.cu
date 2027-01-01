@@ -265,6 +265,9 @@ void prompt_reference(int64_t pos0, int rows, const std::vector<float>& q, const
     std::printf("  prompt pos0 %lld rows %d: max abs error %.3g, max rel %.3g (ref %.3g), relative rms %.3g\n",
                 (long long) pos0, rows, max_err, max_rel, ref_at_max_rel, rel);
     check(rel < 2e-3 && max_err < 2e-2, label);
+#ifdef BASALT_MUSEGLIMMER_FP32_PROMPT
+    check(rel < 2e-4, "global prompt uses fp32 accumulation");
+#endif
 }
 
 void prompt(int64_t pos0, int rows) {
