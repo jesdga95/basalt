@@ -56,10 +56,12 @@ public:
     /// The batch has landed; false (with `err`) when a blob could not be read.
     bool wait(std::string& err);
     /// Starts a lower-priority speculative prefetch batch. Demand reads (`start`) always dispatch before queued prefetch
-    /// reads, and each 256 KiB piece checks its blob's `cancel` flag before issuing. Returns a generation token for
-    /// `prefetch_done` / `wait_prefetch`. Destinations, states and cancel flags stay alive until `wait_prefetch(gen)` or
-    /// `cancel_prefetch()`.
+    /// reads and interleave ahead of in-flight unpromoted speculative reads; each 256 KiB piece checks its blob's `cancel`
+    /// flag before issuing. Returns a generation token for `prefetch_done` / `wait_prefetch` / `promote_prefetch`.
+    /// Destinations, states and cancel flags stay alive until `wait_prefetch(gen)` or `cancel_prefetch()`.
     uint64_t start_prefetch(const std::vector<Blob>& blobs);
+    /// Promotes an in-flight or queued speculative prefetch batch `gen` to full demand queue depth.
+    void promote_prefetch(uint64_t gen);
     bool prefetch_done(uint64_t gen) const { return gen == 0 || prefetch_done_gen_.load(std::memory_order_acquire) >= gen; }
     void wait_prefetch(uint64_t gen);
     /// Cancels and drains all queued or in-flight speculative prefetch reads.
@@ -85,14 +87,17 @@ private:
         size_t blob = 0;
     };
     void run();
-    bool read_direct(const std::vector<Blob>& blobs, bool speculative);
-    bool read_buffered(const std::vector<Blob>& blobs, bool speculative);
+    bool read_direct(const std::vector<Blob>& blobs, bool speculative, uint64_t prefetch_gen = 0);
+    bool read_buffered(const std::vector<Blob>& blobs, bool speculative, uint64_t prefetch_gen = 0);
+    bool take_demand(std::vector<Blob>& out);
+    void finish_demand(bool ok);
     void complete(const Blob& blob, bool ok);
 
     platform::DirectFile direct_;
     int fd_ = -1;
     uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each; null if the file needs no alignment
     std::vector<Piece> pieces_;
+    std::vector<Piece> demand_pieces_;
     std::thread thread_;
     std::mutex mu_;
     std::condition_variable cv_;
@@ -104,9 +109,12 @@ private:
     std::deque<PrefetchItem> prefetch_queue_;
     uint64_t prefetch_submit_gen_ = 0;
     std::atomic<uint64_t> prefetch_done_gen_{0};
+    std::atomic<uint64_t> prefetch_promoted_gen_{0};
     std::atomic<bool> prefetch_cancel_all_{false};
+    std::atomic<bool> demand_pending_{false};
     bool ready_ = false, done_ = true, ok_ = true, quit_ = false;
     bool prefetch_running_ = false;
+    bool direct_open_ = false;
     bool started_ = false;        ///< caller side: a batch is out
 };
 

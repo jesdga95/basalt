@@ -344,6 +344,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
                 ab.gen = 0;
             } else {
                 ahead_promoted_ = cur_idx;
+                if (has_inflight) reads_.promote_prefetch(ab.gen);
             }
         }
     }

@@ -348,6 +348,74 @@ int main() {
         areads.start_prefetch({{0, pdst0.size(), pdst0.data(), &pst[0], &pcancel[0]}});
         areads.cancel_prefetch();
         CHECK(pst[0].load() != FileReads::State::Pending);
+
+        // 5. Demand interleaving ahead of an in-flight unpromoted multi-blob prefetch (direct and buffered),
+        //    including two sequential demand batches arriving while the same prefetch batch is running.
+        for (const FileCache cache : {FileCache::Bypass, FileCache::Use}) {
+            FileReads ir;
+            CHECK(ir.open(apath, afd, err, cache));
+            FileReads::ReadState ipst[4]{}, idst_st[2]{};
+            std::atomic<bool> icancel[4]{};
+            std::vector<uint8_t> ipbuf[4];
+            std::vector<FileReads::Blob> ipblobs;
+            for (int i = 0; i < 4; ++i) {
+                ipbuf[i].assign(1u << 20, 0);
+                ipblobs.push_back({(uint64_t) i * (1u << 20), ipbuf[i].size(), ipbuf[i].data(), &ipst[i], &icancel[i]});
+            }
+            const uint64_t ig = ir.start_prefetch(ipblobs);
+            CHECK(ig > 0);
+            std::vector<uint8_t> id0(512u << 10, 0), id1(512u << 10, 0);
+            ir.start({{4096, id0.size(), id0.data(), &idst_st[0]}});
+            CHECK(ir.wait(err));
+            CHECK(idst_st[0].load() == FileReads::State::Ready);
+            CHECK(std::memcmp(id0.data(), adata.data() + 4096, id0.size()) == 0);
+            ir.start({{2u << 20, id1.size(), id1.data(), &idst_st[1]}});
+            CHECK(ir.wait(err));
+            CHECK(idst_st[1].load() == FileReads::State::Ready);
+            CHECK(std::memcmp(id1.data(), adata.data() + (2u << 20), id1.size()) == 0);
+            ir.wait_prefetch(ig);
+            for (int i = 0; i < 4; ++i) {
+                CHECK(ipst[i].load() == FileReads::State::Ready);
+                CHECK(std::memcmp(ipbuf[i].data(), adata.data() + (uint64_t) i * (1u << 20), ipbuf[i].size()) == 0);
+            }
+        }
+
+        // 6. promote_prefetch on an in-flight batch with partial per-blob cancel + concurrent demand batch
+        //    drained via pointer-based next_landed.
+        {
+            FileReads::ReadState mpst[4]{}, mdst_st[2]{};
+            std::atomic<bool> mcancel[4]{};
+            std::vector<uint8_t> mpbuf[4];
+            std::vector<FileReads::Blob> mpblobs;
+            for (int i = 0; i < 4; ++i) {
+                mpbuf[i].assign(1u << 20, 0);
+                mpblobs.push_back({(uint64_t) i * (1u << 20), mpbuf[i].size(), mpbuf[i].data(), &mpst[i], &mcancel[i]});
+            }
+            const uint64_t mg = areads.start_prefetch(mpblobs);
+            mcancel[1].store(true, std::memory_order_release);
+            mcancel[3].store(true, std::memory_order_release);
+            areads.promote_prefetch(mg);
+            std::vector<uint8_t> md0(512u << 10, 0), md1(512u << 10, 0);
+            areads.start({{8192, md0.size(), md0.data(), &mdst_st[0]},
+                          {1u << 20, md1.size(), md1.data(), &mdst_st[1]}});
+            const FileReads::ReadState* mptrs[4] = {&mpst[0], &mpst[2], &mdst_st[0], &mdst_st[1]};
+            bool mrd[4] = {true, true, true, true}, mld[4] = {};
+            int mgot = 0;
+            while (mrd[0] || mrd[1] || mrd[2] || mrd[3]) {
+                const int n = areads.next_landed(mptrs, mrd, mld, 4);
+                CHECK(n > 0);
+                if (n <= 0) break;
+                mgot += n;
+            }
+            CHECK(mgot == 4);
+            CHECK(areads.wait(err));
+            areads.wait_prefetch(mg);
+            CHECK(mpst[0].load() == FileReads::State::Ready && mpst[2].load() == FileReads::State::Ready);
+            CHECK(std::memcmp(mpbuf[0].data(), adata.data(), mpbuf[0].size()) == 0);
+            CHECK(std::memcmp(mpbuf[2].data(), adata.data() + (2u << 20), mpbuf[2].size()) == 0);
+            CHECK(std::memcmp(md0.data(), adata.data() + 8192, md0.size()) == 0);
+            CHECK(std::memcmp(md1.data(), adata.data() + (1u << 20), md1.size()) == 0);
+        }
     }
 
     basalt::platform::close_fd(afd);
