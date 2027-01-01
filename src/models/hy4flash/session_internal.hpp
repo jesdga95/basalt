@@ -289,6 +289,9 @@ private:
     const Seg& seg_of(int t) const;
     int64_t row_pos(int64_t pos0, int t) const;
     const std::vector<int32_t>& row_hist(int t) const { return bsegs_.empty() ? hist_ : seg_of(t).s->hist_; }
+    // session_attention.cpp
+    uint8_t* ensure_kv_stage(size_t bytes);
+    void release_kv_stage();
     bool attention(int l, int64_t pos0, int R, std::string& err, bool fuse_hc = false);
 
     // The attention of R rows in three phases: the query and key products (kQuery: no position in them), the cache rows, the
@@ -546,7 +549,8 @@ private:
     // back its spare slots and the mapping is tried again, then lends all its slots and takes back what is left once the
     // caches have grown (as DeepSeek's caches do). A frozen tier keeps its slots: the card's room is refused instead (the
     // scheduler preempts or waits), so the placement stays the start's.
-    bool grow_failed_ = false;   // the last ensure_positions found no room in a pool (a refusal: nothing was run past `backed_`)
+    bool grow_failed_ = false;         // the last ensure_positions found no room in a pool (a refusal: nothing was run past `backed_`)
+    bool grow_host_pressure_ = false;  // ...specifically because host-VMM RAM was short (cannot be relieved by lending VRAM experts)
     bool ensure_positions(int64_t positions, std::string& err);
     void sync_rope(int64_t pos);
     int64_t text_rope(int64_t pos) const;
@@ -742,6 +746,8 @@ private:
         cudaEvent_t ring_copied[2] = {nullptr, nullptr}, ring_done[2] = {nullptr, nullptr};
         int ring_layer[2] = {-1, -1};
         bool ring_ok[2] = {false, false};
+        uint8_t* kv_stage = nullptr;   // prompt-only VRAM staging for one sparse layer's host-VMM latent KV rows
+        size_t kv_stage_cap = 0;
     };
     std::array<CardState, 2> cs_;
     int card_ = 0;        // the card the next launch is queued on (always 0 without a split)

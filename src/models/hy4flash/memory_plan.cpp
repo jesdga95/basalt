@@ -6,6 +6,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/hy4flash/context_policy.hpp"
@@ -84,9 +85,11 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         if (req.ple_io == "ram") p.host.ple = m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes;
     }
     const uint64_t free_w = c.free > c.weights ? c.free - c.weights : 0;
+    const bool kv_host_vmm = req.kv_host_vmm && core::vmm::host_granularity() > 0;
+    m.kv_host_vmm_ = kv_host_vmm;
     int sparse = 0;
     for (int l = 0; l < g.n_layers; ++l) sparse += !g.swa[(size_t) l];
-    const ctxp::Plan cp = ctxp::plan_context(want, g.context_length, free_w, sparse, row);
+    const ctxp::Plan cp = ctxp::plan_context(want, g.context_length, free_w, sparse, row, kv_host_vmm);
     if (c.weights > c.free) {
         p.why = "hy4flash: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
                 std::to_string(c.free >> 20) + " MiB are free";
@@ -96,9 +99,10 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     m.ctx_ = want;
     // the caches are elastic: a session backs its first positions at start, the rest from the tier's copies as it grows
     const int64_t base = std::min<int64_t>(want, core::kElasticKvBase);
-    c.kv = ctxp::context_bytes(base, sparse, row);
-    c.kv_full = ctxp::context_bytes(want, sparse, row);
-    c.kv_per_token = (ctxp::context_bytes(want + 1024, sparse, row) - c.kv_full) / 1024;
+    c.kv = ctxp::context_bytes(base, sparse, row, kv_host_vmm);
+    c.kv_full = ctxp::context_bytes(want, sparse, row, kv_host_vmm);
+    c.kv_per_token = (ctxp::context_bytes(want + 1024, sparse, row, kv_host_vmm) - c.kv_full) / 1024;
+    if (kv_host_vmm) p.host.pinned += ctxp::host_cache_bytes(want, sparse, row);
     const core::ExpertTierSpec spec = m.tier_spec(0);
     const core::ExpertTier::Reserve r = session_bufs_detail::expert_tier_reserve();
     model::TierAsk t;
