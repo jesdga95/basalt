@@ -1,9 +1,9 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
 // table preamble 3557 sha256 ae4442590b8ed6369c176ddb799da725c1dfa5fc0ecec55536da84e8ec6db305
 //
-// table engine 72843 sha256 0ea53bc9111acaf3c61f850562b3b5fda928557c3458dc5419b54029d860bff0
+// table engine 72958 sha256 745257a031ae47dcac9168cf30599b576289f47f6d86026ac61905b7bc1464b7
 //
-// table server 34348 sha256 551d1b97354d130124698520d5b0c011366ea378ba16c75031c7471862ff33fa
+// table server 34533 sha256 288f19fccaad5ed327ee264d6da1e79d54faa89279d3e804a1f89083709a240b
 //
 // table bench 12254 sha256 eb2341445906e4b0b83ae3e05553a0e977c67e42ec49c2c171036c78382c55bc
 //
@@ -21,7 +21,7 @@
 BASALT_FLAG(adapt_decay, "--adapt-decay", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(adapt_every, "--adapt-every", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(adapt_swaps, "--adapt-swaps", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(adapter, "--adapter", String, false, false, 0x603, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(adapter, "--adapter", String, false, false, 0x613, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(checkpoint_pool_mib, "--checkpoint-pool-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_dir, "--conversation-cache-dir", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_disk_mib, "--conversation-cache-disk-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")

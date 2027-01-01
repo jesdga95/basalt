@@ -72,7 +72,9 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     lossy_ = tier_ && tier_->route_lossy() ? tier_.get() : nullptr;
     if (split_)
         cs_[1].lossy = cs_[1].tier && cs_[1].tier->route_lossy() ? cs_[1].tier.get() : nullptr;
-    graphs_ = use_graphs_;
+    const bool ad = m_.adapters() != nullptr &&
+                    std::any_of(bsegs_.begin(), bsegs_.end(), [](const Seg& sg) { return sg.s->adapter_ >= 0; });
+    graphs_ = !ad && use_graphs_;
     const bool ok = run_rows(v.w.tokens.data(), v.w.rows, v.reqs[0].pos, v.w.rows, err);
     graphs_ = false;
     // run_rows leaves the leader on the head card, where the head, logits and drafter live: every drafter's
@@ -101,7 +103,9 @@ bool Session::batch_forward_stage0(const model::BatchView& v, std::string& err) 
         s->place_rope(r.pos, r.n_tokens);
     }
     lossy_ = tier_ && tier_->route_lossy() ? tier_.get() : nullptr;
-    graphs_ = use_graphs_;
+    const bool ad = m_.adapters() != nullptr &&
+                    std::any_of(bsegs_.begin(), bsegs_.end(), [](const Seg& sg) { return sg.s->adapter_ >= 0; });
+    graphs_ = !ad && use_graphs_;
     const bool ok = run_body_stage0(v.w.tokens.data(), v.w.rows, v.reqs[0].pos, err);
     lossy_ = nullptr;
     graphs_ = false;
@@ -131,7 +135,9 @@ bool Session::batch_forward_stage1(const model::BatchView& v, std::string& err) 
         ~Lossy() { s.lossy_ = nullptr; }
     } lossy{*this};
     lossy_ = tier_ && tier_->route_lossy() ? tier_.get() : nullptr;
-    graphs_ = use_graphs_;
+    const bool ad = m_.adapters() != nullptr &&
+                    std::any_of(bsegs_.begin(), bsegs_.end(), [](const Seg& sg) { return sg.s->adapter_ >= 0; });
+    graphs_ = !ad && use_graphs_;
     const bool ok = run_body_stage1(v.w.tokens.data(), v.w.rows, v.reqs[0].pos, v.w.rows, err);
     graphs_ = false;
     if (ok) {
@@ -189,6 +195,7 @@ bool Session::batch_end(std::optional<cudaError_t> synced) {
         }
     }
     graphs_ = false;
+    adapted_ = false;
     lossy_ = nullptr;
     if (split_) cs_[1].lossy = nullptr;
     set_card(0);
