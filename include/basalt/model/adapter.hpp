@@ -115,6 +115,7 @@ struct LoadRequest {
     int sessions = 1;                 ///< sessions the model will be asked for (its slots)
     bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
+    std::string expert_mirror;        ///< --expert-mirror: a second copy of the pack on another disk (only its experts range is read)
     std::string expert_profile_save;  ///< nonempty: learn from the serving session's decode lookups
     double expert_profile_save_min = 0;
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)

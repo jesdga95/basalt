@@ -531,6 +531,8 @@ bool FileExpertSource::plan_cache_complement(
     uint64_t read_bytes = 0;
     if (!attached_shared) {
         const int load_file = load_plan.file(path_, file_);
+        if (mirror_.usable())   // a checked copy on another disk answers the odd extents of these reads
+            load_plan.set_mirror(load_file, mirror_.fd(), mirror_.lo(), mirror_.hi(), mirror_.extent());
         for (int64_t layer = 0; layer < n_layers_; ++layer)
             for (int64_t expert = 0; expert < n_expert_; ++expert) {
                 const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;

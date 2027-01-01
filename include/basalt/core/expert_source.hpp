@@ -17,6 +17,7 @@
 
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/hit_hook.hpp"
+#include "basalt/core/file_reads.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/shared_ram.hpp"
@@ -194,6 +195,9 @@ public:
     virtual bool file_extent(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const {
         (void) layer; (void) expert; (void) fd; (void) offset; return false;
     }
+    /// --expert-mirror: a checked second copy of the file's experts range on another disk, nullptr when there
+    /// is none. Plan builders hand it to LoadPlan::set_mirror so their fills stream off both disks.
+    virtual const core::MirrorFile* file_mirror() const { return nullptr; }
 
     /// The blob's bytes into `dst` (blob_bytes(layer) of them).
     virtual bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst);
@@ -267,6 +271,11 @@ public:
     /// The size check is not a formality: a short file would fault at the END of a long sequence, and an over-long one
     /// means the file is not the one the geometry came from.  Refuses with the two numbers.
     bool open(const FileRange& experts, int64_t n_layers, int64_t n_expert, std::string& err);
+    /// --expert-mirror: let the bulk fills and the prompt bulk reads share a checked second copy of the mapped
+    /// range: the loader's plan sends the copy's extents there (width sized from the model's geometry) so both
+    /// disks stream with read-ahead, and retries a failed read on the original. Must be called after open();
+    /// an unchecked or refused copy changes nothing.
+    void use_mirror(const std::string& mirror_path);
     /// Pin a compact host mirror of experts absent from a fully filled static GPU cache. The mmap remains open as a
     /// fallback for later cache reloads. This is opt-in because the complement may still be a large allocation.
     ///
@@ -441,6 +450,8 @@ public:
     void advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const override;
     bool pinned(int64_t layer, int64_t expert) const override;
     bool file_extent(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const override;
+    /// The checked copy of the mapped experts range, nullptr until use_mirror() accepts one.
+    const core::MirrorFile* file_mirror() const override { return mirror_.usable() ? &mirror_ : nullptr; }
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
     bool pcie_layer(int64_t layer) const override;
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
@@ -556,6 +567,7 @@ private:
     std::atomic<int64_t> file_reads_{0};
     std::atomic<int64_t> reads_{0};
     std::shared_ptr<const platform::OpenedFile> file_;
+    core::MirrorFile mirror_;   ///< checked --expert-mirror of the mapped range, taken from use_mirror()
     std::string path_;   ///< the mapped file's path for diagnostics
 };
 
@@ -578,7 +590,7 @@ public:
     /// Allocates and loads the model's `experts` section.  Prints nothing; the caller reports `note()` and the load
     /// rate, because those are the two numbers that say whether the arena is the one that was asked for.
     bool open(const ExpertFiles& files, int64_t n_layers, int64_t n_expert, int threads, std::string& err,
-              const std::string& shared_arena_file = {});
+              const std::string& shared_arena_file = {}, const std::string& mirror_path = {});
     void close();
 
     bool mapped() const { return base_ != nullptr; }

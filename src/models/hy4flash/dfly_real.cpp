@@ -86,7 +86,7 @@ static int check_pack(const std::string& pack_path, const std::string& dfly_path
     std::unique_ptr<DflyWeights> w;
     const basalt::model::Result r = dfly_plan(pack, plan, plan.file_fd(fd), 0, w);
     if (!r.ok() || !w) { std::fprintf(stderr, "dfly_plan: %s\n", r.message.c_str()); return 1; }
-    basalt::core::Loader loader(8);
+    basalt::core::Loader loader(16);
     if (!loader.prepare({0}, err) || !loader.run(plan, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     cudaDeviceSynchronize();
     St dfly;

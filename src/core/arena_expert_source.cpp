@@ -92,7 +92,7 @@ ArenaExpertSource::~ArenaExpertSource() { close(); }
 
 bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int64_t n_expert, int threads,
                              std::string& err,
-                             const std::string& shared_arena_file) {
+                             const std::string& shared_arena_file, const std::string& mirror_path) {
     close();
     const std::string& path = files_in.experts.path;
     // the layout (the per-layer blobs) was loaded by the driver
@@ -225,6 +225,21 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
         }
         LoadPlan arena_plan;
         const int arena_file = arena_plan.file(path, file);
+        // --expert-mirror: a checked second copy of the experts range streams its odd extents of this fill from
+        // another disk; the check is the same sizes-then-samples one, and a refused copy loads as before
+        basalt::core::MirrorFile mirror;
+        if (!mirror_path.empty()) {
+            std::string mwhy;
+            const uint64_t m_hi = files_in.experts.bytes ? files_in.experts.offset + files_in.experts.bytes : 0;
+            // stream width from the geometry: the widest layer's chunk over eight, so every layer still splits
+            uint64_t chunk = 0;
+            for (uint64_t b : lbytes) chunk = std::max<uint64_t>(chunk, b);
+            const uint64_t ext = chunk ? std::min<uint64_t>(std::max<uint64_t>(chunk / 8, 4ull << 20), 64ull << 20)
+                                       : 0;
+            (void) mirror.check(file->fd(), path, mirror_path, files_in.experts.offset, m_hi, mwhy, ext);
+        }
+        if (mirror.usable())
+            arena_plan.set_mirror(arena_file, mirror.fd(), mirror.lo(), mirror.hi(), mirror.extent());
         for (size_t l = 0; l < (size_t) n_layers; ++l) {
             LoadItem it;
             it.file = arena_file;

@@ -335,6 +335,7 @@ core::ExpertTierSpec GlmModel::tier_spec() const {
     s.path = path_;
     s.fd = read_fd_;
     s.range = pack_.experts_range;
+    s.expert_mirror = req_.expert_mirror;   // --expert-mirror: the file reads split over both copies
     s.gpus = req_.gpus;
     s.diag_tier_ram = req_.diag_tier_ram;
     s.diag_tier_vram = req_.diag_tier_vram;

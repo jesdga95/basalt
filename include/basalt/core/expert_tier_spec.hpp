@@ -44,6 +44,11 @@ struct ExpertTierSpec {
     std::string path;           ///< the pack
     int fd = -1;                ///< a descriptor of it
     FileRange range;            ///< the experts section
+    /// --expert-mirror: a second copy of the pack on another disk. The unbuffered expert reads (FileReads) are
+    /// spread piece by piece over both copies, so two SSDs stream one decode step together.  Only the experts
+    /// section's bytes are read from the copy, so it may be a file truncated just past that range.  Empty (the
+    /// default): the pack's own disk reads alone. A copy too short or disagreeing inside the range is refused.
+    std::string expert_mirror;
     /// The cards the load received: in gpu-mode peer the cards after the main one are the second cards, each holding a
     /// block of layers, dealt by model::PeerHooks.
     model::GpuCards gpus;

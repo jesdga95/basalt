@@ -460,7 +460,10 @@ bool ErnieSession::moe_prompt(int l, int moe_l, int T, const float* x_lat, const
             if (!ck(cudaEventSynchronize(big_.stage[slot].copied), "file bounce wait", err)) return false;
             bounce_busy[slot] = false;
         }
-        file_reader_.start(m_.fd(), layer_file_off, el.blob_bytes, stride_, file_bounce_[slot], fjobs, nf);
+        // --expert-mirror: blobs inside the copy's extents stream from the other disk while this one keeps
+        // reading; a failed read there is retried on the pack, so a refused mirror costs speed, never truth
+        file_reader_.start(m_.fd(), layer_file_off, el.blob_bytes, stride_, file_bounce_[slot], fjobs, nf,
+                           tier ? &tier->file_mirror() : nullptr);
         return true;
     };
 

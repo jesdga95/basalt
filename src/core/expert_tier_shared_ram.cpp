@@ -254,6 +254,9 @@ bool ExpertTier::load_shared_ram(core::LoadPlan& plan) {
         ram_t0_ = std::chrono::steady_clock::now();
         if (shared_owner_) {
             const int experts_file = plan.file_fd(s_.fd);
+            if (file_mirror_.usable())   // the shared pool's fill streams off both disks too
+                plan.set_mirror(experts_file, file_mirror_.fd(), file_mirror_.lo(), file_mirror_.hi(),
+                                file_mirror_.extent());
             for (int l = 0; l < n_layers_; ++l)
                 for (int e = 0; e < n_expert_; ++e)
                     plan.add({experts_file, blob_off_at(l, e), blob_bytes_at(l, e), nullptr, -1, ram_ptr(l, e)});

@@ -80,6 +80,9 @@ struct CommonOptions {
     /// or the --expert-profile-save file a start places from; empty means none.  A profile decides residency by routing
     /// frequency instead of by first use.
     std::string expert_profile;
+    /// --expert-mirror: a byte-identical second copy of the pack on another disk; the file reads of the expert
+    /// tier are spread over both copies (core::FileReads). Empty: the pack's disk reads alone.
+    std::string expert_mirror;
     /// Where to save learned expert placement between requests and at server shutdown.
     std::string expert_profile_save;
     double expert_profile_save_min = model::flag_default::expert_profile_save_every;

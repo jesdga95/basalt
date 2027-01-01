@@ -350,6 +350,24 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
     return true;
 }
 
+// The plan-level mirror: one cheap check here (sizes, then sampled aligned blocks against the mapped file's own
+// descriptor) and every read the plan queues inside the checked range may run on either copy. The copy may be
+// a truncated one: the range checked is the mapped range, never the bytes past it the copy may not hold.
+void FileExpertSource::use_mirror(const std::string& mirror_path) {
+    if (mirror_.usable() || mirror_path.empty() || path_.empty()) return;
+    int pack_fd = file_ ? file_->fd() : -1;
+    const bool temp = pack_fd < 0;
+    if (temp) pack_fd = platform::open_fd_utf8(path_);
+    if (pack_fd < 0) return;
+    // stream width from the geometry: a layer's chunk over eight, so every layer still splits over both disks
+    uint64_t chunk = 0;
+    for (uint64_t b : layer_blob_bytes_) chunk = std::max<uint64_t>(chunk, b * (uint64_t) n_expert_);
+    const uint64_t ext = chunk ? std::min<uint64_t>(std::max<uint64_t>(chunk / 8, 4ull << 20), 64ull << 20) : 0;
+    std::string why;
+    (void) mirror_.check(pack_fd, path_, mirror_path, file_off_, file_off_ + mapped_bytes_, why, ext);
+    if (temp) platform::close_fd(pack_fd);
+}
+
 void FileExpertSource::close() {
     // Keep a concurrent advice request from starting another worker until the source is closed.
     std::lock_guard<std::mutex> g(advise_mu_);
@@ -462,6 +480,7 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
 bool plan_cache_slots(LoadPlan& plan, ExpertSource& src, ExpertCache& cache, int device, const std::pair<int32_t, int32_t>* pairs,
                       const int32_t* slots, int64_t n, std::string& err) {
     const auto& lay = basalt::kernels::cpu::expert_layout();
+    int fill_fd = -1;   // the descriptor these slots read their experts from, when they do
     for (int64_t i = 0; i < n; ++i) {
         const auto [layer, expert] = pairs[i];
         uint8_t* dst = cache.device_slot(slots[i]);
@@ -478,6 +497,7 @@ bool plan_cache_slots(LoadPlan& plan, ExpertSource& src, ExpertCache& cache, int
         if (src.file_extent(layer, expert, fd, off)) {
             it.file = plan.file_fd(fd);
             it.off = off;
+            fill_fd = fd;
         } else {   // held in RAM already: copied to the card after the pass's reads, counted on the card it lands on
             it.from = src.blob(layer, expert);
             if (it.from == nullptr) {
@@ -488,6 +508,10 @@ bool plan_cache_slots(LoadPlan& plan, ExpertSource& src, ExpertCache& cache, int
         plan.add(it);
     }
     cache.note_filled(n);
+    if (fill_fd >= 0) {   // --expert-mirror: the same checked copy the tier queues spread over fills these slots too
+        if (const core::MirrorFile* m = src.file_mirror())
+            plan.set_mirror(plan.file_fd(fill_fd), m->fd(), m->lo(), m->hi(), m->extent());
+    }
     return true;
 }
 

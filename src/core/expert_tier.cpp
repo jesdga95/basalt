@@ -663,6 +663,19 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         pool_ = std::make_shared<kernels::cpu::ExpertPool>(
             kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity);
 
+    // --expert-mirror: checked once here, before the load plan fills RAM, so the plans, the prompt pools and
+    // the session readers all share one checked copy; the tier's own queue reaches the same verdict at its
+    // open and warns there when the copy is refused, so this check stays quiet either way.
+    if (!s_.expert_mirror.empty() && s_.fd >= 0) {
+        std::string mwhy;
+        const uint64_t m_lo = s_.range.offset, m_hi = s_.range.bytes ? s_.range.offset + s_.range.bytes : 0;
+        // the buffered readers' stream width: as wide as a layer's chunk allows for the kernel to read each
+        // disk ahead, never so wide that one layer's bytes could not split over both disks
+        uint64_t chunk = 0;
+        for (const auto& l : s_.layers) chunk = std::max<uint64_t>(chunk, l.blob_bytes * (uint64_t) n_expert_);
+        const uint64_t ext = chunk ? std::min<uint64_t>(std::max<uint64_t>(chunk / 8, 4ull << 20), 64ull << 20) : 0;
+        (void) file_mirror_.check(s_.fd, s_.path, s_.expert_mirror, m_lo, m_hi, mwhy, ext);
+    }
     if (!load_ram(reads, err)) return false;
     // Only on a card with memory of its own, where the cap leaves slots beside the homes. Without the staging the homes
     // serve alone.
@@ -684,7 +697,9 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         const uint64_t spilled = spill().bytes / (uint64_t) n_layers_ * (uint64_t) std::max(n_layers_, s_.profile_layers);
         const platform::FileCache cache =
             core::policy::refill_cache(ram_given, split_stage() || !peers_.empty(), spilled, cache_room);
-        if (!reads_.open(s_.path, s_.fd, err, cache)) return false;
+        // the mirror is read nowhere but this tier's experts section, so it may be a copy truncated past it
+        const uint64_t m_lo = s_.range.offset, m_hi = s_.range.bytes ? s_.range.offset + s_.range.bytes : 0;
+        if (!reads_.open(s_.path, s_.fd, err, cache, s_.expert_mirror, m_lo, m_hi)) return false;
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
         // Where RAM keeps the whole file cached (land_ram), the pool computes a file expert straight from the mapping: a visit
         // would only read it again.

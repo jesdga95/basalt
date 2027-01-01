@@ -293,6 +293,9 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)
     const int experts_file = plan.file_fd(s_.fd);
+    if (file_mirror_.usable())   // the copy the queue and the prompt pools share answers its odd extents
+        plan.set_mirror(experts_file, file_mirror_.fd(), file_mirror_.lo(), file_mirror_.hi(),
+                        file_mirror_.extent());
     if (beside)
         ram_backing_ = std::thread([this, layers, back, main_device] {
             const bool current = cudaSetDevice(main_device) == cudaSuccess;

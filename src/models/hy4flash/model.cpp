@@ -227,6 +227,7 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.path = path_;
     s.fd = fd_;
     s.range = pack_.experts_range;
+    s.expert_mirror = flags_.expert_mirror;   // --expert-mirror: the file reads split over both copies
     if (cards() == 1) {
         s.gpus = gpus_;
     } else {   // the card of a split runs its own tier alone: no peers, its homes on its own device

@@ -53,7 +53,10 @@ public:
 
     /// `path` is the pack, `fd` a descriptor of it, `end` where its experts end. `host` holds bytes(largest, banks) on a kAlign
     /// boundary and stays the caller's: it may go once the ring is closed.
-    bool open(const std::string& path, int fd, uint64_t end, uint8_t* host, int banks, uint64_t largest, std::string& err);
+    /// `mirror` (empty: none): a checked second copy on another disk, read between `mirror_lo` and `end`;
+    /// its pieces stream on a second queue, so both disks feed the prompt together.
+    bool open(const std::string& path, int fd, uint64_t end, uint8_t* host, int banks, uint64_t largest,
+              const std::string& mirror, uint64_t mirror_lo, std::string& err);
     bool is_open() const { return reads_ != nullptr; }
     /// Whether an open ring's reads go around the file cache.
     bool unbuffered() const { return reads_->unbuffered(); }
