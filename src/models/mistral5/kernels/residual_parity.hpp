@@ -1,11 +1,13 @@
 // src/models/mistral5/kernels/residual_parity.hpp - the residual streams, their activation formats and the draft inputs.
 #pragma once
 
+#include "basalt/ggml/ggml.h"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "kernel_test.hpp"
 
@@ -272,6 +274,35 @@ inline void test_residual(void (*expect)(bool, const char*)) {
                     time_us([&] { relu2_q8_1(b_h, b_h, b_q, 4096, 16.f, nullptr); }));
         cudaFree(b_h);
         cudaFree(b_q);
+    }
+
+    // mmq::relu2_quantize: the bits of relu2 then mmq::quantize in each scale layout (D4, DS4, D2S6), and of a row alone
+    for (int F : {768, 4096}) {   // padded to 1024 (two blocks of zeros); the experts' hidden width
+        namespace mmq = basalt::prefill::mmq;
+        const int n = 256;
+        auto u = rnd((size_t) n * F, -30, 30, 15);
+        std::fill_n(u.begin(), 64, -1.f);   // all-zero scale groups in each layout
+        const size_t bytes = mmq::q8_bytes(n, F), blk = 144;   // a block_q8_1_mmq's bytes
+        float *d_u = dev(u), *d_h = zeros<float>(u.size());
+        relu2(d_u, d_h, (int64_t) u.size(), 16.f, nullptr);
+        for (ggml_type t : {GGML_TYPE_IQ3_XXS, GGML_TYPE_Q4_K, GGML_TYPE_Q2_K}) {
+            uint8_t *d_a = zeros<uint8_t>(bytes), *d_b = zeros<uint8_t>(bytes), *d_1 = zeros<uint8_t>(mmq::q8_bytes(1, F));
+            mmq::relu2_quantize(d_u, d_a, t, n, F, 16.f, nullptr);
+            mmq::quantize(d_h, nullptr, d_b, t, F, F, n, nullptr);
+            mmq::relu2_quantize(d_u + (size_t) (n - 1) * F, d_1, t, 1, F, 16.f, nullptr);
+            const auto a = host(d_a, bytes), one = host(d_1, mmq::q8_bytes(1, F));
+            expect(a == host(d_b, bytes), "mmq::relu2_quantize: relu2 + mmq::quantize's bits");
+            bool same = true;
+            for (int64_t k = 0; k < mmq::q8_blocks(F); ++k)
+                same = same && !std::memcmp(&one[k * blk], &a[(k * n + n - 1) * blk], blk);
+            expect(same, "mmq::relu2_quantize: a row alone");
+            const double us = time_us([&] { mmq::relu2_quantize(d_u, d_a, t, n, F, 16.f, nullptr); });
+            std::printf("bench mmq::relu2_quantize %s %d x %d: %.1f us %.1f GB/s\n", ggml_type_name(t), n, F, us,
+                        (double) (u.size() * sizeof(float) + (size_t) n * mmq::q8_blocks(F) * blk) / us / 1e3);
+            for (void* p : {d_a, d_b, d_1}) cudaFree(p);
+        }
+        cudaFree(d_u);
+        cudaFree(d_h);
     }
 
     // mtp_concat
