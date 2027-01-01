@@ -123,10 +123,11 @@ SuffixDrafter::Slot* SuffixDrafter::find_slot(std::vector<Slot>& table, uint64_t
 }
 
 template <class At> int32_t SuffixDrafter::expect(Cursor& c, const Renames& r, const At& at, size_t end) {
-    for (int i = 0; c.rename < 0 && c.next < r.prompt && i < kRenames; ++i) {
+    const size_t stop = std::min(end, r.prompt);   // an old name stands whole in the prompt
+    for (int i = 0; c.rename < 0 && c.next < stop && i < kRenames; ++i) {
         const Rename& x = r.kept[i];
         int k = 0;
-        while (k < x.n_from && c.next + (size_t) k < end && at(c.next + (size_t) k) == x.from[k]) ++k;
+        while (k < x.n_from && c.next + (size_t) k < stop && at(c.next + (size_t) k) == x.from[k]) ++k;
         if (k > 0 && k == x.n_from) c.rename = i;
     }
     return c.rename < 0 ? at(c.next) : r.kept[c.rename].to[c.written];
@@ -160,8 +161,8 @@ template <class At> void SuffixDrafter::learn_rename(Cursor& c, Renames& r, cons
     constexpr int kResync = 3;
     const int n_to = (int) (end - r.reply) - kResync;
     if (n_to < 0) return;
-    // The source ends where the reply went on.
-    const int max_from = (int) std::min<int64_t>(kRenameLen, (int64_t) (r.reply - r.source) - kResync);
+    // The source ends with the prompt.
+    const int max_from = (int) std::min<int64_t>(kRenameLen, (int64_t) (r.prompt - r.source) - kResync);
     const auto resyncs = [&](int n_from) {
         int k = 0;
         while (k < kResync && at(r.reply + (size_t) (n_to + k)) == at(r.source + (size_t) (n_from + k))) ++k;
