@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <random>
 #include <vector>
 
@@ -153,6 +154,60 @@ void dense_case(const char* what, int64_t n_in, int64_t rows_true, int k2, int R
     const std::vector<float> got = host(dy, (size_t) R * (size_t) rows_true);
     report_agg(what, got, compact_rows(dense_ref(b, x, R), R, rows_true, rows_p), 1e-3);
     cudaFree(dblob); cudaFree(dx); cudaFree(dy); cudaFree(dscr);
+}
+
+// The scratch check is sized by the chunk the launcher actually runs (at most min(R, kDenseMul1Rows) rows): a
+// caller's own short-call scratch (dense_mul1_scratch_bytes(R, n_in, n_out) for R below kDenseMul1Rows) is accepted,
+// one byte less is still refused before any launch, and R above kDenseMul1Rows runs its chunks through the full
+// 256-row allocation.
+void dense_scratch_case() {
+    const int64_t n_in = 1536, rows_true = 1536;
+    {   // short call: R=16, k2=4, scratch reported for 16 rows
+        const int k2 = 4, R = 16;
+        const DenseBlob b = make_dense_blob(n_in, rows_true, k2, 4203);
+        uint8_t* dblob = dev(b.bytes);
+        const std::vector<float> x = randn((size_t) R * (size_t) n_in);
+        float* dx = dev(x);
+        float* dy = devf((size_t) R * (size_t) rows_true);
+        const size_t sb = bk::dense_mul1_scratch_bytes(R, n_in, rows_true);
+        void* dscr = nullptr;
+        cudaMalloc(&dscr, sb);
+        bk::dense_mul1_gemm(dblob, dx, dy, (int) n_in, (int) rows_true, R, k2, dscr, sb, nullptr);
+        const std::vector<float> got = host(dy, (size_t) R * (size_t) rows_true);
+        report_agg("dense_mul1_gemm 1536x1536 k2=4 R=16 own scratch", got, dense_ref(b, x, R), 1e-3);
+        // negative control: the same scratch one byte short is refused before any launch
+        bool threw = false, named = false;
+        try {
+            bk::dense_mul1_gemm(dblob, dx, dy, (int) n_in, (int) rows_true, R, k2, dscr, sb - 1, nullptr);
+        } catch (const std::exception& e) {
+            threw = true;
+            named = std::strstr(e.what(), "scratch_bytes below the layout size") != nullptr;
+        }
+        const bool neg_ok = threw && named;
+        std::printf("%-46s %s\n", "  R=16 scratch minus 1 byte refused", neg_ok ? "refused" : "FAIL");
+        failures += !neg_ok;
+        cudaFree(dblob); cudaFree(dx); cudaFree(dy); cudaFree(dscr);
+    }
+    {   // R above kDenseMul1Rows: two chunks (256 + 44 rows) through the full allocation
+        const int k2 = 4, R = 300;
+        const DenseBlob b = make_dense_blob(n_in, rows_true, k2, 4204);
+        uint8_t* dblob = dev(b.bytes);
+        const std::vector<float> x = randn((size_t) R * (size_t) n_in);
+        float* dx = dev(x);
+        float* dy = devf((size_t) R * (size_t) rows_true);
+        const size_t sb = bk::dense_mul1_scratch_bytes(R, n_in, rows_true);
+        void* dscr = nullptr;
+        cudaMalloc(&dscr, sb);
+        bk::dense_mul1_gemm(dblob, dx, dy, (int) n_in, (int) rows_true, R, k2, dscr, sb, nullptr);
+        const std::vector<float> got = host(dy, (size_t) R * (size_t) rows_true);
+        std::vector<float> xsub, sub;
+        for (int r : {0, 255, 256, 299}) {
+            xsub.insert(xsub.end(), x.begin() + (size_t) r * n_in, x.begin() + (size_t) (r + 1) * n_in);
+            sub.insert(sub.end(), got.begin() + (size_t) r * rows_true, got.begin() + (size_t) (r + 1) * rows_true);
+        }
+        report_agg("dense_mul1_gemm 1536x1536 k2=4 R=300 chunks", sub, dense_ref(b, xsub, 4), 1e-3);
+        cudaFree(dblob); cudaFree(dx); cudaFree(dy); cudaFree(dscr);
+    }
 }
 
 // The dense EXL3 projections: the decode/window kernel against the double reference, and the prompt Q8 path
@@ -525,6 +580,7 @@ void test_exl3_dense() {
     }
     // (4) prompt Q8 path vs the reference and the decode path, row invariance
     dense_prompt_case();
+    dense_scratch_case();
     bench_exl3_dense();
 }
 

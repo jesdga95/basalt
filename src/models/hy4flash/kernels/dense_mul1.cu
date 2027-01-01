@@ -254,7 +254,9 @@ void dense_mul1_gemm(const void* blob, const float* x, float* y, int n_in, int n
     if (n_in <= 0 || n_out <= 0 || R <= 0 || n_in % kHad || n_out % 64)
         basalt::throw_invalid("dense_mul1_gemm: n_in must be a positive multiple of 128, n_out of 64");
     if (!blob || !x || !y || !scratch) basalt::throw_invalid("dense_mul1_gemm: null buffer");
-    const size_t need = dense_mul1_scratch_bytes(kDenseMul1Rows, n_in, n_out);
+    // the launcher's largest chunk is min(R, kDenseMul1Rows) rows, so a caller's own short-call scratch
+    // (dense_mul1_scratch_bytes(R, n_in, n_out) for R below kDenseMul1Rows) is not refused for those rows
+    const size_t need = dense_mul1_scratch_bytes(std::min(R, kDenseMul1Rows), n_in, n_out);
     if (scratch_bytes < need) basalt::throw_invalid("dense_mul1_gemm: scratch_bytes below the layout size");
     cudaStream_t s = (cudaStream_t) stream;
     switch (k2) {
