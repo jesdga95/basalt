@@ -132,6 +132,14 @@ class Builder(unittest.TestCase):
                                        {"ordinal": 1, **tier(None, 0, None, None)}])
         self.assertEqual(got["memory"]["experts"], 72)
 
+    def test_no_word_on_two_cards_leaves_both_open(self):
+        info = {"gpus": f"{MAIN},{PEER}", "spill_total": 3072}
+        shares = {"cuda0": 18 << 30, "cuda1": 9 << 30}
+        unknown = tier(None, 0, None, None)
+        self.assertEqual(placement(info, shares)["gpus"], [{"ordinal": 0, **unknown}, {"ordinal": 1, **unknown}])
+        got = placement({**info, "expert_slots": 0}, shares)    # the engine said there are none: the shares are weights
+        self.assertEqual(got["gpus"], [{"ordinal": 0, **tier(weights=18 << 30)}, {"ordinal": 1, **tier(weights=9 << 30)}])
+
     def test_no_shares_is_unknown_not_zero(self):
         info = {"gpus": MAIN, "cards": f"{MAIN}/960/-/7000/-", "ram_experts_mib": 6144, "spill_total": 3072}
         got = placement(info, {}, info["cards"])

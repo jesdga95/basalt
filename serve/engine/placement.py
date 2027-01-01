@@ -129,7 +129,7 @@ def placement(info: dict, shares: dict | None = None, first_cards: str | None = 
     for at, bus in enumerate(buses):
         c = cards.get(bus) or {}
         slots, held = c.get("expert_slots", 0), c.get("experts", 0)
-        if not listed and at > 0 and _int(info.get("expert_slots")):
+        if not listed and at > 0 and (_int(info.get("expert_slots")) or (total and "expert_slots" not in info)):
             slots = held = None                         # until the cards line, a second card's part is not known
         if shares:
             share, was = shares.get(f"cuda{at}", 0), first.get(bus) or {}
