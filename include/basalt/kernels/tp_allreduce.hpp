@@ -126,6 +126,12 @@ bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err);
 /// more than the inbox holds goes in inbox-sized pieces.
 void tp_allreduce_f32(const float* in_local, float* out, int n_elems, const TpSync& sync, void* stream);
 
+/// tp_allreduce_f32 for a prompt pair outside a graph: both ranks' host threads meet first, then rank 0 launches and
+/// rank 1 after it.  The kernel's wait on the card then spans the peer's launch alone, never host work the peer still
+/// has before it: a first-use load or a host allocation there can last as long as the other card runs a kernel, and
+/// that kernel would be the one waiting for this launch.  A pair without the prompt's host rendezvous launches at once.
+void tp_allreduce_f32_met(const float* in_local, float* out, int n_elems, const TpSync& sync, void* stream);
+
 /// Widest tp_allmax_f32.
 inline constexpr int kTpAllmaxMax = 64;
 

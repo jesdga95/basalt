@@ -47,6 +47,9 @@ float* d_alloc(size_t bytes) {
     return (float*) p;
 }
 
+// The larger one; a NaN stays (fmax would drop it).
+float worse(float a, float b) { return b > a || std::isnan(b) ? b : a; }
+
 }  // namespace
 
 int main() {
@@ -110,7 +113,7 @@ int main() {
         float worst = 0.0f, worst_rel = 0.0f;
         for (size_t i = 0; i < n; ++i) {
             const float d = std::fabs(out_gpu[i] - out_cpu[i]);
-            worst = std::fmax(worst, d);
+            worst = worse(worst, d);
             const float m = std::fabs(out_cpu[i]);
             if (m > 1e-3f) worst_rel = std::fmax(worst_rel, d / m);
         }
@@ -134,7 +137,7 @@ int main() {
             }
             cudaMemcpy(one.data(), d_one, (size_t) hd * 4, cudaMemcpyDeviceToHost);
             for (int d = 0; d < hd; ++d)
-                alone = std::fmax(alone, std::fabs(one[d] - out_gpu[(size_t) r * hd + d]));
+                alone = worse(alone, std::fabs(one[d] - out_gpu[(size_t) r * hd + d]));
         }
         std::printf("hd=%d: lone row against its window row: %.3e\n", hd, alone);
         check(alone < 1e-6f, "a row normed alone matches its row in the window");

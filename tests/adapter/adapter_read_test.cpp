@@ -448,6 +448,17 @@ int main() {
                 sum &= close_to(product(f, places.list[(size_t) f.place], e), w);
             }
         check(sum, "their sum at every place, each by its scale");
+        ad::Adapter cancelled;
+        bool zero = ad::read(joined({files(g), files(pdir.string(), -1.0f)}), places, 1 << 20, cancelled, err) &&
+                    cancelled.at.size() == 6;
+        for (const ad::Factors& f : cancelled.at) {
+            const auto& place = places.list[(size_t) f.place];
+            for (int e = 0; e < std::max(place.experts, 1); ++e) {
+                const Mat delta = product(f, place, e);
+                zero &= !delta.empty() && close_to(delta, Mat(delta.size(), 0.0));
+            }
+        }
+        check(zero, "equal GGUF and PEFT updates with opposite scales cancel at every place");
         check(ad::read(files(g, 1.0f, 2, 2), places, 1 << 20, range, err) && range.at.size() == 1 && range.at[0].place == kDown, "layers 2-2 keeps layer 2");
 
         Mat d = random(1, H);

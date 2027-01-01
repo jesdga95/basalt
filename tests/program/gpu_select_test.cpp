@@ -61,16 +61,23 @@ static std::string cards(const GpuChoice& c) {
 }
 
 int main() {
-    // --plan-reclaim-mib: CARD:MIB pairs by --gpu number, in bytes; the card each names, else 0
+    // --plan-reclaim-mib: CARD:MIB (by --gpu number) and host:MIB records, in bytes
     {
         std::vector<GpuReclaim> r;
         std::string err;
-        CHECK(parse_plan_reclaim("", r, err) && r.empty());
+        CHECK(parse_plan_reclaim("", r, err) && r.empty() && reclaim_host(r) == 0);
         CHECK(parse_plan_reclaim(" 0:21504, 1:3100 ", r, err) && r.size() == 2);
         CHECK(reclaim_of(r, 0) == 21504ull << 20 && reclaim_of(r, 1) == 3100ull << 20 && reclaim_of(r, 2) == 0);
+        CHECK(reclaim_host(r) == 0 && reclaim_of(r, kHostReclaimCard) == 0);
+        CHECK(parse_plan_reclaim("0:18054, host:32768, 1:11224", r, err) && r.size() == 3);
+        CHECK(reclaim_of(r, 0) == 18054ull << 20 && reclaim_of(r, 1) == 11224ull << 20);
+        CHECK(reclaim_host(r) == 32768ull << 20 && reclaim_of(r, kHostReclaimCard) == 0);
+        CHECK(parse_plan_reclaim("host:4096", r, err) && r.size() == 1 && reclaim_host(r) == 4096ull << 20 && reclaim_of(r, 0) == 0);
         CHECK(!parse_plan_reclaim("0:1,0:2", r, err));
         CHECK_STR(err, "plan-reclaim-mib 0:1,0:2: GPU 0 is listed twice");
-        for (const char* bad : {"0", "0:", ":5", "0:-1", "a:1", "0:1,", "0:1x"}) {
+        CHECK(!parse_plan_reclaim("host:1,host:2", r, err));
+        CHECK_STR(err, "plan-reclaim-mib host:1,host:2: host is listed twice");
+        for (const char* bad : {"0", "0:", ":5", "0:-1", "a:1", "0:1,", "0:1x", "HOST:1", "host:", "host:-1", "host:1x"}) {
             CHECK(!parse_plan_reclaim(bad, r, err));
             CHECK(err.find("expected CARD:MIB pairs like 0:21504,1:3100") != std::string::npos);
         }

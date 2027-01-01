@@ -243,7 +243,7 @@ public:
     /// Whether some other slot can take slot `b`'s cells below `positions`.
     virtual bool checkpoint_copies(int, int64_t) const { return bs.size() > 1 && slots_copy_checkpoints(); }
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
-    virtual void enc_command(const std::string& cmd) = 0;
+    virtual bool enc_command(const std::string& cmd) = 0;   // false: a running slot's window failed
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;
     /// Seconds until the next conversation becomes parkable - one still inside the `kParkAfterBusy` grace - or <0
@@ -538,6 +538,7 @@ public:
         std::vector<int32_t> ids;
         bool cached = false;           ///< idle, and its sessions still hold `ids`
         double idle_busy = 0;          ///< the busy clock (busy_now) when it last became idle holding `ids`
+        double idle_decode_busy = 0;   ///< decode_busy_s when it last became idle holding `ids`
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
         ParkRefusal park_refusal = ParkRefusal::None;
         Clock::time_point park_refused_wall{};
@@ -699,6 +700,7 @@ public:
     uint64_t solo_adapter() const { return solo_out != nullptr ? solo_out->adapter : adapter_cached; }
     bool solo_busy{};                    ///< a request reads or decodes in the solo session
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
+    double solo_idle_decode_busy{};      ///< decode_busy_s when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted
     ParkRefusal solo_park_refusal = ParkRefusal::None;
     Clock::time_point solo_park_refused_wall{};

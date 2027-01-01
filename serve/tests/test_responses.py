@@ -589,6 +589,18 @@ class OverHttp(Server):
         self.assertEqual(code, 200, r)
         self.assertEqual(self.tok.decode(self.engine.last_prompt).count("Read it."), 1)
 
+    def test_model_ceiling_ends_responses(self):
+        self.svc.max_output_tokens = 5
+        for args in ({}, {"max_output_tokens": 0}, {"max_output_tokens": -1}, {"max_output_tokens": 100}):
+            code, r = self.post({"model": "basalt", "input": "hi", **args})
+            self.assertEqual(code, 200, r)
+            self.assertEqual(r["incomplete_details"], {"reason": "max_output_tokens"})
+            self.assertEqual(r["usage"]["output_tokens"], 5)
+
+    def test_no_ceiling_keeps_responses_strict_about_nonpositive_limits(self):
+        for value in (0, -1):
+            self.assertEqual(self.post({"model": "basalt", "input": "hi", "max_output_tokens": value})[0], 400)
+
     def test_max_output_tokens_ends_incomplete(self):
         code, r = self.post({"model": "basalt", "input": "hi", "max_output_tokens": 5})
         self.assertEqual(code, 200)

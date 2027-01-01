@@ -18,6 +18,7 @@ TOOL_LITERAL_TAGS = {"</tool_call>": "\U000F0E07", "<tool_call>": "\U000F0E08", 
 LITERAL_TAGS = {**THINK_TAGS, **VISION_TAGS, **TOOL_LITERAL_TAGS}
 THINK_MARKS = {v: k for k, v in LITERAL_TAGS.items()}
 CONTROL_MARK0 = 0xF0E10      # control-token marks start here
+ESCAPE_MARK0 = 0xF0000       # escape prefixes start here, below every mark the tables use
 
 
 def literal_tags(controls) -> dict[str, str]:
@@ -189,6 +190,28 @@ def _is_source(item: dict, key: str) -> bool:
     return key == "source" and item.get("type") in ("image", "video")
 
 
+def _escape_char(tags: dict[str, str]) -> str:
+    """A code point outside every mark in `tags`, prefixed to a mark-sized char the client's own text carried, so
+    unmarking reads the pair back as that glyph instead of a restored tag."""
+    used = set("".join(tags.values()))
+    c = ESCAPE_MARK0
+    while chr(c) in used:
+        c += 1
+    return chr(c)
+
+
+def _escape_deep(v, table: dict[int, str]):
+    """Escape each char `table` maps (mark-sized chars, and the escape char) wherever `_mark_deep_with` would mark,
+    so a glyph the client's own text carried survives `unmark_think_literals` as itself."""
+    if isinstance(v, str):
+        return v.translate(table)
+    if isinstance(v, dict):
+        return {k: x if _is_source(v, k) else _escape_deep(x, table) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_escape_deep(x, table) for x in v]
+    return v
+
+
 def _has_tag_with(v, pat, prefix: str) -> bool:
     if isinstance(v, str):
         return (not prefix or prefix in v) and pat.search(v) is not None
@@ -244,12 +267,20 @@ def _keep_tool_result_wrap(content, tags: dict[str, str], matcher=None):
 
 def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS):
     """(messages, tools, changed) with literal tags in their text swapped for `tags`' marks; unchanged objects come
-    back when there are none. An assistant message opening with a whole <think>...</think> block keeps it, and its
-    answer keeps the tool tags of a call a client replays; its thinking keeps every tag as text."""
+    back when there are none. A mark-sized char the client's own text carried is escaped to `_escape_char` + char
+    first, so unmarking reads it back as the glyph. An assistant message opening with a whole <think>...</think>
+    block keeps it, and its answer keeps the tool tags of a call a client replays; its thinking keeps every tag as
+    text."""
     tags_m = _matcher_for(tags)
     pat, prefix, single_pass = tags_m
     if pat is None or (not _has_tag_with(messages, pat, prefix) and not _has_tag_with(tools, pat, prefix)):
         return messages, tools, False
+    escape = _escape_char(tags)
+    # Escape only the mark chars the tags' own text never uses: a char both share ("1" in "<m1>" for mark "[[M1]]")
+    # must stay bare, or escaping would hide the tag from marking.
+    table = {ord(c): escape + c
+             for c in (set("".join(tags.values())) - set("".join(tags))) | {escape}}
+    messages, tools = _escape_deep(messages, table), _escape_deep(tools, table)
     out = []
     own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}     # what an assistant message keeps as written
     own_m = None
@@ -286,21 +317,34 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
 _THINK_MARK_RE = _LITERAL_UNMARK[1]
 
 
+@functools.lru_cache(maxsize=64)
+def _unmark_escape(items: tuple[tuple[str, str], ...]) -> re.Pattern[str]:
+    """Regex matching either an escape pair (`_escape_char` + the escaped char) or one of `items`' marks; the escape
+    char is outside every mark, so a match's first char tells the two apart."""
+    _, mark_re, _ = _unmark_matcher(items)
+    pair = re.escape(_escape_char(dict(items))) + "(?s:.)"
+    return re.compile(f"(?P<pair>{pair})|(?P<mark>{mark_re.pattern})")
+
+
 def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> tuple[str, list[tuple[int, int]]]:
-    """The prompt with marks restored to tag text, and those tags' (start, end) spans to encode as plain text."""
+    """The prompt with marks restored to tag text, and those tags' (start, end) spans to encode as plain text. An
+    escape pair (`_escape_char` + the char) is the client's own glyph: back as itself, with no span."""
     marks, mark_re, all_non_ascii = _LITERAL_UNMARK if tags is LITERAL_TAGS else _unmark_matcher(tuple(tags.items()))
     if mark_re is None or (all_non_ascii and prompt.isascii()):
         return prompt, []
+    scan_re = _unmark_escape(tuple(tags.items()))
     out, spans, pos, n = [], [], 0, 0
-    for m in mark_re.finditer(prompt):
+    for m in scan_re.finditer(prompt):
         out.append(prompt[pos:m.start()])
         n += m.start() - pos
-        tag = marks[m.group(0)]
-        out.append(tag)
-        spans.append((n, n + len(tag)))
-        n += len(tag)
+        if m.group("pair") is not None:
+            out.append(m.group(0)[1])
+            n += 1
+        else:
+            tag = marks[m.group(0)]
+            out.append(tag)
+            spans.append((n, n + len(tag)))
+            n += len(tag)
         pos = m.end()
-    if not spans:
-        return prompt, []
     out.append(prompt[pos:])
     return "".join(out), spans

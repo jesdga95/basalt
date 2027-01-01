@@ -29,7 +29,7 @@ HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool na
 
 def json_bytes(obj) -> bytes:
     # Keep lone surrogates in echoed request fields as JSON escapes and valid text as UTF-8.
-    return json.dumps(obj, ensure_ascii=False).encode("utf-8", errors="backslashreplace")
+    return json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8", errors="backslashreplace")
 
 
 class ChatRoutes:
@@ -245,7 +245,8 @@ class ChatRoutes:
         if store is not None:
             req = store.prepare(self._response_scope(), req)
             self._response_lease = bool(req.get("conversation"))
-        responses_api.check_request(req, stateful=store is not None)
+        responses_api.check_request(req, stateful=store is not None,
+                                    allow_unset_limit=bool(self.svc.max_output_tokens))
         session = self._session_id(req)
         messages = responses_api.input_messages(req, self.svc.dialect.late_system)
         items = req.get("input")
