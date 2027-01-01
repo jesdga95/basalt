@@ -29,14 +29,29 @@ void PrefillImpl::open_split_shares(int total_tokens, bool allow_skip) {
     }
     const double macs = 3.0 * (double) g_.n_embd * (double) g_.n_ff_exp;
     const core::DeviceRates r[2] = {core::device_rates(dev_[0]), core::device_rates(dev_[1])};
+    // Either direction may have an integrated card with no reported link.
+    double link[2] = {r[0].link_bytes, r[1].link_bytes};
+    for (int i = 0; i < 2; ++i) {
+        if (!(link[i] <= 0.0)) continue;
+        const double measured = core::calibrate_link_bytes(dev_[i]);
+        if (!(measured > 0.0)) continue;
+        basalt::log::info("basalt deepseek41", "card %d: measured host<->device %.1f GB/s", dev_[i], measured / 1e9);
+        link[i] = prefill::resolve_link(link[i], measured);
+    }
     prefill::ShareRates rates[2]{};
     for (int c = 0; c < 2; ++c) {
         const core::DeviceRates &rm = r[c], &rp = r[1 - c];
-        rates[c].link0 = rm.link_bytes;
-        rates[c].link1 = rp.link_bytes;
-        rates[c].rows0 = rm.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
-        rates[c].rows1 = rp.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
+        rates[c].link0 = link[c];
+        rates[c].link1 = link[1 - c];
+        const double cal0 = core::calibrate_rows_per_sec(dev_[c], g_.n_embd, g_.n_ff_exp);
+        const double cal1 = core::calibrate_rows_per_sec(dev_[1 - c], g_.n_embd, g_.n_ff_exp);
+        rates[c].rows0 = cal0 > 0.0 ? cal0 : rm.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
+        rates[c].rows1 = cal1 > 0.0 ? cal1 : rp.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
         rates[c].sm_hz0 = rm.sm_hz;
+        basalt::log::info("basalt deepseek41", "rate calibration card %d: rows/s measured %.0f (model %.0f), "
+                                               "peer rows/s measured %.0f (model %.0f)",
+                          dev_[c], cal0, rm.sm_hz * prefill::kMmqMacsPerSmCycle / macs,
+                          cal1, rp.sm_hz * prefill::kMmqMacsPerSmCycle / macs);
     }
     uint64_t floor_c[2] = {0, 0};
     for (int c = 0; c < 2; ++c) {
