@@ -38,6 +38,7 @@ __device__ void dm_tile_experts(std::true_type, DmShared& sm, const uint16_t* xh
     P.n_groups = &sm.ng;
     P.dst = sm.dst;
     P.tok = sm.tok;
+    P.one_tile = sm.ntile == sm.ng;
     if (tid == 0) sm.stop = 0;
     __syncthreads();
     const int nt = sm.ntile;   // the caller counted the tiles
@@ -56,8 +57,7 @@ __device__ void dm_tile_experts(std::true_type, DmShared& sm, const uint16_t* xh
         if (tile != waited) {
             if (tid == 0) {
                 if (watch == nullptr) {
-                    while (*(volatile unsigned int*) (done + tile) < (unsigned int) kGu) __nanosleep(20);
-                    __threadfence();
+                    dm_wait_count(done + tile, kGu);
                 } else if (!dm_wait_ge(*watch, &sm, done + tile, (unsigned int) kGu, 1u, tile, true)) {
                     sm.stop = 1;   // the window is aborted: its rows are not needed
                 }

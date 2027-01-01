@@ -318,6 +318,13 @@ if(BUILD_TESTING)
   target_link_libraries(exl3_rows_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
   basalt_gpu_test(NAME exl3_rows_parity COMMAND exl3_rows_parity)
   set_tests_properties(exl3_rows_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(expert_tier_fetch_rows_parity tests/kernels/expert_tier_fetch_rows_parity.cpp)
+  target_include_directories(expert_tier_fetch_rows_parity PRIVATE include ${_gpu_include_directories})
+  target_compile_definitions(expert_tier_fetch_rows_parity PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
+  target_link_libraries(expert_tier_fetch_rows_parity PRIVATE expert_tier kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_embed_manifest(expert_tier_fetch_rows_parity)
+  basalt_gpu_test(NAME expert_tier_fetch_rows_parity COMMAND expert_tier_fetch_rows_parity)
+  set_tests_properties(expert_tier_fetch_rows_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 # real-weight checks: test programs, not part of a release
 if(BUILD_TESTING)
@@ -404,6 +411,15 @@ if(BUILD_TESTING)
     set_tests_properties(mxfp4_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;neon")
   else()
     set_tests_properties(mxfp4_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND Python3_Interpreter_FOUND)
+      basalt_cpu_test(NAME mxfp4_prefetch_test
+                      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/cpu/mxfp4_prefetch_test.py
+                              "${CMAKE_CXX_COMPILER}"
+                              "$<FILTER:$<TARGET_OBJECTS:kernels_cpu>,INCLUDE,/mxfp4_avx2(_vnni)?([.]cpp)?[.]obj$>"
+                      COMMAND_EXPAND_LISTS)
+      set_tests_properties(mxfp4_prefetch_test PROPERTIES TIMEOUT 60 LABELS "cpu;avx2"
+                           DISABLED "$<NOT:$<CONFIG:Release>>")
+    endif()
   endif()
 
   # the MXFP8 CPU dot on each instruction set, bit for bit against the scalar row (the AVX-512 rows run where the host has them)
@@ -468,6 +484,11 @@ if(BUILD_TESTING)
   target_link_libraries(iq_avx512_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME iq_avx512_test COMMAND iq_avx512_test)
   set_property(TEST iq_avx512_test APPEND PROPERTY LABELS avx512)
+  # i-quant experts as bit planes against the i-quant rows (bitwise), token-count independence and a double reference
+  add_executable(iq_planes_test tests/kernels/cpu/iq_planes_test.cpp)
+  target_link_libraries(iq_planes_test PRIVATE kernels_cpu platform)
+  basalt_cpu_test(NAME iq_planes_test COMMAND iq_planes_test)
+  set_tests_properties(iq_planes_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx512")
 
   # DirectFile has a Linux backend and a Windows backend, and this test covers those two; macOS is not a platform
   # the engine builds for.

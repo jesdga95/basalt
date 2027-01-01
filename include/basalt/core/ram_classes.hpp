@@ -12,8 +12,8 @@
 namespace basalt::core::policy {
 
 /// The most capacities a layer's RAM places come in: a place is reused by any expert that fits it, so fewer classes keep
-/// the places interchangeable and more of them pad less.
-inline constexpr int kSpillRamClasses = 4;
+/// the places interchangeable and more of them pad less. Six capacities keep a six-size pack exact.
+inline constexpr int kSpillRamClasses = 6;
 
 /// The at most `max_classes` capacities, ascending, that hold every blob of `sizes` ({bytes, count}) with the least total
 /// padding, each blob in the smallest capacity that fits it; the fewest capacities among equals. The largest size is

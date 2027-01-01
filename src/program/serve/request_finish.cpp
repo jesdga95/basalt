@@ -57,7 +57,7 @@ void Request::restore_decode_only_neutral() {
         runtime_.live_imgs.clear();
         runtime_.live_ok = false;
         runtime_.adapter_cached = 0;
-        if (runtime_.conversations) runtime_.conversations->limit_reuse(0);
+        if (runtime_.conversations) runtime_.conversations->limit_reuse(0, &runtime_.slot_session(std::max(slot_b, 0)));
     };
     if (runtime_.o.prompt_cache > 0 && neutral_snap.has_value()) {
         if (checkpoint_mount(*neutral_snap)) {
@@ -301,6 +301,7 @@ Flow Request::complete() {
                 sb.x = -1;
             }
             sb.idle_busy = runtime_.busy_now();
+            sb.idle_decode_busy = runtime_.decode_busy_s;
             sb.idle_wall = Clock::now();
             if (sb.cached) sb.checks = std::move(runtime_.checks);
             if (sb.cached && !slot_draft_keep(slot_b)) {
@@ -316,6 +317,7 @@ Flow Request::complete() {
         }
     } else {
         runtime_.solo_idle_busy = runtime_.busy_now();
+        runtime_.solo_idle_decode_busy = runtime_.decode_busy_s;
         runtime_.solo_idle_wall = Clock::now();
     }
     if (!in_batch) {   // a request that goes on in a batch slot: the slot's end prints its summary
