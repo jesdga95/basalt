@@ -8,11 +8,20 @@ bool PrefillImpl::try_enable_dual(uint64_t after_bytes, uint64_t min_free_bytes)
     const uint64_t need = prefillp::dual_extra_bytes(d, cap_);
     if (need == 0 || (int64_t) cap_ * g_.n_used < prefillp::kAheadPairs || !cd_[0].ffn->can_dual_ahead(cap_)) return false;
     // enable_dual() calls ahead_buffers(), allocating the read-ahead pool; reserve room for it plus the caller's margin.
-    const uint64_t reserve = std::max<uint64_t>(after_bytes, prefillp::ahead_bytes(d) + min_free_bytes);
+    const uint64_t want_free = prefillp::dual_enable_free_bytes(d, cap_, after_bytes, min_free_bytes);
+    const uint64_t reserve = want_free - need;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(dev_[0], free_b, total_b, why)) return false;
-    if (free_b < need + reserve) return false;
+    if (free_b < want_free) {
+        basalt::log::warn("basalt deepseek41",
+                          "dual-chunk prefill skipped (cap %d): %.2f GiB free < %.2f GiB needed (%.2f + %.2f GiB reserve)",
+                          cap_, (double) free_b / (double) (1ull << 30),
+                          (double) want_free / (double) (1ull << 30),
+                          (double) need / (double) (1ull << 30),
+                          (double) reserve / (double) (1ull << 30));
+        return false;
+    }
     core::OnDevice here(dev_[0]);
     Card& cd = cd_[0];
     // ahead_pool_ (budgeted by `reserve` and shared with single-chunk read-ahead) is left for PrefillFfn to reuse/free;
@@ -25,6 +34,7 @@ bool PrefillImpl::try_enable_dual(uint64_t after_bytes, uint64_t min_free_bytes)
     };
     std::string derr;
     if (!cd.ffn->enable_dual(derr) || !op_[0]->enable_batch_dual(derr)) {
+        basalt::log::warn("basalt deepseek41", "dual-chunk prefill skipped (cap %d): %s", cap_, derr.c_str());
         rollback_dual();
         return false;
     }
@@ -40,11 +50,16 @@ bool PrefillImpl::try_enable_dual(uint64_t after_bytes, uint64_t min_free_bytes)
                     dbuf(cd.coef_f1[0], C * kHcCoef) && dbuf(cd.coef_f1[1], C * kHcCoef) &&
                     dbuf(cd.rw1, C * 8) && dbuf(cd.ids1, C * 8);
     if (!ok) {
+        basalt::log::warn("basalt deepseek41", "dual-chunk prefill skipped (cap %d): out of device memory", cap_);
         rollback_dual();
         return false;
     }
     // Re-verify remaining headroom above the requested floor/margin (ahead_pool_ is already allocated inside enable_dual).
     if (!core::device_memory(dev_[0], free_b, total_b, why) || free_b < min_free_bytes) {
+        basalt::log::warn("basalt deepseek41",
+                          "dual-chunk prefill skipped (cap %d): %.2f GiB free < %.2f GiB margin after allocation",
+                          cap_, (double) free_b / (double) (1ull << 30),
+                          (double) min_free_bytes / (double) (1ull << 30));
         rollback_dual();
         return false;
     }

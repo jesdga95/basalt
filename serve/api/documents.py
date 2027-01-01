@@ -21,9 +21,10 @@ import zipfile
 from collections import OrderedDict
 from xml.etree import ElementTree
 
-from serve.api._office_sheets import _dates, _sheet
+from serve.api._office_sheets import _numbers, _sheet
 from serve.api.pdf_fonts import add_character_maps
 from serve.api.pdf_png import stored_png
+from serve.api.word_numbers import write_numbers
 from serve.engine.image_source import _WS, IMAGE_MAX_BYTES, ImageRefused, ImageSources, load_image
 from serve.engine.vision import IMAGE_MAX_PIXELS
 
@@ -664,12 +665,12 @@ def _read_office(data: bytes, name: str, kind: str, main: str) -> tuple[str, str
             listed = {link.get("Type", "").rpartition("/")[2]: _resolve_ooxml_target(base, link.get("Target", "")).lower()
                       for link in links.iter(f"{_PR}Relationship")}
             strings, styles = (listed[k] if listed.get(k) in names else f"{base}{k}.xml".lower() for k in ("sharedStrings", "styles"))
-            dates = _dates(workbook, part(styles) if styles in names else None)
+            numbers = _numbers(workbook, part(styles) if styles in names else None)
             del workbook
             shared = [_text_of_node(si, f"{_S}t") for si in part(strings).iter(f"{_S}si")] if strings in names else []
             room, texts = [MAX_OFFICE_BYTES], []   # characters of cell text still allowed, over all sheets
             for title, path in sheets:
-                texts.append(f"[sheet {title}]\n" + _sheet(part(path), shared, dates, room, MAX_OFFICE_BYTES, _text_of_node))
+                texts.append(f"[sheet {title}]\n" + _sheet(part(path), shared, numbers, room, MAX_OFFICE_BYTES, _text_of_node))
             return "\n\n".join(texts), f'sheets="{len(sheets)}"'
     except ValueError:
         raise
@@ -726,10 +727,19 @@ def _targets(main, rels, base: str, list_tag: str) -> list[tuple[str, str]]:
     return out
 
 
+def _xlsx_text(text: str) -> str:
+    """Decode ST_Xstring escapes in one pass, so an escaped underscore keeps a literal escape literal."""
+    if "_x" not in text:
+        return text
+    text = re.sub(r"_x([0-9A-Fa-f]{4})_", lambda m: chr(int(m[1], 16)), text)
+    # The escapes are UTF-16 code units: join surrogate pairs and replace unpaired surrogates.
+    return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
 def _text_of_node(node, tag: str) -> str:
     """The text below `node`, without the phonetic readings Excel keeps beside words, such as the kana of a Japanese name."""
     readings = {t for reading in node.iter(f"{_S}rPh") for t in reading.iter(tag)}
-    return "".join([t.text or "" for t in node.iter(tag) if t not in readings])
+    return "".join([_xlsx_text(t.text or "") for t in node.iter(tag) if t not in readings])
 
 
 def _pptx(root) -> str:
@@ -815,6 +825,8 @@ def _word(part, main: str, rels: str, base: str) -> str:
             said[kind][f"[{kind}: {text}]"] = None
     usual = {"numStart": "1", "numRestart": "continuous"}              # from 1 to the end of the file
     counted = not any(e.get(f"{_W}val") != usual[tag] for tag in usual for tree in (settings, *sections) for e in tree.iter(f"{_W}{tag}"))
+    if "numbering" in kinds:         # last: a part too large to read costs the numbers, not a note
+        beside(kinds["numbering"], lambda lists: write_numbers(root, lists, beside(kinds.get("styles"))))
     return "\n".join(filter(None, (*said["header"], _docx(root.find(f"{_W}body"), notes, counted), *said["footer"])))
 
 

@@ -261,6 +261,14 @@ inline uint64_t ahead_bytes(const Dims& d) {
     return d.stq_dq_bytes > 0 ? 0 : kAheadSlots * d.expert_blob_bytes * kStageExperts;
 }
 
+/// Free device bytes required before allocating dual-chunk buffers (dual buffers plus read-ahead pool and margin).
+inline uint64_t dual_enable_free_bytes(const Dims& d, int cap, uint64_t after_bytes, uint64_t min_free_bytes) {
+    const uint64_t need = dual_extra_bytes(d, cap);
+    if (need == 0) return 0;
+    const uint64_t reserve = std::max<uint64_t>(after_bytes, ahead_bytes(d) + min_free_bytes);
+    return need + reserve;
+}
+
 /// Prompt-skip layer: the first ratio-1 layer when prompt-skip is on, every layer from it on is ratio 1, and no Engram
 /// layer sits at or past it; otherwise -1.
 inline int prompt_skip_layer(bool prompt_skip, int n_layers, const std::vector<int>& ratios,
