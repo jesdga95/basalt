@@ -356,8 +356,10 @@ model::Result GlmSession::copy_logits(int row, float* out) {
 model::Result GlmSession::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens <= 0) return {model::Status::Refused, "glm5next: an empty decode window"};
     if (r.sampling && r.sampling->penalty_last_n > 0) {
-        return {model::Status::NotImplemented,
-                "glm5next: repetition penalties need the window's token history, which this session does not keep"};
+        // Refused is the one status the solo decode loop survives: any other ends the engine for every client. The
+        // server answers a message that starts with "sampling " with a 400
+        return {model::Status::Refused,
+                "sampling penalties: glm5next repetition penalties need the window's token history, which this session does not keep"};
     }
     // One pick per row needs the rows' logits, so their rows all go through the output projection. kExpertRows is the
     // row count the session's own buffers are sized for; no drafter this model runs asks for more.
