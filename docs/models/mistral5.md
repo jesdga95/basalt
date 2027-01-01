@@ -162,10 +162,14 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   copy of the running state to host memory even if the document is never edited. The server also keeps the
   prefix IDs. After an edit beyond that point the unchanged prefix can be restored and the revised document
   reused for another question. With the option off, ordinary document checkpoints work as before.
-- **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
-  one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
+- **Context:** the cache is small: the DeltaProduct state does not grow, each sparse attention layer keeps one FP8 row
+  of 528 bytes and one indexer row of 132 bytes a position, and the MTP block keeps one BF16 row of 1,024 bytes and one
+  indexer row. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With one slot on one card or
+  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. When parking a
+  conversation previously restored into the same slot and retained buffers fit the cache budget and host RAM floor,
+  Mistral 5 reuses the restored cell buffers up to 16 tokens before the prior tail (covering the MTP row rewritten at
+  `pos - 1`) and copies only the tail delta, in both `--kv-resident host` and packed VRAM layouts. With one slot on one card or
   in tensor mode, or beside a peer, automatic expert copies can use the space for cells beyond 32768 positions a slot until
   a conversation needs it (a peer primary only when its card supports lazy VMM backing for the KV array). The
   engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
@@ -210,8 +214,11 @@ apart. A user turn of text and then one picture is rendered with the picture fir
 - Tool calls: one `[TOOL_CALLS]name[ARGS]{json}` per call, several in one reply; the reply's thinking comes back as
   `reasoning_content` and the calls as `tool_calls`, whole or streamed. `tool_choice` `required` or a named function opens the
   call for the model; `none` leaves the tools out of the prompt. When the request offers no tools, a call stays in the
-  thinking or answer as text. In a stream, each call is sent when the next call
-  starts or the reply ends. At a normal stop, missing or malformed arguments, including non-finite numbers and a key
+  thinking or answer as text. By default, in a stream, each call is sent when the next call
+  starts or the reply ends. A streaming request with `stream_tool_args: true` instead sends `tool_start` and argument
+  deltas as the model writes them. The final call is still validated; a malformed or cut call can therefore have
+  partial deltas without becoming a completed tool call. Only JSON `true` enables this; other values leave buffering in place
+  and produce one server warning. Non-streaming requests always send the validated call whole. At a normal stop, missing or malformed arguments, including non-finite numbers and a key
   repeated in one object, fall back to answer text, as does a call naming no tool of the request. If all calls were
   rejected and one swallowed a second `[TOOL_CALLS]` and `[ARGS]` control-token
   header, the server leaves the rejected calls out of the retry prompt, keeps the preceding reasoning and prose,
@@ -222,6 +229,7 @@ apart. A user turn of text and then one picture is rendered with the picture fir
   as ordinary text is fine.
   The server drops a call cut short by the token cap. A call with no parameters needs an explicit `{}`.
   While a call is buffered, Chat Completions sends empty deltas and Messages sends `ping` events to keep the stream alive.
+  With `stream_tool_args: true`, the argument deltas themselves keep the stream alive.
 - Structured output: a `json_schema` response format writes the request's schema into `[MODEL_SETTINGS]` beside the effort,
   and `json_object` the schema of any object or array, as the release's tokenizer does. The grammar holds the reply to the
   format as before.
