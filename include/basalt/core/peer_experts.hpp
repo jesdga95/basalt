@@ -292,7 +292,7 @@ private:
     RowAdapters adapters_;
     int32_t *h_ad_ = nullptr, *m_ad_ = nullptr;       ///< [kMetaMax] each compact row's expert, then its adapter (mapped)
     bool add_adapters(const kernels::NativeExpertLayout& L, bool tile, void* plan, int64_t cap, const int32_t* ids, int64_t k, int rows,
-                      std::string& err);
+                      std::string& err, bool stq_v8 = false);
     bool launched_direct_ = false;
     int64_t n_embd_ = 0;                              ///< activation width of the launched shares
     int64_t n_ff_ = 0;                                ///< expert intermediate width of the launched shares
@@ -331,7 +331,7 @@ private:
     bool ensure_stq_scratch(std::string& err);
     bool launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const void* meta_map, void* d_meta,
                        const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s, std::string& err,
-                       float* out_override = nullptr);
+                       float* out_override = nullptr, bool scatter = true);
     uint8_t* scratch_base_ = nullptr;                 ///< open_scratch: the scratch buffer, flat-packed in 256B-aligned bytes
     uint64_t scratch_bytes_ = 0;                      ///< the largest blob the buffer was opened for (the old stride)
     uint64_t scratch_total_bytes_ = 0;                ///< the whole buffer's bytes (stride * n)

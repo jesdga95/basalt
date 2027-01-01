@@ -92,13 +92,21 @@ int main() {
         auto batch = pin_ram_spans(spans, true);
         unpin_ram(span.data(), batch.front());
         for (const auto* p : {&single, &batch.front()}) {
+            // A refused host VMM mapping (vmm_capped) still registers the landed copy up to the driver's pin budget.
             if constexpr (basalt::platform::kBoundHostRegistration) {
-                require(p->capped && !p->registered_bytes && !p->locked_bytes && !alias,
-                        "capped span must stay pageable");
+                require(p->registered_bytes >= chunk && p->registered_bytes <= span.capacity() && alias,
+                        "capped span was not registered");
             } else {
                 require(p->registered_bytes >= chunk && alias, "unbounded registration skipped");
             }
         }
+        // What the registration budget does not cover stays pageable (never locked on WDDM).
+        const RamPin none = pin_ram(span.data(), 0, chunk, {}, true);
+        require(!none.registered_bytes, "partial pin registered past its budget");
+        if constexpr (basalt::platform::kBoundHostRegistration)
+            require(!none.locked_bytes && none.lock_note == "none (kept pageable)",
+                    "the unpinned remainder was not left pageable");
+        unpin_ram(span.data(), none);
     }
     auto* host = alloc_ram(3 * chunk);
     require(host != nullptr, "allocate registration fixture");
@@ -137,6 +145,58 @@ int main() {
         ck(cudaHostUnregister(host + 2 * chunk));  // remains owned by the fixture
         ck(cudaHostRegister(host, 3 * chunk, cudaHostRegisterPortable));
         ck(cudaHostUnregister(host));             // every range taken by pin_ram was released
+    }
+    {
+        // The driver's allowance bounds the cases below; a case the live allowance cannot pay for is skipped.
+        uint64_t live_allowance = 0;
+        std::string live_why;
+        const bool live_known = host_pin_budget(live_allowance, live_why);
+        const bool room_for_two = !live_known || live_allowance >= 2 * chunk;
+        const bool room_for_three = !live_known || live_allowance >= 3 * chunk;
+        if (!room_for_two)
+            std::printf("pin allowance %llu MiB (%s) below the 2 * chunk precondition; capped-slice and empty-bounds "
+                        "cases skipped\n",
+                        (unsigned long long) (live_allowance >> 20), live_why.c_str());
+        if (!room_for_three)
+            std::printf("pin allowance %llu MiB (%s) below the 3 * chunk precondition; full-budget case skipped\n",
+                        (unsigned long long) (live_allowance >> 20), live_why.c_str());
+        if (room_for_two) {
+            // A budget that pays for two of three slices registers exactly those, and leaves the rest pageable.
+            const std::vector<uint64_t> cuts{0, chunk, 2 * chunk, 3 * chunk};
+            device = nullptr;
+            const RamPin capped = pin_ram_bounded(host, 3 * chunk, 3 * chunk, cuts, true, &device, 2 * chunk);
+            require(capped.capped && capped.cap == 2 * chunk, "a budget under the span caps the registration");
+            require(capped.sliced && capped.slices == 2 && capped.slice_starts.size() == 2,
+                    "the budget pays for two slices");
+            require(capped.slice_starts == std::vector<uint64_t>({0, chunk}), "the paid slices are the leading ones");
+            require(capped.registered_bytes == 2 * chunk && device, "only the paid slices are registered");
+            require(capped.slice_devices.size() == 2, "the paid slices lost their mapped aliases");
+            if constexpr (kBoundHostRegistration)
+                require(!capped.locked_bytes && !capped.lock_off && capped.lock_note == "none (kept pageable)",
+                        "the slice past the budget stays pageable, not locked");
+            unpin_ram(host, capped);
+            ck(cudaGetLastError());
+            ck(cudaHostRegister(host, 3 * chunk, cudaHostRegisterPortable));
+            ck(cudaHostUnregister(host));             // every slice pin_ram_bounded took was released
+
+            // Empty bounds offer no cut: a budget under the span pins nothing, a full one pins all of it.
+            device = host;
+            const RamPin short_budget = pin_ram_bounded(host, 3 * chunk, 3 * chunk, {}, true, &device, 2 * chunk);
+            require(short_budget.capped && !short_budget.registered_bytes && !short_budget.slices && !device,
+                    "empty bounds pin nothing below the span's size");
+            if constexpr (kBoundHostRegistration)
+                require(!short_budget.locked_bytes, "an unregistered span over budget is not locked");
+            unpin_ram(host, short_budget);
+        }
+        if (room_for_three) {
+            const RamPin full_budget = pin_ram_bounded(host, 3 * chunk, 3 * chunk, {}, true, &device, 3 * chunk);
+            require(!full_budget.capped && full_budget.registered_bytes == 3 * chunk && device,
+                    "empty bounds pin the whole span once the budget covers it");
+            unpin_ram(host, full_budget);
+            ck(cudaGetLastError());
+            ck(cudaHostRegister(host, 3 * chunk, cudaHostRegisterPortable));
+            ck(cudaHostUnregister(host));             // the whole-range pin was released
+        }
     }
     RamPin none = pin_ram(host, 0, chunk, {}, false);
     require(none.registered_bytes == 0 && none.slices == 0, "zero-byte registration was attempted");
