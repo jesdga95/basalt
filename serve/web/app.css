@@ -613,7 +613,12 @@ a.tot { color: inherit; text-decoration: none; }
   .tabs button[data-t] { padding: 13px 8px 12px; gap: 5px; }
   #tabs button:first-child { margin-left: -8px; }
   .tabs button[data-t]::after { left: 8px; right: 8px; }
-  .tabs em:not(.hot):not(.warn) { display: none; }
+  .tabs em:not(.hot):not(.warn):not(.keep) { display: none; }   /* the slot badge stays: 0/N when idle, so the tab never changes width */
+  /* slots on a phone: one card per screen width, swipe left and right to change slot instead of scrolling a stacked column */
+  #p-slots .scards { display: flex; flex-direction: row; gap: 12px; height: 100%; min-height: 0; max-height: none; overflow-x: auto; overflow-y: hidden; scroll-snap-type: x mandatory; scrollbar-width: none; }
+  #p-slots .scards::-webkit-scrollbar { display: none; }
+  #p-slots .scard { flex: 0 0 100%; min-width: 0; scroll-snap-align: start; overflow-y: auto; scrollbar-width: none; }
+  #p-slots .scard::-webkit-scrollbar { display: none; }
   .rq { height: auto; }
   .pane#p-req { overflow: auto; }
   .gpus, .gpus.n3, .gpus.n4, .gpus.n1 .gch { grid-template-columns: minmax(0, 1fr); gap: 32px; }
