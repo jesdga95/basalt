@@ -188,11 +188,13 @@ DevInfo g_dev[kMaxDevs];
 constexpr SetupFn kSetup[kFmtCount] = {
     detail::setup_iq_q2k,   detail::setup_iq_iq1s,  detail::setup_iq_iq2xxs, detail::setup_iq_iq2xs,
     detail::setup_iq_iq2s,  detail::setup_iq_iq3xxs, detail::setup_iq_iq3s,
+    detail::setup_iq_mxfp4,
 };
 
 constexpr LaunchFn kLaunch[kFmtCount] = {
     detail::launch_iq_q2k,   detail::launch_iq_iq1s,  detail::launch_iq_iq2xxs, detail::launch_iq_iq2xs,
     detail::launch_iq_iq2s,  detail::launch_iq_iq3xxs, detail::launch_iq_iq3s,
+    detail::launch_iq_mxfp4,
 };
 
 // Lazily validates device capability and configures SMEM/occupancy only for the requested format index.
@@ -236,8 +238,8 @@ bool supported(int gu_type, int d_type, int n_embd, int n_ff, int n_expert) {
     const int gi = detail::fmt_index(gu_type);
     const int di = detail::fmt_index(d_type);
     if (gi < 0 || di < 0) return false;
-    int sms = 0, og = 0, od = 0;
-    return ensure_fmt(gi, sms, og, od) && ensure_fmt(di, sms, og, od);
+    int sms = 0, og_gu = 0, od_gu = 0, og_dn = 0, od_dn = 0;
+    return ensure_fmt(gi, sms, og_gu, od_gu) && og_gu > 0 && ensure_fmt(di, sms, og_dn, od_dn) && od_dn > 0;
 }
 
 size_t act_bytes(int64_t rows, int64_t cols) {
@@ -311,7 +313,7 @@ void gate_up(const Geom& g, int n_expert, int64_t n_pairs, const void* const* bl
     check_experts(n_expert, "gate_up");
     const int gi = detail::fmt_index(g.gu_type);
     int sms = 0, occ_gu = 0, occ_dn = 0;
-    if (!ensure_fmt(gi, sms, occ_gu, occ_dn)) {
+    if (!ensure_fmt(gi, sms, occ_gu, occ_dn) || occ_gu <= 0) {
         basalt::log::error("basalt", "prefill moe_iq: unsupported gate/up format %d", g.gu_type);
         std::exit(1);
     }
@@ -333,7 +335,7 @@ void down(const Geom& g, int n_expert, int64_t n_pairs, const void* const* blobs
     check_experts(n_expert, "down");
     const int di = detail::fmt_index(g.d_type);
     int sms = 0, occ_gu = 0, occ_dn = 0;
-    if (!ensure_fmt(di, sms, occ_gu, occ_dn)) {
+    if (!ensure_fmt(di, sms, occ_gu, occ_dn) || occ_dn <= 0) {
         basalt::log::error("basalt", "prefill moe_iq: unsupported down format %d", g.d_type);
         std::exit(1);
     }

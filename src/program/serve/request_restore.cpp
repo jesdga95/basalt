@@ -516,7 +516,8 @@ Flow Request::restore() {
         } else {
             runtime_.checks.clear();   // the main session's checkpoints were of the conversation it held before
             runtime_.adapter_cached = want_adapter;   // ... and so was its adapter: the source was read with this one
-            runtime_.conversations->limit_reuse(0);   // its cells now hold the slot's conversation, not the retained buffers'
+            // its cells now hold the slot's conversation, not the retained buffers'
+            runtime_.conversations->limit_reuse(0, &runtime_.slot_session(std::max(slot_b, 0)));
             // a read that gave way, the same request again (into its own slot): on with it - its segments and
             // checkpoints as if it had not stopped
             if (slot_ck == nullptr && runtime_.bs[(size_t) slot_source].partial && runtime_.admit_slot == slot_source) {
@@ -605,7 +606,7 @@ Flow Request::restore() {
         if (const Flow flow = restore_image(); flow != Flow::proceed) return flow;
     }
     if (incoming && incoming_lent) {
-        // another conversation that shares this prompt's start: the request takes copies of the checkpoints up to
+        // another conversation that shares this prompt's start: the request shares the checkpoints up to
         // where it leaves (of the strides the one it resumes at), and the conversation goes back to the cache if it has room
         runtime_.live = incoming->live.ids;
         runtime_.live_imgs = incoming->live.imgs;
@@ -615,6 +616,7 @@ Flow Request::restore() {
         runtime_.adapter_cached = incoming->adapter;
         resume = in_tokens;
         from_live = in_live;
+        lend_image();
         return_incoming();
     } else if (incoming) {
         runtime_.live = std::move(incoming->live.ids);
@@ -688,7 +690,7 @@ Flow Request::restore() {
     turn_anchor = !from_live || resume == 0 || (slot_source >= 0 && slot_ck != nullptr);
     read_from = resume;
     drop_stale_reuse();   // another session may have overwritten the cells since
-    runtime_.conversations->limit_reuse(read_from);
+    runtime_.conversations->limit_reuse(read_from, &runtime_.slot_session(std::max(slot_b, 0)));
     runtime_.pp_total = n;
     runtime_.pp_from = read_from;
     runtime_.pp_reached = read_from;

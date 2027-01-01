@@ -83,7 +83,8 @@ Adapters implementing `copies_cells()` share prefixes directly across slots with
 Parallel restores return borrowed RAM images, including deepest-checkpoint and live matches. The return uses the usual
 global byte budget and slot accounting; an existing image replaces the loan only if it covers every restorable boundary.
 Returning a loan preserves displaced branches sharing only a shallow root. New captures still remove superseded turns.
-Borrowed buffers never become a receiver's retained capture buffers. A sole slot keeps its existing
+A borrowed image can stay in the cache while its receiver runs. When the receiver's conversation is parked and replaces that
+image, the park can take over its K/V buffers (see Restored conversation buffers). A sole slot keeps its existing
 exchange policy. Disk readers retain their existing ownership and lifetime, and incompatible running-state layouts are
 discarded before use.
 
@@ -119,12 +120,10 @@ at least `prefill_between_min_rows` or a window of rows left), and like a fresh 
 
 ## Restored conversation buffers
 
-When a single slot switches to a different text conversation with the disk tier off, it can transfer its
-checkpoint buffers to the outgoing RAM image. The save finishes first. The image takes the buffers only
-after capture succeeds and returns them if the RAM cache refuses it. The cache charges the same bytes as
-for a copy. The free RAM check adds the new checkpoint entries to the capture cost and excludes the buffers
-already in RAM.
-A request resuming part of the live chain keeps that chain in the session.
+A parked image and the slot's checkpoints hold the same running states: a park and a restore share those bytes instead
+of copying them, with any number of slots. A pending save finishes before the park. Code that writes to a shared state
+gets its own copy first. The RAM budget counts a shared state once for each parked checkpoint or live state that holds
+it. The free RAM check adds only the checkpoint entries and their token ids to the capture cost.
 
 Qwen4's outgoing conversation capture can retain host K/V buffers physically restored into the same session.
 Capture reuses complete pages and index rows before the first rewritten token and copies the moving tail and draft.
@@ -134,6 +133,15 @@ When a required RAM-only park would already release retained K/V, its optional s
 use the room left after that release. The checkpoints cannot cause a release or displace another park.
 Other capture paths save fresh buffers. Disk snapshots keep the same format. After a successful restore, the loaded
 image becomes reusable with the restored token extent as its initial unchanged prefix.
+With more than one slot an image restored from RAM returns to the cache for other requests. The cache records which image
+each session was restored from and the first token the session has rewritten since. When another request displaces that
+conversation from its slot, the park reuses the image's buffers up to that token instead of dropping them. The park copies
+the whole conversation in these cases:
+
+- The image has left the cache or its deepest checkpoint has rotated out of the outgoing chain.
+- The session's cells were overwritten.
+- The RAM budget or the free RAM needs the image's bytes for the new capture.
+- The slot was idle when it was parked.
 
 ### Pictures and videos a conversation has read
 
