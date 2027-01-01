@@ -44,6 +44,11 @@ void Stripe::prepare_vocab(const Mistral5Model& m) {
     {
         core::OnDevice on(helper);
         size_t free, total;
+        // A peer-only build for an older GPU includes the projection kernel,
+        // but the vocabulary kernels are compiled for the main architecture.
+        cudaDeviceProp prop{};
+        check(cudaGetDeviceProperties(&prop, helper), "vocab helper architecture");
+        if (!core::cuda_cc_is_ours(prop.major, prop.minor)) return;
         check(cudaMemGetInfo(&free, &total), "vocab headroom");
         constexpr size_t margin = 640ull << 20;
         if (free <= margin) return;

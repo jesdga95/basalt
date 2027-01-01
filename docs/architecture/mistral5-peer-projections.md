@@ -46,30 +46,38 @@ The loader also checks a lighter routed cut if one is available. Reloading repea
 
 ## Adjusting during generation
 
-For each width the engine times full replays with the experts running. The profiles are
-the startup plan, a smaller routed share and local projections. A local projection still
-allows experts on the peer. Each profile has its own graph key. An already captured graph
-never changes the dimensions of its work.
+For each width the engine measures full replays with experts running. It builds up to
+four distinct profiles. It starts with the measured allocation, then tries a smaller
+routed suffix when available. It can stop sharing routed projections while keeping
+plain projections and the dense MLP shared. The last option keeps all projections
+local. The peer can still serve experts. Each profile has its own graph key.
 
-After warmup, sample seven replays per eligible profile, reversing the order every round.
-Changing the context bucket, residency or head path discards a partial sweep. Wait eight eligible
-windows before trying again. Apply the margin to each candidate before choosing the fastest one.
-A switch needs at least five wins and a median time improvement over 2% (5% for all local).
-Normally only two profiles are timed. Include the third on the next sweep when the lighter
-cut wins by over 5% or the local plan is already in use. The normal interval is 240 eligible
-windows per width, shortened to 48 under pressure. No direct or capture call is timed.
-If an event is still pending, the engine keeps running without waiting for it. If capture
-runs out of memory the controller stops exploring that width.
+Each sweep measures seven replays per eligible profile, reversing the order every
+round. A change of context bucket, residency or head path discards partial samples
+and delays the next attempt by eight eligible windows. A switch needs at least five
+wins and a median time improvement over 2% (5% for all local). The engine begins
+with two profiles and can add one per sweep when a smaller suffix wins or a shared
+profile beats the starting allocation by over 5%. An expanded sweep follows after
+48 eligible windows. Otherwise the interval is 240. Only completed replays count.
+The engine continues while an event is pending. A capture allocation failure stops
+exploration for that width.
 
-The `peer window` log shows median milliseconds for each profile and the new allocation.
-An unmeasured third profile initially reads zero. On later two-profile sweeps its entry
-retains the last measured value. The selected share applies to subsequent full verification
-windows. It does not change model weights, context size, expert count or the sampler.
+The `peer window` log shows four median times and the selected share. A zero
+marks a profile excluded from that sweep. Selection affects subsequent windows.
 
-These probes measure parts of the forward pass. Check full throughput with
-`basalt-bench` on your own link. Compare the same pack, cache format,
-speculation settings and expert placement. Measure each order separately and include startup time
-for workloads that reload often.
+## Vocabulary scoring and drafts
+
+When both devices support the main build's vocabulary kernels, the engine can
+evaluate a suffix of the verification proxy on the helper. It checks full scores
+and cutoff values against the primary for each width and measures transfer time.
+The primary retains all weights, combines the scores and runs the final rescore.
+An older peer can keep its projection and expert work without this extra step.
+
+An eligible solo, sampled, four-row window can defer its last proposal. The engine
+copies the fixed-cost policy and applies the same observation it will receive at the
+end of the window. It omits the proposal only if the previous proposal already
+falls outside the next verification window. Other cases complete the chain. This
+changes drafter work only. Every target row still uses all ten selected experts.
 
 ## Two serving slots
 
