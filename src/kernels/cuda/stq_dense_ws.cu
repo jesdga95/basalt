@@ -1,7 +1,8 @@
 // src/kernels/cuda/stq_dense_ws.cu - weight-stationary dense STQ-Trellis (PAIR1) decode kernels for
 // T = 9..64: 32-row band-pair all-register kernels (ws16 for T = 9..16 at 4 blk/SM, ws32 for T = 17..32 at
-// 4 blk/SM, and an 8-warp ws64 for T = 33..64 that shares each weight tile between its two 32-token halves and splits
-// the trellis decode across the pair, at 2 blk/SM). Every variant executes the exact same 4 K-block partition,
+// 4 blk/SM or, for wide outputs, over two bands that share their activation reads at 2 blk/SM, and an 8-warp ws64 for
+// T = 33..64 that shares each weight tile between its two 32-token halves and splits the trellis decode across the
+// pair, at 2 blk/SM). Every variant executes the exact same 4 K-block partition,
 // mma.m16n8k16 order, FP16 block accumulation, FP32 fold order, and warp reduction order as stq_dense.cu (T = 1..8),
 // guaranteeing 32-bit row identity across T = 1..64.
 #include "stq_dense_internal.cuh"
@@ -198,6 +199,164 @@ __global__ void __launch_bounds__(32 * kDecodeWarps, 4) stq_dense_ws32_kernel(De
     ws4_stage<4, 32, false, Policy>(a, blockIdx.x, blockIdx.y, threadIdx.x >> 5, threadIdx.x & 31, sm);
 }
 
+__device__ __forceinline__ void ws_pair_sync(int slice) {
+    switch (slice) {
+        case 0: asm volatile("barrier.sync 1, 64;" ::: "memory"); break;
+        case 1: asm volatile("barrier.sync 2, 64;" ::: "memory"); break;
+        case 2: asm volatile("barrier.sync 3, 64;" ::: "memory"); break;
+        default: asm volatile("barrier.sync 4, 64;" ::: "memory"); break;
+    }
+}
+
+// ---- WS32 pair (T = 17..32, wide outputs): 8 warps over two 32-row bands --------------------------------------------
+// Warps 0..3 and 4..7 hold the same four K-slices for the first and the second band. Both bands multiply the same
+// activations, so a K-slice's two warps copy them to shared memory once, half each, while the half K-block before them
+// is multiplied: no warp waits on global memory at a tile. Each warp reads and decodes its own band's weights and keeps
+// the K partition and the fold order of ws16.
+struct Ws32PairLoop {
+    uint32_t wsmem[2 * kDecodeWarps][2][256];   // 16 KiB: the weights by warp and stage
+    uint2 act[kDecodeWarps][2][4][4][32];       // 32 KiB: the activations by K-slice, stage, tile, token group and lane
+};
+
+union Ws32PairSmem {
+    Ws32PairLoop k;
+    float part[2][2][kDecodeWarps][32][16];     // 32 KiB, live after the K-loop: by band and its 16-row half
+};
+
+template<class Policy>
+__device__ __forceinline__ void ws32_pair_stage(const DenseRowsArgs& a, unsigned bx, int warp, int lane,
+                                                Ws32PairSmem& sm) {
+    using LW = typename Policy::LW;
+    const int pbands = a.rows / 32, slice = warp & (kDecodeWarps - 1), side = warp / kDecodeWarps;
+    const int m = 2 * (int) bx / pbands, pb0 = 2 * (int) bx % pbands, pb = pb0 + side;
+    const int n = Policy::rate_n(a, m);
+    const int W = n >> 1;
+    const LW lw = Policy::make(lane, n);
+    const PairParams pp{(m == 0) ? a.mult : a.mult1, (m == 0) ? a.mask0 : a.mask0_1, (m == 0) ? a.mask1 : a.mask1_1,
+                        (m == 0) ? a.cw_mask : a.cw_mask1};
+    const int kt_n = a.K / 16, nb = a.K / kHad;
+    const int b0 = slice * nb / kDecodeWarps, b1 = (slice + 1) * nb / kDecodeWarps;
+    const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) kt_n * (size_t) n;
+
+    auto issue_weights = [&](int stage, int hidx) {
+        const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
+        uint4* dst4 = (uint4*) sm.k.wsmem[warp][stage];
+        if (lane < n) cp_async_cg_16(dst4 + lane, src4 + lane);
+        if constexpr (!Policy::kStatic || Policy::kN > 32) {
+            if (lane + 32 < n) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
+        }
+    };
+    if (b0 < b1) {
+        issue_weights(0, 2 * b0);
+        cp_async_commit();
+    }
+    bk::pdl_wait();
+
+    const int gid = lane >> 2, tig = lane & 3;
+    const int kt_stride = a.T * 4;
+    const uint2* __restrict__ hi_m = (const uint2*) a.hi + (size_t) m * (size_t) kt_n * (size_t) kt_stride + tig;
+    const float* __restrict__ inv_m = a.inv + (size_t) m * (size_t) nb * (size_t) a.T;
+    int t_off[4];
+#pragma unroll
+    for (int g = 0; g < 4; ++g) t_off[g] = 4 * min(8 * g + gid, a.T - 1);
+    // this warp's two of a half K-block's four tiles
+    auto issue_acts = [&](int stage, int hidx) {
+        const uint2* x = hi_m + (size_t) (4 * hidx + 2 * side) * (size_t) kt_stride;
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+            for (int g = 0; g < 4; ++g)
+                cp_async_ca_8(&sm.k.act[slice][stage][2 * side + i][g][lane], x + i * kt_stride + t_off[g]);
+    };
+
+    float rh0[4][4] = {};
+    float rh1[4][4] = {};
+
+    if (b0 < b1) {
+        int stage = 0;
+        issue_acts(0, 2 * b0);
+        cp_async_commit();
+#pragma unroll 1
+        for (int b = b0; b < b1; ++b) {
+            uint32_t dh0[4][2] = {};
+            uint32_t dh1[4][2] = {};
+#pragma unroll 1
+            for (int half = 0; half < 2; ++half) {
+                const bool has_next = (half == 0) || (b + 1 < b1);
+                if (has_next) {
+                    issue_weights(stage ^ 1, 2 * b + half + 1);
+                    issue_acts(stage ^ 1, 2 * b + half + 1);
+                    cp_async_commit();
+                    cp_async_wait<1>();
+                } else {
+                    cp_async_wait<0>();
+                }
+                ws_pair_sync(slice);
+                const uint32_t* cur = sm.k.wsmem[warp][stage];
+#pragma unroll (Policy::kStatic ? 4 : 1)
+                for (int i = 0; i < 4; ++i) {
+                    uint2 hv[4];
+#pragma unroll
+                    for (int g = 0; g < 4; ++g) hv[g] = sm.k.act[slice][stage][i][g][lane];
+                    const uint32_t* t0 = cur + i * n;
+                    const uint32_t* t1 = t0 + W;
+                    uint32_t w0[LW::NW], af[4];
+                    lw.load(t0, w0);
+                    Policy::frag(lw, w0, pp, af);
+#pragma unroll
+                    for (int g = 0; g < 4; ++g) mma16816_f16(dh0[g], af, hv[g].x, hv[g].y);
+                    lw.load(t1, w0);
+                    Policy::frag(lw, w0, pp, af);
+#pragma unroll
+                    for (int g = 0; g < 4; ++g) mma16816_f16(dh1[g], af, hv[g].x, hv[g].y);
+                }
+                ws_pair_sync(slice);
+                stage ^= 1;
+            }
+            const float* inv_b = inv_m + (size_t) b * (size_t) a.T;
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const int c0 = min(8 * g + 2 * tig, a.T - 1);
+                const int c1 = min(8 * g + 2 * tig + 1, a.T - 1);
+                fold_f16_block(rh0[g], rh1[g], dh0[g], dh1[g], __ldg(inv_b + c0), __ldg(inv_b + c1));
+            }
+        }
+    }
+    bk::pdl_launch_dependents();
+    __syncthreads();
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const int lc0 = 8 * g + 2 * tig, lc1 = lc0 + 1;
+        if (lc0 < a.T) {
+            sm.part[side][0][slice][lc0][gid] = rh0[g][0];
+            sm.part[side][0][slice][lc0][gid + 8] = rh0[g][2];
+            sm.part[side][1][slice][lc0][gid] = rh1[g][0];
+            sm.part[side][1][slice][lc0][gid + 8] = rh1[g][2];
+        }
+        if (lc1 < a.T) {
+            sm.part[side][0][slice][lc1][gid] = rh0[g][1];
+            sm.part[side][0][slice][lc1][gid + 8] = rh0[g][3];
+            sm.part[side][1][slice][lc1][gid] = rh1[g][1];
+            sm.part[side][1][slice][lc1][gid + 8] = rh1[g][3];
+        }
+    }
+    __syncthreads();
+    float* om = a.out + (size_t) m * (size_t) a.T * (size_t) a.rows;
+    for (int idx = (int) threadIdx.x; idx < 64 * a.T; idx += 32 * 2 * kDecodeWarps) {
+        const int c = idx >> 6, o = idx & 63, sd = o >> 5, s2 = (o >> 4) & 1, o16 = o & 15;
+        float v = sm.part[sd][s2][0][c][o16];
+#pragma unroll
+        for (int w = 1; w < kDecodeWarps; ++w) v += sm.part[sd][s2][w][c][o16];
+        om[(size_t) c * (size_t) a.rows + 32 * pb0 + o] = v;
+    }
+}
+
+template<class Policy>
+__global__ void __launch_bounds__(32 * 2 * kDecodeWarps, 2) stq_dense_ws32_pair_kernel(DenseRowsArgs a) {
+    alignas(16) __shared__ Ws32PairSmem sm;
+    ws32_pair_stage<Policy>(a, blockIdx.x, threadIdx.x >> 5, threadIdx.x & 31, sm);
+}
+
 // ---- WS64 (T = 33..64): 8 warps, one weight read per 32-row band --------------------------------
 // Warps 0..3 and 4..7 hold the same four K-slices for tokens 0..31 and 32..63. The first warp of each K-slice pair
 // loads the weight half-block into shared memory; both warps consume it and keep the per-warp G_MAX = 4 register
@@ -213,15 +372,6 @@ union Ws8Smem {
     Ws8Shared k;
     float part[2][kDecodeWarps][64][16];    // 32 KiB, live after the K-loop
 };
-
-__device__ __forceinline__ void ws_pair_sync(int slice) {
-    switch (slice) {
-        case 0: asm volatile("barrier.sync 1, 64;" ::: "memory"); break;
-        case 1: asm volatile("barrier.sync 2, 64;" ::: "memory"); break;
-        case 2: asm volatile("barrier.sync 3, 64;" ::: "memory"); break;
-        default: asm volatile("barrier.sync 4, 64;" ::: "memory"); break;
-    }
-}
 
 template<class Policy>
 __device__ __forceinline__ void ws8_stage(const DenseRowsArgs& a, unsigned bx, int warp, int lane, Ws8Smem& sm) {
@@ -386,6 +536,13 @@ struct LaunchWs32 {
         launch_ws_grid(stq_dense_ws32_kernel<Policy>, grd, blk, blk_per_sm, st, a);
     }
 };
+struct LaunchWs32Pair {
+    static constexpr bool kCompact = true;
+    template<class Policy>
+    static void run(dim3 grd, dim3 blk, int blk_per_sm, cudaStream_t st, const DenseRowsArgs& a) {
+        launch_ws_grid(stq_dense_ws32_pair_kernel<Policy>, grd, blk, blk_per_sm, st, a);
+    }
+};
 struct LaunchWs64 {
     static constexpr bool kCompact = true;
     template<class Policy>
@@ -431,7 +588,11 @@ void launch_dense_ws(const DenseRowsArgs& a, cudaStream_t st) {
     if (a.T <= 16) {
         dispatch_ws<LaunchWs16>(a, dim3(gx, 1u), dim3(32 * kDecodeWarps), 4, st);
     } else if (a.T <= 32) {
-        dispatch_ws<LaunchWs32>(a, dim3(gx, 1u), dim3(32 * kDecodeWarps), 4, st);
+        // A band pair shares its activation reads, but below a full wave its coarser blocks leave SMs uneven.
+        const unsigned pair_wave = 2u * (unsigned) current_device_sm_count();
+        if (a.rows % 64 == 0 && gx / 2 >= pair_wave)
+            dispatch_ws<LaunchWs32Pair>(a, dim3(gx / 2, 1u), dim3(32 * 2 * kDecodeWarps), 2, st);
+        else dispatch_ws<LaunchWs32>(a, dim3(gx, 1u), dim3(32 * kDecodeWarps), 4, st);
     } else {
         dispatch_ws<LaunchWs64>(a, dim3(gx, 1u), dim3(32 * 2 * kDecodeWarps), 2, st);
     }
