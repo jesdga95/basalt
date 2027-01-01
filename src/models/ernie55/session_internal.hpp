@@ -45,6 +45,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/moe_stq.hpp"
 #include "basalt/prefill/peer_share.hpp"
 #include "basalt/program/expert_spill.hpp"
 
@@ -262,6 +263,9 @@ struct PromptBufs {
     void* stq_fused_scr = nullptr;
     StqFusedPlan* stq_fused_plan = nullptr;
     StqFusedPlan* h_stq_fused_plan = nullptr;
+    void* stq_pair1_scr = nullptr;
+    int64_t stq_pair1_cap_rows = 0;
+    int stq_pair1_max_group = 0;
     uint8_t* stq_stage_host[2] = {nullptr, nullptr};
     cudaStream_t stq_dq_stream = nullptr;
     cudaEvent_t stq_dq_done[2] = {nullptr, nullptr};
@@ -289,6 +293,9 @@ struct PromptBufs {
         stq_fused_scr = nullptr;
         stq_fused_plan = nullptr;
         h_stq_fused_plan = nullptr;
+        stq_pair1_scr = nullptr;
+        stq_pair1_cap_rows = 0;
+        stq_pair1_max_group = 0;
         stq_dq_seq = stq_stage_seq = stq_launch_seq = 0;
         auto destroy_ev = [](cudaEvent_t& e) { if (e) { cudaEventDestroy(e); e = nullptr; } };
         destroy_ev(ev_route);

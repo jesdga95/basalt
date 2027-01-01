@@ -156,6 +156,29 @@ class Settings(unittest.TestCase):
     def test_port_held_by_this_server_is_ok(self):
         self.check_basalt_port()
 
+    def test_serves_basalt_strips_brackets_from_ipv6_host(self):
+        seen = []
+
+        class Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self, _):
+                return b'{"service": "basalt"}'
+
+        class Opener:
+            def open(self, url, timeout=2):
+                seen.append(url)
+                return Resp()
+
+        with mock.patch("urllib.request.build_opener", return_value=Opener()):
+            self.assertTrue(doctor.serves_basalt("[::1]", 8080))
+            self.assertTrue(doctor.serves_basalt("::1", 8080))
+        self.assertEqual(seen, ["http://[::1]:8080/health", "http://[::1]:8080/health"])
+
     def test_port_held_by_this_server_ignores_http_proxy(self):
         # urlopen caches its first opener. Exercise the proxy even after other HTTP tests and with NO_PROXY set.
         proxy = "http://127.0.0.1:1"

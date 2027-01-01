@@ -231,9 +231,9 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
     }
     std::mt19937 rng((uint32_t) (ctx * 31 + capacity));
     std::normal_distribution<float> nd(0.f, 1.f);
-    constexpr int kSets = 6;
+    constexpr int kSets = 7;
     const char* const set_names[kSets] = {"continuous", "64 levels", "equal scores", "equal below the tail", "rising",
-                                          "one partition"};
+                                          "one partition", "late winner after ties"};
     std::vector<float> sets[kSets];
     for (auto& v : sets) v.resize((size_t) (nq * max_blocks));
     std::vector<float>&scores = sets[0], &tied = sets[1], &equal = sets[2], &level = sets[3], &rising = sets[4], &one = sets[5];
@@ -244,13 +244,15 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
         // the tail block as the scorers leave it: far above the others when it holds cells
         const bool tail = st[k::kStepNKv] % s.idx_block != 0;
         if (tail) row[st[k::kStepNBid]] += 1e9f;
-        const int64_t mid = st[k::kStepNBid] / 2 / 4096 * 4096;   // the first block of the partition the last set raises
+        const int64_t mid = st[k::kStepNBid] / 2 / 4096 * 4096;   // the partition raised in the one-partition case
         for (int64_t b = 0; b < max_blocks; ++b) {
             const size_t at = (size_t) (i * max_blocks + b);
             const bool is_tail = tail && b == st[k::kStepNBid];
             tied[at] = is_tail ? row[b] : std::floor(row[b] * 8.0f) / 8.0f;   // ~64 levels
             equal[at] = 0.25f;
             level[at] = is_tail ? row[b] : 0.25f;
+            // The radix fallback fills its tie quota in the first tile, then finds the only higher score much later.
+            sets[6][at] = is_tail ? row[b] : (b == st[k::kStepNBid] - 1 ? 1.0f : 0.25f);
             rising[at] = is_tail ? row[b] : (float) b * 0.5f - 1000.0f;
             one[at] = is_tail ? row[b] : row[b] + (b >= mid && b < mid + 4096 ? 100.0f : 0.0f);
         }
@@ -427,6 +429,8 @@ int main(int argc, char** argv) {
                                     {262160, 524288}, {300001, 524288}, {327720, 1048576},  {524288, 524288},
                                     {9000, 1048576},  {800003, 1048576}, {1048576, 1048576}};
         bool ok = streaming_case();
+        // Cross 32,768 complete blocks in a single batch, including a winner in the last one-block tile.
+        ok = run_case(131076, 8, 3, 131076, true) && ok;
         for (const auto& c : cases) {
             ok = run_case(c[0], 8, 3, c[1], false) && ok;     // a decode window's call
             ok = run_case(c[0], 64, 3, c[1], true) && ok;     // the prompt path's

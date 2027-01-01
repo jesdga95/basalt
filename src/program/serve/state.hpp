@@ -174,7 +174,12 @@ public:
     /// and with `floor` left free after it (the disk tier's floor sits above the guard's). `verdict` gets the check
     /// that decided and the host RAM available at that instant.
     bool capture_admit(uint64_t need, basalt::core::ConversationFloor floor, basalt::core::Admission* verdict = nullptr);
-    /// capture_admit, and when RAM is short (not when it cannot be told) the cached conversations are shed, each pass
+    /// capture_admit, and when RAM is short (not when it cannot be told) once more with the mapped experts view and the
+    /// heap's free pages given back, which loses no conversation. `what` names the step in the log line that says it
+    /// was enough ("parking", "a disk read").
+    bool capture_admit_reclaiming(uint64_t need, basalt::core::ConversationFloor floor, const char* what,
+                                  basalt::core::Admission* verdict = nullptr);
+    /// capture_admit_reclaiming, and when RAM is still short the cached conversations are shed, each pass
     /// rechecking physical RAM and handing the evicted parks of a spilling cache to the disk tier, until it fits.
     /// `verdict` gets the check that decided, as capture_admit's.
     bool capture_admit_shedding(uint64_t need, basalt::core::ConversationFloor floor, basalt::core::Admission* verdict = nullptr);
@@ -238,7 +243,7 @@ public:
     /// Whether some other slot can take slot `b`'s cells below `positions`.
     virtual bool checkpoint_copies(int, int64_t) const { return bs.size() > 1 && slots_copy_checkpoints(); }
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
-    virtual void enc_command(const std::string& cmd) = 0;
+    virtual bool enc_command(const std::string& cmd) = 0;   // false: a running slot's window failed
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;
     /// Seconds until the next conversation becomes parkable - one still inside the `kParkAfterBusy` grace - or <0
@@ -535,6 +540,7 @@ public:
         bool cached = false;           ///< idle, and its sessions still hold `ids`
         bool no_disk = false;          ///< never write this slot's conversation to the disk tier (until another one starts here)
         double idle_busy = 0;          ///< the busy clock (busy_now) when it last became idle holding `ids`
+        double idle_decode_busy = 0;   ///< decode_busy_s when it last became idle holding `ids`
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
         ParkRefusal park_refusal = ParkRefusal::None;
         Clock::time_point park_refused_wall{};
@@ -697,6 +703,7 @@ public:
     uint64_t solo_adapter() const { return solo_out != nullptr ? solo_out->adapter : adapter_cached; }
     bool solo_busy{};                    ///< a request reads or decodes in the solo session
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
+    double solo_idle_decode_busy{};      ///< decode_busy_s when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted
     ParkRefusal solo_park_refusal = ParkRefusal::None;
     Clock::time_point solo_park_refused_wall{};

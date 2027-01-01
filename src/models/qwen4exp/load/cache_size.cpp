@@ -62,6 +62,8 @@ int cache_size(Context& context) {
         context.kv_tail_slots = &no_tail;
         return cache_fill(context);
     }
+    o.lent_backed = lent_slots_backed(basalt::core::current_device_integrated(), o.gpus.mode == basalt::program::GpuMode::One,
+                                      o.resident_budget_given);
     // ---- R4's slot storage.  Allocated AFTER the weights and the session, so `cudaMemGetInfo` inside `open`
     // sees the memory this process actually has left rather than the card's idle figure - and refuses with both
     // numbers if the slots do not fit, instead of handing back a cache smaller than it was asked for.
@@ -208,6 +210,7 @@ int cache_size(Context& context) {
         la.k = ss.k;
         la.max_cells = ss.qsa_states[ss.qsa_primary()].max_cells;
         la.serve = o.serve;
+        la.solo = solo_verify(o);
         la.one_card = stages.empty();
         la.slot0_is_solo = slot0_is_solo;
         la.mtp = *context.mtp_on;
@@ -244,7 +247,7 @@ int cache_size(Context& context) {
             }
         }
         context.window_arena_planned =
-            o.serve ? basalt::core::Verifier::arena_bytes(g, la.head, n_vocab, la.k, la.max_cells, rows) : 0;
+            o.serve ? basalt::core::Verifier::arena_bytes(g, la.head, n_vocab, la.k, la.max_cells, rows, la.solo) : 0;
         // the start's graphs of the batch windows' bucketed row counts: what is left beside every expert, never a slot of
         // the expert cache
         o.window_graph_bytes =
@@ -272,6 +275,7 @@ int cache_size(Context& context) {
             const bool integrated = basalt::core::current_device_integrated();
             PinFacts pf;
             pf.integrated = integrated;
+            pf.lent_backed = o.lent_backed;
             pf.experts_in_ram = !tp_on && o.resident_cpu_experts;
             pf.pin = o.resident_pin;
             pf.expert_bytes = expert_total_bytes;

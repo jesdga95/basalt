@@ -39,7 +39,7 @@ __device__ __forceinline__ Split split_of(int pos, int window, int max_chunks = 
 }
 
 // SM-wave-aligned max chunk count for full-attention decode on the active CUDA device (modeled on
-// inkling2/kernels/slices.hpp): minimizes waves-per-chunk across 1 and 2 blocks/SM, larger count on tie.
+// basalt/kernels/slices.hpp): minimizes waves-per-chunk across 1 and 2 blocks/SM, larger count on tie.
 inline int dec_max_chunks(int n_kv) {
     if (n_kv <= 0) return 64;
     static int sms_cache[16] = {};

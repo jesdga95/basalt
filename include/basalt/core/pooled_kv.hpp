@@ -17,6 +17,8 @@
 #include <string>
 #include <vector>
 
+struct HostKvCopyTestAccess;
+
 namespace basalt::core {
 
 /// The pool a model's sessions share, and the lock over it: a prompt read on a worker thread backs its cells beside the
@@ -120,8 +122,11 @@ public:
     bool out_of_memory() const;
     /// The last back() failed because a host-VMM cache ran out of host memory.
     bool host_out_of_memory() const;
+    /// Whether the first `n` caches (`n > 0`) are all usable and backed by CPU-accessible host NUMA virtual memory.
+    bool host_vmm(size_t n) const;
 
 private:
+    friend struct ::HostKvCopyTestAccess;
     std::vector<std::unique_ptr<ElasticArray>> arrays_;
     std::vector<uint64_t> cell_, fixed_;   // per array: its bytes a position, or (cell 0) its whole bytes
     int64_t backed_ = 0, stride_ = 0;

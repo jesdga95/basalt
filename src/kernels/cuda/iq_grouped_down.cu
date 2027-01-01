@@ -38,6 +38,10 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
                 launch_down_kernel(native_down_sub8_kernel<40, true, 32>, native_down_sub8_kernel<40, false, 32>, g8, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 return;
             }
+            if (L.n_ff == 704) {   // 44 calls a row
+                launch_down_kernel(native_down_sub8_kernel<40, true, 44>, native_down_sub8_kernel<40, false, 44>, g8, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                return;
+            }
         }
         launch_down_kernel(native_down_sub8_kernel<TD, true>, native_down_sub8_kernel<TD>, g8, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     }

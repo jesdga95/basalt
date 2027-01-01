@@ -113,6 +113,7 @@ bool adapter_prompt(basalt::model::ModelSession& sess, const std::vector<int32_t
             pr.tokens = toks.data() + done;
             pr.n_tokens = (int) (end - done);
             pr.pos = pos;
+            pr.total_tokens = (int) (total - 1 - pos);
             pr.rows_after = total - 1 - (pos + pr.n_tokens);
             if (g_diag_serial_prompt) {   // one token per step, through the decode path
                 for (int t = 0; r.ok() && t < pr.n_tokens; ++t) {
@@ -149,6 +150,7 @@ bool adapter_prompt(basalt::model::ModelSession& sess, const std::vector<int32_t
         }
         if (r.ok() && i < images.size()) {
             basalt::model::PrefillCallbacks callbacks;
+            callbacks.total_tokens = (int) (total - 1 - pos);
             const int64_t base = pos;
             if (report) callbacks.progress = [&, base](int n) { report_at(base + n); };
             if (report) callbacks.live = [&, base](int n) { live_at(base + n); };
@@ -448,8 +450,16 @@ std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::mo
     ask.file = &file;
     ask.kv = o.kv.empty() ? basalt::model::kv_default(adapter.kv_formats()) : o.kv;
     ask.context = o.max_context;
-    ask.host_available = basalt::platform::available_memory();
-    ask.host_pinnable = basalt::platform::known_pinnable_memory();
+    basalt::platform::HostMemory hm;
+    const uint64_t reclaim_bytes = basalt::program::reclaim_host(o.plan_reclaim);
+    const uint64_t phys = basalt::platform::total_physical_memory();
+    if (basalt::platform::host_available_memory(hm)) {
+        basalt::model::reclaim_host(ask, hm, reclaim_bytes, phys);
+    } else {
+        ask.host_available = basalt::platform::available_memory();
+        ask.host_pinnable = basalt::platform::known_pinnable_memory();
+        basalt::model::reclaim_host(ask, reclaim_bytes, phys);
+    }
     for (const basalt::model::GpuCards::Card& c : o.gpus.cards) {
         basalt::model::CardRoom r;
         r.device = c.device;
