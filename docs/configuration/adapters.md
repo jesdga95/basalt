@@ -115,7 +115,6 @@ all replicas, not just requests for that adapter.
   more, and not with a peer card of an older GPU generation.
 - **Long prompts with such an adapter** are read by one card alone, without the peer's or the CPU's help.
 - **Not with** `gpu-mode` `tensor`, `kv` `k8v4` or `kv` `fp16` together with `kv-resident`.
-- **Factors for routed experts** are refused for a model whose experts are in an EXL3 or STQ format.
 - **Speculative decoding stays on.** Drafts come from the plain model, so an adapter that changes the text a lot has fewer of them
   accepted. The output is the adapted model's either way.
 - **Muse Glimmer 1.5** takes adapters on one card with an NVFP4 or STQ pack. The gate, up and down projections

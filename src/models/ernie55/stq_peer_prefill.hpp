@@ -129,6 +129,8 @@ struct StqPeerPlanDims {
     uint64_t max_blob_bytes = 0;
     uint64_t fused_scratch_bytes = 0;
     uint64_t fused_plan_bytes = 0;
+    uint64_t pair1_scratch_bytes = 0;
+    bool pair1_only = false;
 };
 
 /// Exact peer-device buffer footprint of StqPeerPrefill for one `chunk_rows` candidate (clamped to `max_rows`).
@@ -139,14 +141,18 @@ inline uint64_t stq_peer_footprint(const StqPeerPlanDims& d, int64_t chunk_rows)
     uint64_t b = 0;
     b += (uint64_t) d.max_tokens * n * 4;     // d_x_
     b += (uint64_t) d.max_rows * 4;           // d_tok_
+    b += 2 * d.max_blob_bytes;                // d_blob_[2]
+    b += 2 * (uint64_t) cr * n * 4;           // d_out_[2] (also stages FP16 x slices when pair1_only)
+    if (d.pair1_only) {
+        b += d.pair1_scratch_bytes;           // d_pair1_scr_
+        return b;
+    }
     b += (uint64_t) cr * 4;                   // d_ident_
     b += (uint64_t) cr * n * 2;               // d_xq1_
     b += (uint64_t) cr * ff * 2;              // d_xq2_
     b += (uint64_t) cr * 2 * ff * 4;          // d_gu_
-    b += 2 * d.max_blob_bytes;                // d_blob_[2]
     b += 2 * 2 * ff * n * 2;                  // dq_gu_[2]
     b += 2 * n * ff * 2;                      // dq_dn_[2]
-    b += 2 * (uint64_t) cr * n * 4;           // d_out_[2]
     b += d.fused_scratch_bytes;               // d_fused_scr_
     b += d.fused_plan_bytes;                  // d_fused_plan_[2]
     return b;
@@ -170,6 +176,7 @@ public:
         int64_t max_rows = 0;             // max total rows peer may compute in one layer
         size_t max_blob_bytes = 0;        // largest expert blob across layers
         uint64_t peer_reserve_bytes = 0;  // keep at least this free on peer after open()
+        bool pair1_only = false;          // true when every STQ layer is PAIR1 (fused FP16 block-MMA only)
     };
 
     struct Expert {

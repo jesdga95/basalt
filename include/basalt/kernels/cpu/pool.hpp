@@ -145,6 +145,13 @@ public:
     /// batch waits for finish.
     bool start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
     void finish_split_multi_native();
+    /// True when no async split-multi batch is active, the pool has no worker threads (so the host must drain it),
+    /// or every task of the pending async batch has completed. It never blocks; only the driver whose start returned
+    /// true may ask, and it still calls finish_split_multi_native.
+    bool split_multi_done() const {
+        return !batch_held_.load(std::memory_order_acquire) || n_ <= 0 || pend_tasks_ <= 0 ||
+               done_.load(std::memory_order_acquire) >= (uint32_t) pend_tasks_;
+    }
 
     /// Runs `fn(ctx, i)` for `i` in `[0, n_tasks)` across the pool's active workers and the calling thread.
     /// Non-reentrant (holds the pool batch gate); `fn` must not throw or call back into the pool.

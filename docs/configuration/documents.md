@@ -31,11 +31,17 @@ pages 40-55 of a long manual without parsing it.
   (`[page K: scanned, as an image]`). A page with under 200 characters of text (a slide, a stamped scan) gives its text and then its
   largest image, when that has at least 512 x 512 pixels (`[page K, with its image]`). Images need `--vision`; a system prompt cannot
   hold one. An image over the encoder's 64 megapixels or 32 MiB is halved in width and height until it fits. One over 18.75
-  megapixels in colour, or 75 in grey, is read only as a JPEG without a soft mask, in colour up to 64 megapixels, and gives way to an
-  image within those limits that has at least 512 x 512 pixels. A page with neither text nor image says `[page K: no text]`.
+  megapixels in colour is read only up to 64 megapixels, without a soft mask, and stored as a JPEG, as the rows of a PNG or as plain
+  samples of up to 75 MB; one over 75 megapixels in grey only as a JPEG without a soft mask. Either gives way to an image within those
+  limits that has at least 512 x 512 pixels. A page with neither text nor image says `[page K: no text]`.
 - What a form's fields are filled in with follows their page under `[page K: filled form fields]`, one `name: value` line each in the
   order of the page. The name is the field's tooltip when it has one. A ticked box says `checked`, a group of options the one chosen.
   Empty and hidden fields are left out.
+- Text typed onto a page in a PDF viewer, and comments, are put into the page's text at their place: after the words before them on
+  their line (`Given name: [typed: Marta]`), after the words a comment marks (`within 30 days [comment by Ann: Make it 60]`), or beside
+  the nearest words when they are on no line. On a page read as its image, one with no words near it follows the image on a line of
+  its own, with its box in thousandths of the image (`{"bbox_2d": [left, top, right, bottom], "text_content": "Marta"}`). Hidden ones
+  are left out. On a page with over 65,536 bytes of text, or with Hebrew or Arabic, all of them follow the text.
 - A Word (`.docx`) file is its paragraphs and tables (cells split by ` | `, the rows of a table in a cell by `; `), with the text of
   content controls and text boxes in place and tracked changes as accepted. A word with a pronunciation above it is read without
   the pronunciation. A PowerPoint (`.pptx`) file gives its slides' text and tables in presentation order (`[slide K]`, `slides="N"`),

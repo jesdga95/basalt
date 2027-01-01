@@ -10,6 +10,7 @@
 #include "../../../kernels/cuda/stq_pair_common.cuh"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/slices.hpp"
 #include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
@@ -198,7 +199,7 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     const int heads = a.first_group ? kPeerHeads : sh.n_head;
     const int r = blockIdx.x / heads, head = blockIdx.x % heads, d = threadIdx.x, lane = d & 31;
     if (r >= rows) return;
-    const Split sp = split_of(a.pos[r], sh.window);
+    const Split sp = split_of(a.pos[r], sh.window, a.max_chunks);
     const size_t at = ((size_t) r * sh.n_head + head) * kMaxChunks;
     const float* part = a.scratch + at * hd;
     const float* ml = a.scratch + part_ml(rows, sh.n_head) + 2 * at;
@@ -368,9 +369,18 @@ void stage_host_kv(const StageHostKv& s, void* stream) {
 
 size_t attn_scratch_floats(int rows, int n_head, int hd) { return (size_t) rows * n_head * kMaxChunks * (hd + 2); }
 
+// A window of 16 rows over a deep cache runs two groups of eight rows for each key/value head, a block a chunk, and a
+// multiprocessor holds one such block: the count ends that launch, and those of more such groups, on whole waves where one
+// close to the most does. It stays close because a row alone runs faster the more chunks it has.
+int attn_max_chunks(const LayerShape& sh, int sms) {
+    if (sh.window > 0) return kMaxChunks;
+    return bk::slice_count(sms, {1}, 2 * sh.n_kv, kMaxChunks - kMaxChunks / 8, kMaxChunks);
+}
+
 void attn_decode(const Attn& a, int rows, void* stream) {
     if (rows <= 0) return;
     check_shape(a.sh);
+    if (a.max_chunks < 1 || a.max_chunks > kMaxChunks) basalt::throw_invalid("museglimmer attention: unsupported chunk count");
     cudaStream_t st = (cudaStream_t) stream;
     attn_chunks(a, rows, st);
     bk::launch_pdl(attn_merge_kernel, dim3((unsigned) (rows * (a.first_group ? kPeerHeads : a.sh.n_head))), dim3(kHeadDim), 0, st, a, rows);

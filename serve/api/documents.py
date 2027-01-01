@@ -1,8 +1,9 @@
 """Documents in message content: Anthropic `document` blocks, Chat Completions `file` parts and Responses `input_file`
 parts become the text and image items every API's content is made of. A PDF gives its text layer page by page; a page
-with little or no text gives its main embedded image (a scan, a slide's picture) to the vision encoder too, and what a form's
-fields are filled in with follows their page. Plain-text documents give their text. Reading the same bytes again is a cache
-hit, so a document resent on every turn of a conversation renders the same prompt and costs no second parse."""
+with little or no text gives its main embedded image (a scan, a slide's picture) to the vision encoder too, what a form's
+fields are filled in with follows their page, and text typed onto a page is in its text. Plain-text documents give their
+text. Reading the same bytes again is a cache hit, so a document resent on every turn of a conversation renders the same
+prompt and costs no second parse."""
 from __future__ import annotations
 
 import base64
@@ -23,6 +24,8 @@ from collections import OrderedDict
 from datetime import date, datetime, timedelta
 from xml.etree import ElementTree
 
+from serve.api.pdf_fonts import add_character_maps
+from serve.api.pdf_png import stored_png
 from serve.engine.image_source import _WS, IMAGE_MAX_BYTES, ImageRefused, ImageSources, load_image
 from serve.engine.vision import IMAGE_MAX_PIXELS
 
@@ -261,7 +264,9 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
     except ImportError:
         raise ValueError("this server cannot read PDF documents: pypdf is missing (`uv sync` in the Basalt folder)") \
             from None
+    from serve.api import pdf_notes
     logging.getLogger("pypdf").setLevel(logging.ERROR)     # damaged-but-readable files warn on every object
+    add_character_maps()
     t0 = time.monotonic()
     try:
         reader = PdfReader(io.BytesIO(data), strict=False)
@@ -276,31 +281,37 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
     if len(chosen) > MAX_PAGES:
         raise ValueError(f"document {name!r}: {len(chosen)} pages; at most {MAX_PAGES} are read per document "
                          "(name the ones to read with \"pages\")")
-    items, text, scans, chars, filled = [], [], 0, 0, 0
+    items, text, scans, chars, filled, noted = [], [], 0, 0, 0, 0
     for k in chosen:
         try:
             page = reader.pages[k]
             body = _clean(page.extract_text() or "")
+            notes = pdf_notes.added(page)
         except Exception as e:  # noqa: BLE001
             raise ValueError(f"document {name!r}: page {k + 1} could not be read: {e}") from None
         chars += len(body)
+        noted += len(notes)
         fields = _filled_fields(page)
         filled += len(fields)
         form = f"[page {k + 1}: filled form fields]\n" + "\n".join(fields) + "\n" if fields else ""
         image = None if len(body) >= SPARSE_TEXT else _scan_of(page, MIN_PICTURE_PIXELS if body else MIN_SCAN_PIXELS)
         if image is None:
+            body = pdf_notes.read_with(body, page, notes)[0] if notes else body
             text.append((f"[page {k + 1}]\n{body}\n" if body else f"[page {k + 1}: no text]\n") + form)
             continue
         scans += 1
+        if notes:
+            body, notes = pdf_notes.read_with(body, page, notes, pictured=True)
         text.append(f"[page {k + 1}, with its image]\n{body}\n" if body else f"[page {k + 1}: scanned, as an image]\n")
         items.append(_text_item("\n".join(text)))
         items.append({"type": "image_url", "image_url": image})
-        text = [form] if form else []
+        text = [pdf_notes.boxes(page, k + 1, notes)] if notes else []
+        text += [form] if form else []
     if text:
         items.append(_text_item("\n".join(text)))
     print(f"[server] document: {_quoted(name)} {n} pages" + (f", read {read}" if read else "") +
           f", {scans} as images, {chars} chars of text" + (f", {filled} filled form fields" if filled else "") +
-          f", {time.monotonic() - t0:.2f}s", flush=True)
+          (f", {noted} notes" if noted else "") + f", {time.monotonic() - t0:.2f}s", flush=True)
     return n, read, tuple(items)
 
 
@@ -500,13 +511,19 @@ def _plain_jpeg(stored: dict) -> bool:
     return (kind[-1] if isinstance(kind, list) and kind else kind) == "/DCTDecode" and "/SMask" not in stored
 
 
-def _largest(page, images: dict) -> tuple:
-    """The largest of these images as pypdf decodes it, its pixels, and the plain JPEGs that are over pypdf's size limit."""
+def _largest(page, images: dict, colour_pixels: int = 75_000_000 // 4) -> tuple:
+    """The largest of these images, as a file and as a Pillow image, its pixels, and those left out for their size: plain JPEGs
+    over pypdf's limit and PNGs with more than `colour_pixels` in colour."""
     best, size, over = None, 0, {}
     for key, stored in images.items():
+        png = stored if isinstance(stored, bytes) else stored_png(stored, IMAGE_MAX_PIXELS)
         try:
-            img = page.images[key]
-            pil = img.image
+            if png:
+                from PIL import Image
+                data, pil = png, Image.open(io.BytesIO(png))
+            else:
+                img = page.images[key]
+                data, pil = img.data, img.image
         except Exception as e:  # noqa: BLE001  over the limit, or an image filter pypdf cannot decode
             if type(e).__name__ == "LimitReachedError" and _plain_jpeg(stored):
                 over[key] = stored
@@ -514,8 +531,10 @@ def _largest(page, images: dict) -> tuple:
         if pil is None:
             continue
         pixels = pil.width * pil.height
-        if pixels > size:
-            best, size = (img, pil), pixels
+        if png and pixels > colour_pixels and png[25] != 0:        # 0: a PNG in grey
+            over[key] = png
+        elif pixels > size:
+            best, size = (data, pil), pixels
     return best, size, over
 
 
@@ -526,9 +545,9 @@ def _png(pil) -> bytes:
 
 
 def _scan_of(page, min_pixels: int) -> str | None:
-    """The largest image a page draws as a data: URL, or None when it has fewer than `min_pixels`. A plain JPEG over pypdf's
-    limit, as a colour photo of 24 megapixels is, counts only where no image within it has MIN_PICTURE_PIXELS: beside one it
-    may be no more than the background. An image the encoder would refuse for its size is halved until it fits."""
+    """The largest image a page draws as a data: URL, or None when it has fewer than `min_pixels`. A plain JPEG or PNG over
+    pypdf's limit, as a colour photo of 24 megapixels is, counts only where no image within it has MIN_PICTURE_PIXELS: beside
+    one it may be no more than the background. An image the encoder would refuse for its size is halved until it fits."""
     try:
         images = _drawn_images(page)
     except Exception:  # noqa: BLE001  content or resources pypdf cannot read
@@ -538,15 +557,19 @@ def _scan_of(page, min_pixels: int) -> str | None:
         with contextlib.suppress(ImportError):         # the pypdf of an externally managed Python may lack the setting
             from pypdf import apply_configuration
             with apply_configuration(image_maximum_buffer_size=4 * IMAGE_MAX_PIXELS):    # 4 bytes for a colour pixel
-                large, pixels, _ = _largest(page, over)
+                large, pixels, _ = _largest(page, over, IMAGE_MAX_PIXELS)
             if pixels > size:
                 best, size = large, pixels
     if best is None or size < min_pixels:
         return None
-    img, pil = best
-    if (pil.format or "").upper() == "JPEG" and img.data[:2] == b"\xff\xd8":
-        raw, media = img.data, "image/jpeg"           # the scan's own bytes, not a second encoding
+    data, pil = best
+    if (pil.format or "").upper() == "JPEG" and data[:2] == b"\xff\xd8":
+        raw, media = data, "image/jpeg"               # the scan's own bytes, not a second encoding
+    elif data[:4] == b"\x89PNG" and size <= IMAGE_MAX_PIXELS and len(data) <= IMAGE_MAX_BYTES:
+        raw, media = data, "image/png"                # written by stored_png or by pypdf already
     else:
+        if pil.mode == "I;16":
+            pil = pil.point(lambda v: v / 256).convert("L")            # convert() alone makes white of all over 255
         if pil.mode not in ("RGB", "L", "RGBA", "LA"):
             pil = pil.convert("RGB")
         raw, media = _png(pil) if size <= IMAGE_MAX_PIXELS else b"", "image/png"

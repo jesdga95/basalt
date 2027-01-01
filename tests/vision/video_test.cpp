@@ -97,10 +97,11 @@ void rules() {
 
 // The request line of an encoder process: a path with a space comes quoted, one without as it is.
 void request_line() {
-    struct Line { const char *line, *video, *output; double fps; int max_frames; };
+    struct Line { const char *line, *video, *output; double fps; int max_frames, from = 0; };
     const Line good[] = {
         {"ENCV a.vid a.part", "a.vid", "a.part", 2.0, 768},
         {"ENCV a.vid a.part fps=4 max_frames=16", "a.vid", "a.part", 4.0, 16},
+        {"ENCV a.vid a.part fps=4 max_frames=16 from=5", "a.vid", "a.part", 4.0, 16, 5},
         {"ENCV C:\\tmp\\a.vid C:\\tmp\\a.part", "C:\\tmp\\a.vid", "C:\\tmp\\a.part", 2.0, 768},
         {"ENCV \"/tmp/a b/c.vid\" \"/tmp/a b/c.part\" fps=4", "/tmp/a b/c.vid", "/tmp/a b/c.part", 4.0, 768},
         {"ENCV \"C:\\\\a b\\\\c.vid\" a.part", "C:\\a b\\c.vid", "a.part", 2.0, 768},
@@ -110,7 +111,7 @@ void request_line() {
         std::string video, output, err;
         VideoOptions o;
         const bool ok = parse_encv(g.line, video, output, o, err);
-        check(ok && video == g.video && output == g.output && o.fps == g.fps && o.max_frames == g.max_frames,
+        check(ok && video == g.video && output == g.output && o.fps == g.fps && o.max_frames == g.max_frames && o.from == g.from,
               std::string("reads ") + g.line + (err.empty() ? "" : ": " + err));
     }
     for (const char* line : {"ENCV", "ENCV a.vid", "ENCV \"a b.vid\"", "ENCV \"a b.vid a.part", "ENCV \"a.vid\"b a.part",
@@ -277,6 +278,28 @@ void fixture(const std::string& clip) {
         two.max_seconds = 2;
         const bool refused = !read_video(rec, two, bad, err);
         check(refused && err.find("the limit is 2 s") != std::string::npos, std::string(name) + " is refused past the length limit: " + err);
+    }
+    // One that starts evenly, 30 frames a second, and has fewer later: FFmpeg takes the start's rate for all of it. This one
+    // has 72 frames in 7.5 s.
+    const std::string dir = clip.substr(0, clip.find_last_of("/\\") + 1);
+    const bool even = read_video(dir + "recording_even.webm", VideoOptions{}, v, err);
+    check(even && v.total == 72 && v.groups() == 8 && group_times(v.indices, v.fps).back() > 7,
+          "a recording that starts evenly is sampled to its end" + (err.empty() ? "" : ": " + err));
+    VideoOptions short_limit;
+    short_limit.max_seconds = 5;
+    const bool too_long = !read_video(dir + "recording_even.webm", short_limit, bad, err);
+    check(too_long && err.find("the limit is 5 s") != std::string::npos, "and refused past the length limit: " + err);
+    err.clear();
+    // The last piece of one: its first nine frames build on a key frame that is not there, the other ten take 0.9 s.
+    const bool tail = read_video(dir + "recording_tail.webm", VideoOptions{}, v, err);
+    check(tail && v.total == 10 && std::abs(v.fps - 10) < 0.1, "a recording has the rate of the frames that decode" + (err.empty() ? "" : ": " + err));
+    // One of a tab can change its size a moment after it starts. These do after 0.05 s, from 96x64 to 96x56 and from 160x96 to
+    // 160x64, and have one frame a second from then on. FFmpeg gives the first size for the one and the later for the other,
+    // which is H.264. The first sample is the second frame.
+    for (const auto& [name, height] : {std::pair("tab.webm", 56), std::pair("tab_h264.webm", 64)}) {
+        const bool tab = read_video(dir + name, VideoOptions{}, v, err);
+        check(tab && v.src_h == height && v.indices.size() > 3,
+              std::string(name) + ", whose size changes after its first frame, decodes" + (err.empty() ? "" : ": " + err));
     }
     // A 4 s clip whose frames are not evenly spaced, as a recorder that writes a frame only when its picture changes
     // makes them: a still picture for 3 s (frames at 0, 1 and 2 s), then ten frames in the last second. Frame f is one
