@@ -113,6 +113,7 @@ void PeerExperts::close() {
     armed_stq_ = false;
     armed_layer_ = 0;
     queued_ = false;
+    finish_deferred_ = false;
     plan_experts_.clear();
     fplan_experts_.clear();
     stq_gu_types_.clear();
@@ -297,6 +298,29 @@ bool PeerExperts::enable_p2p_output(int dst_device, float* dst_rows, uint32_t* d
     return true;
 }
 
+bool PeerExperts::enable_mapped_signal(uint32_t* host_join) {
+    if (device_ < 0 || host_join == nullptr || ((uintptr_t) host_join & 3) != 0 || go_map_ == nullptr || armed_ ||
+        p2p_rows_ != nullptr)
+        return false;
+    On on(device_);
+    std::string e;
+    if (queued_ && !idle(e)) return false;
+    uint32_t* dev_join = nullptr;
+    if (cudaHostGetDevicePointer((void**) &dev_join, host_join, 0) != cudaSuccess || dev_join == nullptr) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    // Preload signal_word_if_nonzero on this device before any share waits behind go_map_.
+    const int32_t* none = (const int32_t*) (go_map_ + 8);
+    basalt::kernels::signal_word_if_nonzero(dev_join, (const uint32_t*) none, stream_);
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    p2p_join_ = dev_join;
+    return true;
+}
+
 bool PeerExperts::ensure_stq_scratch(std::string& err) {
     if (device_ < 0 || n_embd_ <= 0 || n_ff_ <= 0) return true;
     const size_t need = basalt::kernels::exl3_expert_scratch_bytes((int) g_cap, n_embd_, n_ff_);
@@ -472,6 +496,7 @@ bool PeerExperts::idle(std::string& err) {
     }
     ms_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     queued_ = false;
+    finish_deferred_ = false;
     return true;
 }
 

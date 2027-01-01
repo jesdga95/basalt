@@ -319,6 +319,28 @@ void signal_word_if_nonzero(uint32_t* dst, const uint32_t* val_ptr, void* stream
     signal_word_if_nonzero_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(dst, val_ptr);
     check_launch("signal_word_if_nonzero");
 }
+namespace {
+constexpr int kPutWordsChunk = 512;
+struct PutWordsChunk {
+    uint32_t w[kPutWordsChunk];
+};
+__global__ void put_words_u32_kernel(PutWordsChunk p, uint32_t* __restrict__ dst, int n) {
+    const int i = (int) threadIdx.x;
+    if (i < n) dst[i] = p.w[i];
+    if (i + 256 < n) dst[i + 256] = p.w[i + 256];
+}
+}  // namespace
+void put_words_u32(const uint32_t* src, uint32_t* dst, int n_words, void* stream) {
+    if (n_words <= 0 || src == nullptr || dst == nullptr) return;
+    const cudaStream_t s = (cudaStream_t) stream;
+    for (int off = 0; off < n_words; off += kPutWordsChunk) {
+        const int chunk = (n_words - off) < kPutWordsChunk ? (n_words - off) : kPutWordsChunk;
+        PutWordsChunk p;
+        for (int i = 0; i < chunk; ++i) p.w[i] = src[off + i];
+        put_words_u32_kernel<<<1, 256, 0, s>>>(p, dst + off, chunk);
+    }
+    check_launch("put_words_u32");
+}
 void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream) {
     if (n <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;

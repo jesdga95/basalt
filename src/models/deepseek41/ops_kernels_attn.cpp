@@ -261,7 +261,9 @@ bool KernelOps::ensure_staging(std::string& err) {
         // the plan at replay): no copy-engine job queues behind the promotion copies, and the host sync at the top of
         // each layer orders their reuse; the other plans travel in a kernel's parameters
         if (!c.host((void**) &c.h_plan, sizeof(ExpertPlan), kMapped) || !c.host((void**) &c.h_ids, kLookupK * 4, kMapped) ||
-            !c.host((void**) &c.h_join, 64, kMapped) || cudaHostGetDevicePointer((void**) &c.d_join, c.h_join, 0) != cudaSuccess ||
+            !c.host((void**) &c.h_join, 64, kMapped) || !c.host((void**) &c.h_peer_join, 64, kMapped) ||
+            cudaHostGetDevicePointer((void**) &c.d_join, c.h_join, 0) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &c.d_peer_join_mapped, c.h_peer_join, 0) != cudaSuccess ||
             cudaHostGetDevicePointer(&c.d_plan_host, c.h_plan, 0) != cudaSuccess ||
             cudaHostGetDevicePointer((void**) &c.d_ids_host, c.h_ids, 0) != cudaSuccess) {
             err = "deepseek41: cannot allocate the pinned expert staging";
@@ -269,6 +271,7 @@ bool KernelOps::ensure_staging(std::string& err) {
         }
         for (int k = 0; k < kLookupK; ++k) c.h_ids[k] = kIdPending;
         *c.h_join = 0;
+        *c.h_peer_join = 0;
         const size_t join_off = ((size_t) routed * g_.n_embd * 4 + 255) & ~(size_t) 255;
         c.d_peer_join = (uint32_t*) ((uint8_t*) c.ex_rows + join_off);
         if (cudaMemset(c.d_peer_join, 0, 64) != cudaSuccess) {
@@ -289,6 +292,7 @@ bool KernelOps::ensure_staging(std::string& err) {
     h_join_ = sc_->h_join;
     d_join_ = sc_->d_join;
     d_peer_join_ = sc_->d_peer_join;
+    d_peer_join_mapped_ = sc_->d_peer_join_mapped;
     DsModel::SharedTier& shared = m_.shared_tier(card_);
     if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) rows * g_.n_embd * 4, kMapped) != cudaSuccess) ||
         (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) routed * g_.n_embd * 4, kMapped) != cudaSuccess)) {
@@ -332,6 +336,8 @@ bool KernelOps::ensure_tier(std::string& err) {
     for (const auto& peer : t->peers()) {
         if (peer && peer->enable_p2p_output(dev_, ex_rows_, d_peer_join_)) {
             basalt::log::info("basalt deepseek41", "peer GPU %d: direct P2P expert output scatter enabled", peer->device());
+        } else if (peer && sc_->h_peer_join && peer->enable_mapped_signal(sc_->h_peer_join)) {
+            basalt::log::info("basalt deepseek41", "peer GPU %d: mapped host peer-join signal enabled", peer->device());
         }
     }
     tier_ = t;
