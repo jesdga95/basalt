@@ -297,12 +297,12 @@ set_target_properties(hy4flash_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CU
 target_include_directories(hy4flash_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(hy4flash_kernels PUBLIC prefill_q8 ${_gpu_runtime_target})
 add_library(model_hy4flash STATIC src/models/hy4flash/adapter.cpp src/models/hy4flash/pretok_hy4.cpp src/models/hy4flash/pack.cpp
-  src/models/hy4flash/model.cpp src/models/hy4flash/memory_plan.cpp src/models/hy4flash/session.cpp src/models/hy4flash/session_attention.cpp src/models/hy4flash/session_batch.cpp src/models/hy4flash/session_bufs.cpp
+  src/models/hy4flash/places.cpp src/models/hy4flash/model.cpp src/models/hy4flash/memory_plan.cpp src/models/hy4flash/session.cpp src/models/hy4flash/session_attention.cpp src/models/hy4flash/session_batch.cpp src/models/hy4flash/session_bufs.cpp
   src/models/hy4flash/session_decode.cpp src/models/hy4flash/session_engram.cpp src/models/hy4flash/session_moe.cpp src/models/hy4flash/session_moe_prompt.cpp src/models/hy4flash/session_moe_stq.cpp src/models/hy4flash/session_ops.cpp
   src/models/hy4flash/session_prompt.cpp src/models/hy4flash/session_ring.cpp src/models/hy4flash/session_run.cpp src/models/hy4flash/session_state.cpp
   src/models/hy4flash/stq_gemm_lt.cpp src/models/hy4flash/stq_peer_prefill.cpp src/models/hy4flash/vision.cpp src/models/hy4flash/vision_encoder.cpp)
 target_include_directories(model_hy4flash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_hy4flash PUBLIC model tokenizer hy4flash_kernels expert_tier tiers window_gemm mmq prefill_fp4 prefill_q8 prefill_stq peer_share session_core kernels core vision_cuda cublas_library ${_gpu_runtime_target})
+target_link_libraries(model_hy4flash PUBLIC adapter_bank model tokenizer hy4flash_kernels expert_tier tiers window_gemm mmq prefill_fp4 prefill_q8 prefill_stq peer_share session_core kernels core vision_cuda cublas_library ${_gpu_runtime_target})
 # the DFly2 drafter (src/models/hy4flash/dfly*)
 add_library(hy4flash_dfly_kernels STATIC src/models/hy4flash/dfly_kernels.cu)
 target_include_directories(hy4flash_dfly_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -348,6 +348,10 @@ if(BUILD_TESTING)
   target_include_directories(hy4flash_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(hy4flash_pack_test PRIVATE model_file kernels_cpu warnings)
   basalt_cpu_test(NAME hy4flash_pack_test COMMAND hy4flash_pack_test)
+  add_executable(hy4flash_adapter_parity src/models/hy4flash/adapter_parity.cpp)
+  target_include_directories(hy4flash_adapter_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(hy4flash_adapter_parity PRIVATE model_hy4flash adapter_bank hy4flash_kernels kernels core ${_gpu_runtime_target})
+  basalt_gpu_test(NAME hy4flash_adapter_parity COMMAND hy4flash_adapter_parity)
 endif()
 endif()
 

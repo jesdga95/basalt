@@ -18,6 +18,21 @@ class SpreadsheetText(unittest.TestCase):
         text = documents.expand_documents([anthropic_doc(data, "names.xlsx", "")])[0]["text"]
         return text.split("[sheet Names]\n")[1].removesuffix("\n</document>")
 
+    def test_escaped_text_in_shared_and_inline_strings(self):
+        for stored, want in (
+                ("<t>Line 1_x000D_&#10;Line 2</t>", "Line 1\r\nLine 2"),
+                ("<t>literal _x005F_x0041_ and _x005F_x000D_</t>", "literal _x0041_ and _x000D_"),
+                ("<t>_x0001__x00e9_ 日本語 😀</t>", "\x01é 日本語 😀"),
+                ("<t>_xD83D__xDE00_ _xD83D_</t>", "😀 �"),
+                ("<r><t>_x00</t></r><r><t>41_</t></r>", "_x0041_"),
+                ("<t>_x0Z01_</t>", "_x0Z01_")):
+            with self.subTest(stored):
+                row = (f'<row><c t="s"><v>0</v></c><c t="inlineStr"><is>{stored}</is></c>'
+                       '<c t="str"><f>A1</f><v>literal _x0041_</v></c></row>')
+                text = self.read(f"<si>{stored}</si>", row)
+                self.assertEqual(text, f"{want} | {want} | literal _x0041_")
+                text.encode("utf-8")
+
     def test_a_reading_is_not_part_of_the_text(self):
         # As Excel writes it: the kana typed for a Japanese word stand in an rPh, after the text or the runs it is split into
         def reading(kana: str, start: int, end: int) -> str:
