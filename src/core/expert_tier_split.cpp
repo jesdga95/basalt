@@ -271,14 +271,14 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
             homes[c] = core::policy::plan_homes(t->n_expert_, p.main_homes, p.peer_slots, ram_slots[c], ram_cap[c]);
         }
         for (size_t c = 0; c < ns; ++c) {
-            ExpertTier* t = stages[c].tier.get();
+            ExpertTier* t = stages[c].tier;
             auto& h = homes[c];
             if (!t->uses_unique_homes()) continue;
-            if (h.ram <= 1) {
+            if (h.ram <= 2) {
                 t->unique_swap_ = 0;
                 continue;
             }
-            t->unique_swap_ = std::min(20, std::max(0, h.ram - 1));
+            t->unique_swap_ = std::min(20, std::max(0, h.ram - 2));
             const int drop = std::min(h.ram, t->unique_swap_ + 1);
             h.ram -= drop;
             h.file += drop;
