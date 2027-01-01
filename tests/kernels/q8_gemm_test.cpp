@@ -271,6 +271,63 @@ void test_act_col0_segmented(std::mt19937& rng) {
     run_case(130, 3, 256, 128, {0, 512, 768});   // gaps, plane 1024
 }
 
+// Microbench of the segmented act_col0 product under --bench: the 8-slice wo_a batching (8 weight matrices of
+// [1024 x 4096] rows x columns reading disjoint 4096-column ranges of one 32768-column activation plane) at the 64x64
+// (ntok 257) and persistent (ntok 1024) kernel paths, printed as microseconds per call, ms per chunk, TFLOP/s and
+// GB/s of the weight planes read.
+void run_bench_act_col0(std::mt19937& rng) {
+    const int G = 8;
+    const int64_t rows = 1024, w_cols = 4096, act_cols = (int64_t) G * 4096, ld = (int64_t) G * rows;
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<GpuWeight> w((size_t) G);
+    for (int g = 0; g < G; ++g) {
+        std::vector<float> wf((size_t) (rows * w_cols));
+        for (float& v : wf) v = dist(rng);
+        std::vector<block_q8_0> wb;
+        make_q8_0(wf, rows, w_cols, wb);
+        w[(size_t) g].init(wb, rows, w_cols);
+    }
+    const double w_bytes = (double) G * ((double) rows * w_cols + (double) (w_cols / 32) * rows * 2);
+    for (int64_t ntok : {257, 1024}) {
+        std::vector<float> x((size_t) (ntok * act_cols), 0.25f);
+        float* d_x = nullptr;
+        float* d_seg = nullptr;
+        void* d_wide = nullptr;
+        ck(cudaMalloc(&d_x, x.size() * sizeof(float)), "bench x");
+        ck(cudaMemcpy(d_x, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "bench x up");
+        ck(cudaMalloc(&d_seg, (size_t) (ntok * ld) * sizeof(float)), "bench seg");
+        ck(cudaMalloc(&d_wide, q8::act_bytes(ntok, act_cols)), "bench wide");
+        q8::quantize(d_x, ntok, act_cols, act_cols, d_wide, nullptr);
+        std::vector<q8::Segment> seg((size_t) G);
+        for (int g = 0; g < G; ++g)
+            seg[(size_t) g] = {w[(size_t) g].codes(), rows, w[(size_t) g].scales_t, d_seg + (size_t) g * rows, ld,
+                               (int64_t) g * 4096};
+        const int warm = 10, iters = 40;
+        for (int i = 0; i < warm; ++i)
+            q8::gemm_segmented(seg.data(), G, w_cols, d_wide, ntok, q8::Epilogue::Store, nullptr);
+        cudaEvent_t e0, e1;
+        ck(cudaEventCreate(&e0), "e0");
+        ck(cudaEventCreate(&e1), "e1");
+        ck(cudaEventRecord(e0), "r0");
+        for (int i = 0; i < iters; ++i)
+            q8::gemm_segmented(seg.data(), G, w_cols, d_wide, ntok, q8::Epilogue::Store, nullptr);
+        ck(cudaEventRecord(e1), "r1");
+        ck(cudaEventSynchronize(e1), "sync");
+        float ms = 0.0f;
+        ck(cudaEventElapsedTime(&ms, e0, e1), "el");
+        ms /= iters;
+        const double ops = 2.0 * (double) ntok * (double) G * rows * w_cols;
+        std::printf("bench act_col0 segmented 8x[1024x4096] ntok=%lld  %8.1f us/call  %.3f ms/chunk  %6.1f TFLOP/s  "
+                    "%7.1f GB/s\n", (long long) ntok, ms * 1000.0, ms, ops / (ms * 1e9), w_bytes / (ms * 1e-3) / 1e9);
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+        cudaFree(d_x);
+        cudaFree(d_seg);
+        cudaFree(d_wide);
+    }
+    for (int g = 0; g < G; ++g) w[(size_t) g].destroy();
+}
+
 // The int8-row products (the shared expert's gate/up and down at the Qwen4 shapes) at wide windows: every column's rows are
 // bitwise the one-column launch's (native_i8row_mmvq's one-column path is the gemv kernel), for windows up to the
 // column cap; native_i8row_mmvq_tiles (the tile blocks at every width) at 1 to 8 columns the same, also on a shape with
@@ -863,7 +920,7 @@ int main(int argc, char** argv) {
     test_case(tails, 126, 128, 192, false);
     test_case(tails, 1025, std::max(1, 2 * prop.multiProcessorCount / 9) * 128, 512, false);
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--bench") == 0) run_bench(rng);
+        if (std::strcmp(argv[i], "--bench") == 0) { run_bench(rng); run_bench_act_col0(rng); }
         if (std::strcmp(argv[i], "--bench-planes") == 0) run_bench_planes(rng);
     }
     std::printf("ALL Q8 GEMM TESTS PASSED\n");

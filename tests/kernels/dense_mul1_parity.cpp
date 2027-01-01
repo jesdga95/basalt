@@ -3,7 +3,7 @@
 // with the dense blob layout trellis output-major (tile (kt, nt) at nt * (K/16) + kt, 8 k2 uint16 a tile), suh fp16
 // [K], svh fp16 [rows_p], rows_p = round_up(n_out, 128).
 //
-//     dense_mul1_parity
+//     dense_mul1_parity [--bench]
 //
 // The reference is the format's decoder in double: exl3_dequant_inner re-reads the output-major trellis (the dense
 // layout is the expert matrices' layout), the normalized 128-point Hadamard transforms and the fp16 vectors.  Per case
@@ -12,6 +12,8 @@
 //   (b) dense_mul1_to_q8 + prefill::q8::quantize + prefill::q8::gemm against the reference
 //   (c) one strided call (ld_x = 2K, ld_y = 2 n_out): y rows [0, n_out) bitwise equal the packed run, guards untouched
 // NMSE = sum (a - b)^2 / sum b^2, cos = a.b / (|a||b|).
+// --bench prints microbench lines for the decode geometries (k2 12 and 16, R = 4): dense_mul1_gemm and
+// dense_mul1_to_q8 + prefill::q8::gemm each as microseconds per call with the achieved GB/s or TFLOP/s.
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -26,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -231,9 +234,83 @@ void run_case(const Case& c) {
     }
 }
 
+// Mean microseconds per call of fn: fixed warm-up, then a fixed iteration count, cudaEvent timing.
+double bench_us(const std::function<void()>& fn, int warm = 20, int iters = 200) {
+    for (int i = 0; i < warm; ++i) fn();
+    CK(cudaDeviceSynchronize());
+    cudaEvent_t a, b;
+    CK(cudaEventCreate(&a));
+    CK(cudaEventCreate(&b));
+    CK(cudaEventRecord(a));
+    for (int i = 0; i < iters; ++i) fn();
+    CK(cudaEventRecord(b));
+    CK(cudaEventSynchronize(b));
+    float ms = 0.0f;
+    CK(cudaEventElapsedTime(&ms, a, b));
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    return 1000.0 * (double) ms / iters;
+}
+
+// Microbench line: us/call, GB/s over the bytes moved and TFLOP/s over the multiply-add operations (ops = 0 prints
+// the GB/s only).
+void bench_line(const char* name, double us, double bytes, double ops) {
+    const double gbs = bytes / (us * 1e-6) / 1e9;
+    if (ops > 0) {
+        std::printf("bench %-36s %8.2f us/call  %7.1f GB/s (%.2f MB moved)  %6.1f TFLOP/s\n", name, us, gbs,
+                    bytes / 1e6, ops / (us * 1e-6) / 1e12);
+    } else {
+        std::printf("bench %-36s %8.2f us/call  %7.1f GB/s (%.2f MB moved)\n", name, us, gbs, bytes / 1e6);
+    }
+}
+
+// --bench: the decode geometries (k2 12 and 16) at the parity fixture's R = kR.
+void run_bench() {
+    const Case cases[] = {
+        {5120, 1280, 12, 1280},
+        {5120, 2304, 16, 2304},
+    };
+    for (const Case& c : cases) {
+        const int K = c.K, n_out = c.n_out, k2 = c.k2;
+        const std::string tag = "K=" + std::to_string(K) + " n_out=" + std::to_string(n_out) + " k2=" +
+                                std::to_string(k2) + " R=" + std::to_string(kR);
+        std::mt19937 rng(4321 + (unsigned) K + (unsigned) n_out + (unsigned) k2);
+        const std::vector<uint8_t> blob = make_blob(K, c.rows_p, k2, rng);
+        std::vector<float> x((size_t) kR * K);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        for (auto& v : x) v = nd(rng);
+        Arenas ar;
+        void* blob_d = ar.take(blob.size());
+        CK(cudaMemcpy(blob_d, blob.data(), blob.size(), cudaMemcpyHostToDevice));
+        float* x_d = (float*) ar.take((size_t) kR * K * sizeof(float));
+        CK(cudaMemcpy(x_d, x.data(), (size_t) kR * K * sizeof(float), cudaMemcpyHostToDevice));
+
+        const size_t sc_bytes = k::dense_mul1_scratch_bytes(kScratchRows, K, n_out);
+        void* sc_d = ar.take(sc_bytes);
+        float* y_d = (float*) ar.take((size_t) kR * n_out * sizeof(float));
+        const double us_g = bench_us([&] { k::dense_mul1_gemm(blob_d, x_d, y_d, K, n_out, kR, k2, sc_d, sc_bytes, nullptr); });
+        bench_line((tag + " dense_mul1_gemm").c_str(), us_g, (double) blob.size(), 2.0 * K * n_out * kR);
+
+        const size_t q8_bytes = k::dense_q8_scratch_bytes(n_out, K);
+        void* q8_d = ar.take(q8_bytes);
+        const int8_t* codes = (const int8_t*) q8_d;
+        const uint16_t* scales = (const uint16_t*) ((const char*) q8_d + k::dense_q8_scales_offset(n_out, K));
+        void* act_d = ar.take(q8::act_bytes(kR, K));
+        float* dst_d = (float*) ar.take((size_t) kR * n_out * sizeof(float));
+        const double us_dq =
+            bench_us([&] { k::dense_mul1_to_q8(blob_d, q8_d, q8_bytes, K, n_out, k2, nullptr); });
+        bench_line((tag + " dense_mul1_to_q8").c_str(), us_dq, (double) blob.size() + (double) q8_bytes, 0.0);
+        q8::quantize(x_d, kR, K, K, act_d, nullptr);
+        const double us_q8 =
+            bench_us([&] { q8::gemm(codes, scales, n_out, K, act_d, kR, dst_d, n_out, q8::Epilogue::Store, nullptr); });
+        const double q8_w_bytes = (double) n_out * K + (double) (K / 32) * n_out * 2;
+        bench_line((tag + " q8::gemm").c_str(), us_q8, q8_w_bytes, 2.0 * kR * K * n_out);
+    }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) { std::printf("no CUDA device\n"); return 77; }
     const Case cases[] = {
@@ -247,5 +324,7 @@ int main() {
     };
     for (const Case& c : cases) run_case(c);
     std::printf("%s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--bench") == 0) run_bench();
     return g_fail ? 1 : 0;
 }
