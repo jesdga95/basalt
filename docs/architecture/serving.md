@@ -155,6 +155,19 @@ and the server sends the request again with those rows, from its cache or encode
 When the same picture appears several times in a batch, `--debug` reports the encoding time once.
 Later uses of those rows show `cache=hit ms=0.0` and keep the picture's token count and canvas size.
 
+With batch slots a model says when other conversations may go on while a request's pictures are encoded (`encode_turns`):
+
+| `encode_turns` | Their windows run | Used by |
+| --- | --- | --- |
+| `None`, the default | once all the pictures are encoded | |
+| `BetweenImages` | before each picture; a video is one piece | Qwen4-35B-A3B on one card |
+| `InsideImage` | every few layers of the encoder, in a video too | Muse Glimmer on one card |
+
+Unless it is `None` (`INFO encode_yields=1`), an encode also gives way as a long prompt read does. The server weighs it in
+tokens, and sends `EYIELD` when a request under half of that waits. The engine ends the encode with the pictures or video
+groups under way and answers `ENC YIELDED <n>`; the server admits the other request and then sends the rest. A video's
+frames stay in RAM until its encode goes on.
+
 ### Image embedding handles
 
 The server's opt-in diagnostic `--media-cache` reuses immutable image embeddings with
