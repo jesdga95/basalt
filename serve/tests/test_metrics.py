@@ -47,8 +47,9 @@ class Http(unittest.TestCase):
     def setUp(self):
         tok = ByteTokenizer()
         self.engine = Clocked(tok, "Thought.</think>\n\nHello.", max_context=16384)
-        self.engine.info = {"version": "1.2.3", "kv": "fp8", "expert_slots": 100}
+        self.engine.info = {"kv": "fp8", "expert_slots": 100}
         self.svc = Service(self.engine, tok, ChatTemplate.from_file(TEMPLATE))
+        self.svc.build = {"version": "1.2.3", "commit": "4503d9a78a"}     # the binary's --version, read once at start
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
@@ -77,11 +78,12 @@ class Http(unittest.TestCase):
         code, m = self.call("/metrics")
         self.assertEqual(code, 200)
         self.assertEqual(set(m), {"engine", "live", "requests", "best", "totals", "conversation", "experts_map", "hardware", "hardware_static",
-                                 "history", "gaps", "models", "swap", "started"})
+                                 "history", "gaps", "models", "swap", "started", "build"})
+        self.assertEqual(m["build"], {"version": "1.2.3", "commit": "4503d9a78a"})
         self.assertEqual(m["started"], int(self.svc.started_at))
         self.assertEqual(m["best"], {})
         self.assertEqual((m["engine"]["model"], m["engine"]["max_context"]), (self.svc.model, 16384))
-        self.assertEqual((m["engine"]["version"], m["engine"]["kv"], m["engine"]["expert_slots"]), ("1.2.3", "fp8", 100))
+        self.assertEqual((m["engine"]["kv"], m["engine"]["expert_slots"]), ("fp8", 100))
         self.assertEqual(set(m["live"]), {"state", "load", "queued", "slots", "queue", "prompt_tokens", "generated", "elapsed_s",
                                           "tok_s", "phase", "prefill_tok_s_mean", "kv", "preempted"})
         self.assertEqual(m["live"]["queue"], [])
@@ -107,7 +109,7 @@ class Http(unittest.TestCase):
         self.engine.info = {"gpu_weight_bytes": 19756849562, "host_weight_bytes": 0, "host_embedding_bytes": 2576980378, "host_vision_bytes": 900000000, "spill_experts": 0, "spill_total": 0, "spill_bytes": 0}
         e = self.call("/metrics")[1]["engine"]
         self.assertEqual((e["host_weight_bytes"], e["host_embedding_bytes"], e["expert_total"], e["spill"]), (0, 2576980378, 0, None))
-        js = "\n".join((TEMPLATE.parent / "web" / f).read_text(encoding="utf-8") for f in ("console-kit.js", "console-panes.js", "app.js"))
+        js = "\n".join((TEMPLATE.parent / "web" / f).read_text(encoding="utf-8") for f in ("console-kit.js", "console-panes.js", "console-experts.js", "app.js"))
         en = (TEMPLATE.parent / "web/i18n-en.js").read_text(encoding="utf-8")   # English wording lives in the dictionary
         self.assertIn("num(eng.host_weight_bytes)", js)          # the page tells a dense model by the field only it reports
         self.assertIn("function drawWeights", js)
@@ -118,7 +120,7 @@ class Http(unittest.TestCase):
         self.assertNotIn("Vision encoder in RAM", js)
 
     def test_the_experts_card_reads_the_engine_when_there_is_no_ledger(self):
-        js = "\n".join((TEMPLATE.parent / "web" / f).read_text(encoding="utf-8") for f in ("console-kit.js", "console-panes.js", "app.js"))
+        js = "\n".join((TEMPLATE.parent / "web" / f).read_text(encoding="utf-8") for f in ("console-kit.js", "console-panes.js", "console-experts.js", "app.js"))
         en = (TEMPLATE.parent / "web/i18n-en.js").read_text(encoding="utf-8")   # English wording lives in the dictionary
         self.assertIn("eng.expert_slots >= eng.expert_total", js)
         self.assertIn("All in VRAM", en)
@@ -225,6 +227,47 @@ class Http(unittest.TestCase):
         body = pages["/"]
         for part in (b"web/app.js", b"web/monitor.js", b"web/shell.js", b'id="view-console"', b'id="view-requests"'):
             self.assertIn(part, body)
+
+    def test_monitor_keeps_timings_with_the_request_that_ran(self):
+        body = {"model": "basalt", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}
+        self.assertEqual(self.call("/v1/messages", body)[0], 200)
+        self.assertEqual(self.call("/v1/chat/completions", {**body, "messages": []})[0], 400)
+        timed, rejected = list(self.svc.monitor.records)
+        self.assertEqual(self.call("/api/monitor?id=" + timed["id"])[1]["timings"]["predicted_per_second"], 50)
+        self.assertEqual(self.call("/api/monitor?id=" + rejected["id"])[1]["timings"], {})
+
+    def test_monitor_reads_responses_terminal_event_timings(self):
+        # Streaming /v1/responses terminal events carry top-level timings (PR #4820); Monitor must record them on both
+        # response.completed and response.incomplete, overriding any earlier note_timings fallback and copying the dict.
+        for kind, terminal_rate in (("response.completed", 75.0), ("response.incomplete", 60.0)):
+            rec = self.svc.monitor.begin("/v1/responses", {"model": "basalt", "input": "hi", "stream": True})
+            self.svc.monitor.note_timings({"predicted_per_second": 25.0, "predicted_n": 2})
+            payload = {"predicted_per_second": terminal_rate, "predicted_n": 4}
+            events = [
+                {"type": "response.created", "response": {"id": "resp_1"}, "timings": {"predicted_per_second": 999.0}},
+                {"type": "response.output_text.delta", "delta": "hi"},
+                {"type": kind, "response": {"id": "resp_1", "usage": {"input_tokens": 3, "output_tokens": 4}},
+                 "timings": payload},
+            ]
+            self.assertEqual(list(self.svc.monitor.capture(events, "responses")), events)
+            payload["predicted_per_second"] = 1.0   # caller mutation must not alter the recorded copy
+            self.svc.monitor.finish()
+            detail = self.call("/api/monitor?id=" + rec["id"])[1]
+            self.assertEqual(detail["timings"]["predicted_per_second"], terminal_rate)
+            self.assertEqual(detail["timings"]["predicted_n"], 4)
+            self.assertEqual(detail["usage"], {"input_tokens": 3, "output_tokens": 4})
+
+        # A subsequent request whose terminal event has no timings keeps its own note_timings fallback.
+        rec = self.svc.monitor.begin("/v1/responses", {"model": "basalt", "input": "hi", "stream": True})
+        self.svc.monitor.note_timings({"predicted_per_second": 25.0, "predicted_n": 2})
+        events = [
+            {"type": "response.output_text.delta", "delta": "ok"},
+            {"type": "response.completed", "response": {"id": "resp_2", "usage": {"input_tokens": 2, "output_tokens": 1}}},
+        ]
+        self.assertEqual(list(self.svc.monitor.capture(events, "responses")), events)
+        self.svc.monitor.finish()
+        detail = self.call("/api/monitor?id=" + rec["id"])[1]
+        self.assertEqual(detail["timings"], {"predicted_per_second": 25.0, "predicted_n": 2})
 
     def test_api_monitor_shell_and_empty_trace(self):
         with urllib.request.urlopen(self.base + "/api-monitor", timeout=10) as r:
@@ -336,6 +379,11 @@ class Http(unittest.TestCase):
             self.assertEqual([x["id"] for x in self.log_event(r)["lines"]], [2])
         with urllib.request.urlopen(self.base + "/api/logs/stream?after=1", timeout=3) as r:
             self.assertEqual([x["id"] for x in self.log_event(r)["lines"]], [2])
+
+    def test_log_stream_carries_a_lone_surrogate(self):
+        self.svc.logs.add("srv", 'document "a\ud800.pdf" 3 pages é')
+        with urllib.request.urlopen(self.base + "/api/logs/stream", timeout=3) as r:
+            self.assertEqual([x["msg"] for x in self.log_event(r)["lines"]], ['document "a\ud800.pdf" 3 pages é'])
 
     def test_log_stream_empty_and_restart(self):
         with urllib.request.urlopen(self.base + "/api/logs/stream?after=5&instance=old", timeout=3) as r:
@@ -450,6 +498,76 @@ class PerGpu(unittest.TestCase):
         factories = factories or {}
         return self.sampler(gpu_indices=indices, gpu_factory=lambda i: factories.get(i) or FakeGpu(i))
 
+    def test_resident_cards(self):
+        from types import SimpleNamespace
+        from serve.router import Router
+
+        def service(index):
+            return SimpleNamespace(engine=SimpleNamespace(asleep=False, unloaded=True), loading=False,
+                                   loaded=lambda: True, gpu_indices=[index])
+
+        a, b, c = service(0), service(0), service(1)
+        router = SimpleNamespace(engines=[a, b, c])
+        created = []
+
+        def factory(i):
+            created.append(i)
+            return FakeGpu(i)
+
+        tick = threading.Event()
+        tel = Telemetry(active_cards=lambda: Router.telemetry_cards(router), gpu_factory=factory, tick=tick.set)
+        self.addCleanup(tel.stop)
+
+        def check(indices):
+            tick.clear()
+            self.assertTrue(tick.wait(3))
+            snap = tel.snapshot()
+            for section in ("now", "history", "static"):
+                self.assertEqual([g["index"] for g in snap[section]["gpus"]], indices)
+            self.assertIsNotNone(snap["now"]["ram_total"])
+            self.assertIn("cpu", snap["now"])
+            self.assertIn("disk_read_mb", snap["now"])
+
+        check([])
+        self.assertEqual(created, [])
+        a.engine.unloaded = b.engine.unloaded = c.engine.unloaded = False
+        c.loading = True
+        check([0])
+        a.engine.asleep = True
+        c.loading = False
+        check([0, 1])
+        b.loaded = lambda: False
+        check([1])
+        c.engine.asleep = True
+        check([])
+        self.assertIsNone(tel.current()[1]["driver"])
+        a.engine.asleep = False
+        check([0])
+        self.assertEqual(created, [0, 1, 0])
+
+    def test_stop_during_read_releases_cards(self):
+        entered, release = threading.Event(), threading.Event()
+        threads = []
+
+        class BlockingGpu(FakeGpu):
+            def read(self):
+                threads.append(threading.current_thread())
+                entered.set()
+                release.wait(5)
+                return super().read()
+
+        tel = Telemetry(active_cards=lambda: [0], gpu_factory=BlockingGpu)
+        try:
+            self.assertTrue(entered.wait(3))
+            self.assertEqual(tel.snapshot()["now"]["gpus"], [])
+        finally:
+            tel.stop()
+            release.set()
+        threads[0].join(3)
+        self.assertFalse(threads[0].is_alive())
+        self.assertEqual(tel.gpus, [])
+        self.assertEqual(tel.snapshot()["history"]["gpus"], [])
+
     def test_stop_ends_the_sampling_thread(self):
         before = set(threading.enumerate())
         tel = Telemetry(gpu_indices=[0], gpu_factory=FakeGpu)
@@ -533,13 +651,17 @@ class PerGpu(unittest.TestCase):
         self.assertIsNone(nv.cuda_version())
         self.assertIsNone(nv.driver_version())
 
-    def test_nvml_initializes_once_across_repeated_instantiations(self):
+    def test_nvml_shared_until_last_reader(self):
         from unittest import mock
         from serve.util import vram
 
         calls = {"init": 0, "handle": 0}
 
         class FakeLib:
+            def nvmlShutdown(self):
+                calls["shutdown"] = calls.get("shutdown", 0) + 1
+                return 0
+
             def nvmlInit_v2(self):
                 calls["init"] += 1
                 return 0
@@ -551,18 +673,22 @@ class PerGpu(unittest.TestCase):
                     return 0
                 return 6
 
-        saved = (telemetry._nvml_lib, telemetry._nvml_ready)
-        telemetry._nvml_lib, telemetry._nvml_ready = None, False
-        try:
-            with mock.patch.object(ctypes, "CDLL", return_value=FakeLib()) as cdll:
-                self.assertTrue(telemetry._Nvml(0).ok())
-                self.assertTrue(telemetry._Nvml(1).ok())
-                self.assertEqual(vram.gpu_count(), 2)
-                self.assertEqual(cdll.call_count, 1)
-                self.assertEqual(calls["init"], 1)
-                self.assertGreaterEqual(calls["handle"], 4)
-        finally:
-            telemetry._nvml_lib, telemetry._nvml_ready = saved
+        # Keep the fake NVML lifetime independent of other servers in this test process.
+        import runpy
+        reader_type = runpy.run_path(telemetry.__file__)["_Nvml"]
+        with mock.patch.object(vram, "_Nvml", reader_type), mock.patch.object(ctypes, "CDLL", return_value=FakeLib()) as cdll:
+            reader = reader_type(0)
+            self.assertTrue(reader.ok())
+            self.assertTrue(reader_type(1).ok())
+            self.assertEqual(vram.gpu_count(), 2)
+            self.assertEqual(cdll.call_count, 1)
+            self.assertEqual(calls["init"], 1)
+            self.assertGreaterEqual(calls["handle"], 4)
+            self.assertNotIn("shutdown", calls)
+            del reader
+            self.assertEqual(calls["shutdown"], 1)
+            self.assertTrue(reader_type(0).ok())
+            self.assertEqual((calls["init"], calls["shutdown"]), (2, 2))
 
     def test_nvml_prefers_memory_info_v2_and_falls_back_to_v1(self):
         expected_ver = ctypes.sizeof(telemetry._Nvml.MemV2) | (2 << 24)

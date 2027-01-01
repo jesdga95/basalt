@@ -1,0 +1,39 @@
+{
+  "submitter": "fukc-gihtub",
+  "date": "2026-12-23",
+  "commit": "fb53509e7a",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX PRO 4000 Blackwell",
+      "vram_gib": 24,
+      "power_w": 145,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 24.1,
+      "sm_mhz": 1995,
+      "mem_mhz": 13365
+    }
+  ],
+  "ram_gib": 126,
+  "cpu": "Intel Core i9-14900T, 24 cores",
+  "ram_gbps": 29.5,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 4724.05,
+  "prefill_64k_tps": 3769.55,
+  "decode_tps": 299.55,
+  "decode_conv_tps": 124.2,
+  "decode_struct_tps": 737.65,
+  "decode_prose_tps": 87.6,
+  "accept_conv_pct": 21.65,
+  "accept_struct_pct": 95.3,
+  "accept_prose_pct": 13.25,
+  "draft_len_conv": 14.9,
+  "draft_len_struct": 32.1,
+  "draft_len_prose": 14.9,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8",
+  "notes": "nvidia-smi --lock-memory-clocks=13365,13365 --lock-gpu-clocks=2610,2610; medians of 10 runs, ±% = 95% CI: p16k 0, p64k 0, dec 6, conv/struct/prose 6/0/3, accept 8/0/4, draft 1/0/1"
+}

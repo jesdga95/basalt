@@ -41,7 +41,7 @@ namespace {
 namespace mmq = basalt::prefill::mmq;
 namespace fused = basalt::prefill::fused;
 
-constexpr int N = 2560, FF = 640, K = 10, GROUP = 16;
+constexpr int GROUP = 16;
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
@@ -60,13 +60,16 @@ struct Pair {
     ggml_type gu, d;
     const char* name;
     ggml_type up_t = GGML_TYPE_COUNT;   // the up rows' format (COUNT: gu's)
+    int n_embd = 2560, n_ff = 640, k_top = 10, n_exp_timing = 512;
+    bool v2_only = false;
     ggml_type up() const { return up_t == GGML_TYPE_COUNT ? gu : up_t; }
     bool mixed() const { return up() != gu; }
 };
 
 struct Geo {
+    int N, FF, K;
     size_t gu_row, up_row, d_row, up_off, down_off, bytes;
-    explicit Geo(const Pair& p) {
+    explicit Geo(const Pair& p) : N(p.n_embd), FF(p.n_ff), K(p.k_top) {
         gu_row = ggml_row_size(p.gu, N);
         up_row = ggml_row_size(p.up(), N);
         d_row = ggml_row_size(p.d, FF);
@@ -79,47 +82,53 @@ struct Geo {
         g.gu_type = (int) p.gu; g.d_type = (int) p.d; g.gu_row = gu_row; g.d_row = d_row; g.up_off = up_off;
         g.down_off = down_off;
         g.up_type = (int) p.up(); g.up_row = up_row;
+        g.n_embd = N; g.n_ff = FF;
         return g;
     }
 };
 
-// random blocks with a sane fp16 scale `d` at each block's start (every format here begins with it): scales chosen so
-// that the weights' typical size is that of a 2-3 bit expert (a few hundredths)
+// random blocks with sane fp16 scales at each block's start: scales chosen so that the weights' typical size is a few
+// hundredths (Q4_K has both `d` and `dmin` at bytes 0 and 2)
 void fill_matrix(uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt19937& rng) {
     const size_t bs = ggml_type_size(t), nb = (size_t) rows * (size_t) (cols / ggml_blck_size(t));
     std::uniform_int_distribution<int> byte(0, 255);
     const float lo = t == GGML_TYPE_IQ3_S ? 0.0004f : t == GGML_TYPE_IQ4_XS ? 0.00005f
-                   : t == GGML_TYPE_IQ4_NL ? 0.0002f : t == GGML_TYPE_Q2_0 ? 0.004f : 0.0008f;
+                   : t == GGML_TYPE_IQ4_NL ? 0.0002f : t == GGML_TYPE_Q2_0 ? 0.004f
+                   : t == GGML_TYPE_Q4_K ? 0.0002f : t == GGML_TYPE_Q8_0 ? 0.0002f : 0.0008f;
     std::uniform_real_distribution<float> sc(lo, 6.0f * lo);
     for (size_t i = 0; i < nb * bs; ++i) m[i] = (uint8_t) byte(rng);
     for (size_t b = 0; b < nb; ++b) {
         const ggml_fp16_t h = ggml_fp32_to_fp16(sc(rng));
         std::memcpy(m + b * bs, &h, 2);
+        if (t == GGML_TYPE_Q4_K) {
+            const ggml_fp16_t hm = ggml_fp32_to_fp16(sc(rng));
+            std::memcpy(m + b * bs + 2, &hm, 2);
+        }
     }
 }
 std::vector<uint8_t> make_blob(const Pair& p, const Geo& g, std::mt19937& rng) {
     std::vector<uint8_t> b(g.bytes);
-    fill_matrix(b.data(), p.gu, p.mixed() ? FF : 2 * FF, N, rng);
-    if (p.mixed()) fill_matrix(b.data() + g.up_off, p.up(), FF, N, rng);
-    fill_matrix(b.data() + g.down_off, p.d, N, FF, rng);
+    fill_matrix(b.data(), p.gu, p.mixed() ? g.FF : 2 * g.FF, g.N, rng);
+    if (p.mixed()) fill_matrix(b.data() + g.up_off, p.up(), g.FF, g.N, rng);
+    fill_matrix(b.data() + g.down_off, p.d, g.N, g.FF, rng);
     return b;
 }
 
-// ggml's dequantized weights: gate [640][2560], up [640][2560], down [2560][640]
+// ggml's dequantized weights: gate [FF][N], up [FF][N], down [N][FF]
 void dequant(const Pair& p, const Geo& g, const std::vector<uint8_t>& b, std::vector<float>& gu, std::vector<float>& dn) {
     const auto* tg = ggml_get_type_traits(p.gu);
     const auto* tu = ggml_get_type_traits(p.up());
     const auto* td = ggml_get_type_traits(p.d);
-    gu.resize((size_t) 2 * FF * N);
-    dn.resize((size_t) N * FF);
-    for (int r = 0; r < FF; ++r) tg->to_float(b.data() + (size_t) r * g.gu_row, gu.data() + (size_t) r * N, N);
-    for (int r = 0; r < FF; ++r)
-        tu->to_float(b.data() + g.up_off + (size_t) r * g.up_row, gu.data() + (size_t) (FF + r) * N, N);
-    for (int r = 0; r < N; ++r) td->to_float(b.data() + g.down_off + (size_t) r * g.d_row, dn.data() + (size_t) r * FF, FF);
+    gu.resize((size_t) 2 * g.FF * g.N);
+    dn.resize((size_t) g.N * g.FF);
+    for (int r = 0; r < g.FF; ++r) tg->to_float(b.data() + (size_t) r * g.gu_row, gu.data() + (size_t) r * g.N, g.N);
+    for (int r = 0; r < g.FF; ++r)
+        tu->to_float(b.data() + g.up_off + (size_t) r * g.up_row, gu.data() + (size_t) (g.FF + r) * g.N, g.N);
+    for (int r = 0; r < g.N; ++r) td->to_float(b.data() + g.down_off + (size_t) r * g.d_row, dn.data() + (size_t) r * g.FF, g.FF);
 }
 
 // activations: N(0, 1) with a few large values (the hidden state has outliers); token `zero` all zero
-std::vector<float> make_x(int T, std::mt19937& rng, int zero) {
+std::vector<float> make_x(int T, int N, std::mt19937& rng, int zero) {
     std::vector<float> x((size_t) T * N);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::uniform_int_distribution<int> pick(0, 199);
@@ -129,7 +138,7 @@ std::vector<float> make_x(int T, std::mt19937& rng, int zero) {
 }
 
 // K distinct experts per token; `hot` > 0 skews the first choices towards the lowest ids
-std::vector<int32_t> make_ids(int T, int E, std::mt19937& rng, int hot, int unused) {
+std::vector<int32_t> make_ids(int T, int K, int E, std::mt19937& rng, int hot, int unused) {
     std::vector<int32_t> ids((size_t) T * K);
     std::uniform_int_distribution<int> any(0, E - 1 - unused);
     for (int t = 0; t < T; ++t)
@@ -150,7 +159,7 @@ struct Routing {
     std::vector<int32_t> cnt, off, src;   // per expert; sorted row -> token (rows in pair order within an expert)
     std::vector<int32_t> row_of;          // pair -> sorted row
 };
-Routing sort_rows(const std::vector<int32_t>& ids, int E) {
+Routing sort_rows(const std::vector<int32_t>& ids, int K, int E) {
     Routing r;
     r.cnt.assign((size_t) E, 0);
     for (int32_t e : ids) ++r.cnt[(size_t) e];
@@ -171,17 +180,18 @@ Routing sort_rows(const std::vector<int32_t>& ids, int E) {
 // up rows), q8_1 of H, down.  Returns Dm [rows][N] in sorted-row order.
 struct MmqBufs {
     Dev xq, gu, h, hq, dm, ident, bounds, grp_gu, grp_d;
-    MmqBufs(const Pair& p, int64_t rows, int E)
-        : xq(mmq::q8_bytes(rows, N)), gu((size_t) rows * 1280 * 4), h((size_t) rows * FF * 4),
-          hq(mmq::q8_bytes(rows, FF)), dm((size_t) rows * N * 4), ident((size_t) rows * 4),
-          bounds((size_t) (2 * (E + E / GROUP + 2)) * 4), grp_gu(GROUP * mmq::gu_slot_bytes(p.gu, p.up(), FF, N) + 4096),
-          grp_d(GROUP * mmq::matrix_bytes(p.d, N, FF) + 4096) {}
+    MmqBufs(const Pair& p, const Geo& g, int64_t rows, int E)
+        : xq(mmq::q8_bytes(rows, g.N)), gu((size_t) rows * 2 * g.FF * 4), h((size_t) rows * g.FF * 4),
+          hq(mmq::q8_bytes(rows, g.FF)), dm((size_t) rows * g.N * 4), ident((size_t) rows * 4),
+          bounds((size_t) (2 * (E + E / GROUP + 2)) * 4), grp_gu(GROUP * mmq::gu_slot_bytes(p.gu, p.up(), g.FF, g.N) + 4096),
+          grp_d(GROUP * mmq::matrix_bytes(p.d, g.N, g.FF) + 4096) {}
 };
 // `direct`: no gathers - the products read the blobs where they are (they must lie at a fixed stride, every expert
 // with rows: the timing part's layout), the cost of MMQ's own kernels alone
 void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const Routing& r, const float* x_dev,
              const int32_t* src_dev, const std::vector<const uint8_t*>& blob, int64_t rows, cudaStream_t s,
              bool direct = false, size_t stride = 0) {
+    const int N = geo.N, FF = geo.FF;
     const size_t gub = mmq::gu_slot_bytes(p.gu, p.up(), FF, N), db = mmq::matrix_bytes(p.d, N, FF);
     const size_t gb = mmq::matrix_bytes(p.gu, FF, N), ub = mmq::matrix_bytes(p.up(), FF, N);
     const int E = (int) r.cnt.size();
@@ -215,17 +225,17 @@ void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const
         }
         const uint8_t* b0 = blob[(size_t) order[j0]];
         mmq::Product gu;
-        gu.w = direct ? (const void*) b0 : b.grp_gu.p; gu.type = (int) p.gu; gu.w_rows = 1280; gu.w_cols = N;
+        gu.w = direct ? (const void*) b0 : b.grp_gu.p; gu.type = (int) p.gu; gu.w_rows = 2 * FF; gu.w_cols = N;
         gu.expert_bytes = direct ? stride : gub;
         gu.n = ngx; gu.xq = b.xq.p; gu.bounds = b.bounds.as<int32_t>() + j0; gu.ids = b.ident.as<int32_t>();
-        gu.total_rows = rows; gu.max_rows = maxr; gu.dst = b.gu.as<float>(); gu.ld_dst = 1280;
+        gu.total_rows = rows; gu.max_rows = maxr; gu.dst = b.gu.as<float>(); gu.ld_dst = 2 * FF;
         if (p.mixed()) {   // as expert_mmq.cpp: a product per half, the up rows at the gate's bytes into the slot
             gu.w_rows = FF;
             ctx.run(gu, s);
             gu.w = (const uint8_t*) gu.w + gb; gu.type = (int) p.up(); gu.dst = b.gu.as<float>() + FF;
         }
         ctx.run(gu, s);
-        mmq::swiglu(b.gu.as<float>() + r0 * 1280, b.h.as<float>() + r0 * FF, nr, FF, false, s);
+        mmq::swiglu(b.gu.as<float>() + r0 * 2 * FF, b.h.as<float>() + r0 * FF, nr, FF, false, s);
         mmq::quantize(b.h.as<float>() + r0 * FF, nullptr, b.hq.p, (int) p.d, FF, FF, nr, s);
         mmq::Product dn;
         dn.w = direct ? (const void*) (b0 + geo.down_off) : b.grp_d.p; dn.type = (int) p.d; dn.w_rows = N; dn.w_cols = FF;
@@ -240,17 +250,17 @@ void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const
 // the fused path: quantize, group on the device, then launches over expert ranges `cuts` (e.g. {0, 20, 64})
 struct FusedBufs {
     Dev xa, ha, dm, scratch, slot, src, ids;
-    FusedBufs(int T, int64_t rows, int E)
-        : xa(fused::act_bytes(T, N)), ha(fused::act_bytes(rows, FF)), dm((size_t) rows * N * 4),
+    FusedBufs(const Geo& g, int T, int64_t rows, int E)
+        : xa(fused::act_bytes(T, g.N)), ha(fused::act_bytes(rows, g.FF)), dm((size_t) rows * g.N * 4),
           scratch(fused::group_bytes(rows, E)), slot((size_t) rows * 4), src((size_t) rows * 4),
           ids((size_t) rows * 4) {}
 };
 void run_fused(const Pair& p, const Geo& geo, FusedBufs& b, const float* x_dev, int T, int E,
                const std::vector<int>& cuts, const std::vector<const uint8_t*>& blob, cudaStream_t s) {
-    const int64_t rows = (int64_t) T * K;
+    const int64_t rows = (int64_t) T * geo.K;
     const fused::NativeGeom ng = geo.native(p);
-    fused::quantize_act_native(x_dev, T, N, b.xa.p, s);
-    fused::group(b.ids.as<int32_t>(), rows, K, E, b.scratch.p, b.slot.as<int32_t>(), b.src.as<int32_t>(), s);
+    fused::quantize_act_native(x_dev, T, geo.N, b.xa.p, s);
+    fused::group(b.ids.as<int32_t>(), rows, geo.K, E, b.scratch.p, b.slot.as<int32_t>(), b.src.as<int32_t>(), s);
     for (size_t c = 0; c + 1 < cuts.size(); ++c) {
         for (int e0 = cuts[c]; e0 < cuts[c + 1]; e0 += fused::kMaxBatch) {
             fused::Batch bt;
@@ -263,11 +273,11 @@ void run_fused(const Pair& p, const Geo& geo, FusedBufs& b, const float* x_dev, 
 }
 
 struct Err {
-    double rms = 0, worst = 0;   // RMS error / RMS of the reference; the worst row's max |error| / its max |ref|
+    double rms = 0, worst = 0, max_abs = 0;   // RMS error / RMS ref; worst row max |err| / max |ref|; max |err|
 };
 // y_a[row_a(i)] against y_b[row_b(i)] for every pair i (rows of N values)
 template <typename RA, typename RB>
-Err compare(const std::vector<float>& a, RA row_a, const std::vector<float>& b, RB row_b, size_t pairs) {
+Err compare(const std::vector<float>& a, RA row_a, const std::vector<float>& b, RB row_b, size_t pairs, int N) {
     double e2 = 0, r2 = 0;
     Err out;
     for (size_t i = 0; i < pairs; ++i) {
@@ -282,6 +292,7 @@ Err compare(const std::vector<float>& a, RA row_a, const std::vector<float>& b, 
             me = std::max(me, std::fabs(d));
             mr = std::max(mr, (double) std::fabs(yb[o]));
         }
+        out.max_abs = std::max(out.max_abs, me);
         if (mr > 0) out.worst = std::max(out.worst, me / mr);
         else if (me > 0) out.worst = 1e30;   // a zero row must stay exactly zero
     }
@@ -300,11 +311,12 @@ std::vector<int32_t> download_i(const Dev& d, size_t n) {
     return h;
 }
 
-// part 1: against the double-precision reference
+// part 1: against the double-precision reference (and batch-width / token-position invariance)
 void reference_part(const Pair& p, cudaStream_t s) {
     constexpr int T = 256, E = 64, ZERO = 77;
     const Geo geo(p);
-    std::mt19937 rng(136 + (unsigned) p.gu * 7 + (unsigned) p.d);
+    const int N = geo.N, FF = geo.FF, K = geo.K;
+    std::mt19937 rng(136 + (unsigned) p.gu * 7 + (unsigned) p.d + (unsigned) N);
     std::vector<std::vector<uint8_t>> host((size_t) E);
     std::vector<std::unique_ptr<Dev>> dev;
     std::vector<const uint8_t*> blob((size_t) E);
@@ -315,27 +327,25 @@ void reference_part(const Pair& p, cudaStream_t s) {
         ck(cudaMemcpy(q, host[(size_t) e].data(), geo.bytes, cudaMemcpyHostToDevice), "blob");
         blob[(size_t) e] = q;
     }
-    const std::vector<float> x = make_x(T, rng, ZERO);
-    const std::vector<int32_t> ids = make_ids(T, E, rng, 2, 4);   // experts 0, 1 hot (several tiles), 60-63 unused
+    const std::vector<float> x = make_x(T, N, rng, ZERO);
+    const std::vector<int32_t> ids = make_ids(T, K, E, rng, 2, 4);   // experts 0, 1 hot (several tiles), 60-63 unused
     const int64_t rows = (int64_t) T * K;
-    const Routing r = sort_rows(ids, E);
-    std::printf("%s - reference part: %d tokens, %d experts, rows per expert: max %d, experts without rows %d\n", p.name,
-                T, E, *std::max_element(r.cnt.begin(), r.cnt.end()), (int) std::count(r.cnt.begin(), r.cnt.end(), 0));
+    const Routing r = sort_rows(ids, K, E);
+    std::printf("%s (%dx%d) - reference part: %d tokens, %d experts, rows per expert: max %d, experts without rows %d\n",
+                p.name, N, FF, T, E, *std::max_element(r.cnt.begin(), r.cnt.end()), (int) std::count(r.cnt.begin(), r.cnt.end(), 0));
 
     Dev x_dev(x.size() * 4), src_dev((size_t) rows * 4);
     ck(cudaMemcpy(x_dev.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
     ck(cudaMemcpy(src_dev.p, r.src.data(), r.src.size() * 4, cudaMemcpyHostToDevice), "src");
-    // (the uploads above are on the legacy stream and the work below on a non-blocking one: a cudaMemcpy from pageable
-    // memory may return before its DMA lands)
     ck(cudaDeviceSynchronize(), "uploads");
     mmq::Context ctx;
-    MmqBufs mb(p, rows, E);
+    MmqBufs mb(p, geo, rows, E);
     run_mmq(p, geo, ctx, mb, r, x_dev.as<float>(), src_dev.as<int32_t>(), blob, rows, s);
-    FusedBufs fb(T, rows, E);
+    FusedBufs fb(geo, T, rows, E);
     ck(cudaMemcpy(fb.ids.p, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "ids");
     ck(cudaMemset(fb.dm.p, 0xff, (size_t) rows * N * 4), "sentinel");   // an unwritten row is NaN
     ck(cudaDeviceSynchronize(), "uploads");
-    fused::native_v2_override(0);   // the fused arm is the native kernels; v2 is forced on below
+    fused::native_v2_override(p.v2_only ? 1 : 0);
     run_fused(p, geo, fb, x_dev.as<float>(), T, E, {0, 1, 20, E}, blob, s);
     ck(cudaStreamSynchronize(s), "sync");
     const std::vector<float> y_mmq = download(mb.dm, (size_t) rows * N), y_f = download(fb.dm, (size_t) rows * N);
@@ -376,12 +386,13 @@ void reference_part(const Pair& p, cudaStream_t s) {
     auto pair = [](size_t i) { return (int64_t) i; };
     auto mrow = [&](size_t i) { return (int64_t) r.row_of[i]; };
     auto frow = [&](size_t i) { return (int64_t) slot[i]; };
-    const Err em = compare(y_mmq, mrow, ref, pair, (size_t) rows);
-    const Err ef = compare(y_f, frow, ref, pair, (size_t) rows);
-    const Err efm = compare(y_f, frow, y_mmq, mrow, (size_t) rows);
-    std::printf("  MMQ   vs FP32 reference: rel RMS %.3e  worst row max rel %.3e\n", em.rms, em.worst);
-    std::printf("  fused vs FP32 reference: rel RMS %.3e  worst row max rel %.3e\n", ef.rms, ef.worst);
-    std::printf("  fused vs MMQ           : rel RMS %.3e  worst row max rel %.3e\n", efm.rms, efm.worst);
+    const Err em = compare(y_mmq, mrow, ref, pair, (size_t) rows, N);
+    const Err ef = compare(y_f, frow, ref, pair, (size_t) rows, N);
+    const Err efm = compare(y_f, frow, y_mmq, mrow, (size_t) rows, N);
+    const char* label = p.v2_only ? "v2   " : "fused";
+    std::printf("  MMQ   vs FP64 reference: rel RMS %.3e  worst row max rel %.3e  max abs %.3e\n", em.rms, em.worst, em.max_abs);
+    std::printf("  %s vs FP64 reference: rel RMS %.3e  worst row max rel %.3e  max abs %.3e\n", label, ef.rms, ef.worst, ef.max_abs);
+    std::printf("  %s vs MMQ           : rel RMS %.3e  worst row max rel %.3e  max abs %.3e\n", label, efm.rms, efm.worst, efm.max_abs);
     double zmax = 0;
     for (int k = 0; k < K; ++k)
         for (int o = 0; o < N; ++o)
@@ -390,9 +401,13 @@ void reference_part(const Pair& p, cudaStream_t s) {
     if (ef.rms > 1.5 * em.rms || ef.worst > 2.0 * em.worst)
         throw std::runtime_error(std::string(p.name) + ": the fused path's error is not comparable to MMQ's");
 
-    // v2 (fused::native_v2_covers): against the reference as above, and next to the kernels
-    // above it differs only in the rounding order (H's int8 codes may move by one)
-    if (fused::native_v2_covers((int) p.gu, (int) p.d, (int) p.up())) {
+    // v2 against v1 where v1 exists, and batch-width / token-position invariance for v2
+    std::vector<float> y_v2;
+    std::vector<int32_t> slot_v2;
+    if (p.v2_only) {
+        y_v2 = y_f;
+        slot_v2 = slot;
+    } else if (fused::native_v2_covers((int) p.gu, (int) p.d, (int) p.up(), p.n_embd, p.n_ff)) {
         fused::native_v2_override(1);
         if (!fused::native_v2_ready()) {
             std::printf("  v2: does not run on this device - skipped\n");
@@ -401,18 +416,17 @@ void reference_part(const Pair& p, cudaStream_t s) {
             ck(cudaDeviceSynchronize(), "sentinel");
             run_fused(p, geo, fb, x_dev.as<float>(), T, E, {0, 1, 20, E}, blob, s);
             ck(cudaStreamSynchronize(s), "sync");
-            const std::vector<float> y_2 = download(fb.dm, (size_t) rows * N);
-            const std::vector<int32_t> slot2 = download_i(fb.slot, (size_t) rows);
-            auto frow2 = [&](size_t i) { return (int64_t) slot2[i]; };
-            const Err e2 = compare(y_2, frow2, ref, pair, (size_t) rows);
-            const Err e21 = compare(y_2, frow2, y_f, frow, (size_t) rows);
-            std::printf("  v2    vs FP32 reference: rel RMS %.3e  worst row max rel %.3e\n", e2.rms, e2.worst);
-            std::printf("  v2    vs fused         : rel RMS %.3e  worst row max rel %.3e\n", e21.rms, e21.worst);
+            y_v2 = download(fb.dm, (size_t) rows * N);
+            slot_v2 = download_i(fb.slot, (size_t) rows);
+            auto frow2 = [&](size_t i) { return (int64_t) slot_v2[i]; };
+            const Err e2 = compare(y_v2, frow2, ref, pair, (size_t) rows, N);
+            const Err e21 = compare(y_v2, frow2, y_f, frow, (size_t) rows, N);
+            std::printf("  v2    vs FP64 reference: rel RMS %.3e  worst row max rel %.3e  max abs %.3e\n", e2.rms, e2.worst, e2.max_abs);
+            std::printf("  v2    vs fused         : rel RMS %.3e  worst row max rel %.3e  max abs %.3e\n", e21.rms, e21.worst, e21.max_abs);
             double z2 = 0;
             for (int k = 0; k < K; ++k)
                 for (int o = 0; o < N; ++o)
-                    z2 = std::max(z2, (double) std::fabs(y_2[(size_t) slot2[(size_t) (ZERO * K + k)] * N + o]));
-            fused::native_v2_override(0);
+                    z2 = std::max(z2, (double) std::fabs(y_v2[(size_t) slot_v2[(size_t) (ZERO * K + k)] * N + o]));
             if (z2 != 0)
                 throw std::runtime_error(std::string(p.name) + ": v2: the all-zero token's outputs are not zero");
             if (e2.rms > 1.5 * em.rms || e2.worst > 2.0 * em.worst)
@@ -420,19 +434,52 @@ void reference_part(const Pair& p, cudaStream_t s) {
             if (e21.rms > 0.1 * ef.rms)
                 throw std::runtime_error(std::string(p.name) + ": v2 and the fused kernels disagree");
         }
-        fused::native_v2_override(0);
+    }
+    if (!y_v2.empty()) {
+        // batch-width and token-position invariance: take a smaller permuted subset of tokens and require bitwise equality
+        constexpr int T2 = 73;
+        std::vector<int> pick_t(T2);
+        for (int i = 0; i < T2; ++i) pick_t[i] = (i * 11 + 19) % T;
+        std::vector<float> x2((size_t) T2 * N);
+        std::vector<int32_t> ids2((size_t) T2 * K);
+        for (int i = 0; i < T2; ++i) {
+            const int orig = pick_t[i];
+            std::copy_n(x.data() + (size_t) orig * N, N, x2.data() + (size_t) i * N);
+            std::copy_n(ids.data() + (size_t) orig * K, K, ids2.data() + (size_t) i * K);
+        }
+        const int64_t rows2 = (int64_t) T2 * K;
+        Dev x2_dev(x2.size() * 4);
+        FusedBufs fb2(geo, T2, rows2, E);
+        ck(cudaMemcpy(x2_dev.p, x2.data(), x2.size() * 4, cudaMemcpyHostToDevice), "x2");
+        ck(cudaMemcpy(fb2.ids.p, ids2.data(), ids2.size() * 4, cudaMemcpyHostToDevice), "ids2");
+        ck(cudaDeviceSynchronize(), "uploads2");
+        fused::native_v2_override(1);
+        run_fused(p, geo, fb2, x2_dev.as<float>(), T2, E, {0, E}, blob, s);
+        ck(cudaStreamSynchronize(s), "sync2");
+        const std::vector<float> y_sub = download(fb2.dm, (size_t) rows2 * N);
+        const std::vector<int32_t> slot_sub = download_i(fb2.slot, (size_t) rows2);
+        size_t ndiff = 0;
+        for (int i = 0; i < T2; ++i) {
+            const int orig = pick_t[i];
+            for (int k = 0; k < K; ++k) {
+                const float* a = y_v2.data() + (size_t) slot_v2[(size_t) (orig * K + k)] * N;
+                const float* b = y_sub.data() + (size_t) slot_sub[(size_t) (i * K + k)] * N;
+                for (int o = 0; o < N; ++o) ndiff += std::memcmp(&a[o], &b[o], 4) != 0;
+            }
+        }
+        std::printf("  v2    invariance (%d vs %d tokens, permuted): %zu of %zu differ\n", T2, T, ndiff, (size_t) rows2 * N);
+        if (ndiff != 0) throw std::runtime_error(std::string(p.name) + ": v2 output depends on batch width or token position");
     }
     fused::native_v2_override(-1);
 }
 
 // part 2: one layer at a real chunk, timed
 void timing_part(const Pair& p, int T, cudaStream_t s) {
-    constexpr int E = 512;
+    const int E = p.n_exp_timing;
     const Geo geo(p);
+    const int N = geo.N, FF = geo.FF, K = geo.K;
     std::mt19937 rng(1360);
     const int64_t rows = (int64_t) T * K;
-    // 512 distinct blobs - the products read each once per tile, as the engine does
-    // at a stride of whole blocks of both formats (MMQ's expert stride counts blocks), + MMQ's read past the end
     size_t unit = ggml_type_size(p.gu);
     while (unit % ggml_type_size(p.d) != 0 || unit % 16 != 0) unit += ggml_type_size(p.gu);
     const size_t stride = (geo.bytes + unit - 1) / unit * unit;
@@ -448,17 +495,17 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
     }
     std::vector<const uint8_t*> blob((size_t) E);
     for (int e = 0; e < E; ++e) blob[(size_t) e] = blobs.as<uint8_t>() + (size_t) e * stride;
-    const std::vector<float> x = make_x(T, rng, -1);
-    const std::vector<int32_t> ids = make_ids(T, E, rng, 0, 0);
-    const Routing r = sort_rows(ids, E);
+    const std::vector<float> x = make_x(T, N, rng, -1);
+    const std::vector<int32_t> ids = make_ids(T, K, E, rng, 0, 0);
+    const Routing r = sort_rows(ids, K, E);
     Dev x_dev(x.size() * 4), src_dev((size_t) rows * 4);
     ck(cudaMemcpy(x_dev.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
     ck(cudaMemcpy(src_dev.p, r.src.data(), r.src.size() * 4, cudaMemcpyHostToDevice), "src");
     mmq::Context ctx;
-    MmqBufs mb(p, rows, E);
-    FusedBufs fb(T, rows, E);
+    MmqBufs mb(p, geo, rows, E);
+    FusedBufs fb(geo, T, rows, E);
     ck(cudaMemcpy(fb.ids.p, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "ids");
-    ck(cudaDeviceSynchronize(), "uploads");   // (see reference_part)
+    ck(cudaDeviceSynchronize(), "uploads");
     cudaEvent_t a, b;
     ck(cudaEventCreate(&a), "event");
     ck(cudaEventCreate(&b), "event");
@@ -473,12 +520,11 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
     };
     auto mmq_run = [&] { run_mmq(p, geo, ctx, mb, r, x_dev.as<float>(), src_dev.as<int32_t>(), blob, rows, s); };
     auto fused_run = [&] { run_fused(p, geo, fb, x_dev.as<float>(), T, E, {0, E}, blob, s); };
-    fused::native_v2_override(0);   // the fused arm is the native kernels; v2 is forced on below
+    fused::native_v2_override(p.v2_only ? 1 : 0);
     const bool all_routed = std::count(r.cnt.begin(), r.cnt.end(), 0) == 0;
     auto direct_run = [&] {
         run_mmq(p, geo, ctx, mb, r, x_dev.as<float>(), src_dev.as<int32_t>(), blob, rows, s, true, stride);
     };
-    // ~1 s of both first (the clocks ramp up), then alternating rounds; the medians
     for (float spent = 0; spent < 1000.0f;) spent += once(mmq_run) + once(fused_run);
     std::vector<float> tm, tf, td;
     for (int rep = 0; rep < 8; ++rep) {
@@ -491,22 +537,25 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
     std::sort(tf.begin(), tf.end());
     std::sort(td.begin(), td.end());
     const float t_mmq = tm[tm.size() / 2], t_f = tf[tf.size() / 2];
+    const double flops = 6.0 * (double) rows * (double) N * (double) FF;
+    const double wbytes = (double) E * (double) geo.bytes;
     if (all_routed)
-        std::printf("  (MMQ's products alone, no gathers: %.3f ms - fused %.2fx)\n", td[td.size() / 2],
-                    td[td.size() / 2] / t_f);
-    std::vector<float> tf2;   // back to back
+        std::printf("  (MMQ's products alone, no gathers: %.3f ms - %s %.2fx)\n", td[td.size() / 2],
+                    p.v2_only ? "v2" : "fused", td[td.size() / 2] / t_f);
+    std::vector<float> tf2;
     for (int rep = 0; rep < 8; ++rep) tf2.push_back(once(fused_run));
     std::sort(tf2.begin(), tf2.end());
-    std::printf("  (fused back to back: median %.3f ms, min %.3f; alternating min %.3f; MMQ min %.3f)\n", tf2[4],
+    std::printf("  (%s back to back: median %.3f ms (%.0f us, %.1f TFLOP/s, %.1f GB/s weights), min %.3f; alternating min %.3f; MMQ min %.3f)\n",
+                p.v2_only ? "v2" : "fused", tf2[4], tf2[4] * 1e3, flops / (tf2[4] * 1e9), wbytes / (tf2[4] * 1e6),
                 tf2[0], tf[0], tm[0]);
     const std::vector<float> y_mmq = download(mb.dm, (size_t) rows * N), y_f = download(fb.dm, (size_t) rows * N);
     const std::vector<int32_t> slot = download_i(fb.slot, (size_t) rows);
     const Err efm = compare(y_f, [&](size_t i) { return (int64_t) slot[i]; }, y_mmq,
-                            [&](size_t i) { return (int64_t) r.row_of[i]; }, (size_t) rows);
-    std::printf("%s - timing part: %d tokens x top %d over %d experts, one layer: MMQ path %.3f ms, fused %.3f ms "
-                "(%.2fx); fused vs MMQ rel RMS %.3e worst row %.3e\n",
-                p.name, T, K, E, t_mmq, t_f, t_mmq / t_f, efm.rms, efm.worst);
-    {   // the grouping: every pair in its expert's rows (the near-identical blobs here would hide a wrong expert)
+                            [&](size_t i) { return (int64_t) r.row_of[i]; }, (size_t) rows, N);
+    std::printf("%s (%dx%d) - timing part: %d tokens x top %d over %d experts, one layer: MMQ path %.3f ms, %s %.3f ms "
+                "(%.2fx); vs MMQ rel RMS %.3e worst row %.3e\n",
+                p.name, N, FF, T, K, E, t_mmq, p.v2_only ? "v2" : "fused", t_f, t_mmq / t_f, efm.rms, efm.worst);
+    {   // the grouping: every pair in its expert's rows
         const std::vector<int32_t> fsrc = download_i(fb.src, (size_t) rows);
         int64_t bad = 0, bad_src = 0;
         for (size_t i = 0; i < (size_t) rows; ++i) {
@@ -514,36 +563,7 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
             bad += slot[i] < r.off[(size_t) e] || slot[i] >= r.off[(size_t) e + 1];
             bad_src += fsrc[(size_t) slot[i]] != (int32_t) (i / K);
         }
-        if (bad || bad_src) {
-            std::vector<int32_t> tbl((size_t) 4 * E + 2);
-            ck(cudaMemcpy(tbl.data(), fb.scratch.p, tbl.size() * 4, cudaMemcpyDeviceToHost), "tables");
-            int64_t bad_cnt = 0, bad_off = 0, bad_ids = 0;
-            const std::vector<int32_t> d_ids = download_i(fb.ids, (size_t) rows);
-            for (size_t i = 0; i < (size_t) rows; ++i) bad_ids += d_ids[i] != ids[i];
-            std::printf("  the routing ids on the device: %lld of %lld differ (first %d %d %d)\n", (long long) bad_ids,
-                        (long long) rows, d_ids[0], d_ids[1], d_ids[2]);
-            const int32_t smin = *std::min_element(slot.begin(), slot.end()), smax = *std::max_element(slot.begin(), slot.end());
-            std::printf("  slots %d..%d; off[0..3] %d %d %d %d off[E] %d; fill[0..3] %d %d %d %d; ts[0..3] %d %d %d %d "
-                        "ts[E] %d\n", smin, smax, tbl[E], tbl[E + 1], tbl[E + 2], tbl[E + 3], tbl[2 * E], tbl[2 * E + 1],
-                        tbl[2 * E + 2], tbl[2 * E + 3], tbl[2 * E + 4], tbl[3 * E + 1], tbl[3 * E + 2], tbl[3 * E + 3],
-                        tbl[3 * E + 4], tbl[4 * E + 1]);
-            // the group again on these ids, synchronously
-            fused::group(fb.ids.as<int32_t>(), rows, K, E, fb.scratch.p, fb.slot.as<int32_t>(), fb.src.as<int32_t>(), s);
-            ck(cudaStreamSynchronize(s), "sync");
-            std::vector<int32_t> t2((size_t) 4 * E + 2);
-            ck(cudaMemcpy(t2.data(), fb.scratch.p, t2.size() * 4, cudaMemcpyDeviceToHost), "tables");
-            std::printf("  group() again, synchronized: cnt[0..3] %d %d %d %d off[E] %d\n", t2[0], t2[1], t2[2], t2[3],
-                        t2[(size_t) 2 * E]);
-            for (int e = 0; e < E; ++e) {
-                bad_cnt += tbl[(size_t) e] != r.cnt[(size_t) e];
-                bad_off += tbl[(size_t) E + e] != r.off[(size_t) e];
-            }
-            std::printf("  GROUPING WRONG: %lld pairs outside their expert's rows, %lld src mismatches; tables: %lld counts "
-                        "and %lld offsets differ from the host's (cnt[0..3] %d %d %d %d vs %d %d %d %d)\n",
-                        (long long) bad, (long long) bad_src, (long long) bad_cnt, (long long) bad_off, tbl[0], tbl[1],
-                        tbl[2], tbl[3], r.cnt[0], r.cnt[1], r.cnt[2], r.cnt[3]);
-            throw std::runtime_error(std::string(p.name) + ": the grouping is wrong");
-        }
+        if (bad || bad_src) throw std::runtime_error(std::string(p.name) + ": the grouping is wrong");
     }
     // both against the double-precision reference on a sample of 96 pairs
     {
@@ -574,14 +594,13 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
             std::copy_n(y_f.begin() + (ptrdiff_t) ((size_t) slot[i] * N), N, yf.begin() + (ptrdiff_t) (j * N));
         }
         auto id = [](size_t j) { return (int64_t) j; };
-        const Err em = compare(ym, id, ref, id, pick.size()), ef = compare(yf, id, ref, id, pick.size());
-        std::printf("  sample of %zu pairs vs FP32 reference: MMQ rel RMS %.3e worst %.3e, fused rel RMS %.3e worst "
-                    "%.3e\n", pick.size(), em.rms, em.worst, ef.rms, ef.worst);
+        const Err em = compare(ym, id, ref, id, pick.size(), N), ef = compare(yf, id, ref, id, pick.size(), N);
+        std::printf("  sample of %zu pairs vs FP64 reference: MMQ rel RMS %.3e worst %.3e, %s rel RMS %.3e worst %.3e\n",
+                    pick.size(), em.rms, em.worst, p.v2_only ? "v2" : "fused", ef.rms, ef.worst);
         if (ef.rms > 1.5 * em.rms || ef.worst > 2.0 * em.worst)
             throw std::runtime_error(std::string(p.name) + ": the fused path's error is not comparable to MMQ's (timing)");
     }
-    // v2 at the real shape: timed back to back, and against the fused kernels' outputs above
-    if (fused::native_v2_covers((int) p.gu, (int) p.d, (int) p.up())) {
+    if (!p.v2_only && fused::native_v2_covers((int) p.gu, (int) p.d, (int) p.up(), p.n_embd, p.n_ff)) {
         fused::native_v2_override(1);
         if (fused::native_v2_ready()) {
             for (float spent = 0; spent < 300.0f;) spent += once(fused_run);
@@ -591,9 +610,10 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
             const std::vector<float> y_2 = download(fb.dm, (size_t) rows * N);
             const std::vector<int32_t> slot2 = download_i(fb.slot, (size_t) rows);
             const Err e21 = compare(y_2, [&](size_t i) { return (int64_t) slot2[i]; }, y_f,
-                                    [&](size_t i) { return (int64_t) slot[i]; }, (size_t) rows);
-            std::printf("  v2: median %.3f ms, min %.3f (fused back to back %.3f: %.2fx); v2 vs fused rel RMS %.3e "
-                        "worst row %.3e\n", t2[4], t2[0], tf2[4], tf2[4] / t2[4], e21.rms, e21.worst);
+                                    [&](size_t i) { return (int64_t) slot[i]; }, (size_t) rows, N);
+            std::printf("  v2: median %.3f ms (%.0f us, %.1f TFLOP/s, %.1f GB/s weights), min %.3f (fused back to back %.3f: %.2fx); v2 vs fused rel RMS %.3e "
+                        "worst row %.3e\n", t2[4], t2[4] * 1e3, flops / (t2[4] * 1e9), wbytes / (t2[4] * 1e6),
+                        t2[0], tf2[4], tf2[4] / t2[4], e21.rms, e21.worst);
             fused::native_v2_override(0);
             if (e21.rms > 0.01)
                 throw std::runtime_error(std::string(p.name) + ": v2 and the fused kernels disagree (timing)");
@@ -614,10 +634,52 @@ int main(int argc, char** argv) {
         if (!fused::available()) { std::printf("the fused kernels need int8 tensor cores: skipped\n"); return 77; }
         if (!mmq::built()) { std::printf("no MMQ in this build\n"); return 1; }
         const std::vector<Pair> pairs = {
-            {GGML_TYPE_IQ2_S, GGML_TYPE_Q2_0, "IQ2_S / Q2_0"},       {GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_0, "IQ2_XXS / Q2_0"},
-            {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_NL, "IQ2_XS / IQ4_NL"}, {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, "IQ3_XXS / IQ4_NL"},
-            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, "IQ3_S / IQ4_NL"},   {GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_0, "IQ4_XS / Q2_0"},
-            {GGML_TYPE_IQ2_S, GGML_TYPE_Q2_0, "IQ2_S+IQ2_XXS / Q2_0", GGML_TYPE_IQ2_XXS}};
+            {GGML_TYPE_IQ2_S, GGML_TYPE_Q2_0, "IQ2_S / Q2_0"},
+            {GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_0, "IQ2_XXS / Q2_0"},
+            {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_NL, "IQ2_XS / IQ4_NL"},
+            {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, "IQ3_XXS / IQ4_NL"},
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, "IQ3_S / IQ4_NL"},
+            {GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_0, "IQ4_XS / Q2_0"},
+            {GGML_TYPE_IQ2_S, GGML_TYPE_Q2_0, "IQ2_S+IQ2_XXS / Q2_0", GGML_TYPE_IQ2_XXS},
+            {GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0, "IQ4_XS / Q8_0", GGML_TYPE_COUNT, 2560, 640, 10, 512, true},
+            {GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, "Q4_K / Q8_0", GGML_TYPE_COUNT, 2560, 640, 10, 512, true},
+            {GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "Q8_0 / Q8_0", GGML_TYPE_COUNT, 2560, 640, 10, 512, true},
+            {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, "A3B IQ4_XS / Q4_K", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, "A3B Q4_K / Q4_K", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "A3B Q8_0 / Q8_0", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0, "A3B IQ4_XS / Q8_0", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, "A3B IQ3_XXS / IQ4_NL", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+        };
+        // Refusal checks: Q4_K down at n_ff 640, cross-paired shapes, mixed gu/up at 2048 x 512, Q6_K, and v2-off gating
+        auto refuse = [](bool cond, const char* msg) {
+            if (cond) throw std::runtime_error(msg);
+        };
+        refuse(fused::native_supported(GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, -1, 2560, 640) ||
+               fused::native_v2_covers(GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, -1, 2560, 640),
+               "IQ4_XS / Q4_K must not be supported at n_ff 640");
+        refuse(fused::native_supported(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, -1, 2560, 640) ||
+               fused::native_supported(GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, -1, 2560, 640),
+               "Q4_K down must not be supported at n_ff 640");
+        refuse(fused::native_supported(GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0, -1, 2048, 640) ||
+               fused::native_supported(GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0, -1, 2560, 512) ||
+               fused::native_v2_covers(GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0, -1, 2048, 640) ||
+               fused::native_v2_covers(GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0, -1, 2560, 512),
+               "cross-paired shapes must not be supported");
+        refuse(fused::native_supported(GGML_TYPE_IQ2_S, GGML_TYPE_Q2_0, GGML_TYPE_IQ2_XXS, 2048, 512) ||
+               fused::native_v2_covers(GGML_TYPE_IQ2_S, GGML_TYPE_Q2_0, GGML_TYPE_IQ2_XXS, 2048, 512),
+               "mixed gate/up must not be supported at 2048 x 512");
+        refuse(fused::native_supported(GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, -1, 2048, 512) ||
+               fused::native_supported(GGML_TYPE_IQ4_XS, GGML_TYPE_Q6_K, -1, 2048, 512),
+               "Q6_K must not be supported by fused native kernels");
+        fused::native_v2_override(0);
+        refuse(fused::native_supported(GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, -1, 2048, 512) ||
+               fused::native_supported(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, -1, 2048, 512) ||
+               fused::native_supported(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, -1, 2560, 640),
+               "v2-only formats/shapes must be refused when v2 is off");
+        refuse(!fused::native_supported(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, -1, 2560, 640) ||
+               !fused::native_supported(GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_0, -1, 2560, 640),
+               "v1-covered 2560 x 640 pairs must stay supported when v2 is off");
+        fused::native_v2_override(-1);
         const char* only = nullptr;   // --only=NAME: the pairs whose name contains NAME
         for (int i = 1; i < argc; ++i)
             if (std::strncmp(argv[i], "--only=", 7) == 0) only = argv[i] + 7;
@@ -639,14 +701,12 @@ int main(int argc, char** argv) {
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
         for (const Pair& p : pairs) {
             if (only && std::string(p.name).find(only) == std::string::npos) continue;
-            if (!fused::native_supported((int) p.gu, (int) p.d, (int) p.up()))
+            if (!fused::native_supported((int) p.gu, (int) p.d, (int) p.up(), p.n_embd, p.n_ff))
                 throw std::runtime_error(std::string(p.name) + ": not covered by the native kernels");
             if (ref) reference_part(p, s);
         }
         if (timing) {
-            // the IQ2_XS pack's layers (IQ2_S / Q2_0, IQ2_XXS / Q2_0), the IQ3_S pack's most common, IQ3_XXS's, and
-            // IQ2_XS gate/up's
-            for (const Pair& p : {pairs[0], pairs[1], pairs[4], pairs[3], pairs[2]}) {
+            for (const Pair& p : {pairs[0], pairs[1], pairs[4], pairs[3], pairs[2], pairs[5], pairs[9], pairs[10], pairs[11], pairs[12]}) {
                 if (only && std::string(p.name).find(only) == std::string::npos) continue;
                 for (int T : chunks) timing_part(p, T, s);
             }

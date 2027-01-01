@@ -7,7 +7,7 @@ or modifies, the PR author and the list of changed files, so the same code runs 
 data: nothing in them is executed.
 
 Status: "pass" (every check holds and the row has comparable rows to be judged against), "fail" (a check failed, the
-reasons say which), "human" (every check holds but nothing comparable exists, e.g. a card with no earlier row, so only
+reasons say which), "human" (too little comparable data, e.g. a card with no earlier row, so only
 a person can judge the numbers).
 """
 import json
@@ -26,16 +26,16 @@ PATH_RE = re.compile(re.escape(RUNS_PREFIX) + r"[^/]+/[0-9a-f]{%d}\.json" % cb.I
 MAX_NEW_ROWS = 12
 PRESET = "community-1"
 # The engine arguments the community preset passes (bench_main.cpp; the cards, their mode and shares are the submitter's): anything else is a lossy or off-preset run.
-ENGINE_FLAGS = {"--gpu": r"\d+(,\d+)*", "--gpu-mode": "peer|split|tensor", "--gpu-share": r"\d+(\.\d+)?(,\d+(\.\d+)?)*",
-                "--max-context": r"\d{4,7}", "--kv": "|".join(re.escape(k) for k in cb.KV_FORMATS)}
+ENGINE_FLAGS = {**cb.GPU_FLAGS, "--max-context": re.compile(r"\d{4,7}").fullmatch,
+                "--kv": re.compile("|".join(re.escape(k) for k in cb.KV_FORMATS)).fullmatch}
 # Band: a new row's decode_tps and prefill_16k_tps must lie in [lowest/BAND, highest*BAND] of the earlier rows of the
-# same model, GPU name and GPU count (different quants of one card spread widely).
+# same model and GPU names in order (different quants of one card spread widely).
 BAND = 2.5
 # Hard ceilings, whatever the card: above the best rows of the table.
 CAP_DECODE, CAP_PREFILL = 2000, 40000
 # prefill_64k_tps over prefill_16k_tps, bounded around the spread of the table.
 RATIO_LOW, RATIO_HIGH = 0.3, 6.0
-CAPS = {"submitter": 40, "notes": 200, "cpu": 80, "engine_args": 300, "quant": 40, "preset": 30, "gpu_name": 80}
+CAPS = {"submitter": 40, "notes": 200, "cpu": 80, "engine_args": cb.MAX_ENGINE_ARGS, "quant": 40, "preset": 30, "gpu_name": 80}
 TEXT_RE = re.compile(r"^[^<>`\\]*$")
 URL_RE = re.compile(
     r"(?i)\b(https?|ftp|file|data|javascript|ssh|git)\s*:|//|www\.|\bt\.me\b|@"
@@ -92,11 +92,11 @@ def check_engine_args(row, label, gate):
     args = row.get("engine_args")
     if args is None:
         return
-    toks = args.split()
+    toks = cb.engine_tokens(args)
     i = 0
     while i < len(toks):
-        pat = ENGINE_FLAGS.get(toks[i])
-        if pat is None or i + 1 >= len(toks) or not re.fullmatch(pat, toks[i + 1]):
+        valid = ENGINE_FLAGS.get(toks[i])
+        if valid is None or i + 1 >= len(toks) or not valid(toks[i + 1]):
             gate.fail(f"{label}: engine_args has '{toks[i]}' outside the community preset's --gpu, --gpu-mode, --gpu-share, --max-context and --kv (a lossy or off-preset run)")
             return
         i += 2
@@ -112,18 +112,27 @@ def plausible(row, earlier, label, gate):
     a, b = row.get("prefill_16k_tps"), row.get("prefill_64k_tps")
     if cb.is_pos(a) and cb.is_pos(b) and not RATIO_LOW <= b / a <= RATIO_HIGH:
         gate.fail(f"{label}: prefill_64k_tps / prefill_16k_tps is {b / a:.2f}, outside {RATIO_LOW} to {RATIO_HIGH}")
-    gpus = row.get("gpus")
-    if not isinstance(gpus, list) or not gpus or not isinstance(gpus[0], dict):
-        return
+    if cb.is_ssd(row):
+        note = f"{label}: the row records an SSD spill ({row['ssd_experts']} routed experts on disk"
+        if cb.is_pos(row.get("ssd_experts_gib")):
+            note += f", {row['ssd_experts_gib']} GiB read from the file"
+        gate.notes.append(note + ")")
+
     def key_of(r):
-        g = r.get("gpus")
-        return (r.get("model"), g[0].get("name"), len(g)) if isinstance(g, list) and g and isinstance(g[0], dict) else None
+        cards = r.get("gpus")
+        if not isinstance(cards, list) or not cards or not all(isinstance(c, dict) and cb.is_text(c.get("name")) for c in cards):
+            return None
+        return r.get("model"), tuple(c["name"] for c in cards)
+
     mine = key_of(row)
+    if mine is None:
+        return
+    model, names = mine
+    hardware = f"{len(names)}x {names[0]}" if len(set(names)) == 1 else " + ".join(names)
+    # Placement is engine output. Pool earlier runs on the same ordered cards whether or not they spilled to SSD.
     peers = [r for r in earlier if key_of(r) == mine]
     if not peers:
-        gate.reasons.append(f"{label}: no earlier row of {mine[0]} on {'x'.join([str(mine[2]), mine[1]])}; only a person can judge these numbers")
-        if gate.status == "pass":
-            gate.status = "human"
+        human(gate, f"{label}: no earlier row of {model} on {hardware}; only a person can judge these numbers")
         return
     for key in ("decode_tps", "prefill_16k_tps"):
         xs = [r[key] for r in peers if cb.is_pos(r.get(key))]
@@ -131,9 +140,13 @@ def plausible(row, earlier, label, gate):
         if xs and cb.is_pos(v):
             lo, hi = min(xs) / BAND, max(xs) * BAND
             if not lo <= v <= hi:
-                gate.fail(f"{label}: {key} {v} is outside {lo:.1f} to {hi:.1f}, the band around {len(xs)} earlier "
-                          f"row(s) of {mine[0]} on {mine[2]}x {mine[1]} ({min(xs)} to {max(xs)})")
-    gate.notes.append(f"{label}: compared with {len(peers)} earlier row(s) of the same model and card")
+                msg = (f"{label}: {key} {v} is outside {lo:.1f} to {hi:.1f}, the band around {len(xs)} earlier "
+                       f"row(s) of {model} on {hardware} ({min(xs)} to {max(xs)})")
+                if len(names) > 1 and len(xs) == 1:
+                    human(gate, f"{msg}; only one multi-GPU reference, please check the setup")
+                else:
+                    gate.fail(msg)
+    gate.notes.append(f"{label}: compared with {len(peers)} earlier row(s) of the same model and card layout ({hardware})")
 
 
 def parse_run(text):
@@ -191,8 +204,11 @@ def run_gate(base_files, head_files, author, changed, known_commit):
             g.fail(f"{label}: {p}")
         if problems:
             continue
-        if RUNS_PREFIX + cb.run_path(row) != path:
+        before = base_rows.get(path) if path in modified else None
+        if not cb.matches_run_path(row, path[len(RUNS_PREFIX):], allow_legacy=before is not None):
             g.fail(f"{label}: the file belongs at {RUNS_PREFIX}{cb.run_path(row)} (the model's folder and the id of its setup)")
+        elif before is not None and cb.gpu_layout(before) != cb.gpu_layout(row):
+            g.fail(f"{label}: a different GPU mode or share needs its own run file")
         if cb.canonical_row(row) != text:
             g.fail(f"{label}: not in the house format; run: {cb.FIX_HINT}")
         head_rows[path] = row
@@ -222,7 +238,7 @@ def run_gate(base_files, head_files, author, changed, known_commit):
             g.fail(f"{label}: commit {r['commit']} is not a build of this repository's main branch")
         before = base_rows.get(path) if is_update else None
         if is_update:
-            g.notes.append(f"{label}: modifies the run file of the same submitter, model, quant and hardware")
+            g.notes.append(f"{label}: modifies the run file of the same submitter, model, quant, hardware and GPU layout")
             owners = {r["submitter"].lower(), str((before or {}).get("submitter")).lower()}
             if before is None:
                 human(g, f"{label}: the earlier file could not be read; only a person can approve this change")

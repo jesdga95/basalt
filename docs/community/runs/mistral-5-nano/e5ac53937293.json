@@ -1,0 +1,47 @@
+{
+  "submitter": "qni-live",
+  "date": "2026-12-23",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX PRO 4500 Blackwell",
+      "vram_gib": 32,
+      "power_w": 200,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 56.0,
+      "sm_mhz": 2767,
+      "mem_mhz": 14000
+    },
+    {
+      "name": "RTX PRO 4500 Blackwell",
+      "vram_gib": 32,
+      "power_w": 200,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.1,
+      "sm_mhz": 2760,
+      "mem_mhz": 14000
+    }
+  ],
+  "ram_gib": 61,
+  "cpu": "AMD Ryzen Threadripper 7960X, 24 cores",
+  "ram_gbps": 136.2,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 20806.7,
+  "prefill_64k_tps": 18913.3,
+  "decode_tps": 903.0,
+  "decode_conv_tps": 385.6,
+  "decode_struct_tps": 1557.6,
+  "decode_prose_tps": 383.5,
+  "accept_conv_pct": 46.0,
+  "accept_struct_pct": 96.7,
+  "accept_prose_pct": 48.1,
+  "draft_len_conv": 2.2,
+  "draft_len_struct": 14.6,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0,1 --gpu-mode tensor --max-context 59375 --kv int8"
+}

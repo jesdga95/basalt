@@ -428,6 +428,9 @@ void test_fused() {
             mhc_pre_norm(dx.ptr, dfn.ptr, dsc.ptr, dbs.ptr, T, H, rms_eps, hc_eps, 20, dnw.ptr, rms_eps, ws.ptr, cnt.ptr,
                          coef_b.ptr, xn_b.ptr, q_b.ptr, st);
         CUDA_CHECK(cudaStreamSynchronize(st));
+        std::vector<unsigned> arrivals(cnt.count);
+        cnt.download(arrivals);
+        check_bits("mhc_pre_norm resets arrivals", arrivals == std::vector<unsigned>(cnt.count, 0));
         std::snprintf(name, sizeof name, "mhc_pre_norm coef+x_norm+q8 (T=%d)", T);
         check_bits(name, same_bits(coef_a, coef_b, coef_a.count) && same_bits(xn_a, xn_b, xn_a.count) &&
                              same_bits(q_a, q_b, qb));
@@ -632,6 +635,7 @@ int main() {
     test_dsa_preabsorbed_mma512();
     test_dsa_indexer_batched128();
     test_long_ctx_decode_kernels();
+    test_stq_prompt_helpers();
     std::printf("ernie55_kernels_parity: %d failure(s)\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

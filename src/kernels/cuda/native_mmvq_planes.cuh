@@ -30,9 +30,12 @@
 
 #include "native_mmvq_small.cuh"
 
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/ptx_async.cuh"
 #include "basalt/kernels/q8_1_finite.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -40,7 +43,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 
 namespace basalt::kernels {
 
@@ -53,6 +55,17 @@ struct Q8Planes {
     const half* scales;       // per 32 values of a row, or
     const float* row_scales;  // one per row (the int8-row form: every block's d_w is 1, the sum times the row's scale)
 };
+// a launch's matrices: segment i's rows are rows of w[i] (the segments of one matrix name it in each)
+struct Q8PlanesSegs {
+    Q8Planes w[3];
+};
+// The narrow int8 tiles take the same segment layout with one scale for each weight row.
+struct I8RowTiles : Q8PlanesSegs {};
+__device__ __forceinline__ Q8Planes seg_planes(const Q8PlanesSegs& m, const SegArgs& a, int b) {
+    return b < a.end[0] ? m.w[0] : b < a.end[1] ? m.w[1] : m.w[2];
+}
+// one matrix for every segment: the kernel reads it straight from its parameters
+__device__ __forceinline__ Q8Planes seg_planes(const Q8Planes& w, const SegArgs&, int) { return w; }
 
 
 // Q8_0 planes times Q8_1 columns in one fixed order at every column count: y[col][row] is (c0 + c1) + (c2 + c3), chain c
@@ -68,20 +81,16 @@ __device__ __forceinline__ void qc_mma(int (&d)[4], uint32_t a0, uint32_t a1, ui
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
 }
-__device__ __forceinline__ void qc_copy16(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
-}
-__device__ __forceinline__ void qc_copy8(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
-}
+__device__ __forceinline__ void qc_copy16(void* dst, const void* src) { ptx::cp_async_ca_16(dst, src); }
+__device__ __forceinline__ void qc_copy8(void* dst, const void* src) { ptx::cp_async_ca_8(dst, src); }
 // four 8 x 16-byte matrices of shared memory, lane L naming row L % 8 of matrix L / 8: an m16n8k32 int8 A fragment
 __device__ __forceinline__ void qc_ldsm_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-                 : "r"((unsigned) __cvta_generic_to_shared(p)));
+                 : "r"(ptx::smem_u32(p)));
 }
-__device__ __forceinline__ void qc_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
-template<int N> __device__ __forceinline__ void qc_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory"); }
+__device__ __forceinline__ void qc_commit() { ptx::cp_async_commit(); }
+template<int N> __device__ __forceinline__ void qc_wait() { ptx::cp_async_wait<N>(); }
 #endif
 __device__ __forceinline__ float qc_out(float v, float softcap) { return softcap > 0.0f ? softcap * tanhf(v * (1.0f / softcap)) : v; }
 
@@ -96,17 +105,20 @@ template<int CT, int CG, int RW> constexpr int kQcStageBytes = (8 * CT * CG + 16
 // a step, not once a fragment)
 template<int CT, int CG, int RW> constexpr int kQcSmemBytes = kQcStages<CT, CG> * kQcStageBytes<CT, CG, RW> + 4 * (8 * CT * CG + 16 * RW) * 4;
 
-template<int CT, int CG, int RW, int MT>
-__global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8Planes w, SegArgs a, int n_in, int ncols, float softcap) {
+template<int CT, int CG, int RW, int MT, class W>   // W: Q8Planes or Q8PlanesSegs
+__global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(W ws, SegArgs a, int n_in, int ncols, float softcap) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int NS = kQcStages<CT, CG>, ROWS = 16 * RW, COLS = 8 * CT * CG, SB = kQcStageBytes<CT, CG, RW>, NT = 32 * CG * RW / MT;
     extern __shared__ __align__(128) uint8_t qc_smem[];
     const SegPick p = seg_pick(a, int(blockIdx.y));
+    const Q8Planes w = seg_planes(ws, a, int(blockIdx.y));
     const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int nb = n_in / 32, steps = nb / 4;
     const int c0 = int(blockIdx.x) * COLS, nc = min(COLS, ncols - c0);
     const int row0 = p.bx * ROWS;
     const uint8_t* xb = reinterpret_cast<const uint8_t*>(p.x + (size_t) c0 * nb);
+    constexpr bool RowScale = std::is_same_v<W, I8RowTiles>;
+    static_assert(!RowScale || (CT == 1 && CG == 1), "direct scales for the narrow int8 tiles");
     // a step: each column's 4 blocks (9 pieces of 16 bytes), each row's 4 blocks of codes (8 pieces) and scales (8 bytes);
     // piece i of a step is thread i % NT's; the rows' sources sit in shared memory and the columns' piece offsets in
     // registers, so a step's requests do no index arithmetic
@@ -135,7 +147,7 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8P
                 if (8 * ROWS % NT == 0 || i < 8 * ROWS)
                     qc_copy16(sm + COLS * kQcStride + (i >> 3) * kQcStride + (i & 7) * 16, s_wrow[i >> 3] + 128 * st + (i & 7) * 16);
             }
-            if (tid < ROWS && w.row_scales == nullptr) qc_copy8(sm + (COLS + ROWS) * kQcStride + tid * 8, ssrc + 4 * st);
+            if (!RowScale && tid < ROWS && w.row_scales == nullptr) qc_copy8(sm + (COLS + ROWS) * kQcStride + tid * 8, ssrc + 4 * st);
         }
     };
     for (int j = 0; j < NS && j < steps; ++j) request(j, j, false);
@@ -156,22 +168,27 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8P
         const uint8_t* xs = sm;
         const uint8_t* wsm = sm + COLS * kQcStride;
         const half* scs = reinterpret_cast<const half*>(sm + (COLS + ROWS) * kQcStride);
-        for (int i = tid; i < 4 * COLS; i += NT) {
-            const int c = i >> 2, kb = i & 3;
-            dxf[kb * COLS + c] = __low2float(*reinterpret_cast<const half2*>(xs + c * kQcStride + kb * 36));
-        }
-        if (w.row_scales != nullptr)
-            for (int i = tid; i < 4 * ROWS; i += NT) dwf[i] = 1.0f;
-        else
-            for (int i = tid; i < 4 * ROWS; i += NT) dwf[i] = __half2float(scs[i]);
-        __syncthreads();
-        // the rows' 4 scales of the step in one 16-byte read each; the codes by ldmatrix (matrices: rows 0-7 and 8-15 of
-        // the tile, bytes 0-15 then 16-31 of the block: a0, a1, a2, a3)
         float4 sga[MT], sgb[MT];
+        // With one scale per weight row the product applies that scale after the K reduction.
+        // Read the two activation scales straight from the staged rows, without publishing a
+        // table of ones or waiting for a second block barrier on every step.
+        if constexpr (!RowScale) {
+            for (int i = tid; i < 4 * COLS; i += NT) {
+                const int c = i >> 2, kb = i & 3;
+                dxf[kb * COLS + c] = __low2float(*reinterpret_cast<const half2*>(xs + c * kQcStride + kb * 36));
+            }
+            if (w.row_scales != nullptr)
+                for (int i = tid; i < 4 * ROWS; i += NT) dwf[i] = 1.0f;
+            else
+                for (int i = tid; i < 4 * ROWS; i += NT) dwf[i] = __half2float(scs[i]);
+            __syncthreads();
+            // the rows' 4 scales of the step in one 16-byte read each; the codes by ldmatrix (matrices: rows 0-7 and 8-15 of
+            // the tile, bytes 0-15 then 16-31 of the block: a0, a1, a2, a3)
 #pragma unroll
-        for (int mi = 0; mi < MT; ++mi) {
-            sga[mi] = *reinterpret_cast<const float4*>(dwf + (16 * (MT * rt + mi) + g) * 4);
-            sgb[mi] = *reinterpret_cast<const float4*>(dwf + (16 * (MT * rt + mi) + g + 8) * 4);
+            for (int mi = 0; mi < MT; ++mi) {
+                sga[mi] = *reinterpret_cast<const float4*>(dwf + (16 * (MT * rt + mi) + g) * 4);
+                sgb[mi] = *reinterpret_cast<const float4*>(dwf + (16 * (MT * rt + mi) + g + 8) * 4);
+            }
         }
         const uint8_t* wl = wsm + (16 * MT * rt + (lane & 7) + ((lane >> 3) & 1) * 8) * kQcStride + (lane >> 4) * 16;
 #pragma unroll
@@ -181,15 +198,18 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8P
 #pragma unroll
             for (int mi = 0; mi < MT; ++mi) {
                 qc_ldsm_x4(a0[mi], a1[mi], a2[mi], a3[mi], wl + mi * 16 * kQcStride + kb * 32);
-                da[mi] = reinterpret_cast<const float*>(&sga[mi])[kb];
-                db[mi] = reinterpret_cast<const float*>(&sgb[mi])[kb];
+                da[mi] = RowScale ? 1.0f : reinterpret_cast<const float*>(&sga[mi])[kb];
+                db[mi] = RowScale ? 1.0f : reinterpret_cast<const float*>(&sgb[mi])[kb];
             }
 #pragma unroll
             for (int ct = 0; ct < CT; ++ct) {
                 const int cb = 8 * CT * ch + 8 * ct;
                 const uint8_t* xg = xs + (cb + g) * kQcStride + kb * 36 + 4 + 4 * t;   // a Q81Block: half2 ds, then 32 values
                 const uint32_t b0 = *reinterpret_cast<const uint32_t*>(xg), b1 = *reinterpret_cast<const uint32_t*>(xg + 16);
-                const float2 dx = *reinterpret_cast<const float2*>(dxf + kb * COLS + cb + 2 * t);
+                const float2 dx = RowScale ? make_float2(
+                    __low2float(*reinterpret_cast<const half2*>(xs + (cb + 2 * t) * kQcStride + kb * 36)),
+                    __low2float(*reinterpret_cast<const half2*>(xs + (cb + 2 * t + 1) * kQcStride + kb * 36))) :
+                    *reinterpret_cast<const float2*>(dxf + kb * COLS + cb + 2 * t);
                 const float dx0 = dx.x, dx1 = dx.y;
 #pragma unroll
                 for (int mi = 0; mi < MT; ++mi) {
@@ -378,41 +398,39 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
     }
 }
 
-template<int CT, int CG, int RW, int MT>
-void launch_q8p_chain_as(Q8Planes w, const SegArgs& a, int tiles, int n_in, int ncols, cudaStream_t s, float softcap) {
-    static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (!raised[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(native_q8p_chain_kernel<CT, CG, RW, MT>, cudaFuncAttributeMaxDynamicSharedMemorySize, kQcSmemBytes<CT, CG, RW>) != cudaSuccess)
-            throw std::runtime_error("native MMVQ: shared-memory opt-in failed");
-        raised[dev].store(true, std::memory_order_release);
-    }
+template<int CT, int CG, int RW, int MT, class W>
+void launch_q8p_chain_as(const W& w, const SegArgs& a, int tiles, int n_in, int ncols, cudaStream_t s, float softcap) {
+    if (cuda_launch::ensure_dynamic_smem<native_q8p_chain_kernel<CT, CG, RW, MT, W>>(kQcSmemBytes<CT, CG, RW>) !=
+        cudaSuccess)
+        basalt::throw_runtime("native MMVQ: shared-memory opt-in failed");
     constexpr int COLS = 8 * CT * CG;
-    launch_pdl(native_q8p_chain_kernel<CT, CG, RW, MT>, dim3(unsigned((ncols + COLS - 1) / COLS), unsigned(tiles)), dim3(32 * CG * RW / MT),
+    launch_pdl(native_q8p_chain_kernel<CT, CG, RW, MT, W>, dim3(unsigned((ncols + COLS - 1) / COLS), unsigned(tiles)), dim3(32 * CG * RW / MT),
                kQcSmemBytes<CT, CG, RW>, s, w, a, n_in, ncols, softcap);
 }
 
-// The card's SMs, once per device
-int sm_count() {
-    static std::atomic<int> sms[64];
-    int dev = 0;
-    cudaGetDevice(&dev);
-    int n = sms[dev].load(std::memory_order_relaxed);
-    if (n == 0) {
-        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
-        sms[dev].store(n, std::memory_order_relaxed);
-    }
-    return n;
+// past 8 columns: 32 x 16 up to 16, else the blocks of `shape` (launch_q8p_chain's)
+template<class W>
+void launch_q8p_chain_wide(const W& w, const SegArgs& a, int shape, int tiles, int n_in, int ncols, cudaStream_t s, float softcap) {
+    if (ncols <= 16) launch_q8p_chain_as<2, 1, 2, 1>(w, a, tiles, n_in, ncols, s, softcap);
+    else if (shape == 0) launch_q8p_chain_as<2, 4, 8, 2>(w, a, tiles, n_in, ncols, s, softcap);
+    else if (shape == 1) launch_q8p_chain_as<2, 4, 4, 2>(w, a, tiles, n_in, ncols, s, softcap);
+    else if (shape == 2) launch_q8p_chain_as<2, 2, 4, 2>(w, a, tiles, n_in, ncols, s, softcap);
+    else launch_q8p_chain_as<2, 4, 2, 1>(w, a, tiles, n_in, ncols, s, softcap);
 }
+
+// The card's SMs, once per device
+int sm_count() { return cuda_launch::device_sms(); }
 
 // The segments' (up to 3) rows for ncols columns, in the order above: 4 rows a block up to 3 columns, 32 x 8 up to 8,
 // 32 x 16 up to 16, else the widest of 128 x 64, 64 x 64 and 64 x 32 whose blocks fill the card, or 32 x 64 (a small
 // matrix: the shared expert's). The wider blocks read the columns' activations once for more rows (a warp 32 rows x 16
-// columns); every shape gives a value the same chain.
-void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Block* const* x, float* const* y, int n_seg, int n_in,
-                      int ncols, cudaStream_t s, float softcap) {
-    if (n_in % 256 != 0) throw std::invalid_argument("native MMVQ: Q8_0 planes need K a multiple of 256");
+// columns); every shape gives a value the same chain. `tiles`: 1 to 3 columns take the 32 x 8 blocks too. Segment i's
+// rows are rows of w[i]; the four-row blocks take one matrix's segments. Past 8 columns a launch of one matrix takes the
+// kernel that reads it from its parameters (no per-block select); up to 8 every launch takes the per-segment one.
+void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, const Q81Block* const* x, float* const* y, int n_seg, int n_in,
+                      int ncols, cudaStream_t s, float softcap, bool tiles = false) {
+    const bool gemv = ncols <= 3 && !tiles;
+    if (n_in % 256 != 0) basalt::throw_invalid("native MMVQ: Q8_0 planes need K a multiple of 256");
     // shape: 0 = 128 x 64, 1 = 64 x 64, 2 = 64 x 32, 3 = 32 x 64 (rows x columns)
     int shape = 3;
     if (ncols > 16) {
@@ -423,32 +441,39 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
             if (blocks * ((ncols + sc[c] - 1) / sc[c]) >= sm_count()) shape = c;
         }
     }
-    const int rows = ncols <= 3 ? 4 : ncols <= 16 ? 32 : shape == 0 ? 128 : shape == 3 ? 32 : 64;
+    const int rows = gemv ? 4 : ncols <= 16 ? 32 : shape == 0 ? 128 : shape == 3 ? 32 : 64;
     SegArgs a{};
+    Q8PlanesSegs ws{};
+    bool one = true;   // every segment's rows are rows of w[0]
     int end = 0;
     for (int i = 0; i < 3; ++i) {
         const int k = i < n_seg ? i : n_seg - 1;
         if (i < n_seg) end += (n_out[k] + rows - 1) / rows;
+        one = one && w[k].codes == w[0].codes && w[k].scales == w[0].scales && w[k].row_scales == w[0].row_scales;
+        ws.w[i] = w[k];
         a.end[i] = end;
         a.row0[i] = row0[k];
         a.n_out[i] = n_out[k];
         a.x[i] = x[k];
         a.y[i] = y[k];
-        if (((uintptr_t) x[k] & 15) != 0) throw std::invalid_argument("native MMVQ: Q8_1 columns must be 16-byte aligned");
+        if (((uintptr_t) x[k] & 15) != 0) basalt::throw_invalid("native MMVQ: Q8_1 columns must be 16-byte aligned");
     }
-    if (ncols <= 3) {
+    if (gemv && !one) basalt::throw_invalid("native MMVQ: the four-row blocks take one matrix's segments");
+    if (gemv) {
         switch (ncols) {
-        case 1: launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
-        case 2: launch_pdl(native_q8p_chain_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
-        default: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
+        case 1: launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
+        case 2: launch_pdl(native_q8p_chain_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
+        default: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
         }
+    } else if (tiles && ncols <= 8) {   // native_i8row_mmvq_tiles_multi supplies one scale per row in every segment
+        launch_q8p_chain_as<1, 1, 2, 1>(I8RowTiles{ws}, a, end, n_in, ncols, s, softcap);
     } else if (ncols <= 8) {
-        launch_q8p_chain_as<1, 1, 2, 1>(w, a, end, n_in, ncols, s, softcap);
-    } else if (ncols <= 16) launch_q8p_chain_as<2, 1, 2, 1>(w, a, end, n_in, ncols, s, softcap);
-    else if (shape == 0) launch_q8p_chain_as<2, 4, 8, 2>(w, a, end, n_in, ncols, s, softcap);
-    else if (shape == 1) launch_q8p_chain_as<2, 4, 4, 2>(w, a, end, n_in, ncols, s, softcap);
-    else if (shape == 2) launch_q8p_chain_as<2, 2, 4, 2>(w, a, end, n_in, ncols, s, softcap);
-    else launch_q8p_chain_as<2, 4, 2, 1>(w, a, end, n_in, ncols, s, softcap);
+        launch_q8p_chain_as<1, 1, 2, 1>(ws, a, end, n_in, ncols, s, softcap);
+    } else if (one) {
+        launch_q8p_chain_wide(w[0], a, shape, end, n_in, ncols, s, softcap);
+    } else {
+        launch_q8p_chain_wide(ws, a, shape, end, n_in, ncols, s, softcap);
+    }
 }
 
 }  // namespace

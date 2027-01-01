@@ -19,6 +19,8 @@ using basalt::program::grammar::Grammar;
 static int g_cases = 0;
 
 // llama.cpp's element names over Basalt's element type (the values are the same)
+namespace {
+
 enum llama_gretype {
     LLAMA_GRETYPE_END = 0,
     LLAMA_GRETYPE_ALT = 1,
@@ -57,6 +59,8 @@ struct llama_grammar_parser {
         return true;
     }
 };
+
+}  // namespace
 
 static const char * type_str(llama_gretype type) {
     switch (type) {

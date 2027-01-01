@@ -36,8 +36,8 @@ std::vector<std::string> models_of(const std::string& csv) {
 bool contains(const std::vector<std::string>& v, const std::string& s) { return std::find(v.begin(), v.end(), s) != v.end(); }
 }  // namespace
 
-void register_adapter(std::unique_ptr<ModelAdapter> a) {
-    const std::string name = a->arch();
+void register_adapter(std::unique_ptr<ModelAdapter> a, const char* file_arch) {
+    const std::string name = file_arch != nullptr ? file_arch : a->arch();
     table()[name] = std::move(a);
 }
 
@@ -61,8 +61,14 @@ std::string unavailable_architecture(const std::string& arch) {
         for (const std::string& m : built) held += (held.empty() ? "" : ";") + m;
         for (const std::string& m : known)
             if (m == arch || contains(built, m)) rebuild += (rebuild.empty() ? "" : ";") + m;
+        static const std::map<std::string, std::string> successors = {
+#include "deprecated_models.inc"
+        };
+        std::string hint;
+        if (const auto it = successors.find(arch); it != successors.end())
+            hint = ". This model is deprecated and excluded from BASALT_MODELS=all. Its successor is " + it->second;
         return "architecture is '" + arch + "', a Basalt model this build left out (built with BASALT_MODELS=" + held +
-               "); rebuild with cmake -DBASALT_MODELS=\"" + rebuild + "\" to load it";
+               "); rebuild with cmake -DBASALT_MODELS=\"" + rebuild + "\" to load it" + hint;
     }
     std::string registered;
     for (const std::string& n : adapter_names()) registered += (registered.empty() ? "" : ", ") + n;

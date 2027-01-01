@@ -64,6 +64,21 @@ __device__ int candidate_pick(const float* row, const float* score, int top, int
         if (first_valid < 0) first_valid = k;
         if (!isnan(score[k]) && (best < 0 || score[k] > best_s)) { best = k; best_s = score[k]; }
     }
+    if (draw.alternate) {
+        CandidateDraw::Alternate alt{-1, 0.f};
+        if (isfinite(best_s)) {
+            float second = -INFINITY;
+            for (int k = 0; k < top; ++k) {
+                const int32_t token = __float_as_int(row[2 + 2 * k]);
+                if (k != best && token >= 0 && score[k] > second) {
+                    alt.id = token;
+                    second = score[k];
+                }
+            }
+            if (alt.id >= 0) alt.ratio = expf(second - best_s);
+        }
+        draw.alternate[p] = alt;
+    }
     if (draw.q_ids)
         for (int k = 0; k < top; ++k) draw.q_ids[(size_t) p * top + k] = __float_as_int(row[2 + 2 * k]);
     if (first_valid < 0) {
@@ -146,24 +161,71 @@ __global__ void candidate_path_kernel(const float* __restrict__ lp_rows, int str
     }
 }
 
+// A candidate's edge score in the tree, us * logprob + cs * dot: the anchor's expansion as fma(cs, dot, us * logprob),
+// every later one as fma(logprob, us, cs * dot). Both tree kernels round it here, with explicit intrinsics, so their
+// trees agree bit for bit whatever the compiler contracts.
+__device__ __forceinline__ float tree_edge(int p, float us, float lp, float cs, float v) {
+    return p == 0 ? __fmaf_rn(cs, v, __fmul_rn(us, lp)) : __fmaf_rn(lp, us, __fmul_rn(cs, v));
+}
+
 // The walk's selector dots for every predecessor it could take, all at once: block (k', p) takes the predecessor
 // row p - 1's candidate k' (the anchor at p = 0), warp k candidate k of row p; pairs[p][k'][k] (unset where either
-// is missing).  The walk then only reads them.
+// is missing). For a tree the block also normalizes the row's edge scores, so the tree walk can read
+// any expansion directly, including the row with no anchor.
+template <bool Tree>
 __global__ void candidate_pairs_kernel(const float* __restrict__ lp_rows, int stride, int top, const float* __restrict__ h,
                                        const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int rank,
-                                       const int32_t* __restrict__ anchor, float* __restrict__ pairs, SelectorRows sel) {
+                                       const int32_t* __restrict__ anchor, float* __restrict__ pairs, SelectorRows sel,
+                                       const float* __restrict__ u_scale, const float* __restrict__ c_scale) {
     pdl_wait();
     const int kp = blockIdx.x, p = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
     if (p == 0 && kp > 0) return;
     const int32_t prev = p == 0 ? *anchor : __float_as_int(lp_rows[(size_t) (p - 1) * stride + 2 + 2 * kp]);
-    if (prev < 0) return;
+    if (prev < 0 && (!Tree || p != 0)) return;
     const float* row = lp_rows + (size_t) p * stride;
     float* out = pairs + ((size_t) p * top + kp) * top;
+    __shared__ float dots[Tree ? 64 : 1];
     for (int k = warp; k < top; k += warps) {
         const int32_t cand = __float_as_int(row[2 + 2 * k]);
-        if (cand < 0) continue;
+        if (cand < 0 || prev < 0) continue;
         const float v = candidate_dot(h, pred, succ, rank, prev, cand, p, lane, sel);
-        if (lane == 0) out[k] = v;
+        if (lane == 0) {
+            if constexpr (Tree) dots[k] = v;
+            else out[k] = v;
+        }
+    }
+    if constexpr (Tree) {
+        __syncthreads();
+        if (warp != 0) return;
+        const float us = u_scale ? u_scale[p] : 1.0f;
+        const float cs = c_scale ? c_scale[p] : 1.0f;
+        float e[2], m = -INFINITY;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int k = lane + 32 * j;
+            e[j] = -INFINITY;
+            if (k < top) {
+                const int32_t cand = __float_as_int(row[2 + 2 * k]);
+                if (cand >= 0) {
+                    const float v = prev >= 0 ? dots[k] : 0.0f;
+                    e[j] = tree_edge(p, us, row[3 + 2 * k], cs, v);
+                }
+                if (!isnan(e[j]) && e[j] > m) m = e[j];
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        float t[2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) t[j] = isfinite(m) && isfinite(e[j]) ? expf(e[j] - m) : 0.0f;
+        float z = 0.0f;
+        for (int k = 0; k < top; ++k) z += __shfl_sync(0xffffffffu, k < 32 ? t[0] : t[1], k & 31);   // in candidate order
+        const float lse = (isfinite(m) && z > 0.0f) ? m + logf(z) : 0.0f;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int k = lane + 32 * j;
+            if (k < top) out[k] = isfinite(e[j]) ? e[j] - lse : -INFINITY;
+        }
     }
 }
 
@@ -186,13 +248,12 @@ __device__ __forceinline__ int walk_pick(const float* __restrict__ lp_rows, int 
     return candidate_pick(row, score, top, p, draw, id, conf);
 }
 
-__global__ void __launch_bounds__(kWalkThreads) candidate_walk_kernel(const float* __restrict__ lp_rows, int stride, int top,
-                                                                     const int32_t* __restrict__ anchor, int n,
-                                                                     const float* __restrict__ pairs, int32_t* __restrict__ ids,
-                                                                     float* __restrict__ conf, CandidateDraw draw,
-                                                                     const float* __restrict__ u_scale,
-                                                                     const float* __restrict__ c_scale) {
-    pdl_wait();
+__device__ __forceinline__ void candidate_walk(const float* __restrict__ lp_rows, int stride, int top,
+                                               const int32_t* __restrict__ anchor, int n,
+                                               const float* __restrict__ pairs, int32_t* __restrict__ ids,
+                                               float* __restrict__ conf, const CandidateDraw& draw,
+                                               const float* __restrict__ u_scale,
+                                               const float* __restrict__ c_scale) {
     __shared__ int8_t picks[kWalkStates];   // [position in the chunk][state]: the pick, -1 none
     __shared__ uint8_t walked[kWalkStates / 2];
     __shared__ int state0;
@@ -200,6 +261,7 @@ __global__ void __launch_bounds__(kWalkThreads) candidate_walk_kernel(const floa
     CandidateDraw quiet = draw;
     quiet.q_ids = nullptr;
     quiet.q_p = nullptr;
+    quiet.alternate = nullptr;
     if (tid == 0) state0 = *anchor >= 0 ? 0 : top;
     for (int p0 = 0; p0 < n; p0 += chunk) {
         const int np = min(chunk, n - p0);
@@ -223,6 +285,28 @@ __global__ void __launch_bounds__(kWalkThreads) candidate_walk_kernel(const floa
             (void) walk_pick(lp_rows, stride, top, pairs, p0 + j, walked[j], draw, u_scale, c_scale, ids + p0 + j, conf + p0 + j);
         __syncthreads();
     }
+}
+
+__global__ void __launch_bounds__(kWalkThreads) candidate_walk_kernel(const float* __restrict__ lp_rows, int stride, int top,
+                                                                      const int32_t* __restrict__ anchor, int n,
+                                                                      const float* __restrict__ pairs, int32_t* __restrict__ ids,
+                                                                      float* __restrict__ conf, CandidateDraw draw,
+                                                                      const float* __restrict__ u_scale,
+                                                                      const float* __restrict__ c_scale) {
+    pdl_wait();
+    candidate_walk(lp_rows, stride, top, anchor, n, pairs, ids, conf, draw, u_scale, c_scale);
+}
+
+// The same walk with its draw read from device memory as it runs: a captured graph's, which cannot take it as an argument.
+__global__ void __launch_bounds__(kWalkThreads, 1) candidate_walk_dev_kernel(const float* __restrict__ lp_rows, int stride, int top,
+                                                                          const int32_t* __restrict__ anchor, int n,
+                                                                          const float* __restrict__ pairs, int32_t* __restrict__ ids,
+                                                                          float* __restrict__ conf, const CandidateDraw* draw,
+                                                                          const float* __restrict__ u_scale,
+                                                                          const float* __restrict__ c_scale) {
+    pdl_wait();
+    const CandidateDraw d = *draw;
+    candidate_walk(lp_rows, stride, top, anchor, n, pairs, ids, conf, d, u_scale, c_scale);
 }
 
 }  // namespace

@@ -6,6 +6,7 @@
 #include "gqa_mma.cuh"
 
 #include "basalt/kernels/gqa_attn.hpp"
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/kv_cells.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
@@ -276,7 +277,10 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
     }
     pdl_wait();
     // the float4 query loads need a 16-byte aligned base (the rows' offsets are whole multiples of 4 floats)
-    if (!burst || reinterpret_cast<uintptr_t>(q) % 16 != 0) {
+    // Two tiles of INT8-cache queries benefit from wide loads too. The
+    // cache itself keeps the original one-at-a-time staging above.
+    const bool vector_q = burst || (kDyn && I8 && !F4);
+    if (!vector_q || reinterpret_cast<uintptr_t>(q) % 16 != 0) {
         for (int idx = tid; idx < R * HD; idx += 128) {
             const int i = idx / HD, d = idx - i * HD, m = m0 + i;
             const float v = m < M ? q[((int64_t) (m / G) * n_head + kvh * G + m % G) * HD + d] * scale : 0.0f;
@@ -588,6 +592,7 @@ bool ensure_decode_dyn_smem(size_t smem) {
 template <int HD>
 void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scratch, int n_chunks, float* out, cudaStream_t s,
                  const float* gate_q = nullptr, uint16_t* gated16 = nullptr, bool wide = false) {
+    check_prior("gqa decode attention");
     const float scale = 1.4426950408889634f / sqrtf((float) HD);
     const int gx = decode_splits(wide ? std::max(1, n_chunks / 4) : n_chunks);
     int tiles_max = 0;
@@ -603,6 +608,10 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
             else want_ntl2 = ensure_decode_dyn_smem<HD, false, false>(smem2);
         }
     }
+    // At width 128 let both query tiles run in parallel if they fit in a single wave.
+    // The partition over keys, hence each row's reduction order, is unchanged.
+    if (HD == 128 && wide && want_ntl2 && (int64_t) gx * n_kv * tiles_max * segs.n <= cuda_launch::device_sms(s))
+        want_ntl2 = false;
     const int ntl = want_ntl2 ? 2 : 1;
     for (int k = 0; k < segs.n; ++k) {
         const int tiles = ((segs.row0[k + 1] - segs.row0[k]) * (n_head / n_kv) + 15) / 16;
@@ -615,13 +624,13 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
     };
     if constexpr (HD == 128 || HD == 256) {
         if (ntl == 2) {
-            if (f4) run(decode_mma_kernel<HD, true, true, 2, DecSegs>);
+            if (HD == 256 && f4) run(decode_mma_kernel<256, true, true, 2, DecSegs>);   // a drafter's cache is not NVFP4
             else if (i8) run(decode_mma_kernel<HD, true, false, 2, DecSegs>);
             else run(decode_mma_kernel<HD, false, false, 2, DecSegs>);
         }
     }
     if (ntl == 1) {
-        if (f4) run(decode_mma_kernel<HD, true, true, 1, DecSegs>);
+        if (HD == 256 && f4) run(decode_mma_kernel<256, true, true, 1, DecSegs>);
         else if (i8) run(decode_mma_kernel<HD, true, false, 1, DecSegs>);
         else run(decode_mma_kernel<HD, false, false, 1, DecSegs>);
     }

@@ -1,7 +1,42 @@
 // src/models/deepseek41/session_state.cpp - Session state: running state, memory limits, expert counts and map, cell save and restore, KV trim and room.
 #include "models/deepseek41/session_internal.hpp"
+#include "basalt/core/profile_learning.hpp"
 
 namespace basalt::models::deepseek41 {
+
+void Session::between_requests() {
+    const auto& opt = m_.tiers();
+    if (core::profile_save_due(!opt.expert_profile_save.empty(), opt.expert_profile_save_min,
+                               profile_saved_at_, std::chrono::steady_clock::now())) save_profile("periodic");
+}
+
+void Session::end_serving() {
+    if (!m_.tiers().expert_profile_save.empty()) save_profile("exit");
+}
+
+void Session::save_profile(const char* why) {
+    // All slots share the model's tiers. The serving loop calls only slot zero once the last request finishes.
+    int64_t lookups = 0;
+    for (int card = 0; card < m_.cards(); ++card) {
+        const auto& t = m_.shared_tier(card).tier;
+        if (!t) return;
+        lookups += t->lookups() + t->offloaded();
+    }
+    if (lookups == saved_lookups_) return;
+    profile_saved_at_ = std::chrono::steady_clock::now();
+    std::vector<std::pair<int32_t, int32_t>> pairs;
+    for (int card = 0; card < m_.cards(); ++card) m_.shared_tier(card).tier->append_profile(pairs);
+    const auto& path = m_.tiers().expert_profile_save;
+    std::string err;
+    if (pairs.size() != (size_t) g_.n_layers * g_.n_expert) {
+        basalt::log::warn("basalt serve", "the expert profile was not saved: incomplete layer coverage");
+    } else if (core::write_expert_profile(path, m_.tiers().paths.front(), g_.n_layers, g_.n_expert, pairs, err)) {
+        saved_lookups_ = lookups;
+        basalt::log::info("basalt serve", "expert profile saved to %s (%s)", path.c_str(), why);
+    } else {
+        basalt::log::warn("basalt serve", "the expert profile was not saved: %s", err.c_str());
+    }
+}
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
     if (!ops_) return {model::Status::NotImplemented, "no state yet"};
@@ -21,7 +56,8 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     if (!ops_) return {model::Status::Error, "no state yet"};
-    if (pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
+    if (pos < 0 || pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
+    kv_valid_ = pos;
     for (int c = 0; c < nc_; ++c) op_[(size_t) c]->turn_restored();
     whole_from_ = 0;
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
@@ -42,16 +78,28 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
     release_short_prompt();
     expert_slots = 0;
-    for (int c = 0; c < nc_; ++c) {
-        core::OnDevice here(cs_[(size_t) c].dev);
-        if (low) {
+    if (low) {
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
             t[c]->lend_all();
-        } else {
-            if (!t[c]->reclaim(e)) return {model::Status::Error, e};
-            t[c]->grow();
         }
-        expert_slots += t[c]->gpu_slots();
+    } else {
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            if (!t[c]->reclaim(e)) return {model::Status::Error, e};
+        }
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            t[c]->grow_start();
+        }
+        bool grew = true;
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            if (!t[c]->grow_finish()) grew = false;
+        }
+        if (!grew) return {model::Status::Error, "failed to grow the VRAM expert tiers"};
     }
+    for (int c = 0; c < nc_; ++c) expert_slots += t[c]->gpu_slots();
     return {};
 }
 
@@ -96,7 +144,8 @@ std::string Session::info_words() const {
     // the caches grow with the conversation: a whole context's bytes beyond what the load reported
     const std::string room = m_.context_room() > 0
         ? " " + core::kv_room_word(core::LoadProgress::cuda(0), m_.context_room(), m_.context()) : std::string();
-    return (words.empty() ? kv : words) + room;
+    const std::string ple = m_.ple_io()[0] ? std::string(" ple_io=") + m_.ple_io() : std::string();
+    return (words.empty() ? kv : words) + ple + room;
 }
 
 size_t Session::cells_bytes(int64_t positions) const {
@@ -121,8 +170,10 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 // The tokens below `positions` come back with them, so the n-gram history is the caller's `tokens`.
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (!ops_) return {model::Status::Error, "no state yet"};
+    if (positions > m_.context()) return {model::Status::Error, "deepseek41: positions past the context"};   // no room would help
+    if (model::Result b = kv_back(positions); !b.ok()) return b;
     std::string e;
-    if (!ensure_positions(positions, e)) return {model::Status::Error, e};
+    kv_valid_ = 0;
     if (!op_[(size_t) 0]->restore_cache(stream_on(0), kv, e)) return {model::Status::Error, e};
     if (split_) {
         size_t n0 = 0;
@@ -132,13 +183,49 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         const std::vector<core::ConversationKv> head_kv(kv.begin() + (ptrdiff_t) at, kv.end());
         if (!op_[(size_t) head_]->restore_cache(stream_on(head_), head_kv, e)) return {model::Status::Error, e};
     }
+    cells_restored(positions);
+    return {};
+}
+
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    if (!src || src == this || &src->m_ != &m_ || !copies_cells() || !ops_ || !src->ops_ ||
+        positions <= 0 || positions > src->kv_valid_ || !prefillp::may_save(positions, src->whole_from_))
+        return false;
+    for (int c = 0; c < nc_; ++c)
+        if (!op_[c] || !src->op_[c]) return false;
+    return true;
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    if (!can_copy_cells_from(from, positions))
+        return {model::Status::Error, "deepseek41: invalid source for slot checkpoint"};
+    const auto& src = static_cast<const Session&>(from);
+    if (model::Result backed = kv_back(positions); !backed.ok()) return backed;
+    std::string err;
+    kv_valid_ = 0;
+    for (int c = 0; c < nc_; ++c) {
+        if (!op_[c]->copy_prefix(*src.op_[c], positions, src.stream_on(c), stream_on(c), err)) {
+            kv_valid_ = 0;
+            return {model::Status::Error, err.empty() ? "deepseek41: copying a slot checkpoint failed" : err};
+        }
+    }
+    cells_restored(positions);
+    return {};
+}
+
+void Session::cells_restored(int64_t positions) {
     kv_valid_ = positions;
+    whole_from_ = 0;
     feat_n_ = 0;
     staged_ = false;
-    last_drawn_.drawn = false;
+    holding_ = false;
+    held_ = {};
+    last_drawn_ = {};
     has_sampling_ = false;
+    drop_row0();
+    if (prefill_) prefill_->cancel_ahead();
     if (drafter_) drafter_->reset(dwin_);
-    return {};
 }
 
 model::Result Session::set_history(const int32_t* tokens, int64_t n) {
@@ -156,7 +243,7 @@ void Session::kv_trim(int64_t positions) {
     kv_valid_ = std::min(kv_valid_, keep);
     if ((int64_t) hist_.size() > keep) {
         hist_.resize((size_t) keep);
-        if (keep < whole_from_) whole_from_ = 0;
+        if (keep == 0) whole_from_ = 0;
         feat_n_ = 0;
         staged_ = false;
         last_drawn_.drawn = false;
@@ -172,6 +259,21 @@ std::string Session::kv_pool_line() const {
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
                   (double) p.budget() / 1048576.0, (double) backed / 1048576.0);
     return line;
+}
+
+int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
+    if (positions > m_.context()) return 0;
+    const auto* other = dynamic_cast<const Session*>(&freed);
+    if (!other || &other->m_ != &m_) return -1;
+    std::array<core::KvCardNeed, 2> cards{};
+    size_t n = 0;
+    for (int c = 0; c < nc_; ++c) {
+        if (!op_[(size_t) c] || !other->op_[(size_t) c]) continue;
+        const core::SharedKvPool& shared = m_.kv_pool(c);
+        const std::lock_guard<std::mutex> lk(shared.mu);
+        cards[n++] = {op_[(size_t) c]->kv_growth(positions), shared.pool.free(), other->op_[(size_t) c]->kv_pool_held()};
+    }
+    return core::kv_pool_fits_after(cards.data(), n);
 }
 
 // Each card's expert tier wants the slots that caches closed back (core::ExpertTier::closed_wanted).

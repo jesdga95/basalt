@@ -17,6 +17,7 @@
 #include <cuda_runtime.h>
 
 
+#include <algorithm>
 #include <cfloat>
 #include <cmath>
 

@@ -1,5 +1,6 @@
 // src/models/deepseek41/ops_kernels_attn.cpp - KernelOps attention: compressor arguments, attention rows and the tier check.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -91,54 +92,9 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     // window latents, beside the query path: one product over every row, each segment's rows into its ring
     kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
     if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
-    kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
-    if (n_segs == 1) {
-        kv_window(kvraw_, (const float*) kvn->ptr, dpos(0), nr[0], g_.rms_eps, freq_[kind], nullptr,
-                  seg[0]->ring_[il], fmt_, br_[0]);
-    } else {
-        KvWindowBatch kb;
-        for (int i = 0; i < n_segs; ++i) {
-            kb.ring[i] = seg[i]->ring_[il];
-            for (int t = 0; t < nr[i]; ++t) kb.row_seg[row0[i] + t] = (uint8_t) i;
-        }
-        kv_window_batch(kvraw_, (const float*) kvn->ptr, qpos, R, g_.rms_eps, freq_[kind], kb, fmt_, br_[0]);
-    }
-
-    // the compressor and the indexer's head weights read only x: beside the query path as well
     const int ks = ratio ? kv_source(il) : -1;
     const bool compressing = ratio && ks == il, indexing = ratio && index_source(il) == il;
-    if (compressing || indexing) {
-        if (!after(ms, br_[1], br_ev_[1])) return failed("attention branch");
-    }
-    if (compressing) {
-        if (!W("attn_compressor_kv.weight") || !W("attn_compressor_norm.weight") ||
-            (ratio == 2 && !W("attn_compressor_gate.weight"))) {
-            err = "deepseek41: layer " + std::to_string(il) + " lacks compressor tensors";
-            return false;
-        }
-        for (int i = 0; i < n_segs; ++i) {
-            const CompressArgs ca = seg[i]->compress_args(il);
-            const float* xs = x + (size_t) row0[i] * kAttnEmbd;
-            if (nr[i] > 1) compress_window(ca, xs, dpos(i), nr[i], seg[i]->cws_l_[il], br_[1]);
-            else compress(ca, xs, dpos(i), 1, cws_, br_[1]);
-        }
-    }
     IndexerArgs ia;
-    if (indexing) {
-        const DevTensor *iqb = W("indexer.attn_q_b.weight"), *ipj = W("indexer.proj.weight");
-        if (!iqb || !ipj) {
-            err = "deepseek41: layer " + std::to_string(il) + " lacks indexer tensors";
-            return false;
-        }
-        ia.mode = index_mode(il);
-        ia.ratio = ratio;
-        ia.format = fmt_;
-        ia.n_embd = kAttnEmbd;
-        ia.n_comp = ctx_ / ratio + 1;   // the buffers' row capacity; only the visible rows are scored
-        ia.w_q = (const uint16_t*) iqb->ptr;
-        ia.w_proj = (const uint16_t*) ipj->ptr;
-        ia.rope_freq = freq_[1];
-    }
     const auto index_seg = [&](int i) {   // the indexer's head weights then its selection share one workspace
         ia.comp_ik = seg[i]->comp_ik_[ks];
         ia.cand_ids = cand_ + (size_t) row0[i] * kMaxCandBlocks;
@@ -147,12 +103,68 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         ia.out_n = idn_ + row0[i];
         indexer_weights(ia, x + (size_t) row0[i] * kAttnEmbd, nr[i], iws_, br_[1]);
     };
-    if (indexing) index_seg(0);
+    {
+        const kernels::PdlScope pdl_off(false);
+        kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
+        adapt(il, {{At::Kv, kvraw_}}, x, R, 1, br_[0]);
+        if (n_segs == 1) {
+            kv_window(kvraw_, (const float*) kvn->ptr, dpos(0), nr[0], g_.rms_eps, freq_[kind], nullptr,
+                      seg[0]->ring_[il], fmt_, br_[0]);
+        } else {
+            KvWindowBatch kb;
+            for (int i = 0; i < n_segs; ++i) {
+                kb.ring[i] = seg[i]->ring_[il];
+                for (int t = 0; t < nr[i]; ++t) kb.row_seg[row0[i] + t] = (uint8_t) i;
+            }
+            kv_window_batch(kvraw_, (const float*) kvn->ptr, qpos, R, g_.rms_eps, freq_[kind], kb, fmt_, br_[0]);
+        }
+
+        // the compressor and the indexer's head weights read only x: beside the query path as well
+        if (compressing || indexing) {
+            if (!after(ms, br_[1], br_ev_[1])) return failed("attention branch");
+        }
+        if (compressing) {
+            if (!W("attn_compressor_kv.weight") || !W("attn_compressor_norm.weight") ||
+                (ratio == 2 && !W("attn_compressor_gate.weight"))) {
+                err = "deepseek41: layer " + std::to_string(il) + " lacks compressor tensors";
+                return false;
+            }
+            for (int i = 0; i < n_segs; ++i) {
+                const CompressArgs ca = seg[i]->compress_args(il);
+                const float* xs = x + (size_t) row0[i] * kAttnEmbd;
+                if (nr[i] > 1) compress_window(ca, xs, dpos(i), nr[i], seg[i]->cws_l_[il], br_[1]);
+                else compress(ca, xs, dpos(i), 1, cws_, br_[1]);
+            }
+        }
+        if (indexing) {
+            const DevTensor *iqb = W("indexer.attn_q_b.weight"), *ipj = W("indexer.proj.weight");
+            if (!iqb || !ipj) {
+                err = "deepseek41: layer " + std::to_string(il) + " lacks indexer tensors";
+                return false;
+            }
+            ia.mode = index_mode(il);
+            ia.ratio = ratio;
+            ia.format = fmt_;
+            ia.n_embd = kAttnEmbd;
+            ia.n_comp = ctx_ / ratio + 1;   // the buffers' row capacity; only the visible rows are scored
+            ia.w_q = (const uint16_t*) iqb->ptr;
+            ia.w_proj = (const uint16_t*) ipj->ptr;
+            ia.rope_freq = freq_[1];
+            index_seg(0);
+        }
+    }
 
     // query path; its latent is also the indexer's input
     QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
-    q_latent(xq_, qw, R, qr_, xq2_, stream);
+    if (touched(il, At::Qa)) {   // the step comes before the latent's norm
+        kernels::native_mmvq(qa->type, qa->ptr, xq_, qr_, kAttnEmbd, kAttnQRank, R, stream);
+        adapt(il, {{At::Qa, qr_}}, x, R, 0, stream);
+        q_latent_norm(qw, R, qr_, xq2_, stream);
+    } else {
+        q_latent(xq_, qw, R, qr_, xq2_, stream);
+    }
     if (indexing) {
+        const kernels::PdlScope pdl_off(false);
         // the selection waits for the latent, the head weights and the layer's index keys; each later segment's
         // head weights follow the last selection on the same branch (one workspace)
         if (!after(ms, br_[1], br_ev_[2])) return failed("attention branch");
@@ -161,7 +173,13 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
             indexer_rank(ia, qr_ + (size_t) row0[i] * kAttnQRank, dpos(i), nr[i], iws_, br_[1]);
         }
     }
-    q_heads(qw, R, qpos, rope_[kind], xq2_, q_, stream);
+    if (touched(il, At::Qb)) {   // and before the heads' rotation
+        kernels::native_mmvq(qb->type, qb->ptr, xq2_, q_, kAttnQRank, kAttnHeads * kAttnHeadDim, R, stream);
+        adapt(il, {{At::Qb, q_}}, qr_, R, 0, stream);
+        rope_rows(q_, R * kAttnHeads, kAttnHeadDim, kAttnHeads, qpos, rope_[kind], false, stream);
+    } else {
+        q_heads(qw, R, qpos, rope_[kind], xq2_, q_, stream);
+    }
     if (!after(br_[0], ms, br_ev_[4]) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
         return failed("attention branch");
     const int sel = ratio ? kTopK : 0;
@@ -185,7 +203,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         a.sinks = (const float*) sk->ptr;
         a.pos = dp;
         a.rope = rope_[kind];
-        a.out = attn_;
+        a.xq_out = xq_;
         sparse_mqa(a, mws_, stream);
     } else {
         MqaBatchArgs ba;
@@ -201,7 +219,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         ba.sinks = (const float*) sk->ptr;
         ba.qpos = qpos;
         ba.rope = rope_[kind];
-        ba.out = attn_;
+        ba.xq_out = xq_;
         const int kv_src = ratio ? kv_source(il) : -1;
         for (int i = 0; i < n_segs; ++i) {
             ba.seg[i].win = seg[i]->ring_[il];
@@ -216,13 +234,15 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     }
 
     AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
-    attn_out(attn_, ow, R, xq_, oa_, out, stream);
+    attn_out_q8(xq_, ow, R, xq_, oa_, out, stream);
+    adapt(il, {{At::Out, out}}, oa_, R, 0, stream);
+    adapt(il, {{At::OutAfter, out}}, out, R, 0, stream);
     return true;
 }
 
-/// The expert staging and the card's tier, built on first use.
-bool KernelOps::ensure_tier(std::string& err) {
-    if (tier_) return true;
+/// Small pinned expert staging buffers for this card, separated so split loads can allocate every card's staging
+/// before any card's ExpertTier pins host RAM.
+bool KernelOps::ensure_staging(std::string& err) {
     core::OnDevice here(dev_);
     const int rows = m_.batch_rows();
     const int routed = rows * g_.n_used;   // routed outputs of a batch window: rows x routed experts
@@ -234,7 +254,7 @@ bool KernelOps::ensure_tier(std::string& err) {
         c.has_gguf = st.gguf;
         c.has_v8 = st.v8;
         c.share_g.assign((size_t) g_.n_layers * (kMaxK + 1), nullptr);
-        if ((c.has_gguf && !c.alloc(&c.ex_xq, st.xq)) || (c.has_exl3 && !c.alloc(&c.ex_xf32, st.xf32)) || !c.alloc(&c.ex_scr, st.scr) ||
+        if ((c.has_gguf && !c.alloc(&c.ex_xq, st.xq)) || !c.alloc(&c.ex_scr, st.scr) ||
             !c.alloc((void**) &c.ex_rows, st.rows) || !c.alloc(&c.ex_plan, st.plan) || !c.alloc(&c.ex_plan2, st.plan))
             return oom(err);
         // the hits plan of a token and the CPU's rows are mapped host memory read by kernels (a captured launch reads
@@ -249,10 +269,15 @@ bool KernelOps::ensure_tier(std::string& err) {
         }
         for (int k = 0; k < kLookupK; ++k) c.h_ids[k] = kIdPending;
         *c.h_join = 0;
+        const size_t join_off = ((size_t) routed * g_.n_embd * 4 + 255) & ~(size_t) 255;
+        c.d_peer_join = (uint32_t*) ((uint8_t*) c.ex_rows + join_off);
+        if (cudaMemset(c.d_peer_join, 0, 64) != cudaSuccess) {
+            err = "deepseek41: cannot zero peer join word";
+            return false;
+        }
         c.experts = true;
     }
     ex_xq_ = sc_->ex_xq;
-    ex_xf32_ = sc_->ex_xf32;
     ex_scr_ = sc_->ex_scr;
     ex_rows_ = sc_->ex_rows;
     ex_plan_ = sc_->ex_plan;
@@ -263,24 +288,36 @@ bool KernelOps::ensure_tier(std::string& err) {
     d_ids_host_ = sc_->d_ids_host;
     h_join_ = sc_->h_join;
     d_join_ = sc_->d_join;
+    d_peer_join_ = sc_->d_peer_join;
+    DsModel::SharedTier& shared = m_.shared_tier(card_);
+    if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) rows * g_.n_embd * 4, kMapped) != cudaSuccess) ||
+        (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) routed * g_.n_embd * 4, kMapped) != cudaSuccess)) {
+        (void) cudaGetLastError();
+        err = "deepseek41: cannot allocate the pinned expert staging";
+        return false;
+    }
+    h_x_ = shared.h_x;
+    h_rows_ = shared.h_rows;
+    if (cudaHostGetDevicePointer((void**) &d_rows_, h_rows_, 0) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**) &d_x_host_, h_x_, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "deepseek41: cannot map the expert rows";
+        return false;
+    }
+    return true;
+}
+
+/// The expert staging and the card's tier, built on first use.
+bool KernelOps::ensure_tier(std::string& err) {
+    if (tier_) return true;
+    if (!ensure_staging(err)) return false;
+    core::OnDevice here(dev_);
+    const int rows = m_.batch_rows();
+    const int routed = rows * g_.n_used;   // routed outputs of a batch window: rows x routed experts
     DsModel::SharedTier& shared = m_.shared_tier(card_);
     if (shared.tier) {   // another session opened this card's tier: the sessions run one at a time over the same rows
         tier_ = shared.tier;
-        h_x_ = shared.h_x;
-        h_rows_ = shared.h_rows;
-        if (cudaHostGetDevicePointer((void**) &d_rows_, h_rows_, 0) != cudaSuccess ||
-            cudaHostGetDevicePointer((void**) &d_x_host_, h_x_, 0) != cudaSuccess) {
-            err = "deepseek41: cannot map the expert rows";
-            return false;
-        }
         return true;
-    }
-    if (cudaHostAlloc((void**) &h_x_, (size_t) rows * g_.n_embd * 4, kMapped) != cudaSuccess ||
-        cudaHostAlloc((void**) &h_rows_, (size_t) routed * g_.n_embd * 4, kMapped) != cudaSuccess ||
-        cudaHostGetDevicePointer((void**) &d_rows_, h_rows_, 0) != cudaSuccess ||
-        cudaHostGetDevicePointer((void**) &d_x_host_, h_x_, 0) != cudaSuccess) {
-        err = "deepseek41: cannot allocate the pinned expert staging";
-        return false;
     }
     core::PeerExperts::set_capacity((int64_t) routed);   // a batch window's entries on a second card
     auto t = std::make_shared<core::ExpertTier>(m_.tier_spec(card_));
@@ -292,34 +329,55 @@ bool KernelOps::ensure_tier(std::string& err) {
         return false;
     }
     if (!t->open(r, h_rows_, *reads, err)) return false;
+    for (const auto& peer : t->peers()) {
+        if (peer && peer->enable_p2p_output(dev_, ex_rows_, d_peer_join_)) {
+            basalt::log::info("basalt deepseek41", "peer GPU %d: direct P2P expert output scatter enabled", peer->device());
+        }
+    }
     tier_ = t;
-    shared = {std::move(t), h_x_, h_rows_};
+    shared.tier = std::move(t);
     return true;
 }
 
-// Kernels write the mapped activation and ids: no copy-engine job queues behind the copies of experts.
-void KernelOps::stage_rows(int T, const float* x, void* stream) {
-    copy_rows(x, d_x_host_, T * g_.n_embd, stream);
+// GGUF packs write mapped host rows and Q8_1 activations with a kernel so no copy-engine job queues behind expert
+// copies. STQ packs read the device input directly and copy host rows via D2H cudaMemcpyAsync (out_stream_ only runs
+// when experts spill to the file tier).
+bool KernelOps::stage_rows(int T, const float* x, void* stream, std::string& err) {
+    if (ex_xq_ && !sc_->has_exl3) {
+        stage_rows_q8_1(x, d_x_host_, ex_xq_, T, g_.n_embd, stream);
+        return true;
+    }
+    staged_x_ = x;
+    const size_t bytes = (size_t) T * (size_t) g_.n_embd * sizeof(float);
+    if (bytes > 0) {
+        const cudaError_t rc = cudaMemcpyAsync(h_x_, x, bytes, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+        if (rc != cudaSuccess) {
+            err = std::string("deepseek41: stage expert rows: ") + cudaGetErrorString(rc);
+            return false;
+        }
+    }
     if (ex_xq_) kernels::quantize_q8_1_rows(x, T, g_.n_embd, ex_xq_, stream);
-    if (ex_xf32_) kernels::exl3_copy_rows(x, (float*) ex_xf32_, (int64_t) T * g_.n_embd, stream);
+    return true;
 }
 
 bool KernelOps::routed_experts(int il, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                     std::string& err) {
     if (!ensure_tier(err)) return false;
-    stage_rows(1, x, stream);
+    if (!stage_rows(1, x, stream, err)) return false;
     stage_ids(1, ids, stream);
     return routed_experts_staged(il, x, ids, w, out, stream, err);
 }
 
-bool KernelOps::routed_experts_staged(int il, const float*, const int32_t*, const float* w, float* out, void* stream,
+bool KernelOps::routed_experts_staged(int il, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                            std::string& err) {
-    return routed_run(il, w, out, nullptr, stream, err);
+    if (ids) staged_ids_ = ids;
+    return routed_run(il, w, out, nullptr, stream, err, x);
 }
 
-bool KernelOps::routed_and_shared_staged(int il, const float*, const int32_t*, const float* w, float* out, float* shared_out,
+bool KernelOps::routed_and_shared_staged(int il, const float* x, const int32_t* ids, const float* w, float* out, float* shared_out,
                               void* stream, std::string& err) {
-    return routed_run(il, w, out, shared_out, stream, err);
+    if (ids) staged_ids_ = ids;
+    return routed_run(il, w, out, shared_out, stream, err, x);
 }
 
 }  // namespace basalt::models::deepseek41

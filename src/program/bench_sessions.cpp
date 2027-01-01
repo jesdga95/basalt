@@ -4,9 +4,78 @@
 #include "bench_options.hpp"
 #include "bench_phases.hpp"
 
+#include <fstream>
+#include <random>
+#include <set>
+
 namespace {
 
 double secs(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
+
+struct BatchNonces {
+    std::vector<int64_t> alphabet;
+    size_t width = 0, decode_offset = 0;
+
+    bool prepare(const bench_detail::Options& o, const std::vector<std::vector<int64_t>>& decode_ids,
+                 const std::vector<int64_t>& body, std::string& err) {
+        // The prefill wrapper can differ from the chat template. Leave custom prompts without a known boundary intact.
+        const auto prefix = fs::path(o.fixtures) / "decode-prefix.ids";
+        if (!o.decode.empty() && fs::exists(prefix)) {
+            std::vector<std::vector<int64_t>> lines;
+            if (!basalt::program::read_id_lines(prefix.string(), lines, err)) return false;
+            if (lines.size() != 1) {
+                err = "decode-prefix.ids needs one line of ids before the user content";
+                return false;
+            }
+            const auto& pre = lines.front();
+            for (const auto& ids : decode_ids) {
+                if (ids.empty()) continue;
+                if (ids.size() <= pre.size() || !std::equal(pre.begin(), pre.end(), ids.begin())) {
+                    err = "decode-prefix.ids does not match the decode fixtures";
+                    return false;
+                }
+            }
+            decode_offset = pre.size();
+        }
+        if (!decode_offset && o.depths.empty()) return true;
+
+        // Encode the request number in fixture content tokens, within the four prefill nonce positions.
+        const uint64_t count = (uint64_t) o.reps * o.concurrency;
+        std::set<int64_t> seen;
+        for (int64_t token : body) {
+            if (token >= 1000 && token <= 150000 && seen.insert(token).second) alphabet.push_back(token);
+            if (alphabet.size() == count) break;
+        }
+        uint64_t last = count - 1;
+        while (last && width < 4 && alphabet.size() > 1) {
+            last /= alphabet.size();
+            ++width;
+        }
+        if (last) err = "fixture has too few distinct content tokens for --concurrency and -r in four nonce positions";
+        return !last;
+    }
+
+    std::vector<std::vector<int64_t>> prompts(const std::vector<int64_t>& ids, size_t offset, bool insert,
+                                              int count, int run) const {
+        std::vector<std::vector<int64_t>> batch((size_t) count);
+        uint64_t index = (uint64_t) (run - 1) * count;
+        for (auto& prompt : batch) {
+            if (insert && !offset) {
+                prompt = ids;
+                continue;
+            }
+            prompt.reserve(ids.size() + (insert ? width : 0));
+            prompt.insert(prompt.end(), ids.begin(), ids.begin() + offset);
+            uint64_t n = index++;
+            for (size_t k = 0; k < width; ++k) {
+                prompt.push_back(alphabet[n % alphabet.size()]);
+                n /= alphabet.size();
+            }
+            prompt.insert(prompt.end(), ids.begin() + offset + (insert ? 0 : width), ids.end());
+        }
+        return batch;
+    }
+};
 
 std::string sampling_keys(double temperature, unsigned long long seed) {
     std::string k;
@@ -40,12 +109,12 @@ WinStats window_stats(const LogBlock& b) {
     if (b.empty()) return s;
     s.present = true;
     s.windows = (long long) b.size();
-    std::array<std::vector<double>, 17> by;
+    std::array<std::vector<double>, WinStats::kMaxT + 1> by;
     double sum_t = 0, toks = 0;
     for (const auto& w : b) {
         sum_t += w[0];
         toks += w[1] + 1;
-        const int t = std::clamp((int) w[0], 0, 16);
+        const int t = std::clamp((int) w[0], 0, WinStats::kMaxT);
         if (w[2] == 0) by[(size_t) t].push_back(w[4]);
     }
     s.mean_t = sum_t / (double) b.size();
@@ -54,8 +123,9 @@ WinStats window_stats(const LogBlock& b) {
     for (const auto& v : by) n_all += v.size();
     for (size_t t = 0; t < by.size(); ++t) {
         if (by[t].empty()) continue;
-        std::sort(by[t].begin(), by[t].end());
-        s.verify_ms[t] = by[t][by[t].size() / 2];
+        const auto mid = by[t].begin() + by[t].size() / 2;
+        std::nth_element(by[t].begin(), mid, by[t].end());
+        s.verify_ms[t] = *mid;
         s.share[t] = (double) by[t].size() / (double) std::max<size_t>(n_all, 1);
         s.mix += s.share[t] * s.verify_ms[t];
     }
@@ -146,8 +216,13 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                                      std::vector<Result>& results, std::string& engine_args_text, const Nvml& nvml,
                                      const std::vector<Nvml::Snap>& gpus_start, bool do_perf) {
     const std::string draft_log = (fs::path(work) / "draft.log").string();
-    const bool windows_on = !o.no_windows;
+    const bool windows_on = !o.no_windows && o.concurrency == 1;
     if (do_perf) {
+        BatchNonces nonces;
+        if (o.concurrency > 1 && !prefill_parts.empty() && !nonces.prepare(o, decode_ids, prefill_parts[1], err)) {
+            basalt::log::error("basalt-bench", "%s", err.c_str());
+            return 2;
+        }
         if (windows_on) {
             std::remove(draft_log.c_str());
             set_arg(perf_args, "--draft-log", draft_log);
@@ -157,12 +232,12 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
         // fresh process and each prefill depth in its own, so every measurement is the first of its kind.
         struct Session {
             std::vector<std::string> decode;
-            std::vector<long long> depths;
+            std::vector<PrefillDepth> depths;
         };
         std::vector<Session> sessions;
         if (o.community) {
             sessions.push_back({o.decode, {}});
-            for (long long d : o.depths) sessions.push_back({{}, {d}});
+            for (const auto& d : o.depths) sessions.push_back({{}, {d}});
         } else {
             sessions.push_back({o.decode, o.depths});
         }
@@ -181,6 +256,12 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
         if (!eng.start(engine_bin, perf_args, log_path, err)) {
             cleanup.on = false;   // the line above names this log: keep the directory it sits in
             basalt::log::error("basalt-bench", "%s (engine log: %s)", err.c_str(), log_path.c_str());
+            return 1;
+        }
+        if (o.concurrency > 1 && std::atoll(eng.info["batch_slots"].c_str()) < o.concurrency) {
+            basalt::log::error("basalt-bench", "concurrency %d requires at least %d slots (INFO batch_slots=%s)",
+                               o.concurrency, o.concurrency, eng.info["batch_slots"].c_str());
+            eng.stop();
             return 1;
         }
         {   // fixtures of another tokenizer would fail at the first request with ids past the vocabulary
@@ -206,18 +287,25 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
             }
         }
         if (o.community) {
-            // every expert must sit in VRAM, the peer GPU or RAM: reads from the file would make the row incomparable
+            // The engine reports where the routed experts live. A run that reads some of them from the SSD is
+            // no longer refused: under the preset's locked parameters placement is engine output, and the row
+            // records it. An engine that reports nothing stays refused — without words the row cannot say its
+            // placement.
             const char* k = "spill_bytes";
-            const double spill = eng.info.count(k) ? std::atof(eng.info[k].c_str()) / 1073741824.0 : -1.0;
-            if (spill != 0.0) {
+            if (!eng.info.count(k)) {
                 eng.stop();
-                if (spill < 0)
-                    basalt::log::warn("basalt-bench", "the engine did not report where the experts live; cannot check for SSD spill");
-                else
-                    basalt::log::error("basalt-bench", "this run would read %.1f GiB of experts from the SSD. Community runs need every "
-                                 "expert in VRAM, the peer GPU or RAM: free roughly %.0f GiB more RAM (close other programs) "
-                                 "and run again. No row was written.", spill, std::ceil(spill));
+                basalt::log::warn("basalt-bench", "the engine did not report where the experts live; cannot check for SSD spill");
                 return 1;
+            }
+            if (si == 0) {
+                const double spill = std::atof(eng.info[k].c_str()) / 1073741824.0;
+                if (spill > 0.0) {
+                    if (eng.info.count("spill_experts"))
+                        basalt::log::info("basalt-bench", "the row records %lld experts on SSD (%.1f GiB read from the file)",
+                                          std::atoll(eng.info["spill_experts"].c_str()), spill);
+                    else
+                        basalt::log::info("basalt-bench", "the row records %.1f GiB of experts read from the file", spill);
+                }
             }
         }
         if (o.community && eng.info.count("host_weight_bytes")) {
@@ -245,11 +333,25 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
             while (std::getline(lg, l))
                 if (l.find("peer GPU") != std::string::npos && l.find("experts") != std::string::npos) peer_line = l;
         }
-        const std::string eng_primary_bus = eng.info.count("gpus") ? eng.info["gpus"].substr(0, eng.info["gpus"].find(',')) : std::string();
-        auto snap_primary = [&]() {
-            Nvml::Snap s;
-            if (!eng_primary_bus.empty() && nvml.snap_bus(eng_primary_bus, s)) return s;
-            return nvml.snap(0);
+        const std::vector<std::string> eng_buses = basalt::program::split_gpu_ids(eng.info.count("gpus") ? eng.info["gpus"] : "");
+        const std::string eng_primary_bus = eng_buses.empty() ? std::string() : eng_buses[0];
+        auto snap_clocks = [&](Result& r) {
+            bool primary_sampled = false;
+            for (const std::string& id : eng_buses) {
+                Nvml::Snap g;
+                if (!nvml.snap_bus(id, g)) continue;
+                r.gpu_clocks.push_back({basalt::program::normalize_bus_id(id), g.sm_mhz, g.mem_mhz});
+                if (id == eng_primary_bus) {
+                    r.sm_mhz = g.sm_mhz;
+                    r.mem_mhz = g.mem_mhz;
+                    primary_sampled = true;
+                }
+            }
+            if (!primary_sampled) {
+                const Nvml::Snap d = nvml.snap(0);
+                r.sm_mhz = d.sm_mhz;
+                r.mem_mhz = d.mem_mhz;
+            }
         };
         for (int run = 1; run <= o.reps && !failed; ++run) {
             for (size_t i = 0; i < kDecodeCount && !failed; ++i) {
@@ -262,25 +364,32 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                     keys += " grammar=";
                     keys += kDecode[i].grammar;
                 }
-                if (!eng.request(keys, kDecode[i].max_new, decode_ids[i], r.d)) {
+                if (o.concurrency > 1) {
+                    const auto prompts = nonces.prompts(decode_ids[i], nonces.decode_offset, true, o.concurrency, run);
+                    if (!eng.batch_request(keys, kDecode[i].max_new, prompts, r.slots, err)) {
+                        basalt::log::error("basalt-bench", "%s (run %d): %s", r.name.c_str(), run, err.c_str());
+                        failed = true;
+                        break;
+                    }
+                } else if (!eng.request(keys, kDecode[i].max_new, decode_ids[i], r.d)) {
                     basalt::log::error("basalt-bench", "%s (run %d): %s", r.name.c_str(), run, r.d.err.c_str());
                     failed = true;
                     break;
                 }
-                const Nvml::Snap s = snap_primary();
-                r.sm_mhz = s.sm_mhz;
-                r.mem_mhz = s.mem_mhz;
+                snap_clocks(r);
                 ++n_requests;
                 ++n_decode_requests;
-                basalt::log::raw("  run %d %-7s %.1f tok/s, %lld tokens\n", run, r.name.c_str(), tok_s(r.d), r.d.generated);
+                if (o.concurrency == 1)
+                    basalt::log::raw("  run %d %-7s %.1f tok/s, %lld tokens\n", run, r.name.c_str(), tok_s(r.d), r.d.generated);
+                else
+                    basalt::log::raw("  run %d %-7s %d concurrent requests\n", run, r.name.c_str(), o.concurrency);
                 results.push_back(std::move(r));
             }
             for (size_t pi = 0; pi < sess.depths.size() && !failed; ++pi) {
-                const long long depth = sess.depths[pi];
+                const auto [depth, n_body] = sess.depths[pi];
                 const auto& pre = prefill_parts[0];
                 const auto& body = prefill_parts[1];
                 const auto& post = prefill_parts[2];
-                const size_t n_body = std::max<size_t>(1, (size_t) std::llround((double) body.size() * (double) depth / (double) kPrefillBase));
                 std::vector<int64_t> ids(pre);
                 // a nonce below the vocabulary (the engine reports its size as logit_bias), so no prompt prefix repeats
                 const int64_t n_vocab = eng.info.count("logit_bias") ? std::atoll(eng.info["logit_bias"].c_str()) : 0;
@@ -293,29 +402,41 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                 r.name = "prefill";
                 r.run = run;
                 r.depth = depth;
-                if (!eng.request(" top_p=0.95 top_k=20", depth == kPrefillBase ? kPrefillBaseDecode : 1, ids, r.d)) {
+                if (o.concurrency > 1) {
+                    const auto prompts = nonces.prompts(ids, pre.size(), false, o.concurrency, run);
+                    if (!eng.batch_request(" top_p=0.95 top_k=20", depth == kPrefillBase ? kPrefillBaseDecode : 1,
+                                           prompts, r.slots, err)) {
+                        basalt::log::error("basalt-bench", "pp%lld (run %d): %s", depth, run, err.c_str());
+                        failed = true;
+                        break;
+                    }
+                } else if (!eng.request(" top_p=0.95 top_k=20", depth == kPrefillBase ? kPrefillBaseDecode : 1, ids, r.d)) {
                     basalt::log::error("basalt-bench", "pp%lld (run %d): %s", depth, run, r.d.err.c_str());
                     failed = true;
                     break;
                 }
-                const Nvml::Snap s = snap_primary();
-                r.sm_mhz = s.sm_mhz;
-                r.mem_mhz = s.mem_mhz;
+                snap_clocks(r);
                 ++n_requests;
-                basalt::log::raw("  run %d pp%lld %lld tokens, %.0f t/s engine, %.0f t/s wall\n", run, depth, r.d.prompt,
-                             prefill_engine_ts(r.d), prefill_wall_ts(r.d));
+                if (o.concurrency == 1)
+                    basalt::log::raw("  run %d pp%lld %lld tokens, %.0f t/s engine, %.0f t/s wall\n", run, depth, r.d.prompt,
+                                     prefill_engine_ts(r.d), prefill_wall_ts(r.d));
+                else
+                    basalt::log::raw("  run %d pp%lld %d concurrent requests\n", run, depth, o.concurrency);
                 results.push_back(std::move(r));
             }
         }
-        std::vector<Nvml::Snap> gpus_end;
-        for (size_t i = 0; i < nvml.count(); ++i) gpus_end.push_back(nvml.snap(i));
-        eng.stop();
-        for (size_t i = 0; i < gpus_end.size() && i < gpus_start.size(); ++i)
-            if (gpus_end[i].power_limit_w != gpus_start[i].power_limit_w)
-                basalt::log::warn("basalt-bench", "the power limit of GPU %zu changed during the run (%.0f W -> %.0f W)", i,
-                             gpus_start[i].power_limit_w, gpus_end[i].power_limit_w);
+        for (size_t i = 0; i < gpus_start.size(); ++i) {
+            const double before = gpus_start[i].effective_power_limit_w();
+            const double after = nvml.snap(i).effective_power_limit_w();
+            if (before > 0 && after > 0 && before != after)
+                basalt::log::warn("basalt-bench", "the power limit of GPU %zu changed during the run (%.10g W -> %.10g W)", i, before, after);
         }
-        if (failed) return 1;
+        eng.stop();
+        }
+        if (failed) {
+            if (o.concurrency > 1) cleanup.on = false;
+            return 1;
+        }
 
         // the draft log: one block per request, in order
         if (windows_on) {
@@ -421,8 +542,12 @@ void bench_quality(const Options& o, const std::string& work, const std::string&
                             }
                         }
                         prev_off = cur_size;
-                        if (!basalt::program::quality::parse_basalt_rows(chunk.data(), chunk.size(), parsed, quality.err) ||
-                            !scorer.add_conversation(c, parsed, quality.err)) {
+                        if (!basalt::program::quality::parse_basalt_rows(chunk.data(), chunk.size(), parsed, quality.err)) {
+                            quality.err = fmt("conv %lld: %s", (long long) c, quality.err.c_str());
+                            ok = false;
+                            break;
+                        }
+                        if (!scorer.add_conversation(c, parsed, quality.err)) {
                             ok = false;
                             break;
                         }

@@ -1,4 +1,4 @@
-// include/basalt/kernels/cpu/kq_avx1.hpp - the AVX1 router dot for older CPUs (from the upstream fork).
+// include/basalt/kernels/cpu/kq_avx1.hpp - the AVX1 router dot for older CPUs (from rwkeyes' Strata fork).
 //
 // bf16_rows_dot_multi (kq_avx2.cpp) is compiled with -mavx2 and uses instructions an AVX-only CPU does
 // not have (`vpmovzxwd`, `vfmadd`), so an AVX-only host cannot call it at all.  This is the same

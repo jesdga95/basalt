@@ -6,6 +6,8 @@ once, how long they wait, whether the KV cache has room, and how much GPU memory
 [the console's figures](#the-console-figures) below list what the server also renders of the console's own panes. A per-model
 metric carries `model_name`, and a pool of replicas of one model reports one series, its replicas' figures summed; the
 host's figures carry no `model_name`, as they describe the machine, not a model.
+For decode windows, the pool sums tokens, busy seconds and gap counts by cause across the replicas that have reported.
+It reports the largest gap across them and numbers each slot's last gap as in `/slots`.
 
 ## The metrics
 
@@ -14,7 +16,7 @@ Requests and slots:
 | Metric | Type | What it is |
 | --- | --- | --- |
 | `basalt_requests_running` | gauge | Requests running now (preempted ones included). |
-| `basalt_requests_waiting` | gauge | Requests waiting for a slot or for their model's turn. |
+| `basalt_requests_waiting` | gauge | Requests waiting for a slot or for their model's turn. Like `live.slots.queue_depth` in JSON, this includes requests waiting for a prompt handle or for another request to complete a shared-prefix read. |
 | `basalt_request_slots` | gauge | Requests the model can run at once (its batch slots, 1 without batching). |
 | `basalt_request_queue_time_seconds` | histogram | Time from a request's arrival to the start of its prompt read. Buckets from 10 ms to 10 min. A request sent back to wait for KV room keeps waiting until it is read; a request that never started (cancelled while it waited) has no sample. Same meaning as vLLM's `request_queue_time_seconds`. |
 | `basalt_queue_refused_total{reason}` | counter | Requests the queue limits answered: `full` (429, `--max-queue`) or `timeout` (503, `--queue-timeout`). |
@@ -35,7 +37,9 @@ KV cache:
 its context running out. A KV refusal ends a request with `error` and counts in `basalt_kv_refused_total`.
 
 GPU memory: `basalt_gpu_memory_used_bytes{gpu,name}` and `basalt_gpu_memory_total_bytes{gpu,name}` per card,
-sampled once a second.
+sampled once a second while at least one model on that card is loaded and awake. When the last model on a card
+unloads or sleeps, the sampler drops its readings and history. CPU, RAM and disk sampling continues even when
+no model is loaded.
 
 Expert RAM:
 
@@ -193,8 +197,8 @@ rate(basalt_preemptions_total[5m]) * 60
 
 How to read them:
 
-- Peak running at the slots, queue p95 growing, no KV refusals: the slots are the limit. More slots (`--batch`) serve
-  more at once if the KV fill leaves room.
+- Peak running at the slots, queue p95 growing, no KV refusals: the slots are the limit. More slots
+  (`--max-running`) serve more at once if the KV fill leaves room.
 - KV refusals, preemptions or a KV fill near 1 at the peaks: the KV cache is the limit. A shorter context, fewer slots or
   more VRAM for the KV (fewer experts on the card) moves it.
 - Neither: the server has headroom; a longer context or more slots fit the same traffic.

@@ -31,6 +31,8 @@ CALL_END = "</tool_call>"
 
 
 PARAM_END = "</parameter>"
+# Match the raw tool grammar when deciding whether a parameter close is literal.
+_PARAM_GAP = " \t\r\n\v\f"
 FUNC_END = "</function>"
 PARAM_START = "<parameter="
 FUNC_START = "<function="
@@ -48,7 +50,7 @@ def _tail(text: str, tag: str) -> str:
 def _full_close_end(text: str, at: int, close: str = CALL_END) -> int:
     """For the `</parameter>` at `at`: the index just past the `</function>` and `</tool_call>` (`close`) that follow
     it (whitespace between), or -1 when the three are not all there."""
-    s = text[at + len(PARAM_END):].lstrip()
+    s = text[at + len(PARAM_END):].lstrip(_PARAM_GAP)
     if not s.startswith(FUNC_END):
         return -1
     s = s[len(FUNC_END):].lstrip()
@@ -72,13 +74,15 @@ def _closes_again(rest: str, final: bool, close: str = CALL_END, opener: str = C
 
 
 def _param_end_info(text: str, final: bool = False, name: str | None = None, close: str = CALL_END,
-                    opener: str = CALL_START) -> tuple[int, bool]:
+                    opener: str = CALL_START, scan: list | None = None) -> tuple[int, bool]:
     """Like param_end, also returning whether a -2 result can only resolve on a future tag (<tool_call>,
-    </tool_call>, or </parameter>; `opener` and `close` as the text spells the call's tags) or final=True."""
-    at = text.find(PARAM_END)
-    fallback = -1
+    </tool_call>, or </parameter>; `opener` and `close` as the text spells the call's tags) or final=True.
+    `scan`: [start, fallback], kept by a caller whose `text` only grows: no later text changes what the tags before
+    `start` mean, so they are not read again. Not for a `final` call."""
+    start, fallback = scan or (0, -1)
+    at = text.find(PARAM_END, start)
     while at >= 0:
-        after = text[at + len(PARAM_END):].lstrip()
+        after = text[at + len(PARAM_END):].lstrip(_PARAM_GAP)
         candidate = -1
         wait_tags = False
         if after.startswith(PARAM_START):
@@ -98,8 +102,14 @@ def _param_end_info(text: str, final: bool = False, name: str | None = None, clo
                     candidate = -1 if again else at
             else:
                 tail = after[len(FUNC_END):].lstrip()
-                # the </tool_call> may still be arriving: what follows it decides
-                candidate = -2 if not final and (not tail or close.startswith(tail)) else at
+                if close != CALL_END and tail.startswith(CALL_END):
+                    # the tag spelled as text, not the token: a quoted call. It ends the value only when the output
+                    # is over and nothing follows it
+                    if fallback < 0 and not (final and tail[len(CALL_END):].replace(close, "", 1).strip()):
+                        fallback = at
+                else:
+                    # the </tool_call> may still be arriving: what follows it decides
+                    candidate = -2 if not final and (not tail or close.startswith(tail) or CALL_END.startswith(tail)) else at
         elif not after or PARAM_START.startswith(after) or FUNC_END.startswith(after):
             candidate = at if final else -2
         if candidate != -1:
@@ -107,6 +117,10 @@ def _param_end_info(text: str, final: bool = False, name: str | None = None, clo
                 return candidate, wait_tags
             if fallback < 0:
                 fallback = at
+        if candidate == -2:
+            scan = None                 # this one is still open: it is read again, and so are those behind it
+        elif scan is not None:
+            scan[:] = at + 1, fallback
         at = text.find(PARAM_END, at + 1)
     # An unclosed quoted function must not hide the enclosing call at end of output.
     if final:
@@ -114,11 +128,12 @@ def _param_end_info(text: str, final: bool = False, name: str | None = None, clo
     return (-2, True) if fallback >= 0 else (-1, False)
 
 
-def param_end(text: str, final: bool = False, name: str | None = None) -> int:
+def param_end(text: str, final: bool = False, name: str | None = None, close: str = CALL_END,
+              opener: str = CALL_START) -> int:
     """Find a structural parameter close, keeping quoted calls, a reopened parameter and a quoted whole call close
     inside its value. -1: none yet; -2: candidate awaiting more output. `final` falls back to the plain structural
     close."""
-    return _param_end_info(text, final=final, name=name)[0]
+    return _param_end_info(text, final=final, name=name, close=close, opener=opener)[0]
 
 
 def call_end(text: str, final: bool = False) -> int:
@@ -191,7 +206,7 @@ def forced_call(tool_choice, tools: list[dict] | None, opening=None) -> tuple[li
     kind, name = tool_choice_of(tool_choice)
     if kind == "none":
         return None, None
-    if kind in ("auto", "none"):
+    if kind == "auto":
         return tools, None
     names = [t.get("name") for t in tools or []]
     if kind == "required":
@@ -207,7 +222,7 @@ def forced_call(tool_choice, tools: list[dict] | None, opening=None) -> tuple[li
 
 
 def _is_string_choice_union(schema: dict) -> bool:
-    """Match schema.cpp's finite string choices that can be written as raw tool text."""
+    """Match schema_tool_params.cpp's finite string choices that can be written as raw tool text."""
     forms = schema.keys() & {"oneOf", "anyOf"}
     if len(forms) != 1 or schema.keys() - {"oneOf", "anyOf", "title", "description"}:
         return False
@@ -232,7 +247,7 @@ def _is_string_choice_union(schema: dict) -> bool:
 
 
 def _is_bare_type_union(schema: dict) -> tuple[bool, bool]:
-    """Match schema.cpp's bare_type_union(): a oneOf/anyOf union whose branches carry only type/title/description
+    """Match schema_tool_params.cpp's bare_type_union(): a oneOf/anyOf union whose branches carry only type/title/description
     and include "string", returning (True, null) like the type list it spells."""
     forms = schema.keys() & {"oneOf", "anyOf"}
     if len(forms) != 1 or any(k in schema for k in ("type", "enum", "const", "properties", "items", "allOf")):
@@ -299,9 +314,25 @@ def _decode_param(value: str, schema) -> object:
     if text:
         return None if null and value.strip() == "null" else value
     try:
-        return json.loads(value)
+        decoded = json.loads(value)
     except ValueError:
         return value
+    if _string_object_union(schema) and not isinstance(decoded, (dict, str)):
+        # Only a JSON object or quoted string has a typed interpretation in this mixed form.
+        return value
+    return decoded
+
+
+def _starts_json_object(value: str) -> bool:
+    """Whether a parameter value begins a JSON object (`{` followed by `"` or `}`, whitespace aside)."""
+    s = value.lstrip(" \t\r\n")
+    return s.startswith("{") and s[1:].lstrip(" \t\r\n")[:1] in ('"', "}")
+
+
+def _may_reopen(schema, value: str) -> bool:
+    """Text may contain a repeated parameter tag; a JSON object may not."""
+    return (schema is None or _text_kinds(schema)[0]
+            or _string_object_union(schema) and not _starts_json_object(value))
 
 
 def _deref(root: dict, schema):
@@ -315,13 +346,59 @@ def _deref(root: dict, schema):
         cur = root
         for part in ref[2:].split("/"):
             if isinstance(cur, dict):
-                cur = cur.get(part)
+                cur = cur.get(part.replace("~1", "/").replace("~0", "~"))
             elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
                 cur = cur[int(part)]
             else:
                 return None
         schema = cur
     return schema
+
+
+def _object_text_types(root, schema, depth=0):
+    """Resolve refs in a string-or-object union and collect its leaf types; empty for an ambiguous branch."""
+    schema = _deref(root, schema)
+    if not isinstance(schema, dict) or depth > 16:
+        return schema, set()
+    t = schema.get("type")
+    if t == "object":
+        return schema, {"object"}
+    structural = ("enum", "const", "anyOf", "oneOf", "allOf", "properties", "items")
+    if t == "string" and not any(k in schema for k in structural):
+        return schema, {"string"}
+    if (isinstance(t, list) and "string" in t and all(v in ("string", "object") for v in t)
+            and not any(k in schema for k in ("enum", "const", "anyOf", "oneOf", "allOf"))):
+        return schema, set(t)
+    if t is not None or any(k in schema for k in ("enum", "const", "properties", "items")):
+        return schema, set()
+    for k in ("oneOf", "anyOf", "allOf"):
+        branches = schema.get(k)
+        if not isinstance(branches, list) or not branches or (k == "allOf" and len(branches) != 1):
+            continue
+        found = [_object_text_types(root, b, depth + 1) for b in branches]
+        if all(types for _, types in found):
+            return dict(schema, **{k: [b for b, _ in found]}), set().union(*(types for _, types in found))
+        return schema, set()
+    return schema, set()
+
+
+def _string_object_union(schema) -> bool:
+    _, types = _object_text_types({}, schema)
+    return types == {"string", "object"} and not _text_kinds(schema)[0]
+
+
+def _resolve_mixed_parameter(root, schema):
+    """Resolve refs where the grammar writes text or a string-or-object union, retaining the union's structure."""
+    mixed, types = _object_text_types(root, schema)
+    if types == {"string", "object"} and not _text_kinds(mixed)[0]:
+        return mixed
+    for k in ("oneOf", "anyOf", "allOf"):
+        if isinstance(mixed, dict) and isinstance(mixed.get(k), list):
+            branches = [_deref(root, b) for b in mixed[k]]
+            # The grammar reads string choices as text only where the union spells them itself, not through a ref.
+            if not any(isinstance(b, dict) and ("enum" in b or "const" in b) for b in branches):
+                mixed = dict(mixed, **{k: branches})
+    return mixed if _text_kinds(mixed)[0] else schema
 
 
 def _union_variants(root: dict, schema, out: list, depth: int = 0) -> None:
@@ -341,9 +418,13 @@ def _tool_properties(tool: dict | None) -> dict:
     """A tool's parameter schemas by name. Parameters sent as a union ({"properties": {}, "oneOf": [...]}) take the
     properties of every variant, string enums united, as the tool-call grammar does."""
     params = (tool or {}).get("parameters") or {}
-    props = params.get("properties") if isinstance(params, dict) else None
-    if props or not isinstance(params, dict):
-        return props or {}
+    if not isinstance(params, dict):
+        return {}
+    props = params.get("properties")
+    if isinstance(props, dict) and props:
+        return {k: _resolve_mixed_parameter(params, v) for k, v in props.items()}
+    if props is not None and not isinstance(props, dict):
+        return {}
     variants = []
     for k in ("oneOf", "anyOf"):
         for alt in params.get(k) if isinstance(params.get(k), list) else []:
@@ -365,12 +446,15 @@ def _tool_properties(tool: dict | None) -> dict:
                 merged[name] = {"anyOf": cur["anyOf"] + ([value] if value not in cur["anyOf"] else [])}
             else:
                 merged[name] = {"anyOf": [cur, value]}
-    return merged
+    # The grammar's flattened variants keep the definitions but not the union: a ref into it is any JSON value there.
+    root = {k: params[k] for k in ("$defs", "definitions") if k in params}
+    return {k: _resolve_mixed_parameter(root, v) for k, v in merged.items()}
 
 
-def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
+def parse_tool_call(body: str, schema: dict | None = None, close: str = CALL_END, opener: str = CALL_START) -> ToolCall:
     """`<function=NAME>...</function>` -> ToolCall. Values are JSON-decoded when the schema says non-string
-    (without a schema: when they parse as JSON objects, arrays, numbers or booleans)."""
+    (without a schema: when they parse as JSON objects, arrays, numbers or booleans). `opener` and `close`: the call's
+    tags as the text spells them."""
     body = body.strip()
     if not body.startswith("<function=") or ">" not in body:
         raise ValueError("malformed tool call: " + body[:80])
@@ -383,11 +467,12 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
         pname = rest[:rest.index(">")]
         rest = rest[rest.index(">") + 1:]
         prop = props.get(pname)
-        keep_reopen = prop is None or _text_kinds(prop)[0]
+        keep_reopen = _may_reopen(prop, rest)
         # the body stops before its </tool_call>: put it back, so a quoted whole close inside a value is told from
         # the real one the same way as in the output; non-string schema types cannot contain a reopened tag, so a
         # repeated <parameter=X> ends the first one instead of merging them into a string (#523)
-        end = param_end(rest + "\n" + CALL_END, final=True, name=pname.strip() if keep_reopen else None)
+        end = param_end(rest + "\n" + close, final=True, name=pname.strip() if keep_reopen else None, close=close,
+                        opener=opener)
         end = end if end < len(rest) else -1
         value = rest[:end] if end >= 0 else rest
         rest = rest[end + len(PARAM_END):] if end >= 0 else ""

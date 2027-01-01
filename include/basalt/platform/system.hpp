@@ -27,15 +27,78 @@ std::string python_interpreter(const std::string& root);
 /// such knob.
 void prefer_oom_victim();
 
+/// Raises the default stack size of threads started after this call so that each keeps 2 MiB of usable stack above the
+/// program's static TLS, which glibc lays out inside the thread's stack mapping. Call once, before the first thread
+/// starts. Nothing to do on other systems.
+void ensure_thread_stack_covers_tls();
+
 /// Asks that this process keep running at full speed while its window is in the background or minimized. Windows
 /// otherwise lowers such a process's quality of service, which on a hybrid CPU keeps its threads on the efficiency
 /// cores, where the CPU expert pool's workers wait on each other. False when the OS refused; true where the OS has no
 /// such knob.
 bool keep_full_speed();
 
+/// Lifts this process out of the priorities Windows' Task Scheduler gives a task's program by default: a below-normal
+/// CPU priority class goes to normal, and a memory priority below normal goes to normal. Under memory pressure the low
+/// memory priority makes the engine's pages the first ones moved to the page file, and decode then waits on the disk.
+/// An idle priority class is left as it is, memory priority included: no task default gives it, so a start that asked
+/// for it (`start /low`) keeps it. Returns whether anything was raised; false on every other OS.
+bool leave_background_priority();
+
+/// Gives this process its own row in Windows' battery usage (Settings > System > Power & battery), named by the
+/// program's version block. Windows lists a process there only if it has a visible top-level window, and adds the
+/// energy of a windowless one to "System". The window is 1x1, cloaked (never drawn) and a tool window (no taskbar
+/// button, not in Alt+Tab). A thread of its own creates it and answers its messages until the process ends; the caller
+/// does not wait for it. Call once. Does nothing on every other OS.
+void show_in_battery_usage();
+
+/// Request the lowest best-effort I/O priority for the calling thread on Linux.
+void low_priority_thread_io();
+
 /// Whether the GPU driver pages device memory out to system memory when a card is full, so that an allocation past
 /// the end succeeds and the work using it stalls, instead of failing the allocation.
 bool gpu_memory_pages();
+
+/// Whether the running kernel has an IOMMU in use, read as a non-empty `groups_dir` on Linux. A guest whose passed-through
+/// cards are translated by its host has none, and neither does a machine with the IOMMU off. False on every other OS.
+bool iommu_in_use(const std::string& groups_dir = "/sys/kernel/iommu_groups");
+
+/// Holds a host wake request while alive, keeping the system and display awake so display sleep (Modern Standby) does
+/// not move an integrated GPU's memory out to system memory and the page file while serving. On platforms without such
+/// a request, `acquire` is a no-op returning an inactive guard; on Windows, `acquire` returns an active guard on
+/// success and an inactive guard if the OS refused.
+class StayAwake {
+public:
+    StayAwake() = default;
+    StayAwake(StayAwake&& o) noexcept : handle_(o.handle_) { o.handle_ = nullptr; }
+    StayAwake& operator=(StayAwake&& o) noexcept {
+        if (this != &o) {
+            release();
+            handle_ = o.handle_;
+            o.handle_ = nullptr;
+        }
+        return *this;
+    }
+    StayAwake(const StayAwake&) = delete;
+    StayAwake& operator=(const StayAwake&) = delete;
+    ~StayAwake() { release(); }
+
+    /// Whether this platform implements host wake requests.
+    static bool supported() noexcept;
+
+    /// Acquires a system and display wake request with a short diagnostic `reason` (null or empty uses a default).
+    static StayAwake acquire(const char* reason);
+
+    bool active() const noexcept { return handle_ != nullptr; }
+    explicit operator bool() const noexcept { return active(); }
+
+    /// Releases the wake request early; safe when inactive or called more than once.
+    void release() noexcept;
+
+private:
+    explicit StayAwake(void* handle) noexcept : handle_(handle) {}
+    void* handle_ = nullptr;
+};
 
 /// Puts the three standard streams in binary mode where the C runtime defaults them to text, which would turn each
 /// "\n" the serve protocol writes into "\r\n" and fold a "\r\n" in a request to "\n". For a process whose standard
@@ -47,9 +110,11 @@ void set_stdio_binary();
 bool stderr_is_terminal();
 
 /// Where the OS keeps its memory accounting as text files, for the readers that parse them: the system's
-/// `meminfo`, this process's cgroup membership and the cgroup mount. Empty where there is no such file, and the OS
-/// call (`available_memory`) is the reading.
+/// `meminfo`, the ZFS cache's counters (the file is there only while the ZFS module is loaded), this process's cgroup
+/// membership and the cgroup mount. Empty where there is no such file, and the OS call (`available_memory`) is the
+/// reading.
 std::string meminfo_path();
+std::string arcstats_path();
 std::string self_cgroup_path();
 std::string cgroup_root();
 
@@ -58,8 +123,12 @@ struct ProcessMemory {
     unsigned long long faults = 0;       ///< page faults (hard ones on Linux, all of them on Windows)
     unsigned long long rss_mib = 0;      ///< resident set
     unsigned long long avail_mib = 0;    ///< RAM the system can hand out
-    unsigned long long commit_mib = 0;   ///< what is swapped out
+    unsigned long long swap_mib = 0;     ///< swapped out where measured
     unsigned long long footprint_mib = 0; ///< private commit or resident set for tracking own growth
+    unsigned long long file_cache_mib = 0; ///< system file cache resident (Windows); the pack's buffered reads land here
+
+    /// A stall report sample with labels matching the counters the OS supplies.
+    std::string stall_line() const;
 };
 ProcessMemory process_memory();
 

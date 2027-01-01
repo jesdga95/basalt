@@ -4,6 +4,7 @@
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/peer_hooks.hpp"
 #include "basalt/model/split_hooks.hpp"
+#include "basalt/core/ram_load.hpp"
 
 #include <cstdio>
 #include <string>
@@ -141,6 +142,30 @@ int main() {
         CHECK(split_cut(c, spec).first[1] == 40);
         c.diag_cut = 48;
         CHECK_EQ(split_cut(c, spec).error, "--diag-gpu-cut 48: expected a layer from 1 to 47 with two cards");
+    }
+    {
+        // main_first: the main card takes what its room holds (2 GiB + 56 layers past 30 GiB: 56 > 48, so all but the one
+        // the second card keeps), a tighter one fills and the rest goes on; gpu-share still divides by its shares; the
+        // start line names no shares
+        GpuCards c = two(GpuMode::Split);
+        c.main_first = true;
+        SplitSpec s = spec;
+        SplitCut cut = split_cut(c, s);
+        CHECK(cut.error.empty() && cut.first[1] == 47);
+        s.room = {12 * GiB, 16 * GiB};
+        cut = split_cut(c, s);
+        CHECK(cut.error.empty() && cut.first[1] == 20 && cut.need[0] == 12 * GiB);
+        s.room = {12 * GiB, 4 * GiB};
+        CHECK_EQ(split_cut(c, s).error, "gpu-mode split: GPU 1 (RTX 5060 Ti) takes layers 20-47 with the cards before it full and "
+                                        "needs 15.0 GiB, 4.0 GiB free; lower its gpu-share, max-context or parallel");
+        CHECK_EQ(gpu_start_line(c), "gpus: split; RTX 5090 (nvidia-smi 0) main; RTX 5060 Ti (nvidia-smi 1) split (main card first)");
+        c.given = {0.5, 0.5};
+        s.room = spec.room;
+        CHECK(split_cut(c, s).first[1] == 23);
+        // without main_first the same cards keep the free-VRAM cut
+        c.given.clear();
+        c.main_first = false;
+        CHECK(split_cut(c, spec).first[1] == 32);
     }
     {
         // a card whose share is less than a layer would hold nothing
@@ -393,6 +418,39 @@ int main() {
         }
     }
     {
+        // Extra reserve on the second peer leaves the first peer's capacity intact.
+        GpuCards c = two(GpuMode::Peer);
+        c.cards.push_back(c.cards[1]);
+        c.cards[2].label = "GPU 2 (RTX 5060 Ti)";
+        {
+            PeerSpec s;
+            s.deal = PeerDeal::Experts;
+            s.unit.assign(10, GiB);
+            s.reserve = GiB / 2;
+            s.reserves = {GiB / 2, 3 * GiB};
+            std::string err;
+            PeerPlacement p = deal_peers(c, s, {0, 6 * GiB, 6 * GiB}, err);
+            CHECK(err.empty() && p.held[1] == 5 && p.held[2] == 3);
+            s.reserves = {GiB / 2, 6 * GiB};
+            p = deal_peers(c, s, {0, 6 * GiB, 6 * GiB}, err);
+            CHECK_EQ(err, "gpu-mode peer: GPU 2 (RTX 5060 Ti) would hold nothing: no room for an expert; leave it out of gpu");
+        }
+        {
+            PeerSpec s;
+            s.deal = PeerDeal::Blocks;
+            s.unit.assign(6, 100);
+            s.block_most = 8;
+            s.reserve = 500;
+            s.reserves = {100, 500};
+            std::string err;
+            PeerPlacement p = deal_peers(c, s, {0, 1000, 1000}, err);
+            CHECK(err.empty() && p.homes == 2 && p.end[1] == 4 && p.first[2] == 4 && p.end[2] == 6);
+            s.reserves = {100, 950};
+            p = deal_peers(c, s, {0, 1000, 1000}, err);
+            CHECK_EQ(err, "gpu-mode peer: GPU 2 (RTX 5060 Ti) would hold nothing: no room for an expert; leave it out of gpu");
+        }
+    }
+    {
         // the driver: every peer card opened, then the rooms, the deal and the placement; each card's part after; stages
         FakePeer f;
         f.rooms = {0, 50 + 3 * 1000};
@@ -420,6 +478,19 @@ int main() {
         none.rooms = {0, 40};
         CHECK(!none.peer_open(two(GpuMode::Peer), err) && !none.placed &&
               err == "gpu-mode peer: GPU 1 (RTX 5060 Ti) would hold nothing: no room for an expert; use gpu 0");
+        // Pin-map headroom leaves room for the pinned RAM tier's page tables before peers are dealt.
+        FakePeer headroom = f;
+        headroom.placed = false;
+        headroom.opened.clear();
+        headroom.rooms = {0, 50 + 5 * 1000};
+        CHECK(headroom.peer_open(two(GpuMode::Peer), err, basalt::core::pin_mapping_bytes(256 * 1024)) && headroom.got.homes == 4);
+    }
+    {
+        // Pin-map reservation is capped by the resident budget and by the compact expert set.
+        const uint64_t room = 100 * GiB;
+        CHECK(basalt::core::pin_map_reserve_bytes(room, 0, 40 * GiB) == basalt::core::pin_mapping_bytes(40 * GiB));
+        CHECK(basalt::core::pin_map_reserve_bytes(room, 8 * GiB, 40 * GiB) == basalt::core::pin_mapping_bytes(8 * GiB));
+        CHECK(basalt::core::pin_map_reserve_bytes(room, 0, 200 * GiB) == basalt::core::pin_mapping_bytes(room));
     }
 
     // ---- the split hooks' driver: the cut by the shares, --diag-gpu-same, a refusal, the parts

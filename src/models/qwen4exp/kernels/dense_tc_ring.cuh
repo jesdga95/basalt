@@ -44,10 +44,26 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
             const int row = min(tile * R + r, n_out - 1);
             const uintptr_t src = (uintptr_t) (w + (size_t) row * row_bytes + (size_t) c * CB);
             const uintptr_t a0 = src & ~(uintptr_t) 15;
-            if (k * 16 < (int) (src - a0) + CB)
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
-                             ::"r"((unsigned) __cvta_generic_to_shared(dst + r * RS + 16 * k)), "l"(a0 + 16 * k)
-                             : "memory");
+            if (k * 16 < (int) (src - a0) + CB) {
+                const uintptr_t g = a0 + (uintptr_t) (16 * k);
+                uint8_t* d = dst + r * RS + 16 * k;
+                const bool edge = (row == 0 && c == 0 && k == 0) || (row == n_out - 1 && c == nchunk - 1);
+                if (!edge) {
+                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                                 ::"r"((unsigned) __cvta_generic_to_shared(d)), "l"(g) : "memory");
+                } else {
+                    const uintptr_t w_end = (uintptr_t) (w + (size_t) n_out * row_bytes);
+                    if (g >= (uintptr_t) w && g + 16 <= w_end) {
+                        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                                     ::"r"((unsigned) __cvta_generic_to_shared(d)), "l"(g) : "memory");
+                    } else {
+                        const uintptr_t lo = g < (uintptr_t) w ? (uintptr_t) w - g : 0;
+                        const uintptr_t hi = g + 16 <= w_end ? 16 : w_end - g;
+                        for (uintptr_t o = lo; o < hi; o += 4)
+                            *reinterpret_cast<uint32_t*>(d + o) = *reinterpret_cast<const uint32_t*>(g + o);
+                    }
+                }
+            }
         }
     };
     auto commit = [] { asm volatile("cp.async.commit_group;\n" ::: "memory"); };
@@ -182,12 +198,17 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
         const uint32_t sb = (uint32_t) __cvta_generic_to_shared(slots + (size_t) (i & 1) * ts);
         const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i & 1));
         if (rs == row_bytes) {
-            const uint32_t bytes = (uint32_t) ((rows * row_bytes + 15) & ~15);
+            const uint32_t exact = (uint32_t) (rows * row_bytes);
+            const uint32_t bulk = exact & ~15u;
             if (lane == 0) {
-                asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"(bytes) : "memory");
+                uint8_t* dst = slots + (size_t) (i & 1) * ts + (size_t) lo * row_bytes;
+                const uint8_t* src = w + (size_t) tile * tb + (size_t) lo * row_bytes;
+                // cp.async.bulk requires a 16-byte size multiple; copy any 4/8/12-byte tail directly to avoid reading past w.
+                for (uint32_t o = bulk; o < exact; o += 4)
+                    *reinterpret_cast<uint32_t*>(dst + o) = *reinterpret_cast<const uint32_t*>(src + o);
+                asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"(bulk) : "memory");
                 asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
-                             ::"r"(sb + (uint32_t) (lo * row_bytes)), "l"(w + (size_t) tile * tb + (size_t) lo * row_bytes),
-                             "r"(bytes), "r"(bb) : "memory");
+                             ::"r"((uint32_t) __cvta_generic_to_shared(dst)), "l"(src), "r"(bulk), "r"(bb) : "memory");
             }
         } else {
             if (lane == 0)

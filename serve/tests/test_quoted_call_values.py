@@ -4,8 +4,10 @@ import unittest
 
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, PARAM_END, PARAM_START, OutputParser,
                             hold_back, parse_tool_call)
+from serve.tool_calls import _param_end_info
 
 SCHEMA = {"name": "write", "parameters": {"properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}
+UNTYPED = {"name": "write"}         # offered without a schema: its parameters are not declared
 QUOTED = (f"{CALL_START}\n{FUNC_START}write>\n{PARAM_START}path>\nx.txt\n{PARAM_END}\n{FUNC_END}\n{CALL_END}")
 VALUES = {
     "quoted call": f"example transcript:\n{QUOTED}\nafter block",
@@ -48,6 +50,16 @@ class QuotedCallValues(unittest.TestCase):
                         if stream:
                             self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")),
                                              expected)
+
+    def test_a_kept_scan_answers_as_a_fresh_one(self):
+        literal = f"a {PARAM_END} b\n" * 5
+        for value in (*VALUES.values(), literal, f"{FUNC_START}f>\n{PARAM_START}x>\n{literal}"):
+            text, scan = call_text(value).split(f"{PARAM_START}content>\n", 1)[1], [0, -1]
+            for i in range(len(text) + 1):
+                self.assertEqual(_param_end_info(text[:i], name="content", scan=scan),
+                                 _param_end_info(text[:i], name="content"), (value, i))
+            if value.startswith(("a ", FUNC_START)):
+                self.assertGreater(scan[0], 0, value)       # the literal tags are not read again
 
     def test_prose_between_two_calls_still_ends_the_first(self):
         first, second = call_text("one"), call_text("two")
@@ -93,7 +105,7 @@ class QuotedCallValues(unittest.TestCase):
         first, second = call_text(value), call_text("two")
         for tail in ("\nafter the call", "\nnow the second:\n" + second):
             text = first + tail
-            for stream, tools in ((False, [SCHEMA]), (True, [SCHEMA]), (True, None)):
+            for stream, tools in ((False, [SCHEMA]), (True, [SCHEMA]), (True, [UNTYPED])):
                 for size in (1, 7, len(text)):
                     with self.subTest(tail=tail, stream=stream, tools=tools, size=size):
                         parser = OutputParser(thinking=False, tools=tools, stream_tools=stream)
@@ -370,10 +382,10 @@ class QuotedCallValues(unittest.TestCase):
         ]
         for idx, text in enumerate(samples):
             thinking = "</think>" in text
-            for tools in ([raw_schema], None):
+            for tools in ([raw_schema], [UNTYPED]):
                 for stream in (False, True):
                     for step in (1, 3, 7, 19, len(text)):
-                        with self.subTest(idx=idx, tools=bool(tools), stream=stream, step=step):
+                        with self.subTest(idx=idx, tools=tools, stream=stream, step=step):
                             fast = OutputParser(thinking=thinking, tools=tools, stream_tools=stream)
                             ref = ReferenceOutputParser(thinking=thinking, tools=tools, stream_tools=stream)
                             for pos in range(0, len(text), step):

@@ -8,7 +8,7 @@ THINK_END = "</think>"
 
 
 def run(text, width):
-    p = OutputParser(thinking=True)
+    p = OutputParser(thinking=True, tools=[{"name": "run"}])
     out = []
     for i in range(0, len(text), width):
         out += p.feed(text[i:i + width])

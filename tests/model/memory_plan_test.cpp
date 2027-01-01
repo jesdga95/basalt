@@ -4,6 +4,9 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
+#include "basalt/models/qwen4exp/decode/gdn_split_plan.hpp"
+#include "basalt/platform/memory.hpp"
+#include "peer_keep.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -20,201 +23,7 @@ static int g_fail = 0;
         }                                                                         \
     } while (0)
 
-namespace {
-
-constexpr uint64_t kMiB = 1ull << 20;
-
-// one card of 16 GiB free: 8 GiB of weights, 64 KiB of KV a token in fp16 and half that in fp8, 64 experts of 32 MiB
-// that take what the context leaves, 1 GiB kept free
-class Planner final : public ModelAdapter {
-public:
-    const char* arch() const override { return "made-up"; }
-    std::string validate(const basalt::GgufFile&) const override { return {}; }
-    ModelDesc describe(const basalt::GgufFile&) const override { return {}; }
-    TokenizerSpec tokenizer_spec() const override { return {}; }
-    int max_slots() const override { return 1; }
-    basalt::program::GpuModes gpu_modes() const override { return {}; }
-    TokenNames token_names() const override { return {}; }
-    PreTokenizer pretokenizer() const override { return {}; }
-    basalt::program::grammar::ToolForm tool_form() const override { return {}; }
-    KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}}; }
-    void plan_memory(const MemoryAsk& ask, MemoryPlan& p) const override {
-        if (ask.cards.empty()) {
-            p.reason = "made-up: no card";
-            return;
-        }
-        p.kv = ask.kv;
-        p.context = ask.context;
-        p.longest = 262144;
-        p.experts_total = 64;
-        p.experts_total_bytes = 64 * 32 * kMiB;
-        CardMemory c;
-        c.role = "main";
-        c.free = ask.cards[0].free;
-        c.total = ask.cards[0].total;
-        c.reserve = 1024 * kMiB;
-        c.weights = 8192 * kMiB;
-        c.kv_per_token = ask.kv == "fp8" ? 32768 : 65536;
-        c.kv = c.kv_full = c.kv_per_token * (uint64_t) ask.context;
-        const uint64_t need = c.reserve + c.weights + c.kv;
-        if (need > c.free) {
-            p.why = "needs " + std::to_string(need >> 20) + " MiB";
-        } else {
-            c.experts = c.experts_full = std::min<int64_t>(64, (int64_t) ((c.free - need) / (32 * kMiB)));
-            c.expert_bytes = (uint64_t) c.experts * 32 * kMiB;
-        }
-        p.host.experts = 64 - c.experts;
-        p.host.expert_bytes = (uint64_t) p.host.experts * 32 * kMiB;
-        p.cards.push_back(c);
-    }
-};
-
-MemoryAsk ask(const std::string& kv, int64_t context) {
-    MemoryAsk a;
-    a.kv = kv;
-    a.context = context;
-    a.cards.push_back({0, 0, 16384 * kMiB, 16384 * kMiB});
-    return a;
-}
-
-constexpr uint64_t kGiB = 1ull << 30;
-
-// cards with this much free each (GiB), main first, in gpu-mode `mode`
-GpuCards gpu_cards(basalt::program::GpuMode mode, const std::vector<double>& free_gib, std::vector<CardRoom>& rooms) {
-    GpuCards c;
-    c.mode = mode;
-    rooms.clear();
-    for (size_t i = 0; i < free_gib.size(); ++i) {
-        GpuCards::Card k;
-        k.device = (int) i;
-        k.index = (int) i;
-        k.label = "GPU " + std::to_string(i);
-        k.free = (uint64_t) (free_gib[i] * (double) kGiB);
-        c.cards.push_back(k);
-        rooms.push_back({(int) i, (int) i, k.free, k.free});
-    }
-    return c;
-}
-
-// 64 layers of 1 GiB weights and 64 MiB of cells (128 MiB at the whole context, 1 KiB a token); the main card holds 2 GiB
-// past its layers, a later card 512 MiB; each card keeps 1 GiB free
-SplitSpec split_bytes(const std::vector<CardRoom>& rooms, SplitKv& kv) {
-    SplitSpec s;
-    kv = {};
-    for (int l = 0; l < 64; ++l) {
-        s.layer.push_back(kGiB + 64 * kMiB);
-        kv.layer.push_back(64 * kMiB);
-        kv.layer_full.push_back(128 * kMiB);
-        kv.layer_token.push_back(1024);
-    }
-    for (size_t i = 0; i < rooms.size(); ++i) {
-        s.fixed.push_back(i == 0 ? 2 * kGiB : 512 * kMiB);
-        s.room.push_back(rooms[i].free - kGiB);
-    }
-    kv.fixed.assign(rooms.size(), 0);
-    kv.fixed_full.assign(rooms.size(), 0);
-    return s;
-}
-
-// each card's layers from its KV (64 MiB a layer), in order and all 64 placed; weights and KV make the cut's bytes
-bool split_whole(const MemoryPlan& p, const SplitCut& cut, size_t n) {
-    if (p.cards.size() != n || cut.first.size() != n || !p.why.empty()) return false;
-    uint64_t layers = 0;
-    for (size_t i = 0; i < n; ++i) {
-        const CardMemory& c = p.cards[i];
-        if (c.role != (i == 0 ? "main" : "split") || c.weights + c.kv != cut.need[i] || c.kv_full != 2 * c.kv) return false;
-        if (c.kv_per_token != c.kv / (64 * kMiB) * 1024 || c.used() > c.free - kGiB) return false;
-        layers += c.kv / (64 * kMiB);
-    }
-    return layers == 64;
-}
-
-// a made-up model that runs only split: plan_split over the asked cards
-class SplitPlanner final : public ModelAdapter {
-public:
-    const char* arch() const override { return "made-up-split"; }
-    std::string validate(const basalt::GgufFile&) const override { return {}; }
-    ModelDesc describe(const basalt::GgufFile&) const override { return {}; }
-    TokenizerSpec tokenizer_spec() const override { return {}; }
-    int max_slots() const override { return 1; }
-    basalt::program::GpuModes gpu_modes() const override { return {0, 8, 0}; }
-    TokenNames token_names() const override { return {}; }
-    PreTokenizer pretokenizer() const override { return {}; }
-    basalt::program::grammar::ToolForm tool_form() const override { return {}; }
-    KvFormats kv_formats() const override { return {{"fp16"}}; }
-    void plan_memory(const MemoryAsk& ask, MemoryPlan& p) const override {
-        std::vector<double> free;
-        for (const CardRoom& r : ask.cards) free.push_back((double) r.free / (double) kGiB);
-        std::vector<CardRoom> rooms;
-        const GpuCards c = gpu_cards(basalt::program::GpuMode::Split, free, rooms);
-        SplitKv kv;
-        p.kv = ask.kv;
-        p.context = ask.context;
-        p.longest = 8192;
-        plan_split(c, ask.cards, split_bytes(ask.cards, kv), kv, p);
-    }
-};
-
-bool has(const std::string& s, const std::string& part) {
-    if (s.find(part) != std::string::npos) return true;
-    std::fprintf(stderr, "  missing %s in %s\n", part.c_str(), s.c_str());
-    return false;
-}
-
-// a card of 16 GiB free with a KV floor: 1 KiB of K/V a position (a conversation of the 1M context is 1 GiB), the first 64K
-// positions of a conversation backed at start, 16 slots, 5 GiB of weights, a GiB reserve, 64 experts of 256 MiB that take what the KV
-// leaves (plan_kv_floor, as a planner lays the floor out)
-class FloorPlanner final : public ModelAdapter {
-public:
-    int64_t floor = 0;
-    int slots = 16;
-    const char* arch() const override { return "made-up"; }
-    std::string validate(const basalt::GgufFile&) const override { return {}; }
-    ModelDesc describe(const basalt::GgufFile&) const override { return {}; }
-    TokenizerSpec tokenizer_spec() const override { return {}; }
-    int max_slots() const override { return 4; }
-    basalt::program::GpuModes gpu_modes() const override { return {}; }
-    TokenNames token_names() const override { return {}; }
-    PreTokenizer pretokenizer() const override { return {}; }
-    basalt::program::grammar::ToolForm tool_form() const override { return {}; }
-    KvFormats kv_formats() const override { return {{"fp16"}}; }
-    void plan_memory(const MemoryAsk& ask, MemoryPlan& p) const override {
-        p.kv = ask.kv;
-        p.context = ask.context;
-        p.longest = 1 << 20;
-        p.experts_total = 64;
-        p.experts_total_bytes = 64 * 256 * kMiB;
-        CardMemory c;
-        c.role = "main";
-        c.free = ask.cards[0].free;
-        c.total = ask.cards[0].total;
-        c.reserve = 1024 * kMiB;
-        c.weights = 5120 * kMiB;
-        c.kv_per_token = 1024;
-        c.kv_full = c.kv_per_token * (uint64_t) ask.context;
-        const uint64_t base = 65536 * 1024;
-        c.kv = base;
-        const int64_t least = 8;   // experts a token needs
-        KvFloorAt fc;
-        fc.shape.plan.slots = slots;
-        fc.shape.plan.context = ask.context;
-        fc.shape.plan.conv = [](int64_t pos) { return (uint64_t) pos * 1024; };
-        fc.shape.after = least * 256 * kMiB;   // the experts a token needs open after the floor
-        fc.free = c.free - (c.weights + c.reserve + c.kv);
-        fc.held = base;
-        std::vector<KvFloorLaid> laid;
-        p.why = plan_kv_floor(floor, {fc}, laid);
-        lay_kv_floor(c, laid[0]);
-        const int64_t left = (int64_t) c.free - (int64_t) (c.weights + c.reserve + c.kv);
-        c.experts = c.experts_full = std::clamp<int64_t>(left / (int64_t) (256 * kMiB), 0, 64);
-        c.expert_bytes = (uint64_t) c.experts * 256 * kMiB;
-        p.host.experts = 64 - c.experts;
-        p.cards.push_back(c);
-    }
-};
-
-
-}  // namespace
+#include "memory_plan_test_helpers.inc"
 
 int main() {
     // a cudaMalloc's device memory: whole 2 MiB pages past 1 MiB, 512-byte steps of shared pages below
@@ -252,7 +61,36 @@ int main() {
         CHECK(dense.verdict == "fits");
     }
 
+    // A peer can hold copies of the main card's experts. A short profile leaves unranked experts on the CPU.
+    {
+        MemoryPlan p;
+        p.experts_total = 4;
+        p.cards.resize(2);
+        p.cards[0].experts = p.cards[0].experts_full = 3;
+        p.cards[1].experts = p.cards[1].experts_full = 2;
+        p.host.experts = 1;
+        settle(p);
+        CHECK(!p.fits_full());
+        CHECK(p.verdict == "ram");
+        p.host.experts = 0;   // one of the peer's slots now holds the fourth expert
+        settle(p);
+        CHECK(p.fits_full());
+        CHECK(p.verdict == "fits");
+    }
+
     const Planner planner;
+    // Tensor mode: each card holds a half of every expert, so the counts do not add up across the two.
+    {
+        MemoryPlan p;
+        p.experts_total = 64;
+        p.cards.resize(2);
+        for (CardMemory& c : p.cards) c.sessions = 2, c.experts_full = 64;
+        CHECK(p.fits_full());
+        p.cards[1].experts_full = 63;
+        CHECK(!p.fits_full());
+        p.cards.resize(1);
+        CHECK(!p.fits_full());
+    }
     // 32768 tokens of fp16: 2 GiB of KV, 5 GiB left for 160 experts' room, all 64 held
     {
         const std::string j = memory_json(planner, ask("fp16", 32768));
@@ -285,6 +123,15 @@ int main() {
         reclaim(r, 4096 * kMiB);
         CHECK(r.free == 16384 * kMiB && r.reclaimed == 1384 * kMiB);
         CHECK(has(memory_json(planner, ask("fp16", 32768)), "\"reclaimed\":0,"));
+    }
+    // the planner reads its pack once for the asked plan and every plan of the largest-context search, and the answer is
+    // the one it gives reading for each; a new ask reads again
+    {
+        const ReadPlanner rp;
+        const std::string j = memory_json(rp, ask("fp16", 32768));
+        CHECK(j == memory_json(planner, ask("fp16", 32768)));
+        CHECK(rp.reads == 1 && rp.plans > 2);
+        CHECK(memory_json(rp, ask("fp16", 98304)) == memory_json(planner, ask("fp16", 98304)) && rp.reads == 2);
     }
     // one the card cannot hold: refused, in the planner's words
     {
@@ -362,6 +209,22 @@ int main() {
         CHECK(held <= 2000);
         if (p.cards.size() == 3) CHECK(p.cards[0].experts > p.cards[2].experts);
     }
+    // --peer-reserve-mib 600,4096,600: each peer keeps its own reserve, so the one driving a display holds fewer experts
+    {
+        std::vector<CardRoom> rooms;
+        const GpuCards c = gpu_cards(basalt::program::GpuMode::Peer, {32, 16, 16, 16}, rooms);
+        PeerSpec s;
+        s.deal = PeerDeal::Experts;
+        s.reserve = 600 * kMiB;
+        s.reserves = {600 * kMiB, 4096 * kMiB, 600 * kMiB};
+        s.unit.assign(2000, 100 * kMiB);
+        MemoryPlan p;
+        plan_peers(c, rooms, s, std::vector<uint64_t>(4, 0), p);
+        CHECK(p.why.empty() && p.cards.size() == 3);
+        for (size_t i = 0; i < p.cards.size(); ++i)
+            CHECK(p.cards[i].reserve == s.reserves[i] && p.cards[i].used() + p.cards[i].reserve <= p.cards[i].free);
+        if (p.cards.size() == 3) CHECK(p.cards[1].experts < p.cards[0].experts && p.cards[1].experts < p.cards[2].experts);
+    }
     // 8 cards, few experts: each of the seven peers takes some, all of them dealt
     {
         std::vector<CardRoom> rooms;
@@ -389,6 +252,88 @@ int main() {
         plan_peers(c, rooms, s, std::vector<uint64_t>(4, 0), p);
         CHECK(p.cards.size() == 3 && has(p.why, "GPU 3"));
     }
+    // #2941: the plan's peer keep is the start's keep sizing over the same terms - the mappings locked after the cache
+    // and the first peer's split and prompt rows beside the tier's own loads - so a deal over the start's measured
+    // figure and over the plan's idle figure hold the same experts; the keep that left the mappings and the split rows
+    // out dealt more than the start's room holds
+    {
+        using basalt::core::verify_detail::gdn_keep_heads;
+        using basalt::core::verify_detail::gdn_stream_saving;
+        using basalt::core::verify_detail::gdn_peer_cc_supported;
+        const basalt::core::ModelGeometry g;
+        CHECK(gdn_keep_heads(g, 600e9, 400e9) == 10);
+        CHECK(gdn_keep_heads(g, 1000e9, 100e9) == 0);
+        // Eight 256-column groups: two to the peer are enough, one is not.
+        CHECK(gdn_keep_heads(g, 3, 1) == 12);
+        CHECK(gdn_keep_heads(g, 4, 1) == 0);
+        CHECK(gdn_keep_heads(g, 1, 1) == 8);
+        CHECK(gdn_keep_heads(g, 0, 1) == 0 && gdn_keep_heads(g, 1, 0) == 0);
+        auto split = g;
+        split.ssm_state_size = 64;
+        split.ssm_value_dim = 3072;
+        split.ssm_conv_channels = 5120;
+        CHECK(gdn_keep_heads(split, 3, 2) == 12);   // four heads per block, one whole block to the peer
+        --split.ssm_conv_channels;
+        CHECK(gdn_keep_heads(split, 3, 2) == 0);
+        split = g;
+        --split.ssm_value_dim;
+        CHECK(gdn_keep_heads(split, 1, 1) == 0);
+        split = g;
+        --split.n_embd;
+        CHECK(gdn_keep_heads(split, 1, 1) == 0);
+        CHECK(gdn_stream_saving(1e6, 600e9, 400e9, 1) > 0.0);
+        CHECK(gdn_stream_saving(1e6, 600e9, 400e9, 8) < 0.0);
+        // the GDN split only on a peer of this build's compute capability
+        CHECK(gdn_peer_cc_supported(basalt::core::kCudaCCMajor, basalt::core::kCudaCCMinor));
+        CHECK(!gdn_peer_cc_supported(8, 9) && !gdn_peer_cc_supported(8, 6) && !gdn_peer_cc_supported(8, 0));
+        CHECK(!gdn_peer_cc_supported(0, 0));
+        // compiled peer cubins follow PEER_ADA / PEER_AMPERE build options
+        CHECK(basalt::core::cuda_cc_peer_compiled(basalt::core::kCudaCCMajor, basalt::core::kCudaCCMinor));
+        CHECK(!basalt::core::cuda_cc_peer_compiled(7, 5) && !basalt::core::cuda_cc_peer_compiled(0, 0));
+#ifdef BASALT_PEER_ADA
+        CHECK(basalt::core::cuda_cc_peer_compiled(8, 9));
+#else
+        CHECK(!basalt::core::cuda_cc_peer_compiled(8, 9));
+#endif
+#ifdef BASALT_PEER_AMPERE
+        CHECK(basalt::core::cuda_cc_peer_compiled(8, 6) && basalt::core::cuda_cc_peer_compiled(8, 0));
+#else
+        CHECK(!basalt::core::cuda_cc_peer_compiled(8, 6) && !basalt::core::cuda_cc_peer_compiled(8, 0));
+#endif
+        constexpr uint64_t kTier = 512 * kMiB, kPin = 640 * kMiB, kSplit = 300 * kMiB, kPrompt = 200 * kMiB;
+        using basalt::models::qwen4exp::engine_local::peer_keep_bytes;
+        using basalt::models::qwen4exp::engine_local::PeerKeep;
+        // the start's keep: its figure is measured after the tier loads, so the tier's term is 0
+        const uint64_t start_keep = peer_keep_bytes(PeerKeep{0, kPin, kSplit, kPrompt}, true);
+        CHECK(start_keep == ((kPin + kSplit + kPrompt + kMiB - 1) / kMiB) * kMiB);
+        // the plan's keep over the idle figure: the same terms plus the tier's own loads
+        const uint64_t plan_keep = peer_keep_bytes(PeerKeep{kTier, kPin, kSplit, kPrompt}, true);
+        CHECK(plan_keep == start_keep + kTier);
+        // a peer after the first: the mappings alone
+        CHECK(peer_keep_bytes(PeerKeep{0, kPin, kSplit, kPrompt}, false) == ((kPin + kMiB - 1) / kMiB) * kMiB);
+        // 300 experts of 32 MiB over a 10 GiB peer: the plan over the idle figure and the start over its measured
+        // figure leave the same room and deal the same; the pre-fix keep (the tier's loads and the prompt rows alone)
+        // deals more than the start's room holds
+        std::vector<CardRoom> rooms;
+        const GpuCards c = gpu_cards(basalt::program::GpuMode::Peer, {32, 10}, rooms);
+        PeerSpec s;
+        s.deal = PeerDeal::Experts;
+        s.reserve = 128 * kMiB;
+        s.unit.assign(300, 32 * kMiB);
+        MemoryPlan p_plan, p_start, p_pre;
+        plan_peers(c, rooms, s, {0, plan_keep}, p_plan);
+        std::vector<CardRoom> measured = rooms;
+        measured[1].free -= kTier;
+        plan_peers(c, measured, s, {0, start_keep}, p_start);
+        plan_peers(c, rooms, s, {0, kTier + kPrompt}, p_pre);
+        CHECK(p_plan.why.empty() && p_start.why.empty() && p_pre.why.empty());
+        CHECK(p_plan.cards.size() == 1 && p_start.cards.size() == 1 && p_pre.cards.size() == 1);
+        CHECK(p_plan.cards[0].runtime == plan_keep);
+        const int64_t held_plan = p_plan.cards[0].experts, held_start = p_start.cards[0].experts,
+                      held_pre = p_pre.cards[0].experts;
+        CHECK(held_plan == held_start);
+        CHECK(held_pre > held_start);
+    }
     // an expert tier's placement (ExpertTier::open and plan_ext): 10 layers of 64 experts of 4 MiB, 8 routed
     {
         TierAsk t;
@@ -406,6 +351,64 @@ int main() {
         TierFit f = plan_tier(t);
         CHECK(f.one_each == 40 * kMiB && f.one_each_ram == 40 * kMiB);
         CHECK(f.main == 64 && f.ram == 0 && f.file == 0 && f.base == 64 && f.start == 64);
+        // An explicit budget limits whole RAM slots. Copies need every expert the peers leave.
+        TierAsk limited = t;
+        limited.free = 4096 * kMiB;
+        const uint64_t unit = f.one_each_ram;
+        limited.resident_budget = unit - 1;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.ram == 0 && f.file == 26);
+        limited.resident_budget = 3 * unit - 1;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.ram == 2 && f.file == 24);
+        limited.resident_budget = 3 * unit;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.ram == 3 && f.file == 23);
+        limited.peer_slots = 4;
+        limited.resident_budget = 60 * unit - 1;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 22 && f.file == 0);
+        limited.resident_budget = 60 * unit;
+        f = plan_tier(limited);
+        CHECK(f.main == 0 && f.peer == 4 && f.ram == 60 && f.file == 0);
+        // With 6 GiB above both reserves a 1 GiB tier leaves the cache enough room. A 3 GiB tier must
+        // yield to its 4 GiB floor, just as automatic sizing does.
+        TierAsk spill = limited;
+        spill.n_expert = 512;
+        spill.host_total = 32 * kGiB;
+        spill.host_available = 12 * kGiB;
+        spill.resident_budget = kGiB;
+        f = plan_tier(spill);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 25 && f.file == 445);
+        spill.resident_budget = 3 * kGiB;
+        f = plan_tier(spill);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 48 && f.file == 422);
+        spill.resident_budget = 0;
+        f = plan_tier(spill);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 48 && f.file == 422);
+        // The 2 GiB above the commit limit covers half the floor, leaving 4 GiB for the tier and pins.
+        spill.host_physical = 14 * kGiB;
+        spill.resident_budget = 4 * kGiB;
+        f = plan_tier(spill);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 98 && f.file == 372);
+        // The byte cap cannot reclaim the post-plan reserve, even with more physical than committable RAM.
+        limited.host_physical = t.host_available;
+        limited.host_available = limited.ram_reserve + 2 * kGiB;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 0 && f.file == 22);
+        // After pin tracking, nine places fit in another 400 MiB, one of them the spare.
+        limited.host_available += 400 * kMiB;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 8 && f.file == 14);
+        // The cache can use physical RAM beyond the commit limit, but not beyond the cgroup. With 800 MiB
+        // free above its reserves, keep only the shortfall on 23 places (about 142 MiB), not the full floor.
+        limited.host_available = t.host_available;
+        limited.cgroup_available = 4 * kGiB + 800 * kMiB;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 15 && f.file == 7);
+        limited.cgroup_available = 4 * kGiB + 400 * kMiB;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 0 && f.file == 22);
         t.free = 4096 * kMiB;   // 1536 MiB past the homes' reserve: 38 homes, the rest in RAM, copies beside them in the short prompt's room
         f = plan_tier(t);
         CHECK(f.main == 38 && f.ram == 26 && f.file == 0);
@@ -437,6 +440,73 @@ int main() {
         MemoryPlan p;
         plan_tier_card(c, t, 10, "made-up: not enough device memory for the expert tier", p);
         CHECK(p.why == "made-up: not enough device memory for the expert tier" && p.cards.size() == 1 && p.cards[0].experts == 0);
+    }
+    // homes beside a prompt's staging of the experts they leave off the card (TierAsk::per_off, ExpertTier::Reserve::per_off):
+    // h x 40 MiB and 8 MiB for each of the other 64 - h, beside the homes' 1000 MiB: room for 15 homes in 2000 MiB
+    {
+        TierAsk t;
+        t.blob.assign(10, 4 * kMiB);
+        t.n_expert = 64;
+        t.top_k = 8;
+        t.copies = 512 * kMiB;
+        t.homes = 1000 * kMiB;
+        t.beside_homes = 500 * kMiB;
+        t.modules = 100 * kMiB;
+        t.per_off = 8 * kMiB;
+        t.ram_reserve = 4096 * kMiB;
+        t.host_total = 1ull << 40;
+        t.host_available = 1ull << 40;
+        t.free = 2000 * kMiB;
+        CHECK(plan_tier(t).room == 15);   // the homes the card has room for (RAM holding every expert leaves it copies)
+        t.per_off = 0;   // none: the homes alone beside their reserve
+        CHECK(plan_tier(t).room == 25);
+    }
+    // cgroup limit with a large host --ram-reserve-mib: 115 GiB host, 72 GiB cgroup, 32 GiB reserve keeps all cold
+    // experts in RAM (f.file == 0); a tight 40 GiB host with the same 72 GiB cgroup spills to file
+    {
+        TierAsk t;
+        t.blob.assign(10, 80 * kMiB);   // 800 MiB per slot across 10 layers; 64 experts = 50 GiB
+        t.n_expert = 64;
+        t.top_k = 8;
+        t.copies = 512 * kMiB;
+        t.homes = 2560 * kMiB;
+        t.beside_homes = 1024 * kMiB;
+        t.modules = 512 * kMiB;
+        t.free = 4096 * kMiB;
+        t.ram_reserve = 32 * kGiB;
+        t.host_total = 128 * kGiB;
+        t.host_available = 115 * kGiB;
+        t.cgroup_available = 72 * kGiB;
+        t.cgroup_limit = 72 * kGiB;
+        TierFit f = plan_tier(t);
+        CHECK(f.file == 0 && f.ram > 0);
+        t.host_available = 40 * kGiB;
+        f = plan_tier(t);
+        CHECK(f.file > 0);
+    }
+    // plan_reserve(): non-zero ram_reserve leaves kPostPlanHostBytes (2 GiB) free beside the reserve; 0 leaves nothing
+    {
+        TierAsk t;
+        t.blob.assign(10, 4 * kMiB);   // 40 MiB a layer-place
+        t.n_expert = 64;
+        t.top_k = 8;
+        t.copies = 512 * kMiB;
+        t.homes = 2560 * kMiB;
+        t.beside_homes = 1024 * kMiB;
+        t.modules = 512 * kMiB;
+        t.free = 4096 * kMiB;   // 38 homes on card, 26 off-card
+        t.ram_reserve = 2 * kGiB;
+        t.host_total = 16 * kGiB;
+        t.host_available = 4 * kGiB;   // reserve (2 GiB) + kPostPlanHostBytes (2 GiB): no RAM places left
+        TierFit f = plan_tier(t);
+        CHECK(f.ram == 0 && f.main == 38 && f.file == 26);   // no place free now: the homes keep what they hold off the file
+        t.host_available = 7 * kGiB;   // 3 GiB past plan_reserve(2 GiB): holds all 64 experts (2.56 GiB) + spare
+        f = plan_tier(t);
+        CHECK(f.ram == 64 && f.file == 0);
+        t.ram_reserve = 0;   // guard off: plan_reserve(0) == 0, full 4 GiB available
+        t.host_available = 4 * kGiB;
+        f = plan_tier(t);
+        CHECK(f.ram == 64 && f.file == 0);
     }
     // gpu-mode peer of an expert tier over a main card and three second cards: each holds a block of layers, every layer's
     // homes the same on every second card, and the main card's tier leaves them to the second cards
@@ -472,6 +542,14 @@ int main() {
         CHECK(on_peers == 12 * 64 && p.host.experts == 0);
         CHECK(p.cards[1].experts > 0 && p.cards[2].experts > 0 && p.cards[3].experts > p.cards[1].experts);
         CHECK(p.cards[0].experts == 12 * 64);
+        // a reserve a peer: each peer card reports its own and stays within its room past it
+        peers.reserves = {128 * kMiB, 6 * kGiB, 128 * kMiB};
+        MemoryPlan q;
+        q.experts_total = 12 * 64;
+        plan_tier_card(c, t, 12, "made-up: not enough device memory for the expert tier", q, &peers);
+        CHECK(q.why.empty() && q.cards.size() == 4);
+        for (size_t i = 1; i < q.cards.size(); ++i)
+            CHECK(q.cards[i].reserve == peers.reserves[i - 1] && q.cards[i].used() + q.cards[i].reserve <= q.cards[i].free);
     }
     // the KV floor (--kv-pool): "on" backs what the start backs; "full" the slots' whole contexts; N tokens whole conversations
     // and the rest in one; a floor the card cannot hold is refused as the start refuses it, with the count that fits
@@ -543,6 +621,77 @@ int main() {
         a.unmapped = 8 * kMiB;   // the slots' buffers out of the budget: 192 MiB for the floor
         CHECK(has(plan_kv_floor(basalt::core::kKvFloorFull, {a, b}, laid), "CUDA0: --kv-pool full (4x65536) needs 256 MiB of KV, 192 MiB available"));
         CHECK(plan_kv_floor(192 * 1024, {a, b}, laid).empty() && !plan_kv_floor(192 * 1024 + 1, {a, b}, laid).empty());
+    }
+    // --plan-reclaim-mib host:MIB: credits host available/pinnable up to physical RAM and cgroup ceilings,
+    // preserves CMA gap, and reports host.reclaimed in memory_json
+    {
+        MemoryAsk a = ask("fp16", 8192);
+        a.host_available = 10 * kGiB;
+        a.host_pinnable = 6 * kGiB;   // 4 GiB CMA gap
+        reclaim_host(a, 0, 64 * kGiB);
+        CHECK(a.host_available == 10 * kGiB && *a.host_pinnable == 6 * kGiB && a.host_reclaimed == 0);
+        reclaim_host(a, 32 * kGiB, 64 * kGiB);
+        CHECK(a.host_available == 42 * kGiB && *a.host_pinnable == 38 * kGiB && a.host_reclaimed == 32 * kGiB);
+        // Further reclaim caps at physical total (64 GiB) and pinnable cap (64 - 4 = 60 GiB).
+        reclaim_host(a, 40 * kGiB, 64 * kGiB);
+        CHECK(a.host_available == 64 * kGiB && *a.host_pinnable == 60 * kGiB && a.host_reclaimed == 54 * kGiB);
+
+        // HostMemory variant respects physical RAM, CMA gap, and cgroup/ancestor limits.
+        basalt::platform::HostMemory hm;
+        hm.host_available = 12 * kGiB;
+        hm.host_pinnable = 8 * kGiB;   // 4 GiB CMA gap
+        hm.cgroup_available = 10 * kGiB;
+        hm.cgroup_limit = 32 * kGiB;
+        hm.ancestor_available = 20 * kGiB;
+        hm.ancestor_limit = 40 * kGiB;
+        hm.available = 10 * kGiB;
+        hm.pinnable = 8 * kGiB;
+        reclaim_host(hm, 30 * kGiB, 64 * kGiB);
+        CHECK(hm.host_available == 42 * kGiB && hm.host_pinnable == 38 * kGiB);
+        CHECK(hm.cgroup_available == 32 * kGiB && hm.ancestor_available == 40 * kGiB);
+        CHECK(hm.available == 32 * kGiB && hm.pinnable == 32 * kGiB);
+
+        // memory_json serializes host.reclaimed from ask.host_reclaimed.
+        Planner planner;
+        MemoryAsk j = ask("fp16", 8192);
+        j.host_available = 16 * kGiB;
+        reclaim_host(j, 24 * kGiB, 64 * kGiB);
+        const std::string out = memory_json(planner, j);
+        CHECK(has(out, "\"reclaimed\":" + std::to_string(24 * kGiB)));
+
+        // Cross-path consistency: crediting MemoryAsk from a HostMemory snapshot caps at the cgroup/ancestor
+        // ceiling and reports only the usable delta, matching a fresh HostMemory reading fed ask.host_reclaimed.
+        auto make_cg_hm = [&](uint64_t cg_limit) {
+            basalt::platform::HostMemory m;
+            m.host_available = 50 * kGiB;
+            m.host_pinnable = 46 * kGiB;   // 4 GiB CMA gap
+            m.cgroup_available = 10 * kGiB;
+            m.cgroup_limit = cg_limit;
+            m.ancestor_available = 40 * kGiB;
+            m.ancestor_limit = 48 * kGiB;
+            m.available = 10 * kGiB;
+            m.pinnable = 10 * kGiB;
+            return m;
+        };
+        struct Case { uint64_t cg_lim; uint64_t req; uint64_t want_avail; uint64_t want_rec; };
+        const Case cases[] = {
+            {32 * kGiB, 0,         10 * kGiB, 0},
+            {32 * kGiB, 22 * kGiB, 32 * kGiB, 22 * kGiB},
+            {32 * kGiB, 30 * kGiB, 32 * kGiB, 22 * kGiB},
+            {40 * kGiB, 30 * kGiB, 40 * kGiB, 30 * kGiB},
+        };
+        for (const Case& tc : cases) {
+            const basalt::platform::HostMemory init = make_cg_hm(tc.cg_lim);
+            MemoryAsk ma = ask("fp16", 8192);
+            reclaim_host(ma, init, tc.req, 64 * kGiB);
+            basalt::platform::HostMemory fresh = init;
+            reclaim_host(fresh, ma.host_reclaimed, 64 * kGiB);
+            CHECK(ma.host_available == tc.want_avail && ma.host_reclaimed == tc.want_rec);
+            CHECK(fresh.available == ma.host_available && ma.host_pinnable.has_value() && fresh.pinnable == *ma.host_pinnable);
+            const std::string json = memory_json(planner, ma);
+            CHECK(has(json, "\"available\":" + std::to_string(tc.want_avail)) &&
+                  has(json, "\"reclaimed\":" + std::to_string(tc.want_rec)));
+        }
     }
     if (g_fail == 0) std::printf("memory_plan_test: ok\n");
     return g_fail == 0 ? 0 : 1;

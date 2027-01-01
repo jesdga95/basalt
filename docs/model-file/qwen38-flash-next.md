@@ -75,3 +75,10 @@ their six fp16 vectors.
 With `ngram_embedding.safetensors` in `DIR`, `per_layer_token_embd.weight` has type `180 + K` (K = 1 to 8): rows of 160
 values, `2 + 20K` bytes each (an fp16 scale and 160 steps of K bits), and `per_layer_token_embd.head_bias` (F16, 160 x 16)
 holds the heads' biases. `--ngram-from-base` keeps the base pack's table instead; `meta.exl3.n_gram_table` says which.
+
+## Scaled FP8 embedding tables
+
+The reader accepts `per_layer_token_embd.weight` stored as F8_E4M3 (type 44) with one byte per value.
+Set `basalt.ple.scale` in `meta.gguf_kv` to the table's positive, finite FP32 scale. The host multiplies
+each decoded value by that scale for both direct reads and in-memory lookups. The reader rejects
+a missing or invalid scale. This setting is independent of the expert projections and their scales.

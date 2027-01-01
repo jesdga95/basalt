@@ -2,7 +2,7 @@
 
 Every tensor is stored as published: the float tensors in `dense`, the quantized non-expert tensors in `gguf`, the routed
 experts in `experts`, and the Engram table (`per_layer_token_embd.weight`, rows of 256 IQ4_NL, Q5_K, Q6_K,
-MXFP4 or MXFP8 values) in a section of its own so it can be read by row with O_DIRECT. There is no hc8 section.
+MXFP4, MXFP8, Q2_0 or Q4_K values) in a section of its own so it can be read by row with O_DIRECT. There is no hc8 section.
 `--mmproj` adds the vision projector GGUF as the `vision/mmproj` section, `--dspark` the DSpark drafter GGUF as
 `dspark/gguf` (meta.dspark).
 """
@@ -13,13 +13,14 @@ from . import Arch, gguf_stem, register
 ENGRAM_TENSOR = "per_layer_token_embd.weight"
 ENGRAM_SECTION = "engram"
 ENGRAM_ROW_VALUES = 256
-IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8 = 20, 13, 14, 39, 43
+IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8, Q2_0, Q4_K = 20, 13, 14, 39, 43, 42, 12
 # the Engram types the engine reads: ggml type -> (values in a block, bytes in a block). Keep in sync with
 # engram_block in src/models/deepseek41/engram_rows.hpp. MXFP8 is type 43 as Unsloth's standalone table
 # stores it (one E8M0 scale, then 32 E4M3 codes), which is not what the type's GGUF block geometry says
 # (one byte per value).
-ENGRAM_BLOCKS = {IQ4_NL: (32, 18), Q5_K: (256, 176), Q6_K: (256, 210), MXFP4: (32, 17), MXFP8: (32, 33)}
-ENGRAM_TYPES = "IQ4_NL, Q5_K, Q6_K, MXFP4 or MXFP8"
+ENGRAM_BLOCKS = {IQ4_NL: (32, 18), Q5_K: (256, 176), Q6_K: (256, 210), MXFP4: (32, 17), MXFP8: (32, 33),
+                 Q2_0: (64, 18), Q4_K: (256, 144)}
+ENGRAM_TYPES = "IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8, Q2_0 or Q4_K"
 
 # The LICENSE file of the official model repository, with LF line endings.
 MIT = """MIT License

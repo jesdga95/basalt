@@ -71,6 +71,10 @@ inline Tables512 make_tables512(int bytes, int rate, int den) {
         }
     }
     for (int u = 0; u < 32; u += t.share) place(u, t.share, true);
+    if (t.c[0].boff[0] >= 0) {
+        basalt::log::error("basalt", "exl3 avx512 tables: chunk 0 must wrap");
+        std::abort();
+    }
     return t;
 }
 
@@ -85,7 +89,7 @@ inline const Tables512& tables512(int k2) {
     static const All all;
     return all.t[k2];
 }
-// the PAIR1 tables, one per even rate n in 24 .. 64
+// the PAIR1 tables, one per even rate n in 16 .. 64
 inline const Tables512& pair_tables512(int n) {
     struct All {
         Tables512 t[65];
@@ -97,39 +101,46 @@ inline const Tables512& pair_tables512(int n) {
     return all.t[n];
 }
 
-// 16 states (both halves of a chunk) from 512-bit window v
-inline __m512i states16(__m512i v, const Chunk512& c) {
-    const __m512i s = _mm512_shuffle_epi8(v, _mm512_load_si512((const __m512i*) c.bctl));
-    return _mm512_and_si512(_mm512_srlv_epi32(s, _mm512_load_si512((const __m512i*) c.bshr)), _mm512_set1_epi32(0xffff));
+// 16 states (both halves of a chunk) from 512-bit window v with hoisted chunk tables and mask16
+BASALT_FORCEINLINE __m512i states16(__m512i v, __m512i bctl, __m512i bshr, __m512i mask16) {
+    const __m512i s = _mm512_shuffle_epi8(v, bctl);
+    return _mm512_and_si512(_mm512_srlv_epi32(s, bshr), mask16);
 }
 
-inline __m512i bcast16_512(const uint8_t* p) { return _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) p)); }
-
-inline __m512i window_pair(const uint8_t* tile, __m128i first128, bool g0, const Chunk512& c) {
-    const __m128i w0 = (g0 && c.boff[0] < 0) ? first128 : _mm_loadu_si128((const __m128i*) (tile + c.boff[0]));
-    const __m128i w1 = (g0 && c.boff[1] < 0) ? first128 : _mm_loadu_si128((const __m128i*) (tile + c.boff[1]));
-    return _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_broadcastsi128_si256(w0)), _mm256_broadcastsi128_si256(w1), 1);
+BASALT_FORCEINLINE __m512i bcast16_512(const uint8_t* p) {
+    return _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) p));
 }
 
 // 32 states of group (lo, hi) in two 512-bit vectors: st0 = [(lo,0)|(lo,1)], st1 = [(hi,0)|(hi,1)].
-template<int SH>
-inline void states32_512(const uint8_t* tp, size_t tile, bool g0, const Chunk512& lo, const Chunk512& hi,
-                         __m512i& st0, __m512i& st1) {
-    __m128i first128 = _mm_setzero_si128();
-    if (g0) {
-        const __m128i last = _mm_loadu_si128((const __m128i*) (tp + tile - 16));
-        first128 = _mm_alignr_epi8(_mm_loadu_si128((const __m128i*) tp), last, 12);
-    }
+template<int SH, bool FirstGroup>
+BASALT_FORCEINLINE void states32_512(const uint8_t* tp, size_t tile, int lo_off0, int lo_off1, int hi_off0, int hi_off1,
+                                     __m512i lo_bctl, __m512i lo_bshr, __m512i hi_bctl, __m512i hi_bshr,
+                                     __m512i mask16, __m512i& st0, __m512i& st1) {
     __m512i v0, v1;
-    if constexpr (SH == 4) {
-        v0 = v1 = (g0 && lo.boff[0] < 0) ? _mm512_broadcast_i32x4(first128) : bcast16_512(tp + lo.boff[0]);
-    } else if constexpr (SH == 2) {
-        v0 = (g0 && lo.boff[0] < 0) ? _mm512_broadcast_i32x4(first128) : bcast16_512(tp + lo.boff[0]);
-        v1 = (g0 && hi.boff[0] < 0) ? _mm512_broadcast_i32x4(first128) : bcast16_512(tp + hi.boff[0]);
+    if constexpr (FirstGroup) {
+        const __m128i first128 = _mm_alignr_epi8(_mm_loadu_si128((const __m128i*) tp),
+                                                 _mm_loadu_si128((const __m128i*) (tp + tile - 16)), 12);
+        const __m512i first512 = _mm512_broadcast_i32x4(first128);
+        if constexpr (SH == 4) {
+            v0 = v1 = first512;
+        } else if constexpr (SH == 2) {
+            v0 = first512;
+            v1 = bcast16_512(tp + hi_off0);
+        } else {
+            v0 = _mm512_shuffle_i32x4(first512, bcast16_512(tp + lo_off1), 0x44);
+            v1 = _mm512_shuffle_i32x4(bcast16_512(tp + hi_off0), bcast16_512(tp + hi_off1), 0x44);
+        }
     } else {
-        v0 = window_pair(tp, first128, g0, lo);
-        v1 = window_pair(tp, first128, g0, hi);
+        if constexpr (SH == 4) {
+            v0 = v1 = bcast16_512(tp + lo_off0);
+        } else if constexpr (SH == 2) {
+            v0 = bcast16_512(tp + lo_off0);
+            v1 = bcast16_512(tp + hi_off0);
+        } else {
+            v0 = _mm512_shuffle_i32x4(bcast16_512(tp + lo_off0), bcast16_512(tp + lo_off1), 0x44);
+            v1 = _mm512_shuffle_i32x4(bcast16_512(tp + hi_off0), bcast16_512(tp + hi_off1), 0x44);
+        }
     }
-    st0 = states16(v0, lo);
-    st1 = states16(v1, hi);
+    st0 = states16(v0, lo_bctl, lo_bshr, mask16);
+    st1 = states16(v1, hi_bctl, hi_bshr, mask16);
 }

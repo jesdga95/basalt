@@ -5,10 +5,17 @@
 
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/options.hpp"
 
 #include <cstdint>
 
 namespace basalt::models::qwen4exp::generate {
+
+/// A single serving slot without peer, split or streamed windows. The verifier checks the expert formats and rows.
+inline bool solo_verify(const Options& o) {
+    return o.serve && o.batch == 1 && o.gpus.mode == program::GpuMode::One && !o.gpus.diag_same &&
+           !o.no_capture && !o.no_pool && o.adapters.empty() && !o.kv_resident && o.kv_disk.empty();
+}
 
 /// The start's facts after its sessions, before its cache.
 struct LateAsk {
@@ -18,14 +25,17 @@ struct LateAsk {
     int64_t k = 0;               ///< the routed experts a token reads
     int64_t max_cells = 0;       ///< the main session's cells (its first QSA state's)
     bool serve = false;
+    bool solo = false;           ///< solo_verify: the device tail may cover the whole window
     bool one_card = true;        ///< the card holds the head and captures the solo windows' graphs
     bool slot0_is_solo = false;  ///< slot 0 is the solo session: its graphs beside the home session's
     bool mtp = false;            ///< the MTP drafter runs (its graphs)
     bool prompt_reads = false;   ///< the prompt path reads in chunks (--prefill-chunk > 0)
     int window_slots = 0;        ///< the slots whose sessions run the batch windows (init_slots); 0: none
+    bool gdn_fold = false;       ///< the batch windows fold the GDN commit (Verifier::fold_rule)
     int64_t checkpoint_layers = 0;   ///< the first card's layers with a prompt cache (its spare running state); 0: none
     uint64_t draft_bind = 0;     ///< the drafter's bind (MtpDrafter, Dflash2Drafter, DmtpDrafter::bind_bytes)
     uint64_t pinned = 0;         ///< the host bytes locked after the cache (pinned_after_cache)
+    uint64_t peer_prompt = 0;    ///< the main card's peer prompt-share buffers and host mappings
 };
 
 /// The verify windows' device buffers at `rows` rows: the window arena and, beside it, the slots' (init_slots).
@@ -58,5 +68,15 @@ uint64_t batch_graph_budget(int rows, int64_t left, bool batch_windows);
 /// `taken`: count the batch graphs as the start takes them (kBatchGraphBytes a count of `rows`' buckets, at most the
 /// budget) rather than as the budget it sizes beside.
 LateBytes late_bytes(const LateAsk& a, int rows, uint64_t graph_budget, bool taken);
+
+/// What a server of `batch` >= 2 slots whose cache has no elastic KV tail leaves out of that cache for the slots' first use
+/// (it cannot shrink later): the batch windows' graphs (`slot_windows`) past the `graph_budget` the start captures within,
+/// and the other slots' block-drafter rings of `ring_set` bytes each (0: no block drafter on the batch windows), in whole
+/// granules of `gran`. Counted beside `LateBytes::first`.
+uint64_t batch_first_bytes(bool slot_windows, int rows, uint64_t graph_budget, int batch, uint64_t ring_set, uint64_t gran);
+
+/// TP start and first use together. Room is what remains after the reserve and all aligned expert slots.
+uint64_t tensor_runtime_bytes(const LateAsk& a, int rows, uint64_t graphs, int batch, uint64_t ring_set,
+                              uint64_t gran, int64_t room);
 
 }  // namespace basalt::models::qwen4exp::generate

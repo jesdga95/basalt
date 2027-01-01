@@ -36,6 +36,8 @@ void swiglu_bf16(const float* g, const float* u, void* h, int64_t rows, int64_t 
 /// follows the same side of each factor as the checkpoint's own gate (the gate above, the rest below).
 void swiglu_clamped(const float* g, const float* u, float limit, float* h, int64_t rows, int64_t width, int64_t ld_gu,
                     void* stream);
+/// Clamped SwiGLU quantized directly to Q8_1 blocks (bitwise swiglu_clamped then native_quantize_q8_1; n a multiple of 32).
+void swiglu_clamped_q8_1(const float* g, const float* u, float limit, void* x_q8_1, int64_t n, void* stream);
 /// y[t][n] = x[t] . w[n]  for BF16 rows w [N][K]: the small BF16 projections of a prompt chunk. Few outputs over a long K
 /// run as 8-output tiles a warp (the same bits); `tiles` false keeps the one-warp form (the parity's reference).
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles = true);
@@ -45,8 +47,11 @@ void dequant_q8_1_rows(const void* xq, float* out, int64_t n, void* stream);
 /// y[t][n] = x[t] . w[n]  for fp32 rows w [N][K] (a router's gate over a prompt chunk), in fp32, each output summed in k order
 /// (K a multiple of 16).
 void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N, int64_t K, void* stream);
+/// Same as f32_rows_dot with BF16 rows w [N][K] widened exactly to fp32 in registers (0-ULP match to fp32 weights with
+/// zero low 16 bits, half the weight memory traffic).
+void f32_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream);
 /// The GDN a/b projections of a prompt chunk with the gates fused: w_ab BF16 [2 HV][K] (the a rows, then the b rows),
-/// gate[t][h] = softplus(a + dt[h]) * ssm_a[h], beta[t][h] = sigmoid(b).  Replaces bf16_rows_dot + gdn_gates (HV = 48, K % 512 == 0).
+/// gate[t][h] = softplus(a + dt[h]) * ssm_a[h], beta[t][h] = sigmoid(b).  Replaces bf16_rows_dot + gdn_gates (HV = 32, 48 or 64, K % 512 == 0).
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream);
 /// As gdn_gating_proj, of BF16 rows (exact: one BF16 term).
@@ -127,18 +132,28 @@ void dyn_conv2_add(const float* x, const float* dyn, int64_t ld_dyn, const float
 /// dyn_conv2's rows as bf16 rows [T][H] in `out` (bitwise dyn_conv2 then wgemm::pack).
 void dyn_conv2_bf16(const float* x, const float* dyn, int64_t ld_dyn, const float* base, void* out, int64_t T, int64_t H,
                     int group, void* stream, const WindowSegs* segs = nullptr);
+/// Fused dyn_conv2_add(x -> res) followed by RMSNorm(res[norm_row0..T), norm_w, eps) -> xn (optional fp32) and out16 (bf16).
+/// Bitwise identical to dyn_conv2_add then wgemm::norm_pack<float>.
+void dyn_conv2_add_norm_pack(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* res,
+                             const float* norm_w, float eps, void* out16, float* xn, int64_t T, int64_t H, int group,
+                             int norm_row0 = 0, void* stream = nullptr, const WindowSegs* segs = nullptr);
 /// How candidate_path picks: temperature <= 0 the best score; above 0 a draw from softmax(score / temperature) on
 /// Philox's draft stream at (seed, pos0 + position).  q_ids / q_p (optional, device [n][top]): the candidates and the
 /// distribution the pick came from (one-hot at the best for an argmax pick), what speculative sampling keeps drafts by.
 struct CandidateDraw {
+    struct Alternate {
+        int32_t id;
+        float ratio;   // exp(score - best), zero when there is no other finite candidate
+    };
     float temperature = 0.0f;
     uint64_t seed = 0;
     int64_t pos0 = 0;
     int32_t* q_ids = nullptr;
     float* q_p = nullptr;
+    Alternate* alternate = nullptr;   ///< optional second choice per position on a candidate path
 };
-/// A selector's shortlisted codebooks: pred and succ hold the listed tokens' rows only, token id's at row col_of[id]; a token
-/// not listed (col_of -1) reads its row from pred_all / succ_all, the whole tables in memory the device reads (mapped host
+/// A selector's cached codebooks: pred and succ hold the listed tokens and cached context rows at col_of[id]. A token
+/// outside that cache (col_of -1) reads its row from pred_all / succ_all, the whole tables in memory the device reads (mapped host
 /// memory).  The rows are the same values either way, so the scores are the same bits.  Null col_of: pred and succ are
 /// the whole tables.
 struct SelectorRows {
@@ -153,19 +168,21 @@ struct SelectorRows {
 /// score's softmax share at temperature 1, whichever is picked).  `pairs` (device, candidate_path_pair_floats): every
 /// predecessor's dots first, all positions at once, then a walk that only reads them - the same bits as the walk
 /// alone (null) that computes each position's dots after the pick before it.  More positions than a grid's height: the
-/// walk alone.
+/// walk alone.  `draw_dev` (device), when given, is read in place of `draw` as the walk runs (a captured graph's).
 void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw,
                     void* stream, const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr,
-                    const SelectorRows& sel = {});
+                    const SelectorRows& sel = {}, const CandidateDraw* draw_dev = nullptr);
 size_t candidate_path_pair_floats(int n, int top);
 /// candidate_path for `nslots` blocks in one launch: slot s takes lp_rows + s * lp_slot, h + s * h_slot, anchor + s *
 /// anchor_slot and writes ids / conf at s * out_slot; every slot's result is that of its own candidate_path call.
+/// Optional `c_scale` is the same device array of n pair multipliers as in candidate_path, shared across slots.
 /// When `draws` is non-null, slot s uses device array entry `draws[s]` (else default argmax draw, no q outputs).
 void candidate_path_slots(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred,
                           const uint16_t* succ, int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, int nslots,
                           int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot, void* stream,
-                          const SelectorRows& sel = {}, const CandidateDraw* draws = nullptr);
+                          const SelectorRows& sel = {}, const CandidateDraw* draws = nullptr,
+                          const float* c_scale = nullptr);
 
 /// Compact UBTree proposal (up to 32 nodes, node 0 = anchor) built on the GPU from depth-conditioned bigram scores.
 struct DraftTree {
@@ -178,9 +195,12 @@ struct DraftTree {
 };
 
 /// Build a best-first `n_nodes`-node UBTree (<= 32) from `max_depth` candidate rows (top <= 64) and depth scales.
+/// `pairs` (device, candidate_path_pair_floats(max_depth, top), or null): scratch for every candidate pair's selector
+/// dot, all computed at once; the tree is then built from them in a few microseconds instead of one block computing
+/// each node's dots as it expands it. The same tree either way, bit for bit.
 void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
-                    const float* u_scale = nullptr, const float* c_scale = nullptr);
+                    const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr);
 
 /// Compact accepted tree path rows (`path[k] -> k` for `k = 1..L-1`, `path[k] >= k`) in `dacc` and all GDN `rec_*` buffers
 /// in a single kernel launch.
@@ -200,15 +220,5 @@ struct KvCompactPlan {
     int n_planes;
 };
 void compact_tree_kv(const KvCompactPlan& plan, int64_t pos0, TreePath path, void* stream);
-
-/// Output of GPU SpecInfer multi-child tree rejection sampling.
-struct TreeVerifyOut {
-    int32_t path[32];     // accepted node indices (path[0] = 0, length = len)
-    int32_t tokens[32];   // accepted draft tokens + final bonus token (length = len)
-    int32_t len;          // 1..T (accepted = len - 1)
-};
-/// SpecInfer multi-child rejection sampling over a verified DraftTree at temperature > 0.
-void tree_verify_sample(const float* logits, int n_vocab, int T, const DraftTree* tree, const int32_t* fallback_picks,
-                        float temperature, uint64_t seed, uint64_t counter, TreeVerifyOut* out, void* stream);
 
 }  // namespace basalt::kernels

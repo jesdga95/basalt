@@ -1,6 +1,7 @@
 // Q5_1 shared-expert projection: CUDA dequantization vs ggml.
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
+#include "dequant_forms.hpp"
 #include "basalt/ggml/ggml.h"
 
 #include <cuda_runtime.h>

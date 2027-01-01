@@ -4,6 +4,7 @@
 // collapse, router, routed and shared experts, expansion. Prefill runs the same path token by token.
 #pragma once
 
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
@@ -13,11 +14,13 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "models/deepseek41/session.hpp"
 #include "basalt/ggml/ggml.h"
 
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
@@ -26,11 +29,13 @@
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "basalt/adapter/apply.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
+#include "models/deepseek41/vhead_policy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
@@ -77,8 +82,12 @@ struct WindowRows {
     void *am_ws = nullptr, *q8 = nullptr;
     std::vector<float*> ekv;
     std::vector<void*> eq8;
-    // host, on the first card's: the split hand-off's staging and the drafter's feature rows on their way to it
-    float *h_handoff = nullptr, *h_coef = nullptr, *h_feat = nullptr, *h_dfeat = nullptr;
+    // host, on the first card's: the drafter's feature rows on their way to it
+    float *h_feat = nullptr, *h_dfeat = nullptr;
+    // The split hand-off's two slots, on the first card's: device memory where the head card reads it directly, else
+    // pinned. They alternate so a window's stage 1 still reads its rows while the next window's stage 0 writes its own.
+    float *hand_x[2] = {nullptr, nullptr}, *hand_coef[2] = {nullptr, nullptr};
+    int hand_next = 0;
     ~WindowRows() {
         core::OnDevice here(dev);
         for (void* p : dev_allocs) cudaFree(p);
@@ -112,6 +121,7 @@ public:
     ~Session() override;
     void free_card(int c);
     bool init(std::string& err);
+    void attach_vhead();
     bool init_card(int card, std::string& err);
     bool init_drafter(std::string& err);
 
@@ -123,6 +133,13 @@ public:
         allocs_.push_back(v);
         p = (P*) v;
         return true;
+    }
+
+    uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
+    bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
+    void set_adapter(uint64_t id) override {
+        adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase;
+        for (int c = 0; c < nc_; ++c) op_[(size_t) c]->set_adapter(adapter_);
     }
 
     int max_window() const override { return std::clamp(m_.tiers().spec, 1, kMaxWindow); }
@@ -171,11 +188,17 @@ public:
         return t;
     }
     ExpertCounts expert_counts() const override;
+    void between_requests() override;
+    void end_serving() override;
     std::vector<CardExperts> experts_by_card() const override;
     double off_card_expert_share() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
     size_t cells_bytes(int64_t positions) const override;
+    bool copies_cells() const override { return m_.single_gpu() && m_.sessions() > 1; }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
+    void cells_restored(int64_t positions);
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
@@ -189,11 +212,16 @@ public:
     // session_prompt.cpp
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid&) override;
     void images_done() override;
-    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) override;
+    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
+                                     const model::PrefillCallbacks&) override;
     model::Result kv_back(int64_t positions) override;
     // session_state.cpp
     void kv_trim(int64_t positions) override;
+    bool can_resume(int64_t pos, int64_t stop) const override {
+        return prefillp::may_resume(pos, (int64_t) hist_.size(), stop, whole_from_, kWindow);
+    }
     std::string kv_pool_line() const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     uint64_t kv_room_wanted(int64_t) override;
     void kv_room_take() override;
     std::vector<CardKv> kv_by_card() const override;
@@ -246,35 +274,44 @@ protected:
     bool batch_end(std::optional<cudaError_t> synced) override;
 public:
 private:
+    void save_profile(const char* why);
+    std::chrono::steady_clock::time_point profile_saved_at_ = std::chrono::steady_clock::now();
+    int64_t saved_lookups_ = 0;
     // session_prompt.cpp
-    bool make_prefill_fit(int tokens, std::string& err);
-    uint64_t prefill_lend_bytes(int tokens) const;
+    bool make_prefill_fit(int tokens, std::string& err, int64_t rows_after = 0, bool text_prompt = true);
+    uint64_t prefill_lend_bytes(int tokens, int64_t rows_after = 0, bool text_prompt = true) const;
+    bool dual_prompt_ok(int tokens, int cap, int64_t rows_after, bool text_prompt) const;
     void lend_tiers(uint64_t need_bytes = 0);
     bool ensure_positions(int64_t positions, std::string& err);
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error);
     // The caches' positions or the prompt workspaces found no room: refused, as kv_back refuses a short pool.
     model::Result prompt_no_room(const std::string& err) { return prompt_failed(err, model::Status::Refused); }
     model::Result positions_failed(const std::string& err);
-    void open_prompt_path(int n_tokens);
+    bool open_prompt_path(int n_tokens, bool text_prompt = true);
     void settle_tier();
     void forget_tier_use();
+    void detach_short_prompt();
     void release_short_prompt();
     void close_prompt_path(bool reset_prompt = true);
     void tap_features();
     bool flush_features(int64_t upto, std::string& err);
     // session_decode.cpp
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }   // on the head card
+    bool can_use_vhead(int ncols, bool want_logits) const;
+    bool ensure_exact_head(std::string& err);
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);
     bool fail(const std::string& s);
     const float* wf(int layer, const char* suffix);
     void dump(const char* name, int layer, int64_t pos, const void* dev, size_t bytes);
     bool engram_at(int il) const;
-    // The Engram projection of layer `il` runs behind the previous layer's head (graphs only); not behind layer 0's,
-    // which starts right after the rows were asked for, and never across a split cut where layer il - 1 ran on card 0
-    // and its tail was already flushed before hand-off.
-    bool engram_ahead(int il) const { return fused_ && il > 1 && !(split_ && il == xcut_) && engram_at(il); }
+    // The Engram projection of layer `il` runs ahead of layer `il` on `eng_st_` (graphs only), never across a split
+    // cut where layer il - 1 ran on card 0 and its tail was already flushed before hand-off.
+    bool engram_ahead(int il) const { return fused_ && il > 0 && !(split_ && il == xcut_) && engram_at(il); }
+    bool need_x0() const { return engram_at(0) || (drafter_ && drafter_->feature_slot(0) >= 0) || !dump_dir_.empty(); }
+    bool engram_ready(size_t k) const;
     void engram_prev(int64_t pos, int32_t* prev) const;
     // session_step.cpp
+    void engram_issue_prev(const int32_t* tokens, int n, int64_t pos, int from, int slot, bool first, const int32_t* prev);
     void engram_issue(const int32_t* tokens, int n, int64_t pos, int from, int slot, bool first);
     void finish_read(ngram::PleReader::Ticket& t);
     bool engram_rows_of(size_t k, int T, std::string& err);
@@ -287,7 +324,11 @@ private:
 
     // Captures `body` once into a graph and launches it; later calls launch the instance.
     template <class F>
-    bool run_graph(cudaGraphExec_t& exec, F&& body) {
+    bool run_graph(cudaGraphExec_t& exec, bool use_node_priority, F&& body) {
+        if (!exec && graph_pause_ > 0) {
+            --graph_pause_;
+            return body();
+        }
         if (!exec) {
             if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
                 return fail("cannot begin a graph capture");
@@ -296,26 +337,39 @@ private:
             const cudaError_t ce = cudaStreamEndCapture(stream_, &g);
             if (!ok || ce != cudaSuccess) {
                 if (g) cudaGraphDestroy(g);
-                return ok ? fail(std::string("graph capture: ") + cudaGetErrorString(ce)) : false;
+                return ok ? fail(std::string("graph capture: ") + core::cuda_error_text(ce)) : false;
             }
-            const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
+            const unsigned long long flags =
+                use_node_priority ? (unsigned long long) cudaGraphInstantiateFlagUseNodePriority : 0ULL;
+            const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, flags);
             cudaGraphDestroy(g);
-            if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
+            if (ci == cudaErrorMemoryAllocation) {   // the card is full: the same kernels, launched one by one
+                (void) cudaGetLastError();
+                exec = nullptr;
+                graph_pause_ = kGraphPause;
+                basalt::log::warn("basalt deepseek41", "no device memory for a window's graph: its kernels are launched one by one");
+                return body();
+            }
+            if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + core::cuda_error_text(ci));
         }
         DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
         return true;
     }
+    int graph_pause_ = 0;
 
     int graph_row(int T) const { return T - 1; }
     bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1);
     bool run_tail(int il, int64_t pos, int T = 1) {
-        return run_graph(tail_g_[(size_t) graph_row(T) * g_.n_layers + il], [&]() { return enqueue_tail(il, pos, stream_, T); });
+        return run_graph(tail_g_[((adapter_ >= 0 ? kMaxWindow : 0) + (size_t) graph_row(T)) * g_.n_layers + il],
+                         ctxp::graph_use_node_priority(false, T, m_.tiers().reproducible),
+                         [&]() { return enqueue_tail(il, pos, stream_, T); });
     }
     bool step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                             const std::function<bool()>& stop, std::string& err);
     bool step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err);
     void sync_rewind(int64_t pos);
     // session_batch.cpp
+    bool run_batch_head(const model::BatchView& v, int R, void* st);
     bool batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only);
     bool batch_layers_range(const model::BatchView& v, int il_lo, int il_hi, bool allow_cross_stage);
     bool batch_layers(const model::BatchView& v);
@@ -374,6 +428,7 @@ private:
     DsModel& m_;
     const Geometry& g_;
     std::vector<cudaGraphExec_t> head_g_, tail_g_;
+    int adapter_ = adapter::Bank::kBase;  ///< the conversation's (set_adapter)
     core::ExpertTier* lossy_ = nullptr;   ///< in a decode window with --route-tail-skip / --route-prior on: the tier
     static constexpr int kHistoryCap = 4096;
     struct DrawnPack {
@@ -403,10 +458,10 @@ private:
     bool peer_ = false;               // the cards can copy to each other's memory directly
     bool split_pipe_overlap_ = false; // another microbatch's stage 1 is concurrently active on card 1
     CardState cs_[2];
-    float* h_handoff_ = nullptr;      // the pinned staging of a hand-off with no link: the rows, and the FFN's pre-mix
-    float* h_coef_ = nullptr;
+    float* hand_x_ = nullptr;         // the hand-off slot of this leader's last window: the rows, and the FFN's pre-mix
+    float* hand_coef_ = nullptr;
     float* h_feat_ = nullptr;         // the feature rows a stage waits for, per slot and row
-    std::unique_ptr<Prefill> prefill_;
+    std::shared_ptr<Prefill> prefill_;
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
     bool in_prompt_ = false;      // a multi-chunk prompt is in flight (more chunks follow)
     int reopen_plan_ = 0;         // a read closed between its chunks for the windows: the tokens its path was planned for
@@ -418,7 +473,8 @@ private:
     std::string dump_dir_, err_;
     int64_t whole_from_ = 0;   ///< the first position to save at or go back to, after a read that left rows short (prefillp::whole_from)
     int64_t kv_valid_ = 0;     ///< upper bound on valid KV cells in VRAM (zeroed by kv_trim(0) so stale checkpoints cannot mount past it)
-    static constexpr const char* kSkippedRows = "deepseek41: that position's rows were left short by a prompt read: state is saved or resumed only at a read's stop";
+    std::vector<std::pair<Session*, int64_t>> batch_cells_;
+    static constexpr const char* kSkippedRows = "deepseek41: a prompt read skipped window rows that this position needs";
     float *x_ = nullptr, *x2_ = nullptr, *cur_ = nullptr, *normed_ = nullptr, *attn_out_ = nullptr, *moe_out_ = nullptr,
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},
           *hc_ws_ = nullptr, *rlogits_ = nullptr, *rw_ = nullptr, *logits_ = nullptr;
@@ -446,8 +502,10 @@ private:
     int32_t row0_prev_[8] = {};
     int32_t* ids_ = nullptr;
     int32_t *am_dev_ = nullptr, *h_next_ = nullptr;
-    void* am_ws_ = nullptr;
-    float* h_emb4_ = nullptr;   // a window's embeddings in the four streams, pinned
+    void *am_ws_ = nullptr, *head_q8_ = nullptr;
+    VheadLazyState head_vstate_{};
+    bool batch_head_approx_ = false;
+    float* h_emb_ = nullptr;    // a window's embeddings (one stream; broadcast to four on device), pinned
     bool fused_ = false;
     void* q8_ = nullptr;
     // the drafter and the main model's side of its feature hand-off

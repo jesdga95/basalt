@@ -4,14 +4,16 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
+#include "model_file_fixture.hpp"
 
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -25,42 +27,8 @@ void check(bool ok, const std::string& what) {
     if (!ok) ++g_fail;
 }
 
-struct TempDir {
-    fs::path path;
-    TempDir() {
-        path = fs::temp_directory_path() /
-               ("basalt-model-file-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        fs::create_directories(path);
-    }
-    ~TempDir() { std::error_code ignored; fs::remove_all(path, ignored); }
-};
-
-struct Sec { std::string name; std::string data; };
-
-/// Writes a model file with the given sections, each at a multiple of kSectionAlign.
-std::string write_model(const fs::path& path, const std::vector<Sec>& secs, bool truncate = false,
-                        uint32_t version = kModelVersion) {
-    std::vector<char> file((size_t) kHeaderBytes, 0);
-    FileHeader h{};
-    std::memcpy(h.magic, kModelMagic, 8);
-    h.version = version;
-    h.n_sections = (uint32_t) secs.size();
-    for (size_t i = 0; i < secs.size(); ++i) {
-        const uint64_t off = (file.size() + kSectionAlign - 1) / kSectionAlign * kSectionAlign;
-        file.resize((size_t) off, 0);
-        file.insert(file.end(), secs[i].data.begin(), secs[i].data.end());
-        SectionEntry e{};
-        std::memcpy(e.name, secs[i].name.data(), secs[i].name.size());
-        e.offset = off;
-        e.bytes = secs[i].data.size();
-        std::memcpy(file.data() + sizeof h + i * sizeof e, &e, sizeof e);
-    }
-    h.file_bytes = file.size();
-    std::memcpy(file.data(), &h, sizeof h);
-    if (truncate) file.resize(file.size() - 10);
-    std::ofstream(path, std::ios::binary).write(file.data(), (std::streamsize) file.size());
-    return path.string();
-}
+using fixture::TempDir;
+using fixture::write_model;
 
 /// An hc8 section holding one copy (the layout model_file.hpp describes).
 std::string hc8_section(const Hc8Copy& c) {
@@ -165,6 +133,13 @@ int main() {
         std::string e2;
         const std::string trunc = write_model(d.path / "t.basalt", {{"meta", meta}}, true);
         check(!bad.open(trunc, e2) && e2.find("truncated") != std::string::npos, "a truncated file is refused: " + e2);
+        const std::string extra = write_model(d.path / "extra.basalt", {{"meta", meta}});
+        {
+            std::ofstream os(extra, std::ios::binary | std::ios::app);
+            os.put('\x5a');
+        }
+        check(!bad.open(extra, e2) && e2.find("trailing bytes") != std::string::npos,
+              "a file with trailing bytes is refused: " + e2);
         std::ofstream(d.path / "n.basalt") << std::string(70000, 'x');
         check(!bad.open((d.path / "n.basalt").string(), e2), "a file without the magic is refused");
         const std::string v1 = write_model(d.path / "v1.basalt", {{"meta", meta}}, false, 1);
@@ -193,6 +168,71 @@ int main() {
         check(g.in_bounds(*t, 0), "in_bounds");
     }
 
+    {
+        const auto first = d.path / "view-lifetime-01.basalt";
+        write_parts(first, {{"meta", meta, 0}, {"gguf", gg, 1}}, 2, 42);
+        std::weak_ptr<const basalt::platform::OpenedFile> descriptor;
+        std::unique_ptr<basalt::GgufFile> view;
+        {
+            ModelFile pack;
+            const bool ready = pack.open(first.string(), err, true) && pack.load_meta(err) && pack.register_gguf_view(err);
+            check(ready, "register a split pack for the GGUF lifetime test");
+            if (ready) {
+                descriptor = pack.range("gguf").file;
+                view = std::make_unique<basalt::GgufFile>(first.string());
+            }
+        }
+        const auto* tensor = view ? view->find("a.weight") : nullptr;
+        check(tensor && !descriptor.expired() && view->tensor_data(*tensor)[5] == 5,
+              "an open GGUF view keeps the split pack data alive");
+        view.reset();
+        check(descriptor.expired(), "the virtual registry releases the pack descriptor with its last reader");
+    }
+
+    // A loader can hold the original pack while its name starts referring to a replacement.
+    for (bool registered : {false, true}) {
+        const std::string suffix = registered ? "registered" : "header";
+        const std::string active = write_model(d.path / (suffix + ".basalt"), {{"meta", meta}, {"gguf", gg}});
+        auto other_gg = gg;
+        other_gg[5] = 6;
+        auto other_meta = meta;
+        other_meta.replace(other_meta.find("512"), 3, "256");
+        const std::string incoming = write_model(d.path / (suffix + "-new.basalt"),
+                                                 {{"meta", other_meta}, {"gguf", other_gg}});
+        ModelFile original;
+        check(original.open(active, err), "open the original " + suffix + " pack");
+        if (registered)
+            check(original.load_meta(err) && original.register_gguf_view(err), "register the original before replacement");
+        const std::string saved = (d.path / (suffix + "-original.basalt")).string();
+        const bool replaced = basalt::platform::rename_replace(active, saved) &&
+                              basalt::platform::rename_replace(incoming, active);
+        check(replaced, "replace the pathname while holding the original " + suffix + " pack");
+        if (!replaced) continue;
+        if (!registered)
+            check(original.load_meta(err) && original.register_gguf_view(err), "register the held pack after replacement");
+
+        // A nested inspection may temporarily register the replacement under the same name.
+        {
+            ModelFile probe;
+            check(probe.open(active, err) && probe.load_meta(err) && probe.register_gguf_view(err),
+                  "register the replacement alongside the held pack");
+            const basalt::GgufFile current(active);
+            const auto* weight = current.find("a.weight");
+            check(weight && current.tensor_data(*weight)[5] == 6, "the latest live registration wins");
+        }
+        const basalt::GgufFile view(active);
+        const auto* experts = view.get("qwen4exp.expert_count");
+        const auto* tensor = view.find("a.weight");
+        const auto range = original.range("gguf");
+        uint8_t byte = 0;
+        check(experts && experts->u == 512 && tensor && view.tensor_data(*tensor)[5] == 5,
+              "virtual GGUF metadata and tensors come from the original " + suffix + " pack");
+        check(read_range_at(range, 5, &byte, 1, err) && byte == 5,
+              "positional reads stay on the original " + suffix + " pack");
+        check(view.file() == range.file && view.file() != nullptr,
+              "the " + suffix + " view carries the same descriptor for bulk tensor reads");
+    }
+
     std::printf("3. the expert layout text and the hc8 table\n");
     {
         std::vector<uint8_t> text;
@@ -217,6 +257,13 @@ int main() {
     {
         Json j;
         std::string jerr;
+        const auto keep = [](const std::string& key) { return key == "end" || key == "nested"; };
+        const std::string filtered = R"({"skip":1,"end":2,"nested":{"skip":3},"e\u006ed":4})";
+        check(parse_json(filtered.data(), filtered.size(), j, jerr, keep) && j.members.size() == 2 &&
+                  j.get("end") && j.get("end")->u64() == 4 && j.get("nested") && j.get("nested")->get("skip"),
+              "filter only top-level keys after unescaping, keeping the last duplicate");
+        const std::string bad = R"({"end":2,"skip":[1,]})";
+        check(!parse_json(bad.data(), bad.size(), j, jerr, keep), "filtered values still validate");
         const std::string jtxt =
             R"({"u64_max":18446744073709551615,"u64_over":18446744073709551616,)"
             R"("i64_min":-9223372036854775808,"i64_under":-9223372036854775809,"neg_zero":-0})";
@@ -365,6 +412,13 @@ int main() {
         write_parts(first, secs, 2, 7);
         fs::resize_file(second, sz1 - 1);
         check(refusal(first, true) == "T-02.basalt: truncated", "a short part is refused");
+        write_parts(first, secs, 2, 7);
+        {
+            std::ofstream os(second, std::ios::binary | std::ios::app);
+            os.put('\x5a');
+        }
+        check(refusal(first, true).find("T-02.basalt: unexpected trailing bytes") != std::string::npos,
+              "a part with trailing bytes is refused");
         // the gguf section in a later part: the GGUF view of the first part's path reads that part's bytes
         {
             const std::vector<PartSec> far = {{"meta", meta, 0}, {"experts", exp, 0}, {"gguf", gg, 1}};

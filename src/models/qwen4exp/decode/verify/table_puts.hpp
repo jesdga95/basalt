@@ -61,4 +61,26 @@ TablePuts publish_table_puts(const int32_t* want, std::vector<int32_t>& mirror, 
     return TablePuts::Published;
 }
 
+// Peer addresses ride in kernel arguments to pass the refill copies on the copy engine. The mirror already
+// includes the residency update, so a failed address put must force a refresh of both tables on the next sync.
+template <class Addr, class Launch>
+bool publish_peer_puts(std::vector<int32_t>& mirror, const std::vector<uint32_t>& ch, unsigned long long* tab,
+                       Addr addr, Launch launch) {
+    constexpr size_t kMax = (size_t) basalt::kernels::kDmTablePutMax;
+    basalt::kernels::DmTablePut tp;
+    tp.tab = tab;
+    for (size_t k = 0; k < ch.size(); k += kMax) {
+        tp.n = (int) std::min(ch.size() - k, kMax);
+        for (int j = 0; j < tp.n; ++j) {
+            tp.idx[j] = ch[k + (size_t) j];
+            tp.val[j] = addr(tp.idx[j]);
+        }
+        if (!launch(tp)) {
+            mirror_unknown(mirror);
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace basalt::core::verify_detail

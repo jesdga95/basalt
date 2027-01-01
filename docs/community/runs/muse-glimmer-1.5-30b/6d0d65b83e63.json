@@ -1,0 +1,39 @@
+{
+  "submitter": "peterw",
+  "date": "2026-12-19",
+  "commit": "3119e430f7",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 300,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.7,
+      "sm_mhz": 1515,
+      "mem_mhz": 13365
+    }
+  ],
+  "ram_gib": 252,
+  "cpu": "AMD Ryzen Threadripper 3970X, 32 cores",
+  "ram_gbps": 75.0,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 8787.0,
+  "prefill_64k_tps": 6569.8,
+  "decode_tps": 479.9,
+  "decode_conv_tps": 240.1,
+  "decode_struct_tps": 895.9,
+  "decode_prose_tps": 179.7,
+  "accept_conv_pct": 20.5,
+  "accept_struct_pct": 96.9,
+  "accept_prose_pct": 13.6,
+  "draft_len_conv": 14.5,
+  "draft_len_struct": 14.9,
+  "draft_len_prose": 14.8,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8",
+  "notes": "Pack converted from Meta's NVFP4 release and its DFlash 2 drafter with convert.py --drafter (verify OK); decode is power-limited at 300 W"
+}

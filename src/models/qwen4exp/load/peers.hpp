@@ -35,6 +35,7 @@ public:
         std::vector<std::function<bool(std::string&)>>* after = nullptr;      ///< checks once the pass landed
         int64_t n_layers = 0, n_expert = 0, n_embd = 0, n_ff = 0;
         uint64_t reserve = 0;           ///< what every peer leaves free past its experts (--peer-reserve-mib, 128 MiB at least)
+        std::vector<uint64_t> reserves; ///< reserve bytes in peer order
         std::function<uint64_t(size_t card)> keep;   ///< what a card keeps free besides: its prompt buffers and splits
         bool stages = false;            ///< a long prompt's chunk is read in stages over the cards
         /// Room a peer has left after the experts the main card does not hold takes copies of the main card's
@@ -52,6 +53,8 @@ public:
     void set_open(const Open& in);
     /// Card `card`'s tier (1 = the first peer).
     basalt::core::PeerExperts& tier(size_t card) const { return card == 1 ? first_ : *more_[card - 2]; }
+    /// Card `card`'s probed host-to-device bandwidth in GB/s (0 if not probed).
+    double link_gbps(size_t card) const { return card < link_gbps_.size() ? link_gbps_[card] : 0.0; }
 
 protected:
     bool peer_card(size_t card, int device, std::string& err) override;

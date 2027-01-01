@@ -11,7 +11,6 @@ import io
 import json
 import re
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -21,6 +20,8 @@ from serve import flag_table  # noqa: E402
 from serve.config import build_parser, check_engine_flags, model_settings  # noqa: E402
 
 SCHEMA = json.loads((ROOT / "docs/configuration/basalt_config.schema.json").read_text(encoding="utf-8"))
+PARSER = build_parser()
+ENGINE_NAMES = {"--" + key for key in flag_table.load()["engine"]}
 TYPES = {"object": dict, "array": list, "string": str, "boolean": bool, "number": (int, float), "integer": int, "null": type(None)}
 VALUES = [True, False, 1, 0, 1.5, 200, "1", "x", "on", "off", "full", "auto", "LOW", "503", [1], ["a", "b"], [1, 2], {}, None]
 
@@ -41,6 +42,8 @@ def errors(schema: dict, value, seen: set | None = None) -> list[str]:
             out.append(f"not {' or '.join(names)}")
     if "anyOf" in schema and all(errors(s, value) for s in schema["anyOf"]):
         out.append("none of the forms")
+    if "if" in schema:
+        out += errors(schema["else" if errors(schema["if"], value) else "then"], value)
     for part in schema.get("allOf", []):
         out += errors(part, value, seen)
     if isinstance(value, list):
@@ -61,18 +64,13 @@ def errors(schema: dict, value, seen: set | None = None) -> list[str]:
 
 def server_takes(config: dict) -> bool:
     """Whether the server starts from this file, as far as it can tell without an engine."""
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-        json.dump(config, f)
-    engine_names = {"--" + key for key in flag_table.load()["engine"]}
     try:
         with contextlib.redirect_stderr(io.StringIO()):
-            for _, _, file_words, _ in model_settings(build_parser(), ["--config", f.name]):
-                check_engine_flags(file_words, engine_names, "config")
+            for _, _, file_words, _ in model_settings(PARSER, ["--config", "config.json"], text=json.dumps(config)):
+                check_engine_flags(file_words, ENGINE_NAMES, "config")
         return True
     except (ValueError, SystemExit):
         return False
-    finally:
-        Path(f.name).unlink()
 
 
 def at(place: str, key: str, value) -> dict:
@@ -103,7 +101,7 @@ class ConfigSchema(unittest.TestCase):
             optional = flag_table.facts(entry).get("form") == "optional"
             switch = not flag_table.takes_value(entry)
             values = flag_table.facts(entry).get("choices") or [v for v in VALUES if optional or isinstance(v, bool) == switch]
-            yield key, ["engine", "entry"], values
+            yield key, ["entry"] if key == "adapter" else ["engine", "entry"], values
 
     def test_a_file_the_server_takes_is_one_the_schema_takes(self):
         self.assertEqual(errors(SCHEMA, at("server", "port", 8080)), [])
@@ -118,6 +116,26 @@ class ConfigSchema(unittest.TestCase):
                         checked += 1
                         self.assertEqual(errors(SCHEMA, config), [], f"{place}.{key} = {value!r}")
         self.assertGreater(checked, 400)
+
+    def test_adapter_entries(self):
+        base = {"model": "m.basalt", "alias": "m"}
+
+        def both(entry, first=base):
+            config = {"version": 2, "models": [first, entry]}
+            return server_takes(config), errors(SCHEMA, config) == []
+        one = {"alias": "a", "base": "m", "adapter": "v.gguf"}
+        for entry in (one, {**one, "adapter": {"file": "v.gguf", "scale": 0.8, "layers": [4, 44], "mode": "project", "decode-only": True}},
+                      {**one, "adapter": {"file": "v.gguf", "decode-only": False}},
+                      {**one, "adapter": ["a", {"file": "b", "scale": -1}]}, {**one, "temperature": 0.3, "reasoning-effort": "low"}):
+            self.assertEqual(both(entry), (True, True), entry)
+        self.assertEqual(both(one, {**base, "adapter": {"file": "x"}}), (True, True))
+        for entry in ({"base": "m", "adapter": "v"}, {"alias": "a", "base": "m"}, {**one, "model": "m.basalt"}, {**one, "kv": "int8"},
+                      {**one, "gpu": 1}, {**one, "adapter": []}, {**one, "adapter": {"scale": 1}}, {**one, "adapter": {"file": "v", "size": 1}},
+                      {**one, "adapter": {"file": "v", "layers": [4]}}, {**one, "adapter": {"file": "v", "mode": "mul"}},
+                      {**one, "adapter": {"file": "v", "decode-only": 1}}, {**one, "adapter": {"file": "v", "decode-only": "yes"}},
+                      {**one, "adapter": 3},
+                      {"alias": "a", "adapter": "v"}):
+            self.assertEqual(both(entry), (False, False), entry)
 
     def test_a_key_out_of_its_place_is_refused_by_both(self):
         for key, places, _ in self.settings():

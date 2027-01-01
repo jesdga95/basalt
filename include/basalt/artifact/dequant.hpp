@@ -17,6 +17,7 @@
 // sign and stride bugs, which are the failure modes a dequantizer actually has. It is deliberately
 // not a correctness-vs-ggml test - that needs ggml linked.
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -339,12 +340,31 @@ inline float ue8m0_to_fp32(uint8_t x) {
     return f;
 }
 
-inline float e4m3_to_fp32(uint8_t b) {
-    const int e = (b >> 3) & 0xF, m = b & 0x7;
-    if (e == 15 && m == 7) return 0.0f;
-    const float v = e == 0 ? std::ldexp((float) m, -9) : std::ldexp(1.0f + (float) m * 0.125f, e - 7);
-    return (b & 0x80) ? -v : v;
+namespace detail {
+constexpr std::array<float, 256> make_e4m3_table() {
+    std::array<float, 256> t{};
+    for (int b = 0; b < 256; ++b) {
+        const int e = (b >> 3) & 0xF, m = b & 0x7;
+        if (e == 15 && m == 7) {
+            t[(size_t) b] = 0.0f;
+            continue;
+        }
+        float v = 0.0f;
+        if (e == 0) {
+            v = (float) m * (1.0f / 512.0f);
+        } else {
+            const float base = 1.0f + (float) m * 0.125f;
+            const int exp = e - 7;
+            v = exp >= 0 ? base * (float) (1 << exp) : base / (float) (1 << (-exp));
+        }
+        t[(size_t) b] = (b & 0x80) ? -v : v;
+    }
+    return t;
 }
+inline constexpr std::array<float, 256> kE4M3Table = make_e4m3_table();
+}  // namespace detail
+
+inline float e4m3_to_fp32(uint8_t b) { return detail::kE4M3Table[b]; }
 
 inline void dequantize_mxfp8(const uint8_t* block, float* out) {
     const uint8_t* d = block;

@@ -11,6 +11,7 @@
 // Positions have to be fed in order: the DSA cache scores pools of `kpool` tokens, and a pool is only complete once
 // every one of its cells has been written. Asking for position 2 without having written 0 and 1 would ask the model to
 // attend cells that were never computed.
+#include "basalt/kernels/logprobs.hpp"
 #include "models/glm5next/forward.hpp"
 #include "models/glm5next/kernels/cell_expand.hpp"
 #include "models/glm5next/kernels/mla_sparse.hpp"
@@ -18,9 +19,12 @@
 #include "models/glm5next/prefill_plan.hpp"
 #include "models/glm5next/prompt_moe.hpp"
 #include "models/glm5next/session.hpp"
+#include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/loader.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "../../common/session_copy.hpp"
 
 #include <cuda_runtime.h>
 
@@ -105,6 +109,8 @@ int main() {
     req.paths = {path};
     req.spec = 2;
     req.draft = true;   // the drafted window is what this section is about (--spec is what asks for one)
+    // The session-copy checks compare draft confidence bits. Keep expert placement fixed across the two calls.
+    req.diag_tier_frozen = true;
     const auto pr = model.plan(req, reads, sessions);
     if (!pr.ok()) {
         std::printf("FAIL: plan: %s\n", pr.message.c_str());
@@ -119,6 +125,20 @@ int main() {
     if (sessions.empty() || g_failures) return 1;
     auto* sess = static_cast<basalt::models::glm5next::GlmSession*>(sessions[0].get());
     const int vocab = model.desc().n_vocab;
+
+    // --- the INFO words a benchmark row needs: the cache format, and the spill summed over both expert tiers
+    {
+        const std::string words = " " + sess->info_words() + " ";
+        const basalt::core::ExpertTier *mt = model.tier(), *dt = model.draft_tier();
+        check(mt && dt, "the fixture has the model's expert tier and the drafter's");
+        if (mt && dt) {
+            const auto has = [&](const std::string& w) { return words.find(" " + w + " ") != std::string::npos; };
+            check(has("kv=f32"), "the INFO words name the cache format");
+            check(has("spill_total=" + std::to_string(mt->spill().total + dt->spill().total)), "both tiers' experts are counted");
+            check(has("spill_bytes=" + std::to_string(mt->spill().bytes + dt->spill().bytes)), "the spilled bytes are reported");
+            check(dt->spill().total > 0, "the drafter's tier has experts of its own to count");
+        }
+    }
 
     // --- one token at position 0: the shortest path through every layer, including the pool-less first token
     const std::vector<int32_t> one = {0};
@@ -137,6 +157,18 @@ int main() {
     }
     check(all_finite(first), "the logits are finite");
     check(next >= 0 && next < vocab, "the greedy pick is a token id in the vocab");
+    // a pick's log probability, against the host's own of the same row
+    const auto host_lp = [](const std::vector<float>& row, int32_t pick) {
+        double top = -INFINITY, sum = 0.0;
+        for (float v : row) top = std::max(top, (double) v);
+        for (float v : row) sum += std::exp((double) v - top);
+        return (double) row[(size_t) pick] - top - std::log(sum);
+    };
+    {
+        std::vector<float> lp(basalt::kernels::kLogprobStride);
+        check(sess->row_logprobs(0, 1, &next, 2, lp.data()).ok() && std::fabs(lp[0] - host_lp(first, next)) < 1e-3,
+              "a one-row window gives its pick's log probability");
+    }
 
     // --- the drafter's block. The fixture carries a next-n block whose indexer is the model's own and whose experts
     // have a tier of their own, so the session offers a drafted window, and the block can say what follows a token the
@@ -215,6 +247,7 @@ int main() {
             dr.logits = again.data();
             dr.next_token = &next2;
             check(second_sessions[0]->decode_window(dr).ok(), "the fresh session runs the same window");
+            check(!sess->can_copy_cells_from(*second_sessions[0], 1), "cells from another loaded model are refused");
             check(all_finite(again), "the second run's logits are finite");
             check(std::memcmp(first.data(), again.data(), first.size() * sizeof(float)) == 0,
                   "a fresh session gives the same logits for the same window");
@@ -477,6 +510,7 @@ int main() {
         basalt::core::LoadPlan split_reads;
         std::vector<std::unique_ptr<basalt::model::ModelSession>> split_sessions;
         basalt::model::LoadRequest split_req = req;
+        split_req.diag_tier_frozen = false;
         split_req.diag_tier_vram = model.geo().n_used;   // the fewest slots the tier accepts; the rest live in RAM
         const auto sr = split_model.plan(split_req, split_reads, split_sessions);
         check(sr.ok(), "a start with a capped card plans");
@@ -548,6 +582,16 @@ int main() {
         dr.tokens = bad.data();
         dr.n_tokens = 1;
         check(!sess->decode_window(dr).ok(), "a token id outside the vocab is refused");
+        // penalties are not taken: the window is Refused, and the session still runs the same window without them
+        basalt::kernels::SamplerParams penalised;
+        penalised.greedy = true;
+        penalised.penalty_last_n = 64;
+        penalised.penalty_freq = 0.1f;
+        dr.tokens = one.data();
+        dr.sampling = &penalised;
+        check(sess->decode_window(dr).status == basalt::model::Status::Refused, "a window with a penalty is refused");
+        dr.sampling = nullptr;
+        check(sess->decode_window(dr).ok(), "the session runs the same window without the penalty");
     }
 
     // --- the same tokens as one window and one token at a time, in both formats: a causal model cannot tell the two
@@ -677,134 +721,7 @@ int main() {
     } else {
         std::printf("  SKIP: no GLM5NEXT_TINY_PACK_PACKED twin, so the wide and narrow products are not compared\n");
     }
-
-    // A drafted window is checked one row at a time, so every row owes a pick. A causal model answers row i of a window
-    // exactly as it answers the same prefix one token at a time, and that is the only assertion which can tell the rows
-    // were read in order: an off-by-one row or a wrong logit stride still answers with a plausible token.
-    {
-        const std::vector<int32_t> toks = {0, 1, 2};
-        std::vector<int32_t> rows(toks.size(), -1);
-        int32_t last_pick = -1;
-        basalt::model::LoadRequest lr;
-        lr.paths = {path};
-        basalt::models::glm5next::GlmModel wm;
-        basalt::core::LoadPlan wplan;
-        std::vector<std::unique_ptr<basalt::model::ModelSession>> wss;
-        std::string werr;
-        const bool wgood = wm.plan(lr, wplan, wss).ok() && basalt::core::Loader{}.run(wplan, werr) &&
-                           wm.attach(lr, wss).ok() && !wss.empty();
-        check(wgood, "the pack opens again for the row picks");
-        if (wgood) {
-            basalt::model::DecodeRequest dr;
-            dr.tokens = toks.data();
-            dr.n_tokens = (int) toks.size();
-            dr.pos = 0;
-            dr.row_tokens = rows.data();
-            dr.next_token = &last_pick;
-            check(wss[0]->decode_window(dr).ok(), "a decode window answers with a pick for each of its rows");
-            check(rows.back() == last_pick, "a window's last row's pick is also its next token");
-
-            std::vector<int32_t> steps;
-            basalt::models::glm5next::GlmModel sm;
-            basalt::core::LoadPlan splan;
-            std::vector<std::unique_ptr<basalt::model::ModelSession>> sss;
-            std::string serr;
-            const bool sgood = sm.plan(lr, splan, sss).ok() && basalt::core::Loader{}.run(splan, serr) &&
-                               sm.attach(lr, sss).ok() && !sss.empty();
-            check(sgood, "the pack opens again for the same prefixes one at a time");
-            if (sgood) {
-                for (size_t t = 0; t < toks.size(); ++t) {
-                    basalt::model::DecodeRequest sr;
-                    sr.tokens = &toks[t];
-                    sr.n_tokens = 1;
-                    sr.pos = (int64_t) t;
-                    int32_t one = -1;
-                    sr.next_token = &one;
-                    if (!sss[0]->decode_window(sr).ok()) break;
-                    steps.push_back(one);
-                }
-                check(steps.size() == toks.size(), "each prefix ran on its own");
-                for (size_t t = 0; t < steps.size() && t < rows.size(); ++t)
-                    check(steps[t] == rows[t],
-                          ("row " + std::to_string(t) + " of the window picks what the same prefix picks alone")
-                              .c_str());
-            }
-        }
-    }
-
-    // --- PromptMoe end-to-end (T > kExpertRows): exercises overlapped router ids D2H, zero-copy VRAM experts,
-    //     mixed VRAM + RAM staging (diag_tier_vram), and both staged and ring paths (with multi-chunk ring reuse).
-    {
-        const std::vector<int32_t> ptoks = {0, 1, 2, 0, 2, 1, 1, 0, 2, 2, 1, 0, 0, 2, 1, 2};
-        auto run_prompt = [&](int diag_vram, bool use_ring, std::vector<float>& out, std::vector<float>& out2,
-                              bool& saw_ring, bool& closed_ring) {
-            basalt::models::glm5next::GlmModel pm;
-            basalt::core::LoadPlan pplan;
-            std::vector<std::unique_ptr<basalt::model::ModelSession>> pss;
-            basalt::model::LoadRequest lr;
-            lr.paths = {path};
-            if (diag_vram > 0) lr.diag_tier_vram = diag_vram;
-            std::string perr;
-            if (!pm.plan(lr, pplan, pss).ok() || !basalt::core::Loader{}.run(pplan, perr) ||
-                !pm.attach(lr, pss).ok() || pss.empty())
-                return false;
-            auto* ps = static_cast<basalt::models::glm5next::GlmSession*>(pss[0].get());
-            basalt::model::PrefillRequest pre;
-            pre.tokens = ptoks.data();
-            pre.n_tokens = (int) ptoks.size();
-            pre.pos = 0;
-            pre.total_tokens = use_ring ? 1024 : 0;
-            if (!ps->prefill_chunk(pre).ok()) return false;
-            auto* pf = ps->forward(perr);
-            if (!pf || !pf->prompt_moe()) return false;
-            saw_ring = pf->prompt_moe()->ring_on();
-            out.assign((size_t) vocab, 0.f);
-            if (!pf->copy_logits(out.data(), perr)) return false;
-            if (use_ring) {
-                basalt::model::PrefillRequest pre2 = pre;
-                pre2.pos = (int64_t) ptoks.size();
-                if (!ps->prefill_chunk(pre2).ok()) return false;
-                out2.assign((size_t) vocab, 0.f);
-                if (!pf->copy_logits(out2.data(), perr)) return false;
-                ps->end_prompt();
-                closed_ring = !pf->prompt_moe()->ring_on();
-            } else {
-                closed_ring = true;
-            }
-            return true;
-        };
-
-        std::vector<float> st_vram, st_mix, rg_vram, rg_mix, rg_vram2, rg_mix2, unused;
-        bool sr1 = false, sr2 = false, sr3 = false, sr4 = false;
-        bool cr1 = false, cr2 = false, cr3 = false, cr4 = false;
-        check(run_prompt(0, false, st_vram, unused, sr1, cr1), "PromptMoe staged all-VRAM runs (T=16)");
-        check(run_prompt(8, false, st_mix, unused, sr2, cr2), "PromptMoe staged mixed VRAM/RAM runs (T=16)");
-        check(run_prompt(0, true, rg_vram, rg_vram2, sr3, cr3), "PromptMoe ring all-VRAM runs (2x16)");
-        check(run_prompt(8, true, rg_mix, rg_mix2, sr4, cr4), "PromptMoe ring mixed VRAM/RAM runs (2x16)");
-        check(!sr1 && !sr2 && cr1 && cr2, "short prompt stays on staged path");
-        check(sr3 && sr4 && cr3 && cr4, "long prompt opens ring for chunks and end_prompt closes it");
-        if (st_vram.size() == (size_t) vocab && st_mix.size() == (size_t) vocab &&
-            rg_vram.size() == (size_t) vocab && rg_mix.size() == (size_t) vocab) {
-            check(all_finite(st_vram) && all_finite(st_mix) && all_finite(rg_vram) && all_finite(rg_mix) &&
-                      all_finite(rg_vram2) && all_finite(rg_mix2),
-                  "PromptMoe staged and ring logits are finite");
-            check(std::memcmp(st_vram.data(), st_mix.data(), (size_t) vocab * sizeof(float)) == 0,
-                  "PromptMoe staged all-VRAM and mixed VRAM/RAM match bitwise");
-            check(std::memcmp(rg_vram.data(), rg_mix.data(), (size_t) vocab * sizeof(float)) == 0,
-                  "PromptMoe ring all-VRAM and mixed VRAM/RAM match bitwise");
-            check(std::memcmp(rg_vram2.data(), rg_mix2.data(), (size_t) vocab * sizeof(float)) == 0,
-                  "PromptMoe ring chunk 2 all-VRAM and mixed VRAM/RAM match bitwise");
-            double sd = 0.0, sq = 0.0;
-            for (int i = 0; i < vocab; ++i) {
-                const double d = (double) st_vram[(size_t) i] - (double) rg_vram[(size_t) i];
-                sd += d * d;
-                sq += (double) st_vram[(size_t) i] * (double) st_vram[(size_t) i];
-            }
-            const double rel = std::sqrt(sd / std::max(sq, 1e-30));
-            check(rel < 1e-5 && argmax(st_vram) == argmax(rg_vram),
-                  "PromptMoe staged and ring paths agree on T=16 logits");
-        }
-    }
+#include "forward_test_extra.inc"
 
     if (g_failures != 0) {
         std::printf("FORWARD: %d FAILURES\n", g_failures);

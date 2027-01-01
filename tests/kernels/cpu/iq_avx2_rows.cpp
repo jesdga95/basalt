@@ -1,15 +1,199 @@
 // tests/kernels/cpu/iq_avx2_rows.cpp - iq_avx2_test row cases: Q2_0 down rows, the native Q8_K quantizer and exact multi-token
 // gate/up dispatch.
 #include "iq_avx2_test.hpp"
+#include <bit>
 
 namespace iq_avx2_test {
-int iq_rows_cases(bool vnni, bool avx512, int& bad, int& compared, std::mt19937& rng, std::normal_distribution<float>& nd) {
+int iq_rows_cases(bool vnni, bool bmi2, bool avx512, int& bad, int& compared, std::mt19937& rng,
+                  std::normal_distribution<float>& nd) {
+    // ---- Q2_0 activation quantizer (act_quant_q8_1_avx2) against scalar rule across edge values
+    {
+        auto act_quant_scalar = [](const float* x, int n, cpu::ActQ& a) {
+            a.nchunks = n / cpu::QKA;
+            for (int k = 0; k < a.nchunks; ++k) {
+                const float* xb = x + k * cpu::QKA;
+                float amax = 0.f;
+                for (int j = 0; j < cpu::QKA; ++j) amax = std::fmax(amax, std::fabs(xb[j]));
+                const float s = amax > 0.f ? amax / 127.f : 0.f;
+                const float inv = s > 0.f ? 1.f / s : 0.f;
+                int32_t sum = 0;
+                int8_t* q = a.q + k * cpu::QKA;
+                for (int j = 0; j < cpu::QKA; ++j) {
+                    const float t = xb[j] * inv;
+                    const float r = t + (t >= 0.f ? 0.5f : -0.5f);
+                    int v = (int) r;
+                    v = v < -127 ? -127 : (v > 127 ? 127 : v);
+                    q[j] = (int8_t) v;
+                    sum += v;
+                }
+                a.scale[k] = s;
+                a.sum[k] = sum;
+                a.hx[k] = s * (float) sum;
+            }
+        };
+        int quant_diffs = 0;
+        std::vector<float> edge(cpu::kActMaxWidth, 0.f);
+        // Chunk 0: +0.0f; Chunk 1: -0.0f
+        for (int j = 0; j < 32; ++j) edge[(size_t) (32 + j)] = -0.0f;
+        // Chunk 2: +/-127 extremes mixed with +/-0.0f
+        edge[64 + 0] = 1.f;
+        edge[64 + 1] = -0.0f;
+        edge[64 + 15] = -1.f;
+        edge[64 + 31] = 1.f;
+        // Chunk 3: distinct lane ramp to verify every byte lane of SIMD pack
+        for (int j = 0; j < 32; ++j) edge[(size_t) (96 + j)] = (float) (j - 16);
+        // Chunk 4: exact half-way ties with max 127.f (round half away from zero, not half-to-even)
+        for (int j = 0; j < 31; ++j) edge[(size_t) (128 + j)] = (j % 2 ? 1.f : -1.f) * ((float) j + 0.5f);
+        edge[128 + 31] = 127.f;
+        // Chunk 5: full signed span across [-127, 127]
+        for (int j = 0; j < 32; ++j) edge[(size_t) (160 + j)] = (float) (-127 + j * 8);
+        edge[160 + 31] = 127.f;
+        // Chunk 6: subnormals whose scale amax/127 underflows to 0.f
+        for (int j = 0; j < 32; ++j) edge[(size_t) (192 + j)] = (j % 2 ? 1e-42f : -1e-42f);
+        // Chunk 7: subnormal nonzero scale with finite reciprocal
+        for (int j = 0; j < 32; ++j) edge[(size_t) (224 + j)] = (float) (j - 16) * 1e-36f;
+        // Chunk 8: large finite magnitudes
+        for (int j = 0; j < 32; ++j) edge[(size_t) (256 + j)] = (float) (j - 16) * 1e30f;
+        for (int j = 288; j < cpu::kActMaxWidth; ++j) edge[(size_t) j] = nd(rng);
+
+        cpu::ActQ got{}, want{};
+        std::memset(&got, 0xA5, sizeof(got));
+        std::memset(&want, 0x5A, sizeof(want));
+        cpu::act_quant_q8_1_avx2(edge.data(), cpu::kActMaxWidth, got);
+        act_quant_scalar(edge.data(), cpu::kActMaxWidth, want);
+        ++compared;
+        const size_t nc = (size_t) want.nchunks;
+        if (got.nchunks != want.nchunks || std::memcmp(got.q, want.q, cpu::kActMaxWidth) != 0 ||
+            std::memcmp(got.scale, want.scale, nc * sizeof(float)) != 0 ||
+            std::memcmp(got.sum, want.sum, nc * sizeof(int32_t)) != 0 ||
+            std::memcmp(got.hx, want.hx, nc * sizeof(float)) != 0) {
+            std::printf("MISMATCH act_quant_q8_1_avx2 vs scalar on edge cases\n");
+            ++quant_diffs;
+            ++bad;
+        }
+        // Non-finite inputs (NaN / +-Inf): packed bytes must still clamp strictly inside [-127, 127] and match sum.
+        std::vector<float> nf(96, 0.f);
+        for (int j = 0; j < 32; ++j) nf[(size_t) j] = (float) (j - 16);
+        nf[3] = std::numeric_limits<float>::quiet_NaN();
+        nf[32 + 5] = std::numeric_limits<float>::infinity();
+        nf[32 + 19] = -std::numeric_limits<float>::infinity();
+        nf[64 + 7] = std::numeric_limits<float>::quiet_NaN();
+        nf[64 + 28] = std::numeric_limits<float>::infinity();
+        cpu::ActQ qnf{};
+        cpu::act_quant_q8_1_avx2(nf.data(), (int) nf.size(), qnf);
+        ++compared;
+        for (int c = 0; c < qnf.nchunks; ++c) {
+            int32_t s = 0;
+            for (int j = 0; j < cpu::QKA; ++j) {
+                const int v = (int) qnf.q[c * cpu::QKA + j];
+                if (v < -127 || v > 127) {
+                    std::printf("OUT-OF-RANGE act_quant_q8_1_avx2 non-finite chunk %d lane %d: %d\n", c, j, v);
+                    ++quant_diffs;
+                    ++bad;
+                }
+                s += v;
+            }
+            if (s != qnf.sum[c]) {
+                std::printf("MISMATCH act_quant_q8_1_avx2 non-finite sum chunk %d: got %d want %d\n", c, qnf.sum[c], s);
+                ++quant_diffs;
+                ++bad;
+            }
+        }
+        std::printf("  act_quant_q8_1_avx2 vs scalar (edge values, %d chunks): %d bit-diffs\n", got.nchunks, quant_diffs);
+    }
+
+    // Probe each code position with a one-hot activation. Each packed byte
+    // runs through all 256 inputs, with different values in adjacent bytes.
+    {
+        constexpr int rows = 256, stride = 19;
+        std::vector<uint8_t> w(rows * stride);
+        for (int r = 0; r < rows; ++r) {
+            w[r * stride + 1] = 0x3c;  // fp16 one
+            for (int j = 0; j < 16; ++j) w[r * stride + 2 + j] = (uint8_t) (r + 17 * j);
+        }
+        cpu::ActQ a{};
+        a.nchunks = 2;
+        a.scale[0] = a.scale[1] = 1.f;
+        const cpu::ActQ* ap = &a;
+        float result[rows], *out = result;
+        for (int i = 0; i < 64; ++i) {
+            a.q[i] = 1;
+            a.hx[i / 32] = 1.f;
+            cpu::q2_0_gguf_rows_multi_avx2(w.data(), stride, 1, &ap, 1, &out, 0, rows);
+            for (int r = 0; r < rows; ++r) {
+                const int code = (w[r * stride + 2 + i / 4] >> (2 * (i % 4))) & 3;
+                if (result[r] != code - 1.f) ++bad;
+                ++compared;
+            }
+            a.q[i] = 0;
+            a.hx[i / 32] = 0.f;
+        }
+    }
+
+    // Odd row strides exercise unaligned half loads. Compare every token position to the old single-token rows.
+    {
+        constexpr uint16_t scales[] = {0, 0x8000, 1, 0x83ff, 0x0400, 0x3800, 0xbc00, 0x7bff, 0xfbff};
+        constexpr int rows = 11;
+        uint64_t hash = 14695981039346656037ULL;
+        for (int nb : {10, 40}) {
+            const int stride = 18 * nb + 1;
+            std::vector<uint8_t> data(rows * stride + 1);
+            auto* w = data.data() + 1;
+            for (int r = 0; r < rows; ++r)
+                for (int b = 0; b < nb; ++b) {
+                    auto* block = w + r * stride + 18 * b;
+                    std::memcpy(block, &scales[(r + b) % 9], 2);
+                    for (int i = 2; i < 18; ++i) block[i] = (uint8_t) (r * 29 + b * 17 + i * 53);
+                }
+            cpu::ActQ a[8]{};
+            float ref[8][rows]{};
+            for (int t = 0; t < 8; ++t) {
+                a[t].nchunks = 2 * nb;
+                for (int j = 0; j < 2 * nb; ++j) {
+                    int sum = 0;
+                    for (int i = 0; i < 32; ++i) {
+                        const int q = (i * 53 + t * 17 + j * 19) % 256 - 128;
+                        a[t].q[32 * j + i] = (int8_t) q;
+                        sum += q;
+                    }
+                    a[t].scale[j] = (float) (j + 1) / 1024.f;
+                    a[t].sum[j] = sum;
+                    a[t].hx[j] = a[t].scale[j] * sum;
+                }
+                const cpu::ActQ* act = &a[t];
+                float* out = ref[t];
+                cpu::q2_0_gguf_rows_multi_avx2_base(w, stride, nb, &act, 1, &out, 0, rows);
+            }
+            for (int nt = 1; nt <= 8; ++nt) {
+                const cpu::ActQ* act[8];
+                float result[8][rows], *out[8];
+                for (int t = 0; t < nt; ++t) {
+                    act[t] = &a[(nt + t) % 8];
+                    out[t] = result[t];
+                    std::fill_n(out[t], rows, -77.f);
+                }
+                cpu::q2_0_gguf_rows_multi_avx2(w, stride, nb, act, nt, out, 1, rows - 1);
+                for (int t = 0; t < nt; ++t) {
+                    ++compared;
+                    if (out[t][0] != -77.f || out[t][rows - 1] != -77.f ||
+                        std::memcmp(out[t] + 1, ref[(nt + t) % 8] + 1, (rows - 2) * sizeof(float))) ++bad;
+                    for (int r = 1; r < rows - 1; ++r)
+                        hash = (hash ^ std::bit_cast<uint32_t>(out[t][r])) * 1099511628211ULL;
+                }
+            }
+        }
+        std::printf("  Q2_0 edge hash %016llx\n", (unsigned long long) hash);
+        if (hash != 0xc7bac9a93b20c1fcULL) ++bad;
+    }
+
     // ---- Q2_0 down rows (the pool's ActQ activations): 64-value blocks of 18 bytes, value i in byte i/4 bits 2*(i%4)
     {
         constexpr int NB = FF / 64;
         constexpr size_t ROW = (size_t) NB * 18;
+        constexpr int kQ2MaxNT = MAXT + 1;   // nt = 1..9 (single-pass 1..8 plus chunked 8+1)
         Stats st, st512;
         int q2_512_diff = 0;
+        int q2_bit_diffs = 0;
         for (int mode = 0; mode < 3; ++mode) {   // random, all codes 3, random codes with activations at +-127
             std::vector<uint8_t> blob(ROW * (size_t) H);
             std::mt19937_64 wr(2300 + (uint64_t) mode);
@@ -18,9 +202,9 @@ int iq_rows_cases(bool vnni, bool avx512, int& bad, int& compared, std::mt19937&
                 const uint16_t d = (uint16_t) (0x2800 + (blob[b] & 0xff));
                 std::memcpy(&blob[b], &d, 2);
             }
-            std::vector<cpu::ActQ> a(MAXT);
+            std::vector<cpu::ActQ> a(kQ2MaxNT);
             std::vector<float> h(FF);
-            for (int t = 0; t < MAXT; ++t) {
+            for (int t = 0; t < kQ2MaxNT; ++t) {
                 for (auto& v : h) v = mode == 2 ? (rng() & 1 ? 1.f : -1.f) : nd(rng);
                 cpu::act_quant_q8_1_avx2(h.data(), FF, a[(size_t) t]);
                 if (avx512) {   // the AVX-512 quantizer is the same rule
@@ -30,23 +214,38 @@ int iq_rows_cases(bool vnni, bool avx512, int& bad, int& compared, std::mt19937&
                     const cpu::ActQ& a2 = a[(size_t) t];
                     bool same = a512.nchunks == a2.nchunks && !std::memcmp(a512.q, a2.q, FF);
                     for (int c = 0; same && c < a2.nchunks; ++c)
-                        same = !std::memcmp(&a512.scale[c], &a2.scale[c], 4) && a512.sum[c] == a2.sum[c];
+                        same = !std::memcmp(&a512.scale[c], &a2.scale[c], 4) && a512.sum[c] == a2.sum[c] &&
+                               !std::memcmp(&a512.hx[c], &a2.hx[c], 4);
                     if (!same) {
                         std::printf("MISMATCH act_quant avx512 mode %d token %d\n", mode, t);
                         ++bad;
                     }
                 }
             }
-            const cpu::ActQ* ap[MAXT];
-            for (int t = 0; t < MAXT; ++t) ap[t] = &a[(size_t) t];
-            for (int nt = 1; nt <= MAXT; ++nt) {
-                std::vector<std::vector<float>> ob(nt, std::vector<float>(H)), ov(nt, std::vector<float>(H));
-                float *pb[MAXT], *pv[MAXT];
-                for (int t = 0; t < nt; ++t) { pb[t] = ob[(size_t) t].data(); pv[t] = ov[(size_t) t].data(); }
+            const cpu::ActQ* ap[kQ2MaxNT];
+            for (int t = 0; t < kQ2MaxNT; ++t) ap[t] = &a[(size_t) t];
+            for (int nt = 1; nt <= kQ2MaxNT; ++nt) {
+                std::vector<std::vector<float>> ob(nt, std::vector<float>(H)), ov(nt, std::vector<float>(H)),
+                    od(nt, std::vector<float>(H));
+                float *pb[kQ2MaxNT], *pv[kQ2MaxNT], *pd[kQ2MaxNT];
+                for (int t = 0; t < nt; ++t) {
+                    pb[t] = ob[(size_t) t].data();
+                    pv[t] = ov[(size_t) t].data();
+                    pd[t] = od[(size_t) t].data();
+                }
                 cpu::q2_0_gguf_rows_multi_avx2_base(blob.data(), ROW, NB, ap, nt, pb, 0, H);
+                cpu::q2_0_gguf_rows_multi_avx2(blob.data(), ROW, NB, ap, nt, pd, 0, H);
+                for (int t = 0; t < nt; ++t) {
+                    ++compared;
+                    if (std::memcmp(pb[t], pd[t], H * 4)) {
+                        std::printf("MISMATCH Q2_0 down dispatch nt %d mode %d token %d\n", nt, mode, t);
+                        ++q2_bit_diffs;
+                        ++bad;
+                    }
+                }
                 if (avx512) {   // the AVX-512 rows give the same bits
                     std::vector<std::vector<float>> oa(nt, std::vector<float>(H));
-                    float* pa[MAXT];
+                    float* pa[kQ2MaxNT];
                     for (int t = 0; t < nt; ++t) pa[t] = oa[(size_t) t].data();
                     cpu::q2_0_gguf_rows_multi(blob.data(), ROW, NB, ap, nt, pa, 0, H);
                     for (int t = 0; t < nt; ++t) {
@@ -59,7 +258,11 @@ int iq_rows_cases(bool vnni, bool avx512, int& bad, int& compared, std::mt19937&
                     cpu::q2_0_gguf_rows_multi_avx2_vnni(blob.data(), ROW, NB, ap, nt, pv, 0, H);
                     for (int t = 0; t < nt; ++t) {
                         ++compared;
-                        if (std::memcmp(pb[t], pv[t], H * 4)) { std::printf("MISMATCH Q2_0 down nt %d mode %d token %d\n", nt, mode, t); ++bad; }
+                        if (std::memcmp(pb[t], pv[t], H * 4)) {
+                            std::printf("MISMATCH Q2_0 down nt %d mode %d token %d\n", nt, mode, t);
+                            ++q2_bit_diffs;
+                            ++bad;
+                        }
                     }
                 }
                 for (int v = 0; v < (vnni ? 2 : 1); ++v) {
@@ -70,10 +273,14 @@ int iq_rows_cases(bool vnni, bool avx512, int& bad, int& compared, std::mt19937&
                         float* op[1] = {one.data()};
                         fn(blob.data(), ROW, NB, ap + t, 1, op, 0, H);
                         ++compared;
-                        if (std::memcmp(op[0], full[t], H * 4)) { std::printf("MISMATCH Q2_0 down %s token %d alone vs nt %d\n", v ? "vnni" : "base", t, nt); ++bad; }
+                        if (std::memcmp(op[0], full[t], H * 4)) {
+                            std::printf("MISMATCH Q2_0 down %s token %d alone vs nt %d\n", v ? "vnni" : "base", t, nt);
+                            ++q2_bit_diffs;
+                            ++bad;
+                        }
                     }
                     std::vector<std::vector<float>> part(nt, std::vector<float>(H, 0.f));
-                    float* pp[MAXT];
+                    float* pp[kQ2MaxNT];
                     for (int t = 0; t < nt; ++t) pp[t] = part[(size_t) t].data();
                     for (int r = 0; r < H;) {
                         const int r1 = std::min(H, r + 1 + (r * 7 + nt) % 13);
@@ -82,8 +289,24 @@ int iq_rows_cases(bool vnni, bool avx512, int& bad, int& compared, std::mt19937&
                     }
                     for (int t = 0; t < nt; ++t) {
                         ++compared;
-                        if (std::memcmp(pp[t], full[t], H * 4)) { std::printf("MISMATCH Q2_0 down %s row ranges nt %d token %d\n", v ? "vnni" : "base", nt, t); ++bad; }
+                        if (std::memcmp(pp[t], full[t], H * 4)) {
+                            std::printf("MISMATCH Q2_0 down %s row ranges nt %d token %d\n", v ? "vnni" : "base", nt, t);
+                            ++q2_bit_diffs;
+                            ++bad;
+                        }
                     }
+                    // Empty row range and zero-block edge cases
+                    std::vector<std::vector<float>> sentinel(nt, std::vector<float>(4, -77.f));
+                    float* sp[kQ2MaxNT];
+                    for (int t = 0; t < nt; ++t) sp[t] = sentinel[(size_t) t].data();
+                    fn(blob.data(), ROW, NB, ap, nt, sp, 2, 2);
+                    for (int t = 0; t < nt; ++t)
+                        for (int r = 0; r < 4; ++r)
+                            if (sp[t][r] != -77.f) { ++q2_bit_diffs; ++bad; }
+                    fn(blob.data(), ROW, 0, ap, nt, sp, 0, 4);
+                    for (int t = 0; t < nt; ++t)
+                        for (int r = 0; r < 4; ++r)
+                            if (sp[t][r] != 0.f) { ++q2_bit_diffs; ++bad; }
                 }
                 for (int r : {0, 5, 1234, H - 1}) {   // (code - 1) * d_w * q * scale, in double
                     const uint8_t* row = blob.data() + (size_t) r * ROW;
@@ -103,7 +326,8 @@ int iq_rows_cases(bool vnni, bool avx512, int& bad, int& compared, std::mt19937&
                 }
             }
         }
-        std::printf("  Q2_0 down rows: vs double reference: max abs %.3g rel %.3g\n", st.max_abs, st.max_rel);
+        std::printf("  Q2_0 down rows (nt=1..%d, base/vnni/dispatch): %d bit-diffs, vs double reference: max abs %.3g rel %.3g\n",
+                    kQ2MaxNT, q2_bit_diffs, st.max_abs, st.max_rel);
         if (st.max_rel > 1e-3) { std::printf("REFERENCE ERROR too large for Q2_0 down\n"); ++bad; }
         if (avx512) {
             std::printf("  Q2_0 down rows: avx512 vs avx2: %d tokens differ, max abs %.3g rel %.3g\n", q2_512_diff, st512.max_abs, st512.max_rel);
@@ -162,8 +386,11 @@ int iq_rows_cases(bool vnni, bool avx512, int& bad, int& compared, std::mt19937&
                 std::vector<std::vector<float>> out(nt, std::vector<float>(kRows, kGuard));
                 float* op[MAXT];
                 for (int t = 0; t < nt; ++t) op[t] = out[(size_t) t].data();
-                for (int v = 0; v < (vnni ? 2 : 1); ++v) {
-                    auto fn = v ? cpu::iq_exact_256_rows_vnni : cpu::iq_exact_256_rows_base;
+                const int rungs = (vnni ? 2 : 1) + (bmi2 ? 1 : 0);
+                for (int v = 0; v < rungs; ++v) {
+                    const bool use_vnni = vnni && v == 1;
+                    auto fn = v == 0 ? cpu::iq_exact_256_rows_base : use_vnni ? cpu::iq_exact_256_rows_vnni
+                                                                              : cpu::iq_exact_256_rows_bmi2;
                     for (int t = 0; t < nt; ++t) std::fill(out[(size_t) t].begin(), out[(size_t) t].end(), kGuard);
                     fn(type, blob.data() + f.down_off, f.d_row, kCols, hp, nt, op, r0, r1);
                     for (int t = 0; t < nt; ++t)
@@ -238,8 +465,12 @@ int iq_rows_cases(bool vnni, bool avx512, int& bad, int& compared, std::mt19937&
                     std::vector<std::vector<float>> out(kMaxNt, std::vector<float>(kRows, kGuard));
                     float* op[kMaxNt];
                     for (int t = 0; t < kMaxNt; ++t) op[t] = out[(size_t) t].data();
-                    for (int v = 0; v < (vnni ? 2 : 1); ++v) {
-                        auto fn = v ? cpu::iq_exact_256_rows_vnni : cpu::iq_exact_256_rows_base;
+                    const int rungs = (vnni ? 2 : 1) + (bmi2 ? 1 : 0);
+                    for (int v = 0; v < rungs; ++v) {
+                        const bool use_vnni = vnni && v == 1;
+                        auto fn = v == 0 ? cpu::iq_exact_256_rows_base : use_vnni ? cpu::iq_exact_256_rows_vnni
+                                                                                  : cpu::iq_exact_256_rows_bmi2;
+                        const char* tag = v == 0 ? "base" : use_vnni ? "vnni" : "bmi2";
                         for (int t = 0; t < kMaxNt; ++t)
                             std::fill(out[(size_t) t].begin(), out[(size_t) t].end(), kGuard);
                         fn(gu_type, blob.data(), base_f.gu_row, kCols, ap, nt, op, r0, r1);
@@ -252,7 +483,7 @@ int iq_rows_cases(bool vnni, bool avx512, int& bad, int& compared, std::mt19937&
                         ++compared;
                         if (diff) {
                             std::printf("FAIL: iq_exact_256_rows(%d) %s nt=%d differs (%zu)\n", gu_type,
-                                        v ? "vnni" : "base", nt, diff);
+                                        tag, nt, diff);
                             ++bad;
                         }
                         if (nt == 6 && v == 0) {

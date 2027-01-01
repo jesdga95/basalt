@@ -15,6 +15,16 @@ namespace {
 
 #include "exl3_avx2_tables.hpp"
 
+// Prefetch the next 8-tile block (or block 0 of the next 16-row band within [r0, r1)) into L1D.
+// Repeated reads of the current block across g = 0..7 hide the block-to-block stride from hardware prefetchers.
+inline void prefetch_next_block(const uint8_t* wb, const uint8_t* bp, int b, int n_blk, int band, int band_end,
+                                size_t band_bytes, size_t blk_bytes) {
+    const uint8_t* pf = (b + 1 < n_blk) ? (bp + blk_bytes) : (band + 1 < band_end ? wb + band_bytes : nullptr);
+    if (pf)
+        for (size_t off = 0; off < blk_bytes; off += 64) _mm_prefetch((const char*) (pf + off), _MM_HINT_T0);
+}
+
+
 // bytesum(state * mul1) of 8 states, as int32 (the - 510 of the weight is taken from the block's sums once)
 inline __m256i weights8(__m256i st, __m256i mul1, __m256i ones8) {
     const __m256i x = _mm256_mullo_epi32(st, mul1);
@@ -129,6 +139,7 @@ void rows_nt(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, float*
             const uint8_t* bp = wb + (size_t) 8 * b * tile;
             const int16_t* qp_b[NT];
             for (int t = 0; t < NT; ++t) qp_b[t] = a[t]->qp[8 * b];
+            prefetch_next_block(wb, bp, b, kt_n / 8, band, r1 / 16, (size_t) kt_n * tile, (size_t) 8 * tile);
             __m256i blk[NT][8];
             // Separate g == 0 from g = 1..7 so the wrapping window check is hoisted out of the 8-tile loop
             // without merging accumulator live ranges across a branch.
@@ -187,6 +198,7 @@ void rows_nt1(int k2, const uint8_t* w, int n_in, const Exl3Act* a, float* out, 
         for (int b = 0; b < kt_n / 8; ++b) {
             const uint8_t* bp = wb + (size_t) 8 * b * tile;
             const int16_t* qp_b = a->qp[8 * b];
+            prefetch_next_block(wb, bp, b, kt_n / 8, band, r1 / 16, (size_t) kt_n * tile, (size_t) 8 * tile);
             __m256i blk[8];
             {
                 __m256i acc0 = _mm256_setzero_si256(), acc1 = _mm256_setzero_si256();
@@ -277,6 +289,7 @@ void rows_nt1_pre(int k2, const uint8_t* w, int n_in, const Exl3Act* a, float* o
         for (int b = 0; b < n_blk; ++b) {
             const uint8_t* bp = wb + (size_t) 8 * b * tile;
             const auto& qd = qd_all[b];
+            prefetch_next_block(wb, bp, b, n_blk, band, r1 / 16, band_bytes, (size_t) 8 * tile);
             __m256i blk[8];
             {
                 __m256i acc0 = _mm256_setzero_si256(), acc1 = _mm256_setzero_si256();
@@ -329,6 +342,10 @@ void rows_nt1_tiled(int k2, const uint8_t* w, int n_in, const Exl3Act* a, float*
             const __m256i c510 = _mm256_set1_epi32((int) ((uint32_t) a->qs[b] * 510u));
             const uint8_t* bp = w + (size_t) band0 * band_bytes + (size_t) 8 * b * tile;
             for (int j = 0; j < nb; ++j, bp += band_bytes) {
+                const uint8_t* pf = (j + 1 < nb) ? (bp + band_bytes)
+                                  : (b + 1 < n_blk ? w + (size_t) band0 * band_bytes + (size_t) (b + 1) * 8 * tile : nullptr);
+                if (pf)
+                    for (size_t off = 0; off < (size_t) 8 * tile; off += 64) _mm_prefetch((const char*) (pf + off), _MM_HINT_T0);
                 __m256i blk[8];
                 {
                     __m256i acc0 = _mm256_setzero_si256(), acc1 = _mm256_setzero_si256();

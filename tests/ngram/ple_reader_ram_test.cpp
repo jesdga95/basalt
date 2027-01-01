@@ -3,8 +3,9 @@
 // zero-fill, empty tickets, concurrent issue/collect, mode switching, RAM accounting and error paths.
 #include "basalt/ngram/ple_reader.hpp"
 
+#include "basalt/platform/clock.hpp"
+
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -177,7 +178,14 @@ void test_row_size(const std::filesystem::path& dir, uint32_t rb) {
     // Reopen in Direct mode directly from RAM mode without explicit close().
     CHECK(rd.open(spath, kHeader, n_rows, 8, 64, err, rb), "rb=%u: direct reopen: %s", rb, err.c_str());
     CHECK(rd.ram_bytes() == 0, "rb=%u: direct reopen state", rb);
+    CHECK(rd.cache_capacity() == 64, "rb=%u: direct cache capacity", rb);
     check_batch(rd, probe, n_rows, rb, nullptr, "direct reopen");
+
+    CHECK(rd.open(spath, kHeader, n_rows, 8, 0, err, rb), "rb=%u: direct cache disabled: %s", rb, err.c_str());
+    CHECK(rd.cache_capacity() == 0, "rb=%u: zero cache rows", rb);
+    check_batch(rd, {0}, n_rows, rb, nullptr, "uncached first");
+    check_batch(rd, {0}, n_rows, rb, nullptr, "uncached repeat");
+    CHECK(rd.snapshot().cache_hits == 0 && rd.snapshot().reads == 2, "rb=%u: disabled cache must read twice", rb);
 
     rd.close();
     CHECK(!rd.is_open() && rd.ram_bytes() == 0, "rb=%u: closed state", rb);
@@ -205,6 +213,49 @@ void test_errors() {
     for (uint8_t b : zout) CHECK(b == 0, "zero-row: an out-of-range row must read as zeros");
 }
 
+void test_reverse_collect() {
+    const uint8_t table[] = {11, 12, 21, 22, 31, 32};
+    ng::PleReader rd;
+    std::string err;
+    if (!rd.open_ram(table, 3, err, 2)) {
+        CHECK(false, "open tiny RAM table: %s", err.c_str());
+        return;
+    }
+    const uint32_t a[] = {2, 0, 2}, b[] = {3, 1};
+    uint8_t x[6] = {}, y[4] = {9, 9, 9, 9};
+    const auto first = rd.issue(a, 3, x), second = rd.issue(b, 2, y);
+    CHECK(first.id != second.id && rd.ready(first) && rd.ready(second), "both RAM tickets are independently ready");
+    CHECK(rd.collect(second, err, false) && rd.collect(first, err), "reverse collection: %s", err.c_str());
+    const uint8_t want_x[] = {31, 32, 11, 12, 31, 32}, want_y[] = {0, 0, 21, 22};
+    CHECK(std::memcmp(x, want_x, sizeof(x)) == 0 && std::memcmp(y, want_y, sizeof(y)) == 0,
+          "each ticket keeps its row order and output");
+    const auto before = rd.snapshot();
+    rd.reset_stats();
+    CHECK(before.requests == 5 && rd.stats().requests == 0 && rd.ram_bytes() == sizeof(table),
+          "reset clears counters but leaves the snapshot and table intact");
+    const auto retry = rd.issue(b + 1, 1, x);
+    CHECK(rd.collect(retry, err) && x[0] == 21 && x[1] == 22 && rd.stats().requests == 1,
+          "a fresh request after reset starts its own count");
+}
+
+void test_percentiles() {
+    ng::ReaderStats st;
+    CHECK(st.percentile(0.5) == 0, "no reads have zero latency");
+    st.read_us = {8, 3, 1, 3, 20};
+    const auto original = st.read_us;
+    CHECK(st.percentile(0) == 1 && st.percentile(0.25) == 3 && st.percentile(0.5) == 3 &&
+          st.percentile(0.75) == 8 && st.percentile(1) == 20, "quartiles preserve duplicate samples");
+    CHECK(st.read_us == original, "percentiles leave samples in arrival order");
+}
+
+void test_cache_index_bytes() {
+    CHECK(ng::PleReader::cache_index_bytes(0) == 0 && ng::PleReader::cache_index_bytes(7) == 0, "zero rounded cache");
+    const uint64_t block = ng::PleReader::cache_index_bytes(4096);
+    CHECK(block >= 4096 * 8 && ng::PleReader::cache_index_bytes(4097) == block, "cache rounds down to eight rows");
+    CHECK(ng::PleReader::cache_index_bytes(8192) == 2 * block, "cache directory grows with the index");
+    CHECK(ng::PleReader::cache_index_bytes(UINT32_MAX) > (32ull << 30), "large valid cache size does not wrap");
+}
+
 }  // namespace
 
 int main() {
@@ -219,6 +270,9 @@ int main() {
 
     for (uint32_t rb : {ng::ROW_BYTES, 96u, 176u}) test_row_size(dir, rb);
     test_errors();
+    test_reverse_collect();
+    test_percentiles();
+    test_cache_index_bytes();
 
     std::filesystem::remove_all(dir, ec);
     if (g_fail == 0) std::printf("ple_reader_ram_test: ok\n");

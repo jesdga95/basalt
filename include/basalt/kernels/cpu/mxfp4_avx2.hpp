@@ -32,6 +32,12 @@ void mxfp4_256_down_rows_base(const uint8_t* w, size_t row_bytes, int n, const v
 void mxfp4_256_down_rows_vnni(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                               float* const* out, int r0, int r1);
 
+/// mxfp4_512_sparse_down_rows (mxfp4_avx512.hpp) in AVX2 + FMA, bit for bit the same outputs: out[t][r] = sum_c
+/// w[r][c] * ff[t][c] in FP32 for rows [r0, r1) (multiples of 64) of a column-major W_down, reading only the columns
+/// where some token's ff[t][c] != 0. Requires mxfp4_sparse_down_fits and cpu_avx2_ok().
+void mxfp4_256_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
+                                float* const* out, int r0, int r1);
+
 #else
 
 inline bool mxfp4_256_fits(int, int) noexcept { return false; }
@@ -44,6 +50,7 @@ inline void mxfp4_256_gu_rows_vnni(const uint8_t*, size_t, size_t, int, const Sw
                                    float* const*, int, int) {}
 inline void mxfp4_256_down_rows_base(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
 inline void mxfp4_256_down_rows_vnni(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
+inline void mxfp4_256_sparse_down_rows(const uint8_t*, int, int, const float* const*, int, float* const*, int, int) {}
 
 #endif
 

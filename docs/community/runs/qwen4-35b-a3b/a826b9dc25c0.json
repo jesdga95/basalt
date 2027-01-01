@@ -1,0 +1,35 @@
+{
+  "submitter": "Valentino",
+  "date": "2026-12-17",
+  "commit": "bb70ebecd4",
+  "engine_version": "0.8.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "3.0 x16"
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "Intel Core i7-9700KF, 8 cores",
+  "ram_gbps": 27.5,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7880.9,
+  "prefill_64k_tps": 13178.4,
+  "decode_tps": 463.7,
+  "decode_conv_tps": 271.4,
+  "decode_struct_tps": 672.3,
+  "decode_prose_tps": 214.6,
+  "accept_conv_pct": 60.4,
+  "accept_struct_pct": 93.1,
+  "accept_prose_pct": 48.7,
+  "draft_len_conv": 3.0,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.9,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

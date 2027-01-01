@@ -5,6 +5,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
 import urllib.request
@@ -13,7 +14,7 @@ from pathlib import Path
 from serve.config import build_parser, load_config_file
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
-from serve.handler import api_origin_script, serve
+from serve.handler import Server, api_origin_script, make_handler, serve
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
@@ -188,6 +189,31 @@ class SplitListeners(unittest.TestCase):
         self.assertIsNone(_preflight(self.api_port, f"http://evil.example:{self.web_port}"))
         self.assertIsNone(_preflight(self.api_port, f"http://localhost:{self.web_port + 1}"))
         self.assertIsNone(_preflight(self.api_port, "http://localhost:1" + str(self.web_port)))
+
+    def test_split_page_cors_accepts_omitted_default_ports(self):
+        huge = "9" * 5000
+        cases = (
+            (80, (("http://localhost", None), ("http://127.0.0.1", None), ("http://[::1]", None),
+                  ("http://box.lan", "box.lan")),
+             ("https://localhost", "http://localhost:8080", "http://localhost:080", f"http://localhost:{huge}")),
+            (443, (("https://localhost", None), ("https://[::1]", None)),
+             ("http://localhost", "https://localhost:8443", "https://localhost:0443")),
+        )
+        for web_port, allowed, refused in cases:
+            httpd = Server(("127.0.0.1", 0), make_handler(_service("k3y"), surface="api", web_port=web_port))
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            try:
+                for origin, host in allowed:
+                    with self.subTest(web_port=web_port, origin=origin):
+                        hdr_host = f"{host}:{port}" if host else None
+                        self.assertEqual(_preflight(port, origin, host=hdr_host), origin)
+                for origin in refused:
+                    with self.subTest(web_port=web_port, refused=origin):
+                        self.assertIsNone(_preflight(port, origin))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
     def test_without_a_key_the_page_may_post_to_the_api_and_another_site_may_not(self):
         self._start()

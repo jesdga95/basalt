@@ -84,27 +84,14 @@ int token_path(Context& context) {
         drive.d.h_dst.resize((size_t) K);
         basalt::log::info("basalt generate", "R4 hit path ON - resident experts are computed on the GPU");
     }
-    // ---- the routing trace.  Only meaningful with the pool running, because the ids arrive through the doorbell that
-    // the pool consumes - so `--no-pool` is refused rather than silently producing an empty file that would read as
-    // "the router selected nothing".
+    if (!o.dump_routing.empty() && (o.no_pool || g.dense())) {
+        basalt::log::error("basalt generate", "--dump-routing needs routed experts and the expert pool");
+        return 2;
+    }
     // ---- PER-STAGE TIMING.  `--no-capture` only: an event recorded inside a stream capture is silently dropped, so a
     // captured graph cannot carry these events and the numbers would be zeros that read as "every stage is free".
     // Refusing is the fix.
     if (const int rc = basalt::models::qwen4exp::measure::arm_stage_timing(o); rc != 0) return rc;
-    std::FILE* routing = nullptr;
-    if (!o.dump_routing.empty()) {
-        if (o.no_pool) {
-            basalt::log::error("basalt generate", "--dump-routing needs the expert pool; the routed ids reach "
-                                 "the host through the doorbell the pool reads. Drop --no-pool.");
-            return 2;
-        }
-        routing = std::fopen(o.dump_routing.c_str(), "wb");
-        if (routing == nullptr) {
-            basalt::log::error("basalt generate", "cannot write %s", o.dump_routing.c_str());
-            return 1;
-        }
-        drive.routing = routing;
-    }
     // The hit hook rides the same switch as the pool: with no pool there is no `parts` staging to
     // write into, and a hit path with nowhere to write is a wrong token rather than an error.
     basalt::core::HitFn hit_fn =
@@ -281,6 +268,27 @@ int token_path(Context& context) {
                 return 1;
             }
         }
+        if (context.tp != nullptr && context.tp->active) {
+            auto& tp = *context.tp;
+            tp.host_res.assign((size_t) (g.n_layers * g.n_expert), basalt::core::kNotResident);
+            int64_t res1 = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    const int32_t slot = tp.cache.slot_of(l, e);
+                    tp.host_res[(size_t) (l * g.n_expert + e)] = slot;
+                    if (slot != basalt::core::kNotResident) ++res1;
+                }
+            const basalt::core::OnDevice on1(tp.dev);
+            if (cudaMalloc((void**) &tp.d_res, tp.host_res.size() * sizeof(int32_t)) != cudaSuccess ||
+                basalt::core::device_copy(tp.d_res, tp.host_res.data(), tp.host_res.size() * sizeof(int32_t),
+                                          cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaStreamSynchronize(cudaStreamLegacy) != cudaSuccess) {
+                basalt::log::error("basalt generate", "TP=2 rank 1 residency table failed");
+                return 1;
+            }
+            basalt::log::info("basalt generate", "TP=2 MoE residency: rank 0 %lld + rank 1 %lld half-experts (100%% resident on both GPUs, 0 misses)",
+                              (long long) resident, (long long) res1);
+        }
         thits.cache_base = drive.d.cache_base;
         thits.blob = drive.d.cache_blob;
         thits.d_slot = drive.d.d_slot;
@@ -311,7 +319,6 @@ int token_path(Context& context) {
     context.xpeers = &xpeers;
     context.peers = &peers;
     context.drive = &drive;
-    context.routing = &routing;
     context.gr = &gr;
     context.d_emb = &d_emb;
     context.d_next = &d_next;

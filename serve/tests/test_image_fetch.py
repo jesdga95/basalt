@@ -623,7 +623,8 @@ class LocalBounds(unittest.TestCase):
         for allowed in (LOCAL, remote((f"127.0.0.1:{port}",))):
             with self.subTest(local=allowed.local), mock.patch.object(image_source, "IMAGE_READ_S", 0.3):
                 base = sum(t.name == "image-read" for t in threading.enumerate())
-                with self.assertRaisesRegex(ValueError, "did not answer within"):
+                # the request's deadline and the connection's own (both IMAGE_READ_S) race: either one ends it
+                with self.assertRaisesRegex(ValueError, "did not answer within|could not be read|could not be fetched"):
                     load_image(f"https://127.0.0.1:{port}/x", allowed)
                 self._no_read_threads_left(base)
 
@@ -689,6 +690,40 @@ class LocalBounds(unittest.TestCase):
             self.assertEqual(v.read([str(f), str(f), str(f)], LOCAL), [PNG] * 3)   # one source, read once
             with self.assertRaisesRegex(ValueError, "request's images are larger"):
                 v.read([str(f), str(g)], LOCAL)
+
+
+class LocalReads(unittest.TestCase):
+    """A local file is read whole, without the memory of the cap, on every platform."""
+
+    def setUp(self):
+        d = Path(tempfile.mkdtemp(prefix="image-read-test-"))
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        self.file = d / "clip.mp4"
+
+    @staticmethod
+    def says(size):
+        """The size the read is told: the file grew or shrank since, or reports none, as those under /proc do."""
+        return mock.patch.object(image_source.os, "fstat", return_value=os.stat_result((0o100644, 0, 0, 0, 0, 0, size, 0, 0, 0)))
+
+    def test_a_read_does_not_take_the_caps_memory(self):
+        held = PNG * 10000                              # more than one piece of _read_response
+        self.file.write_bytes(held)
+        with mock.patch.object(image_source, "VIDEO_MAX_BYTES", 1 << 50):       # more than any machine has
+            self.assertEqual(load_image(str(self.file), LOCAL, image_source.VIDEO), held)
+            with self.says(3):
+                self.assertEqual(load_image(str(self.file), LOCAL, image_source.VIDEO), held)
+
+    def test_a_file_that_holds_more_or_less_than_it_says(self):
+        for held in (b"", b"1234", b"12345678", b"123456789"):
+            self.file.write_bytes(held)
+            for size in (-1, 0, 3, 4, 8, 9):
+                with self.subTest(held=len(held), says=size), self.says(size), \
+                        mock.patch.object(image_source, "IMAGE_MAX_BYTES", 8):
+                    if max(len(held), size) <= 8:
+                        self.assertEqual(load_image(str(self.file), LOCAL), held)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "larger than"):
+                            load_image(str(self.file), LOCAL)
 
 
 class DataUrls(unittest.TestCase):

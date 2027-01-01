@@ -21,15 +21,44 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
         const core::WeightRef *wg = need(v, "ffn_gate.weight", err), *wu = need(v, "ffn_up.weight", err),
                               *wd = need(v, "ffn_down.weight", err);
         if (!wg || !wu || !wd) return false;
-        if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"ffn_gate.weight", wg, m.sgate}, {"ffn_up.weight", wu, m.sup}},
-                        err, i8::Epilogue::StoreBF16))
+        using basalt::models::qwen4exp::Proj;
+        // the dense STQ-Trellis form (meta.dense_stq): all three projections in that form, or none of the three
+        const bool ffn_stq = wg->has_stq() || wu->has_stq() || wd->has_stq();
+        if (ffn_stq && (!wg->has_stq() || !wu->has_stq() || !wd->has_stq())) {
+            err = "prefill: the dense feed-forward's STQ-Trellis projections must all three be in that form";
             return false;
-        if (!g.native_dense) {
-            swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs, g.n_ff);
-            return dense_proj(m.gemm, false, v, nullptr, T, {{"ffn_down.weight", wd, m.bo}}, err, i8::Epilogue::StoreBF16);
         }
-        swiglu_pair_f16(m.sgate, m.sup, m.sgate, T, g.n_ff, m.cs);   // native GGUF blocks: the FP16 rows of the product
-        return dense_proj(m.gemm, true, v, m.sgate, T, {{"ffn_down.weight", wd, m.bo}}, err, i8::Epilogue::StoreBF16);
+        if (ffn_stq && !adapted(l, Proj::Gate) && !adapted(l, Proj::Up) && !adapted(l, Proj::Down) && m.tp_sync == nullptr) {
+            // the fused prompt MLP: gate+up+SwiGLU+down in one stq_prompt_mlp per chunk of stq_chunk rows - the BF16
+            // image's rows in, the FP32 product widened to the BF16 rows the hyper-connection write reads
+            if (m.stq_chunk <= 0) {
+                err = "prefill: the dense feed-forward's STQ-Trellis projections ran before init carved their scratch";
+                return false;
+            }
+            basalt::kernels::StqDenseMat mg, mu, md;
+            if (!stq_mat_of(*wg, mg) || !stq_mat_of(*wu, mu) || !stq_mat_of(*wd, md)) {
+                err = "prefill: the dense feed-forward's STQ form is incomplete";
+                return false;
+            }
+            for (int64_t t0 = 0; t0 < T; t0 += m.stq_chunk) {
+                const int M = (int) std::min<int64_t>(m.stq_chunk, T - t0);
+                basalt::kernels::stq_prompt_mlp(mg, mu, md, m.mixed_bf + t0 * N, true, m.stq_out, N, M, m.stq_scr, m.cs);
+                to_bf16(m.stq_out, m.bo + t0 * N, (int64_t) M * N, m.cs);
+            }
+            return true;
+        }
+        if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"ffn_gate.weight", wg, m.sgate}, {"ffn_up.weight", wu, m.sup}},
+                        err, i8::Epilogue::StoreBF16, &m, m.mixed_bf))
+            return false;
+        adapt(l, {{Proj::Gate, m.sgate, g.n_ff}, {Proj::Up, m.sup, g.n_ff}}, m.mixed_h);
+        if (!g.native_dense && !ffn_stq) swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs, g.n_ff);
+        if (g.native_dense || adapted(l, Proj::Down) || ffn_stq)   // the FP16 rows of the product: native GGUF blocks', an adapter's, the STQ down's
+            swiglu_pair_f16(m.sgate, m.sup, m.sgate, T, g.n_ff, m.cs);
+        if (!dense_proj(m.gemm, g.native_dense, v, (g.native_dense || ffn_stq) ? m.sgate : nullptr, T,
+                        {{"ffn_down.weight", wd, m.bo}}, err, i8::Epilogue::StoreBF16, &m, nullptr))
+            return false;
+        adapt(l, {{Proj::Down, m.bo, N}}, m.sgate);
+        return true;
     }
     // ======================= MoE =======================
     const core::WeightRef *wr = need(v, "ffn_gate_inp.weight", err),
@@ -51,7 +80,7 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
     route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
     if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
     if (!publish_route(l)) return false;
-    if (ahead_n > 0 && l + 1 < LE) {   // the next layer's routing guessed (the logits are free again)
+    if (ahead_n > 0 && l + 1 < c_le && !skip_last_layer_tail(l + 1) && needs_route_guess(m.host_res, l + 1, g.n_expert)) {
         const core::LayerView vn(*m.wt, l + 1);
         const core::WeightRef* wrn = vn.get("ffn_gate_inp.weight");
         std::string e2;
@@ -71,15 +100,20 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     // (the sync below also orders this layer's writes of slot/src/bounds after the previous
     // layer's kernels that read them)
     if (grp_mapped) copy_i32(m.grp_dev, m.ids, T * K, m.cs);
-    else cudaMemcpyAsync(m.ids_host.data(), m.ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost, m.cs);
-    // CPU share (small chunks, experts with a host copy): the layer's activations go to the host on
-    // their own stream while the routing is read
-    if (!cpu_download()) return false;
+    else if (cudaMemcpyAsync(m.ids_host.data(), m.ids, (size_t) T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, m.cs) != cudaSuccess) {
+        err = "prefill: cannot read expert IDs";
+        return false;
+    }
+    // Widen before the routing sync so both the CPU copy and the GPU products see the same FP32 rows.
+    if (cpu_maybe) m.mixed32(T, m.cs);
     // a stall here is the GPU (this layer's attention and router, or the previous layer's
     // work), not the host: the watchdog's report says so (only its text changes)
     core::progress_at("reading the prompt (batched): waiting for the GPU (attention, router) at layer",
                       l, p0);
-    cudaStreamSynchronize(m.cs);
+    if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+        err = "prefill: waiting for expert routing failed";
+        return false;
+    }
     core::progress_at("reading the prompt (batched): layer", l, p0);
     if (guess_for == l + 1) {   // the guessed rows per expert of the next layer
         m.guess_rows.assign((size_t) m.g->n_expert, 0);
@@ -95,18 +129,45 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
         ++m.cnt[(size_t) e];
     }
-    // multi-GPU: the rows of the experts the peer computes go last, as one block [rows_local, T*K)
+    // multi-GPU: balance the peer's resident experts against main GPU compute + PCIe streaming; the peer's rows go
+    // last (before any CPU rows) as one contiguous block [rows_local, rows_local + rows_peer).
     if (ppc && pre_mmq) {
         on_peer.assign((size_t) m.g->n_expert, 0);
+        int64_t n_main_exp = 0, main_comp_rows = 0;
+        uint64_t ram_bytes = 0;
+        std::vector<PeerCand> cands;
+        cands.reserve((size_t) m.g->n_expert);
+        const bool ahead_ok = ahead_n > 0 && m.ahead_layer[l & 1] == l;
+        const bool peer_excl = m.ring_peer != nullptr && m.ring_peer->exclusive();
+        const double cpu_share = (cpu_maybe && m.cpu_share_now > 0.0) ? m.cpu_share_now : 0.0;
         for (int32_t e = 0; e < m.g->n_expert; ++e) {
             const int32_t c = m.cnt[(size_t) e];
-            if (c == 0 || (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) ||
-                !ppc->peer || !ppc->peer->has(l, e))
+            if (c == 0) continue;
+            const bool on_main = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
+            if (on_main) {
+                ++n_main_exp;
+                main_comp_rows += fp4_l ? peer_pad_fp4_rows(c) : (int64_t) c;
                 continue;
-            if (rows_peer + c > ppc->cap_rows) { continue; }
-            on_peer[(size_t) e] = 1;
-            rows_peer += c;
+            }
+            const uint64_t eb = (uint64_t) lay.blob_size(l, e);
+            if (ppc->peer && ppc->peer->has(l, e)) {
+                cands.push_back(PeerCand{e, c, eb});
+            } else {
+                const bool in_ahead = ahead_ok && m.ahead_slot[l & 1][(size_t) e] >= 0;
+                ++n_main_exp;
+                main_comp_rows += fp4_l ? peer_pad_fp4_rows(c) : (int64_t) c;
+                if (!in_ahead) ram_bytes += eb;
+            }
         }
+        const int64_t red_cap = (ppc->share && ppc->share->can_reduce((int) T)) ? T : 0;
+        const PeerDecision dec = balance_peer_layer(
+            ppc->rates, fp4_l, peer_excl, ppc->cap_rows, n_main_exp, main_comp_rows, ram_bytes,
+            N * (int64_t) sizeof(float), peer_act_payload_bytes(T, N), cands, cpu_share, red_cap);
+        for (int i = 0; i < dec.take; ++i) {
+            on_peer[(size_t) cands[(size_t) i].expert] = 1;
+            rows_peer += cands[(size_t) i].rows;
+        }
+        peer_reduce = dec.reduce;
         rows_local = T * K - rows_peer;
     }
     cpu_select();
@@ -131,18 +192,30 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         slot_h[(size_t) i] = p;
         src_h[(size_t) p] = (int32_t) (i / K);
     }
+    // Reuse dead m.ids_host to hold routing-weight indices for peer slots only when PeerShare::Reduce won.
+    if (peer_reduce) {
+        const int32_t lo = (int32_t) rows_local;
+        const int32_t hi = (int32_t) (rows_local + rows_peer);
+        for (int64_t i = 0; i < T * K; ++i) {
+            const int32_t p = slot_h[(size_t) i];
+            if (p >= lo && p < hi) m.ids_host[(size_t) p] = (int32_t) i;
+        }
+    }
     if (grp_mapped) {
         copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * K, m.cs);
         copy_i32(m.src_dev, m.grp_dev + 2 * m.grp_tk, T * K, m.cs);
     } else {
-        cudaMemcpyAsync(m.slot_dev, m.slot_host.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice, m.cs);
-        cudaMemcpyAsync(m.src_dev, m.src_host.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice, m.cs);
+        const size_t bytes = (size_t) T * K * sizeof(int32_t);
+        if (cudaMemcpyAsync(m.slot_dev, slot_h, bytes, cudaMemcpyHostToDevice, m.cs) != cudaSuccess ||
+            cudaMemcpyAsync(m.src_dev, src_h, bytes, cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+            err = "prefill: cannot submit expert row indexes";
+            return false;
+        }
     }
     // the experts, in id order: resident ones from VRAM, the others through the staging ring
     for (int32_t e = 0; e < m.g->n_expert; ++e)
         if (m.cnt[(size_t) e] > 0 && (on_cpu.empty() || !on_cpu[(size_t) e]))
             (!on_peer.empty() && on_peer[(size_t) e] ? order_peer : order).push_back(e);
-    // CPU share: the pool runs the CPU's experts while this thread stages and runs the GPU's; their
     return true;
 }
 

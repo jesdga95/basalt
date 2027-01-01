@@ -101,7 +101,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
     const int64_t b0 = (int64_t) t * per, b1 = (b0 + per < nb) ? b0 + per : nb;
     uint32_t key[PER];
 #pragma unroll
-    for (int j = 0; j < PER; ++j) key[j] = (b0 + j < b1) ? order_key(sc[b0 + j]) : 0u;
+    for (int j = 0; j < PER; ++j) key[j] = (b0 + j < b1) ? block_order_key(sc[b0 + j], b0 + j == n_bid) : 0u;
     auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
     uint32_t prefix = 0;
     int above = 0;
@@ -199,7 +199,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         for (int64_t b = t; b < nb; b += TK_T) {
             const int w = weight(b);
             if (w == 0) continue;
-            const uint32_t k = order_key(sc[b]);
+            const uint32_t k = block_order_key(sc[b], b == n_bid);
             if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(k >> shift) & 255], w);
         }
         __syncthreads();
@@ -222,7 +222,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
     for (int64_t b = w0 + lane; b < nb && b < w0 + 32 * per; b += 32) {
         const int w = weight(b);
         if (w == 0) continue;
-        const uint32_t k = order_key(sc[b]);
+        const uint32_t k = block_order_key(sc[b], b == n_bid);
         if (k > thr) gt += w;
         else if (k == thr) eq += w;
     }
@@ -249,7 +249,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
     for (int64_t r0 = w0; r0 < nb && r0 < w0 + 32 * per; r0 += 32) {
         const int64_t b = r0 + lane;
         const int w = b < nb ? weight(b) : 0;
-        const uint32_t k = w ? order_key(sc[b]) : 0u;
+        const uint32_t k = w ? block_order_key(sc[b], b == n_bid) : 0u;
         const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
         if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
         int pe = my_eq;                               // tied cells up to and with this lane
@@ -273,12 +273,5 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         run_sel += __shfl_sync(0xffffffffu, ps, 31);
     }
 }
-
-
-// Most queries a decode window scores in one call.
-constexpr int MQ = 8;
-
-// Block scores over rows of different sequences: row qi reads its slot's pooled / dead. The queries and the per-row
-// counts are staged once; per (block, row) the arithmetic and its order are block_scores_kernel's.
 }  // namespace
 }  // namespace basalt::kernels

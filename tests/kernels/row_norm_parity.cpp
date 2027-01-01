@@ -1,5 +1,5 @@
-// tests/kernels/row_norm_parity.cpp - the row norm basalt/kernels/row_norm.hpp added beside rms_norm_rows, against the
-// code it replaces.
+// tests/kernels/row_norm_parity.cpp - the LayerNorms of basalt/kernels/row_norm.hpp: layernorm_affine_rows against the
+// code it replaces, and layernorm_rows (a block a row) against FP64 with its time on a window and a prompt chunk.
 //
 //     build/row_norm_parity
 //
@@ -112,16 +112,73 @@ int layernorm_section(cudaStream_t s) {
     return bad;
 }
 
+// layernorm_rows: within a few parts in 1e6 of the FP64 norm at Mistral 5's width (3,072) and the widest (8,192), a row
+// alone the same bits as in a batch, and its time.
+int layernorm_rows_section(cudaStream_t s) {
+    std::printf("\n=== layernorm_rows ===\n");
+    int bad = 0;
+    for (const int n : {3072, 8192}) {
+        const int rows_n = 64;
+        std::mt19937 rng(77u + (unsigned) n);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        std::vector<float> x((size_t) rows_n * n), w((size_t) n), b((size_t) n), ref, got((size_t) rows_n * n), one((size_t) n);
+        for (auto& v : x) v = 0.7f + nd(rng) * 2.f;   // an offset, so the mean matters
+        for (auto& v : w) v = 1.f + 0.1f * nd(rng);
+        for (auto& v : b) v = 0.05f * nd(rng);
+        layernorm_reference(x, w, b, rows_n, n, 1e-6f, ref);
+        float *dx = nullptr, *dw = nullptr, *db = nullptr, *dy = nullptr;
+        check(cudaMalloc(&dx, x.size() * 4), "malloc");
+        check(cudaMalloc(&dw, w.size() * 4), "malloc");
+        check(cudaMalloc(&db, b.size() * 4), "malloc");
+        check(cudaMalloc(&dy, got.size() * 4), "malloc");
+        check(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "up");
+        check(cudaMemcpy(dw, w.data(), w.size() * 4, cudaMemcpyHostToDevice), "up");
+        check(cudaMemcpy(db, b.data(), b.size() * 4, cudaMemcpyHostToDevice), "up");
+        basalt::kernels::layernorm_rows(dx, dw, db, rows_n, n, 1e-6f, dy, s);
+        check(cudaStreamSynchronize(s), "layernorm_rows");
+        check(cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost), "down");
+        double worst = 0;
+        for (size_t i = 0; i < got.size(); ++i) worst = std::max(worst, std::fabs((double) got[i] - ref[i]) / (std::fabs(ref[i]) + 1.0));
+        basalt::kernels::layernorm_rows(dx + (size_t) 5 * n, dw, db, 1, n, 1e-6f, dy, s);
+        check(cudaStreamSynchronize(s), "layernorm_rows");
+        check(cudaMemcpy(one.data(), dy, one.size() * 4, cudaMemcpyDeviceToHost), "down");
+        const bool alone = std::memcmp(one.data(), got.data() + (size_t) 5 * n, one.size() * 4) == 0;
+        const bool ok = worst < 4e-6 && alone;
+        bad += !ok;
+        std::printf("n %4d, %d rows: worst %.2e of FP64, a row alone %s  %s\n", n, rows_n, worst, alone ? "the same bits" : "DIFFERS",
+                    ok ? "ok" : "FAIL");
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0);
+        cudaEventCreate(&e1);
+        for (const int r : {1, rows_n}) {
+            cudaEventRecord(e0, s);
+            for (int k = 0; k < 50; ++k) basalt::kernels::layernorm_rows(dx, dw, db, r, n, 1e-6f, dy, s);
+            cudaEventRecord(e1, s);
+            cudaEventSynchronize(e1);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, e0, e1);
+            std::printf("bench layernorm_rows %d row(s) x %d: %.1f us\n", r, n, ms * 1000 / 50);
+        }
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+        cudaFree(dx);
+        cudaFree(dw);
+        cudaFree(db);
+        cudaFree(dy);
+    }
+    return bad;
+}
+
 }  // namespace
 
 int main() {
     cudaStream_t s;
     check(cudaStreamCreate(&s), "stream");
-    const int bad = layernorm_section(s);
+    const int bad = layernorm_section(s) + layernorm_rows_section(s);
     if (bad != 0) {
         std::printf("\nrow_norm_parity: FAILED. %d case(s) differ.\n", bad);
         return 1;
     }
-    std::printf("\nrow_norm_parity: ok. The device layernorm is the host loop's bits.\n");
+    std::printf("\nrow_norm_parity: ok. layernorm_affine_rows is the host loop's bits; layernorm_rows is within 4e-6 of FP64.\n");
     return 0;
 }

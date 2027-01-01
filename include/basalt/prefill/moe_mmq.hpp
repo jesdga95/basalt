@@ -144,6 +144,8 @@ struct SwigluForm {
     float gate_softcap = 0.0f, up_softcap = 0.0f;
     const int32_t* row_expert = nullptr;
     size_t tail_stride = 0;
+    // A mixed expert stores the full tail, but only the scaled projections consume their entries.
+    bool scale_gu = true, scale_down = true;
 };
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream,
             const float* tail = nullptr, const int32_t* bounds = nullptr, int n = 0, const SwigluForm& form = {});

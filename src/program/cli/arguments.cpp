@@ -2,7 +2,7 @@
 #include "help.hpp"
 #include "tokens.hpp"
 
-#include "basalt/core/diag.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/core/kv_floor.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/log.hpp"
@@ -10,6 +10,7 @@
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/program/options.hpp"
 
@@ -25,6 +26,9 @@ namespace basalt::program::cli {
 namespace {
 
 using model::Flag;
+
+static_assert((uint64_t) model::flag_default::ram_reserve_mib << 20 == basalt::platform::kDefaultRamReserveBytes,
+              "--ram-reserve-mib starts at the platform's own reserve");
 
 /// Stores one flag whose value the flag table has read (`v`; a Custom flag reads its own from `args`). The flags every
 /// model takes and the ones several models keep in the common options are stored here; a model's own by its adapter.
@@ -54,6 +58,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::diag_tier_ram: o.diag_tier_ram = (int) v.number; break;
     case Flag::diag_tier_vram: o.diag_tier_vram = (int) v.number; break;
     case Flag::diag_tier_frozen: o.diag_tier_frozen = true; break;
+    case Flag::mmap_experts: o.mmap_experts = true; break;
     case Flag::diag_sleep_refuse: o.diag_sleep_refuse = true; break;
     case Flag::diag_serial_prompt: o.diag_serial_prompt = true; break;
     case Flag::diag_logits: o.diag_logits = text; break;
@@ -138,6 +143,11 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
                           : text == "ban-latin" ? CommonOptions::ScriptFilter::ban_latin
                                                 : CommonOptions::ScriptFilter::off;
         break;
+    case Flag::adapter: {
+        std::string why;
+        if (!basalt::adapter::parse(text, o.adapters, why)) { basalt::log::error("basalt", "--adapter %s: %s", text.c_str(), why.c_str()); return 2; }
+        break;
+    }
     case Flag::more_samplers: o.more_samplers = text == "on"; break;
     case Flag::kv_pool: {
         const std::string value = args.next(row.name);
@@ -202,26 +212,35 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         diag.trace_gap_ms = ms;
         break;
     }
-    case Flag::trace_dir: diag.trace_dir = text; break;
+    case Flag::trace_dir: basalt::core::diagnostic_names().trace_dir = text; break;
     case Flag::stop_eos: o.stop_eos = true; break;
     case Flag::serve: o.serve = true; break;
     case Flag::reproducible: o.reproducible = true; break;
     case Flag::vision: o.vision = true; o.vision_in_engine = true; break;
     case Flag::vision_external: o.vision = true; break;
     case Flag::prompt_cache: o.prompt_cache = (int) v.number; break;
+    case Flag::prompt_cache_every: o.prompt_cache_every = v.number; break;
+    case Flag::late_edit_checkpoint: o.late_edit_checkpoint = true; break;
     case Flag::conversation_cache_dir: o.conversation_cache_dir = text; break;
     case Flag::conversation_cache_prefault_mib: o.conversation_cache_prefault_mib = v.number; break;
     case Flag::conversation_cache_mib: o.conversation_cache_mib = v.number; break;
+    case Flag::conversation_cache_page_lock: o.conversation_cache_page_lock = text == "on"; break;
     case Flag::conversation_cache_min_free_mib: o.conversation_cache_min_free_mib = v.number; break;
     case Flag::conversation_cache_disk_mib: o.conversation_cache_disk_mib = v.number; break;
     case Flag::conversation_cache_disk_queue_mib: o.conversation_cache_disk_queue_mib = v.number; break;
     case Flag::conversation_cache_min_tokens: o.conversation_cache_min_tokens = (int) v.number; break;
+    case Flag::conversation_idle_seconds: o.conversation_idle_seconds = (int) v.number; break;
     case Flag::conversation_cache_disk_min_tokens: o.conversation_cache_disk_min_tokens = (int) v.number; break;
     case Flag::ram_reserve_mib: o.ram_reserve_mib = v.number; break;
     case Flag::checkpoint_pool_mib: o.checkpoint_pool_mib = v.number; break;
     case Flag::conversation_cache_slots: o.conversation_cache_slots = (int) v.number; break;
     case Flag::conversation_cache_eviction:
         o.conversation_cache_eviction = text == "lru" ? CommonOptions::ConversationEviction::Lru : CommonOptions::ConversationEviction::Value;
+        break;
+    case Flag::conversation_cache_park_mode:
+        o.conversation_cache_park_mode = text == "stream" ? CommonOptions::ConversationParkMode::Stream
+                                        : text == "image" ? CommonOptions::ConversationParkMode::Image
+                                                          : CommonOptions::ConversationParkMode::Auto;
         break;
     case Flag::prompt_cache_root: o.prompt_cache_root = v.number; break;
     case Flag::stall_seconds: o.stall_seconds = (int) v.number; break;
@@ -233,8 +252,37 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         o.stop_eos = true;
         break;
     }
-    case Flag::peer_reserve_mib: o.peer_reserve_mib = (int) v.number; break;
+    case Flag::peer_reserve_mib: {
+        // one value for every peer, or a comma-separated list with one per peer in --gpu order
+        const std::string raw = args.next(row.name);
+        std::vector<int> vals;
+        bool ok = !raw.empty();
+        for (size_t pos = 0; ok;) {
+            const size_t comma = raw.find(',', pos);
+            const size_t end = comma == std::string::npos ? raw.size() : comma;
+            int64_t number = 0;
+            const auto r = std::from_chars(raw.data() + pos, raw.data() + end, number);
+            if (end == pos || r.ec != std::errc{} || r.ptr != raw.data() + end || number < 0 || number > INT32_MAX) {
+                ok = false;
+                break;
+            }
+            vals.push_back((int) number);
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+        if (!ok) {
+            basalt::log::error("basalt", "--peer-reserve-mib needs a nonnegative integer or comma-separated list (like 450,2600)");
+            return 2;
+        }
+        o.peer_reserve_mib = vals[0];
+        o.peer_reserve_given = true;
+        o.peer_reserves_mib.clear();
+        if (vals.size() > 1) o.peer_reserves_mib = std::move(vals);
+        break;
+    }
     case Flag::expert_profile: o.expert_profile = text; break;
+    case Flag::expert_profile_save: o.expert_profile_save = text; break;
+    case Flag::expert_profile_save_every: o.expert_profile_save_min = v.real; break;
     case Flag::resident_budget_gib: {
         const char* raw = args.next(row.name);
         char* end = nullptr;
@@ -249,16 +297,36 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     }
     // the flags of several models that the common options hold: the table names the models that take each
     case Flag::kv: o.kv = text; break;
-    case Flag::kv_resident: o.kv_resident = v.number; break;
-    case Flag::ple_io: o.ple_io = text; break;
+    case Flag::kv_resident: {
+        const std::string val = args.next(row.name);
+        if (val == "host" || val == "auto") {
+            o.kv_resident = 0;
+            o.kv_host_vmm = true;
+            o.kv_host_vmm_auto = (val == "auto");
+            break;
+        }
+        int64_t n = -1;
+        const char* const b = val.data();
+        const char* const e = b + val.size();
+        const auto [ptr, ec] = std::from_chars(b, e, n);
+        if (val.empty() || ec != std::errc{} || ptr != e || n < 0) {
+            basalt::log::error("basalt", "--kv-resident needs a nonnegative integer, 'host', or 'auto' (got '%s')", val.c_str());
+            return 2;
+        }
+        o.kv_resident = n;
+        o.kv_host_vmm = false;
+        o.kv_host_vmm_auto = false;
+        break;
+    }
+    case Flag::ple_io: o.ple_io = text; o.ple_io_given = true; break;
     case Flag::spec: o.spec = (int) v.number; o.spec_given = true; break;
     case Flag::spec_oracle: o.spec_oracle = text; break;
     case Flag::suffix_draft: o.suffix_draft = (int) v.number; break;
-    case Flag::draft_log: diag.draft_log = text; break;
+    case Flag::draft_log: basalt::core::diagnostic_names().draft_log = text; break;
     case Flag::diag_teacher: o.diag_teacher = true; break;
     case Flag::diag_rows: o.diag_rows = (int) v.number; break;
     case Flag::diag_drafter_gpu: o.drafter_device = (int) v.number; break;
-    case Flag::diag_tree_verify: diag.exp["dense-tree-check"] = 1.0; break;
+    case Flag::diag_tree_verify: basalt::core::diagnostic_names().exp["dense-tree-check"] = 1.0; break;
     case Flag::no_prompt_skip: o.no_prompt_skip = true; break;
     case Flag::rope_scaling: o.rope.type = text; break;
     case Flag::rope_scale: o.rope.scale = v.real; break;
@@ -321,6 +389,13 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
     // over the KV pool, any other its solo session; a model of one slot has no slot flags
     if (adapter != nullptr && adapter->max_slots() > 1)
         o.batch = resolve_batch_slots(o.max_running, o.serve, adapter->pooled_slots(o));
+    if (adapter != nullptr && o.kv_host_vmm &&
+        (o.kv_host_vmm_auto ? !adapter->kv_resident_auto() : !adapter->kv_resident_host())) {
+        const char* mode = o.kv_host_vmm_auto ? "auto" : "host";
+        basalt::log::error("basalt", "%s", basalt::core::refuse_settings(
+            std::string("--kv-resident ") + mode + " is not supported by " + adapter->arch()).c_str());
+        return 2;
+    }
     if (adapter != nullptr)
         if (const std::optional<int> code = adapter->finish_flags(o)) return code;
     if (adapter != nullptr && o.batch > adapter->max_slots()) {

@@ -4,7 +4,6 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-import os
 import re
 import struct
 import sys
@@ -55,7 +54,8 @@ def qwen4_draft_vocab(n_vocab: int) -> bytes | None:
 def from_checkpoint(a) -> None:
     """The language model straight from an NVFP4 safetensors checkpoint (routed experts moved into Basalt's layout,
     every other tensor converted once from BF16, the n-gram table from FP8 or NVFP4, metadata and tokenizer from the
-    checkpoint's files); drafter and vision are copied from BASE byte for byte."""
+    checkpoint's files); drafter and vision are copied from BASE byte for byte, but for an MTP layer whose
+    hyper-connection matrices only BASE's hc_fp8 holds, which is left out."""
     import multiprocessing
     import checkpoint as C
     out = Path(a.out)
@@ -75,6 +75,10 @@ def from_checkpoint(a) -> None:
     q6k = not a.dense_q8_0
     try:
         ck = C.Checkpoint(a.checkpoint)
+        if a.no_checkpoint_mtp:
+            # The dense int8 copy also picks up draft projections directly from the checkpoint.
+            ck.t = {n: t for n, t in ck.t.items() if not n.startswith("mtp.")}
+            ck.order = [n for n in ck.order if n in ck.t]
         is_dense = ck.text.get("model_type") in Q4.DENSE_TYPES      # the dense architecture: a gated MLP, no routed experts
         if is_dense and base is not None:
             die("a dense qwen4 checkpoint takes no BASE: it has no drafter or vision sections to copy")
@@ -96,10 +100,9 @@ def from_checkpoint(a) -> None:
         dense_i8 = C.DenseInt8(dense_src, a.dense_i8_scale) if a.dense_i8 else None
         # --dense-i8 only: the int8 copy is the only one; the projections it stands in for leave gguf
         dropped = set(dense_i8.replaced) if a.dense_i8 == "only" else set()
-        # a pack made with a BASE has Flash-Next's n-gram row width; one made from the checkpoint alone has the config's
         # a Qwen4-MoE config may have no per-layer embeddings, or several layers with one n-gram table each
         ple_layers = sorted({int(m.group(1)) for k in ck.t for m in [re.match(r"model\.language_model\.layers\.(\d+)\.ple\.key_proj\.weight$", k)] if m})
-        ple_dim = S.PLE_DIM if base is not None else Q4.Spec.from_text_config(ck.text).ple_head_dim
+        ple_dim = Q4.Spec.from_text_config(ck.text).ple_head_dim
         ples = [C.ple_table(ck, ple_dim, quant=a.ple_q or "q8_0", layer=l if len(ple_layers) > 1 else None) for l in ple_layers]
         if len(ples) > 1 and base is not None:
             die("a BASE has one n-gram table")
@@ -128,8 +131,22 @@ def from_checkpoint(a) -> None:
     draft_vocab = qwen4_draft_vocab(len(kv["tokenizer.ggml.tokens"])) if ck_mtp is not None else None
     if vision:
         import checkpoint_qwen35 as Q35
-        if not (ck.dir / "preprocessor_config.json").is_file():
-            die(f"{ck.dir} has a vision tower and no preprocessor_config.json (its image mean and std); --no-vision leaves the tower out")
+        try:
+            Q35.image_processor(ck)
+        except S.ConvertError as e:
+            die(f"{e}; --no-vision leaves the tower out")
+    mtp_lost = mtp_lost_matrices(base, base_meta) if base is not None else []
+    if mtp_lost:
+        if a.mtp_dense:
+            die(f"--mtp-dense: {src.name}'s MTP layer cannot be copied: its hyper-connection matrices are only in hc_fp8")
+        print(mtp_lost_note(src.name), flush=True)
+    # BASE's sections taken as they are; its DFlash 2 drafter reads the model's own hidden states and tokens
+    copied = [n for n in (base.names() if base is not None else ())
+              if (n.startswith(("mtp/", "vision/")) and not (mtp_lost and n in MTP_LAYER_SECTIONS))
+              or (n == "dflash2" and not a.drafter)]
+    if "dflash2" in copied and not base_meta.get("dflash2"):
+        die(f"{src} has a dflash2 section but no dflash2 record in its metadata")
+    kept = [n for n in copied if not (n == "mtp/dense" and a.mtp_dense)]   # with BASE's bytes, not the tuned ones
     partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
@@ -171,21 +188,20 @@ def from_checkpoint(a) -> None:
             names = [n for n in dense_src.tensors if n not in dropped] + ple_names[:len(ples)]
             tensor_offsets = dict(zip(names, offs))
             tuned_sha = None
-            for name in (base.names() if base is not None else ()):
-                if name.startswith(("mtp/", "vision/")):
-                    off, size = base.section(name)
-                    if name == "mtp/dense" and a.mtp_dense:
-                        tuned = Path(a.mtp_dense)
-                        if tuned.stat().st_size != size:
-                            die(f"{tuned}: {tuned.stat().st_size} bytes, {src}'s mtp/dense is {size}")
-                        h = hashlib.sha256()
-                        with open(tuned, "rb") as f:
-                            for b in iter(lambda: f.read(1 << 24), b""):
-                                h.update(b)
-                        tuned_sha = h.hexdigest()
-                        job.file(name, tuned)
-                        continue
-                    job.file(name, src, off, size)
+            for name in copied:
+                off, size = base.section(name)
+                if name == "mtp/dense" and a.mtp_dense:
+                    tuned = Path(a.mtp_dense)
+                    if tuned.stat().st_size != size:
+                        die(f"{tuned}: {tuned.stat().st_size} bytes, {src}'s mtp/dense is {size}")
+                    h = hashlib.sha256()
+                    with open(tuned, "rb") as f:
+                        for b in iter(lambda: f.read(1 << 24), b""):
+                            h.update(b)
+                    tuned_sha = h.hexdigest()
+                    job.file(name, tuned)
+                    continue
+                job.file(name, src, off, size)
             if ck_mtp is not None:
                 job.chunks("mtp/dense", ck_mtp.dense_chunks())
                 job.bytes("mtp/dense.index", ck_mtp.dense_index())
@@ -214,9 +230,7 @@ def from_checkpoint(a) -> None:
                 dtmp.close()   # the job reads it by name
                 job.file("dflash2", Path(dtmp.name), 0, dflash2["bytes"])
             for name, _, _, digest in w.entries:
-                if base is not None and name in base.sections and name.startswith(("mtp/", "vision/")) \
-                        and not (name == "mtp/dense" and a.mtp_dense) \
-                        and digest != base.sections[name][2]:
+                if name in kept and digest != base.sections[name][2]:
                     die(f"section {name}: the copy's SHA-256 differs from {src}'s")
             tens = {n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.ne],
                         "bytes": t.expected_bytes(), "offset": tensor_offsets[n]} for n, t in dense_src.tensors.items()
@@ -224,7 +238,15 @@ def from_checkpoint(a) -> None:
             for pn, ple in zip(ple_names, ples):
                 tens[pn] = {"type": ple.type_name, "type_id": ple.type_id, "shape": [ple.dim, ple.rows],
                             "bytes": ple.nbytes, "offset": tensor_offsets[pn]}
-            ck_files = sorted(set(ck.shards) | {p for ple in ples for p in ple.paths})
+            ck_files = (set(ck.shards) | {ck.t[t.src][0] for t in dense_src.tensors.values()}
+                        | {p for ple in ples for p in ple.paths})
+            if experts is not None or mx8 is not None:
+                ck_files |= {v[0] for k, v in ck.t.items() if k.startswith("model.language_model.") and ".mlp.experts." in k}
+            if ck_mtp is not None:
+                ck_files |= {v[0] for k, v in ck.t.items() if k.startswith("mtp.")}
+            if vision:
+                ck_files |= {v[0] for k, v in ck.t.items() if k.startswith("model.visual.")}
+            ck_files = sorted(ck_files)
             meta = {
                 "format": "basalt", "version": 2, "name": a.name or base_meta.get("name") or ck.dir.name,
                 "converter": {"tool": "tools/convert/convert.py"},
@@ -238,6 +260,10 @@ def from_checkpoint(a) -> None:
             }
             for k in ("mtp", "vision"):
                 meta[k] = base_meta.get(k)
+            if mtp_lost:
+                meta["mtp"] = None
+            if "dflash2" in copied:
+                meta["dflash2"] = base_meta["dflash2"]
             if dense_i8 is not None:
                 meta["dense_i8"] = dense_i8.record(a.dense_i8 == "only")
             if vision:
@@ -275,7 +301,7 @@ def from_checkpoint(a) -> None:
                 "sections_from": None if base is None else {
                     "path": src.name, "size": src.stat().st_size,
                     "fingerprint_sha256_first_last_64mib_and_size": fingerprint(src),
-                    "copied": [n for n in base.names() if n.startswith(("mtp/", "vision/"))]}}
+                    "copied": kept}}
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True
@@ -353,7 +379,6 @@ def from_exl3(a) -> None:
     import checkpoint as C
     import exl3_checkpoint as E
     out, src = Path(a.out), Path(a.sections_from)
-    partial = Path(str(out) + ".partial")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     if src is not None and not src.is_file():
@@ -404,16 +429,15 @@ def from_exl3(a) -> None:
     ngram = None
     if (ck.dir / E.NGRAM_FILE).is_file() and not a.ngram_from_base:
         try:
-            ngram = E.NgramTable(ck.dir / E.NGRAM_FILE, kv, int(base_tensors[E.NGRAM_NAME]["shape"][1]))
+            shape = base_tensors[E.NGRAM_NAME]["shape"]
+            ngram = E.NgramTable(ck.dir / E.NGRAM_FILE, kv, int(shape[1]), int(shape[0]))
         except S.ConvertError as e:
             die(str(e))
     print(E.ngram_source(ngram, ck.dir, src.name, base_tensors[E.NGRAM_NAME]["type"], a.ngram_from_base), flush=True)
     mtp_lost = mtp_lost_matrices(base, base_meta)
     if mtp_lost:
         print(mtp_lost_note(src.name), flush=True)
-    if partial.exists():
-        partial.unlink()
-    w = ModelWriter(str(partial))
+    partial, w = S.stage_pack(out)
     job = Job(w)
     replaced = ("experts", "experts.layout", "meta", "dense", "dense.index", "gguf", "hc8") + EXL3_DROPPED_SECTIONS
     if mtp_lost:
@@ -507,7 +531,7 @@ def from_exl3(a) -> None:
             except OSError:
                 pass
             partial.unlink(missing_ok=True)
-    os.replace(partial, out)
+    S.publish_pack(partial, out, a.force)
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
