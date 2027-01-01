@@ -1,6 +1,7 @@
 // src/models/museglimmer/session.cpp - a Muse Glimmer session's setup: the forward scratch its sessions share, the session's
 // own buffers, and make_session.
 #include "models/museglimmer/session_internal.hpp"
+#include "models/museglimmer/drafter_device.hpp"
 #include "basalt/core/alloc_granule.hpp"
 
 namespace basalt::models::museglimmer {
@@ -242,6 +243,7 @@ Session::~Session() {
     }
     if (!d_own_.empty()) {
         const core::OnDevice on(m_.drafter_device());
+        if (const DrafterOffload* off = m_.offload(); off && off->stream) (void) cudaStreamSynchronize(off->stream);
         for (void* p : d_own_) cudaFree(p);
     }
 }
@@ -340,7 +342,7 @@ bool Session::init(std::string& err) {
         if (cudaMalloc(&rings, std::max<uint64_t>(ring_b, 256)) != cudaSuccess) ok = false;
         else {
             d_own_.push_back(rings);
-            const uint64_t st = ((uint64_t) draft_ring_cells(g_.draft) * g_.draft.n_kv * g_.draft.hd * 2 + 255) & ~uint64_t{255};
+            const uint64_t st = draft_ring_stride(g_.draft);
             uint8_t* base = (uint8_t*) rings;
             ds_->dk.assign((size_t) g_.draft.layers, nullptr);
             ds_->dv.assign((size_t) g_.draft.layers, nullptr);

@@ -127,12 +127,12 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                 for (size_t i = 1; i < ask.cards.size(); ++i)
                     if (ask.cards[i].device == req.vision_device) at = (int) i;
                 if (at >= 0) {   // a peer card: the encoder's bytes come out of the room its expert slots are dealt from
-                    if (need > ask.cards[(size_t) at].free) {
+                    const uint64_t room = tier_rooms[(size_t) at].free;
+                    if (need > room) {
                         p.why = "--vision-gpu " + std::to_string(req.vision_device) + " needs " + std::to_string(need >> 20) +
-                                " MiB, " + std::to_string(ask.cards[(size_t) at].free >> 20) + " MiB are free on GPU " +
-                                std::to_string(req.vision_device);
+                                " MiB, " + std::to_string(room >> 20) + " MiB are free on GPU " + std::to_string(req.vision_device);
                     } else {
-                        tier_rooms[(size_t) at].free -= need;
+                        tier_rooms[(size_t) at].free = room - need;
                         peer_vision = need;
                         peer_vision_at = at;
                     }
@@ -148,12 +148,12 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         for (size_t i = 1; i < ask.cards.size(); ++i)
             if (ask.cards[i].device == req.drafter_gpu) at = (int) i;
         if (at >= 0) {   // a peer card: the drafter's bytes come out of the room its expert slots are dealt from
-            if (need > ask.cards[(size_t) at].free) {
+            const uint64_t room = tier_rooms[(size_t) at].free;
+            if (need > room) {
                 p.why = "--drafter-gpu " + std::to_string(req.drafter_gpu) + " needs " + std::to_string(need >> 20) +
-                        " MiB, " + std::to_string(ask.cards[(size_t) at].free >> 20) + " MiB are free on GPU " +
-                        std::to_string(req.drafter_gpu);
+                        " MiB, " + std::to_string(room >> 20) + " MiB are free on GPU " + std::to_string(req.drafter_gpu);
             } else {
-                tier_rooms[(size_t) at].free -= need;
+                tier_rooms[(size_t) at].free = room - need;
                 peer_drafter_weights = drafter_weights;
                 peer_drafter_workspace = drafter_workspace;
                 peer_drafter_at = at;

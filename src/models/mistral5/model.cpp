@@ -585,10 +585,14 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         const bool resident = !on_main;
         if (resident) {
             size_t free_b = 0, total_b = 0;
+            cudaError_t mem_err = cudaSuccess;
             {
                 const core::OnDevice on(vdev);
-                basalt::core::gpu_mem_info(&free_b, &total_b);
+                mem_err = basalt::core::gpu_mem_info(&free_b, &total_b);
+                if (mem_err != cudaSuccess) (void) cudaGetLastError();
             }
+            if (mem_err != cudaSuccess)
+                return fail("--vision-gpu " + std::to_string(vdev) + ": its free memory cannot be read");
             const uint64_t need = ImageEncoder::resident_bytes(g);
             if (need > free_b)
                 return fail("--vision-gpu " + std::to_string(vdev) + " needs " + std::to_string(need >> 20) +

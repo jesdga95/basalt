@@ -41,14 +41,18 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     std::vector<bp::OffloadPlacement> offloads;
     if (choice.error.empty()) {
         std::vector<std::pair<int, std::string>> requested;
-        if (o.vision && o.vision_device >= 0) requested.push_back({o.vision_device, "--vision-gpu"});
-        if (o.drafter_gpu >= 0) requested.push_back({o.drafter_gpu, "--drafter-gpu"});
+        const bool wants_vision = o.vision && o.vision_device >= 0;
+        const int planned = adapter != nullptr ? adapter->planned_spec(o) : o.spec;
+        const bool wants_drafter = o.drafter_gpu >= 0 && o.spec_oracle.empty() && planned >= 2;
+        if (wants_vision) requested.push_back({o.vision_device, "--vision-gpu"});
+        if (wants_drafter) requested.push_back({o.drafter_gpu, "--drafter-gpu"});
         std::vector<int> ordinals;
         choice.error = bp::place_offload_cards(visible, choice.cards, requested, applied, ordinals, &offloads);
         if (choice.error.empty()) {
             size_t k = 0;
-            if (o.vision && o.vision_device >= 0) o.vision_device = ordinals[k++];
-            if (o.drafter_gpu >= 0) o.drafter_gpu = ordinals[k];
+            if (wants_vision) o.vision_device = ordinals[k++];
+            if (wants_drafter) o.drafter_gpu = ordinals[k];
+            else if (o.drafter_gpu >= 0) o.drafter_gpu = -1;
         } else {
             offloads.clear();
         }

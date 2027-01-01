@@ -323,6 +323,7 @@ SessionRuntime::EncOutcome SessionRuntime::enc_run_job(
     };
     struct ImagesDone {
         basalt::model::ModelSession& session;
+        bool worker;
         bool active = true;
         ~ImagesDone() noexcept {
             if (!active) return;
@@ -331,10 +332,10 @@ SessionRuntime::EncOutcome SessionRuntime::enc_run_job(
         }
         void finish() {
             active = false;
-            session.set_encode_turn({});
+            if (!worker) session.set_encode_turn({});
             session.images_done();
         }
-    } images_done{S};
+    } images_done{S, worker};
     images_begin();
     // Between two parts of an encode the running slots take their turn, as between two chunks of a prompt.
     bool windows_ok = true;
@@ -609,6 +610,11 @@ SessionRuntime::EncOutcome SessionRuntime::enc_run_job(
 }
 
 
+void SessionRuntime::enc_drain_worker() {
+    std::unique_lock<std::mutex> lk(enc_mu_);
+    enc_cv_.wait(lk, [&] { return !enc_thread_.joinable() || (enc_queue_.empty() && !enc_busy_); });
+}
+
 void SessionRuntime::enc_worker_loop() {
     for (;;) {
         EncJob job;
@@ -633,6 +639,7 @@ void SessionRuntime::enc_worker_loop() {
             std::lock_guard<std::mutex> lk(enc_mu_);
             enc_busy_ = false;
             for (std::string& r : out.replies) enc_out_.push_back(std::move(r));
+            if (!out.ok && out.fail.empty()) out.fail = "image encoding failed";
             if (!out.fail.empty()) enc_out_.push_back("ENC ERR " + out.fail);
         }
         enc_cv_.notify_all();
@@ -703,6 +710,9 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
         enc_cv_.notify_one();
         return true;
     }
+    // Earlier worker jobs finish and answer first, so replies stay in command order on the pipe.
+    enc_drain_worker();
+    enc_poll();
     EncOutcome out;
     {
         std::lock_guard<std::mutex> run(enc_run_mu_);

@@ -153,8 +153,9 @@ The dry run covers:
   cuBLAS handle and a region sized for the largest picture) and encoded on a worker beside the decode slots; the plan
   checks its bytes against that card's room (or takes them out of a peer card's expert room when N is that peer), and
   `gpu-mode split` refuses the flag on another card. Hy4-flash's `--drafter-gpu N` moves its DFly2 drafter and a copy
-  of the target head to card N, with per-slot scratch and pinned staging counted there; the plan checks those bytes against
-  that card's room (or a peer card's expert room), and `gpu-mode split` refuses the flag on another card.
+  of the target head to card N, with per-slot scratch on that card and pinned host staging in host memory; the plan
+  checks that card's bytes against its room (or a peer card's expert room), and `gpu-mode split` refuses the flag on
+  another card.
 
 The other modes and models answer `null` with the reason, Qwen3.8-27B's peer mode (prompt layers on the second card) among them.
 The plan of a split is the start's cut: a card's `kv` is the cells the cut makes room for, which the start backs as conversations

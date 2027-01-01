@@ -60,15 +60,14 @@ const char* no_adapters(const Pack& pack, const model::LoadRequest& req) {
 
 namespace {
 uint64_t logits_bytes(const Geometry& g, int rows) { return (uint64_t) rows * g.n_vocab * 4 + 1024; }
-uint64_t ring_stride(const DraftGeometry& d) { return ((uint64_t) draft_ring_cells(d) * d.n_kv * d.hd * 2 + 255) & ~(uint64_t) 255; }
 }  // namespace
 
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows) {
-    return logits_bytes(g, rows) + (drafter && g.draft.layers > 0 ? 2 * (uint64_t) g.draft.layers * ring_stride(g.draft) : 0);
+    return logits_bytes(g, rows) + (drafter && g.draft.layers > 0 ? 2 * (uint64_t) g.draft.layers * draft_ring_stride(g.draft) : 0);
 }
 
 void pool_draft_rings(const Geometry& g, int rows, uint8_t* at, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv) {
-    const uint64_t st = ring_stride(g.draft);
+    const uint64_t st = draft_ring_stride(g.draft);
     uint8_t* p = at + logits_bytes(g, rows);
     dk.assign((size_t) g.draft.layers, nullptr);
     dv.assign((size_t) g.draft.layers, nullptr);
@@ -387,7 +386,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) {
         if (req.vision && vision_device_ != device_)
             return {model::Status::Error, "museglimmer: --vision-gpu is not supported with gpu-mode split"};
-        if (req.draft && g.draft.layers > 0 && req.drafter_gpu >= 0)
+        if (req.draft && g.draft.layers > 0 && drafter_device_ != device_)
             return {model::Status::Error, "museglimmer: --drafter-gpu is not supported with gpu-mode split"};
         split_want_ = want;
         if (std::max(req.sessions, 1) > 1 && split_cards.cards.size() == 2) split_cards.main_first = false;
@@ -453,10 +452,14 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         const int rows = std::max({museglimmer::verify_rows(pack_, req, false), museglimmer::window_rows(ns), kRows});
         const uint64_t need = drafter_offload_device_bytes(pack_, ns, rows);
         size_t free_b = 0, total_b = 0;
+        cudaError_t mem_err = cudaSuccess;
         {
             const core::OnDevice on(drafter_device_);
-            basalt::core::gpu_mem_info(&free_b, &total_b);
+            mem_err = basalt::core::gpu_mem_info(&free_b, &total_b);
+            if (mem_err != cudaSuccess) (void) cudaGetLastError();
         }
+        if (mem_err != cudaSuccess)
+            return fail("--drafter-gpu " + std::to_string(drafter_device_) + ": its free memory cannot be read");
         if (need > free_b)
             return fail("--drafter-gpu " + std::to_string(drafter_device_) + " needs " + std::to_string(need >> 20) +
                         " MiB for the drafter (" + std::to_string(ns) + " slots), GPU " + std::to_string(drafter_device_) +
@@ -528,10 +531,14 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             // refuse before allocating: the resident encoder keeps its weights, widened fc1 cache and the largest
             // picture's region on its own card for the life of the server
             size_t free_b = 0, total_b = 0;
+            cudaError_t mem_err = cudaSuccess;
             {
                 const core::OnDevice on(vision_device_);
-                basalt::core::gpu_mem_info(&free_b, &total_b);
+                mem_err = basalt::core::gpu_mem_info(&free_b, &total_b);
+                if (mem_err != cudaSuccess) (void) cudaGetLastError();
             }
+            if (mem_err != cudaSuccess)
+                return fail("--vision-gpu " + std::to_string(vision_device_) + ": its free memory cannot be read");
             const uint64_t need = vision::resident_bytes(vg);
             if (need > free_b)
                 return fail("--vision-gpu " + std::to_string(vision_device_) + " needs " + std::to_string(need >> 20) +
@@ -968,9 +975,9 @@ uint64_t drafter_offload_device_bytes(const Pack& pack, int sessions, int rows) 
     const uint64_t kd = (uint64_t) g.draft.n_kv * (uint64_t) g.draft.hd;
     n += C * E * 4 + C * E * 2 + 2 * (uint64_t) basalt::kernels::wgemm::kRows * kd * 4 + C * 3 * 4 +
          (uint64_t) partial * 4 + (uint64_t) tickets * 4;
-    const uint64_t ring = draft_ring_bytes(g.draft);
-    n += (uint64_t) std::max(sessions, 1) * (ring + 4 + (uint64_t) kRows * 4 + (uint64_t) kRows * 4 + sizeof(basalt::kernels::DraftTree) +
-                                             2 * kTreeNodes * 4);
+    // Each session's rings live on the drafter card; its small DraftState buffers stay on the main card with lay_own.
+    const uint64_t ring = std::max<uint64_t>(draft_ring_bytes(g.draft), 256);
+    n += (uint64_t) std::max(sessions, 1) * ring;
     return n;
 }
 

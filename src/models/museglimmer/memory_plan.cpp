@@ -46,7 +46,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             p.why = "museglimmer: --vision-gpu is not supported with gpu-mode split";
             return;
         }
-        if (req.draft && g.draft.layers > 0 && req.drafter_gpu >= 0) {
+        if (req.draft && g.draft.layers > 0 && req.drafter_gpu >= 0 && req.drafter_gpu != ask.cards[0].device) {
             p.why = "museglimmer: --drafter-gpu is not supported with gpu-mode split";
             return;
         }

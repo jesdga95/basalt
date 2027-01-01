@@ -68,8 +68,9 @@
             const uint64_t need16 = drafter_offload_device_bytes(pd, 16, 64);
             check(drafter_offload_device_bytes(pd, 8, 64) > drafter_offload_device_bytes(pd, 8, 16),
                   "the drafter card's scratch grows with the window rows");
-            check(need8 > need1 + 7 * draft_ring_bytes(g.draft), "each extra slot keeps its own ring on the drafter's card");
-            check(need8 - need1 <= 7 * (draft_ring_bytes(g.draft) + (64u << 10)), "an extra slot costs its ring plus only its tiny state");
+            const uint64_t ring = std::max<uint64_t>(draft_ring_bytes(g.draft), 256);
+            check(need8 - need1 == 7 * ring,
+                  "each extra slot costs exactly its ring on the drafter's card; its small state stays on the main card");
             check(need8 > 2 * GiB && need8 < 3 * GiB, "eight slots need more than a 2 GiB card and fit a 4 GiB one");
             check(need16 > need8 && need16 < 4 * GiB, "sixteen slots still fit a 4 GiB card");
             check(need8 < 16 * GiB && need16 < 32 * GiB, "the 16 and 32 GiB cards hold every tested slot count");

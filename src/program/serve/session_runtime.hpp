@@ -285,6 +285,7 @@ private:
     EncOutcome enc_run_job(const std::string& cmd, const std::vector<basalt::model::ModelSession::ImageKvHold>& holds,
                            basalt::model::ModelSession* sess, bool worker);
     void enc_worker_loop();
+    void enc_drain_worker();
     std::mutex enc_mu_, enc_run_mu_;
     std::condition_variable enc_cv_;
     std::thread enc_thread_;

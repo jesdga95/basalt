@@ -56,9 +56,13 @@ struct DraftWeights {
 
 /// Keep a full target window past the visible context so rejected lookup rows cannot overwrite live keys.
 inline int64_t draft_ring_cells(const DraftGeometry& d) { return (int64_t) d.window + kBatchRows; }
+/// One layer-plane's byte stride in a session's rings, 256-byte aligned for the kernels' reads.
+inline uint64_t draft_ring_stride(const DraftGeometry& d) {
+    return ((uint64_t) draft_ring_cells(d) * d.n_kv * d.hd * 2 + 255) & ~uint64_t{255};
+}
 /// One session's rings, in bytes (fp16 keys and values of every drafter layer).
 inline uint64_t draft_ring_bytes(const DraftGeometry& d) {
-    return (uint64_t) d.layers * 2 * draft_ring_cells(d) * d.n_kv * d.hd * 2;
+    return (uint64_t) d.layers * 2 * draft_ring_stride(d);
 }
 
 /// The drafter's scratch beside a forward's (Shared's, R rows): the taps' sum and a block's buffers.

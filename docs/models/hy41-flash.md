@@ -161,9 +161,10 @@ llama-perplexity -m Hy4.1-flash-BF16.gguf -f wikitext-2-raw/wiki.test.raw --no-e
 
 The SigLIP2 image tower runs in the engine with `--vision`. By default its weights stay in page-locked RAM and
 a picture borrows a work region from the expert tier's slots on the model's card. With `--vision-gpu N` on another card
-the weights, stream, cuBLAS handle and a region sized for the largest picture stay resident in that card's VRAM, the
-expert tier is not touched, and an encode runs on a worker beside the decode slots. One card and `gpu-mode peer`
-accept the flag; `gpu-mode split` refuses it on another card.
+the weights, stream, cuBLAS handle and a region sized for the largest picture stay resident in that card's VRAM, a
+picture borrows no expert slot (on a peer card the encoder's bytes come out of that card's expert room), and an encode
+runs on a worker beside the decode slots. One card and `gpu-mode peer` accept the flag; `gpu-mode split` refuses it on
+another card.
 
 ## Drafting
 

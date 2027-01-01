@@ -191,7 +191,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "open: %s\n", err.c_str());
         return 1;
     }
-    // pick another GPU with room for the drafter (its weights, scratch, prompt commit and eight rings)
+    // pick another GPU with room for the drafter (its weights, scratch, prompt commit and its slots' rings)
     const int sessions = 2;
     const uint64_t need_bytes = models::museglimmer::drafter_offload_device_bytes(pack, sessions, 64);
     int other = -1;

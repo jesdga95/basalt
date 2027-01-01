@@ -1,4 +1,5 @@
 // src/models/hy4flash/dfly.cpp - the DFly2 drafter on the device: weights, the tap, and the block pass (dfly.hpp).
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/on_device.hpp"
 #include "models/hy4flash/dfly.hpp"
@@ -310,7 +311,7 @@ bool dfly_runner_sizes(const Pack& pack, int sel_cap, KvRow row, DflyRunnerSizes
     if (!present) return true;
     const uint64_t R = kDflyMaxDrafts, E = (uint64_t) d.E, H = (uint64_t) d.heads;
     const uint64_t cap = (uint64_t) std::max(sel_cap, 0);
-    auto dev = [&](uint64_t floats) { out.device += std::max<uint64_t>(floats * 4, 16); };
+    auto dev = [&](uint64_t floats) { out.device += core::cuda_malloc_bytes(std::max<uint64_t>(floats * 4, 16)); };
     dev(R * E); dev(R * E); dev(R * E); dev(R * E); dev(R * E); dev(R * E); dev(R * E);
     dev(R * (uint64_t) d.q_lora); dev(R * (uint64_t) d.q_lora); dev(R * H * 256); dev(R * kDflyRowWidth);
     dev(R * H * kDflyRank); dev(R * H * kDflyRowWidth); dev(R * H * kDflyRank); dev(R * H * kDflyV); dev(R * H * kDflyV);
@@ -335,7 +336,7 @@ bool dfly_runner_sizes(const Pack& pack, int sel_cap, KvRow row, DflyRunnerSizes
     dev(1);
     dev((uint64_t) d.mask_rows() * E);
     dev(E);   // the staged tap row
-    out.head = std::max<uint64_t>(cap * (uint64_t) kDflyRowWidth * 2, 16);
+    out.head = core::cuda_malloc_bytes(std::max<uint64_t>(cap * (uint64_t) kDflyRowWidth * 2, 16));
     out.pinned = 2 * std::max<uint64_t>(E * 4, 16) + 16 + 16 + (uint64_t) kDflyMaxLayers * 16 * 4 +
                  std::max<uint64_t>((uint64_t) d.layers * cap * (uint64_t) kDflyRowWidth * 2, 16);
     return true;
@@ -996,5 +997,4 @@ model::Result DflyHook::draft_end(int32_t* ids, float* conf, int max_n, int& n, 
     std::copy(ch, ch + n, conf);
     return {};
 }
-
 }  // namespace basalt::models::hy4flash
