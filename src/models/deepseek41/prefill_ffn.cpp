@@ -19,8 +19,12 @@ PrefillFfnImpl::~PrefillFfnImpl() {
         cudaEventSynchronize(cpu_hrows_done_ev_);
         cpu_hrows_pending_ = false;
     }
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < 2; ++i) {
         if (h_done_[i]) cudaEventSynchronize(h_done_[i]);
+        if (h_done1_[i]) cudaEventSynchronize(h_done1_[i]);
+    }
+    ids1_staged_layer_ = -1;
+    ids1_staged_tokens_ = 0;
     for (int i = 0; i < 2; ++i) {
         if (dq_done_[i]) cudaEventDestroy(dq_done_[i]);
         if (dq_free_[i]) cudaEventDestroy(dq_free_[i]);
@@ -46,6 +50,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     if (x_f16_ev_) cudaEventDestroy(x_f16_ev_);
     if (ids_st_) cudaStreamDestroy(ids_st_);
     if (copy_) cudaStreamDestroy(copy_);
+    release_dual();
     for (void* p : dev_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
 }
@@ -102,10 +107,22 @@ bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
     namespace mmq = basalt::prefill::mmq;
     namespace iq = basalt::prefill::iq;
     all_stq_ = !m_.pack().experts.empty();
+    const bool pair1_geom = (g_.n_embd % 128 == 0) && (g_.n_ff_exp % 128 == 0);
     for (size_t il = 0; il < m_.pack().experts.size(); ++il) {
         const ExpertLayer& e = m_.pack().experts[il];
         if (layer_is_exl3(e)) {
             has_stq_ = true;
+            auto check_ex = [&](int gt, int dt) {
+                if (pair1_geom && kernels::cpu::stq_pair_supported(gt) && kernels::cpu::stq_pair_supported(dt))
+                    has_pair1_ = true;
+                else
+                    need_exl3_dq_ = true;
+            };
+            if (e.has_per_expert()) {
+                for (int i = 0; i < g_.n_expert; ++i) check_ex(e.gu_type_of(i), e.d_type_of(i));
+            } else {
+                check_ex(e.gu_type, e.d_type);
+            }
             continue;
         }
         all_stq_ = false;
@@ -132,11 +149,11 @@ bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
     const size_t E = (size_t) cap_ * K, R = (size_t) max_rows_, ff = (size_t) g_.n_ff_exp;
     const size_t bnd_cap = 2 * (size_t) g_.n_expert + 16;
     // the largest q8 buffer either product reads; xq_tok_ holds the chunk's quantized inputs once per layer.
-    // For STQ/EXL3 packs xq1_/xq2_ also double as the FP16 activation buffers for kStqChunkRows rows.
+    // For legacy EXL3 (non-PAIR1) packs xq1_/xq2_ also double as the FP16 activation buffers for kStqChunkRows rows.
     const size_t xq1_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_embd),
-                                              has_stq_ ? (size_t) kStqChunkRows * n * 2 : 0);
+                                              need_exl3_dq_ ? (size_t) kStqChunkRows * n * 2 : 0);
     const size_t xq2_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
-                                              has_stq_ ? (size_t) kStqChunkRows * ff * 2 : 0);
+                                              need_exl3_dq_ ? (size_t) kStqChunkRows * ff * 2 : 0);
     const size_t xq_tok_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) cap_, g_.n_embd),
                                                  has_iq_ ? iq::act_bytes((int64_t) cap_, g_.n_embd) : 0);
     bool ok = dev(xq1_, xq1_bytes) && dev(xq2_, xq2_bytes) &&
@@ -160,29 +177,50 @@ bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
              dev(iq_blobs_d_, bl_bytes) && pin(iq_blobs_h_[0], bl_bytes) && pin(iq_blobs_h_[1], bl_bytes);
     }
     if (has_stq_) {
-        stq_v8_plan_words_ = (12 * (size_t) g_.n_expert + 16) & ~size_t(1);   // 8-byte aligned per buf
-        // Largest batched row count whose exl3_expert_grouped_v8 scratch fits in `gu_` (zero extra VRAM).
-        int64_t lo = 0, hi = std::min<int64_t>((int64_t) E, 65535);
-        while (lo < hi) {
-            const int64_t mid = (lo + hi + 1) / 2;
-            if (kernels::exl3_expert_scratch_bytes(mid, g_.n_embd, g_.n_ff_exp) <= gu_bytes) lo = mid;
-            else hi = mid - 1;
+        ok = ok && dev(tok_all_, E * 4);
+        if (has_pair1_) {
+            // Reuse `gu_` (zero extra VRAM) on larger chunks; fall back to compact dedicated scratch on short chunks.
+            static constexpr std::pair<int64_t, int> kPair1Cands[] = {{2048, 32}, {1024, 16}, {512, 8}};
+            for (const auto& [cr, mg] : kPair1Cands) {
+                if (basalt::prefill::stq::scratch_bytes(cr, mg, g_.n_embd, g_.n_ff_exp) <= gu_bytes) {
+                    stq_scr_ = gu_;
+                    stq_cap_rows_ = cr;
+                    stq_max_group_ = mg;
+                    break;
+                }
+            }
+            if (!stq_scr_) {
+                stq_cap_rows_ = 512;
+                stq_max_group_ = 8;
+                ok = ok && dev(stq_scr_, basalt::prefill::stq::scratch_bytes(stq_cap_rows_, stq_max_group_,
+                                                                             g_.n_embd, g_.n_ff_exp));
+            }
         }
-        stq_v8_max_rows_ = lo;
-        ok = ok && dev(tok_all_, E * 4) &&
-             dev(stq_fused_scr_, kernels::exl3_expert_scratch_bytes(kStqFusedRows, g_.n_embd, g_.n_ff_exp)) &&
-             dev(stq_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan)) &&
-             pin(h_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan)) &&
-             dev(stq_v8_plan_, 2 * stq_v8_plan_words_ * sizeof(uint32_t)) &&
-             pin(h_v8_plan_, 2 * stq_v8_plan_words_ * sizeof(uint32_t));
-        for (int i = 0; i < 2; ++i) {
-            ok = ok && dev(dq_gu_[i], 2 * ff * n * sizeof(uint16_t)) &&
-                 dev(dq_dn_[i], n * ff * sizeof(uint16_t)) &&
-                 cudaEventCreateWithFlags(&dq_done_[i], cudaEventDisableTiming) == cudaSuccess &&
-                 cudaEventCreateWithFlags(&dq_free_[i], cudaEventDisableTiming) == cudaSuccess;
+        if (need_exl3_dq_) {
+            stq_v8_plan_words_ = (12 * (size_t) g_.n_expert + 16) & ~size_t(1);   // 8-byte aligned per buf
+            // Largest batched row count whose exl3_expert_grouped_v8 scratch fits in `gu_` (zero extra VRAM).
+            int64_t lo = 0, hi = std::min<int64_t>((int64_t) E, 65535);
+            while (lo < hi) {
+                const int64_t mid = (lo + hi + 1) / 2;
+                if (kernels::exl3_expert_scratch_bytes(mid, g_.n_embd, g_.n_ff_exp) <= gu_bytes) lo = mid;
+                else hi = mid - 1;
+            }
+            stq_v8_max_rows_ = lo;
+            ok = ok &&
+                 dev(stq_fused_scr_, kernels::exl3_expert_scratch_bytes(kStqFusedRows, g_.n_embd, g_.n_ff_exp)) &&
+                 dev(stq_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan)) &&
+                 pin(h_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan)) &&
+                 dev(stq_v8_plan_, 2 * stq_v8_plan_words_ * sizeof(uint32_t)) &&
+                 pin(h_v8_plan_, 2 * stq_v8_plan_words_ * sizeof(uint32_t));
+            for (int i = 0; i < 2; ++i) {
+                ok = ok && dev(dq_gu_[i], 2 * ff * n * sizeof(uint16_t)) &&
+                     dev(dq_dn_[i], n * ff * sizeof(uint16_t)) &&
+                     cudaEventCreateWithFlags(&dq_done_[i], cudaEventDisableTiming) == cudaSuccess &&
+                     cudaEventCreateWithFlags(&dq_free_[i], cudaEventDisableTiming) == cudaSuccess;
+            }
+            ok = ok && cudaStreamCreateWithFlags(&dq_st_, cudaStreamNonBlocking) == cudaSuccess &&
+                 cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS;
         }
-        ok = ok && cudaStreamCreateWithFlags(&dq_st_, cudaStreamNonBlocking) == cudaSuccess &&
-             cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS;
     }
     ok = ok && pin(h_ids_, E * 4);
     for (int i = 0; i < 2; ++i) {
@@ -348,6 +386,10 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
         cudaEventSynchronize(ids_ev_out_);
         ids_staged_layer_ = -1;
     }
+    if (ids1_staged_layer_ >= 0) {
+        cudaEventSynchronize(ids1_ev_out_);
+        ids1_staged_layer_ = -1;
+    }
     run_layers_ = (int) tokens.size();
     layer_tokens_ = tokens;
     early_layer_ = -1;
@@ -388,9 +430,11 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
         !stage_ok(cudaEventRecord(ids_ev_out_, ids_st_), err)) return false;
     ids_staged_layer_ = il;
     ids_staged_tokens_ = T;
-    if (x && has_stq_ && x_f16_ && T >= 64 && layer_is_exl3(m_.pack().experts[(size_t) il]) &&
-        stq_peer_for(il - tier_lo_) != nullptr) {
-        cast_f32_to_f16(x, x_f16_, (int64_t) T * (int64_t) g_.n_embd, st);
+    if (StqPeerPrefill* sp = (x && has_stq_ && T >= 64 && layer_is_exl3(m_.pack().experts[(size_t) il]))
+                                 ? stq_peer_for(il - tier_lo_)
+                                 : nullptr) {
+        if (x_f16_ && (need_exl3_dq_ || sp->fp16_x_only()))
+            cast_f32_to_f16(x, x_f16_, (int64_t) T * (int64_t) g_.n_embd, st);
         if (!stage_ok(cudaEventRecord(x_f16_ev_, st), err)) return false;
         ids_x_f16_ready_ = true;
     }

@@ -16,6 +16,38 @@ int64_t Session::row_pos(int64_t pos0, int t) const {
     return sg.pos0 + (t - sg.row0);
 }
 
+uint8_t* Session::ensure_kv_stage(size_t bytes) {
+    CardState& cs = cs_[(size_t) card_];
+    if (bytes == 0) return nullptr;
+    if (cs.kv_stage && cs.kv_stage_cap >= bytes) return cs.kv_stage;
+    if (cs.kv_stage) {
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) return nullptr;
+        cudaFree(cs.kv_stage);
+        cs.kv_stage = nullptr;
+        cs.kv_stage_cap = 0;
+    }
+    size_t free_b = 0, total_b = 0;
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return nullptr;
+    const uint64_t keep = (tier_ ? tier_->free_floor() : (256ull << 20)) + (64ull << 20);
+    if (free_b <= keep || bytes > free_b - keep) return nullptr;
+    if (cudaMalloc(&cs.kv_stage, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cs.kv_stage = nullptr;
+        cs.kv_stage_cap = 0;
+        return nullptr;
+    }
+    cs.kv_stage_cap = bytes;
+    return cs.kv_stage;
+}
+
+void Session::release_kv_stage() {
+    CardState& cs = cs_[(size_t) card_];
+    if (!cs.kv_stage) return;
+    cudaFree(cs.kv_stage);
+    cs.kv_stage = nullptr;
+    cs.kv_stage_cap = 0;
+}
+
 // Attention of layer `l` over R rows at pos0.. of the normed input xn_; the post-normed result goes to attn_. Steps of arows_ rows run
 // one after the other (each writes its rows' cache cells before it attends, so a row sees the rows before it), over the streams
 // offset to the step. With `fuse_hc`, each step fuses post_attention_norm + hc_post directly from attn_raw_ into Xn_.
@@ -24,6 +56,23 @@ bool Session::attention(int l, int64_t pos0, int R, std::string& err, bool fuse_
     float *xn0 = xn_, *at0 = attn_;
     const int E = g_.n_embd;
     const int phases = fuse_hc ? (kAll | kRaw) : kAll;
+    // Under --kv-resident host, stage this sparse layer's latent KV rows [0, pos0 + R) into a prompt-only VRAM
+    // buffer so prefill mla_attend reads local VRAM instead of scattered PCIe host-VMM rows (freed in release_prompt_card).
+    uint8_t* const saved_cache = cache_[(size_t) l];
+    bool staged_kv = false;
+    if (m_.kv_host_vmm() && !g_.swa[(size_t) l] && !win(R) && big_.rows > 0 && bsegs_.empty() && pos0 + R > 0) {
+        const size_t rb = (size_t) sparse_row_bytes();
+        const size_t need = (size_t) (pos0 + R) * rb;
+        if (uint8_t* stage = ensure_kv_stage(need)) {
+            if (pos0 == 0 ||
+                cudaMemcpyAsync(stage, saved_cache, (size_t) pos0 * rb, cudaMemcpyDefault, stream_) == cudaSuccess) {
+                cache_[(size_t) l] = stage;
+                staged_kv = true;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+    }
     bool ok = true;
     for (int off = 0; ok && off < R; off += arows_) {
         const int nb = std::min(arows_, R - off);
@@ -34,6 +83,15 @@ bool Session::attention(int l, int64_t pos0, int R, std::string& err, bool fuse_
             add_norm_hc_post(attn_raw_, nullptr, F(l, "post_attention_norm.weight"), g_.rms_eps,
                              X_ + (size_t) off * 4 * E, coef_ + (size_t) off * bk::kHcCoef, bk::kHcCoef,
                              nb, E, Xn_ + (size_t) off * 4 * E, stream_);
+    }
+    if (staged_kv) {
+        const size_t rb = (size_t) sparse_row_bytes();
+        if (ok && cudaMemcpyAsync(saved_cache + (size_t) pos0 * rb, cache_[(size_t) l] + (size_t) pos0 * rb,
+                                  (size_t) R * rb, cudaMemcpyDefault, stream_) != cudaSuccess) {
+            err = "copying staged latent KV rows to host failed";
+            ok = false;
+        }
+        cache_[(size_t) l] = saved_cache;
     }
     xn_ = xn0;
     attn_ = at0;
