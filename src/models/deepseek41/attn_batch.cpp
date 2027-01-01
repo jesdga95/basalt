@@ -211,8 +211,6 @@ public:
         }
         slot_ = 0;
         c_ = {};
-        chunk_pos0_ = -1;
-        chunk_n_ = 0;
         slice_layer_ = -1;   // the slice planes' contents survive; the cache key is reset
     }
 
