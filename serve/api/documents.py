@@ -612,19 +612,20 @@ def _read_office(data: bytes, name: str, kind: str, main: str) -> tuple[str, str
         with _archive(data) as z:
             names, state = _names(z), [0, 0]   # [cumulative unpacked bytes read, XML parts read]
             part = lambda path: _xml(z, names.get(path.lower(), path), state)   # noqa: E731
-            rels = "/_rels/".join(main.rsplit("/", 1)) + ".rels"
+            folder, _, file = main.rpartition("/")
+            base, rels = f"{folder}/", f"{folder}/_rels/{file}.rels"   # where the targets start, and their list
             if kind == "docx":
                 return _docx(part(main)), ""
             if kind == "pptx":
-                slides = _targets(part(main), part(rels), "ppt/", "sldIdLst")
+                slides = _targets(part(main), part(rels), base, "sldIdLst")
                 body = "\n\n".join(f"[slide {k}]\n" + _pptx(part(path))
                                     for k, (_, path) in enumerate(slides, 1))
                 return body, f'slides="{len(slides)}"'
             workbook, links = part(main), part(rels)
-            sheets = _targets(workbook, links, "xl/", "sheets")
-            listed = {link.get("Type", "").rpartition("/")[2]: _resolve_ooxml_target("xl/", link.get("Target", "")).lower()
+            sheets = _targets(workbook, links, base, "sheets")
+            listed = {link.get("Type", "").rpartition("/")[2]: _resolve_ooxml_target(base, link.get("Target", "")).lower()
                       for link in links.iter(f"{_PR}Relationship")}
-            strings, styles = (listed[k] if listed.get(k) in names else f"xl/{k.lower()}.xml" for k in ("sharedStrings", "styles"))
+            strings, styles = (listed[k] if listed.get(k) in names else f"{base}{k}.xml".lower() for k in ("sharedStrings", "styles"))
             dates = _dates(workbook, part(styles) if styles in names else None)
             del workbook
             shared = [_text_of_node(si, f"{_S}t") for si in part(strings).iter(f"{_S}si")] if strings in names else []

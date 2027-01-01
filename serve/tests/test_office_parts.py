@@ -81,6 +81,12 @@ class OfficeParts(unittest.TestCase):
                 files = {name.replace(f"{old}.xml", f"{new}.xml"): text for name, text in files.items()}
             return files
 
+        def deeper(data: bytes, top: str, main: str) -> dict:
+            """The file with its parts one folder further down, and an older copy of them in the usual place."""
+            files = parts(data)
+            return names(f"{top}/sub/{main}") | {name: re.sub("<(a:)?t>", r"\g<0>Old ", text) for name, text in files.items()} | {
+                name.replace(f"{top}/", f"{top}/sub/", 1): text for name, text in files.items()}
+
         word, slides = other(DOCX, document="document2"), other(PPTX, presentation="presentation2")
         for kind, usual, files in (
                 ("Word for the web", DOCX, names("word/document2.xml") | word),
@@ -89,6 +95,8 @@ class OfficeParts(unittest.TestCase):
                 ("PowerPoint", PPTX, names("ppt/presentation2.xml") | slides),
                 ("beside an old one", DOCX, names("word/document2.xml") | word | {"word/document.xml": f"<w:document {W}/>"}),
                 ("Excel", XLSX, names("xl/workbook3.xml") | other(XLSX, workbook="workbook3")),
+                ("PowerPoint in a folder below", PPTX, deeper(PPTX, "ppt", "presentation.xml")),
+                ("Excel in a folder below", XLSX, deeper(XLSX, "xl", "workbook.xml")),
                 ("a capital letter", XLSX, names("xl/workbook.xml") | other(XLSX, sharedStrings="SharedStrings")),
                 ("other capital letters", XLSX, names("XL/Workbook.xml") | other(XLSX, sheet1="Sheet1", workbook="WorkBook"))):
             with self.subTest(kind):
