@@ -87,7 +87,7 @@ def _is_word(ch: str) -> bool:
     return ch.isascii() and (ch.isalnum() or ch == "_")
 
 
-def _find_bare_header(buf: str, after: int, tools_only: dict | None) -> int:
+def _find_bare_header(buf: str, after: int, tools_only: dict | set[str] | None) -> int:
     """Start index of the earliest bare header at/after `after` whose `to=...<|message|>` core is at most
     `_BARE_HEADER_MAX` characters (matching `_bare_tail`'s incremental lookback contract), or -1."""
     pos = after
@@ -390,7 +390,11 @@ class GlimmerParser:
         else:
             after = 1 if (self._prev_word and self.buf and not self.buf[0].isspace()) else 0
         tools_only = self.tools if self.recipient == "self" else None
+        if tools_only is not None and self.forced_tool is not None:
+            tools_only = tools_only.keys() & {self.forced_tool}
         if after >= 0 and (h := _find_bare_header(self.buf, after, tools_only)) >= 0:
+            if tools_only is not None and self.buf.endswith(M_START + ROLE, 0, h):
+                h -= len(M_START + ROLE)
             ends.append((h, -1))       # a bare header: the message ends here, the header stays for _header
         if not ends:
             return -1, 0
@@ -407,6 +411,12 @@ class GlimmerParser:
             self.header_prefix = START + ROLE
             return True
         keep = _bare_tail(self.buf, self._prev_word)
+        if self.recipient == "self" and self.tools:
+            # Hold a possible role prefix until we know whether the recipient is a tool.
+            end = len(self.buf) - keep
+            at = self.buf.rfind(M_START, max(0, end - len(M_START + ROLE)), end)
+            if at >= 0 and (M_START + ROLE).startswith(self.buf[at:end]):
+                keep = len(self.buf) - at
         if len(self.buf) > keep:
             chunk = self.buf[:len(self.buf) - keep]
             out.append(Event(kind, _unmark(chunk)))
