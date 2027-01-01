@@ -31,8 +31,8 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
     const bool tma = fp4::tma_fits((int) N, (int) FF);
     const auto& f = lay.fmt[(size_t) l];
     const size_t per = (size_t) std::min<int>(fp4::kMaxBatch, std::max(1, m.ring / 3));
-    size_t k = seq_start[(size_t) l];
-    const size_t kend = seq_start[(size_t) l + 1];
+    size_t k = seq_start[step_i];
+    const size_t kend = seq_start[step_i + 1];
     // TP=2: the layer's batches run together (run_batches_tp), their down input scaled by both ranks' amax; every
     // expert is resident under TP
     const bool tp = m.tp_sync != nullptr;

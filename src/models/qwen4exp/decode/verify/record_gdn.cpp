@@ -3,6 +3,8 @@
 #include "record.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -51,7 +53,8 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         if (!stq_mat_of(*w, m)) { err = v.name(what) + ": the dense STQ form is incomplete"; return false; }
         return stq_gemm_chunked(m, x, y, n_in, n_out, n, v_.stq_sc_, cs, err);
     };
-    const int64_t gi = gdn_idx[(size_t) l];
+    const int64_t gi = cur->gdn_slot;
+    const bool lr = has_lora();
     float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
     float* qkv = v_.qkv_L_ + (size_t) gi * MT * C;
@@ -75,7 +78,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         goto gdn_done;
     }
     using basalt::models::qwen4exp::Proj;
-    if (v_.batch_rec_ ? batch_gdn_in_place(N) || adapted : touched_gdn(l)) {
+    if (!lr && (v_.batch_rec_ ? (!v_.loop_ && batch_gdn_in_place(N)) || adapted : touched_gdn(l))) {
         // the gates in one launch, qkv + z, the recurrence of each segment (a one-row segment writes its state back) and
         // the gated norm with the output's q8_1, then the out projection
         const bool pair_ok = !stq_any && kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
@@ -86,7 +89,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
-        ra.o = v_.y_; ra.single_in_place = v_.batch_rec_ && batch_gdn_in_place(N);
+        ra.o = v_.y_; ra.single_in_place = v_.batch_rec_ && (!v_.loop_ && batch_gdn_in_place(N));
         if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
         if (touched(l, Proj::Alpha) || touched(l, Proj::Beta)) {   // the gates are made of the sums, so what they gain comes first
             cudaMemsetAsync(v_.ad_ab_, 0, (size_t) n * 2 * HV * sizeof(float), cs);
@@ -130,8 +133,10 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     // put in the window
     const bool pair_ok = !stq_any && kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
                          ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;
-    const int gdnf = ((!v_.batch_rec_ || pair_ok) && dec_gdn_rec_supported((int) N) && (v_.batch_rec_ || n <= kVerifySegMaxT))
-                         ? dec_gdnf_mode() : 0;
+    // With a LoRA on the GDN rows the multi-token GDN recorder is not wired, so a looping run
+    // with LoRAs takes the single-token path (the adapter's own kernels carry its rows).
+    const int gdnf = (!lr && (!v_.batch_rec_ || pair_ok) && dec_gdn_rec_supported((int) N)
+                      && (v_.batch_rec_ || n <= kVerifySegMaxT)) ? dec_gdnf_mode() : 0;
     auto rec = [&](const DecRecArgs& ra) {
         if (v_.batch_rec_) dec_gdn_rec_seg(ra, v_.segb_, (size_t) gi * gdn_floats, n, std::min(n, v_.batch_seg_max_), cs);
         else dec_gdn_rec(ra, n, cs);
@@ -207,6 +212,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     } else {
         dense_proj(1, wqkv->native_type, wqkv->native_data, v_.xq_, qkv, (int) N, (int) C, n, cs);
     }
+    if (!lora(kLoopQkv, xm, N, qkv, C)) return false;
     stamp(l, 2);
     if (gdnf) {
         DecRecArgs ra;
@@ -247,6 +253,13 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     } else
     gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, 0);
     stamp(l, 3);
+    if (loop_lora(v_.lp_, *cur, kLoopA) || loop_lora(v_.lp_, *cur, kLoopB)) {   // the a/b LoRAs on the raw rows, before the gates
+        bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wa->data, v_.ab_, 2 * HV, N, HV, n, cs);
+        bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wb->data, v_.ab_ + HV, 2 * HV, N, HV, n, cs);
+        if (!lora(kLoopA, xm, N, v_.ab_, 2 * HV)) return false;
+        if (!lora(kLoopB, xm, N, v_.ab_ + HV, 2 * HV)) return false;
+        gdn_gates(v_.ab_, (const float*) wdt->data, (const float*) wsa->data, gate, beta, n, cs, (int) HV);
+    } else
     gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                  (const float*) wsa->data, gate, beta, (int) N, (int) HV,
                  n, cs, v_.batch_rec_ ? kernels::kGlueMaxT : kernels::kVerifySegMaxT);
@@ -256,6 +269,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     } else {
         dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
     }
+    if (!lora(kLoopZ, xm, N, v_.z_, ZV)) return false;
     stamp(l, 5);
     // the recurrence from the untouched state over tokens [0, T); outputs only for this group's
     if (v_.batch_rec_) {   // each segment's recurrence from its own slot's state
@@ -267,6 +281,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     stamp(l, 6);
     if (!stq_out) native_quantize_q8_1(v_.y_, v_.xq_, (int) ZV, n, cs);
     if (!out_proj()) return false;
+    if (!lora(kLoopOut, v_.y_, ZV, v_.bo_, N)) return false;
     gdn_done:;
     return true;
 }

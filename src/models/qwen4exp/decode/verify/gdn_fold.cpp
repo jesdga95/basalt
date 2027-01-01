@@ -81,7 +81,8 @@ bool Verifier::fold_rule(const ModelGeometry& g, bool serve, int batch, bool one
 
 bool Verifier::fold_fits(std::string& why) const {
     const ModelGeometry& g = *g_;
-    why = slots_.empty() ? "no batch slots"
+    why = loop_ ? "a looped adapter commits its extra GDN visits separately"
+        : slots_.empty() ? "no batch slots"
         : tp_peer_ != nullptr || batch_seg_max_ > basalt::kernels::kFoldMaxK ? "unsupported batch layout"
         : next_ != nullptr || lb_ != 0 || le_ != g.n_layers ? "a layer split"
         : !batch_gdn_in_place(g.n_embd) ? "a width whose batch GDN does not run in place"

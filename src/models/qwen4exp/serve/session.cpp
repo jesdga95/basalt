@@ -817,7 +817,7 @@ void Session::end_prompt() {
     // a request decoded alone starts its adaptation from the experts its own prompt routed to
     if (!hist.empty() && e_.slots_running_ <= 1)
         seed_usage_from_prompt(e_.drive.d.usage, hist, hist_tokens, e_.host_res, e_.loan_return_.state.protected_experts,
-                               e_.g.n_expert, e_.peer);
+                               e_.g.n_expert, e_.peer, e_.drive.d.visit_weight);
     if (e_.o.batch > 1 && !e_.finish_loan_return(true, err))
         basalt::log::warn("basalt serve", "the prompt's expert loan: %s", err.c_str());
 }

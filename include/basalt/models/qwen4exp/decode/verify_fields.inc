@@ -250,6 +250,10 @@ private:
     double prof_sum_[2][kProfPer] = {};   // [GDN / QSA layers][stage]
     int64_t prof_windows_ = 0;
 
+    const LoopAdapter* lp_ = nullptr;   bool loop_ = false;   // the looped adapter (loop_hooks.hpp;
+    std::vector<LoopStep> steps_;       std::vector<int64_t> step_layer_;   // null when off: its visits,
+    float *R_anchor_ = nullptr, *R_mprev_ = nullptr, *ab_ = nullptr, *lora_tmp_ = nullptr;   // their layers,
+    basalt::kernels::LoopScratch loop_sc_;   int lora_rank_ = 0;   // kept residuals, a/b rows, scratch
     const WeightTable* wt_ = nullptr;
     const ModelGeometry* g_ = nullptr;
     SessionState* ss_ = nullptr;

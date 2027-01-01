@@ -78,7 +78,13 @@ bool Prefill::Run::Chunk::skip_last_layer_tail(int64_t l) const {
                                 owner.df_layers_);
 }
 
-bool Prefill::Run::Chunk::layer(int64_t l) {
+bool Prefill::Run::Chunk::layer(size_t step) {
+    step_i = step;
+    cur = &steps[step];
+    const int64_t l = cur->layer;
+    bool lr = false;
+    for (int target = 0; target < core::kLoopTargets; ++target)
+        lr = lr || core::loop_lora(ss.loop, *cur, target) != nullptr;
     core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
     if (owner.on_layer && LB == 0 && owner.next_ == nullptr) owner.on_layer(l, g.n_layers, T, p0);
     core::progress_at("reading the prompt (batched): layer", l, p0);   // a stall names layer and chunk
@@ -100,6 +106,8 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     if (!ple_layer(l)) return false;
     const bool block_input = owner.df_taps_ != nullptr && !owner.df_hc_mean_;   // what the block drafter's taps read
     const bool dead_tail = skip_last_layer_tail(l);
+    if (cur->save_anchor && !loop_keep(m.R_anchor)) return false;
+    if (!loop_in()) return false;
     for (int half = 0; half < 2; ++half) {
         // ---- the hyper-connection read of this half
         const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
@@ -125,7 +133,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             if (owner.df_layers_[k] + 1 == l) tap = (int) k;
         uint16_t* const mixed_bf = half == 0 && core::is_qsa_layer(g, l) && qsa_reads_fp16_only(v) ? nullptr : m.mixed_bf;
         // the FP32 rows: such a tap, and the BF16 path's FFN half; the int8 path's FFN half reads mixed_h (m.mixed32())
-        float* mixed32 = tap < 0 || mixed_bf != nullptr ? nullptr : m.mixed;
+        float* mixed32 = !lr && (tap < 0 || mixed_bf != nullptr) ? nullptr : m.mixed;
         m.mixed32_ok = mixed32 != nullptr;
         auto run_hc_sliced = [&](const core::WeightRef* r_wn, const core::WeightRef* r_wd, const core::WeightRef* r_wu,
                                  const core::WeightRef* r_wi, const std::string& r_sd, const std::string& r_su,
@@ -260,10 +268,11 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             return true;
         }
         // ---- the hyper-connection write of this half; fused with the next half's read when nothing else touches R
-        // in between (not the stage's last half, not before the PLE block of layer 1, not under a steered layer)
-        const int64_t nl = half == 0 ? l : l + 1;
+        // in between (not the stage's last half, not before the PLE block of layer 1, not under a control vector, not
+        // where the looped adapter keeps or rewrites R)
+        const int64_t nl = half == 0 ? l : step + 1 < steps.size() ? steps[step + 1].layer : c_le;
         const bool fuse = nl < c_le && !(half == 1 && nl == 1 && ple_on) &&
-                          !(half == 1 && adapted(l, basalt::models::qwen4exp::Proj::Stream));
+                           !(half == 1 && adapted(l, basalt::models::qwen4exp::Proj::Stream)) && !(half == 1 && cur->materialize);
         // TP=2: each card holds its half of this half's output, an FP32 partial (tp_bo32, or the MoE half's combine
         // still to run, tp_comb); the sum of the two is rounded to BF16 once, the one card's rounding of the product
         const Impl::TpComb tcb = m.tp_comb;
@@ -407,6 +416,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         }
         m.comb = HcCombine{};
         if (half == 1) adapt_streams(l);
+        if (half == 1 && cur->save_mprev && !loop_keep(m.R_mprev)) return false;
     }
     // the block drafter's hc_mean taps: the chunk's last rows, every write of layer l in their streams
     for (size_t k = 0; k < owner.df_layers_.size() && owner.df_taps_ != nullptr && owner.df_hc_mean_; ++k)

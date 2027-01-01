@@ -17,6 +17,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include <cuda_fp16.h>
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
 #include <atomic>
@@ -80,10 +81,11 @@ bool Prefill::Run::Chunk::use_sparse_history(const core::QsaState& st, int64_t g
 // Decide staging mode once per upcoming QSA layer and launch full-history H2D behind intervening GDN layers.
 bool Prefill::Run::Chunk::stage_history(int64_t l) {
     if (grouped_stage_live || p0 == 0 || !m.history_copy || history_stage != HistoryStage::Undecided) return true;
-    int64_t qsa_l = l;
-    while (qsa_l < LE && !core::is_qsa_layer(g, qsa_l)) ++qsa_l;
-    if (qsa_l == LE) return true;
-    const auto& st = ss.qsa_states[qsa_index];
+    size_t next = step_i;
+    while (next < steps.size() && steps[next].qsa_slot < 0) ++next;
+    if (next == steps.size()) return true;
+    const int64_t qsa_l = steps[next].layer;
+    const auto& st = ss.qsa_states[steps[next].qsa_slot];
     if (st.kv_mode != 1 || st.kv_disk != nullptr) return true;
     const bool need_warm_seed = !st.kv_hybrid && c0 + T == run.n && st.map.ctl != nullptr &&
                                 st.map.n_slots >= basalt::kernels::kKvStreamMinSlots && m.sel_scores != nullptr;
@@ -96,7 +98,7 @@ bool Prefill::Run::Chunk::stage_history(int64_t l) {
         history_stage = HistoryStage::InlineFull;
         return true;
     }
-    int64_t gdn_ahead = qsa_l - l;
+    int64_t gdn_ahead = (int64_t) (next - step_i);
     // The first chunk runs a device-wide checkpoint after layer LB, ending any concurrent copy overlap there.
     if (c0 == 0 && l == LB && gdn_ahead > 1) gdn_ahead = 1;
     if (use_sparse_history(st, gdn_ahead, stage_mode)) {
@@ -129,6 +131,7 @@ bool Prefill::Run::Chunk::stage_history(int64_t l) {
 
 bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
     // ======================= QSA =======================
+    qsa_index = cur->qsa_slot;
     const core::QsaState& st = ss.qsa_states[qsa_index];
     const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
                           *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
@@ -167,28 +170,47 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
         return dense_proj(m.gemm, false, v, m.mixed_h, T, {{"indexer.k_proj.weight", wik, m.idx_raw}}, err,
                           i8::Epilogue::Store, &m, m.mixed_bf);
     };
+    // the out-projection LoRA is applied in the staged branch below, so this line must not refuse kLoopO
     if (m.qsa_bf16) {
-        // q_full, K and V leave the product as BF16 rows; the indexer's two products reuse the plane the first one
-        // filled (a native first product fills none: they round the FP16 rows themselves) and stay FP32 (their rows
-        // are small)
-        if (kv_only) {
-            if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
-                            {{"attn_k.weight", wk, m.Kb}, {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16,
-                            &m, m.mixed_bf) ||
-                !(idx_stq ? indexer_stq()
-                          : idx_i8 ? indexer_i8((g.native_dense || (wk->has_stq() && wv->has_stq())) ? m.mixed_h : nullptr)
-                                   : indexer_bf16()))
+        if (m.qsa_staging) {
+            // the products in FP32, the LoRAs after their projection, one narrowing; the attention's pointers
+            // alias those FP32 rows, which the layout reserved for exactly this
+            if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc},
+                                                                      {"attn_v.weight", wv, m.Vc}}, err, i8::Epilogue::Store) ||
+                !(idx_i8 ? dense_proj(m.gemm, false, v, g.native_dense ? m.mixed_h : nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
+                                                                 {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
+                         : indexer_bf16()))
                 return false;
-            adapt(v.layer(), {{Proj::K, m.Kb, KVW}, {Proj::V, m.Vb, KVW}}, m.mixed_h);
+            if (!lora(core::kLoopQ, m.mixed, N, m.Qf, g.n_head * 2 * g.head_dim) ||
+                !lora(core::kLoopK, m.mixed, N, m.Kc, g.n_head_kv * g.head_dim) ||
+                !lora(core::kLoopV, m.mixed, N, m.Vc, g.n_head_kv * g.head_dim))
+                return false;
+            r_narrow((uint16_t*) m.Qf, T * 2 * ZV, m.cs);
+            r_narrow((uint16_t*) m.Kc, T * 512, m.cs);
+            r_narrow((uint16_t*) m.Vc, T * 512, m.cs);
         } else {
-            if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
-                            {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb}, {"attn_v.weight", wv, m.Vb}}, err,
-                            i8::Epilogue::StoreBF16, &m, m.mixed_bf) ||
-                !(idx_stq ? indexer_stq()
-                          : idx_i8 ? indexer_i8((g.native_dense || (wq->has_stq() && wk->has_stq() && wv->has_stq())) ? m.mixed_h : nullptr)
-                                   : indexer_bf16()))
-                return false;
-            adapt(v.layer(), {{Proj::Q, m.Qfb, 2 * ZV}, {Proj::K, m.Kb, KVW}, {Proj::V, m.Vb, KVW}}, m.mixed_h);
+            // q_full, K and V leave the product as BF16 rows; the indexer's two products reuse the plane the first one
+            // filled (a native first product fills none: they round the FP16 rows themselves) and stay FP32 (their rows
+            // are small)
+            if (kv_only) {
+                if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
+                                {{"attn_k.weight", wk, m.Kb}, {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16,
+                                &m, m.mixed_bf) ||
+                    !(idx_stq ? indexer_stq()
+                              : idx_i8 ? indexer_i8((g.native_dense || (wk->has_stq() && wv->has_stq())) ? m.mixed_h : nullptr)
+                                       : indexer_bf16()))
+                    return false;
+                adapt(v.layer(), {{Proj::K, m.Kb, KVW}, {Proj::V, m.Vb, KVW}}, m.mixed_h);
+            } else {
+                if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
+                                {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb}, {"attn_v.weight", wv, m.Vb}}, err,
+                                i8::Epilogue::StoreBF16, &m, m.mixed_bf) ||
+                    !(idx_stq ? indexer_stq()
+                              : idx_i8 ? indexer_i8((g.native_dense || (wq->has_stq() && wk->has_stq() && wv->has_stq())) ? m.mixed_h : nullptr)
+                                       : indexer_bf16()))
+                    return false;
+                adapt(v.layer(), {{Proj::Q, m.Qfb, 2 * ZV}, {Proj::K, m.Kb, KVW}, {Proj::V, m.Vb, KVW}}, m.mixed_h);
+            }
         }
         norm_rope(m.Kb, s.n_head_kv * 256, 256, m.Kb, s.n_head_kv * 256, 256, (const float*) wkn->data, T, s.n_head_kv, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
@@ -229,6 +251,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
             }
             adapt(v.layer(), {{Proj::Q, m.Qf, 2 * ZV}, {Proj::K, m.Kc, KVW}, {Proj::V, m.Vc, KVW}}, m.mixed_h, true);
         }
+        if (!lora(core::kLoopK, m.mixed, N, m.Kc, g.n_head_kv * g.head_dim) ||
+            !lora(core::kLoopV, m.mixed, N, m.Vc, g.n_head_kv * g.head_dim) ||
+            !lora(core::kLoopQ, m.mixed, N, m.Qf, g.n_head * 2 * g.head_dim))
+            return false;
         norm_rope(m.Kc, s.n_head_kv * 256, 256, m.Kc, s.n_head_kv * 256, 256, (const float*) wkn->data, T, s.n_head_kv, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     }
@@ -639,11 +665,35 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
             tp_quant_rows_f16(m.attn_h, m.gemm.i8_plane(), T, ZV, m.tp_amax, m.tp_sync->rank, tp_amax_exchange,
                               (void*) m.tp_sync, m.cs);
         const bool from_plane = rows_i8 || tp_rows;
-        if (!(from_plane && defer_output(wo)) &&
-            !dense_proj(m.gemm, g.native_dense, v, (from_plane && !stq_o) ? nullptr : m.attn_h, T,
-                        {{"attn_output.weight", wo, out_rows()}}, err, out_epi(), &m, nullptr))
-            return false;
-        adapt(v.layer(), {{Proj::O, m.bo, N}}, m.attn_h);
+        if (m.qsa_o_staging) {
+            // the rows and their input are FP32, the delta lands after the projection, and the rows are narrowed
+            // once into the BF16 bo the hyper-connection reads
+            // The rows are widened by a kernel, not by a host loop: `attn_h_f32` is device memory (`Alloc::take`
+            // cudaMallocs the region), so walking T * ZV elements from the host would touch device memory that many
+            // times, and the bits of a widened row must not depend on the chunk's width.
+            if (!basalt::kernels::loop_f16_rows(m.attn_h, ZV, m.attn_h_f32, ZV, T, m.cs, err))
+                return false;
+            if (!dense_proj(m.gemm, g.native_dense, v, m.attn_h, T, {{"attn_output.weight", wo, m.bo_f32}}, err,
+                            i8::Epilogue::Store))
+                return false;
+            // the product wrote `wo->ne1 = N` wide rows (DenseOut.ldy 0: the weight's row count,
+            // common.hpp:85-91) and the hyper-connection reads `bo[t * N + d]` (kernels_body_hc.inc:608):
+            // the delta, the narrowing and the copy carry the same N, not ZV, or the delta lands on the
+            // token's rows at half the token index and the copy overruns the T * N `bo` (layout.cpp:455).
+            if (!lora(core::kLoopO, m.attn_h_f32, ZV, m.bo_f32, N))
+                return false;
+            r_narrow((uint16_t*) m.bo_f32, T * N, m.cs);
+            if (cudaMemcpyAsync(m.bo, m.bo_f32, (size_t) T * N * sizeof(uint16_t), cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess)
+                return false;
+            if (cudaGetLastError() != cudaSuccess) return false;
+        }
+        if (!m.qsa_o_staging) {
+            if (!(from_plane && defer_output(wo)) &&
+                !dense_proj(m.gemm, g.native_dense, v, (from_plane && !stq_o) ? nullptr : m.attn_h, T,
+                            {{"attn_output.weight", wo, out_rows()}}, err, out_epi(), &m, nullptr))
+                return false;
+            adapt(v.layer(), {{Proj::O, m.bo, N}}, m.attn_h);
+        }
     }
     // Warm-seed the streamed layer's resident VRAM pool from the current stage pool on the prompt's final chunk so decode
     // starts with hot blocks already resident instead of hitting a cold-start NVMe/PCIe miss wave.

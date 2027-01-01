@@ -194,7 +194,7 @@ bool write_expert_profile(const std::string& path, const std::string& model, int
     return true;
 }
 
-ExpertCache::~ExpertCache() { close(); }
+ExpertCache::~ExpertCache() { close(); cuda_drain_error("expert cache dtor"); }
 
 ExpertCache::Segments ExpertCache::segments(uint64_t want, int64_t seg_bytes, int64_t tail_bytes, uint64_t g) {
     Segments sg;

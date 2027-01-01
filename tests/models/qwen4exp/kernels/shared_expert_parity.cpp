@@ -20,11 +20,15 @@
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <algorithm>   // std::min for the production-size plane
 #include <cmath>
 #include <stdexcept>
 #include <cstdio>
@@ -38,6 +42,8 @@ namespace {
 void check(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
+        std::fflush(stderr);   // MSVC abort()/__fastfail does NOT flush stdio: without this the
+                               // message of a failing check never reaches the ctest log
         std::exit(1);
     }
 }
@@ -84,6 +90,10 @@ float s2_weight(const std::vector<uint8_t>& codes, const std::vector<float>& sca
 }  // namespace
 
 int main(int argc, char** argv) {
+    // MSVC abort()/__fastfail does NOT flush stdio: with the default block-buffered stdout every printf
+    // line this test has already written is lost when a kernel runs off its buffers, which is how a
+    // device-side overrun reads as 'no output at all, exit 0xc0000409'
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool selftest = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") selftest = true;
@@ -771,6 +781,8 @@ int main(int argc, char** argv) {
         cudaFree(d_s_scaled); cudaFree(d_s_raw); cudaFree(d_parts); cudaFree(d_rw);
         cudaFree(d_y0); cudaFree(d_y1);
     }
+
+#include "shared_expert_loop.inc"
 
     std::printf("\nshared_expert: %d failures\n", bad);
     if (bad) return 1;

@@ -31,7 +31,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     const int n = T;
     float* xm = v_.mixed_;
     // ======================= QSA =======================
-    const int64_t qi = qsa_idx[(size_t) l];
+    const int64_t qi = cur->qsa_slot;
+    const bool lr = has_lora();
     const QsaState& st = ss.qsa_states[qi];
     const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
                     *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
@@ -107,7 +108,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // one-row one)
     // K or V in dense STQ-Trellis form: the wide path's K and V branches run beside each other, so the wide path is
     // off and K/V take the serial path below
-    const bool qsaf_wide = ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr && !(stq_k || stq_v);
+    const bool qsaf_wide = !lr && ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr && !(stq_k || stq_v);
     // the query projection's query rows first; its gate rows, which only the merge reads, beside the selection and the
     // attention chunks (never with Q in dense STQ-Trellis form: the two halves would run on two streams at once)
     const bool qhalf = qsaf_wide && !v_.batch_rec_ && !touched(l, Proj::Q) && !stq_q && (N == 2560 || N == 2048) &&
@@ -246,6 +247,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
         }
         adapt(l, {{Proj::K, v_.kcur_, NKV * HD}, {Proj::V, v_.vcur_, NKV * HD}}, xm, N, kAdMain, cs);
+        if (!lora(kLoopK, xm, N, v_.kcur_, NKV * HD)) return false;
+        if (!lora(kLoopV, xm, N, v_.vcur_, NKV * HD)) return false;
     }
     if (fused_pre || fused_q4) {
         kv_post(kv_post_args(), cs);
@@ -304,6 +307,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
                                       IQ * ID, N, IQ * ID, n, cs);
     }
+    if (!lora(kLoopQ, xm, N, v_.qfull_, NH * 2 * HD)) return false;
     if (fused_pre || fused_q4) {   // the query split, norms, RoPEs (and the rotation, for q4_0) in one launch
         if (qb || fused_q4) {}   // the indexer query projection ran above
         else for (int t = 0; t < T; ++t)
@@ -422,6 +426,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         dense_proj(16, wo->native_type, wo->native_data, v_.xq_, v_.bo_, (int) (NH * HD), (int) N, n, cs);
     }
     adapt(l, {{Proj::O, v_.bo_, N}}, v_.attn32_, NH * HD, kAdMain, cs);
+    if (!lora(kLoopO, v_.attn32_, NH * HD, v_.bo_, N)) return false;
     return true;
 }
 

@@ -103,9 +103,18 @@ model::SplitSpec LayerSplit::bytes(const model::GpuCards& c, model::SplitKv& kv,
         return n.rfind("blk.", 0) == 0 ? std::strtol(n.c_str() + 4, nullptr, 10) : -1;
     };
     const uint64_t hc8_sh = basalt::core::Verifier::hc8_plan_bytes([&](const std::string& n) { return block_of(n) < 0; }, g);
-    for (int64_t l = 0; l < g.n_layers; ++l)
+    const uint64_t sess0 = basalt::core::session_bytes(g, in_.max_context, in_.k, 0, 0);   // a session's part outside any layer
+    const basalt::model::loop::Config* lc = in_.loop != nullptr && in_.loop->on() ? in_.loop : nullptr;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        const uint64_t state = basalt::core::session_bytes(g, in_.max_context, in_.k, l, l + 1) - sess0;
+        // a core layer's extra passes: its GDN state or QSA cache again per pass (the slots session_bytes adds)
+        const uint64_t visits = lc != nullptr && l >= lc->core_lb && l < lc->core_le
+            ? (uint64_t) (lc->passes - 1) *
+                  (basalt::core::is_qsa_layer(g, l) ? basalt::core::qsa_state_bytes(g, in_.max_context, false) : state)
+            : 0;
         spec.layer.push_back(dense.layer[(size_t) l] +
-                             basalt::core::Verifier::hc8_plan_bytes([&](const std::string& n) { return block_of(n) == l; }, g));
+                             basalt::core::Verifier::hc8_plan_bytes([&](const std::string& n) { return block_of(n) == l; }, g) + visits);
+    }
     for (size_t i = 0; i < c.cards.size(); ++i) {
         spec.fixed.push_back(dense.shared + hc8_sh + (i == 0 ? kMainOtherBytes + dense.first : 0));
         spec.room.push_back(in_.room ? in_.room(i) : 0);
@@ -115,7 +124,8 @@ model::SplitSpec LayerSplit::bytes(const model::GpuCards& c, model::SplitKv& kv,
 }
 
 bool LayerSplit::split_place(const basalt::model::SplitCut& cut, const std::vector<int>& devices, std::string& err) {
-    (void) err;
+    // the looped adapter's passes run inside one stage: a cut inside its core is refused, naming the cut
+    if (in_.loop != nullptr && !basalt::model::loop::check_cuts(*in_.loop, cut.first, in_.g->n_layers, err)) return false;
     in_.split_at->assign(cut.first.begin() + 1, cut.first.end());
     in_.split_devs->assign(devices.begin() + 1, devices.end());
     return true;

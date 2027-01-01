@@ -64,6 +64,7 @@ int SessionRuntime::init_before_input() {
                 basalt::log::warn("basalt serve", "conversation cache on disk off: an external input file cannot be identified");
             } else {
                 if (!extra.empty()) text += " " + extra;
+                if (model_.desc().state_identity != 0) text += " state " + std::to_string(model_.desc().state_identity);
                 const uint64_t identity = basalt::core::conversation_store_hash_file(
                     o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
                 std::string de;

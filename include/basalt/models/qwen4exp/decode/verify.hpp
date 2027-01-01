@@ -1,24 +1,21 @@
 // include/basalt/models/qwen4exp/decode/verify.hpp - the speculative VERIFY window.
 //
-// T tokens at consecutive positions p0 .. p0+T-1 - the last accepted token and T-1 drafts - go through all 48
-// layers in ONE captured graph, and the head's argmax is produced for every one of them.  Token t's argmax is
-// what plain greedy decode would produce after token t, BIT FOR BIT: every kernel here is either the single-token
-// kernel applied per token, or a multi-token kernel whose per-token arithmetic is the single-token kernel's
-// (multi-column MMVQ in exact mode, the T-token GDN kernels, the per-token hit activation, the multi-token CPU
-// expert rows).  So a draft is accepted exactly when greedy decode would have produced it.
+// T tokens at consecutive positions p0 .. p0+T-1 - the last accepted token and T-1 drafts - go through all 48 layers in ONE captured
+// graph, and the head's argmax is produced for every one of them. Token t's argmax is what plain greedy decode would produce after
+// token t, BIT FOR BIT: every kernel here is either the single-token kernel applied per token, or a multi-token kernel whose per-token
+// arithmetic is the single-token kernel's (multi-column MMVQ in exact mode, the T-token GDN kernels, the per-token hit activation, the
+// multi-token CPU expert rows). So a draft is accepted exactly when greedy decode would have produced it.
 //
-// What the window costs is the dense weights read ONCE for T tokens and the union of the T tokens' missed
-// experts on the CPU.
+// What the window costs is the dense weights read ONCE for T tokens and the union of the T tokens' missed experts on the CPU.
 //
-// STATE.  The window appends K/V and indexer keys for all T positions and leaves the GDN state untouched.
-// `commit(n_keep)` then makes the first `n_keep` tokens permanent: the GDN conv history and recurrent state are
-// advanced by replaying those tokens from inputs the window stored, the indexer's key tail is restored from a
-// snapshot and the accepted keys re-appended (a rejected key can land in a slot the current block still needs),
-// and the PLE history is set to its snapshot after token n_keep-1.  K/V cells past the accepted prefix are simply
-// overwritten when those positions are processed again, before any query can read them.
+// STATE. The window appends K/V and indexer keys for all T positions and leaves the GDN state untouched. `commit(n_keep)` then makes
+// the first `n_keep` tokens permanent: the GDN conv history and recurrent state are advanced by replaying those tokens from inputs the
+// window stored, the indexer's key tail is restored from a snapshot and the accepted keys re-appended (a rejected key can land in a
+// slot the current block still needs), and the PLE history is set to its snapshot after token n_keep-1. K/V cells past the accepted
+// prefix are simply overwritten when those positions are processed again, before any query can read them.
 //
-// Requires the default native decode configuration (native projections, fused GR, fused GDN, fast attention and
-// selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
+// Requires the default native decode configuration (native projections, fused GR, fused GDN, fast attention and selection, native
+// indexer) and a profile-filled VRAM expert tier with its residency table on the device.
 #pragma once
 
 #include <functional>
@@ -32,6 +29,7 @@
 #include "basalt/models/qwen4exp/decode/slot_draws.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/verify_types.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
@@ -94,9 +92,8 @@ public:
 
     /// The watchdog's view of the window in flight: the layer, the GPU's sequence, the flags.
     void diag(std::FILE* f) const;
-    /// the device plan's words while a window is stalled - the ring CUDA0 last published and its tiers, and on the peer
-    /// card the ring it was rung for, the ring it finished and whether its kernel still runs.  Empty without the
-    /// device plan.
+    // / the device plan's words while a window is stalled - the ring CUDA0 last published and its tiers, and on the peer / card the ring
+    // it was rung for, the ring it finished and whether its kernel still runs. Empty without the / device plan.
     std::string dm_note() const;
 
     /// raise every flag the window's spin kernels wait on past any ring (UINT32_MAX), so a window the GPU cannot finish
@@ -115,7 +112,7 @@ public:
                                 int64_t max_cells, int max_t, bool solo = false);
     /// The bytes of the device arena `init_slots` allocates for `slots` sessions (0: none) under windows of up to `max_t`
     /// rows with `k` routed experts a token, and with `fold` the GDN fold's (fold_rule).
-    static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t, bool fold);
+    static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t, bool fold, int64_t qsa_extra = 0);
     /// The GDN fold runs on every batch window of a server with two or more slots on one card, a K/V with batch kernels,
     /// the MTP drafter alone (`mtp_only`), no image input and a width whose batch GDN runs in place.
     static bool fold_rule(const ModelGeometry& g, bool serve, int batch, bool one_card, bool slot_windows, bool mtp_only,
