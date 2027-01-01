@@ -9,8 +9,6 @@
 
 #include <cstdint>
 
-namespace basalt::core { struct Dflash2Config; }
-
 namespace basalt::models::qwen4exp::generate {
 
 /// A single serving slot without peer, split or streamed windows. The verifier checks the expert formats and rows.
@@ -34,7 +32,7 @@ struct LateAsk {
     bool solo = false;           ///< solo_verify: the device tail may cover the whole window
     bool one_card = true;        ///< the card holds the head and captures the solo windows' graphs
     bool slot0_is_solo = false;  ///< slot 0 is the solo session: its graphs beside the home session's
-    uint64_t series_bytes = 0;   ///< home graph room reassigned to the series window and its taps
+    uint64_t series_bytes = 0;   ///< home graph room reassigned to the series window
     bool mtp = false;            ///< the MTP drafter runs (its graphs)
     bool prompt_reads = false;   ///< the prompt path reads in chunks (--prefill-chunk > 0)
     int window_slots = 0;        ///< the slots whose sessions run the batch windows (init_slots); 0: none
@@ -49,7 +47,7 @@ struct LateAsk {
 uint64_t window_bytes(const LateAsk& a, int rows);
 
 /// The extra allocation if it fits beside a full series graph, zero to keep ordinary windows.
-uint64_t series_bytes(const LateAsk& a, const core::Dflash2Config& draft);
+uint64_t series_bytes(const LateAsk& a, int block);
 
 /// The late allocations at `rows` window rows and a batch-graph budget of `graph_budget` bytes, item by item.
 struct LateBytes {

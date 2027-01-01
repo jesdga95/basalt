@@ -6,7 +6,6 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
-#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "models/qwen4exp/serve/runtime_figures.hpp"
 
@@ -30,14 +29,11 @@ uint64_t window_bytes(const LateAsk& a, int rows) {
            basalt::core::Verifier::slots_arena_bytes(*a.g, a.k, a.window_slots, rows, a.gdn_fold);
 }
 
-uint64_t series_bytes(const LateAsk& a, const core::Dflash2Config& draft) {
-    if (!a.slot0_is_solo || a.window_slots != 1 || draft.block != kernels::kGlueMaxT) return 0;
-    // Only the decode lane varies with the width. The loader already paid for its taps
-    // before sizing the cache, so include them in the room taken from the home graphs.
-    const auto bytes = [&](int rows) {
-        return window_bytes(a, rows) + core::Dflash2Drafter::plan_bytes(draft, *a.g, 1, rows, 0, a.n_vocab * a.g->n_embd);
-    };
-    const uint64_t extra = bytes(kDflashSeriesRows) - bytes(draft.block);
+uint64_t series_bytes(const LateAsk& a, int block) {
+    if (!a.slot0_is_solo || a.window_slots != 1 || block != kernels::kGlueMaxT) return 0;
+    // Transfer only the arena growth. The drafter's taps are already reflected in free
+    // memory; crediting their logical size can change the ranked prefix after rounding.
+    const uint64_t extra = window_bytes(a, kDflashSeriesRows) - window_bytes(a, block);
     return extra <= serve::kSoloGraphBytes - core::Verifier::kBatchGraphBytes ? extra : 0;
 }
 

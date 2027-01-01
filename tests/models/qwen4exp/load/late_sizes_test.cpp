@@ -6,7 +6,6 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
-#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -202,17 +201,12 @@ int main() {
             o.expert_cache = -1;
             solo.window_slots = 1;
             const auto narrow = generate::late_bytes(solo, 8, 0, false);
-            core::Dflash2Config draft;
-            draft.block = 8; draft.layers = 5; draft.n_kv = 2; draft.head_dim = 128;
-            draft.n_head = 16; draft.ff = 6144; draft.conv_group = 16; draft.top_k = 8;
-            draft.targets.resize(5);
-            solo.series_bytes = generate::series_bytes(solo, draft);
+            solo.series_bytes = generate::series_bytes(solo, 8);
             const auto wide = generate::late_bytes(solo, generate::kDflashSeriesRows, 0, false);
-            check(wide.windows > narrow.windows && wide.held() < narrow.held() &&
+            check(wide.windows > narrow.windows && wide.held() == narrow.held() &&
                       wide.solo_graphs >= models::qwen4exp::serve::kSoloGraphBytes + core::Verifier::kBatchGraphBytes,
-                  "home graph room covers the series arena, larger taps and new graph");
-            draft.block = 4;
-            check(!generate::series_bytes(solo, draft), "other draft widths stay narrow");
+                  "series preserves the cache budget and leaves room for the new graph");
+            check(!generate::series_bytes(solo, 4), "other draft widths stay narrow");
             check(core::Verifier::arena_bytes(g, nullptr, la.n_vocab, 9, la.max_cells, 29, true) ==
                       core::Verifier::arena_bytes(g, nullptr, la.n_vocab, 9, la.max_cells, 29),
                   "a window over the device plan entry limit keeps host storage");

@@ -231,7 +231,8 @@ int cache_size(Context& context) {
         const LateBytes bare = late_bytes(la, 0, 0, false);   // all but the windows and their graphs
         const int64_t fixed = reserve_b + prefill_b + (int64_t) (bare.held() + bare.first) + gs_b;
         const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
-        if (*context.df_on && dflash_series(o, g, o.spec)) la.series_bytes = series_bytes(la, context.dflash2->config());
+        if (*context.df_on && dflash_series(o, g, o.spec))
+            la.series_bytes = series_bytes(la, context.dflash2->config().block);
         const int rows = la.series_bytes ? kDflashSeriesRows :
             auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
                              (int64_t) expert_total_bytes, window_b, (int64_t) peer_room_bytes);
