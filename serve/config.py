@@ -537,7 +537,11 @@ def check_engine_values(group: list[str], where: str) -> None:
     entry = ENGINE_FLAGS.get(group[0][2:]) if group and group[0].startswith("--") else None
     facts = flag_table.facts(entry) if entry else {}
     kind = facts.get("type")
-    if kind not in ("int", "i64", "count") or len(group) != 2:
+    if kind not in ("int", "i64", "count"):
+        return
+    if len(group) == 1 and facts.get("form") != "optional":
+        raise ValueError(f"{where}: {group[0]} needs a value")
+    if len(group) != 2:
         return
     flag, text = group
     if re.fullmatch(r"-?[0-9]+", text) is None:
