@@ -181,8 +181,13 @@ modes it runs.
   can start a small batch of reads during attention. They try the previous chunk's first launches in expert ID
   order, then the startup ranking. If the reader cannot start or the batch fails, routing still proceeds. The
   engine reads missing experts in launch order. Unused predictions cost a file read but no GPU copy.
-- `--no-prompt-skip` runs every row through every layer, the last one up to its attention (nothing reads its experts' output in a prompt). Without it, rows further than 2,668 positions from the read's end stop
+- `--no-prompt-skip` runs every row through every layer up to the last attention. Without it, rows further than 2,668 positions from the read's end stop
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
+- On one card with prompt-skip on and native non-STQ experts, two consecutive prompt chunks whose leading chunk stops whole at the prompt-skip layer
+  (each at least 128 tokens, at the read-ahead threshold, with headroom for `dual_extra_bytes` and the read-ahead pool) run layers below that skip layer
+  two chunks at a time: attention and routing run per layer in causal order, then one read-ahead pass stages each expert group for both chunks. The
+  tier lends the extra second-chunk workspace for the prompt and gets it back at prompt end; without headroom, or on image reads, chunks stay single.
+  With DSpine2 both chunks must stop at the skip layer: the drafter reads the final layer's output for the last 128 rows.
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. After a long read gives way and its
   request goes away, a shorter prompt may need to read part or all of the held tokens again. `pp=N/Mc` in
   the `done` line shows how many tokens were kept.
@@ -227,27 +232,23 @@ basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, wind
 
 ### DSpine2
 
-[Tencent's DSpine2 drafter](https://huggingface.co/tencent/DeepSeek-V4.1-Flash-1214-DSpine2-b8) for the 1214 release (Apache-2.0)
-joins a pack without copying its weights. The pack's `token_embd.weight` may be BF16, Q8_0, Q6_K or Q5_K and its
-`output.weight` BF16 or Q6_K, so native and GGUF-based packs both take it:
+Attach [Tencent's DSpine2](https://huggingface.co/tencent/DeepSeek-V4.1-Flash-1214-DSpine2-b8) (Apache-2.0) to a 1214 pack
+with BF16, Q8_0, Q6_K or Q5_K `token_embd.weight` and BF16 or Q6_K `output.weight`:
 
 ```sh
-python3 tools/convert/dspine2_attach.py --drafter DeepSeek-V4.1-Flash-1214-DSpine2-b8 --into PACK.basalt --undo-dir DIR \
-    --keep-experts 64
+python3 tools/convert/dspine2_attach.py --drafter DeepSeek-V4.1-Flash-1214-DSpine2-b8 --into PACK.basalt --undo-dir DIR --keep-experts 64
 ```
 
-Its three stages attend to the target's own rows: the windows of layers 37 to 39 and the layer 20 rows that layers 32 and 36
-selected. Each draft is then chosen from 1,024 tokens given the draft before it. The release's two-hop token spine is left out.
-A pack with the section drafts with it: windows of up to 8 tokens, at least 5 drafts a block, drawn at 0.8 of the request's
-temperature and verified as DSpark's are, so the output distribution is the target's. `--drafter dspark` picks DSpark instead.
+Its three stages read layers 37 to 39 and the layer 20 rows selected by layers 32 and 36. Each draft picks from 1,024 tokens
+conditioned on the previous draft, without the two-hop token spine. Windows hold up to 8 tokens. Blocks propose at least 5 drafts
+at 0.8 of the request's temperature. Verification uses the same rule as DSpark. Use `--drafter dspark` to switch back.
 
-It takes the section's size in VRAM (4.5 GiB with 64 MXFP4 experts per stage, 7.8 GiB with all 128, 2.9 GiB with
-64 as `--expert-type q2_0`) and 1.3 GB of pinned RAM for the token table, which is BF16 whatever the pack stores; a
-quantized one is decoded when the model starts. `--draft-experts` does not apply: `--keep-experts`
-chose them. On 16 GB cards try `--keep-experts 48 --expert-type q2_0 --tail-type iq4_nl`: 2.45 GiB against 2.90 with 64, and on
-two 16 GB cards it was as fast (one run, tok/s 48 against 64: `struct` 80.1 / 78.8, `conv` 37.0 / 36.3, `prose` 35.4 / 35.4).
-It needs `--kv fp8` and the main card, and does not run with `--gpu-mode split`; such a start says so and drafts with DSpark.
-On a Q6_K output head the section must carry `shortlist.weight`, as `--into` writes it; an `--out` file has none.
+Allow 1.3 GB of pinned RAM for the BF16 token table and 4.5 GiB of VRAM for 64 MXFP4 experts per stage, 7.8 GiB for 128,
+or 2.9 GiB for 64 with `--expert-type q2_0`. `--keep-experts` fixes the count at conversion, not `--draft-experts` at runtime.
+On 16 GB cards try `--keep-experts 48 --expert-type q2_0 --tail-type iq4_nl` (2.45 GiB). One run on two 16 GB cards, tok/s
+with 48 vs 64: `struct` 80.1 / 78.8, `conv` 37.0 / 36.3, `prose` 35.4 / 35.4.
+It needs `--kv fp8` and the main card. `--gpu-mode split` falls back to DSpark.
+A Q6_K head needs `shortlist.weight`, written by `--into` but not `--out`.
 
 ### What it costs
 

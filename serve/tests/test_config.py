@@ -446,7 +446,7 @@ class ConfigFile(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "command line: --kvv is not an engine flag"):
             check_engine_flags(["--kv", "int8", "--kvv", "1"], known, "command line")
         # a flag of a model the binary was built without (BASALT_MODELS) is named as such, not as unknown
-        with self.assertRaisesRegex(ValueError, "x: --kv-resident is for qwen4exp, qwen35, qwen35moe, mistral5, museglimmer, which this engine "
+        with self.assertRaisesRegex(ValueError, "x: --kv-resident is for qwen4exp, qwen35, qwen35moe, hy4flash, mistral5, museglimmer, which this engine "
                                                 "build left out"):
             check_engine_flags(["--kv-resident", "40960"], known, "x")
 

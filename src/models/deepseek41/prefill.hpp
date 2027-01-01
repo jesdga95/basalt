@@ -50,6 +50,8 @@ public:
     }
     /// Closes any temporary split-mode PeerShare helpers so decode keeps 100% of VRAM.
     virtual void close_split_shares() {}
+    /// Best-effort allocation of second-chunk workspaces for dual-chunk layer-major prefill when free VRAM allows.
+    virtual bool try_enable_dual(uint64_t after_bytes, uint64_t min_free_bytes) { (void) after_bytes; (void) min_free_bytes; return false; }
     /// Token capacity this workspace was allocated for.
     virtual int capacity() const = 0;
     /// Rebinds this workspace to another session's LayerOps and streams without reallocating device memory.

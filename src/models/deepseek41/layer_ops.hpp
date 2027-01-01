@@ -82,6 +82,9 @@ public:
     /// released with its other workspaces so the expert tier plans for them.
     virtual bool open_batch(int max_tokens, std::string& err, void* = nullptr) { (void) max_tokens; (void) err; return true; }
     virtual void close_batch() {}
+    virtual bool enable_batch_dual(std::string& err) { (void) err; return false; }
+    virtual void disable_batch_dual() {}
+    virtual void set_batch_slot(int slot) { (void) slot; }
     /// Pre-allocates the card's small pinned expert staging buffers before any card's ExpertTier pins host RAM.
     virtual bool ensure_staging(std::string& err) { (void) err; return true; }
     /// The expert tier (VRAM slots and the pinned RAM copy), opened on first use; null when this implementation has none.

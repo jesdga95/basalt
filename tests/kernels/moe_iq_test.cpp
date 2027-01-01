@@ -4,7 +4,7 @@
 //     build/moe_iq_test --bench    correctness suite + ABBA shape timing vs moe_mmq
 //
 // Checks:
-//   (1) All 7 uniform formats (Q2_K, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S) and 4 mixed
+//   (1) All 7 uniform IQ/Q2_K formats and 8 mixed pairs (including IQ*/MXFP4 down)
 //       (gu_type, d_type) pairs through iq::group() (including null blob skip and non-zero base_off),
 //       with both unclamped (limit == 0) and clamped (limit == 7) SwiGLU:
 //         - exact group_total_ptr / slot / src invariants
@@ -75,6 +75,7 @@ const char* type_name(int t) {
         case GGML_TYPE_IQ2_S: return "IQ2_S";
         case GGML_TYPE_IQ3_XXS: return "IQ3_XXS";
         case GGML_TYPE_IQ3_S: return "IQ3_S";
+        case GGML_TYPE_MXFP4: return "MXFP4";
         default: return "?";
     }
 }
@@ -134,6 +135,9 @@ void fill_quant_matrix(int t, int rows, int cols, uint8_t* dst, std::mt19937& rn
             const uint16_t dmin = rand_fp16();
             std::memcpy(blk + 80, &d, 2);
             std::memcpy(blk + 82, &dmin, 2);
+        } else if (t == GGML_TYPE_MXFP4) {
+            // block_mxfp4 stores E8M0 scale byte at offset 0 (keep finite and moderate).
+            blk[0] = (uint8_t) (115 + (byte_dist(rng) % 13));
         } else {
             // IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S store fp16 d at bytes 0..1.
             const uint16_t d = rand_fp16();
@@ -666,7 +670,8 @@ bool check_edge_cases(uint32_t seed) {
     std::mt19937 rng(seed);
     bool sub_ok = true;
     const float vals[6] = {0.0f, -0.0f, 1e-40f, -1e-42f, 1e-36f, -1e-36f};
-    const std::pair<int, int> sub_fmts[] = {{GGML_TYPE_Q2_K, GGML_TYPE_Q2_K}, {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS}};
+    const std::pair<int, int> sub_fmts[] = {
+        {GGML_TYPE_Q2_K, GGML_TYPE_Q2_K}, {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS}, {GGML_TYPE_IQ3_XXS, GGML_TYPE_MXFP4}};
     for (const auto& [gu_t, d_t] : sub_fmts) {
         const int E = 2, T = 6;
         const iq::Geom g = make_geom(gu_t, d_t, n_embd, n_ff, 7.0f);
@@ -696,7 +701,8 @@ bool check_edge_cases(uint32_t seed) {
     }
     bool mis_ok = true;
     const std::pair<int, int> mis_fmts[] = {
-        {GGML_TYPE_Q2_K, GGML_TYPE_Q2_K}, {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_XXS}, {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S}};
+        {GGML_TYPE_Q2_K, GGML_TYPE_Q2_K}, {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_XXS},
+        {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S}, {GGML_TYPE_IQ3_XXS, GGML_TYPE_MXFP4}};
     for (const auto& [gu_t, d_t] : mis_fmts) {
         const int E = 3, T = 16, k = 2, np = T * k;
         const iq::Geom g = make_geom(gu_t, d_t, n_embd, n_ff, 7.0f);
@@ -755,14 +761,22 @@ int main(int argc, char** argv) {
         return 77;
     }
 
-    std::printf("=== moe_iq correctness (all 7 formats + mixed + clamp/unclamped) ===\n");
+    if (!iq::supported(GGML_TYPE_IQ3_XXS, GGML_TYPE_MXFP4, 512, 256) ||
+        iq::supported(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, 512, 256) ||
+        iq::supported(GGML_TYPE_MXFP4, GGML_TYPE_IQ3_XXS, 512, 256)) {
+        std::fprintf(stderr, "moe_iq_test: MXFP4 supported() contract violated\n");
+        ++g_fail;
+    }
+    std::printf("=== moe_iq correctness (15 pairs: 7 uniform + 8 mixed, clamp/unclamped) ===\n");
     const std::pair<int, int> cases[] = {
         {GGML_TYPE_Q2_K, GGML_TYPE_Q2_K},       {GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_S},
         {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS}, {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS},
         {GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_S},     {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS},
         {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S},     {GGML_TYPE_IQ1_S, GGML_TYPE_Q2_K},
         {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_XXS}, {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_S},
-        {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_S},
+        {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_S},     {GGML_TYPE_IQ2_XXS, GGML_TYPE_MXFP4},
+        {GGML_TYPE_IQ2_XS, GGML_TYPE_MXFP4},     {GGML_TYPE_IQ2_S, GGML_TYPE_MXFP4},
+        {GGML_TYPE_IQ3_XXS, GGML_TYPE_MXFP4},
     };
     uint32_t seed = 100;
     for (const auto& [gu_t, d_t] : cases) {
@@ -773,12 +787,14 @@ int main(int argc, char** argv) {
     std::printf("=== moe_iq real-model geometry (5120x2304, E=4, T=16) ===\n");
     if (!check_format_pair(GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, 7.0f, seed++, 5120, 2304, 4, 16)) ++g_fail;
     if (!check_format_pair(GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S, 0.0f, seed++, 5120, 2304, 4, 16)) ++g_fail;
+    if (!check_format_pair(GGML_TYPE_IQ3_XXS, GGML_TYPE_MXFP4, 7.0f, seed++, 5120, 2304, 4, 16)) ++g_fail;
 
     std::printf("=== moe_iq group_from_bounds, invariance & edge cases ===\n");
     if (!check_group_from_bounds()) ++g_fail;
     const std::pair<int, int> inv_cases[] = {
         {GGML_TYPE_IQ1_S, GGML_TYPE_Q2_K},       {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_XXS},
         {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_S},     {GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_S},
+        {GGML_TYPE_IQ3_XXS, GGML_TYPE_MXFP4},
     };
     for (const auto& [gu_t, d_t] : inv_cases)
         if (!check_invariance(gu_t, d_t, seed++)) ++g_fail;

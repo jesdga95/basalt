@@ -33,6 +33,7 @@
 #include "models/deepseek41/prefill_ffn.hpp"
 #include "models/deepseek41/session.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
+#include "basalt/prefill/moe_stq.hpp"
 #include "models/deepseek41/vhead_policy.hpp"
 
 #include <cuda_runtime.h>
@@ -428,22 +429,31 @@ prefillp::Dims DsModel::prompt_dims() const {
     d.n_ff_exp = g.n_ff_exp;
     d.engram_cols = (int64_t) pack_.engram.hash.n_cols() * 256;
     d.engram_row_bytes = (uint64_t) pack_.engram.hash.n_cols() * pack_.engram.row_bytes;
-    bool has_stq = false;
-    auto is_stq_or_exl3 = [](int t) {
-        return basalt::kernels::cpu::exl3_supported(t) || basalt::kernels::cpu::stq_pair_supported(t);
+    bool has_stq = false, need_exl3_dq = false;
+    const bool pair1_geom = (g.n_embd % 128 == 0) && (g.n_ff_exp % 128 == 0);
+    auto check_t = [&](int t) {
+        if (basalt::kernels::cpu::stq_pair_supported(t)) {
+            has_stq = true;
+            if (!pair1_geom) need_exl3_dq = true;
+        } else if (basalt::kernels::cpu::exl3_supported(t)) {
+            has_stq = true;
+            need_exl3_dq = true;
+        }
     };
     for (const ExpertLayer& e : pack_.experts) {
         d.expert_blob_bytes = std::max<uint64_t>(d.expert_blob_bytes, e.blob_bytes);
-        if (is_stq_or_exl3(e.gu_type) || is_stq_or_exl3(e.d_type)) has_stq = true;
-        for (int t : e.expert_gu_type)
-            if (is_stq_or_exl3(t)) { has_stq = true; break; }
-        if (!has_stq)
-            for (int t : e.expert_d_type)
-                if (is_stq_or_exl3(t)) { has_stq = true; break; }
+        check_t(e.gu_type);
+        check_t(e.d_type);
+        for (int t : e.expert_gu_type) check_t(t);
+        for (int t : e.expert_d_type) check_t(t);
     }
-    if (has_stq) {
+    if (need_exl3_dq) {
         // double-buffered FP16 gate/up [2*n_ff, n_embd] + down [n_embd, n_ff] + 32 MiB cuBLAS room
         d.stq_dq_bytes = 2ull * (3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff_exp * 2ull) + (32ull << 20);
+    } else if (has_stq) {
+        // Pure STQ-PAIR1: fused on-the-fly FP16 block-MMA reuses gu_ on larger chunks and needs at most this compact
+        // scratch on short chunks (zero FP16 weight dequant buffers, zero cuBLAS workspace).
+        d.stq_dq_bytes = (uint64_t) basalt::prefill::stq::scratch_bytes(512, 8, g.n_embd, g.n_ff_exp);
     }
     d.native_experts = pack_.experts.empty() || !std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3);
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_, g.adapter_rank);
