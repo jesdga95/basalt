@@ -231,7 +231,7 @@ int test_e2e_prefetch_resolve_parity(cudaStream_t st, const std::string& dir, in
     const int64_t n_blocks = 4096;
     const int64_t n_slots = 1536;
     const int64_t ring_blocks = 256;
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t cap = k::qsa_selection_capacity(s);
 
     kvtest::Pools stage, slots_ref, slots_pf, ring_ref, ring_pf;
     stage.alloc(n_blocks, s, false, 0, fmt);

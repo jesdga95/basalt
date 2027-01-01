@@ -85,6 +85,13 @@ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* g
                               int64_t n_embd, int64_t n_ff, void* stream, void* stream2 = nullptr,
                               void* join = nullptr);
 
+/// The shared expert's final gate, for a caller whose projections ran elsewhere (the dense STQ path): the same
+/// arithmetic shared_expert_multi's gate step is - with `gate_inp_bf16` the per-token gate is dotted here
+/// (bf16_gemv_fp32_mmvf), null when `g` already holds it and `g_ready` (an event, optional) says when; then
+/// out[t][i] *= sigmoid(g[t]).  Bitwise shared_expert_multi's gate.
+void shared_expert_apply_gate(const float* x, const uint16_t* gate_inp_bf16, float* g, float* out, int64_t n_embd,
+                              int n_tok, void* stream, void* g_ready = nullptr);
+
 /// The MoE block's final combination:
 ///
 ///     y = sum over the k routed experts of  w[k] * parts[k]  +  shared

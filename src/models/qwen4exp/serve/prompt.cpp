@@ -14,7 +14,8 @@
 namespace basalt::models::qwen4exp::serve {
 
 int64_t Engine::part_slots(const PfPart& p, int64_t c) {
-    return serve_loans::cache_slots_for(*p.cache, basalt::prefill::Prefill::bytes_needed(g, *p.ses, c));
+    return serve_loans::cache_slots_for(*p.cache,
+                                        basalt::prefill::Prefill::bytes_needed(g, *p.ses, c, false, p.wt, p.lb, p.le));
 }
 
 uint64_t Engine::part_bytes(const PfPart& p, int32_t first) {
@@ -73,7 +74,7 @@ bool Engine::split_region(PromptStage& st, int64_t cells, int64_t chunk, int64_t
     w_at = down(base + pc.bytes() - st.image_bytes);
     s_at = down(w_at - basalt::core::prompt_session_bytes(g, cells, l0, l1));
     basalt::core::prompt_session_carve(g, cells, K, s_at, st.ss, l0, l1);
-    b_at = down(s_at - basalt::prefill::Prefill::bytes_needed(g, st.ss, chunk));
+    b_at = down(s_at - basalt::prefill::Prefill::bytes_needed(g, st.ss, chunk, false, &st.wt, l0, l1));
     // the loan leaves the tier a tenth of its slots, as the main card's
     return b_at >= base + pc.bytes() / 10;
 }
@@ -99,9 +100,9 @@ int Engine::init_prompt() {
     // whose cache already filled its reserve, that is the over-subscription the auto sizing avoids - so the
     // chunk is the largest one every participant can lend (a smaller chunk only reads slower)
     if (pf_borrow && d_res != nullptr) {
-        pf_parts.push_back({&xcache, &ss, &sp, -1, 0, multi_gpu ? split_at[0] : g.n_layers, -1, -1, 0, {}});
+        pf_parts.push_back({&xcache, &ss, &sp, -1, 0, multi_gpu ? split_at[0] : g.n_layers, -1, -1, 0, {}, &wt});
         for (auto& st : stages)
-            pf_parts.push_back({&st->cache, &st->ss, &st->sp, st->dev, st->lb, st->le, -1, -1, 0, {}});
+            pf_parts.push_back({&st->cache, &st->ss, &st->sp, st->dev, st->lb, st->le, -1, -1, 0, {}, &st->wt});
         // The two tests plan_lend makes for CUDA0 alone, one participant at a time: a loan must leave the
         // 128-slot floor.  The percentage cap is an auto-chunk rule and only the auto scan applies it - an
         // explicit --prefill is the operator's number, and a loan of it only has to fit.  With one participant
@@ -179,7 +180,8 @@ int Engine::init_prompt() {
                     const basalt::core::OnDevice on(p.dev);
                     size_t fb = 0, tb = 0;
                     if (basalt::core::gpu_mem_info(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
-                    const uint64_t need = basalt::prefill::Prefill::bytes_needed(g, *p.ses, chunk);
+                    const uint64_t need =
+                        basalt::prefill::Prefill::bytes_needed(g, *p.ses, chunk, false, p.wt, p.lb, p.le);
                     if ((uint64_t) fb >= need + generate::split_own_prompt_keep(o.vram_reserve_mib)) {
                         basalt::log::info("basalt serve", "  CUDA%d keeps its own prompt buffers (%.2f GiB of "
                                              "%.2f GiB free): no loan", p.dev < 0 ? 0 : p.dev,
@@ -298,8 +300,13 @@ int Engine::init_prompt() {
                 const basalt::core::OnDevice on(dev);
                 size_t fb = 0, tb = 0;
                 basalt::core::gpu_mem_info(&fb, &tb);
-                const int64_t need = (int64_t) basalt::prefill::Prefill::bytes_needed(g, i == 0 ? ss : stages[i - 1]->ss, c, tp.active) +
-                                     (i == 0 ? sync_bytes : 0);
+                const basalt::core::WeightTable* card_wt = i == 0 ? &wt : &stages[i - 1]->wt;
+                const int64_t card_lb = i == 0 ? 0 : stages[i - 1]->lb;
+                const int64_t card_le = i == 0 ? (multi_gpu ? split_at[0] : g.n_layers) : stages[i - 1]->le;
+                const int64_t need =
+                    (int64_t) basalt::prefill::Prefill::bytes_needed(g, i == 0 ? ss : stages[i - 1]->ss, c, tp.active,
+                                                                     card_wt, card_lb, card_le) +
+                    (i == 0 ? sync_bytes : 0);
                 const int64_t headroom = (tp.active && i == 0) ? tp_keep0 : kHeadroom;
                 if (need + headroom > (int64_t) fb) {
                     dev_out = dev < 0 ? 0 : dev; need_out = need; free_out = (int64_t) fb; keep_out = headroom;

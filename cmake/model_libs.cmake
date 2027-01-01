@@ -25,6 +25,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/peers.cpp
   src/models/qwen4exp/load/split.cpp
   src/models/qwen4exp/load/dense_i8.cpp
+  src/models/qwen4exp/load/dense_stq.cpp
   src/models/qwen4exp/load/helpers.cpp
   src/models/qwen4exp/load/model.cpp
   src/models/qwen4exp/load/layer_plan.cpp
@@ -46,6 +47,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/serve/batch.cpp
   src/models/qwen4exp/serve/commands.cpp
   src/models/qwen4exp/serve/kv.cpp
+  src/models/qwen4exp/serve/kv_budget.cpp
   src/models/qwen4exp/serve/kv_pool_floor.cpp
   src/models/qwen4exp/serve/loans.cpp
   src/models/qwen4exp/serve/loan_moves.cpp
@@ -84,7 +86,7 @@ if(_qwen4exp_cuobjdump)
   # qwen4exp and the shared CUDA archives it links into basalt. The linked-binary test checks coverage.
   set(_qwen4exp_kernel_archives
     core kernels kernels_tile window_gemm fp8_tma mmq
-    prefill_i8 prefill_q8 prefill_fp4 prefill_mxfp8 vision_cuda
+    prefill_i8 prefill_q8 prefill_fp4 prefill_mxfp8 prefill_stq vision_cuda
     model_qwen4exp_kernels model_qwen4exp_peer model_qwen4exp_hc_fp8_mix model_qwen4exp_prefill model_qwen4exp_moe_fused)
   set(_qwen4exp_stack_inputs)
   foreach(_archive IN LISTS _qwen4exp_kernel_archives)
@@ -183,6 +185,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_kv_line_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_kv_line_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_kv_line_test COMMAND qwen4exp_kv_line_test)
+  # the words that tell a layer split's conversations on disk apart, and the state layouts they stand for (no device)
+  add_executable(qwen4exp_split_words_test tests/models/qwen4exp/serve/split_words_test.cpp)
+  target_include_directories(qwen4exp_split_words_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_split_words_test PRIVATE model_qwen4exp_engine ${_gpu_runtime_target})
+  basalt_cpu_test(NAME qwen4exp_split_words_test COMMAND qwen4exp_split_words_test)
   # which --kv formats run with batch slots, and the refusal for the rest (host only)
   add_executable(qwen4exp_kv_batch_test tests/models/qwen4exp/cli/kv_batch_test.cpp)
   target_include_directories(qwen4exp_kv_batch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -198,6 +205,19 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_split_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_split_budget_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_split_budget_test COMMAND qwen4exp_split_budget_test)
+  # which card holds each dense STQ-Trellis projection (meta.dense_stq), its byte sizes, and the weight table's
+  # set_stq (host only)
+  add_executable(qwen4exp_dense_stq_test tests/models/qwen4exp/load/dense_stq_test.cpp)
+  target_include_directories(qwen4exp_dense_stq_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_dense_stq_test PRIVATE core warnings)
+  basalt_cpu_test(NAME qwen4exp_dense_stq_test COMMAND qwen4exp_dense_stq_test)
+  # the dense STQ-Trellis prompt path on the GPU: prompt GEMM/MLP parity vs the CPU f64 reference, the store
+  # epilogue, the kStqPromptChunk chunk split, decode T-identity and the scalar gate (GPU, synthetic)
+  add_executable(qwen4exp_dense_stq_parity tests/models/qwen4exp/dense_stq_parity.cu)
+  target_include_directories(qwen4exp_dense_stq_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_dense_stq_parity PRIVATE model_qwen4exp_prefill kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME qwen4exp_dense_stq_parity COMMAND qwen4exp_dense_stq_parity)
+  set_tests_properties(qwen4exp_dense_stq_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the geometry a pack's metadata states: the two shapes, the refusals and the knobs (host only)
   add_executable(qwen4exp_meta_test tests/models/qwen4exp/meta_test.cpp)
   target_include_directories(qwen4exp_meta_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -278,12 +298,12 @@ set_target_properties(hy4flash_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CU
 target_include_directories(hy4flash_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(hy4flash_kernels PUBLIC prefill_q8 ${_gpu_runtime_target})
 add_library(model_hy4flash STATIC src/models/hy4flash/adapter.cpp src/models/hy4flash/pretok_hy4.cpp src/models/hy4flash/pack.cpp
-  src/models/hy4flash/model.cpp src/models/hy4flash/memory_plan.cpp src/models/hy4flash/session.cpp src/models/hy4flash/session_attention.cpp src/models/hy4flash/session_batch.cpp src/models/hy4flash/session_bufs.cpp
+  src/models/hy4flash/places.cpp src/models/hy4flash/model.cpp src/models/hy4flash/memory_plan.cpp src/models/hy4flash/session.cpp src/models/hy4flash/session_attention.cpp src/models/hy4flash/session_batch.cpp src/models/hy4flash/session_bufs.cpp
   src/models/hy4flash/session_decode.cpp src/models/hy4flash/session_engram.cpp src/models/hy4flash/session_moe.cpp src/models/hy4flash/session_moe_prompt.cpp src/models/hy4flash/session_moe_stq.cpp src/models/hy4flash/session_ops.cpp
   src/models/hy4flash/session_prompt.cpp src/models/hy4flash/session_ring.cpp src/models/hy4flash/session_run.cpp src/models/hy4flash/session_state.cpp
   src/models/hy4flash/stq_gemm_lt.cpp src/models/hy4flash/stq_peer_prefill.cpp src/models/hy4flash/vision.cpp src/models/hy4flash/vision_encoder.cpp)
 target_include_directories(model_hy4flash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_hy4flash PUBLIC model tokenizer hy4flash_kernels expert_tier tiers window_gemm mmq prefill_fp4 prefill_q8 peer_share session_core kernels core vision_cuda cublas_library ${_gpu_runtime_target})
+target_link_libraries(model_hy4flash PUBLIC adapter_bank model tokenizer hy4flash_kernels expert_tier tiers window_gemm mmq prefill_fp4 prefill_q8 prefill_stq peer_share session_core kernels core vision_cuda cublas_library ${_gpu_runtime_target})
 # the DFly2 drafter (src/models/hy4flash/dfly*)
 add_library(hy4flash_dfly_kernels STATIC src/models/hy4flash/dfly_kernels.cu)
 target_include_directories(hy4flash_dfly_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -329,6 +349,10 @@ if(BUILD_TESTING)
   target_include_directories(hy4flash_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(hy4flash_pack_test PRIVATE model_file kernels_cpu warnings)
   basalt_cpu_test(NAME hy4flash_pack_test COMMAND hy4flash_pack_test)
+  add_executable(hy4flash_adapter_parity src/models/hy4flash/adapter_parity.cpp)
+  target_include_directories(hy4flash_adapter_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(hy4flash_adapter_parity PRIVATE model_hy4flash adapter_bank hy4flash_kernels kernels core ${_gpu_runtime_target})
+  basalt_gpu_test(NAME hy4flash_adapter_parity COMMAND hy4flash_adapter_parity)
 endif()
 endif()
 
@@ -486,7 +510,7 @@ if(BUILD_TESTING)
   target_include_directories(inkling2_window_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME inkling2_window_plan_test COMMAND inkling2_window_plan_test)
   add_executable(inkling2_slices_test src/models/inkling2/kernels/slices_test.cpp)
-  target_include_directories(inkling2_slices_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_include_directories(inkling2_slices_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_cpu_test(NAME inkling2_slices_test COMMAND inkling2_slices_test)
   add_executable(inkling2_expert_map_test src/models/inkling2/expert_map_test.cpp)
   target_include_directories(inkling2_expert_map_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -511,13 +535,14 @@ endif()
 
 if(BASALT_MODEL_DEEPSEEK41)
 add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models/deepseek41/tokenizer/pretok_joyai.cpp src/models/deepseek41/pack.cpp src/models/deepseek41/places.cpp
-  src/models/deepseek41/model.cpp src/models/deepseek41/memory_plan.cpp src/models/deepseek41/session.cpp src/models/deepseek41/session_batch.cpp src/models/deepseek41/session_decode.cpp src/models/deepseek41/session_prompt.cpp
+  src/models/deepseek41/model.cpp
+  src/models/deepseek41/model_split_plan.cpp src/models/deepseek41/memory_plan.cpp src/models/deepseek41/session.cpp src/models/deepseek41/session_batch.cpp src/models/deepseek41/session_decode.cpp src/models/deepseek41/session_prompt.cpp
   src/models/deepseek41/session_state.cpp src/models/deepseek41/session_step.cpp src/models/deepseek41/layer_ops.cpp
   src/models/deepseek41/ops_kernels.cpp src/models/deepseek41/ops_kernels_attn.cpp src/models/deepseek41/ops_kernels_routed.cpp src/models/deepseek41/prompt_host.cpp src/models/deepseek41/ops.cu
-  src/models/deepseek41/prefill.cpp src/models/deepseek41/prefill_ffn.cpp src/models/deepseek41/prefill_ffn_ahead.cpp src/models/deepseek41/prefill_ffn_cpu.cpp src/models/deepseek41/prefill_ffn_stq.cpp src/models/deepseek41/stq_peer_prefill.cpp src/models/deepseek41/prefill_ffn.cu src/models/deepseek41/attn_batch.cpp src/models/deepseek41/attn_dense.cu
+  src/models/deepseek41/prefill.cpp src/models/deepseek41/prefill_ffn.cpp src/models/deepseek41/prefill_ffn_ahead.cpp src/models/deepseek41/prefill_ffn_peer.cpp src/models/deepseek41/prefill_ffn_dual.cpp src/models/deepseek41/prefill_ffn_cpu.cpp src/models/deepseek41/prefill_ffn_stq.cpp src/models/deepseek41/stq_peer_prefill.cpp src/models/deepseek41/prefill_ffn.cu src/models/deepseek41/attn_batch.cpp src/models/deepseek41/attn_dense.cu
   src/models/deepseek41/dspark.cpp src/models/deepseek41/dspark_load.cpp src/models/deepseek41/dspark_run.cpp src/models/deepseek41/dspark_kernels.cu src/models/deepseek41/dspark_moe.cu src/models/deepseek41/dspark_markov.cu)
 target_include_directories(model_deepseek41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_deepseek41 PUBLIC adapter_bank model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq prefill_iq peer_share session_core kernels core ${_gpu_runtime_target})
+target_link_libraries(model_deepseek41 PUBLIC adapter_bank model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq prefill_iq prefill_stq peer_share session_core kernels core ${_gpu_runtime_target})
 endif()
 
 if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
@@ -567,6 +592,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen35_split_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen35_split_plan_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen35_split_plan_test COMMAND qwen35_split_plan_test)
+  # the words that tell a split's conversations on disk apart (host only)
+  add_executable(qwen35_state_words_test tests/models/qwen35/state_words_test.cpp)
+  target_include_directories(qwen35_state_words_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen35_state_words_test PRIVATE model_qwen35 ${_gpu_runtime_target})
+  basalt_cpu_test(NAME qwen35_state_words_test COMMAND qwen35_state_words_test)
 endif()
 endif()
 

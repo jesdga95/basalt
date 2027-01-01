@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <type_traits>
 
 namespace basalt::core {
 namespace {
@@ -171,7 +172,11 @@ std::array<std::vector<DeviceRegion>, 5> state_regions(const SessionState& ss, c
 template <class P, class C>
 std::vector<Segment<P>> state_segments(C& c, const SessionState& ss, const ConversationStateSizes& z) {
     auto regions = state_regions(ss, z);
-    P* const host[5] = {c.state_a.data(), c.state_b.data(), c.state_c.data(), c.state_d.data(), c.state_e.data()};
+    const auto at = [](auto& bytes) -> P* {
+        if constexpr (std::is_const_v<P>) return bytes.data();
+        else return bytes.edit();
+    };
+    P* const host[5] = {at(c.state_a), at(c.state_b), at(c.state_c), at(c.state_d), at(c.state_e)};
     std::vector<Segment<P>> v(5);
     for (size_t k = 0; k < v.size(); ++k) v[k] = {host[k], std::move(regions[k])};
     return v;
@@ -246,7 +251,8 @@ bool conversation_checkpoint_save_deferred(CheckpointDeferral& deferral, Convers
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     size_parts(c, ss, z);
-    return deferral.save(state_segments<uint8_t>(c, ss, z), nullptr, c.state_a.data(), error);
+    const auto segments = state_segments<uint8_t>(c, ss, z);
+    return deferral.save(segments, nullptr, c.state_a.data(), error);
 }
 
 bool conversation_checkpoint_save_layers(ConversationCheckpoint& c, const SessionState& part, const ModelGeometry& g,
@@ -263,15 +269,15 @@ bool conversation_checkpoint_save_layers(ConversationCheckpoint& c, const Sessio
         q1 > part.qsa_ord0 + part.qsa_alloc || (q1 > q0 && !part.qsa_states))
         return fail(error, "a layer range's running state outside the checkpoint or the session");
     const size_t row = g.n_gdn_layers() > 0 ? z.gdn / (size_t) g.n_gdn_layers() : 0;
-    if (g1 > g0 && !copy(c.state_a.data() + (size_t) g0 * row,
+    if (g1 > g0 && !copy(c.state_a.edit() + (size_t) g0 * row,
                          reinterpret_cast<const uint8_t*>(part.gdn_state) + (size_t) (g0 - part.gdn_ord0) * row,
                          (size_t) (g1 - g0) * row, error))
         return false;
     for (int64_t q = q0; q < q1; ++q) {
         const QsaState& st = part.qsa_states[q];
-        if (!copy(c.state_c.data() + (size_t) q * z.tail, st.idx_tail, z.tail, error) ||
-            !copy(c.state_d.data() + (size_t) q * z.dead, st.idx_dead, z.dead, error) ||
-            !copy(c.state_e.data() + (size_t) q * z.block_pos, st.idx_block_pos, z.block_pos, error))
+        if (!copy(c.state_c.edit() + (size_t) q * z.tail, st.idx_tail, z.tail, error) ||
+            !copy(c.state_d.edit() + (size_t) q * z.dead, st.idx_dead, z.dead, error) ||
+            !copy(c.state_e.edit() + (size_t) q * z.block_pos, st.idx_block_pos, z.block_pos, error))
             return false;
     }
     return true;

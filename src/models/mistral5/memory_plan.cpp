@@ -374,19 +374,15 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     if (const TensorRef* t = pk.find("token_embd")) p.host.pinned += t->bytes;
     p.host.pinned += TpPromptPath::host_bytes(vr);
     p.host.pinned += ksplit_staging_bytes(pk, mtp);
-    // The image encoder's weights are staged in page-locked RAM (its picture buffers are borrowed from GPU 0's expert
-    // copies while encoding, session_prompt.cpp), so the plan counts the staging and not a second card allocation.
-    if (req.vision && g.vision) {
-        platform::HostMemory vis_hm;
-        const bool have_hm = platform::host_available_memory(vis_hm);
-        p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, vis_hm, platform::ram_reserve())
-                                 : ImageEncoder::staged_bytes_ring(g);
-    }
-    // The tensor expert store is page-locked: judge it against pinnable RAM
-    // (the ask's host_pinnable, supplied by the dry-run entry), not available RAM.
+    const uint64_t phys = platform::total_physical_memory();
     platform::HostMemory hm;
-    const uint64_t pin = ask.host_pinnable ? *ask.host_pinnable
-                         : (platform::host_available_memory(hm) ? hm.pinnable : 0);
+    const bool have_hm = platform::host_available_memory(hm);
+    if (have_hm) model::reclaim_host(hm, ask.host_reclaimed, phys);
+    const uint64_t pin = ask.host_pinnable.value_or(have_hm ? hm.pinnable : ask.host_available);
+    // plan_tp2 stages the encoder before opening the expert store. The dry run has not paid for it yet.
+    if (req.vision && g.vision)
+        p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, hm, platform::ram_reserve())
+                                 : ImageEncoder::staged_bytes_ring(g);
     const bool store_mtp = layers == g.n_moe + 1;
     TpSlotSplit sp, sp_full;
     std::string reason;
@@ -761,6 +757,7 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
         } else {
             platform::HostMemory vis_hm;
             const bool have_hm = platform::host_available_memory(vis_hm);
+            if (have_hm) model::reclaim_host(vis_hm, ask.host_reclaimed, platform::total_physical_memory());
             p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, vis_hm, platform::ram_reserve())
                                      : ImageEncoder::staged_bytes_ring(g);
         }
@@ -804,8 +801,10 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
     t.cap = req.expert_cache > 0 ? req.expert_cache / std::max(layers, 1) : -1;
     t.resident_budget = req.resident_budget;
     if (req.mmap_experts) t.diag_tier_ram = 0;
+    const uint64_t phys = platform::total_physical_memory();
     platform::HostMemory hm;
     if (platform::host_available_memory(hm)) {
+        model::reclaim_host(hm, ask.host_reclaimed, phys);
         t.host_available = hm.shared_room(true);
         t.host_physical = hm.physical().shared_room(true);
         t.cgroup_available = hm.cgroup_available;
@@ -813,7 +812,6 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
     } else {
         t.host_available = ask.host_available;
     }
-    const uint64_t phys = platform::total_physical_memory();
     t.host_total = hm.capacity(phys).shared_room(true);
     t.host_buffers = p.host.pinned;
     t.ram_reserve = platform::ram_reserve();

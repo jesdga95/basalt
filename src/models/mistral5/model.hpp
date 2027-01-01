@@ -17,6 +17,9 @@
 #include "models/mistral5/split_plan.hpp"
 #include "models/mistral5/tp_experts.hpp"
 #include "models/mistral5/tp_worker.hpp"
+
+struct HostKvCopyTestAccess;
+struct SaveReusingCellsTestAccess;
 #include "models/mistral5/vision.hpp"
 
 #include <cstdint>
@@ -303,6 +306,8 @@ public:
     void tp_recover_or_exit(int wait_ms);
 
 private:
+    friend struct ::HostKvCopyTestAccess;
+    friend struct ::SaveReusingCellsTestAccess;
     // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
     model::SplitSpec split_spec(const model::GpuCards& c) const override;
     bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;

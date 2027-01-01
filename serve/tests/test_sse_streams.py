@@ -282,10 +282,11 @@ class StreamErrorFlushTests(unittest.TestCase):
                 h = Handler.__new__(Handler)
                 h.path = path
                 h.wfile = CountingWriter()
-                h._stream_error({"error": {"type": "server_error", "message": "RAM critical"}})
+                h._stream_error({"error": {"type": "server_error", "message": "RAM critical café \ud83d"}})
                 self.assertEqual(h.wfile.flushes, 1)
-                self.assertIn(b"RAM critical", b"".join(h.wfile.chunks))
-                self.assertIn(expected, b"".join(h.wfile.chunks))
+                data = b"".join(h.wfile.chunks)
+                self.assertIn("RAM critical café \\ud83d".encode(), data)
+                self.assertIn(expected, data)
 
 
 class ChatStreamCleanup(unittest.TestCase):

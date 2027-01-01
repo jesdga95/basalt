@@ -36,12 +36,12 @@ async function page({ still = false, luck } = {}) {
     return { rect, style: { setProperty(k, v) { this[k] = v; }, getPropertyValue(k) { return this[k] || ""; }, removeProperty(k) { delete this[k]; } }, dataset: {}, hidden: false, width: 0, height: 0,
       offsetWidth: rect[2], offsetHeight: rect[3], classList: { contains: c => classes.has(c), add: c => classes.add(c), remove: c => classes.delete(c), toggle: (c, f) => (f ? classes.add(c) : classes.delete(c)) },
       getBoundingClientRect() { const [x, y, w, h] = this.rect; return { left: x, top: y, width: w, height: h, right: x + w, bottom: y + h }; },
-      addEventListener(type, f) { on[type] = f; }, fire: (type, e) => on[type](e), setAttribute() {}, append() {}, contains: () => false,
-      getContext: () => ({ drawImage() { drawn++; }, clearRect() {}, fillRect() {}, measureText: s => ({ width: 7 * s.length }) }) };
+      addEventListener(type, f) { on[type] = f; }, fire: (type, e) => on[type]?.(e), setAttribute() {}, append() {}, contains: () => false,
+      setPointerCapture() {}, getContext: () => ({ drawImage() { drawn++; }, clearRect() {}, fillRect() {}, measureText: s => ({ width: 7 * s.length }) }) };
   };
-  const him = node(), all = [0, 0, 420, 640], root = node(all), log = Object.assign(node([0, 44, 420, 500]), { scrollHeight: 500, clientHeight: 500, scrollTop: 0 });
+  const him = node(), hit = node(), all = [0, 0, 420, 640], root = node(all), log = Object.assign(node([0, 44, 420, 500]), { scrollHeight: 500, clientHeight: 500, scrollTop: 0 });
   const box = node([16, 560, 312, 40]), bub = node([0, 0, 230, 74]), document = { documentElement: { dir: "" }, hidden: false, listeners: {}, addEventListener(type, f) { this.listeners[type] = f; }, removeEventListener() {},
-    createElement: () => Object.assign(node(all), { children: [him, node(), node()] }) };
+    createElement: () => Object.assign(node(all), { children: [him, node(), hit] }) };
   const math = Object.create(Math, luck === undefined ? {} : { random: { value: () => luck } });
   const ctx = { document, console, BUDDY_ART, Math: math, devicePixelRatio: 1, performance: { now: () => now }, localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     matchMedia: () => ({ matches: still, addEventListener() {} }), Image: class { decode() { return Promise.resolve(); } },
@@ -60,7 +60,7 @@ async function page({ still = false, luck } = {}) {
   ctx.BTBuddy.attach(root, { log, box, send: node(), bub, tip() {}, changed() {} });
   watchers.forEach(f => f());
   const tell = v => ctx.BTBuddy.update({ open: true, empty: true, talk: true, mood: "idle", ...v });
-  return { ctx, tell, run, him, box, bub, log, document, watchers, timers, count: () => drawn, reset: () => { drawn = 0; }, speaks: () => bub.classList.contains("on") };
+  return { ctx, tell, run, him, hit, box, bub, log, document, watchers, timers, count: () => drawn, reset: () => { drawn = 0; }, speaks: () => bub.classList.contains("on") };
 }
 
 (async () => {
@@ -100,9 +100,43 @@ async function page({ still = false, luck } = {}) {
   }
   p = await page(); p.tell({}); await p.run(500);
 
-  // the end of the chat scrolled out of sight: he goes behind the field and rests
-  p.tell({ empty: false, talk: false, mood: "write" }); await p.run(2000);
-  p.log.scrollHeight = 900; p.log.scrollTop = 100; p.log.fire("scroll"); await p.run(1000); await quiet("behind the field");
+  // a long chat: wherever it is scrolled to he stands at his place, whole, and can be picked up there
+  p = await page({ luck: .5 }); p.tell({ empty: false, talk: false, mood: "write" }); await p.run(2000);
+  const scroll = async to => { p.log.scrollTop = to; p.log.fire("scroll"); p.tell({ empty: false, talk: false, mood: "write" }); await p.run(500); };
+  const place = () => [p.him.style.transform, p.him.style.clipPath, p.him.hidden, p.hit.style.transform, p.hit.style.height, p.hit.hidden];
+  const stood = place();
+  assert.deepEqual(stood.slice(1, 3), ["none", false]);
+  p.log.scrollHeight = 2500;
+  for (const to of [2000, 1990, 1200, 0, 700, 2000]) { await scroll(to); assert.deepEqual(place(), stood, `scrolled to ${to}`); }
+  await scroll(300);
+  const touch = (type, x, y, more) => p.hit.fire(type, { type, clientX: x, clientY: y, button: 0, isPrimary: true, pointerId: 1, pointerType: "mouse", currentTarget: p.hit, preventDefault() {}, ...more });
+  touch("pointerdown", 290, 540); touch("pointermove", 280, 500); touch("pointermove", 100, 400); await p.run(300);
+  assert.ok(p.hit.classList.contains("held"), "in the hand");
+  touch("pointerup", 100, 400); await p.run(3000);
+  assert.ok(!p.hit.classList.contains("held") && p.log.scrollTop === 300, "dropped, and the chat stayed where it was");
+  assert.match(p.him.style.transform, /^translate\(49px,482px\)$/, "on the field, where he was let go");
+
+  // the wheel over him, and a finger's stroke up or down that starts on him, scroll the chat; a zoom by wheel does not
+  let kept = 0;
+  p.hit.fire("wheel", { deltaY: 120, preventDefault() { kept++; } }); assert.deepEqual([p.log.scrollTop, kept], [420, 1]);
+  p.hit.fire("wheel", { deltaY: 120, ctrlKey: true, preventDefault() { kept++; } }); assert.deepEqual([p.log.scrollTop, kept], [420, 1]);
+  const finger = { pointerType: "touch" };
+  touch("pointerdown", 100, 540, finger); touch("pointermove", 101, 528, finger); touch("pointermove", 130, 440, finger); await p.run(1000);
+  assert.ok(!p.hit.classList.contains("held") && p.log.scrollTop === 520, "the stroke scrolls, he stays");
+  touch("pointerup", 130, 440, finger); await p.run(1000);
+  touch("pointerdown", 100, 540, finger); await p.run(300); touch("pointermove", 100, 500, finger); await p.run(50);
+  assert.ok(p.hit.classList.contains("held") && p.log.scrollTop === 520, "held for a moment first, he is picked up");
+  touch("pointerup", 100, 500, finger); await p.run(3000);
+
+  // Typing on a second line wakes the idle figure. Hiding him stops the reaction to later edits.
+  p = await page({ luck: .1 }); p.tell({ empty: false, talk: false }); await p.run(100); p.reset();
+  await p.run(500); assert.equal(p.count(), 0, "standing still before typing");
+  p.ctx.BTBuddy.typed({ value: "one\ntwo", selectionStart: 7 });
+  await p.run(500);
+  assert.ok(p.count() > 0);
+  p.ctx.BTBuddy.hide(true);
+  p.ctx.BTBuddy.typed({ value: "one\ntwo!", selectionStart: 8 });
+  await quiet("typing while hidden");
 
   // reduced motion: one still picture for each state
   p = await page({ still: true });

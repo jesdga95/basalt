@@ -26,6 +26,7 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
@@ -126,6 +127,9 @@ struct GpuStage {
     basalt::core::NativeDense dense;
     void* i8 = nullptr;                                  ///< its layers' int8 projections (DenseI8)
     void* i8_q8_1 = nullptr;                             ///< their decode activation scratch
+    void* stq = nullptr;                                 ///< its layers' dense STQ-Trellis projections (DenseStq)
+    void* stq_base = nullptr;                            ///< its single-token decode scratch's carved storage
+    basalt::kernels::StqDecodeScratch stq_sc = {};       ///< its single-token STQ decode scratch (rows = 1)
     basalt::core::NativeHead head;
     basalt::core::SessionState ss;
     cudaStream_t stream = nullptr;
@@ -203,8 +207,8 @@ struct PromptStage {
     uint64_t pool = 0;                    ///< its arena's bytes
     basalt::core::WeightTable wt;         ///< its rows point into the lent slots, where the image is copied
     basalt::core::NativeDense dense;      ///< its native projections' rows (in the image) and their scratch
-    uint8_t* image = nullptr;             ///< pinned: the weights' bytes, the arena, the int8 then the native blocks
-    uint64_t arena_bytes = 0, i8_bytes = 0, image_bytes = 0;
+    uint8_t* image = nullptr;             ///< pinned: the weights' bytes, the arena, the int8 then the STQ then the native blocks
+    uint64_t arena_bytes = 0, i8_bytes = 0, stq_bytes = 0, image_bytes = 0;
     basalt::core::SessionState ss;        ///< carved per prompt in the lent slots
     basalt::prefill::Prefill sp;
     cudaStream_t stream = nullptr;

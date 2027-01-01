@@ -18,15 +18,20 @@
 #include "models/mistral5/tp_worker.hpp"
 
 #include "basalt/core/cell_copy.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
+#include <thread>
 
 namespace basalt::models::mistral5 {
 
@@ -44,9 +49,10 @@ std::vector<CardCells> cell_layouts(const Mistral5Model& m) {
 
 }  // namespace
 
-bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
+bool Session::ensure(int64_t positions, bool& refused, std::string& err, bool* host_pressure) {
     if (m_.tp2()) return ensure_tp2(positions, refused, err);
     refused = false;
+    if (host_pressure) *host_pressure = false;
     if (positions <= backed_) return true;
     if (positions > m_.context()) {
         err = "position " + std::to_string(positions - 1) + " is past the context of " + std::to_string(m_.context());
@@ -60,6 +66,24 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
                 s.cards_[0].pk_.trim(0, s.m_.kv_pool(0));
         }
     } idle_guard{*this, !m_.split() && m_.claim_idle_kv(this)};
+    if (m_.kv_host_vmm()) {
+        const auto host_fits = [&] {
+            const uint64_t need = card_state(0).pk_.host_growth(positions);
+            if (need == 0) return true;
+            bool known = false;
+            const uint64_t avail = platform::ram_budget(&known, true);
+            return !known || need <= avail;
+        };
+        if (!host_fits()) {
+            m_.reclaim_idle_kv(this, UINT64_MAX, 0, 0, false);
+            if (!host_fits()) {
+                refused = true;
+                if (host_pressure) *host_pressure = true;
+                err = "--kv-resident host: not enough pinned RAM to back " + std::to_string(positions) + " positions";
+                return false;
+            }
+        }
+    }
     if (!m_.split()) {
         core::SharedKvPool& pool0 = m_.kv_pool(0);
         const auto pool_short_for = [&] {
@@ -210,10 +234,10 @@ bool Session::take_back(std::string& err) {
 }
 
 model::Result Session::ensured(int64_t positions) {
-    bool refused = false;
+    bool refused = false, host_pressure = false;
     std::string err;
-    if (ensure(positions, refused, err)) return {};
-    return {refused ? model::Status::Refused : model::Status::Error, "mistral5: " + err};
+    if (ensure(positions, refused, err, &host_pressure)) return {};
+    return {refused ? model::Status::Refused : model::Status::Error, "mistral5: " + err, host_pressure};
 }
 
 model::Result Session::kv_back(int64_t positions) { return ensured(positions); }
@@ -338,6 +362,7 @@ uint64_t Session::release_idle_kv_locked() {
 }
 
 void Session::kv_trim(int64_t positions) {
+    keep_restored(positions);
     if (m_.tp2()) {
         kv_trim_tp2(positions);
         return;
@@ -645,6 +670,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     if (m_.tp2() && (!head || head[0] != 'T' || head[1] != 'P' || head[2] != '2' || head[3] != 1))
         return {model::Status::Error, "mistral5: the checkpoint is not a tensor pair's running state"};
     cells_valid_ = pos;
+    keep_restored(pos);
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     win_pos_ = pos;
     win_rows_ = 0;
@@ -662,243 +688,6 @@ bool Session::disk_identity_extra(std::string& out) const {
     return true;
 }
 
-model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
-    return save_park_cells(kv, positions, nullptr);
-}
-
-std::vector<size_t> Session::park_prefault_sizes(int64_t positions) const {
-    // The prompt may not have backed these positions yet. Match save_park_cells()'s buffer layout.
-    std::vector<size_t> sizes;
-    if (positions > 0 && positions <= m_.context()) {
-        if (!kv_layers_.empty()) {
-            for (int64_t stride : kv_layer_cs_)
-                core::ConversationBuffer::append_prefault_sizes(sizes, (size_t) positions * (size_t) stride);
-            if (idx_cells_)
-                core::ConversationBuffer::append_prefault_sizes(sizes, (size_t) positions * (size_t) idx_cs_);
-        } else {
-            core::ConversationBuffer::append_prefault_sizes(sizes, cells_bytes(positions));
-        }
-    }
-    return sizes;
-}
-
-model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
-                                       core::ConversationSegmentPool* pool) {
-    switch (check_park_cells(stale_, positions, backed_, cells_valid_)) {
-        case ParkCellsCheck::Ok: break;
-        case ParkCellsCheck::Stale: return stale();
-        case ParkCellsCheck::NeverRun: return {model::Status::Error, "mistral5: positions that were never run"};
-        case ParkCellsCheck::PastValidCells: return {model::Status::Error, "mistral5: positions past valid cells"};
-    }
-    if (m_.tp2()) {
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
-        bool ok1 = false;
-        m_.tp_worker().run([&] { ok1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
-        if (!ok1) return {model::Status::Error, "mistral5: the second card's stream failed"};
-        kv.clear();
-        core::ConversationKv k;
-        k.format = kCellFormat;
-        k.page_size = 1;
-        k.cells = positions;
-        k.head_dim = cs_;
-        k.k.resize_for_overwrite(cells_bytes(positions), pool);
-        const uint8_t* cells0 = card_state(0).cells_;
-        if (!cells0 || !k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
-                return core::device_copy(p, cells0 + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
-            }))
-            return {model::Status::Error, "mistral5: reading the cells back failed"};
-        kv.push_back(std::move(k));
-        return {};
-    }
-    for (int c = 0; c < m_.cards(); ++c) {
-        const core::OnDevice on(m_.card_device(c));
-        if (cudaStreamSynchronize(stream_of(c)) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
-    }
-    kv.clear();
-    auto save_one = [&](uint8_t* ptr, int64_t stride, const char* what) -> model::Result {
-        core::ConversationKv k;
-        k.format = kCellFormat;
-        k.page_size = 1;
-        k.cells = positions;
-        k.head_dim = stride;
-        k.k.resize_for_overwrite((size_t) positions * (size_t) stride, pool);
-        if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
-                return core::device_copy(p, ptr + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
-            }))
-            return {model::Status::Error, std::string("mistral5: reading the ") + what + " failed"};
-        kv.push_back(std::move(k));
-        return {};
-    };
-    if (!kv_layers_.empty()) {
-        for (size_t i = 0; i < kv_layers_.size(); ++i)
-            if (model::Result r = save_one(kv_layers_[i], kv_layer_cs_[i], "cells"); !r.ok()) return r;
-        if (idx_cells_)
-            if (model::Result r = save_one(idx_cells_, idx_cs_, "indexer cells"); !r.ok()) return r;
-        return {};
-    }
-    core::ConversationKv k;
-    k.format = kCellFormat;
-    k.page_size = 1;
-    k.cells = positions;
-    k.head_dim = cs_;
-    k.k.resize_for_overwrite(cells_bytes(positions), pool);
-    const std::vector<CardCells> layouts = cell_layouts(m_);
-    bool ok = true;
-    for (int c = 0; c < m_.cards() && ok; ++c) {
-        const CardSession& cs = card_state(c);
-        const core::OnDevice on(m_.card_device(c));
-        for (const CardCellSpan& sp : card_cell_spans(layouts, c)) {
-            if (sp.bytes == 0) continue;
-            if (!cs.cells_ || !copy_cells_span<true>(k.k, cs.cells_, positions, cs.cs_card_, cs_, sp, stream_of(c))) {
-                ok = false;
-                break;
-            }
-        }
-        // Drain this started card even when a span failed above: the copies
-        // already enqueued must land (or be reported) before the stream is left.
-        drain_started_card(true, stream_of(c), ok);
-    }
-    if (!ok) return {model::Status::Error, "mistral5: reading the cells back failed"};
-    kv.push_back(std::move(k));
-    return {};
-}
-
-model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
-    if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
-    const size_t want_n = !kv_layers_.empty() ? kv_layers_.size() + (idx_cells_ ? 1 : 0) : 1;
-    if (kv.size() != want_n) return {model::Status::Error, "mistral5: a parked conversation has other cells"};
-    auto check_one = [&](size_t idx, int64_t stride) {
-        return kv[idx].format == kCellFormat && kv[idx].cells == positions && kv[idx].head_dim == stride &&
-               kv[idx].k.size() >= (size_t) positions * (size_t) stride;
-    };
-    if (!kv_layers_.empty()) {
-        for (size_t i = 0; i < kv_layers_.size(); ++i)
-            if (!check_one(i, kv_layer_cs_[i])) return {model::Status::Error, "mistral5: a parked conversation has other cells"};
-        if (idx_cells_ && !check_one(kv_layers_.size(), idx_cs_))
-            return {model::Status::Error, "mistral5: a parked conversation has other indexer cells"};
-    } else if (!check_one(0, cs_)) {
-        return {model::Status::Error, "mistral5: a parked conversation has other cells"};
-    }
-    if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
-    cells_valid_ = 0;
-    if (!kv_layers_.empty()) {
-        auto load_one = [&](size_t idx, uint8_t* ptr, int64_t stride, const char* what) -> model::Result {
-            if (!kv[idx].k.visit(0, (size_t) positions * (size_t) stride, [&](const uint8_t* p, size_t n, size_t at) {
-                    return core::device_copy(ptr + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
-                }))
-                return {model::Status::Error, std::string("mistral5: writing the ") + what + " back failed"};
-            return {};
-        };
-        for (size_t i = 0; i < kv_layers_.size(); ++i)
-            if (model::Result r = load_one(i, kv_layers_[i], kv_layer_cs_[i], "cells"); !r.ok()) return r;
-        if (idx_cells_)
-            if (model::Result r = load_one(kv_layers_.size(), idx_cells_, idx_cs_, "indexer cells"); !r.ok()) return r;
-        cells_valid_ = positions;
-        return {};
-    }
-    if (m_.tp2()) {
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
-        bool ok1 = false;
-        m_.tp_worker().run([&] { ok1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
-        if (!ok1) return {model::Status::Error, "mistral5: the second card's stream failed"};
-        uint8_t* cells0 = card_state(0).cells_;
-        if (!cells0 || !kv[0].k.visit(0, (size_t) positions * (size_t) cs_, [&](const uint8_t* p, size_t n, size_t at) {
-                if (core::device_copy(cells0 + at, p, n, cudaMemcpyHostToDevice) != cudaSuccess) return false;
-                bool ok_1 = false;
-                m_.tp_worker().run([&] {
-                    ok_1 = core::device_copy(r1_.cells + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
-                });
-                return ok_1;
-            }))
-            return {model::Status::Error, "mistral5: writing the cells back failed"};
-    } else {
-        for (int c = 0; c < m_.cards(); ++c) {
-            const core::OnDevice on(m_.card_device(c));
-            if (cudaStreamSynchronize(stream_of(c)) != cudaSuccess)
-                return {model::Status::Error, "mistral5: the session stream failed"};
-        }
-        const std::vector<CardCells> layouts = cell_layouts(m_);
-        bool ok = true;
-        for (int c = 0; c < m_.cards() && ok; ++c) {
-            const CardSession& cs = card_state(c);
-            const core::OnDevice on(m_.card_device(c));
-            for (const CardCellSpan& sp : card_cell_spans(layouts, c)) {
-                if (sp.bytes == 0) continue;
-                if (!cs.cells_ || !copy_cells_span<false>(kv[0].k, cs.cells_, positions, cs.cs_card_, cs_, sp, stream_of(c))) {
-                    ok = false;
-                    break;
-                }
-            }
-            // Drain this started card even when a span failed above: the copies
-            // already enqueued must land (or be reported) before the stream is left.
-            drain_started_card(false, stream_of(c), ok);
-        }
-        if (!ok) return {model::Status::Error, "mistral5: writing the cells back failed"};
-    }
-
-    cells_valid_ = positions;
-    return {};
-}
-
-bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
-    if (m_.tp2() || !kv_layers_.empty()) return false;
-    const auto* src = dynamic_cast<const Session*>(&from);
-    if (!src || src == this || &src->m_ != &m_ || !src->kv_layers_.empty() ||
-        positions < 0 || positions > m_.context() ||
-        src->stale_ || positions > src->cells_valid_ || positions > src->backed_ ||
-        cs_ == 0 || cs_ != src->cs_)
-        return false;
-    const std::vector<CardCells> layouts = cell_layouts(m_);
-    for (int c = 0; c < m_.cards(); ++c) {
-        if (card_cell_spans(layouts, c).empty()) continue;
-        const CardSession& dst = card_state(c);
-        const CardSession& s = src->card_state(c);
-        if (!dst.cells_ || !s.cells_ || !dst.pk_.usable() || !s.pk_.usable()) return false;
-    }
-    return true;
-}
-
-model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
-    if (!can_copy_cells_from(from, positions))
-        return {model::Status::NotImplemented, "mistral5: incompatible positional caches"};
-    const auto& src = static_cast<const Session&>(from);
-    const std::vector<CardCells> layouts = cell_layouts(m_);
-    std::string err;
-    core::CellCopyPlan plan;
-    const auto add_streams = [&](const Session& s, int card) {
-        const int device = m_.card_device(card);
-        plan.add_stream(device, s.stream_of(card));
-        if (card == 0) plan.add_stream(device, s.side_);
-        const SplitShared* const split = s.m_.split() ? s.m_.split_shared() : nullptr;
-        if (split && card >= 0 && card < (int) split->cards.size())
-            plan.add_stream(device, split->card(card).side);
-    };
-    for (int c = 0; c < m_.cards(); ++c) {
-        const CardSession& dst = card_state(c);
-        const CardSession& s = src.card_state(c);
-        const int device = m_.card_device(c);
-        add_streams(*this, c);
-        add_streams(src, c);
-        if (positions == 0) continue;
-        for (const CardCellSpan& sp : card_cell_spans(layouts, c)) {
-            if (sp.bytes == 0) continue;
-            plan.rows(dst.cells_ + sp.card_offset, s.cells_ + sp.card_offset, (size_t) sp.bytes, positions,
-                      dst.cs_card_, s.cs_card_, device, stream_of(c), src.stream_of(c));
-        }
-    }
-    if (!plan.valid(err) || !plan.drain(err)) {
-        cells_valid_ = 0;
-        return {model::Status::Error, "mistral5: " + err};
-    }
-    if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
-    cells_valid_ = 0;
-    if (!plan.copy(err)) {
-        stale_ = true;
-        return {model::Status::Error, "mistral5: " + err};
-    }
-    cells_valid_ = positions;
-    ds_.pending = 0;
-    return {};
-}
+#include "session_cells.inc"
 
 }  // namespace basalt::models::mistral5

@@ -125,6 +125,33 @@ inline int64_t turn_boundary(const std::vector<int64_t>& ids, int64_t end, int64
     return at;
 }
 
+/// Start of the last non-reply turn immediately before `turn_at` (e.g. the last user or tool message),
+/// strictly past `floor`; -1 for none.  A client that appends or strips an ephemeral tail inside that
+/// message invalidates the checkpoint at `turn_at`, so keeping this point prevents falling back to root.
+inline int64_t user_turn_boundary(const std::vector<int64_t>& ids, int64_t turn_at, int64_t floor,
+                                  int64_t turn_token, int64_t reply_role) {
+    if (turn_token < 0 || reply_role < 0 || turn_at <= floor) return -1;
+    // As in root_boundary, a turn marker just after BOS opens the prompt, not a reusable history.
+    for (int64_t i = turn_at - 1; i > std::max<int64_t>(floor, 1); --i)
+        if (ids[(size_t) i] == turn_token) {
+            if (i + 1 < (int64_t) ids.size() && ids[(size_t) i + 1] == reply_role) return -1;
+            return i;
+        }
+    return -1;
+}
+
+/// Source for the checkpoint a prompt read saves at `to`: the declared root is kRoot; the prompt's turn end,
+/// the non-reply turn before it, and the document/media boundaries are turn checkpoints; every other stop (a
+/// stride inside a long part, a shared-prompt cut) is periodic.
+inline basalt::core::ConversationCheckpoint::Source checkpoint_source(
+    int64_t to, int64_t root_at, int64_t turn_at, int64_t user_at, int64_t document_at, int64_t media_at,
+    int64_t media_prefix_at) {
+    if (to == root_at) return basalt::core::ConversationCheckpoint::kRoot;
+    if (to == turn_at || to == user_at || to == document_at || to == media_at || to == media_prefix_at)
+        return basalt::core::ConversationCheckpoint::kTurnEnd;
+    return basalt::core::ConversationCheckpoint::kPeriodic;
+}
+
 /// The chain's root of a prompt read from token 0: its first turn boundary below `below` (the end of the system prompt,
 /// with the tools), when at least `min_tokens` precede it; -1 for none.  A boundary whose role is `reply_role` opens
 /// the model's own reply: that is the new turn's header (a prompt with no system turn), which no other chat shares, so
@@ -377,8 +404,6 @@ void mark_turn_anchor(std::vector<Checkpoint>& checks, int64_t to) {
 /// equals `live.size()`, which is where `in_slot` admissions leave `live` when the turn checkpoint sits at `n - 1`
 /// before any decode step runs.  `out` takes them shortest first, as a chain holds them (conv_cache.hpp); the others
 /// stay in `checks`, in their order. Optional media boundaries and the strides share the existing pool budget.
-/// Moved, not copied: a checkpoint is the model's whole running state, and the
-/// admission waits for its copy.
 template <class Checkpoint, class IdsEqual>
 void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<int32_t>& live, IdsEqual ids_equal,
                              std::vector<Checkpoint>& out, int64_t media_a = -1, int64_t media_b = -1,

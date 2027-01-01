@@ -271,7 +271,12 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
                     h_dtree_.tokens[t] = path[t];
                     h_dtree_.parent[t] = t - 1;
                     h_dtree_.depth[t] = t;
+                    h_dtree_.mask[t] = t == 31 ? ~0u : (1u << (t + 1)) - 1;
                 }
+                // the card's copy too: a batch window runs on it, and its depths index the sampler's draws
+                if (cudaMemcpyAsync(st_.dtree, &h_dtree_, sizeof(kernels::DraftTree), cudaMemcpyHostToDevice, st_.stream) != cudaSuccess ||
+                    cudaStreamSynchronize(st_.stream) != cudaSuccess)
+                    return fail(m_.o.arch + ": the UBTree drafter failed");
             }
             n = std::min(h_dtree_.n_nodes - 1, max_n);
             for (int i = 0; i < n; ++i) {

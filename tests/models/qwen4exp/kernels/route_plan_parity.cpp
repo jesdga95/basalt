@@ -7,8 +7,12 @@
 // (plus an FP64 CPU reference, norm=true/false, ties, negative logits, NaN handling, missing experts, and
 // batch-width/position invariance).
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/expert_rows.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
+#include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -91,6 +95,56 @@ void bench_pair_plan(cudaStream_t s, float* d_x, uint16_t* d_wr, uint16_t* d_wsh
     const double us_fused = ms_fused * 1000.0 / ITERS;
     std::printf("bench (T=%d, N=%d, NE=%d, K=%d): pair+route_plan %.3f us (%.1f GB/s), fused %.3f us (%.1f GB/s)\n",
                 NT, N_IN, NE, K, us_sep, bytes / (us_sep * 1e3), us_fused, bytes / (us_fused * 1e3));
+}
+
+void bench_pair_dm(cudaStream_t s, float* d_x, uint16_t* d_wr, uint16_t* d_wsh, float* d_l0, float* d_l1,
+                   float* d_g0, float* d_g1, int32_t* d_i0, int32_t* d_i1, float* d_w0, float* d_w1,
+                   DmPlan* d_dm0, DmPlan* d_dm1, int32_t* d_res, uint16_t* d_xh, uint32_t* d_done,
+                   const uint8_t* base) {
+    constexpr int N_IN = 2048, NE = 256, K = 8, ITERS = 2000;
+    for (int nt : {1, 4, 8}) {
+        const double bytes = (double) (NE + 1) * N_IN * 2.0 + (double) nt * N_IN * 4.0 +
+                             (nt > 1 ? (double) nt * N_IN * 2.0 : 0.0);
+        DmRouteArgs ra{};
+        ra.ids = d_i0; ra.x = d_x; ra.n_tok = nt; ra.k = K; ra.n_embd = N_IN; ra.n_expert = NE;
+        ra.res0 = d_res; ra.cache_base = base; ra.blob = 4096; ra.plan = d_dm0; ra.mode = 1;
+        ResidentPlanArgs pa{};
+        pa.res = d_res; pa.n_expert = NE; pa.cache_base = base; pa.blob = 4096; pa.dm_plan = d_dm1;
+        pa.sh_sigmoid = true;
+        if (nt > 1) pa.xh = d_xh;
+        for (int i = 0; i < 100; ++i) {
+            bf16_gemv_fp32_mmvf_pair(d_x, N_IN, d_wr, d_l0, NE, NE, d_wsh, d_g0, 1, 1, N_IN, nt, s);
+            native_router_multi(d_l0, d_i0, d_w0, nt, NE, K, s, true);
+            dec_moe_route(ra, s);
+            native_router_pair_plan_2048(d_x, N_IN, d_wr, d_l1, d_wsh, d_g1, d_i1, d_w1, nt, true, pa, d_done, s);
+        }
+        cudaStreamSynchronize(s);
+        cudaEvent_t a, b;
+        cudaEventCreate(&a);
+        cudaEventCreate(&b);
+        float ms_sep = 0.0f, ms_fused = 0.0f;
+        cudaEventRecord(a, s);
+        for (int i = 0; i < ITERS; ++i) {
+            bf16_gemv_fp32_mmvf_pair(d_x, N_IN, d_wr, d_l0, NE, NE, d_wsh, d_g0, 1, 1, N_IN, nt, s);
+            native_router_multi(d_l0, d_i0, d_w0, nt, NE, K, s, true);
+            dec_moe_route(ra, s);
+        }
+        cudaEventRecord(b, s);
+        cudaEventSynchronize(b);
+        cudaEventElapsedTime(&ms_sep, a, b);
+        cudaEventRecord(a, s);
+        for (int i = 0; i < ITERS; ++i)
+            native_router_pair_plan_2048(d_x, N_IN, d_wr, d_l1, d_wsh, d_g1, d_i1, d_w1, nt, true, pa, d_done, s);
+        cudaEventRecord(b, s);
+        cudaEventSynchronize(b);
+        cudaEventElapsedTime(&ms_fused, a, b);
+        cudaEventDestroy(a);
+        cudaEventDestroy(b);
+        const double us_sep = ms_sep * 1000.0 / ITERS;
+        const double us_fused = ms_fused * 1000.0 / ITERS;
+        std::printf("bench dm (T=%d, N=%d, NE=%d, K=%d): pair+route+dm_mode1 %.3f us (%.1f GB/s), fused %.3f us (%.1f GB/s)\n",
+                    nt, N_IN, NE, K, us_sep, bytes / (us_sep * 1e3), us_fused, bytes / (us_fused * 1e3));
+    }
 }
 
 }  // namespace
@@ -222,6 +276,8 @@ int main(int argc, char** argv) {
     cudaMemcpy(d_wr, wr.data(), wr.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(d_wsh, wsh.data(), wsh.size() * 2, cudaMemcpyHostToDevice);
 
+    uint16_t* d_xh = nullptr;
+    if (cudaMalloc(&d_xh, 8 * N_IN * sizeof(uint16_t)) != cudaSuccess) return 1;
     long pair_bad = 0, pair_windows = 0;
     double max_abs = 0.0, max_rel = 0.0;
     std::vector<float> x8((size_t) 8 * N_IN);
@@ -259,6 +315,10 @@ int main(int argc, char** argv) {
                 ResidentPlanArgs pa;
                 pa.res = d_res; pa.n_expert = NE2; pa.cache_base = base; pa.blob = 4096; pa.plan = d_p1; pa.capx = capx;
                 pa.plan_err = d_e1;
+                if (norm) {
+                    pa.xh = d_xh;
+                    cudaMemset(d_xh, 0, (size_t) nt * N_IN * sizeof(uint16_t));
+                }
                 native_router_pair_plan_2048(d_x, N_IN, d_wr, d_l2, d_wsh, d_g1, d_i1, d_w1, nt, norm, pa, d_done, s);
                 if (cudaStreamSynchronize(s) != cudaSuccess) { std::printf("route_plan_parity: pair CUDA error\n"); return 1; }
 
@@ -285,6 +345,15 @@ int main(int argc, char** argv) {
                                 i0 == i1 &&
                                 std::memcmp(w0.data(), w1.data(), w0.size() * 4) == 0 &&
                                 p0 == p1 && e0 == e1 && done == 0u;
+                if (pa.xh) {
+                    std::vector<uint16_t> xh((size_t) nt * N_IN);
+                    cudaMemcpy(xh.data(), d_xh, xh.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+                    for (int i = 0; i < nt * N_IN; ++i) {
+                        const uint16_t v = xh[xt::xh_pos(i)];
+                        if (std::isnan(x8[i]) ? !std::isnan(f32_from_f16(v)) : v != f16_from_f32(x8[i]))
+                            ++pair_bad;
+                    }
+                }
                 ++pair_windows;
                 if (!ok) ++pair_bad;
 
@@ -333,10 +402,147 @@ int main(int argc, char** argv) {
             ++pair_bad;
     }
 
+    // Single-GPU dm_plan + sh_sigmoid parity against bf16_gemv_fp32_mmvf_pair + native_router_multi + dec_moe_route(mode=1).
+    DmPlan *d_dm0 = nullptr, *d_dm1 = nullptr;
+    unsigned long long* d_soff = nullptr;
+    float* d_ones = nullptr;
+    if (cudaMalloc(&d_dm0, sizeof(DmPlan)) != cudaSuccess || cudaMalloc(&d_dm1, sizeof(DmPlan)) != cudaSuccess ||
+        cudaMalloc(&d_soff, NE2 * sizeof(unsigned long long)) != cudaSuccess ||
+        cudaMalloc(&d_ones, 8 * sizeof(float)) != cudaSuccess)
+        return 1;
+    std::vector<unsigned long long> soff(NE2);
+    for (int i = 0; i < NE2; ++i) soff[i] = (unsigned long long) i * 7168ull + 512ull;
+    cudaMemcpy(d_soff, soff.data(), NE2 * sizeof(unsigned long long), cudaMemcpyHostToDevice);
+    long dm_bad = 0, dm_windows = 0;
+    std::vector<int32_t> saved_dm_ids_t0;
+    std::vector<float> saved_dm_w_t0, saved_dm_g_t0;
+    for (int nt = 1; nt <= 8; ++nt) {
+        for (bool norm : {true, false}) {
+            for (int mode = 0; mode < 4; ++mode) {   // 0: all-hit, 1: ~65% hit, 2: all-miss, 3: ~65% hit + slot_off
+                std::vector<int32_t> res(NE2, -1);
+                if (mode != 2) {
+                    std::vector<int32_t> slots(NE2);
+                    std::iota(slots.begin(), slots.end(), 0);
+                    std::shuffle(slots.begin(), slots.end(), rng);
+                    const int keep = mode == 0 ? NE2 : (NE2 * 65) / 100;
+                    for (int i = 0; i < keep; ++i) res[slots[i]] = i;
+                }
+                const unsigned long long* so = mode == 3 ? d_soff : nullptr;
+                cudaMemcpy(d_x, x8.data(), (size_t) nt * N_IN * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_res, res.data(), NE2 * 4, cudaMemcpyHostToDevice);
+                cudaMemset(d_l, 0x5a, (size_t) nt * NE2 * 4);
+                cudaMemset(d_l2, 0x5a, (size_t) nt * NE2 * 4);
+                cudaMemset(d_g0, 0x5a, (size_t) nt * 4);
+                cudaMemset(d_g1, 0x5a, (size_t) nt * 4);
+                cudaMemset(d_dm0, 0x5a, sizeof(DmPlan));
+                cudaMemset(d_dm1, 0x5a, sizeof(DmPlan));
+                cudaMemset(d_done, 0, 4);
+
+                bf16_gemv_fp32_mmvf_pair(d_x, N_IN, d_wr, d_l, NE2, NE2, d_wsh, d_g0, 1, 1, N_IN, nt, s);
+                native_router_multi(d_l, d_i0, d_w0, nt, NE2, K2, s, norm);
+                DmRouteArgs ra{};
+                ra.ids = d_i0; ra.x = d_x; ra.n_tok = nt; ra.k = K2; ra.n_embd = N_IN; ra.n_expert = NE2;
+                ra.res0 = d_res; ra.cache_base = base; ra.slot_off = so; ra.blob = 4096; ra.plan = d_dm0; ra.mode = 1;
+                dec_moe_route(ra, s);
+                std::vector<float> ones((size_t) nt, 1.0f);
+                cudaMemcpy(d_ones, ones.data(), (size_t) nt * sizeof(float), cudaMemcpyHostToDevice);
+                shared_expert_apply_gate(d_x, nullptr, d_g0, d_ones, 1, nt, s, nullptr);
+
+                ResidentPlanArgs pa{};
+                pa.res = d_res; pa.n_expert = NE2; pa.cache_base = base; pa.slot_off = so; pa.blob = 4096;
+                pa.dm_plan = d_dm1;
+                pa.sh_sigmoid = true;
+                if (nt > 1) {
+                    pa.xh = d_xh;
+                    cudaMemset(d_xh, 0, (size_t) nt * N_IN * sizeof(uint16_t));
+                }
+                native_router_pair_plan_2048(d_x, N_IN, d_wr, d_l2, d_wsh, d_g1, d_i1, d_w1, nt, norm, pa, d_done, s);
+                if (cudaStreamSynchronize(s) != cudaSuccess) { std::printf("route_plan_parity: dm pair CUDA error\n"); return 1; }
+
+                std::vector<float> l0((size_t) nt * NE2), l1((size_t) nt * NE2), g0(nt), g1(nt);
+                std::vector<float> w0((size_t) nt * K2), w1((size_t) nt * K2);
+                std::vector<int32_t> i0((size_t) nt * K2), i1((size_t) nt * K2);
+                DmPlan dm0{}, dm1{};
+                uint32_t done = 99;
+                cudaMemcpy(l0.data(), d_l, l0.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(l1.data(), d_l2, l1.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(g0.data(), d_ones, g0.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(g1.data(), d_g1, g1.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(i0.data(), d_i0, i0.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(i1.data(), d_i1, i1.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(w0.data(), d_w0, w0.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(w1.data(), d_w1, w1.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(&dm0, d_dm0, sizeof(DmPlan), cudaMemcpyDeviceToHost);
+                cudaMemcpy(&dm1, d_dm1, sizeof(DmPlan), cudaMemcpyDeviceToHost);
+                cudaMemcpy(&done, d_done, 4, cudaMemcpyDeviceToHost);
+
+                const int ng = dm0.counts[0], ne = dm0.counts[1], nent = nt * K2;
+                const bool plan_ok =
+                    std::memcmp(dm0.counts, dm1.counts, 4 * sizeof(int32_t)) == 0 &&
+                    std::memcmp(dm0.start, dm1.start, (size_t) (ng + 1) * sizeof(int32_t)) == 0 &&
+                    (ng == 0 || std::memcmp(dm0.ptr, dm1.ptr, (size_t) ng * sizeof(unsigned long long)) == 0) &&
+                    (ne == 0 || (std::memcmp(dm0.dst, dm1.dst, (size_t) ne * sizeof(int32_t)) == 0 &&
+                                 std::memcmp(dm0.tok, dm1.tok, (size_t) ne * sizeof(int32_t)) == 0)) &&
+                    std::memcmp(dm0.kind, dm1.kind, (size_t) nent * sizeof(int32_t)) == 0;
+                const bool ok = std::memcmp(l0.data(), l1.data(), l0.size() * 4) == 0 &&
+                                std::memcmp(g0.data(), g1.data(), g0.size() * 4) == 0 &&
+                                i0 == i1 &&
+                                std::memcmp(w0.data(), w1.data(), w0.size() * 4) == 0 &&
+                                plan_ok && done == 0u;
+                if (pa.xh) {
+                    std::vector<uint16_t> xh((size_t) nt * N_IN);
+                    cudaMemcpy(xh.data(), d_xh, xh.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+                    for (int i = 0; i < nt * N_IN; ++i) {
+                        const uint16_t v = xh[xt::xh_pos(i)];
+                        if (std::isnan(x8[i]) ? !std::isnan(f32_from_f16(v)) : v != f16_from_f32(x8[i]))
+                            ++dm_bad;
+                    }
+                }
+                ++dm_windows;
+                if (!ok) ++dm_bad;
+
+                if (norm && mode == 1) {
+                    if (nt == 1) {
+                        saved_dm_ids_t0.assign(i1.begin(), i1.begin() + K2);
+                        saved_dm_w_t0.assign(w1.begin(), w1.begin() + K2);
+                        saved_dm_g_t0 = {g1[0]};
+                    } else if (std::memcmp(saved_dm_ids_t0.data(), i1.data(), K2 * 4) != 0 ||
+                               std::memcmp(saved_dm_w_t0.data(), w1.data(), K2 * 4) != 0 ||
+                               std::memcmp(saved_dm_g_t0.data(), g1.data(), 4) != 0) {
+                        ++dm_bad;
+                    }
+                }
+            }
+        }
+    }
+    // Position invariance for dm_plan + sh_sigmoid.
+    {
+        std::vector<float> xs = x8;
+        std::copy_n(x8.begin(), N_IN, xs.begin() + (size_t) 5 * N_IN);
+        std::vector<int32_t> res(NE2, -1);
+        for (int i = 0; i < NE2; ++i) res[i] = (i % 3 != 0) ? i : -1;
+        cudaMemcpy(d_x, xs.data(), xs.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_res, res.data(), NE2 * 4, cudaMemcpyHostToDevice);
+        cudaMemset(d_done, 0, 4);
+        ResidentPlanArgs pa{};
+        pa.res = d_res; pa.n_expert = NE2; pa.cache_base = base; pa.blob = 4096; pa.dm_plan = d_dm1; pa.sh_sigmoid = true;
+        native_router_pair_plan_2048(d_x, N_IN, d_wr, d_l2, d_wsh, d_g1, d_i1, d_w1, 8, true, pa, d_done, s);
+        cudaStreamSynchronize(s);
+        std::vector<int32_t> i1(8 * K2);
+        std::vector<float> w1(8 * K2), g1(8);
+        cudaMemcpy(i1.data(), d_i1, i1.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(w1.data(), d_w1, w1.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(g1.data(), d_g1, g1.size() * 4, cudaMemcpyDeviceToHost);
+        if (std::memcmp(saved_dm_ids_t0.data(), i1.data() + 5 * K2, K2 * 4) != 0 ||
+            std::memcmp(saved_dm_w_t0.data(), w1.data() + 5 * K2, K2 * 4) != 0 ||
+            std::memcmp(saved_dm_g_t0.data(), g1.data() + 5, 4) != 0)
+            ++dm_bad;
+    }
+
     std::printf("route_plan_parity: %ld plan windows (%ld mismatches), %ld pair_plan windows (%ld mismatches), "
-                "cpu fp64 max_abs %.3e max_rel %.3e\n",
-                windows, bad, pair_windows, pair_bad, max_abs, max_rel);
-    if (do_bench && bad == 0 && pair_bad == 0) {
+                "%ld dm_plan windows (%ld mismatches), cpu fp64 max_abs %.3e max_rel %.3e\n",
+                windows, bad, pair_windows, pair_bad, dm_windows, dm_bad, max_abs, max_rel);
+    if (do_bench && bad == 0 && pair_bad == 0 && dm_bad == 0) {
         std::vector<int32_t> res(NE2);
         std::iota(res.begin(), res.end(), 0);
         cudaMemcpy(d_x, x8.data(), x8.size() * 4, cudaMemcpyHostToDevice);
@@ -344,6 +550,16 @@ int main(int argc, char** argv) {
         cudaMemset(d_done, 0, 4);
         bench_pair_plan(s, d_x, d_wr, d_wsh, d_l, d_l2, d_g0, d_g1, d_i0, d_i1, d_w0, d_w1, d_p0, d_p1, d_res, d_e0,
                         d_e1, d_done, base, capx);
+        for (int i = 0; i < NE2; ++i) res[i] = (i % 3 != 0) ? i : -1;
+        cudaMemcpy(d_res, res.data(), NE2 * 4, cudaMemcpyHostToDevice);
+        cudaMemset(d_done, 0, 4);
+        bench_pair_dm(s, d_x, d_wr, d_wsh, d_l, d_l2, d_g0, d_g1, d_i0, d_i1, d_w0, d_w1, d_dm0, d_dm1, d_res, d_xh,
+                      d_done, base);
     }
-    return (bad == 0 && pair_bad == 0) ? 0 : 1;
+    cudaFree(d_ones);
+    cudaFree(d_soff);
+    cudaFree(d_dm1);
+    cudaFree(d_dm0);
+    cudaFree(d_xh);
+    return (bad == 0 && pair_bad == 0 && dm_bad == 0) ? 0 : 1;
 }

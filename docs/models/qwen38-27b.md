@@ -82,16 +82,16 @@ every draft of the block; the draft policy reads each draft's confidence to pick
 token per step. `--suffix-draft N` (default 3, `0` = off)
 also fills a window from an earlier repeat of at least N tokens in the context, where the draft policy expects it to pay.
 Output is exactly plain decoding's: a row's arithmetic does not depend on the window's rows, drafted or not, alone or batched.
-A sampled request without a `seed` draws the block drafter's drafts and keeps them by speculative sampling: its tokens follow the
-model's distribution exactly, and more drafts are kept than the drafter's best guesses would give
+With DFlash 2, a sampled request without a `seed` draws the block drafter's drafts and keeps them by speculative sampling:
+its tokens follow the model's distribution exactly, and more drafts are kept than the drafter's best guesses would give
 ([precision](../precision/qwen38-27b.md#sampling-with-drafts)).
 
 The optional [UBTree drafter](https://huggingface.co/inclusionAI/Qwen3.8-27B-UBTree) converts with the same `--drafter`
 option ([conversion](../model-file/qwen38-27b.md#ubtree-drafter)). Its trained block has 16 positions and 64 candidates
 per depth. The selector builds a tree of 16 verification nodes by default; `--spec` caps that budget, up to 32.
 A tree consisting of one chain uses the ordinary causal verifier; branches use ancestor-masked attention and recurrent
-state updates. Sampled requests use causal chains; narrow lists without a seed use rejection sampling.
-The draft backbone batches across slots; pending trees verify individually. Tree arithmetic can change rounding and
+state updates. Sampled requests keep a branch where the sampler's own draw at a node picks it.
+The draft backbone batches across slots, and their trees verify in one window. Tree arithmetic can change rounding and
 greedy output ([precision](../precision/qwen38-27b.md#ubtree-verification)).
 
 One RTX 5090 at 475 W, int8 KV, default windows, ABBA followed by BAAB (four cold engine runs per pack,
@@ -164,8 +164,8 @@ Three or more cards (up to eight) each hold one band; the residual is handed fro
   fit, layers move onto a card that has room. `gpu-share` and `--diag-gpu-cut` stay as given and are not moved. A part that
   still does not fit is refused with its numbers (lower that card's `gpu-share`, `--max-context` or `--max-running`). Nothing is
   priced: a model that fits one card splits only when you say so.
-- **Checkpoints** do not record which layers each card held. Restoring one after the cut has moved reads each card's GDN state
-  and the drafter rings at the sizes of the old cut, so those bytes are swapped.
+- **A conversation on disk** belongs to the cut that saved it when a drafter is on: under another one its drafter state would lie
+  between other layers' GDN state, so it is not used there and the prompt is read again.
 - **Decode:** each card runs its layers of every window as its own CUDA graph; the residual crosses through page-locked RAM that both
   graphs read and write with kernels, and the main card reads the block drafter's rows of the later layers back. Every product on the
   second card is planned as on the main card, so the output is the main card's alone to the bit, at every window width, with

@@ -71,6 +71,9 @@ template <class A>
 void lay_tp_draft_own(Drafts& d, A&& a) {
     d.lp = (float*) a((size_t) kMaxDrafts * bk::kLogprobStride * 4);
     d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);
+    d.q_ids = (int32_t*) a((size_t) kMaxDrafts * 4 * 4);
+    d.q_p = (float*) a((size_t) kMaxDrafts * 4 * 4);
+    d.draw_params = (TpDraftDrawParams*) a(sizeof(TpDraftDrawParams));
 }
 
 uint64_t tp_fixed_bytes(const Geometry& g, bool mtp, int rows) {
@@ -214,13 +217,14 @@ bool Session::init_tp2(std::string& err) {
     *keep_h_ = 0;
 
     if (mtp) {
-        if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4, cudaHostAllocPortable) != cudaSuccess) {
+        if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4 + 128, cudaHostAllocPortable) != cudaSuccess) {
             err = "cannot pin tensor-mode portable drafter staging";
             return false;
         }
         pinned_.push_back(h);
         ds_.io_h = (int32_t*) h;
         ds_.lp_h = (float*) h + 64;
+        draw_hp_ = reinterpret_cast<TpDraftDrawParams*>((char*) h + ((64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4 + 63) & ~(size_t) 63));
     }
 
     if (m_.tp_link() == bk::TpLink::Host) {
@@ -419,7 +423,10 @@ void Session::sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaC
 void Session::sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
                        const int32_t* pos, int64_t keys, float* out, bool xq) {
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
-    sdsa_keys_tp2(rank, w, s, c, x, rows, pos, false, xq);
+    // With keys <= top_k every key participates, so idx_scores/idx_topk return without reading the queries:
+    // skip the index-query norm/quantize/projection (the graph key carries the exact key count, so the two
+    // regimes capture separately). Index-key generation and cache writes stay in sdsa_keys_tp2 either way.
+    sdsa_keys_tp2(rank, w, s, c, x, rows, pos, keys <= g_.top_k, xq);
     const int64_t ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);

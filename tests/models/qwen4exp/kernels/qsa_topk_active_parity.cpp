@@ -21,7 +21,7 @@ struct Case { int64_t ctx, queries; int mode; };
 bool check(Case c) {
     constexpr int64_t stride = 262144 / 4 + 2;
     const auto s = k::qsa_real_shapes();
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t cap = k::qsa_selection_capacity(s);
     std::vector<int32_t> steps((size_t)(c.queries * k::kStepCount));
     std::vector<float> scores((size_t)(c.queries * stride), -999.f);
     std::mt19937 rng(742913);

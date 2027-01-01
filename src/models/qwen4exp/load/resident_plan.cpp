@@ -104,8 +104,8 @@ int resident_plan(Context& context) {
     // refills after the prompt, and the refill is the PCIe link's.  When experts stream from RAM, every chunk streams
     // them again, so fewer, longer chunks read faster and that card keeps the larger cap; so do cards in a mode of their
     // own (gpu-mode peer, layer split).
-    // STQ PAIR1 packs dequantize routed experts to FP16 per chunk, so splitting a ~16K-24K prompt into two chunks
-    // doubles expert dequant and GEMM launch work; allow up to 32768 tokens per chunk (bounded by lendable cache slots).
+    // STQ PAIR1 packs keep expert weights compressed and use compact prompt scratch, so allowing up to 32768 tokens
+    // per chunk avoids splitting ~16K-24K prompts into two chunks when lendable cache slots cover it.
     const auto& ex_lay = basalt::kernels::cpu::expert_layout();
     bool stq_dequant = false;
     if (ex_lay.native) {
@@ -181,18 +181,9 @@ int resident_plan(Context& context) {
                     ok = basalt::core::host_plan((size_t) chunk_max * (size_t) (g.hc * g.n_embd) * sizeof(float));
         }
         if (ok && o.serve && o.prompt_cache > 0) {
-            uint64_t bytes = 0;   // a checkpoint: every stage's part
+            uint64_t bytes = 0;   // a checkpoint: the whole running state (every stage / TP rank plus head)
             std::vector<uint64_t> parts;
-            checkpoint_parts(g, ss, stages, bytes, parts);
-            if (context.tp != nullptr && context.tp->active) {
-                bytes += basalt::core::conversation_checkpoint_bytes(context.tp->ss, g);
-                basalt::core::ConversationStateSizes z;
-                std::string ze;
-                const bool known = basalt::core::conversation_session_sizes(g, context.tp->ss, z, ze);
-                parts.push_back(known && z.gdn >= basalt::core::CheckpointBytes::allocator_type::kMinBytes
-                                    ? (uint64_t) z.gdn
-                                    : 0);
-            }
+            checkpoint_parts(g, ss, stages, context.tp != nullptr && context.tp->active ? &context.tp->ss : nullptr, bytes, parts);
             const CheckpointBlocks cb = checkpoint_blocks(bytes, parts, (uint64_t) o.checkpoint_pool_mib << 20,
                                                           o.prompt_cache, 0);
             if (cb.pool == 0)
@@ -287,9 +278,11 @@ int resident_plan(Context& context) {
         const uint64_t spares_excl =
             adapt_fast_on ? (uint64_t) (o.adapt_swaps * kSatBoost + std::max(o.peer_adapt_swaps, o.adapt_swaps)) * blob : 0;
         // the lent slots' copies and the spares are kept as far as RAM allows: they do not decide whether the complement fits;
-        // on an integrated GPU that already holds every expert in VRAM, duplicate copies and swap spares are omitted
-        in.extra_full = skip_uma_resident ? 0 : lent_bytes + spares_full;
-        in.extra_peer_excl = skip_uma_resident ? 0 : lent_bytes + spares_excl;
+        // on an integrated GPU the lent slots have no copies (lent_slots_backed), and one that already holds every expert
+        // in VRAM needs no swap spares either
+        const uint64_t lent_copies = o.lent_backed ? lent_bytes : 0;
+        in.extra_full = skip_uma_resident ? 0 : lent_copies + spares_full;
+        in.extra_peer_excl = skip_uma_resident ? 0 : lent_copies + spares_excl;
         const uint64_t ram_res = basalt::platform::ram_reserve();
         const uint64_t headroom =
             std::max(o.resident_headroom, basalt::core::plan_reserve(ram_res)) +

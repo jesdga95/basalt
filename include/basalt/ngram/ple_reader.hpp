@@ -104,6 +104,10 @@ public:
     const ReaderStats& stats() const;
     ReaderStats snapshot() const;
     void reset_stats();
+    /// The stall report's line on the reads under way: how many are queued and out, how many finished, and how long ago
+    /// the last one did, so that two looks tell slow reads from stopped ones. Never waits for the reader's lock; empty
+    /// when no table is read from the SSD.
+    std::string stall_line() const;
     uint64_t cache_capacity() const;
     uint64_t cache_size() const;
 

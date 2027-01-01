@@ -584,8 +584,26 @@ VisionOut vision_run(const model::ModelAdapter& a, const std::string& pack, cons
 
 int main(int argc, char** argv) {
     std::string greedy_dump;
-    const std::string pack = resolve_pack(argc, argv, &greedy_dump);
+    const bool same_only = argc == 2 && std::string(argv[1]) == "--same-device";
+    const std::string pack = resolve_pack(same_only ? 1 : argc, argv, &greedy_dump);
     const std::vector<int> devs = sm120_devices();
+    if (same_only) {
+        if (pack.empty() || devs.empty()) return 77;
+        const auto adapter = models::mistral5::make_adapter();
+        const std::vector<int> pair = {devs.front(), devs.front()};
+        for (bool mtp : {false, true}) {
+            Setup su;
+            su.mtp = mtp;
+            const Out reference = run(*adapter, pack, su, devs);
+            su.cards = 2;
+            su.same = true;
+            for (int cut : {1, 2}) {
+                su.cut = cut;
+                compare(reference, run(*adapter, pack, su, pair), "same-device split");
+            }
+        }
+        return failures ? 1 : 0;
+    }
     if (pack.empty() || devs.size() < 2) {
         std::printf("skip: no Mistral 5 tiny pack (argument, BASALT_MISTRAL5_PACK or tools/convert/mistral5_tiny_pack.py) "
                     "or fewer than two sm_120 GPUs\n");

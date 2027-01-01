@@ -257,7 +257,7 @@ void lay_batch_drafts(BatchScratch& b, const Geometry& g, int rows, A&& a) {
 // One card's row tables: its local sparse-attention caches (and card 0's MTP block slot) and its DeltaProduct segments.
 template <class A>
 void lay_card_tables(BatchCard& c, int caches, A&& a) {
-    c.row_kv = (const uint8_t**) a((size_t) std::max(caches, 0) * kBatchCap * sizeof(void*));
+    c.row_kv = (uint8_t**) a((size_t) 2 * std::max(caches, 0) * kBatchCap * sizeof(void*));
     c.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
     c.seg_of = (uint8_t*) a((size_t) kBatchCap);
     c.tap_row = (float**) a((size_t) kBatchCap * sizeof(float*));
@@ -430,9 +430,9 @@ bool batch_init_impl(BatchScratch& b, const Geometry& g, int ncards, DevOf&& dev
         const auto a = [&](size_t n) { return core::device_take(bc.bufs, n, ok); };
         if (rows <= 0) continue;
         const int caches = split ? sdsa_n_of(c) + ((c == 0 && mtp) ? 1 : 0) : g.sdsa_layers() + 1;
-        bc.row_kv_layers = std::max(caches, 0);
+        bc.row_kv_layers = 2 * std::max(caches, 0);
         if (!(same && c > 0)) lay_work(bc.w, g, rows, context, a, true);
-        lay_card_tables(bc, bc.row_kv_layers, a);
+        lay_card_tables(bc, caches, a);
     }
     if (!ok) {
         cudaGetLastError();

@@ -96,8 +96,10 @@ struct Prefill::Run::Chunk {
     i8::Epilogue out_epi() const { return m.tp_sync != nullptr ? i8::Epilogue::Store : i8::Epilogue::StoreBF16; }
     bool use_sparse_history(const core::QsaState& st, int64_t gdn_ahead, int stage_mode) const;
     bool stage_history(int64_t l);
+    bool needs_final_rows() const { return owner.next_ != nullptr || (owner.on_chunk && owner.on_chunk_needs_rows); }
+    bool skip_last_layer_tail(int64_t l) const;
     bool gdn(const core::LayerView& v);
-    bool qsa(const core::LayerView& v);
+    bool qsa(const core::LayerView& v, bool kv_only = false);
     bool moe(int64_t l, const core::LayerView& v);
     bool shared_expert(const core::LayerView& v, const core::WeightRef* wgi, const core::WeightRef* wsg,
                        const core::WeightRef* wsu, const core::WeightRef* wsd, bool gate_done);

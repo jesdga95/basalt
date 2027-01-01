@@ -100,6 +100,25 @@ struct DecodePlan {
     }
 };
 
+// Resident routes are cumulative device counters. A failed read may have overwritten part of the
+// scratch buffer, so only a complete read advances the baseline for the next map.
+struct ResidentRoutes {
+    std::vector<uint32_t> seen, delta;
+
+    void reset(size_t total) {
+        seen.assign(total, 0);
+        delta.assign(total, 0);
+    }
+
+    template<class Read>
+    bool sample(Read read) {
+        if (!read(delta.data(), delta.size())) return false;
+        for (size_t i = 0; i < seen.size(); ++i) seen[i] = delta[i] - seen[i];   // wraps as the counters do
+        seen.swap(delta);
+        return true;
+    }
+};
+
 struct ResidencyState {
     size_t on_card_count = 0;
     bool all_on_card = false;
@@ -157,9 +176,10 @@ inline uint64_t draft_graph_key(int64_t keys, int steps, bool ram, bool off_card
 
 inline int64_t draft_graph_keys(uint64_t key) { return (int64_t) (key >> kDraftGraphSuffixBits); }
 
-inline void append_batch_graph_key(std::vector<uint64_t>& key, bool any_head, bool all_on_card) {
+inline void append_batch_graph_key(std::vector<uint64_t>& key, bool any_head, bool all_on_card, bool adapted = false) {
     key.push_back(any_head ? 1u : 0u);
     key.push_back(all_on_card ? 1u : 0u);
+    key.push_back(adapted ? 1u : 0u);
 }
 
 /// Whether VRAM expert placement is automatic (eligible to borrow the unbacked KV tail past kDefaultContext

@@ -3,7 +3,9 @@
 // from page-locked RAM.
 #include "models/mistral5/vision.hpp"
 
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/log.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -62,9 +64,11 @@ Taps taps(int src, int dst) {
 
 bool cuda_ok(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
-    err = std::string(what) + ": " + cudaGetErrorString(e);
+    err = std::string(what) + ": " + core::cuda_error_text(e);
     return false;
 }
+
+bool is_pin_refusal(cudaError_t e) { return e == cudaErrorMemoryAllocation || e == cudaErrorOperatingSystem || e == cudaErrorNotSupported; }
 
 bool blas_ok(cublasStatus_t s, const char* what, std::string& err) {
     if (s == CUBLAS_STATUS_SUCCESS) return true;
@@ -144,6 +148,8 @@ struct ImageEncoder::Impl {
     uint8_t* host = nullptr;   // page-locked: globals plus either all layers (pinned_all) or 2 streaming staging buffers
     uint64_t host_bytes = 0;
     bool pinned_all = false;
+    bool weights_pinned = false;
+    bool full_pin_refused = false;
     int fd = -1;
     std::vector<std::array<uint64_t, 6>> layer_off;   // pack file offsets of each layer's 6 slices (when !pinned_all)
     // Opened at staging, before the expert tier fills the card: cublasCreate takes device memory outside the encode's
@@ -152,7 +158,7 @@ struct ImageEncoder::Impl {
 
     ~Impl() {
         if (blas) cublasDestroy(blas);
-        if (host) cudaFreeHost(host);
+        if (host) (void) free_staged_weights(host, weights_pinned);
     }
     bool init(const Geometry& g, std::string& err) {
         W = g.v_width;
@@ -242,9 +248,48 @@ struct ImageEncoder::Impl {
     }
 };
 
+bool alloc_staged_weights(uint8_t*& ptr, bool& pinned, uint64_t bytes, std::string& err, int simulated_pin_error) {
+    ptr = nullptr;
+    pinned = false;
+    if (bytes == 0) {
+        err = "staging the encoder's weights: empty allocation";
+        return false;
+    }
+    void* raw = nullptr;
+    const cudaError_t status = simulated_pin_error ? static_cast<cudaError_t>(simulated_pin_error)
+                                                   : cudaHostAlloc(&raw, (size_t) bytes, cudaHostAllocPortable);
+    if (status == cudaSuccess) {
+        ptr = static_cast<uint8_t*>(raw);
+        pinned = true;
+        return true;
+    }
+    if (!is_pin_refusal(status)) return cuda_ok(status, "pinning the encoder's staging", err);
+    if (simulated_pin_error == 0) (void) cudaGetLastError();
+    ptr = static_cast<uint8_t*>(platform::alloc_aligned((size_t) bytes, 4096));
+    if (ptr == nullptr) {
+        err = "staging the encoder's weights: " + core::cuda_error_text(status) +
+              " (pageable fallback failed)" + platform::commit_headroom_note();
+        return false;
+    }
+    basalt::log::warn("basalt mistral5", "cannot pin %.0f MiB for the image encoder weights (%s), falling back to pageable memory",
+                      (double) bytes / 1048576.0, core::cuda_error_text(status).c_str());
+    return true;
+}
+
+int free_staged_weights(uint8_t*& ptr, bool& pinned) {
+    if (ptr == nullptr) { pinned = false; return (int) cudaSuccess; }
+    const cudaError_t status = pinned ? cudaFreeHost(ptr) : (platform::free_aligned(ptr), cudaSuccess);
+    ptr = nullptr;
+    pinned = false;
+    return (int) status;
+}
+
 ImageEncoder::ImageEncoder() = default;
 ImageEncoder::~ImageEncoder() = default;
 
+bool ImageEncoder::weights_pinned() const { return impl_ && impl_->weights_pinned; }
+bool ImageEncoder::full_pin_refused() const { return impl_ && impl_->full_pin_refused; }
+void ImageEncoder::set_fail_pinned_weights(bool fail) { fail_pinned_weights_ = fail; }
 uint64_t ImageEncoder::weights_bytes() const { return impl_ ? impl_->host_bytes : 0; }
 
 uint64_t ImageEncoder::region_bytes(const Geometry& g, int cols, int rows) {
@@ -282,15 +327,24 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, uint64_t ra
     platform::HostMemory hm;
     const bool have_hm = hm_override ? (hm = *hm_override, true) : platform::host_available_memory(hm);
     const bool try_full = have_hm && can_pin_all(g, hm, ram_reserve);
-    if (try_full && cudaHostAlloc((void**) &m->host, full_bytes, cudaHostAllocPortable) == cudaSuccess) {
-        m->pinned_all = true;
-        m->host_bytes = full_bytes;
-    } else {
-        if (try_full) (void) cudaGetLastError();   // clear failed full-pin attempt before ring fallback
-        m->host = nullptr;
+    if (try_full && !fail_pinned_weights_) {
+        void* raw = nullptr;
+        const cudaError_t status = cudaHostAlloc(&raw, (size_t) full_bytes, cudaHostAllocPortable);
+        if (status == cudaSuccess) {
+            m->host = static_cast<uint8_t*>(raw);
+            m->pinned_all = m->weights_pinned = true;
+            m->host_bytes = full_bytes;
+        } else {
+            if (!is_pin_refusal(status)) return cuda_ok(status, "pinning the encoder's staging", err);
+            m->full_pin_refused = true;
+            (void) cudaGetLastError();   // clear failed full-pin attempt before ring fallback
+        }
+    }
+    if (!m->host) {
         m->pinned_all = false;
         m->host_bytes = ring_bytes;
-        if (!cuda_ok(cudaHostAlloc((void**) &m->host, m->host_bytes, cudaHostAllocPortable), "pinning the encoder's staging", err))
+        if (!alloc_staged_weights(m->host, m->weights_pinned, m->host_bytes, err,
+                                  fail_pinned_weights_ ? (int) cudaErrorMemoryAllocation : 0))
             return false;
     }
     auto read = [&](const std::string& name, int type, uint64_t bytes, uint8_t* dst) {
@@ -420,16 +474,17 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
         r = m.carve(base, n);
         // the workspace after the stream: cublasSetStream resets a handle to the default pool, which this model's start
         // shrinks (ModelAdapter::blas_own_workspaces)
-        cublasSetStream(blas, s);
-        cublasSetWorkspace(blas, r.ws, kCublasWorkspace);
+        ok = blas_ok(cublasSetStream(blas, s), "the encoder's stream", err) &&
+             blas_ok(cublasSetWorkspace(blas, r.ws, kCublasWorkspace), "the encoder's workspace", err);
     }
     const float one = 1.f, zero = 0.f;
     // Y[rows][out] (+)= X[rows][in] . Wt[out][in]^T; X, Wt of type `in_t`, Y of type `out_t`
     auto linear = [&](const void* X, const void* Wt, void* Y, int rows_, int in, int outn, cudaDataType in_t,
                       cudaDataType out_t, bool accumulate) {
-        return ok && blas_ok(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, outn, rows_, in, &one, Wt, in_t, in, X, in_t, in,
-                                          accumulate ? &one : &zero, Y, out_t, outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-                             "an encoder product", err);
+        ok = ok && blas_ok(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, outn, rows_, in, &one, Wt, in_t, in, X, in_t, in,
+                                        accumulate ? &one : &zero, Y, out_t, outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                           "an encoder product", err);
+        return ok;
     };
     uint8_t* stage_base = m.host + m.g_bytes;
     auto fetch = [&](int l) {   // DMA layer l from pinned RAM when pinned_all, else stream through pinned stage[l % 2]
