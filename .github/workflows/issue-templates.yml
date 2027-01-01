@@ -1,0 +1,35 @@
+name: Issue templates
+
+on:
+  issues:
+    types: [opened, edited, reopened]
+  schedule:
+    - cron: '17 * * * *'
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: issue-templates-${{ github.event.issue.number || 'sweep' }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/ISSUE_TEMPLATE
+            tools/issue_templates.py
+            tools/pr_policy.py
+          sparse-checkout-cone-mode: false
+      - run: python3 -m pip install PyYAML==6.0.3
+      - name: Check report or expire outstanding warnings
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.event.issue.number }}
+        run: python3 tools/issue_templates.py
