@@ -98,12 +98,14 @@ public:
     int64_t preempted_total_ = 0, sched_preemptions_ = 0;   // preemptions since the start; as the last INFO line said
     std::string sched_which_;                                // the preempted slots the last INFO line named
     Clock::time_point swapped_room_since_{};                 // every active slot swapped with no room: grace before `room`
-    bool slot_ready(int b) override { return (size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]; }
+    bool slot_ready(int b) override {
+        return !bs[(size_t) b].swapped && ((size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]);
+    }
     basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override;
     void sleep_command(bool down, std::string& e, std::string& reply) override;
     Flow run_request() override;
-    void enc_command(const std::string& cmd) override;
+    bool enc_command(const std::string& cmd) override;
     bool enc_working() override;
     void enc_poll() override;
     void stop_enc_worker();
@@ -157,7 +159,7 @@ public:
                         bool say = true, bool* failed = nullptr, bool* refused_before = nullptr,
                         basalt::core::Admission* admit_why = nullptr);
     bool park_current(size_t held, int64_t kept) override;
-    bool park_untiered(bool handoff);
+    bool park_untiered();
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;
     bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) override;
     bool slots_share_cells() const override { return false; }
@@ -241,8 +243,9 @@ public:
     bool pool_trim_partials(int b);
     bool release_partials(int b);
     basalt::model::Result pool_admit(int b, int64_t positions, int64_t prompt_tokens = 0);
-    basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false, int64_t prompt_tokens = 0);
-    bool pool_yield(int b, int64_t positions, bool solo, bool& failed, int64_t prompt_tokens = 0);
+    basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false, int64_t prompt_tokens = 0,
+                                    bool decode_window = false);
+    bool pool_yield(int b, int64_t positions, bool solo, bool& failed, int64_t prompt_tokens = 0, bool decode_window = false);
     bool expire_idle_conversations() override;
     bool pool_yield_read(int b, int64_t tokens);
     int pool_waiting() const;
@@ -277,9 +280,10 @@ private:
     struct EncOutcome {
         std::vector<std::string> replies;
         std::string fail;
+        bool ok = true;
     };
     EncOutcome enc_run_job(const std::string& cmd, const std::vector<basalt::model::ModelSession::ImageKvHold>& holds,
-                           basalt::model::ModelSession* sess);
+                           basalt::model::ModelSession* sess, bool worker);
     void enc_worker_loop();
     std::mutex enc_mu_, enc_run_mu_;
     std::condition_variable enc_cv_;
@@ -490,6 +494,7 @@ private:
                    basalt::core::SavedConversation& out, std::string& error, bool& ok) override;
     Flow restore_image() override;
     void retain_image() override;
+    void lend_image() override;
     void drop_stale_reuse() override { rt_.conversations->drop_reuse_unless(&rt_.session()); }
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }
     bool slot_leave() override { rt_.set_active(0); return true; }

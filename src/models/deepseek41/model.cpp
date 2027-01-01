@@ -2,10 +2,12 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/program/flag_rules.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/peer_experts.hpp"
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
@@ -32,6 +34,7 @@
 #include "models/deepseek41/prefill_ffn.hpp"
 #include "models/deepseek41/session.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
+#include "basalt/prefill/moe_stq.hpp"
 #include "models/deepseek41/vhead_policy.hpp"
 
 #include <cuda_runtime.h>
@@ -291,7 +294,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         s.profile_layer_lo = lo;
     }
     // For compact IQ and STQ/EXL3 experts the GPU stages ready RAM misses over PCIe through non-evicting scratch under
-    // the adaptive PCIe/CPU split while the CPU handles its share and any file reads.
+    // the adaptive PCIe/CPU split while the CPU handles its share; the two divide the file reads as they land.
     const auto compact_iq = [](int type) {
         return type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M || type == GGML_TYPE_IQ2_XXS ||
                type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S;
@@ -399,28 +402,40 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
 prefillp::Dims DsModel::prompt_dims() const {
     const Geometry& g = pack_.geo;
     prefillp::Dims d;
+    d.peer_group = !tiers_.reproducible && gpus_.mode == program::GpuMode::Peer && gpus_.cards.size() > 1 && cards() == 1;
+    d.attn_scratch = attn_batch_scratch_bytes(cache_format_, g.adapter_rank);
     d.n_embd = g.n_embd;
     d.n_used = g.n_used;
     d.n_expert = g.n_expert;
     d.n_ff_exp = g.n_ff_exp;
     d.engram_cols = (int64_t) pack_.engram.hash.n_cols() * 256;
     d.engram_row_bytes = (uint64_t) pack_.engram.hash.n_cols() * pack_.engram.row_bytes;
-    bool has_stq = false;
-    auto is_stq_or_exl3 = [](int t) {
-        return basalt::kernels::cpu::exl3_supported(t) || basalt::kernels::cpu::stq_pair_supported(t);
+    bool has_stq = false, need_exl3_dq = false;
+    const bool pair1_geom = (g.n_embd % 128 == 0) && (g.n_ff_exp % 128 == 0);
+    auto check_t = [&](int t) {
+        if (basalt::kernels::cpu::stq_pair_supported(t)) {
+            has_stq = true;
+            if (!pair1_geom) need_exl3_dq = true;
+        } else if (basalt::kernels::cpu::exl3_supported(t)) {
+            has_stq = true;
+            need_exl3_dq = true;
+        }
     };
     for (const ExpertLayer& e : pack_.experts) {
         d.expert_blob_bytes = std::max<uint64_t>(d.expert_blob_bytes, e.blob_bytes);
-        if (is_stq_or_exl3(e.gu_type) || is_stq_or_exl3(e.d_type)) has_stq = true;
-        for (int t : e.expert_gu_type)
-            if (is_stq_or_exl3(t)) { has_stq = true; break; }
-        if (!has_stq)
-            for (int t : e.expert_d_type)
-                if (is_stq_or_exl3(t)) { has_stq = true; break; }
+        check_t(e.gu_type);
+        check_t(e.d_type);
+        for (int t : e.expert_gu_type) check_t(t);
+        for (int t : e.expert_d_type) check_t(t);
     }
-    if (has_stq) {
+    if (has_stq && adapters() && bank_.experts()) need_exl3_dq = true;
+    if (need_exl3_dq) {
         // double-buffered FP16 gate/up [2*n_ff, n_embd] + down [n_embd, n_ff] + 32 MiB cuBLAS room
         d.stq_dq_bytes = 2ull * (3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff_exp * 2ull) + (32ull << 20);
+    } else if (has_stq) {
+        // Pure STQ-PAIR1: fused on-the-fly FP16 block-MMA reuses gu_ on larger chunks and needs at most this compact
+        // scratch on short chunks (zero FP16 weight dequant buffers, zero cuBLAS workspace).
+        d.stq_dq_bytes = (uint64_t) basalt::prefill::stq::scratch_bytes(512, 8, g.n_embd, g.n_ff_exp);
     }
     d.native_experts = pack_.experts.empty() || !std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3);
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_, g.adapter_rank);
@@ -562,6 +577,17 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     path_ = req.paths.front();
     if (!req.adapters.empty()) {   // read before any weight moves
         if (!bank_.read(places(), req.adapters, err)) return {model::Status::Error, core::refuse_settings("--adapter: " + err)};
+        if (bank_.experts() && req.gpus.mode == program::GpuMode::Peer) {
+            for (size_t i = 1; i < req.gpus.cards.size(); ++i) {
+                int major = 0, minor = 0;
+                const int d = req.gpus.cards[i].device;
+                if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+                    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess ||
+                    !core::cuda_cc_is_ours(major, minor))
+                    return {model::Status::Error,
+                            core::refuse_settings("--adapter: the peer card is of an older architecture, which takes no factors for routed experts")};
+            }
+        }
         pack_.geo.adapter_rank = std::max(1, bank_.max_rank());
     }
     cudaGetDevice(&device_);
@@ -649,7 +675,17 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
     for (int c = 0; adapters() != nullptr && c < cards(); ++c) {
         core::OnDevice here(card_device(c));
-        if (!bank_.upload(err) || !bank_.holds(0, g.n_layers, true, err)) return {model::Status::Error, "deepseek41: " + err};
+        const int lo = tier_lo(c), hi = lo + tier_layers(c);
+        if (!bank_.upload(err) || !bank_.upload_experts(lo, hi, err) ||
+            !bank_.holds(0, g.n_layers, false, err) || !bank_.holds(lo, hi, true, err))
+            return {model::Status::Error, "deepseek41: " + err};
+    }
+    if (adapters() != nullptr && bank_.experts() && req.gpus.mode == program::GpuMode::Peer) {
+        for (size_t i = 1; i < req.gpus.cards.size(); ++i) {
+            core::OnDevice here(req.gpus.cards[i].device);
+            if (!bank_.upload_experts(0, g.n_layers, err) || !bank_.holds(0, g.n_layers, true, err))
+                return {model::Status::Error, "deepseek41: " + err};
+        }
     }
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
     // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
@@ -725,6 +761,12 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         if (!shared_tier_[c].tier) continue;
         core::OnDevice here(card_device((int) c));
         if (!shared_tier_[c].tier->attach(err)) return {model::Status::Error, err};
+        if (adapters() != nullptr && bank_.experts()) {
+            const int nl = tier_layers((int) c);
+            for (int l = 0; l < nl; ++l)
+                if (core::PeerExperts* p = shared_tier_[c].tier->peer_for(l); p != nullptr && !p->open_adapters(err))
+                    return {model::Status::Error, err};
+        }
     }
     if (cards() == 1 && !shared_tier_.empty() && shared_tier_[0].tier)
         warm_cpu_prefill_rates(*this, *shared_tier_[0].tier, card_device(0), tier_lo(0), tier_layers(0));

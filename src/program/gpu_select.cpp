@@ -161,17 +161,19 @@ bool parse_plan_reclaim(const std::string& text, std::vector<GpuReclaim>& out, s
     if (t.empty()) return true;
     for (const std::string& w : split_commas(t)) {
         const size_t colon = w.find(':');
-        const std::string card = colon == std::string::npos ? std::string() : trim(w.substr(0, colon));
+        const std::string target = colon == std::string::npos ? std::string() : trim(w.substr(0, colon));
         const std::string mib = colon == std::string::npos ? std::string() : trim(w.substr(colon + 1));
+        const bool is_host = target == "host";
         const bool mib_digits = !mib.empty() && mib.size() <= 9 && mib.find_first_not_of("0123456789") == std::string::npos;
-        if (!all_digits(card) || !mib_digits) {
-            err = "plan-reclaim-mib \"" + t + "\": expected CARD:MIB pairs like 0:21504,1:3100, the cards as --gpu numbers them";
+        if ((!is_host && !all_digits(target)) || !mib_digits) {
+            err = "plan-reclaim-mib \"" + t +
+                  "\": expected CARD:MIB pairs like 0:21504,1:3100 (or host:MIB for host RAM), the cards as --gpu numbers them";
             return false;
         }
-        const int c = std::atoi(card.c_str());
+        const int c = is_host ? kHostReclaimCard : std::atoi(target.c_str());
         for (const GpuReclaim& r : out)
             if (r.card == c) {
-                err = "plan-reclaim-mib " + t + ": GPU " + card + " is listed twice";
+                err = "plan-reclaim-mib " + t + ": " + (is_host ? std::string("host") : "GPU " + target) + " is listed twice";
                 return false;
             }
         out.push_back({c, (uint64_t) std::strtoull(mib.c_str(), nullptr, 10) << 20});
@@ -180,8 +182,15 @@ bool parse_plan_reclaim(const std::string& text, std::vector<GpuReclaim>& out, s
 }
 
 uint64_t reclaim_of(const std::vector<GpuReclaim>& reclaim, int card) {
+    if (card < 0) return 0;
     for (const GpuReclaim& r : reclaim)
         if (r.card == card) return r.bytes;
+    return 0;
+}
+
+uint64_t reclaim_host(const std::vector<GpuReclaim>& reclaim) {
+    for (const GpuReclaim& r : reclaim)
+        if (r.card == kHostReclaimCard) return r.bytes;
     return 0;
 }
 

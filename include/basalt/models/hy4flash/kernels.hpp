@@ -227,6 +227,8 @@ void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, 
 /// dst[i] = fp16(x[i]), i < total: the chunk's latent rows narrowed once per layer, so the main card's and the second
 /// card's products gather FP16 rows at half the copy volume.
 void f32_to_f16(const float* x, uint16_t* dst, int64_t total, void* stream);
+/// dst[i] = fp32(x[i]), i < total: widens half-size peer FP16 activations back to FP32 on the peer card.
+void f16_to_f32(const uint16_t* x, float* dst, int64_t total, void* stream);
 /// dst[r][c] = x_f16[tok[r] * n + c], r < rows: a launch's rows gathered from the chunk's FP16 latent rows.
 void gather_f16_to_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream);
 

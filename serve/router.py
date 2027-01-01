@@ -419,11 +419,22 @@ class Router(RouterQueue, RouterStatus):
                     close()
         self.stop_telemetry()
 
-    def sleep_control(self, wake: bool = False) -> str:
-        """An external owner takes or returns the GPU between turns, for every loaded model at once; no swap or request
-        may overlap."""
+    def sleep_control(self, wake: bool = False, wait_s: float = 0) -> str:
+        """An external owner takes or returns the GPU between turns, for every loaded model at once. On sleep,
+        wait_s gives already admitted turns time to finish while new arrivals are refused."""
         with self.cv:
-            if self.stopping or self.swap or self._unloading or self.running or self.queue:
+            if not wake and wait_s and (self.running or self.queue or self.swap) and not (
+                    self.stopping or self._sleep_control or self._unloading):
+                # _sleep_control bars arrivals. Leave _unloading clear so queued turns can still swap models.
+                # After the wait we hold the lock through the busy check and the handoff to the checkpoint.
+                self._sleep_control = True
+                try:
+                    self.cv.wait_for(lambda: self.stopping or not (
+                        self.swap or self.running or self.queue or self._unloading), wait_s)
+                finally:
+                    self._sleep_control = False
+                    self.cv.notify_all()
+            if self.stopping or self.swap or self._unloading or self.running or self.queue or self._sleep_control:
                 return Outcome("busy", "another model is swapping, unloading or serving a request")
             generation = self._pause_generation
             if (self.multi or self.pools) and not self.slept and not self.active:
@@ -658,10 +669,17 @@ class Router(RouterQueue, RouterStatus):
         current = getattr(self.shared, "telemetry", None)
         if current is None or current.stopped():
             from serve.util.telemetry import Telemetry
-            cards = list(dict.fromkeys(i for svc in self.engines for i in (getattr(svc, "gpu_indices", None) or [0])))
-            sampler = Telemetry(extra=self.telemetry_extra, gpu_indices=cards, tick=lambda: note_peaks(self))
+            sampler = Telemetry(extra=self.telemetry_extra, active_cards=self.telemetry_cards,
+                                tick=lambda: note_peaks(self))
             for svc in [*self.engines, self.shared]:
                 svc.telemetry = sampler
+
+    def telemetry_cards(self):
+        """Sleeping and parked engines still have a live process."""
+        return sorted({i for svc in self.engines
+                       if not svc.loading and svc.loaded() and not getattr(svc.engine, "asleep", False)
+                       and not getattr(svc.engine, "unloaded", False)
+                       for i in (getattr(svc, "gpu_indices", None) or [0])})
 
     def telemetry_extra(self) -> dict:
         """The speeds the hardware history records: the shown model's, summed with every other loaded model's."""

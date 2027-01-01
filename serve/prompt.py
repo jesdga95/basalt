@@ -44,6 +44,18 @@ def room_error(n: int, ctx: int) -> ContextOverflow:
                       f"({ctx}); requests are never truncated", prompt=n, context=ctx)
 
 
+def pictures_error(rows: dict[int, int], sizes: list[tuple[int, int]], ctx: int) -> ContextOverflow:
+    """The pictures read so far, `rows` by their places among `sizes`, have more tokens than the context. `prompt` takes the
+    others at the same tokens a pixel, none above the largest."""
+    have, most, area = sum(rows.values()), max(rows.values()), [w * h for w, h in sizes]
+    read = max(1, sum(area[i] for i in rows))
+    rest = sum(min(most, have * a // read) for i, a in enumerate(area) if i not in rows)
+    return ContextOverflow("request exceeds the context window: "
+                      f"{len(rows)} of its {len(sizes)} pictures (a page read as a picture is one) already take {have} "
+                      f"tokens, more than the context ({ctx}); requests are never truncated",
+                      prompt=have + rest, context=ctx)
+
+
 def overflow_error(n: int, max_new: int, ctx: int) -> ContextOverflow:
     room = ctx - CTX_SLACK - n
     return ContextOverflow("request exceeds the context window: "

@@ -4,21 +4,23 @@
 // FlashAttention-2 as llama.cpp's fattn-mma-f16 lays it out (MIT).
 //
 // A prompt block takes the query heads of one key/value head over a run of positions: its rows are (head, position)
-// pairs, head-major, in groups of 16. A decode block takes one chunk of one row's keys for the query heads of one key/value
-// head: one group of 16 rows, the heads first (the rest padding), its result the chunk's unnormalized output with its
-// max and sum. A row group's head width is split in slices (of 128 dims, or the whole 256 for a prompt), a warp a
-// (group, slice): each
-// warp holds its rows' queries and outputs for its slice only, so the scores of a key tile are the sum of the slices'
-// partial products, exchanged through shared memory and added in slice order (every slice of a group gets the same
-// bits). Keys stream in tiles of kKeys on a fixed grid of positions: the raw cache rows of the next tile load while the
-// current one is computed, and each tile is converted to fp16 key and value tiles first (a full layer whose keys are its
-// values derives K = rope(V * k_norm) there). The softmax is online, in fp32, base 2.
+// pairs, head-major, in groups of 16. A short call over 512-wide heads would leave most of the card without a block, so
+// over fp16 tiles a block is then one group: one query head's positions. A decode block takes one chunk of one row's keys
+// for the query heads of one key/value head: one group of 16 rows, the heads first (the rest padding), its result the
+// chunk's unnormalized output with its max and sum. A row group's head width is split in slices (of 128 dims, or the whole
+// 256 for a prompt), a warp a (group, slice): each warp holds its rows' queries and outputs for its slice only, so the
+// scores of a key tile are the sum of the slices' partial products, exchanged through shared memory and added in slice
+// order (every slice of a group gets the same bits). Keys stream in tiles of kKeys on a fixed grid of positions: the raw
+// cache rows of the next tile load while the current one is computed, and each tile is converted to fp16 key and value
+// tiles first (a full layer whose keys are its values derives K = rope(V * k_norm) there). The softmax is online, in fp32,
+// base 2.
 //
 // That derivation is the same for every block of a prompt chunk. So a chunk with room for it (AttnPrompt::planes) derives
 // its keys once, as many at a time as the room holds, and runs a pass of the blocks over them (SEG): a block walks the
 // pass's part of its tiles, straight from the planes, and leaves its rows' sums to the next pass. Its tiles and their
 // order are those of one walk, so the bits are too.
 #include "attn_split.cuh"
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
@@ -206,6 +208,7 @@ template <int HD, int RG, int NS, bool DEC, bool DIRECT, bool TWO_TERM = DEC, in
 __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_kernel(MmaArgs a, int rows) {
     static_assert(!SEG || (DIRECT && !DEC), "gemma4 attention: a pass over planes is a prompt's, its tiles fp16");
     using C = Cfg<HD, RG, NS>;
+    constexpr bool kByHead = !DEC && RG == 1;   // a prompt block of one row group: one query head's (grid y the query head)
     constexpr int KS = C::SW / 16, NT = C::SW / 8;   // a slice's 16-dim steps and 8-dim output tiles
     constexpr bool kTwo = DEC && TWO_TERM;
     extern __shared__ __align__(16) uint8_t sm[];
@@ -285,8 +288,8 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
             }
         }
     } else {
-        const int P = C::kRows / G;
-        h = blockIdx.y;
+        const int P = kByHead ? C::kRows : C::kRows / G;
+        h = kByHead ? (int) blockIdx.y / G : (int) blockIdx.y;
         const int first = (int) (gridDim.x - 1 - blockIdx.x) * P;   // the longest key runs start first
         const int last = min(first + P, rows) - 1;
         const bool span = W > 0 && a.span_end > 0;
@@ -305,7 +308,7 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
             const int row = first + rr % P;
             rok[e] = row <= last;
             rrow[e] = rok[e] ? row : last;
-            rhead[e] = h * G + rr / P;
+            rhead[e] = kByHead ? (int) blockIdx.y : h * G + rr / P;
             const int p = (int) a.pos0 + rrow[e];
             rhi[e] = span ? kmax : p;
             rlo[e] = W > 0 ? p - W + 1 : 0;
@@ -676,9 +679,9 @@ void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
         bk::launch_pdl(kernel, grid, dim3(C::kThreads), smem, st, a, rows);
     };
-    if constexpr (SEG) {
-        if (!direct) basalt::throw_invalid("gemma4 attention: a pass over planes that are not fp16 keys and values");
-        run(attn_mma_kernel<HD, RG, NS, false, true, false, 1, true>);
+    if constexpr (SEG || (!DEC && RG == 1)) {
+        if (!direct) basalt::throw_invalid("gemma4 attention: a pass over planes or a block a query head without fp16 keys and values");
+        run(attn_mma_kernel<HD, RG, NS, false, true, false, 1, SEG>);
     } else if constexpr (!DEC) {
         if (direct) run(attn_mma_kernel<HD, RG, NS, false, true, false, 1, false>);
         else run(attn_mma_kernel<HD, RG, NS, false, false, false, 1, false>);
@@ -717,6 +720,11 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     a.kv.c[0] = p.kv;
     const int G = p.sh.n_head / p.sh.n_kv;
     const auto grid = [&](int block_rows) { return dim3((unsigned) ((rows + block_rows / G - 1) / (block_rows / G)), (unsigned) p.sh.n_kv); };
+    // A block walks every key whatever its rows, and one fills an SM: over fp16 tiles, while a block a query head has an SM
+    // of its own, the call is as fast as the narrower block (one that converts its tiles is held up by them). A row's
+    // tiles, their order and its slices' sums are those of the wider block, so are its bits.
+    const dim3 head_grid((unsigned) ((rows + Cfg<512, 1, 4>::kRows - 1) / Cfg<512, 1, 4>::kRows), (unsigned) p.sh.n_head);
+    const bool by_head = p.sh.hd == 512 && (int64_t) head_grid.x * p.sh.n_head <= bk::cuda_launch::device_attrs(-1).sms;
     if (const int64_t room = pass_keys(p, rows); room > 0) {
         if (reinterpret_cast<uintptr_t>(p.planes) & 15) basalt::throw_invalid("gemma4 attention: planes not 16-byte aligned");
         const int64_t keys = p.pos0 + rows;
@@ -730,12 +738,14 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
             derive_keys(p.kv, p.k_norm, p.rope, p.sh, p.kv_type, n, k16, v16, stream, k0);
             a.seg0 = (int) k0, a.seg1 = (int) (k0 + n);
             // Three row groups leave registers for the carry across passes. The four slices of each row stay together.
-            launch<512, 3, 4, false, true>(a, rows, grid(Cfg<512, 3, 4>::kRows), (cudaStream_t) stream);
+            if (by_head) launch<512, 1, 4, false, true>(a, rows, head_grid, (cudaStream_t) stream);
+            else launch<512, 3, 4, false, true>(a, rows, grid(Cfg<512, 3, 4>::kRows), (cudaStream_t) stream);
         }
         check("attn_prompt");
         return;
     }
     if (p.sh.hd == 256) launch<256, 8, 1, false>(a, rows, grid(Cfg<256, 8, 1>::kRows), (cudaStream_t) stream);
+    else if (by_head && p.kv_type == KvType::F16 && !p.sh.one) launch<512, 1, 4, false>(a, rows, head_grid, (cudaStream_t) stream);
     else launch<512, 4, 4, false>(a, rows, grid(Cfg<512, 4, 4>::kRows), (cudaStream_t) stream);
     check("attn_prompt");
 }

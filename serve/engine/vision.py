@@ -1,6 +1,7 @@
 """The image and video encoder process, and the GPU helpers the engine and encoder environments are built from."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -30,6 +31,8 @@ VISION_READY_S = 300.0
 VISION_ENCODE_S = 300.0
 VISION_CACHE_BYTES = 1 << 30                    # room for about 64 images
 IMAGE_MAX_PIXELS = 64 << 20                     # matches the decoder's kMaxImagePixels
+EXIF_ORIENTATION = (b"\xff\xe1\0\x22Exif\0\0MM\0\x2a\0\0\0\x08"      # a JPEG segment: EXIF data with one tag
+                    b"\0\x01\x01\x12\0\x03\0\0\0\x01\0%c\0\0\0\0\0\0")
 IMAGE_REQUEST_BYTES = 1 << 30                   # one request's images, as the encoder will get them
 IMAGE_WAITING_BYTES = 2 << 30                   # all requests' read images waiting for their turn to encode
 VIDEO_REQUEST_BYTES = 1 << 30                   # one request's videos, as read
@@ -161,6 +164,35 @@ def _vision_dir(exe=None) -> Path:
     return Path(tempfile.mkdtemp(prefix="basalt-vision-"))
 
 
+def _locked(path: Path, mode="ab"):
+    """The file, open, and locked until it is closed or this process ends. OSError while another process holds it."""
+    f = open(path, mode)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        raise
+    return f
+
+
+def _remove_leftovers() -> None:
+    """Remove the scratch directories of servers that could not do it themselves: a closed window, a kill, a power cut."""
+    for lock in Path(tempfile.gettempdir()).glob("basalt-vision-*.lock"):
+        directory = lock.with_suffix("")
+        try:
+            with _locked(lock, "r+b"):
+                shutil.rmtree(directory, ignore_errors=True)
+            if not directory.exists():                  # else a file in it is still open: the next start tries again
+                lock.unlink()
+        except OSError:                                 # its server runs, or it is another user's
+            pass
+
+
 def _normalized_key(raw_keys, raw, remembered=None):
     """Touch the shared entry under the vision lock. The waiting request can outlive that entry."""
     key = raw_keys.pop(raw, None)
@@ -175,6 +207,7 @@ class Vision:
     cached by content hash."""
 
     mode = "cpu"
+    _held = None                                        # the lock beside the scratch directory, open
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True, owns_log: bool = False):
         """`start` false: down until the service restarts it, as an unloaded encoder is."""
@@ -215,14 +248,31 @@ class Vision:
         self._workdir_lock = threading.Lock()
         self._workdir_exe = exe
         self._workdir_closed = False
-        self.dir = _vision_dir(exe)
+        _remove_leftovers()
+        self._new_workdir()
+
+    def _new_workdir(self) -> None:
+        directory = _vision_dir(self._workdir_exe)      # keep the encoder's Windows integrity label
+        self._let_go()
+        self.dir, lock = directory, Path(f"{directory}.lock")
+        try:
+            self._held = _locked(lock)
+        except OSError:                                 # without locks there, a killed server's directory stays
+            _unlink_quietly(lock)
+
+    def _let_go(self) -> None:
+        held, self._held = self._held, None
+        if held is not None:
+            held.close()
+            if not self.dir.exists():                   # else a file in it is still open: a later start removes both
+                _unlink_quietly(Path(held.name))
 
     def _ensure_workdir(self) -> Path:
         with self._workdir_lock:
             if self._workdir_closed:
                 raise ValueError("the vision encoder has shut down")
             if not self.dir.is_dir():
-                self.dir = _vision_dir(self._workdir_exe)   # keep the encoder's Windows integrity label
+                self._new_workdir()
             return self.dir
 
     def _close_workdir(self) -> None:
@@ -230,6 +280,7 @@ class Vision:
             self._workdir_closed = True
         getattr(self, "_verified_blobs", {}).clear()
         shutil.rmtree(self.dir, ignore_errors=True)
+        self._let_go()
 
     def _cleanup_proc(self, proc=None) -> None:
         """Kill, reap, and close the pipes of a sidecar child process."""
@@ -360,25 +411,28 @@ class Vision:
         return out
 
     @staticmethod
-    def _exif_rotated(data: bytes) -> bool:
-        """A JPEG whose EXIF Orientation says it is stored turned (phones do this for portrait photos): the decoder
-        ignores the tag. False without Pillow, or when the tag is missing, 1 or unreadable."""
+    def _orientation(data: bytes) -> int:
+        """How a JPEG is stored turned (phones do this for portrait photos): its EXIF Orientation, 2 to 8, or the one in its
+        XMP data. 1 without Pillow, or when there is none that can be read."""
         try:
             import io
             from PIL import Image
             with Image.open(io.BytesIO(data), formats=["JPEG"]) as im:
-                return im.getexif().get(0x0112, 1) not in (None, 0, 1)
+                turn = im.getexif().get(0x0112, 1)
+                return next((n for n in range(2, 9) if n == turn), 1)
         except Exception:  # noqa: BLE001 - any failure leaves the image as it was sent
-            return False
+            return 1
 
     @staticmethod
     def normalize(data: bytes) -> bytes:
-        """Formats the decoder reads pass through; others are converted to PNG. A JPEG with an EXIF Orientation
-        other than 1 is turned upright first (needs Pillow). An image past IMAGE_MAX_PIXELS is refused before its
-        pixels are loaded; the decoder enforces the same budget for the formats it reads itself."""
-        jpeg = data[:3] == b"\xff\xd8\xff"
-        if (jpeg and not Vision._exif_rotated(data)) or data[:8] == b"\x89PNG\r\n\x1a\n" or data[:2] == b"BM" or \
-                data[:6] in (b"GIF87a", b"GIF89a"):
+        """Formats the decoder reads pass through; others are converted to PNG. A JPEG stored turned gets its EXIF
+        Orientation as its first segment, where the decoder looks for it (needs Pillow). An image past IMAGE_MAX_PIXELS
+        is refused before its pixels are loaded; the decoder enforces the same budget for the formats it reads itself."""
+        if data[:3] == b"\xff\xd8\xff":
+            turn = Vision._orientation(data)
+            tag = EXIF_ORIENTATION % turn if turn != 1 else b""
+            return data if data.startswith(tag, 2) else data[:2] + tag + data[2:]
+        if data[:8] == b"\x89PNG\r\n\x1a\n" or data[:2] == b"BM" or data[:6] in (b"GIF87a", b"GIF89a"):
             return data
         with _decodes:
             return Vision._converted(data)
@@ -517,26 +571,39 @@ class Vision:
             if (named := self._named(key, needed)) is not None:
                 return named
             self._pin(key, pins)
+            self._encoded_by_now({key})
             blob = self._read_verified(key)
             if blob is not None and key in self.videos:
                 return self._carried(key, blob)
             tag = uuid.uuid4().hex[:8]                                 # per attempt, as for an image
             directory = self._ensure_workdir()
             vid, part, out = directory / f"{key}-{tag}.vid", directory / f"{key}-{tag}.part", directory / f"{key}.sve"
-            vid.write_bytes(data)
             try:
-                line = self._encv(vid, part, words)
+                vid.write_bytes(data)
+                with self._encoding({key}):
+                    line = self._encv(vid, part, words)
+                if not line.startswith("OK"):
+                    raise ValueError("the video could not be read: " + (line[4:] if line.startswith("ERR") else
+                                                                         "the vision encoder stopped"))
+                rows = video_rows(line)
+                os.replace(part, out)                                  # publish only a complete encode
             finally:
                 _unlink_quietly(vid)
-            if not line.startswith("OK"):
-                _unlink_quietly(part)
-                raise ValueError("the video could not be read: " + (line[4:] if line.startswith("ERR") else
-                                                                     "the vision encoder stopped"))
-            os.replace(part, out)                                      # published whole
-            rows = video_rows(line)
+                _unlink_quietly(part)                                  # a failed resume may have written earlier groups
             self.videos[key] = rows
             blob, _ = self._remember(key, out, rows.groups * rows.rows)
             return self._carried(key, blob)
+
+    def _refusal(self):
+        """What the request under way is asked with during its encode (image_memo), or None."""
+        return getattr(getattr(self, "_hash_local", None), "refusal", None)
+
+    def _encoding(self, keys: set[str]):
+        """Around the encode of `keys` (lock held): the sidecar encodes one request at a time."""
+        return contextlib.nullcontext()
+
+    def _encoded_by_now(self, keys: set[str]) -> None:
+        """Wait until no other request encodes any of `keys` (lock held)."""
 
     def _encv(self, video: Path, out: Path, words: str) -> str:
         """One ENCV round trip with the sidecar: its `OK <groups> ...` or `ERR ...` line."""
@@ -568,8 +635,15 @@ class Vision:
             self.cache[key] = self.cache.pop(key)
 
     def _encode_pinned(self, images: list[bytes], pins: list[str], need: set = frozenset()) -> list[Media]:
+        media: list[Media] = []
+        refusal, rows = self._refusal(), {}
         try:
-            return [self._encode_one(data, pins, i in need) for i, data in enumerate(images)]
+            for i, data in enumerate(images):
+                if refusal and (error := refusal(rows, images)):
+                    raise error
+                media.append(self._encode_one(data, pins, i in need))
+                rows[i] = media[i].rows
+            return media
         except ValueError:
             debug.note(None)
             raise
@@ -735,6 +809,8 @@ class EngineVision(Vision):
         self.stopped = False
         self.ready_s = 0.0
         self.lock = threading.Lock()
+        self.under_way: set[str] = set()                # keys the engine encodes for a request now
+        self.encoded = threading.Condition(self.lock)
         self.cache: dict[str, tuple[Path, int, int, str]] = {}
         self.cache_bytes = 0
         self.media_cache = bool(cfg.get("media_cache", False))
@@ -757,6 +833,21 @@ class EngineVision(Vision):
         """Whether the engine's encoder reads video, from its start lines; None before the engine has run."""
         return getattr(self.engine, "video", None)
 
+    @contextlib.contextmanager
+    def _encoding(self, keys: set[str]):
+        """The lock is given up meanwhile: another request's pictures reach the engine's line, and pass where they may."""
+        self.under_way |= keys
+        self.lock.release()
+        try:
+            yield
+        finally:
+            self.lock.acquire()
+            self.under_way -= keys
+            self.encoded.notify_all()
+
+    def _encoded_by_now(self, keys: set[str]) -> None:
+        self.encoded.wait_for(lambda: not self.under_way & keys)
+
     def _encv(self, video: Path, out: Path, words: str) -> str:
         """ENCV over the engine's own pipe: the engine borrows its slots once for the video's groups."""
         return self.engine.encode_video(video, out, words)
@@ -775,8 +866,8 @@ class EngineVision(Vision):
         self._close_workdir()
 
     def _encode_pinned(self, images: list[bytes], pins: list[str], need: set = frozenset()) -> list[Media]:
-        """Every image whose rows the request has to carry and that is not cached goes to the engine in one ENC, so it
-        borrows its slots once."""
+        """Every image whose rows the request has to carry and that is not cached goes to the engine in one call, so it
+        borrows its slots once for a few of them."""
         keys, datas = [], {}                              # each key is pinned where it is known; datas[k] hashes to k
         parsed = {}
         named = {}                                        # index -> an image sent by its name
@@ -822,6 +913,7 @@ class EngineVision(Vision):
             def answer():
                 return [named.get(i) or results[k] for i, k in enumerate(keys)]
 
+            self._encoded_by_now(datas.keys() - results.keys())
             todo = []
             for k in dict.fromkeys(k for i, k in enumerate(keys) if i not in named):
                 if k in results:
@@ -842,7 +934,19 @@ class EngineVision(Vision):
                 for (img, _), k in zip(jobs, todo):
                     img.write_bytes(datas[k])
                 register = self.media_cache and getattr(self.engine, "info", {}).get("media_cache") == 1
-                lines = self.engine.encode_images(jobs, register=True) if register else self.engine.encode_images(jobs)
+                sizes = [debug.image_size(datas[k]) or (0, 0) for k in todo]
+                more, error = {"register": True} if register else {}, None
+                if refusal := self._refusal():
+                    known = {i: m.rows for i, k in enumerate(keys) if (m := named.get(i) or results.get(k)) is not None}
+
+                    def enough(lines: list[str]) -> bool:
+                        nonlocal error
+                        new = {k: int(line.split()[1]) for k, line in zip(todo, lines)}
+                        error = refusal(known | {i: new[k] for i, k in enumerate(keys) if i not in known and k in new}, images)
+                        return error is not None
+                    more["enough"] = enough
+                with self._encoding(set(todo)):
+                    lines = self.engine.encode_images(jobs, pixels=[w * h for w, h in sizes], **more)
                 for k, (_, part), line in zip(todo, jobs, lines):
                     info = debug.encoded(line)
                     out = directory / f"{k}.sve"
@@ -853,6 +957,8 @@ class EngineVision(Vision):
                     handle = next((w[6:] for w in line.split() if w.startswith("media=")), None)
                     if register and handle:
                         self._media_handles[k] = handle
+                if error is not None:                     # what was encoded stays in the cache
+                    raise error
             finally:
                 for img, part in jobs:
                     _unlink_quietly(img)
