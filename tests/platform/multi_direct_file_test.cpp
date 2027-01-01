@@ -157,7 +157,7 @@ void test_jswq_convergence() {
         for (size_t i = 0; i < 3; ++i) CHECK(std::fabs(r.shares[i] - bw[i] / sum) < 0.04);
         CHECK(r.aggregate_bw_bps > 0.94 * sum);
     }
-    // Dual PCIe 5.0 NVMe symmetric (14 GB/s + 14 GB/s) at 1 MiB piece size, QD 64
+    // two equal drives, 64 pieces of 1 MiB in flight
     {
         constexpr uint32_t kPiece = 1u << 20;
         const std::vector<double> bw = {14.0e9, 14.0e9};
@@ -165,7 +165,7 @@ void test_jswq_convergence() {
         CHECK(std::fabs(r.shares[0] - 0.50) < 0.03);
         CHECK(r.aggregate_bw_bps > 0.96 * (bw[0] + bw[1]));
     }
-    // PCIe 5.0 + PCIe 4.0 asymmetric (14 GB/s + 7 GB/s) at 1 MiB piece size, QD 64
+    // one drive twice as fast as the other, 64 in flight
     {
         constexpr uint32_t kPiece = 1u << 20;
         const std::vector<double> bw = {14.0e9, 7.0e9};
@@ -174,7 +174,7 @@ void test_jswq_convergence() {
         CHECK(std::fabs(r.shares[0] - w0_star) < 0.03);
         CHECK(r.aggregate_bw_bps > 0.96 * (bw[0] + bw[1]));
     }
-    // Quad-NVMe mixed motherboard (2x PCIe 5.0 + 1x PCIe 4.0 + 1x PCIe 3.0) at QD 128
+    // four drives at 4:4:2:1, 128 in flight
     {
         constexpr uint32_t kPiece = 1u << 20;
         const std::vector<double> bw = {14.0e9, 14.0e9, 7.0e9, 3.5e9};
@@ -183,7 +183,7 @@ void test_jswq_convergence() {
         for (size_t i = 0; i < 4; ++i) CHECK(std::fabs(r.shares[i] - bw[i] / sum) < 0.03);
         CHECK(r.aggregate_bw_bps > 0.95 * sum);
     }
-    // Server-scale 8x PCIe 5.0 NVMe array at QD 256
+    // eight equal drives, 256 in flight
     {
         constexpr uint32_t kPiece = 1u << 20;
         const std::vector<double> bw(8, 14.0e9);

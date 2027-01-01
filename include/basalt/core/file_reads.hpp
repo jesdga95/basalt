@@ -85,7 +85,7 @@ private:
 
     platform::MultiDirectFile direct_;
     int fd_ = -1;
-    int depth_ = 0;               ///< max pieces in flight (scales with drive count for multi-NVMe / PCIe 5.0)
+    int depth_ = 0;               ///< max pieces in flight, over all the drives
     int stage_slots_ = 0;         ///< bounded staging buffers for misaligned pieces (0 if file needs no alignment)
     uint8_t* stage_ = nullptr;    ///< stage_slots_ aligned buffers of one piece each; null if the file needs no alignment
     std::vector<Piece> pieces_;

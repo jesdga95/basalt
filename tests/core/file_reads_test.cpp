@@ -344,7 +344,7 @@ int main() {
         CHECK(multi.drive_count() == 3);
         CHECK(multi.in_flight_depth() == 256);
 
-        // 4-drive fan-out (e.g. quad-NVMe board): depth caps at 256 (96 per drive) while staging stays bounded at 64,
+        // four drives: depth caps at 256 (96 per drive) while staging stays bounded at 64,
         // exercising both aligned direct reads and >64 misaligned staged reads in one batch without deadlock.
         {
             const std::string sp_mirror2 = std::string(BASALT_TEST_TMPDIR) + "/file_reads_test_mirror2.bin";
