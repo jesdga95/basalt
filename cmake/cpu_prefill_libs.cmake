@@ -309,7 +309,7 @@ target_link_libraries(fp4_dense PUBLIC ${_gpu_runtime_target})
 if(BASALT_CUDA_CC LESS 120)
   # sm_110 main: NVFP4 block-scaled MMA / TMA MoE paths are Blackwell-only; size/plan
   # functions for real, compute entry points fatal. Q4_K / IQ packs never call them.
-  add_library(prefill_fp4 STATIC src/prefill/moe_fp4_stub.cu)
+  add_library(prefill_fp4 STATIC src/prefill/moe_fp4_sm110.cu)
 else()
   add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu src/prefill/fp4_dense_quant.cu)
 endif()

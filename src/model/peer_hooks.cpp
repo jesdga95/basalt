@@ -18,6 +18,13 @@ PeerPlacement deal_peers(const GpuCards& c, const PeerSpec& s, const std::vector
         rooms.push_back(i < room.size() ? room[i] : 0);
         reserves.push_back(s.reserve_for(i - 1));
     }
+    // Room was measured at plan time, before the main card dense weights and drafter load; on unified memory
+    // those draw from the same pool, so deal with a safety margin or the peer cache refuses at open. The
+    // un-dealt experts fall back to the main card tier.
+    for (uint64_t& r : rooms) {
+        const uint64_t margin = std::max<uint64_t>(2ull << 30, r / 50);
+        r = r > margin ? r - margin : 0;
+    }
     if (s.deal == PeerDeal::Blocks) {
         // with gpu-share, each peer's room is capped at its share of them all; without, the rooms are the shares
         if (!c.given.empty()) {
