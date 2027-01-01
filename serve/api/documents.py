@@ -24,6 +24,7 @@ from xml.etree import ElementTree
 from serve.api._office_sheets import _numbers, _sheet
 from serve.api.pdf_fonts import add_character_maps
 from serve.api.pdf_png import stored_png
+from serve.api.word_numbers import write_numbers
 from serve.engine.image_source import _WS, IMAGE_MAX_BYTES, ImageRefused, ImageSources, load_image
 from serve.engine.vision import IMAGE_MAX_PIXELS
 
@@ -793,6 +794,8 @@ def _word(part, main: str, rels: str, base: str) -> str:
     for link in beside(rels):                                          # paths by the id of the relationship, and by its kind
         path = _resolve_ooxml_target(base, link.get("Target", ""))
         links[link.get("Id")] = kinds[link.get("Type", "").rpartition("/")[2]] = path
+    if "numbering" in kinds:
+        beside(kinds["numbering"], lambda lists: write_numbers(root, lists, beside(kinds.get("styles"))))
     before = {section for change in root.iter(f"{_W}sectPrChange") for section in change}            # a tracked change's
     settings, sections = beside(kinds.get("settings")), [s for s in root.iter(f"{_W}sectPr") if s not in before]
     for kind in ("comment", "footnote", "endnote"):                    # comments first: one may stand in a note
