@@ -1,6 +1,10 @@
 # src/models/museglimmer/museglimmer.cmake - the Muse Glimmer model: its kernels, its library and its tests.
 add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
   src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu)
+option(BASALT_MUSEGLIMMER_FP32_PROMPT "Accumulate Muse Glimmer global prompt attention in fp32" OFF)
+if(BASALT_MUSEGLIMMER_FP32_PROMPT)
+  target_compile_definitions(museglimmer_kernels PRIVATE BASALT_MUSEGLIMMER_FP32_PROMPT)
+endif()
 set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(museglimmer_kernels PUBLIC stq_dense_kernels ${_gpu_runtime_target})
@@ -79,6 +83,9 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME museglimmer_attn_w4a4 COMMAND museglimmer_attn_w4a4_test)
   # the prompt attention against a double reference (needs a device)
   add_executable(museglimmer_attn_parity tests/models/museglimmer/attn_parity.cpp)
+  if(BASALT_MUSEGLIMMER_FP32_PROMPT)
+    target_compile_definitions(museglimmer_attn_parity PRIVATE BASALT_MUSEGLIMMER_FP32_PROMPT)
+  endif()
   target_link_libraries(museglimmer_attn_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target} warnings)
   basalt_gpu_test(NAME museglimmer_attn_parity COMMAND museglimmer_attn_parity)
   # the decode attention against rows=1 and a double reference: chain, tree, and batched across F16/F8/I8/N4

@@ -292,6 +292,9 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     if (decode)
         std::printf("max relative error %.3g at reference %.6g, output %.6g\n", max_relative, worst_ref, worst_out);
     check(rel < 2e-3 && max_err < 2e-2, name);
+#ifdef BASALT_MUSEGLIMMER_FP32_PROMPT
+    if (!decode && !window) check(rel < 2e-4, "global prompt uses fp32 accumulation");
+#endif
     check(std::equal(out.begin(), out.end(), again.begin(), [](float x, float y) { return std::memcmp(&x, &y, 4) == 0; }),
           "the same bits on a second call");
     if (staged && !decode) {

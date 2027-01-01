@@ -9,8 +9,8 @@
 // fp16 buffer and run the direct fp16 tile path over the same tile width, giving the same bits as inline conversion.
 // The m16n8k16 fragment use (the scores' accumulators reused as the probabilities' A fragments, keys and values through
 // ldmatrix) follows FlashAttention-2 as llama.cpp's fattn-mma-f16 lays it out (MIT). The softmax is online, in fp32,
-// base 2 (the hardware's ex2). A global layer, whose cost grows with the text, sums on the fp16 accumulators, twice as fast
-// on these cards as the fp32 ones: a score 32 channels at a time and a tile's values, each partial added in fp32; a window
+// base 2 (the hardware's ex2). By default a global layer uses fp16 accumulators for a score 32 channels at a time
+// and a tile's values, each partial added in fp32; a window
 // layer sums in fp32 throughout. A row's output is multiplied by sigmoid of its gate as it is stored.
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -98,7 +98,7 @@ struct Cfg {
     static constexpr size_t smem() { return (size_t) kBarAt + (2 * kStages + kRawStages + 2 * kSlots) * 8; }   // then the barriers
 };
 
-// kHalf: a global layer (fp16 partial sums, in every path alike, so that a row has the same bits in any of them)
+// kHalf: fp16 partial sums, in every path alike so that a row has the same bits in any of them
 template <int KF, int kKeys, int kStages, int kRawStages, bool kSlabs, bool kHalf>
 __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads, 1)
     attn_prompt_kernel(const __grid_constant__ PromptArgs a, int rows) {
@@ -649,8 +649,13 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
         }
     }
     const dim3 grid((unsigned) shape(a, rows, G, C::kCons));
-    auto kernel = attn_prompt_kernel<KF, kKeys, kStages, kRawStages, kSlabs, true>;
-    if constexpr (!kSlabs && !kPipe) {   // the slabs and the short read's tile serve global layers alone
+#ifdef BASALT_MUSEGLIMMER_FP32_PROMPT
+    constexpr bool half_global = false;
+#else
+    constexpr bool half_global = true;
+#endif
+    auto kernel = attn_prompt_kernel<KF, kKeys, kStages, kRawStages, kSlabs, half_global>;
+    if constexpr (half_global && !kSlabs && !kPipe) {   // the slabs and the short read's tile serve global layers alone
         if (a.sh.window > 0) kernel = attn_prompt_kernel<KF, kKeys, kStages, kRawStages, kSlabs, false>;
     }
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
