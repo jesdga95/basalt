@@ -99,6 +99,10 @@ def f32(v) -> float:
 
 
 def _round_bf16(x: np.ndarray) -> np.ndarray:
-    """float32 -> BF16 bits, round to nearest even."""
+    """float32 -> BF16 bits, round to nearest even, keeping NaNs quiet."""
     u = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
+    is_nan = (u & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+    if is_nan.any():
+        # Zero the low bits and set the quiet bit so rounding cannot carry a NaN to Inf or wrap it to ±0.
+        u = np.where(is_nan, (u & np.uint32(0xFFFF0000)) | np.uint32(0x00400000), u)
     return ((u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype("<u2")

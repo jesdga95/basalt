@@ -36,8 +36,11 @@ def _f16_to(raw: bytes, dst: str) -> bytes:
     f32 = np.frombuffer(raw, dtype="<f2").astype(np.float32)
     if dst == "F32":
         return np.ascontiguousarray(f32, dtype="<f4").tobytes()
-    bits = f32.view(np.uint32)   # round to nearest, ties to even, on the 16 discarded mantissa bits
-    return ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype("<u2").tobytes()
+    bits = f32.view(np.uint32)   # round to nearest, ties to even, keeping NaNs quiet (no carry to Inf or wrap to ±0)
+    is_nan = (bits & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+    if is_nan.any():
+        bits = np.where(is_nan, (bits & np.uint32(0xFFFF0000)) | np.uint32(0x00400000), bits)
+    return ((bits + np.uint32(0x7FFF) + ((bits >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype("<u2").tobytes()
 
 
 def projector_needs_fix(path) -> bool:
