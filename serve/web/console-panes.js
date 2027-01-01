@@ -57,10 +57,12 @@ function slotParts(s) {
   const n = s.n_ctx || 1, used = s.ctx_used || 0, known = cachedTok + read + gen, k = known > 0 ? Math.min(1, used / known) : 0;
   return { n, used, cached: cachedTok * k, read: read * k, gen: gen * k, other: Math.max(0, used - known * k) };
 }
-function slotSections(slot, series, reqs, size, pool) {
+// when every expert is resident in VRAM, a request whose own windows counted nothing still had all of them there
+const RES_HIT = Object.freeze({ vram: 1, peer: 0, bus: 0, cpu: 0, lookups_s: null, peer_s: null, bus_s: null, ram_s: null });
+function slotSections(slot, series, reqs, size, pool, res = false) {
   const last = mine(reqs, slot)[0] || null, s = settled(slot, last);
   const run = s.is_processing, st = busyStats(series), acc = accept(s), now = Date.now() / 1000;
-  const C = slotParts(s), hit = s.hit;
+  const C = slotParts(s), hit = s.hit || (res ? RES_HIT : null);
   const started = s.started, path = s.path, readMs = run ? s.prompt_ms : last ? last.prompt_ms : null;
   const pct = v => `${(v * 100).toFixed(1)}%`, per = v => num(v) ? `${big(v)} <span class="u">/ s</span>` : "-";
   const rate = run ? s.tok_s : last && num(last.decode_tok_s) ? last.decode_tok_s : st ? st.avg : null;
@@ -120,7 +122,7 @@ function slotStrip(s, series, max) {
     + `<div class="sc"><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">${baseLine}${ticks}${line}</svg></div></div>`;
 }
 function slotCard(s, series, reqs, max, size, want) {
-  const run = s.is_processing, X = slotSections(s, series, reqs, size, want.pool), gap = "<section></section>";
+  const run = s.is_processing, X = slotSections(s, series, reqs, size, want.pool, want.res), gap = "<section></section>";
   // "Slot 1 · OpenAI · chat", the API name in orange while the slot runs, then the request's endpoint; the state word is the tooltip
   const head = `<header title="${esc(BTI18N.t('slots.slotTitle', { n: s.id + 1, state: slotWord(s) }))}"><b>${esc(BTI18N.t('slots.slotNamed', { n: s.id + 1 }))}</b><span class="sep">·</span><span class="${run ? "hot" : ""}">${esc(API[s.api] || s.api || slotWord(s))}</span>`
     + `${X.where ? `<span class="sep">·</span><span>${esc(ep(X.where))}</span>` : ""}</header>`;
@@ -150,7 +152,7 @@ function replicaRows(replicas) {
   }).join("")}</div>`;
 }
 // with many slots only the busy ones and those that ran in the last 60 s are listed, the rest being idle capacity
-function drawSlots(all, allSeries, reqs, total, pool, replicas = []) {
+function drawSlots(all, allSeries, reqs, total, pool, replicas = [], eng = null) {
   const reps = replicaRows(replicas), pane = body => html($("#p-slots"), reps ? `<div class="slp">${reps}${body}</div>` : body);
   const slots = all.filter((s, k) => total <= 4 || s.is_processing || allSeries[k].some(x => x > 0)), series = [];
   all.forEach((s, k) => { series[s.id] = allSeries[k]; });
@@ -162,8 +164,10 @@ function drawSlots(all, allSeries, reqs, total, pool, replicas = []) {
   const shown = slots.map(s => s.is_processing ? s.tok_s : (mine(reqs, s)[0] || {}).decode_tok_s).filter(num);
   const max = nice(Math.max(20, ...shown, ...series.flatMap(a => a.filter(num)))), size = n === 1 ? "full" : n === 2 ? "half" : "quarter";
   // one column per section any slot shows
-  const draft = slots.some(drafts), hit = slots.some(s => s.hit != null);
-  const want = { draft, hit, pool, cols: `repeat(${2 + draft + hit}, minmax(0, 1fr))${size === "full" ? " minmax(0, 1.3fr)" : ""}` };
+  // resident (every expert in VRAM) keeps an expert column honest even for a request whose own windows counted nothing
+  const res = !!eng && !eng.spill && num(eng.expert_slots) && num(eng.expert_total) && eng.expert_total > 0 && eng.expert_slots >= eng.expert_total;
+  const draft = slots.some(drafts), hit = slots.some(s => s.hit != null) || res;
+  const want = { draft, hit, res, pool, cols: `repeat(${2 + draft + hit}, minmax(0, 1fr))${size === "full" ? " minmax(0, 1.3fr)" : ""}` };
   pane(`<div class="scards n${n}">${slots.map(s => slotCard(s, series[s.id], reqs, max, size, want)).join("")}</div>`);
 }
 
