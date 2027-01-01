@@ -33,6 +33,7 @@ struct RouterArgs;
 
 namespace basalt::models::mistral5 {
 
+class PeerPrompt;
 class Session;
 struct Work;
 
@@ -164,7 +165,15 @@ public:
     /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes (skipped when `lat_ready` is true) and run MoE
     /// layer `l` for choices `ids` [rows][k] into `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging
     /// is free for the next layer using that bank.
-    void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready = false);
+    void experts(int l, const float* lat, const int32_t* ids, const float* rw, int rows, float* out, cudaStream_t st,
+                 bool lat_ready = false);
+    /// Combines local expert outputs with any peer-side partial sum and applies latent RMSNorm.
+    void combine(int l, const float* ex_rows, const float* rw, int rows, const float* norm, float eps, float* latn,
+                 cudaStream_t st);
+    /// The late form of combine + the projection back (`lat_up`): hold frees the expert rows for the mixer, finish_held
+    /// merges the peer's partial after the shared MLP into `out`. Only the peer path's own buffers are used in between.
+    bool hold(int l, const float* ex_rows, const float* rw, int rows, cudaStream_t st);
+    void finish_held(const uint16_t* lat_up, int rows, const float* norm, float eps, float* out, cudaStream_t st);
     /// The CPU's rows of a routed read into `out` (after experts(), before the rows are combined). Nothing otherwise.
     void cpu_merge(float* out, cudaStream_t st);
     // A routed read: at most a chunk of rows, every expert off the card in RAM, no second card. Copying in all of them costs the
@@ -306,6 +315,7 @@ private:
     uint64_t tier_epoch_ = 0;           // ExpertTier::backing_epoch() when up_ptrs_/dn_ptrs_/ram_ were built
     bool hold_ = false, first_pending_ = false;
     bool inp_alias_ = false, own_scan_bufs_ = false;
+    std::unique_ptr<PeerPrompt> peer_;
     // the copies in one direction, queued by issue() as one batched call (flush_copies)
     std::vector<void*> batch_dst_;
     std::vector<const void*> batch_src_;
