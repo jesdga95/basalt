@@ -29,6 +29,29 @@ build, conversion or hardware run.
   a workload, changing power limits or replacing existing artifacts. Do not terminate the service
   carrying the current session. State exactly what resource is constrained and what can still run.
 
+## Check for a BF16 pack and quality reference
+
+Before starting a conversion or generating reference data, check existing artifacts and the model's
+precision page. Ask the user about anything still unknown.
+
+> Has a BF16 pack already been created for this exact model release, or is the original BF16
+> checkpoint available? Has anyone used it to generate a Quality Suite v2 reference or a WikiText
+> KLD base? If so, where are the weights and reference files?
+
+Track the weights and the generated reference separately. Verify the model revision, tokenizer,
+generation settings and recorded checksums before reusing a reference.
+
+- [Quality Suite v2](../../precision/quality-suite.md#build-a-reference) uses the original BF16
+  checkpoint with vLLM to generate a `.safetensors` reference. It does not require a BF16 GGUF.
+- [WikiText KLD](../../precision/quality.md#reproduce-the-reference) typically uses a BF16 GGUF
+  with `llama-perplexity` to generate a `.kld` base.
+
+Reuse a verified reference even if the original weights are no longer local. If only the weights
+exist, follow the applicable generation procedure. If neither is available, continue independent
+work and record the missing inputs. A reference file alone does not establish that the candidate
+was scored. Record the [quality checks](precision.md#build-a-reference-that-covers-the-workload)
+actually run and any remaining coverage gaps.
+
 ## Keep a handoff record
 
 Use the conversation or an existing benchmark workspace outside the tracked tree. Update after each
@@ -37,6 +60,7 @@ milestone, failed experiment or change of baseline. Keep one row per configurati
 | Area | Status | Revision and evidence | Remaining work |
 | --- | --- | --- | --- |
 | Architecture and reuse | Pending | | |
+| BF16 weights and quality reference | Pending | | |
 | Conversion and loaded weights | Pending | | |
 | Kernel parity | Pending | | |
 | Target inference | Pending | | |
