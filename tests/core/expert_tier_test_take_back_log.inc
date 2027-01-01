@@ -1,5 +1,5 @@
-// A reclaim that is short of room writes info for the part that came back and no line when nothing did, for the ext_ and
-// the base arena and for whole slots. Runs last and reports on stdout: stderr is captured in a file and stays redirected.
+// A reclaim that is short of room writes one info line, for a part that came back and for nothing, for the ext_ and the
+// base arena; whole slots write it for a part. Runs last and reports on stdout: stderr is captured in a file and stays redirected.
 static bool check_take_back_log(const std::string& path, int fd, const std::vector<uint8_t>& data, uint64_t blob) {
     const uint64_t segment = core::vmm::granularity();
     core::ExpertTierSpec spec;
@@ -76,7 +76,9 @@ static bool check_take_back_log(const std::string& path, int fd, const std::vect
             const int64_t left = tier.slots();
             if (c.bounded) {
                 if (!reclaim(-(1ll << 30)) || tier.slots() != left) return fail("reclaim without room", err);
-                if (!lines.empty()) return fail("a line although nothing came back", lines[0].text);
+                if (lines.size() != 1) return fail("not one line without room", c.text);
+                if (lines[0].level != log::Level::info || lines[0].text.find(c.text) == std::string::npos)
+                    return fail("not info without room", lines[0].text);
             }
             if (reclaim((int64_t) (segment + segment / 2)))
                 for (const log::Parsed& p : lines) {
