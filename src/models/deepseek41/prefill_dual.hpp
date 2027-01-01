@@ -165,7 +165,8 @@ bool PrefillImpl::chunk_pair(const int32_t* tok0, int T0, int64_t pos0, const in
     auto apply_engram_slot = [&](int il, size_t k, int T, float* dst_x, EngramReads& cur, const int32_t* toks,
                                  int64_t pos) -> bool {
         if (!cur.open[k]) issue_layer_read(cur, k, toks, T, pos, hist);
-        if (!stage_engram(k, 0, T, en, n_cols, cur, timing)) return false;
+        std::string e;
+        if (!stage_engram_work(k, 0, T, en, n_cols, cur, timing, e)) return fail(e);
         DS_CUDA(cudaStreamWaitEvent(st, cd.stage_ready, 0));
         const DevTensor* kvw = m_.tensor(il, "engram_kv.weight");
         const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
