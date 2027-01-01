@@ -148,16 +148,26 @@ public:
                                          bool pipe_on, bool pipe_broken) {
         return adapter < 0 && !adapted && cards == 2 && dev0 != dev1 && sessions > 1 && pipe_on && !pipe_broken;
     }
+    static constexpr int kBlockStep = 2;
+    // Keep an even block per slot, including the anchor, so a steady round takes one drafter pass.
+    bool short_blocks(int slots) const {
+        return slots >= kOneRowSlots && slots <= 24 && slots <= batch_rows() / kBlockStep &&
+               !m_.cut().split() && !m_.adapters() && !m_.pack().mx8 && !m_.pack().has_stq &&
+               !m_.kv_host_vmm() && m_.kv_type() == KvType::F16 && max_window() == kRows && g_.draft.block == kRows;
+    }
     int one_row_slots() const { return one_row_slots(batch_stage0_capable()); }
-    /// From one_row_slots() running slots a round takes one row a slot, no drafts.
     int round_rows(int slots) const override {
+        if (short_blocks(slots)) {
+            const int rows = batch_rows() / slots;
+            return slots * (rows - rows % kBlockStep);
+        }
         if (slots >= one_row_slots()) return slots;
         return batch_stage0_capable() ? 2 * batch_rows() : batch_rows();
     }
-    /// A batch window of one row a slot from one_row_slots() slots drafts nothing after it.
-    bool no_context(const model::BatchView& v) const { return v.n >= one_row_slots() && v.w.rows == v.n; }
-    /// Two to kFullWindowSlots running slots each draft and verify their whole window's share of the rows.
+    // An anchor-only first round must still seed the next short blocks.
+    bool no_context(const model::BatchView& v) const { return v.n >= one_row_slots() && v.w.rows == v.n && !short_blocks(v.n); }
     bool full_draft_windows(int slots) const override {
+        if (short_blocks(slots)) return true;
         const int lim = batch_stage0_capable() ? 2 * kFullWindowSlots : kFullWindowSlots;
         return slots >= 2 && slots <= lim;
     }
