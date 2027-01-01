@@ -343,10 +343,11 @@ private:
     void embed_token(int tok, int cell, float* out) const;   // one token's embedding (N); an image cell's row
     std::vector<int> graph_key(const std::vector<int>& lanes) const;   // a window graph's: the lanes, their tables, cache_live()
     // the expert cache can miss: experts in RAM, or an arena lending (with nothing lent every expert is in a slot and
-    // the windows skip the plan and copy)
+    // the windows skip the plan and copy). FNX_CONSOLE's counters are the exception: with stat on the plan runs anyway
+    // (its early-return path counts every job as a hit), so the fully-resident case still reports figures
     bool cache_live() const {
         const ExpertCache& ec = m_.cards[0].ec;
-        return ec.n_slots && (!arena_cap_ || !ec.arena_full || arena_w_ > arena_base_);
+        return ec.n_slots && (ec.stat || !arena_cap_ || !ec.arena_full || arena_w_ > arena_base_);
     }
     void dump_dev(const std::string& name, int layer, const float* p, int T, int n);
     // FNX_PRECAP: the batched window graphs of T rows are kept by their layout (up to FNX_PRECAP_GRAPHS in all, least recently used out)

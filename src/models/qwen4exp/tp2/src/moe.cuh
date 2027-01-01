@@ -22,7 +22,10 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
     if (ec.arena_full && (p != ec.arena_pool || lent == 0)) {
         if (lane == 0) {
             list[0] = 0;
-            if (ec.stat) atomicAdd(&ec.stat[0], (unsigned long long) nj);   // every expert in a slot: all jobs hit
+            if (ec.stat) {   // FNX_CONSOLE: every expert in a slot — these jobs are all lookups and all hits
+                atomicAdd(&ec.stat[0], (unsigned long long) nj);
+                atomicAdd(&ec.stat[1], (unsigned long long) nj);
+            }
         }
         return;
     }
