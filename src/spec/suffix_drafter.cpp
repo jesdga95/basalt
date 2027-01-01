@@ -193,10 +193,10 @@ template <class At> void SuffixDrafter::advance(Cursor& c, Renames& r, const At&
     // itself, not on the source position it left.
     // A rename the reply does not follow is forgotten; where the reply keeps the old name, the copy goes on.
     while (c.next != 0 && !follow(c, r, at(end), at, end)) {
-        if (c.rename >= 0) r.kept[c.rename].n_from = 0;
-        if (c.rename >= 0 && c.written == 0) {
+        if (c.rename >= 0) {
+            r.kept[c.rename].n_from = 0;
             c.rename = -1;
-            continue;
+            if (c.written == 0) continue;
         }
         r.source = c.next < r.prompt ? c.next : 0;
         r.reply = end - (size_t) c.written;
@@ -297,12 +297,12 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
     // and report the match the next propose() reports, so a launch-skip check and the draft it stands for cannot
     // report different matches. The renames advance with it: one may be forgotten or learned on the way. Once the
     // source breaks, the search decides.
-    Cursor c = cursor_;
+    Cursor look = cursor_;
     Renames renames = renames_;
-    for (size_t i = 0; i < extra_n; ++i) advance(c, renames, at, base_n + i);
-    if (c.next != 0 && c.next <= cur) {
-        if (match_out) *match_out = std::min(c.match, max_match_);
-        return read(c, renames, at, tot, max_k, out);
+    for (size_t i = 0; i < extra_n; ++i) advance(look, renames, at, base_n + i);
+    if (look.next != 0 && look.next <= cur) {
+        if (match_out) *match_out = std::min(look.match, max_match_);
+        return read(look, renames, at, tot, max_k, out);
     }
     const uint64_t tri_key = [&] {
         const uint64_t a = (uint32_t) at(cur - 2), b = (uint32_t) at(cur - 1), c = (uint32_t) at(cur);
@@ -338,9 +338,9 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
     }
     if (best_len < min_match_) return 0;
     if (match_out) *match_out = best_len;
-    c = {};
-    c.next = best_end + 1;
-    return read(c, renames, at, tot, max_k, out);
+    look = {};
+    look.next = best_end + 1;
+    return read(look, renames, at, tot, max_k, out);
 }
 
 // Look for a repeated layout in committed output. At least half the positions must be identical in

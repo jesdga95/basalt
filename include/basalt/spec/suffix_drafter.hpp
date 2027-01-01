@@ -140,7 +140,7 @@ private:
     Cursor cursor_;
     static constexpr int kRenames = 8, kRenameLen = 8;   // how many are kept, and the most tokens on either side of one
     struct Rename {
-        int32_t from[kRenameLen], to[kRenameLen];
+        int32_t from[kRenameLen] = {}, to[kRenameLen] = {};
         int n_from = 0, n_to = 0;    // n_from 0: none
     };
     struct Renames {
@@ -152,7 +152,7 @@ private:
     Renames renames_;
     /// The token the cursor expects; enters the rename that stands there. `at` reads the history, `end` is its size.
     template <class At> static int32_t expect(Cursor& c, const Renames& r, const At& at, size_t end);
-    /// False: `token` is not the one expected.
+    /// False: `token` is not the one expected. The cursor stays, inside the rename if it entered one.
     template <class At> static bool follow(Cursor& c, const Renames& r, int32_t token, const At& at, size_t end);
     template <class At> static int read(Cursor c, const Renames& r, const At& at, size_t end, int max_k, int32_t* out);
     /// One more token of the history, the one at `end`: append() on the drafter's own state, propose_after() on a copy.
