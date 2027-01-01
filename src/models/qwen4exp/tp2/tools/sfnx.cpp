@@ -46,6 +46,7 @@
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
 #include "../src/session.hpp"
+#include "basalt/core/expert_map.hpp"
 #include "basalt/program/grammar/guard.hpp"
 #include "basalt/program/grammar/reply_form.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
@@ -437,6 +438,8 @@ struct Server {
     const basalt::program::grammar::PackVocab* grammar_vocab = nullptr;
     bool console_on = false;   // STATS seen and FNX_CONSOLE counters exist: emit the console's XSLOT lines
     std::chrono::steady_clock::time_point last_xslot{};   // throttle: at most two lines a second
+    std::chrono::steady_clock::time_point last_xmap{};   // throttle: the map's line at most two a second, as the desktop console's
+    std::vector<unsigned> route_prev_;   // FNX_ROUTE_COUNT's cumulative picks at the last XMAP line (empty: not yet baselined)
 
     // The console's XSLOT lines (serve/engine/console.py): each decoding slot's request-run figures so far — windows
     // and tokens from the slot, expert hits/lookups from card 0's cache-plan counters (FNX_CONSOLE) since this slot's
@@ -468,6 +471,36 @@ struct Server {
             say(buf);
         }
         last_xslot = now;
+    }
+
+    // The console's XMAP line (serve/engine/console.py): the expert map's 576 cells, each cell's home tier and its
+    // picks since the last line. TP2 is tensor parallel: card 0 routes every layer, so FNX_ROUTE_COUNT's card-0
+    // counts are the whole picture. Every pair's home is Vram -- true for this deployment's resident experts; a
+    // spilling tier would mislabel only the base colour, never the glow. Quiet without FNX_ROUTE_COUNT=1 at
+    // start-up: the panel then keeps its split fallback, as before.
+    void emit_xmap(bool force = false) {
+        if (!console_on) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && last_xmap.time_since_epoch().count() != 0
+            && now - last_xmap < std::chrono::milliseconds(500)) return;
+        const std::vector<unsigned> cur = e.route_counts();
+        if (cur.empty()) return;
+        const size_t pairs = cur.size() / 2;
+        std::vector<uint32_t> lookups(pairs, 0u);
+        if (!route_prev_.empty() && route_prev_.size() == cur.size())
+            for (size_t p = 0; p < pairs; ++p)
+                lookups[p] = (uint32_t)((cur[p] - route_prev_[p]) + (cur[p + pairs] - route_prev_[p + pairs]));
+        route_prev_ = cur;
+        const std::vector<uint8_t> pair_home(pairs, (uint8_t) basalt::core::ExpertHome::Vram);
+        std::vector<uint8_t> homes;
+        std::vector<uint32_t> routed;
+        basalt::core::expert_map_build(pair_home, lookups, homes, routed);
+        std::string s = "XMAP experts " + std::to_string((long long) pairs) + " ";
+        for (const uint8_t h : homes) s += (char) ('0' + (h > 9 ? 9 : h));
+        s += " ";
+        for (size_t i = 0; i < routed.size(); ++i) s += (i ? "," : "") + std::to_string(routed[i]);
+        say(s);
+        last_xmap = now;
     }
 
     // slot i's request is ended by BSTOP <i>, or by a STOP that came while it was the latest request line (STOP acts on
@@ -655,6 +688,7 @@ struct Server {
             std::snprintf(buf, sizeof buf, "BDONE %d %d %s %.1f %ld %ld %d", i, sl.produced, fnx::finish_name(f), ms,
                           dec ? sl.bl.accepted : 0L, dec ? sl.bl.offered : 0L, sl.rounds);
         emit_xslots(true, i);   // the request's final XSLOT line, its counts complete
+        emit_xmap(true);        // and the map's final line for the request
         say(buf);
         sl.decoding = false;
         sl.grammar.reset();
@@ -679,6 +713,7 @@ struct Server {
             }
         resume_paused();
         emit_xslots();
+        emit_xmap();
         std::vector<int> rows;
         for (int i = 0; i < (int) slots.size(); ++i) {
             if (!slots[(size_t) i].decoding) continue;
@@ -853,8 +888,15 @@ struct Server {
     // batch read; slot -1, a solo read, ends on a BYIELD it can give way to), the decoding slots' windows. A decoding
     // window that finds no room is no failure of the read's request: it ends the engine, as it does outside a read
     std::function<void(int, int)> progress(int slot, long seq) {
-        return [this, slot, seq](int done, int total) {
-            say("PP " + std::to_string(done) + " " + std::to_string(total));
+        const auto pp_t0 = std::chrono::steady_clock::now();
+        auto pp_base = std::make_shared<std::pair<bool, int>>(std::make_pair(false, 0));
+        return [this, slot, seq, pp_t0, pp_base](int done, int total) {
+            if (!pp_base->first) { pp_base->first = true; pp_base->second = done; }
+            const double pp_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pp_t0).count();
+            const double pp_rate = pp_ms > 0.0 ? 1000.0 * (double) (done - pp_base->second) / pp_ms : 0.0;
+            char ppb[96];
+            std::snprintf(ppb, sizeof ppb, "PP %d %d %.0f %.1f", done, total, pp_ms, pp_rate);
+            say(ppb);
             if (in.stop_now) throw Interrupted{done};
             if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
             if (!any_decoding()) return;
@@ -1192,6 +1234,8 @@ struct Server {
                     e.console_facts(es, et);
                     say("INFO expert_slots=" + std::to_string(es) + " spill_total=" + std::to_string(et));
                 }
+                if (console_on && e.route_counts().empty())
+                    std::fprintf(stderr, "sfnx: XMAP quiet (FNX_ROUTE_COUNT not set at start-up); the panel keeps its split fallback\n");
                 continue;
             }
             if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
