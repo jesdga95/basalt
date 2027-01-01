@@ -128,8 +128,8 @@ public:
     /// Queue a batch of aligned reads; returns leading accepted count.
     size_t submit_batch(const ReadRequest* reqs, size_t count, std::string& err);
 
-    /// Wait for up to `max` completions; `timeout_ms` < 0 waits indefinitely, 0 polls. Once waiting on a drive has
-    /// failed it gives 0 when nothing is left to hand out: close the reader then.
+    /// Wait for up to `max` completions; `timeout_ms` < 0 waits indefinitely, 0 polls. With `timeout_ms` < 0,
+    /// 0 means that waiting failed or the reader was closed: close it then.
     int wait(Completion* out, int max, int timeout_ms);
 
     /// Wake a thread blocked in `wait` (delivers one WAKE_TAG completion).

@@ -423,6 +423,7 @@ void test_single_and_multi_file_parity() {
     {
         DriveSpec d0, d1;
         d0.path = p_primary;
+        d0.workers = d1.workers = 2;
         d0.cache = basalt::platform::FileCache::Use;
         d0.full_coverage = true;
         d1.path = p_mirror;
