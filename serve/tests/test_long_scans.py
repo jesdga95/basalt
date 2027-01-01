@@ -113,6 +113,14 @@ class LongScans(unittest.TestCase):
         self.assertEqual(refused.exception.prompt, self.count(messages))
         self.assertEqual(e.commands, [8] * 5)
 
+    def test_the_debug_lines_call_no_picture_refused_that_was_not_looked_at(self):
+        messages = self.messages([page(i) for i in range(40)])
+        with self.assertRaises(ContextOverflow), mock.patch("serve.service.DEBUG", True), mock.patch("builtins.print") as log:
+            self.svc.prepare(messages, None, {})
+        lines = [call.args[0] for call in log.call_args_list if call.args[0].startswith("[server] image ")]
+        self.assertEqual((len(lines), sum("tokens=100 " in line for line in lines)), (40, 24))
+        self.assertFalse([line for line in lines if "refused" in line])
+
     def test_a_picture_that_comes_again_counts_each_time(self):
         e, pages = self.svc.vision.engine, [page(i) for i in range(12)]
         with self.assertRaisesRegex(ContextOverflow, "24 of its 32 pictures .* already take 2400 tokens"):
