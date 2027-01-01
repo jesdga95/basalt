@@ -16,6 +16,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -44,8 +46,29 @@ std::FILE* open_file_utf8(const std::string& path, const std::string& mode);
 /// The descriptor's handle is one the OS opened, so a read through it needs no second handle: see `pread`.
 int open_fd_utf8(const std::string& path);
 
+/// Duplicates a read-only descriptor on the same file. The returned descriptor is owned by the caller.
+int duplicate_fd(int fd);
+
 /// Closes a descriptor, from `open_fd_utf8` or any other open.
 void close_fd(int fd);
+
+/// An open regular file whose descriptor can be shared by readers of the same file instance.
+class OpenedFile {
+public:
+    static std::shared_ptr<const OpenedFile> open(const std::string& path);
+    ~OpenedFile();
+    OpenedFile(const OpenedFile&) = delete;
+    OpenedFile& operator=(const OpenedFile&) = delete;
+
+    int fd() const { return fd_; }
+    uint64_t size() const { return size_; }
+    bool identity(std::string& out) const;
+
+private:
+    OpenedFile() = default;
+    int fd_ = -1;
+    uint64_t size_ = 0;
+};
 
 /// The absolute form of `path`, in UTF-8, spelled out against the working directory with no symbolic link followed:
 /// a relative path keeps its own directory when a link in it leads elsewhere. False for an empty path, a working
@@ -92,6 +115,11 @@ bool pread_all(int fd, void* dst, uint64_t n, uint64_t off);
 
 /// The size of the regular file at `path`, in bytes. False for anything else - a missing file, a directory.
 bool file_size(const std::string& path, uint64_t& out);
+
+/// An identity token for the open file behind `fd`: device, inode, size and timestamps, so a caller can bind a
+/// shared region to one exact file and notice it being replaced or rewritten in place. False when the platform
+/// cannot supply one (the caller then refuses whatever depended on the identity).
+bool file_identity(int fd, std::string& out);
 
 /// The 64-bit seek for a stream: an expert file is larger than 4 GiB, so a 32-bit seek would wrap. Returns what the
 /// platform's seek returns: 0 on success, nonzero on failure.
@@ -159,14 +187,41 @@ bool touch_file(const std::string& path);
 /// An exclusive lock several processes take on one path: held from `lock_file` until `unlock_file` (or the end of the
 /// process), by one holder at a time, threads of the same process included. The file is created when missing and
 /// holds no data. A holder that takes it again on the same path waits for itself: callers keep it at one level.
+/// Move-only: a handle copied by value would be unlocked twice. The lock binds to the file's inode, so unlinking
+/// the path while it is held lets a second holder in; nothing deletes lock files.
 struct FileLock {
     intptr_t handle = -1;
+    FileLock() = default;
+    FileLock(const FileLock&) = delete;
+    FileLock& operator=(const FileLock&) = delete;
+    FileLock(FileLock&& other) noexcept : handle(other.handle) { other.handle = -1; }
+    FileLock& operator=(FileLock&& other) noexcept {
+        if (this != &other) { handle = other.handle; other.handle = -1; }
+        return *this;
+    }
 };
 /// Takes the lock on `path`, waiting while another holds it. False when the file cannot be opened or locked.
 bool lock_file(const std::string& path, FileLock& out);
 /// Takes the lock on `path` if nobody holds it. False when another holder has it (or the file cannot be opened):
 /// how a process tells whether the one that took a lock file is still there.
 bool try_lock_file(const std::string& path, FileLock& out);
+/// Takes the lock on `path`, waiting up to `wait_ms` for another holder to let go and giving up after that:
+/// what a serving thread waits a lock with, so one holder that does not let go costs a dropped write,
+/// never the thread that waited. A failure that is not contention (the file cannot be opened) returns at once
+/// instead of waiting out the bound; contention retries poll with a jittered interval and may overshoot
+/// `wait_ms` by at most one poll. `progress` is called on each poll, so a wait stays visible to a heartbeat.
+bool lock_file_within(const std::string& path, int64_t wait_ms, FileLock& out,
+                      const std::function<void()>& progress = {});
+/// The errno (Windows: the last error code) of this thread's last failed lock_file, try_lock_file or
+/// lock_file_within; 0 when none failed.
+int lock_errno();
+/// How long this thread's last lock_file_within waited, in milliseconds (0 before any); the actual elapsed time,
+/// overshoot included, so a report names what the wait cost rather than the bound it was given.
+int64_t lock_waited_ms();
+/// Whether this thread's last failed lock attempt failed on contention (another holder) rather than on a
+/// permanent failure (the file cannot be opened): the distinction a probe reads instead of treating every
+/// failure as a writer being there.
+bool lock_failed_on_contention();
 /// Lets go of a lock `lock_file` took; a lock not held is left alone.
 void unlock_file(FileLock& lock);
 

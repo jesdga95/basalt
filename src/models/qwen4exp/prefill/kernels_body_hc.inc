@@ -327,10 +327,14 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
             // the column order of the weight rows (um_col) puts four adjacent columns d in one lane's accumulators
             // (db 0: d, d + 1; db 1: d + 2, d + 3), so every read and write of the rows is one 8-byte access
             const int d = d0 + wn * 16 + 4 * q;
+            uint2 ru_all[HC];
+#pragma unroll
+            for (int c = 0; c < HC; ++c)
+                ru_all[c] = *reinterpret_cast<const uint2*>(R + t * D + c * N + d);
             float s4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
             for (int c = 0; c < HC; ++c) {
-                const uint2 ru = *reinterpret_cast<const uint2*>(R + t * D + c * N + d);
+                const uint2 ru = ru_all[c];
                 const float4 wv = *reinterpret_cast<const float4*>(w + c * N + d);
                 float sw[4];
                 if constexpr (F8) {
@@ -411,7 +415,7 @@ constexpr int HR_V = N / 8, HR_P = (HR_V + 255) / 256;
 static_assert(N % 8 == 0 && HC * 8 == 32, "hc_read groups");
 // COMB: bo is not stored but summed here, once per token into shared memory, from the routed experts' BF16 rows and
 // the shared expert's gated output, element for element as moe_combine16_kernel sums them (the same bits).
-template <bool WRITE, bool COMB, bool F8>
+template <bool WRITE, bool COMB, bool F8, int PICKS = 0>
 __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict__ R, const uint16_t* __restrict__ bo,
                                                            float* inj, const float* __restrict__ w,
                                                            const uint16_t* __restrict__ wi, float eps,
@@ -434,22 +438,24 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
     if (COMB) {
         // two values a thread (one 4-byte read of each pick's row), every pick's read in flight at once; the sum over
         // the picks in order, per element, as moe_combine16_kernel
-        constexpr int KMAX = 16;
+        constexpr int KMAX = PICKS ? PICKS : 16;
+        const int picks = PICKS ? PICKS : cb.k;
         const float gsh = sigm(cb.sg[t]);
         for (int d2 = threadIdx.x; d2 < N / 2; d2 += 256 * HC) {
             uint32_t raw[KMAX];
 #pragma unroll
             for (int k = 0; k < KMAX; ++k)
-                if (k < cb.k) raw[k] = reinterpret_cast<const uint32_t*>(cb.Dm + (int64_t) cb.slot[t * cb.k + k] * N)[d2];
+                if (k < picks)
+                    raw[k] = __ldcs(reinterpret_cast<const uint32_t*>(cb.Dm + (int64_t) cb.slot[t * picks + k] * N) + d2);
             float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
             for (int k = 0; k < KMAX; ++k)
-                if (k < cb.k) {
-                    const float wk = cb.w[t * cb.k + k];
+                if (k < picks) {
+                    const float wk = cb.w[t * picks + k];
                     s0 = fmaf(wk, __uint_as_float(raw[k] << 16), s0);
                     s1 = fmaf(wk, __uint_as_float(raw[k] & 0xffff0000u), s1);
                 }
-            const uint32_t shw = reinterpret_cast<const uint32_t*>(cb.shared + t * N)[d2];
+            const uint32_t shw = __ldcs(reinterpret_cast<const uint32_t*>(cb.shared + t * N) + d2);
             // rounded to BF16 as moe_combine16_kernel stores it
             *reinterpret_cast<float2*>(sh_bo + d2 * 2) =
                 make_float2(bfv(bf(s0 + __uint_as_float(shw << 16) * gsh)), bfv(bf(s1 + __uint_as_float(shw & 0xffff0000u) * gsh)));
@@ -475,7 +481,7 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
                 const float4 b1 = *reinterpret_cast<const float4*>(sh_bo + i * 8 + 4);
                 bb[0] = b0.x; bb[1] = b0.y; bb[2] = b0.z; bb[3] = b0.w; bb[4] = b1.x; bb[5] = b1.y; bb[6] = b1.z; bb[7] = b1.w;
             } else {
-                const uint4 bu = *reinterpret_cast<const uint4*>(bo + t * N + i * 8);
+                const uint4 bu = __ldcs(reinterpret_cast<const uint4*>(bo + t * N + i * 8));
                 const uint32_t bw[4] = {bu.x, bu.y, bu.z, bu.w};
 #pragma unroll
                 for (int e = 0; e < 8; ++e) bb[e] = bfv((uint16_t) (bw[e >> 1] >> ((e & 1) * 16)));
@@ -617,20 +623,5 @@ __global__ void gr_broadcast_kernel(const float* __restrict__ e, uint16_t* __res
     const int64_t t = i / D, d = i % N;
     R[i] = bf(e[t * N + d]);
 }
-// The rows between their BF16 form (the first half of the FP32 allocation) and FP32, in place: elements [a, b) with
-// b <= 2a read and write disjoint bytes, so widening runs the ranges from the top down and narrowing from the bottom up.
-__global__ void r_widen_kernel(uint16_t* R, int64_t a, int64_t b) {
-    const int64_t i = a + (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= b) return;
-    const float x = bfv(R[i]);
-    reinterpret_cast<float*>(R)[i] = x;
-}
-__global__ void r_narrow_kernel(uint16_t* R, int64_t a, int64_t b) {
-    const int64_t i = a + (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= b) return;
-    const uint16_t h = bf(reinterpret_cast<const float*>(R)[i]);
-    R[i] = h;
-}
-
 }  // namespace
 }  // namespace Q4_NS

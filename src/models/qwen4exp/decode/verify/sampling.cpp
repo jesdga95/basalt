@@ -1,4 +1,6 @@
+#include "basalt/adapter/bank.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/models/qwen4exp/adapters.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -14,8 +16,10 @@
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/head_draws.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/log.hpp"
 #include <exception>
 #include <string>
 #include <vector>
@@ -23,8 +27,13 @@
 namespace basalt::core {
 using namespace verify_detail;
 
+bool Verifier::head_adapted() const {
+    return (last_batch_ ? adapted_ : ss_->adapter >= 0) && g_->adapters->touches(models::qwen4exp::head_place(*g_));
+}
+
 int Verifier::head_keep() const {
     using namespace basalt::kernels;
+    if (head_adapted()) return 0;
     if (!head_sampling_) return 1;   // the recorded greedy pick only
     if (sampling_.logit_bias != nullptr) return 0;
     if (hist_d_ != nullptr && sampling_.penalty_last_n > 0 &&
@@ -41,7 +50,10 @@ void Verifier::set_head_keep(int keep) {
     const bool tp_head = tp_sync_ != nullptr && le_ >= g_->n_layers;
     // the window records the two-stage head only where it ends the model, without the head split
     const bool on = head_keep_d_ != nullptr && le_ >= g_->n_layers && (hs_rows_ == 0 || hs_two_ || tp_head);
-    head_screened_ = on && keep > 0;
+    // the two-stage Q6_K head has no list length: it bounds every window's far rows
+    const bool q6k = !tp_head && vhead_scratch_ != nullptr && head_ != nullptr && head_->loaded() &&
+                     head_->type() == 14 && le_ >= g_->n_layers && hs_rows_ == 0;
+    head_screened_ = (on && keep > 0) || q6k;
     if (tp_peer_ != nullptr) tp_peer_->set_head_keep(keep);
     if (!on || keep == head_keep_set_) return;
     const OnDevice on_device(device_);
@@ -73,47 +85,41 @@ bool Verifier::head_exact_again() const {
             basalt::kernels::i8p_head_slice(head_->i8p(), (int) g_->n_embd, (int) n_vocab_, tp_r0_, xq_, last_t_,
                                             head_logits_, (int) n_vocab_, cs_);
         }
-        basalt::kernels::tp_wait_logits(*tp_sync_, cs_);
-        if (tp_r1_rows_ != nullptr)
-            cudaMemcpy2DAsync(head_logits_ + tp_r0_, (size_t) n_vocab_ * sizeof(float), tp_r1_rows_,
-                              (size_t) tp_r1_ * sizeof(float), (size_t) tp_r1_ * sizeof(float), (size_t) last_t_,
-                              cudaMemcpyDefault, cs_);
+        basalt::kernels::tp_wait_logits(*tp_sync_, cs_, tp_r1_rows_, head_logits_, last_t_, tp_r0_, tp_r1_);
         head_screened_ = false;
         return cudaPeekAtLastError() == cudaSuccess;
     }
     const OnDevice on_device(device_);
-    if (head_->i8p() != nullptr) {
-        // a replayed window leaves the plane's host record at the last capture's: round it again from the head input
-        basalt::kernels::w8a8_quantize(head_mixed_, xq_, (int) g_->n_embd, last_t_, cs_);
-        basalt::kernels::i8p_head(head_->i8p(), (int) g_->n_embd, (int) n_vocab_, xq_, last_t_, head_logits_, cs_);
-    } else
-        basalt::kernels::q80p_mmvq(head_->weights(), xq_, head_logits_, (int) g_->n_embd, (int) n_vocab_, last_t_, cs_);
+    const int N = (int) g_->n_embd, V = (int) n_vocab_;
+    if (head_->type() == 14 && head_->i8p() == nullptr &&
+        (head_adapted() || !basalt::kernels::q6k_vhead_supported(N, V, last_t_))) {
+        head_screened_ = false;   // an adapted head, or a window too wide for the two-stage head, ran exact
+        return true;
+    }
+    try {
+        if (head_->i8p() != nullptr) {
+            // a replayed window leaves the plane's host record at the last capture's: round it again from the head input
+            basalt::kernels::w8a8_quantize(head_mixed_, xq_, N, last_t_, cs_);
+            basalt::kernels::i8p_head(head_->i8p(), N, V, xq_, last_t_, head_logits_, cs_);
+        } else if (head_->type() == 14 && basalt::kernels::q6k_head_supported(N, last_t_))
+            basalt::kernels::q6k_head_mmvq(head_->weights(), xq_, head_logits_, N, V, last_t_, cs_);
+        else if (head_->type() == 14)
+            basalt::kernels::native_mmvq(14, head_->weights(), xq_, head_logits_, N, V, last_t_, cs_);
+        else
+            basalt::kernels::q80p_mmvq(head_->weights(), xq_, head_logits_, N, V, last_t_, cs_);
+    } catch (const std::exception& e) {
+        basalt::log::error("basalt", "verify head: the exact pass: %s", e.what());
+        return false;
+    }
     head_screened_ = false;
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
-bool Verifier::exact_head_rows(int T, std::string& err) {
-    using namespace basalt::kernels;
-    if (head_screened_) {
-        if (head_exact_again()) return true;
-        err = "verify head: the exact pass failed";
-        return false;
-    }
-    if (head_ == nullptr || !head_->loaded() || head_->type() != 14 || vhead_scratch_ == nullptr || hs_rows_ > 0 ||
-        g_ == nullptr || !q6k_vhead_supported((int) g_->n_embd, (int) n_vocab_, T))
-        return true;                         // this window's head was exact
-    const OnDevice on_device(device_);
-    const int N = (int) g_->n_embd;
-    try {
-        if (q6k_head_supported(N, T))
-            q6k_head_mmvq(head_->weights(), xq_, head_logits_, N, (int) n_vocab_, T, cs_);
-        else
-            native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, N, (int) n_vocab_, T, cs_);
-    } catch (const std::exception& e) {
-        err = std::string("verify head: ") + e.what();
-        return false;
-    }
-    return true;
+bool Verifier::exact_head_rows(std::string& err) {
+    if (head_adapted()) return true;   // exact as recorded, and the head alone has not the adapter's step
+    if (head_exact_again()) return true;
+    err = "verify head: the exact pass failed";
+    return false;
 }
 
 bool Verifier::reserve_wide_sampler(std::string& err) {
@@ -166,6 +172,7 @@ bool Verifier::resample_row(int t, int64_t pos0, const uint32_t* allow_mask, siz
         sp.counter = (uint64_t) pos0 + (uint64_t) t;
         if (hist_d_ != nullptr) { hist = hist_d_ + (size_t) t * (size_t) hist_len_; hist_n = (int) hist_len_; }
     }
+    sp.counter = core::redraw_counter(sp.counter, allow_mask != nullptr, bias != nullptr);
     sp.allow_mask = allow_mask != nullptr ? row_mask_device_ : nullptr;
     sp.n_drawn = 0;
     sp.drafts = nullptr;

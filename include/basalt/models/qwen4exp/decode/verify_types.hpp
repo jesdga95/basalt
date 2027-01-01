@@ -3,11 +3,11 @@
 #pragma once
 
 #include "basalt/core/decode_host_timing.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
 #include <array>
-#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -25,6 +25,7 @@ struct VerifyHits {
     const uint64_t* slot_off = nullptr;   // host per-slot offsets when slots differ in size (null: slot * blob)
     int64_t n_slots = 0;   // how many (for the device copy)
     int64_t blob = 0;
+    uint8_t* routing = nullptr;  ///< optional CLI trace: per layer, the window's ids followed by its weights
 };
 
 /// --profile: the GPU's idle time between a verify window and the draft round after it, and back (from globaltimer
@@ -41,7 +42,8 @@ struct DecodeGaps {
         DecodeHostTiming::mark(i);
         if (!host_on) return;
         const auto n = std::chrono::steady_clock::now();
-        if (i >= 0) hms[i] += std::chrono::duration<double, std::milli>(n - hlast).count();
+        if (i >= 0 && hlast != std::chrono::steady_clock::time_point{})
+            hms[i] += std::chrono::duration<double, std::milli>(n - hlast).count();
         hlast = n;
     }
 };

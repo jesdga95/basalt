@@ -336,6 +336,22 @@ class Admission(unittest.TestCase):
         q.leave(pinned)
         self.assertTrue(q.may_go(same_session, set()))
 
+    def test_a_prompt_behind_a_read_that_gave_way_leaves_the_slot_and_keeps_its_place(self):
+        q = AdmissionQueue()
+        left = 9000
+        waiting = False
+        long_one, short, next_short = q.join(blocked=lambda: waiting and left > 4000), q.join(), q.join()
+        self.assertFalse(q.may_go(short), "nothing gave way: the oldest goes first")
+        waiting = True
+        self.assertFalse(q.may_go(long_one))
+        self.assertTrue(q.may_go(short))
+        self.assertFalse(q.may_go(next_short), "short ones keep their order")
+        left = 100
+        self.assertTrue(q.may_go(long_one), "a cached prefix leaves the oldest little enough to read")
+        left = 9000
+        waiting = False
+        self.assertTrue(q.may_go(long_one), "the read ended: the long one is still first")
+
     def test_no_overtaking(self):
         q = AdmissionQueue()
         head = q.join()

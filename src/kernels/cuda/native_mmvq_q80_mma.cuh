@@ -28,18 +28,18 @@
 
 #pragma once
 
-#include "native_mmvq_iq4xs_mma.cuh"
+#include "native_mmvq_files.hpp"
 #include "native_mmvq_staged.cuh"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 #include <type_traits>
 
 namespace basalt::kernels {
@@ -218,6 +218,29 @@ __global__ void __launch_bounds__(256) native_q80_mma_seg_kernel(const Q80Block*
     q80_mma_body(w + std::size_t(p.row0) * (n_in / 32), p.x, p.y, n_in, p.n_out, ncols, p.bx);
 }
 
+// The current device's SM count if it runs int8 tensor cores and this build has device code for them, else 0; per device
+int mmvq_mma_sms() {
+    static std::atomic<int> known[64];   // 0 unknown, -1 no, else the SM count
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    int v = known[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        int major = 0, sms = 0;
+        cudaFuncAttributes f{};
+        const bool q = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                       cudaFuncGetAttributes(&f, native_q80_mma_kernel) == cudaSuccess;
+        if (!q) (void) cudaGetLastError();
+        v = q && major >= 8 && f.ptxVersion >= 80 && sms > 0 ? sms : -1;
+        known[dev].store(v, std::memory_order_release);
+    }
+    return v > 0 ? v : 0;
+}
+
+template<typename F>
 bool launch_q80_mma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     // a head-sized product (many blocks of 16 rows) from 4 columns, others from 7 (narrow dense products lose at 4-6
     // columns, where 16-row blocks at two a SM hide less latency)
@@ -232,38 +255,40 @@ constexpr int MAX_QUANT_NCOLS = 320;
 
 void validate_shape(int n_in, int ncols, int block_elems = Q8K) {
     if (n_in <= 0 || n_in % block_elems != 0) {
-        throw std::invalid_argument("native MMVQ requires n_in > 0 and divisible by its block element count");
+        basalt::throw_invalid("native MMVQ requires n_in > 0 and divisible by its block element count");
     }
-    if (ncols < 1 || ncols > MAX_NCOLS) throw std::invalid_argument("native MMVQ requires 1 <= ncols <= 8 (ncols " + std::to_string(ncols) + ", n_in " + std::to_string(n_in) + ")");
+    if (ncols < 1 || ncols > MAX_NCOLS) basalt::throw_invalid("native MMVQ requires 1 <= ncols <= 8 (ncols %lld, n_in %lld)", (long long) ncols, (long long) n_in);
 }
 void validate_planes_shape(int n_in, int ncols, int block_elems = Q8K) {
     if (n_in <= 0 || n_in % block_elems != 0) {
-        throw std::invalid_argument("native MMVQ requires n_in > 0 and divisible by its block element count");
+        basalt::throw_invalid("native MMVQ requires n_in > 0 and divisible by its block element count");
     }
     if (ncols < 1 || ncols > MAX_PLANES_NCOLS) {
-        throw std::invalid_argument("native planes MMVQ requires 1 <= ncols <= " + std::to_string(MAX_PLANES_NCOLS) + " (ncols " + std::to_string(ncols) + ", n_in " + std::to_string(n_in) + ")");
+        basalt::throw_invalid("native planes MMVQ requires 1 <= ncols <= %lld (ncols %lld, n_in %lld)", (long long) MAX_PLANES_NCOLS, (long long) ncols, (long long) n_in);
     }
 }
 void validate_quant_shape(int n_in, int ncols, int block_elems = Q8K) {
     if (n_in <= 0 || n_in % block_elems != 0) {
-        throw std::invalid_argument("native MMVQ requires n_in > 0 and divisible by its block element count");
+        basalt::throw_invalid("native MMVQ requires n_in > 0 and divisible by its block element count");
     }
     if (ncols < 1 || ncols > MAX_QUANT_NCOLS) {
-        throw std::invalid_argument("native q8_1 quantize requires 1 <= ncols <= " + std::to_string(MAX_QUANT_NCOLS) + " (ncols " + std::to_string(ncols) + ", n_in " + std::to_string(n_in) + ")");
+        basalt::throw_invalid("native q8_1 quantize requires 1 <= ncols <= %lld (ncols %lld, n_in %lld)", (long long) MAX_QUANT_NCOLS, (long long) ncols, (long long) n_in);
     }
 }
 void validate_pointer(const void* p) {
     if (!p || reinterpret_cast<std::uintptr_t>(p) % 4 != 0) {
-        throw std::invalid_argument("native MMVQ requires non-null 4-byte aligned device pointers");
+        basalt::throw_invalid("native MMVQ requires non-null 4-byte aligned device pointers");
     }
 }
-void validate_stream(void* stream) {
-    if (!stream) throw std::invalid_argument("native MMVQ requires an explicit non-null CUDA stream");
+// the last step before a launch: the stream's check, and the modules
+void begin_launch(void* stream) {
+    if (!stream) basalt::throw_invalid("native MMVQ requires an explicit non-null CUDA stream");
+    mmvq_files::load_modules();
 }
 void launch_check() {
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) {
-        throw std::runtime_error(std::string("native MMVQ launch: ") + cudaGetErrorString(error));
+        basalt::throw_runtime("native MMVQ launch: %s", cudaGetErrorString(error));
     }
 }
 
@@ -272,11 +297,11 @@ template<typename Weight, int Qi>
 void small_mmvq(const void* weights, const void* x_q8_1, float* y,
                 int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 32);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     if (ncols > 1) {
         launch_multi<SmallTraits<Weight, Qi>>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();

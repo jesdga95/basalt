@@ -113,7 +113,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             const bool lst = lst_off + (int) (lst_p + lst_s) <= SMEM;
             float* const lsm = reinterpret_cast<float*>(smem + lst_off);
             if (tid == 0) {
-                qpeek = *reinterpret_cast<const volatile unsigned*>(&sy->q.v);
+                qpeek = __nv_atomic_load_n(&sy->q.v, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
                 while (ld_acquire(&sy->down.v) < (unsigned) CN_ND) {}
                 if (lst) {
                     asm volatile("fence.proxy.async;" ::: "memory");
@@ -209,27 +209,40 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
     stamp<DBG>(dbg, b, 7, tid);
     if (tid == 0) {
         __threadfence();
-        if (atomicAdd(&sy->exit.v, 1u) == (unsigned) nb - 1) {
-            sy->epoch.v += 1u; sy->q.v = 0; sy->down.v = 0; sy->up.v = 0; sy->exit.v = 0;
+        // Wrap the exit count atomically. Acquire all claims and stage updates
+        // before advancing the tag or recycling this slot's other counters.
+        if (atomicInc(&sy->exit.v, (unsigned) nb - 1) == (unsigned) nb - 1) {
             __threadfence();
+            sy->epoch.v += 1u; sy->q.v = 0; sy->down.v = 0; sy->up.v = 0;
         }
     }
 }
 
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 using KernelFn = void (*)(HcLaunch);
-// [form: the 8-bit copies, the int8-row form][bench stamps][T - 1]
-constexpr KernelFn kKernels[2][2][MAXT] = {
-    {{hc_fused_kernel<1, false, false>, hc_fused_kernel<2, false, false>, hc_fused_kernel<3, false, false>, hc_fused_kernel<4, false, false>,
-      hc_fused_kernel<5, false, false>, hc_fused_kernel<6, false, false>, hc_fused_kernel<7, false, false>, hc_fused_kernel<8, false, false>},
-     {hc_fused_kernel<1, true, false>, hc_fused_kernel<2, true, false>, hc_fused_kernel<3, true, false>, hc_fused_kernel<4, true, false>,
-      hc_fused_kernel<5, true, false>, hc_fused_kernel<6, true, false>, hc_fused_kernel<7, true, false>, hc_fused_kernel<8, true, false>}},
-    {{hc_fused_kernel<1, false, true>, hc_fused_kernel<2, false, true>, hc_fused_kernel<3, false, true>, hc_fused_kernel<4, false, true>,
-      hc_fused_kernel<5, false, true>, hc_fused_kernel<6, false, true>, hc_fused_kernel<7, false, true>, hc_fused_kernel<8, false, true>},
-     {hc_fused_kernel<1, true, true>, hc_fused_kernel<2, true, true>, hc_fused_kernel<3, true, true>, hc_fused_kernel<4, true, true>,
-      hc_fused_kernel<5, true, true>, hc_fused_kernel<6, true, true>, hc_fused_kernel<7, true, true>, hc_fused_kernel<8, true, true>}}};
+template <int T, bool DBG>
+KernelFn read_kernel_of(bool i8) { return i8 ? hc_fused_kernel<T, DBG, true> : hc_fused_kernel<T, DBG, false>; }
+// a window's kernel by its rows and form (the 8-bit copies, the int8-row form)
+template <bool DBG>
+KernelFn read_kernel_by(int T, bool i8) {
+    static_assert(MAXT == 8, "a case per window width");
+    switch (T) {
+#define X(T) case T: return read_kernel_of<T, DBG>(i8);
+        X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+#undef X
+        default: return read_kernel_of<MAXT, DBG>(i8);
+    }
+}
+// dbg: the bench's stamping instances (stamps.hpp)
+template <bool STAMPS = kKernelStamps>
+KernelFn read_kernel(bool dbg, bool i8, int T) {
+    if constexpr (STAMPS) {
+        if (dbg) return read_kernel_by<true>(T, i8);
+    }
+    return read_kernel_by<false>(T, i8);
+}
 
-unsigned long long* g_dbg = nullptr;
+unsigned long long* g_dbg = nullptr;   // set in a build with the stamping instances only
 int g_slot = 0;
 #endif
 }  // namespace

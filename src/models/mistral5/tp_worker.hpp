@@ -4,12 +4,12 @@
 // TpWorker's persistent thread so dev1's CUDA context stays pinned to one thread and Rank 0 / Rank 1 launch in parallel.
 #pragma once
 
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 
 #include <cuda_runtime.h>
 
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <exception>
 #include <functional>

@@ -1,5 +1,6 @@
 // src/models/hy4flash/session_state.cpp - Session state: KV back, trim and pool, expert counts and map, info words, memory limits, running state and cell save and restore.
 #include "models/hy4flash/session_internal.hpp"
+#include "basalt/core/cell_copy.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -8,7 +9,8 @@ model::Result Session::kv_back(int64_t positions) {
     const core::OnDevice on(m_.device());
     if (positions > m_.context()) return {model::Status::Refused, "hy4flash: positions past the context"};
     std::string e;
-    if (!ensure_positions(positions, e)) return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + e};
+    if (!ensure_positions(positions, e))
+        return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + e, grow_host_pressure_};
     if (positions > 0 && !ensure_slot_active(e)) return {model::Status::Error, "hy4flash: " + e};
     return {};
 }
@@ -24,13 +26,21 @@ void Session::kv_trim(int64_t positions) {
         pk_[(size_t) c].trim(std::max<int64_t>(positions, 0), m_.kv_pool(c));
     }
     backed_ = std::max<int64_t>(positions, 0);
+    cells_valid_ = std::min(cells_valid_, backed_);
 }
 
 std::string Session::kv_pool_line() const {
-    char line[200];
+    char line[240];
     const core::KvPool& p = m_.kv_pool(0).pool;
-    std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
-                  (double) p.budget() / 1048576.0, (double) (pk_[0].backing() + pk_[1].backing()) / 1048576.0);
+    const uint64_t dev = pk_[0].device_backing() + pk_[1].device_backing();
+    const uint64_t all = pk_[0].backing() + pk_[1].backing();
+    const uint64_t host = all > dev ? all - dev : 0;
+    if (host > 0)
+        std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB VRAM + %.0f MiB host VMM",
+                      (double) p.free() / 1048576.0, (double) p.budget() / 1048576.0, (double) dev / 1048576.0, (double) host / 1048576.0);
+    else
+        std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
+                      (double) p.budget() / 1048576.0, (double) dev / 1048576.0);
     return line;
 }
 
@@ -87,10 +97,20 @@ Session::ExpertCounts Session::expert_counts() const { return core::tier_counts(
 
 std::vector<Session::CardExperts> Session::experts_by_card() const { return core::tier_cards(tiers()); }
 
-// the conversation's memory as its pools back it now
+double Session::off_card_expert_share() const {
+    const int64_t total = (int64_t) (g_.n_layers - g_.n_dense) * g_.n_expert;
+    if (total <= 0 || !tier_of(0)) return 0.0;
+    // Each split tier counts its own layers. A peer tier already includes the other card.
+    int64_t resident = 0;
+    for (const core::ExpertTier* t : tiers())
+        if (t) resident += t->gpu_slots();
+    return std::clamp((double) (total - resident) / (double) total, 0.0, 1.0);
+}
+
+// the conversation's memory as its pools back it now (VRAM only; host-VMM latent rows live in pinned RAM)
 std::vector<Session::CardKv> Session::kv_by_card() const {
     std::vector<CardKv> out;
-    for (int c = 0; c < m_.cards(); ++c) out.push_back({m_.card_device(c), pk_[(size_t) c].backing()});
+    for (int c = 0; c < m_.cards(); ++c) out.push_back({m_.card_device(c), pk_[(size_t) c].device_backing()});
     return out;
 }
 
@@ -106,9 +126,10 @@ bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vecto
 }
 
 std::string Session::info_words() const {
-    const std::string kv = m_.cache_fp8() ? "kv=fp8" : "kv=fp16";   // what a community row records
+    const std::string kv = std::string("kv=") + kv_row_name(m_.cache_format());   // what a community row records
     const std::string words = core::tier_info_words(tiers(), kv);
-    return words.empty() ? kv + " " + program::spill_words({}) : words;   // no tier: every expert is on the card, none read from the file
+    const std::string ple = m_.ple_io()[0] ? std::string(" ple_io=") + m_.ple_io() : std::string();
+    return (words.empty() ? kv + " " + program::spill_words({}) : words) + ple;   // no tier: every expert is on the card, none read from the file
 }
 
 // SLEEP / WAKE: the tiers' card slots go back to each card (every expert keeps its RAM copy and its slot is remembered), and
@@ -151,14 +172,14 @@ model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
 }
 
 size_t Session::running_bytes() const {
-    size_t n = 0;
+    size_t n = RopeTrack::checkpoint_bytes(m_.context());
     for (int l = 0; l < g_.n_layers; ++l) n += g_.swa[(size_t) l] ? ring_bytes() : 2 * raw_bytes();
     return n;
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
     const core::OnDevice on(m_.device());
-    if (pos < 0) return {model::Status::Error, "hy4flash: negative checkpoint position"};
+    if (pos < 0 || pos > m_.context()) return {model::Status::Error, "hy4flash: checkpoint past the context"};
     if (save && !active_state_) return {model::Status::Error, "hy4flash: dormant slot has no running state"};
     if (!save) {
         std::string e;
@@ -167,6 +188,12 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     if (save && (int64_t) hist_.size() - pos > kSwaStep)
         return {model::Status::Error, "hy4flash: the rings have moved on more than " + std::to_string(kSwaStep) + " positions past the checkpoint"};
     if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "hy4flash: a checkpoint past the session's position"};
+    if (save) {
+        if (pos > cells_valid_ || !rope_.save_checkpoint(pos, st.head))
+            return {model::Status::Error, "hy4flash: invalid checkpoint positions"};
+    } else {
+        st.head.resize(RopeTrack::checkpoint_bytes(pos));
+    }
     for (int c = 0; c < (split_ ? 2 : 1); ++c) {   // card 0's pieces, card 1's as the peer's
         ToCard lc(*this, c);
         std::vector<core::DeviceRegion>& to = c == 0 ? st.regions : st.peer_regions;
@@ -186,12 +213,13 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     return {};
 }
 
-model::Result Session::running_restored(int64_t pos, const uint8_t*) {
-    if (pos < 0) return {model::Status::Error, "hy4flash: negative restored position"};
+model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
+    if (pos < 0 || pos > cells_valid_ || !rope_.restore_checkpoint(head, RopeTrack::checkpoint_bytes(pos), pos))
+        return {model::Status::Error, "hy4flash: invalid restored positions"};
+    cells_valid_ = pos;
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
-    rope_.rewind(pos);
     rope_on_ = rope_.has_image();
-    rope_uploaded_ = rope_on_ ? std::min(rope_uploaded_, pos) : 0;
+    rope_uploaded_ = 0;
     dfly_.invalidate();   // DFLY HOOK
     return {};
 }
@@ -199,7 +227,61 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
 size_t Session::cells_bytes(int64_t positions) const {
     int sparse = 0;
     for (int l = 0; l < g_.n_layers; ++l) sparse += !g_.swa[(size_t) l];
-    return ctxp::cache_bytes(positions, sparse, fp8()) * (f32() ? 2 : 1);
+    return ctxp::cache_bytes(positions, sparse, m_.cache_format());
+}
+
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    if (!src || src == this || &src->m_ != &m_ || positions < 0 || positions > m_.context() ||
+        positions > src->backed_ || positions > src->cells_valid_ || split_ != src->split_ || cut_ != src->cut_ ||
+        cache_.size() != src->cache_.size() || ipool_.size() != src->ipool_.size()) return false;
+    for (int l = 0; l < g_.n_layers; ++l) {
+        if (g_.swa[(size_t) l]) continue;
+        if (!cache_[(size_t) l] || !src->cache_[(size_t) l] || !ipool_[(size_t) l] || !src->ipool_[(size_t) l]) return false;
+    }
+    return true;
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    if (!can_copy_cells_from(from, positions))
+        return {model::Status::Refused, "hy4flash: incompatible positional cache copy"};
+    auto& src = static_cast<Session&>(from);
+    const auto stream = [](const Session& s, int c) {
+        return !s.split_ || s.card_ == c ? s.stream_ : s.cs_[(size_t) c].stream;
+    };
+    core::CellCopyPlan plan;
+    for (int c = 0; c < (split_ ? 2 : 1); ++c) {
+        const int dev = m_.card_device(c);
+        for (Session* owner : {this, &src}) {
+            const bool live = !owner->split_ || owner->card_ == c;
+            const auto& card = owner->cs_[(size_t) c];
+            plan.add_stream(dev, stream(*owner, c));
+            plan.add_stream(dev, live ? owner->copy_ : card.copy);
+            plan.add_stream(dev, live ? owner->ids_st_ : card.ids_st);
+            plan.add_stream(dev, live ? owner->ra_st_ : card.ra_st);
+        }
+    }
+    for (int l = 0; l < g_.n_layers; ++l) {
+        if (g_.swa[(size_t) l]) continue;
+        const int c = m_.card_of(l), dev = m_.card_device(c);
+        plan.rows(cache_[(size_t) l], src.cache_[(size_t) l], (size_t) sparse_row_bytes(), positions,
+                  0, 0, dev, stream(*this, c), stream(src, c));
+        // Only complete pools are read; the checkpoint owns the partial pool's uncompressed rows.
+        plan.rows(ipool_[(size_t) l], src.ipool_[(size_t) l], (size_t) g_.idx_dim * sizeof(uint16_t),
+                  positions / g_.idx_pool, 0, 0, dev, stream(*this, c), stream(src, c));
+    }
+    std::string err;
+    if (!plan.valid(err) || !src.join_moe(err) || !join_moe(err) || !plan.drain(err))
+        return {model::Status::Error, err};
+    if (model::Result backed = kv_back(positions); !backed.ok()) return backed;
+    cells_valid_ = 0;
+    if (!plan.copy(err)) return {model::Status::Error, err};
+    cells_valid_ = positions;
+    drain_prefetch();
+    drain_next_engram();
+    rope_uploaded_ = 0;
+    dfly_.invalidate();
+    return {};
 }
 
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
@@ -222,15 +304,17 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
         k.pooled.resize_for_overwrite(pools * pb);
         // the pooled keys as far as the positions back them (the partial group's key past them is never read: zeros)
         const size_t pooled_backed = std::min(k.pooled.size(), pool_backed_bytes(backed_));
-        const auto down = [&](const uint8_t* dev, core::ConversationBuffer& to, size_t bytes) {
+        const auto down = [&](const uint8_t* dev, core::ConversationBuffer& to, size_t bytes, cudaMemcpyKind kind) {
             return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
                 if (at >= bytes) { std::memset(p, 0, n); return true; }
                 const size_t c = std::min(n, bytes - at);
                 if (c < n) std::memset(p + c, 0, n - c);
-                return basalt::core::device_copy(p, dev + at, c, cudaMemcpyDeviceToHost) == cudaSuccess;
+                return basalt::core::device_copy(p, dev + at, c, kind) == cudaSuccess;
             });
         };
-        if (!down(cache_[(size_t) l], k.k, k.k.size()) || !down((const uint8_t*) ipool_[(size_t) l], k.pooled, pooled_backed))
+        const cudaMemcpyKind cache_kind = m_.kv_host_vmm() ? cudaMemcpyDefault : cudaMemcpyDeviceToHost;
+        if (!down(cache_[(size_t) l], k.k, k.k.size(), cache_kind) ||
+            !down((const uint8_t*) ipool_[(size_t) l], k.pooled, pooled_backed, cudaMemcpyDeviceToHost))
             return {model::Status::Error, "hy4flash: reading a cache back failed"};
         kv.push_back(std::move(k));
     }
@@ -242,12 +326,14 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "hy4flash: positions past the context"};
     std::string e;
     if (!ensure_slot_active(e)) return {model::Status::Error, "hy4flash: " + e};
-    if (!ensure_positions(positions, e)) return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + e};
+    if (!ensure_positions(positions, e))
+        return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + e, grow_host_pressure_};
     cudaStreamSynchronize(stream_);
     if (split_) cudaStreamSynchronize(cs_[1].stream);   // both cards' caches take the restored rows
     const int64_t pools = positions / g_.idx_pool + 1;
     const size_t k_bytes = (size_t) positions * (size_t) sparse_row_bytes();
     const size_t p_bytes = (size_t) pools * (size_t) g_.idx_dim * 2;
+    cells_valid_ = 0;
     size_t i = 0;
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
@@ -256,11 +342,12 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             kv[i].pooled_rows != pools || kv[i].idx_dim != g_.idx_dim ||
             kv[i].k.size() < k_bytes || kv[i].pooled.size() < p_bytes)
             return {model::Status::Error, "hy4flash: a parked conversation has other caches"};
-        const auto up = [&](uint8_t* dev, const core::ConversationBuffer& from, size_t bytes) {
-            return from.visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) { return basalt::core::device_copy(dev + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess; });
+        const auto up = [&](uint8_t* dev, const core::ConversationBuffer& from, size_t bytes, cudaMemcpyKind kind) {
+            return from.visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) { return basalt::core::device_copy(dev + at, p, n, kind) == cudaSuccess; });
         };
-        if (!up(cache_[(size_t) l], kv[i].k, k_bytes) ||
-            !up((uint8_t*) ipool_[(size_t) l], kv[i].pooled, std::min(p_bytes, pool_backed_bytes(backed_))))
+        const cudaMemcpyKind cache_kind = m_.kv_host_vmm() ? cudaMemcpyDefault : cudaMemcpyHostToDevice;
+        if (!up(cache_[(size_t) l], kv[i].k, k_bytes, cache_kind) ||
+            !up((uint8_t*) ipool_[(size_t) l], kv[i].pooled, std::min(p_bytes, pool_backed_bytes(backed_)), cudaMemcpyHostToDevice))
             return {model::Status::Error, "hy4flash: writing a cache back failed"};
         ++i;
     }
@@ -268,6 +355,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     rope_on_ = false;
     rope_uploaded_ = 0;
     dfly_.invalidate();   // DFLY HOOK
+    cells_valid_ = positions;
     return {};
 }
 

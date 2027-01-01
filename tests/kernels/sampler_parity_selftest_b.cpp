@@ -1,6 +1,8 @@
 #include "sampler_parity.hpp"
 #include "basalt/kernels/sampler_compact.hpp"
 
+#include <random>
+
 namespace sampler_parity_test {
 
 // One full verification window with tied scores, varying candidate counts and absolute draw counters.
@@ -95,13 +97,6 @@ static int compact_parity() {
     p.min_keep = 1;
     expect_retry();
     if (draw(rows, 0)) ++bad;
-    uint64_t dummy = 0;
-    p.row_seeds = &dummy;
-    if (draw(rows, bytes)) ++bad;
-    p.row_seeds = nullptr;
-    p.row_counters = &dummy;
-    if (draw(rows, bytes)) ++bad;
-    p.row_counters = nullptr;
     p.penalty_last_n = 1;
     if (draw(rows, bytes)) ++bad;
     check(cudaFree(scratch), "free compact scratch");

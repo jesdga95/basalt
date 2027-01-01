@@ -1,13 +1,15 @@
 """data/flags.toml: the table is valid, what is written from it is on disk, and a broken entry is named."""
 import re
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from serve.flag_table import facts, load  # noqa: E402
-from tools.flags import docs_out, gen  # noqa: E402
+from tools.flags import cpp_out, docs_out, gen  # noqa: E402
 from tools.flags.help_text import block_lines  # noqa: E402
 from tools.flags.table import built_in_models, problems  # noqa: E402
 
@@ -66,6 +68,71 @@ class FlagTable(unittest.TestCase):
                          ["  --prompt-cache-every N  long usage"])
         self.assertEqual(block_lines({"usage": "--kv q4_0", "text": "odd", "pad": 11}, flag, 23), ["  --kv q4_0" + " " * 11 + "odd"])
         self.assertEqual(block_lines({"usage": "--top-k N --top-p F", "text": ""}, flag, 23), ["  --top-k N --top-p F"])
+
+
+class FlagStamps(unittest.TestCase):
+    sections = {"preamble": "# µ; [bench]\r\n".encode(), "engine": b"[engine]\n# one\n", "server": b"[server]\n# two\n",
+                "bench": b"[bench]\r\n", "launcher": b"[launcher]"}
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.table = self.root / "data/flags.toml"
+        self.rows = self.root / "include/basalt/model/flag_table.inc"
+        self.table.parent.mkdir()
+        self.rows.parent.mkdir(parents=True)
+
+    def render(self, **changes):
+        self.table.write_bytes(b"".join((self.sections | changes).values()))
+        return cpp_out.flag_rows({"engine": {}}, ["a", "b"], gen.table_sections(self.table))
+
+    def test_every_byte_belongs_to_its_section(self):
+        self.render()
+        self.assertEqual(gen.table_sections(self.table), self.sections)
+        for changes in ({"server": b""}, {"server": b"[other]\n"}, {"server": b"[[server]]\n"}, {"server": b"[server]\n[bench]\n"},
+                        {"engine": self.sections["server"], "server": self.sections["engine"]}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "expected sections"):
+                self.render(**changes)
+
+    def test_adjacent_sections_merge_but_same_section_edits_conflict(self):
+        def merge():
+            return subprocess.run(["git", "merge-file", "-p", "left", "base", "right"], cwd=self.root, capture_output=True)
+
+        left = {"engine": b"[engine]\n# longer text\n"}
+        right = {"server": b"[server]\n# changed\n"}
+        for name, changes in (("base", {}), ("left", left), ("right", right)):
+            (self.root / name).write_bytes(self.render(**changes).encode())
+        result = merge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, self.render(**left, **right).encode())
+        (self.root / "right").write_bytes(self.render(engine=b"[engine]\n# third\n").encode())
+        self.assertEqual(merge().returncode, 1)
+
+    def test_cmake_checks_the_whole_table_and_model_order(self):
+        def check(error=None, models="a;b"):
+            result = subprocess.run(["cmake", f"-DBASALT_BUILTIN_MODELS={models}", "-P", ROOT / "cmake/flag_table.cmake"],
+                                    cwd=self.root, capture_output=True, text=True)
+            if error:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+            else:
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+        rows = self.render()
+        self.rows.write_bytes(rows.encode())
+        check()
+        check("another list of models", "b;a")
+        data = self.table.read_bytes()
+        for changed in (data + b"\n", data[:-1], data.replace(b"\r\n", b"\n"), data.replace(b"one", b"two")):
+            with self.subTest(changed=changed):
+                self.table.write_bytes(changed)
+                check("tools/flags/gen.py")
+        self.table.write_bytes(data)
+        for bad in (rows.replace("// table launcher", "// missing"), rows + "// table extra\n",
+                    rows.replace("// table engine", "// table preamble"), re.sub(r"engine \d+", "engine " + "9" * 30, rows)):
+            self.rows.write_bytes(bad.encode())
+            check("tools/flags/gen.py")
+        self.rows.write_bytes(self.render(preamble=b"").encode())
+        check()
 
 
 if __name__ == "__main__":

@@ -13,7 +13,10 @@
 #include "basalt/vision/preprocess.hpp"
 
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::hy4flash {
@@ -89,6 +92,48 @@ public:
     void clear() {
         cells_.clear();
         first_image_ = -1;
+    }
+
+    /// A fixed size for each checkpoint position lets an empty slot size the host state before restoring it.
+    static size_t checkpoint_bytes(int64_t positions) {
+        if (positions < 0 || positions > std::numeric_limits<int32_t>::max() ||
+            (uint64_t) positions > (std::numeric_limits<size_t>::max() - sizeof(int64_t)) / (3 * sizeof(int32_t))) return 0;
+        return sizeof(int64_t) + (size_t) positions * 3 * sizeof(int32_t);
+    }
+    bool save_checkpoint(int64_t positions, std::vector<uint8_t>& out) const {
+        const size_t bytes = checkpoint_bytes(positions);
+        if (!bytes) return false;
+        out.resize(bytes);
+        const int64_t first = first_image_ < positions ? first_image_ : -1;
+        std::memcpy(out.data(), &first, sizeof first);
+        for (int64_t i = 0; i < positions; ++i) {
+            const int64_t text = (cells_.empty() ? 0 : (int64_t) cells_.back().last() + 1) + i - size();
+            if (i >= size() && text >= std::numeric_limits<int32_t>::max()) return false;
+            const int32_t p = (int32_t) text;
+            const RopePos r = i < size() ? at(i) : RopePos{p, p, p};
+            if (r.t < 0 || r.h < 0 || r.w < 0 || r.last() == std::numeric_limits<int32_t>::max()) return false;
+            const int32_t axes[] = {r.t, r.h, r.w};
+            std::memcpy(out.data() + sizeof first + (size_t) i * sizeof axes, axes, sizeof axes);
+        }
+        return true;
+    }
+    bool restore_checkpoint(const uint8_t* from, size_t bytes, int64_t positions) {
+        if (!from || !checkpoint_bytes(positions) || bytes != checkpoint_bytes(positions)) return false;
+        int64_t first = -1;
+        std::memcpy(&first, from, sizeof first);
+        if (first < -1 || first >= positions) return false;
+        std::vector<RopePos> cells((size_t) positions);
+        for (int64_t i = 0; i < positions; ++i) {
+            int32_t axes[3];
+            std::memcpy(axes, from + sizeof first + (size_t) i * sizeof axes, sizeof axes);
+            const RopePos r{axes[0], axes[1], axes[2]};
+            if (r.t < 0 || r.h < 0 || r.w < 0 || r.last() == std::numeric_limits<int32_t>::max() ||
+                ((first < 0 || i < first) && (r.t != i || r.h != i || r.w != i))) return false;
+            cells[(size_t) i] = r;
+        }
+        cells_ = std::move(cells);
+        first_image_ = first;
+        return true;
     }
 
 private:

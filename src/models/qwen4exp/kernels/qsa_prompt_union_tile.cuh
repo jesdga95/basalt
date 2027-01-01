@@ -132,15 +132,25 @@ __global__ void __launch_bounds__(512, 1)
                 m = b.membership;
             }
             s.ahead_mask[t] = m;
+            if (id < 0 || !m) {
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                int row_val = -1;
-                if (id >= 0 && ((m >> (8 * r)) & 0xffu)) {
-                    const int cell = id * 4 + r;
-                    const int page = __ldg(p.page_table + cell / page_size);
-                    row_val = (page * n_kv_heads + head) * page_size + (cell % page_size);
+                for (int r = 0; r < 4; ++r) s.ahead_rows[t * 4 + r] = -1;
+            } else if (page_size == 4) {
+                const int base = (__ldg(p.page_table + id) * n_kv_heads + head) * 4;
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    s.ahead_rows[t * 4 + r] = ((m >> (8 * r)) & 0xffu) ? base + r : -1;
+            } else {
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    int row_val = -1;
+                    if ((m >> (8 * r)) & 0xffu) {
+                        const int cell = id * 4 + r;
+                        const int page = __ldg(p.page_table + cell / page_size);
+                        row_val = (page * n_kv_heads + head) * page_size + (cell % page_size);
+                    }
+                    s.ahead_rows[t * 4 + r] = row_val;
                 }
-                s.ahead_rows[t * 4 + r] = row_val;
             }
         }
     };
@@ -188,8 +198,8 @@ __global__ void __launch_bounds__(512, 1)
             if (t < N) {
 #pragma unroll
                 for (int g = 0; g < 4; ++g) {
-                    const __half sc0 = __ushort_as_half(s.c.scales[t * 4 + g]);
-                    if (__hisinf(sc0) || __hisnan(sc0)) s.c.scales[t * 4 + g] = 0;
+                    const uint16_t bits = s.c.scales[t * 4 + g];
+                    if ((bits & 0x7c00u) == 0x7c00u) s.c.scales[t * 4 + g] = 0;
                 }
             }
         }

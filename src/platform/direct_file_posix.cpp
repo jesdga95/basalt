@@ -3,18 +3,19 @@
 #include "basalt/platform/direct_file.hpp"
 #include "direct_file_internal.hpp"
 
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <climits>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -23,6 +24,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #if defined(__linux__) && defined(__has_include)
+#include <sys/sysmacros.h>
 #if __has_include(<linux/io_uring.h>)
 #include <linux/io_uring.h>
 #include <poll.h>
@@ -43,8 +45,8 @@ using direct_file_detail::valid_aligned_io;
 using direct_file_detail::valid_request;
 using direct_file_detail::valid_workers;
 // ------------------------------------------------------------------------------------------------ POSIX
-// Linux submits reads through io_uring in batches (no worker threads); other POSIX hosts and restricted Linux
-// environments where io_uring_setup is unavailable fall back to a pool of threads issuing blocking preads.
+// Linux submits reads through io_uring in batches, a deep queue over several rings; other POSIX hosts and restricted
+// Linux environments where io_uring_setup is unavailable fall back to a pool of threads issuing blocking preads.
 struct DirectFile::Impl {
     int fd = -1;
     bool no_buffering = false;
@@ -58,6 +60,26 @@ struct DirectFile::Impl {
     std::vector<std::thread> pool;
 
 #if defined(BASALT_HAS_IO_URING)
+    // True when `dev` resolves in sysfs to a direct physical block device (not dm-crypt/LUKS/LVM, md, or virtual).
+    // Direct physical NVMe drives keep small 4 KiB bursts up to kPhysicalOwnDepth on the caller's own ring, avoiding
+    // shard-thread wakeup latency; device-mapper/encrypted or unknown mounts keep the lower kOwnDepth shard gate.
+    static bool is_direct_physical_block(dev_t dev) {
+        char base[96];
+        std::snprintf(base, sizeof base, "/sys/dev/block/%u:%u", major(dev), minor(dev));
+        struct stat st{};
+        if (::stat(base, &st) != 0) return false;
+        char sub[112];
+        std::snprintf(sub, sizeof sub, "%s/dm", base);
+        if (::stat(sub, &st) == 0) return false;
+        std::snprintf(sub, sizeof sub, "%s/md", base);
+        if (::stat(sub, &st) == 0) return false;
+        char link[256];
+        const ssize_t n = ::readlink(base, link, sizeof link - 1);
+        if (n <= 0) return false;
+        link[n] = '\0';
+        return std::strstr(link, "/devices/virtual/") == nullptr;
+    }
+
     struct Uring {
         struct Req {
             uint64_t offset = 0;
@@ -67,7 +89,12 @@ struct DirectFile::Impl {
             uint64_t tag = 0;
         };
 
+        static constexpr uint64_t kPollEvfdTag = ~0ULL;
+
         bool active = false;
+        bool fixed_file = false;
+        bool poll_add_ok = false;
+        bool evfd_poll_armed = false;
         int ring_fd = -1;
         int evfd = -1;
         void* sq_ptr = MAP_FAILED;
@@ -94,7 +121,7 @@ struct DirectFile::Impl {
         std::deque<Completion> ready;
         std::mutex wake_mu;
 
-        bool init(uint32_t entries) {
+        bool init(uint32_t entries, int target_fd) {
             cleanup_resources();
             evfd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
             if (evfd < 0) return false;
@@ -114,6 +141,12 @@ struct DirectFile::Impl {
                 ::syscall(__NR_io_uring_enter, ring_fd, 0, 0, 0, nullptr, 0) < 0) {
                 cleanup_resources();
                 return false;
+            }
+            poll_add_ok = probe->ops_len > IORING_OP_POLL_ADD &&
+                          (probe->ops[IORING_OP_POLL_ADD].flags & IO_URING_OP_SUPPORTED) != 0;
+            if (target_fd >= 0 &&
+                ::syscall(__NR_io_uring_register, ring_fd, IORING_REGISTER_FILES, &target_fd, 1) == 0) {
+                fixed_file = true;
             }
             sq_sz = p.sq_off.array + (size_t) p.sq_entries * sizeof(uint32_t);
             cq_sz = p.cq_off.cqes + (size_t) p.cq_entries * sizeof(struct io_uring_cqe);
@@ -153,6 +186,7 @@ struct DirectFile::Impl {
             sq_pending = 0;
             inflight_io = 0;
             submit_error = 0;
+            evfd_poll_armed = false;
             active = true;
             return true;
         }
@@ -162,13 +196,36 @@ struct DirectFile::Impl {
             return sq_cap - (sq_tail_local - head);
         }
 
+        bool arm_evfd_poll() {
+            if (!poll_add_ok || evfd < 0) return false;
+            if (evfd_poll_armed) return true;
+            if (sq_space() == 0) return false;
+            const uint32_t idx = sq_tail_local & *sq_mask;
+            struct io_uring_sqe& sqe = sqes[idx];
+            std::memset(&sqe, 0, sizeof sqe);
+            sqe.opcode = IORING_OP_POLL_ADD;
+            sqe.fd = evfd;
+            sqe.poll32_events = POLLIN;
+            sqe.user_data = kPollEvfdTag;
+            sq_array[idx] = idx;
+            ++sq_tail_local;
+            ++sq_pending;
+            evfd_poll_armed = true;
+            return true;
+        }
+
         void push_read_sqe(int fd, uint32_t id) {
             const uint32_t idx = sq_tail_local & *sq_mask;
             struct io_uring_sqe& sqe = sqes[idx];
             std::memset(&sqe, 0, sizeof sqe);
             const Req& r = reqs[id];
             sqe.opcode = IORING_OP_READ;
-            sqe.fd = fd;
+            if (fixed_file) {
+                sqe.flags = IOSQE_FIXED_FILE;
+                sqe.fd = 0;
+            } else {
+                sqe.fd = fd;
+            }
             sqe.off = r.offset + r.done;
             sqe.addr = (uint64_t) reinterpret_cast<uintptr_t>(static_cast<uint8_t*>(r.buffer) + r.done);
             sqe.len = r.length - r.done;
@@ -191,6 +248,10 @@ struct DirectFile::Impl {
             const uint32_t head = __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
             for (uint32_t at = head; at != sq_tail_local; ++at) {
                 const uint32_t idx = sq_array[at & *sq_mask];
+                if (sqes[idx].user_data == kPollEvfdTag) {
+                    evfd_poll_armed = false;
+                    continue;
+                }
                 if (!closing) fail((uint32_t) sqes[idx].user_data);
                 --inflight_io;
             }
@@ -213,27 +274,58 @@ struct DirectFile::Impl {
                 if (r > 0 || e == EINTR) continue;
                 // Reap already-submitted reads on a busy ring. If there are none, waiting would
                 // deadlock, so report the outstanding requests as failures.
-                if ((e == EAGAIN || e == EBUSY) && inflight_io > sq_pending) return;
+                if ((e == EAGAIN || e == EBUSY) && inflight_io > 0) return;
                 submit_error = e;
                 withdraw_pending();
                 return;
             }
         }
 
-        void drain_evfd() {
-            if (evfd < 0) return;
+        // Submits any pending SQEs and waits for at least one CQE in a single io_uring_enter syscall.
+        bool submit_and_wait() {
+            if (sq_pending > 0) __atomic_store_n(sq_tail, sq_tail_local, __ATOMIC_RELEASE);
+            const long r = ::syscall(__NR_io_uring_enter, ring_fd, sq_pending, 1, IORING_ENTER_GETEVENTS, nullptr, 0);
+            const int e = r < 0 ? errno : 0;
+            sq_pending = sq_tail_local - __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
+            if (r >= 0 || e == EINTR || e == EAGAIN || e == EBUSY) return true;
+            if (sq_pending > 0) {
+                submit_error = e;
+                withdraw_pending();
+            }
+            return false;
+        }
+
+        void nudge() {
+            const uint64_t one = 1;
+            ssize_t r;
+            do { r = ::write(evfd, &one, sizeof one); } while (r < 0 && errno == EINTR);
+        }
+
+        void clear_nudge() {
             uint64_t cnt = 0;
             ssize_t r;
             do { r = ::read(evfd, &cnt, sizeof cnt); } while (r < 0 && errno == EINTR);
-            if (r == (ssize_t) sizeof cnt && cnt > 0) {
-                for (uint64_t i = 0; i < cnt; ++i)
-                    ready.push_back(Completion{DirectFile::WAKE_TAG, 0, true, 0});
+        }
+
+        void queue_read(const Pending& p) {
+            uint32_t id = 0;
+            if (!free_ids.empty()) {
+                id = free_ids.back();
+                free_ids.pop_back();
+            } else {
+                id = (uint32_t) reqs.size();
+                reqs.emplace_back();
             }
+            reqs[id] = Req{p.offset, p.buffer, p.length, 0, p.tag};
+            if (submit_error != 0) fail(id);
+            else overflow.push_back(id);
         }
 
         void pump_overflow(int fd) {
-            // Limit outstanding reads to SQ capacity, which is no larger than CQ capacity.
-            while (!overflow.empty() && sq_space() > 0 && inflight_io < sq_cap) {
+            // Reserve one SQ slot for the eventfd poll SQE when IORING_OP_POLL_ADD is active.
+            const uint32_t reserve_inflight = poll_add_ok ? 1u : 0u;
+            const uint32_t reserve_sq = (poll_add_ok && !evfd_poll_armed) ? 1u : 0u;
+            while (!overflow.empty() && sq_space() > reserve_sq && inflight_io + reserve_inflight < sq_cap) {
                 const uint32_t id = overflow.front();
                 overflow.pop_front();
                 push_read_sqe(fd, id);
@@ -249,6 +341,10 @@ struct DirectFile::Impl {
                 const uint64_t ud = cqe.user_data;
                 const int32_t res = cqe.res;
                 ++head;
+                if (ud == kPollEvfdTag) {
+                    evfd_poll_armed = false;
+                    continue;
+                }
                 const uint32_t id = (uint32_t) ud;
                 if (inflight_io > 0) --inflight_io;
                 Req& req = reqs[id];
@@ -287,8 +383,11 @@ struct DirectFile::Impl {
                 if (inflight_io > 0) {
                     // Drain every kernel-submitted read, even if a later enter failed, before
                     // returning the buffers to the caller.
-                    struct pollfd pfd{ring_fd, POLLIN, 0};
-                    (void) ::poll(&pfd, 1, -1);
+                    const long r = ::syscall(__NR_io_uring_enter, ring_fd, 0, 1, IORING_ENTER_GETEVENTS, nullptr, 0);
+                    if (r < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) {
+                        struct pollfd pfd{ring_fd, POLLIN, 0};
+                        (void) ::poll(&pfd, 1, -1);
+                    }
                 }
             }
             cleanup_resources();
@@ -312,13 +411,167 @@ struct DirectFile::Impl {
             sq_cap = sq_tail_local = sq_pending = 0;
             inflight_io = 0;
             submit_error = 0;
+            fixed_file = false;
+            poll_add_ok = false;
+            evfd_poll_armed = false;
             reqs.clear();
             free_ids.clear();
             overflow.clear();
             ready.clear();
             active = false;
         }
-    } uring;
+    } uring;   // the caller's own ring
+
+    /// A ring with a thread that submits to it and reaps it. The kernel completes a read, and on a dm-crypt volume may
+    /// decrypt it, on the CPU that submitted it, so one submitting thread would hold a deep queue to one core.
+    struct Shard {
+        Uring ring;
+        std::mutex mu;
+        std::vector<Pending> in;
+        bool stop = false;
+        std::atomic<bool> failed{false};   // its ring no longer takes reads
+        std::thread thread;
+    };
+    static constexpr unsigned kShards = 8;
+    static constexpr uint32_t kShardDepth = 64;
+    static constexpr size_t kOwnDepth = 16;              // shard gate on dm-crypt/virtual/unknown mounts
+    static constexpr size_t kPhysicalOwnDepth = 256;     // shard gate on direct physical block devices
+    static constexpr size_t kShardBatch = 8;             // fewer small reads than this are not worth another shard
+    static constexpr uint32_t kLargeRead = 256u << 10;   // a read this long is worth a shard by itself
+    size_t own_depth = kOwnDepth;
+    std::vector<std::unique_ptr<Shard>> shards;          // started by the first load that wants them
+    bool shards_tried = false;
+    size_t next_shard = 0;
+    size_t outstanding = 0;                              // accepted and not yet handed out by `wait`
+    size_t burst_reads = 0;                              // accepted since `outstanding` last reached zero
+
+    void shard_loop(Shard& s) {
+        Uring& u = s.ring;
+        std::vector<Pending> take;
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                if (s.stop) return;   // close_ring drains what the kernel still holds
+                take.swap(s.in);
+            }
+            for (const Pending& p : take) u.queue_read(p);
+            take.clear();
+            u.reap_cqes(no_buffering, false);
+            u.pump_overflow(fd);
+            if (!u.ready.empty()) {
+                u.submit_pending();
+                if (u.submit_error != 0) s.failed.store(true, std::memory_order_relaxed);
+                bool was_empty;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    was_empty = done.empty();
+                    done.insert(done.end(), u.ready.begin(), u.ready.end());
+                }
+                u.ready.clear();
+                if (was_empty) uring.nudge();
+                continue;
+            }
+            if (*u.cq_head != __atomic_load_n(u.cq_tail, __ATOMIC_ACQUIRE)) {
+                u.submit_pending();
+                if (u.submit_error != 0) s.failed.store(true, std::memory_order_relaxed);
+                continue;
+            }
+            // Clear eventfd BEFORE checking s.in so any submission after the check re-signals eventfd.
+            u.clear_nudge();
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                if (s.stop || !s.in.empty()) continue;
+            }
+            // Blocking GETEVENTS accounts the waiter as I/O-stalled even with only an eventfd poll SQE.
+            // A shard with no submitted/pending read must sleep in poll; a new submission or stop nudges evfd.
+            // Keep the combined submit/wait path for actual reads, including reads just queued by pump_overflow.
+            if (u.inflight_io > 0 && u.arm_evfd_poll()) {
+                (void) u.submit_and_wait();
+                if (u.submit_error != 0) s.failed.store(true, std::memory_order_relaxed);
+            } else {
+                u.submit_pending();
+                if (u.submit_error != 0) s.failed.store(true, std::memory_order_relaxed);
+                struct pollfd pfds[2]{{u.ring_fd, POLLIN, 0}, {u.evfd, POLLIN, 0}};
+                (void) ::poll(pfds, 2, -1);
+                u.clear_nudge();
+            }
+        }
+    }
+
+    /// Starts as many shards as descriptors and threads allow. With none, the caller's ring takes every read.
+    void start_shards() {
+        if (shards_tried) return;
+        shards_tried = true;
+        try {
+            shards.reserve(kShards);
+            while (shards.size() < kShards) {
+                auto s = std::make_unique<Shard>();
+                if (!s->ring.init(kShardDepth, fd)) return;
+                shards.push_back(std::move(s));
+                Shard* p = shards.back().get();
+                p->thread = std::thread([this, p] { shard_loop(*p); });
+            }
+        } catch (const std::exception&) {
+            if (!shards.empty() && !shards.back()->thread.joinable()) {
+                shards.back()->ring.close_ring(no_buffering);
+                shards.pop_back();
+            }
+        }
+    }
+
+    void stop_rings() {
+        for (auto& s : shards) {
+            { std::lock_guard<std::mutex> lk(s->mu); s->stop = true; }
+            s->ring.nudge();
+        }
+        for (auto& s : shards) {
+            s->thread.join();
+            s->ring.close_ring(no_buffering);
+        }
+        shards.clear();
+        shards_tried = false;
+        next_shard = 0;
+        outstanding = 0;
+        burst_reads = 0;
+        own_depth = kOwnDepth;
+        uring.close_ring(no_buffering);
+    }
+
+    Shard* live_shard() {
+        for (size_t i = 0; i < shards.size(); ++i) {
+            Shard& s = *shards[next_shard++ % shards.size()];
+            if (!s.failed.load(std::memory_order_relaxed)) return &s;
+        }
+        return nullptr;
+    }
+
+    /// Hands the reads to the shards when that is the faster way. False: they are the caller's ring's.
+    bool submit_to_shards(const ReadRequest* reqs, size_t count) {
+        const bool large = std::any_of(reqs, reqs + count, [](const ReadRequest& r) { return r.length >= kLargeRead; });
+        if (!large && burst_reads + count <= own_depth) return false;
+        start_shards();
+        Shard* s = live_shard();
+        if (s == nullptr) return false;
+        const size_t part = std::max<size_t>(large ? 1 : kShardBatch, (count + shards.size() - 1) / shards.size());
+        for (size_t at = 0; at < count; at += part) {
+            if (at > 0)
+                if (Shard* next = live_shard()) s = next;   // a failed one still completes its reads, as failed
+            {
+                std::lock_guard<std::mutex> lk(s->mu);
+                for (size_t i = at; i < std::min(count, at + part); ++i)
+                    s->in.push_back(Pending{reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag});
+            }
+            s->ring.nudge();
+        }
+        return true;
+    }
+
+    /// Moves what the shards and `wake` left behind the caller's own completions.
+    void take_done() {
+        std::lock_guard<std::mutex> lk(mu);
+        uring.ready.insert(uring.ready.end(), done.begin(), done.end());
+        done.clear();
+    }
 #endif
 
     void worker() {
@@ -370,18 +623,17 @@ struct DirectFile::Impl {
 DirectFile::DirectFile() : impl_(new Impl) {}
 DirectFile::~DirectFile() { close(); delete impl_; }
 
-bool DirectFile::open(const std::string& path, std::string& err, int workers, bool mapped_elsewhere) {
+bool DirectFile::open(const std::string& path, std::string& err, int workers, FileCache cache, int backing_fd) {
     close();
     if (!valid_workers(workers, err)) return false;
-    (void) mapped_elsewhere;   // a mapping of the file does not hold up O_DIRECT reads of it here
-    impl_->no_buffering = true;
+    impl_->no_buffering = cache != FileCache::Use;
     impl_->writable = false;
-    impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
-    if (impl_->fd < 0 && errno == EINVAL) {
-        // File systems without O_DIRECT (such as tmpfs, FUSE, or some ZFS/overlayfs mounts) return EINVAL: fall back
-        // to buffered reads and report bypasses_cache() == false.
+    if (impl_->no_buffering)
+        impl_->fd = backing_fd >= 0 ? open_unbuffered(backing_fd) : ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (impl_->fd < 0 && (!impl_->no_buffering || backing_fd >= 0 || errno == EINVAL)) {
+        // A duplicate keeps buffered reads on the loaded file even if its path now resolves to another file.
         impl_->no_buffering = false;
-        impl_->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        impl_->fd = backing_fd >= 0 ? ::fcntl(backing_fd, F_DUPFD_CLOEXEC, 0) : ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     }
     if (impl_->fd < 0) {
         impl_->no_buffering = false;
@@ -433,7 +685,8 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size.store((uint64_t) st.st_size, std::memory_order_release);
 #if defined(BASALT_HAS_IO_URING)
-    if (impl_->uring.init(512)) return true;
+    impl_->own_depth = Impl::is_direct_physical_block(st.st_dev) ? Impl::kPhysicalOwnDepth : Impl::kOwnDepth;
+    if (impl_->uring.init(512, impl_->fd)) return true;
 #endif
     // one blocking read per thread: a drive serves random pages at its full rate only with a deep queue
     const int n = workers == 0 ? 256 : workers;
@@ -450,7 +703,7 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
 
 void DirectFile::close() {
 #if defined(BASALT_HAS_IO_URING)
-    impl_->uring.close_ring(impl_->no_buffering);
+    impl_->stop_rings();
 #endif
     impl_->stop_pool();
     if (impl_->fd >= 0) ::close(impl_->fd);
@@ -464,6 +717,7 @@ void DirectFile::close() {
 
 bool DirectFile::is_open() const { return impl_->fd >= 0; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
+bool DirectFile::needs_alignment() const { return true; }   // the buffered fallback keeps the contract of O_DIRECT
 uint64_t DirectFile::size() const { return impl_->size.load(std::memory_order_acquire); }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
@@ -486,18 +740,13 @@ size_t DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::stri
             err = "DirectFile: io_uring submission failed (" + os_error_text((uint32_t) u.submit_error) + ")";
             return 0;
         }
-        for (size_t i = 0; i < accepted; ++i) {
-            uint32_t id = 0;
-            if (!u.free_ids.empty()) {
-                id = u.free_ids.back();
-                u.free_ids.pop_back();
-            } else {
-                id = (uint32_t) u.reqs.size();
-                u.reqs.emplace_back();
-            }
-            u.reqs[id] = Impl::Uring::Req{reqs[i].offset, reqs[i].buffer, reqs[i].length, 0, reqs[i].tag};
-            u.overflow.push_back(id);
-        }
+        if (impl_->outstanding == 0) impl_->burst_reads = 0;
+        const bool sharded = impl_->submit_to_shards(reqs, accepted);
+        impl_->outstanding += accepted;
+        impl_->burst_reads += accepted;
+        if (sharded) return accepted;
+        for (size_t i = 0; i < accepted; ++i)
+            u.queue_read(Pending{reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag});
         u.pump_overflow(impl_->fd);
         u.submit_pending();
         return accepted;
@@ -551,20 +800,15 @@ bool DirectFile::truncate(uint64_t bytes, std::string& err) {
 }
 
 void DirectFile::wake() {
-#if defined(BASALT_HAS_IO_URING)
     {
-        std::lock_guard<std::mutex> lk(impl_->uring.wake_mu);
-        if (impl_->uring.evfd >= 0) {
-            const uint64_t one = 1;
-            ssize_t r;
-            do { r = ::write(impl_->uring.evfd, &one, sizeof one); } while (r < 0 && errno == EINTR);
-            return;
-        }
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        impl_->done.push_back(Completion{WAKE_TAG, 0, true});
     }
-#endif
-    std::lock_guard<std::mutex> lk(impl_->mu);
-    impl_->done.push_back(Completion{WAKE_TAG, 0, true});
     impl_->cv_done.notify_all();
+#if defined(BASALT_HAS_IO_URING)
+    std::lock_guard<std::mutex> lk(impl_->uring.wake_mu);
+    if (impl_->uring.evfd >= 0) impl_->uring.nudge();
+#endif
 }
 
 int DirectFile::wait(Completion* out, int max, int timeout_ms) {
@@ -577,18 +821,37 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
         for (;;) {
             u.reap_cqes(impl_->no_buffering, false);
             u.pump_overflow(impl_->fd);
-            u.submit_pending();
-            if (u.ready.empty()) u.drain_evfd();
+            impl_->take_done();
+            if (u.ready.empty()) {
+                u.clear_nudge();   // before another look, so a later arrival nudges again
+                impl_->take_done();
+            }
             if (!u.ready.empty()) {
+                u.submit_pending();
                 int n = 0;
                 while (n < max && !u.ready.empty()) {
+                    if (u.ready.front().tag != WAKE_TAG) --impl_->outstanding;
                     out[n++] = u.ready.front();
                     u.ready.pop_front();
                 }
+                if (impl_->outstanding == 0) impl_->burst_reads = 0;
                 return n;
             }
-            if (*u.cq_head != __atomic_load_n(u.cq_tail, __ATOMIC_ACQUIRE)) continue;
-            if (timeout_ms == 0) return 0;
+            if (*u.cq_head != __atomic_load_n(u.cq_tail, __ATOMIC_ACQUIRE)) {
+                u.submit_pending();
+                continue;
+            }
+            if (timeout_ms == 0) {
+                u.submit_pending();
+                return 0;
+            }
+            // An eventfd-only indefinite GETEVENTS wait is not physical I/O, yet Linux charges it as I/O PSI.
+            // Shard-only work and idle wake() use the existing poll fallback; actual local reads retain GETEVENTS.
+            if (timeout_ms < 0 && u.inflight_io > 0 && u.arm_evfd_poll()) {
+                if (!u.submit_and_wait()) return 0;
+                continue;
+            }
+            u.submit_pending();
             int timeout = -1;
             if (timeout_ms > 0) {
                 const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - clock::now()).count();

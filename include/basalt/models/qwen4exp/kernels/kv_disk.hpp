@@ -1,17 +1,20 @@
-// include/basalt/models/qwen4exp/kernels/kv_disk.hpp - disk-backed extension of qwen4exp INT8 KV streaming.
+// include/basalt/models/qwen4exp/kernels/kv_disk.hpp - disk-backed extension of qwen4exp KV streaming (INT8 or FP16).
 //
-// Keeps KvStreamMap + CLOCK residency unchanged on GPU, holds a small circular host ring for in-flight / recent INT8
-// blocks plus compact per-block FP16 scales in RAM, and stores committed 4096-byte INT8 K+V code blocks in one shared
-// DirectFile backing store on disk.
+// Keeps KvStreamMap + CLOCK residency unchanged on GPU, holds a small circular host ring for in-flight / recent KV
+// blocks plus compact per-block FP16 scales in RAM (INT8 only), and stores committed blocks in one shared DirectFile
+// backing store on disk: INT8 K+V code blocks (4096 B) or unquantized FP16 K+V blocks (8192 B, no scales).
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <future>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "basalt/models/qwen4exp/kernels/kv_disk_prefetch.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -20,7 +23,7 @@
 namespace basalt::kernels {
 
 /// One committed INT8 KV block (K codes + V codes for 4 cells x 2 kv_heads x 256 dims = 4096 B).
-inline constexpr int64_t kKvDiskPageBytes = 4096;
+inline constexpr int64_t kKvDiskPageBytes = 4096;   // one INT8 block (4 cells, K+V codes); FP16 blocks are 8192 B
 /// Default per-layer circular host ring capacity in blocks (512 blocks = 2048 tokens).
 inline constexpr int64_t kKvDiskDefaultRingBlocks = 512;
 /// Maximum distinct blocks a single 8-row verify window (main's widest: 8 queries x 514 blocks) can select: the
@@ -42,7 +45,7 @@ inline int64_t kv_disk_staging_blocks(const QsaShapes& s, int64_t rows) {
 }
 
 /// Pinned mapped host doorbell shared between the GPU disk-resolve kernels and the CPU I/O worker.
-/// Padded so req_seq and done_seq sit on separate 64-byte cache lines.
+/// Padded so req_seq, done_seq and pf_req_seq sit on separate 64-byte cache lines.
 struct KvDiskDoorbell {
     uint64_t gpu_seq;
     uint64_t active_seq;
@@ -55,6 +58,12 @@ struct KvDiskDoorbell {
     uint64_t pad1_[7];
     volatile uint64_t done_seq;
     uint64_t pad2_[7];
+    uint64_t pf_gpu_seq;
+    volatile uint32_t pf_layer;
+    volatile uint32_t pf_count;
+    uint64_t pad3_[6];
+    volatile uint64_t pf_req_seq;
+    uint64_t pad4_[7];
 };
 
 /// What one KvDiskBacking::init takes, in one place so the memory plan and the allocation cannot drift apart.
@@ -76,16 +85,32 @@ struct KvDiskDevCtl {
     int32_t prep_failed = 0;
     int32_t wait_failed = 0;
 };
-inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_blocks, int64_t staging_blocks) {
-    const uint64_t scale_elems = (uint64_t) s.n_head_kv * (uint64_t) s.page_size * (uint64_t) (s.head_dim / KV_Q8_GROUP);
-    const uint64_t half_scale_bytes = scale_elems * 2;   // FP16 scales, K and V
+inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_blocks, int64_t staging_blocks,
+                                 int fmt = kKvInt8) {
+    const uint64_t elems = (uint64_t) s.n_head_kv * (uint64_t) s.page_size * (uint64_t) s.head_dim;
+    const uint64_t half_code_bytes = elems * (fmt == kKvF16 ? 2ull : 1ull);   // K (or V): 1 B/elem int8, 2 B/elem fp16
+    const uint64_t page_bytes = half_code_bytes * 2;                         // one block: K + V
+    const uint64_t scale_elems = fmt == kKvInt8
+                                     ? (uint64_t) s.n_head_kv * (uint64_t) s.page_size * (uint64_t) (s.head_dim / KV_Q8_GROUP)
+                                     : 0;
+    const uint64_t half_scale_bytes = scale_elems * 2;   // FP16 scales, K and V (int8 only)
+    const uint64_t pf_cap = (uint64_t) (staging_blocks < kKvDiskMaxPrefetchBlocks ? staging_blocks : kKvDiskMaxPrefetchBlocks);
+    const uint64_t q8p_vram = s.idx_dim > 0
+                                  ? (uint64_t) n_layers * (uint64_t) max_blocks * ((uint64_t) s.idx_dim + sizeof(uint16_t)) +
+                                        (uint64_t) n_layers * sizeof(int32_t)
+                                  : 0;
+    const uint64_t pf_vram = (uint64_t) kKvDiskPfMaxRows * (uint64_t) kKvDiskPfHistBins * sizeof(uint32_t) +
+                             (uint64_t) (kKvDiskPfMaxRows + 8) * sizeof(int32_t);
     KvDiskBytes b;
     b.pinned = sizeof(KvDiskDoorbell) + (uint64_t) staging_blocks * 2 * sizeof(int32_t) +
-               (uint64_t) staging_blocks * kKvDiskPageBytes +
+               pf_cap * sizeof(int32_t) +
+               (uint64_t) staging_blocks * page_bytes +
                (uint64_t) staging_blocks * 2 * half_scale_bytes + (uint64_t) n_layers * sizeof(int64_t);
     b.pageable = (uint64_t) n_layers * (uint64_t) max_blocks * 2 * half_scale_bytes +   // per-layer scale tables
-                 (uint64_t) kKvDiskFlushBatchBlocks * kKvDiskPageBytes;                  // h_flush_buf_
-    b.vram = (uint64_t) staging_blocks * 2 * sizeof(int32_t) + sizeof(KvDiskDevCtl);     // ring index buffers + dev ctl
+                 (uint64_t) kKvDiskFlushBatchBlocks * page_bytes +                      // h_flush_buf_
+                 pf_cap * page_bytes;                                                   // h_pf_codes_
+    b.vram = (uint64_t) staging_blocks * 2 * sizeof(int32_t) + sizeof(KvDiskDevCtl) +   // ring index buffers + dev ctl
+             q8p_vram + pf_vram;
     return b;
 }
 
@@ -97,13 +122,14 @@ struct KvDiskDev {
     int32_t* miss_slots = nullptr;     ///< mapped host [staging_blocks]
     int32_t* ring_blocks = nullptr;    ///< device [staging_blocks]
     int32_t* ring_slots = nullptr;     ///< device [staging_blocks]
-    uint8_t* stage_codes = nullptr;    ///< mapped host [staging_blocks * kKvDiskPageBytes]
-    uint16_t* stage_scales = nullptr;  ///< mapped host [staging_blocks * 2 * half_scale_elems]
+    uint8_t* stage_codes = nullptr;    ///< mapped host [staging_blocks * (2 * half_code_bytes)] (INT8 codes or FP16 K+V)
+    uint16_t* stage_scales = nullptr;  ///< mapped host [staging_blocks * 2 * half_scale_elems] (int8 only)
     int64_t max_blocks = 0;
     int64_t staging_blocks = 0;
     const volatile int64_t* flushed_blocks = nullptr;   ///< mapped [1] device pointer for this layer
     int half_code_bytes = 0;
     int half_scale_bytes = 0;
+    int fmt = 0;                                       ///< kKvInt8 (codes + scales) or kKvF16 (raw fp16 K/V)
 };
 
 struct KvDiskCounters {
@@ -114,6 +140,9 @@ struct KvDiskCounters {
     uint64_t read_batches = 0;
     uint64_t write_batches = 0;
     uint64_t ring_copies = 0;
+    uint64_t prefetch_reads = 0;
+    uint64_t prefetch_hits = 0;
+    uint64_t prefetch_batches = 0;
 };
 
 /// Shared disk backing store + single async I/O worker for all layers of a single active conversation.
@@ -126,13 +155,17 @@ public:
     KvDiskBacking& operator=(const KvDiskBacking&) = delete;
 
     /// Initializes the backing file in `dir`, shared staging buffers, and the host I/O worker.
+    /// `fmt`: kKvInt8 (default; 4096 B codes + per-64 FP16 scales) or kKvF16 (unquantized; 8192 B raw FP16 K/V).
     bool init(const std::string& dir, int n_layers, int64_t max_blocks, const QsaShapes& s, std::string& err,
-              int64_t ring_blocks = kKvDiskDefaultRingBlocks, int64_t staging_blocks = kKvDiskMaxWindowBlocks);
+              int64_t ring_blocks = kKvDiskDefaultRingBlocks, int64_t staging_blocks = kKvDiskMaxWindowBlocks,
+              int fmt = kKvInt8);
 
     /// Stops the worker, releases CUDA/host buffers, and closes the backing file (DirectFile cleans it up on close).
     void release();
 
     /// Registers one layer's host circular ring pointers (CPU-accessible host addresses) and allocates scale tables.
+    /// INT8: ring_k/ring_v are the int8 codes, ring_ks/ring_vs the scales.  FP16: ring_k/ring_v are the raw FP16 K/V
+    /// buffers (the same byte layout), ring_ks/ring_vs are null (no scales).
     bool register_layer(int layer, int8_t* ring_k, int8_t* ring_v, uint16_t* ring_ks, uint16_t* ring_vs,
                         std::string& err);
 
@@ -146,6 +179,16 @@ public:
     /// Packs `[b0, b0 + count)` from GPU staging `stage[0..count)` and writes them synchronously to disk for `layer`.
     bool flush_from_stage(int layer, const QsaAttnPools& stage, int64_t b0, int64_t count, void* stream,
                           std::string& err);
+
+    /// Packs `[b0, b0 + count)` from identity-layout GPU staging `stage` (starting at block `b0`) on `copy_stream`
+    /// after `compute_stream` reaches `ready_ev`, then writes them to disk on a host thread while `compute_stream`
+    /// continues. Call `wait_async_flush` before reusing staging buffers or switching layers.
+    bool begin_flush_from_stage(int layer, const QsaAttnPools& stage, int64_t b0, int64_t count,
+                                void* compute_stream, void* copy_stream, void* ready_ev, void* pack_ev,
+                                std::string& err);
+
+    /// Waits for any in-flight `begin_flush_from_stage` operation to finish. Safe to call when idle.
+    bool wait_async_flush(std::string& err);
 
     /// Loads committed blocks `[first_block, n_blocks)` from disk/ring into the same blocks of GPU staging `stage` for
     /// prefill.
@@ -176,6 +219,12 @@ public:
 
     /// Returns device descriptor for `layer` (includes current `flushed_blocks`).
     KvDiskDev dev_for_layer(int layer) const;
+
+    /// Returns device prefetch descriptor for `layer` (valid when `idx_dim > 0`).
+    KvDiskPrefetchDev prefetch_dev(int layer) const;
+
+    /// Blocks until the I/O worker finishes reaping any in-flight async prefetch CQEs (called outside decode windows).
+    void drain_prefetch();
 
     int64_t ring_blocks() const { return ring_blocks_; }
     int64_t staging_blocks() const { return staging_blocks_; }
@@ -211,10 +260,37 @@ private:
     };
 
     void publish_flushed(int layer, int64_t blocks);
+    bool write_staged_blocks(int layer, int64_t blk0, int64_t n, std::string& err);
     uint64_t file_offset(int layer, int64_t block_id) const;
     void worker_loop();
     void handle_read_batch(uint32_t layer, uint32_t count);
     void latch_error(const std::string& msg);
+
+    // Async prefetch host state and helpers (implemented in kv_disk_prefetch.cpp, worker-thread exclusive).
+    struct PrefetchFlight {
+        int active_layer = -1;
+        uint32_t gen = 0;
+        uint32_t count = 0;
+        uint32_t runs_total = 0;
+        uint32_t runs_submitted = 0;
+        uint32_t runs_completed = 0;
+        std::vector<int32_t> blocks;       ///< sorted unique block IDs [0..count)
+        std::vector<uint64_t> runs;        ///< packed (start << 32) | len
+        std::vector<uint32_t> blk_to_run;  ///< block index -> run index
+        std::vector<uint8_t> run_state;    ///< 0=pending, 1=ok, 2=failed
+    };
+    struct PendingPfHit {
+        uint32_t miss_idx;   ///< index into h_stage_codes_ / miss_scratch_
+        uint32_t pf_idx;     ///< index into h_pf_codes_
+        uint32_t pf_run;     ///< index into pf_.runs
+    };
+    bool init_prefetch(std::string& err);
+    void release_prefetch();
+    void reset_prefetch_device(int layer, int32_t limit);
+    void handle_prefetch_request(uint32_t layer, uint32_t count);
+    void pump_prefetch_cqes(bool block_all);
+    bool pf_has_inflight() const { return pf_.runs_completed < pf_.runs_submitted; }
+    void resolve_with_prefetch(uint32_t layer, uint32_t count);
 
     basalt::platform::DirectFile file_;
     std::string file_path_;
@@ -226,6 +302,8 @@ private:
     int half_code_bytes_ = 0;
     int half_scale_bytes_ = 0;
     int half_scale_elems_ = 0;
+    int64_t page_bytes_ = kKvDiskPageBytes;   ///< one block: 2 * half_code_bytes_ (4096 INT8 / 8192 FP16)
+    int fmt_ = kKvInt8;
 
     // Pinned mapped host allocations (CPU writes/reads via host ptr, GPU via dev ptr).
     KvDiskDoorbell* h_doorbell_ = nullptr;
@@ -246,6 +324,26 @@ private:
     int32_t* d_ring_slots_ = nullptr;
     KvDiskDevCtl* d_dev_ctl_ = nullptr;
 
+    // Async prefetch buffers (pinned block list, pageable aligned read buffer, device INT8 key cache + histogram).
+    int64_t pf_cap_ = 0;
+    int32_t* h_pf_blocks_ = nullptr;
+    int32_t* d_pf_blocks_ = nullptr;
+    uint8_t* h_pf_codes_ = nullptr;
+    int8_t* d_idx_q8p_codes_ = nullptr;
+    uint16_t* d_idx_q8p_scales_ = nullptr;
+    int32_t* d_idx_q8p_synced_ = nullptr;
+    uint32_t* d_pf_hist_ = nullptr;
+    int32_t* d_pf_ctl_ = nullptr;
+    PrefetchFlight pf_{};
+    std::vector<PendingPfHit> pf_ready_hits_;
+    std::vector<PendingPfHit> pf_pending_hits_;
+    std::vector<uint32_t> pf_miss_rem_;
+    std::mutex drain_mu_;
+    std::condition_variable drain_cv_;
+    std::atomic<bool> drain_pending_{false};
+    uint64_t drain_req_ = 0;
+    uint64_t drain_ack_ = 0;
+
     // 4KB-aligned host buffer for DirectFile write batching (safe under O_DIRECT / FILE_FLAG_NO_BUFFERING).
     uint8_t* h_flush_buf_ = nullptr;
     std::vector<uint64_t> miss_scratch_;   ///< pre-reserved (blk, slot) pairs for handle_read_batch's sort
@@ -256,6 +354,8 @@ private:
     std::atomic<bool> initialized_{false};
     std::atomic<bool> stop_requested_{false};
     std::thread worker_;
+    std::future<bool> async_flush_fut_;
+    std::string async_flush_err_;
 
     std::atomic<bool> error_latched_{false};
     mutable std::mutex err_mu_;
@@ -274,11 +374,11 @@ void kv_stream_resolve_disk(KvStreamMap m, const QsaAttnPools& slots, const KvHo
                             int layer, const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap,
                             const QsaShapes& s, void* stream);
 
-/// Packs `count` INT8 KV blocks from `stage[stage_off..stage_off+count)` into `disk.stage_codes` / `disk.stage_scales`.
+/// Packs `count` KV blocks from `stage[stage_off..stage_off+count)` into `disk.stage_codes` / `disk.stage_scales` (scales: INT8 only).
 void kv_disk_pack_from_stage(const QsaAttnPools& stage, int64_t stage_off, int64_t count, const KvDiskDev& disk,
                              void* stream);
 
-/// Unpacks `count` INT8 KV blocks from `disk.stage_codes` / `disk.stage_scales` into `stage[stage_off..stage_off+count)`.
+/// Unpacks `count` KV blocks from `disk.stage_codes` / `disk.stage_scales` (scales: INT8 only) into `stage[stage_off..stage_off+count)`.
 void kv_disk_unpack_to_stage(const QsaAttnPools& stage, int64_t stage_off, int64_t count, const KvDiskDev& disk,
                              void* stream);
 
@@ -289,6 +389,6 @@ void kv_disk_unpack_selected(const QsaAttnPools& stage, int64_t count, const KvD
 /// `resident` holds into `stage` and unmarks them: the blocks left are the ones to read. False on a CUDA error.
 bool kv_disk_select_blocks(const QsaAttnPools& stage, const QsaAttnPools& resident, const QsaShapes& s,
                            int64_t n_blocks, int64_t rows, int64_t cap, const int32_t* ids, const int32_t* steps,
-                           uint32_t* block_mask, void* stream);
+                           uint32_t* block_mask, void* stream, int fmt = kKvInt8);
 
 }  // namespace basalt::kernels

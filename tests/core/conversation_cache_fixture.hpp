@@ -20,11 +20,11 @@ inline void check(bool value, const char* description) {
     ++checks;
     if (!value) { std::fprintf(stderr, "FAIL: %s\n", description); std::exit(1); }
 }
-inline SavedConversation image(std::initializer_list<int32_t> ids, bool cvec = true) {
+inline SavedConversation image(std::initializer_list<int32_t> ids, uint64_t adapter = 0) {
     SavedConversation s;
     s.live.ids = ids;
     s.live.state_a.resize(64, 7);
-    s.cvec = cvec;
+    s.adapter = adapter;
     return s;
 }
 inline size_t g_locked = 0, g_unlocked = 0;
@@ -41,6 +41,14 @@ inline SavedConversation kv_image(std::initializer_list<int32_t> ids, size_t kv_
     layer.v.resize(kv_bytes, 5);
     s.kv.push_back(std::move(layer));
     return s;
+}
+
+/// A time later than every park so far, also on a coarse clock.
+inline uint64_t after_the_parks() {
+    const uint64_t t = conversation_monotonic_ns();
+    uint64_t now = t;
+    while (now == t) now = conversation_monotonic_ns();
+    return now;
 }
 
 void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vector<int64_t>& b);

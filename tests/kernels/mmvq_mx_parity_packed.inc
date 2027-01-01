@@ -42,6 +42,11 @@
                 packed_same = u == 0xFFFFFFFFu;
             }
         }
+        if (bench && max_cols >= 64) {
+            const double us = cold_us([&] { basalt::kernels::native_mxfp8_mmvq_packed(d_w, d_p, d_y, n_in, n_out, 64, s); }, s);
+            std::printf("  bench pk    [%6d x %5d] T=64 %8.1f us  %7.1f GB/s of weights (L2 cold)\n", n_out, n_in, us,
+                        (double) m.bytes.size() / (us * 1e3));
+        }
         cudaFree(d_p);
         std::snprintf(what, sizeof what, "MXFP8 [%d x %d]: packed activations: records as the host lays them out, products bitwise equal to single-column calls, no stray writes",
                       n_out, n_in);

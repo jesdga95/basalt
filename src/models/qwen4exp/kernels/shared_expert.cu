@@ -35,11 +35,10 @@
 #include <cmath>
 #include <climits>
 #include <cstdio>
-#include <string>
 #include <cstdlib>
 #include <cstring>
-#include <stdexcept>
 #include "basalt/log.hpp"
+#include "basalt/throw.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -121,31 +120,43 @@ void swiglu_down(const NativeSharedWeights& nw, const float* gate, const float* 
     native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
     native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
 }
+
+/// swiglu_down between an adapter's two steps.
+void swiglu_down_step(const NativeSharedWeights& nw, const float* gate, float* up, float* out, int64_t n_ff, int64_t n_embd,
+                      int n_tok, void* stream) {
+    if (nw.step != nullptr) nw.step(nw.step_ctx, 0, nw.step_t0, n_tok);
+    swiglu_down(nw, gate, up, out, n_ff, n_embd, n_tok, stream);
+    if (nw.step == nullptr || !nw.step_down) return;
+    const int64_t n = n_ff * n_tok;
+    native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, (cudaStream_t) stream>>>(gate, up, up, (int) n);
+    nw.step(nw.step_ctx, 1, nw.step_t0, n_tok);
+}
 }  // namespace
 
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream, void* g_ready) {
+                         int64_t n_ff, void* stream, void* g_ready, bool xq_ready, bool apply_gate) {
     if (n_tok > kSharedMultiRows) {   // a wider window by calls of kSharedMultiRows rows: every row's arithmetic is its own
         for (int t0 = 0; t0 < n_tok; t0 += kSharedMultiRows) {
             NativeSharedWeights c = nw;
             c.q8_1 = static_cast<uint8_t*>(nw.q8_1) + (size_t) t0 * (size_t) (n_embd / 32) * 36;
+            c.step_t0 += t0;
             shared_expert_multi(std::min(kSharedMultiRows, n_tok - t0), x + (size_t) t0 * n_embd, c, gate_inp_bf16,
                                 gate + (size_t) t0 * n_ff, up + (size_t) t0 * n_ff, g + t0, out + (size_t) t0 * n_embd, n_embd,
-                                n_ff, stream, g_ready);
+                                n_ff, stream, g_ready, xq_ready, apply_gate);
         }
         return;
     }
     if (n_tok < 1 || n_ff > n_embd || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
-        throw std::invalid_argument("shared_expert_multi: needs tokens, native weights, scratch and a stream");
+        basalt::throw_invalid("shared_expert_multi: needs tokens, native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
-    if (n_tok == 1 && native_shexp_q6k_ok(nw.gate_type, nw.up_type, nw.down_type, (int) n_embd, (int) n_ff)) {
-        if (gate_inp_bf16 == nullptr) throw std::invalid_argument("shared_expert_multi: the fused one-token path dots its gate");
+    if (n_tok == 1 && nw.step == nullptr && native_shexp_q6k_ok(nw.gate_type, nw.up_type, nw.down_type, (int) n_embd, (int) n_ff)) {
+        if (gate_inp_bf16 == nullptr) basalt::throw_invalid("shared_expert_multi: the fused one-token path dots its gate");
         native_shexp_q6k(x, nw.q8_1, nw.gate_data, nw.up_data, nw.down_data, gate_inp_bf16, gate, up, g, out, (int) n_embd,
                          (int) n_ff, stream);
         return;
     }
-    native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
+    if (!xq_ready) native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
     const void* x_q8_1 = nw.q8_1;
     if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {   // gate and up in one launch
         const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
@@ -155,7 +166,12 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
         native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
-    swiglu_down(nw, gate, up, out, n_ff, n_embd, n_tok, stream);
+    swiglu_down_step(nw, gate, up, out, n_ff, n_embd, n_tok, stream);
+    if (!apply_gate && gate_inp_bf16 == nullptr) {
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) basalt::throw_runtime("shared_expert_multi: %s", cudaGetErrorString(e));
+        return;
+    }
     if (gate_inp_bf16 == nullptr && g_ready != nullptr) cudaStreamWaitEvent(cs, (cudaEvent_t) g_ready, 0);
     if (n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
         if (gate_inp_bf16 != nullptr) bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
@@ -167,7 +183,7 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
             out, g, (int) n_embd);
     }
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("shared_expert_multi: %s", cudaGetErrorString(e));
 }
 
 void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, float* out,
@@ -176,6 +192,7 @@ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* g
         for (int t0 = 0; t0 < n_tok; t0 += kSharedMultiRows) {
             NativeSharedWeights c = nw;
             c.q8_1 = static_cast<uint8_t*>(nw.q8_1) + (size_t) t0 * (size_t) (n_embd / 32) * 36;
+            c.step_t0 += t0;
             shared_expert_multi_rows(std::min(kSharedMultiRows, n_tok - t0), c, gate + (size_t) t0 * n_ff,
                                      up + (size_t) t0 * n_ff, out + (size_t) t0 * n_embd, n_embd, n_ff, stream, stream2, join);
         }
@@ -183,7 +200,7 @@ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* g
     }
     if (n_tok < 1 || n_ff > n_embd || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream ||
         (stream2 != nullptr && join == nullptr))
-        throw std::invalid_argument("shared_expert_multi_rows: needs tokens, native weights, rows and a stream");
+        basalt::throw_invalid("shared_expert_multi_rows: needs tokens, native weights, rows and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
     if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {   // gate and up in one launch
         const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
@@ -199,9 +216,27 @@ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* g
         native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
     }
-    swiglu_down(nw, gate, up, out, n_ff, n_embd, n_tok, stream);
+    swiglu_down_step(nw, gate, up, out, n_ff, n_embd, n_tok, stream);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi_rows: ") + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("shared_expert_multi_rows: %s", cudaGetErrorString(e));
+}
+
+// shared_expert_multi's gate step on its own (shared_expert_apply_gate's contract): the same launches, the same bits.
+void shared_expert_apply_gate(const float* x, const uint16_t* gate_inp_bf16, float* g, float* out, int64_t n_embd,
+                              int n_tok, void* stream, void* g_ready) {
+    cudaStream_t cs = (cudaStream_t) stream;
+    if (gate_inp_bf16 == nullptr && g_ready != nullptr) cudaStreamWaitEvent(cs, (cudaEvent_t) g_ready, 0);
+    if (n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
+        if (gate_inp_bf16 != nullptr) bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
+        launch_pdl(sigmoid_scale_rows_kernel, dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok),
+                   dim3(THREADS), 0, cs, out, g, (int) n_embd);
+    } else {
+        if (gate_inp_bf16 != nullptr) bf16_gemv_fp32_mmvf(x, gate_inp_bf16, g, n_embd, 1, stream);
+        sigmoid_scale_rows_kernel<<<dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), 1u), THREADS, 0, cs>>>(
+            out, g, (int) n_embd);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) basalt::throw_runtime("shared_expert_apply_gate: %s", cudaGetErrorString(e));
 }
 
 uint64_t shared_expert_scratch_bytes(int64_t n_ff) {
@@ -224,10 +259,10 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
     const bool native_up = native && native->up_data && native_mmvq_supported(native->up_type);
     const bool native_down = native && native->down_data && native_mmvq_supported(native->down_type);
     const bool native_projection = native_gate || native_up || native_down;
-    if (!x_f32) throw std::invalid_argument("shared_expert requires the unrounded x_f32");
+    if (!x_f32) basalt::throw_invalid("shared_expert requires the unrounded x_f32");
     if (native_projection) {
         if (!native->q8_1 || !stream || n_embd > INT_MAX || n_ff > INT_MAX)
-            throw std::invalid_argument("shared_expert native projections require scratch, stream and int32 dimensions");
+            basalt::throw_invalid("shared_expert native projections require scratch, stream and int32 dimensions");
         // Validate every active shape before any kernel is enqueued.
         if (native_gate) native_mmvq_weight_bytes(native->gate_type, (int) n_embd, (int) n_ff);
         if (native_up) native_mmvq_weight_bytes(native->up_type, (int) n_embd, (int) n_ff);

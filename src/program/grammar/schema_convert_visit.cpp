@@ -1,6 +1,8 @@
 // src/program/grammar/schema_convert_visit.cpp - object rules and the schema node visitor.
 #include "schema_convert_internal.hpp"
 
+#include <sstream>
+
 namespace basalt::program::grammar {
 
 std::string SchemaConverter::Impl::build_object_rule(const std::vector<std::pair<std::string, const SchemaNode*>>& properties,
@@ -74,7 +76,7 @@ std::string SchemaConverter::Impl::build_object_rule(const std::vector<std::pair
     }
 
     if (any_order) {
-        // Tool-call JSON objects without a fixed key order: required keys in any order (up to 4, matching
+        // Tool-call JSON objects without a fixed key order: required keys in any order (up to max_permute, as
         // schema_tools.cpp's top-level parameter rule), with optional and additional keys allowed in any order around
         // them. Declared keys still match their typed rules while additional-k excludes prop_names.
         const std::string pre = name + (name.empty() ? "" : "-");
@@ -94,7 +96,7 @@ std::string SchemaConverter::Impl::build_object_rule(const std::vector<std::pair
         const std::string suf_sp = opt_suf.empty() ? "" : (" " + opt_suf);
         const size_t n = required_kv_rules.size();
         std::string body;
-        if (n == 1 || n > 4) {
+        if (n == 1 || n > max_permute) {
             for (size_t i = 0; i < n; ++i) {
                 if (i > 0) body += " \",\" space ";
                 body += pre_sp + required_kv_rules[i];

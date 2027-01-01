@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include <memory>
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -22,7 +23,6 @@ int decode(Context& context) {
     auto& srcp = *context.srcp;
     auto& xcache = *context.xcache;
     auto& drive = *context.drive;
-    auto& routing = *context.routing;
     auto& gr = *context.gr;
     auto& d_emb = *context.d_emb;
     auto& d_next = *context.d_next;
@@ -48,6 +48,8 @@ int decode(Context& context) {
     auto& phase_tokens = *context.phase_tokens;
     auto& pool = *context.pool;
     auto& spec_pos = *context.spec_pos;
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> routing(nullptr, std::fclose);
+    int64_t route_records = 0;
 
     // ================================ SPECULATIVE DECODING ================================
     //
@@ -64,8 +66,19 @@ int decode(Context& context) {
                                  "--expert-cache and the token graph)");
             return 2;
         }
+        std::unique_ptr<void, decltype(&cudaFree)> route_dev(nullptr, cudaFree);
+        std::vector<uint8_t> route_host;
         basalt::core::Verifier ver;
         basalt::core::VerifyHits vh;
+        if (!o.dump_routing.empty()) {
+            routing.reset(std::fopen(o.dump_routing.c_str(), "wb"));
+            if (!routing) return fatal_start_error("cannot write " + o.dump_routing);
+            route_host.resize((size_t) g.n_layers * o.spec * ss.k * (sizeof(int32_t) + sizeof(float)));
+            void* ptr = nullptr;
+            if (cudaMalloc(&ptr, route_host.size()) != cudaSuccess) return fatal_start_error("cannot allocate the routing trace");
+            route_dev.reset(ptr);
+            vh.routing = (uint8_t*) ptr;
+        }
         vh.d_res = thits.d_res;
         vh.h_res = host_res.empty() ? nullptr : host_res.data();
         vh.cache_base = thits.cache_base;
@@ -320,10 +333,29 @@ int decode(Context& context) {
             ++accepted_hist[(size_t) a];
             if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
             bool eos = false;
+            const size_t before = produced.size();
             for (int i = 0; i <= a && (int64_t) produced.size() < o.max_new && !eos; ++i) {
                 produced.push_back(outv[(size_t) i]);
                 if (o.suffix_draft > 0) sfx.append(outv[(size_t) i]);
                 eos = o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
+            }
+            if (routing) {
+                const size_t row = (size_t) ss.k * sizeof(int32_t), span = T * row;
+                bool ok = cudaMemcpy(route_host.data(), route_dev.get(), 2 * g.n_layers * span, cudaMemcpyDeviceToHost) == cudaSuccess;
+                // Emit only committed positions, in the same order as single-token decoding.
+                for (size_t i = 0; ok && i < produced.size() - before; ++i) {
+                    for (int32_t l = 0; ok && l < g.n_layers; ++l) {
+                        const int32_t header[] = {l, (int32_t) ss.k};
+                        const uint8_t* ids = route_host.data() + 2 * l * span + i * row;
+                        ok = std::fwrite(header, sizeof header, 1, routing.get()) == 1 &&
+                             std::fwrite(ids, row, 1, routing.get()) == 1 && std::fwrite(ids + span, row, 1, routing.get()) == 1;
+                        if (ok) ++route_records;
+                    }
+                }
+                if (!ok) {
+                    if (adapt_thr.joinable()) adapt_thr.join();
+                    return fatal_start_error("cannot write the routing trace");
+                }
             }
             if (eos) {
                 if (adapt_thr.joinable()) adapt_thr.join();
@@ -366,9 +398,8 @@ int decode(Context& context) {
     }
 
     if (routing != nullptr) {
-        std::fclose(routing);
-        drive.routing = nullptr;
-        cli::print_routing_dump(o.dump_routing, drive.calls);
+        if (std::fclose(routing.release()) != 0) return fatal_start_error("cannot finish the routing trace");
+        cli::print_routing_dump(o.dump_routing, route_records);
     }
     if (o.stage_timing) basalt::core::stage_timing_report(g.n_layers);
 

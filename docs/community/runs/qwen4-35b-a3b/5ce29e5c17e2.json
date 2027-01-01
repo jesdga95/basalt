@@ -1,0 +1,38 @@
+{
+  "submitter": "Marios",
+  "date": "2026-12-26",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070",
+      "vram_gib": 12,
+      "power_w": 210,
+      "pcie": "3.0 x16",
+      "h2d_gbps": 13.4,
+      "sm_mhz": 2895,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "AMD Ryzen 3 4100, 4 cores",
+  "ram_gbps": 37.9,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 6659.7,
+  "prefill_64k_tps": 9831.3,
+  "decode_tps": 372.4,
+  "decode_conv_tps": 218.0,
+  "decode_struct_tps": 512.1,
+  "decode_prose_tps": 192.5,
+  "accept_conv_pct": 65.7,
+  "accept_struct_pct": 92.4,
+  "accept_prose_pct": 50.2,
+  "draft_len_conv": 3.4,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

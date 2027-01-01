@@ -40,7 +40,7 @@ STQ-Trellis (`PAIR1`, `experts.layout` v8) packs apply Hadamard-rotated trellis 
 
 Fixed non-expert VRAM overhead is about 4.5 GiB with DFlash 2 or 4.0 GiB with `--drafter mtp` before KV cache; experts that do not fit on the card stay in host RAM. With `--ple-io direct` (the default), the `10.73 GiB` n-gram table stays on NVMe (`0 GiB` extra RAM/VRAM); `--ple-io ram` locks it in host RAM.
 
-EXL3/STQ packs run on one GPU only (`--gpu-mode peer` and `split` are refused at start; see [precision](../precision/qwen4-35b-a3b.md#stq-packs) for fp16-scored quality numbers vs. int8 serving examples):
+EXL3/STQ packs run on one GPU or with `--gpu-mode peer`: a peer holds experts and computes their rows in every decode window (uniform-rate layers on the device-planned tail through the peer's persistent kernel; mixed-rate layers and windows wider than that tail's table run their share through the host-planned path, then the CPU pool); during prompts the peer's experts are computed on the main card from their blobs (no peer prompt share yet). `split` is refused at start (see [precision](../precision/qwen4-35b-a3b.md#stq-packs) for fp16-scored quality numbers vs. int8 serving examples). On one GPU:
 
 ```sh
 bin/basalt serve Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt --kv int8 --max-context 262144 --ple-io direct --vision dynamic
@@ -92,14 +92,20 @@ For a separate reasoning channel, try `"low"` and validate the answer before par
 
 Images need `--vision dynamic` (`basalt serve` starts with vision off). Each image takes 64 to 16,384 merged tokens
 (the processor's `longest_edge` is 16,777,216 pixels). The encoder releases its workspace between requests.
+The following limits apply to still images only.
 
 - In [tensor mode](../configuration/gpus.md#tensor-mode) both cards keep their expert weights. The encoder allocates
-  free VRAM on the second card for each image. If the largest image would not fit at startup, a warning estimates the
-  limit in merged tokens and square pixels. Free memory can change. Use a smaller image or lower `--max-running` or
-  `--max-context` to leave more room.
-- Otherwise the encoder borrows expert-cache slots on the main card. It can reclaim spare KV backing while preserving
-  resident tokens and active decode windows. On a layer split it returns the slots before a window reads, and the
-  picture's rows go across both cards.
+  free VRAM on the second card for each image. It keeps the vision weights on the card when they fit alongside the
+  requested canvas. When space is tight and the host weights are page-locked, it can instead load two layers at a time,
+  copying the next layer while the current one runs. This leaves more room for pixels. A larger canvas can take longer
+  to encode and add more prompt tokens. If the largest image would not fit at startup, larger images are scaled
+  down to what does, and a warning gives that limit in merged tokens and square pixels. Lower `--max-running` or
+  `--max-context` to read them at full size. The limit is set once per start.
+- Otherwise the encoder borrows expert-cache slots on the main card. If the full cache holds only a smaller canvas,
+  a startup warning gives the limit in merged tokens. Only images that exceed it are scaled down. This limit stays
+  fixed across turns. The encoder can reclaim spare KV backing while preserving resident tokens and active decode
+  windows. If the live slots still cannot hold the image, the request fails. On a layer split the encoder returns
+  the slots before a window reads, and the picture's rows go across both cards.
 
 A video takes up to 12,288 merged tokens over all its frames by default (the video processor's own budget), sampled at 2
 frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's long-video setting (`longest_edge`
@@ -114,7 +120,7 @@ Given on the command line or in a config file ([configuration](../configuration/
 | `--ple-io direct` or `ram` | `direct` (the default) reads the n-gram table's rows from the SSD, so it takes no RAM of its own; `ram` locks the table in RAM at start and reads its rows faster. A rotational disk needs `ram`. |
 | `--kv` | `fp16` (default), `int8` (recommended) or `nvfp4` (7.0 KB a token against int8's 11.8; opt-in, [KV cache](#kv-cache-formats)). `k8v4` and `k8v5` are accepted as on Flash-Next and are not measured on this model. |
 | `--max-context` | Default 8,192, up to 1,048,576. |
-| `--drafter`, `--spec` | `dflash2` (the default) or `mtp`; `--spec` default 8, `0` turns drafting off ([drafting](#drafting)). |
+| `--drafter`, `--spec` | `dmtp` when the pack has DMTP and MTP on one card or beside a peer, otherwise `dflash2` if present, then `mtp`. `--spec` defaults to 8 and `0` turns drafting off ([drafting](#drafting)). |
 | `--max-running` | The most requests that run at once, 1 to 64, default 1 (continuous batching: every slot's cells and state come from the KV pool; the batch windows are sized for N). |
 | `gpu`, `gpu-mode`, `gpu-share` | Cards and what they do together: `peer` and `split` as on Flash-Next, the server's `tensor` (two cards, every layer split between them) and `pool` (one engine per card). One card by default. |
 | `--vision`, `--video-max-tokens` | Images and video ([images and video](#images-and-video)). |
@@ -132,7 +138,8 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   run. The shipped profile (`data/profiles/qwen4exp-40x256.prof`) was learned on that card.
 - **Context:** `--max-context`, default 8,192, up to 1,048,576. `--kv` default `fp16`; `int8` (recommended) or `nvfp4`. At 1,048,576 cells every expert stays in VRAM with `--kv nvfp4` (RTX 5090, NVFP4 pack).
   `--kv-resident N` keeps N cells in VRAM and the rest in pinned RAM ([KV cache formats](#kv-cache-formats)).
-  With `--kv int8`, `--kv-disk DIR` streams the remaining K/V blocks from disk instead. Set `--kv-resident N` explicitly
+  With `--kv int8` or unquantized `--kv fp16`, `--kv-disk DIR` streams the remaining K/V blocks from disk instead
+  (FP16 blocks are 8192 B, twice the INT8 block). Set `--kv-resident N` explicitly
   (see the [resident minimum](../configuration/index.md#context-and-kv-cache)) and run one active conversation with
   conversation parking disabled. Split mode is unsupported. With multiple cards in peer mode, use `--no-prompt-split`.
 - **Slots:** one request runs at a time unless `--max-running N` asks for up to 64, each slot's cells and recurrent state
@@ -158,6 +165,13 @@ structured output gained 4.0% and 15.2%, while prose lost 2.6%.
 
 ### Direct n-gram row cache
 
+On one card with NVFP4 experts partly in pinned RAM, `--prefill auto` can split a prompt that fits in one
+chunk. For more than 16,384 tokens, the first chunk takes up to half the tokens, at most 16,384. While the
+GPU processes it, the reader fetches the second chunk's n-gram rows. This needs the streamed NVFP4 path
+at 8,192 rows and a fully pinned RAM copy covering the prompt loan and the cache slots taken by KV.
+`--ple-io ram`, `--reproducible`, a fixed chunk size and `auto:N` skip this split. Chunk boundaries
+can affect [rounding and decode quality](../precision/qwen4-35b-a3b-prefill.md).
+
 With `--ple-io direct`, `--ple-row-cache N` sets a per-reader limit rounded down to a multiple of eight.
 The index costs eight bytes per slot. Row storage grows in blocks of up to 4096 rows as requests arrive.
 Each group of eight slots evicts its least recently used row. Eviction reuses storage and closing the reader
@@ -165,8 +179,8 @@ releases it. Set the limit to zero to skip caching.
 
 ## Drafting
 
-On by default (`--spec` default 8; `--spec 0` turns it off): with the pack's DFlash 2 block drafter when it has
-one (below), else with its MTP drafter. Greedy output is bitwise the same
+On by default (`--spec` default 8; `--spec 0` turns it off): with the pack's DMTP drafter when it has one and runs on
+one card or beside a peer (below), else with its DFlash 2 block drafter when it has one, else with its MTP drafter. Greedy output is bitwise the same
 with drafting on or off. The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
 `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
 lacks, instead of the whole 248,320-row head: an int8 head (`head_i8`, the published pack) or a Q6_K one is read in place
@@ -203,8 +217,8 @@ On one GPU with every target expert resident, eligible slots share a draft pass 
 several slot rows. Other placements continue drafting slot by slot.
 
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
-0.8 GB of BF16 as released, stored rounded in the pack) joins a pack as its `dflash2` section and is then the default drafter (`--drafter mtp` takes
-the MTP instead):
+0.8 GB of BF16 as released, stored rounded in the pack) joins a pack as its `dflash2` section. The engine selects it
+when DMTP is unavailable. Use `--drafter mtp` to select MTP instead.
 
 ```sh
 python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35B-A3B.basalt --undo-dir UNDO
@@ -214,9 +228,21 @@ It reads five target layers, each as the next layer's block input (the hyper-con
 causal block of 7 tokens in one pass, its selector picking the path through the target head's top 16 candidates. With
 the pack's draft vocabulary its head scores the list's base tokens and 1,024 context rows (the tokens the list lacks
 that the conversations used: each draft's anchor, a prompt's latest 768) instead of every row, and its selector holds the
-listed tokens' rows on the card: the whole codebooks stay in pinned host memory, read for the other tokens (the same
-values, so the same drafts). It is
+listed tokens' rows on the card. The other tokens use the full codebooks in pinned host memory. If the verifier runs
+out of pinned memory during startup, Basalt tries to move the full tables to the main card (about 243 MiB on the
+NVFP4 pack) and retries the failed allocation once. The table values stay the same. It is
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose.
+
+On one card with all experts resident and an INT8 or NVFP4 cache, a short DFlash 2 window can use a spare row to
+verify a second choice. The selector ranks alternatives by joint probability along the proposed prefix,
+with a discount for each extra step. The target evaluates both continuations at the same logical position
+and samples with the usual counter.
+If the alternate wins, its state replaces the corresponding primary row before commit. This applies only while
+attention reads the full prefix. Sparse attention, penalty histories and rejection sampling keep the linear window.
+
+A DMTP drafter joins the same way, as the `dmtp` section (`convert.py --dmtp DIR --into PACK --undo-dir UNDO`), and is then
+the default on one card and beside a peer: the MTP drafts the first token and the DMTP block the rest behind it. `--drafter dflash2` or
+`--drafter mtp` picks another; `--drafter dmtp` is refused with a layer split or `gpu-mode tensor`.
 
 ## Speed
 
@@ -270,3 +296,9 @@ Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-cont
 The cells a little below int8 (prose, C=64 steady, 500K) differ in acceptance, not speed: the time per window is equal or lower.
 
 `--kv-resident N` streams the cache from pinned RAM. With `nvfp4` the streamed cache takes the fused decode prelude and its slots share batch windows (the resolve runs on parallel blocks, PDL-linked), and its output is bitwise the resident cache's. Streamed `nvfp4` on the same card at 32K: structured output 1,152 tok/s against 1,178 resident, and 16 concurrent requests 4,359 against 4,488. At 128K and 500K it is 7 to 9% below resident (the PCIe page copies) and frees 2.7 GiB at 500K. Streamed `fp16` and `k8v4` still take turns.
+
+To check long-context extraction on a running server, run
+`python3 tools/long_extraction.py --base http://127.0.0.1:PORT --tokens 4096 32768`.
+The synthetic bulletins ask for article numbers and approved amounts in English and Brazilian Portuguese.
+Leave room for chat formatting and 240 generated tokens above each target. To compare KV formats, keep the pack,
+expert placement and `--seed` fixed. Match prompt hashes and lengths, then check JSON format errors separately from wrong values.

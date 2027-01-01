@@ -26,9 +26,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <stdexcept>
-#include <string>
 #include "basalt/log.hpp"
+#include "basalt/throw.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -60,10 +59,10 @@ void ck(cudaError_t e, const char* what) {
 
 void ple_history_advance(float* hist, const float* normalized, void* stream) {
     if (hist == nullptr || normalized == nullptr)
-        throw std::invalid_argument("ple_history_advance: null history or normalized input");
+        basalt::throw_invalid("ple_history_advance: null history or normalized input");
     if (overlap(hist, (size_t) NG_HIST * ple_hc_dim() * sizeof(float),
                 normalized, (size_t) ple_hc_dim() * sizeof(float)))
-        throw std::invalid_argument("ple_history_advance: history and normalized input overlap");
+        basalt::throw_invalid("ple_history_advance: history and normalized input overlap");
     history_advance_kernel<<<(ple_hc_dim() + THREADS - 1) / THREADS, THREADS, 0, (cudaStream_t) stream>>>(hist, normalized, ple_hc_dim());
     ck(cudaGetLastError(), "history advance launch");
 }
@@ -88,7 +87,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
                        !w.key_native_q8_1 ||
                        (w.key_native_type != 42 && w.key_native_type != 18 && w.key_native_type != 23 &&
                         w.key_native_type != 8)))
-        throw std::invalid_argument("ple_block: native key requires Q2_0, IQ3_XXS, IQ4_XS or Q8_0 weights, input/output, private scratch and explicit stream");
+        basalt::throw_invalid("ple_block: native key requires Q2_0, IQ3_XXS, IQ4_XS or Q8_0 weights, input/output, private scratch and explicit stream");
     if (emb == nullptr || hidden == nullptr || hist_rows == nullptr || out.result == nullptr) return;
     const int n_embd = ple_n_embd(), hc = NG_HC, hc_dim = ple_hc_dim();
     const size_t float_bytes = (size_t) (5 * hc_dim + n_embd + hc) * sizeof(float);
@@ -111,14 +110,14 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
     };
     for (const auto& item : exports) {
         if (overlap(item.pointer, item.count * sizeof(float), scratch, (size_t) ple_block_scratch_bytes()))
-            throw std::invalid_argument(std::string("ple_block: output ") + item.name + " overlaps scratch");
+            basalt::throw_invalid("ple_block: output %s overlaps scratch", item.name);
     }
     if (native_key) {
         const size_t native_bytes = native_q8_1_bytes(n_embd);
         const size_t weight_bytes = native_mmvq_weight_bytes(w.key_native_type, n_embd, hc_dim);
         if ((reinterpret_cast<uintptr_t>(w.key_native_data) & 3u) ||
             (reinterpret_cast<uintptr_t>(w.key_native_q8_1) & 3u))
-            throw std::invalid_argument("ple_block: native key buffers require four-byte alignment");
+            basalt::throw_invalid("ple_block: native key buffers require four-byte alignment");
         const struct Region { const void* pointer; size_t bytes; } regions[] = {
             {scratch, (size_t) ple_block_scratch_bytes()}, {emb, (size_t) n_embd * 4},
             {hidden, (size_t) hc_dim * 4}, {hist_rows, (size_t) NG_HIST * hc_dim * 4},
@@ -128,10 +127,10 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         };
         for (const auto& region : regions)
             if (overlap(w.key_native_q8_1, native_bytes, region.pointer, region.bytes))
-                throw std::invalid_argument("ple_block: native key scratch overlaps workspace, input or weight");
+                basalt::throw_invalid("ple_block: native key scratch overlaps workspace, input or weight");
         for (const auto& item : exports)
             if (overlap(w.key_native_q8_1, native_bytes, item.pointer, item.count * sizeof(float)))
-                throw std::invalid_argument(std::string("ple_block: native key scratch overlaps output ") + item.name);
+                basalt::throw_invalid("ple_block: native key scratch overlaps output %s", item.name);
     }
     uint8_t* base = (uint8_t*) scratch;
     float* d_scratch = (float*) base;
@@ -207,15 +206,15 @@ void ple_key_rows(const float* emb, int T, const PleWeights& w, float* key, void
                          q8_1 != nullptr ? static_cast<char*>(q8_1) + (size_t) t0 * (ple_n_embd() / 32) * 36 : nullptr, stream);
         return;
     }
-    if (!emb || !key || !stream || T < 1) throw std::invalid_argument("ple_key_rows: null input or no rows");
+    if (!emb || !key || !stream || T < 1) basalt::throw_invalid("ple_key_rows: null input or no rows");
     if (w.key_bf16 != nullptr) {
         bf16_gemv_fp32_mmvf_multi(emb, ple_n_embd(), w.key_bf16, key, ple_hc_dim(), ple_n_embd(), ple_hc_dim(), T, stream);
         return;
     }
-    if (!w.key_native_data || !q8_1 || !native_mmvq_multi_exact() ||
+    if (!w.key_native_data || !q8_1 ||
         (w.key_native_type != 42 && w.key_native_type != 18 && w.key_native_type != 23 && w.key_native_type != 8))
-        throw std::invalid_argument("ple_key_rows: the key needs BF16 or a Q2_0, IQ3_XXS, IQ4_XS or Q8_0 native key, "
-                                    "q8_1 scratch and the exact multi-column layout");
+        basalt::throw_invalid("ple_key_rows: the key needs BF16 or a Q2_0, IQ3_XXS, IQ4_XS or Q8_0 native key "
+                                    "and q8_1 scratch");
     native_quantize_q8_1(emb, q8_1, ple_n_embd(), T, stream);
     native_mmvq(w.key_native_type, w.key_native_data, q8_1, key, ple_n_embd(), ple_hc_dim(), T, stream);
 }

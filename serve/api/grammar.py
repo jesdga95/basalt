@@ -35,12 +35,17 @@ def _strict(value) -> bool:
     return False
 
 
+def tool_grammar_enabled(enabled: bool, raw_tools, tools=None) -> bool:
+    """A strict tool requests a grammar even when the default is off."""
+    return enabled or _strict(raw_tools) or _strict(tools)
+
+
 def _as_function(tool: dict) -> dict:
     """A tool in the OpenAI function-object shape, opening non-strict parameters without mutating `tool`."""
     wrapped = tool.get("type") == "function" and isinstance((fn := tool.get("function")), dict)
     if not wrapped:
         fn = tool
-    if not fn.get("strict"):
+    if fn.get("strict") is not True:
         params = fn.get("parameters", _MISSING)
         if params is _MISSING:
             fn = {**fn, "parameters": {"additionalProperties": True}}
@@ -70,7 +75,7 @@ def grammar_spec(enabled: bool, tools, tool_choice, raw_tools, response_format, 
         return answer
     kind_tc, forced_name = tool_choice_of(tool_choice)
     use_answer = bool(answer and kind_tc == "auto")
-    if not use_answer and not enabled and not _strict(raw_tools):
+    if not use_answer and not tool_grammar_enabled(enabled, raw_tools, tools):
         return None
     calls = [_as_function(t) for t in tools]
     if use_answer:

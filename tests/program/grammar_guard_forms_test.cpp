@@ -3,6 +3,87 @@
 
 namespace grammar_guard_test {
 void guard_forms_cases(const std::string& jo, std::string& err) {
+    {   // A JSON tool form with separate name and argument markers, no call_start.
+        const ToolForm saved_tf = tool_form();
+        const ReplyForm saved_rf = reply_form();
+        ToolForm tf;
+        tf.call_open = "[TOOL_CALLS]";
+        tf.fn_mid = "[ARGS]";
+        tf.json_args = true;
+        tf.trigger = tf.call_open;
+        set_tool_form(tf);
+        ReplyForm rf;
+        rf.think_open = "[THINK]";
+        rf.think_close = "[/THINK]";
+        rf.reply_opens_think = true;
+        set_reply_form(rf);
+        const char* vocab = R"({"[TOOL_CALLS]":0,"[ARGS]":1,"run":2,"{":3,"\"wait\"":4,":":5,"\"":6,"300":7,"}":8,"[END]":9,"[TOOL":10,"_CALLS]":11,"[THINK]":12,"[/THINK]":13,"\"}":14})";
+        PackVocab pv;
+        CHECK(vocab_from_pack(vocab, "[3, 3, 1, 1, 1, 1, 1, 1, 1, 3, 1, 1, 3, 3, 1]", 15, {9}, pv, err));
+        CHECK(pv.framing.size() == 2);
+        const char* tools = R"({"kind":"tools","tools":[{"type":"function","function":{"name":"run","parameters":{"type":"object","properties":{"wait":{"type":"string"}},"required":["wait"]}}}],"tool_choice":"auto"})";
+        // [TOOL_CALLS]run[ARGS]{"wait":"300} followed by another control ID instead of the closing quote.
+        const int32_t broken[] = {0, 2, 1, 3, 4, 5, 6, 7, 8, 0, 2, 1, 3, 6, 8, 9};
+        Guard g(pv);
+        CHECK(g.begin(tools, nullptr, 0, err) && g.on());
+        CHECK(g.scan(broken, 16, 0) == 9);   // second call opener before the closing quote
+        for (int32_t id : {0, 1, 9}) {
+            Guard h(pv);
+            CHECK(h.begin(tools, nullptr, 0, err));
+            CHECK(h.scan(broken, 9, 0) == -1);
+            int32_t drafts[] = {id, 6};
+            CHECK(h.refine_drafts(drafts, 2, 2, false).kept == 0);
+            CHECK(h.scan(&id, 1, 0) == 0);
+            int32_t tok = -1;
+            Draws d{{6}, {}, {}};
+            CHECK(h.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 6);
+            CHECK(!d.masks.empty() && !d.allows(0) && !d.allows(1) && !d.allows(7) && !d.allows(9));
+            CHECK(!d.masks.empty() && d.allows(6) && d.allows(14));
+            const int32_t finish[] = {8, 9};
+            CHECK(h.scan(finish, 2, 0) == -1);
+        }
+        // Keep all usable closing pieces. When bias excludes them all, the string can still grow.
+        for (bool block_both : {false, true}) {
+            Guard h(pv);
+            CHECK(h.begin(tools, nullptr, 0, err));
+            CHECK(h.scan(broken, 10, 0) == 9);
+            std::vector<float> bias(pv.vocab->size(), 0.0f);
+            bias[6] = -INFINITY;
+            if (block_both) bias[14] = NAN;
+            int32_t tok = -1;
+            Draws d{{block_both ? 7 : 14}, {}, {}};
+            CHECK(h.redraw(bias, d.draw(), d.read(), tok) == Redraw::drawn);
+            CHECK(!d.masks.empty() && d.allows(7) == block_both && (block_both || d.allows(14)));
+        }
+        // The schema still needs another character before a quote is legal.
+        const char* min_tools = R"({"kind":"tools","tools":[{"type":"function","function":{"name":"run","parameters":{"type":"object","properties":{"wait":{"type":"string","minLength":5}},"required":["wait"]}}}],"tool_choice":"auto"})";
+        Guard longer(pv);
+        CHECK(longer.begin(min_tools, nullptr, 0, err));
+        CHECK(longer.scan(broken, 10, 0) == 9);
+        int32_t tok = -1;
+        Draws more{{7}, {}, {}};
+        CHECK(longer.redraw({}, more.draw(), more.read(), tok) == Redraw::drawn);
+        CHECK(!more.masks.empty() && more.allows(7) && !more.allows(6) && !more.allows(14));
+        CHECK(longer.scan(broken + 9, 1, 0) == 0);
+        Draws close{{14}, {}, {}};
+        CHECK(longer.redraw({}, close.draw(), close.read(), tok) == Redraw::drawn && tok == 14);
+        CHECK(!close.masks.empty() && !close.allows(7) && close.allows(14));
+        for (const std::vector<int32_t>& seq : std::vector<std::vector<int32_t>>{
+            {0, 2, 1, 3, 4, 5, 6, 7, 6, 8, 9},
+            {0, 2, 1, 3, 4, 5, 6, 7, 6, 8, 0, 2, 1, 3, 4, 5, 6, 7, 6, 8, 9},
+            {0, 2, 1, 3, 4, 5, 6, 10, 11, 6, 8, 9}}) {
+            Guard good(pv);
+            CHECK(good.begin(tools, nullptr, 0, err));
+            CHECK(good.scan(seq.data(), (int) seq.size(), 0) == -1);
+        }
+        // A standalone schema has no calls. Its string rules stay unchanged.
+        Guard plain(pv);
+        CHECK(plain.begin(jo, nullptr, 0, err));
+        const int32_t object[] = {3, 4, 5, 6, 0, 1, 6, 8, 9};
+        CHECK(plain.scan(object, 9, 0) == -1);
+        set_tool_form(saved_tf);
+        set_reply_form(saved_rf);
+    }
     {   // ERNIE reply_form (<ernie:think> / </ernie:think>) and compact shared-block tool_form
         // ids: 0 { 1 } 2 <ernie:think> 3 </ernie:think> 4 <ernie:tool_call> 5 </ernie:tool_call>
         //      6 <|ernie:im_end|> 7 "\n" 8 <invoke 9 " name=\"f\">" 10 <parameter
@@ -300,6 +381,45 @@ void guard_forms_cases(const std::string& jo, std::string& err) {
         CHECK(scan_text(name, other) == (int) char_ids(other).size() - 1);
         set_tool_form(saved_tf);
     }
+    {   // Qwen's empty text value: closed after one newline or two, and the next parameter's tag may follow either
+        const ToolForm saved_tf = tool_form();
+        basalt::program::grammar::set_tool_form(basalt::program::qwen_tool_form());
+        const PackVocab cv = load_chars();
+        std::string err;
+        const std::string tools =
+            R"({"kind":"tools","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object",)"
+            R"("properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["a","b"]}}}],"tool_choice":"auto"})";
+        for (const char* a_value : {"", "\n", "x\n"})
+            for (const char* b_value : {"", "\n", "x\n"}) {
+                Guard g(cv);
+                CHECK(g.begin(tools, nullptr, 0, err));
+                CHECK(scan_text(g, std::string("<tool_call>\n<function=f>\n<parameter=a>\n") + a_value + "</parameter>\n<parameter=b>\n" +
+                                   b_value + "</parameter>\n</function>\n</tool_call>") == -1);
+            }
+        Guard missing(cv);   // an empty first value does not let the call end without the second
+        CHECK(missing.begin(tools, nullptr, 0, err));
+        CHECK(scan_text(missing, "<tool_call>\n<function=f>\n<parameter=a>\n</parameter>\n</function>\n</tool_call>") != -1);
+        set_tool_form(saved_tf);
+    }
+    {   // A short empty string is legal for a finite text choice only when the enum lists it.
+        const ToolForm saved_tf = tool_form();
+        basalt::program::grammar::set_tool_form(basalt::program::qwen_tool_form());
+        const PackVocab cv = load_chars();
+        for (bool allow_empty : {false, true}) {
+            const std::string choices = allow_empty ? R"(["","auto"])" : R"(["auto","manual"])";
+            const std::string tools =
+                std::string(R"({"kind":"tools","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object",)") +
+                R"("properties":{"mode":{"type":"string","enum":)" + choices + R"(}},"required":["mode"]}}}],"tool_choice":"auto"})";
+            for (const std::string body : {"", "\n", "auto\n", "bogus\n"}) {
+                Guard g(cv);
+                CHECK(g.begin(tools, nullptr, 0, err));
+                const bool ok = scan_text(g, "<tool_call>\n<function=f>\n<parameter=mode>\n" + body +
+                                              "</parameter>\n</function>\n</tool_call>") == -1;
+                CHECK(ok == (body == "auto\n" || (allow_empty && (body.empty() || body == "\n"))));
+            }
+        }
+        set_tool_form(saved_tf);
+    }
     {   // Reply-opened thinking (<|channel>thought\n ... <channel|>): the prompt ends at <|turn>model\n without
         // opening thinking, so the model itself emits <|channel> before the answer (Gemma 4).
         const ReplyForm saved_rf = reply_form();
@@ -420,6 +540,7 @@ void guard_forms_cases(const std::string& jo, std::string& err) {
         mtf.param_close = "</atem:parameter>\n";
         mtf.text_end = "</atem:parameter>";
         mtf.trigger = "<atem:function_calls>";
+        mtf.trigger_pattern = "<\\|message\\|>\\n?(<atem:function_calls>)";
         mtf.call_head = " to=";
         mtf.call_join = "<|eom|><|start|>assistant to=";
         mtf.call_join_end = "<|message|>";
@@ -448,6 +569,26 @@ void guard_forms_cases(const std::string& jo, std::string& err) {
             CHECK(gl.begin(req_think, prompt, 2, merr) && gl.on());
             const int32_t think_first[] = {0, 4, 6, 16};   // " to=self<|message|>plan" stays legal before trigger
             CHECK(gl.scan(think_first, 4, 0) == -1);
+
+            // A call drafted inside thinking does not fire the grammar; a real call after <|message|> still does.
+            const std::string req_auto =
+                R"({"kind":"tools","tools":[{"type":"function","function":{"name":"fact"}}],"tool_choice":"auto"})";
+            Guard gd(mpv);
+            CHECK(gd.begin(req_auto, prompt, 2, merr) && gd.on());
+            const int32_t drafted_then_real[] = {
+                0, 4, 6, 16, 11, 12, 1, 13, 14, 15, 7, 8, 9,   // to=self<|message|>plan<atem:function_calls>...<|eom|><|start|>assistant
+                0, 3, 6, 16, 7, 8, 9,                          // to=user<|message|>plan<|eom|><|start|>assistant (still allowed!)
+                0, 1, 6, 11, 12, 1, 13, 14, 15, 10             // to=fact<|message|><atem:function_calls>...<|eot|>
+            };
+            CHECK(gd.scan(drafted_then_real, 30, 0) == -1);
+
+            Guard gb(mpv);
+            CHECK(gb.begin(req_auto, prompt, 2, merr) && gb.on());
+            const int32_t drafted_then_bad[] = {
+                0, 4, 6, 16, 11, 12, 2, 13, 14, 15, 7, 8, 9,   // undeclared "ping" inside thinking draft is unmasked
+                0, 1, 6, 11, 12, 2, 13, 14, 15, 10             // undeclared "ping" in real call is rejected
+            };
+            CHECK(gb.scan(drafted_then_bad, 23, 0) == 18);
         }
         set_tool_form(saved_tf);
     }

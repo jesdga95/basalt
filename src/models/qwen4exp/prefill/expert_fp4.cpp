@@ -90,6 +90,16 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
         if (tp && k == k0) { tp_batches.push_back(b); continue; }
         if (tp) { err = "prefill: a streamed expert under gpu-mode tensor"; return false; }
         fp4::run_batch(b, m.cs);
+        if (chunk.expert_steps) {
+            int32_t of[fp4::kMaxBatch];
+            const float* scale[fp4::kMaxBatch];
+            for (int i = 0; i < b.n; ++i) {
+                of[i] = e0 + i;
+                scale[i] = reinterpret_cast<const float*>(b.blob[i] + b.tail_off) + 2;   // s_down
+            }
+            chunk.adapt_experts(l, of, b.n, T * K * b.n / E, b.bounds, b.h_bf16, basalt::adapter::Num::BF16, 0, m.Dm,
+                                tma ? basalt::adapter::Num::BF16 : basalt::adapter::Num::F32, scale);
+        }
         if (k > k0) {
             const int rel = (int) ((k - 1) % (size_t) m.ring);
             if (!chunk.record_used(rel, m.cs)) return false;
@@ -127,7 +137,17 @@ bool Prefill::Run::Chunk::Experts::Group::fp4_flush() {
     fg.h = m.H; fg.dm = m.Dm;
     fg.n_embd = (int) N; fg.ff = (int) FF;
     fg.a4h = fp.a4h; fg.gsh = fp.gsh; fg.toh = fp.toh; fg.rel = fp.rel;
-    fp4::run_group(fg, (int64_t) group_rows_cap((size_t) m.T), m.cs);
+    if (!chunk.expert_steps) fp4::run_group(fg, (int64_t) group_rows_cap((size_t) m.T), m.cs);
+    else
+        for (int i0 = 0; i0 < fg.n;) {   // the same runs: H holds one at a time
+            const int n = fp4::run_length(fg, i0, (int64_t) group_rows_cap((size_t) m.T));
+            fp4::run_experts(fg, i0, n, m.cs);
+            const float* scale[MMQ_GROUP];
+            for (int i = 0; i < n; ++i) scale[i] = reinterpret_cast<const float*>(fg.blob[i0 + i] + fg.tail_off) + 2;   // s_down
+            chunk.adapt_experts(l, order.data() + fp4_j0 + (size_t) i0, n, fg.bounds_host[i0 + n] - fg.bounds_host[i0], fg.bounds_dev + i0, m.H,
+                                basalt::adapter::Num::F32, fg.bounds_host[i0], m.Dm, basalt::adapter::Num::F32, scale);
+            i0 += n;
+        }
     if (gg_nslots > 0) {   // the blobs are read: give the ring slots back
         const int rel_slot = gg_slots[gg_nslots - 1];
         if (!experts.chunk.record_used(rel_slot, m.cs)) return false;

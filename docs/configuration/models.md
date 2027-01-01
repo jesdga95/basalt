@@ -19,7 +19,8 @@ Several models share one server. A request's `model` field picks one, and one is
 }
 ```
 
-- `models`: each entry has a `model` (relative to the file) and an optional `alias`, the name the API reports.
+- `models`: each entry has a `model` (relative to the file) and an optional `alias`, the name the API reports. An entry with a
+  `base` in place of a `model` is an [adapter](adapters.md) on another entry's model, under a name of its own.
 - `engine`: applies to every model that takes it. An entry's own value wins. Here both models have a 32 GiB disk
   budget. Flash Next inherits the 16 GiB [write queue](../running.md#conversations-on-disk---conversation-cache-disk-mib)
   limit and DeepSeek overrides it with 4 GiB.
@@ -27,7 +28,7 @@ Several models share one server. A request's `model` field picks one, and one is
   `image-url-host`, `image-dir`, `image-remote-only`, `max-payload-mib`, `model-cache-mib`, `max-loaded-models`, `max-queue`,
   `queue-timeout`, `lazy`, `open`, `debug`, `request-lines`.
 - An entry takes engine flags and these server options: `gpu`, `vision`, `max-running`, `kv-pool`, `idle-sleep`,
-  `idle-unload`, `min-free-vram-mib`, `fit-max-tokens`, `grammar`, `video-max-tokens`, the reasoning settings and the sampling
+  `idle-unload`, `min-free-vram-mib`, `max-output-tokens`, `fit-max-tokens`, `grammar`, `video-max-tokens`, the reasoning settings and the sampling
   defaults.
 - `version` is `2`. A file in the old shape (no `models`) is refused.
 - The command line wins for every model.
@@ -54,9 +55,12 @@ reason, and the others serve. The server exits with status 2 only when no model 
 
 ## Requests and turns
 
-A request's `model` is the alias or the file's name on every API. Any other name is a 404, and so is no name at all while several
-models are configured. With one model configured, a request may leave `model` out or send it as null and that model answers.
-`/v1/models` shows `loaded`, `loading`, `unloaded` or `failed`. A checked model's row also names its context as `context_length`
+A request's `model` is the alias or the file's name on every API. A model or adapter alias takes precedence over a matching
+file name, even if that entry is still starting or failed its checks. If the name read from a pack conflicts with an alias,
+give that pack its own alias. A pack's own name takes precedence over other file names once its checks finish; use explicit
+aliases for stable routing during startup. With several names, chat requests must name a model. With one name, a chat request
+may leave `model` out, send it as null or use a different nonblank name.
+`/v1/models` shows `starting`, `loaded`, `loading`, `unloaded` or `failed`. A checked model's row also names its context as `context_length`
 (beside `meta.n_ctx`) and the reasoning effort tiers its template takes as `reasoning.supported_efforts`, the two fields following
 OpenRouter's /models shape: the tiers run highest first and `none` (thinking off) last, so a client already parsing OpenRouter's
 listing reads the row as is. The tiers are read from the model's own template: client tiers it renders the same are one level,
@@ -71,6 +75,11 @@ with the default first, `default` names the default and `experimental` lists the
 field. Each model declares its list once in the engine, and the `kv` row of [the settings table](index.md#context-and-kv-cache) matches
 it. A row of a model not checked yet carries the config's context alone.
 
+When a loaded engine reports less elastic KV capacity than one context, its model row also shows `elastic_kv_ceiling`
+in tokens. This is the pool shared by all sessions, not the space left for one request. For that model `/health`
+adds `context_limited: true` without changing readiness. Neither field appears for replica pools or an unknown ceiling.
+The ceiling can change while the engine runs. `context_length` and `max_context` keep their configured values.
+
 Clients wait through a swap; they do not get a 503 for it. A streamed response sends keep-alive comments every 10 s while it waits.
 
 - A request for the loaded model runs at once while nothing waits. Once a request for another model waits, later arrivals queue behind it.
@@ -78,8 +87,9 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
   for it at that moment, in one batch.
 - With [several models loaded at once](#several-models-loaded-at-once), a request waits only behind a request that needs its
   model gone.
-- A failed load answers its batch with a 503 naming the model, and the queue goes on. A load tries twice. With one model, a failed start
-  load ends the server.
+- A failed load answers its batch with a 503 naming the model, and the queue goes on. If the engine exits before `READY` without
+  a useful log line for that attempt, the server reports its exit status when available. A swap gets at most two load attempts.
+  With one model, a failed start-up load ends the server.
 
 ## Several models loaded at once
 
@@ -103,7 +113,8 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
   go, its running requests finish first, and its new requests wait behind the one that needs it gone.
 - Two loaded models never share a card, as no engine setting caps how much of a card's VRAM an engine takes: a second engine would
   take the room the first needs for its requests. A model's cards are its `gpu` cards (every card of a `pool`) and a numbered
-  `vision` card. A setting above `1` with no two models on separate cards stops the start. `min-free-vram-mib` still applies to
+  `vision` card. A setting above `1` with no two models on separate cards stops the start; when a valid configuration still
+  has models that share a card, startup notes the pairs that cannot load together. `min-free-vram-mib` still applies to
   each load.
 - One model loads at a time; the others serve meanwhile. The console prints `[server] swap A -> C (1 waiting)` for a load that ends
   `A`, and `[server] loading C` for one that ends nothing.

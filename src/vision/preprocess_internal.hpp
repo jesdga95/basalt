@@ -1,24 +1,17 @@
-// src/vision/preprocess_internal.hpp - internal bicubic resampling taps and ISA kernels.
+// src/vision/preprocess_internal.hpp - internal bicubic taps and the resampling kernels for each ISA.
 #pragma once
 
 #include "basalt/platform/compiler.hpp"
+#include "basalt/vision/preprocess.hpp"
 
 #include <cstddef>
 #include <cstdint>
-#include <vector>
 
 namespace basalt::vision::detail {
 
-inline constexpr int kBicubicBits = 22;
+inline constexpr int kBicubicBits = Taps::kBits;
 
-// Taps of a separable bicubic resample (a = -0.5) from `in` to `out` samples, 22-bit fixed point.
-struct Taps {
-    int ksize = 0;
-    int max_count = 0;
-    std::vector<int> start, count;
-    std::vector<int32_t> w;
-};
-
+// The bicubic taps (a = -0.5) from `in` to `out` samples.
 Taps make_taps(int in, int out);
 
 void resample_x_scalar(const uint8_t* src, uint8_t* dst, int iw, int ih, int ow, const Taps& t);

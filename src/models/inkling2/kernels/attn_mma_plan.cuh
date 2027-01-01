@@ -5,9 +5,10 @@
 #include "attn_common.cuh"
 #include "attn_mma_split.cuh"
 
+#include "basalt/kernels/slices.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
-#include "slices.hpp"
+#include "basalt/throw.hpp"
 #include "window_plan.hpp"
 
 #include <cuda_runtime.h>
@@ -17,7 +18,6 @@
 #include <cmath>
 #include <cstdint>
 #include <mutex>
-#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -44,7 +44,7 @@ struct MmaDevice {
 };
 
 void check_mma_probe(cudaError_t error) {
-    if (error != cudaSuccess) throw std::runtime_error(std::string("inkling2 attention device probe: ") + cudaGetErrorString(error));
+    if (error != cudaSuccess) basalt::throw_runtime("inkling2 attention device probe: %s", cudaGetErrorString(error));
 }
 
 int mma_attribute(int dev, cudaDeviceAttr attr) {
@@ -88,7 +88,7 @@ void mma_probe_plans(MmaDevice& device, int per_block, int per_sm, int reserved)
         }
     }
     if (plans[0].resident == 0 || plans[1].resident == 0)
-        throw std::runtime_error("inkling2: no resident attention MMA block");
+        basalt::throw_runtime("inkling2: no resident attention MMA block");
 }
 
 MmaDevice mma_devices[kOptInDevices];
@@ -128,7 +128,7 @@ const MmaDevice& mma_device(int dev) {
             if (plan.resident > 0 && std::find(resident.begin(), resident.end(), plan.resident) == resident.end())
                 resident.push_back(plan.resident);
         std::sort(resident.begin(), resident.end());
-        d.slices = slice_count(d.sms, resident, kKvHeads, kWindowMmaSplits, kMaxSplits);
+        d.slices = basalt::kernels::slice_count(d.sms, resident, kKvHeads, kWindowMmaSplits, kMaxSplits);
         check_mma_probe(cudaMemcpyToSymbol(c_slices, &d.slices, sizeof(int)));
         std::string per;
         for (const int r : resident) per += (per.empty() ? "" : "/") + std::to_string(r);

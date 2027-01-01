@@ -1,9 +1,10 @@
 // include/basalt/core/doorbell_nap.hpp - idle backoff and sleep parking for the off-card expert doorbell thread.
 #pragma once
 
+#include "basalt/platform/clock.hpp"
+
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>

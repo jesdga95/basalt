@@ -15,12 +15,12 @@ namespace basalt::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::Experts::Group::prepare_products() {
-    if (use_mmq || mx8_l) {
+    if (use_mmq || mx8_l || stq_l) {
         // the layer's activations as q8_1 rows in expert order, straight from `mixed`
         if (mx8_l) {   // the activations as MXFP8, once per token: the gate/up product reads a row's token
             const Mx8Ptrs xp = mx8_ptrs(m.Xq, m.H, m.Hq, m.GU, m.T);
             mxfp8::quantize_tokens(m.mixed32(T, m.cs), T, N, N, xp.xa, m.cs);
-        } else if (!fp4_l) {
+        } else if (!fp4_l && !stq_l) {
             mmq::quantize(m.mixed32(T, m.cs), m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);
         }
         // each group's rows: absolute bounds (gate/up reads the layer's rows), relative ones (down
@@ -55,6 +55,7 @@ bool Prefill::Run::Chunk::Experts::Group::prepare_products() {
 
 bool Prefill::Run::Chunk::Experts::Group::flush() {
     if (mx8_l) return mx8_flush();
+    if (stq_l) return stq_flush();
     if (fp4_l) return fp4_flush();
     if (gg.n <= gg.first) return true;
     const auto& f = lay.fmt[(size_t) l];
@@ -147,6 +148,13 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     dn.ld_dst = N;
     if (in_place) dn.w_ptrs = ptrs + 2 * mmq::kGatherGroupMax;
     m.mmq_ctx->run(dn, m.cs);
+    if (experts.chunk.expert_steps) {
+        const float* scale[MMQ_GROUP] = {};
+        if (scaled && experts.scale_form().scale_down)
+            for (int i = 0; i < ngx; ++i) scale[i] = grp_scales(m.grp_d) + 4 * i + 2;   // s_down, which the SwiGLU folded into H
+        experts.chunk.adapt_experts(l, order.data() + j0, ngx, nr, dn.bounds, m.H + r0 * FF, basalt::adapter::Num::F32, 0, m.Dm + r0 * N,
+                                    basalt::adapter::Num::F32, scale);
+    }
     if (in_place && gg_nslots > 0) {   // the blobs are read: give the ring slots back
         const int rel = gg_slots[gg_nslots - 1];
         if (!experts.chunk.record_used(rel, m.cs)) return false;

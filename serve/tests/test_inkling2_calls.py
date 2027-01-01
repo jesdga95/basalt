@@ -5,6 +5,7 @@ streamed, in every chunking, through the OpenAI and Anthropic routes; text that 
 import json
 import unittest
 import urllib.request
+from unittest import mock
 
 from serve.handler import serve
 from serve.models.inkling2 import END, HEADER, TEXT, THINK, TOOL_JSON, Inkling2Parser
@@ -272,6 +273,15 @@ class JsonText(unittest.TestCase):
             for width in WIDTHS:
                 self.assertEqual([g for g in merged(run(body, width)) if g[0] != "args"], [CALL], (body, width))
 
+    def test_a_long_json_call_is_decoded_once(self):
+        args = {"path": "a", "new_string": 'd = {"k": [1]} \\ ")"\n' * 100}
+        body = json.dumps({"name": "edit_file", "arguments": args})
+        decode = json.JSONDecoder.raw_decode
+        with mock.patch.object(json.JSONDecoder, "raw_decode", autospec=True, side_effect=decode) as calls:
+            got = run(body, 3)
+        self.assertEqual([g for g in merged(got) if g[0] != "args"], [("call", "edit_file", args)])
+        self.assertLess(calls.call_count, 5)
+
     def test_a_json_call_cut_off_is_text(self):
         text = '{"name":"edit_file","arguments":{"path":"a'
         self.assertEqual(merged(run(text)), [("content", text)])
@@ -449,7 +459,7 @@ class NoneChoice(unittest.TestCase):
                 for stream in (False, True):
                     with self.subTest(form=name, choice=choice, stream=stream):
                         got, prompt = self.ask(script, stream, tool_choice=choice)
-                        self.assertNotIn("Read a file from the workspace", prompt)     # no tools offered
+                        self.assertIn("Read a file from the workspace", prompt)
                         self.assertEqual(got, dict(content=text, reasoning=self.THOUGHT, calls=[], finish="stop",
                                                    deltas=0))
 

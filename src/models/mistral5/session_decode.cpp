@@ -17,16 +17,35 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
+void Session::between_requests() {
+    if (!m_.tp2() && m_.experts()) m_.experts()->new_request();
+}
+
+void Session::end_prompt() {
+    if (m_.tp2() || !m_.experts()) return;
+    if (m_.slots() == 1) m_.experts()->new_request();
+    else m_.experts()->rearm_copies();
+}
+
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "mistral5: an empty window"};
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the window runs past the context"};
     if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;   // a refusal leaves the state as it was
     std::string err;
-    if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
+    if (!prompt_end(err, /*defer_peer=*/true)) return {model::Status::Error, "mistral5: " + err};
+    // Drawn MTP drafts (TP=2): eligibility from this request alone (the engine marks windows whose drafts are the
+    // drafter's own; a seeded request never draws — draw_drafts is already false for it).
+    drawn_active_ = m_.tp2() && r.drawn_drafts && r.sampling && r.sampling->draw_drafts && !r.sampling->greedy &&
+                    r.sampling->temperature > 0.0f && draws_.bias() == nullptr && r.sampling->logit_bias == nullptr &&
+                    r.sampling->allow_mask == nullptr;
+    drawn_seed_ = r.sampling ? r.sampling->seed : 0;
+    drawn_temp_ = r.sampling ? r.sampling->temperature : 0.0f;
     window_cold_ = false;
     capture_ms_ = 0.0;
     stale_ = true;   // until the window is in
+    cells_valid_ = std::min(cells_valid_, r.pos);
+    keep_restored(r.pos);
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     bool tp2_synced = false;
@@ -82,33 +101,56 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 sp.logit_bias = draws_.bias();
                 sampling_ = sp;
                 history_len_ = 0;
-                if (cudaMemcpyAsync(pick_h_, pick_, (size_t) head * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
-                    return {model::Status::Error, "mistral5: the pick failed"};
+                if (const cudaError_t ce = cudaMemcpyAsync(pick_h_, pick_, (size_t) head * 4, cudaMemcpyDeviceToHost, stream_);
+                    ce != cudaSuccess)
+                    return {model::Status::Error,
+                            model::pick_failure_message("mistral5", "tp2 greedy copy", {}, cudaGetErrorString(ce))};
                 p = pick_h_;
             } else {
+                err.clear();
                 p = draw(r, t0, head, stream_, err, &compact);
             }
             if (p && div && cudaMemcpyAsync(div_h_, div_d_[0], 3 * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
                 return {model::Status::Error, "mistral5: the draft-in-verify read-back failed"};
             bool sync_ok = false;
+            bool compact_redraw = false;
+            cudaError_t sync_err = cudaSuccess;
             if (p) {
                 if (last) {
-                    bool ok0 = false, ok1 = false;
-                    m_.tp_worker().run_pair([&] { ok0 = core::window_sync::host_sync(stream_) == cudaSuccess; },
-                                            [&] { ok1 = core::window_sync::host_sync(r1_.stream) == cudaSuccess; });
-                    sync_ok = ok0 && ok1 && !m_.tp_timed_out_any();
+                    cudaError_t e0 = cudaSuccess, e1 = cudaSuccess;
+                    m_.tp_worker().run_pair([&] { e0 = core::window_sync::host_sync(stream_); },
+                                            [&] { e1 = core::window_sync::host_sync(r1_.stream); });
+                    sync_err = e0 != cudaSuccess ? e0 : e1;
+                    sync_ok = sync_err == cudaSuccess && !m_.tp_timed_out_any();
                     tp2_synced = sync_ok;
                 } else {
-                    sync_ok = core::window_sync::host_sync(stream_) == cudaSuccess && !m_.tp_timed_out_any();
+                    sync_err = core::window_sync::host_sync(stream_);
+                    sync_ok = sync_err == cudaSuccess && !m_.tp_timed_out_any();
                 }
             }
             if (sync_ok && compact && std::any_of(p, p + head, [](int32_t id) { return id < 0; })) {
+                compact_redraw = true;
+                err.clear();
                 p = draw(r, t0, head, stream_, err, nullptr);
-                sync_ok = p && core::window_sync::host_sync(stream_) == cudaSuccess;
+                if (p) {
+                    sync_err = core::window_sync::host_sync(stream_);
+                    sync_ok = sync_err == cudaSuccess;
+                } else {
+                    sync_ok = false;
+                }
             }
             if (!sync_ok) {
+                const bool timed_out = m_.tp_timed_out_any();
+                const std::string msg = !p
+                    ? model::pick_failure_message("mistral5", compact_redraw ? "tp2 compact redraw" : "tp2", err)
+                    : timed_out
+                          ? model::pick_failure_message("mistral5", compact_redraw ? "tp2 compact redraw" : "tp2", {},
+                                                        "TP timeout")
+                          : model::pick_failure_message("mistral5",
+                                                        compact_redraw ? "tp2 compact redraw host sync" : "tp2 host sync",
+                                                        {}, cudaGetErrorString(sync_err));
                 m_.tp_recover_or_exit(2000);
-                return {model::Status::Error, "mistral5: the pick failed"};
+                return {model::Status::Error, msg};
             }
             if (div) {   // the picks its MTP rows took, the accepted row and its draft (settle_tp2, draft_begin_tp2)
                 div_win_ = true;
@@ -139,12 +181,18 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         head_rows_ = head;
         if (!want) continue;
         bool compact = false;
+        err.clear();
         const int32_t* p = draw(r, t0, head, stream_, err, &compact);
-        if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the pick failed"};
+        if (!p) return {model::Status::Error, model::pick_failure_message("mistral5", nullptr, err)};
+        if (const cudaError_t se = core::window_sync::host_sync(stream_); se != cudaSuccess)
+            return {model::Status::Error, model::pick_failure_message("mistral5", "host sync", {}, cudaGetErrorString(se))};
         if (compact && std::any_of(p, p + head, [](int32_t id) { return id < 0; })) {
+            err.clear();
             p = draw(r, t0, head, stream_, err, nullptr);
-            if (!p || core::window_sync::host_sync(stream_) != cudaSuccess)
-                return {model::Status::Error, "mistral5: the pick failed"};
+            if (!p) return {model::Status::Error, model::pick_failure_message("mistral5", "compact redraw", err)};
+            if (const cudaError_t se = core::window_sync::host_sync(stream_); se != cudaSuccess)
+                return {model::Status::Error,
+                        model::pick_failure_message("mistral5", "compact redraw host sync", {}, cudaGetErrorString(se))};
         }
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
@@ -165,8 +213,11 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         }
     } else if (core::window_sync::host_sync(stream_) != cudaSuccess) {
         return {model::Status::Error, "mistral5: the window failed"};
+    } else if (m_.experts()->failed(err)) {   // the window ran on, past an expert it did not get
+        return {model::Status::Error, err};
     }
     stale_ = false;
+    cells_valid_ = r.pos + r.n_tokens;
     return {};
 }
 
@@ -179,10 +230,11 @@ model::Result Session::set_logit_bias(const float* bias) {
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     std::string e;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: the row is not in the last window"};
+    if (batch_logits_stale()) return {model::Status::Error, "mistral5: batch logits were overwritten by a later batch round"};
     if (!ensure_exact_logits(e)) return {model::Status::Error, "mistral5: " + e};
     int32_t t = 0;
-    const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
-    if (!draws_.redraw(h, row, sampling_, allow_mask, bias, false, pick_ + 24, &t, e)) return {model::Status::Error, "mistral5: " + e};
+    const core::HeadRows h{active_logits(), stream_, d_hist_, history_len_};
+    if (!draws_.redraw(h, row, sampling_, allow_mask, bias, false, pick_ + w_.R, &t, e)) return {model::Status::Error, "mistral5: " + e};
     token = t;
     return {};
 }
@@ -190,9 +242,10 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (row0 < 0 || n < 1 || row0 + n > head_rows_)
         return {model::Status::Error, "mistral5: the session keeps the last window's logits only"};
+    if (batch_logits_stale()) return {model::Status::Error, "mistral5: batch logits were overwritten by a later batch round"};
     if (std::string e; !ensure_exact_logits(e)) return {model::Status::Error, "mistral5: " + e};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
-    const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
+    const core::HeadRows h{active_logits(), stream_, d_hist_, history_len_};
     if (draws_.logprobs(h, row0, n, picks, top, lp_, d_out, pick_ + w_.R, out) != core::HeadDraws::Logprobs::ok)
         return {model::Status::Error, "mistral5: the log probabilities failed"};
     return {};
@@ -200,8 +253,9 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 
 model::Result Session::copy_logits(int row, float* out) {
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: no logits for that row"};
+    if (batch_logits_stale()) return {model::Status::Error, "mistral5: batch logits were overwritten by a later batch round"};
     if (std::string e; !ensure_exact_logits(e)) return {model::Status::Error, "mistral5: " + e};
-    if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+    if (core::device_copy(out, active_logits() + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "mistral5: copying the logits failed"};
     return {};
 }
@@ -212,9 +266,10 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 }
 
 std::string Session::info_words() const {
-    if (m_.tp2()) return m_.tp_experts()->info_words(m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8");
+    const std::string kv = std::string("kv=") + kv_name(m_.kv_fmt());
+    if (m_.tp2()) return m_.tp_experts()->info_words(kv.c_str());
     core::ExpertTier* t = m_.tier();
-    return core::tier_info_words({&t, 1}, m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8") +
+    return core::tier_info_words({&t, 1}, kv) +
            (can_resize() ? " vram_elastic=1" : "");
 }
 
@@ -224,14 +279,16 @@ Session::ExpertCounts Session::expert_counts() const {
         return {t->hits(), t->lookups(), t->offloaded(), 0};
     }
     const core::ExpertTier* t = m_.tier();
-    if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups(), t->peer_lookups()};
-    return {lookups_, lookups_, 0, 0};
+    if (!t) return {};
+    return {t->hits() + m_.experts()->copy_hits(), t->lookups(), t->offloaded(), t->file_lookups(), t->peer_lookups()};
 }
 
 std::vector<Session::CardExperts> Session::experts_by_card() const {
     if (m_.tp2()) return m_.tp_experts()->experts_by_card();
     core::ExpertTier* const t = m_.tier();
-    return core::tier_cards({&t, 1});
+    auto cards = core::tier_cards({&t, 1});
+    if (cards.size() == 1) m_.experts()->report_copies(cards[0].slots, cards[0].bytes);
+    return cards;
 }
 
 bool Session::can_resize() const {
@@ -282,7 +339,13 @@ model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
             if (!sync_experts(sync_err)) err += " (" + sync_err + ")";
             return {model::Status::Error, "mistral5: " + err};
         }
-        if (!m_.vram_loan()) t->grow();
+        if (!m_.vram_loan() && !t->grow(/*live_fit=*/true)) {
+            t->set_free_floor(before);
+            std::string grow_err = "failed to restore the VRAM expert tier copies";
+            std::string sync_err;
+            if (!sync_experts(sync_err)) grow_err += " (" + sync_err + ")";
+            return {model::Status::Error, "mistral5: " + grow_err};
+        }
     }
     if (!sync_experts(err)) return {model::Status::Error, "mistral5: " + err};
     expert_slots = t->gpu_slots();
@@ -293,6 +356,7 @@ model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
 bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
     if (m_.tp2()) return false;   // the tensor pair's store keeps no per-card home map
     core::ExpertTier* const t = m_.tier();
+    if (m_.experts()) m_.experts()->note_routes();
     return core::tier_map({&t, 1}, total, homes, routed);
 }
 
@@ -316,7 +380,8 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
         t->lend_all();
     } else {
         if (!t->reclaim(e, true)) return {model::Status::Error, "mistral5: " + e};
-        if (!m_.vram_loan()) t->grow();
+        if (!m_.vram_loan() && !t->grow(/*live_fit=*/true))
+            return {model::Status::Error, "mistral5: failed to restore the VRAM expert tier copies"};
     }
     if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
         return {model::Status::Error, "mistral5: " + e};

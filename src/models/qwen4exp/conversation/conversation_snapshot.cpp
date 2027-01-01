@@ -1,3 +1,4 @@
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/core/progress.hpp"
@@ -155,6 +156,7 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
 // end. Bytes [at, at + n) of the image side against the array's pages (to_dev: the image is the source).
 bool paged_transfer(bool to_dev, void* dev, size_t page, size_t stride, void* image, size_t n, size_t at, std::string& error) {
     if (!n) return true;
+    if (!to_dev) map_copy_target(image, n);
     if (stride == page || page == 0) return to_dev ? transfer(static_cast<uint8_t*>(dev) + at, image, n, error)
                                                    : transfer(image, static_cast<const uint8_t*>(dev) + at, n, error);
     if (!dev || !image) { error = "conversation snapshot: missing state buffer"; return false; }
@@ -212,12 +214,7 @@ static bool capture_bytes(const ConversationKv& image, const QsaState& st, const
         }
     }
     if (segments)
-        for (size_t n : sizes)
-            while (n) {
-                const size_t take = std::min(n, ConversationBuffer::segment_bytes);
-                segments->push_back(take);
-                n -= take;
-            }
+        for (const size_t n : sizes) ConversationBuffer::append_prefault_sizes(*segments, n);
     if (full_segments)
         for (const size_t n : sizes) *full_segments += n / ConversationBuffer::segment_bytes;
     return true;

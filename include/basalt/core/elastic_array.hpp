@@ -10,6 +10,8 @@
 #include <unordered_set>
 #include <vector>
 
+struct HostKvCopyTestAccess;
+
 namespace basalt::core {
 
 class ElasticArray {
@@ -22,7 +24,8 @@ public:
     /// Reserves `bytes` of address space; a grow maps whole steps of `step_granules` allocation granules. Without virtual
     /// memory management the whole array is allocated at once. Shareable ranges map one granule per handle so a prefix
     /// can end inside a grow; other ranges cap each mapping at 8 MiB (rounded up to a step) unless backed by a reservoir.
-    bool open(uint64_t bytes, std::string& err, uint32_t step_granules = 4, bool shareable = false);
+    /// With `host_vmm`, backs the range with host NUMA VMM (pinned host RAM mapped into the GPU) when supported.
+    bool open(uint64_t bytes, std::string& err, uint32_t step_granules = 4, bool shareable = false, bool host_vmm = false);
     /// The array on `bytes` of a range another array reserved, from `base` (whole granules from a granule; needs virtual
     /// memory management): this array backs and gives back its bytes there and never releases the range, which outlives it.
     bool open_at(uint8_t* base, uint64_t bytes, std::string& err, uint32_t step_granules = 4);
@@ -44,6 +47,9 @@ public:
     void trim(uint64_t bytes, KvReservoir* reservoir = nullptr);
     /// The physical device bytes trim(bytes) would release (0 for a plain, unusable, or still-shared extent).
     uint64_t reclaimable(uint64_t bytes = 0) const;
+    /// Best-effort unmap of all recorded VMM extents (including after the array becomes unusable) so physical
+    /// pages return to the reservoir/driver immediately; preserves `unusable_`.
+    void release_mappings();
     /// Maps all complete physical granules of `src` strictly inside `[0, prefix_bytes)` read-only at the same offsets in
     /// this array (zero new physical VRAM and zero copy). Both arrays must be shareable and VMM-backed on the same device with matching
     /// granularity, and the device must be idle before calling. Returns the byte length `[0, returned)` now shared
@@ -67,14 +73,17 @@ public:
     uint64_t read_only_end() const { return read_only_end_; }
     /// Bytes backed by physical pages currently shared with at least one other ElasticArray.
     uint64_t shared_bytes() const;
-    /// Physical bytes mapped by this array that are not yet recorded in `seen` (adds their handles to `seen`).
+    /// Physical bytes mapped by this array not yet recorded in `seen` (tracks shared handles; sole-owner pages skip `seen`).
     uint64_t unique_bytes(std::unordered_set<unsigned long long>& seen) const;
     /// Whether `[0, bytes)` shares every physical granule identically with `other` (aligned to `granule()`).
     uint64_t shared_prefix_with(const ElasticArray& other, uint64_t max_bytes) const;
     /// The array is one whole allocation (no virtual memory management): backed and zeroed from open, never trimmed.
     bool plain() const { return plain_; }
+    /// The array is backed by host NUMA VMM rather than device VRAM.
+    bool host_vmm() const { return host_vmm_; }
 
 private:
+    friend struct ::HostKvCopyTestAccess;
     struct Page;
     bool ensure_extents(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir* reservoir);
     std::shared_ptr<Page> alloc_page(KvReservoir* reservoir, uint64_t bytes, bool* oom);
@@ -92,6 +101,7 @@ private:
     bool shareable_ = false;
     bool plain_ = false;   // one cudaMalloc, no virtual memory
     bool borrowed_ = false;   // the range is another array's (open_at): it is not released here
+    bool host_vmm_ = false;   // backed by host NUMA VMM rather than device VRAM
     std::vector<Extent> extents_;
     KvReservoir* reservoir_ = nullptr;   // the source of extents_' pages (one granule each); null: its own mappings
 };

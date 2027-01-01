@@ -1,0 +1,39 @@
+{
+  "submitter": "YeetWarp",
+  "date": "2026-12-28",
+  "commit": "09a63c2896",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 273,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.9,
+      "sm_mhz": 3285,
+      "mem_mhz": 16201
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "AMD Ryzen 9 9900X, 12 cores",
+  "ram_gbps": 63.5,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 15746.9,
+  "prefill_64k_tps": 16994.1,
+  "decode_tps": 737.3,
+  "decode_conv_tps": 473.9,
+  "decode_struct_tps": 947.1,
+  "decode_prose_tps": 343.1,
+  "accept_conv_pct": 63.0,
+  "accept_struct_pct": 93.3,
+  "accept_prose_pct": 52.1,
+  "draft_len_conv": 3.3,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Windows x64 release archive. Best of 25 runs, median 692."
+}
