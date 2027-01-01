@@ -191,6 +191,64 @@ class BodyTimeout(unittest.TestCase):
         elapsed = self.refuse([b"Content-Length: 99999999"])                    # nothing follows the headers
         self.assertLess(elapsed, 1.0, f"the refusal held {elapsed:.1f} s for a body it must not read")
 
+    def drip_control(self, path: str, headers: list[bytes], payload: bytes, prefix: bytes = b"") -> tuple[int, float]:
+        """Posts to a control route, sends `prefix`, then drips `payload` one byte per 0.3 s (under the 2 s read
+        timeout) until the server answers or 6 s pass. Returns (status, elapsed_s)."""
+        httpd = self.start(30.0)
+        try:
+            with socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=20) as s:
+                s.sendall(f"POST {path} HTTP/1.1".encode() + CRLF + b"Host: 127.0.0.1" + CRLF
+                          + b"Content-Type: application/json" + CRLF + CRLF.join(headers) + CRLF + CRLF + prefix)
+                t0 = time.monotonic()
+                data = b""
+                s.settimeout(0.3)
+                for i in range(len(payload)):
+                    if time.monotonic() - t0 >= 6.0:
+                        break
+                    try:
+                        s.sendall(payload[i:i + 1])
+                    except OSError:
+                        break
+                    try:
+                        piece = s.recv(65536)
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    if not piece:
+                        break
+                    data += piece
+                    if CRLF + CRLF in data:
+                        break
+                s.settimeout(2.0)
+                while CRLF + CRLF not in data:
+                    try:
+                        piece = s.recv(65536)
+                    except OSError:
+                        break
+                    if not piece:
+                        break
+                    data += piece
+                elapsed = time.monotonic() - t0
+                status = int(data.split(b" ", 2)[1]) if CRLF + CRLF in data else -1
+                return status, elapsed
+        finally:
+            self.stop(httpd)
+
+    def test_a_control_body_that_drips_is_cut_off_at_the_deadline(self):
+        """_control_body bounds total read time, not just silence between reads."""
+        status, elapsed = self.drip_control("/api/monitor/clear", [b"Content-Length: 60"], b"x" * 60)
+        self.assertEqual(status, 400)
+        self.assertGreaterEqual(elapsed, 1.5)
+        self.assertLess(elapsed, 4.5)
+
+    def test_a_chunked_control_body_that_drips_is_cut_off_at_the_deadline(self):
+        status, elapsed = self.drip_control("/unload", [b"Transfer-Encoding: chunked"], b"x" * 60,
+                                            prefix=b"3c" + CRLF)
+        self.assertEqual(status, 408)
+        self.assertGreaterEqual(elapsed, 1.5)
+        self.assertLess(elapsed, 4.5)
+
 
 class _SpyFile:
     def __init__(self, events: list, name: str):
