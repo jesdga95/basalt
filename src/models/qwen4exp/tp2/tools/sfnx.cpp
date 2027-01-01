@@ -395,6 +395,7 @@ struct Slot {
     long seq = 0;   // the request it reads or decodes for (Input's number: BSTOP and BYIELD for it)
     int max_new = 0, produced = 0, x = -1;
     int rounds = 0;   // batched windows it was in (after its first token's)
+    unsigned long long base[2] = {0, 0};   // FNX_CONSOLE: card 0's cache-plan counters [lookups, hits] at admission
     fnx::Sampling s;
     std::mt19937_64 rng;
     std::vector<int> recent;   // the tokens before the next pick (the penalty window's)
@@ -434,6 +435,41 @@ struct Server {
     int reading = -1;   // the slot whose prompt is being read (its lane is never parked for room)
     std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
     const basalt::program::grammar::PackVocab* grammar_vocab = nullptr;
+    bool console_on = false;   // STATS seen and FNX_CONSOLE counters exist: emit the console's XSLOT lines
+    std::chrono::steady_clock::time_point last_xslot{};   // throttle: at most two lines a second
+
+    // The console's XSLOT lines (serve/engine/console.py): each decoding slot's request-run figures so far — windows
+    // and tokens from the slot, expert hits/lookups from card 0's cache-plan counters (FNX_CONSOLE) since this slot's
+    // admission. Job-level: a window's distinct (layer, expert) pairs, not per-token picks. Throttled to at most two
+    // lines a second while windows run (the server's contract); finish_slot forces one final line. A new request's
+    // baseline is lower, so its first line reads as the run restart the server detects.
+    void emit_xslots(bool force = false, int only = -1) {
+        if (!console_on) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && last_xslot.time_since_epoch().count() != 0
+            && now - last_xslot < std::chrono::milliseconds(500)) return;
+        unsigned long long cnt[3] = {0, 0, 0};
+        if (!e.ec_stats(cnt)) {
+            console_on = false;   // the counters cannot go away; a false here means they never existed
+            return;
+        }
+        if (only < 0) {
+            bool any = false;
+            for (const Slot& s : slots) any |= s.decoding;
+            if (!any) return;
+        }
+        for (int i = 0; i < (int) slots.size(); ++i) {
+            if (only >= 0 ? i != only : !slots[(size_t) i].decoding) continue;
+            const Slot& sl = slots[(size_t) i];
+            const unsigned long long look = cnt[0] - sl.base[0];
+            const unsigned long long hit = cnt[1] - sl.base[1];
+            char buf[160];
+            std::snprintf(buf, sizeof buf, "XSLOT %d %d %d %llu %llu 0 0 -", i, sl.rounds, sl.produced,
+                          (unsigned long long)(look > hit ? look - hit : 0), look);
+            say(buf);
+        }
+        last_xslot = now;
+    }
 
     // slot i's request is ended by BSTOP <i>, or by a STOP that came while it was the latest request line (STOP acts on
     // the latest request, which here decodes in a slot)
@@ -610,6 +646,7 @@ struct Server {
         char buf[128];
         std::snprintf(buf, sizeof buf, "BDONE %d %d %s %.1f %ld %ld %d", i, sl.produced, fnx::finish_name(f), ms, dec ? sl.bl.accepted : 0L,
                       dec ? sl.bl.offered : 0L, sl.rounds);
+        emit_xslots(true, i);   // the request's final XSLOT line, its counts complete
         say(buf);
         sl.decoding = false;
         sl.grammar.reset();
@@ -633,6 +670,7 @@ struct Server {
                 finish_slot(i, fnx::Finish::cancel);
             }
         resume_paused();
+        emit_xslots();
         std::vector<int> rows;
         for (int i = 0; i < (int) slots.size(); ++i) {
             if (!slots[(size_t) i].decoding) continue;
@@ -1099,6 +1137,12 @@ struct Server {
         sl.max_new = r.max_new;
         sl.produced = 1;
         sl.rounds = 0;
+        if (console_on) {   // XSLOT deltas start here: this request's counts, not the process's
+            unsigned long long cnt[3] = {0, 0, 0};
+            e.ec_stats(cnt);
+            sl.base[0] = cnt[0];
+            sl.base[1] = cnt[1];
+        }
         sl.x = tok;
         sl.recent.push_back(tok);
         if (dec) {
@@ -1128,7 +1172,12 @@ struct Server {
             if (line.empty()) continue;
             const std::string cmd = line.substr(0, line.find(' '));
             if (cmd == "QUIT") return;
-            if (cmd == "STATS") continue;   // the Basalt server asks once after READY; sFNX has no console figures
+            if (cmd == "STATS") {
+                // arm the console figures (XSLOT lines from card 0's cache-plan counters); without FNX_CONSOLE stay quiet
+                unsigned long long cnt[3] = {0, 0, 0};
+                console_on = e.ec_stats(cnt);
+                continue;
+            }
             if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
                 say("ERR " + cmd + ": not supported by sfnx");
                 continue;

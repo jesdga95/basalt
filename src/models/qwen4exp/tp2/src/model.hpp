@@ -134,6 +134,7 @@ struct ExpertCache {
     int arena_pool = -1;
     int arena_full = 0;                  // every expert in a slot at the start (no FNX_EXPERT_RAM_GIB): nothing lent, nothing out
     int* lent = nullptr;                 // [EC_POOLS]
+    unsigned long long* stat = nullptr;  // FNX_CONSOLE (card 0 only): cache_plan's counts [lookups, hits, misses], job-level
 };
 
 struct LayerW {

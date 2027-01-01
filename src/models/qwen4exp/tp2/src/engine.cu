@@ -290,6 +290,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes, bool mtp_draft) : m_(m), max_ct
             b->route_cnt = dalloc<unsigned>((size_t) 2 * NL * NEXP);
             ck(cudaMemset(b->route_cnt, 0, (size_t) 2 * NL * NEXP * sizeof(unsigned)), "route counts");
         }
+        if (c == 0 && env_flag("FNX_CONSOLE")) {
+            b->ec_stat = dalloc<unsigned long long>(3);
+            ck(cudaMemset(b->ec_stat, 0, 3 * sizeof(unsigned long long)), "ec stat");
+            m.cards[0].ec.stat = b->ec_stat;   // the kernels take ExpertCache by value: card 0's plan does the counting
+        }
         if (const long long tr = env_int("FNX_ROUTE_TRACE", 0); c == 0 && tr > 0) {
             b->route_trace_cap = (unsigned long long) tr * 1000000ull;
             void* hp = nullptr;   // in mapped host memory: no VRAM for it
@@ -773,6 +778,14 @@ std::vector<unsigned> Engine::route_counts() const {
     ck(cudaSetDevice(b.dev), "set");
     ck(cudaMemcpy(v.data(), b.route_cnt, v.size() * sizeof(unsigned), cudaMemcpyDeviceToHost), "route counts");
     return v;
+}
+
+bool Engine::ec_stats(unsigned long long out[3]) const {
+    const CardBuf& b = *cb_[0];
+    if (!b.ec_stat) return false;
+    ck(cudaSetDevice(b.dev), "set");
+    ck(cudaMemcpy(out, b.ec_stat, 3 * sizeof(unsigned long long), cudaMemcpyDeviceToHost), "ec stats");
+    return true;
 }
 
 std::vector<unsigned> Engine::route_trace(size_t from) const {

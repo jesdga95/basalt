@@ -143,6 +143,7 @@ struct CardBuf {
     // commit waits on it before writing that copy again
     cudaEvent_t commit_ev = nullptr, rows_commit_ev = nullptr;
     unsigned* route_cnt = nullptr;   // FNX_ROUTE_COUNT, card 0: [decode | prompt][NL][NEXP] picks
+    unsigned long long* ec_stat = nullptr;   // FNX_CONSOLE, card 0: cache_plan counts [lookups, hits, misses] (job-level)
     unsigned* route_trace = nullptr;              // FNX_ROUTE_TRACE=M, card 0, mapped host memory: decode's picks in order (M million)
     unsigned long long* route_trace_len = nullptr;
     unsigned long long route_trace_cap = 0;

@@ -20,7 +20,10 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
     const int lane = threadIdx.x & 31, base = layer * NEXP, p = ec.pool_of[layer], lent = ec.lent[p];
     // an arena's pools hold every expert until it lends, and then only its own pool's experts can be missing
     if (ec.arena_full && (p != ec.arena_pool || lent == 0)) {
-        if (lane == 0) list[0] = 0;
+        if (lane == 0) {
+            list[0] = 0;
+            if (ec.stat) atomicAdd(&ec.stat[0], (unsigned long long) nj);   // every expert in a slot: all jobs hit
+        }
         return;
     }
     const int s0 = ec.s0[p] + lent, n = ec.n[p] - lent;
@@ -67,6 +70,11 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
     if (lane == 0) {
         ec.hand[p] = s0 + hand;
         list[0] = k;
+        if (ec.stat) {   // FNX_CONSOLE: the server's XSLOT figures; job-level distinct pairs of this layer's window
+            atomicAdd(&ec.stat[0], (unsigned long long) nj);
+            atomicAdd(&ec.stat[1], (unsigned long long)(nj - k));
+            atomicAdd(&ec.stat[2], (unsigned long long) k);
+        }
     }
 }
 
