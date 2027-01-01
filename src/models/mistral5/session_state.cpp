@@ -761,6 +761,92 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     return {};
 }
 
+// Read where they lie: the parked conversation's cell ranges, one buffer at a time, from the session's own
+// memory. The same fields save_park_cells stamps, entry for entry, so the disk image is identical whichever
+// route wrote it; the ranges belong to this session alone, so no other window's write makes them `shared`.
+model::Result Session::cells_source(std::vector<core::ConversationKvSource>& kv, int64_t positions) {
+    if (!streams_cells()) return {model::Status::NotImplemented, "mistral5: a tensor pair's cells are copied"};
+    if (stale_ || positions < 0 || positions > cells_valid_ || positions > backed_ || !pk_.usable())
+        return {model::Status::Error, "mistral5: positions that were never run"};
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
+    kv.clear();
+    const int dev = m_.device();
+    auto source_one = [&](uint8_t* ptr, int64_t stride) {
+        core::ConversationKvSource s;
+        s.format = kCellFormat;
+        s.page_size = 1;
+        s.cells = positions;
+        s.head_dim = stride;
+        s.parts[0].size = (uint64_t) positions * (uint64_t) stride;
+        s.parts[0].read = [ptr, dev](uint64_t off, uint8_t* dst, uint64_t n) {
+            // dst is the store's fresh write stage: map its pages before the first device write, as
+            // save_park_cells does for its own destinations (integrated GPUs fault them in one by one).
+            core::map_copy_target(dst, (size_t) n);
+            int previous = 0;
+            if (cudaGetDevice(&previous) != cudaSuccess) return false;
+            if (cudaSetDevice(dev) != cudaSuccess) return false;
+            const bool ok = core::device_copy(dst, ptr + off, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+            const bool restored = cudaSetDevice(previous) == cudaSuccess;
+            // The store's caller thread is entitled to find the device it left, even after a failed copy.
+            return ok && restored;
+        };
+        kv.push_back(std::move(s));
+    };
+    if (!kv_layers_.empty()) {
+        for (size_t i = 0; i < kv_layers_.size(); ++i)
+            source_one(kv_layers_[i], kv_layer_cs_[i]);
+        if (idx_cells_) source_one(idx_cells_, idx_cs_);
+    } else {
+        source_one(cells_, cs_);
+    }
+    return {};
+}
+
+// Cells from a disk read that left them in its files: grow the destination exactly as the whole-image restore
+// does, invalidate before the first write, and let the shared driver hold the sink contract (validated sizes,
+// checked device, landing guard, completion barrier) before validity is published.
+model::Result Session::restore_cells_read(const std::vector<core::ConversationKv>& shapes, core::ConversationKvRead& kv,
+                                          int64_t positions) {
+    if (!streams_cells()) return {model::Status::NotImplemented, "mistral5: a tensor pair's cells are copied"};
+    if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
+    const size_t want_n = !kv_layers_.empty() ? kv_layers_.size() + (idx_cells_ ? 1 : 0) : 1;
+    // The store's shapes: the description restore_cells checks, with empty buffers - payload sizes come from `kv`.
+    if (shapes.size() != want_n) return {model::Status::Error, "mistral5: a parked conversation has other cells"};
+    auto shape_ok = [&](const core::ConversationKv& sh, int64_t stride) {
+        return sh.format == kCellFormat && sh.cells == positions && sh.head_dim == stride && sh.page_size == 1 &&
+               sh.heads == 0 && sh.pooled_rows == 0 && sh.idx_dim == 0 && sh.held_from == -1 && sh.k.size() == 0 &&
+               sh.v.size() == 0 && sh.k_scale.size() == 0 && sh.v_scale.size() == 0 && sh.pooled.size() == 0;
+    };
+    if (!kv_layers_.empty()) {
+        for (size_t i = 0; i < kv_layers_.size(); ++i)
+            if (!shape_ok(shapes[i], kv_layer_cs_[i])) return {model::Status::Error, "mistral5: a parked conversation has other cells"};
+        if (idx_cells_ && !shape_ok(shapes[kv_layers_.size()], idx_cs_))
+            return {model::Status::Error, "mistral5: a parked conversation has other indexer cells"};
+    } else if (!shape_ok(shapes[0], cs_)) {
+        return {model::Status::Error, "mistral5: a parked conversation has other cells"};
+    }
+    if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
+    if (!pk_.usable() || positions > backed_) return {model::Status::Error, "mistral5: the cell range is not backed"};
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
+    cells_valid_ = 0;  // nothing may serve from a range mid-restore
+    std::vector<core::ConversationKvLayer> layers(want_n);
+    auto dest_one = [&](core::ConversationKvLayer& l, uint8_t* ptr, int64_t stride) {
+        l.parts[0] = {ptr, (uint64_t) positions * (uint64_t) stride, 0, 0, (int) m_.device()};
+    };
+    if (!kv_layers_.empty()) {
+        for (size_t i = 0; i < kv_layers_.size(); ++i)
+            dest_one(layers[i], kv_layers_[i], kv_layer_cs_[i]);
+        if (idx_cells_) dest_one(layers[kv_layers_.size()], idx_cells_, idx_cs_);
+    } else {
+        dest_one(layers[0], cells_, cs_);
+    }
+    std::string e;
+    if (!core::conversation_kv_stream_restore(kv, layers, e)) return {model::Status::Error, "mistral5: " + e};
+    cells_valid_ = positions;
+>>>>>>> 5ea5de15c0 (mistral5: map the streamed write stage before the first device copy)
+    return {};
+}
+
 bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
     if (m_.tp2() || !kv_layers_.empty()) return false;
     const auto* src = dynamic_cast<const Session*>(&from);
