@@ -130,6 +130,7 @@ struct CardScratch {
     uint32_t peer_join_seq = 0;                      // the value d_peer_join was last armed with
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
     std::vector<cudaGraphExec_t> share_g;            // [layer * (kMaxK + 1) + experts on the card]
+    int graph_pause = 0;   // kGraphPause
     ~CardScratch() {
         core::OnDevice here(dev);
         for (cudaGraphExec_t e : share_g)

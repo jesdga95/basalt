@@ -190,13 +190,14 @@ void ExpertTier::issue_peer(int layer, int pieces) {
         for (PeerMove& m = peer_moves_[i]; m.in_off < m.in_bytes && pieces > 0 && !tier_failed_; --pieces) piece(m);
 }
 
+bool ExpertTier::fail_cuda(const char* op, cudaError_t ce) {
+    if (ce == cudaSuccess) return false;
+    basalt::log::error(s_.area.c_str(), "tier issue %s: %s", op, cudaGetErrorString(ce));
+    tier_failed_ = true;
+    return true;
+}
+
 void ExpertTier::issue_range(int layer_lo, int layer_hi, int pieces) {
-    const auto fail_cuda = [&](const char* op, cudaError_t ce) {
-        if (ce == cudaSuccess) return false;
-        basalt::log::error(s_.area.c_str(), "tier issue %s: %s", op, cudaGetErrorString(ce));
-        tier_failed_ = true;
-        return true;
-    };
     if (gap_marked_) {
         if (fail_cuda("gap wait copy", cudaStreamWaitEvent(copy_stream_, gap_ev_, 0)) ||
             fail_cuda("gap wait out", cudaStreamWaitEvent(out_stream_, gap_ev_, 0))) {
@@ -527,7 +528,14 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                     continue;
                 // Scratch fetches stream through temporary VRAM without evicting warm copy slots; pass them to the
                 // delayed promotion path (home or copy slot) before clearing the host source for this window.
-                if (spilling || defer_home_promo) promote_pinned(layer, lk, i);
+                if (spilling || defer_home_promo) {
+                    const size_t before = queue_.size();
+                    promote_pinned(layer, lk, i);
+                    if (defer_home_promo && peers_.empty() && !split_stage() && queue_.size() > before && queue_.back().home_to) {
+                        queue_.back().scratch = dst;
+                        queue_.back().scratch_tick = tick_;
+                    }
+                }
                 scratch_off += aligned;
                 lk.dev[i] = dst;
                 lk.host[i] = nullptr;
@@ -565,6 +573,29 @@ bool ExpertTier::await_fetch(cudaStream_t main, std::string& err) {
     return false;
 }
 
+// A fetched home promotion already has its incoming bytes on the card. Preserve the outgoing home
+// first, then fill its slot on the same stream. Leave older or partly issued swaps on the host path.
+void ExpertTier::swap_from_scratch(cudaEvent_t done) {
+    bool waited = false;
+    for (auto it = queue_.begin(); it != queue_.end() && !tier_failed_;) {
+        Queued& q = *it;
+        if (!q.scratch || q.scratch_tick != tick_ || q.off || q.home_off) {
+            ++it;
+            continue;
+        }
+        if (!waited && fail_cuda("scratch wait", cudaStreamWaitEvent(out_stream_, done, 0))) break;
+        waited = true;
+        if (fail_cuda("home D2H", cudaMemcpyAsync(q.home_to, q.dst, q.home_bytes, cudaMemcpyDeviceToHost, out_stream_)) ||
+            fail_cuda("home D2D", cudaMemcpyAsync(q.dst, q.scratch, q.bytes, cudaMemcpyDeviceToDevice, out_stream_)) ||
+            fail_cuda("home event", cudaEventRecord(events_[(size_t) q.p.event], out_stream_))) break;
+        pending_.push_back(q.p);
+        it = queue_.erase(it);
+    }
+    // The next fetch must wait for the D2D reads too, even if a later submission failed.
+    if (waited && fail_cuda("scratch release", cudaEventRecord(done, out_stream_)))
+        (void) cudaStreamSynchronize(out_stream_);
+}
+
 void ExpertTier::release_fetch(cudaStream_t main) {
     if (overflow_used_) {
         if (cudaEventRecord(overflow_ev_, main) == cudaSuccess) overflow_busy_ = true;
@@ -583,6 +614,7 @@ void ExpertTier::release_fetch(cudaStream_t main) {
     if (fetch_done_ev_[bank]) {
         fetch_scratch_released_[bank] = cudaEventRecord(fetch_done_ev_[bank], main) == cudaSuccess;
         if (!fetch_scratch_released_[bank] && cudaStreamSynchronize(main) != cudaSuccess) tier_failed_ = true;
+        if (fetch_scratch_released_[bank] && !queue_.empty() && !tier_failed_) swap_from_scratch(fetch_done_ev_[bank]);
     }
     if (fetch_scratch_banks_ > 1) fetch_scratch_bank_ ^= 1;
 }

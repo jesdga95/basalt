@@ -32,6 +32,8 @@ struct Session final : basalt::model::ModelSession {
     Status copy_status = Status::Ok, restore_status = Status::Ok;
     int refuse_backs = 0;
     int window_rows_ = 0;
+    int64_t fold_turn_limit = 0;
+    int64_t prompt_fold_turn_limit() const override { return fold_turn_limit; }
     int64_t between_min_rows_ = 0, burst_rows_ = 0;
     int max_win = 1, max_lookup = 1, max_greedy_lookup = 1;
     bool copy_drafts_on = false;

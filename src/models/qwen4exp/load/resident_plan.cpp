@@ -104,8 +104,8 @@ int resident_plan(Context& context) {
     // refills after the prompt, and the refill is the PCIe link's.  When experts stream from RAM, every chunk streams
     // them again, so fewer, longer chunks read faster and that card keeps the larger cap; so do cards in a mode of their
     // own (gpu-mode peer, layer split).
-    // STQ PAIR1 packs dequantize routed experts to FP16 per chunk, so splitting a ~16K-24K prompt into two chunks
-    // doubles expert dequant and GEMM launch work; allow up to 32768 tokens per chunk (bounded by lendable cache slots).
+    // STQ PAIR1 packs keep expert weights compressed and use compact prompt scratch, so allowing up to 32768 tokens
+    // per chunk avoids splitting ~16K-24K prompts into two chunks when lendable cache slots cover it.
     const auto& ex_lay = basalt::kernels::cpu::expert_layout();
     bool stq_dequant = false;
     if (ex_lay.native) {

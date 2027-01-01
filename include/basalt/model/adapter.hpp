@@ -287,6 +287,8 @@ public:
     /// The spacing of the checkpoints inside a long prompt part, at multiples of it; the read is cut there, so a model that
     /// streams its weights per chunk returns 0: none.
     virtual int64_t prompt_checkpoint_rows() const { return 0; }
+    /// Latest safe stop at or before a text turn when its checkpoint cannot be saved behind the read.
+    virtual int64_t text_turn_cut(int64_t pos) const { return pos; }
     /// An optional checkpoint before changed media that does not alter this model's native prompt partition. `from` is
     /// the exact read-span start after existing server stops; `before` is the first media row. None by default.
     virtual std::optional<int64_t> fixed_prompt_prefix_cut(int64_t from, int64_t before) const {
@@ -643,7 +645,7 @@ public:
     /// Whether shared serving should read the next image before completing this one, to offer both to encode_image_pair.
     virtual bool pairs_images() const { return false; }
     /// Several pictures of one request, in order: `done(i, image)` takes each one as encode_image gives it, before a later
-    /// one can fail (false: stop). Only called when batches_images() is true.
+    /// one can fail (false: stop, once those encoded together are given). Only called when batches_images() is true.
     virtual Result encode_images(const std::vector<std::vector<uint8_t>>& files,
                                  const std::function<bool(size_t, ImageEncoding&&)>& done) {
         (void) files; (void) done;
@@ -658,16 +660,26 @@ public:
     virtual bool reads_patches() const { return false; }
     /// For a model that reads video through its own processor instead (reads_video): the video file at `path` sampled
     /// at `fps` frames a second (0: the rate the model's processor names), at most `max_frames`, encoded a two-frame group at a time: `group(rows, n)` takes each
-    /// group's `n` rows (false: stop, with the writer's error); `groups`, `grid` and `times` (each group's time in
-    /// seconds, as the model's prompt writes it) describe what was given.
-    virtual Result encode_video(const std::string& path, double fps, int max_frames,
-                                const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
+    /// group's `n` rows and says how to go on; `groups`, `grid` and `times` (each group's time in seconds, as the model's
+    /// prompt writes it) describe the whole video. After Pause the next call of the same file goes on from group `from`, so the
+    /// model keeps the frames; after Stop (the writer's error) it does not. `group({}, 0)` asks while the file is read.
+    enum class VideoNext { Go, Pause, Stop };
+    virtual Result encode_video(const std::string& path, double fps, int max_frames, int from,
+                                const std::function<VideoNext(const std::vector<float>& rows, int n)>& group, int& groups,
                                 ImageGrid& grid, std::vector<double>& times);
     virtual bool reads_video() const { return false; }
     /// The sessions' positions to keep while encoding pictures, indexed by slot. The encoder may borrow spare KV
     /// backing; active sessions also keep room for their next window.
     struct ImageKvHold { int64_t positions = 0; bool active = false; };
     virtual void images_begin(const std::vector<ImageKvHold>& holds) { (void) holds; }
+    /// When other sessions' decode windows may run while a request's pictures are encoded. None: once all are encoded, and no
+    /// request passes the encode. BetweenImages: the encoder gives its room back (images_done) before each picture, or each
+    /// group of them (batches_images). InsideImage: the model calls set_encode_turn's `turn` during an encode.
+    enum class EncodeTurns { None, BetweenImages, InsideImage };
+    virtual EncodeTurns encode_turns() const { return EncodeTurns::None; }
+    /// For InsideImage: `turn` runs those windows. The model calls it with the encoder's own work done, and ends the encode when
+    /// it returns false. Empty: no more turns.
+    virtual void set_encode_turn(std::function<bool()> turn) { (void) turn; }
     /// A request's pictures are encoded: the encoder gives its memory back.
     virtual void images_done() {}
     /// Feeds `n_rows` embedding rows (from encode_image) at positions pos.. instead of token embeddings; `grid` as
