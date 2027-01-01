@@ -296,6 +296,60 @@ int main() {
             CHECK(areads.wait(err));
         }
     }
+
+    // Speculative prefetch queue: basic read, per-blob cancel, demand priority, pointer-based next_landed, cancel_prefetch.
+    {
+        FileReads::ReadState pst[3]{};
+        std::atomic<bool> pcancel[3]{};
+        std::vector<uint8_t> pdst0(1u << 20), pdst1(1u << 20), pdst2(1u << 20);
+        // 1. Basic speculative prefetch completes with exact bytes
+        uint64_t g1 = areads.start_prefetch({{4096, pdst0.size(), pdst0.data(), &pst[0], &pcancel[0]},
+                                             {2u << 20, pdst1.size(), pdst1.data(), &pst[1], &pcancel[1]}});
+        CHECK(g1 > 0);
+        areads.wait_prefetch(g1);
+        CHECK(areads.prefetch_done(g1));
+        CHECK(pst[0].load() == FileReads::State::Ready && pst[1].load() == FileReads::State::Ready);
+        CHECK(std::memcmp(pdst0.data(), adata.data() + 4096, pdst0.size()) == 0);
+        CHECK(std::memcmp(pdst1.data(), adata.data() + (2u << 20), pdst1.size()) == 0);
+
+        // 2. Per-blob cancel: canceled blob fails cleanly while uncanceled sibling succeeds byte-for-byte
+        pcancel[0].store(false);
+        pcancel[1].store(true);
+        std::fill(pdst0.begin(), pdst0.end(), 0);
+        uint64_t g2 = areads.start_prefetch({{8192, pdst0.size(), pdst0.data(), &pst[0], &pcancel[0]},
+                                             {3u << 20, pdst1.size(), pdst1.data(), &pst[1], &pcancel[1]}});
+        areads.wait_prefetch(g2);
+        CHECK(pst[0].load() == FileReads::State::Ready && pst[1].load() == FileReads::State::Failed);
+        CHECK(std::memcmp(pdst0.data(), adata.data() + 8192, pdst0.size()) == 0);
+
+        // 3. Demand read + speculative prefetch concurrently, drained via pointer-based next_landed
+        pcancel[0].store(false);
+        FileReads::ReadState dst_st{};
+        std::vector<uint8_t> ddst(512u << 10);
+        areads.start({{12288, ddst.size(), ddst.data(), &dst_st}});
+        uint64_t g3 = areads.start_prefetch({{1u << 20, pdst2.size(), pdst2.data(), &pst[2], &pcancel[0]}});
+        const FileReads::ReadState* ptrs[2] = {&dst_st, &pst[2]};
+        bool rd[2] = {true, true}, ld[2] = {};
+        int got = 0;
+        while (rd[0] || rd[1]) {
+            const int n = areads.next_landed(ptrs, rd, ld, 2);
+            CHECK(n > 0);
+            if (n <= 0) break;
+            got += n;
+        }
+        CHECK(got == 2);
+        CHECK(areads.wait(err));
+        areads.wait_prefetch(g3);
+        CHECK(std::memcmp(ddst.data(), adata.data() + 12288, ddst.size()) == 0);
+        CHECK(std::memcmp(pdst2.data(), adata.data() + (1u << 20), pdst2.size()) == 0);
+
+        // 4. cancel_prefetch drains cleanly on both direct and buffered readers
+        pcancel[0].store(false);
+        areads.start_prefetch({{0, pdst0.size(), pdst0.data(), &pst[0], &pcancel[0]}});
+        areads.cancel_prefetch();
+        CHECK(pst[0].load() != FileReads::State::Pending);
+    }
+
     basalt::platform::close_fd(afd);
     std::remove(apath.c_str());
     basalt::platform::close_fd(fd);

@@ -157,6 +157,13 @@ public:
     /// Enqueues the copy of the router's expert ids [n_tokens][k] to pinned host memory: once they land, the host reads
     /// the rows too.
     virtual void stage_ids(int n_tokens, const int32_t* ids, void* stream) = 0;
+    /// Enqueues the copy of the router's expert ids followed by `n_ahead` speculative lookahead ids for layer L+1.
+    virtual void stage_ids_with_ahead(int n_tokens, const int32_t* ids, int n_ahead, void* stream) {
+        (void) n_ahead;
+        stage_ids(n_tokens, ids, stream);
+    }
+    /// Records the number of speculative lookahead ids staged in the current layer's mailbox (for captured graph replay).
+    virtual void set_staged_ahead(int n_ahead) { (void) n_ahead; }
     /// The shared expert over the rows of a window.
     virtual bool shared_expert_window(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// routed_and_shared_staged for the rows of a window: each distinct expert runs once over the rows that routed to it.

@@ -172,6 +172,120 @@ void ExpertTier::finish_cpu() {
     }
 }
 
+void ExpertTier::cancel_ahead_slot(int& slot_idx) {
+    if (slot_idx < 0) return;
+    AheadBatch& ab = ahead_[slot_idx];
+    for (int a = 0; a < ab.count; ++a) ab.cancel[a].store(true, std::memory_order_release);
+    reads_.wait_prefetch(ab.gen);
+    if (ab.layer >= 0 && ab.layer < n_layers_) {
+        if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
+        for (int a = 0; a < ab.count; ++a) {
+            if (ab.slots[a] >= 0) {
+                vacant_ram_[(size_t) ab.layer].push_back(ab.slots[a]);
+                ab.slots[a] = -1;
+            }
+        }
+    }
+    ab.layer = -1;
+    ab.count = 0;
+    ab.gen = 0;
+    slot_idx = -1;
+}
+
+void ExpertTier::cancel_ahead() {
+    if (ahead_cur_ >= 0) cancel_ahead_slot(ahead_cur_);
+    if (ahead_promoted_ >= 0) {
+        std::string ignored;
+        (void) finish_reads(ignored);
+    }
+}
+
+bool ExpertTier::prefetch_ahead(int next_layer, const int32_t* ahead_ids, int k, std::string& err) {
+    (void) err;
+    if (!has_file_experts(next_layer) || ahead_ids == nullptr || k <= 0) return true;
+    if (ahead_cur_ >= 0) cancel_ahead_slot(ahead_cur_);
+    const int b_idx = ahead_promoted_ == 0 ? 1 : 0;
+    AheadBatch& ab = ahead_[b_idx];
+    const size_t base = (size_t) next_layer * (size_t) n_expert_;
+    const std::vector<uint64_t>& used = stamp_;
+    const uint16_t* looks = ram_looks(base);
+    const uint64_t recent_span = core::policy::recent_look_span(n_layers_);
+    int32_t cand[kMaxAhead];
+    int n_cand = 0;
+    for (int i = 0; i < k && n_cand < kMaxAhead; ++i) {
+        const int e = ahead_ids[i];
+        if (e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(next_layer, e) ||
+            (!peers_.empty() && peer_blob(next_layer, e)))
+            continue;
+        if (std::find(cand, cand + n_cand, e) != cand + n_cand) continue;
+        if (ahead_promoted_ >= 0 && ahead_[ahead_promoted_].layer == next_layer) {
+            const AheadBatch& pr = ahead_[ahead_promoted_];
+            bool dup = false;
+            for (int a = 0; a < pr.count; ++a)
+                if (pr.experts[a] == e) dup = true;
+            if (dup) continue;
+        }
+        cand[n_cand++] = e;
+    }
+    if (n_cand == 0) return true;
+    const auto evictable = [&](int v) {
+        if (ram_in_flight(next_layer, v)) return false;
+        for (int i = 0; i < k; ++i)
+            if (ahead_ids[i] == v) return false;
+        return true;
+    };
+    const auto alloc_place = [&](int e) -> int32_t {
+        if (tiered_ram(next_layer)) {
+            const uint64_t need = blob_bytes_at(next_layer, e);
+            const auto cap_of = [&](int32_t s) { return place_cap(next_layer, s); };
+            const auto take = [&](std::vector<int32_t>& places) -> int32_t {
+                const size_t idx = core::policy::pick_tightest_place(places, need, cap_of);
+                if (idx == places.size()) return -1;
+                const int32_t s = places[idx];
+                places.erase(places.begin() + (ptrdiff_t) idx);
+                return s;
+            };
+            int32_t s = (size_t) next_layer < vacant_ram_.size() ? take(vacant_ram_[(size_t) next_layer]) : -1;
+            if (s < 0 && free_places_[(size_t) next_layer].size() > 1) s = take(free_places_[(size_t) next_layer]);
+            if (s >= 0) return s;
+            const int v = core::policy::pick_fitting_victim_by_use(
+                &ram_idx_[base], &used[base], looks, n_expert_, tick_, recent_span, need, cap_of, evictable);
+            return v >= 0 ? std::exchange(ram_idx_[base + v], -1) : -1;
+        }
+        if ((size_t) next_layer < vacant_ram_.size() && !vacant_ram_[(size_t) next_layer].empty()) {
+            const int32_t s = vacant_ram_[(size_t) next_layer].back();
+            vacant_ram_[(size_t) next_layer].pop_back();
+            return s;
+        }
+        const int v = core::policy::pick_fitting_victim_by_use(
+            &ram_idx_[base], &used[base], looks, n_expert_, tick_, recent_span, 0,
+            [](int32_t) { return uint64_t{0}; }, evictable);
+        return v >= 0 ? std::exchange(ram_idx_[base + v], -1) : -1;
+    };
+    std::vector<FileReads::Blob> pblobs;
+    pblobs.reserve((size_t) n_cand);
+    ab.count = 0;
+    for (int i = 0; i < n_cand; ++i) {
+        const int e = cand[i];
+        const int32_t slot = alloc_place(e);
+        if (slot < 0) continue;
+        const int a = ab.count++;
+        ab.experts[a] = e;
+        ab.slots[a] = slot;
+        ab.matched[a] = false;
+        ab.cancel[a].store(false, std::memory_order_relaxed);
+        ab.states[a].store(FileReads::State::Pending, std::memory_order_relaxed);
+        pblobs.push_back({blob_off_at(next_layer, e), blob_bytes_at(next_layer, e), place_ptr(next_layer, slot),
+                          &ab.states[a], &ab.cancel[a]});
+    }
+    if (ab.count == 0) return true;
+    ab.layer = next_layer;
+    ab.gen = reads_.start_prefetch(pblobs);
+    ahead_cur_ = b_idx;
+    ahead_issued_ += ab.count;
+    return true;
+}
+
 bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
     // Shared canonical RAM backing every expert (homes file == 0, so reads_ never opens): a victim picked here
     // would overwrite another expert's canonical slot in the shared region. Unreachable while that holds; refuse
@@ -182,6 +296,57 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     }
     if (!finish_reads(err)) return false;
     const size_t base = (size_t) layer * n_expert_;
+    if (ahead_cur_ >= 0) {
+        if (ahead_[ahead_cur_].layer != layer) {
+            cancel_ahead_slot(ahead_cur_);
+        } else {
+            const int cur_idx = std::exchange(ahead_cur_, -1);
+            AheadBatch& ab = ahead_[cur_idx];
+            bool has_inflight = false;
+            for (int a = 0; a < ab.count; ++a) {
+                const int e = ab.experts[a];
+                bool want = false;
+                if (e >= 0 && e < n_expert_ && res_[base + e] < 0 && !pinned(layer, e) &&
+                    (peers_.empty() || !peer_blob(layer, e))) {
+                    for (int i = 0; i < k; ++i)
+                        if (ids[i] == e) { want = true; break; }
+                }
+                if (!want) {
+                    ab.matched[a] = false;
+                    ab.cancel[a].store(true, std::memory_order_release);
+                    continue;
+                }
+                const FileReads::State st = ab.states[a].load(std::memory_order_acquire);
+                if (st == FileReads::State::Ready) {
+                    ram_idx_[base + e] = ab.slots[a];
+                    ab.slots[a] = -1;
+                    ab.matched[a] = true;
+                    ++ahead_hits_;
+                } else if (st == FileReads::State::Pending) {
+                    ram_idx_[base + e] = ab.slots[a];
+                    ab.matched[a] = true;
+                    has_inflight = true;
+                    ++ahead_inflight_hits_;
+                } else {
+                    ab.matched[a] = false;
+                }
+            }
+            if (!has_inflight && reads_.prefetch_done(ab.gen)) {
+                if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
+                for (int a = 0; a < ab.count; ++a) {
+                    if (ab.slots[a] >= 0) {
+                        vacant_ram_[(size_t) layer].push_back(ab.slots[a]);
+                        ab.slots[a] = -1;
+                    }
+                }
+                ab.layer = -1;
+                ab.count = 0;
+                ab.gen = 0;
+            } else {
+                ahead_promoted_ = cur_idx;
+            }
+        }
+    }
     const std::vector<uint64_t>& used = visit_reads_ ? visited_ : stamp_;
     const uint16_t* looks = ram_looks(base);
     const uint64_t recent_span = core::policy::recent_look_span(n_layers_);
@@ -211,12 +376,27 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     blobs_.clear();
     for (int i = 0; i < k; ++i) {
         reading[i] = false;
+        read_ptrs_[i] = nullptr;
         const int e = ids[i];
+        if (ahead_promoted_ >= 0 && e >= 0 && e < n_expert_) {
+            const AheadBatch& ab = ahead_[ahead_promoted_];
+            bool attached = false;
+            for (int a = 0; a < ab.count; ++a) {
+                if (ab.matched[a] && ab.slots[a] >= 0 && ab.experts[a] == e) {
+                    reading[i] = true;
+                    read_ptrs_[i] = &ab.states[a];
+                    attached = true;
+                    break;
+                }
+            }
+            if (attached) continue;
+        }
         if (e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(layer, e) || (!peers_.empty() && peer_blob(layer, e))) {
             for (int j = 0; j < i; ++j) {
                 if (!reading[j] || ids[j] != e) continue;
                 reading[i] = true;
                 read_index_[i] = read_index_[j];
+                read_ptrs_[i] = read_ptrs_[j];
                 break;
             }
             continue;
@@ -239,6 +419,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         ram_idx_[base + e] = slot;
         const auto read = (int) blobs_.size();
         read_index_[i] = read;
+        read_ptrs_[i] = &read_states_[read];
         read_experts_[read] = e;
         blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e), place_ptr(layer, slot), &read_states_[read]});
         reading[i] = true;
@@ -260,23 +441,61 @@ bool ExpertTier::visit(int layer, const int32_t* ids, int k, bool* reading, std:
 }
 
 int ExpertTier::next_landed(bool* reading, bool* landed, int k, std::string& err) {
-    const int n = reads_.next_landed(read_states_, read_index_, reading, landed, k);
+    const int n = direct_vram_ssd_ ? reads_.next_landed(read_states_, read_index_, reading, landed, k)
+                                   : reads_.next_landed(read_ptrs_, reading, landed, k);
     return (n > 0 || finish_reads(err)) ? n : -1;
 }
 
 bool ExpertTier::finish_reads(std::string& err) {
-    const bool success = reads_.wait(err);
+    bool success = reads_.wait(err);
+    if (ahead_promoted_ >= 0) {
+        AheadBatch& ab = ahead_[ahead_promoted_];
+        reads_.wait_prefetch(ab.gen);
+        if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
+        for (int a = 0; a < ab.count; ++a) {
+            if (ab.slots[a] < 0) continue;
+            if (ab.matched[a]) {
+                if (ab.states[a].load(std::memory_order_acquire) != FileReads::State::Ready) {
+                    int32_t& slot = ram_idx_[(size_t) ab.layer * n_expert_ + ab.experts[a]];
+                    if (slot >= 0) {
+                        vacant_ram_[(size_t) ab.layer].push_back(slot);
+                        slot = -1;
+                    }
+                    if (success) {
+                        err = "cannot read an expert from the pack";
+                        success = false;
+                    }
+                }
+            } else {
+                vacant_ram_[(size_t) ab.layer].push_back(ab.slots[a]);
+            }
+            ab.slots[a] = -1;
+        }
+        ab.layer = -1;
+        ab.count = 0;
+        ab.gen = 0;
+        ahead_promoted_ = -1;
+    }
     if (direct_vram_ssd_ && direct_pending_.empty()) finish_dispatch(success);
-    if (success) return true;
-    if (direct_vram_ssd_) return false;   // staging slots have no RAM-tier mapping to invalidate
+    if (success) {
+        blobs_.clear();
+        return true;
+    }
+    if (direct_vram_ssd_) {
+        blobs_.clear();
+        return false;   // staging slots have no RAM-tier mapping to invalidate
+    }
     // A failed blob may have partially overwritten its place. Invalidate its mapping after the whole batch settles.
     if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
     for (size_t i = 0; i < blobs_.size(); ++i) {
         if (read_states_[i].load(std::memory_order_acquire) == FileReads::State::Ready) continue;
         int32_t& slot = ram_idx_[(size_t) read_layer_ * n_expert_ + read_experts_[i]];
-        vacant_ram_[(size_t) read_layer_].push_back(slot);
-        slot = -1;
+        if (slot >= 0) {
+            vacant_ram_[(size_t) read_layer_].push_back(slot);
+            slot = -1;
+        }
     }
+    blobs_.clear();
     return false;
 }
 
@@ -364,7 +583,9 @@ bool ExpertTier::finish_reading_hybrid(int layer, const float* x, Lookup& lk, co
     while (ok && std::find(left, left + lk.k, true) != left + lk.k) {
         progress_cpu(/*drain=*/false);
         // with the pool busy its end matters as much as the next read's, so neither is waited for alone
-        const int n = reads_.next_landed(read_states_, read_index_, left, landed, lk.k, /*wait=*/!cpu_batch_active_);
+        const int n = direct_vram_ssd_
+                          ? reads_.next_landed(read_states_, read_index_, left, landed, lk.k, /*wait=*/!cpu_batch_active_)
+                          : reads_.next_landed(read_ptrs_, left, landed, lk.k, /*wait=*/!cpu_batch_active_);
         if (n < 0) {   // finish_reads reports it
             unread = true;
             break;

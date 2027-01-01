@@ -113,6 +113,23 @@ router_logits_kernel(const float* __restrict__ x, const W* __restrict__ gate, in
                              logits + (size_t) t0 * n_expert, n_expert, row, red);
 }
 
+// Fused dual-router logits: blocks [0, n_expert) compute layer L's logits (bit-exact to router_logits_kernel),
+// blocks [n_expert, 2 * n_expert) compute layer L+1's speculative lookahead logits from the same input x.
+template <typename W, int NV = 0>
+__global__ void __launch_bounds__(kLogitThreads)
+router_logits_dual_kernel(const float* __restrict__ x, const W* __restrict__ gate, const W* __restrict__ gate_next,
+                          int n_embd, int n_expert, int n_tokens,
+                          float* __restrict__ logits, float* __restrict__ logits_next) {
+    __shared__ float red[kMaxTok * (kLogitThreads / 32)];
+    const bool is_next = (int) blockIdx.x >= n_expert;
+    const int row = is_next ? (int) blockIdx.x - n_expert : (int) blockIdx.x;
+    const int t0 = (int) blockIdx.y * kMaxTok;
+    const W* g = is_next ? gate_next : gate;
+    float* out = is_next ? logits_next : logits;
+    router_logits_row<W, NV>(g + (size_t) row * n_embd, x + (size_t) t0 * n_embd, n_embd, min(kMaxTok, n_tokens - t0),
+                             out + (size_t) t0 * n_expert, n_expert, row, red);
+}
+
 // router_logits_row<uint16_t, 3> for 3072-wide BF16 rows, one to four tokens, 512 experts: three packed uint2 groups a
 // lane cover a gate row exactly. Only these immutable weights are staged across the launch dependency (plain
 // ld.global, issued before the wait); the token reads stay after it, and each sum keeps router_logits_row's order.
@@ -429,6 +446,10 @@ router_select_warp_kernel(const float* __restrict__ logits, const float* __restr
         }
         if ((bi & 31) == lane) used |= 1u << (bi >> 5);
     }
+    if (!weights) {
+        if (lane < k) ids[(size_t) t * k + lane] = sel_id;
+        return;
+    }
     if (gate == 2) {   // softmax over the chosen logits, the largest first
         const float x = expf(sel_s - __shfl_sync(0xffffffffu, sel_s, 0));
         float sum = 0.f;
@@ -612,6 +633,71 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
     }
 }
 
+template <bool kPrior>
+__global__ void router_select_dual_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
+                                          const float* __restrict__ logits_next, const float* __restrict__ bias_next,
+                                          int n_tokens, int n_expert, int k, int k_ahead, float scale, int gate,
+                                          int32_t* __restrict__ ids, float* __restrict__ weights,
+                                          int32_t* __restrict__ ahead_ids, ResidentTabs held, float prior) {
+    pdl_wait();
+    pdl_launch_dependents();
+    __shared__ SelectScratch sh;
+    const int b = (int) blockIdx.x;
+    if (b < n_tokens) {
+        router_select_token<kPrior>(logits + (size_t) b * n_expert, bias, n_expert, k, scale, gate,
+                                    ids + (size_t) b * k, weights + (size_t) b * k, sh, held, prior);
+    } else {
+        const int t = b - n_tokens;
+        router_select_token<false>(logits_next + (size_t) t * n_expert, bias_next, n_expert, k_ahead, scale, gate,
+                                   ahead_ids + (size_t) t * k_ahead, nullptr, sh, ResidentTabs{}, 0.f);
+    }
+}
+
+template <typename W>
+void router_with_lookahead_impl(const float* x, const W* gate, const float* bias,
+                                const W* gate_next, const float* bias_next,
+                                int n_tokens, const RouterArgs& a, int k_ahead,
+                                float* logits, float* logits_ahead,
+                                int32_t* ids, int32_t* ahead_ids, float* weights, void* stream) {
+    if (n_tokens <= 0) return;
+    if (a.n_expert < 1 || a.n_expert > kMaxExpert || a.n_embd % 128 || a.n_embd > 4 * kMaxVec * kLogitThreads ||
+        a.k < 1 || a.k > 16 || a.k > a.n_expert || k_ahead < 1 || k_ahead > 16 || k_ahead > a.n_expert)
+        basalt::throw_invalid("router_with_lookahead: unsupported geometry");
+    cudaStream_t st = (cudaStream_t) stream;
+    const auto dispatch = [&] {
+        constexpr int kLaunchTok = kMaxTok * 65535;
+        auto lkernel = router_logits_dual_kernel<W>;
+        if constexpr (std::is_same_v<W, uint16_t>) {
+            if (a.n_embd == 4 * 3 * kLogitThreads) lkernel = router_logits_dual_kernel<W, 3>;
+            else if (a.n_embd == 4 * 5 * kLogitThreads) lkernel = router_logits_dual_kernel<W, 5>;
+        } else if constexpr (std::is_same_v<W, float>) {
+            if (a.n_embd == 4 * 5 * kLogitThreads) lkernel = router_logits_dual_kernel<W, 5>;
+        }
+        for (int t0 = 0; t0 < n_tokens; t0 += kLaunchTok) {
+            const int nt = n_tokens - t0 < kLaunchTok ? n_tokens - t0 : kLaunchTok;
+            launch_pdl(lkernel, dim3(2 * a.n_expert, (nt + kMaxTok - 1) / kMaxTok), dim3(kLogitThreads), 0, st,
+                       x + (size_t) t0 * a.n_embd, gate, gate_next, a.n_embd, a.n_expert, nt,
+                       logits + (size_t) t0 * a.n_expert, logits_ahead + (size_t) t0 * a.n_expert);
+        }
+        const int n_thread = (a.n_expert + 31) & ~31;
+        if (a.prior > 0.0f && a.held.n > 0)
+            launch_pdl(router_select_dual_kernel<true>, dim3(2 * n_tokens), dim3(n_thread), 0, st,
+                       logits, bias, logits_ahead, bias_next, n_tokens, a.n_expert, a.k, k_ahead,
+                       a.weight_scale, (int) a.gate, ids, weights, ahead_ids, a.held, a.prior);
+        else
+            launch_pdl(router_select_dual_kernel<false>, dim3(2 * n_tokens), dim3(n_thread), 0, st,
+                       logits, bias, logits_ahead, bias_next, n_tokens, a.n_expert, a.k, k_ahead,
+                       a.weight_scale, (int) a.gate, ids, weights, ahead_ids, a.held, 0.0f);
+    };
+    if (!pdl_state().on && n_tokens < kRowsMinTok) {
+        const PdlScope pdl(true, true);
+        dispatch();
+    } else {
+        dispatch();
+    }
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
 }  // namespace
 
 void router_logits(const float* x, const float* gate, int n_tokens, const RouterArgs& a, float* logits, void* stream) {
@@ -723,6 +809,24 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
         launch_pdl(router_select_kernel<false>, dim3(n_tokens), dim3(n_thread), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
                    (int) a.gate, ids, weights, a.held, 0.0f);
     if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void router_with_lookahead(const float* x, const float* gate, const float* bias,
+                           const float* gate_next, const float* bias_next,
+                           int n_tokens, const RouterArgs& a, int k_ahead,
+                           float* logits, float* logits_ahead,
+                           int32_t* ids, int32_t* ahead_ids, float* weights, void* stream) {
+    router_with_lookahead_impl(x, gate, bias, gate_next, bias_next, n_tokens, a, k_ahead,
+                               logits, logits_ahead, ids, ahead_ids, weights, stream);
+}
+
+void router_bf16_with_lookahead(const float* x, const uint16_t* gate, const float* bias,
+                                const uint16_t* gate_next, const float* bias_next,
+                                int n_tokens, const RouterArgs& a, int k_ahead,
+                                float* logits, float* logits_ahead,
+                                int32_t* ids, int32_t* ahead_ids, float* weights, void* stream) {
+    router_with_lookahead_impl(x, gate, bias, gate_next, bias_next, n_tokens, a, k_ahead,
+                               logits, logits_ahead, ids, ahead_ids, weights, stream);
 }
 
 }  // namespace basalt::kernels

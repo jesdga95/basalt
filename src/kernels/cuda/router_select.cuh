@@ -88,7 +88,7 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
             }
         }
         __syncthreads();
-        if (e < k) {
+        if (weights && e < k) {
             float sum = 0.f;
 #pragma unroll
             for (int r = 0; r < 10; ++r) sum += sh.sel[r];
@@ -107,7 +107,7 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
     }
     __syncthreads();
     // A lane per selected rank. Every lane folds the same scores in rank order.
-    if (e >= k) return;
+    if (!weights || e >= k) return;
     if (gate == 2) {   // softmax over the chosen logits, the largest first
         float sum = 0.f;
         for (int r = 0; r < k; ++r) sum += expf(sh.sel[r] - sh.sel[0]);

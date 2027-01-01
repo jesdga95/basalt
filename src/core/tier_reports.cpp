@@ -96,6 +96,12 @@ void ExpertTier::report(const char* tag) const {
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into %s (%s)", tag, (long long) read_,
                           direct_vram_ssd_ ? "the staging ring" : visit_reads_ ? "the RAM tier by the windows" : "the RAM tier",
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
+    if (ahead_issued_ > 0) {
+        const int64_t matched = ahead_hits_ + ahead_inflight_hits_;
+        basalt::log::info(s_.area.c_str(), "TIER %s: lookahead prefetch: %lld issued, %lld ready hits, %lld in-flight hits (%.1f%% hit rate)",
+                          tag, (long long) ahead_issued_, (long long) ahead_hits_, (long long) ahead_inflight_hits_,
+                          100.0 * (double) matched / (double) ahead_issued_);
+    }
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
         for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))

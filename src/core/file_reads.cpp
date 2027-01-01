@@ -14,6 +14,7 @@ namespace {
 
 constexpr uint32_t kPiece = 256u << 10;  // split even a single routed expert across the issuing threads
 constexpr int kDepth = 96;               // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
+constexpr int kPrefetchDepth = 8;        // lower in-flight depth for speculative prefetch so cancel aborts quickly without saturating NVMe
 constexpr int kReaders = 8;              // threads issuing the reads
 constexpr uint64_t kAlign = platform::DirectFile::alignment();
 constexpr size_t kStage = kPiece + kAlign;   // a piece and the alignment its ends round out to
@@ -22,6 +23,7 @@ constexpr size_t kStage = kPiece + kAlign;   // a piece and the alignment its en
 
 FileReads::~FileReads() {
     if (thread_.joinable()) {
+        cancel_prefetch();
         std::string e;
         wait(e);
         {
@@ -82,9 +84,55 @@ bool FileReads::wait(std::string& err) {
     return false;
 }
 
+uint64_t FileReads::start_prefetch(const std::vector<Blob>& blobs) {
+    if (blobs.empty() || !thread_.joinable()) return 0;
+    uint64_t gen = 0;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        gen = ++prefetch_submit_gen_;
+        PrefetchItem item{gen, blobs};
+        for (const Blob& b : item.blobs)
+            if (b.state) b.state->store(State::Pending, std::memory_order_relaxed);
+        prefetch_queue_.push_back(std::move(item));
+    }
+    cv_.notify_all();
+    return gen;
+}
+
+void FileReads::wait_prefetch(uint64_t gen) {
+    if (gen == 0 || prefetch_done_gen_.load(std::memory_order_acquire) >= gen) return;
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [&] { return prefetch_done_gen_.load(std::memory_order_acquire) >= gen; });
+}
+
+void FileReads::cancel_prefetch() {
+    if (!thread_.joinable()) return;
+    std::unique_lock<std::mutex> lk(mu_);
+    uint64_t target_gen = 0;
+    while (!prefetch_queue_.empty()) {
+        PrefetchItem dropped = std::move(prefetch_queue_.front());
+        prefetch_queue_.pop_front();
+        target_gen = std::max(target_gen, dropped.gen);
+        for (const Blob& b : dropped.blobs)
+            if (b.state) b.state->store(State::Failed, std::memory_order_release);
+    }
+    if (prefetch_running_) {
+        prefetch_cancel_all_.store(true, std::memory_order_release);
+        cv_.wait(lk, [&] { return !prefetch_running_; });
+        prefetch_cancel_all_.store(false, std::memory_order_release);
+    }
+    if (target_gen > 0 && prefetch_done_gen_.load(std::memory_order_relaxed) < target_gen) {
+        prefetch_done_gen_.store(target_gen, std::memory_order_release);
+        cv_.notify_all();
+    }
+}
+
 bool FileReads::wait_one(const ReadState& state, std::string& err) {
     std::unique_lock<std::mutex> lk(mu_);
-    cv_.wait(lk, [&] { return done_ || state.load(std::memory_order_acquire) != State::Pending; });
+    cv_.wait(lk, [&] {
+        const bool idle = done_ && prefetch_queue_.empty() && !prefetch_running_;
+        return idle || state.load(std::memory_order_acquire) != State::Pending;
+    });
     if (state.load(std::memory_order_acquire) == State::Ready) return true;
     err = "cannot read an expert from the pack";
     return false;
@@ -116,6 +164,32 @@ int FileReads::next_landed(const ReadState* states, const int* index, bool* read
     }
 }
 
+int FileReads::next_landed(const ReadState* const* states, bool* reading, bool* landed, int n, bool wait) {
+    for (;;) {
+        const ReadState* first_pending = nullptr;
+        int count = 0;
+        for (int i = 0; i < n; ++i) {
+            landed[i] = false;
+            if (!reading[i]) continue;
+            const ReadState& state = *states[i];
+            switch (state.load(std::memory_order_acquire)) {
+                case State::Pending:
+                    if (!first_pending) first_pending = &state;
+                    break;
+                case State::Ready:
+                    reading[i] = false;
+                    landed[i] = true;
+                    ++count;
+                    break;
+                case State::Failed:
+                    return -1;
+            }
+        }
+        if (count > 0 || !first_pending || !wait) return count;
+        if (std::string err; !wait_one(*first_pending, err)) return -1;
+    }
+}
+
 void FileReads::complete(const Blob& blob, bool ok) {
     if (!blob.state) return;
     {
@@ -128,22 +202,57 @@ void FileReads::complete(const Blob& blob, bool ok) {
 void FileReads::run() {
     std::unique_lock<std::mutex> lk(mu_);
     for (;;) {
-        cv_.wait(lk, [&] { return quit_ || ready_; });
+        cv_.wait(lk, [&] { return quit_ || ready_ || !prefetch_queue_.empty(); });
         if (quit_) return;
-        ready_ = false;
-        lk.unlock();
-        const bool ok = direct_.is_open() ? read_direct(batch_) : read_buffered(batch_);
-        lk.lock();
-        ok_ = ok;
-        done_ = true;
-        cv_.notify_all();
+        if (ready_) {
+            ready_ = false;
+            std::vector<Blob> cur = std::move(batch_);
+            lk.unlock();
+            const bool ok = direct_.is_open() ? read_direct(cur, false) : read_buffered(cur, false);
+            lk.lock();
+            ok_ = ok;
+            done_ = true;
+            cv_.notify_all();
+        } else if (!prefetch_queue_.empty()) {
+            PrefetchItem item = std::move(prefetch_queue_.front());
+            prefetch_queue_.pop_front();
+            prefetch_running_ = true;
+            lk.unlock();
+            if (direct_.is_open()) (void) read_direct(item.blobs, true);
+            else (void) read_buffered(item.blobs, true);
+            lk.lock();
+            prefetch_running_ = false;
+            if (prefetch_done_gen_.load(std::memory_order_relaxed) < item.gen)
+                prefetch_done_gen_.store(item.gen, std::memory_order_release);
+            cv_.notify_all();
+        }
     }
 }
 
-bool FileReads::read_buffered(const std::vector<Blob>& blobs) {
+bool FileReads::read_buffered(const std::vector<Blob>& blobs, bool speculative) {
+    const auto canceled = [&](const Blob& b) {
+        return speculative && (prefetch_cancel_all_.load(std::memory_order_acquire) ||
+                               (b.cancel && b.cancel->load(std::memory_order_acquire)));
+    };
     bool ok = true;
     for (const Blob& b : blobs) {
-        const bool landed = b.bytes == 0 || platform::pread_all(fd_, b.dst, b.bytes, b.off);
+        if (canceled(b)) {
+            complete(b, false);
+            ok = false;
+            continue;
+        }
+        bool landed = true;
+        if (b.bytes > 0) {
+            if (!speculative) {
+                landed = platform::pread_all(fd_, b.dst, b.bytes, b.off);
+            } else {
+                for (uint64_t off = 0; off < b.bytes; off += kPiece) {
+                    if (canceled(b)) { landed = false; break; }
+                    const uint64_t n = std::min<uint64_t>(kPiece, b.bytes - off);
+                    if (!platform::pread_all(fd_, b.dst + off, n, b.off + off)) { landed = false; break; }
+                }
+            }
+        }
         complete(b, landed);
         ok = ok && landed;
     }
@@ -155,16 +264,23 @@ bool FileReads::read_buffered(const std::vector<Blob>& blobs) {
 // are copied to their place and the buffer takes the next piece.
 // A blob is ready only if all its pieces land.
 // A piece the direct read fails goes through the file cache.
-bool FileReads::read_direct(const std::vector<Blob>& blobs) {
+bool FileReads::read_direct(const std::vector<Blob>& blobs, bool speculative) {
     struct Progress {
         size_t pending = 0;
         bool ok = true;
+    };
+    const auto is_canceled = [&](size_t idx) {
+        if (!speculative) return false;
+        if (prefetch_cancel_all_.load(std::memory_order_acquire)) return true;
+        const Blob& b = blobs[idx];
+        return b.cancel && b.cancel->load(std::memory_order_acquire);
     };
     std::vector<Progress> progress(blobs.size());
     const bool aligned = direct_.needs_alignment();
     pieces_.clear();
     for (size_t i = 0; i < blobs.size(); ++i) {
         const Blob& b = blobs[i];
+        if (is_canceled(i)) { complete(b, false); continue; }
         if (b.bytes == 0) { complete(b, true); continue; }
         const uint64_t end = b.off + b.bytes;
         for (uint64_t at = b.off / kAlign * kAlign; at < end; at += kPiece) {
@@ -186,34 +302,51 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
         ok = ok && success;
         if (--b.pending == 0) complete(blobs[p.blob], b.ok);
     };
-    const auto by_cache = [&](const Piece& p) { landed(p, platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip)); };
+    const auto by_cache = [&](const Piece& p) {
+        if (is_canceled(p.blob)) { landed(p, false); return; }
+        landed(p, platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip));
+    };
     size_t next = 0;
     int in_flight = 0;
     int piece_of[kDepth] = {};
     bool active[kDepth] = {};
     std::string err;
     // Queue the free destinations together. A partial submission owns exactly its accepted prefix.
+    const int depth_cap = speculative ? kPrefetchDepth : kDepth;
     int free_buf[kDepth];
     int available = kDepth;
     for (int i = 0; i < kDepth; ++i) free_buf[i] = i;
     const auto refill = [&]() {
-        while (available && next < pieces_.size()) {
+        while (in_flight < depth_cap && available && next < pieces_.size()) {
             platform::ReadRequest requests[kDepth];
-            const size_t count = std::min((size_t) available, pieces_.size() - next);
-            for (size_t j = 0; j < count; ++j) {
-                const int buf = free_buf[available - 1 - (int) j];
-                const Piece& pc = pieces_[next + j];
+            size_t batch_idx[kDepth];
+            size_t count = 0;
+            const size_t room = (size_t) std::min(available, depth_cap - in_flight);
+            while (count < room && next < pieces_.size()) {
+                if (is_canceled(pieces_[next].blob)) {
+                    landed(pieces_[next++], false);
+                    continue;
+                }
+                const int buf = free_buf[available - 1 - (int) count];
+                const Piece& pc = pieces_[next];
                 uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) buf * kStage;
-                requests[j] = {pc.at, into, pc.length, (uint64_t) buf};
+                requests[count] = {pc.at, into, pc.length, (uint64_t) buf};
+                batch_idx[count] = next++;
+                ++count;
             }
+            if (count == 0) break;
             const size_t queued = direct_.submit_batch(requests, count, err);
             for (size_t j = 0; j < queued; ++j) {
                 const int buf = free_buf[--available];
-                piece_of[buf] = (int) next++;
+                piece_of[buf] = (int) batch_idx[j];
                 active[buf] = true;
                 ++in_flight;
             }
-            if (queued < count) by_cache(pieces_[next++]);
+            if (queued < count) {
+                const size_t fail_idx = batch_idx[queued];
+                by_cache(pieces_[fail_idx]);
+                next = fail_idx + 1;
+            }
         }
     };
     refill();
@@ -239,7 +372,8 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             const Piece& p = pieces_[(size_t) piece_of[buf]];
             active[buf] = false;
             --in_flight;
-            if (done[c].ok && p.direct && done[c].bytes == p.length) landed(p, true);
+            if (is_canceled(p.blob)) landed(p, false);
+            else if (done[c].ok && p.direct && done[c].bytes == p.length) landed(p, true);
             else if (done[c].ok && !p.direct && done[c].bytes >= p.skip + p.copy) {
                 std::memcpy(p.dst, stage_ + (size_t) buf * kStage + p.skip, p.copy);
                 landed(p, true);

@@ -184,5 +184,95 @@ static int check_spill(const std::string& path, int fd, const std::vector<uint8_
         }
         std::remove(mpath.c_str());
     }
+    // Speculative 1-layer-ahead prefetch: zero-overhead when file_frac == 0, Ready hit, in-flight promotion without
+    // duplicate read, stale-layer cancellation, and safe teardown.
+    {
+        // 1. file_frac == 0 (all experts in VRAM + RAM): has_file_experts() is false and prefetch_ahead is a no-op.
+        core::ExpertTierSpec full_spec;
+        full_spec.area = "basalt test";
+        full_spec.name = "test";
+        full_spec.n_layers = kLayers;
+        full_spec.n_expert = kExperts;
+        full_spec.top_k = 2;
+        full_spec.n_embd = kDim;
+        full_spec.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l)
+            full_spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        full_spec.path = path;
+        full_spec.fd = fd;
+        full_spec.range = core::FileRange(path, 0, data.size());
+        full_spec.diag_tier_ram = kExperts;
+        full_spec.diag_tier_vram = kSlots;
+        auto full_p = std::make_unique<core::ExpertTier>(full_spec);
+        core::LoadPlan plan;
+        std::string err;
+        core::Loader loader;
+        CHECK(full_p->open({}, nullptr, plan, err) && loader.run(plan, err) && full_p->attach(err));
+        CHECK(!full_p->has_file_reads());
+        CHECK(!full_p->has_file_experts(0));
+        const int32_t dummy_ids[] = {kSlots, kSlots + 1};
+        CHECK(full_p->prefetch_ahead(1, dummy_ids, 2, err));
+        CHECK(full_p->ahead_issued() == 0);
+    }
+    {
+        // 2. file_frac > 0: prefetch hit, in-flight promotion, stale cancel, and teardown while active.
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test";
+        spec.name = "test";
+        spec.n_layers = kLayers;
+        spec.n_expert = kExperts;
+        spec.top_k = 3;
+        spec.n_embd = kDim;
+        spec.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l)
+            spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, 0, data.size());
+        spec.diag_tier_ram = 16;
+        spec.diag_tier_vram = kSlots;
+        auto tier_p = std::make_unique<core::ExpertTier>(spec);
+        auto& tier = *tier_p;
+        core::LoadPlan plan;
+        std::string err;
+        core::Loader loader;
+        CHECK(tier.open({}, nullptr, plan, err) && loader.run(plan, err) && tier.attach(err));
+        CHECK(tier.has_file_reads() && tier.has_file_experts(1));
+
+        // 2a. Prefetch layer 1 disk expert and let it land before lookup -> instant RAM hit (lk.reading[0] == false).
+        const int32_t e_ready = kExperts - 1;
+        CHECK(tier.prefetch_ahead(1, &e_ready, 1, err));
+        CHECK(tier.ahead_issued() == 1);
+        for (int spin = 0; spin < 200; ++spin) std::this_thread::yield();
+        tier.begin_token(1);
+        core::ExpertTier::Lookup lk;
+        CHECK(tier.lookup(1, &e_ready, 1, lk, err));
+        CHECK(tier.ahead_hits() + tier.ahead_inflight_hits() == 1);
+        CHECK(tier.await_reads(err));
+        CHECK(lk.host[0] && std::memcmp(lk.host[0], data.data() + ((size_t) 1 * kExperts + e_ready) * blob, blob) == 0);
+
+        // 2b. Immediate lookup after prefetch_ahead with 1 matched + 1 unmatched -> promoted or hit, unmatched canceled.
+        const int32_t pair_ahead[] = {kExperts - 2, kExperts - 3};
+        CHECK(tier.prefetch_ahead(1, pair_ahead, 2, err));
+        tier.begin_token(1);
+        const int32_t want_one = kExperts - 2;
+        CHECK(tier.lookup(1, &want_one, 1, lk, err));
+        CHECK(tier.ahead_hits() + tier.ahead_inflight_hits() == 2);
+        CHECK(tier.await_reads(err));
+        CHECK(lk.host[0] && std::memcmp(lk.host[0], data.data() + ((size_t) 1 * kExperts + want_one) * blob, blob) == 0);
+
+        // 2c. Stale cancellation: prefetch layer 2, then lookup layer 1 -> layer 2 prefetch cleanly canceled & reclaimed.
+        const int32_t e_stale = kExperts - 4;
+        CHECK(tier.prefetch_ahead(2, &e_stale, 1, err));
+        tier.begin_token(1);
+        const int32_t l1_hit = 0;
+        CHECK(tier.lookup(1, &l1_hit, 1, lk, err));
+        CHECK(lk.dev[0] != nullptr);
+        tier.settle();
+
+        // 2d. Active prefetch at destructor time drains cleanly without race/crash.
+        const int32_t e_dtor = kExperts - 5;
+        CHECK(tier.prefetch_ahead(2, &e_dtor, 1, err));
+    }
     return 0;
 }

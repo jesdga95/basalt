@@ -44,7 +44,8 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
         armed.peer = peer;
     }
-    await_ids(st, T * K);
+    const int n_ahead = std::exchange(staged_ahead_, 0);
+    await_ids(st, T * K + n_ahead);
     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
     int32_t uniq[core::ExpertTier::kMaxK];
     int nu = 0;
@@ -72,6 +73,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     }
     core::ExpertTier::Lookup lk;
     if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
+    if (n_ahead > 0 && !tier_->prefetch_ahead(tl + 1, h_ids_ + T * K, n_ahead, err)) return false;
     const int n_fetched = tier_->fetch_rows(tl, lk, start);
     bool cpu = false, reading = false, on_peer = false;
     for (int i = 0; i < nu; ++i) {
@@ -409,7 +411,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     jw.raise();
     tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
     tier_->pump(-1, 2 + T);
-    for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
+    for (int r = 0; r < T * K + n_ahead; ++r) h_ids_[r] = kIdPending;
     sc_->ids_read = false;
     return overlap_ok;
 }
@@ -480,10 +482,12 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err)) return false;
         armed.peer = peer;
     }
-    if (shared_out) await_ids(st, K);
+    const int n_ahead = std::exchange(staged_ahead_, 0);
+    if (shared_out) await_ids(st, K + n_ahead);
     else core::window_sync::host_sync(st);
     core::ExpertTier::Lookup lk;
     if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
+    if (n_ahead > 0 && !tier_->prefetch_ahead(tl + 1, h_ids_ + K, n_ahead, err)) return false;
     const int n_fetched = tier_->fetch(tl, lk);
     bool cpu = false, reading = false, on_peer = false;
     for (int k = 0; k < K; ++k) {
@@ -805,7 +809,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     jw.raise();
     tier_->mark_gap(st);
     tier_->pump(-1, 3);
-    for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
+    for (int k = 0; k < K + n_ahead; ++k) h_ids_[k] = kIdPending;
     sc_->ids_read = false;
     return overlap_ok;
 }

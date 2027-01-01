@@ -527,6 +527,7 @@ bool ExpertTier::reclaim_to(int64_t boundary, std::string& err) {
 // planned size again once it fits.
 bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, bool defer_peer) {
     if (no_room) *no_room = false;
+    cancel_ahead();
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     if (!defer_peer && has_deferred_restore() && !finish_deferred_restore(/*cancel_queued=*/false)) {
         err = s_.name + ": failed to finish restoring the VRAM expert tier";

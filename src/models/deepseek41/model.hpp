@@ -313,4 +313,38 @@ inline void route_tokens(const DsModel& m, int il, const float* x, const float* 
     }
 }
 
+/// Routes `T` normalized rows of layer `il` and computes speculative 1-layer-ahead top-`k_ahead` ids for `next_il`.
+inline void route_tokens_with_lookahead(const DsModel& m, int il, int next_il, const float* x,
+                                        const float* bias, const float* bias_next, int T,
+                                        const kernels::RouterArgs& ra, int k_ahead,
+                                        float* logits, float* logits_ahead,
+                                        int32_t* ids, int32_t* ahead_ids, float* rw, void* st) {
+    const DevTensor* gate = m.tensor(il, "ffn_gate_inp.weight");
+    const DevTensor* gate_next = m.tensor(next_il, "ffn_gate_inp.weight");
+    if (!gate || !gate->ptr || !gate_next || !gate_next->ptr) {
+        basalt::log::error("basalt deepseek41", "missing blk.%d/%d.ffn_gate_inp.weight", il, next_il);
+        std::exit(1);
+    }
+    if (gate->type == 30 && gate_next->type == 30) {
+        kernels::router_bf16_with_lookahead(x, (const uint16_t*) gate->ptr, bias,
+                                            (const uint16_t*) gate_next->ptr, bias_next,
+                                            T, ra, k_ahead, logits, logits_ahead, ids, ahead_ids, rw, st);
+    } else if (gate->type != 30 && gate_next->type != 30) {
+        kernels::router_with_lookahead(x, (const float*) gate->ptr, bias,
+                                       (const float*) gate_next->ptr, bias_next,
+                                       T, ra, k_ahead, logits, logits_ahead, ids, ahead_ids, rw, st);
+    } else {
+        route_tokens(m, il, x, bias, T, ra, logits, ids, rw, st);
+        kernels::RouterArgs ra_next = ra;
+        ra_next.k = k_ahead;
+        ra_next.prior = 0.0f;
+        ra_next.held = {};
+        if (gate_next->type == 30)
+            kernels::router_logits_bf16(x, (const uint16_t*) gate_next->ptr, T, ra_next, logits_ahead, st);
+        else
+            kernels::router_logits(x, (const float*) gate_next->ptr, T, ra_next, logits_ahead, st);
+        kernels::router_select(logits_ahead, bias_next, T, ra_next, ahead_ids, nullptr, st);
+    }
+}
+
 }  // namespace basalt::models::deepseek41

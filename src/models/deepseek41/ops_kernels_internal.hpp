@@ -288,6 +288,11 @@ public:
         staged_ids_ = ids;
         copy_words(ids, d_ids_host_, T * g_.n_used, stream);   // after the rows: the host goes on once all of them landed
     }
+    void stage_ids_with_ahead(int T, const int32_t* ids, int n_ahead, void* stream) override {
+        staged_ids_ = ids;
+        copy_words(ids, d_ids_host_, T * g_.n_used + n_ahead, stream);
+    }
+    void set_staged_ahead(int n_ahead) override { staged_ahead_ = n_ahead; }
     bool routed_experts(int il, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                         std::string& err) override;
     bool routed_experts_staged(int il, const float* x, const int32_t*, const float* w, float* out, void* stream,
@@ -379,6 +384,7 @@ private:
     static constexpr int kPosStride = 4 * kMaxT;   // per layer: pos, window start, window rows, visible compressed rows
     std::vector<void*> cws_l_;                      // [layer] compressor workspace of a window, kept until its commit
     int staged_T_ = 1;
+    int staged_ahead_ = 0;
     int adapter_ = -1;       // the conversation's
     bool adapted_ = false;   // the window's rows have adapters
     int32_t h_ad_rows_[kMaxRows] = {};   // host copy of staged window row adapters (for CPU/peer experts)

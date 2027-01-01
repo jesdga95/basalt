@@ -193,7 +193,7 @@ bool Session::init_card(int card, std::string& err) {
                   w->buf(w->attn_out, n * B) && w->buf(w->moe_out, n * B) && w->buf(w->sh_out, n * B) &&
                   w->buf(w->ffn_sum, n * B) && w->buf(w->coef_a, kHcCoef * B) && w->buf(w->coef_f[0], kHcCoef * B) &&
                   w->buf(w->coef_f[1], kHcCoef * B) && w->buf(w->hc_ws, hc_mixes_workspace_floats(B)) &&
-                  w->buf(w->rlogits, (size_t) g_.n_expert * B) && w->buf(w->rw, (size_t) 8 * B) && w->buf(w->ids, (size_t) 8 * B);
+                  w->buf(w->rlogits, (size_t) g_.n_expert * B * 2) && w->buf(w->rw, (size_t) 8 * B) && w->buf(w->ids, (size_t) 16 * B);
         if (card == head_) {   // the head and its draws stand on the card that runs the last layer
             ok = ok && w->buf(w->blogits, (size_t) g_.n_vocab * B) &&
                  w->buf(w->lp_buf, kernels::row_logprobs_scratch_floats(W, (int) g_.n_vocab) + (size_t) W * (kernels::kLogprobStride + 1)) &&

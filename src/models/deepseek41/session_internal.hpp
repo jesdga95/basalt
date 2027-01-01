@@ -319,6 +319,7 @@ private:
     void prepare_row0(int32_t token, int64_t pos);
     bool take_row0(int32_t token, int64_t pos);
     void drop_row0();
+    int lookahead_count(int il, int T) const;
     bool enqueue_head(int il, int64_t pos, int32_t token, void* st, bool with_prev_tail, int T = 1);
     bool enqueue_tail(int il, int64_t pos, void* st, int T = 1);
 

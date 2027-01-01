@@ -204,6 +204,16 @@ public:
                     const uint64_t* before);
     /// The reads the last lookup started have landed. (A visit ends its own.)
     bool await_reads(std::string& err) { return visit_reads_ || finish_reads(err); }
+    /// True when this tier has an open file reader caching disk experts into RAM (not direct-VRAM-SSD or shared RAM).
+    bool has_file_reads() const { return reads_.is_open() && !direct_vram_ssd_ && !shared_held_; }
+    /// True when `layer` has disk-backed experts eligible for speculative RAM prefetch.
+    bool has_file_experts(int layer) const {
+        return has_file_reads() && !visit_reads_ && !tier_failed_ && homes_.file > 0 && layer >= 0 &&
+               layer < n_layers_ && !ram_.empty() && ram_[(size_t) layer] != nullptr;
+    }
+    /// Speculatively prefetches disk-only experts of `next_layer` into RAM places at lower priority than demand reads.
+    /// Instant no-op when `!has_file_experts(next_layer)`.
+    bool prefetch_ahead(int next_layer, const int32_t* ahead_ids, int k, std::string& err);
     /// Whether `visit`, not `lookup`, reads the file experts: ExpertTierSpec::visit_reads, where it applies.
     bool visit_reads() const { return visit_reads_; }
     /// The CPU worker owns the layer's RAM places from launch to merge, then lookup owns them until launch.
@@ -382,6 +392,9 @@ public:
     int64_t peer_lookups() const { return peer_hits_; }
     /// Of the CPU's, those read from the file.
     int64_t file_lookups() const { return file_hits_; }
+    int64_t ahead_issued() const { return ahead_issued_; }
+    int64_t ahead_hits() const { return ahead_hits_; }
+    int64_t ahead_inflight_hits() const { return ahead_inflight_hits_; }
     /// True when every expert of every layer in this tier currently resides on the main card.
     bool all_on_main() const;
     /// The experts only the file holds.
@@ -564,6 +577,8 @@ private:
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
     /// Every read of the last batch has landed. A failed one leaves its RAM place vacant.
     bool finish_reads(std::string& err);
+    void cancel_ahead();
+    void cancel_ahead_slot(int& slot_idx);
     const uint8_t* blob_of(int layer, int e) const;
     const uint8_t* slot_ptr(int32_t slot) const;
     uint64_t slot_total() const { return (uint64_t) (base_slots() + ext_slots()); }   ///< slot numbers in use
@@ -781,9 +796,22 @@ private:
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup or visit
     FileReads::ReadState read_states_[kMaxK] = {};
+    const FileReads::ReadState* read_ptrs_[kMaxK] = {};
     int read_index_[kMaxK] = {};                 ///< its entry -> blob in the current batch (duplicate picks share a blob)
     int read_experts_[kMaxK] = {};               ///< blob -> expert, for invalidating failed reads
     int read_layer_ = 0;
+    static constexpr int kMaxAhead = 16;
+    struct AheadBatch {
+        int layer = -1, count = 0;
+        uint64_t gen = 0;
+        int32_t experts[kMaxAhead] = {};
+        int32_t slots[kMaxAhead] = {};
+        bool matched[kMaxAhead] = {};
+        FileReads::ReadState states[kMaxAhead] = {};
+        std::atomic<bool> cancel[kMaxAhead] = {};
+    };
+    AheadBatch ahead_[2];
+    int ahead_cur_ = -1, ahead_promoted_ = -1;
     std::vector<std::vector<int32_t>> vacant_ram_; ///< failed reads' RAM places, available for another demand read
     bool visit_reads_ = false;              ///< visit, not lookup, reads the file experts
     uint64_t visits_ = 0;                   ///< the visits so far, visited_'s clock (stamp_ follows a window later)
@@ -889,6 +917,7 @@ private:
 
     core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_pairs()
     int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, promoted_home_ = 0, promoted_peer_ = 0, upgraded_peer_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
+    int64_t ahead_issued_ = 0, ahead_hits_ = 0, ahead_inflight_hits_ = 0;
 };
 
 // (inline: the models that do not link the tier's other code call it too)

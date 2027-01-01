@@ -61,4 +61,18 @@ bool router_select_latent_rows(int rows);
 void router_select(const float* logits, const float* bias, int n_tokens, const RouterArgs& a, int32_t* ids, float* weights,
                    void* stream);
 
+/// Fused dual-router for layer L and speculative 1-layer-ahead lookahead for layer L+1 from the same input `x`.
+/// Layer L's `(logits, ids, weights)` match `router` / `router_bf16` bit-for-bit; `ahead_ids` [T][k_ahead] holds
+/// the top-`k_ahead` (1 <= k_ahead <= 16) experts of `gate_next` + `bias_next` (without `--route-prior`).
+void router_with_lookahead(const float* x, const float* gate, const float* bias,
+                           const float* gate_next, const float* bias_next,
+                           int n_tokens, const RouterArgs& a, int k_ahead,
+                           float* logits, float* logits_ahead,
+                           int32_t* ids, int32_t* ahead_ids, float* weights, void* stream);
+void router_bf16_with_lookahead(const float* x, const uint16_t* gate, const float* bias,
+                                const uint16_t* gate_next, const float* bias_next,
+                                int n_tokens, const RouterArgs& a, int k_ahead,
+                                float* logits, float* logits_ahead,
+                                int32_t* ids, int32_t* ahead_ids, float* weights, void* stream);
+
 }  // namespace basalt::kernels

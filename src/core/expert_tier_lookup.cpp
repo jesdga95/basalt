@@ -113,6 +113,7 @@ void ExpertTier::land(int layer) {
 }
 
 void ExpertTier::land_all() {
+    cancel_ahead();
     const bool bulk_ok = finish_bulk();
     if (!bulk_ok) tier_failed_ = true;
     if (!tier_failed_) issue(-1, kAllPieces);
@@ -170,6 +171,7 @@ void ExpertTier::settle(bool drain_restore) {
         }
     }
     drain_direct_pending();
+    cancel_ahead();
     std::string err;
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
     wait_stage_all();
