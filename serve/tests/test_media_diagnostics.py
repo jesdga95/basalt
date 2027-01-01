@@ -71,6 +71,22 @@ class MediaDiagnostics(BothPaths):
             self.assertEqual(carried(request), [SVE, None])
             self.assertRegex(out.getvalue(), r"^\[server\] media=2 read again: 1 cached=1 encoded=0\n$")
 
+    def test_supply_counts_rows_regathered_when_the_file_bytes_fail_verification(self):
+        # _recover_rows restores only spans whose bytes verify. Damage the last span and the row it held is
+        # gathered again alongside the requested row, so the printed count is the rows gathered and
+        # cached + encoded partition it (the recovered middle row is neither).
+        for v in self.each_path():
+            v.cache_limit = 0
+            v.encode(blobs(["a"]))[0].read()
+            request, _ = v.encode(blobs(["a", "b", "c"]))
+            request.path.write_bytes(request.path.read_bytes()[:-3] + b"bad")
+            with mock.patch.object(vision, "VISION_CACHE_BYTES", 0):
+                seen = handed(v)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertTrue(request.supply("media rows needed 0"))
+            self.assertEqual(seen, [b"a", b"c"])                 # b came from the file, a and c were re-encoded
+            self.assertRegex(out.getvalue(), r"^\[server] media=3 read again: 2 cached=0 encoded=2\n$")
+
 
 if __name__ == "__main__":
     unittest.main()
