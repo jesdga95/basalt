@@ -13,7 +13,8 @@ Follow the [agent workflow](adding-a-model/agent-workflow.md) to check whether t
 the session runs in the cloud or locally. Reserve resources for a local session and continue testing
 with the remaining capacity. [Check for existing BF16 weights and a Quality Suite v2 or WikiText
 KLD reference](adding-a-model/agent-workflow.md#check-for-a-bf16-pack-and-quality-reference)
-before recreating either. Keep a record of evidence across runs.
+before starting integration. If neither the BF16 pack nor the quality reference has been created,
+ask whether to create both first and wait for the user's decision. Keep a record of evidence across runs.
 Use [troubleshooting](adding-a-model/troubleshooting.md) to isolate failures.
 
 Never infer full support from coherent text, skipped tests, matching partial scores or one timing.

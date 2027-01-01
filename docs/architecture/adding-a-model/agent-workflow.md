@@ -46,11 +46,22 @@ generation settings and recorded checksums before reusing a reference.
 - [WikiText KLD](../../precision/quality.md#reproduce-the-reference) typically uses a BF16 GGUF
   with `llama-perplexity` to generate a `.kld` base.
 
-Reuse a verified reference even if the original weights are no longer local. If only the weights
-exist, follow the applicable generation procedure. If neither is available, continue independent
-work and record the missing inputs. A reference file alone does not establish that the candidate
-was scored. Record the [quality checks](precision.md#build-a-reference-that-covers-the-workload)
-actually run and any remaining coverage gaps.
+If neither a BF16 pack nor a quality reference has been created, ask before starting model
+integration, even if the original checkpoint is available.
+
+> Would you like me to create the BF16 pack and generate a Quality Suite v2 or WikiText KLD
+> reference before I start integrating the model?
+
+Wait for the user's decision. If they agree, create and verify both artifacts before integration.
+Use the source required by the chosen reference method. If a missing checkpoint, unsupported
+architecture or resource limit prevents completion, explain the blocker and ask whether to proceed
+without the missing artifact. If the user declines preparation, continue integration and record
+the outstanding validation.
+
+If a verified reference already exists, reuse it even if the original weights are no longer local.
+If only the BF16 pack exists, follow the applicable reference generation procedure. A reference
+file alone does not establish that the candidate was scored. Record the
+[quality checks](precision.md#build-a-reference-that-covers-the-workload) actually run and any gaps.
 
 ## Keep a handoff record
 
