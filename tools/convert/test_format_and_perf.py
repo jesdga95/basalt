@@ -17,7 +17,7 @@ import checkpoint as C  # noqa: E402
 import checkpoint_experts as CE  # noqa: E402
 import model_sections as S  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
-from gguf_writer import GGUFWriter  # noqa: E402
+from gguf_writer import GGUFWriter, dequantize_q2_0, quantize_q2_0  # noqa: E402
 from model_file import HEADER_BYTES, ModelFile, ModelWriter, append_section, undo_append  # noqa: E402
 
 
@@ -273,6 +273,159 @@ class GgufWriterUtf8Test(unittest.TestCase):
                 f.seek(g.data_start + g.tensors[0].offset)
                 got = np.frombuffer(f.read(arr.nbytes), dtype="<f4")
             np.testing.assert_array_equal(got, arr)
+
+
+def _ref_writer_quantize_q2_0(w: np.ndarray) -> bytes:
+    import struct
+    w = np.asarray(w, dtype=np.float32).reshape(-1)
+    if w.size % 64:
+        raise ValueError(f"Q2_0 needs a multiple of 64 elements, got {w.size}")
+    blocks = w.reshape(-1, 64)
+    out = bytearray()
+    for b in blocks:
+        amax = float(np.max(np.abs(b)))
+        d = amax
+        code = np.zeros(64, dtype=np.uint8) if d == 0 else \
+            np.clip(np.rint(b / d).astype(np.int32) + 1, 0, 3).astype(np.uint8)
+        packed = np.zeros(16, dtype=np.uint8)
+        for j in range(64):
+            packed[j // 4] |= np.uint8(code[j] << ((j % 4) * 2))
+        out += struct.pack("<e", d)
+        out += packed.tobytes()
+    return bytes(out)
+
+
+def _ref_writer_dequantize_q2_0(raw: bytes) -> np.ndarray:
+    import struct
+    nblocks = len(raw) // 18
+    out = np.empty(nblocks * 64, dtype=np.float32)
+    for i in range(nblocks):
+        d = struct.unpack_from("<e", raw, i * 18)[0]
+        qs = raw[i * 18 + 2: i * 18 + 18]
+        for j in range(64):
+            c = (qs[j // 4] >> ((j % 4) * 2)) & 0x03
+            out[i * 64 + j] = (c - 1) * d
+    return out
+
+
+class GgufWriterQ20AndKvTest(unittest.TestCase):
+    def test_quantize_q2_0_exact_matches_reference(self):
+        rng = np.random.default_rng(101)
+        blocks = [
+            np.zeros(64, dtype=np.float32),
+            np.full(64, np.float32(-0.0), dtype=np.float32),
+            np.array([0.0, -0.0] * 32, dtype=np.float32),
+            np.full(64, np.float32(1e-40), dtype=np.float32),
+            np.array([np.uint32(1).view(np.float32)] + [0.0] * 63, dtype=np.float32),
+            np.linspace(-2.0, 2.0, 64, dtype=np.float32),
+            np.array([1.0, -1.0, 0.5, -0.5] * 16, dtype=np.float32),
+            np.array([3.0, -3.0, 1.5, -1.5] * 16, dtype=np.float32),
+            np.array([np.float32(65504.0), np.float32(-65504.0), np.float32(32752.0), np.float32(-32752.0)] * 16,
+                     dtype=np.float32),
+            np.array([np.nextafter(np.float32(65520.0), np.float32(0.0))] + [np.float32(-1.0)] * 63, dtype=np.float32),
+            np.array([-np.nextafter(np.float32(65520.0), np.float32(0.0))] + [np.float32(1.0)] * 63, dtype=np.float32),
+            np.array([np.float32(2.0), np.nextafter(np.float32(1.0), np.float32(0.0)),
+                      np.float32(1.0), np.nextafter(np.float32(1.0), np.float32(2.0))] * 16, dtype=np.float32),
+            np.array([np.float32(2.0), np.nextafter(np.float32(-1.0), np.float32(0.0)),
+                      np.float32(-1.0), np.nextafter(np.float32(-1.0), np.float32(-2.0))] * 16, dtype=np.float32),
+        ]
+        x = np.concatenate([np.stack(blocks), rng.standard_normal((128, 64)).astype(np.float32)], axis=0)
+        self.assertEqual(quantize_q2_0(x), _ref_writer_quantize_q2_0(x))
+        self.assertEqual(quantize_q2_0(x[::3]), _ref_writer_quantize_q2_0(x[::3]))
+        self.assertEqual(quantize_q2_0(x[:4].astype(np.float64)), _ref_writer_quantize_q2_0(x[:4].astype(np.float64)))
+        ro = x[:8].copy()
+        ro.flags.writeable = False
+        self.assertEqual(quantize_q2_0(ro), _ref_writer_quantize_q2_0(ro))
+        self.assertEqual(quantize_q2_0(np.empty(0, dtype=np.float32)), b"")
+        with self.assertRaises(ValueError):
+            quantize_q2_0(np.zeros(63, dtype=np.float32))
+        for bad in (np.float32(65520.0), np.float32(-65520.0), np.float32(1e38)):
+            with self.subTest(bad=float(bad)), self.assertRaises(OverflowError):
+                quantize_q2_0(np.full(64, bad, dtype=np.float32))
+        nonfinite = np.stack([
+            np.array([np.inf, 1.0, -1.0, 0.0] * 16, dtype=np.float32),
+            np.array([-np.inf, 1.0, -1.0, 0.0] * 16, dtype=np.float32),
+            np.array([np.nan, 1.0, -1.0, 0.0] * 16, dtype=np.float32),
+        ])
+        with np.errstate(invalid="ignore"):
+            self.assertEqual(quantize_q2_0(nonfinite), _ref_writer_quantize_q2_0(nonfinite))
+
+    def test_dequantize_q2_0_exact_matches_reference(self):
+        import struct
+        # Exhaustively check every non-NaN fp16 bit pattern plus canonical +/-qNaN, across all byte codes 0..255.
+        fp16_vals = [b for b in range(65536) if (b & 0x7C00) != 0x7C00 or (b & 0x03FF) == 0]
+        fp16_vals.extend((0x7E00, 0xFE00))
+        chunks = []
+        for idx, bits in enumerate(fp16_vals):
+            qs = bytes((idx * 16 + k) & 0xFF for k in range(16))
+            chunks.append(struct.pack("<H", bits) + qs)
+        raw = b"".join(chunks)
+        got = dequantize_q2_0(raw)
+        want = _ref_writer_dequantize_q2_0(raw)
+        self.assertEqual(got.dtype, np.float32)
+        np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
+        self.assertEqual(dequantize_q2_0(b"").size, 0)
+        self.assertEqual(dequantize_q2_0(b"\x00" * 17).size, 0)
+        # Trailing bytes past a multiple of 18 are ignored.
+        np.testing.assert_array_equal(
+            dequantize_q2_0(raw[:19]).view(np.uint32),
+            _ref_writer_dequantize_q2_0(raw[:19]).view(np.uint32),
+        )
+        np.testing.assert_array_equal(
+            dequantize_q2_0(bytearray(raw[:36])).view(np.uint32),
+            want[:128].view(np.uint32),
+        )
+        np.testing.assert_array_equal(
+            dequantize_q2_0(memoryview(raw[:36])).view(np.uint32),
+            want[:128].view(np.uint32),
+        )
+
+    def test_kv_bytes_numeric_batch_and_fallbacks(self):
+        import struct
+        w = GGUFWriter()
+
+        def ref_kv(key: str, type_name: str, value) -> bytes:
+            from gguf_writer import _META_IDS
+            out = bytearray()
+            kb = key.encode("utf-8")
+            out += struct.pack("<Q", len(kb)) + kb
+            if type_name.startswith("array:"):
+                elem = type_name.split(":", 1)[1]
+                out += struct.pack("<I", _META_IDS["array"])
+                out += struct.pack("<I", _META_IDS[elem])
+                out += struct.pack("<Q", len(value))
+                for v in value:
+                    out += GGUFWriter._scalar(elem, v)
+                return bytes(out)
+            out += struct.pack("<I", _META_IDS[type_name])
+            out += GGUFWriter._scalar(type_name, value)
+            return bytes(out)
+
+        cases = [
+            ("k.u8", "array:u8", [0, 1, 255]),
+            ("k.u8.empty", "array:u8", []),
+            ("k.i8", "array:i8", [-128, 0, 127]),
+            ("k.u16", "array:u16", [0, 65535]),
+            ("k.i16", "array:i16", [-32768, 32767]),
+            ("k.u32", "array:u32", [0, 1, 0xFFFFFFFF]),
+            ("k.i32", "array:i32", [-2147483648, 0, 2147483647]),
+            ("k.u64", "array:u64", [0, 1 << 63, (1 << 64) - 1]),
+            ("k.i64", "array:i64", [-(1 << 63), 0, (1 << 63) - 1]),
+            ("k.f32", "array:f32", [0.0, -0.0, 1.5, float("inf"), float("-inf"), float("nan")]),
+            ("k.f64", "array:f64", [0.0, -0.0, 1.25, float("inf"), float("-inf"), float("nan")]),
+            ("k.tuple", "array:i32", (10, -20, 30)),
+            ("k.ndarray", "array:f32", np.array([1.0, -2.5, 3.25], dtype=np.float32)),
+            ("k.bool", "array:bool", [True, False, True]),
+            ("k.bool.empty", "array:bool", []),
+            ("k.str", "array:string", ["a", "héllo", "日本語", ""]),
+            ("k.str.empty", "array:string", []),
+            ("k.scalar", "u32", 42),
+        ]
+        for key, typ, val in cases:
+            with self.subTest(key=key):
+                self.assertEqual(w._kv_bytes(key, typ, val), ref_kv(key, typ, val))
+        with self.assertRaises(KeyError):
+            w._kv_bytes("k.nested", "array:array:i32", [[1, 2], [3]])
 
 
 class ModelFileAppendUndoTest(unittest.TestCase):

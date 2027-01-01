@@ -81,6 +81,7 @@ int pair_v8_grouped_check(cudaStream_t s) {
     CK(cudaMalloc(&d_gui, kG * 4));
     CK(cudaMalloc(&d_di, kG * 4));
 
+    std::vector<float> h_hid_ref((size_t) kE * FF);
     for (int g = 0; g < kG; ++g) {
         const int cnt = start[g + 1] - start[g];
         const int32_t st1[2] = {0, cnt}, ng1 = 1;
@@ -90,6 +91,10 @@ int pair_v8_grouped_check(cudaStream_t s) {
         CK(cudaMemcpy(d_dst, dst.data() + start[g], (size_t) cnt * 4, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(d_tok, tok.data() + start[g], (size_t) cnt * 4, cudaMemcpyHostToDevice));
         k::exl3_expert_grouped(lays[g], d_ptr, d_start, d_ng, d_dst, d_tok, 1, cnt, d_x, d_scr, d_out_ref, s, 1, kLim);
+        const float* d_hid = k::exl3_expert_hidden(lays[g], d_ptr, d_start, d_ng, cnt, d_scr, s, kLim);
+        CK(cudaMemcpyAsync(h_hid_ref.data() + (size_t) start[g] * FF, d_hid, (size_t) cnt * FF * 4,
+                           cudaMemcpyDeviceToHost, s));
+        CK(cudaStreamSynchronize(s));
     }
 
     // Bundled v8 dispatch: group by gu_type and d_type separately
@@ -124,15 +129,39 @@ int pair_v8_grouped_check(cudaStream_t s) {
 
     k::exl3_expert_grouped_v8(H, FF, d_ptr, d_start, d_ng, d_dst, d_tok, d_vo, d_do, d_gui, gu_b.data(), (int) gu_b.size(),
                               d_di, d_b.data(), (int) d_b.size(), kE, d_x, d_scr, d_out_v8, s, kLim);
+    const float* d_hid_v8 = k::exl3_expert_hidden_v8(H, FF, d_ptr, d_start, d_ng, d_vo, kE, d_scr, s, kLim);
 
-    std::vector<float> h_ref((size_t) kE * H), h_v8((size_t) kE * H);
+    std::vector<float> h_ref((size_t) kE * H), h_v8((size_t) kE * H), h_hid_v8((size_t) kE * FF);
     CK(cudaMemcpyAsync(h_ref.data(), d_out_ref, h_ref.size() * 4, cudaMemcpyDeviceToHost, s));
     CK(cudaMemcpyAsync(h_v8.data(), d_out_v8, h_v8.size() * 4, cudaMemcpyDeviceToHost, s));
+    CK(cudaMemcpyAsync(h_hid_v8.data(), d_hid_v8, h_hid_v8.size() * 4, cudaMemcpyDeviceToHost, s));
     CK(cudaStreamSynchronize(s));
 
     const bool exact = std::memcmp(h_ref.data(), h_v8.data(), h_ref.size() * 4) == 0;
-    std::printf("PAIR1 v8 bundled multi-rate (%d groups, %zu gu / %zu down buckets) vs separate: %s\n",
-                kG, gu_b.size(), d_b.size(), exact ? "BIT-EXACT ok" : "DIFFER FAIL");
+    const bool exact_hid_v8 = std::memcmp(h_hid_ref.data(), h_hid_v8.data(), h_hid_ref.size() * 4) == 0;
+    // Also verify original-basis hidden h against double-precision CPU reference on group 0's entries.
+    bool ok_hid_cpu = true;
+    {
+        Ref ref;
+        ref.decode(fmts[0], h_blobs[0].data());
+        const uint8_t* v = h_blobs[0].data() + fmts[0].bytes - fmts[0].tail;
+        for (int e = start[0]; e < start[1]; ++e) {
+            const float* xt = x.data() + (size_t) tok[e] * H;
+            std::vector<double> xd(xt, xt + H), gg((size_t) FF), uu((size_t) FF), hh((size_t) FF);
+            matrix_d(ref.g, v, v + 2 * H, H, FF, xd.data(), gg.data());
+            matrix_d(ref.u, v + 2 * (H + FF), v + 2 * (2 * H + FF), H, FF, xd.data(), uu.data());
+            for (int r = 0; r < FF; ++r) {
+                const double gv = std::min(gg[(size_t) r], (double) kLim);
+                const double uv = std::max(std::min(uu[(size_t) r], (double) kLim), -(double) kLim);
+                hh[(size_t) r] = gv / (1.0 + std::exp(-gv)) * uv;
+            }
+            std::vector<float> got_h(h_hid_ref.begin() + (size_t) e * FF, h_hid_ref.begin() + (size_t) (e + 1) * FF);
+            ok_hid_cpu = ok_hid_cpu && err_ok(err_of(got_h, hh));
+        }
+    }
+    std::printf("PAIR1 v8 bundled multi-rate (%d groups, %zu gu / %zu down buckets) vs separate: %s (hidden v8 %s, cpu %s)\n",
+                kG, gu_b.size(), d_b.size(), exact ? "BIT-EXACT ok" : "DIFFER FAIL",
+                exact_hid_v8 ? "BIT-EXACT ok" : "DIFFER FAIL", ok_hid_cpu ? "ok" : "FAIL");
 
     // Band-pair cp.async (>= 512 blocks) and small-grid rows fallback (< 512 blocks on BOTH gu & down):
     // covers all 25 W16 PAIR1 rates (static + dynamic, KIND=1/2), nc=1..10 (NARROW/WIDE/multi-chunk), and NWARP=4/5/8,
@@ -265,17 +294,21 @@ int pair_v8_grouped_check(cudaStream_t s) {
         k::exl3_expert_grouped_v8_dev(H, FF, d_descs, d_eids, d_ptr, d_start, d_ng, d_dst, d_tok, kG, kE, d_x, d_scr,
                                       d_out_dev, s, 0, kLim);
     }
-    std::vector<float> h_dev((size_t) kE * H);
+    const float* d_hid_dev = k::exl3_expert_hidden_v8_dev(H, FF, d_descs, d_eids, d_ptr, d_start, d_ng, d_dst, kE,
+                                                          d_scr, s, kLim);
+    std::vector<float> h_dev((size_t) kE * H), h_hid_dev((size_t) kE * FF);
     CK(cudaMemcpyAsync(h_dev.data(), d_out_dev, h_dev.size() * 4, cudaMemcpyDeviceToHost, s));
+    CK(cudaMemcpyAsync(h_hid_dev.data(), d_hid_dev, h_hid_dev.size() * 4, cudaMemcpyDeviceToHost, s));
     CK(cudaStreamSynchronize(s));
     const bool exact_dev = std::memcmp(h_ref.data(), h_dev.data(), h_ref.size() * 4) == 0;
-    std::printf("PAIR1 v8 device-planned multi-rate (%d groups) vs separate: %s\n",
-                kG, exact_dev ? "BIT-EXACT ok" : "DIFFER FAIL");
+    const bool exact_hid_dev = std::memcmp(h_hid_ref.data(), h_hid_dev.data(), h_hid_ref.size() * 4) == 0;
+    std::printf("PAIR1 v8 device-planned multi-rate (%d groups) vs separate: %s (hidden %s)\n",
+                kG, exact_dev ? "BIT-EXACT ok" : "DIFFER FAIL", exact_hid_dev ? "BIT-EXACT ok" : "DIFFER FAIL");
     cudaFree(d_descs); cudaFree(d_eids); cudaFree(d_out_dev);
 
     for (auto* p : d_blobs) cudaFree(p);
     cudaFree(d_x); cudaFree(d_out_ref); cudaFree(d_out_v8); cudaFree(d_scr);
     cudaFree(d_ptr); cudaFree(d_start); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok);
     cudaFree(d_vo); cudaFree(d_do); cudaFree(d_gui); cudaFree(d_di);
-    return (exact && exact_bp && exact_dev) ? 0 : 1;
+    return (exact && exact_bp && exact_dev && exact_hid_v8 && ok_hid_cpu && exact_hid_dev) ? 0 : 1;
 }

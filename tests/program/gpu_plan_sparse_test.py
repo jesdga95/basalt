@@ -66,6 +66,16 @@ def qwen_kv_bytes(basalt, model, env, resident, slots=1):
     return sum(c["kv"]["bytes"] for c in p["memory"]["cards"])
 
 
+def check_qwen_host_copy(basalt, model, env):
+    args = ("--gpu", "0", "--kv", "int8", "--spec", "0", "--max-context", "4096")
+    for flags, budget in ((("--mmap-experts",), 0), (("--resident-experts", "--resident-budget-gib", "1"), 1 << 30)):
+        p, _ = plan(basalt, model, env, *args, *flags)
+        m = p["memory"]
+        expected = min(budget, m["experts"]["bytes"])
+        if m["host"]["expert_bytes"] != expected:
+            raise SystemExit(f"FAIL {model}: {flags} expected {expected} host expert bytes, got {m['host']['expert_bytes']}")
+
+
 def check_qwen_cache(basalt, model, env):
     # Asking for the automatic count should cost the same bytes, including on a mixed-size pack.
     args = ("--gpu", "0", "--kv", "int8", "--spec", "0", "--max-context", "4096")
@@ -143,6 +153,7 @@ def main():
                 print(f"ok {pack}: {m['verdict']}, weights {[c['weights'] for c in m['cards']]}")
                 if sparse["arch"] == "qwen4exp":
                     check_qwen_cache(basalt, copy, env)
+                    check_qwen_host_copy(basalt, copy, env)
                     if sparse["visible_count"] >= 2:
                         check_split_reads(basalt, copy, env)
                     args = ("--gpu", "0", "--kv", "k8v4", "--spec", "0", "--max-context", "262144", "--kv-resident")

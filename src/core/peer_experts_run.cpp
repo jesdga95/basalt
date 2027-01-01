@@ -146,7 +146,7 @@ bool PeerExperts::plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t
 
 bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const void* meta_map, void* d_meta,
                                 const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s,
-                                std::string& err, float* out_override) {
+                                std::string& err, float* out_override, bool scatter) {
     if (groups <= 0 || rows <= 0) return true;
     if (armed_L_.gelu) {
         err = "peer experts: STQ/EXL3 peer dispatch does not support GELU";
@@ -231,6 +231,7 @@ bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const 
                                             dm.vec_off, dm.dn_off, dm.gu_idx, gu_b, n_gu, dm.d_idx, d_b, n_d,
                                             rows, d_x_, d_scratch_, d_out_, s, armed_L_.swiglu_limit,
                                             armed_L_.gate_softcap, armed_L_.up_softcap);
+    if (!scatter) return true;
     if (out_override != nullptr) {
         try {
             basalt::kernels::scatter_rows_f32(d_out_, out_override, dm.out_row, rows, n_embd_, s);
@@ -629,7 +630,7 @@ bool PeerExperts::open_adapters(std::string& err) {
 
 // `finish` ends every share before the next is launched, so the mapped rows below are free to write
 bool PeerExperts::add_adapters(const kernels::NativeExpertLayout& L, bool tile, void* plan, int64_t cap, const int32_t* ids, int64_t k, int rows,
-                               std::string& err) {
+                               std::string& err, bool stq_v8) {
     if (adapters_.tokens == nullptr) return true;
     if (m_ad_ == nullptr || rows > kMetaMax) { err = "peer experts: no room for the rows' adapters"; return false; }
     for (int r = 0; r < rows; ++r) {
@@ -640,14 +641,20 @@ bool PeerExperts::add_adapters(const kernels::NativeExpertLayout& L, bool tile, 
     std::atomic_thread_fence(std::memory_order_seq_cst);
     basalt::kernels::PdlScope plain(false);
     using kernels::adapter::Num;
-    const void* h = tile ? d_scratch_ : kernels::native_expert_hidden(L, d_scratch_, rows, stream_);
-    if (h == nullptr) { err = "peer experts: an adapter on experts of this format"; return false; }
     const Meta dm(plan, cap);
+    const void* h = tile ? d_scratch_
+                         : stq_v8 ? kernels::exl3_expert_hidden_v8(n_embd_, n_ff_, dm.ptr, dm.start, dm.count,
+                                                                   dm.vec_off, rows, d_scratch_, stream_,
+                                                                   L.swiglu_limit, L.gate_softcap, L.up_softcap)
+                                  : kernels::native_expert_hidden(L, d_scratch_, rows, stream_);
+    if (h == nullptr) { err = "peer experts: an adapter on experts of this format"; return false; }
     kernels::adapter::WindowExperts p;
     p.start = dm.start; p.groups = dm.count; p.dst = dm.dst; p.ids = m_ad_;
     p.pairs = rows; p.used = 1; p.experts = (int) n_expert_;
+    const int ff = stq_v8 ? (int) n_ff_ : (int) L.n_ff;
+    const int embd = stq_v8 ? (int) n_embd_ : (int) L.n_embd;
     kernels::adapter::window_experts(adapters_.slots, {m_ad_ + kMetaMax, 1, adapters_.stride}, p, h,
-                                     !tile ? Num::F32 : L.gu_type == 46 ? Num::BF16 : Num::F16, tile, (int) L.n_ff, d_out_, (int) L.n_embd, stream_);
+                                     !tile ? Num::F32 : L.gu_type == 46 ? Num::BF16 : Num::F16, tile, ff, d_out_, embd, stream_);
     return true;
 }
 
@@ -669,8 +676,19 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
         if (!ensure_stq_scratch(err)) return false;
         if (!ck(cudaMemcpyAsync(d_x_, direct ? x : h_x_, (size_t) (n_tok * n_embd_) * sizeof(float), cudaMemcpyHostToDevice, s), "input", err))
             return false;
-        if (!launch_stq_v8(layer, n_tok * k, h_meta_, nullptr, d_meta_, plan_experts_, groups, rows, s, err, direct ? out : nullptr))
+        const bool ad = adapters_.tokens != nullptr;
+        if (!launch_stq_v8(layer, n_tok * k, h_meta_, nullptr, d_meta_, plan_experts_, groups, rows, s, err,
+                           (!ad && direct) ? out : nullptr, !ad))
             return false;
+        if (ad) {
+            if (!add_adapters(L, false, d_meta_, n_tok * k, ids, k, rows, err, true)) return false;
+            if (direct) {
+                const Meta dm(d_meta_, n_tok * k);
+                try {
+                    basalt::kernels::scatter_rows_f32(d_out_, out, dm.out_row, rows, n_embd_, s);
+                } catch (const std::exception& e) { err = std::string("peer experts: scatter: ") + e.what(); return false; }
+            }
+        }
         if (direct) {
             launched_direct_ = true;
             return true;
