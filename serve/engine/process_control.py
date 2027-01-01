@@ -23,11 +23,12 @@ def _enc_path(path) -> str:
 
 
 class _GiveWay:
-    """An encode that may give way: the tokens that may still pass it (`room`), the video groups `done`, and
-    the control lines' epoch when it last gave them up."""
+    """An encode that may give way: the tokens it still has to encode (`weight`) and those that may still pass it
+    (`room`), the video groups `done`, and the control lines' epoch when it last gave them up."""
 
-    def __init__(self, room: int):
-        self.room, self.done, self.epoch = room, 0, None
+    def __init__(self, weight: int):
+        self.weight = self.room = weight
+        self.done, self.epoch = 0, None
 
 
 class WakeEvent(threading.Event):
@@ -430,7 +431,7 @@ class EngineControl:
     ENC_PIXELS = 32 << 20   # the most in one command of several pictures: three A4 pages at 300 dpi
     ENC_IMAGES = 64         # and of small ones
     # What an encode weighs in the line for the control lines, in tokens to read: requests under half of it pass.
-    IMAGE_WEIGHT = 2048     # each picture still to encode
+    IMAGE_WEIGHT = 2048     # a picture of unknown size
     VIDEO_WEIGHT = 32768
 
     def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False, pixels: list | None = None,
@@ -441,13 +442,16 @@ class EngineControl:
         `pixels` a command takes ENC_PIXELS of them and ENC_IMAGES images, and has the time limit for itself. `enough(lines)` is asked before
         each command, with the lines so far: when it is true, no more are encoded. ValueError carries the engine's refusal."""
         got: list[str] = []
-        way = _GiveWay(len(jobs) * self.IMAGE_WEIGHT)
+        rate, most = (int((self.info or {}).get(k) or 0) for k in ("image_tokens_mp", "image_tokens_most"))
+        weights = [min(most, max(1, n * rate >> 20)) if n and rate else self.IMAGE_WEIGHT for n in pixels or [0] * len(jobs)]
+        way = _GiveWay(sum(weights))
 
         def command(new: list[str]) -> tuple[str, int] | None:
             """The next command and how many images it has, after the lines of those before it."""
             at = len(got) + len(new)
             if at == len(jobs) or enough is not None and enough(got + new):
                 return None
+            way.weight = sum(weights[at:])
             part = jobs[at:]
             if pixels:
                 fit = sum(n <= self.ENC_PIXELS for n in itertools.accumulate(pixels[at:at + self.ENC_IMAGES]))
@@ -455,7 +459,7 @@ class EngineControl:
             fields = " ".join(f"{_enc_path(img)} {_enc_path(out)}" for img, out in part)
             return f"{'ENCM' if register else 'ENC'} {fields}", len(part)
         while first := command([]):
-            got += self._encode(*first, "image", timeout, (len(jobs) - len(got)) * self.IMAGE_WEIGHT, way, command)
+            got += self._encode(*first, "image", timeout, way.weight, way, command)
         return got
 
     def encode_video(self, video, out, words: str = "", timeout: float | None = None) -> str:
@@ -532,7 +536,7 @@ class EngineControl:
                         way.room -= max(passing, self.PASS_MIN)
                     elif following := more(got):
                         self._send(following[0])
-                        replies, deadline = replies + following[1], time.monotonic() + timeout
+                        replies, deadline, weight = replies + following[1], time.monotonic() + timeout, way.weight
                 elif line.startswith("ENC YIELDED "):
                     way.done = int(line.split()[2])
                     way.room -= max(passing, self.PASS_MIN)     # as a prompt read counts those that pass it

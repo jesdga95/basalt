@@ -152,6 +152,9 @@ int SessionRuntime::init_after_input() {
     const bool encode_yields = sessions_[0]->encode_turns() != basalt::model::ModelSession::EncodeTurns::None;
     std::printf("INFO %s media_cache=1 media_references=1%s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
                 encode_yields ? " encode_yields=1" : "", yield_media ? " prefill_yield_media=1" : "");
+    // by these two the server weighs the pictures of a request that waits: a megapixel's tokens, and the most a picture makes
+    if (encode_yields)
+        std::printf("INFO image_tokens_mp=%d image_tokens_most=%d\n", sessions_[0]->image_tokens(1024, 1024), sessions_[0]->image_tokens(16384, 16384));
     kv_ceiling_note();
     std::printf("READY %lld stop\n", (long long) o.max_context);
     std::fflush(stdout);
