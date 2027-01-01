@@ -202,10 +202,15 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
         const basalt::model::SplitSpec s8 = split_spec_of(p8, 8192, KvType::I8, c, 0, 0, kSplitMargin);
         const uint64_t gcell = ((uint64_t) kv_cell_bytes(KvType::I8, 2, 128) + 15) & ~(uint64_t) 15;
         check(s8.layer[3] == expected_layer + 2 * gcell * 8192, "an 8-bit global layer: its four MXFP8 matrices and its cells");
-        const uint64_t pp_nv = PromptPath::bytes(p8.geo, false, false), pp_mx = PromptPath::bytes(p8.geo, false, false, 0, true);
-        check(pp_mx >= pp_nv + (uint64_t) kChunk * 19968 * 2, "PromptPath::bytes counts an 8-bit pack's fp16 SwiGLU rows");
+        const auto mx_prompt = [](const Geometry& g, bool split) {
+            return PromptPath::bytes(g, false, false, 0, true, 0, split);
+        };
+        check(mx_prompt(p8.geo, true) - mx_prompt(p8.geo, false) == (uint64_t) kChunk * 19968 * sizeof(uint16_t),
+              "the MXFP8 SwiGLU rows borrow attention storage on one card");
         Geometry g_wide_ff = p8.geo;
         g_wide_ff.n_ff *= 2;
+        check(mx_prompt(g_wide_ff, true) == mx_prompt(g_wide_ff, false),
+              "SwiGLU rows too large for the attention storage keep a separate buffer");
         check(split_pipe_bytes(p8.geo, 4, false, true) == split_pipe_bytes(g_wide_ff, 4, false, true),
               "MXFP8 head_mx_q sizes for E rather than n_ff");
 
