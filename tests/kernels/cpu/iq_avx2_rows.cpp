@@ -102,6 +102,34 @@ int iq_rows_cases(bool vnni, bool bmi2, bool avx512, int& bad, int& compared, st
         std::printf("  act_quant_q8_1_avx2 vs scalar (edge values, %d chunks): %d bit-diffs\n", got.nchunks, quant_diffs);
     }
 
+    // Probe each code position with a one-hot activation. Each packed byte
+    // runs through all 256 inputs, with different values in adjacent bytes.
+    {
+        constexpr int rows = 256, stride = 19;
+        std::vector<uint8_t> w(rows * stride);
+        for (int r = 0; r < rows; ++r) {
+            w[r * stride + 1] = 0x3c;  // fp16 one
+            for (int j = 0; j < 16; ++j) w[r * stride + 2 + j] = (uint8_t) (r + 17 * j);
+        }
+        cpu::ActQ a{};
+        a.nchunks = 2;
+        a.scale[0] = a.scale[1] = 1.f;
+        const cpu::ActQ* ap = &a;
+        float result[rows], *out = result;
+        for (int i = 0; i < 64; ++i) {
+            a.q[i] = 1;
+            a.hx[i / 32] = 1.f;
+            cpu::q2_0_gguf_rows_multi_avx2(w.data(), stride, 1, &ap, 1, &out, 0, rows);
+            for (int r = 0; r < rows; ++r) {
+                const int code = (w[r * stride + 2 + i / 4] >> (2 * (i % 4))) & 3;
+                if (result[r] != code - 1.f) ++bad;
+                ++compared;
+            }
+            a.q[i] = 0;
+            a.hx[i / 32] = 0.f;
+        }
+    }
+
     // Odd row strides exercise unaligned half loads. Compare every token position to the old single-token rows.
     {
         constexpr uint16_t scales[] = {0, 0x8000, 1, 0x83ff, 0x0400, 0x3800, 0xbc00, 0x7bff, 0xfbff};

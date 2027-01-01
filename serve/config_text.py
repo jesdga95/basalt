@@ -185,7 +185,11 @@ class _Lines:
         self.blank = without_comments(text)
         self.twice: list[tuple[int, str]] = []          # (line, key) of a key its block already sets
         self.blocks = {}                                # "server", "engine", "models[0]" -> (its line, {key as written: line})
+        seen = set()
         for name, at, start, _ in _Block(self.blank, self.blank.index("{")).members:
+            if name in seen:
+                self.twice.append((self.line(at), name))
+            seen.add(name)
             if name == "models" and self.blank[start] == "[":
                 for i, (_, entry, *_) in enumerate(_Block(self.blank, start).members):
                     self._add(f"models[{i}]", entry, entry)

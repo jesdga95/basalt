@@ -151,6 +151,7 @@ public:
     bool sparse_down() const;                 ///< true when RAM W_down is col-major permuted
     size_t down_off() const;                  ///< byte offset of W_down inside an expert blob
     bool off_card() const;
+    bool all_on_card() const;
     bool frozen() const;
     uint64_t free_floor() const;
     bool failed(std::string& err) const;

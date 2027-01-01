@@ -12,8 +12,30 @@ from serve.config import checked_sampling  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
+from serve.live import LiveRequest  # noqa: E402
 from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
+
+
+class PauseAfter(MockEngine):
+    """Yield a script and pause after `pause_at` tokens so a test can read the live reply state."""
+
+    def __init__(self, tokenizer, script, pause_at):
+        super().__init__(tokenizer, script, max_context=1 << 16)
+        self.pause_at = pause_at
+        self.paused = threading.Event()
+        self.go = threading.Event()
+
+    def _run(self, ids, max_new, sampling, cancel, embeddings=None):
+        ids = ids.ids() if hasattr(ids, "ids") else ids
+        self.requests.append((list(ids), dict(sampling or {})))
+        for i, t in enumerate(self.script[:max_new]):
+            if cancel.is_set():
+                return
+            yield t
+            if i + 1 == self.pause_at:
+                self.paused.set()
+                self.go.wait(5)
 
 
 class ThinkingTemperatureKeys(unittest.TestCase):
@@ -111,6 +133,96 @@ class ThinkingTemperatureKeys(unittest.TestCase):
         text = {kind: "".join(e.text for k, e in events if k == "event" and e.kind == kind) for kind in ("reasoning", "content")}
         self.assertEqual(text, {"reasoning": "plan", "content": "answer"})
 
+    def test_mistral5_keeps_think_phase_sampling_until_think_opens(self):
+        # Mistral 5 opens [THINK] itself, so the parser starts in content. That is still an unopened reply.
+        from serve.models.mistral5 import EOS, Mistral5, Mistral5Parser, Mistral5Template
+
+        self.assertEqual(Mistral5Parser().state, "content")
+
+        class Tok(ByteTokenizer):
+            SPECIALS = ["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", EOS]
+
+        tok = Tok()
+        engine = MockEngine(tok, ["[THINK]plan[/THINK]" + "x" * 40, "answer" + EOS])
+        svc = Service(engine, tok, Mistral5Template(), dialect=Mistral5())
+        request = {"temperature": 0.2, "thinking_temperature": 0.9}
+        with patch.object(svc, "think_close_id", return_value=37), \
+             patch.object(svc, "think_close_seq", return_value=[12, 34]):
+            events = list(svc.run(tok.encode("prompt"), True, None, 256, request, threading.Event()))
+        first = engine.requests[0][1]
+        self.assertEqual(first["temperature"], 0.9)
+        self.assertEqual(tuple(first[k] for k in ("thinking_temperature", "think_close", "think_close_seq")),
+                         (0.9, 37, "12,34"))
+        self.assertEqual([s["temperature"] for _, s in engine.requests], [0.9, 0.2])
+        self.assertNotIn("thinking_temperature", engine.requests[1][1])
+        text = {kind: "".join(e.text for k, e in events if k == "event" and e.kind == kind) for kind in ("reasoning", "content")}
+        self.assertEqual(text, {"reasoning": "plan", "content": "answer"})
+
+    def test_mistral5_direct_answer_keeps_the_first_piece_across_the_switch(self):
+        # Thinking stays on, but the model answers without [THINK]. The first piece is the think pass;
+        # it is kept once, and the rest of the answer is the next pass.
+        from serve.models.mistral5 import EOS, Mistral5, Mistral5Template
+
+        class Tok(ByteTokenizer):
+            SPECIALS = ["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", EOS]
+
+        tok = Tok()
+        engine = MockEngine(tok, ["x", "answer" + EOS])
+        svc = Service(engine, tok, Mistral5Template(), dialect=Mistral5())
+        request = {"temperature": 0.2, "thinking_temperature": 0.9}
+        events = list(svc.run(tok.encode("prompt"), True, None, 64, request, threading.Event()))
+        self.assertEqual(len(engine.requests), 2)
+        first, second = engine.requests[0][1], engine.requests[1][1]
+        self.assertEqual(first["temperature"], 0.9)
+        self.assertEqual(first["thinking_temperature"], 0.9)
+        self.assertIn("think_close", first)
+        self.assertEqual(second["temperature"], 0.2)
+        self.assertNotIn("thinking_temperature", second)
+        self.assertNotIn("think_close", second)
+        self.assertNotIn("think_close_seq", second)
+        content = "".join(e.text for k, e in events if k == "event" and e.kind == "content")
+        self.assertEqual(content, "xanswer")
+        self.assertEqual(content.count("x"), 1)
+        self.assertEqual("".join(e.text for k, e in events if k == "event" and e.kind == "reasoning"), "")
+
+    def test_content_after_thinking_is_answering_before_the_first_answer_token(self):
+        # Other dialects sit in "content" after the close. That is the answer, even before its first token.
+        tok = ByteTokenizer()
+        close = "</think>\n\n"
+        pause_at = len(tok.encode("plan" + close, parse_special=True))
+        engine = PauseAfter(tok, "plan" + close + "answer", pause_at)
+        svc = Service(engine, tok, ChatTemplate.from_file(Path(__file__).resolve().parents[1] / "chat_template.jinja"))
+        live = LiveRequest("r1", "s1", None)
+        live.thinking = True
+        th = threading.Thread(target=lambda: list(svc.run(
+            tok.encode("<think>\n"), True, None, 256, {"temperature": 0.2}, threading.Event(), live=live)))
+        th.start()
+        self.assertTrue(engine.paused.wait(5))
+        self.assertEqual(live.state, "answering")
+        engine.go.set()
+        th.join(5)
+
+    def test_mistral5_is_thinking_while_content_waits_for_think(self):
+        from serve.models.mistral5 import EOS, Mistral5, Mistral5Template
+
+        class Tok(ByteTokenizer):
+            SPECIALS = ["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", EOS]
+
+        tok = Tok()
+        # A held prefix of [THINK] keeps the parser in content until the opener arrives.
+        pause_at = 1
+        engine = PauseAfter(tok, "[THINK]plan[/THINK]answer" + EOS, pause_at)
+        svc = Service(engine, tok, Mistral5Template(), dialect=Mistral5())
+        live = LiveRequest("r2", "s2", None)
+        live.thinking = True
+        th = threading.Thread(target=lambda: list(svc.run(
+            tok.encode("prompt"), True, None, 256, {"temperature": 0.2}, threading.Event(), live=live)))
+        th.start()
+        self.assertTrue(engine.paused.wait(5))
+        self.assertEqual(live.state, "thinking")
+        engine.go.set()
+        th.join(5)
+
     def test_request_and_default_temperature_get_closing_ids(self):
         for defaults, request, expected in (
             ({}, {"thinking_temperature": 0.9}, (0.9, 37, "12,34")),
@@ -148,7 +260,7 @@ class ThinkingTemperatureKeys(unittest.TestCase):
             tag = dialect.reasoning_close.strip()
             with self.subTest(dialect=dialect.name, tag=tag):
                 class DialectTok(ByteTokenizer):
-                    SPECIALS = [tag]
+                    SPECIALS = [tag, "[TOOL_CALLS]", "[ARGS]"] if dialect.name == "mistral5" else [tag]
 
                 tok = DialectTok()
                 want_id = tok.encode(tag, parse_special=True)[-1]
@@ -158,9 +270,8 @@ class ThinkingTemperatureKeys(unittest.TestCase):
                 self.assertEqual(svc.think_close_id(), want_id)
                 self.assertNotEqual(want_id, ord(">"))
                 self.assertEqual(svc.think_close_seq(), want_seq)
-                if dialect.name != "mistral5":   # Mistral5 starts in content state until [THINK], so phase_sampling omits think_close on pass 0
-                    list(svc.run(tok.encode("prompt"), True, None, 64, {"thinking_temperature": 0.9}, threading.Event()))
-                    self.assertEqual(engine.requests[0][1]["think_close"], want_id)
+                list(svc.run(tok.encode("prompt"), True, None, 64, {"thinking_temperature": 0.9}, threading.Event()))
+                self.assertEqual(engine.requests[0][1]["think_close"], want_id)
 
 
 if __name__ == "__main__":

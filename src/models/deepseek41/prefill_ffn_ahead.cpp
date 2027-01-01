@@ -162,8 +162,13 @@ int PrefillFfnImpl::peer_count(int layer, const std::vector<int64_t>& ram_rows, 
     const double pre_cycles = use_lead ? ((qb && qb->type == GGML_TYPE_MXFP8) ? prefillp::kPreRouteCyclesMxfp8
                                                                                : prefillp::kPreRouteCycles)
                                        : 0.0;
-    if (tier_ && tier_->share_for(layer))
-        return tier_->peer_take(layer, ram_rows, main_rows, main_bytes, peer_rows, tokens, pre_cycles);
+    if (tier_ && tier_->share_for(layer)) {
+        const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + layer)];
+        return tier_->peer_take(layer, ram_rows, main_rows, main_bytes, peer_rows, tokens, pre_cycles,
+                                iq_layer(el) ? prefill::iq::macs_per_sm_cycle(el.gu_type, el.d_type)
+                                             : prefill::kMmqMacsPerSmCycle,
+                                /*add_return=*/true);
+    }
     if (!split_share_) return 0;
     const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + layer)];
     const double lead = split_rates_.sm_hz0 > 0 ? (double) tokens * pre_cycles / split_rates_.sm_hz0 : 0.0;
@@ -276,19 +281,15 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
             stays[(size_t) e] = 1;
         }
     } else if (tier_->pool()) {
-        // Take the smallest jobs first, keeping at least as many pinned experts on the bus as the CPU has rows.
         // When a split-mode PeerShare helper GPU is already running in parallel on its own PCIe link, skip the slower CPU
         // fallback once T >= 512 so neither GPU stalls waiting on cpu_thread.join().
         const bool skip_cpu = split_share_ != nullptr && T >= 512;
-        for (int c = 1; !skip_cpu && c <= kCpuRows; ++c) {
-            for (int e : used) {
-                const core::ExpertTier::Source src = tier_->locate(tl, e);
-                if (!src.pinned || (int) by[(size_t) e].size() != c || stays[(size_t) e]) continue;
-                const int rows = (int) cpu.pair.size();
-                if (rows + c > pinned - (int) cpu.jobs.size() - 1 || rows + c > host.share_rows) break;
-                cpu.add(g_, host, src.pinned, by[(size_t) e], tok_row);
-                stays[(size_t) e] = 1;
-            }
+        // Which experts are copied early can depend on earlier reads, so reproducible mode chooses without them.
+        const auto* early = il == early_layer_ && !m_.tiers().reproducible ? &early_ : nullptr;
+        for (int e : prefillp::cpu_small_experts(used, by, pinned, host.share_rows, skip_cpu ? 0 : kCpuRows, early,
+                                                 [&](int x) { return tier_->locate(tl, x).pinned; })) {
+            cpu.add(g_, host, tier_->locate(tl, e).pinned, by[(size_t) e], tok_row);
+            stays[(size_t) e] = 1;
         }
     }
     // the second card's: its own experts, and the RAM ones it reads over its own link where that prices lower
@@ -321,8 +322,10 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     }
     if (cpu.pair.empty() && peer.empty()) return true;
     used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return stays[(size_t) e] != 0; }), used.end());
-    int64_t at = 0;
-    for (int e : used) at += (int64_t) by[(size_t) e].size();
+    int64_t at = s.cpu_at;
+    if (!s.prefix_rows) {
+        for (int e : used) at += (int64_t) by[(size_t) e].size();
+    }
     if (!peer.empty()) {
         if (!start_peer(il, T, x, w, by, peer, at, at, map_h, s.peer_acc, stream, err, input_ready_event)) return false;
         s.peer = true;
@@ -330,6 +333,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         s.peer_share = active_share(tl);
         s.peer_stream = stream;
     }
+    if (s.prefix_rows && s.peer_acc) at = s.cpu_at + T;
     s.cpu_at = at;
     for (size_t i = 0; i < cpu.pair.size(); ++i) map_h[(size_t) cpu.pair[i]] = (int32_t) (at + (int64_t) i);
     if (cpu.pair.empty()) return true;

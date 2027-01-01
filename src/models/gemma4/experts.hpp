@@ -46,6 +46,7 @@ public:
     /// After layer l's router: the rows and choices of the pairs off the card to the host (`xr` the router's unweighted
     /// normed rows, `w` the experts' norm weights); and the window's choices into the log.
     void ring(int l, int rows, const float* xr, const float* w, const int32_t* ids, cudaStream_t stream);
+    void log_choices_for_test(int l, int rows, const int32_t* ids, cudaStream_t stream);
     /// After the card's own pairs: the host's rows of layer l into `out` (row r * k + slot); then the layer's event.
     void merge(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream);
     /// Once the window is launched: each layer's queued copies go out behind its event.

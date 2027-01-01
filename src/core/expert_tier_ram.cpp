@@ -52,6 +52,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         ema_peer_.assign((size_t) n_layers_, 0.0f);
         ema_obs_.assign((size_t) n_layers_, 0u);
         peer_owner_.assign((size_t) n_layers_ * homes_.peer, -1);
+        peer_slot_bytes_.assign((size_t) n_layers_ * homes_.peer, 0);
         for (size_t c = 0; c < peers_.size(); ++c) {
             std::vector<int64_t> sizes;
             for (int l = split_.on() ? 0 : blocks_.lo[c]; l < (split_.on() ? n_layers_ : blocks_.hi[c]); ++l) {
@@ -146,6 +147,8 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     peers_[(size_t) peer_card_of(l, n_peer)]->admit(l, e, local);
                     ++n_peer;
                     peer_owner_[(size_t) slot] = e;
+                    peer_slot_bytes_[(size_t) slot] =
+                        (peer_compact_ && has_per_expert(l)) ? blob_bytes_at(l, e) : s_.layers[(size_t) l].blob_bytes;
                     device_home[idx] = local;   // the load sink finds the card from the expert (home_card)
                     if (dup_left > 0) {   // the peer ranks come in routing order: the first ones past the RAM head
                         held.push_back(e);
@@ -424,6 +427,8 @@ bool ExpertTier::attach(std::string& err) {
     }
     promoted_ = 0;
     promoted_home_ = 0;
+    promoted_peer_ = 0;
+    upgraded_peer_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
     open_promo_stage();
@@ -557,6 +562,7 @@ void ExpertTier::publish_held(cudaStream_t stream) {
     if (held_dev_ == nullptr) return;
     cudaEventSynchronize(held_ev_);   // the last publish's copies have read the staging
     const size_t ne = (size_t) n_expert_;
+    const bool has_file = homes_.file > 0;
     for (int l = 0; l < n_layers_;) {
         // a run of layers that changed goes out in one copy
         const auto changed = [&](int layer) {
@@ -564,7 +570,7 @@ void ExpertTier::publish_held(cudaStream_t stream) {
             int32_t* pin = held_pin_ + (size_t) layer * ne;
             int32_t* pub = held_pub_.data() + (size_t) layer * ne;
             for (int e = 0; e < n_expert_; ++e) {
-                const int32_t v = held(layer, e) ? 0 : -1;
+                const int32_t v = held(layer, e) ? 0 : (has_file && !pinned(layer, e)) ? kernels::ResidentTabs::kInFile : -1;
                 c |= v != pub[e];
                 pin[e] = pub[e] = v;
             }
