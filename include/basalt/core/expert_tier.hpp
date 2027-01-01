@@ -214,6 +214,17 @@ public:
     /// Run the reading experts on the CPU as each blob lands. `start`/`tok`/`row` are null for single-token decode.
     bool run_reading_cpu(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
                          float* rows, std::string& err);
+    /// Whether finish_reading_hybrid can stage `layer`'s landed file reads through fetch scratch: one card, whose RAM tier
+    /// caches the file in page-locked places (fetch_spill_hits).
+    bool can_stage_ssd_reads(int layer) const;
+    /// Queues the experts idx[0..n) of the lookup, whose `dev` blobs are complete once `ready` is reached, on the main stream.
+    using SsdGpuDispatch = std::function<bool(const int* idx, int n, cudaEvent_t ready, std::string& err)>;
+    /// run_reading_cpu with the main card's help: the reads land in fetch scratch for `dispatch_gpu` or on the CPU pool
+    /// (core::policy::ssd_gpu_want), beside a CPU share the caller started. A staged expert gets a device blob in `lk`,
+    /// marked `fetched`. On return every CPU row, the caller's share included, is in `rows` and the staged ones are queued on
+    /// `main`; `main` must not wait for the host meanwhile. After a failure neither the reads, the pool nor a stream is busy.
+    bool finish_reading_hybrid(int layer, const float* x, Lookup& lk, const int* start, const int* tok, const int* row,
+                               float* rows, cudaStream_t main, const SsdGpuDispatch& dispatch_gpu, std::string& err);
     /// Run off-card experts on the pool, writing n_embd floats per expert. Keep lk and rows until finish_cpu.
     /// Start the reading subset only after finish_cpu and await_reads.
     void start_cpu(int layer, const float* x, const Lookup& lk, float* rows, bool reading = false);
