@@ -21,7 +21,7 @@ import zipfile
 from collections import OrderedDict
 from xml.etree import ElementTree
 
-from serve.api._office_sheets import _dates, _sheet
+from serve.api._office_sheets import _numbers, _sheet
 from serve.api.pdf_fonts import add_character_maps
 from serve.api.pdf_png import stored_png
 from serve.engine.image_source import _WS, IMAGE_MAX_BYTES, ImageRefused, ImageSources, load_image
@@ -664,12 +664,12 @@ def _read_office(data: bytes, name: str, kind: str, main: str) -> tuple[str, str
             listed = {link.get("Type", "").rpartition("/")[2]: _resolve_ooxml_target(base, link.get("Target", "")).lower()
                       for link in links.iter(f"{_PR}Relationship")}
             strings, styles = (listed[k] if listed.get(k) in names else f"{base}{k}.xml".lower() for k in ("sharedStrings", "styles"))
-            dates = _dates(workbook, part(styles) if styles in names else None)
+            numbers = _numbers(workbook, part(styles) if styles in names else None)
             del workbook
             shared = [_text_of_node(si, f"{_S}t") for si in part(strings).iter(f"{_S}si")] if strings in names else []
             room, texts = [MAX_OFFICE_BYTES], []   # characters of cell text still allowed, over all sheets
             for title, path in sheets:
-                texts.append(f"[sheet {title}]\n" + _sheet(part(path), shared, dates, room, MAX_OFFICE_BYTES, _text_of_node))
+                texts.append(f"[sheet {title}]\n" + _sheet(part(path), shared, numbers, room, MAX_OFFICE_BYTES, _text_of_node))
             return "\n\n".join(texts), f'sheets="{len(sheets)}"'
     except ValueError:
         raise
