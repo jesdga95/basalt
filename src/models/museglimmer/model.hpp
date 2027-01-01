@@ -162,13 +162,13 @@ struct LayerSlab {
 
 /// Whether layer `l`'s five projections (NVFP4 and/or STQ_PAIR1) can be packed into one device slab, and its layout.
 bool make_layer_slab(const Pack& pack, int l, LayerSlab& out);
-/// One device slab holds every STQ_PAIR1 drafter projection (`dflash.*`) at 4 KiB offsets, avoiding per-matrix 2 MiB
+/// One device slab holds the NVFP4 and STQ_PAIR1 drafter projections at 4 KiB offsets, avoiding per-matrix 2 MiB
 /// rounding.
 struct DraftSlab {
     std::map<std::string, uint64_t> offsets;
     uint64_t slab_bytes = 0;
 };
-/// Whether the pack holds STQ_PAIR1 drafter projections that can be packed into one device slab, and its layout.
+/// Whether the pack holds drafter projections that can be packed into one device slab, and its layout.
 bool make_draft_slab(const Pack& pack, DraftSlab& out);
 /// Whether a layer's gate, up and down are not all STQ or all NVFP4: an adapted MLP runs them as one format's products.
 bool mlp_formats_mixed(const Pack& pack);
