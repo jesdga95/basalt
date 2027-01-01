@@ -12,7 +12,8 @@ int main() {
     cudaStream_t st = nullptr;
     unsigned *dev = nullptr, *out = nullptr;
     if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaMalloc(&dev, kWords * 4) != cudaSuccess || cudaHostAlloc(&out, 4, cudaHostAllocDefault) != cudaSuccess) {
+        cudaMalloc(reinterpret_cast<void**>(&dev), kWords * 4) != cudaSuccess ||
+        cudaHostAlloc(reinterpret_cast<void**>(&out), 4, cudaHostAllocDefault) != cudaSuccess) {
         std::printf("setup failed\n");
         return 1;
     }
