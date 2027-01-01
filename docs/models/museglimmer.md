@@ -78,7 +78,8 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   chunk early. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
   rounded to NVFP4 with the release's static input scales (the SwiGLU and its rounding in one kernel), the attention
   projections' (the normed residual, the gated attention) with per-token scales. The attention runs flash style on the
-  fp16 tensor cores. The chunk does not run the head.
+  fp16 tensor cores. A global layer sums 32 channels of a score and one tile of values in fp16 before adding the
+  partial sums in fp32. A window layer sums in fp32 throughout. The chunk does not run the head.
 - **Chunk of a `--kv-resident auto` start:** the engine tries 4,096, 2,048 and 1,024 rows in order. It uses the
   largest chunk that leaves room for every global layer in VRAM. If all three would spill, it uses 4,096
   rows for throughput. Available VRAM and the reserve still determine whether the full cache fits.
