@@ -5,6 +5,7 @@
 // thinking temperature, xtc) keeps its slot drawing alone, and so does a difference in the shared settings.
 #include "basalt/kernels/sampler.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 
@@ -83,6 +84,19 @@ int run_sampler_rows_batchable_test() {
     check(sampler_list_len(0, V) > kSamplerNarrowMax, "top_k 0 over a full vocabulary is a wide list");
     check(sampler_list_len(200, V) > kSamplerNarrowMax, "top_k 200 is a wide list");
     check(sampler_list_len(kSamplerNarrowMax, V) <= kSamplerNarrowMax, "a list of the narrow limit is narrow");
+    check(sampler_list_len(0, 17) == 17 && sampler_list_len(-1, 17) == 17 &&
+          sampler_list_len(18, 17) == 17 && sampler_list_len(16, 17) == 16,
+          "a small vocabulary bounds the list even without a top-k limit");
+
+    // A rejected draft resumes from the accepted prefix, never the discarded suffix.
+    const int32_t prompt[] = {5, 7}, proposed[] = {7, 9, 12, 13}, resumed[] = {5, 7, 7, 9}, corrected[] = {0, 3};
+    int32_t first[16], next[8];
+    penalty_rows(prompt, 2, proposed, 4, 4, first);
+    penalty_rows(resumed, 4, corrected, 2, 4, next);
+    const int32_t prefix[] = {-1, 5, 7, 7, 5, 7, 7, 9};
+    const int32_t suffix[] = {7, 7, 9, 0, 7, 9, 0, 3};
+    check(std::equal(prefix, prefix + 8, first) && std::equal(suffix, suffix + 8, next),
+          "a resumed history retains repeats and token zero, dropping both rejected drafts");
     std::printf("sampler_rows_batchable_test: %d failures\n", fails);
     return fails == 0 ? 0 : 1;
 }

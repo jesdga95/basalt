@@ -16,6 +16,7 @@
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/model/session_check.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cuda_runtime.h>
@@ -396,6 +397,7 @@ void run(const std::string& pack, const char* kv, bool drafter, Mode mode, bool 
           "the same greedy tokens after parking and restoring the global cells" + at_kv);
     const bool reusable = mode == Mode::Single && kv_host_vmm && !kv_auto && name == "int8";
     check(s.reuses_restored_cells() == reusable, "only explicit single-card host INT8 returns the restored buffers" + at_kv);
+    check(s.copies_cells() == (mode != Mode::Tensor), "a tensor pair offers no direct copy between slots" + at_kv);
     if (kv_auto) {
         core::ConversationKvReuse reuse{std::move(cells), at, at, {}};
         check(s.cells_capture_bytes(at + 24, &reuse) == SIZE_MAX, "auto keeps full captures" + at_kv);
@@ -452,6 +454,58 @@ void run(const std::string& pack, const char* kv, bool drafter, Mode mode, bool 
           "a short-context graph gives the same logits after the ring wraps as a fresh window" + at_kv);
 }
 
+void run_session_copy(const std::string& pack, const char* kv, bool drafter, bool split, bool kv_host_vmm = false,
+                      bool kv_auto = false) {
+    const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
+    constexpr int kContext = 8192, kPrompt = 6400;   // past a window layer's 6240-cell ring
+    model::LoadRequest req;
+    req.paths = {pack};
+    req.max_context = kContext;
+    req.sessions = 2;
+    req.kv = kv;
+    req.kv_host_vmm = kv_host_vmm;
+    req.kv_host_vmm_auto = kv_auto;
+    req.draft = drafter;
+    req.spec = drafter ? 16 : 0;
+    req.prompt_cache_every = models::museglimmer::kChunk;
+    if (split) {
+        req.gpus.mode = program::GpuMode::Split;
+        req.gpus.given = {0.5, 0.5};
+        for (int i = 0; i < 2; ++i) {
+            model::GpuCards::Card c;
+            c.device = c.index = i;
+            c.label = "GPU " + std::to_string(i);
+            size_t free = 0, total = 0;
+            if (cudaSetDevice(i) != cudaSuccess || cudaMemGetInfo(&free, &total) != cudaSuccess) std::exit(1);
+            c.free = free;
+            req.gpus.cards.push_back(c);
+        }
+        if (cudaSetDevice(0) != cudaSuccess) std::exit(1);
+    }
+    model::Started started;
+    need(a->start(req, started), "start 2-session copy check");
+    const std::string tag = " (" + std::string(kv) + (kv_auto ? " host-vmm auto" : kv_host_vmm ? " host-vmm" : "") +
+                            (split ? " split" : "") + ")";
+    if (started.sessions.size() < 2) {
+        std::printf("note: only %zu session(s) started%s; skipping copy check\n", started.sessions.size(), tag.c_str());
+        return;
+    }
+    std::vector<int32_t> prompt(kPrompt);
+    for (int i = 0; i < kPrompt; ++i) prompt[(size_t) i] = token_at(i);
+    std::vector<model::ModelSession*> ss = {started.sessions[0].get(), started.sessions[1].get()};
+    check(!ss[1]->can_copy_cells_from(*ss[0], 1), "unpopulated source cannot copy cells" + tag);
+    model::SessionCopyCheck out;
+    const model::Result r = model::check_session_copy(
+        ss.data(), (int) ss.size(), prompt, 8, started.model->desc().n_vocab,
+        {core::running_copy_out, core::running_copy_in}, out);
+    check(r.ok() && out.supported && out.copies == 2 && out.max_logprob_delta == 0.0,
+          "check_session_copy current+advanced identical" + tag + (r.ok() ? "" : ": " + r.message));
+    check(!ss[0]->can_copy_cells_from(*ss[0], 64), "self copy is rejected" + tag);
+    check(!ss[1]->can_copy_cells_from(*ss[0], kPrompt + 64), "copy past valid cells is rejected" + tag);
+    ss[0]->kv_trim(0);
+    check(!ss[1]->can_copy_cells_from(*ss[0], 64), "trimmed source cannot copy cells" + tag);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -486,14 +540,18 @@ int main(int argc, char** argv) {
     if (!drafter) std::printf("note: %s carries no drafter; its checks are left out\n", pack.c_str());
     if (split_run) {
         for (const char* kv : {"int8", "fp16", "nvfp4", "fp8"}) run(pack, kv, drafter, Mode::Split, false, wide);
+        run_session_copy(pack, "int8", drafter, true);
         if (drafter) run(pack, "int8", false, Mode::Split);
         if (wide && core::vmm::host_granularity() > 0) run(pack, "int8", drafter, Mode::Split, true, true);
     }
     if (!tensor_only && !split_run) {
         for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter, Mode::Single);
+        run_session_copy(pack, "int8", drafter, false);
         if (core::vmm::host_granularity() > 0) {
             for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter, Mode::Single, true);
             run(pack, "int8", drafter, Mode::Single, true, false, /*kv_auto=*/true);
+            run_session_copy(pack, "int8", drafter, false, true);
+            run_session_copy(pack, "int8", drafter, false, true, /*kv_auto=*/true);
         }
         if (devices < 2) {
             std::printf("skip: tensor cases need two CUDA devices (found %d)\n", devices);

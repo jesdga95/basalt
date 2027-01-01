@@ -9,6 +9,7 @@
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/model_format.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/platform/clock.hpp"
 
 #include <algorithm>
@@ -383,6 +384,43 @@ int main(int argc, char** argv) {
             const uint64_t big_unslabbed = 5 * core::cuda_malloc_bytes(mg::stq_pair_blob_bytes(6656, 6656, 44));
             check(mg::drafter_card_bytes(big) < big_unslabbed,
                   "DraftSlab saves 2 MiB page-rounding overhead on real-sized STQ drafter matrices");
+            mg::Pack native;
+            for (int j = 0; j < 5; ++j) {
+                mg::TensorRef t;
+                t.name = "dflash.fc." + std::to_string(j) + ".weight";
+                t.type = mg::kTypeNvfp4Planes;
+                t.shape = {6656, 6656};
+                t.bytes = kernels::nvfp4p::bytes(6656, 6656);
+                native.tensors[t.name] = t;
+            }
+            auto& scale = native.tensors["dflash.fc.0.scale"];
+            scale.type = mg::kTypeF32, scale.bytes = 4;
+            check(mg::make_draft_slab(native, slab) && slab.offsets.size() == 5 &&
+                      !slab.offsets.contains("dflash.fc.0.scale"), "native projections share a slab without their scales");
+            const auto one = native.tensors.at("dflash.fc.0.weight").bytes;
+            check(slab.slab_bytes == 5 * one && mg::drafter_card_bytes(native) ==
+                      core::cuda_malloc_bytes(5 * one) + core::cuda_malloc_bytes(4), "native projections round once");
+            // [tensor] each card loads its half of the drafter's MLPs on its own: the slab keeps no room for the whole ones
+            mg::Pack pair = native;
+            pair.geo.n_embd = 6656, pair.geo.draft.layers = 1, pair.geo.draft.n_ff = 2 * 6656;
+            for (const char* m : {"ffn_gate", "ffn_up", "ffn_down"}) {
+                mg::TensorRef t = native.tensors.at("dflash.fc.0.weight");
+                t.name = "dflash.blk.0." + std::string(m) + ".weight";
+                t.bytes = 2 * one;
+                pair.tensors[t.name] = t;
+            }
+            check(!mg::draft_mlp_shared(pair.geo) && mg::make_draft_slab(pair, slab) && slab.slab_bytes == 11 * one,
+                  "one card's slab holds the drafter's MLPs");
+            pair.geo.tensor = true;
+            check(mg::draft_mlp_shared(pair.geo) && mg::make_draft_slab(pair, slab) && slab.offsets.size() == 5 && slab.slab_bytes == 5 * one,
+                  "a tensor pair's slab leaves the MLPs out");
+            check(mg::drafter_card_bytes(pair) == core::cuda_malloc_bytes(5 * one) + 3 * core::cuda_malloc_bytes(2 * one) + core::cuda_malloc_bytes(4),
+                  "and its plan counts them beside the slab");
+            native.tensors["dflash.fc.0.weight"] = big.tensors.at("dflash.fc.0.weight");
+            native.has_stq = native.has_stq_drafter = true;
+            check(mg::make_draft_slab(native, slab) && slab.offsets.size() == 5 &&
+                      mg::drafter_card_bytes(native) == core::cuda_malloc_bytes(slab.slab_bytes) + core::cuda_malloc_bytes(4),
+                  "mixed drafter counts both formats once");
         }
         // 2. MXFP8 (8-bit) trunk + pure STQ drafter
         {

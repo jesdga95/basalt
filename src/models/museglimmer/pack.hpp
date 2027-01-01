@@ -22,7 +22,7 @@ struct DraftGeometry {
 };
 
 /// Rows of a prompt chunk (prompt.hpp) at most, and of one where the larger chunk's buffers would push KV off the card.
-constexpr int kChunk = 4096, kSmallChunk = 2048;
+constexpr int kChunk = 4096, kSmallChunk = 2048, kMinChunk = 1024;
 
 struct Geometry {
     int n_layers = 0, n_embd = 0, n_vocab = 0, n_ff = 0;
@@ -32,7 +32,7 @@ struct Geometry {
     int64_t context_length = 0;
     std::vector<bool> swa;                        ///< per layer: a sliding-window layer (else global, no rotary positions)
     DraftGeometry draft;                          ///< the pack's drafter (draft.layers 0: none)
-    int chunk = kChunk;                           ///< a start's prompt chunk (kChunk or kSmallChunk): its rings hold the window and one
+    int chunk = kChunk;                           ///< a start's prompt chunk (kMinChunk to kChunk): its rings hold the window and one
     int adapter_rank = 0;                         ///< the highest rank of a start's adapters (at least 1); 0: it has none
     bool tensor = false;                          ///< the start runs --gpu-mode tensor: two cards hold half of every layer each
 

@@ -1,5 +1,5 @@
 // src/models/museglimmer/drafter_load.cpp - the drafter's weights to the main card (drafter.hpp): its NVFP4 projections as
-// the release stores them (or opt-in STQ_PAIR1 projections packed into one slab), the convolutions' kernel projections and
+// the release stores them and any STQ_PAIR1 projections in one slab, the convolutions' kernel projections and
 // selector hidden projection BF16 or STQ_PAIR1, the selector codebooks BF16 as stored, and the norms' and base kernels'
 // BF16 values as fp32 (exact).
 #include "models/museglimmer/drafter.hpp"
@@ -123,7 +123,7 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
     if (has_slab) {
         slab_base = static_cast<uint8_t*>(device_buf(slab.slab_bytes));
         if (!slab_base) {
-            err = "out of device memory loading drafter STQ slab";
+            err = "out of device memory loading drafter slab";
             return false;
         }
     }
@@ -131,18 +131,13 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
         const std::string tname = name + ".weight";
         const TensorRef* t = pack_.find(tname);
         int rate_n = 0;
-        if (t && stq_pair_type(t->type, rate_n)) {
-            w->has_stq = true;
-            if (has_slab) {
-                auto it = slab.offsets.find(tname);
-                if (it != slab.offsets.end() && it->second <= slab.slab_bytes)
-                    return stq_tensor_into_dev(tname, rows, K, reads, file, slab_base + it->second,
-                                               slab.slab_bytes - it->second, stq, err);
-            }
-            return proj_mat(name, rows, K, reads, file, nv, stq, err);
-        }
-        w->has_nvfp4 = true;
-        return mat(name, rows, K, reads, file, nv, err);
+        if (t && stq_pair_type(t->type, rate_n)) w->has_stq = true;
+        else w->has_nvfp4 = true;
+        const auto it = slab.offsets.find(tname);
+        if (has_slab && it != slab.offsets.end())
+            return proj_mat_into_dev(name, rows, K, reads, file, slab_base + it->second, slab.slab_bytes - it->second,
+                                     nv, stq, err);
+        return proj_mat(name, rows, K, reads, file, nv, stq, err);
     };
     const int64_t E = g.n_embd, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd, dyn = 4 * E / d.conv_group;
     for (int j = 0; j < kTaps; ++j)

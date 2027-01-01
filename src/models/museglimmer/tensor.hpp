@@ -61,7 +61,7 @@ struct PromptLane {
 /// two): whole chunks of row_logprobs, somewhat more than half, for the other card's rows cross both ways.
 int64_t draft_head_rows0(const Geometry& g);
 /// Whether two cards run half of each of the drafter's MLPs: tensor mode, whose drafters are all NVFP4 (tensor_refusal), and a
-/// width that divides on tile boundaries. The loader, the memory plan and the products' workspace ask here.
+/// width that divides on tile boundaries. The loader, its slab, the memory plan and the products' workspace ask here.
 bool draft_mlp_shared(const Geometry& g);
 /// Card 1's device bytes for its share of the drafts' head beside its rows: a pass's logits and their chunks' results.
 uint64_t draft_head_bytes1(const Geometry& g, int rows);

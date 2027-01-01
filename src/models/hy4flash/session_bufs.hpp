@@ -5,6 +5,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/prefill/moe_stq.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
 #include "models/hy4flash/context_policy.hpp"
 
@@ -154,6 +155,9 @@ struct Scratch {
     // staged per slot, and the stream and events that overlap the dequant with the GEMMs (build_scratch)
     void *stq_dq_gu[kStqDqSlots] = {}, *stq_dq_dn[kStqDqSlots] = {};
     void *stq_gu = nullptr, *stq_fused_scr = nullptr;
+    void* stq_pair1_scr = nullptr;
+    int64_t stq_pair1_cap_rows = 0;
+    int stq_pair1_max_group = 0;
     uint8_t* stq_stage_dev[2] = {nullptr, nullptr};
     StqFusedPlan *stq_fused_plan = nullptr;    // device: [layer parity][expert] plans of the fused prompt path
     StqFusedPlan *h_stq_fused_plan = nullptr;  // pinned host twin
@@ -167,6 +171,8 @@ struct Scratch {
     const float** rowptr_d = nullptr;
     const float** h_rowptr = nullptr;
     void* h_plan = nullptr;
+    int32_t* ad_rows = nullptr;
+    float* ad_z = nullptr;
     ~Scratch() {
         const core::OnDevice on(device);
         for (cudaGraphExec_t& g : gbx)

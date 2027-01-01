@@ -8,6 +8,13 @@ using basalt::adapter::Place;
 using basalt::adapter::Places;
 using basalt::adapter::Source;
 
+bool touches_peer(const basalt::adapter::Bank& bank, int64_t layers) {
+    for (int64_t l = 0; l < layers; ++l)
+        for (int p = 0; p < (int) Proj::kCount; ++p)
+            if (on_peer((Proj) p) && bank.touches(adapter_place(l, (Proj) p))) return true;
+    return false;
+}
+
 Places adapter_places(const core::ModelGeometry& g) {
     Places p;
     p.archs = {"qwen4exp"};
