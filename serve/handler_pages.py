@@ -31,9 +31,13 @@ def page_routes(router, shared):
         """The Handler methods behind the console's own routes and the model lookups."""
 
         def _sleep_request(self, path, req):
-            allowed = {"model", "gpu"} if path == "/wake" else {"model"}
-            if set(req) - allowed:
-                raise ValueError('send {}, {"model": NAME}, or for /wake {"gpu": PHYSICAL_INDEX}')
+            allowed = {"model", "gpu"} if path == "/wake" else {"model", "wait_s"}
+            if set(req) - allowed or ("wait_s" in req and len(req) != 1):
+                raise ValueError('send {}, {"model": NAME}, for /sleep {"wait_s": SECONDS}, or for /wake {"gpu": PHYSICAL_INDEX}')
+            if "wait_s" in req:
+                seconds = req["wait_s"]
+                if type(seconds) not in (int, float) or not 0 <= seconds <= 3600:
+                    raise ValueError("wait_s must be a number of seconds from 0 to 3600")
             gpu = req.get("gpu")
             if "gpu" in req and (type(gpu) is not int or gpu < 0):
                 raise ValueError("gpu must be a nonnegative physical GPU index")
@@ -45,7 +49,8 @@ def page_routes(router, shared):
                     return
                 result = router.sleep_model(target, wake=path == "/wake", **({"gpu": gpu} if gpu is not None else {}))
             else:                                       # every loaded model, held until POST /wake
-                result = router.sleep_control(wake=path == "/wake", **({"gpu": gpu} if gpu is not None else {}))
+                result = router.sleep_control(wake=path == "/wake", **({"gpu": gpu} if gpu is not None else {}),
+                                              **({"wait_s": req["wait_s"]} if "wait_s" in req else {}))
             code = {"asleep": 200, "awake": 200, "busy": 409, "unsupported": 501}.get(result, 503)
             body = {"status": str(result)}
             if code == 200 and gpu is not None:
@@ -65,6 +70,8 @@ def page_routes(router, shared):
                     "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
                     "percent": load.get("percent") if load else None, "swap": router.swap_status(),
                     **router.extra_fields()}
+            if router.limited_context(shown) is not None:
+                body["context_limited"] = True
             if shown.loading and getattr(shared, "health_loading_503", False):
                 # --health-loading 503: a proxy in front takes any 200 as ready; this is the load, in the shape it reads
                 pct = body["percent"]
@@ -168,6 +175,7 @@ def page_routes(router, shared):
                     self._read_chunked(CONTROL_BODY_MAX, keep=False)
                     complete = True
                 else:
+                    self._send_continue()
                     complete = len(self.rfile.read(length)) == length
             except BadBody as e:
                 self.close_connection = True

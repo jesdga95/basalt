@@ -38,6 +38,7 @@ struct RecordedEmbed {
     int64_t pos = 0;
     int n_rows = 0;
     float first = 0.0f;
+    int total_tokens = 0;
 };
 
 struct ImageError {};
@@ -98,10 +99,10 @@ struct FakeSession final : basalt::model::ModelSession {
     basalt::model::Result set_logit_bias(const float*) override { return {}; }
 
     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos,
-                                             basalt::model::ImageGrid, const basalt::model::PrefillCallbacks&) override {
+                                             basalt::model::ImageGrid, const basalt::model::PrefillCallbacks& cb) override {
         ++prefill_calls;
         read_order.push_back("image");
-        embeds.push_back({pos, n_rows, rows && n_rows > 0 ? rows[0] : 0.0f});
+        embeds.push_back({pos, n_rows, rows && n_rows > 0 ? rows[0] : 0.0f, cb.total_tokens});
         return {};
     }
 
@@ -171,6 +172,22 @@ struct FakeSession final : basalt::model::ModelSession {
         rows.assign(kEmbd, 3.0f);
         n_rows = 1;
         grid = {1, 1};
+        return {};
+    }
+
+    int video_groups = 0;
+    std::vector<int> video_from;   // each encode_video call's first group
+    bool reads_video() const override { return video_groups > 0; }
+    basalt::model::Result encode_video(const std::string&, double, int, int from,
+                                       const std::function<VideoNext(const std::vector<float>&, int)>& group, int& groups,
+                                       basalt::model::ImageGrid& grid, std::vector<double>& times) override {
+        video_from.push_back(from);
+        for (int g = from; g < video_groups; ++g)
+            if (group(std::vector<float>(kEmbd, (float) g), 1) != VideoNext::Go && g + 1 < video_groups)
+                return {basalt::model::Status::Error, "stopped"};
+        groups = video_groups;
+        grid = {1, 1};
+        times.assign((size_t) groups, 0.0);
         return {};
     }
 };
@@ -279,6 +296,8 @@ std::string put_block(SessionRuntime& rt, int n_rows, float val, uint64_t hash) 
 #include "prepare_image_groups.inc"
 
 }  // namespace
+
+#include "prepare_image_yield.inc"
 
 int main() {
     const std::filesystem::path dir =
@@ -925,6 +944,48 @@ int main() {
         try { h.rt->enc_command("ENC"); }
         catch (const ImageError&) { threw = true; }
         CHECK(threw && h.sess->image_begins == 4 && h.sess->image_dones == 4 && h.sess->image_encodes == 2);
+    }
+
+    test_encode_yields(dir);
+
+    // prefill_embeddings receives the remaining prompt length (image + trailing text), so models size chunk buffers once (#5520).
+    {
+        const auto file = dir / "img_total_tokens.sve";
+        write_media(file, {{0xD1, 1, 2, 1.0f, false}});
+        std::vector<int64_t> ids = {1, 2, 3, kImagePad, kImagePad};
+        ids.insert(ids.end(), 2050, 7);   // 2,049 text prefill rows + 1 final decode token
+        // Live resume right before the 2-row image -> image is read first with total_tokens = 2 + 2049 = 2051.
+        Harness live(false, -1, 4);
+        live.opts.max_context = 8192;
+        live.rt->live = {1, 2, 3};
+        live.rt->live_ok = true;
+        CHECK(live.run_geni(file, ids) == Flow::next);
+        CHECK(live.sess->read_order == (std::vector<std::string>{"image", "text"}));
+        CHECK(live.sess->embeds.size() == 1 && live.sess->embeds[0].pos == 3 && live.sess->embeds[0].total_tokens == 2051);
+        // RAM checkpoint resume right before the image -> same image-first read with total_tokens = 2051.
+        Harness ram(false, -1, 4);
+        ram.opts.max_context = 8192;
+        ram.sess->lag = 1;
+        basalt::core::SavedConversation saved;
+        saved.live.ids = {1, 2, 3, 9};
+        saved.live.state_a.assign(1, 1);
+        basalt::core::ConversationCheckpoint cp;
+        cp.source = basalt::core::ConversationCheckpoint::kPeriodic;
+        cp.ids = {1, 2, 3};
+        cp.state_a.assign(1, 1);
+        saved.checkpoints.push_back(cp);
+        CHECK(ram.rt->conversations->put(std::move(saved)));
+        CHECK(ram.run_geni(file, ids) == Flow::next);
+        CHECK(ram.sess->read_order == (std::vector<std::string>{"image", "text"}));
+        CHECK(ram.sess->embeds.size() == 1 && ram.sess->embeds[0].pos == 3 && ram.sess->embeds[0].total_tokens == 2051);
+        // Two consecutive media blocks (3 rows + 2 rows + 1 decode token) -> 5 then 2.
+        const auto two = dir / "img_two_blocks.sve";
+        write_media(two, {{0xD2, 1, 3, 1.0f, false}, {0xD3, 1, 2, 2.0f, false}});
+        Harness consec;
+        consec.opts.max_context = 8192;
+        CHECK(consec.run_geni(two, {kImagePad, kImagePad, kImagePad, kImagePad, kImagePad, 4}) == Flow::next);
+        CHECK(consec.sess->embeds.size() == 2 && consec.sess->embeds[0].total_tokens == 5 &&
+              consec.sess->embeds[1].total_tokens == 2);
     }
 
     if (g_fail) {

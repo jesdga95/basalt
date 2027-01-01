@@ -127,6 +127,86 @@ bool run_windows(const std::string& path, int fd, uint64_t blob, int ram, std::v
     return ok;
 }
 
+void test_failed_read_latches(const std::string& full_path, uint64_t blob) {
+    constexpr int ram = 2, bad_layer = kLayers - 1, bad_expert = kExperts - 1;
+    const std::string short_path = std::string(BASALT_TEST_TMPDIR) + "/gemma4_experts_test_short.bin";
+    {
+        std::vector<uint8_t> data((size_t) (kLayers * kExperts - 1) * (size_t) blob);
+        std::ifstream in(full_path, std::ios::binary);
+        in.read((char*) data.data(), (std::streamsize) data.size());
+        std::ofstream out(short_path, std::ios::binary | std::ios::trunc);
+        out.write((const char*) data.data(), (std::streamsize) data.size());
+        CHECK(in.good() && out.good());
+    }
+    const int short_fd = platform::open_fd_utf8(short_path);
+    CHECK(short_fd >= 0);
+    if (short_fd >= 0) {
+        float* host_rows = nullptr;
+        CHECK(cudaHostAlloc((void**) &host_rows, (size_t) gemma4::kMoePairs * kDim * sizeof(float),
+                            cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+        cudaStream_t st = nullptr;
+        int32_t* ids = nullptr;
+        const size_t pairs = (size_t) kWide * kUsed;
+        const bool cuda_ok = host_rows != nullptr &&
+                             cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
+                             cudaMalloc((void**) &ids, pairs * sizeof(int32_t)) == cudaSuccess;
+        CHECK(cuda_ok);
+        if (cuda_ok) {
+            std::string err;
+            core::ExpertTierSpec sp;
+            sp.area = "basalt test";
+            sp.name = "gemma4-experts-fail";
+            sp.n_layers = kLayers; sp.n_expert = kExperts; sp.top_k = kUsed; sp.n_embd = kDim; sp.n_ff = kDim;
+            for (int l = 0; l < kLayers; ++l) sp.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+            sp.path = short_path; sp.fd = short_fd;
+            sp.range = core::FileRange(short_path, 0, (uint64_t) kLayers * kExperts * blob);
+            sp.diag_tier_ram = ram; sp.diag_tier_vram = kOnCard; sp.admit_uses = 1; sp.keep_homes = true;
+            core::ExpertTier tier(sp);
+            core::LoadPlan plan;
+            core::Loader loader;
+            const bool ok = tier.open({}, host_rows, plan, err) && loader.run(plan, err) && tier.attach(err) &&
+                            tier.reads_open() && !tier.locate(bad_layer, bad_expert).dev &&
+                            tier.ram_blob(bad_layer, bad_expert) == nullptr;
+            CHECK(ok);
+            gemma4::Geometry g;
+            g.n_layers = kLayers; g.n_expert = kExperts; g.n_used = kUsed; g.n_embd = kDim;
+            auto experts = ok ? gemma4::TierExperts::make(g, false, tier, host_rows, kWide, err) : nullptr;
+            CHECK(experts != nullptr);
+            if (experts) {
+                std::vector<int32_t> hi(pairs);
+                const int32_t pick[kUsed] = {bad_expert, kOnCard, kOnCard + 2, kOnCard + 3};
+                for (int r = 0; r < kWide; ++r)
+                    for (int j = 0; j < kUsed; ++j) hi[(size_t) r * kUsed + j] = pick[j];
+                CHECK(cudaMemcpyAsync(ids, hi.data(), pairs * sizeof(int32_t), cudaMemcpyHostToDevice, st) == cudaSuccess);
+                CHECK(experts->begin_window(st, err));
+                for (int l = 0; l < kLayers; ++l) experts->log_choices_for_test(l, kWide, ids, st);
+                experts->end_window(kWide, st);
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+                err.clear();
+                CHECK(!experts->prompt_begin(st, err));
+                CHECK(!err.empty());
+                CHECK(!tier.locate(bad_layer, 0).dev || !tier.locate(bad_layer, 1).dev);
+                CHECK(!tier.locate(bad_layer, bad_expert).dev);
+                std::string latched;
+                CHECK(experts->failed(latched));
+                err.clear();
+                CHECK(!experts->prompt_begin(st, err));
+                CHECK(!err.empty());
+                CHECK(!tier.locate(bad_layer, bad_expert).dev);
+                err.clear();
+                CHECK(!experts->begin_window(st, err));
+                CHECK(!err.empty());
+                CHECK(!tier.locate(bad_layer, bad_expert).dev);
+            }
+        }
+        if (ids) cudaFree(ids);
+        if (st) cudaStreamDestroy(st);
+        if (host_rows) cudaFreeHost(host_rows);
+        platform::close_fd(short_fd);
+    }
+    std::remove(short_path.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -161,6 +241,7 @@ int main() {
     std::printf("%zu rows from the CPU, %zu differ with experts in the file\n", nonzero, differ);
     CHECK(nonzero > 0);
     CHECK(differ == 0);
+    test_failed_read_latches(path, blob);
     platform::close_fd(fd);
     std::remove(path.c_str());
     std::printf("%s\n", g_fail ? "FAIL" : "PASS");

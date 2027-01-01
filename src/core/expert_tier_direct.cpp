@@ -196,10 +196,11 @@ bool ExpertTier::open_extension(const std::vector<int64_t>& sizes, std::string& 
 void ExpertTier::seed_direct_ext() {
     std::vector<int32_t> kept;
     kept.swap(kept_direct_);
-    if (!direct_vram_ssd_ || ext_per_layer_ <= 0 || !reads_.is_open() || stage_buf_ == nullptr) return;
+    core::FileReads& reads = direct_vram_ssd_ ? reads_ : fill_reads_;
+    if (ext_per_layer_ <= 0 || !reads.is_open() || stage_buf_ == nullptr) return;
     drain_direct_pending();
     std::string rerr;
-    if (!reads_.wait(rerr)) {
+    if (!reads.wait(rerr)) {
         basalt::log::warn(s_.area.c_str(), "VRAM direct file tier seed skipped: %s", rerr.c_str());
         return;
     }
@@ -297,8 +298,8 @@ void ExpertTier::seed_direct_ext() {
             spans[k] = {const_cast<uint8_t*>(slot_ptr(it.slot)), stage_dev_ + k * stage_stride_, it.bytes};
         }
         if (!batch.empty()) {
-            reads_.start(batch);
-            if (!reads_.wait(rerr)) {
+            reads.start(batch);
+            if (!reads.wait(rerr)) {
                 basalt::log::warn(s_.area.c_str(), "VRAM direct file tier seed read failed: %s", rerr.c_str());
                 break;
             }

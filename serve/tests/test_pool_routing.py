@@ -24,6 +24,12 @@ class PoolRouting(Base):
         replica.share_model_state(primary)
         return Router(list(self.svcs.values()), pools={primary: [primary, replica]})
 
+    def test_one_replica_does_not_set_the_pool_elastic_ceiling(self):
+        self.assertEqual(self.chat("A")[0], 200)
+        self.engines["A"].info["elastic_kv_ceiling"] = 100
+        self.assertNotIn("elastic_kv_ceiling", self.get("/v1/models/A")[1])
+        self.assertNotIn("context_limited", self.get("/health")[1])
+
     def test_cache_clear_reaches_the_replica_still_loaded_after_idle_unload(self):
         primary = self.svcs["A"]
         self.router.current = primary

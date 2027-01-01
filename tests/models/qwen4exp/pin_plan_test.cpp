@@ -17,9 +17,33 @@ static void check(bool ok, const char* what) {
 
 static void check_prompt_chunks() {
     using basalt::models::qwen4exp::serve::PromptHead;
+    using basalt::models::qwen4exp::serve::alone_part_rows;
+    using basalt::models::qwen4exp::serve::prompt_chunk_floor;
     using basalt::models::qwen4exp::serve::can_overlap_ple;
     using basalt::program::GpuMode;
     using basalt::models::qwen4exp::serve::beside_loan_limit;
+
+    for (int cap : {4096, 8192, 16384}) {
+        check(alone_part_rows(cap, true, 0, 83259, false, 2048) == cap, "a cold read can yield at a full chunk");
+        check(alone_part_rows(cap, true, 16406, 83259, false, 2048) == 65536, "a restored prefix keeps the wide grid");
+        check(alone_part_rows(cap, true, 0, 83259, true, 2048) == 65536, "media blocks keep the wide grid");
+        check(alone_part_rows(cap, false, 0, 83259, false, 2048) == 65536, "a discrete card keeps the wide grid");
+    }
+    for (int cap : {0, 1024, 2048, 4095, 6144, 12288, 32768, 65536})
+        check(alone_part_rows(cap, true, 0, 83259, false, 2048) == 65536, "other widths keep the wide grid");
+    check(alone_part_rows(4096, true, 0, 32816, false, 2048) == 65536, "a new last chunk would fall below the threshold");
+    check(alone_part_rows(4096, true, 0, 66599, false, 2048) == 65536, "the existing short last chunk keeps its path");
+    check(alone_part_rows(4096, true, 0, 32816, false, 1840) == 4096, "the active threshold admits equality");
+    check(alone_part_rows(4096, true, 0, 65536 + 32816, false, 2048) == 65536, "a full leading part keeps the tail");
+    check(alone_part_rows(4096, true, 0, 49921, false, 1024) == 65536, "a narrow expert tail keeps its kernel");
+    check(alone_part_rows(4096, true, 0, 66559, false, 1024) == 65536, "a fused tail one row short keeps the grid");
+    check(alone_part_rows(4096, true, 0, 66560, false, 1024) == 4096, "a full fused tail allows the shorter grid");
+    check(prompt_chunk_floor(1024, 64) == 1024, "an expert cutoff above the window limit takes precedence");
+    check(alone_part_rows(4096, true, 0, 8192, false, prompt_chunk_floor(2048, 4096)) == 65536,
+          "a new part must not be read as short windows");
+    check(prompt_chunk_floor(2048, INT64_MAX) > 16384, "a large window limit disables all narrow grids");
+    check(alone_part_rows(4096, true, 0, 0, false, 2048) == 65536, "an empty part has no cut");
+
     check(beside_loan_limit(1216, true, 3000, 0) == 1216, "a backed loan beside decoding slots stops at the cap");
     check(beside_loan_limit(1216, true, 3000, 2500) == 500, "the KV's share leaves the backed slots still live");
     check(beside_loan_limit(1216, true, 3000, 4000) == 0, "no backed slot is left once the KV took them all");
@@ -65,6 +89,12 @@ static void check_prompt_chunks() {
 int main() {
     check_prompt_chunks();
     constexpr uint64_t MiB = 1ull << 20, GiB = 1ull << 30;
+    check(host_expert_bound(45 * GiB, false, false, 0, false) == 45 * GiB, "the full arena keeps every expert");
+    check(host_expert_bound(45 * GiB, true, false, 0, false) == 0, "mapped experts alone take no arena");
+    check(host_expert_bound(45 * GiB, true, true, GiB, false) == GiB, "an explicit cap bounds the host copy");
+    check(host_expert_bound(45 * GiB, true, true, 0, true) == 0, "a skipped resident copy takes no RAM");
+    check(host_expert_bound(45 * GiB, true, true, 0, false) == 45 * GiB, "unbounded copies keep the full upper bound");
+    check(host_expert_bound(GiB, true, true, 2 * GiB, false) == GiB, "a larger budget holds at most the expert set");
 
     check(resident_arena_budget(13 * GiB, 9 * GiB, true) == 9 * GiB &&
               resident_copy_target(8 * GiB, 13 * GiB, 0, 9 * GiB, true) == 8 * GiB,

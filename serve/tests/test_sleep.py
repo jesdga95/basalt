@@ -41,6 +41,8 @@ class FreeRam(unittest.TestCase):
             return available_ram_mib()
 
     def test_what_the_zfs_cache_gives_back_counts_as_free(self):
+        from serve import service_sleep
+
         def arc(size, data, meta):
             rows = {"size": size, "c_min": 4096, "mru_evictable_data": data, "mru_evictable_metadata": meta,
                     "mfu_evictable_data": 0, "mfu_evictable_metadata": 0}
@@ -51,7 +53,21 @@ class FreeRam(unittest.TestCase):
         self.assertEqual(self.read({**mem, stats: arc(26624, 12288, 2048)}), 20480 + 14336)
         self.assertEqual(self.read({**mem, stats: arc(16384, 13312, 1024)}), 20480 + 12288)    # down to its minimum size
         self.assertEqual(self.read({**mem, stats: "name type data\nsize 4 1\n"}), 20480)
-        self.assertIsNone(self.read({stats: arc(26624, 12288, 2048)}))
+        with mock.patch.object(service_sleep, "_windows_available_ram_mib", return_value=None):
+            self.assertIsNone(self.read({stats: arc(26624, 12288, 2048)}))
+
+    def test_windows_fallback_reads_global_memory_status(self):
+        import ctypes
+        from serve import service_sleep
+
+        def fake_status(ptr):
+            ptr._obj.ullAvailPhys = 78 * (1 << 30)
+            return 1
+
+        fake_windll = SimpleNamespace(kernel32=SimpleNamespace(GlobalMemoryStatusEx=fake_status))
+        with mock.patch.object(service_sleep.os, "name", "nt"), \
+                mock.patch.object(ctypes, "windll", fake_windll, create=True):
+            self.assertEqual(self.read({}), 78 * 1024)
 
 
 class SleepyEngine(ProcessEngine):

@@ -340,6 +340,8 @@ def _schemas() -> dict:
             "basalt": {"type": "object", "properties": {
                 "gpus": {"type": "integer"}, "gpu_ids": {"type": "array", "items": {"type": "integer"}},
                 "kv": {"type": "string"}, "slots": {"type": "integer"}, "video": {"type": "boolean"}}},
+            "elastic_kv_ceiling": {"type": "integer", "minimum": 0,
+                                   "description": "live shared KV capacity in tokens when below one context, outside replica pools"},
             "context_length": {"type": "integer", "description": "omitted when the context is not yet known"},
             "meta": {"type": "object", "required": ["n_ctx"], "properties": {
                 "n_ctx": {"type": "integer", "description": "context length, or 0 if unknown"}}},
@@ -371,6 +373,11 @@ def _schemas() -> dict:
         "ControlRequest": {"type": "object", "properties": {
             "model": {"type": "string", "description": "the model the control names; one loaded: any name"}},
             "additionalProperties": True},
+        "SleepRequest": {"type": "object", "properties": {
+            "model": {"type": "string", "description": "sleep this model alone"},
+            "wait_s": {"type": "number", "minimum": 0, "maximum": 3600, "default": 0,
+                       "description": "seconds for running and queued requests to finish before sleeping all models"}},
+            "maxProperties": 1, "additionalProperties": False},
         "WakeRequest": {"type": "object", "properties": {
             "model": {"type": "string"},
             "gpu": {"type": "integer", "minimum": 0,
@@ -382,6 +389,7 @@ def _schemas() -> dict:
             "additionalProperties": False},
         "Health": {"type": "object", "properties": {
             "status": {"type": "string"}, "model": {"type": "string"}, "max_context": {"type": "integer"},
+            "context_limited": {"type": "boolean", "description": "present and true when the shown model reports a reduced KV ceiling"},
             "images": {"type": "boolean"}, "api_key": {"type": "boolean"}, "loaded": {"type": "boolean"},
             "loading": {"type": "boolean"}, "percent": {"type": ["number", "null"]},
             "progress": {"type": ["number", "null"]}, "message": {"type": ["string", "null"]}}},
@@ -494,7 +502,7 @@ def _paths() -> dict:
                                "responses": {"200": {"description": "the status"}, "401": _err()}}},
         "/v1/load": {"post": post("Control", "loadModel", "load a model ahead of a request", "ControlRequest")},
         "/v1/unload": {"post": post("Control", "unloadModel", "unload a model", "ControlRequest")},
-        "/sleep": {"post": post("Control", "sleep", "put the server or a model to sleep", "ControlRequest")},
+        "/sleep": {"post": post("Control", "sleep", "put the server or a model to sleep", "SleepRequest")},
         "/wake": {"post": post("Control", "wake", "wake the server or a model", "WakeRequest")},
         "/pause": {"post": post("Control", "pause", "pause the server: new requests are refused with 503 and "
                                                     "Retry-After until POST /wake", "PauseRequest",
