@@ -816,6 +816,9 @@ private:
     struct DirectPending { int layer = 0, expert = 0; int32_t vram_slot = -1; int stage_slot = 0; uint64_t bytes = 0; };
     static constexpr int kStageSlots = 16;
     bool direct_vram_ssd_ = false;
+    /// The slots beside the homes are filled from the file, not from the RAM tier (ExpertTierSpec::copies_from_file).
+    bool copies_from_file() const { return direct_vram_ssd_ || fill_reads_.is_open(); }
+    core::FileReads fill_reads_;   ///< open only for copies_from_file without direct_vram_ssd_
     std::vector<uint32_t> slot_prefix_;
     bool shared_base() const;
     uint64_t direct_capacity(uint64_t bytes) const;
