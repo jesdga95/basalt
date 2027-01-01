@@ -537,6 +537,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             if (path.startswith("/v1/") or path in MODEL_PATHS) and self._foreign_page():
                 self._drain_body()
                 return
+            if path == "/api/monitor/clear" and not shared.web_monitor:
+                self._drain_body()               # the hidden route answers 404 whatever the body, as the GET does
+                return self._json(404, {"error": {"message": "not found"}})
             # own page and JSON only before reading any body: a form POST from any site must not control the server
             own_what = OWN_PAGE_ROUTES.get(path)
             if own_what is not None and not self._own_page(own_what):
@@ -544,8 +547,6 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             if path in ("/unload", "/load", "/api/monitor/clear") and not self._control_body():
                 return
             if path == "/api/monitor/clear":
-                if not shared.web_monitor:
-                    return self._json(404, {"error": {"message": "not found"}})
                 return self._json(200, clear_monitor(router.services))
             if path == "/unload":                            # unload between requests
                 try:

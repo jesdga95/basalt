@@ -347,13 +347,20 @@ class MonitorTest(unittest.TestCase):
         try:
             for method, path, body in (("GET", "/api-monitor", None), ("GET", "/api/monitor", None),
                                        ("GET", "/api/monitor?id=deadbeef0000", None),
-                                       ("POST", "/api/monitor/clear", b"{}")):
+                                       ("POST", "/api/monitor/clear", b"{}"),
+                                       ("POST", "/api/monitor/clear", None)):
                 req = urllib.request.Request(base + path, data=body, method=method,
                                              headers={"Content-Type": "application/json"} if body else {})
                 with self.assertRaises(urllib.error.HTTPError) as e:
                     urllib.request.urlopen(req, timeout=10)
                 self.assertEqual(e.exception.code, 404, path)
                 e.exception.close()
+            req = urllib.request.Request(base + "/api/monitor/clear", data=b"a=1", method="POST",
+                                         headers={"Content-Type": "application/x-www-form-urlencoded"})
+            with self.assertRaises(urllib.error.HTTPError) as e:     # the 404 does not depend on the body
+                urllib.request.urlopen(req, timeout=10)
+            self.assertEqual(e.exception.code, 404)
+            e.exception.close()
             with urllib.request.urlopen(base + "/", timeout=10) as r:       # the console itself stays
                 self.assertEqual(r.status, 200)
                 self.assertIn(b'id="view-requests"', r.read())
