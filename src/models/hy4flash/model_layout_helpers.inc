@@ -326,17 +326,18 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     }
     s.fixed = {kSplitPromptFloor, kSplitPromptFloor + head_side};
     if (has_stq_layers()) {   // the STQ prompt path's per-card scratch: the FP16 dequant ring, the gate/up intermediate,
-        // the fused path and the staging (session's build_scratch), plus the EXL3 MXFP8 prompt batch: weight blocks,
-        // guard rows ([kStqMxRows][2F] fp32), 3 activation planes, small tables
-        const uint64_t mx_exp = (uint64_t) kernels::exl3_mxfp8_expert_bytes(g.n_latent, g.n_ff_exp);
-        const uint64_t mx_act = (uint64_t) prefill::mxfp8::act_bytes(kernels::kStqMxRows, g.n_latent);
-        const uint64_t stq_room = (all_stq_pair1()
-                                       ? (uint64_t) basalt::prefill::stq::scratch_bytes(1024, 32, g.n_latent, g.n_ff_exp) +
-                                             (32ull << 20)
-                                       : ctxp::stq_split_room_bytes(g.n_latent, g.n_ff_exp)) +
-                                  (uint64_t) kernels::kStqMxBatch * mx_exp +
-                                  (uint64_t) kernels::kStqMxRows * 8ull * (uint64_t) g.n_ff_exp + 3ull * mx_act +
-                                  (4ull << 20);
+        // the fused path and the staging (session's build_scratch)
+        uint64_t stq_room = all_stq_pair1()
+                                ? (uint64_t) basalt::prefill::stq::scratch_bytes(1024, 32, g.n_latent, g.n_ff_exp) +
+                                      (32ull << 20)
+                                : ctxp::stq_split_room_bytes(g.n_latent, g.n_ff_exp);
+        if (exl3_mxfp8_prompt_) {   // the EXL3 MXFP8 prompt batch: weight blocks, guard rows ([kStqMxRows][2F] fp32),
+            // 3 activation planes, small tables
+            const uint64_t mx_exp = (uint64_t) kernels::exl3_mxfp8_expert_bytes(g.n_latent, g.n_ff_exp);
+            const uint64_t mx_act = (uint64_t) prefill::mxfp8::act_bytes(kernels::kStqMxRows, g.n_latent);
+            stq_room += (uint64_t) kernels::kStqMxBatch * mx_exp +
+                        (uint64_t) kernels::kStqMxRows * 8ull * (uint64_t) g.n_ff_exp + 3ull * mx_act + (4ull << 20);
+        }
         for (uint64_t& f : s.fixed) f += stq_room;
     }
     split_room_.clear();
