@@ -140,6 +140,7 @@ bool Hy4Model::all_stq_pair1() const {
 }
 
 Hy4Model::~Hy4Model() {
+    dfly_release_scratch(drafter_device() >= 0 ? drafter_device() : device_, drafter_offload_reserve_);
     {
         const core::OnDevice on(card_device(head_card()));
         dfly_.reset();
@@ -675,37 +676,19 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         const int drafter_dev = req.drafter_gpu >= 0 ? req.drafter_gpu : head_dev;
         const bool offload = drafter_dev != head_dev;
         const uint64_t head_bytes = dfly_head_q8_bytes(pack_);
-        if (offload) {
-            const core::Json* dmeta = pack_.file.meta().get("dfly2");
-            if (dmeta && dmeta->is_object()) {
-                uint64_t weights = 0;
-                DflyRunnerSizes sizes;
-                if (!dfly_weight_bytes(pack_, weights, err) ||
-                    !dfly_runner_sizes(pack_, g.idx_top_k + g.idx_pool, kv_row_, sizes, err))
-                    return {model::Status::Error, "hy4flash: " + err};
-                weights += head_bytes;
-                const uint64_t n_sessions = (uint64_t) std::max(req.sessions, 1);
-                const uint64_t need = weights + sizes.device * n_sessions;
-                size_t free_b = 0, total_b = 0;
-                {
-                    const core::OnDevice on(drafter_dev);
-                    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-                        (void) cudaGetLastError();
-                        return {model::Status::Error, "--drafter-gpu " + std::to_string(drafter_dev) + ": its free memory cannot be read"};
-                    }
-                }
-                if (need > free_b)
-                    return {model::Status::Error,
-                            "--drafter-gpu " + std::to_string(drafter_dev) + " needs " + std::to_string(need >> 20) +
-                                " MiB for the drafter, GPU " + std::to_string(drafter_dev) + " has " +
-                                std::to_string(free_b >> 20) + " MiB free; use another card or free memory on it"};
-            }
-        }
+        DflyRunnerSizes sizes;
+        if (offload && !prepare_drafter_offload(req, g, drafter_dev, head_bytes, sizes, err))
+            return {model::Status::Error, err};
         if (model::Result r = dfly_plan(pack_, reads, file, drafter_dev, dfly_, head_dev, offload ? head_bytes : 0); !r.ok())
             return r;
-        if (offload && dfly_)
+        if (offload && dfly_) {
             basalt::log::info("basalt hy4flash", "drafter: running on GPU %d with a copy of the target head from GPU %d; its "
                                                   "context crosses through pinned host staging (no peer access)", drafter_dev, head_dev);
+            // hold each slot's runner scratch until its slot starts: the peer tier and vision see it taken
+            if (sizes.device > 0 && !dfly_reserve_scratch(drafter_dev, sizes.device, std::max(req.sessions, 1),
+                                                          drafter_offload_reserve_, err))
+                return {model::Status::Error, err};
+        }
     }
     for (int c = 0; adapters() != nullptr && c < cards(); ++c) {
         OnDevice here(card_device(c));

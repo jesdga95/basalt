@@ -340,6 +340,26 @@ bool dfly_runner_sizes(const Pack& pack, int sel_cap, KvRow row, DflyRunnerSizes
                  std::max<uint64_t>((uint64_t) d.layers * cap * (uint64_t) kDflyRowWidth * 2, 16);
     return true;
 }
+bool dfly_reserve_scratch(int device, uint64_t per_slot, int sessions, std::vector<void*>& out, std::string& err) {
+    const core::OnDevice on(device);
+    for (int i = 0; i < sessions; ++i) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, (size_t) per_slot) != cudaSuccess) {
+            (void) cudaGetLastError();
+            dfly_release_scratch(device, out);
+            err = "--drafter-gpu " + std::to_string(device) + ": out of device memory reserving the drafter's per-slot scratch";
+            return false;
+        }
+        out.push_back(p);
+    }
+    return true;
+}
+void dfly_release_scratch(int device, std::vector<void*>& out) {
+    if (out.empty()) return;
+    const core::OnDevice on(device);
+    for (void* p : out) cudaFree(p);
+    out.clear();
+}
 
 // ---- the tap ------------------------------------------------------------------------------------------------------------
 

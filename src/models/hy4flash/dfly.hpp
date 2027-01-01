@@ -192,6 +192,11 @@ struct DflyRunnerSizes {
 /// (the same errors dfly_weight_bytes reports). Zeroes `out` when the pack has no drafter.
 bool dfly_runner_sizes(const Pack& pack, int sel_cap, KvRow row, DflyRunnerSizes& out, std::string& err);
 
+/// Reserves `sessions` chunks of `per_slot` bytes on `device` (the offloaded drafter's per-slot runner scratch) in `out`;
+/// a slot frees one chunk before it makes its runner, and any left are freed by dfly_release_scratch().
+bool dfly_reserve_scratch(int device, uint64_t per_slot, int sessions, std::vector<void*>& out, std::string& err);
+void dfly_release_scratch(int device, std::vector<void*>& out);
+
 /// The window row whose output chose the token at `pos`: row pos - 1 - pos0 of a window that began at `pos0`, when its hidden
 /// state (bit r of `hid_ok`) and every one of the `layers` selections (bits of sel_ok[r]) were kept; else -1.
 inline int dfly_source_row(int64_t pos0, unsigned hid_ok, const unsigned* sel_ok, int layers, int64_t pos) {

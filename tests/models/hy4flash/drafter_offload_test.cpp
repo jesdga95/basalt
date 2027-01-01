@@ -311,6 +311,15 @@ int main() {
     (void) cudaGetLastError();
     run_case(false);
     run_case(true);
+    {   // the load-time per-slot reservation helper
+        const basalt::core::OnDevice on(0);
+        std::string err;
+        std::vector<void*> held;
+        const bool got = dfly_reserve_scratch(0, 4096, 2, held, err) && held.size() == 2;
+        check(got, "reserve scratch holds one chunk per slot");
+        dfly_release_scratch(0, held);
+        check(held.empty() && cudaGetLastError() == cudaSuccess, "release scratch frees the chunks cleanly");
+    }
     if (g_fail) std::printf("hy4flash_drafter_offload_test: %d failures\n", g_fail);
     return g_fail ? 1 : 0;
 }

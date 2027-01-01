@@ -8,6 +8,7 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/hy4flash/context_policy.hpp"
@@ -94,6 +95,7 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             drafter_weights = dfly + dfly_head_q8_bytes(m.pack_);
             drafter_workspace = sizes.device * sessions;
             drafter_pinned = sizes.pinned * sessions;
+            c.workspace += sizes.head * sessions;   // the target cache gather scratch each slot holds on the head card
         } else if (dfly_weight_bytes(m.pack_, dfly, derr)) {
             c.weights += dfly;
         }
@@ -239,6 +241,36 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.cards[(size_t) peer_drafter_at].weights += peer_drafter_weights;
         p.cards[(size_t) peer_drafter_at].workspace += peer_drafter_workspace;
     }
+}
+
+bool Hy4Model::prepare_drafter_offload(const model::LoadRequest& req, const Geometry& g, int drafter_dev, uint64_t head_bytes,
+                                       DflyRunnerSizes& sizes, std::string& err) {
+    const core::Json* dmeta = pack_.file.meta().get("dfly2");
+    if (!dmeta || !dmeta->is_object()) return true;
+    uint64_t weights = 0;
+    if (!dfly_weight_bytes(pack_, weights, err) || !dfly_runner_sizes(pack_, g.idx_top_k + g.idx_pool, kv_row_, sizes, err)) {
+        err = "hy4flash: " + err;
+        return false;
+    }
+    weights += head_bytes;
+    const uint64_t n_sessions = (uint64_t) std::max(req.sessions, 1);
+    const uint64_t need = weights + sizes.device * n_sessions;
+    size_t free_b = 0, total_b = 0;
+    {
+        const core::OnDevice on(drafter_dev);
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "--drafter-gpu " + std::to_string(drafter_dev) + ": its free memory cannot be read";
+            return false;
+        }
+    }
+    if (need > free_b) {
+        err = "--drafter-gpu " + std::to_string(drafter_dev) + " needs " + std::to_string(need >> 20) +
+              " MiB for the drafter, GPU " + std::to_string(drafter_dev) + " has " + std::to_string(free_b >> 20) +
+              " MiB free; use another card or free memory on it";
+        return false;
+    }
+    return true;
 }
 
 }  // namespace basalt::models::hy4flash
