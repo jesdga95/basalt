@@ -83,6 +83,10 @@ void ExpertTier::report(const char* tag) const {
         basalt::log::info(s_.area.c_str(), "TIER %s: the CPU pool's batches: %.0f MB in %.1f ms, %.1f GB/s", tag,
                           (double) pl->multi_bytes / 1e6, ms, (double) pl->multi_bytes / 1e6 / (ms > 0 ? ms : 1e-9));
     }
+    if (ready_ && ready_->uses() > 0)
+        basalt::log::info(s_.area.c_str(), "TIER %s: ready experts: %.1f%% of %lld CPU experts from bit planes, %.1f%% written", tag,
+                          100.0 * (double) ready_->hits() / (double) ready_->uses(), (long long) ready_->uses(),
+                          100.0 * (double) ready_->fills() / (double) ready_->uses());
     // The join may already have waited for CPU rows. This counts only time spent polling each peer stream.
     for (const auto& peer : peers_) {
         if (peer && peer->ms_wait > 0)

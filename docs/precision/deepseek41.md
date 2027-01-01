@@ -57,7 +57,7 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 
 ## Prompt path
 
-Outside the STQ/EXL3 path, routed GPU experts in prompt chunks use `moe_iq` with per-32 INT8 activations and fp32 accumulation on supported uniform IQ/`Q2_K` layers, or MMQ with `q8_1` activations. The differences from decode are:
+Outside the STQ/EXL3 path, routed GPU experts in prompt chunks use `moe_iq` with per-32 INT8 activations and fp32 accumulation on supported IQ/`Q2_K` gate/up and IQ/`Q2_K`/`MXFP4` down layers, or MMQ with `q8_1` activations. The differences from decode are:
 
 | Part | Change |
 |---|---|
@@ -215,6 +215,8 @@ basalt-bench --model DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt --gpu 0,1 --gpu-mo
 basalt-bench --model DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt --gpu 0,1 --gpu-mode peer --kv fp8 -t conv,struct,prose --seed 1
 ```
 
+Extending `moe_iq` to `MXFP4` down projections on a converted (not published) `DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-mxfp8.basalt` pack (100 chunks / 25,500 rows against the published `1017` BF16 reference `dsv41-bf16-base.kld`, base PPL `2.7314` — absolute KLD includes the `1214`-vs-`1017` checkpoint difference while the paired delta isolates the kernel change; `--kv fp8 --expert-cache 1360 --reproducible --diag-tier-frozen`, 1,360 VRAM copy slots total across 40 layers, 29–43 per layer, 1,250 active during KLD, 384 RAM homes per layer, `6,120,000` lookups with `16.2%` VRAM / `83.8%` CPU) stays within paired noise (95% CI includes 0): mean KLD `0.25119 -> 0.25189` (paired `+0.00070 ± 0.00090`, 10,000-resample chunk bootstrap 95% CI `-0.00104` to `+0.00250`), median `0.04539 -> 0.04538`, p99 `2.6611 -> 2.6741`, top-1 `84.74% -> 84.56%` (`-0.18 ± 0.11` pp, 95% CI `-0.40` to `+0.03`), and PPL `2.8956 -> 2.8924` (ratio `0.99891 ± 0.00147`, 95% CI `0.99601` to `1.00176`).
+
 ### 1214 prompt planner
 
 On two 16 GiB cards at 360 W each, the peer-mode planner's cost estimates can move RAM experts between `moe_iq` on the main
@@ -342,6 +344,15 @@ at 475 W, 100 chunks against the BF16 base (2.7314 PPL there), `--seed 1`, two r
 the error for little more. Prefill does not move: the batched prompt path takes no flag. The gain grows with the window's width,
 since a window of five rows asks the CPU for five rows of every expert it computes. The 20-chunk quick check overstates the low
 boosts by about half (its text is easier: base PPL 2.2717 there against 2.7314 over all 100).
+
+When off-GPU experts spill to disk (`homes_.file > 0`), `--route-tail-skip` automatically shifts its per-token linear and L2
+drop budget toward weak disk misses while tightening the RAM tail cap progressively with the disk fraction. On pinned `UD-IQ1_M`
+at 80.6% off-GPU disk spill (`--diag-tier-frozen --diag-tier-vram 12 --diag-tier-ram 72`, 511 teacher-forced `--serve score_top=256`
+rows against flag-off), mean KLD drops by 37–65% at the same `R` (`skip 5`: `0.0348 -> 0.0202`, `p99 0.695 -> 0.392`,
+`max 2.77 -> 0.86`, `top-1 97.1% -> 98.2%`; `skip 4`: `0.0539 -> 0.0342`, `p99 0.872 -> 0.565`, `top-1 96.1% -> 97.7%`;
+`skip 3`: `0.0965 -> 0.0337`, `p99 1.507 -> 0.595`, `max 3.95 -> 1.48`, `top-5 99.8%`). On interleaved cold-SSD ABBA (`--evict`),
+`skip 3` beats rank-only `skip 4` (`conv +11.4%`, `prose +7.3%`, `-52%` disk reads at `-37.5%` KLD) and beats rank-only `skip 5`
+on every quality metric while running `+26.3%` (`conv`) / `+28.7%` (`prose`) faster.
 
 Reproduce (the base is [basalt-kld-bases](https://huggingface.co/datasets/jesdga/basalt-kld-bases)):
 

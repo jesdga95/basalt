@@ -26,6 +26,12 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
   committed text that follows it from its idle slot. This requires the same next pick and a valid draft window. When
   the original suffix exceeds `--short-read`, the restore still starts at the checkpoint: replaying those rows in a
   batched prompt can round differently from the decode windows that produced the reply.
+- **Prompt GDN:** chunked 16-token delta-rule recurrence packs the intra-chunk triangular solve and masked QK
+  control matrices as BF16 MMA fragments with FP32 accumulation (`gdn_prompt.cu`), keeping state and gate
+  prefixes in FP32. With the published NVFP4 pack, FP16 KV and drafting off, the full paired suite (417
+  conversations, 205,459 assistant positions) measured a mean KLD change of +0.000050 ± 0.000282 and a top-1
+  agreement change of −0.0535 ± 0.0351 percentage points against the previous TF32 control path (and
+  +0.000031 ± 0.000729 KLD, +0.0751 ± 0.1649 pp top-1 on the 28-conversation smoke + long slice with NVFP4 KV).
 - **Prompt attention:** eight adjacent queries walk the union of their selected blocks once (FP16 MMAs, FP32
   accumulation) when that union holds at most 2,048 blocks; any other tile takes split-D per query, which sums in
   another order. A query's bits depend on its tile alone; `qsa_prompt_union_parity` bounds both kernels against FP64.
@@ -326,3 +332,13 @@ basalt-bench --model Qwen4-35B-A3B-UD-IQ3_XXS.basalt --quality ref_qwen4_35b_ass
 python tools/quality_suite/score.py ref_qwen4_35b_assistant.safetensors \
   --basalt main/conv_*.txt --basalt2 head/conv_*.txt --role assistant --boot 2000
 ```
+
+### SSD-aware `--route-tail-skip` (NVFP4, 0% to ~82% disk spill)
+
+When all off-GPU experts fit in RAM (`--resident-budget-gib` unset, 0% disk spill), `--route-tail-skip` runs the exact `rank >= R`
+rule (`GREEDY IDENTICAL` at `R=7` and `R=5`, flat 4-leg RAM ABBA within `+0.4%..+1.4%`). When off-GPU experts spill to disk
+(~82% spill with `--expert-cache 100 --resident-budget-gib 3 --adapt-swaps 0`, 511 teacher-forced `--serve score_top=256` rows
+against flag-off), the progressive SSD-first budget lowers mean KLD and worst-case tail error across all ranks (`skip 7`:
+`0.4908 -> 0.3838`, `p99 8.22 -> 6.70`, `max 17.87 -> 9.67`, `top-1 78.9% -> 81.6%`; `skip 6`: `0.7085 -> 0.4449`,
+`p99 9.62 -> 5.40`, `max 18.14 -> 13.28`, `top-1 74.8% -> 78.9%`; `skip 5`: `0.7844 -> 0.7275`, `top-1 72.2% -> 74.6%`), with
+`skip 6` beating rank-only `skip 7` on mean KLD, `p99`, `max KLD`, and cold-SSD `prose` (`+24.7%` interleaved ABBA).

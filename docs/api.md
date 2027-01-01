@@ -69,6 +69,18 @@ check that both pages still render.
   session (`prompt_tokens`) takes no string `stop`: a stop can cut a token, and the session continues with
   token ids, which cannot represent that prefix exactly - such a request is refused. The model's own end
   tokens still end each chunk, and text sessions take string stops as `/v1/completions` does.
+  A token-id chunk may also carry one image: `"multi_modal_data": {"image": "data:image/webp;base64,..."}`.
+  The caller's ids hold the model's vision wrapper with a single pad where the image belongs
+  (`<|vision_start|>` `<|image_pad|>` `<|vision_end|>` on the Qwen family). For dialects with a closing
+  image marker (Qwen), the complete wrapper is required: the closing marker must immediately follow
+  the pad; text may precede or follow the wrapper, but not intervene between the pad and its close.
+  Dialects without a closing image marker keep the start/pad rule. The server encodes the image and
+  expands the pad to the encoder's token count, so `prompt_tokens` includes the image and the session's
+  prefix continues exactly. Data URIs only on this route, one image per chunk, `--vision` required; a
+  text chunk with an image, a non-data URI, or a wrapper that does not match the one image (including
+  zero or multiple pads in its post-start run, or a missing or misplaced closing marker) is refused as
+  other bad chunks are (400 before the answer starts, an error event after). Text and images together
+  remain the chat route's shape.
 
   ```bash
   { printf '%s\n' '{"max_tokens": 64}'
@@ -109,3 +121,21 @@ check that both pages still render.
 
 `serve/tests/test_openapi.py` holds the routes the document must name, so a route added without a word in the
 document fails a test.
+
+## Output ceiling
+
+Set `max-output-tokens` in `engine` or on a model entry. The entry overrides the engine setting.
+Zero (the default) removes the ceiling. With a ceiling of 512, a request that omits the limit or sends
+`0` or `-1` can use up to 512 tokens within the remaining context. A request for 64 still gets at most 64.
+A request for 1,024 is capped at 512 before the context check. If an explicit limit still exceeds
+the room left, the server returns 400 unless `fit-max-tokens` is on. The error reports the effective
+limit after capping. Responses echoes the request's `max_output_tokens` field. Read the usage for the
+actual output count.
+
+Adapters inherit the engine setting independently of the base model. Set the ceiling under `engine`
+to cover entries without an override. Reasoning and the tokens used to end it count towards the same
+limit as the answer. A small ceiling can leave no room for an answer.
+
+This applies to chat, Messages, Responses, raw completions and Kobold generation. With the ceiling
+disabled, Responses still requires a positive limit if one is supplied. For
+`/v1/completions/stream` it applies to each input chunk, including a chunk with its own sampling limit.

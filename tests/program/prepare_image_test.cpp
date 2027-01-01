@@ -866,6 +866,8 @@ int main() {
             CHECK(h.sess->embeds[0].pos == 3 && h.sess->embeds[0].n_rows == 2 && h.sess->embeds[0].first == 7.0f);
     }
 
+#include "prepare_image_agent.inc"
+
     // Embedded handles keep an image's canonical hash beside a multi-group video.
     {
         const auto mixed = dir / "handle_video.sve";
@@ -968,11 +970,11 @@ int main() {
         ram.sess->lag = 1;
         basalt::core::SavedConversation saved;
         saved.live.ids = {1, 2, 3, 9};
-        saved.live.state_a = {1};
+        saved.live.state_a.assign(1, 1);
         basalt::core::ConversationCheckpoint cp;
         cp.source = basalt::core::ConversationCheckpoint::kPeriodic;
         cp.ids = {1, 2, 3};
-        cp.state_a = {1};
+        cp.state_a.assign(1, 1);
         saved.checkpoints.push_back(cp);
         CHECK(ram.rt->conversations->put(std::move(saved)));
         CHECK(ram.run_geni(file, ids) == Flow::next);

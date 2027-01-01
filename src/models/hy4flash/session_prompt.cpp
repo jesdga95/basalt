@@ -106,6 +106,8 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
         std::string e;
         make_bufs(probe, want, e, &need);
         if (ringed) need += expert_ring_bytes(rcap);
+        if (m_.kv_host_vmm() && backed_ > 0)
+            need += std::min<uint64_t>((uint64_t) backed_ * (uint64_t) sparse_row_bytes(), 128ull << 20) + (64ull << 20);
         if ((tier_->lend(need) && make_bufs(big_, want, e)) ||
             (tier_->lend(need + kExpertLendSegment) && make_bufs(big_, want, e))) {
             if (!ringed || ring_open(rcap, false) ||
@@ -239,6 +241,7 @@ void Session::open_stq_peers(int rows) {
         dims.max_blob_bytes = max_blob;
         dims.peer_reserve_bytes = tier_->peer_reserve_bytes(c);
         dims.tune = !m_.flags().reproducible;
+        dims.pair1_only = m_.all_stq_pair1();
         auto sp = std::make_unique<StqPeerPrefill>();
         std::string pe;
         if (!sp->open(dims, pe)) {
@@ -295,6 +298,7 @@ void Session::release_prompt_card() {
         basalt::log::info("basalt hy4flash", "prompt experts read from the pack: %lld, waited for %.0f ms", (long long) n_stage_file_.load(), t_file_ms_.load());
     use(sc_->dec);
     ring_close();
+    release_kv_stage();
     big_.release();
     if (tier_) {
         std::string e;
@@ -320,7 +324,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     const int total = ctxp::prompt_total_rows(r.total_tokens, r.n_tokens);
     if (ctxp::prompt_needs_reopen(big_.rows, prompt_opened_for_, total, kMaxChunk)) release_prompt();
     if (!big_.rows && !begin_prompt(r.pos, total, err))
-        return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + err};
+        return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + err, grow_host_pressure_};
     if (!open_prompt_both(total, err)) return {model::Status::Error, "hy4flash: " + err};
     if (tier_) { turn_h0_ = tier_->hits(); turn_l0_ = tier_->lookups(); }
     const int chunk = m_.diag_rows() > 0 ? std::min(rows_, m_.diag_rows()) : rows_;
@@ -356,7 +360,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
         if (!run_rows(r.tokens + t0, n, r.pos + t0, 0, err)) {
             if (split_) { cudaStreamSynchronize(cs_[0].stream); cudaStreamSynchronize(cs_[1].stream); }   // the prompt ends here: leave no part running
-            return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + err};
+            return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + err, grow_host_pressure_};
         }
         core::progress_beat();
         if (r.progress) {
@@ -436,7 +440,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (!ensure_slot_active(err)) return {model::Status::Error, "hy4flash: " + err};
     const int total = ctxp::prompt_total_rows(cb.total_tokens, n_rows);
     if (!big_.rows && !begin_prompt(pos, total, err))
-        return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + err};
+        return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + err, grow_host_pressure_};
     if (!open_prompt_both(total, err)) return {model::Status::Error, "hy4flash: " + err};
     const std::vector<int32_t> dead((size_t) std::min(rows_, n_rows), -1);
     for (int at = 0; at < n_rows; at += rows_) {
@@ -446,7 +450,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         const bool ok = run_rows(dead.data(), n, pos + at, 0, err);
         emb_rows_ = nullptr;
         core::progress_beat();
-        if (!ok && grow_failed_) return {model::Status::Refused, "hy4flash: " + err};
+        if (!ok && grow_failed_) return {model::Status::Refused, "hy4flash: " + err, grow_host_pressure_};
         if (!ok) return {model::Status::Error, "hy4flash: " + err};
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the image rows failed"};

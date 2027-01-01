@@ -1,5 +1,7 @@
 #include "serving_session_fixture.hpp"
 
+#include <algorithm>
+
 using namespace serving_session_test;
 
 void serving_session_lifetime() {
@@ -54,6 +56,49 @@ void serving_session_lifetime() {
         check(reused == (evicted ? 0 : 8192), "a moved checkpoint is re-found and an evicted checkpoint safely misses");
         check(fixture.counts.full_reads == reads + (evicted ? 1 : 0),
               "source-chain changes never mount another checkpoint at the stale extent");
+        fixture.finish();
+    }
+    // Two conversations take turns in slot 0: a park and a restore hand over the running states, never their bytes.
+    for (const int slots : {1, 2}) {
+        Fixture fixture(false, 16 << 20, slots);
+        auto& rt = *fixture.runtime;
+        std::vector<std::vector<int32_t>> talk{std::vector<int32_t>(4000, 17), std::vector<int32_t>(4000, 23)};
+        const auto states = [](const std::vector<ConvCheckpoint>& chain) {
+            std::vector<const uint8_t*> at;
+            for (const ConvCheckpoint& c : chain) at.push_back(c.state_a.data());
+            return at;
+        };
+        const auto turn = [&](size_t now) {
+            const int64_t from = fixture.admit(0, fixture.hold(talk[now]));
+            fixture.finish();
+            talk[now] = rt.bs[0].ids;
+            talk[now].insert(talk[now].end(), 100, 40);
+            return from;
+        };
+        turn(0);
+        const auto first = states(rt.bs[0].checks);
+        check(!first.empty(), "the first conversation has checkpoints");
+        turn(1);
+        std::vector<const uint8_t*> parked;
+        for (size_t i = 0; i < rt.conversations->size(); ++i) {
+            auto image = rt.conversations->take(i);
+            if (image.live.ids[0] == 17) parked = states(image.checkpoints);
+            check(rt.conversations->put(std::move(image)), "the image goes back");
+        }
+        check(parked == first, "the parked image holds the slot's own states");
+        check(turn(0) > 4000, "the first conversation goes on from its image");
+        const auto resumed = states(rt.bs[0].checks);
+        const auto kept = std::count_if(resumed.begin(), resumed.end(), [&](const uint8_t* p) {
+            return std::find(first.begin(), first.end(), p) != first.end();
+        });
+        check(kept > 0, "the slot goes on with the states of the image");
+        // The parks go while the slot holds their states, which stay good to resume from.
+        rt.conversations->clear();
+        auto rewritten = std::vector<int32_t>(rt.bs[0].checks.back().ids);
+        rewritten.insert(rewritten.end(), 50, 91);
+        const int reads = fixture.counts.full_reads;
+        check(fixture.admit(0, fixture.hold(rewritten)) > 0 && fixture.counts.full_reads == reads,
+              "a checkpoint shared with a dropped park still mounts");
         fixture.finish();
     }
     {
@@ -162,6 +207,109 @@ void serving_session_lifetime() {
         fixture.sessions[0]->on_restore = [&] { held = rt.conversations->retained_bytes(); };
         go_on(1, 81);
         check(held == 0, "a park short of RAM does not hold on to the old image");
+    }
+    // Retained optional buffers are dropped on host_pressure before refusing kv_back.
+    {
+        Fixture fixture(false, 16 << 20, 1);
+        auto& rt = *fixture.runtime;
+        auto* s = fixture.sessions[0];
+        s->reuse_cells = true;
+        std::vector<basalt::core::ConversationKv> retained;
+        std::vector<int32_t> toks(128, 7);
+        check(s->feed(toks.data(), (int) toks.size(), 0).ok(), "seed slot before retain");
+        check(s->save_cells(retained, 128).ok(), "save retained cells");
+        rt.conversations->retain(std::move(retained), 128, {}, s);
+        check(rt.conversations->retained_bytes() > 0, "retained buffers held before host pressure");
+        s->host_pressure_pred = [&] { return rt.conversations->retained_bytes() > 0; };
+        const auto r = rt.pool_back(0, 256, false, false, 0);
+        check(r.ok(), "pool_back succeeds after dropping retained buffers on host pressure");
+        check(rt.conversations->retained_bytes() == 0, "retained buffers released on host pressure");
+    }
+    // Retained optional buffers survive park_current when they fit, and fall back to fresh capture without evicting peers when tight.
+    {
+        Fixture fixture(false, 16 << 20, 1);
+        auto& rt = *fixture.runtime;
+        auto* s = fixture.sessions[0];
+        s->reuse_cells = true;
+        std::vector<int32_t> live_toks(64, 13);
+        check(s->feed(live_toks.data(), (int) live_toks.size(), 0).ok(), "seed live slot for reuse survival");
+        std::vector<basalt::core::ConversationKv> retained;
+        check(s->save_cells(retained, 64).ok(), "capture retained buffer for reuse survival");
+        rt.conversations->retain(std::move(retained), 64, {}, s);
+        rt.live = live_toks;
+        rt.live_ok = true;
+        check(rt.park_current(0, 0), "park_current keeps reuse when headroom is ample");
+        check(s->reuse_saves == 1, "save_reusing_cells received the retained buffer when it fit");
+    }
+    {
+        Fixture fixture(false, 16 << 20, 1);
+        auto& rt = *fixture.runtime;
+        auto* s = fixture.sessions[0];
+        s->reuse_cells = true;
+        std::vector<int32_t> peer_toks(64, 11);
+        auto peer = fixture.image(peer_toks);
+        const size_t peer_b = peer.bytes();
+        std::vector<int32_t> live_toks(64, 13);
+        check(s->feed(live_toks.data(), (int) live_toks.size(), 0).ok(), "seed live slot");
+        auto fresh_img = fixture.image(live_toks);
+        const size_t fresh_b = fresh_img.bytes();
+        // Tight budget fits peer + fresh live capture, but NOT peer + inflated retained peak.
+        const size_t tight_budget = peer_b + fresh_b + 512;
+        rt.conversations.emplace(tight_budget, 8);
+        check(rt.conversations->put(std::move(peer)), "park unrelated peer conversation");
+        std::vector<basalt::core::ConversationKv> retained;
+        check(s->save_cells(retained, 64).ok(), "capture retained buffer");
+        rt.conversations->retain(std::move(retained), 64, {}, s);
+        s->reuse_peak_extra = tight_budget;   // forces retained peak past budget
+        rt.live = live_toks;
+        rt.live_ok = true;
+        check(rt.park_current(0, 0), "park_current falls back to fresh capture when retained peak exceeds budget");
+        check(s->reuse_saves == 0, "oversized retained buffer was not passed to save_reusing_cells");
+        check(rt.conversations->size() == 2 && rt.conversations->evictions() == 0,
+              "fresh fallback parks without evicting the unrelated peer conversation");
+        check(rt.conversations->retained_bytes() == 0, "oversized retained buffers were dropped");
+    }
+    {   // Multi-slot reclaimed loan whose retained peak exceeds the budget drops reuse and still parks fresh.
+        Fixture fixture(false, 16 << 20, 2);
+        auto& rt = *fixture.runtime;
+        for (auto* session : fixture.sessions) session->reuse_cells = true;
+        std::vector<int32_t> base_toks(128, 19);
+        auto base_img = fixture.image(base_toks);
+        std::vector<int32_t> next_toks = base_toks;
+        next_toks.insert(next_toks.end(), 16, 29);
+        auto fresh_next = fixture.image(next_toks);
+        const size_t tight_budget = std::max(base_img.bytes(), fresh_next.bytes()) + 4096;
+        rt.conversations.emplace(tight_budget, 8);
+        check(rt.conversations->put(std::move(base_img)), "park initial multi-slot image");
+        check(fixture.admit(0, fixture.hold(next_toks)) == 128, "slot 0 restores from parked image with a loan");
+        fixture.finish();
+        fixture.sessions[0]->reuse_peak_extra = tight_budget;   // retained peak would exceed budget after reclaim_loan
+        fixture.counts.reused_cells = -1;
+        fixture.admit(0, fixture.hold(std::vector<int32_t>(64, 31)));
+        fixture.finish();
+        check(fixture.counts.reused_cells == 0, "oversized multi-slot reclaimed reuse falls back to fresh capture");
+        check(rt.conversations->size() == 1 && rt.conversations->retained_bytes() == 0,
+              "fresh fallback still parks the continuation after reclaim_loan");
+    }
+    {   // A stopped/rewound conversation shorter than its retained unchanged_tokens clamps reuse before admission & save.
+        Fixture fixture(false, 16 << 20, 1);
+        auto& rt = *fixture.runtime;
+        auto* s = fixture.sessions[0];
+        s->reuse_cells = true;
+        std::vector<int32_t> long_toks(128, 17);
+        check(s->feed(long_toks.data(), 64, 0).ok(), "seed prefix before checkpoint");
+        basalt::core::RunningState ck;
+        check(s->running_state(64, true, ck).ok(), "save 64-token checkpoint state");
+        check(s->feed(long_toks.data() + 64, 64, 64).ok(), "seed tail to 128 tokens");
+        std::vector<basalt::core::ConversationKv> retained;
+        check(s->save_cells(retained, 128).ok(), "save 128-token retained buffer");
+        rt.conversations->retain(std::move(retained), 128, {}, s);
+        check(s->running_restored(64, ck.head.data()).ok(), "rewind session state to 64-token checkpoint");
+        rt.live.assign(long_toks.begin(), long_toks.begin() + 64);
+        rt.live_ok = true;
+        check(rt.park_current(0, 0), "park_current clamps retained unchanged_tokens to saved positions");
+        check(fixture.counts.reused_cells == 64 && s->reuse_saves == 1,
+              "rewound park reuses clamped 64-token prefix without unchanged_tokens > positions");
     }
 }
 
