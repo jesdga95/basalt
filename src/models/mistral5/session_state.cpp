@@ -843,7 +843,6 @@ model::Result Session::restore_cells_read(const std::vector<core::ConversationKv
     std::string e;
     if (!core::conversation_kv_stream_restore(kv, layers, e)) return {model::Status::Error, "mistral5: " + e};
     cells_valid_ = positions;
->>>>>>> 5ea5de15c0 (mistral5: map the streamed write stage before the first device copy)
     return {};
 }
 
