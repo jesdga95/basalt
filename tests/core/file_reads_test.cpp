@@ -344,8 +344,8 @@ int main() {
         CHECK(multi.drive_count() == 3);
         CHECK(multi.in_flight_depth() == 256);
 
-        // four drives: depth caps at 256 (96 per drive) while staging stays bounded at 64,
-        // exercising both aligned direct reads and >64 misaligned staged reads in one batch without deadlock.
+        // four drives: depth caps at 256 (96 per drive) while staging stays bounded at 96,
+        // exercising both aligned direct reads and >96 misaligned staged reads in one batch without deadlock.
         {
             const std::string sp_mirror2 = std::string(BASALT_TEST_TMPDIR) + "/file_reads_test_mirror2.bin";
             {
@@ -358,7 +358,7 @@ int main() {
             CHECK(quad.drive_count() == 4);
             CHECK(quad.in_flight_depth() == 256);
 
-            constexpr size_t kMisaligned = 80;  // exceeds kMaxStageSlots (64)
+            constexpr size_t kMisaligned = 112;  // exceeds kMaxStageSlots (96)
             constexpr size_t kDirect = 24;
             std::vector<std::vector<uint8_t>> unaligned_dst(kMisaligned);
             std::vector<uint8_t*> direct_dst(kDirect, nullptr);

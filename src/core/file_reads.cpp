@@ -16,7 +16,7 @@ namespace {
 constexpr uint32_t kPiece = 256u << 10;  // split even a single routed expert across the issuing threads
 constexpr int kDepthPerDrive = 96;       // pieces in flight per drive
 constexpr int kMaxDepth = 256;           // pieces in flight over all the drives
-constexpr int kMaxStageSlots = 64;       // bounded staging RAM for misaligned pieces; aligned direct pieces use none
+constexpr int kMaxStageSlots = 96;       // staging buffers for misaligned pieces, over all the drives; aligned pieces use none
 constexpr int kReaders = 8;              // threads issuing the reads per drive
 constexpr uint64_t kAlign = platform::DirectFile::alignment();
 constexpr size_t kStage = kPiece + kAlign;   // a piece and the alignment its ends round out to
