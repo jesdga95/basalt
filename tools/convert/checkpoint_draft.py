@@ -223,15 +223,29 @@ class CheckpointMtp:
         """A tensor's values as BF16 bits (uint16), shaped."""
         p, off, dt, shape, nb = self.ck.t[name]
         if dt == "BF16":
-            return np.fromfile(p, dtype="<u2", count=nb // 2, offset=off).reshape(shape)
+            out = np.fromfile(p, dtype="<u2", count=nb // 2, offset=off).reshape(shape)
+            if not np.isfinite(S._bf16_to_f32(out)).all():
+                raise S.ConvertError(f"{name} has a non-finite value")
+            return out
         base = name[:-len(".weight")] if name.endswith(".weight") else name
         if dt == "F8_E4M3" and base + ".weight_scale_inv" in self.ck.t and len(shape) == 2:
             sc = np.asarray(self.ck.values(base + ".weight_scale_inv"), np.float32)
             codes = np.fromfile(p, dtype=np.uint8, count=nb, offset=off).reshape(shape)
             x = fp8_block_dequant(codes, sc, np.arange(shape[0]), shape[1])
-            return _round_bf16(x)
+            if not np.isfinite(x).all():
+                raise S.ConvertError(f"{name} has a non-finite value")
+            out = _round_bf16(x)
+            if not np.isfinite(S._bf16_to_f32(out)).all():
+                raise S.ConvertError(f"{name} overflows BF16")
+            return out
         if dt == "F32":
-            return _round_bf16(np.fromfile(p, dtype="<f4", count=nb // 4, offset=off).reshape(shape))
+            x = np.fromfile(p, dtype="<f4", count=nb // 4, offset=off).reshape(shape)
+            if not np.isfinite(x).all():
+                raise S.ConvertError(f"{name} has a non-finite value")
+            out = _round_bf16(x)
+            if not np.isfinite(S._bf16_to_f32(out)).all():
+                raise S.ConvertError(f"{name} overflows BF16")
+            return out
         raise S.ConvertError(f"{name} is {dt}; the drafter's tensors are read from BF16, F32 or block FP8")
 
     @staticmethod
@@ -247,12 +261,17 @@ class CheckpointMtp:
             u16 = self._bf16(name)
             if u16.ndim == 1:      # norm weights: the Gemma RMSNorm "+1"
                 arr = S._bf16_to_f32(u16) + 1.0
+                if not np.isfinite(arr).all():
+                    raise S.ConvertError(f"{name} has a non-finite value")
                 raw, kind, rows, cols = arr.astype(np.float32).tobytes(), "f32", 1, arr.size
             else:
                 u16 = u16.reshape(u16.shape[0], -1)
                 rows, cols = u16.shape
+                f = S._bf16_to_f32(u16)
+                if not np.isfinite(f).all():
+                    raise S.ConvertError(f"{name} has a non-finite value")
                 if short in S.MTP_Q8:
-                    raw, kind = S.q8_0(S._bf16_to_f32(u16)), "q8_0"
+                    raw, kind = S.q8_0(f), "q8_0"
                 else:
                     raw, kind = u16.tobytes(), "bf16"
             pad = (-off) % 256
