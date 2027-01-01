@@ -392,7 +392,11 @@ static int run() {
         // that save_reusing_cells() then refuses.
         check(s.restore_cells(reuse.kv, 960).ok(), "restore for kv_trim budgeting");
         reuse.captured_tokens = reuse.unchanged_tokens = 960;
-        s.kv_trim(500);
+        // What kv_trim(500) does to the fields reusable_prefix reads (the synthetic model has no expert
+        // tier, so kv_trim itself cannot run here): clamp the live extent and the restored identity.
+        s.keep_restored(500);
+        s.cells_valid_ = 500;
+        s.backed_ = 500;
         check(s.cells_capture_bytes(960, &reuse) == SIZE_MAX, "reuse plan refused past trimmed cells_valid_");
         check(s.cells_capture_bytes(500, &reuse) != SIZE_MAX, "reuse plan still offered at the trimmed extent");
         std::vector<core::ConversationKv> trimmed_out;
