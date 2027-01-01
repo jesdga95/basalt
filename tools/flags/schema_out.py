@@ -101,6 +101,7 @@ def schema(table: dict) -> dict:
         "required": ["models"],
         "additionalProperties": False,
         "properties": {
+            "$schema": {"type": "string", "description": "URI or path to schema to validate against."},
             "version": {"const": VERSION},
             "server": {"description": "What the whole server shares.", "type": "object", "additionalProperties": False,
                        "properties": scopes["server"]},

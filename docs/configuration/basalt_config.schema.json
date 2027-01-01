@@ -6,6 +6,7 @@
  "required": ["models"],
  "additionalProperties": false,
  "properties": {
+  "$schema": {"type": "string", "description": "URI or path to schema to validate against."},
   "version": {"const": 2},
   "server": {
    "description": "What the whole server shares.",

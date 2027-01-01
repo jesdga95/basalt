@@ -231,7 +231,7 @@ def read_config(path: str, text: str | None = None) -> dict:
         raise ValueError(f"Basalt requires v{CONFIG_VERSION} config, please upgrade: "
                          f"python3 {shell_path(ROOT / 'tools/migrations/config_v1_to_v2.py')} {shell_path(old)} "
                          f"-o {shell_path(new)}")
-    extra = set(raw) - {"version", "server", "engine", "models"}
+    extra = set(raw) - {"$schema", "version", "server", "engine", "models"}
     if extra:
         raise ValueError(f"unexpected key {sorted(extra)[0]!r}")
     return raw
