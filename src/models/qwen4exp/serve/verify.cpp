@@ -235,6 +235,7 @@ int Engine::init_verify() {
         basalt::log::info("basalt serve", "TP=2 verifiers ready on CUDA0 + CUDA%d (zero-doorbell=%d/%d)",
                           tp.dev, (int) ver.zero_doorbell(), (int) tp.ver.zero_doorbell());
     }
+    if (df_on && o.batch == 1 && o.window_rows > o.spec) ver.enable_dflash_series();
     if (df_on && ver.max_t() > dflash2.tap_rows(0)) {
         basalt::log::error("basalt serve", "dflash2: windows of %d rows, the drafter's taps hold %d", ver.max_t(),
                            dflash2.tap_rows(0));
@@ -402,8 +403,10 @@ int Engine::capture_windows() {
     ver_b.graph_room = [this](uint64_t bytes, std::string& e) {
         return graph_room(bytes, e, "batch window graphs", nullptr, false);
     };
-    // every solo window width's graph is captured before READY, not by the first request that needs it
-    if (o.serve && stages.empty() && !ver.warm_graphs(err)) {
+    // A single DFlash series slot always runs on its bound view (solo_enter) or a batch
+    // window, never on the home session. warm_solo_graphs captures that view before READY.
+    const bool bound_only = df_on && o.batch == 1 && !solo() && o.window_rows > o.spec;
+    if (o.serve && stages.empty() && !bound_only && !ver.warm_graphs(err)) {
         basalt::log::error("basalt serve", "capturing the verify windows failed: %s", err.c_str());
         return 1;
     }

@@ -6,6 +6,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -190,6 +191,28 @@ int main() {
                       "only a complete device window drops staging and hit rows");
             }
             check(!generate::late_bytes(solo, 0, 0, false).windows, "no arena for zero rows");
+            o.gpus.mode = program::GpuMode::One;
+            o.expert_cache = -1;
+            check(generate::dflash_series(o, g, 8), "automatic single-slot DFlash can take a full series");
+            o.spec_given = true;
+            check(!generate::dflash_series(o, g, 8), "explicit width is respected");
+            o.spec_given = false;
+            o.expert_cache = 6000;
+            check(!generate::dflash_series(o, g, 8), "fixed cache keeps its original arena");
+            o.expert_cache = -1;
+            solo.window_slots = 1;
+            const auto narrow = generate::late_bytes(solo, 8, 0, false);
+            core::Dflash2Config draft;
+            draft.block = 8; draft.layers = 5; draft.n_kv = 2; draft.head_dim = 128;
+            draft.n_head = 16; draft.ff = 6144; draft.conv_group = 16; draft.top_k = 8;
+            draft.targets.resize(5);
+            solo.series_bytes = generate::series_bytes(solo, draft);
+            const auto wide = generate::late_bytes(solo, generate::kDflashSeriesRows, 0, false);
+            check(wide.windows > narrow.windows && wide.held() < narrow.held() &&
+                      wide.solo_graphs >= models::qwen4exp::serve::kSoloGraphBytes + core::Verifier::kBatchGraphBytes,
+                  "home graph room covers the series arena, larger taps and new graph");
+            draft.block = 4;
+            check(!generate::series_bytes(solo, draft), "other draft widths stay narrow");
             check(core::Verifier::arena_bytes(g, nullptr, la.n_vocab, 9, la.max_cells, 29, true) ==
                       core::Verifier::arena_bytes(g, nullptr, la.n_vocab, 9, la.max_cells, 29),
                   "a window over the device plan entry limit keeps host storage");
@@ -197,6 +220,7 @@ int main() {
         layout.fmt.back().d_type = GGML_TYPE_Q5_K;
         kernels::cpu::ExpertLayoutScope mixed(layout);
         check(generate::window_bytes(la, 8) == bytes(8), "one non-NVFP4 layer keeps the host path");
+        check(!generate::dflash_series(o, g, 8), "mixed layouts keep ordinary windows");
     }
     la.window_slots = 4;
     la.checkpoint_layers = g.n_layers;
