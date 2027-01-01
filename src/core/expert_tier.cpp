@@ -726,6 +726,15 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
             basalt::log::info(s_.area.c_str(), "peer GPU %d: %lld experts (layers %d-%d)", peers_[c]->device(),
                               (long long) nl * homes_.peer, blocks_.lo[c], blocks_.hi[c] - 1);
     }
+    // Copies only on one card with every expert in RAM: a second card already computes the experts a copy would serve.
+    if (platform::HostMemory now; homes_.file == 0 && fmt_at_.empty() && !p.unified && peers_.empty() && s_.profile_layers <= 0 && !s_.shared_pool &&
+                                  platform::host_available_memory(now)) {
+        const uint64_t keep = plan_extra + reads.planned_ram_bytes, room = platform::ram_usable(now.physical(), p.ram_reserve, false);
+        ready_ = room > keep ? ReadyExperts::create(fmt_, n_expert_, room - keep, *pool_) : nullptr;
+        if (ready_)
+            basalt::log::info(s_.area.c_str(), "ready experts: %d of %d a layer as bit planes for the CPU, %.1f GiB of RAM",
+                              ready_->per_layer(), n_expert_, (double) ready_->bytes() / (double) (1ull << 30));
+    }
     basalt::log::info(s_.area.c_str(), "expert homes of %d per layer: main card %d, second card %d, RAM %d, file %d; main card copies %lld "
                  "(%.0f MiB free as the tier opened)",
                  n_expert_, homes_.main, homes_.peer, homes_.ram, homes_.file, (long long) (per_layer_ + ext_per_layer_ - homes_.main),

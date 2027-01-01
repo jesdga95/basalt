@@ -88,7 +88,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         c.weights += core::cuda_malloc_bytes(tensor_dev_bytes(name, t, exact_bf16));
     }
     if (rfd >= 0) platform::close_fd(rfd);
-    c.weights += adapters.dense;
+    c.weights += adapters.dense + adapters.experts;
     p.host.ple_mode = m.pack_.engram.present ? (req.ple_io.empty() ? "direct" : req.ple_io) : "";
     if (m.pack_.engram.present)
         p.host.ple = req.ple_io == "ram" ? m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes
@@ -176,7 +176,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first
     peers.cards = &req.gpus;
     peers.rooms = ask.cards;
-    peers.keep = core::PeerExperts::device_overhead_bytes(spec.n_embd, spec.n_ff);
+    peers.keep = core::PeerExperts::device_overhead_bytes(spec.n_embd, spec.n_ff) + adapters.experts;
     peers.reserve = (uint64_t) spec.peer_reserve_mib << 20;
     for (size_t i = 0; i < spec.peer_reserves_mib.size(); ++i) peers.reserves.push_back((uint64_t) spec.peer_reserve_for(i) << 20);
     model::plan_tier_card(c, t, g.n_layers, "deepseek41: not enough device memory for the expert tier", p, req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);

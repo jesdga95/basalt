@@ -312,6 +312,10 @@ class ServicePrompt:
         if path:
             _unlink_quietly(Path(path))
 
+    def output_cap(self, requested: int) -> int:
+        """Apply the model ceiling after resolving defaults, before enforcing context overflow."""
+        return min(requested, self.max_output_tokens) if self.max_output_tokens else requested
+
     def _prepare_text(self, messages, tools, kwargs, max_new, force):
         """The text path: the engine tokenizes, so the server sends the rendered prompt as it is and settles the
         answer cap with the engine (clip: cut to the room the context leaves)."""
@@ -328,6 +332,7 @@ class ServicePrompt:
         unset = max_new is None or max_new <= 0
         if unset:
             max_new = ctx - CTX_SLACK
+        max_new = self.output_cap(max_new)
         prompt = PromptText(self.tok, text + tail, plain, tail, clip=unset or self.fit_max_tokens, cuts=cuts)
         prompt.max_new = max_new
         if self.fit_max_tokens and not unset:
@@ -460,11 +465,11 @@ class ServicePrompt:
             if ctx <= 0:
                 raise EngineStarting("the engine is starting (a minute or two); try again shortly")
         room = ctx - CTX_SLACK - len(ids)
-        if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
-            if room < 1:
-                raise room_error(len(ids), ctx)
-            max_new = room
-        elif max_new > room:
+        unset = max_new is None or max_new <= 0
+        if room < 1 and (unset or self.fit_max_tokens):
+            raise room_error(len(ids), ctx)
+        max_new = self.output_cap(room if unset else max_new)
+        if max_new > room:
             if not self.fit_max_tokens:
                 raise overflow_error(len(ids), max_new, ctx)
             log_shortening(max_new, room, len(ids), ctx)
