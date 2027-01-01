@@ -1,6 +1,7 @@
 // src/models/deepseek41/ops.hpp - small device helpers the layer loop needs besides the kernel agents' pieces.
 #pragma once
 
+#include "basalt/kernels/route_lossy.hpp"
 #include <cstddef>
 #include <cstdint>
 
@@ -17,6 +18,15 @@ void add(const float* a, const float* b, float* out, int n, void* stream);
 
 /// dst[0..n_words) = src[0..n_words) as a kernel, so mapped host memory reaches the device without a copy-engine job.
 void copy_words(const void* src, void* dst, int n_words, void* stream);
+/// lab: up to eight copies in one launch.
+struct CopySpans {
+    const int* from[8] = {};
+    int* to[8] = {};
+    int words[8] = {};
+    int n = 0;
+    void add(const void* f, void* t, int w) { from[n] = (const int*) f, to[n] = (int*) t, words[n++] = w; }
+};
+void copy_spans(const CopySpans& s, void* stream);
 
 /// Words one put_words launch carries; longer puts step through kPutWordsMid or kPutWordsWide.
 constexpr int kPutWords = 256;
@@ -56,8 +66,34 @@ struct WindowRowPtrs {
 
 /// out[t][i] = sum_k w[t * n_rows + k] * r.p[t * n_rows + k][i] (+ add[t][i]), for t < n_tokens; each token sums in the
 /// same order as weighted_sum_row_ptrs.
+/// lab (LAB_PLAN): the window's experts that the card holds as native_expert_grouped takes them, made on the card from the routing's own words: entry
+/// t * k + j computes ids[t * k + j] (-1: left out) where `held` says the card has it, its bytes at addr[expert]. Groups in the order of their first entry.
+struct CardPlan {
+    static constexpr int kMax = 96;   ///< entries (a window of 16 tokens)
+    unsigned long long ptr[kMax];
+    int32_t start[kMax + 1], ng, dst[kMax], tok[kMax];
+};
+void make_card_plan(const int32_t* ids, const kernels::ResidentTabs& held, const unsigned long long* addr, int n, int k, CardPlan* plan, void* stream);
+/// weighted_sum_window with the same choice: an entry's row stands in card_rows where the card has its expert, else in host_rows; one left out counts nothing.
+void weighted_sum_choices(const int32_t* ids, const kernels::ResidentTabs& held, const float* card_rows, const float* host_rows, const float* w, int n_tokens,
+                          int n_rows, int n, float* out, void* stream, const float* add);
 void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens, int n_rows, int n, float* out,
                          void* stream, const float* add = nullptr);
+/// lab (LAB_PLAN_LATE): weighted_sum_choices where the experts that RAM holds join the next layer's sum: with `pend` set such an entry counts nothing here and its weight
+/// goes to pend[entry] (0 for all others); one that carries the part `most` of its token's weight or more still counts here (host_rows). With `was` set (the layer before's
+/// `pend`) its rows, late_rows[entry], are added here.
+void weighted_sum_late(const int32_t* ids, const kernels::ResidentTabs& held, const float* card_rows, const float* host_rows, const float* w, float* pend,
+                       const float* was, const float* late_rows, float most, int n_tokens, int n_rows, int n, float* out, void* stream, const float* add);
+/// ... the same for the host: is entry r of the weights w (n_rows a token) light enough to come a layer later?
+inline bool comes_late(const float* w, int r, int n_rows, float most) {
+    float sum = 0.f;
+    for (int j = r - r % n_rows, m = j + n_rows; j < m; ++j) sum += w[j];
+    return w[r] < most * sum;
+}
+
+constexpr int kLateRows = 96;   // the most entries of a window (rows times experts a token) that may come a layer later
+/// lab: the weights, then the ids of a window to mapped host memory: whoever sees an id sees its weight.
+void stage_routes(const int32_t* ids, const float* w, int32_t* to_ids, float* to_w, int n, void* stream);
 
 /// out[r] = index of the first largest of x[r][0..n) for r < n_rows; `ws` is device scratch of argmax_workspace_bytes().
 void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void* stream);

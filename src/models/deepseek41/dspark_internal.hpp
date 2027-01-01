@@ -93,6 +93,9 @@ struct DsparkDrafter::Impl {
     uint16_t* h_w1 = nullptr;         // pinned mapped host BF16 markov_w1 (freed in ~Impl)
     const uint16_t* w1 = nullptr;     // device pointer for markov_w1 (mapped host or VRAM fallback)
     uint16_t* w2 = nullptr;
+    int8_t* w2_bytes = nullptr;    // lab: LAB_W2=8
+    float* w2_scale = nullptr;
+    bool make_w2_bytes(std::string& err);
     float* freq = nullptr;
     RopeTable rope;
     std::vector<float> mask_emb;
@@ -155,6 +158,8 @@ struct DsparkDrafter::Impl {
     uint16_t* store = nullptr;
     bool block_live = false;
     bool block_drawn = false;
+    int block_w = -1;            // lab: the window the running block belongs to
+    long bad_blocks = 0;
     int64_t block_pos = -1;
     int32_t block_anchor = -1;
     int n_out = kT;   // the rows the live block drafts

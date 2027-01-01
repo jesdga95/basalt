@@ -20,12 +20,14 @@
 #include "basalt/models/deepseek41/vision.hpp"
 #include "basalt/vision/mmproj.hpp"
 #include "basalt/adapter/bank.hpp"
+#include "models/deepseek41/foresee.hpp"
 #include "models/deepseek41/pack.hpp"
 #include "models/deepseek41/places.hpp"
 #include "models/deepseek41/prompt_host.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 
 #include <array>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <string>
@@ -42,6 +44,12 @@ class ExpertPool;
 }
 
 namespace basalt::models::deepseek41 {
+
+/// lab: LAB_VHEAD=1: the verify head's 2-bit copy (197 MiB) stands beside a partly held expert tier too
+inline bool lab_vhead() {
+    static const bool on = [] { const char* v = std::getenv("LAB_VHEAD"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
 
 struct DevTensor {
     void* ptr = nullptr;
@@ -112,6 +120,11 @@ public:
     /// Device tensor `blk.<layer>.<suffix>` or a global name; null when absent.
     const DevTensor* tensor(const std::string& name) const;
     const DevTensor* tensor(int layer, const char* suffix) const { return tensor("blk." + std::to_string(layer) + "." + suffix); }
+    /// lab (LAB_EARLY=D): the gate of layer il + D for the rows layer il's router reads (that layer's norm weights in place of
+    /// il's own), BF16 on il's card; null without. `early_bias`: a layer's routing bias on the host.
+    SeeShared* see() const { return see_.get(); }   ///< lab: LAB_FORESEE
+    const uint16_t* early_gate(int il) const { return (size_t) il < early_gate_.size() ? (const uint16_t*) early_gate_[(size_t) il] : nullptr; }
+    const std::vector<float>& early_bias(int layer) const { return early_bias_[(size_t) layer]; }
     /// True when router tensor `name` is stored natively as BF16 on the device (either BF16 in pack or verified exact F32).
     bool router_stored_bf16(const std::string& name, const TensorRef& t) const {
         return is_router_weight(name) && (t.type == 30 || router_bf16_.count(name) != 0);
@@ -156,6 +169,7 @@ public:
     /// The session whose short read's workspaces stay between its reads (the tier plans room for one such set): a session
     /// about to make prompt workspaces has the holder give its set back first.
     void*& short_prompt_holder() const { return short_holder_; }
+    void*& half_stream() const { return half_stream_; }   ///< lab: LAB_PAIR: the first card's stream of the last chat whose half ran there
     /// Reusable short-prompt Prefill and AttnBatch workspaces shared across sessions (rebound per slot with zero GPU allocs).
     std::shared_ptr<Prefill>& shared_prefill() const { return shared_prefill_; }
     std::shared_ptr<AttnBatch>& shared_attn_batch(int card) const { return shared_attn_batch_[(size_t) card]; }
@@ -198,6 +212,7 @@ public:
     uint64_t context_bytes() const;
     /// Device bytes of card `card`'s compressed caches of a full context (its kv-source layers only).
     uint64_t context_bytes(int card) const;
+    uint64_t context_bytes(int card, int64_t positions) const;   // lab: the card's caches of so many positions
     /// Device bytes the caches of a full context take beyond what the load reported for a new sequence.
     uint64_t context_room() const { return context_room_; }
     /// Positions a new sequence keeps backed of `backed` (prefill_plan.hpp's keep_positions with this model's caches).
@@ -251,6 +266,9 @@ private:
     model::ModelDesc desc_;
     std::map<std::string, DevTensor> dev_;
     adapter::Bank bank_;
+    std::unique_ptr<SeeShared> see_;           // lab
+    std::vector<void*> early_gate_;            // lab
+    std::vector<std::vector<float>> early_bias_;
     std::unordered_set<std::string> router_bf16_;   ///< F32 router tensors verified exact BF16 at open/plan time
     void* vhead_proxy_ = nullptr;             ///< 2-bit proxy of Q6_K output.weight on card_device(head_card())
     void* vhead_ws_ = nullptr;                ///< shared 256 KiB scratch for kernels::q6k_vhead on head_card()
@@ -274,6 +292,7 @@ private:
     mutable std::array<std::shared_ptr<void>, 2> decode_iws_;
     mutable std::array<std::shared_ptr<void>, 2> ops_scratch_, window_rows_;
     mutable void* short_holder_ = nullptr;
+    mutable void* half_stream_ = nullptr;
     mutable std::shared_ptr<Prefill> shared_prefill_;
     mutable std::array<std::shared_ptr<AttnBatch>, 2> shared_attn_batch_;
     mutable std::array<int, 2> shared_attn_batch_cap_{0, 0};

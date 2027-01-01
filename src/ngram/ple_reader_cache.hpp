@@ -1,14 +1,17 @@
 // src/ngram/ple_reader_cache.hpp - internal cache and small-buffer containers for ple_reader.cpp.
 #pragma once
 
+#include "basalt/log.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <new>
+#include <string>
 #include <vector>
 
 namespace basalt::ngram::detail {
@@ -71,6 +74,7 @@ struct RowCache {
     }
     const uint8_t* find(uint32_t row) { return touch(row, nullptr); }
     void insert(uint32_t row, const uint8_t* bytes) { touch(row, bytes); }
+#include "ple_row_file_lab.inc"
 };
 
 struct Use {

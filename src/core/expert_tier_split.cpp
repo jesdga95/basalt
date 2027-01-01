@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <string>
 #include <vector>
@@ -106,6 +107,10 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
             return false;
         planned_vram[stages[c].device] += probes[c].planned_vram_bytes;
     }
+    // lab: LAB_NO_HOMES=1: no expert has a fixed place on the card. All its slots are copies that follow use, they take the room
+    // a home leaves for long prompts, and a prompt borrows only as many as its workspaces need (lend)
+    if (std::getenv("LAB_NO_HOMES") != nullptr)
+        for (size_t c = 0; c < ns; ++c) probes[c].main_homes = 0;
 
     // One machine-wide host memory probe before any stage commits RAM in load_ram().
     platform::HostMemory hm;
@@ -263,7 +268,14 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
             demand[c] = demand_for_stage(c, want_copies);
             split_in[c] = {demand[c], p.one_each_ram};
         }
-        const std::vector<uint64_t> budgets = core::policy::split_ram_budgets(split_in, effective_room);
+        std::vector<uint64_t> budgets = core::policy::split_ram_budgets(split_in, effective_room);
+        // lab: LAB_RAM_FIRST=x: x of RAM's places (0.59) go to the first card's layers, the rest to the second's: the early layers of a prompt miss two to three times as often, and the first card's bus is the quick one
+        static const double ram_first = [] { const char* v = std::getenv("LAB_RAM_FIRST"); return v != nullptr ? std::atof(v) : 0.0; }();
+        if (ram_first > 0.0 && ram_first < 1.0 && ns == 2) {
+            const uint64_t all = budgets[0] + budgets[1], first = std::min<uint64_t>((uint64_t) (ram_first * (double) all), all - std::min(all, 8 * probes[1].one_each_ram));
+            budgets = {first, all - first};
+            basalt::log::info("basalt generate", "lab: places in RAM %.1f and %.1f a layer", (double) first / (double) probes[0].one_each_ram, (double) (all - first) / (double) probes[1].one_each_ram);
+        }
         for (size_t c = 0; c < ns; ++c) {
             const ExpertTier* t = stages[c].tier;
             const OpenProbe& p = probes[c];
@@ -308,7 +320,9 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
             total_want = demand[c] > UINT64_MAX - total_want ? UINT64_MAX : total_want + demand[c];
         }
         // A resident budget caps the RAM tier, but need not leave enough room for the cache.
-        if (!any_diag_ram && (!any_unified || !ram_given)) {
+        // lab: LAB_LAND: every read of an expert goes around the file cache, so beside a budget nothing is kept for it.
+        const bool uncached = ram_given && std::getenv("LAB_LAND") != nullptr;
+        if (!any_diag_ram && (!any_unified || !ram_given) && !uncached) {
             const uint64_t ram_avail = ram_avail_host(usable);
             const uint64_t keep = core::pinned_cache_keep(
                 core::file_cache_keep(ram_avail, ram_avail_host(usable_phys), plan_extra, true, total_want, cache),

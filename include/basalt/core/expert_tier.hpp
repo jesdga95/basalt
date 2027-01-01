@@ -25,11 +25,14 @@
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/core/file_reads.hpp"
+#include "basalt/core/expert_tier_lab.hpp"
 #include "basalt/core/tier_policy.hpp"
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -38,21 +41,6 @@
 #include <vector>
 
 namespace basalt::core {
-
-// The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
-// host writes it once the CPU pool's and any second card's rows landed - or on any way out of the block, so a stream
-// never waits for good. The release publishes the rows to the waiting kernel.
-struct JoinWord {
-    uint32_t* word = nullptr;
-    uint32_t value = 0;
-    bool armed = false;
-    ~JoinWord() { raise(); }
-    void raise() {
-        if (!armed) return;
-        std::atomic_ref<uint32_t>(*word).store(value, std::memory_order_release);
-        armed = false;
-    }
-};
 
 /// The tier is the peer of every model that runs it (model/peer_hooks.hpp): each second card holds the second-card homes of
 /// a block of layers and the prompt share of those layers.
@@ -147,6 +135,7 @@ public:
     /// On failure no_room distinguishes a lend that can safely stay out from a query, allocation or restore error.
     bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr, bool defer_peer = false);
     bool has_deferred_restore() const { return !deferred_queue_.empty(); }
+    static bool lab_refill();   ///< lab: LAB_REFILL=1: a prompt's end fills the slots it gave back at once
     /// Whether lend() can give up part of the base or extension arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
     bool partial_lend() const { return !live_.empty() || ext_partial_lend(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
@@ -197,6 +186,7 @@ public:
     /// Land queued copies, stamp and count picks, and start file reads unless visit_reads(). A dropped id
     /// (-1 with route_tail_skip) has no source or stamp and skips fetch, promotion and CPU work.
     bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
+#include "basalt/core/expert_tier_lab.inc"   // the lab switches' public members
     /// The recency of `n` experts of a layer, for stamp_rows to give back.
     void stamps_of(int layer, const int32_t* experts, int n, uint64_t* out) const;
     /// Restore the stamps of seen experts from before lookup, then replay only kept rows of ids in row order.
@@ -237,10 +227,12 @@ public:
     void start_cpu_rows(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row, float* rows,
                         bool reading = false, const kernels::cpu::ExpertPool::AfterDown* after = nullptr);
     void finish_cpu();
+    /// lab (LAB_PLAN_LATE with two windows in flight): while on, start_cpu_rows hands its batch to a thread of its own, which gives the pool back as soon as it is done; finish_cpu waits for it. Without it the pool belongs to this tier until finish_cpu, for a layer or so, and the other card's work waits.
+    void cpu_aside(bool on) { aside_ = on; }
     /// Mark the layer sum on main. After the next launch pump can issue pieces of queued promotions and
     /// up to kPeerGapPieces of peer exchanges without delaying a bus fetch by more than one piece.
     /// With layer >= 0, first issue and land that layer's copies before lookup.
-    void mark_gap(cudaStream_t main);
+    void mark_gap(cudaStream_t main, bool coming = false);   ///< coming: copies may be queued after this call
     void pump(int layer, int pieces);
     /// Issue queued copies after ev on any card. Callers with their own placement tables settle them later.
     void issue_after(int layer, cudaEvent_t ev);
@@ -362,6 +354,10 @@ public:
     /// out on `stream` for the window's routers, the layers that changed since the last window. Copies that land during
     /// the window count from the next one. Only with route_lossy().
     void publish_held(cudaStream_t stream);
+    /// lab: LAB_PLAN=1: a decode window that waits for no read is computed by what publish_held told the card at its start: the card finds its experts itself (card_addrs: [n_expert] the bytes' addresses, 0 where the card has none), and `lookup` with `published` gives the processor the rest, by the same table.
+    static bool lab_plan(); const unsigned long long* card_addrs(int layer) const { return addr_dev_ != nullptr ? addr_dev_ + (size_t) layer * n_expert_ : nullptr; }
+    void set_published(bool on) { published_ = on; } bool waits_for_reads() const;   ///< may a row of this window wait for the drive more than once in a while?
+    bool published_in_ram(int layer, int e) const { return !held_pub_.empty() && held_pub_[(size_t) layer * n_expert_ + e] == -1; }   ///< does the card think so?
     /// `layer`'s held table as the routing kernels read it (empty without route_lossy()).
     kernels::ResidentTabs held_tabs(int layer) const;
     /// The tail skip's counters (basalt/kernels/route_lossy.hpp), device; null without route_lossy().
@@ -370,6 +366,10 @@ public:
     const float* zero_row() const { return zero_row_; }
 
     void report(const char* tag) const;
+    void save_order() const;   ///< lab: LAB_ORDER_SAVE
+    /// lab: LAB_AUTO: the part of the routed weight that the quick rules would have left out of the last windows, or did (a running mean over some ten of them, one window late), -1 when nothing was counted yet
+    double quick_lost_of_late() const { return quick_lost_; }
+    void set_quick(bool on) { quick_ = on; }                    ///< lab: LAB_AUTO: the quick rules hold from the next window on
     /// Fully resident windows can bypass lookup. Count their routes in request and shutdown statistics.
     void record_resident_routes(int64_t routes) { hits_ += routes; }
     /// The same windows' lookups per pair (layer-major), as the card counted them: the expert map's share of them.

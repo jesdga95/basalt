@@ -26,6 +26,8 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
                                  !s_.diag_tier_frozen && s_.diag_tier_ram < 0 && s_.diag_tier_vram < 0 &&
                                  free_place(layer, need_bytes) >= 0;
     const size_t base = (size_t) layer * n_expert_;
+    const bool ruled = lab_rule() > 0 && !hot_.empty();
+    float best_uses = 0.0f;
     // beside size-classed RAM places a home of any size gives way that RAM can take
     const bool ram_cls = homes_too && homes_.main > 0 && tiered_ram(layer);
     const uint64_t max_out_cap = ram_cls ? max_home_place_cap(layer) : 0;
@@ -39,6 +41,13 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
             if (ram_cls && s < nb && o >= 0 && blob_bytes_at(layer, o) > max_out_cap) continue;
             const bool empty = o < 0;
             const uint64_t st = empty ? 0 : stamp_[base + o];
+            if (ruled) {   // lab: the least used of late
+                if (!empty && st == tick_) continue;
+                const float u = empty ? 0.0f : hot_now(base + o);
+                if (slot >= 0 && !(empty != best_empty ? empty : empty ? cap < best_cap : u != best_uses ? u < best_uses : st < best)) continue;
+                best = st, best_uses = u, best_cap = cap, best_empty = empty, slot = (int32_t) s;
+                continue;
+            }
             if (vram_by_use()) {   // by use: an empty slot first (tightest fit), and an expert this very lookup uses stays
                 if (!empty && st == tick_) continue;
                 const uint16_t lk = empty ? 0 : core::policy::look_score(looks_[base + o], st, tick_, recent_span);
@@ -86,7 +95,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
 
 int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too, bool whole,
                           bool later, uint64_t recent_span) {
-    if (tier_failed_ || ram_in_flight(layer, e)) return -1;
+    if (tier_failed_ || ram_in_flight(layer, e) || (bulk_late_ && on_its_way(layer, e))) return -1;
     const bool need_stage = !cuda_pinned(layer);
     if (claims_ >= claim_cap_ || free_events_.empty() || (need_stage && free_stage_.empty())) {
         ++dropped_;
@@ -148,8 +157,8 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     return -1;
 }
 
-void ExpertTier::mark_gap(cudaStream_t main) {
-    bool left = !queue_.empty();
+void ExpertTier::mark_gap(cudaStream_t main, bool coming) {
+    bool left = coming || !queue_.empty();
     for (const PeerMove& m : peer_moves_) left = left || m.in_off < m.in_bytes;
     gap_marked_ = false;
     if (!left) return;
@@ -332,6 +341,7 @@ void ExpertTier::issue_after_layers(int layer_lo, int layer_hi, cudaEvent_t ev) 
 }
 
 void ExpertTier::pump(int layer, int pieces) {
+    if (lands_late() && layer >= 0) layer = -1;   // no copy is hurried
     issue(layer, pieces);
     if (layer >= 0) land(layer);
 }

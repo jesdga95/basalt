@@ -14,7 +14,7 @@ namespace basalt::core {
 
 uint8_t* ExpertTier::place_ptr(int layer, int place) const {
     const uint64_t off = has_place_off(layer) ? place_off_[(size_t) layer][(size_t) place]
-                                              : (uint64_t) place * s_.layers[(size_t) layer].blob_bytes;
+                                              : (uint64_t) place * ram_stride(layer);
     return ram_[(size_t) layer] + (size_t) off;
 }
 
@@ -48,7 +48,7 @@ uint64_t ExpertTier::held_bytes(int layer) const {
 
 uint64_t ExpertTier::ram_span(int layer) const {
     return has_place_off(layer) ? place_off_[(size_t) layer].back()
-                                : s_.layers[(size_t) layer].blob_bytes * (uint64_t) (cover_ + (ram_moves() ? 1 : 0));
+                                : ram_stride(layer) * (uint64_t) (cover_ + (ram_moves() ? 1 : 0));
 }
 
 int32_t ExpertTier::free_place(int layer, uint64_t bytes) const {

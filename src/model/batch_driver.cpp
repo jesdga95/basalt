@@ -141,6 +141,7 @@ Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeReques
 
 Result BatchSession::decode_batch_stage0(ModelSession* const* peers, const DecodeRequest* reqs, int n) {
     if (n < 1) return {Status::Error, std::string(batch_name()) + ": empty split pipeline batch"};
+    if (n == 1 && lone_stages()) return peers[0] == this ? lone_stage0(reqs[0]) : Result{Status::Error, std::string(batch_name()) + ": a chat's half runs on its own session"};   // lab
     const std::string who = batch_name();
     if (!batch_stage0_capable() || batch_captured()) return {Status::NotImplemented, who + ": split pipeline not supported"};
     std::vector<BatchSession*> ss;
@@ -189,6 +190,7 @@ Result BatchSession::decode_batch_stage0(ModelSession* const* peers, const Decod
 }
 
 Result BatchSession::decode_batch_stage1(ModelSession* const* peers, const DecodeRequest* reqs, int n) {
+    if (n == 1 && lone_stages()) return peers[0] == this ? lone_stage1(reqs[0]) : Result{Status::Error, std::string(batch_name()) + ": a chat's half runs on its own session"};   // lab
     const std::string who = batch_name();
     if (!split_stage_.active || (int) split_stage_.ss.size() != n)
         return {Status::Error, who + ": stage 1 called without a matching stage 0"};

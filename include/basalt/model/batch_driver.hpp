@@ -124,6 +124,11 @@ protected:
     /// is taken.
     virtual bool batch_end(std::optional<cudaError_t> synced) { return synced == cudaSuccess; }
 
+    // ---- lab: LAB_PAIR: a stage called with one session runs its lone window's half
+    virtual bool lone_stages() const { return false; }
+    virtual Result lone_stage0(const DecodeRequest&) { return {Status::NotImplemented, "no halves of a lone window"}; }
+    virtual Result lone_stage1(const DecodeRequest&) { return {Status::NotImplemented, "no halves of a lone window"}; }
+
     // ---- optional 2-card split-pipeline hooks (host-steered split models)
     virtual bool batch_stage0_capable() const { return false; }
     virtual cudaStream_t batch_stream_stage0() const { return batch_stream(); }

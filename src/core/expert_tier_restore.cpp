@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 namespace basalt::core {
@@ -95,7 +96,35 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
 bool ExpertTier::restore(bool ranked_too, bool defer_peer) {
     if (defer_peer) return restore_deferred(ranked_too);
     if (has_deferred_restore() && !finish_deferred_restore(/*cancel_queued=*/false)) return false;
-    restore_enqueue(ranked_too);
+    const auto lab_empty = [&] {   // lab: how many of the card's slots hold no expert
+        int64_t n = 0;
+        for (int l = 0; l < n_layers_; ++l)
+            for (int64_t s = base_lo_[(size_t) l]; s < base_lo_[(size_t) l] + live_n(l); ++s) n += owner_[(size_t) s] < 0;
+        return (long long) n;
+    };
+    const long long lab_before = lab_empty();
+    struct Say {
+        const ExpertTier& t;
+        const decltype(lab_empty)& now;
+        long long before;
+        ~Say() { basalt::log::info(t.s_.area.c_str(), "lab restore: %lld slots, %lld empty before, %lld after", (long long) t.slots(), before, now()); }
+    } say{*this, lab_empty, lab_before};
+    if (lab_refill()) {
+        restore_enqueue(false);
+        refill_enqueue();
+        // lab: LAB_BULK_LATE=1: nobody waits for these copies (a slow link takes 0.2 s for a prompt's 200 places). Until they have landed the processor computes these experts from RAM, where
+        // their places stay (take_place); begin_token takes them in, settle() waits for them
+        static const bool late = [] { const char* v = std::getenv("LAB_BULK_LATE"); return v != nullptr && v[0] == '1'; }();
+        if (late && !bulk_pending_.empty() && d2d_pending_.empty() && !ext_zero_pending_ && !ext_loan_zero_pending_ && !bulk_submit_failed_ && base_ready() && token_ > 0 &&
+            (bulk_ev_ != nullptr || cudaEventCreateWithFlags(&bulk_ev_, cudaEventDisableTiming) == cudaSuccess) && cudaEventRecord(bulk_ev_, copy_stream_) == cudaSuccess) {
+            bulk_src_.resize((size_t) n_layers_ * n_expert_);
+            for (const BulkPending& b : bulk_pending_) bulk_src_[(size_t) b.layer * n_expert_ + b.expert] = 1;
+            bulk_late_ = true;
+            return true;
+        }
+    } else {
+        restore_enqueue(ranked_too);
+    }
     return finish_bulk();
 }
 

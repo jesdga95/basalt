@@ -168,6 +168,7 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     forced_ = e0;
     req_sp.counter = window_counter(draws_, e0);
     tree_acc_ = -1;
+    d.drafted = T > 1 && e0 == 0;   // lab
     if (T > 1 && e0 == 0 && own_drafts_ && !grammar_mutated_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
     const basalt::model::Result r = rt_.session().decode_window(d);
     if (r.ok() && tree_acc_ >= 0)

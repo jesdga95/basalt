@@ -172,9 +172,9 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             const uint64_t from = aligned ? at : lo;
             const uint64_t stop = aligned ? (hi + kAlign - 1) / kAlign * kAlign : hi;
             uint8_t* dst = b.dst + (lo - b.off);
-            // the read is exactly the wanted bytes and dst may take it: land the piece in its slot, no staging copy
-            const bool direct = from == lo && stop == hi &&
-                                (!aligned || (reinterpret_cast<uintptr_t>(dst) % kAlign) == 0);
+            // the read is exactly the wanted bytes, or whole pages may land around them, and dst may take it: no staging copy
+            const bool direct = (b.slack || (from == lo && stop == hi)) &&
+                                (!aligned || (reinterpret_cast<uintptr_t>(dst - (lo - from)) % kAlign) == 0);
             pieces_.push_back({from, (uint32_t) (stop - from), (uint32_t) (lo - from), (uint32_t) (hi - lo), dst, direct, i});
             ++progress[i].pending;
         }
@@ -203,7 +203,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             for (size_t j = 0; j < count; ++j) {
                 const int buf = free_buf[available - 1 - (int) j];
                 const Piece& pc = pieces_[next + j];
-                uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) buf * kStage;
+                uint8_t* into = pc.direct ? pc.dst - pc.skip : stage_ + (size_t) buf * kStage;
                 requests[j] = {pc.at, into, pc.length, (uint64_t) buf};
             }
             const size_t queued = direct_.submit_batch(requests, count, err);

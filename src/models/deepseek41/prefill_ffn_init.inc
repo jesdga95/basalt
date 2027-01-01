@@ -55,9 +55,12 @@ bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
                                               need_exl3_dq_ ? (size_t) kStqChunkRows * n * 2 : 0);
     const size_t xq2_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
                                               need_exl3_dq_ ? (size_t) kStqChunkRows * ff * 2 : 0);
+    const int64_t tiles_most = prefill::iq1s::most_tiles((int64_t) R, kStageExperts);
+    tiles_on_ = lab_tiles() >= 2 && tiles_.reserve();
     const size_t xq_tok_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) cap_, g_.n_embd),
                                                  has_iq_ ? iq::act_bytes((int64_t) cap_, g_.n_embd) : 0);
-    bool ok = dev(xq1_, xq1_bytes) && dev(xq2_, xq2_bytes) &&
+    bool ok = ctx_.reserve() && dev(xq1_, tiles_on_ ? std::max(xq1_bytes, prefill::iq1s::tile_bytes(tiles_most, g_.n_embd)) : xq1_bytes) &&
+              dev(xq2_, tiles_on_ ? std::max(xq2_bytes, prefill::iq1s::tile_bytes(tiles_most, g_.n_ff_exp)) : xq2_bytes) &&
               (all_stq_ ? dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t))
                         : (dev(xq_tok_, xq_tok_bytes) &&
                            (!has_stq_ || dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t)))));
@@ -124,12 +127,13 @@ bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
                  cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS;
         }
     }
-    ok = ok && pin(h_ids_, E * 4);
+    ok = ok && pin(h_ids_, E * 4) && (prompt_skip() <= 0.0 || pin(h_w_, E * 4));
     for (int i = 0; i < 2; ++i) {
         ok = ok && pin(h_tok_[i], E * 4) && pin(h_map_[i], E * 4) && pin(h_bnd_[i], bnd_cap * 4) &&
              cudaEventCreateWithFlags(&h_done_[i], cudaEventDisableTiming) == cudaSuccess;
     }
-    const size_t stage_cap = all_stq_ ? 1 : (size_t) kStageExperts;
+    stage_n_ = prefillp::stage_experts(cap_);
+    const size_t stage_cap = all_stq_ ? 1 : (size_t) stage_n_;
     for (int i = 0; i < 2; ++i) {
         Stage& b = stage_[i];
         b.host = host.stage[i];
@@ -138,7 +142,10 @@ bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
              pin(b.h_w_gu, kStageExperts * sizeof(void*)) && pin(b.h_w_dn, kStageExperts * sizeof(void*)) &&
              cudaEventCreateWithFlags(&b.copied, cudaEventDisableTiming) == cudaSuccess &&
              cudaEventCreateWithFlags(&b.done, cudaEventDisableTiming) == cudaSuccess;
+        if (tiles_on_) ok = ok && dev(b.plan, prefill::iq1s::plan_bytes((int64_t) R, kStageExperts)) && pin(b.h_plan, prefill::iq1s::plan_bytes((int64_t) R, kStageExperts));
     }
+    ok = ok && cudaStreamCreateWithFlags(&back_, cudaStreamNonBlocking) == cudaSuccess;
+    for (cudaEvent_t* e : {&out_ev_, &in_ev_, &sum_done_, &stage_[0].back, &stage_[1].back}) ok = ok && cudaEventCreateWithFlags(e, cudaEventDisableTiming) == cudaSuccess;
     ok = ok && cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) == cudaSuccess &&
          cudaStreamCreateWithFlags(&ids_st_, cudaStreamNonBlocking) == cudaSuccess &&
          cudaEventCreateWithFlags(&ids_ev_in_, cudaEventDisableTiming) == cudaSuccess &&
@@ -231,6 +238,7 @@ void PrefillFfnImpl::detach() {
     }
     primed_.clear();
     if (copy_) cudaStreamSynchronize(copy_);
+    lab_detach();
     for (auto ev : file_free_)
         if (ev) cudaEventSynchronize(ev);
     if (dq_st_) cudaStreamSynchronize(dq_st_);

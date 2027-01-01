@@ -4,6 +4,7 @@
 // collapse, router, routed and shared experts, expansion. Prefill runs the same path token by token.
 #pragma once
 
+#include "models/deepseek41/foresee.hpp"
 #include "basalt/core/cuda_error.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -44,11 +45,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "basalt/artifact/dequant.hpp"
@@ -162,15 +167,33 @@ public:
                 s.set_card(c);
                 std::string e;
                 core::ExpertTier* t = on && s.op_[(size_t) c] ? s.op_[(size_t) c]->expert_tier(e) : nullptr;
+                if (!on && s.lossy_) s.lossy_->set_published(false);   // lab
                 s.lossy_ = t && t->route_lossy() ? t : nullptr;
             }
             s.set_card(was);
         }
     };
     model::Result decode_window(const model::DecodeRequest& r) override;
+    // session_pair.cpp - lab: the two cards' layers of a window can run apart (halves_apart). LAB_PAIR=2 (chats at once): while the second card runs its layers for one chat's window, the first runs its own for another chat's: no guess is needed (batch_round.cpp)
+    bool halves_apart() const;
+    bool pairs() const override;
+    void set_paired(bool on) override { paired_ = on; }
+    bool grows_alone(int64_t positions) const override { return pairs() && (positions > op_[0]->backed_positions() || positions > op_[(size_t) head_]->backed_positions()); }
+    /// lab: LAB_WAIT_START: how long the rows of the next window wait for missing experts, on the cards from `lo` to `hi`. Bit r: row r waits for all of them; `pos`: the window's first position.
+    void set_care(uint32_t rows, int64_t pos, int lo = 0, int hi = 2);
+    void batch_care(const model::BatchView& v);   ///< the same for a window that several chats share
+    static const std::vector<std::pair<float, int>>& wait_start();
+    int64_t reply_from_ = -1;     ///< where the reply began: the first window behind a prompt
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result prepare() override;
+    /// lab: a stored chat goes on only under the rules its prompt was read with: the part of the weight that prompts leave out, and the start of a chat (LAB_PROMPT_SKIP, LAB_PROMPT_START).
+    bool disk_identity_extra(std::string& out) const override {
+        const char *const skip = std::getenv("LAB_PROMPT_SKIP"), *const start = std::getenv("LAB_PROMPT_START");
+        const auto part = [](const char* v) { return v != nullptr && std::atof(v) > 0 ? std::string(v) : std::string("whole"); };
+        out = "prompts " + part(skip) + " start " + part(start != nullptr ? start : skip);
+        return true;
+    }
     size_t running_bytes() const override;
     // session_state.cpp
     model::Result running_state(int64_t pos, bool save, core::RunningState& s) override;
@@ -231,8 +254,17 @@ public:
     // While no other slot is decoding, keep the wider kHomeChunk grid (8192) so solo reads on slots >= 1 do not stream
     // RAM experts twice as often while still honouring BYIELD boundaries.
     int prefill_window_rows() const override { return prefillp::kGridChunk; }
-    int prefill_alone_rows() const override { return prefillp::kHomeChunk; }
+    int prefill_alone_rows() const override { return prefillp::max_chunk(split_) > prefillp::kMaxChunk ? prefillp::max_chunk(split_) : prefillp::kHomeChunk; }   // lab: LAB_MAX_CHUNK
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
+    // lab: LAB_GROUP_READ=1: what several slots have yet to read runs as one pass: an expert that more than one of them needs is read once
+    bool prefill_groups() const override {
+        static const bool on = [] { const char* v = std::getenv("LAB_GROUP_READ"); return v != nullptr && v[0] == '1'; }();
+        return on && m_.sessions() > 1;
+    }
+    model::Result prefill_group(model::ModelSession* const* ss, const model::PrefillRequest* rq, int n) override;
+    void turn_begins() override { reply_from_ = -1; }   // its first tokens wait for their experts again (LAB_WAIT_START)
+    int prompt_fold_window() const override { return prefill_groups() ? max_window() : 1; }
+    bool prompt_fold_with_company() const override { return true; }
 
     // ---- batch windows (docs/architecture/batching.md): several sessions' windows in one pass through the weights, on this
     // session's scratch and stream. Each conversation keeps its caches, window ring and compressor state (its layer ops),
@@ -246,6 +278,7 @@ public:
     bool measured_rounds() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
     void set_split_pipeline_overlap(bool on) override { split_pipe_overlap_ = on; }
+    bool split_pipeline_draft_on_stage1() const override { return split_ && drafter_ && drafter_card_ == head_; }
 
 protected:
     const char* batch_name() const override { return "deepseek41"; }
@@ -256,8 +289,15 @@ protected:
     cudaStream_t batch_stream() const override { return stream_on(head_); }
     bool batch_captured() const override { return false; }
     bool batch_stage0_capable() const override {
-        return split_ && (!drafter_ || drafter_card_ == 0) && cs_[0].dev != cs_[(size_t) head_].dev;
+        // lab: LAB_PAIR: with the drafter on the head card as well. All the rows it reads come from layers of that card, and it drafts before the next window's second
+        // half goes there (split_pipeline_draft_on_stage1)
+        static const bool lab = std::getenv("LAB_PAIR") != nullptr;
+        const bool beside = !drafter_ || drafter_card_ == 0 || (lab && drafter_card_ == head_ && feat_first_on_[0] < 0);
+        return split_ && beside && cs_[0].dev != cs_[(size_t) head_].dev;
     }
+    bool lone_stages() const override { return pairs(); }   // session_pair.cpp
+    model::Result lone_stage0(const model::DecodeRequest& r) override;
+    model::Result lone_stage1(const model::DecodeRequest& r) override;
     cudaStream_t batch_stream_stage0() const override { return stream_on(0); }
     cudaStream_t batch_stream_stage1() const override { return stream_on(head_); }
     // session_batch.cpp
@@ -278,11 +318,31 @@ private:
     std::chrono::steady_clock::time_point profile_saved_at_ = std::chrono::steady_clock::now();
     int64_t saved_lookups_ = 0;
     // session_prompt.cpp
-    bool make_prefill_fit(int tokens, std::string& err, int64_t rows_after = 0, bool text_prompt = true);
+    bool make_prefill_fit(int tokens, std::string& err, int64_t rows_after = 0, bool text_prompt = true, bool lent = false);
     uint64_t prefill_lend_bytes(int tokens, int64_t rows_after = 0, bool text_prompt = true) const;
     bool dual_prompt_ok(int tokens, int cap, int64_t rows_after, bool text_prompt) const;
-    void lend_tiers(uint64_t need_bytes = 0);
+    void lend_tiers(uint64_t need_bytes = 0, uint64_t less_second = 0);   // lab: LAB_NARROW: the second card needs that much less
+    uint64_t narrow_less(int tokens) const;
+    bool quick_ = false;    // lab: LAB_AUTO
+    void ask_before(int32_t token, int64_t pos);   ///< lab: the map that is asked before a step (SeeShared::before): for the token at `pos`, known since the last step ended
+    void take_before();                            ///< ... its names, if they are here: what nobody holds is read
+    int32_t before_token_ = -1;
+    int64_t before_pos_ = -1;
+    bool before_out_ = false;                      ///< asked, not taken yet
+    long before_n_[4] = {};                        ///< asked, names, not at hand, reads begun
+    long seen_[6] = {};     // windows asked, names, not at hand, reads begun, of them for the first card, answers that came after layer +4
+    bool foresee(int il, int T, void* stream);
+    bool wide_ = false;   // lab: the read at work may take every row through all layers
     bool ensure_positions(int64_t positions, std::string& err);
+    // session_pair.cpp
+    enum class Half { Whole, First, Second };   ///< the layers of both cards, of the first alone (the rows go into a hand-off slot), of the second alone (from there to the picks)
+    Half half_ = Half::Whole;   ///< what step_impl is at
+    bool paired_ = false;       ///< lab: LAB_PAIR: its windows are two halves beside another chat's
+    /// A half of one row goes the way of a window of several (its kernels are the faster ones); its graphs are its own.
+    bool one_row_half(int T) const { return T == 1 && half_ != Half::Whole; }
+    std::vector<cudaGraphExec_t> half_head_g_, half_tail_g_;   ///< [lossy][layer][with previous tail], [layer]: of one card, the one whose half this session runs
+    void half_graphs();   ///< places for the graphs of halves of one row
+    void take_sent(int il);
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error);
     // The caches' positions or the prompt workspaces found no room: refused, as kv_back refuses a short pool.
     model::Result prompt_no_room(const std::string& err) { return prompt_failed(err, model::Status::Refused); }
@@ -294,6 +354,8 @@ private:
     void release_short_prompt();
     void close_prompt_path(bool reset_prompt = true);
     void tap_features();
+    std::function<void(int, const float*, int, void*)> layer_tap();   // what of a chunk's rows this conversation's drafter reads later
+    std::function<bool(int, int64_t, std::string&)> chunk_tap();
     bool flush_features(int64_t upto, std::string& err);
     // session_decode.cpp
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }   // on the head card
@@ -359,8 +421,16 @@ private:
 
     int graph_row(int T) const { return T - 1; }
     bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1);
+    cudaGraphExec_t& head_graph(int il, bool with_prev_tail, int T);
+    bool names_next(int il) const;   // lab
+    bool head_follows(int il, int T);   // lab
+    bool ghost_run(int il);   // lab
+    LayerOps::Ghost ghost_[2];
+    int64_t ghost_pos_ = 0;
+    int32_t ghost_token_ = 0;
+    int ghost_T_ = 1;
     bool run_tail(int il, int64_t pos, int T = 1) {
-        return run_graph(tail_g_[((adapter_ >= 0 ? kMaxWindow : 0) + (size_t) graph_row(T)) * g_.n_layers + il],
+        return run_graph(one_row_half(T) ? half_tail_g_[(size_t) il] : tail_g_[((adapter_ >= 0 ? kMaxWindow : 0) + (size_t) graph_row(T)) * g_.n_layers + il],
                          ctxp::graph_use_node_priority(false, T, m_.tiers().reproducible),
                          [&]() { return enqueue_tail(il, pos, stream_, T); });
     }
@@ -376,7 +446,7 @@ private:
     bool batch_layers_stage0(const model::BatchView& v);
     bool batch_layers_stage1(const model::BatchView& v);
     // session_step.cpp
-    bool step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out);
+    bool step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, Half half = Half::Whole);
 
     // ---- gpu-mode split: the current card's state stands in the members, the other card's in its CardState (the
     // hy4flash session's pattern). cs_[c] holds card c's state while another card is current; while its own card is,

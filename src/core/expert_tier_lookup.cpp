@@ -1,6 +1,7 @@
 // src/core/expert_tier_lookup.cpp - the routed-expert tiers' work of a token: the landing of the copies in flight, the
 // lookup of a layer's picks, and the claims, fetches and promotions of copies.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/lab_clock.hpp"
 #include "basalt/core/ram_classes.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -71,6 +72,7 @@ void ExpertTier::apply(const PeerMove& m) {
 void ExpertTier::land(int layer) {
     finish_bulk();
     if (tier_failed_) return;
+    if (lands_late()) return land_arrived(layer);
     issue(layer, 0);
     if (tier_failed_) return;
     // Every copy is waited for before any expert takes its place: after a failed wait, land_all() drops them all.
@@ -161,6 +163,7 @@ void ExpertTier::land_all() {
 }
 
 void ExpertTier::settle(bool drain_restore) {
+    if (bulk_late_) (void) finish_bulk();   // lab
     // Only a peer signaling completion on the primary card can defer its finish.
     // A host worker owns the other shares and must collect their rows itself.
     for (const auto& p : peers_) {
@@ -170,6 +173,7 @@ void ExpertTier::settle(bool drain_restore) {
         }
     }
     drain_direct_pending();
+    later_land(true);
     std::string err;
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
     wait_stage_all();
@@ -178,6 +182,8 @@ void ExpertTier::settle(bool drain_restore) {
 }
 
 void ExpertTier::begin_token(int n_tokens) {
+    poll_bulk();   // lab
+    window_from_ = tick_ + 1;
     if (!uses_.empty() && core::policy::use_half_life(token_, (uint64_t) n_tokens))
         for (uint16_t& u : uses_) u >>= 1;
     const int half_life = core::policy::look_half_life(s_.victim_half_life, homes_, frozen());
@@ -229,10 +235,11 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         }
         const size_t idx = (size_t) layer * n_expert_ + e;
         stamp_[idx] = now;
+        if (!hot_.empty()) warm(idx, 1.0f);
         map_.note(layer, e);
         if (!profile_looks_.empty()) ++profile_looks_[idx];
         if (!looks_.empty()) core::policy::count_look(looks_[idx]);
-        const int32_t s = res_[idx];
+        const int32_t s = !published_ ? res_[idx] : held_pub_[idx] == 0 ? slot_pub_[idx] : -1;   // lab: what the card goes by; an expert that landed since then is the processor's once more
         lk.peer[i] = nullptr;
         if (s >= 0) {
             lk.dev[i] = slot_ptr(s);

@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -61,6 +62,13 @@ extern "C" cudaError_t __wrap_cudaMemcpyAsync(void* dst, const void* src, size_t
     if (kind == fail_peer_kind && fail_peer > 0 && cudaGetDevice(&dev) == cudaSuccess && dev == 1 && --fail_peer == 0)
         return cudaErrorInvalidValue;
     return __real_cudaMemcpyAsync(dst, src, n, kind, st);
+}
+static std::atomic_int fail_event_query = 0;   // the nth query from now reports a failure
+extern "C" cudaError_t __real_cudaEventQuery(cudaEvent_t event);
+extern "C" cudaError_t __wrap_cudaEventQuery(cudaEvent_t event) {
+    const cudaError_t result = __real_cudaEventQuery(event);
+    if (fail_event_query > 0 && --fail_event_query == 0) return cudaErrorUnknown;
+    return result;
 }
 #endif
 
@@ -182,6 +190,16 @@ int main() {
         sp.gpus.cards.back().device = dev;
         return sp;
     };
+
+#if defined(BASALT_TEST_BULK_SYNC_FAILURE)
+    if (std::getenv("LAB_LAZY") != nullptr) {   // expert_tier_late_landing_test: its switches hold for the whole process
+#include "expert_tier_late_cases.inc"
+        cudaFreeHost(h_rows);
+        platform::close_fd(fd);
+        std::printf("expert_tier_late_landing_test: %s\n", g_fail == 0 ? "ok" : "FAILED");
+        return g_fail == 0 ? 0 : 1;
+    }
+#endif
 
     // A synthetic tier whose last file expert lies beyond EOF: a failed read must never become a resident blob.
     {

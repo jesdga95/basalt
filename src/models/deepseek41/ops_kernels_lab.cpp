@@ -1,0 +1,321 @@
+// src/models/deepseek41/ops_kernels_lab.cpp - lab: KernelOps beside the usual routed experts: windows that the cards plan themselves (LAB_PLAN), a layer's books kept late, what the look ahead is told.
+#include "models/deepseek41/ops_kernels_internal.hpp"
+#include "basalt/core/lab_clock.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <functional>
+#include <vector>
+
+namespace basalt::models::deepseek41 {
+
+// CUDA loads a kernel at its first launch, and that may wait for the whole card: behind a word that the host has yet to raise it would wait for good. So the kernels that
+// planned_window launches behind its word run once here, with nothing to do.
+void KernelOps::set_plan(const int32_t* ids) {
+    plan_ids_ = ids;
+    if (ids == nullptr || plan_loaded_) return;
+    core::OnDevice here(dev_);
+    cudaStream_t s = nullptr;
+    if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) return;
+    make_card_plan(ids, {}, nullptr, 0, 1, static_cast<CardPlan*>(ex_plan_), s);
+    weighted_sum_choices(ids, {}, ex_rows_, ex_rows_, ex_rows_, 1, 0, 0, ex_rows_, s, nullptr);
+    weighted_sum_late(ids, {}, ex_rows_, ex_rows_, ex_rows_, nullptr, nullptr, ex_rows_, 1.f, 1, 0, 0, ex_rows_, s, nullptr);
+    kernels::wait_word(d_join_, *h_join_, s);
+    cudaStreamSynchronize(s);
+    cudaStreamDestroy(s);
+    plan_loaded_ = true;
+}
+
+// lab: LAB_PLAN=1: the same for a window that waits for no read (ExpertTier::waits_for_reads). What the card computes is settled by what it was told at the window's start,
+// so its share, the sum behind the host's word and the next layer's head are launched before the choices are known here: the card never waits for a launch. The host then
+// reads the choices, has the processor compute what RAM holds and raises the word.
+bool KernelOps::planned_window(int il, int T, const float* w, float* out, float* shared_out, void* stream, std::string& err) {
+    const int tl = il - tier_lo_, K = g_.n_used, n = g_.n_embd, N = T * K;
+    const ExpertLayer& el = m_.pack().experts[(size_t) il];
+    const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, n, g_.n_ff_exp);
+    if (L.bytes != el.blob_bytes) {
+        err = "deepseek41: layer " + std::to_string(il) + " expert blob size does not match the layout";
+        return false;
+    }
+    cudaStream_t st = (cudaStream_t) stream;
+    const kernels::GroupedTokens tokens(T);
+    auto& lab = lab::Clock::get();
+    if (il == 0) lab.window(T);
+    auto lap = lab::Clock::C::now();
+    const kernels::ResidentTabs held = tier_->held_tabs(tl);
+    auto* const plan = static_cast<CardPlan*>(ex_plan_);
+    make_card_plan(plan_ids_, held, tier_->card_addrs(tl), N, K, plan, stream);
+    kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], plan->ptr, plan->start, &plan->ng, plan->dst, plan->tok, N, N, ex_xq_, ex_scr_, ex_rows_, stream);
+    core::JoinWord jw;
+    CpuJoin join;
+    jw.word = h_join_;
+    jw.value = ++sc_->join_seq;
+    jw.armed = true;
+    kernels::wait_word(d_join_, jw.value, stream);
+    const bool before = late_open_, later = plan_late() && il + 1 < g_.n_layers && m_.card_of(il + 1) == card_ && N <= kLateRows;   // the last layer's experts from RAM come in here; this layer's go to the next one
+    if (before || later)
+        weighted_sum_late(plan_ids_, held, ex_rows_, d_rows_, w, later ? sc_->d_pend[il & 1] : nullptr, before ? sc_->d_pend[(il - 1) & 1] : nullptr, sc_->d_late[(il - 1) & 1],
+                          late_most(), T, K, n, out, stream, shared_out);
+    else
+        weighted_sum_choices(plan_ids_, held, ex_rows_, d_rows_, w, T, K, n, out, stream, shared_out);
+    settle();   // the last layer's books, now that the card has work
+    tier_->pump(tl, 0);
+    next_head(tl, true, st);
+    bool overlap_ok = true;
+    if (overlap_fn_) {
+        auto fn = overlap_fn_;
+        void* ctx = overlap_ctx_;
+        overlap_fn_ = nullptr;
+        overlap_ctx_ = nullptr;
+        overlap_ok = fn(ctx);
+    }
+    lab.lap(lab::kLaunch, lap);
+    if (!await_ids(st, N, /*blocked=*/true)) {
+        err = "deepseek41: layer " + std::to_string(il) + "'s choices never came";
+        return false;
+    }
+    if (before) {   // done long since as a rule: the processor had the time from the last layer's choices to these
+        lab.lap(lab::kIds, lap);
+        tier_->finish_cpu();
+        late_open_ = false;
+        lab.lap(lab::kCpu, lap);
+    }
+    if (tier_->learning()) take_wants(T), lab_quiet(il);
+    lab.lap(lab::kIds, lap);
+    take_choices(T);
+    int32_t uniq[core::ExpertTier::kMaxK];
+    int nu = 0;
+    int uidx[kLookupK], start[core::ExpertTier::kMaxK + 1] = {}, tok[kLookupK], row[kLookupK];
+    for (int r = 0; r < N; ++r) {
+        const int32_t e = h_ids_[r];
+        int u = 0;
+        while (u < nu && uniq[u] != e) ++u;
+        if (u == nu) uniq[nu++] = e;
+        uidx[r] = u;
+        if (e != -1) ++start[u + 1];
+    }
+    for (int u = 0; u < nu; ++u) start[u + 1] += start[u];
+    {
+        int fill[core::ExpertTier::kMaxK];
+        std::copy(start, start + nu, fill);
+        for (int r = 0; r < N; ++r) {
+            if (h_ids_[r] == -1) continue;
+            const int j = fill[uidx[r]]++;
+            tok[j] = r / K;
+            row[j] = r;
+        }
+    }
+    for (int r = 0; r < N; ++r) h_ids_[r] = kIdPending;   // before the word: the next layer's head stands behind the sum and writes its own
+    sc_->ids_read = false;
+    core::ExpertTier::Lookup lk;
+    if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
+    bool cpu = false, reading = false;
+    for (int i = 0; i < nu; ++i) {
+        reading = reading || lk.reading[i];
+        const bool now = !lk.dev[i] && !lk.reading[i] && !lk.dropped[i];
+        cpu = cpu || now;
+        lab.now_ += now;
+    }
+    if (later) {
+        // What the card counts as RAM's goes to the next layer's sum. What it does not know of (landed since the window began), what weighs much (LAB_LATE_MOST) and what the
+        // drive has to bring counts in this one and has to be there before the word; a light row of such an expert lies ready for the next sum as well.
+        bool any = false, now = false;
+        core::ExpertTier::Lookup rest = lk, here = lk;
+        for (int i = 0; i < nu; ++i) {
+            if (lk.dev[i] || lk.dropped[i] || lk.reading[i]) continue;
+            bool waits = !tier_->published_in_ram(tl, uniq[i]);
+            for (int j = start[i]; !waits && j < start[i + 1]; ++j) waits = !comes_late(sc_->h_rw, row[j], K, late_most());
+            rest.dropped[i] = waits, here.dropped[i] = !waits;
+            any = any || !waits, now = now || waits;
+        }
+        const auto also_late = [&](const core::ExpertTier::Lookup& of, bool read) {
+            for (int i = 0; i < nu; ++i)
+                if (!of.dev[i] && !of.dropped[i] && of.reading[i] == read && tier_->published_in_ram(tl, uniq[i]))
+                    for (int j = start[i]; j < start[i + 1]; ++j) std::memcpy(sc_->h_late[il & 1] + (size_t) row[j] * n, h_rows_ + (size_t) row[j] * n, (size_t) n * 4);
+        };
+        if (now) tier_->start_cpu_rows(tl, h_x_, here, start, tok, row, h_rows_), tier_->finish_cpu(), also_late(here, false);
+        if (reading) {
+            if (!tier_->run_reading_cpu(tl, h_x_, lk, start, tok, row, h_rows_, err)) return false;
+            also_late(lk, true);
+        }
+        lab.lap(lab::kCpu, lap);
+        tier_->cpu_aside(two_windows_);
+        if (any) tier_->start_cpu_rows(tl, h_x_, rest, start, tok, row, sc_->h_late[il & 1]);   // it takes the inputs at once: the next head may write its own after the word
+        tier_->cpu_aside(false);
+        late_open_ = true;
+        jw.raise();
+        if (lab.every) { int nr = 0; for (int i = 0; i < lk.k; ++i) nr += lk.reading[i]; lab.layer(nr, cpu); }
+        keep_books(tl, T, lk, uniq, nu, cpu || reading, 2 + T, st);
+        lab.lap(lab::kLaunch, lap);
+        return overlap_ok;
+    }
+    if (cpu) {
+        tier_->start_cpu_rows(tl, h_x_, lk, start, tok, row, h_rows_);
+        join.tier = tier_.get();
+    }
+    if (sc_->h_early) ask_early(il, T);
+    lab.lap(lab::kLaunch, lap);
+    if (cpu) join.now();
+    if (sc_->h_early) tier_->warm_start(card_ & 1);
+    lab.lap(lab::kCpu, lap);
+    if (lab.every) { int nr = 0; for (int i = 0; i < lk.k; ++i) nr += lk.reading[i]; lab.layer(nr, cpu); }
+    if (reading && !tier_->run_reading_cpu(tl, h_x_, lk, start, tok, row, h_rows_, err)) return false;   // it left RAM since the window began
+    lap = lab::Clock::C::now();
+    jw.raise();
+    keep_books(tl, T, lk, uniq, nu, cpu || reading, 2 + T, st);
+    lab.lap(lab::kRest, lap);
+    return overlap_ok;
+}
+
+void KernelOps::keep_books(int tl, int T, const core::ExpertTier::Lookup& lk, const int32_t* ids, int n, bool promote, int pieces, cudaStream_t st) {
+    books_.open = true, books_.promote = promote, books_.tl = tl, books_.T = T, books_.n = n, books_.pieces = pieces;
+    std::copy(ids, ids + n, books_.ids);
+    if (promote) books_.lk = lk;
+    if (!gap_marked_) tier_->mark_gap(st, promote);
+    gap_marked_ = false;
+}
+
+// The next layer's head behind this layer's sum, while the processor still computes. The mark for the copies to the card stands between the two.
+void KernelOps::next_head(int tl, bool copies, cudaStream_t st) {
+    (void) tl;
+    if (next_fn_ == nullptr) return;
+    auto fn = next_fn_;
+    next_fn_ = nullptr;
+    tier_->mark_gap(st, copies);
+    gap_marked_ = true;
+    (void) fn(next_ctx_);   // where it did not go out the session launches it itself, and says why it cannot
+}
+
+void KernelOps::settle() {
+    if (!books_.open) return;
+    books_.open = false;
+    if (n_choice_ == books_.T * g_.n_used && n_choice_ > 0) {
+        float reach[kLookupK];   // how likely a row is reached at all, about: the drafter is right seven times in eight
+        for (int t = 0; t < books_.T; ++t) reach[t] = t == 0 ? 1.0f : reach[t - 1] * 0.875f;
+        tier_->note_choices(books_.tl, choice_, books_.T, g_.n_used, reach);
+    }
+    n_choice_ = 0;
+    if (books_.promote) tier_->promote(books_.tl, books_.lk);
+    tier_->pump(-1, books_.pieces);
+    if (tier_->learning()) learn_wants(books_.tl, books_.T, books_.ids, books_.n);
+}
+
+void KernelOps::end_late() {
+    settle();
+    if (late_open_ && tier_) tier_->finish_cpu();   // a window that failed
+    late_open_ = false;
+}
+
+// lab: the window's missing experts by the plain routing, the first choices of all rows before the second ones. They were
+// written before the ids; a window without the lossy flags writes none.
+void KernelOps::learn_wants(int tl, int T, const int32_t* ids, int k) {
+    if (n_want_ != T * g_.n_used) return;
+    n_want_ = 0;
+    tier_->learn(tl, want_, T * g_.n_used, ids, k);
+}
+
+// lab: from the last layer to the second no background read starts: the next window's n-gram rows are read meanwhile, and layer 1 waits for them.
+// What is out has to land by then: it goes for the last layer, and for one more for every 3 pieces in flight.
+void KernelOps::lab_quiet(int il) const {
+    static const int last = 1 + core::LabQueueReads::low_depth() / 3;
+    core::LabQueueReads::quiet(!two_windows_ && (il == 0 || il >= g_.n_layers - last));
+}
+
+void KernelOps::take_choices(int T) {
+    n_choice_ = 0;
+    const int K = g_.n_used;
+    if (core::ExpertTier::lab_rule() != 1 || n_want_ != T * K) return;
+    for (int t = 0; t < T; ++t)
+        for (int k = 0; k < K; ++k) choice_[t * K + k] = h_ids_[t * K + k] >= 0 ? h_ids_[t * K + k] : want_[k * T + t];
+    n_choice_ = T * K;
+}
+
+// Right behind the ids: a look ahead routes the next layers into the same words.
+void KernelOps::take_wants(int T) {
+    volatile int32_t* const w = sc_->h_wants;
+    const int K = g_.n_used;
+    n_want_ = 0;
+    if (w[0] == kIdPending) return;
+    for (int t = 0; t < T; ++t)
+        for (int r = 0; r < K; ++r) {
+            want_[r * T + t] = w[t * K + r];
+            w[t * K + r] = kIdPending;
+        }
+    n_want_ = T * K;
+}
+
+// lab: layer il's rows were shown to the router of the layer LAB_EARLY further on. The experts it would choose there (their biased score at
+// least the middle between the last chosen and the first left out), and that only the file holds, are read ahead, the
+// surest first, at most LAB_EARLY_MOST a row. A guess never changes the output: the layer's own router decides.
+void KernelOps::ask_early(int il, int T) {
+    static const int most = [] { const char* v = std::getenv("LAB_EARLY_MOST"); return v != nullptr ? std::atoi(v) : 2; }();
+    const int to = il + core::ExpertTier::lab_early(), E = g_.n_expert, K = g_.n_used, warm = core::ExpertTier::lab_warm();
+    kernels::cpu::ExpertPool* const pool = warm > 0 && tier_->pool() != nullptr && tier_->pool()->groups() > 1 ? tier_->pool() : nullptr;   // both cards' tiers share it
+    if (pool) pool->warm_clear(card_ & 1, tier_->cpu_batch_active());
+    if (m_.early_gate(il) == nullptr || to >= g_.n_layers) return;
+    const int card = m_.card_of(to);
+    core::ExpertTier* const tier = m_.shared_tier(card).tier.get();
+    if (warm > 0) {   // the cards named them: by rank, all rows' first choices before the second ones
+        if (tier == nullptr || !named_) return;
+        named_ = false;
+        volatile int32_t* const names = (volatile int32_t*) (sc_->h_early + (size_t) il * sc_->early_rows * E);
+        const int n = T * kEarlyIds;
+        bool here = false;
+        for (int spin = 0; !here && spin < 1 << 14; ++spin) {   // a few microseconds: later they are of no use
+            here = true;
+            for (int i = 0; i < n; ++i) here = here && names[i] != kIdPending;
+            if (!here) platform::cpu_relax();
+        }
+        int m = 0;
+        for (int r = 0; here && pool != nullptr && r < kEarlyIds && m < warm; ++r)
+            for (int t = 0; t < T && m < warm; ++t) {
+                const int32_t e = names[t * kEarlyIds + r];
+                bool twice = false;
+                for (int i = 0; i < r * T + t && !twice; ++i) twice = names[(i % T) * kEarlyIds + i / T] == e;
+                if (e >= 0 && e < E && !twice) m += tier->warm(to - m_.tier_lo(card), e, card_ & 1);
+            }
+        for (int i = 0; i < n; ++i) names[i] = kIdPending;
+        return;
+    }
+    if (tier == nullptr) return;
+    const int tl = to - m_.tier_lo(card);
+    const core::OnDevice there(m_.card_device(card));   // the layer may be the other card's
+    const std::vector<float>& bias = m_.early_bias(to);
+    float* const z = sc_->h_early + (size_t) il * sc_->early_rows * E;
+    const volatile int32_t* const landed = (const volatile int32_t*) z;
+    const int n = T * E;
+    for (int s = 0, i = 0; i < n; ++i)
+        while (landed[i] == kIdPending) {
+            if (++s > 1 << 16) return;   // not there within some 100 us: no guess
+            platform::cpu_relax();
+        }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    float s[512], o[512], near[512];   // near: an expert's best distance from a row's border between chosen and left out
+    std::fill(near, near + E, -1e9f);
+    for (int t = 0; t < T; ++t) {
+        const float* const x = z + (size_t) t * E;
+        for (int e = 0; e < E; ++e) s[e] = std::sqrt(x[e] > 20.0f ? x[e] : std::log1p(std::exp(x[e]))) + bias[(size_t) e];
+        std::copy(s, s + E, o);
+        std::nth_element(o, o + K, o + E, std::greater<float>());
+        const float next = o[K], last = *std::min_element(o, o + K), line = 0.5f * (last + next);
+        for (int e = 0; e < E; ++e) near[e] = std::max(near[e], s[e] - 0.5f * (last + next));
+        for (int m = 0; m < most; ++m) {
+            int b = -1;
+            for (int e = 0; e < E; ++e)
+                if (s[e] > line && (b < 0 || s[e] > s[b]) && !tier->at_hand(tl, e)) b = e;
+            if (b < 0) break;
+            tier->early(tl, b);
+            s[b] = -1e9f;
+        }
+    }
+    for (int i = 0; i < n; ++i) ((int32_t*) z)[i] = kIdPending;
+    for (int m = 0; pool != nullptr && m < warm;) {   // the surest first; what there is no time for is not read
+        const int e = (int) (std::max_element(near, near + E) - near);
+        if (near[e] < -0.05f) break;
+        near[e] = -1e9f;
+        m += tier->warm(tl, e, card_ & 1);
+    }
+}
+
+}  // namespace basalt::models::deepseek41

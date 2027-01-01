@@ -270,10 +270,10 @@ add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_source_compl
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
-add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_direct.cpp src/core/expert_tier_ext.cpp src/core/expert_tier_fetch.cpp
+add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_direct.cpp src/core/expert_tier_ext.cpp src/core/expert_tier_fetch.cpp src/core/expert_tier_lab.cpp
   src/core/expert_tier_lend.cpp src/core/expert_tier_lookup.cpp src/core/expert_tier_cpu.cpp src/core/ready_experts.cpp src/core/expert_tier_peer.cpp
   src/core/expert_tier_places.cpp src/core/expert_tier_plan.cpp src/core/expert_tier_promo_stage.cpp
-  src/core/expert_tier_ram.cpp src/core/expert_tier_restore.cpp src/core/expert_tier_share.cpp
+  src/core/expert_tier_ram.cpp src/core/expert_tier_restore.cpp src/core/expert_tier_route.cpp src/core/expert_tier_share.cpp
   src/core/expert_tier_shared_ram.cpp src/core/expert_tier_split.cpp src/core/ram_classes.cpp
   src/core/tier_reports.cpp)
 target_include_directories(expert_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})

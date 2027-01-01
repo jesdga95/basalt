@@ -18,6 +18,9 @@
 #include "basalt/platform/memory.hpp"
 #include "../kernels/cpu/sectors/async.hpp"
 
+#include <cstdlib>
+#include <mutex>
+#include <cstring>
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -238,6 +241,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_queued_ = true;
     // the layout: one span per layer, its free places included
     ram_allocations_.resize((size_t) n_layers_);
+    slack_ = std::getenv("LAB_LAND") != nullptr && homes_.main == 0 && homes_.file > 0 && peers_.empty() && !any_per_expert() ? 4096 : 0;
     uint64_t ram_total = 0;
     for (int l = 0; l < n_layers_; ++l) {
         if (cover_ <= 0) continue;
@@ -425,6 +429,7 @@ bool ExpertTier::attach(std::string& err) {
         err = s_.name + ": failed to seed the VRAM expert tier";
         return false;
     }
+    if (std::getenv("LAB_SPREAD") != nullptr && !spread(err)) return false;   // lab
     promoted_ = 0;
     promoted_home_ = 0;
     promoted_peer_ = 0;
@@ -433,6 +438,7 @@ bool ExpertTier::attach(std::string& err) {
     open_fetch_scratch();
     open_promo_stage();
     for (size_t c = 0; c < shares_.size(); ++c) tune_share(c);
+    pool_open();   // lab
     return true;
 }
 

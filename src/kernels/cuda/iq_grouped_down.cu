@@ -2,6 +2,7 @@
 #include "iq_kernels_files.hpp"
 
 #include "gu2.cuh"   // the dependent launch
+#include "iq1_window_down.cuh"
 #include "iq_kernels_down.cuh"
 
 #include "basalt/log.hpp"
@@ -40,6 +41,12 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
             }
             if (L.n_ff == 704) {   // 44 calls a row
                 launch_down_kernel(native_down_sub8_kernel<40, true, 44>, native_down_sub8_kernel<40, false, 44>, g8, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                return;
+            }
+        }
+        if constexpr (TD == 19) {
+            if (iq1w::down_takes(L)) {
+                launch_down_kernel(iq1w::down_kernel<true>, iq1w::down_kernel<false>, g8, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 return;
             }
         }

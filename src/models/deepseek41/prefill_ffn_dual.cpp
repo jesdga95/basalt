@@ -96,8 +96,9 @@ bool PrefillFfnImpl::enable_dual(std::string& err) {
 }
 
 bool PrefillFfnImpl::can_dual_ahead(int T0) const {
-    return !peer_windows_ && !has_stq_ && !has_share() && tier_ &&
-           (int64_t) T0 * g_.n_used >= prefillp::kAheadPairs && !chunk_all_vram_iq(T0);
+    // lab: this branch's own ways of reading a prompt's experts know one chunk at a time
+    return !peer_windows_ && !has_stq_ && !has_share() && tier_ && !own_read_ahead() && reads_ahead(T0) &&
+           !chunk_all_vram_iq(T0);
 }
 
 bool PrefillFfnImpl::quantize_routed_input(int il, int T, const float* x, int slot, void* stream, std::string& err) {

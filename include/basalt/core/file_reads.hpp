@@ -29,6 +29,7 @@ public:
         uint64_t off = 0, bytes = 0;
         uint8_t* dst = nullptr;
         ReadState* state = nullptr;
+        bool slack = false;   ///< up to 4095 bytes before and after dst are the reader's too: aligned as the file, every piece lands without a copy
     };
 
     FileReads() = default;
@@ -67,7 +68,7 @@ private:
         uint32_t skip = 0;        ///< bytes of the read before the wanted ones
         uint32_t copy = 0;        ///< wanted bytes
         uint8_t* dst = nullptr;
-        bool direct = false;      ///< lands in dst without a staging copy
+        bool direct = false;      ///< lands in dst - skip without a staging copy
         size_t blob = 0;
     };
     void run();

@@ -364,14 +364,19 @@ void KernelOps::reset() {
 bool KernelOps::attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
                      void* stream, std::string& err) {
     if (!ensure_positions(pos0 + n_tokens, err) || !batch_open(err)) return false;
+    batch_->part(0, 0, caches());
     return batch_->run(il, pos0, n_tokens, x, out, stream, err);
 }
 
-bool KernelOps::open_batch(int max_tokens, std::string& err, void* loan) {
-    close_batch();
-    core::OnDevice here(dev_);   // the batch attention's workspaces live on this card
+bool KernelOps::attention_part(LayerOps& lead, int part, int r0, int il, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) {
+    auto& l = static_cast<KernelOps&>(lead);
+    if (!ensure_positions(pos0 + n_tokens, err) || !l.batch_open(err)) return false;
+    l.batch_->part(part, r0, caches());
+    return out != nullptr ? l.batch_->run(il, pos0, n_tokens, x, out, stream, err) : l.batch_->compress_only(il, pos0, n_tokens, x, stream, err);
+}
+
+AttnCaches KernelOps::caches() {
     AttnCaches c;
-    c.loan = loan;
     c.ring = &ring_;
     c.comp_kv = &comp_kv_;
     c.comp_ik = &comp_ik_;
@@ -382,6 +387,14 @@ bool KernelOps::open_batch(int max_tokens, std::string& err, void* loan) {
     c.freq[1] = freq_[1];
     c.rope = rope_;
     c.adapter = &adapter_;
+    return c;
+}
+
+bool KernelOps::open_batch(int max_tokens, std::string& err, void* loan) {
+    close_batch();
+    core::OnDevice here(dev_);   // the batch attention's workspaces live on this card
+    AttnCaches c = caches();
+    c.loan = loan;
     auto& shared = m_.shared_attn_batch(card_);
     int& shared_cap = m_.shared_attn_batch_cap(card_);
     const bool cacheable = !loan && prefillp::attn_batch_cacheable(max_tokens);
@@ -579,7 +592,7 @@ core::KvFloorShape DsModel::kv_floor_shape(int card) const {
     const uint64_t lat_b = ctxp::latent_row_bytes(cache_format()), idx_b = ctxp::index_row_bytes(cache_format());
     std::vector<int> ratios;   // the card's kv-source layers: their caches' rows over the whole context
     for (int il = 0; il < g.n_layers; ++il)
-        if (card_of(il) == card && g.compress_ratio[(size_t) il] && kv_source(il) == il) ratios.push_back(g.compress_ratio[(size_t) il]);
+        if (card_of(il) == card && ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
     const int64_t ctx = context();
     core::KvFloorShape s;
     s.label = cards() > 1 ? "CUDA" + std::to_string(card_device(card)) : std::string();
@@ -668,8 +681,15 @@ uint64_t DsModel::slot_buffer_bytes(int) const { return 2 * core::cuda_malloc_by
 
 core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     const prefillp::Dims d = prompt_dims();
-    const uint64_t mod_room = d.stq_dq_bytes > 0 ? kStqModuleRoom : kModuleRoom;
-    const uint64_t caches = context_bytes(card);
+    // lab: LAB_MODULE_ROOM=MiB is kept instead (after every kernel has loaded nearly all of the room is still free); LAB_VHEAD=1 adds the
+    // verify head's copy on the head card
+    static const char* const lab_room = std::getenv("LAB_MODULE_ROOM");
+    uint64_t mod_room = lab_room != nullptr ? (uint64_t) std::atoll(lab_room) << 20 : d.stq_dq_bytes > 0 ? kStqModuleRoom : kModuleRoom;
+    if (lab_vhead() && card == head_card()) mod_room += 224ull << 20;
+    // lab: LAB_CTX_ROOM=N: only the caches of N positions stay free from the start. A conversation that grows past them takes the
+    // memory from the tier's copies then (ensure_positions), which hold experts until that day
+    static const int64_t lab_ctx = [] { const char* v = std::getenv("LAB_CTX_ROOM"); return v != nullptr ? (int64_t) std::atoll(v) : (int64_t) 0; }();
+    const uint64_t caches = lab_ctx > 0 && lab_ctx < context() ? context_bytes(card, lab_ctx) : context_bytes(card);
     core::ExpertTier::Reserve r;
     // the caches of one full-context conversation grow into the reserve beside the copies (the slots' caches beside it
     // come from the KV pool as they grow, the tier giving its copies way); a prompt borrows the copies; a card of a
@@ -679,7 +699,7 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
     // caches are small) the largest chunk the context allows
     const uint64_t prompt_room = std::max(caches + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
-                                          prefillp::workspace_bytes(d, (int) std::min<int64_t>(prefillp::kMaxChunk, context())));
+                                          prefillp::workspace_bytes(d, (int) std::min<int64_t>(prefillp::max_chunk(cards() > 1), context())));
     // the projector's room rides on vision being on as well as the pack carrying one: with vision off the
     // encoder holds no memory of its own at rest -- its image buffers open with the flag alone -- so the homes take
     // the room back and a text-only start plans what it always planned minus the room.

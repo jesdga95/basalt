@@ -297,7 +297,11 @@ target_link_libraries(expert_tier_grow_test PRIVATE expert_tier ${_gpu_runtime_t
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(expert_tier_grow_test PRIVATE BASALT_TEST_BULK_SYNC_FAILURE=1)
     target_link_options(expert_tier_grow_test PRIVATE "-Wl,--wrap=cudaStreamSynchronize" "-Wl,--wrap=cudaEventSynchronize"
-                        "-Wl,--wrap=cudaMemcpyAsync" "-Wl,--wrap=cudaEventCreateWithFlags")
+                        "-Wl,--wrap=cudaMemcpyAsync" "-Wl,--wrap=cudaEventQuery" "-Wl,--wrap=cudaEventCreateWithFlags")
+    # lab: the same binary with the switches that let copies land late: a refused copy and a failed query (needs a GPU)
+    basalt_gpu_test(NAME expert_tier_late_landing_test COMMAND expert_tier_grow_test)
+    set_tests_properties(expert_tier_late_landing_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300
+                         ENVIRONMENT "LAB_NO_HOMES=1;LAB_POOL=1;LAB_LAZY=1;LAB_PLAN=1")
 endif()
 basalt_embed_manifest(expert_tier_grow_test)
 basalt_gpu_test(NAME expert_tier_grow_test COMMAND expert_tier_grow_test)

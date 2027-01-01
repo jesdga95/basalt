@@ -3,6 +3,7 @@
 #pragma once
 
 #include "gu2.cuh"
+#include "iq1_window.cuh"
 #include "iq_kernels_down.cuh"
 #include "iq_kernels_quant.cuh"
 
@@ -77,6 +78,8 @@ bool sm90_usable(const void* func) {
     }
     return v == 1;
 }
+// The most tokens the activations of this thread's grouped calls hold (native_grouped_set_tokens; 0: not known)
+thread_local int t_tokens = 0;
 // swiglu_q8_1_entries_kernel's body after the wait
 __global__ void __launch_bounds__(256) swiglu_q8_1_entries_pdl_kernel(const float* __restrict__ gate,
                                                                       const float* __restrict__ up,
@@ -98,6 +101,14 @@ template<int TG>
 void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
                float* gate, float* up, bool allow_mma, bool rows2 = false, bool mxfp4_cpasync = false) {
+    if constexpr (TG == 19) {
+        if (allow_mma && g_gu2 && !g_old_kernels && gu2_usable(L, 160) && iq1w::gu_takes(L, t_tokens)) {
+            const int blocks = iq1w::sms();
+            if (t_tokens <= iq1w::kTok) iq1w::gu_kernel<<<blocks, 32 * iq1w::kWarps, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            else iq1w::gu_wide_kernel<<<blocks, 32 * iq1w::kWarps, sizeof(iq1w::Wide), s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            return;
+        }
+    }
     if constexpr (kGu2Q2<TG>) {
         if (allow_mma && g_gu2 && !g_old_kernels && (gu2_usable(L) || gu2_usable(L, 160))) {
             const dim3 g2((unsigned) ((2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS), grid.y);

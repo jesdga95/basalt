@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -155,6 +156,7 @@ bool ExpertTier::place_with_reloc(int layer, int e, bool allow_base, uint64_t st
 }
 
 bool ExpertTier::finish_bulk() {
+    if (bulk_late_) std::fill(bulk_src_.begin(), bulk_src_.end(), 0), bulk_late_ = false;
     const bool base_ok = base_ready();
     if (bulk_pending_.empty() && d2d_pending_.empty() && !ext_zero_pending_ && !ext_loan_zero_pending_) {
         const bool ok = base_ok && !bulk_submit_failed_;
@@ -536,7 +538,8 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     }
     grow_start();
     if (!grow_finish()) { err = s_.name + ": failed to grow the VRAM expert tier"; return false; }
-    open_fetch_scratch(/*after_reclaim=*/token_ > 0); open_promo_stage();
+    open_fetch_scratch(/*after_reclaim=*/token_ > 0);
+    open_promo_stage();
     return true;
 }
 int64_t ExpertTier::ext_n(int layer) const {
@@ -766,7 +769,7 @@ void ExpertTier::grow_start(bool live_fit) {
     else if (recalled()) restore_enqueue(true);   // what a shrink or lend took off the card goes back first
     else seed_copies_enqueue(n, /*base_shares=*/false);
 }
-bool ExpertTier::grow_finish() { return finish_bulk(); }
+bool ExpertTier::grow_finish() { return bulk_late_ ? true : finish_bulk(); }
 bool ExpertTier::grow(bool live_fit) {
     grow_start(live_fit);
     return grow_finish();

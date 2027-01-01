@@ -296,6 +296,14 @@ Context::~Context() {
     delete (ggml_backend_cuda_context*) ctx_;
 }
 
+bool Context::reserve() {
+    auto& ctx = *(ggml_backend_cuda_context*) ctx_;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    constexpr size_t kTile = 128 * 256;   // the largest one: columns by rows
+    return ctx.pool(dev).reserve((size_t) ggml_cuda_info().devices[dev].nsm * kTile * sizeof(float));
+}
+
 void Context::run(const Product& p, void* stream) {
     if (p.n <= 0 || p.max_rows <= 0) return;
     if (p.type == kMxfp8) {

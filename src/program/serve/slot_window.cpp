@@ -169,6 +169,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     (T > 1 ? w.d.row_tokens : w.d.next_token) = w.out.data();
     w.tree_acc = -1;
     if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
+    w.d.drafted = T > 1;   // lab: these rows are a reply's drafts, not a prompt's tail
     w.d.sampling = &sp;
     w.d.drawn_drafts = !w.from_sfx && !grammar_added && T > 1;
     if (sl.pen_n > 0) {

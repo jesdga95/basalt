@@ -78,6 +78,8 @@ private:
     bool split_stage() const { return s_.profile_layers > 0 && peers_.empty(); }
     bool load_ram(core::LoadPlan& reads, std::string& err);
     bool land_ram(std::string& err);
+    /// lab: LAB_SPREAD=1: at the start the card holds the first experts of the routing order and RAM the next ones, instead of the same ones twice (the file is the last tier, no fixed places on the card).
+    bool spread(std::string& err);
     bool open_share(size_t card, std::string& err);
     void tune_share(size_t card);
     void fill_share_rates();
@@ -103,6 +105,7 @@ private:
     bool restore(bool ranked_too, bool defer_peer = false);
     void promote_pinned(int layer, const Lookup& lk, int i);
     void restore_enqueue(bool ranked_too);
+    void refill_enqueue();   ///< lab: LAB_REFILL: slots left empty take the most recently used RAM experts
     bool restore_deferred(bool ranked_too);
     bool finish_deferred_restore(bool cancel_queued);
     bool bulk_place(int layer, int e, uint64_t stamp = 0);   ///< `stamp` 0: the next tick; else the recency the expert starts with
@@ -127,7 +130,7 @@ private:
     uint64_t blob_off_at(int layer, int e) const;
     /// RAM place `place` of `layer`, and the place of pinned expert `e`.
     uint8_t* place_ptr(int layer, int place) const;
-    uint8_t* ram_ptr(int layer, int e) const { return place_ptr(layer, ram_idx_[(size_t) layer * n_expert_ + e]); }
+    uint8_t* ram_ptr(int layer, int e) const { return place_ptr(layer, ram_idx_[(size_t) layer * n_expert_ + e], e); }
     /// Exact places swap like sizes. File-backed size classes accept any blob that fits.
     bool has_place_off(int layer) const { return !place_off_.empty() && !place_off_[(size_t) layer].empty(); }
     bool exact_places(int layer) const { return homes_.file == 0 && has_place_off(layer); }
@@ -173,6 +176,7 @@ private:
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
     /// Every read of the last batch has landed. A failed one leaves its RAM place vacant.
     bool finish_reads(std::string& err);
+    void early_land(const bool* reading, int k);   ///< lab: nothing of `reading` has landed and the first still out was sent ahead: waits for it
     const uint8_t* blob_of(int layer, int e) const;
     const uint8_t* slot_ptr(int32_t slot) const;
     uint64_t slot_total() const { return (uint64_t) (base_slots() + ext_slots()); }   ///< slot numbers in use
@@ -292,6 +296,10 @@ private:
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
     struct BulkPending { int layer = 0, expert = 0; int32_t slot = -1; };
     std::vector<BulkPending> bulk_pending_; ///< whole-expert bulk copies queued on copy_stream_ by restore/seed_copies
+    bool bulk_late_ = false;                ///< lab: LAB_BULK_LATE: the refill behind a prompt is on its way while the reply runs
+    cudaEvent_t bulk_ev_ = nullptr;         ///< lab: behind its last copy
+    std::vector<uint8_t> bulk_src_;         ///< lab: [layer * n_expert + e] its RAM place is the source of such a copy
+    void poll_bulk();
     struct D2dPending { int layer = 0, expert = 0; int32_t src_slot = -1, dst_slot = -1; };
     std::vector<D2dPending> d2d_pending_;   ///< D2D slot relocations queued on copy_stream_ for multi-class bin-packing
     std::vector<BulkPending> deferred_queue_; ///< peer-homed refills deferred past decode to avoid PCIe contention
@@ -400,6 +408,7 @@ private:
     std::vector<uint8_t> from_file_;        ///< [layer * n_expert + e] a visit took it from the file, no lookup has counted it yet
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
     int64_t read_ = 0;                      ///< experts read into the RAM tier or direct staging ring
+#include "basalt/core/expert_tier_lab_own.inc"   // the lab switches' own members
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
     std::vector<std::unique_ptr<core::PeerExperts>> peers_;   ///< [card] the second cards, each holding blocks_'s layers
     std::vector<std::unique_ptr<prefill::PeerShare>> shares_; ///< [card] the prompt share on the same card
@@ -429,6 +438,9 @@ private:
     kernels::cpu::ExpertJobMulti cpu_jobs_[kMaxJobs];   ///< the CPU share started and not yet joined
     std::unique_ptr<ReadyExperts> ready_;   ///< bit-plane copies of the experts the CPU computes most
     bool cpu_batch_active_ = false;         ///< true iff this tier's start_cpu* holds pool_'s batch gate
+    bool aside_ = false, aside_active_ = false;   ///< lab: cpu_aside
+    std::thread aside_thread_; std::atomic<uint32_t> aside_go_{0}, aside_done_{0}; std::atomic<bool> aside_quit_{false};
+    const kernels::cpu::NativeFmt* aside_fmt_ = nullptr; int aside_n_ = 0; void aside_start(const kernels::cpu::NativeFmt& f, int n); void aside_stop();
 
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
@@ -489,8 +501,13 @@ private:
     bool await_direct_ssd(cudaStream_t main, std::string& err);
 
     bool held(int layer, int e) const;
+    unsigned long long *counts_pin_ = nullptr, counts_was_[8] = {};   ///< lab: route_counts_ as of the last window's start
+    double quick_lost_ = -1.0; bool quick_ = true;
     int32_t* held_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a GPU holds it, else -1 (device)
     int32_t* held_pin_ = nullptr;            ///< its staging (pinned host)
+    std::vector<int32_t> slot_pub_;          ///< lab: the slot (or -1) of every expert as published last
+    unsigned long long *addr_dev_ = nullptr, *addr_pin_ = nullptr; bool published_ = false;                 ///< lab: lookups go by held_pub_
+    uint64_t window_from_ = 0;               ///< lab: the first stamp of the running window: what has it or a later one is in use
     std::vector<int32_t> held_pub_;          ///< what was published last
     cudaEvent_t held_ev_ = nullptr;          ///< behind the last publish's copies
     unsigned long long* route_counts_ = nullptr;

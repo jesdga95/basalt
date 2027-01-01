@@ -7,6 +7,7 @@
 #include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/lab_read.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/pool_balance.hpp"
@@ -44,6 +45,9 @@ struct NativeBatchGate {
     void unlock() { sem.release(); }
 };
 }  // namespace
+
+static int lab_env(const char* name, int usual) { const char* v = std::getenv(name); return v != nullptr ? std::atoi(v) : usual; }
+LabRead lab_read{lab_env("LAB_CPU_HINT", 0), lab_env("LAB_CPU_AHEAD", 2048), lab_env("LAB_CPU_TASKS", 0), lab_env("LAB_CPU_MIX", 0)};
 
 std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity) {
     return detect_cpu_topology(skip_first, affinity).worker_cores;
@@ -493,7 +497,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
             // a native layer in one batch: gate/up parts, then down parts, each down part after its expert's quantize
             const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
             if ((int) i < n * pg) {
-                const int e = (int) i / pg, part = (int) i % pg;
+                const int e = lab_read.mix ? (int) i % n : (int) i / pg, part = lab_read.mix ? (int) i / n : (int) i % pg;
                 // a fused_stq_ batch: part 2k is the gate rows of the k-th cut, part 2k + 1 its up rows
                 const int k = fused_stq_ ? part / 2 : part, cuts = fused_stq_ ? pg / 2 : pg;
                 const int which = fused_stq_ ? part % 2 : -1;
@@ -502,7 +506,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
                 native_gu_range(e, r0, r1, which);
                 gu_rows_done(e, r0, r1, which);
             } else {
-                const int k = (int) i - n * pg, e = k / pd, part = k % pd;
+                const int k = (int) i - n * pg, e = lab_read.mix ? k % n : k / pd, part = lab_read.mix ? k / n : k % pd;
                 const int r0 = part_row_gran(part, pd, (int) nfmt_->n_embd, fused_d_gran_);
                 const int r1 = part_row_gran(part + 1, pd, (int) nfmt_->n_embd, fused_d_gran_);
                 // every gate/up task is claimed before any down task, so this waits only for tasks already running;
@@ -601,6 +605,11 @@ void ExpertPool::idle_start(IdleFn fn, void* ctx, int jobs) {
     // Native and parallel batches hold the gate until their last job completes. Drain a previous idle
     // batch too, before switching to the new callback and publishing the epoch.
     batch_gate_.acquire();
+    idle_start_locked(fn, ctx, jobs);
+    batch_gate_.release();
+}
+
+void ExpertPool::idle_start_locked(IdleFn fn, void* ctx, int jobs) {
     idle_stop();
     idle_fn_ = fn;
     idle_ctx_ = ctx;
@@ -609,7 +618,6 @@ void ExpertPool::idle_start(IdleFn fn, void* ctx, int jobs) {
     njobs_ = jobs > 0 ? jobs : active_.load(std::memory_order_relaxed);
     begin_batch(njobs_);   // the host does not drain it
     idle_live_ = true;
-    batch_gate_.release();
 }
 
 bool ExpertPool::idle_finish(const void* ctx) {
@@ -674,7 +682,7 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     // Q5_K and Q6_K also benefit from shorter tails on hybrid CPUs when both projections use the AVX2 K-quant kernel.
     const auto fine_kq = [](int type) { return type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K; };
     const bool hybrid_kq = topo_.is_hybrid && cpu_avx2_ok() && !cpu_avx512_ok() && fine_kq(f.gu_type) && fine_kq(f.d_type);
-    const int tpt = (any_exl3 && topo_.is_hybrid) || hybrid_kq ? 16 : (cpu_avx512_ok() ? kTasksPerThread : (any_exl3 ? 12 : kTasksPerThreadAvx2));
+    const int tpt = lab_read.tasks > 0 ? lab_read.tasks : (any_exl3 && topo_.is_hybrid) || hybrid_kq ? 16 : (cpu_avx512_ok() ? kTasksPerThread : (any_exl3 ? 12 : kTasksPerThreadAvx2));
     // One batch for the whole layer: an expert's down rows start once its own gate/up rows are done and quantized,
     // so there is no barrier between the three steps and the cores' speed differences cost one tail, not two.
     // The share of tasks follows the share of bytes of the two projections.

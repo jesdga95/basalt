@@ -36,6 +36,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstdio>
 #include <thread>
 #include <type_traits>
@@ -59,8 +60,8 @@ constexpr uint64_t kSplitShareHeadroom = 128ull << 20;
 
 class PrefillImpl final : public Prefill {
 public:
-    PrefillImpl(DsModel& m, LayerOps* const ops[2], void* const stream[2], int cap)
-        : m_(m), g_(m.geo()), cap_(cap) {
+    PrefillImpl(DsModel& m, LayerOps* const ops[2], void* const stream[2], int cap, bool wide = true)
+        : m_(m), g_(m.geo()), cap_(cap), narrow_(wide || narrow_rows(m) >= cap ? 0 : narrow_rows(m)) {
         nc_ = m_.cards() > 1 ? 2 : 1;
         xcut_ = m_.split_at();
         for (int c = 0; c < nc_; ++c) {
@@ -92,6 +93,11 @@ public:
             core::OnDevice here(dev_[1]);
             cudaEventDestroy(ev_in_);
         }
+        for (cudaEvent_t e : ev_half_)
+            if (e) {
+                core::OnDevice here(dev_[1]);
+                cudaEventDestroy(e);
+            }
         if (h_x_) cudaFreeHost(h_x_);
         if (h_c_) cudaFreeHost(h_c_);
     }
@@ -181,6 +187,15 @@ public:
     }
 
 private:
+    // lab: the conversations of the chunk that runs, when several share it (run_parts): each one's rows, from r0 of the chunk on
+    struct Seg {
+        PrefillPart* p;
+        int part, at, n, r0;
+        int64_t pos0() const { return p->pos0 + at; }
+        const int32_t* tokens() const { return p->tokens + at; }
+    };
+    std::vector<Seg> segs_;
+
     using EngramReads = prefill_detail::EngramReads;
     using EngramTiming = prefill_detail::EngramTiming;
 
@@ -205,14 +220,19 @@ private:
                           const std::vector<int32_t>& hist) {
         const EngramInfo& en = m_.pack().engram;
         const int n_cols = en.hash.n_cols();
-        int32_t prev[8] = {0};
         const int np = en.hash.n_gram - 1;
-        for (int j = 0; j < np; ++j) {
-            const int64_t q = pos0 - np + j;
-            prev[j] = q >= 0 ? hist[(size_t) q] : 0;
-        }
+        const auto hash = [&](const int32_t* toks, int n, int64_t p0, const std::vector<int32_t>& before, int32_t* to) {
+            int32_t prev[8] = {0};
+            for (int j = 0; j < np; ++j) {
+                const int64_t q = p0 - np + j;
+                prev[j] = q >= 0 ? before[(size_t) q] : 0;
+            }
+            engram_hash(en.hash, (int) k, toks, n, p0, p0 == 0 ? nullptr : prev, to);
+        };
         std::vector<int32_t> ids((size_t) T * n_cols);
-        engram_hash(en.hash, (int) k, tokens, T, pos0, pos0 == 0 ? nullptr : prev, ids.data());
+        if (segs_.empty()) hash(tokens, T, pos0, hist, ids.data());
+        for (const Seg& s : segs_)   // lab: (a part's earlier chunks are in its history by now)
+            hash(s.tokens(), s.n, s.pos0(), *s.p->hist, ids.data() + (size_t) s.r0 * (size_t) n_cols);
         std::vector<uint32_t> rows(ids.begin(), ids.end());
         r.tickets[k] = m_.engram_reader().issue(rows.data(), rows.size(), raw(r, k));
         r.open[k] = 1;
@@ -301,6 +321,8 @@ private:
     int64_t cut_ = 0;   ///< positions before this one stop at skip_layer()'s compressor
     bool left_rows_ = false;
     static constexpr size_t kEngramThreads = 8;
+    static constexpr size_t kCross = 2048;   // rows that cross between the cards at once
+    cudaEvent_t ev_half_[2] = {nullptr, nullptr};   // card 1 has read that half of the staging
 
     using Card = prefill_detail::Card;
 
@@ -352,14 +374,32 @@ private:
         } else {   // no link: out to pinned staging, drained, then in on card 1's stream
             {
                 core::OnDevice here(dev_[0]);
-                DS_CUDA(cudaMemcpyAsync(h_x_, a.x, xb, cudaMemcpyDeviceToHost, st_[0]));
                 DS_CUDA(cudaMemcpyAsync(h_c_, ca, czb, cudaMemcpyDeviceToHost, st_[0]));
-                DS_CUDA(cudaStreamSynchronize(st_[0]));   // the staging is whole before card 1 reads it
+                DS_CUDA(cudaStreamSynchronize(st_[0]));
             }
-            core::OnDevice here(dev_[1]);
-            DS_CUDA(cudaEventRecord(ev_in_, st_[1]));
-            DS_CUDA(cudaMemcpyAsync(b.x, h_x_, xb, cudaMemcpyHostToDevice, st_[1]));
-            DS_CUDA(cudaMemcpyAsync(cb, h_c_, czb, cudaMemcpyHostToDevice, st_[1]));
+            {
+                core::OnDevice here(dev_[1]);
+                DS_CUDA(cudaEventRecord(ev_in_, st_[1]));
+                DS_CUDA(cudaMemcpyAsync(cb, h_c_, czb, cudaMemcpyHostToDevice, st_[1]));
+            }
+            // the rows in pieces through two halves of the staging: one fills while the other card reads the other
+            const size_t row = kHcMult * n, half = std::min<size_t>((size_t) cap_, kCross) * row;
+            for (int r = 0, k = 0; r < T; r += (int) kCross, k ^= 1) {
+                const size_t bytes = (size_t) std::min<int>((int) kCross, T - r) * row * sizeof(float);
+                float* const via = h_x_ + (size_t) k * half;
+                {
+                    core::OnDevice here(dev_[1]);
+                    DS_CUDA(cudaEventSynchronize(ev_half_[k]));   // (at once when nothing was recorded yet)
+                }
+                {
+                    core::OnDevice here(dev_[0]);
+                    DS_CUDA(cudaMemcpyAsync(via, a.x + (size_t) r * row, bytes, cudaMemcpyDeviceToHost, st_[0]));
+                    DS_CUDA(cudaStreamSynchronize(st_[0]));   // the piece is whole before card 1 reads it
+                }
+                core::OnDevice here(dev_[1]);
+                DS_CUDA(cudaMemcpyAsync(b.x + (size_t) r * row, via, bytes, cudaMemcpyHostToDevice, st_[1]));
+                DS_CUDA(cudaEventRecord(ev_half_[k], st_[1]));
+            }
         }
         pre_prev = cb;   // card 1 reads its own copy of the mix
         return true;
@@ -386,6 +426,7 @@ private:
         // rows before `cut` stop at layer yl's compressor; with every row before it the chunk ends there
         const int yl = skip_layer();
         const int cut = yl > 0 && cut_ > pos0 ? (int) std::min<int64_t>(cut_ - pos0, T) : 0;
+        if (narrow_ > 0 && T - cut > narrow_) return fail("deepseek41: " + std::to_string(T - cut) + " rows of a chunk past the cut, the second card holds " + std::to_string(narrow_));
         const int n_run = cut == T ? yl + 1 : g_.n_layers;
         // Nothing reads what leaves the last layer here (the prompt's last token runs as a decode step): once its
         // attention has written the cache, the chunk is done. A dump still gets all of it.
@@ -449,6 +490,11 @@ private:
             for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - (yl > 0 && (int) il >= yl ? cut : 0);
             // the FFNs take their card's layers in its order: card 0's entries are layer 0 up, card 1's the cut up
             const size_t n0 = std::min(layer_tokens.size(), nc_ > 1 ? (size_t) xcut_ : layer_tokens.size());
+            for (int c = 0; c < nc_; ++c) {
+                if (!cd_[c].ffn) continue;
+                if (segs_.empty()) cd_[c].ffn->lab_rows(tokens, T, pos0);
+                for (const Seg& s : segs_) cd_[c].ffn->lab_rows(s.tokens(), s.n, s.pos0(), s.r0 > 0);
+            }
             if (cd_[0].ffn && n0 > 0)
                 cd_[0].ffn->chunk_layers(std::vector<int>(layer_tokens.begin(), layer_tokens.begin() + (ptrdiff_t) n0));
             if (nc_ > 1 && cd_[1].ffn && layer_tokens.size() > (size_t) xcut_)
@@ -544,7 +590,7 @@ private:
                 const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
                 if (!kvw || !gw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
                 const int in = n_cols * 256;
-                const int stripe = prefillp::engram_stripe(cap_);
+                const int stripe = prefillp::engram_stripe(narrow_ > 0 && card == 1 ? narrow_ : cap_);   // (as its buffer was sized)
                 for (int t = 0; t < T; t += stripe) {
                     const int count = std::min(stripe, T - t);
                     float* input = cd.rows_all + (size_t) t * in;
@@ -569,8 +615,13 @@ private:
             const int r0 = yl > 0 && il > yl ? cut : 0;
             const int r1 = yl > 0 && il >= yl ? cut : 0;
             const int Ta = T - r0, Tf = T - r1;
+            // lab: LAB_NARROW: the second card's buffers of the rows that go on begin with the first of those
+            const size_t aside = narrow_ > 0 && card == 1 ? (size_t) r1 : 0;
+            float *const attn = cd.attn - aside * n;
             if (cd.ffn && il < n_ffn && !cd.ffn->prime_files(il, Tf, err)) return fail(err);
-            if (layer_tap) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
+            if (layer_tap && segs_.empty()) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
+            for (const Seg& s : segs_)
+                if (const int off = std::max(0, r0 - s.r0); s.p->tap && off < s.n) s.p->tap(il, cd.x + (size_t) (s.r0 + off) * 4 * n, s.n - off, st);
             // attention sublayer
             hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
                             wf(il, "hc_attn_base.weight"), Ta, hca, cd.hc_ws, cd.coef_a + (size_t) r0 * kHcCoef, st);
@@ -582,13 +633,21 @@ private:
                 rms_norm(cd.cur, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cd.normed, st);
             }
             cudaEventRecord(ev_[(size_t) il * 3], st);
-            if (il == yl && cut > 0 && !op_[card]->compress_batch(il, pos0, cut, cd.normed, st, err)) return fail(err);
-            if (Tf > 0 && !op_[card]->attention_batch(il, pos0 + r1, Tf, tokens + r1, cd.normed + (size_t) r1 * n, cd.attn + (size_t) r1 * n, (int) n, st, err))
+            if (il == yl && cut > 0 && segs_.empty() && !op_[card]->compress_batch(il, pos0, cut, cd.normed, st, err)) return fail(err);
+            if (il == yl && cut > 0 && !segs_.empty() &&
+                !segs_[0].p->ops[card]->attention_part(*op_[card], segs_[0].part, 0, il, segs_[0].pos0(), cut, cd.normed, nullptr, st, err)) return fail(err);
+            if (Tf > 0 && segs_.empty() && !op_[card]->attention_batch(il, pos0 + r1, Tf, tokens + r1, cd.normed + (size_t) r1 * n, attn + (size_t) r1 * n, (int) n, st, err))
                 return fail(err);
+            for (const Seg& s : segs_) {
+                const int off = std::max(0, r1 - s.r0), at = s.r0 + off;   // (only the first one's rows can lie before the cut)
+                if (Tf > 0 && off < s.n &&
+                    !s.p->ops[card]->attention_part(*op_[card], s.part, at, il, s.pos0() + off, s.n - off, cd.normed + (size_t) at * n, attn + (size_t) at * n, st, err))
+                    return fail(err);
+            }
             cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
             if (Tf > 0 && il < n_ffn) {
-                dump_rows("attn_out", il, pos0 + r1, Tf, cd.attn + (size_t) r1 * n, n, card);
-                hc_post(cd.attn + (size_t) r1 * n, cd.x + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x + (size_t) r1 * 4 * n, st);
+                dump_rows("attn_out", il, pos0 + r1, Tf, attn + (size_t) r1 * n, n, card);
+                hc_post(attn + (size_t) r1 * n, cd.x + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x + (size_t) r1 * 4 * n, st);
 
                 // FFN sublayer
                 float* coef_f = cd.coef_f[il & 1];   // consecutive layers alternate the card's two mixes
@@ -602,7 +661,8 @@ private:
                 const float* nx = cd.normed + (size_t) r1 * n;
                 route_tokens(m_, il, nx, bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st, Tf >= 256 && n % 32 == 0);
                 if (cd.ffn) {
-                    if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err)) return fail(err);
+                    if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err, cd.rw)) return fail(err);
+                    if (Tf >= 256 && n % 32 == 0 && il + 1 < n_run && m_.card_of(il + 1) == card && !embd) cd.ffn->votes(il + 1, Tf, nx, cd.rlogits, st);   // lab
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
                     if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
                 } else {
@@ -647,7 +707,11 @@ private:
             core::OnDevice there(dev_[(size_t) c]);
             timing.wait += elapsed_ms(cd_[(size_t) c].wait_ev[2 * i], cd_[(size_t) c].wait_ev[2 * i + 1]);
         }
-        if (chunk_done && !chunk_done(T, pos0, err)) return fail(err);
+        for (const Seg& s : segs_) {
+            s.p->hist->insert(s.p->hist->end(), s.tokens(), s.tokens() + s.n);
+            if (s.p->done && !s.p->done(s.n, s.pos0(), err)) return fail(err);
+        }
+        if (chunk_done && segs_.empty() && !chunk_done(T, pos0, err)) return fail(err);
         {
             float attn_ms = 0, ffn_ms = 0, all_ms = 0;
             for (int il = 0; il < n_run; ++il) {
@@ -692,6 +756,7 @@ private:
     DsModel& m_;
     const Geometry& g_;
     int cap_;
+    int narrow_ = 0;   // lab: LAB_NARROW: the most rows of a chunk that go through the second card's layers (0: all)
     int nc_ = 1;      // the cards the run divides its layers over
     int xcut_ = 0;    // the first layer card 1 runs
     bool peer_ = false;   // the cards can copy to each other's memory directly
@@ -717,6 +782,14 @@ private:
 
 }  // namespace
 
+int narrow_rows(const DsModel& model) {
+    static const bool on = [] { const char* v = std::getenv("LAB_NARROW"); return v != nullptr && v[0] == '1'; }();
+    if (!on || model.cards() < 2) return 0;
+    const int yl = prefillp::prompt_skip_layer(model.tiers().prompt_skip, model.geo().n_layers, model.geo().compress_ratio, model.pack().engram.layers);
+    if (yl <= 0 || model.split_at() < yl) return 0;
+    return ((model.geo().n_layers - yl) * (int) (kWindow - 1) + (int) kWindow + 63) / 64 * 64;
+}
+
 std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk,
                                       std::string& err, bool peer_windows) {
     LayerOps* op[2] = { &ops, &ops };
@@ -727,8 +800,8 @@ std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* strea
 }
 
 std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps* const ops[2], void* const stream[2], int max_chunk,
-                                      std::string& err) {
-    auto p = std::make_unique<PrefillImpl>(model, ops, stream, max_chunk);
+                                      std::string& err, bool wide) {
+    auto p = std::make_unique<PrefillImpl>(model, ops, stream, max_chunk, wide);
     if (!p->init(err)) return nullptr;
     return p;
 }

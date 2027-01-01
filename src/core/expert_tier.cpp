@@ -48,11 +48,12 @@ ExpertTier::~ExpertTier() {
     }
     drain_direct_pending();
     std::string read_err;
-    finish_reads(read_err);   // the reads write into the RAM tier or staging ring freed below
+    finish_reads(read_err), later_land(true);   // the reads write into the RAM tier or staging ring freed below
     wait_stage_all();
     finish_deferred_restore(/*cancel_queued=*/true);
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     report("final");
+    lab_close();
     if (copy_stream_) issue(-1, kAllPieces);
     if (!peer_moves_.empty()) {   // every card: an idle card's sync is cheap, a skipped one leaves a copy in flight
         std::string e;
@@ -694,6 +695,7 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
             visited_.assign((size_t) n_layers_ * n_expert_, 0);
             from_file_.assign((size_t) n_layers_ * n_expert_, 0);
         }
+        if (!open_later(err)) return false;   // lab
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
     if (!s_.shared_pool) {

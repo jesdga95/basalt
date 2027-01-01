@@ -81,9 +81,10 @@ Flow SessionRequest::read_to(int64_t to) {
     }
     int fw = rt_.session().prompt_fold_window();
     const bool batch = batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0);
+    const bool groups = batch && fw > 1 && rt_.session().prefill_groups();   // lab: the slot enters with any length of its text unread, and a round reads what waits together
     if (fw > 1 && rt_.session().prompt_fold_with_company()) {   // alone, the prompt reads in one go: sharing windows pays beside other requests
         bool company = runtime_.admit_hold;   // BGEN more=1: the server has another request waiting for admission
-        for (const BSlot& sl : rt_.bs) company = company || (sl.active && !sl.pend.empty());
+        for (const BSlot& sl : rt_.bs) company = company || (sl.active && (groups || !sl.pend.empty()));
         if (!company || !batch) fw = 1;   // only a request that reads in a batch slot folds
     }
     // the short tail after a turn checkpoint is read by the first decode window itself, not as a part of its own:
@@ -94,12 +95,13 @@ Flow SessionRequest::read_to(int64_t to) {
         at = to;
         return Flow::proceed;
     }
-    const int64_t fold_max = std::min<int64_t>(kWindowReadMax, rt_.session().prompt_fold_read_limit());
+    const int64_t fold_max = groups ? INT64_MAX : std::min<int64_t>(kWindowReadMax, rt_.session().prompt_fold_read_limit());
     if (fw > 1 && to > at && n - 1 - at <= fold_max && next_block_ >= blocks_.size() && ppl == nullptr) {
         // The slot reads the remaining text in batch windows, stopping at its turn checkpoint before the reply header.
         if (batch && !req_decode_only &&
-            (to == n - 1 || fold_turn_prefix(at, to, turn_at, rt_.session().prompt_fold_turn_limit(),
-                                             runtime_.bs.size(), runtime_.admit_hold || rt_.batch_running()))) {
+            (to == n - 1 || (groups && (to == turn_at || to == user_at)) ||   // (its whole text waits for the shared read or its turn: no checkpoint at the user's turn then)
+             fold_turn_prefix(at, to, turn_at, rt_.session().prompt_fold_turn_limit(),
+                              runtime_.bs.size(), runtime_.admit_hold || rt_.batch_running()))) {
             batch_first = true;
             defer_read = at;
             fold_p0 = at;

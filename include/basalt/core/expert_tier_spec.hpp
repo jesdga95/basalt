@@ -1,7 +1,9 @@
 // include/basalt/core/expert_tier_spec.hpp - what a model tells the expert tier about its routed experts and the
-// flags that size it (ExpertTierSpec, declared here so expert_tier.hpp stays within the file-length limit).
+// flags that size it (ExpertTierSpec), and the word its sums wait for (JoinWord), declared here so expert_tier.hpp stays
+// within the file-length limit.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -161,6 +163,21 @@ struct ExpertTierSpec {
     /// Pool replicas may share one canonical RAM region holding every expert (see ExpertTier::shared_*):
     /// set only by a model whose copies-only complete RAM tier needs no write-back into RAM. Off: private tier.
     bool shared_ram_ok = false;
+};
+
+// The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
+// host writes it once the CPU pool's and any second card's rows landed - or on any way out of the block, so a stream
+// never waits for good. The release publishes the rows to the waiting kernel.
+struct JoinWord {
+    uint32_t* word = nullptr;
+    uint32_t value = 0;
+    bool armed = false;
+    ~JoinWord() { raise(); }
+    void raise() {
+        if (!armed) return;
+        std::atomic_ref<uint32_t>(*word).store(value, std::memory_order_release);
+        armed = false;
+    }
 };
 
 }  // namespace basalt::core

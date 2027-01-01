@@ -8,7 +8,7 @@
         if (nc_ > 1) {   // the chunk crosses the cut over the link where the cards reach each other's memory
             peer_ = core::can_access_peer(dev_[0], dev_[1]) && core::can_access_peer(dev_[1], dev_[0]);
             if (!peer_ && dev_[0] != dev_[1]) {
-                if (cudaMallocHost((void**) &h_x_, C * kHcMult * n * sizeof(float)) != cudaSuccess ||
+                if (cudaMallocHost((void**) &h_x_, 2 * std::min<size_t>(C, kCross) * kHcMult * n * sizeof(float)) != cudaSuccess ||
                     cudaMallocHost((void**) &h_c_, C * kHcCoef * sizeof(float)) != cudaSuccess) {
                     err = "out of pinned memory for the split hand-off";
                     return false;
@@ -20,7 +20,9 @@
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(dev_[c]);
             Card& cd = cd_[c];
-            cd.ffn = make_prefill_ffn(m_, *op_[c], cap_, err, nc_ > 1 ? c : 0, peer_windows);
+            const int past = narrow_ > 0 && c == 1 ? narrow_ : cap_;   // lab: LAB_NARROW: the most rows of a chunk that go through its layers
+            const size_t P = (size_t) past;
+            cd.ffn = make_prefill_ffn(m_, *op_[c], past, err, nc_ > 1 ? c : 0, peer_windows);
             if (!cd.ffn) return false;
             if (!op_[c]->expert_tier(err)) return false;   // the FFN has it open by now
             cd.batch_open = op_[c]->open_batch(cap_, err, cd.ffn->attention_loan());
@@ -33,15 +35,15 @@
                 return true;
             };
             // Both HC updates overwrite x. Engram, attention and routed output share scratch in stream order.
-            const size_t scratch = prefillp::engram_scratch_rows(cap_);
+            const size_t scratch = prefillp::engram_scratch_rows(past);
             // - attn dies at attention hc_post before moe is written by routed FFN.
             // - cur holds only the first attention input, consumed before the shared FFN writes sh.
             // - normed dies after shared+routed FFN read it, before sum = moe + sh is written (add keeps 3 disjoint pointers).
-            bool ok = buf(cd.x, C * 4 * n) && buf(cd.kv_dev, scratch * n) && buf(cd.cur, C * n) && buf(cd.normed, C * n) &&
+            bool ok = buf(cd.x, C * 4 * n) && buf(cd.kv_dev, scratch * n) && buf(cd.cur, P * n) && buf(cd.normed, C * n) &&
                       buf(cd.coef_a, C * kHcCoef) && buf(cd.coef_f[0], C * kHcCoef) && buf(cd.coef_f[1], C * kHcCoef) &&
-                      buf(cd.hc_ws, hc_mixes_workspace_floats(cap_)) && buf(cd.rlogits, C * (size_t) g_.n_expert) &&
-                      buf(cd.rw, C * 8) && buf(cd.ids, C * 8) &&
-                      buf(cd.q8, q8) && buf(cd.rows_all, C * (cols ? cols : 1));
+                      buf(cd.hc_ws, hc_mixes_workspace_floats(cap_)) && buf(cd.rlogits, P * (size_t) g_.n_expert) &&
+                      buf(cd.rw, P * 8) && buf(cd.ids, P * 8) &&
+                      buf(cd.q8, q8) && buf(cd.rows_all, P * (cols ? cols : 1));
             if (ok) {
                 cd.attn = cd.kv_dev;
                 cd.moe = cd.attn;
@@ -60,7 +62,7 @@
             cudaEventRecord(cd.stage_free, st_[c]);
             const EngramInfo& en0 = m_.pack().engram;
             if (!en0.layers.empty()) {
-                cd.stage_raw_bytes = (size_t) cap_ * (size_t) en0.hash.n_cols() * en0.row_bytes;
+                cd.stage_raw_bytes = P * (size_t) en0.hash.n_cols() * en0.row_bytes;
                 if (cudaMalloc((void**) &cd.stage_raw, cd.stage_raw_bytes) != cudaSuccess) {
                     err = "out of device memory for the Engram rows";
                     return false;
@@ -97,6 +99,11 @@
             {
                 core::OnDevice here(dev_[1]);
                 if (cudaEventCreate(&ev_in_) != cudaSuccess) ev_in_ = nullptr;
+                for (cudaEvent_t& e : ev_half_)
+                    if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+                        err = "cannot create a CUDA event";
+                        return false;
+                    }
             }
             if (!ev_link_ || !ev_in_) {
                 err = "cannot create a CUDA event";
@@ -128,6 +135,8 @@
         ahead_ = EngramReads{};
     }
 
+#include "models/deepseek41/prefill_parts.inc"
+
     void open_split_shares(int total_tokens, bool allow_skip = true) override;
     void close_split_shares() override;
     bool try_enable_dual(uint64_t after_bytes, uint64_t min_free_bytes) override;
@@ -142,6 +151,7 @@
         chunk_done = {};
         cut_ = 0;
         left_rows_ = false;
+        segs_.clear();
         dual_ready_ = false;
         err_.clear();
         for (int c = 0; c < nc_; ++c) {

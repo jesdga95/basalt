@@ -169,6 +169,8 @@ struct DecodeRequest {
     /// Optional: if non-null and the session verified a draft tree, written with the accepted draft count (0..n_tokens-1),
     /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
     int* tree_accepted = nullptr;
+    /// lab: the rows behind the first are a reply's drafts, not a prompt's tail, whose rows all count (LAB_WAIT_START).
+    bool drafted = false;
     /// Upper bound on reply tokens left including this window, or zero if unknown. A scheduling hint only.
     int64_t output_remaining = 0;
 };
@@ -249,6 +251,17 @@ public:
     /// Whether a read that goes on from `pos`, the end of what the session holds, to `stop` has every row it needs: a read
     /// given up before its own stop may have left some short (PrefillRequest::rows_after).
     virtual bool can_resume(int64_t pos, int64_t stop) const { (void) pos; (void) stop; return true; }
+    /// lab: this chat's reply goes on after other chats had the cards (LAB_TURNS): what it needs may have left the memory.
+    virtual void turn_begins() {}
+    /// lab: whether prefill_group reads several sessions' prompt parts in one pass. A slot then enters with any length of its text unread, and a round reads what waits together.
+    virtual bool prefill_groups() const { return false; }
+    /// lab: prefill_chunk for `n` sessions of this model at once, ss[0] being this one: each request's tokens at its own position.
+    virtual Result prefill_group(ModelSession* const* ss, const PrefillRequest* rq, int n) {
+        (void) ss;
+        (void) rq;
+        (void) n;
+        return {Status::NotImplemented, ""};
+    }
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
     /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.
@@ -367,6 +380,12 @@ public:
     /// the group that just finished decode_batch_stage0. May run on a dedicated worker thread concurrently with
     /// decode_batch_stage0 or card-0 drafting of a disjoint microbatch.
     virtual Result decode_batch_stage1(ModelSession* const* sessions, const DecodeRequest* reqs, int n);
+    /// lab: LAB_PAIR: two chats can go through the two cards at once, each in windows of its own: the two stages called with one session run its lone window's halves.
+    virtual bool pairs() const { return false; }
+    /// ... its caches grow only while no other chat's half is at work: true when they must for `positions`.
+    virtual bool grows_alone(int64_t positions) const { (void) positions; return false; }
+    /// ... from now on (or no longer) its windows run so: own_window() leaves their length to the policy.
+    virtual void set_paired(bool) {}
     /// Marks whether another microbatch's card-1 stage 1 is concurrently in flight, so card-0 drafting skips
     /// card-1 work that stage 1 owns.
     virtual void set_split_pipeline_overlap(bool) {}

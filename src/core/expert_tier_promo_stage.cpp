@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <string>
 
@@ -161,8 +162,12 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
 void ExpertTier::promote_pinned(int layer, const Lookup& lk, int i) {
     const bool pin_ok = cuda_pinned(layer);
     // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
-    if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) return;
+    // lab: LAB_USES=N, uses by the processor that earn a slot (12)
+    static const int uses = [] { const char* v = std::getenv("LAB_USES"); return v ? std::atoi(v) : core::policy::kPromoteUses; }();
+    if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]], uses) : !lk.again[i]) return;
     if (pin_ok && move_to_peer(layer, lk.experts[i], lk.host[i])) return;
+    if (published_ && res_[(size_t) layer * n_expert_ + lk.experts[i]] >= 0) return;   // lab: it has landed, only the card did not know yet
+    if (!earns_card(layer, lk.experts[i])) return;
     if (s_.admit_margin > 0 && vram_by_use()) {   // only an expert looked up enough more than its main-card victim
         uint64_t best = 0;
         const uint64_t need = blob_bytes_at(layer, lk.experts[i]);

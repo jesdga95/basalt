@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
+#include <utility>
 #include "basalt/log.hpp"
 
 // The .cuh parts are this file's sections by role. The down rows and the dense products are files of their own, and so
@@ -302,6 +303,7 @@ void native_expert_set_mode(int mode, int phase) {
 void native_grouped_set_v1(bool v1) { g_grouped_v1 = v1; }
 bool native_grouped_v1() { return g_grouped_v1; }
 int native_expert_phase() { return g_exp_phase; }
+int native_grouped_set_tokens(int tokens) { return std::exchange(t_tokens, tokens); }
 
 namespace {
 

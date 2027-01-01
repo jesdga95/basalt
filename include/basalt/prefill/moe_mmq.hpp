@@ -97,6 +97,9 @@ public:
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
     void run(const Product& p, void* stream);
+    /// Takes the scratch that run() asks the device for (the tiles that two blocks share) now, on the current device: false
+    /// when it has no room for it. run() itself cannot go on without.
+    bool reserve();
 
 private:
     void* ctx_ = nullptr;

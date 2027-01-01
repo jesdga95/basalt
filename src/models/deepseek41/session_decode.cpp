@@ -1,4 +1,5 @@
 // src/models/deepseek41/session_decode.cpp - Session drafting and decode windows, row resampling, logprobs, device bias and mask, and the draw prepare.
+#include "basalt/core/lab_clock.hpp"
 #include "models/deepseek41/session_internal.hpp"
 
 namespace basalt::models::deepseek41 {
@@ -31,6 +32,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         op_[(size_t) c]->end_window();   // what is still queued runs while it drafts
     }
     prepare_row0(anchor, pos);
+    ask_before(anchor, pos);   // lab
     return {};
 }
 
@@ -111,6 +113,7 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     if (!drafter_) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
     std::string err;
     DsparkDraft d;
+    take_before();   // lab: its names are here long before the drafts
     if (holding_) {
         d = held_;
         holding_ = false;
@@ -124,22 +127,94 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     return {};
 }
 
+// LAB_WAIT_START=x:N[,x:N...]: a reply's first N tokens wait from x on (the first pair whose N is not reached yet), the rest from LAB_WAIT on.
+const std::vector<std::pair<float, int>>& Session::wait_start() {
+    static const std::vector<std::pair<float, int>> list = [] {
+        std::vector<std::pair<float, int>> v;
+        for (const char* p = std::getenv("LAB_WAIT_START"); p != nullptr && *p != 0;) {
+            char* end = nullptr;
+            const float x = std::strtof(p, &end);
+            if (*end != ':') break;
+            v.push_back({std::max(1e-6f, x), (int) std::strtol(end + 1, &end, 10)});
+            p = *end == ',' ? end + 1 : nullptr;
+        }
+        return v;
+    }();
+    return list;
+}
+
+void Session::set_care(uint32_t rows, int64_t pos, int lo, int hi) {
+    static const float usual = [] { const char* v = std::getenv("LAB_WAIT"); return v != nullptr ? (float) std::atof(v) : 1.0f; }();
+    float fast = usual;
+    // LAB_AUTO=on:off:x: LAB_WAIT and the quick rules for RAM's experts (LAB_PLAN, LAB_PLAN_LATE) hold as long as they leave out less than the part `on` of the routed weight; from `off` on
+    // the limit x and the rules of the mode "fast", until the topic is an easier one again. What they would leave out is counted in every window
+    static const std::array<double, 3> automatic = [] {
+        std::array<double, 3> v{0.0, 0.0, 0.25};
+        if (const char* e = std::getenv("LAB_AUTO")) std::sscanf(e, "%lf:%lf:%lf", &v[0], &v[1], &v[2]);
+        return v;
+    }();
+    if (automatic[0] > 0.0) {
+        double lost = 0.0;
+        int cards = 0;
+        const int at = card_;
+        for (int i = 0; i < nc_; ++i) {
+            set_card(i);
+            if (lossy_ && lossy_->quick_lost_of_late() >= 0.0) lost += lossy_->quick_lost_of_late(), ++cards;
+        }
+        if (cards > 0) quick_ = lost / cards < (quick_ ? automatic[1] : automatic[0]);
+        for (int i = 0; i < nc_; ++i) {
+            set_card(i);
+            if (lossy_) lossy_->set_quick(quick_);
+        }
+        set_card(at);
+        if (!quick_) fast = (float) automatic[2];
+        lab::Clock::get().quick += quick_;
+    }
+    for (const auto& [x, n] : wait_start())
+        if (pos - reply_from_ < n) { fast = std::min(x, usual); break; }
+    constexpr float slow = 1e-6f;   // a row with care waits for every expert
+    const int was = card_;
+    for (int i = lo; i < std::min(hi, nc_); ++i) {
+        set_card(i);
+        if (lossy_) lossy_->set_care(rows, fast, slow);
+    }
+    set_card(was);
+}
+
 model::Result Session::decode_window(const model::DecodeRequest& r) {
+    if (!prefillp::may_decode(r.pos, whole_from_)) return {model::Status::Error, kSkippedRows};
     LossyWindow lossy(*this);
     in_prompt_ = false;
     if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
-    if (!prefillp::may_decode(r.pos, whole_from_)) return {model::Status::Error, kSkippedRows};
+    const bool cares = lossy_ && !wait_start().empty();   // lab
+    if (reply_from_ < 0 || r.pos < reply_from_) reply_from_ = r.pos;
+    // a window whose rows all count whatever they say (a prompt's tail) is computed with care as a whole
+    const uint32_t care = !r.drafted && r.n_tokens > 1 ? ~0u : 0u;
     if (r.row_tokens) {
         if (r.n_tokens > kMaxWindow) return {model::Status::Error, "deepseek41: the decode window is too long"};
         std::string err;
         if (!prepare_draw(r, err)) return {model::Status::Error, err};
+        if (cares) set_care(care, r.pos);
+        const auto t0 = std::chrono::steady_clock::now();
+        auto& lab = lab::Clock::get();   // LAB_WLOG: position, rows, rows with care, how many cards planned, ms; of them ids, launch, processor, drive, its experts, rest, the word table's rows; experts waited for, layers with the processor's experts; ms before the first layer, behind the last one
+        double part[lab::kParts];
+        std::copy(lab.part, lab.part + lab::kParts, part);
+        const long reads = lab.n_reads_, cpus = lab.n_cpu_;
+        const double table = lab.wlog != nullptr ? (double) m_.engram_reader().snapshot().wait_us : 0.0;
         if (!step(r.tokens, r.n_tokens, r.pos, true, r.row_tokens, r.logits, err)) return {model::Status::Error, err};
+        if (lab.wlog != nullptr) {
+            std::fprintf(lab.wlog, "%lld %d %x %ld %.2f", (long long) (r.pos - reply_from_), r.n_tokens, cares ? care : 0u, lab.planned, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            for (int i = 0; i < lab::kParts; ++i) std::fprintf(lab.wlog, " %.2f", lab.part[i] - part[i]);
+            std::fprintf(lab.wlog, " %.2f %ld %ld %.2f %.2f\n", ((double) m_.engram_reader().snapshot().wait_us - table) / 1000, lab.n_reads_ - reads, lab.n_cpu_ - cpus, lab.before, lab.after);
+            std::fflush(lab.wlog);
+        }
         return {};
     }
     for (int i = 0; i < r.n_tokens; ++i) {
         const bool last = i + 1 == r.n_tokens;
         std::string err;
         if (last && !prepare_draw(r, err)) return {model::Status::Error, err};
+        if (cares) set_care(care, r.pos);
         if (!step(r.tokens + i, 1, r.pos + i, last, last ? r.next_token : nullptr, last ? r.logits : nullptr, err))
             return {model::Status::Error, err};
     }

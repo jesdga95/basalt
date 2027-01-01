@@ -142,6 +142,13 @@ void dspark_markov_step_greedy(const uint16_t* w1_next, const uint16_t* w2, cons
                                const float* conf_w_tail, const float* conf_hp_row, int n_vocab, int32_t* tok_out,
                                float* conf_out, void* workspace, void* stream);
 
+/// lab (LAB_W2=8): the second Markov table as bytes with a scale a row, and a chain step over it, reading the staged `w1` row from `workspace` as
+/// dspark_markov_step_greedy does (`w1_next`: the picked token's row is staged for the step behind it).
+/// `col`: the whole column for a sampler, else the best token to *tok_out.
+void dspark_w2_bytes(const uint16_t* w2, int n_vocab, int8_t* q, float* scale, void* stream);
+void dspark_markov_bytes(const uint16_t* w1_next, const int8_t* w2, const float* scale, const float* logits, const float* conf_w_tail, const float* conf_hp_row,
+                         int n_vocab, float* col, int32_t* tok_out, float* conf_out, void* workspace, void* stream);
+
 /// Fused batched confidence tail + Markov bias + greedy argmax for `n_slots` in 1..kDsparkMaxBatchSlots, reading
 /// staged `w1` rows from `workspace` and tail-staging each slot's picked row from `w1_next` when non-null.
 void dspark_markov_step_greedy_batch(const uint16_t* w1_next, const uint16_t* w2, const float* logits,

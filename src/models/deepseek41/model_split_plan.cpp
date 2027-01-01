@@ -1,3 +1,4 @@
+// src/models/deepseek41/model_split_plan.cpp - DsModel's part of --gpu-mode split: what each card's stage holds and where the layers are cut.
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/device.hpp"
@@ -19,13 +20,13 @@
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/deepseek41/attn_batch.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
-#include "models/deepseek41/prefill.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
 #include "models/deepseek41/session.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
@@ -41,7 +42,6 @@
 namespace basalt::models::deepseek41 {
 
 namespace {
-// ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
 
 // what a card holds for a forward's row buffers and state whatever its layers (the prompt path halves its chunk until
 // the buffers fit, so this is the floor a run needs, not what it spends)
@@ -61,6 +61,8 @@ uint64_t layer_cache_bytes(const Geometry& g, int il, int64_t positions, CacheFo
 }
 
 }  // namespace
+
+// ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
 
 model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     const Geometry& g = pack_.geo;

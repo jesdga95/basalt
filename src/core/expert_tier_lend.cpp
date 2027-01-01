@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -587,7 +588,10 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
     const bool base_partial = !live_.empty() && lent_per_layer_ == 0 && cache_.mapped_bytes() < cache_.full_mapped_bytes();
     const bool ext_partial = ext_partial_lend() && lent_per_layer_ == 0 && ext_.mapped_bytes() < ext_.full_mapped_bytes();
     if (base_partial || ext_partial) {   // a bounded lend: map the unmapped tail(s) again
-        const uint64_t keep = (v8_tier && token_ > 0) ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_);
+        // lab: LAB_KEEP_FREE=MiB: at least this much stays free behind a prompt. A chat's windows make their graphs when a size first comes up (80 MiB for its first replies), the desktop comes and
+        // goes with 50 to 150 MiB, and a chat's caches grow: with the floor alone a card was full after some thirty turns, and the engine ended at the next graph
+        static const uint64_t lab_keep = [] { const char* v = std::getenv("LAB_KEEP_FREE"); return v != nullptr ? (uint64_t) std::max(0, std::atoi(v)) << 20 : (uint64_t) 0; }();
+        const uint64_t keep = std::max(lab_keep, (v8_tier && token_ > 0) ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_));
         if (base_partial) {
             uint64_t free_b = 0, total_b = 0;
             std::string why;
@@ -596,7 +600,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
                 return false;
             }
             const int64_t mapped = cache_.mapped_bytes(), lent = cache_.full_mapped_bytes() - mapped;
-            const bool all = free_b >= free_floor_ + (uint64_t) lent;
+            const bool all = free_b >= std::max(free_floor_, lab_keep) + (uint64_t) lent;
             const int64_t room = all ? lent : free_b > keep ? (int64_t) (free_b - keep) : 0;
             std::string e;
             ++backing_epoch_;
@@ -614,7 +618,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
             }
             const int64_t mapped = ext_.mapped_bytes(), lent = ext_.full_mapped_bytes() - mapped;
             const int64_t prev_slots = ext_.slots();
-            const bool all = free_b >= free_floor_ + (uint64_t) lent;
+            const bool all = free_b >= std::max(free_floor_, lab_keep) + (uint64_t) lent;
             const int64_t room = all ? lent : free_b > keep ? (int64_t) (free_b - keep) : 0;
             std::string e;
             ++backing_epoch_;

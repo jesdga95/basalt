@@ -6,6 +6,7 @@
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/clock.hpp"
+#include "basalt/platform/lab_small_reads.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -13,6 +14,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -134,6 +136,7 @@ struct PleReader::Impl {
         cv_done.notify_all();
     }
     bool busy() const { return free_slots.size() < max_inflight || !delayed.empty(); }
+#include "ple_small_reads_lab.inc"
 
     void cancel_queued() {
         for (const Job& job : queue) {
@@ -351,6 +354,7 @@ struct PleReader::Impl {
             signal_done();
         }
         if (!error.empty()) signal_done();
+        lab_idle();
         if (!busy()) { signal_done(); return false; }
         int timeout = block ? -1 : 0;
         double nap_us = 0.0;
@@ -392,6 +396,7 @@ struct PleReader::Impl {
         if (n > 0) {
             if (!process(got, n) && error.empty()) error = "PleReader: read failed";
             if (error.empty() && !queue.empty() && !free_slots.empty()) submit_queued(lk);
+            lab_idle();
             signal_done();
         }
         return true;
@@ -458,6 +463,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         close();
         return false;
     }
+    if (const char* v = std::getenv("LAB_ROW_FILE"); v != nullptr && *v != 0) impl_->cache.load(v, n_rows, path, table_offset);
     impl_->error.clear();
     impl_->keep_us = 0;
     impl_->last_issue_us = impl_->last_read_us = 0;
@@ -485,6 +491,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         g_diag_reader = this;
     }
     core::diag_reads_fn().store(&diag_open_reader);
+    platform::lab_take_small_reads().store(&Impl::lab_take, std::memory_order_release);
     return true;
 }
 
@@ -532,6 +539,7 @@ void PleReader::close() {
         }
     }
     m.file.close();
+    if (const char* v = std::getenv("LAB_ROW_FILE"); v != nullptr && *v != 0 && m.cache.used > 0) m.cache.save(v, m.n_rows);
     m.mapped_data = nullptr;
     m.ram_mode = false;
     m.n_rows = 0;
@@ -694,6 +702,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         if (failed) {
             ts.pending -= std::min<uint32_t>(ts.pending, (uint32_t) n_batch);
         } else {
+            platform::lab_small_reads().store(1, std::memory_order_relaxed);   // lab: the drive is wanted (lab_idle)
             for (size_t p = p0; p < p1; ++p) {
                 const uint32_t a = start[order[p]], b = start[order[p] + 1];
                 Job& j = m.queue.emplace_back();
