@@ -636,7 +636,7 @@ bool ExpertTier::reclaim_to(int64_t boundary, std::string& err) {
         err = s_.name + ": failed to refill the expert cache";
         return false;
     }
-    if (direct_vram_ssd_ && ext_grew) seed_direct_ext();
+    if (copies_from_file() && ext_grew) seed_direct_ext();
     if (ext_tail_zeroed && cudaStreamSynchronize(copy_stream_) != cudaSuccess) {
         err = s_.name + ": cannot sync reclaimed ext tail zeroing";
         return false;
@@ -764,7 +764,9 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
                                   (double) (now_mapped - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
                                   ok ? "" : ": ", e.c_str());
         }
-        if (restore_lent) {
+        if (restore_lent && fill_reads_.is_open()) {
+            seed_direct_ext();   // from recall_, then the profile: no RAM to restore from
+        } else if (restore_lent) {
             if (!restore(true)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
         } else if (uses_unique_homes() && homes_.file > 0) {
             if (!restore(false)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }

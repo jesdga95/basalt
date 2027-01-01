@@ -2,9 +2,10 @@
 (async () => {
 const assert = require("node:assert/strict");
 const fs = require("node:fs"), path = require("node:path");
-const { chatRender, chatSplit, chatFrames, chatSnapshotInput, chatSnapshot, chatMessages, chatTokens,
+const { chatEsc, chatRender, chatSplit, chatFrames, chatSnapshotInput, chatSnapshot, chatMessages, chatTokens,
   chatTools, chatToolDeltas, chatCalls, chatRun, chatLiveState, chatProposalText, chatCard, chatSearchText, chatToolArgs, chatClip, SALTY_PROMPT, SALTY_TOOLS, SALTY_MAX_ROUNDS, SALTY_LAST_ROUND } = require("../web/chat.js");
 
+assert.equal(chatEsc('A & B < C'), "A &amp; B &lt; C");
 const tight = s => s.replace(/>\s+</g, "><");
 const h = tight(chatRender("hi <img src=x onerror=1> `a<b`\n\n- one\n- two\n\n1. x\n\n```js\nif (a<b) { \"q\" }\n```"));
 assert.ok(!/<img/.test(h) && h.includes("&lt;img"));
@@ -466,6 +467,13 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
       return { ...h, posts, opened, msg, saveIn: i => h.ctx.BTChat.apply(msg(i)) };
     };
     let h = boot(() => [200, { status: "saved", backup: "b.prev.json" }]), html = await settle(h);
+    assert.ok(h.ctx.BTChat.isOpen());
+    assert.equal(h.ctx.BTChat.card(), h.msg(2));
+    assert.deepEqual({ ...h.ctx.BTChat.change({ op: "remove" }) }, { remove: true });
+    let focused;
+    h.log._sub = { '[data-cf="2"]': { focus: opts => { focused = opts.preventScroll; } } };
+    h.ctx.BTChat.focus(h.msg(2));
+    assert.equal(focused, true, "focus returns to the proposal without scrolling the log");
     assert.match(html, /<div class="cm a wc"><div class="bb">.*Here\.<\/p>\s*<div class="cfg"[^>]*title="Model: q&lt;b&gt;".*data-cs="2".*<\/div><\/div><\/div><\/div>$/s, "in the bubble, under the words");
     assert.deepEqual([h.ctx.BTBuddy.last.open, h.ctx.BTBuddy.last.empty, h.ctx.BTBuddy.last.talk, h.ctx.BTBuddy.last.mood], [true, false, false, "waiting"], "Salty waits with an open card, without a tip");
     h.click(["data-cs"], { cs: "2" }); await settle(h);
@@ -473,6 +481,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     h.saveIn(2); h.saveIn(2);
     html = await settle(h);
     assert.deepEqual(h.posts, [["api/salty/save", { target: "models[0]", changes: { gpu: [0, 1], "gpu-mode": "peer", spec: null }, revision: "r1" }, "application/json"]], "two presses save once");
+    assert.equal(h.ctx.BTChat.card(), null, "a saved change no longer awaits approval");
     assert.equal(h.ctx.BTBuddy.last.mood, "idle", "nothing to wait for once it is applied");
     assert.ok(html.includes("Restart the server to use it.<") && html.includes("</svg>Applied<") && !html.includes("data-cs"), html);
     assert.match(JSON.parse(h.ctx.sessionStorage.getItem("basalt.chat")).msgs[2].content, /^The user applied this change: .*after a restart.*b\.prev\.json/);
@@ -543,6 +552,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     h.ta.value = "hello";
     h.click(["data-send"]);
     await new Promise(r => setImmediate(r));
+    assert.equal(h.ctx.BTChat.auth().Authorization, "Bearer private-chat-key");
     assert.ok(seenAuth.some(([u, a]) => u.startsWith("api/docs/search") && a === "Bearer private-chat-key"), "probeDocs sends BTLock key");
     assert.ok(seenAuth.some(([u, a]) => u === "v1/chat/completions" && a === "Bearer private-chat-key"), "chat completion sends BTLock key");
   }

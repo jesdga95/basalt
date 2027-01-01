@@ -62,10 +62,11 @@ inline PeerRates analytical_peer_rates(double link0, double sm_hz0, double mem_b
     r.main_mmq_b = sr.rows0 > 0.0 ? 1.0 / sr.rows0 : 0.0;
     r.main_fp4_b = sr.rows0 > 0.0 ? 0.25 / sr.rows0 : 0.0;
     r.peer_mmq_b = sr.rows1 > 0.0 ? peer_mmq_scale / sr.rows1 : 0.0;
-    // Fixed per-expert overhead: VRAM weight read (+ peer gather write) plus kernel launch.
+    // Fixed per-expert overhead: both main and peer MMQ run the same grouped MMQ + SwiGLU + quantize pipeline, while
+    // main NVFP4 runs fused tensor-core grouped GEMM directly from the blobs.
     const double read0 = (double) blob_bytes / bw0;
     const double read1 = (double) blob_bytes / bw1;
-    r.main_mmq_a = read0 + 1.5e-6;
+    r.main_mmq_a = read0 * 2.0 + 3.0e-6;
     r.main_fp4_a = read0 + 1.0e-6;
     r.peer_mmq_a = read1 * 2.0 + 3.0e-6;
     r.peer_fixed = 100.0e-6;

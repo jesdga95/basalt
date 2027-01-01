@@ -70,7 +70,8 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 - **Weights:** every product reads the release's NVFP4 codes, E4M3 scales and FP32 tensor scale as stored.
 - **Decode:** the projections and the head read their weights once per window of up to 16 rows against bf16 activations;
   the attention splits each row's keys in chunks by its own position on the fp16 tensor cores (the query as two fp16 terms)
-  and merges them, so a row's result does not depend on the rows beside it.
+  and merges them, so a row's result does not depend on the rows beside it. A global layer has at most 56 to 64 chunks, the
+  count whose blocks take the fewest waves a chunk on the card; a split over several cards takes its main card's.
 - **Prompt:** chunks of up to 4,096 positions (or 2,048, below), ending on a grid of that size (a piece that ends within its chunk's
   first 16 rows runs as a decode window), so a prompt's rows get the same arithmetic in one call or in parts, unless a
   part ends within a chunk's first 16 rows. Two cards that overlap the chunks of an NVFP4 or STQ pack (`--gpu-mode split`) use
@@ -78,7 +79,8 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   chunk early. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
   rounded to NVFP4 with the release's static input scales (the SwiGLU and its rounding in one kernel), the attention
   projections' (the normed residual, the gated attention) with per-token scales. The attention runs flash style on the
-  fp16 tensor cores. The chunk does not run the head.
+  fp16 tensor cores. A global layer sums 32 channels of a score and one tile of values in fp16 before adding the
+  partial sums in fp32. A window layer sums in fp32 throughout. The chunk does not run the head.
 - **Chunk of a `--kv-resident auto` start:** the engine tries 4,096, 2,048 and 1,024 rows in order. It uses the
   largest chunk that leaves room for every global layer in VRAM. If all three would spill, it uses 4,096
   rows for throughput. Available VRAM and the reserve still determine whether the full cache fits.
@@ -135,40 +137,23 @@ For example, with a turn at position 66,558, the single late save can keep 65,53
 
 ## Slots
 
-One request runs at a time unless `--max-running N` asks for up to 64 ([running](../running.md#concurrent-requests)). A
-slot's caches, its logits and the drafter's rings come from the KV pool ([continuous batching](../architecture/continuous.md))
-while it holds a conversation, beside one conversation of the whole `--max-context`, so an idle slot costs only a few
-small buffers; the batch windows' scratch is sized for N slots' rows. `--kv-pool N` and `--kv-pool full` hold a floor as
-for every pooled model, and a start whose `--max-context` or floor does not fit is refused with the numbers.
+One request runs at a time by default. [`--max-running N`](../running.md#concurrent-requests) allows up to 64 and sizes batch scratch for N slots.
+Active slots draw caches, logits and drafter rings from the [KV pool](../architecture/continuous.md). Idle slots keep only a few small buffers.
+A start must fit one full `--max-context` conversation and any floor set by `--kv-pool N` or `--kv-pool full`.
 
-With one slot, one card, `--kv-resident host --kv int8` and a RAM conversation cache, a restored conversation
-can keep its original global keys and values in the cache budget. On the next switch only new or rewritten
-positions need copying. The sliding-window state is still saved in full. If the retained buffers no longer
-fit, the server can drop them and save the full conversation as usual. `--kv-resident auto` always saves
-the full global KV, even when all global layers end up in host memory.
+With one slot and card, `--kv-resident host --kv int8` and a RAM conversation cache, a restore can retain the original global KV in the cache budget. Only changed positions need copying on the next switch.
+Sliding windows are saved in full. Global KV is also saved in full if the retained buffers stop fitting or under `--kv-resident auto`, even if all global layers use host memory.
 
-The running slots decode together in batch windows of up to 64 rows, which read the weights once. A request's tokens and
-log probabilities are the same alone and batched, drafted or not (greedy). Below 16 running slots each slot drafts into
-its share of the window's rows, and the slots' drafter blocks run together in passes of up to 64 rows. A round's blocks
-have the rows its longest ask needs, an even number up to 16. From 16 slots a round takes one row a slot without drafts,
-which is faster there, and those rounds skip the drafter's view of the rows: once fewer slots run, a slot's drafter reads
-its context from its first drafted round on.
+A batch reads the weights once per window of up to 64 rows. Greedy tokens and log probabilities match a lone request. Draft blocks include the anchor and round up to even widths.
+On one card with NVFP4 weights, the original DFlash 2 drafter at `--spec 16`, device FP16 KV and no adapters, 16 running slots can each verify three drafts and 17–24 slots can each verify one.
+From 25 slots (16 on other single-card layouts, 32 on a pipelined split), a round takes only anchors and skips the drafter's context.
 
 ## Drafter
 
-A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
-five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
-pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
-so greedy output is the target's token for token. With one slot and the NVFP4 pack, a greedy request at
-`--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. This works on a
-single card and on a two-card split when both cards have room for the wider windows at the same layer cut.
-An STQ pack on one card checks up to 32 rows of either; on a two-card split it checks the same widths as the NVFP4 pack.
-These copies stay within the KV pages a regular 16-row block would need on each card. On a split, a partial series
-leaves the choice between a repeated passage and the neural drafts to the usual policy.
-Where a repeated passage and the neural drafts differ, the drafts keep a window while their last one was accepted to its end.
-When a whole series window matches and the series fills
-another window, the engine skips the intervening DFlash pass. The target checks every proposal. Sampling and
-grammars keep the regular window.
+`--drafter` adds Meta's five-layer DFlash 2 (`dflash.*`, 1.74 GiB). It reads hidden rows at layers 1, 13, 25, 37 and 49 and drafts 16 tokens in one pass. The target checks every proposal. Use `--spec 16` (default) or `--spec 0` for plain decode.
+With one slot at `--spec 16`, greedy NVFP4 can check 32 rows of repeated text or 64 rows of a series at once. STQ checks up to 32 rows of either on one card. Sampling and grammars keep the regular window.
+Both packs use the wider NVFP4 widths on a two-card split if they fit at the same layer cut. Copies stay within a regular block's KV pages on each card. A partial series on a split keeps the usual lookup policy.
+When a repeated passage and neural drafts differ, the drafts keep a window if the last draft was fully accepted. A fully matched series that fills another window skips the intervening DFlash pass.
 
 ## Images and video
 
@@ -179,9 +164,9 @@ gets alone. The text model reads their rows inside the text's chunks. The encode
 For a larger picture the prompt buffers go back to the driver while the encoder uses their space and the room kept free
 beside the caches. The tower holds no weights in VRAM between requests. What staging its kernels leaves on the
 card comes out of the card's spare (at most half of it), so `--gpu-plan` and the start size the same context. Pictures
-are sized and cut as Meta's processor does (cells of 56 pixels); a video is sampled at 2 frames a second (at most 600), each two-frame group one picture
-with its time in the prompt, each 2 x 2 square of its patches averaged as the release's video compression ratio asks
-([video](../running.md#video)).
+are sized and cut as Meta's processor does (cells of 28 pixels, 56 for a video); a video is sampled at 2 frames a second (at most 600), each two-frame group
+one picture with its time in the prompt, each 2 x 2 square of its patches averaged as the release's video compression ratio asks
+([video](../running.md#video)). The tower's 32 x 32 position table is resampled to the patch grid by row and column (`use_ij_pos_encoding`).
 
 The main card normally reads the pictures. With a single session split across two cards, two consecutive
 pictures that each need a separate pass can run at the same time, one per card. Both cards read the same

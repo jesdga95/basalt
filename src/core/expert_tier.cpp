@@ -734,6 +734,16 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
             kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity);
 
     if (!load_ram(reads, err)) return false;
+    // Only on a card with memory of its own, where the cap leaves slots beside the homes. Without the staging the homes
+    // serve alone.
+    if (s_.copies_from_file && homes_.file > 0 && homes_.main > 0 && peers_.empty() && !p.unified && !direct_vram_ssd_ &&
+        (cap_per_layer_ < 0 || homes_.main < cap_per_layer_)) {
+        std::string why = "cannot pin the staging";
+        if (!open_direct_staging(p.max_blob) || !fill_reads_.open(s_.path, s_.fd, why)) {
+            close_direct_staging();
+            basalt::log::warn(s_.area.c_str(), "the slots beside the homes are not filled from the file: %s", why.c_str());
+        }
+    }
     // Only spans committed synchronously are already deducted from free RAM when the next stage sizes its tier.
     const uint64_t deduct = std::min(est_ram_bytes, committed_ram());
     reads.planned_ram_bytes = reads.planned_ram_bytes > deduct ? reads.planned_ram_bytes - deduct : 0;
@@ -811,9 +821,9 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
 }
 
 int ExpertTier::peer_take(int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
-                          int tokens, double pre_route_cycles) const {
+                          int tokens, double pre_route_cycles, double main_macs, bool add_return) const {
     if (rates_.empty()) return 0;
-    const prefill::ShareRates& r = rates_[(size_t) layer];
+    const prefill::ShareRates r = prefill::main_kernel_rates(rates_[(size_t) layer], main_macs);
     const double lead = r.sm_hz0 > 0 ? (double) tokens * pre_route_cycles / r.sm_hz0 : 0;
     const double in_row = (double) (prefill::mmq::q8_bytes(2, s_.n_embd) - prefill::mmq::q8_bytes(1, s_.n_embd));
     const double out_row = 4.0 * (double) s_.n_embd;
@@ -824,7 +834,7 @@ int ExpertTier::peer_take(int layer, const std::vector<int64_t>& ram_rows, int64
     const double cap_s = (sh && r.link1 > 0) ? (double) sh->stage_capacity(tokens) * blob / r.link1 : 0.0;
     const double peer_lead = (lead > 0.0 && cap_s > 0.0) ? std::min(lead, cap_s) : 0.0;
     return prefill::peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, lead, -1.0,
-                              act_bytes, out_cap, peer_lead);
+                              act_bytes, out_cap, peer_lead, add_return);
 }
 
 void ExpertTier::release_peer_reduce() {

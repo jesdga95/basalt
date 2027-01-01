@@ -9,6 +9,7 @@
 // Needs a Muse Glimmer pack with its drafter (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either. Pass --split
 // after the pack to run it on two cards.
 #include "models/museglimmer/adapter.hpp"
+#include "models/museglimmer/model.hpp"
 
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -323,10 +324,13 @@ int main(int argc, char** argv) {
 
     // Keep the additional one-row test on one card, separate from the eight-slot split's memory budget.
     if (split) return g_failures ? 1 : 0;
+    const auto& loaded = static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model);
+    const bool crowded = !loaded.pack().mx8 && !loaded.pack().has_stq && loaded.geo().draft.block == 16 &&
+                         !loaded.kv_host_vmm() && loaded.kv_type() == models::museglimmer::KvType::F16;
     s.clear();
     started.sessions.clear();
     started.model.reset();
-    req.sessions = 16;
+    req.sessions = crowded ? 25 : 16;
     const auto large = a->start(req, started);
     if (!large.ok() && (large.status == model::Status::Refused || core::settings_refused().load())) {
         std::printf("skip: one-row round refused: %s\n", large.message.c_str());
@@ -344,13 +348,37 @@ int main(int argc, char** argv) {
         std::printf("skip: insufficient KV space for the one-row round\n");
         return g_failures ? 1 : 0;
     }
+    for (int slots = 1; slots <= req.sessions; ++slots) {
+        const bool blocks = crowded && slots >= 16 && slots <= 24;
+        const int rows = slots < 16 ? 64 : blocks ? (slots == 16 ? 4 : 2) * slots : slots;
+        check(s[0]->round_rows(slots) == rows && s[0]->full_draft_windows(slots) == (slots == 2 || slots == 3 || blocks),
+              "round width and draft policy at " + std::to_string(slots) + " slots");
+    }
+    std::vector<model::DecodeRequest> anchors((size_t) req.sessions);
+    for (auto& r : anchors) r.tokens = prompts[1].data(), r.n_tokens = 1;
+    // New slots start with only anchors. Each must still have the context for its first block.
+    if (crowded) {
+        for (int slots : {16, 17, 24}) {
+            need(s[0]->decode_batch(s.data(), anchors.data(), slots), "one anchor per slot");
+            const int drafts = slots == 16 ? 3 : 1;
+            std::vector<int32_t> token(slots, 323);
+            std::vector<int64_t> at(slots, 1);
+            std::vector<int> ask(slots, drafts);
+            need(s[0]->draft_batch(s.data(), token.data(), at.data(), ask.data(), slots), "draft after the anchors");
+            bool full = true;
+            for (int i = 0; i < slots; ++i) {
+                int got = 0;
+                need(s[i]->draft_end(ids[0], conf[0], kDrafts, got, {}), "finish the first block");
+                full &= got == drafts;
+            }
+            check(full, "every slot drafts after the first anchor at " + std::to_string(slots) + " slots");
+        }
+    }
     // A round with no draft context replaces rows without projecting them.
     model::DecodeRequest text;
     text.tokens = prompts[0].data(), text.n_tokens = (int) prompts[0].size();
     need(s[0]->decode_window(text), "seed the ring before the skipped row");
     make_offer();
-    std::vector<model::DecodeRequest> anchors((size_t) req.sessions);
-    for (auto& r : anchors) r.tokens = prompts[1].data(), r.n_tokens = 1;
     need(s[0]->decode_batch(s.data(), anchors.data(), req.sessions), "rewind with one anchor per slot");
     int after = -1;
     need(s[0]->draft_begin(323, 1, kDrafts), "draft after a skipped row");
