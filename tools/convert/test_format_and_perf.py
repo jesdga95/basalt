@@ -18,15 +18,7 @@ import checkpoint_experts as CE  # noqa: E402
 import model_sections as S  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
-from model_file import (  # noqa: E402
-    ENTRY,
-    HEADER,
-    HEADER_BYTES,
-    ModelFile,
-    ModelWriter,
-    append_section,
-    undo_append,
-)
+from model_file import HEADER_BYTES, ModelFile, ModelWriter, append_section, undo_append  # noqa: E402
 
 
 # ---- verbatim reference implementations prior to lossless perf optimizations
@@ -335,7 +327,9 @@ class ModelFileAppendUndoTest(unittest.TestCase):
             self.assertTrue(m.verify("extra"))
             self.assertEqual(m.read("extra"), src.read_bytes())
 
-    def test_undo_refuses_saved_metadata_over_another_section(self):
+    def test_undo_refuses_invalid_saved_metadata_ranges(self):
+        from model_file import ENTRY, HEADER, SECTION_ALIGN
+
         for replace in (False, True):
             with self.subTest(replace=replace), tempfile.TemporaryDirectory() as tmp:
                 pack, src, undo = (Path(tmp) / name for name in ("model.basalt", "new.bin", "undo"))
@@ -347,12 +341,14 @@ class ModelFileAppendUndoTest(unittest.TestCase):
                 saved = undo / "header.bin"
                 header = bytearray(saved.read_bytes())
                 pos = HEADER.size + ENTRY.size
-                name, _, *rest = ENTRY.unpack_from(header, pos)
-                ENTRY.pack_into(header, pos, name, dense_off, *rest)
-                saved.write_bytes(header)
-                with self.assertRaises(ValueError):
-                    undo_append(str(pack), str(undo))
-                self.assertEqual(pack.read_bytes(), edited)
+                name, meta_off, *rest = ENTRY.unpack_from(header, pos)
+                for off in (0, dense_off, meta_off - 1, meta_off + SECTION_ALIGN):
+                    with self.subTest(offset=off):
+                        ENTRY.pack_into(header, pos, name, off, *rest)
+                        saved.write_bytes(header)
+                        with self.assertRaises(ValueError):
+                            undo_append(str(pack), str(undo))
+                        self.assertEqual(pack.read_bytes(), edited)
 
     def test_undo_interrupted_replacement_needs_the_original_header(self):
         with tempfile.TemporaryDirectory() as tmp:
