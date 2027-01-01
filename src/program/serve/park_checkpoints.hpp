@@ -1,14 +1,15 @@
-// src/program/serve/park_checkpoints.hpp - moving the outgoing checkpoints to the RAM tier.
+// src/program/serve/park_checkpoints.hpp - what the outgoing checkpoints add to a park.
 #pragma once
 
 #include "basalt/core/conversation_cache.hpp"
 
-#include <algorithm>
-#include <utility>
 #include <vector>
 
 namespace basalt::program::serve {
 
+// Optional strides may use space the required capture will free anyway. With no disk or warm credit,
+// make_room drops retained K/V when the required image alone exceeds the remaining room. Never use a
+// stride to displace that K/V or another conversation.
 // Only a full switch abandons the outgoing chain. A tightly sized text
 // checkpoint has the same cache charge after a move as after a fresh copy.
 inline bool can_handoff_checkpoints(const std::vector<core::ConversationCheckpoint>& checks, int64_t kept) {
@@ -20,9 +21,6 @@ inline bool can_handoff_checkpoints(const std::vector<core::ConversationCheckpoi
     return true;
 }
 
-// Optional strides may use space the required capture will free anyway. With no disk or warm credit,
-// make_room drops retained K/V when the required image alone exceeds the remaining room. Never use a
-// stride to displace that K/V or another conversation.
 inline bool park_strides_fit(const core::ConversationCache& cache, size_t image, size_t extra,
                              size_t held, bool ram_only) {
     const size_t room = cache.prefault_room();
@@ -34,17 +32,28 @@ inline bool park_strides_fit(const core::ConversationCache& cache, size_t image,
     return cache.holds(image + extra, held + parked);
 }
 
-// A handoff keeps the payload in the cache budget. Only the destination
-// vector's entries need fresh RAM, since the live buffers already exist.
+// What a chain adds to a park: its whole size in the cache's budget, but only the entries and token ids in fresh RAM,
+// since the image shares the running states with the chain.
 struct ParkCheckpointBytes {
     size_t image;
     size_t allocation;
 };
 
+inline ParkCheckpointBytes park_checkpoint_bytes(const std::vector<core::ConversationCheckpoint>& checks) {
+    ParkCheckpointBytes b{checks.size() * sizeof(core::ConversationCheckpoint), 0};
+    size_t states = 0;
+    for (const auto& c : checks) {
+        b.image += c.bytes();
+        states += c.state_bytes();
+    }
+    b.allocation = b.image - states;
+    return b;
+}
+
 inline ParkCheckpointBytes park_checkpoint_bytes(const std::vector<core::ConversationCheckpoint>& checks, bool handoff) {
+    if (!handoff) return park_checkpoint_bytes(checks);
     size_t payload = 0;
     for (const auto& c : checks) payload += c.bytes();
-    if (!handoff) return {payload, payload};
     const size_t entries = checks.size() * sizeof(core::ConversationCheckpoint);
     return {entries + payload, entries};
 }

@@ -571,9 +571,19 @@ void Session::join_sides(Lane& k) {
 void Session::cross(int from, const Segment& sg, int rows) {
     Lane& a = lane_[from];
     Lane& b = lane_[sg.card];
-    const size_t n = (size_t) rows * g_.n_embd, slot = (size_t) sh_->max_rows * g_.n_embd;
+    const size_t n = (size_t) rows * g_.n_embd;
     join_sides(a);
     cudaSetDevice(a.device);
+    if (sh_->peer || sh_->same_dev) {
+        // UVA device-to-device copy uses direct peer DMA when peer access is enabled and stays capture-safe in graphs.
+        for (Buf buf : sg.pull)
+            cudaMemcpyAsync(b.x->role_[(int) buf], a.x->role_[(int) buf], n * 4, cudaMemcpyDeviceToDevice, a.stream);
+        cudaEventRecord(a.hand, a.stream);
+        cudaSetDevice(b.device);
+        cudaStreamWaitEvent(b.stream, a.hand, 0);
+        return;
+    }
+    const size_t slot = (size_t) sh_->max_rows * g_.n_embd;
     for (size_t i = 0; i < sg.pull.size(); ++i)
         cudaMemcpyAsync(sh_->hand + i * slot, a.x->role_[(int) sg.pull[i]], n * 4, cudaMemcpyDeviceToHost, a.stream);
     cudaEventRecord(a.hand, a.stream);
@@ -583,11 +593,19 @@ void Session::cross(int from, const Segment& sg, int rows) {
         cudaMemcpyAsync(b.x->role_[(int) sg.pull[i]], sh_->hand + i * slot, n * 4, cudaMemcpyHostToDevice, b.stream);
 }
 
-// DSPARK HOOK: a second-card visit's input rows to the drafter's tap on the first card (through a page-locked slot of
-// its own beyond the crossings').
+// DSPARK HOOK: a second-card visit's input rows to the drafter's tap on the first card (direct peer copy when
+// available, or through a page-locked slot beyond the crossings').
 void Session::tap_across(int t, const float* rows_dev, int rows) {
     Lane& a = lane_[1];
     const size_t n = (size_t) rows * g_.n_embd;
+    if (sh_->peer || sh_->same_dev) {
+        cudaMemcpyAsync(dspark_.tap(t), rows_dev, n * 4, cudaMemcpyDeviceToDevice, a.stream);
+        cudaEventRecord(a.hand, a.stream);
+        cudaSetDevice(m_.device());
+        cudaStreamWaitEvent(stream_, a.hand, 0);
+        cudaSetDevice(a.device);
+        return;
+    }
     float* slot = sh_->hand + (size_t) (sh_->tap_slot0 + t) * sh_->max_rows * g_.n_embd;
     cudaMemcpyAsync(slot, rows_dev, n * 4, cudaMemcpyDeviceToHost, a.stream);
     cudaEventRecord(a.hand, a.stream);

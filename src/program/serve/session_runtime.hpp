@@ -91,12 +91,14 @@ public:
     int64_t preempted_total_ = 0, sched_preemptions_ = 0;   // preemptions since the start; as the last INFO line said
     std::string sched_which_;                                // the preempted slots the last INFO line named
     Clock::time_point swapped_room_since_{};                 // every active slot swapped with no room: grace before `room`
-    bool slot_ready(int b) override { return (size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]; }
+    bool slot_ready(int b) override {
+        return !bs[(size_t) b].swapped && ((size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]);
+    }
     basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override;
     void sleep_command(bool down, std::string& e, std::string& reply) override;
     Flow run_request() override;
-    void enc_command(const std::string& cmd) override;
+    bool enc_command(const std::string& cmd) override;
     MediaCache<Block> media_cache;
     // The conversations the engine holds go to the disk tier when no stored copy reaches them: the RAM tier's at exit,
     // the solo session's and every idle slot's.
@@ -233,8 +235,9 @@ public:
     bool pool_trim_partials(int b);
     bool release_partials(int b);
     basalt::model::Result pool_admit(int b, int64_t positions, int64_t prompt_tokens = 0);
-    basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false, int64_t prompt_tokens = 0);
-    bool pool_yield(int b, int64_t positions, bool solo, bool& failed, int64_t prompt_tokens = 0);
+    basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false, int64_t prompt_tokens = 0,
+                                    bool decode_window = false);
+    bool pool_yield(int b, int64_t positions, bool solo, bool& failed, int64_t prompt_tokens = 0, bool decode_window = false);
     bool expire_idle_conversations() override;
     bool pool_yield_read(int b, int64_t tokens);
     int pool_waiting() const;
@@ -463,6 +466,7 @@ private:
                    basalt::core::SavedConversation& out, std::string& error, bool& ok) override;
     Flow restore_image() override;
     void retain_image() override;
+    void lend_image() override;
     void drop_stale_reuse() override { rt_.conversations->drop_reuse_unless(&rt_.session()); }
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }
     bool slot_leave() override { rt_.set_active(0); return true; }

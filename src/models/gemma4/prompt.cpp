@@ -19,6 +19,7 @@
 #include "models/gemma4/model.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <stdexcept>
 
 namespace basalt::models::gemma4 {
@@ -50,14 +51,35 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
         qmax = std::max(qmax, (size_t) s.n_head * s.hd);
         kmax = std::max(kmax, (size_t) s.n_kv * s.hd);
     }
+    // the routed experts, none in a dense model; an MXFP8 down reads whole 128-value blocks of H, Fk columns
+    const size_t NE = (size_t) g.n_expert, P = C * (size_t) g.n_used, Fe = (size_t) g.n_ff_exp, Fk = (Fe + 127) / 128 * 128;
     io_ = c.take<int32_t>(2 * C);
-    x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E), xn_ = c.take<float>(C * E);
-    q_ = c.take<float>(C * qmax), qp_ = c.take<float>(C * qmax), k_ = c.take<float>(C * kmax), v_ = c.take<float>(C * kmax);
+    x_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E);
+    tmp_ = mlp_;   // the attention's output is in x_ before the MLP writes its own
+    Carve moe = c;
+    q_ = c.take<float>(C * qmax), qp_ = c.take<float>(C * qmax);
+    k_ = c.take<float>(C * kmax), v_ = c.take<float>(C * kmax);
+    if (g.moe()) {
+        // The routed experts' rows lie over the attention's: a layer's experts start once the attention's output is in x_,
+        // and the next layer's attention once theirs is. Among them the outputs lie over what the down product does not
+        // read: the normed rows, their codes and H itself.
+        a4h_ = moe.take<uint8_t>(fp4::a4_bytes((int64_t) P, 2 * (int64_t) Fk, (int) NE));
+        gsh_ = moe.take<float>(fp4::scale_count((int64_t) P, (int) NE));
+        if (mxfp8) mxh_ = moe.take<uint8_t>(mx8::act_bytes((int64_t) P, (int64_t) Fk));
+        Carve out = moe;
+        xn_ = moe.take<float>(C * E);
+        a4x_ = moe.take<uint8_t>(fp4::token_bytes((int64_t) C, 2 * (int64_t) E)), gsx_ = moe.take<float>(C);
+        if (mxfp8) mxx_ = moe.take<uint8_t>(mx8::act_bytes((int64_t) C, (int64_t) E));
+        h_ = moe.take<float>(P * Fe);
+        ex_ = out.take<float>(P * E);
+        c.at = std::max({c.at, moe.at, out.at});
+    }
     g_ = c.take<float>(C * (size_t) F), u_ = c.take<float>(C * (size_t) F);
     act_ = c.take<uint8_t>(fp8::act_bytes((int64_t) C, (int64_t) std::max({E, qmax, (size_t) F})));
     // E4M3 caches take no context-wide fp16 buffers: a full layer's attention derives its keys in passes
     // (AttnPrompt::planes) over the run from k_ to act_'s end. While it runs the preparation has read the projections k_
-    // and v_ hold, the products have read act_, and g_ and u_ are not written yet; its own rows, q_ and qp_, lie before k_.
+    // and v_ hold, the products have read act_, the layer before's experts are in x_, and g_ and u_ are not written yet;
+    // its own rows, q_ and qp_, lie before k_.
     if (c.base) planes_ = k_, plane_bytes_ = (size_t) (c.base + c.at - reinterpret_cast<uint8_t*>(k_));
     if (mlp_nvfp4) a4m_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, (size_t) F))), gsm_ = c.take<float>(C);
     size_t one = 0;   // a full layer's cache cell whose keys are its values, where they take context-wide buffers
@@ -67,20 +89,13 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
     k16_ = one ? c.take<uint16_t>((size_t) context * one) : nullptr;
     v16_ = one && kv != KvType::F16 ? c.take<uint16_t>((size_t) context * one) : nullptr;
     if (!g.moe()) return;
-    const size_t NE = (size_t) g.n_expert, P = C * (size_t) g.n_used, Fe = (size_t) g.n_ff_exp;
     tabs_ = c.take<unsigned long long>((size_t) g.n_layers * NE);
     rlog_ = c.take<float>(C * NE), rw_ = c.take<float>(P), ids_ = c.take<int32_t>(P);
     bounds_ = c.take<int32_t>(NE + 1), tile_off_ = c.take<int32_t>(NE + 1), blk_off_ = c.take<int32_t>(NE + 1);
     tok_ = c.take<int32_t>(P), dst_ = c.take<int32_t>(P), exp_ = c.take<int32_t>(P);
     sort_scr_ = c.take<uint8_t>(bk::moe_sort_scratch((int) P, (int) NE));
-    a4x_ = c.take<uint8_t>(fp4::token_bytes((int64_t) C, 2 * (int64_t) E)), gsx_ = c.take<float>(C);
-    a4h_ = c.take<uint8_t>(fp4::a4_bytes((int64_t) P, 2 * (int64_t) ((Fe + 127) / 128 * 128), (int) NE));
-    gsh_ = c.take<float>(fp4::scale_count((int64_t) P, (int) NE));
-    h_ = c.take<float>(P * Fe), ex_ = c.take<float>(P * E);
     if (!mxfp8) return;
-    const size_t Fk = (Fe + 127) / 128 * 128;   // an MXFP8 down reads whole 128-value blocks: H's columns past Fe stay zero
-    mxx_ = c.take<uint8_t>(mx8::act_bytes((int64_t) C, (int64_t) E));
-    mxh_ = c.take<uint8_t>(mx8::act_bytes((int64_t) P, (int64_t) Fk));
+    // H's columns past Fe stay zero, so nothing else may lie over it
     h16_ = c.take<uint16_t>(P * Fk), mx_blk_ = c.take<int32_t>(NE + 1);
 }
 
@@ -360,6 +375,17 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
     const int64_t F = m.n_ff_pad();
     const float eps = g.rms_eps;
     const int32_t* pos = io_ + kChunk;
+    // The experts' rows lie over the attention's: when a layer is left between its fork and its join, what moe_ still runs
+    // ends before another chunk's attention starts.
+    struct Drain {
+        cudaStream_t st, moe;
+        int thrown = std::uncaught_exceptions();
+        ~Drain() {
+            if (std::uncaught_exceptions() == thrown) return;
+            for (cudaStream_t s : {st, moe})
+                if (s && cudaStreamSynchronize(s) != cudaSuccess) (void) cudaGetLastError();
+        }
+    } drain{st, moe_};
     if (staging_)
         for (int l = 0; l < std::min(2, g.n_layers); ++l) issue(l, st);
     constexpr int kSlice = 2;   // layers a paced slice launches

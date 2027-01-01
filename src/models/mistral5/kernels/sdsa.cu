@@ -162,6 +162,20 @@ __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __r
     idx_prepare_stage<Fragments>(q, kw, ld_kw, kn, kb, eps, pos, heads, head_scale, idx, cs, qf, qw);
 }
 
+// Both stages index the inputs by blockIdx.x. The second grid dimension selects the output table.
+__global__ void store_batch_kernel(const float* kv, int64_t ld, const float* q, const float* kw, int64_t ld_kw,
+                                   const float* kn, const float* kb, float eps, const int32_t* pos, int heads,
+                                   float scale, int64_t cs, int64_t is, int fmt, uint8_t* const* row_kv,
+                                   uint8_t* const* row_idx, float* qf, float* qw) {
+    bk::pdl_wait();
+    if (blockIdx.y) {
+        idx_prepare_stage<false>(q, kw, ld_kw, kn, kb, eps, pos, heads, scale, row_idx[blockIdx.x], is, qf, qw);
+    } else if (threadIdx.x < 128) {
+        kv_store_stage(kv, kv + kSdsaHeadDim, ld, pos, row_kv[blockIdx.x], cs, fmt);
+    }
+}
+
+#include "sdsa_scores.cuh"
 __global__ void idx_gather_kernel(const uint8_t* __restrict__ src, int64_t stride, uint32_t* __restrict__ dst, unsigned words) {
     bk::pdl_wait();
     constexpr unsigned width = kIdxRowBytes / sizeof(uint32_t);
@@ -556,6 +570,19 @@ void idx_gather(const SdsaCache& c, int count, uint8_t* dest, void* stream) {
     bk::launch_pdl(idx_gather_kernel, dim3((words + 255) / 256), dim3(256), 0, (cudaStream_t) stream,
                    c.idx, idx_stride(c), reinterpret_cast<uint32_t*>(dest), words);
     check("idx_gather");
+}
+
+void sdsa_store_batch(const float* kv, int64_t ld, const float* q, const float* kw, int64_t ld_kw,
+                      const float* k_norm, const float* k_bias, float eps, const int32_t* pos, int rows, int heads,
+                      float head_scale, const SdsaCache& layout, uint8_t* const* row_kv, uint8_t* const* row_idx,
+                      float* qf, float* qw, void* stream) {
+    if (rows <= 0) return;
+    if (heads > kIdxMaxHeads) basalt::throw_runtime("mistral5 sdsa_store_batch: too many indexer heads");
+    const int threads = std::max(128, 32 * (heads + 1));
+    bk::launch_pdl(store_batch_kernel, dim3(rows, 2), dim3(threads), 0, (cudaStream_t) stream, kv, ld, q, kw, ld_kw,
+                   k_norm, k_bias, eps, pos, heads, head_scale, kv_stride(layout), idx_stride(layout), (int) layout.fmt,
+                   row_kv, row_idx, qf, qw);
+    check("sdsa_store_batch");
 }
 
 #include "sdsa_panels.cuh"

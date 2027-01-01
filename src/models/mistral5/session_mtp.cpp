@@ -283,6 +283,7 @@ void Session::draft_chain(int n, int64_t keys, int first) {
         // the routed experts read the block's input before its mixer: they run on the side stream beside the attention and
         // the shared expert (as a window's blocks)
         const bool ring = j == 0 && m_.experts()->draft_ram_step0();
+        const int32_t* ids = ring ? moe_route(w, mt.moe, w.xr, 1, true) : nullptr;
         cudaEventRecord(fork_ev_, stream_);
         cudaStreamWaitEvent(side_, fork_ev_, 0);
         const bool overlap = !ring && !m_.experts()->peer() && m_.slots() == 1;
@@ -293,7 +294,8 @@ void Session::draft_chain(int n, int64_t keys, int first) {
             } restore{stream_, side_};
             std::swap(stream_, side_);
             const bk::PdlScope pdl(true, true);
-            moe_start(w, mt.moe, w.xr, 1, ring);
+            if (ring) decode_own(w, mt.moe, 1, ids);
+            else moe_start(w, mt.moe, w.xr, 1, false);
             // The latent sum and output projection depend only on the routed branch.
             if (overlap) moe_finish(w, mt.moe, 1, false, w.routed);
         }

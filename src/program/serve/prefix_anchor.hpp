@@ -125,6 +125,24 @@ inline int64_t shared_start(const int32_t* a, int64_t an, const int32_t* b, int6
     return lim > 0 ? std::mismatch(a, a + lim, b).first - a : 0;
 }
 
+/// The ids a prompt shares with a held conversation whose next picture it lacks while it still has a later one: its client
+/// took the picture out of the history. -1: they part elsewhere, in a message before that picture's or behind the pictures.
+/// `turn_token` opens a message.
+template <class Image>
+int64_t picture_left_out(const std::vector<int32_t>& prompt, const std::vector<Image>& imgs, const std::vector<int32_t>& held,
+                         const std::vector<Image>& held_imgs, int64_t turn_token) {
+    const int64_t shared = shared_start(prompt.data(), (int64_t) prompt.size(), held.data(), (int64_t) held.size());
+    size_t i = 0;
+    while (i < held_imgs.size() && i < imgs.size() && held_imgs[i].start < shared && held_imgs[i] == imgs[i]) ++i;
+    const auto stays = [&](const Image& later) {
+        return std::any_of(imgs.begin(), imgs.end(), [&](const Image& image) { return image.hash == later.hash; });
+    };
+    if (i == held_imgs.size() || std::none_of(held_imgs.begin() + (std::ptrdiff_t) i + 1, held_imgs.end(), stays)) return -1;
+    const int64_t at = std::min(shared, held_imgs[i].start);
+    const auto picture = held.begin() + held_imgs[i].start;
+    return std::find(held.begin() + at, picture, turn_token) == picture ? at : -1;
+}
+
 /// Whether the pictures a held conversation read are the first of a prompt's, in their order. Their places may differ:
 /// a reply in other pieces moves what comes after it.
 template <class Image>

@@ -24,295 +24,8 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
-// A call's tokens and positions (pos0..) to the card.
-void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
-    const int slot = (int) (stage_n_++ % kStage);
-    core::window_sync::host_sync(stage_ev_[slot]);
-    int32_t* io = io_h_ + (size_t) slot * 3 * w.R;
-    for (int i = 0; i < rows; ++i) {
-        io[i] = tokens ? tokens[i] : 0;
-        io[w.R + i] = (int32_t) (pos0 + i);
-    }
-    adapted_ = adapter_ >= 0;
-    if (adapted_) std::fill_n(io + 2 * w.R, rows, adapter_);
-    cudaMemcpyAsync(w.io, io, (size_t) (adapted_ ? 3 : 2) * w.R * 4, cudaMemcpyHostToDevice, stream_);
-    cudaEventRecord(stage_ev_[slot], stream_);
-}
+#include "session_forward_gdp.inc"
 
-bool Session::check(std::string& err) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        err = std::string("CUDA: ") + cudaGetErrorString(e);
-        return false;
-    }
-    return true;
-}
-
-// A window of `rows` rows at pos0 (rows <= w_.R): its graph by shape, launched once its staging is out. `embeds`
-// (device rows) stand in for the tokens' embeddings, launched direct.
-bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead) {
-    batch_logits_ = nullptr;
-    TierExperts* ex = m_.experts();
-    if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
-    stage(w_, tokens, rows, pos0);
-    window_cold_ = rows == kSoloRows;   // exclude the wide shape until its graph is cached
-    const int64_t keys = keys_of(pos0 + rows - 1);
-    bool ok = true;
-    try {
-        const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
-        if (embeds) {
-            replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
-            body(w_, rows, head, keys, true, -1, vhead);
-        } else {
-            const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead, adapted_);
-            auto it = graphs_.find(key);
-            if (it != graphs_.end()) {
-                window_cold_ = false;
-                ok = it->second.launch(stream_, err);
-            } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
-                embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                body(w_, rows, head, keys, true, -1, vhead);
-            } else {
-                // Keep only the active keys bucket's captured graphs so dead past buckets never pin VRAM.
-                bool stale_bucket = false;
-                for (const auto& kv : graphs_)
-                    if (single_window_graph_keys(kv.first) != keys) { stale_bucket = true; break; }
-                if (stale_bucket && cudaStreamSynchronize(stream_) == cudaSuccess) evict_graphs(keys);
-                core::CapturedGraph gr;
-                ok = gr.begin(stream_, err);
-                if (ok) {
-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                    body(w_, rows, head, keys, true, -1, vhead);
-                    using Priority = core::CapturedGraph::Priority;
-                    ok = gr.end(stream_, err, Priority::Captured) && gr.launch(stream_, err);
-                }
-                if (ok) {
-                    graphs_.emplace(key, std::move(gr));
-                } else if (gr.status() == cudaErrorMemoryAllocation) {   // the graph found no device memory and nothing ran: run the window direct
-                    (void) cudaGetLastError();
-                    err.clear();
-                    (void) cudaStreamSynchronize(stream_);
-                    evict_graphs();
-                    nocapture_.insert(key);
-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                    body(w_, rows, head, keys, true, -1, vhead);
-                    ok = true;
-                }
-            }
-        }
-    } catch (const std::exception& e) {
-        err = e.what();
-        ok = false;
-    }
-    // A failed launch can leave a group's event pointing at the preceding window.
-    // Do not release promotions or publish a choice log against that stale event.
-    if (!ok || !check(err) || ex->failed(err)) {
-        ex->abort_window(err, stream_);
-        (void) cudaStreamSynchronize(side_);
-        (void) cudaStreamSynchronize(stream_);
-        return false;
-    }
-    ex->issue_copies(head > 0);
-    ex->end_window(rows, stream_);
-    // A window without scores can go straight to the next placement refresh.
-    // Finish the worker reads and the host choice log before reusing either table.
-    if (!head && ex->off_card() && core::window_sync::host_sync(stream_) != cudaSuccess) {
-        err = "the unscored window failed";
-        return false;
-    }
-    head_exact_ = head == 0 || !vhead;
-    win_pos_ = pos0;
-    win_rows_ = rows;
-    win_inplace_ = rows == 1;
-    win_conv_inplace_ = false;
-    win_row0_ = 0;
-    win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
-    if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
-    return check(err) && !ex->failed(err);
-}
-
-bool Session::touched(const Work& w, At at) const {
-    if (layer_ < 0) return false;
-    const int place = place_of(layer_, at);
-    return w.prompt ? adapter_ >= 0 && m_.adapters()->host(place, adapter_) != nullptr : adapted_ && m_.adapters()->touches(place);
-}
-
-void Session::adapt(const Work& w, std::initializer_list<std::pair<At, float*>> to, int64_t ld, const float* x, int rows, float* z,
-                    adapter::Num x_num) {
-    if (layer_ < 0) return;
-    std::vector<adapter::Step> steps;
-    for (const auto& [at, y] : to) steps.push_back({place_of(layer_, at), y, ld});
-    const bool streams = to.begin()->first == At::Stream;   // each row's, one after another
-    if (streams) rows *= kStreams;
-    if (w.prompt) adapter::chunk(*m_.adapters(), m_.device(), adapter_, steps, x, x_num, adapter::Num::F32, rows, z, stream_);
-    else if (adapted_)
-        adapter::window(*m_.adapters(), m_.device(), steps, x, x_num, adapter::Num::F32, rows, w.io + 2 * w.R, z, stream_, streams ? kStreams : 1);
-}
-
-void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize) {
-    if (w.prompt_rows(rows)) {   // a prompt chunk: the tensor cores
-        prompt_->mx8(m, x, rows, y, stream_);
-        return;
-    }
-    if (quantize) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
-    // The concurrent routed experts own w.exq. Use the unoccupied tail of
-    // w.xq on this stream. After glu has produced all the codes, the widest
-    // down projection can reuse its now dead 32 x K float input instead.
-    if (rows == 32 && m.K > 0 && m.K <= 12288 && m.rows > 0 && m.rows <= 262144) {
-        const size_t n = (size_t) m.K * 36;
-        void* spare = nullptr;
-        if (2 * n <= w.xq_bytes) spare = static_cast<uint8_t*>(w.xq) + n;
-        else if (!quantize && m.paired && x == w.ffh && y != w.ffh && n <= w.xq_bytes) spare = w.ffh;
-        if (spare && bk::native_mxfp8_full32(m.w, w.xq, y, (int) m.K, (int) m.rows, m.paired, spare, n, stream_))
-            return;
-    }
-    if (m.paired) {
-        if (rows > 32) throw std::runtime_error("mistral5 decode: paired MXFP8 weight exceeds 32 rows");
-        bk::native_mxfp8_paired_mmvq(m.w, w.xq, y, (int) m.K, rows, stream_);
-        return;
-    }
-    if (rows > kRows && w.xp) {   // a batch window of more than one tile of columns: one pass over the activations, then the product reads them packed
-        bk::native_mxfp8_pack_act(w.xq, w.xp, (int) m.K, rows, stream_);
-        bk::native_mxfp8_mmvq_packed(m.w, w.xp, y, (int) m.K, (int) m.rows, rows, stream_);
-        return;
-    }
-    bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
-}
-
-void Session::bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y) {
-    if (work.prompt_rows(rows)) {
-        prompt_->bf16(w, n_out, K, x, rows, y, ld_y, stream_);
-        return;
-    }
-    bk::bf16_gemv_fp32_mmvf_multi(x, K, w, y, ld_y, K, n_out, rows, stream_);
-}
-
-// The DeltaProduct of the rows' mixer inputs (w.xa) into w.upd. One row updates the kept state in place. Longer
-// windows record their rows for settlement. A batch runs products over every row and recurrence per segment.
-void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, SnapshotRows cuts, bool packed, float* parallel) {
-    const GdpShape& s = g_.gdp;
-    const int E = g_.n_embd;
-    const int64_t cc = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), P = b.gdp.in.rows;
-    const float* gate = w.proj + cc;
-    int64_t gate_ld = P;
-    const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
-    const bool batch = !segs_.empty();
-    const bool wide = window && !batch && rows > kRows;
-    const int record = wide ? kSoloRows : kRows;
-    float* ab = window && !batch ? rec_ab_ + (size_t) b.state * record * abw : w.ab;
-    const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
-    if (packed) {
-        prompt_->gdp_planes(b.gdp.in, w.xa, rows, w.proj, b.gdp.ab.w, abw, ab, lab, stream_);
-    } else {
-        mx8(w, b.gdp.in, w.xa, rows, w.proj, !xq);
-        bf16(w, b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
-    }
-    adapt(w, {{At::Q, w.proj}, {At::K, w.proj + s.q_cols()}, {At::V, w.proj + s.q_cols() + s.k_cols()}, {At::Gate, w.proj + cc}}, P, w.xa, rows,
-          w.ad_z, packed ? adapter::Num::BF16 : adapter::Num::F32);
-    float* st = gs_ + (size_t) b.state * sf;
-    float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
-    if (window) {
-        if (batch) {   // every segment in one launch each, on its own session's history, records and states
-            const GdpOff off{(int64_t) b.state * (s.conv - 1) * cc, (int64_t) b.state * kRows * cc, (int64_t) b.state * kRows * abw,
-                             (int64_t) b.state * (int64_t) sf};
-            const int nseg = (int) segs_.size();
-            gdp_conv_prep_segs(w.proj, P, b.gdp.conv, rows, s, w.ab, abw, b.gdp.a_log, b.gdp.dt_bias, m_.batch().gseg, nseg, off,
-                               stream_, m_.batch().seg_of);
-            gdp_scan_segs(abw, s, w.go, m_.batch().gseg, nseg, off, stream_);
-        } else {
-            float* in = rec_in_ + (size_t) b.state * record * cc;
-            float* conv = wide ? w.conv : rec_conv_ + (size_t) b.state * kRows * cc;
-            // A wide window retains the raw input and recomputes prepared rows only for a partial commit.
-            gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
-            gdp_scan(conv, ab, abw, st, rows == 1 ? st : gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);   // one row: in place
-        }
-    } else {
-        const bool split = cuts.root || cuts.earlier || cuts.nearby || cuts.interior;
-        const bool in_place = !split && rows < 2048 && rows >= s.conv - 1 &&
-                              s.history_floats(rows) <= (int64_t) rows * cc;
-        if (in_place) {
-            gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
-        } else {
-            gdp_prepare_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
-        }
-        // Snapshot histories need the original projection. Store all of them before the
-        // routed branch can reuse it. The scan still advances at exactly the same cuts.
-        const size_t hist = (size_t) (s.conv - 1) * cc;
-        struct Stop { int row; float* state; };
-        Stop stops[4];
-        int count = 0;
-        const auto capture = [&](int end, float* h, float* dst) {
-            gdp_conv_commit(w.proj, P, 0, h, 1, end, s, stream_);
-            stops[count++] = {end, dst};
-        };
-        if (cuts.interior) {
-            float* base = w_.scores + gs_floats_ + (size_t) g_.gdp_layers() * hist;
-            float* h = base + gs_floats_ + (size_t) b.state * hist;
-            capture(cuts.interior, h, base + (size_t) b.state * sf);
-        }
-        if (cuts.earlier) {
-            float* h = rec_in_ + (size_t) (g_.gdp_layers() + b.state) * hist;
-            capture(cuts.earlier, h, rec_conv_ + (size_t) b.state * sf);
-        }
-        if (cuts.nearby) {
-            float* h = w_.scores + gs_floats_ + (size_t) b.state * hist;
-            capture(cuts.nearby, h, w_.scores + (size_t) b.state * sf);
-        }
-        if (cuts.root) {
-            float* h = rec_in_ + (size_t) b.state * hist;
-            capture(cuts.root, h, gs_win_ + (size_t) b.state * sf);
-        }
-        if (parallel) {
-            // The convolution history is committed. Only the gate is still read from proj.
-            // xln (also the packed router input on joined passes) is now free until feed.
-            gate_ld = s.out_cols();
-            gate = w.xln;
-            const size_t pitch = gate_ld * sizeof(float);
-            if (cudaMemcpy2DAsync(w.xln, pitch, w.proj + cc, P * sizeof(float), pitch, rows,
-                                  cudaMemcpyDeviceToDevice, stream_) != cudaSuccess ||
-                cudaEventRecord(fork_ev_, stream_) != cudaSuccess ||
-                cudaStreamWaitEvent(side_, fork_ev_, 0) != cudaSuccess)
-                throw std::runtime_error("mistral5: preparing the prompt scan");
-        }
-        // An interior checkpoint needs the FP32 state at each cut. Whole chunks can use the
-        // tensor-core scan. While experts reuse proj, the prepared convolution stays in conv.
-        void* scratch = !split && prompt_ ? prompt_->gdp_tc_scratch() : nullptr;
-        const bool tc = scratch && gdp_scan_tc_prompt(in_place ? w.proj : w.conv, in_place ? P : cc,
-                                                       ab, lab, st, st, rows, s, w.go, stream_, scratch, prompt_->gdp_tc_bytes());
-        if (prompt_) prompt_->note_gdp_tc(tc);
-        if (!tc && in_place) {
-            gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
-            gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
-        } else if (!tc) {
-            int done = 0;
-            float* src = st;
-            const auto advance = [&](int end, float* dst) {
-                gdp_scan_prompt(w.conv + (size_t) done * cc, cc, ab + (size_t) done * lab, lab, src, dst,
-                                end - done, s, w.go + (size_t) done * s.heads * kGdpV, stream_);
-                src = dst;
-                done = end;
-            };
-            for (int i = 0; i < count; ++i) advance(stops[i].row, stops[i].state);
-            if (done < rows) advance(rows, st);
-            else if (cudaMemcpyAsync(st, src, sf * sizeof(float), cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
-                throw std::runtime_error("mistral5: advancing the prefix state");
-        }
-        if (parallel) prompt_products(w, b.moe, rows, parallel, side_);
-    }
-    const bool chunk = w.prompt_rows(rows);
-    gdp_gate_norm(w.go, gate, gate_ld, b.gdp.norm, g_.rms_eps, rows, s, touched(w, At::Out) ? w.go : nullptr,
-                  chunk ? prompt_->input_planes() : w.xq, chunk ? GdpCodes::MXFP8 : GdpCodes::Q8_1, stream_);
-    mx8(w, b.gdp.out, nullptr, rows, w.upd, false);
-    // The next shared projection reuses the experts' scratch.
-    if (parallel && (cudaEventRecord(join_ev_, side_) != cudaSuccess || cudaStreamWaitEvent(stream_, join_ev_, 0) != cudaSuccess))
-        throw std::runtime_error("mistral5: joining the prompt paths");
-    adapt(w, {{At::Out, w.upd}}, E, w.go, rows, w.ad_z);
-    adapt(w, {{At::OutAfter, w.upd}}, E, w.upd, rows, w.ad_z);
-}
-
-const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
-    return state == kMtpState ? sg.s->mtp_cache_ : sg.s->caches_[(size_t) state];
-}
 
 // The keys, values and indexer keys of the rows' attention inputs `x` into the cache; the indexer's query codes and head
 // weights into w.qf and w.qw unless `keys_only`. In a batch window (`state` the layer's cache index) each segment's rows go
@@ -343,6 +56,12 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
         mx8(w, s.idx_q, w.xln, rows, w.iq);
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
+    if (!segs_.empty() && state >= 0) {
+        auto* table = m_.batch().row_kv + (size_t) (2 * state) * kBatchCap;
+        sdsa_store_batch(w.proj + k_off, ld, w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H,
+                         head_scale, c, table, table + kBatchCap, w.qf, w.qw, stream_);
+        return;
+    }
     const auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
         const float* key = w.proj + (size_t) r0 * ld + k_off;
         kv_store(key, key + g_.head_dim, ld, pos + r0, n, sc, stream_);
@@ -511,18 +230,21 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     if (segs_.empty() || state == -1) {
         attend(c, 0, rows, keys);
     } else {
-        // The graph key already includes the ordered sessions, widths and key buckets. Positions remain staged
-        // device data, including each step of a batched MTP chain. Only the indexer tiles; attention stays whole.
-        IdxSeg index[kBatchCap];
-        int count = 0;
-        int64_t most = 1;
-        for (const Seg& sg : segs_) {
-            index[count++] = {&seg_cache(sg, state), sg.row0, sg.rows, sg.keys};
-            most = std::max(most, sg.keys);
+        const BatchScratch& b = m_.batch();
+        const int layer = state == kMtpState ? g_.sdsa_layers() : state;
+        auto* table = b.row_kv + (size_t) (2 * layer) * kBatchCap;
+        if (state == kMtpState) {
+            // The drafter stages only KV. Its graph key includes the individual index caches and buckets.
+            IdxSeg index[kBatchCap];
+            int count = 0;
+            for (const Seg& sg : segs_) index[count++] = {&sg.s->mtp_cache_, sg.row0, sg.rows, sg.keys};
+            idx_select_segs(w.qf, w.qw, pos, index, count, H, g_.top_k, w.scores, w.score_cap, w.sel, w.top_scr, stream_);
+        } else if (keys > g_.top_k) {
+            idx_select_batch(w.qf, w.qw, pos, rows, b.gseg, (int) segs_.size(), table + kBatchCap, idx_stride(c),
+                             H, g_.top_k, keys, w.scores, w.score_cap, w.sel, w.top_scr, stream_);
         }
-        idx_select_segs(w.qf, w.qw, pos, index, count, H, g_.top_k, w.scores, w.score_cap, w.sel, w.top_scr, stream_);
-        const SdsaCache& c0 = seg_cache(segs_[0], state);
-        window_attend(0, rows, c0, most, m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
+        // Only the layout is common to all sessions. The row table supplies the cache itself.
+        window_attend(0, rows, {nullptr, nullptr, c.fmt, c.cs}, keys, table);
     }
     mx8(w, s.out, att, rows, out, rows_f32);
     adapt(w, {{At::Out, out}}, g_.n_embd, att, rows, w.ad_z);
@@ -563,20 +285,46 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     }
 }
 
-// `warm`: the next block's first matrix, pulled into L2 while the merge waits on the host.
-void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm) {
+// `next`: the following block (null on the last block or drafter); while waiting on the host, pull the critical-path
+// weights before the next doorbell into L2 on single-card runs (or the next mixer matrix on peer runs).
+void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const BlockWeights* next,
+                         bool overlap) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
-    if (!w.prompt_rows(rows) && ring && m_.experts()->off_card()) {
-        m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm ? warm->w : nullptr,
-                            warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
-        // When moe_merge is elided on all-resident single-card main layers, keep latent_combine plain across the join.
-        if (mw.layer < g_.n_moe && m_.experts()->all_on_card() && !m_.experts()->peer() && bk::pdl_state().on)
-            bk::pdl_state().plain = 1;
-    } else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
-        m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
-    if (!w.combine_early) {
+    const bool fused = !w.prompt_rows(rows) && ring && m_.experts()->off_card() && !m_.experts()->peer() &&
+                       !m_.experts()->all_on_card() && k == 10 && LT == 768;
+    if (fused) {
+        auto bf16_bytes = [](const Bf16& m) { return (size_t) m.rows * (size_t) m.K * 2; };
+        WarmRanges warm;
+        size_t budget = m_.experts()->l2_warm_bytes();
+        warm.add(mw.lat_up.w, bf16_bytes(mw.lat_up), budget);
+        if (next) {
+            if (next->moe.layer >= 0) {
+                warm.add(next->moe.router.w, bf16_bytes(next->moe.router), budget);
+                warm.add(next->moe.lat_down.w, bf16_bytes(next->moe.lat_down), budget);
+            } else if (next->b.kind == Kind::Mlp) {
+                warm.add(next->up.w, mx8_bytes(next->up.rows, next->up.K), budget);
+            }
+        }
+        m_.experts()->merge_combine(mw.layer, rows, w.rw, w.ex_rows, mw.lat_norm, g_.rms_eps, w.latn, stream_, warm);
+    } else {
+        if (!w.prompt_rows(rows) && ring && m_.experts()->off_card()) {
+            const void* wp = nullptr;
+            size_t wb = 0;
+            if (next) {
+                const Mx8 m = next->b.kind == Kind::Gdp ? next->gdp.in : next->b.kind == Kind::Mlp ? next->up : next->sdsa.qkv;
+                wp = m.w;
+                wb = mx8_bytes(overlap ? m.rows / 4 : m.rows, m.K);
+            }
+            m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, wp, wb);
+            // When moe_merge is elided on all-resident single-card main layers, keep latent_combine plain across the join.
+            if (mw.layer < g_.n_moe && m_.experts()->all_on_card() && !m_.experts()->peer() && bk::pdl_state().on)
+                bk::pdl_state().plain = 1;
+        } else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
+            m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
+        if (!w.combine_early) {
         if (w.prompt_rows(rows)) prompt_->finish_experts(mw.layer, rows, w.ex_rows, stream_);
         latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    }
     }
     bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
     adapt(w, {{At::LatUp, out}}, E, w.latn, rows, w.ad_zr);
@@ -620,10 +368,12 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
     const int LT = g_.n_latent, k = g_.n_used;
     TierExperts& ex = *m_.experts();
     if (rows >= 1 && rows <= kSoloRows && k == 10 && LT == 768 && g_.n_expert == 512) {
-        moe_plan_q8(ids, rows, ex.tab(mw.layer), w.lat, w.exq, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
+        moe_plan_q8(ids, rows, ex.tab(mw.layer), w.lat, w.exq, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_,
+                    ex.tally(mw.layer));
     } else {
         bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);
-        bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
+        bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_,
+                     ex.tally(mw.layer));
     }
     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
     bk::native_expert_gateless(L, g_.clamp);
@@ -778,8 +528,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                     else moe_start(w, b.moe, w.xr, rows, true);
                     // Finish the routed branch on its own stream before joining the shared expert.
                     const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
-                    const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
-                    moe_finish(w, b.moe, rows, true, w.routed, warm);
+
+                    moe_finish(w, b.moe, rows, true, w.routed, nb, b.b.kind == Kind::Sdsa);
                 }
                 cudaEventRecord(join_ev_, side_);
             } else {
@@ -805,8 +555,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             bk::pdl_state().plain = 1;
         }
         const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
-        const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
-        if (!fork) moe_finish(w, b.moe, rows, true, w.routed, warm);
+
+        if (!fork) moe_finish(w, b.moe, rows, true, w.routed, nb, b.b.kind == Kind::Sdsa);
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
         steer(bi);
     }
@@ -873,13 +623,35 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cu
         cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice,
                         st);
     }
+    // Drawn MTP drafts (TP=2): authenticate this window against the chain record by token prefix. Every row
+    // whose draft matches the window token is verified by rejection sampling against its published proposal;
+    // a mismatch (lookup substitution, clipped/replaced window, other request) stops the prefix there.
+    bool wired = false;
+    if (drawn_active_ && rec_valid_ && rec_drawn_ && t0 == 0 && rows >= 2 && r.tokens && rec_pos_ == r.pos &&
+        rec_anchor_ == r.tokens[0] && ds_.q_ids && ds_.q_p && !sp.logit_bias && !sp.allow_mask) {
+        int ok = 0;
+        while (ok < rec_drafts_ && ok < rows - 1 && r.tokens[1 + ok] == ds_.io_h[kMaxDrafts + 1 + ok]) ++ok;
+        if (ok > 0) {
+            sp.drafts = ds_.io + kMaxDrafts + 1;
+            sp.q_ids = ds_.q_ids;
+            sp.q_p = ds_.q_p;
+            sp.q_n = 4;
+            sp.n_drawn = ok;
+            wired = true;
+        }
+    }
+    rec_valid_ = false;   // single-use record: consumed by this draw() whether wired or not
     sampling_ = sp;
-    // After the output head, the solo window's attention input is dead.
-    // The next forward overwrites it. Keep the logits intact for fallback,
-    // logprobs and masked redraws. Only decode_window owns the retry.
+    if (wired) {   // proposal pointers never persist in sampling_ (a masked redraw reuses it by value)
+        sampling_.drafts = nullptr;
+        sampling_.q_ids = nullptr;
+        sampling_.q_p = nullptr;
+        sampling_.q_n = 0;
+        sampling_.n_drawn = 0;
+    }
     const auto* logits = active_logits();
     if (compact) {
-        *compact = m_.slots() == 1 && m_.batch_rows() == 0 && !history_len_ &&
+        *compact = !wired && m_.slots() == 1 && m_.batch_rows() == 0 && !history_len_ &&
                    bk::try_sample_compact(logits, rows, g_.n_vocab, sp, pick_, w_.xa,
                                           (size_t) w_.R * g_.n_embd * sizeof(float), st);
     }

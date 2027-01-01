@@ -5,10 +5,17 @@
 
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/options.hpp"
 
 #include <cstdint>
 
 namespace basalt::models::qwen4exp::generate {
+
+/// A single serving slot without peer, split or streamed windows. The verifier checks the expert formats and rows.
+inline bool solo_verify(const Options& o) {
+    return o.serve && o.batch == 1 && o.gpus.mode == program::GpuMode::One && !o.gpus.diag_same &&
+           !o.no_capture && !o.no_pool && o.adapters.empty() && !o.kv_resident && o.kv_disk.empty();
+}
 
 /// The start's facts after its sessions, before its cache.
 struct LateAsk {
@@ -18,6 +25,7 @@ struct LateAsk {
     int64_t k = 0;               ///< the routed experts a token reads
     int64_t max_cells = 0;       ///< the main session's cells (its first QSA state's)
     bool serve = false;
+    bool solo = false;           ///< solo_verify: the device tail may cover the whole window
     bool one_card = true;        ///< the card holds the head and captures the solo windows' graphs
     bool slot0_is_solo = false;  ///< slot 0 is the solo session: its graphs beside the home session's
     bool mtp = false;            ///< the MTP drafter runs (its graphs)

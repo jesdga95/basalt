@@ -64,7 +64,7 @@ int main() {
         req.gpus.diag_same = false, pack.mx8 = true;
         check(rows() == kRows, "MXFP8 stays narrow");
         pack.mx8 = false, pack.has_stq = true;
-        check(rows() == kRows, "STQ stays narrow");
+        check(rows() == kLookupRows, "STQ uses wide lookup on a pair");
         pack.has_stq = false;
         req.gpus.cards.resize(3);
         check(rows() == kRows, "a longer split stays narrow");
@@ -112,6 +112,28 @@ int main() {
         through = std::min(through, p + 3);   // rejected tail, then two ordinary rows
         check(!share_head_window(2, p + 3, through, 8) && share_head_window(6, p + 5, through, 6),
               "a rewind and a narrow window leave the warm prefix usable");
+        // PeerHeads::init pack and session guard: NVFP4 trunk + STQ drafter stays eligible; STQ/MXFP8 trunks do not.
+        CardCut pair;
+        pair.first = {0, 30}, pair.devices = {0, 1}, pair.n_layers = 52;
+        Pack pack;
+        check(peer_heads_eligible(pack, pair, 1, false, KvType::I8), "NVFP4 trunk allows split-head global attention");
+        pack.has_stq = true, pack.has_stq_drafter = true, pack.has_stq_trunk = false;
+        check(peer_heads_eligible(pack, pair, 1, false, KvType::I8),
+              "NVFP4 trunk with STQ drafter keeps split-head global attention");
+        pack.has_stq_trunk = true;
+        check(!peer_heads_eligible(pack, pair, 1, false, KvType::I8), "STQ trunk disables split-head global attention");
+        pack.has_stq_drafter = false, pack.has_stq_trunk = false;
+        check(!peer_heads_eligible(pack, pair, 1, false, KvType::I8),
+              "legacy STQ pack disables split-head global attention");
+        pack = Pack{}, pack.mx8 = true;
+        check(!peer_heads_eligible(pack, pair, 1, false, KvType::I8), "MXFP8 trunk disables split-head global attention");
+        pack.mx8 = false;
+        check(!peer_heads_eligible(pack, pair, 2, false, KvType::I8) &&
+                  !peer_heads_eligible(pack, pair, 1, true, KvType::I8) &&
+                  !peer_heads_eligible(pack, pair, 1, false, KvType::F16),
+              "split-head global attention requires a lone VRAM INT8 session");
+        pair.devices = {0, 0};
+        check(!peer_heads_eligible(pack, pair, 1, false, KvType::I8), "split-head global attention requires distinct cards");
     }
 
     split_check(cudaSuccess, "copy");
@@ -138,13 +160,16 @@ int main() {
         for (KvType kv : {KvType::F16, KvType::F8, KvType::N4})
             check(stages(kv, SplitStage::None, SplitStage::None), "split staging is limited to INT8 cells");
         weights.has_stq = true;
-        check(stages(KvType::I8, SplitStage::None, SplitStage::None), "STQ keeps its prompt workspace");
+        check(stages(KvType::I8, SplitStage::Slabs, SplitStage::Slabs), "STQ stages long INT8 reads on two devices");
         weights.has_stq = false;
         weights.mx8 = true;
         check(stages(KvType::I8, SplitStage::None, SplitStage::Whole), "MXFP8 has no packed NVFP4 down input");
         weights.mx8 = false;
         pair.devices = {0, 0};
         check(stages(KvType::I8, SplitStage::None, SplitStage::Whole), "a repeated device cannot lend the down input");
+        weights.has_stq = true;
+        check(stages(KvType::I8, SplitStage::None, SplitStage::Whole), "STQ stages whole reads on a repeated device");
+        weights.has_stq = false;
         pair.first.push_back(44);
         pair.devices = {0, 1, 2};
         check(stages(KvType::I8, SplitStage::None, SplitStage::None), "other split widths keep their existing attention");
@@ -467,6 +492,13 @@ int main() {
     check(cut.split() && cut.card_of(2) == 0 && cut.card_of(3) == 1 && cut.end(0) == 3 && cut.end(1) == 4, "card_of and the ranges");
     check(prompt_grid(0, kChunk) == 4096 && prompt_grid(8192, kChunk) == 4096, "full chunks without a mid-chunk checkpoint");
     check(prompt_grid(2048, kChunk) == 2048 && prompt_grid(6144, kChunk) == 2048, "each checkpoint ends a chunk");
+    check(prompt_turn_cut(4096, kChunk) == 4096 && prompt_turn_cut(4097, kChunk) == 4096 &&
+              prompt_turn_cut(4112, kChunk) == 4096 && prompt_turn_cut(4113, kChunk) == 4113,
+          "a forced turn cut avoids a decode-sized piece, not the first longer piece");
+    check(prompt_turn_cut(2057, prompt_grid(2048, kChunk)) == 2048 &&
+              prompt_turn_cut(2057, prompt_grid(0, kSmallChunk)) == 2048 &&
+              prompt_turn_cut(2057, prompt_grid(0, kChunk)) == 2057 && prompt_turn_cut(9, kChunk) == 0,
+          "a turn cut uses the active prompt grid and can leave no reusable prefix");
     CardCut one;
     one.n_layers = 4;
     check(!one.split() && one.card_of(3) == 0 && one.end(0) == 4, "one card runs every layer");
@@ -490,8 +522,8 @@ int main() {
     cut.first[1] = 50;
     check(split_ahead(pack, cut, true), "no later taps");
     pack.has_stq = true;
-    check(!split_ahead(pack, cut, true) && !split_ahead(pack, cut, false), "STQ keeps its normed inputs");
-    check(prompt_grid(pack, cut, 0) == 4096 && prompt_grid(pack, cut, 2048) == 2048, "chunks that do not overlap keep their length");
+    check(!split_ahead(pack, cut, true) && split_ahead(pack, cut, false), "STQ overlaps plain reads but keeps its normed inputs for drafted taps");
+    check(prompt_grid(pack, cut, 0) == 2048 && prompt_grid(pack, cut, 2048) == 2048, "STQ chunks overlap on two cards");
     pack.has_stq = false;
     pack.mx8 = true;
     check(!split_ahead(pack, cut, true) && !split_ahead(pack, cut, false), "MXFP8 keeps its normed inputs");

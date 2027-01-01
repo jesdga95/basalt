@@ -73,7 +73,7 @@ struct TestRuntime final : Runtime {
     int64_t slot_context(int) const override { return 4096; }
     bool copy_to_slot(int, const std::vector<int32_t>&, std::string&) override { return true; }
     bool slot0_solo() const override { return true; }
-    void enc_command(const std::string&) override {}
+    bool enc_command(const std::string&) override { return true; }
     size_t spill_to_disk(bool, size_t) override { return 0; }
     bool park_idle_engine(std::string&) override { return false; }
     int64_t disk_min_tokens() const override { return 0; }
@@ -258,11 +258,11 @@ int main() {
         s1.x = 78;
         ConvCheckpoint ck;
         ck.ids = {1, 2, 3};
-        ck.state_a = {9, 9};
+        ck.state_a.assign(2, 9);
         s1.checks = {ck};
         ConvCheckpoint snap;
         snap.ids = {1, 2, 3, 4};
-        snap.state_a = {5, 5, 5};
+        snap.state_a.assign(3, 5);
         s1.neutral_snap = snap;
         h.rt.sessions[1].set_adapter(kDecodeOnlyId);
 
