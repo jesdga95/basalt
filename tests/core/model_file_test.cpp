@@ -496,9 +496,17 @@ int main() {
         check(hex(dig) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sha256: the 'abc' vector");
         bp::sha256("", 0, dig);
         check(hex(dig) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "sha256: the empty vector");
+        const char* long_vec = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+        bp::sha256(long_vec, 112, dig);
+        check(hex(dig) == "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+              "sha256: 112-byte vector");
+        std::string million(1000000, 'a');
+        bp::sha256(million.data(), million.size(), dig);
+        check(hex(dig) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+              "sha256: 1,000,000 'a' vector");
+        uint8_t one[32], streamed[32];
         std::string long_data;
         for (int i = 0; i < 100000; ++i) long_data += (char) (i * 31 + 7);
-        uint8_t one[32], streamed[32];
         bp::sha256(long_data.data(), long_data.size(), one);
         bp::Sha256 h;
         for (size_t at = 0; at < long_data.size();) {
