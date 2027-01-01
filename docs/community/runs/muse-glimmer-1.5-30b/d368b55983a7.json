@@ -1,0 +1,38 @@
+{
+  "submitter": "blakkd",
+  "date": "2026-12-19",
+  "commit": "a467835498",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX PRO 4500 Blackwell",
+      "vram_gib": 32,
+      "power_w": 200,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.2,
+      "sm_mhz": 2452,
+      "mem_mhz": 16365
+    }
+  ],
+  "ram_gib": 78,
+  "cpu": "AMD Ryzen 9 5950X, 16 cores",
+  "ram_gbps": 38.9,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 6811.9,
+  "prefill_64k_tps": 5039.3,
+  "decode_tps": 404.0,
+  "decode_conv_tps": 181.7,
+  "decode_struct_tps": 676.3,
+  "decode_prose_tps": 133.2,
+  "accept_conv_pct": 20.1,
+  "accept_struct_pct": 97.1,
+  "accept_prose_pct": 12.8,
+  "draft_len_conv": 14.9,
+  "draft_len_struct": 15.1,
+  "draft_len_prose": 14.9,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8"
+}

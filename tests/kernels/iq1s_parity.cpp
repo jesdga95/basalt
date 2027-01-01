@@ -15,6 +15,7 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
+#include "basalt/platform/clock.hpp"
 
 #ifdef BASALT_IQ1S_GPU
 #include "basalt/kernels/iq_kernels.hpp"
@@ -22,7 +23,6 @@
 #endif
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>

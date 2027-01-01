@@ -696,6 +696,9 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
                 src.truncate(cut)
                 _sync(src)
                 end = a
+        for k in range(1, len(paths)):
+            dsts[k].truncate(plan.sizes[k])
+            _sync(dsts[k])
         src.truncate(plan.sizes[0])
         _sync(src)
         src.seek(0)

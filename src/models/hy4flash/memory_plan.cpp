@@ -3,9 +3,11 @@
 // placement (model::plan_tier) from the tier's own spec and reserve.
 #include "models/hy4flash/model.hpp"
 
+#include "basalt/adapter/adapter.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/hy4flash/context_policy.hpp"
@@ -45,16 +47,15 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     m.gpus_ = req.gpus;
     m.tier_lo_ = {g.n_dense, g.n_dense};
     m.tier_n_ = {g.n_layers - g.n_dense, g.n_layers - g.n_dense};
-    const bool fp8 = ask.kv == "fp8";
-    m.fp8_ = fp8;
-    m.f32_ = ask.kv == "f32";
+    const auto row = kv_row_format(ask.kv);
+    m.kv_row_ = row;
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     p.kv = ask.kv;
     p.context = want;
     p.longest = g.context_length > 0 ? g.context_length : ctxp::kLegacyContext;
     const int n_moe = g.n_layers - g.n_dense;
     p.experts_total = (int64_t) n_moe * g.n_expert;
-    for (int l = g.n_dense; l < g.n_layers; ++l) p.experts_total_bytes += (uint64_t) g.n_expert * m.pack_.experts[(size_t) l].blob_bytes;
+    for (int l = g.n_dense; l < g.n_layers; ++l) p.experts_total_bytes += m.pack_.experts[(size_t) l].total_bytes(g.n_expert);
     p.host.available = ask.host_available;
     model::CardMemory c;
     c.device = ask.cards[0].device;
@@ -79,15 +80,26 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         uint64_t dfly = 0;
         if (dfly_weight_bytes(m.pack_, dfly, err)) c.weights += dfly;
     }
+    if (!req.adapters.empty()) {
+        adapter::Cost ad_cost;
+        if (!adapter::cost(m.places(), req.adapters, ad_cost, err)) {
+            p.why = "--adapter: " + err;
+            return;
+        }
+        m.pack_.geo.adapter_rank = std::max(1, ad_cost.rank);
+        c.weights += ad_cost.dense;
+    }
     if (req.vision) p.host.pinned += m.pack_.vision.bytes;
     if (m.pack_.engram.present) {
         p.host.ple_mode = req.ple_io.empty() ? "direct" : req.ple_io;
         if (req.ple_io == "ram") p.host.ple = m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes;
     }
     const uint64_t free_w = c.free > c.weights ? c.free - c.weights : 0;
+    const bool kv_host_vmm = req.kv_host_vmm && core::vmm::host_granularity() > 0;
+    m.kv_host_vmm_ = kv_host_vmm;
     int sparse = 0;
     for (int l = 0; l < g.n_layers; ++l) sparse += !g.swa[(size_t) l];
-    const ctxp::Plan cp = ctxp::plan_context(want, g.context_length, free_w, sparse, fp8);
+    const ctxp::Plan cp = ctxp::plan_context(want, g.context_length, free_w, sparse, row, kv_host_vmm);
     if (c.weights > c.free) {
         p.why = "hy4flash: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
                 std::to_string(c.free >> 20) + " MiB are free";
@@ -97,9 +109,10 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     m.ctx_ = want;
     // the caches are elastic: a session backs its first positions at start, the rest from the tier's copies as it grows
     const int64_t base = std::min<int64_t>(want, core::kElasticKvBase);
-    c.kv = ctxp::context_bytes(base, sparse, fp8);
-    c.kv_full = ctxp::context_bytes(want, sparse, fp8);
-    c.kv_per_token = (ctxp::context_bytes(want + 1024, sparse, fp8) - c.kv_full) / 1024;
+    c.kv = ctxp::context_bytes(base, sparse, row, kv_host_vmm);
+    c.kv_full = ctxp::context_bytes(want, sparse, row, kv_host_vmm);
+    c.kv_per_token = (ctxp::context_bytes(want + 1024, sparse, row, kv_host_vmm) - c.kv_full) / 1024;
+    if (kv_host_vmm) p.host.pinned += ctxp::host_cache_bytes(want, sparse, row);
     const core::ExpertTierSpec spec = m.tier_spec(0);
     const core::ExpertTier::Reserve r = session_bufs_detail::expert_tier_reserve();
     model::TierAsk t;
@@ -123,9 +136,18 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.caches = r.caches;
     t.vram_floor = c.reserve;
     t.cap = req.expert_cache > 0 ? req.expert_cache / n_moe : -1;
+    const uint64_t phys = platform::total_physical_memory();
     platform::HostMemory hm;
-    t.host_available = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;
-    t.host_total = std::min(platform::total_physical_memory(), hm.cgroup_limit);
+    if (platform::host_available_memory(hm)) {
+        model::reclaim_host(hm, ask.host_reclaimed, phys);
+        t.host_available = hm.shared_room(true);
+        t.host_physical = hm.physical().shared_room(true);
+        t.cgroup_available = hm.cgroup_available;
+        t.cgroup_limit = hm.cgroup_limit;
+    } else {
+        t.host_available = ask.host_available;
+    }
+    t.host_total = hm.capacity(phys).shared_room(true);
     t.host_buffers = p.host.ple + p.host.pinned;
     t.ram_reserve = platform::ram_reserve();
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first

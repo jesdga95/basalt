@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "dependencies.hpp"
 
@@ -30,13 +32,14 @@ using engine_local::peer_hot_share_order;
 
 
 
-std::string gib_text(uint64_t bytes);
 int fatal_start_error(const std::string& text);
 std::string vram_free_note();
-// A checkpoint's bytes over every session (the primary, then each stage's) and each session's part the checkpoint pool
-// reserves page-locked blocks of (0: none, for a session whose sizes are unknown or a part too small to pool).
+// A running-state checkpoint's bytes over every session (the primary, each split stage, and the TP peer when active,
+// plus the running-state head) and the whole-state block size the checkpoint pool reserves page-locked blocks of
+// (0: none, if the checkpoint is too small to pool).
 void checkpoint_parts(const basalt::core::ModelGeometry& g, const basalt::core::SessionState& ss,
-                      const std::vector<std::unique_ptr<GpuStage>>& stages, uint64_t& bytes, std::vector<uint64_t>& parts);
+                      const std::vector<std::unique_ptr<GpuStage>>& stages, const basalt::core::SessionState* tp_ss,
+                      uint64_t& bytes, std::vector<uint64_t>& parts);
 bool for_each_index_name(const basalt::core::FileRange& index, const std::function<void(const std::string&)>& f);
 /// The tensors the weight arena leaves out because another copy serves them: the native shards' projections, those the pack
 /// holds as int8 copies (meta.dense_i8), the head and the token embedding; a PLE key the dense index holds in BF16 stays.
@@ -47,7 +50,11 @@ int argmax(const std::vector<float>& v);
 double pcie_frac_for_gbps(double gbps, double base);
 int adapt_swaps_for_gbps(double gbps, int base, int floor);
 int64_t stream_all_min_for_gbps(double gbps, int64_t base, int64_t cap);
-double link_gbps(bool reproducible, std::string* how = nullptr);
+double link_gbps(bool reproducible, std::string* how = nullptr, const std::function<void()>& quiet = {});
+/// Whether the device-planned MoE tail covers every layer's formats beside a peer card (dec_moe_layer_ok): the GDN
+/// mixer's and the head's peer splits load with that tail, so an EXL3/STQ pack - which keeps the tail off - reserves
+/// no room for them on either card.
+bool peer_moe_tail_ok();
 
 // The resident RAM mode and the adaptive tier.  A swap copies `in` (held in RAM) into the slot of `out` (held only
 // by that slot).  Before the slot is overwritten, `out`'s bytes are copied back from it into an exchange buffer, so

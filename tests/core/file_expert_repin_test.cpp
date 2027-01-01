@@ -10,10 +10,10 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -95,7 +95,11 @@ int run() {
         }
     // planned, the copy holds no pinned or locked page: it takes its RAM as the pass reads into it, and is pinned after
     LoadPlan reads;
-    require(src.plan_cache_complement(reads, cache, err, true, {}, -1, 0), err);
+    // Back one prompt-loan slot in RAM as well. Its separate file read must count even though the GPU copy is filled.
+    require(src.plan_cache_complement(reads, cache, err, true, {}, cache.slots() - 1, 0), err);
+    require(src.resident_lent_slots() == 1, "one prompt-loan slot is backed in RAM");
+    require(reads.counted() == (uint64_t) (layers * (experts - held) + 1) * blob,
+            "the bar counts every expert the complement reads, including the prompt-loan copy");
     require(src.pinned_bytes() == 0 && src.locked_bytes() == 0 &&
                 (src.complement_allocation_pinned() || !registered(src.blob(0, held))),
             "pinned before its reads");

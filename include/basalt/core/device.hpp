@@ -44,14 +44,39 @@ bool device_pci_bus_id(int ordinal, std::string& id);
 // Whether the device is an integrated GPU (`cudaDevAttrIntegrated`); false when the runtime cannot say.
 bool device_is_integrated(int ordinal);
 
+// Memory bandwidth of `ordinal` from its driver attributes, in bytes per second; 0 when unknown.
+double device_mem_bytes(int ordinal);
+
 // Fixed facts of the device for splitting work between cards: its PCIe link's byte rate in one direction (the generation
-// the card and the system reach, the width it runs at, the per-lane rate of that generation) and its SM count times its
-// highest SM clock. Read from the driver, never timed, so a placement prices the same on every start; 0 when unknown.
+// the card and the system reach, the width it runs at, the per-lane rate of that generation), its memory bandwidth,
+// and its SM count times its highest SM clock. Read from the driver, never timed, so a placement prices the same on
+// every start; 0 when unknown.
 struct DeviceRates {
     double link_bytes = 0;    // bytes per second
+    double mem_bytes = 0;     // memory bandwidth in bytes per second
     double sm_hz = 0;         // SMs x clock (cycles per second summed over SMs)
 };
 DeviceRates device_rates(int ordinal);
+
+// Measured expert-row throughput of `ordinal` for one layer's expert products
+// (gate/up + down, FP16 tensor cores) at the given geometry, in rows per
+// second. A small timing microbench on the card itself, cached per
+// (ordinal, n_embd, n_ff); 0 when the geometry is not benchable or the
+// bench fails, in which case callers keep the SM x clock model pricing.
+double calibrate_rows_per_sec(int ordinal, int64_t n_embd, int64_t n_ff);
+// Runs the calibration GEMM tile on `ordinal` for shape M x N x K (A[M,K] x
+// B[K,N], FP16 row-major in, FP32 out) and compares every element against a
+// host double-precision reference. Covers the fragment layout and the partial-
+// CTA guards (M=16 is the decode calibration's shape; M=2048 the prefill one).
+// Test hook; returns false and fills `why` on mismatch or CUDA error.
+bool calibrate_gemm_validate(int ordinal, int M, int N, int K, std::string& why);
+
+// Measured one-direction host<->device copy rate of `ordinal` in bytes per
+// second (pinned 64 MiB buffer, median of 5). Used when the driver reports
+// no PCIe link for the card (integrated GPUs), where device_rates() leaves
+// link_bytes 0 and the prompt-share planner would otherwise never run.
+// 0 on failure.
+double calibrate_link_bytes(int ordinal);
 
 // The free and total memory of `ordinal`'s card (negative: the current one). On failure `why` names the call, the error
 // and the card: "cudaMemGetInfo: out of memory (code 2), device 0 of 2".

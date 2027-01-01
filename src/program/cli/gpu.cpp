@@ -40,10 +40,14 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     auto take_cards = [&](bool read_free) -> bool {
         bp::apply_gpus(visible, choice.cards);
         int seen = 0;
-        if (cudaGetDeviceCount(&seen) != cudaSuccess || seen < (int) choice.cards.size()) {
+        const cudaError_t count_status = cudaGetDeviceCount(&seen);
+        if (count_status != cudaSuccess || seen < (int) choice.cards.size()) {
             (void) cudaGetLastError();
             choice.error = "gpu " + (o.gpu.empty() ? std::string("0") : o.gpu) + ": CUDA sees " + std::to_string(seen) + " of the " +
                            std::to_string(choice.cards.size()) + " GPUs chosen";
+            if (count_status != cudaSuccess)
+                choice.error += std::string(" (cudaGetDeviceCount: ") + cudaGetErrorName(count_status) + ", " +
+                                cudaGetErrorString(count_status) + ")";
             return false;
         }
         basalt::model::GpuCards& gc = o.gpus;
@@ -52,12 +56,23 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         gc.given = choice.shares;
         gc.diag_cut = o.diag_gpu_cut;
         gc.diag_same = o.diag_gpu_same;
+        gc.main_first = adapter != nullptr && adapter->gpu_modes().split_main_first;
         for (size_t d = 0; d < choice.cards.size(); ++d) {
             const int i = choice.cards[d];
             basalt::model::GpuCards::Card c;
             c.device = (int) d;
             c.info = (size_t) i < visible.size() ? visible[(size_t) i] : bp::GpuCard{};
             c.index = i;
+            if (choice.mode == bp::GpuMode::Tensor && !o.gpu_plan) {
+                int major = 0, minor = 0;
+                if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, c.device) != cudaSuccess ||
+                    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, c.device) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    major = minor = 0;
+                }
+                c.info.cc_major = major;
+                c.info.cc_minor = minor;
+            }
             c.label = bp::gpu_label(visible, i);
             if (read_free) {   // with what the start replaces counted free (--plan-reclaim-mib), up to the card's memory
                 const uint64_t free = basalt::core::card_free_bytes((int) d), add = bp::reclaim_of(o.plan_reclaim, i);
@@ -131,7 +146,7 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
                           o.vram_reserve_given ? std::to_string(o.vram_reserve_mib).c_str() : "unset (the model's default)");
     }
     // a split hands a window's activations from one card to the next and a peer reads its experts device to device: both
-    // want peer access, which every pair opts into once per process
+    // want peer access, which every pair whose link returns the right data opts into once per process
     if (gc.cards.size() > 1) {
         int tried = 0;
         const int pairs = basalt::core::enable_peer_access((int) gc.cards.size(), tried);

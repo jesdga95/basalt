@@ -42,7 +42,7 @@ struct DevTensor {
     int device = 0;   ///< the CUDA device it was allocated on (gpu-mode split: the card of its layer)
 };
 
-constexpr int kMaxSecondCards = 3;
+constexpr int kMaxSecondCards = 5;
 constexpr int64_t kDefaultContext = 8192;
 constexpr uint64_t kExpertLendSegment = 128ull << 20;
 constexpr uint64_t kEmbdMapAlign = 64ull << 10;   ///< a file view's offset alignment (a page on every system)
@@ -101,6 +101,10 @@ public:
         return g.n_layers - cut_;
     }
     size_t expert_stride() const;
+    bool has_stq_layers() const;
+    bool all_stq_layers() const;
+    bool has_stq_pair1() const;
+    bool all_stq_pair1() const;
     core::LoadPlan* planning() const { return planning_; }
 
     struct SharedTier {

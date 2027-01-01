@@ -1,5 +1,6 @@
 // src/models/inkling2/session_prompt.cpp - a session's reads: prefill chunks, windows, images and embeddings.
 #include "models/inkling2/session_internal.hpp"
+#include "basalt/core/cuda_error.hpp"
 
 namespace basalt::models::inkling2 {
 
@@ -7,6 +8,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::optional<core::OnDevice> on;
     if (r.beside) on.emplace(m_.device());
     std::unique_lock<std::recursive_mutex> place(m_.placement_mu());
+    if (r.pos < 0 || r.pos > cells_valid_ || r.n_tokens < 0)
+        return {model::Status::Error, "inkling2: the prompt starts past valid cells"};
     if (stale_ && r.pos > 0) return stale();
     if (m_.wedged()) return wedged();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "inkling2: the prompt runs past the context"};
@@ -22,6 +25,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     // a request's start: the copies follow the lookups so far (a staged read takes the loan's memory back first)
     if (heat_tally_ && !staged) rebalance_copies(r.pos + r.n_tokens, true);
     if (m_.wedged()) return wedged();
+    cells_valid_ = r.pos;
     hist_.resize((size_t) r.pos);
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     tally_dirty_ = true;
@@ -63,6 +67,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (grid == 0) {   // the call's own yield and progress
                 stale_ = !res.ok();
                 if (!res.ok()) hist_.resize((size_t) r.pos);
+                else cells_valid_ = (int64_t) hist_.size();
                 return res;
             }
         } else {
@@ -72,6 +77,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             hist_.resize((size_t) r.pos);
             return res;
         }
+        cells_valid_ = (int64_t) hist_.size();
         done += n;
         if (grid > 0 && r.progress) r.progress(done);
     }
@@ -91,7 +97,9 @@ model::Result Session::read_windows(const model::PrefillRequest& r, int t0, int 
         if (heat_tally_) fold_rows(k);
         for (int i = 0; i < k; ++i) hist_.push_back(r.tokens[t + i]);
         if (r.progress && (((t - t0) / kWindowRows) % 64 == 63 || t + k == t0 + n)) {
-            cudaStreamSynchronize(stream_);
+            if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
+                return {model::Status::Error,
+                        core::cuda_error_message("inkling2", "the prompt failed before reporting progress", e)};
             r.progress(t + k);
         }
     }
@@ -119,13 +127,17 @@ void Session::images_done() {
     m_.encoder().release();
 }
 
-model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) {
+model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
+                                          const model::PrefillCallbacks&) {
+    if (pos < 0 || pos > cells_valid_ || n_rows < 0)
+        return {model::Status::Error, "inkling2: the picture starts past valid cells"};
     if (stale_ && pos > 0) return stale();
     if (m_.wedged()) return wedged();
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "inkling2: the picture runs past the context"};
     const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
     if (heat_tally_) settle_window(pos);
     if (std::string e; !ensure_positions(pos + n_rows, e)) return grow_failed(e);
+    cells_valid_ = pos;
     hist_.resize((size_t) pos);
     stale_ = true;
     if (sh_->prompt && n_rows > kChunkRead) {
@@ -134,6 +146,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         const model::Result res = sh_->prompt->read_rows(rows, n_rows, pos, g_.image_token, hist_, vc_, dspark_, stream_, prepare);
         stale_ = !res.ok();
         if (!res.ok()) hist_.resize((size_t) pos);
+        else cells_valid_ = (int64_t) hist_.size();
         return res;
     }
     std::string err;
@@ -146,7 +159,10 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         for (int i = 0; i < n; ++i) hist_.push_back(g_.image_token);
     }
     const model::Result res = end_call("the image rows failed");
-    if (res.ok()) stale_ = false;
+    if (res.ok()) {
+        cells_valid_ = pos + n_rows;
+        stale_ = false;
+    }
     return res;
 }
 

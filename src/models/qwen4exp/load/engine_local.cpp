@@ -2,9 +2,9 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine_local.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <algorithm>
-#include <chrono>
 
 namespace basalt::models::qwen4exp::engine_local {
 
@@ -17,19 +17,6 @@ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* w
     basalt::core::expert_pool_dispatch(&t->d, x_f, ids, weights, n_embd, k, out);
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
     ++t->calls;
-    // the routing trace, one record per layer: int32 layer, int32 k, k int32 ids, k float weights
-    if (t->routing != nullptr) {
-        // the dispatch advanced `d.layers` past this layer, so this layer is one below it
-        const int32_t layer_idx = (int32_t) (t->d.layers - 1);
-        if (layer_idx < 0 || layer_idx >= 48) {
-            basalt::log::warn("basalt generate", "the routing trace saw layer %d, outside 0..47", layer_idx);
-            return;
-        }
-        const int32_t rec[2] = {layer_idx, (int32_t) k};
-        std::fwrite(rec, sizeof rec, 1, t->routing);
-        std::fwrite(ids, sizeof(int32_t), (size_t) k, t->routing);
-        std::fwrite(weights, sizeof(float), (size_t) k, t->routing);
-    }
 }
 
 /// The pool for a verify window.
@@ -41,19 +28,6 @@ void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t 
     basalt::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out);
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
     ++t->calls;
-    // the routing trace for the serve path: the same record format drive_pool writes (layer, k, ids, weights),
-    // one record per token.  The multi dispatch fuses the router weights into the kernel and does not surface
-    // them, so records carry unit weights: the profile ranks pairs by routed frequency, which is the
-    // signal that matters; a one-shot --dump-routing run records true weights if a weighted ranking is wanted.
-    if (t->routing != nullptr && layer >= 0 && layer < 48) {
-        for (int64_t tok = 0; tok < n_tok; ++tok) {
-            const int32_t rec[2] = {(int32_t) layer, (int32_t) k};
-            std::fwrite(rec, sizeof rec, 1, t->routing);
-            std::fwrite(ids + tok * k, sizeof(int32_t), (size_t) k, t->routing);
-            static const float one[64] = {};   // k <= 64 in a verify window; zeros read as unit weights
-            std::fwrite(one, sizeof(float), (size_t) k, t->routing);
-        }
-    }
 }
 
 void drive_pool_split(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
@@ -93,6 +67,58 @@ size_t peer_hot_share_order(std::vector<std::pair<int32_t, int32_t>>& profile, d
     out.insert(out.end(), profile.begin() + (long) fill, profile.end());
     profile.swap(out);
     return n_moved;
+}
+
+JobRunner::~JobRunner() {
+    join();
+    if (th_.joinable()) {
+        { std::lock_guard<std::mutex> lk(m_); stop_ = true; }
+        cv_.notify_one();
+        th_.join();
+    }
+}
+
+void JobRunner::run(std::function<void()> fn) {
+    if (!th_.joinable()) th_ = std::thread([this] { loop(); });
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        fn_ = std::move(fn);
+        done_.store(false, std::memory_order_relaxed);
+        has_ = true;
+    }
+    busy_ = true;
+    cv_.notify_one();
+}
+
+void JobRunner::join() {
+    if (!busy_) return;
+    // the caller has nothing else to do: poll rather than sleep, so the job's end is seen at once
+    basalt::core::SpinWait spin;
+    while (!done_.load(std::memory_order_acquire)) spin();
+    busy_ = false;
+}
+
+void JobRunner::loop() {
+    std::unique_lock<std::mutex> lk(m_);
+    for (;;) {
+        cv_.wait(lk, [this] { return has_ || stop_; });
+        if (!has_) return;
+        std::function<void()> fn = std::move(fn_);
+        has_ = false;
+        lk.unlock();
+        fn();
+        done_.store(true, std::memory_order_release);
+        lk.lock();
+    }
+}
+
+TpPeer::~TpPeer() {
+    if (sync_ready) {
+        basalt::kernels::tp_sync_free(dec_sync);
+        basalt::kernels::tp_sync_free(pf_sync);
+        sync_ready = false;
+    }
+    if (head_xfer != nullptr) cudaFreeHost(head_xfer);
 }
 
 }  // namespace basalt::models::qwen4exp::engine_local

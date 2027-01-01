@@ -10,7 +10,6 @@
 
 namespace grammar_schema_test {
 
-
 static void test_scalars() {
     auto b = build(R"({"type":"boolean"})");
     CHECK(b && ok(b, "true") && ok(b, "false") && !pre(b, "True") && !pre(b, "tru e"));
@@ -20,6 +19,7 @@ static void test_scalars() {
     CHECK(i && ok(i, "-12") && ok(i, "0") && !pre(i, "1.") && !pre(i, "01"));
     auto f = build(R"({"type":"number"})");
     CHECK(f && ok(f, "1.5e-3") && ok(f, "-0.25") && !pre(f, "1,5"));
+    CHECK(f && ok(f, "1e-05") && ok(f, "2.5E+08") && !ok(f, "1e-") && !pre(f, "01"));
     auto s = build(R"({"type":"string"})");
     CHECK(s && ok(s, "\"a b\\n\\u00e9\"") && !pre(s, "\"a\nb") && !pre(s, "a"));
     auto sl = build(R"({"type":"string","minLength":2,"maxLength":3})");
@@ -78,8 +78,12 @@ static void test_ref() {
     // a recursive reference
     auto tree = build(R"({"$ref":"#/definitions/node","definitions":{"node":{"type":"object","properties":{"v":{"type":"integer"},"kids":{"type":"array","items":{"$ref":"#/definitions/node"}}},"required":["v"]}}})");
     CHECK(tree && ok(tree, R"({"v":1,"kids":[{"v":2},{"v":3,"kids":[{"v":4}]}]})") && !pre(tree, R"({"v":1,"kids":[{"kids")"));
+    // "#" is the document itself, "#name" an anchor
+    auto root = build(R"({"type":"object","properties":{"v":{"type":"integer"},"kids":{"type":"array","items":{"$ref":"#"}}},"required":["v"]})");
+    CHECK(root && ok(root, R"({"v":1,"kids":[{"v":2},{"v":3,"kids":[{"v":4}]}]})") && !pre(root, R"({"v":1,"kids":[{"kids")"));
     std::string err;
     CHECK(json_schema_to_gbnf(R"({"$ref":"#/nope"})", err).empty() && !err.empty());
+    CHECK(json_schema_to_gbnf(R"({"type":"object","properties":{"a":{"$ref":"#name"}}})", err).empty() && !err.empty());
     CHECK(json_schema_to_gbnf("{", err).empty());
 }
 
@@ -107,9 +111,31 @@ static void test_tools() {
     CHECK(call_ok(g, head + city + metric + "<parameter=days>\n-3\n</parameter>\n</function>\n</tool_call>"));
     CHECK(call_ok(g, head + city + metric + "<parameter=unit>\nc\n</parameter>\n</function>\n</tool_call>"));
     CHECK(call_ok(g, head + city + metric + "<parameter=tags>\n[\"a\", \"b\"]\n</parameter>\n</function>\n</tool_call>"));
-    // a string may hold anything but the closing tag, newlines and angle brackets included
+    // newlines and angle brackets are valid text
     CHECK(call_ok(g, head + "<parameter=city>\nline 1\nline <2> </param </parameter\n</parameter>\n" + metric + "</function>\n</tool_call>"));
-    CHECK(!pre(g, head + "<parameter=city>\nab</parameter>"));
+    // A closing tag is literal unless followed by the next parameter or function close.
+    CHECK(pre(g, head + "<parameter=city>\nab</parameter>"));
+    CHECK(call_ok(g, head + "<parameter=city>\nab</parameter> x\n</parameter>\n" + metric + "</function>\n</tool_call>"));
+    CHECK(call_ok(g, head + "<parameter=city>\na\n</parameter>\nb\n</parameter>\n" + metric + "</function>\n</tool_call>"));
+    // while a required parameter is missing, a close on its own line followed by "</", or a value ending in the close,
+    // is never text
+    CHECK(!pre(g, head + "<parameter=city>\n<parameter=x>\n</parameter>\n</pre>"));
+    CHECK(!call_ok(g, head + "<parameter=city>\nends with the tag\n</parameter>\n</parameter>\n" + metric + "</function>\n</tool_call>"));
+    CHECK(call_ok(g, head + "<parameter=city>\n<parameter=x>\n</parameter>\n<pre>\n</parameter>\n" + metric + "</function>\n</tool_call>"));
+    CHECK(call_ok(g, head + "<parameter=city>\n  </parameter>\n</pre>\n</parameter>\n" + metric + "</function>\n</tool_call>"));
+    CHECK(!pre(g, head + "<parameter=city>\nParis\n</parameter>\n</function >"));      // the call still needs metric
+    CHECK(!pre(g, head + "<parameter=city>\nParis\n</parameter>\n</"));                 // ... so "/" is refused after "<"
+    CHECK(pre(g, head + "<parameter=city>\nParis\n</parameter>\n<parameter=metric>"));  // and the model is led to it
+    // where the call may end after the value (the last required parameter), the tag lines are text
+    CHECK(call_ok(g, head + metric + "<parameter=city>\nends with the tag\n</parameter>\n</parameter>\n</function>\n</tool_call>"));
+    CHECK(call_ok(g, head + metric + "<parameter=city>\n<parameter=x>\n</parameter>\n</pre>\n</parameter>\n</function>\n</tool_call>"));
+    CHECK(call_ok(g, head + metric + "<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"));
+    CHECK(call_ok(g, head + metric + "<parameter=city>\nx\n</parameter>\nmore\n</parameter>\n</function>\n</tool_call>"));
+    // the two sequences that really end a value stay structure: the next parameter must be a declared one
+    CHECK(!pre(g, head + "<parameter=city>\na\n</parameter>\n<parameter=nope>"));
+    CHECK(!pre(g, head + "<parameter=city>\na</parameter><parameter=nope>"));
+    CHECK(!pre(g, head + "<parameter=city>\na</parameter> \t\n<parameter=nope>"));
+    CHECK(call_ok(g, head + "<parameter=city>\na</parameter> \t\nb\n</parameter>\n" + metric + "</function>\n</tool_call>"));
     // a boolean must be JSON
     CHECK(!pre(g, head + city + "<parameter=metric>\nTrue"));
     CHECK(!pre(g, head + city + "<parameter=metric>\nyes"));
@@ -232,7 +258,8 @@ static void test_text_unions() {
         CHECK(call_ok(g, head + "null" + tail));
         CHECK(call_ok(g, head + "123" + tail));
         CHECK(call_ok(g, head + "nope\nline 2 <b>" + tail));
-        CHECK(!pre(g, head + "a</parameter>\n<parameter=q>"));      // the closing tag still ends the value
+        CHECK(!pre(g, head + "a</parameter>\n<parameter=q>"));    // a close followed by a parameter ends the value
+        CHECK(call_ok(g, head + "a</parameter>\nb" + tail));                // a literal tag is text
     }
     // A finite union of text choices uses the same raw literals as a string enum, not free text.
     for (const char* form : {
@@ -255,21 +282,25 @@ static void test_text_unions() {
         if (!g) continue;
         CHECK(!pre(g, head + "notes/x.txt"));
     }
-    // Shared text/JSON separator: multiline text and the declared objects both work. A leading '{' is
-    // reserved for the object grammar; brace-leading strings can still use their quoted representation.
+    // Shared text/JSON separator: multiline text and the declared objects both work. '{' followed by '"' or '}'
+    // (whitespace aside) selects the object grammar; strings starting that way can still use their quoted form.
     auto either = tool(R"({"anyOf":[{"type":"string"},{"oneOf":[{"type":"object","properties":{"type":{"const":"stop"},"reason":{"type":"string"}},"required":["type","reason"],"additionalProperties":false},{"type":"object","properties":{"type":{"const":"approve"}},"required":["type"],"additionalProperties":false}]}]})");
     CHECK(either);
     if (either) {
         for (const char* value : {"intro\n\n## heading", "  <b>hello</b>\nworld", "true", "42", "null", "[1]", "",
-                                  "\"{text}\"", "text with {braces}"})
+                                  "\"{text}\"", "text with {braces}", "{", "{draft} update", "{ label}", "{{name}}",
+                                  "{ and } are\nbraces", " \n{\n<b>", "{</param", "{</parameter>\nb"})
             CHECK(call_ok(either, head + value + tail));
         CHECK(call_ok(either, head + R"({"type":"stop","reason":"x"})" + tail));
         CHECK(call_ok(either, head + R"({"type":"approve"})" + tail));
-        CHECK(!call_ok(either, head + R"({"type":"bogus"})" + tail));
-        CHECK(!call_ok(either, head + " \n" + R"({"type":"bogus"})" + tail));
-        CHECK(!call_ok(either, head + R"({"type":"stop"})" + tail));
-        CHECK(!call_ok(either, head + R"({"type":"approve")" + tail));
+        for (const char* value : {"{ \t}", "{ \n\"type\":\"bogus\"}", R"({"type":"bogus"})",
+                                  " \n" R"({"type":"bogus"})", R"({"type":"stop"})", R"({"type":"approve")",
+                                  R"({"type")", R"({"\u0074ype":"bogus"})"})
+            CHECK(!call_ok(either, head + value + tail));
         CHECK(!pre(either, head + "a</parameter>\n<parameter=q>"));
+        CHECK(!pre(either, head + "{draft}</parameter>\n<parameter=q>"));
+        CHECK(!pre(either, head + "{</parameter>\n<parameter=q>"));
+        CHECK(!pre(either, head + "{\n</parameter>\n<parameter=q>"));
     }
     auto object_ref = Grammar::parse(tool_call_gbnf(R"([{"name":"w","parameters":{"type":"object","properties":{"p":{"anyOf":[{"type":"string"},{"$ref":"#/$defs/obj"}]}},
         "required":["p"],"$defs":{"obj":{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}}}}])",
@@ -345,6 +376,14 @@ static void test_request() {
     auto named = grammar_from_request(R"({"kind":"tools","tool_choice":{"type":"function","function":{"name":"pong"}},"tools":[{"type":"function","function":{"name":"ping"}},{"type":"function","function":{"name":"pong"}}]})", err);
     GrammarState n(named.grammar, named.triggers);
     CHECK(named.grammar && !n.allows("<tool_call>\n<function=ping>") && n.allows("<tool_call>\n<function=pong>"));
+    const std::string call = "<tool_call>\n<function=pong>\n</function>\n</tool_call>";
+    const char* pong = R"("tools":[{"type":"function","function":{"name":"pong","parameters":{"type":"object","properties":{}}}}]})";
+    auto many = grammar_from_request(std::string(R"({"kind":"tools","tool_choice":"auto",)") + pong, err);
+    auto solo = grammar_from_request(std::string(R"({"kind":"tools","tool_choice":"auto","parallel":false,)") + pong, err);
+    GrammarState m2(many.grammar, many.triggers), s2(solo.grammar, solo.triggers);
+    CHECK(many.grammar && solo.grammar && m2.accept(call + "\n" + call) && m2.accepting());   // parallel_tool_calls false: one call
+    CHECK(many.triggers.once == false && solo.triggers.once);
+    CHECK(s2.accept(call) && s2.active() && s2.accepting() && !s2.allows("<tool_call>"));   // a second call has no trigger to start it
     auto none = grammar_from_request(R"({"kind":"tools","tool_choice":"none","tools":[{"type":"function","function":{"name":"ping"}}]})", err);
     CHECK(!none.grammar && err.empty());
     auto js = grammar_from_request(R"({"kind":"json_schema","schema":{"type":"object","properties":{"a":{"type":"boolean"}},"required":["a"]}})", err);
@@ -398,12 +437,12 @@ static void test_control_escapes() {
         CHECK(ok(g, head + R"({"input":"hello world","k":"c"})" + "\n</parameter>\n</function>\n</tool_call>"));
         CHECK(!pre(g, head + R"({"input":"bad|pipe")"));   // the pattern excludes |
     }
-    // a schema pattern naming raw control points directly
+    // a schema pattern naming raw control points directly: the value matches only the JSON escape form
     auto p = build(R"({"type":"string","pattern":"^[A\u0000]+$"})");
     CHECK(p);
     if (p) {
         const std::string nul = std::string(1, '\0');
-        CHECK(ok(p, "\"" + nul + "A\"") && ok(p, "\"A\"") && !pre(p, "\"x\""));
+        CHECK(ok(p, "\"\\u0000A\"") && ok(p, "\"A\"") && !ok(p, "\"" + nul + "A\"") && !pre(p, "\"x\""));
     }
     // Grammar::parse says what a raw NUL is instead of "unexpected end of input"
     err.clear();
@@ -506,355 +545,60 @@ static void test_boolean_schemas() {
           err.find("false") != std::string::npos);
 }
 
-
-static void test_schema_regressions() {
+#include "grammar_schema_regressions.inc"
+// Strict free text applies only to a parameter whose value is free text; an enum keeps its listed values.
+static void test_strict_keeps_required_enum() {
     std::string err;
+    auto g = Grammar::parse(tool_call_gbnf(R"([{"name":"f","parameters":{"type":"object","properties":{"unit":{"type":"string","enum":["c","f"]},"city":{"type":"string"}},"required":["unit","city"]}}])",
+                                           ToolGrammarOptions{}, err), err);
+    CHECK(g);
+    if (!g) return;
+    const std::string head = "<tool_call>\n<function=f>\n";
+    const std::string tail = "</function>\n</tool_call>";
+    auto par = [](const std::string& k, const std::string& v) {
+        return "<parameter=" + k + ">\n" + v + "\n</parameter>\n";
+    };
+    CHECK(call_ok(g, head + par("unit", "c") + par("city", "Paris") + tail));
+    CHECK(call_ok(g, head + par("city", "Paris") + par("unit", "f") + tail));
+    CHECK(!pre(g, head + par("unit", "k")));
+    CHECK(!pre(g, head + par("city", "Paris") + par("unit", "k")));
+}
 
-    // R8-10: pattern_to_rule multi-byte UTF-8, escape/quote quantifier binding, lazy quantifiers, bounds validation
-    {
-        auto u2 = build(std::string(R"({"type":"string","pattern":"^)") + "\xC3\xA9" + R"(+$"})");
-        CHECK(u2 && ok(u2, std::string("\"") + "\xC3\xA9" + "\"") &&
-              ok(u2, std::string("\"") + "\xC3\xA9\xC3\xA9\xC3\xA9" + "\"") &&
-              !ok(u2, "\"\"") && !pre(u2, "\"a"));
-        auto u3 = build(std::string(R"({"type":"string","pattern":"^)") + "\xE4\xB8\xAD" + R"({2,3}$"})");
-        CHECK(u3 && ok(u3, std::string("\"") + "\xE4\xB8\xAD\xE4\xB8\xAD" + "\"") &&
-              ok(u3, std::string("\"") + "\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD" + "\"") &&
-              !ok(u3, std::string("\"") + "\xE4\xB8\xAD" + "\"") &&
-              !ok(u3, std::string("\"") + "\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD" + "\""));
-
-        auto esc = build(R"({"type":"string","pattern":"^foo\\.+$"})");
-        CHECK(esc && ok(esc, "\"foo.\"") && ok(esc, "\"foo...\"") && !ok(esc, "\"foo.foo.\"") && !ok(esc, "\"foo\""));
-
-        auto qt = build(R"({"type":"string","pattern":"^a\"+$"})");
-        CHECK(qt && ok(qt, "\"a\"\"") && ok(qt, "\"a\"\"\"") && !ok(qt, "\"a\"a\"\""));
-
-        auto lp = build(R"({"type":"string","pattern":"^a+?$"})");
-        CHECK(lp && ok(lp, "\"a\"") && ok(lp, "\"aaa\"") && !ok(lp, "\"\""));
-        auto lb = build(R"({"type":"string","pattern":"^a{2,4}?$"})");
-        CHECK(lb && ok(lb, "\"aa\"") && ok(lb, "\"aaaa\"") && !ok(lb, "\"\"") && !ok(lb, "\"a\"") && !ok(lb, "\"aaaaa\""));
-        auto ls = build(R"({"type":"string","pattern":"^a*?$"})");
-        CHECK(ls && ok(ls, "\"\"") && ok(ls, "\"aa\""));
-        auto lq = build(R"({"type":"string","pattern":"^a??$"})");
-        CHECK(lq && ok(lq, "\"\"") && ok(lq, "\"a\"") && !ok(lq, "\"aa\""));
-
-        // Negative/malformed curly bounds degrade safely; inverted bounds and stacked quantifiers fail cleanly
-        auto neg = build(R"({"type":"string","pattern":"^a{-1,3}$"})");
-        CHECK(neg && ok(neg, "\"any\""));
-        auto open_min = build(R"({"type":"string","pattern":"^a{,3}$"})");
-        CHECK(open_min && ok(open_min, "\"any\""));
-        CHECK(json_schema_to_gbnf(R"({"type":"string","pattern":"^a{5,2}$"})", err).empty() && !err.empty());
-        CHECK(json_schema_to_gbnf(R"({"type":"string","pattern":"^a++$"})", err).empty() && !err.empty());
-        CHECK(json_schema_to_gbnf(R"({"type":"string","pattern":"^a???$"})", err).empty() && !err.empty());
+// The reserved leading object branch must survive both the strict and the final relaxed text rules.
+static void test_required_text_or_object() {
+    std::string err;
+    auto g = Grammar::parse(tool_call_gbnf(R"([{"name":"f","parameters":{"type":"object","properties":{"p":{"anyOf":[{"type":"string"},{"type":"object","properties":{"type":{"const":"stop"}},"required":["type"],"additionalProperties":false}]},"flag":{"type":"boolean"}},"required":["p","flag"]}}])",
+                                           ToolGrammarOptions{}, err), err);
+    CHECK(g);
+    if (!g) return;
+    const std::string head = "<tool_call>\n<function=f>\n";
+    const std::string flag = "<parameter=flag>\ntrue\n</parameter>\n";
+    const std::string tail = "</function>\n</tool_call>";
+    auto par = [](const std::string& v) { return "<parameter=p>\n" + v + "\n</parameter>\n"; };
+    for (const std::string& v : {std::string("a\n</parameter>\nb"), std::string("{"), std::string("{draft} update"),
+                                 std::string("{ label}"), std::string("{{name}}"), std::string(R"({"type":"stop"})")}) {
+        CHECK(call_ok(g, head + par(v) + flag + tail));
+        CHECK(call_ok(g, head + flag + par(v) + tail));
     }
-
-    // R8-11 & R2C-2: visit_all_of cyclic $ref, prop.required, duplicate keys, single-branch & non-object allOf
-    {
-        CHECK(json_schema_to_gbnf(R"({"$defs":{"a":{"$ref":"#/$defs/a"}},"allOf":[{"$ref":"#/$defs/a"}]})", err).empty() && !err.empty());
-        CHECK(json_schema_to_gbnf(R"({"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a"}},"allOf":[{"$ref":"#/$defs/a"},{"type":"object","properties":{"x":{"type":"integer"}}}]})", err).empty() && !err.empty());
-        CHECK(json_schema_to_gbnf(R"({"$defs":{"a":{"allOf":[{"$ref":"#/$defs/a"}]}},"$ref":"#/$defs/a"})", err).empty() && !err.empty());
-
-        auto req_opt = build(R"({"allOf":[{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"integer"}},"required":["a"]},{"type":"object","properties":{"c":{"type":"boolean"}}}]})");
-        CHECK(req_opt && ok(req_opt, R"({"a":"hi"})") && ok(req_opt, R"({"a":"hi","b":1,"c":true})") && !ok(req_opt, "{}"));
-
-        auto dedup = build(R"({"allOf":[{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]},{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}]})");
-        CHECK(dedup && ok(dedup, R"({"a":1})") && !ok(dedup, R"({"a":1,"a":2})"));
-
-        // Pydantic single-branch allOf wrapper over non-object and recursive object
-        auto wrap_s = build(R"({"allOf":[{"$ref":"#/$defs/s"}],"$defs":{"s":{"type":"string","minLength":2}}})");
-        CHECK(wrap_s && ok(wrap_s, "\"ab\"") && !ok(wrap_s, "\"a\"") && !ok(wrap_s, "{}"));
-
-        auto wrap_rec = build(R"({"$defs":{"Node":{"type":"object","properties":{"v":{"type":"integer"},"next":{"allOf":[{"$ref":"#/$defs/Node"}]}},"required":["v"]}},"$ref":"#/$defs/Node"})");
-        CHECK(wrap_rec && ok(wrap_rec, R"({"v":1})") && ok(wrap_rec, R"({"v":1,"next":{"v":2}})"));
-
-        // Multi-branch non-object allOf
-        auto str_all = build(R"({"allOf":[{"type":"string"},{"minLength":2}]})");
-        CHECK(str_all && ok(str_all, "\"ab\"") && !ok(str_all, "\"a\"") && !ok(str_all, "{}"));
-        auto int_all = build(R"({"allOf":[{"type":"integer","minimum":5},{"type":"integer","maximum":10}]})");
-        CHECK(int_all && ok(int_all, "5") && ok(int_all, "10") && !ok(int_all, "4") && !ok(int_all, "11") && !ok(int_all, "{}"));
-        CHECK(json_schema_to_gbnf(R"({"allOf":[{"enum":["a"]},{"enum":["b"]}]})", err).empty() && !err.empty());
-        // integer + number (Home Assistant's HassFanSetSpeed.percentage): an integer under the number's bounds
-        auto int_num = build(R"({"allOf":[{"type":"integer"},{"type":"number","minimum":0,"maximum":100}]})");
-        CHECK(int_num && ok(int_num, "0") && ok(int_num, "100") && !ok(int_num, "101") && !ok(int_num, "-1") && !ok(int_num, "1.5"));
-        auto num_frac = build(R"({"allOf":[{"type":"number","minimum":0.5,"exclusiveMaximum":10},{"type":"integer"}]})");
-        CHECK(num_frac && !ok(num_frac, "0") && ok(num_frac, "1") && ok(num_frac, "9") && !ok(num_frac, "10"));
-        auto num_huge = build(R"({"allOf":[{"type":"integer"},{"type":"number","maximum":1e300}]})");
-        CHECK(num_huge && ok(num_huge, "123456789"));
-        // bounds at the int64 limits: in-range values keep their exact bound
-        auto near_max = build(R"({"allOf":[{"type":"integer"},{"type":"number","minimum":9.21e18}]})");
-        CHECK(near_max && ok(near_max, "9210000000000000000") && !ok(near_max, "9209999999999999999"));
-        auto exmin_last = build(R"({"type":"integer","exclusiveMinimum":9223372036854775806})");
-        CHECK(exmin_last && ok(exmin_last, "9223372036854775807") && !ok(exmin_last, "9223372036854775806"));
-        auto exmax_last = build(R"({"type":"integer","exclusiveMaximum":-9223372036854775807})");
-        CHECK(exmax_last && ok(exmax_last, "-9223372036854775808") && !ok(exmax_last, "-9223372036854775807"));
-        // a bound past the int64 range on its open side is no limit: the same grammar as no bound at all
-        // (not an exclusive bound stepped off the int64 endpoint)
-        const std::string plain_int = json_schema_to_gbnf(R"({"type":"integer"})", err);
-        const std::string plain_all = json_schema_to_gbnf(R"({"allOf":[{"type":"integer"},{"type":"number"}]})", err);
-        CHECK(!plain_int.empty() && !plain_all.empty());
-        for (const char* open_side : {
-                 R"({"type":"integer","exclusiveMinimum":-9223372036854775809})",
-                 R"({"type":"integer","exclusiveMaximum":9223372036854775808})",
-                 R"({"type":"integer","exclusiveMinimum":-1e300})",
-                 R"({"type":"integer","exclusiveMaximum":1e300})"}) {
-            CHECK(json_schema_to_gbnf(open_side, err) == plain_int);
-        }
-        for (const char* open_side : {
-                 R"({"allOf":[{"type":"integer"},{"type":"number","exclusiveMinimum":-1e300}]})",
-                 R"({"allOf":[{"type":"integer"},{"type":"number","exclusiveMaximum":1e300}]})"}) {
-            CHECK(json_schema_to_gbnf(open_side, err) == plain_all);
-        }
-        // ...and on its closed side admits no int64, so the schema is rejected rather than admitting the endpoint
-        for (const char* none : {
-                 R"({"type":"integer","exclusiveMinimum":9223372036854775807})",
-                 R"({"type":"integer","exclusiveMaximum":-9223372036854775808})",
-                 R"({"type":"integer","minimum":9223372036854775808})",
-                 R"({"type":"integer","maximum":-9223372036854775809})",
-                 R"({"type":"integer","exclusiveMinimum":1e300})",
-                 R"({"type":"integer","maximum":-1e300})",
-                 R"({"allOf":[{"type":"integer"},{"type":"number","exclusiveMinimum":1e300}]})",
-                 R"({"allOf":[{"type":"integer"},{"type":"number","minimum":1e300}]})",
-                 R"({"allOf":[{"type":"integer"},{"type":"number","exclusiveMaximum":-1e300}]})",
-                 R"({"allOf":[{"type":"number","exclusiveMaximum":-9.223372036854775808e18},{"type":"integer"}]})"}) {
-            err.clear();
-            CHECK(json_schema_to_gbnf(none, err).empty() && !err.empty());
-        }
-        // a number schema keeps ignoring its bounds: it has non-int64 values past them
-        auto num_past = build(R"({"type":"number","exclusiveMinimum":1e300})");
-        CHECK(num_past && ok(num_past, "1e301"));
-        auto num_only_huge = build(R"({"type":"number","minimum":-1e300,"maximum":1e300})");
-        CHECK(num_only_huge && ok(num_only_huge, "1.5") && ok(num_only_huge, "-1e100"));
-        auto int_min_num = build(R"({"allOf":[{"type":"integer","minimum":-9223372036854775808},{"type":"number","maximum":5}]})");
-        CHECK(int_min_num && ok(int_min_num, "-9223372036854775808") && ok(int_min_num, "5") && !ok(int_min_num, "6") && !ok(int_min_num, "-9223372036854775809"));
+    for (const std::string& v : {std::string(" \n") + R"({"type":"bogus"})",
+                                 std::string("{ \t}"), std::string("{ \n\"type\":\"bogus\"}")}) {
+        CHECK(!call_ok(g, head + par(v) + flag + tail));
+        CHECK(!call_ok(g, head + flag + par(v) + tail));
     }
-
-    // R2C-1: number_text overflow, ULLONG_MAX, and malformed JSON numbers
-    {
-        auto inf_pos = build(R"({"const":1e309})");
-        CHECK(inf_pos && ok(inf_pos, "1e309"));
-        auto inf_neg = build(R"({"const":-1e309})");
-        CHECK(inf_neg && ok(inf_neg, "-1e309"));
-        auto umax = build(R"({"const":18446744073709551615})");
-        CHECK(umax && ok(umax, "18446744073709551615"));
-        for (const char* bad_num : {R"({"const":-})", R"({"const":01})", R"({"const":1.})", R"({"const":1e+})", R"({"const":1--2})"}) {
-            CHECK(json_schema_to_gbnf(bad_num, err).empty() && !err.empty());
-        }
-    }
-
-    // R2C-3: 16+ digit integer bounds, leading zeros, INT64_MIN safety, inverted bounds
-    {
-        auto big_min = build(R"({"type":"integer","minimum":2000000000000000})");
-        CHECK(big_min && ok(big_min, "2000000000000000") && ok(big_min, "10000000000000000") && !ok(big_min, "1999999999999999"));
-
-        auto min100 = build(R"({"type":"integer","minimum":100})");
-        CHECK(min100 && ok(min100, "100") && ok(min100, "105") && ok(min100, "1000") && !ok(min100, "10") && !ok(min100, "19") && !ok(min100, "99"));
-
-        auto min105 = build(R"({"type":"integer","minimum":105})");
-        CHECK(min105 && ok(min105, "105") && ok(min105, "110") && ok(min105, "1000") && !ok(min105, "15") && !ok(min105, "104"));
-
-        auto min215 = build(R"({"type":"integer","minimum":215})");
-        CHECK(min215 && ok(min215, "215") && ok(min215, "2000") && !ok(min215, "214") && !ok(min215, "209"));
-
-        auto min_i64p1 = build(R"({"type":"integer","minimum":-9223372036854775807})");
-        CHECK(min_i64p1 && ok(min_i64p1, "-9223372036854775807") && ok(min_i64p1, "0") && !ok(min_i64p1, "-9223372036854775808"));
-
-        auto max_i64min = build(R"({"type":"integer","maximum":-9223372036854775808})");
-        CHECK(max_i64min && ok(max_i64min, "-9223372036854775808") && !ok(max_i64min, "-9223372036854775807"));
-
-        CHECK(json_schema_to_gbnf(R"({"type":"integer","minimum":10,"maximum":5})", err).empty() && !err.empty());
-        CHECK(json_schema_to_gbnf(R"({"type":"string","minLength":5,"maxLength":2})", err).empty() && !err.empty());
-        CHECK(json_schema_to_gbnf(R"({"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":1})", err).empty() && !err.empty());
-    }
-
-    // R2C-4: not_strings escaping, proper prefixes, control bytes, empty-only key
-    {
-        auto pref = build(R"({"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":{"type":"integer"}})");
-        CHECK(pref && ok(pref, R"({"n":1})") && ok(pref, R"({"na":2})") && ok(pref, R"({"nam":3})") && ok(pref, R"({"names":4})") &&
-              !ok(pref, R"({"name":5})") && ok(pref, R"({"name":"ok","na":1})"));
-        // Reject raw control bytes and invalid escapes in additional keys; accept valid JSON escapes
-        const std::string raw_nl = "{\"x\ny\":1}";
-        const std::string bad_esc = "{\"x\\zy\":1}";
-        const std::string good_esc = "{\"x\\ny\":1}";
-        CHECK(pref && !ok(pref, raw_nl) && !ok(pref, bad_esc) && ok(pref, good_esc));
-
-        auto meta = build(R"({"type":"object","properties":{"a]b":{"type":"string"},"a-b":{"type":"string"},"^k":{"type":"string"},"a\\b":{"type":"string"},"a\"b":{"type":"string"}},"additionalProperties":{"type":"integer"}})");
-        const std::string k_tab = "{\"a\\tb\":1}";
-        const std::string k_bs = "{\"a\\\\b\":1}";
-        const std::string k_qt = "{\"a\\\"b\":1}";
-        CHECK(meta && ok(meta, R"({"a":1})") && ok(meta, R"({"a]":1})") && ok(meta, R"({"a-":1})") && ok(meta, R"({"^":1})") &&
-              ok(meta, R"({"a_b":1})") && ok(meta, k_tab) &&
-              !ok(meta, R"({"a]b":1})") && !ok(meta, R"({"a-b":1})") && !ok(meta, R"({"^k":1})") &&
-              !ok(meta, k_bs) && !ok(meta, k_qt));
-
-        auto empty_only = build(R"({"type":"object","properties":{"obj":{"type":"object","properties":{"":{"type":"integer"}},"additionalProperties":{"type":"string"}}},"required":["obj"]})");
-        CHECK(empty_only && ok(empty_only, R"({"obj":{"":1,"k":"v"}})") && !ok(empty_only, R"({"obj":{"":"v"}})"));
-    }
-
-    // R2C-5: resolve_ref aliasing, multi-tool $defs isolation, deref stoul overflow, tool_call_gbnf dedup, "*" sentinel
-    {
-        auto alias = build(R"({"$defs":{"user_id":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]},"user-id":{"type":"object","properties":{"s":{"type":"string"}},"required":["s"]}},"type":"object","properties":{"a":{"$ref":"#/$defs/user_id"},"b":{"$ref":"#/$defs/user-id"}},"required":["a","b"]})");
-        CHECK(alias && ok(alias, R"({"a":{"n":1},"b":{"s":"x"}})") && !ok(alias, R"({"a":{"n":1},"b":{"n":2}})"));
-
-        auto non_ascii = build(std::string(R"({"$defs":{")") + "\xE5\x90\x8D" + R"(":{"type":"object","properties":{"s":{"type":"string"}},"required":["s"]},")" +
-                               "\xE5\xB9\xB4" + R"(":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}},"type":"object","properties":{"a":{"$ref":"#/$defs/)" +
-                               "\xE5\x90\x8D" + R"("},"b":{"$ref":"#/$defs/)" + "\xE5\xB9\xB4" + R"("}},"required":["a","b"]})");
-        CHECK(non_ascii && ok(non_ascii, R"({"a":{"s":"x"},"b":{"n":1}})") && !ok(non_ascii, R"({"a":{"s":"x"},"b":{"s":"y"}})"));
-
-        // Two tools with colliding #/$defs/item names must not alias across documents
-        ToolForm saved = tool_form();
-        ToolForm jf;
-        jf.call_open = "<c>";
-        jf.fn_mid = ":";
-        jf.fn_close = "";
-        jf.call_close = "</c>";
-        jf.json_args = true;
-        set_tool_form(jf);
-        std::string tg = tool_call_gbnf(R"([
-            {"name":"t1","parameters":{"$defs":{"item":{"type":"object","properties":{"s":{"type":"string"}},"required":["s"]}},"type":"object","properties":{"x":{"$ref":"#/$defs/item"}},"required":["x"]}},
-            {"name":"t2","parameters":{"$defs":{"item":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}},"type":"object","properties":{"x":{"$ref":"#/$defs/item"}},"required":["x"]}}
-        ])", ToolGrammarOptions{}, err);
-        set_tool_form(saved);
-        auto tgg = Grammar::parse(tg, err);
-        CHECK(tgg && ok(tgg, R"(<c>t1:{"x":{"s":"ok"}}</c>)") && ok(tgg, R"(<c>t2:{"x":{"n":7}}</c>)") &&
-              !ok(tgg, R"(<c>t2:{"x":{"s":"bad"}}</c>)"));
-
-        // Overflowing array index in $ref must not throw uncaught std::out_of_range
-        err.clear();
-        std::string big_ref = tool_call_gbnf(R"([{"name":"f","parameters":{"items":[{"type":"string"}],"type":"object","properties":{"p":{"$ref":"#/items/999999999999999999999999999"}}}}])",
-                                             ToolGrammarOptions{}, err);
-        CHECK(!big_ref.empty() && err.empty());
-
-        // Tool parameter named "req1" must not collide with fn0-req1 permutation rule
-        std::string req_col = tool_call_gbnf(R"([{"name":"f","parameters":{"type":"object","properties":{"req1":{"type":"integer"},"b":{"type":"integer"}},"required":["req1","b"]}}])",
-                                             ToolGrammarOptions{}, err);
-        auto rg = Grammar::parse(req_col, err);
-        CHECK(rg && ok(rg, "<tool_call>\n<function=f>\n<parameter=b>\n2\n</parameter>\n<parameter=req1>\n1\n</parameter>\n</function>\n</tool_call>"));
-
-        // Property literally named "*" must not collide with additionalProperties sentinel
-        auto star_only = build(R"({"type":"object","properties":{"*":{"type":"integer"}},"additionalProperties":false})");
-        CHECK(star_only && ok(star_only, R"({"*":1})") && !ok(star_only, R"({"*":1,"*":2})"));
-
-        auto star_req_addl = build(R"({"type":"object","properties":{"*":{"type":"integer"}},"required":["*"],"additionalProperties":{"type":"string"}})");
-        CHECK(star_req_addl && ok(star_req_addl, R"({"*":1})") && ok(star_req_addl, R"({"*":1,"k":"v"})") &&
-              !ok(star_req_addl, R"({"*":"v"})") && !ok(star_req_addl, R"({"*":1,"*":"v"})"));
-    }
-
-    // Strict count parsing, simultaneous minimum+exclusiveMinimum / maximum+exclusiveMaximum, exact INT64_MIN/INT64_MAX bounds
-    {
-        // get_count 32-bit truncation, negative wrap, and ERANGE overflow must fail
-        for (const char* bad_cnt : {
-                 R"({"type":"string","minLength":4294967296})",
-                 R"({"type":"string","minLength":4294967297})",
-                 R"({"type":"string","maxLength":2147483648})",
-                 R"({"type":"string","minLength":99999999999999999999999})",
-                 R"({"type":"array","items":{"type":"integer"},"minItems":4294967296})",
-                 R"({"type":"array","items":{"type":"integer"},"maxItems":-1})",
-             }) {
-            err.clear();
-            CHECK(json_schema_to_gbnf(bad_cnt, err).empty() && !err.empty());
-        }
-        // Simultaneous minimum + exclusiveMinimum / maximum + exclusiveMaximum keep the tighter bound
-        auto both_min = build(R"({"type":"integer","minimum":0,"exclusiveMinimum":5})");
-        CHECK(both_min && ok(both_min, "6") && ok(both_min, "100") && !ok(both_min, "5") && !ok(both_min, "0"));
-        auto both_min2 = build(R"({"type":"integer","minimum":10,"exclusiveMinimum":5})");
-        CHECK(both_min2 && ok(both_min2, "10") && !ok(both_min2, "9"));
-        auto both_max = build(R"({"type":"integer","maximum":10,"exclusiveMaximum":5})");
-        CHECK(both_max && ok(both_max, "4") && ok(both_max, "-5") && !ok(both_max, "5") && !ok(both_max, "10"));
-        auto both_max2 = build(R"({"type":"integer","maximum":3,"exclusiveMaximum":5})");
-        CHECK(both_max2 && ok(both_max2, "3") && !ok(both_max2, "4"));
-        err.clear();
-        CHECK(json_schema_to_gbnf(R"({"type":"integer","minimum":0,"exclusiveMinimum":9223372036854775807})", err).empty() && !err.empty());
-        // Fractional bounds round inwards
-        auto frac = build(R"({"type":"integer","minimum":0.5,"maximum":2.5})");
-        CHECK(frac && ok(frac, "1") && ok(frac, "2") && !ok(frac, "0") && !ok(frac, "3"));
-        auto frac_ex = build(R"({"type":"integer","exclusiveMinimum":1.5,"exclusiveMaximum":2.5})");
-        CHECK(frac_ex && ok(frac_ex, "2") && !ok(frac_ex, "1") && !ok(frac_ex, "3"));
-        // Exact INT64_MIN / INT64_MAX stay bounded (not erased as unbounded sentinel)
-        auto min_i64 = build(R"({"type":"integer","minimum":-9223372036854775808})");
-        CHECK(min_i64 && ok(min_i64, "-9223372036854775808") && ok(min_i64, "0") && !ok(min_i64, "-9223372036854775809"));
-        auto max_i64 = build(R"({"type":"integer","maximum":9223372036854775807})");
-        CHECK(max_i64 && ok(max_i64, "9223372036854775807") && ok(max_i64, "-1") && !ok(max_i64, "9223372036854775808"));
-        auto exact_i64min = build(R"({"type":"integer","minimum":-9223372036854775808,"maximum":-9223372036854775808})");
-        CHECK(exact_i64min && ok(exact_i64min, "-9223372036854775808") && !ok(exact_i64min, "-9223372036854775809") && !ok(exact_i64min, "-9223372036854775807"));
-        auto up_to_i64max = build(R"({"type":"integer","minimum":5,"maximum":9223372036854775807})");
-        CHECK(up_to_i64max && ok(up_to_i64max, "5") && ok(up_to_i64max, "9223372036854775807") && !ok(up_to_i64max, "4") && !ok(up_to_i64max, "9223372036854775808"));
-        // Overflowing double bounds on the closed side fail cleanly
-        for (const char* bad_bnd : {
-                 R"({"type":"integer","minimum":1e309})",
-                 R"({"type":"integer","maximum":-1e309})",
-             }) {
-            err.clear();
-            CHECK(json_schema_to_gbnf(bad_bnd, err).empty() && !err.empty());
-        }
-    }
-
-    // Reject "type": null / "" / non-string array elements; strict array index & RFC 6901 unescaping in $ref
-    {
-        for (const char* bad_type : {
-                 R"({"type":null})",
-                 R"({"type":""})",
-                 R"({"type":["string",null]})",
-                 R"({"type":[["string"]]})",
-                 R"({"type":[123]})",
-             }) {
-            err.clear();
-            CHECK(json_schema_to_gbnf(bad_type, err).empty() && !err.empty());
-        }
-        // RFC 6901 unescaping (~1 -> /, ~0 -> ~, ~01 -> ~1, ~10 -> /0) in resolve_ref()
-        auto ptr = build(R"({
-            "$defs": {
-                "a/b": {"type": "integer"},
-                "a~b": {"type": "boolean"},
-                "~1": {"type": "string"},
-                "/0": {"type": "null"}
-            },
-            "type": "object",
-            "properties": {
-                "p1": {"$ref": "#/$defs/a~1b"},
-                "p2": {"$ref": "#/$defs/a~0b"},
-                "p3": {"$ref": "#/$defs/~01"},
-                "p4": {"$ref": "#/$defs/~10"}
-            },
-            "required": ["p1", "p2", "p3", "p4"],
-            "additionalProperties": false
-        })");
-        CHECK(ptr && ok(ptr, R"({"p1":7,"p2":true,"p3":"ok","p4":null})") &&
-              !ok(ptr, R"({"p1":"no","p2":true,"p3":"ok","p4":null})"));
-        // Invalid JSON Pointer escape or malformed array index in resolve_ref() must fail
-        for (const char* bad_ref : {
-                 R"({"$defs":{"a~2b":{"type":"integer"}},"$ref":"#/$defs/a~2b"})",
-                 R"({"$defs":{"a~":{"type":"integer"}},"$ref":"#/$defs/a~"})",
-                 R"({"prefixItems":[{"type":"integer"}],"$ref":"#/prefixItems/0foo"})",
-                 R"({"prefixItems":[{"type":"integer"}],"$ref":"#/prefixItems/+0"})",
-                 R"({"prefixItems":[{"type":"integer"}],"$ref":"#/prefixItems/ 0"})",
-                 R"({"prefixItems":[{"type":"integer"}],"$ref":"#/prefixItems/01"})",
-                 R"({"prefixItems":[{"type":"integer"}],"$ref":"#/prefixItems/-0"})",
-             }) {
-            err.clear();
-            CHECK(json_schema_to_gbnf(bad_ref, err).empty() && !err.empty());
-        }
-        // RFC 6901 unescaping in schema.cpp deref() (tool parameter $ref to key with '/' and '~')
-        std::string dg = tool_call_gbnf(R"([{
-            "name": "f",
-            "parameters": {
-                "type": "object",
-                "$defs": {"num/int~v": {"type": "integer"}},
-                "properties": {"x": {"$ref": "#/$defs/num~1int~0v"}},
-                "required": ["x"]
-            }
-        }])", ToolGrammarOptions{}, err);
-        auto dgg = Grammar::parse(dg, err);
-        CHECK(dgg && ok(dgg, "<tool_call>\n<function=f>\n<parameter=x>\n42\n</parameter>\n</function>\n</tool_call>") &&
-              !pre(dgg, "<tool_call>\n<function=f>\n<parameter=x>\nhello"));
-    }
-
-    // Large array maxItems wraps a >kMaxRepetition group in (...)? and must parse cleanly
-    for (const char* schema_json : {
-             R"({"type":"array","items":{"type":"string"},"maxItems":2000})",
-             R"({"type":"array","items":{"type":"string"},"maxItems":2001})",
-         }) {
-        auto arr = build(schema_json);
-        CHECK(arr && ok(arr, "[]") && ok(arr, R"(["a"])") && ok(arr, R"(["a","b"])") && !ok(arr, "[1]"));
-    }
+    CHECK(!call_ok(g, head + par("{\n</parameter>") + flag + tail));
+    CHECK(!pre(g, head + "<parameter=p>\n{\n</parameter>\n</pre>"));
+    CHECK(call_ok(g, head + flag + par("{\n</parameter>") + tail));
+    // Non-Qwen shared-opener form (add_free_text KMP path): brace-led text passes while closing tag and bogus objects fail.
+    ToolForm saved = tool_form(), kf = saved;
+    kf.param_close = "</parameter>";
+    set_tool_form(kf);
+    auto kg = Grammar::parse(tool_call_gbnf(R"([{"name":"f","parameters":{"type":"object","properties":{"p":{"anyOf":[{"type":"string"},{"type":"object","properties":{"type":{"const":"stop"}},"required":["type"],"additionalProperties":false}]}},"required":["p"]}}])",
+                                            ToolGrammarOptions{}, err), err);
+    set_tool_form(saved);
+    auto kcall = [&](const std::string& v) { return head + "<parameter=p>\n" + v + "</parameter>" + tail; };
+    CHECK(kg && call_ok(kg, kcall("{")) && call_ok(kg, kcall("{draft} update")) && call_ok(kg, kcall("{{name}}")) &&
+          call_ok(kg, kcall(R"({"type":"stop"})")) && !call_ok(kg, kcall("{ \t}")) &&
+          !call_ok(kg, kcall("{ \n\"type\":\"bogus\"}")) && !call_ok(kg, kcall("{</parameter>")));
 }
 
 }  // namespace grammar_schema_test
@@ -872,18 +616,26 @@ int run_grammar_schema_test() {
     test_ref();
     test_tools();
     test_ernie55_tool_form();
+    test_message_per_call_form();
+    test_answer_header_form();
     test_shared_block_tool_form();
     test_text_unions();
     test_bare_type_unions();
     test_union_parameters();
     test_open_parameters();
+    test_empty_invoke_close();
     test_optional_after_undeclared();
     test_control_escapes();
+    test_pattern_shorthand_classes();
     test_multibyte_text_end();
     test_boolean_schemas();
     test_schema_regressions();
     test_unordered_nested_objects();
+    test_required_key_order();
     test_mixed_union_and_param_close_exclusion();
+    test_tool_choice_and_schema_regressions();
+    test_strict_keeps_required_enum();
+    test_required_text_or_object();
     if (g_fail) { std::printf("grammar_schema_test: %d failures\n", g_fail); return 1; }
     std::printf("grammar_schema_test: ok\n");
     return 0;

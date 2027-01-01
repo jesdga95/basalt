@@ -2,6 +2,7 @@
 // Host only. The text it produces is the house form tools/check_benchmarks.py enforces.
 #pragma once
 
+#include <map>
 #include <string>
 #include <vector>
 
@@ -12,6 +13,7 @@ struct CommunityGpu {
     double vram_gib = 0, power_w = 0;
     std::string pcie;          ///< maximum generation and current width, e.g. "5.0 x16"; omitted when empty
     double h2d_gbps = 0;       ///< pinned host-to-device copy speed; omitted when 0
+    int sm_mhz = 0, mem_mhz = 0;   ///< highest SM and memory clock samples after measured requests (MHz); omitted when 0
 };
 
 /// One decode fixture of the preset. Each figure is omitted from the row when 0.
@@ -22,15 +24,26 @@ struct CommunityTest {
 };
 
 struct CommunityRow {
-    std::string submitter, date, commit, engine_version, preset, model, os, quant, kv, notes;   // notes is omitted when empty
-    // model: the adapter's model_name; kv: the KV cache format the engine reported ("int8", "fp16")
+    std::string submitter, date, commit, engine_version, preset, model, os, quant, kv, ple_io, notes;   // ple_io and notes are omitted when empty
+    // model: the adapter's model_name; kv: the KV cache format the engine reported ("int8", "fp16");
+    // ple_io: the n-gram table I/O mode ("direct" or "ram") reported by the engine for models with a PLE/Engram table
     std::vector<CommunityGpu> gpus;
     std::string cpu;           ///< "AMD Ryzen 9 9950X, 16 cores"; omitted when empty
     double ram_gib = 0, ram_gbps = 0;   ///< ram_gbps (host read speed) is omitted when 0
     double prefill_16k_tps = 0, prefill_64k_tps = 0, decode_tps = 0;   ///< decode_tps: tokens over decode time, summed over the three fixtures
     CommunityTest tests[3];    ///< conv, struct, prose (kCommunityTestNames)
+    // where this run's routed experts live, from the engine's INFO words (community_placement_fields);
+    // emitted only when reported. Engine output under the preset's locked parameters: no part of a row's id or setup.
+    bool ssd_reported = false;   ///< the engine placed the experts: tier words present or a spill count above zero
+    long long ssd_experts = 0;   ///< routed pairs only the file holds
+    double ssd_experts_gib = 0;  ///< GiB of the file-held experts; emitted when > 0
     std::string engine_args;   ///< the arguments the preset passed the engine, without the model path; omitted when empty
 };
+
+/// The row's placement fields from one session's INFO words (expert_slots, spill_experts, spill_bytes): tier words
+/// or a spill count above zero mark the run as reporting its placement, whose SSD count is the spill count; a dense
+/// model's zeroed spill words without tier words report nothing. A missing word counts as absent.
+void community_placement_fields(const std::map<std::string, std::string>& info, CommunityRow& row);
 
 /// The decode fixtures' names in the order of CommunityRow::tests; they spell the new fields' keys.
 inline constexpr const char* kCommunityTestNames[3] = {"conv", "struct", "prose"};
@@ -50,8 +63,11 @@ std::vector<int> engine_gpu_order(int peer_device, const std::vector<int>& peer_
 std::vector<std::string> split_gpu_ids(const std::string& csv);
 
 /// True when the two rows are one setup: submitter (ASCII letters compared without case), model, quant, every GPU
-/// (name, vram_gib, power_w, in order), cpu, ram_gib and os all match. A field empty or 0 in either row matches; kv is
-/// not compared. tools/check_benchmarks.py (same_setup) applies the same rule and refuses two files holding such rows.
+/// (name, vram_gib, power_w, in order), cpu, ram_gib, os, the GPU mode and share ratio in engine_args all match.
+/// Where the routed experts sit is engine output under the preset's locked parameters, not part of the setup: an
+/// SSD row is one setup with a resident one and replaces its row. Missing hardware fields match either value. An
+/// omitted mode or share matches only another omission. The checker (tools/check_benchmarks.py, same_setup) applies
+/// the same rule. Neither compares kv.
 bool community_same_setup(const CommunityRow& a, const CommunityRow& b);
 
 /// The lowercase hex SHA-256 of `data`.
@@ -60,8 +76,9 @@ std::string sha256_hex(const std::string& data);
 /// The folder name of a model's runs: the model's name with its ASCII letters in lower case.
 std::string community_model_slug(const std::string& model);
 
-/// The file name (without ".json") of a run: the first 12 hex digits of the SHA-256 of the setup the rule above
-/// compares, taken as exact values. tools/check_benchmarks.py (row_id) spells the same text and computes the same id.
+/// The file name (without ".json") of a new run: the first 12 hex digits of the SHA-256 of the setup the rule above
+/// compares, taken as exact values. Placement is no part of the id: every row of a setup shares the file whatever
+/// its ssd_experts. tools/check_benchmarks.py (row_id) spells the same text and computes the same id.
 std::string community_run_id(const CommunityRow& row);
 
 /// The fields of one row file in the house form that the setup rule and the notes use (the others are left default).
@@ -79,9 +96,10 @@ struct CommunityEdit {
     std::string row_text;    ///< the row as the file holds it now
 };
 
-/// Writes the row to <dir>/runs/<model slug>/<id>.json, where `dir` is the community folder (docs/community). A file
-/// already there is this setup's earlier run: it is overwritten and, when `row` has no notes of its own, its notes are
-/// kept. False with `err` set on any failure.
+/// Writes the row to <dir>/runs/<model slug>/<id>.json, where `dir` is the community folder (docs/community).
+/// Updates the same setup in place even if its id omits the GPU layout or uses unreduced weights.
+/// Keeps existing notes when `row` has none, and the spelling of the weights if the filename depends on it.
+/// False with `err` set on any failure.
 bool community_write_run(const std::string& dir, const CommunityRow& row, std::string& err, CommunityEdit* edit = nullptr);
 
 }  // namespace basalt::program

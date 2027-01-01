@@ -99,6 +99,11 @@ public:
     uint64_t id() const { return id_; }
     /// Longest token in the trie matching a prefix of `text`, writing its byte length to `len`; -1 if none.
     int32_t longest_match(std::string_view text, size_t& len) const;
+    /// All tokens in the trie whose bytes are a non-empty prefix of `text`.
+    void prefix_matches(std::string_view text, std::vector<int32_t>& out) const;
+    /// Non-empty, non-end tokens whose bytes contain `,`, and those containing `,`, `"`, or `\`.
+    const std::vector<int32_t>& json_comma_tokens() const { return json_comma_tokens_; }
+    const std::vector<int32_t>& json_key_tokens() const { return json_key_tokens_; }
 
 private:
     friend class GrammarState;
@@ -123,6 +128,8 @@ private:
     std::vector<Node> nodes_;
     std::vector<uint32_t> trie_tokens_;
     std::vector<SubtreeMask> sub_masks_;
+    std::vector<int32_t> json_comma_tokens_;
+    std::vector<int32_t> json_key_tokens_;
     uint32_t max_depth_ = 0;
 };
 
@@ -133,6 +140,8 @@ struct Triggers {
     /// ECMAScript regexes over the output so far; the grammar starts at the first non-empty capture group, else at the
     /// match. A pattern wrapped in ^...$ is first matched against the whole output.
     std::vector<std::string> patterns;
+    /// The grammar fires once: when its root completes, nothing but an end token follows (no second trigger).
+    bool once = false;
     bool lazy() const { return !words.empty() || !tokens.empty() || !patterns.empty(); }
     /// False, with `err` set, if a pattern is not a valid regex.
     bool valid(std::string& err) const;
@@ -159,6 +168,9 @@ public:
     /// Advances over a token's bytes. False, with the state unchanged, if the bytes leave the language. `token_id`
     /// is checked against the trigger tokens while inactive, and against <[id]> references while active.
     bool accept(std::string_view bytes, int32_t token_id = -1);
+    /// Starts a state that waits for its trigger, at the root and with `text` already written. False, with the state
+    /// unchanged, if it is active already or the grammar does not take the text.
+    bool start(std::string_view text);
     /// Whether accept(bytes, token_id) would succeed; the state is not changed.
     bool allows(std::string_view bytes, int32_t token_id = -1) const;
     /// Whether an end token is allowed now.
@@ -187,6 +199,7 @@ public:
     std::vector<std::vector<Element>> stack_elements() const;
 
 private:
+    friend struct JsonKeyAccess;
     struct Arena;
     struct PatternSet;
     struct Utf8 {

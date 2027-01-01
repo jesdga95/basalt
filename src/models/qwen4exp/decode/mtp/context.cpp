@@ -1,5 +1,6 @@
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/kernels/elementwise.hpp"
 
 namespace basalt::core {
 

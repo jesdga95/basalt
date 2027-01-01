@@ -51,6 +51,10 @@ void from_q8(const void* q8_blocks, int64_t rows, int64_t K, void* planes, float
 /// head, whose products only shape drafts.
 void from_f8(const void* codes, const float* row_scales, int64_t rows, int64_t K, void* planes, float* scale, void* stream);
 
+/// A plane matrix's values without its FP32 tensor scale (each code times its UE4M3 scale, exact in bf16) as bf16 rows
+/// out[rows][K]: a prompt chunk's transient operand for the BF16 tensor cores (the product applies the tensor scale).
+void to_bf16(const void* planes, int64_t rows, int64_t K, uint16_t* out, void* stream);
+
 /// The ggml NVFP4 blocks of a plane matrix, for products that read blocks (distinct buffers, `bytes` each).
 void to_blocks(const void* planes, int64_t rows, int64_t K, void* blocks, void* stream);
 

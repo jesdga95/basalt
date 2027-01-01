@@ -30,6 +30,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # the root project's clang-fortify pass for .cu host compiles, from the one file both configurations read
   include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/cuda_host_flags.cmake)
   option(BUILD_TESTING "Build the parity programs" OFF)
+  option(PEER_ADA "Compile vision kernels for sm_89 (Ada) in addition to sm_120" OFF)
   # the root project's `warnings` and `platform` targets, read from the one file both configurations include
   include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/platform.cmake)
 endif()
@@ -65,9 +66,10 @@ if(NOT BASALT_ARM64)
     # the AVX-512 BF16 file is only called after a run-time CPU check
     set_source_files_properties(${VISION_ROOT}/src/vision/gemm_cpu_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
   else()
-    set_source_files_properties(${VISION_ROOT}/src/vision/gemm_cpu.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+    # Keep the AVX2 files below EVEX when a global -march=native enabled AVX-512.
+    set_source_files_properties(${VISION_ROOT}/src/vision/gemm_cpu.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mno-avx512f")
     # the AVX2 bicubic resampler is only called after a run-time CPU check
-    set_source_files_properties(${VISION_ROOT}/src/vision/preprocess_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    set_source_files_properties(${VISION_ROOT}/src/vision/preprocess_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mno-avx512f")
     # the AVX-512 BF16 file is only called after a run-time CPU check
     set_source_files_properties(${VISION_ROOT}/src/vision/gemm_cpu_avx512.cpp
                                 PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512bf16;-mfma")
@@ -86,6 +88,9 @@ if(NOT TARGET cublas_library)
   include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/cublas.cmake)
 endif()
 target_link_libraries(vision_cuda PUBLIC vision_core CUDA::cudart_static cublas_library)
+if(PEER_ADA)
+  target_compile_options(vision_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--generate-code=arch=compute_89,code=sm_89>)
+endif()
 
 add_executable(basalt-vision vision.cpp)
 target_compile_definitions(basalt-vision PRIVATE BASALT_VISION_CUDA)

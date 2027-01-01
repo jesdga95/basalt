@@ -130,6 +130,8 @@ for (const [file, name] of [["app.js", "console"], ["monitor.js", "requests"]]) 
   const ids = [...html.matchAll(/ id="([^"]+)"/g)].map(m => m[1]);
   assert.deepEqual(ids.filter((x, i) => ids.indexOf(x) !== i), [], "element ids are unique across both views");
   const bar = web("topbar.js");
+  assert.ok(bar.indexOf('data-act="config"') > 0 && bar.indexOf('data-act="config"') < bar.indexOf('menu("more"'), "the cogwheel stands before the menu");
+  assert.ok(!/morePop[^]*?data-act="config"[^]*?function sharePop/.test(bar), "and the menu has no entry of its own for the config");
   assert.ok(bar.includes('data-view="console"') && bar.includes('data-view="requests"'));
 }
 // a language switch re-titles the page in place
@@ -138,6 +140,18 @@ for (const [file, name] of [["app.js", "console"], ["monitor.js", "requests"]]) 
   b.ctx.BTI18N.t = k => (k === "static.monitor.basaltRequests" ? "Solicitudes de Basalt" : k);
   b.ctx.onLang("es");
   assert.equal(b.doc.title, "Solicitudes de Basalt");
+}
+
+// A direct view switch leaves the URL alone. Navigation updates it even within the same view.
+{
+  const t = boot("/proxy/"), shell = t.ctx.BTShell;
+  assert.equal(shell.current(), "console");
+  shell.show("requests", false);
+  assert.equal(t.loc.pathname, "/proxy/");
+  assert.equal(shell.current(), "requests");
+  shell.go("requests", "http://h/proxy/api-monitor");
+  assert.equal(t.loc.pathname, "/proxy/api-monitor");
+  assert.equal(t.n.requests.start, 1);
 }
 
 console.log("Web shell: passed");

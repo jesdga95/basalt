@@ -1,0 +1,39 @@
+{
+  "submitter": "piyush97",
+  "date": "2026-12-20",
+  "commit": "76c106bfcd",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 55.9,
+      "sm_mhz": 2827,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "AMD Ryzen 7 9800X3D, 8 cores",
+  "ram_gbps": 56.4,
+  "os": "Linux",
+  "quant": "STQ_PAIR1",
+  "kv": "int8",
+  "prefill_16k_tps": 2590.2,
+  "prefill_64k_tps": 2246.3,
+  "decode_tps": 333.1,
+  "decode_conv_tps": 170.3,
+  "decode_struct_tps": 611.4,
+  "decode_prose_tps": 121.2,
+  "accept_conv_pct": 21.4,
+  "accept_struct_pct": 97.4,
+  "accept_prose_pct": 13.2,
+  "draft_len_conv": 14.6,
+  "draft_len_struct": 14.9,
+  "draft_len_prose": 14.8,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8",
+  "notes": "Basalt v0.10.0 76c106bfcd. STQ 3.00bpw pack (Attn 3.50bpw) so it fits a single 16 GB card; default DFlash 2 drafter; stock 300 W, desktop running on the same GPU."
+}

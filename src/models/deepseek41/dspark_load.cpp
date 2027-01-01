@@ -47,6 +47,7 @@ DsparkDrafter::Impl::~Impl() {
     for (void* p : allocs) cudaFree(p);
     if (owned_vproxy) cudaFree(owned_vproxy);
     if (vhead_ws) cudaFree(vhead_ws);
+    if (h_w1) cudaFreeHost(h_w1);
     if (h_feat) cudaFreeHost(h_feat);
     if (h_pos) cudaFreeHost(h_pos);
     if (ev_staged) cudaEventDestroy(ev_staged);
@@ -254,7 +255,27 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         err = "dspark: the Markov tables are not bf16 rank-256";
         return false;
     }
-    if (!upload_t(*t1, bytes_of(*t1), (void**) &w1) || !upload_t(*t2, bytes_of(*t2), (void**) &w2)) {
+    {
+        core::LoadItem it;
+        it.file = file;
+        it.off = section.offset + g->data_start() + t1->offset;
+        it.bytes = bytes_of(*t1);
+        core::MappedTable w1_tbl;
+        if (!core::alloc_mapped_or_vram(
+                it.bytes, it, "basalt deepseek41", "dspark markov_w1.weight",
+                [&](uint64_t b) -> void* {
+                    void* p = nullptr;
+                    return alloc(&p, (size_t) b) ? p : nullptr;
+                },
+                w1_tbl, err)) {
+            err = "dspark: " + err;
+            return false;
+        }
+        h_w1 = static_cast<uint16_t*>(w1_tbl.host);
+        w1 = static_cast<const uint16_t*>(w1_tbl.dev);
+        reads->add(it);
+    }
+    if (!upload_t(*t2, bytes_of(*t2), (void**) &w2)) {
         err = "dspark: out of device memory (Markov tables)";
         return false;
     }
@@ -316,7 +337,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
               buf(sh_g, (size_t) cap_rows * kFF) && buf(sh_u, (size_t) cap_rows * kFF) &&
               buf(sh_h, (size_t) cap_rows * kFF) && buf(moe_d, (size_t) cap_rows * kUsed * kN) &&
               buf(logits, (size_t) cap_rows * V) && buf(col, (size_t) batch_cap * V) &&
-              buf(w1p, (size_t) cap_rows * kMarkovR) && buf(dconf, (size_t) cap_rows) && buf(hcout, Tn) &&
+              buf(conf_hp, (size_t) cap_rows * kMarkovR) && buf(dconf, (size_t) cap_rows) && buf(hcout, Tn) &&
               buf(feat, kInjectRows * ff) && buf(mainx, kInjectRows * (size_t) kN) &&
               buf(mainxn, kInjectRows * (size_t) kN);
     const size_t xq_bytes = std::max<size_t>({kernels::native_q8_1_bytes((int) ff, kInjectRows),
@@ -326,15 +347,15 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
          alloc(&sh_q1, kernels::native_q8_1_bytes(kN, cap_rows)) &&
          alloc(&sh_q2, kernels::native_q8_1_bytes(kFF, cap_rows)) &&
          alloc(&moe_hq, kernels::native_q8_1_bytes(cap_rows * kUsed * kFF, 1)) &&
-         alloc(&am_ws, argmax_workspace_bytes()) &&
+         alloc(&moe_gws, dspark_moe_group_workspace_bytes()) &&
+         alloc(&markov_ws, dspark_markov_workspace_bytes()) &&
          alloc(&sample_ws, (size_t) batch_cap * dspark_sample_workspace_bytes()) &&
          buf(d_draw_meta, (size_t) batch_cap) && buf(d_q_ids, (size_t) cap_rows * kDsparkQMax) &&
          buf(d_q_p, (size_t) cap_rows * kDsparkQMax) && buf(ids, (size_t) cap_rows * kUsed) &&
          buf(dmeta, kMetaInts) && buf(dpos1, kInjectRows) && buf(x_mask, (size_t) 4 * (kT - 1) * kN) &&
          buf(staged, (size_t) kStages * kInjectRows * kLatent) && buf(s_pos, kInjectRows);
     if (batch_cap > 1) {
-        ok = ok && alloc(&am_ws_batch, dspark_argmax_batch_workspace_bytes(batch_cap)) &&
-             buf(dmeta_b, (size_t) batch_cap * kMetaUpload) && buf(dpos_b, (size_t) cap_rows) &&
+        ok = ok && buf(dmeta_b, (size_t) batch_cap * kMetaUpload) && buf(dpos_b, (size_t) cap_rows) &&
              buf(dsel_b, (size_t) cap_rows * kT) && buf(dlive_b, (size_t) batch_cap) &&
              buf(dtok_b, (size_t) batch_cap * (kT + 1));
     }

@@ -64,6 +64,12 @@ struct SamplerParams {
     uint64_t seed = 0;           // drives Philox, which is counter-based on (seed, token index)
     uint64_t counter = 0;        // absolute draw index of row 0; advance across decode calls
     const int32_t* row_offsets = nullptr;   // optional device array [n_tokens] of draw offsets (tree depth) instead of row index
+    // The wide path only (a list longer than 64): optional device arrays [n_tokens] giving each row its own Philox seed and
+    // absolute draw index, so rows of different requests sample in one call. A row t then draws Philox(row_seeds[t],
+    // row_counters[t]) exactly as the one-row call with that seed and counter does; null (the default) leaves `seed`, `counter`
+    // and `row_offsets` as before. Give both or neither; every other field is shared by the rows.
+    const uint64_t* row_seeds = nullptr;
+    const uint64_t* row_counters = nullptr;
     bool greedy = false;
     const float* logit_bias = nullptr;   // optional device array [n_vocab] added to the logits first; -inf bans
     const uint32_t* allow_mask = nullptr;   // optional device bitmask [(n_vocab + 31) / 32]: bit (v & 31) of word (v >> 5) == 0 bans (-inf)
@@ -84,6 +90,23 @@ struct SamplerParams {
     int q_n = 0;
     int n_drawn = 0;
 };
+
+// Rows of different requests can go in one wide-path call (`row_seeds`, `row_counters`) when each is a plain sampled row and
+// they all draw the same way but for their seed and draw index.  `sampler_rows_batchable`: no greedy, no penalty window, no
+// thinking phase, no bias, mask, kept-list output, drawn drafts or per-row array of its own (those are per request).
+// `sampler_rows_share`: the two rows' sampler settings are equal.  Both are host checks on the params the call would get.
+inline bool sampler_rows_batchable(const SamplerParams& p) {
+    return !p.greedy && p.temperature > 0.0f && p.penalty_last_n <= 0 && p.think_temperature < 0.0f && p.logit_bias == nullptr &&
+           p.allow_mask == nullptr && p.top_ids == nullptr && p.n_top == 0 && p.drafts == nullptr && p.q_ids == nullptr &&
+           p.q_p == nullptr && p.n_drawn == 0 && !p.draw_drafts && p.xtc_prob <= 0.0f && p.row_offsets == nullptr &&
+           p.row_seeds == nullptr && p.row_counters == nullptr;
+}
+inline bool sampler_rows_share(const SamplerParams& a, const SamplerParams& b) {
+    return a.top_k == b.top_k && a.top_p == b.top_p && a.min_p == b.min_p && a.temperature == b.temperature &&
+           a.min_keep == b.min_keep && a.tfs_z == b.tfs_z && a.typical_p == b.typical_p && a.top_a == b.top_a &&
+           a.xtc_prob == b.xtc_prob && a.xtc_thresh == b.xtc_thresh && a.dyna_low == b.dyna_low && a.dyna_high == b.dyna_high &&
+           a.dyna_exp == b.dyna_exp && a.smooth_factor == b.smooth_factor && a.smooth_curve == b.smooth_curve;
+}
 
 // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.
 //
@@ -118,7 +141,7 @@ void sample_tokens_split(int split, const float* logits, int n_tokens, int n_voc
 // ..) and so bit for bit the one-row sample_tokens call of that row: `host_params` (copied to the stream; it must stay readable until the call returns) is one entry per row, row t
 // reads logits[t], history[t] (a row whose params carry penalty_last_n 0 ignores it) and writes out[t].  A greedy row (or
 // temperature <= 0) is left to the caller.  sample_rows_supported says (from the host copy of the params) whether the
-// launch can take these rows: no more than the split's rows, a list of 32 or fewer, no drawn drafts, the stream not
+// launch can take these rows: no more than the split's rows, a list of 64 or fewer, no drawn drafts, the stream not
 // capturing; when false the caller samples row by row.
 bool sample_rows_supported(const SamplerParams* host, int n_rows, int n_vocab, void* stream);
 void sample_rows_sorted(const float* logits, int n_rows, int n_vocab, const int* history, int history_len,
@@ -136,10 +159,16 @@ size_t sampler_wide_bytes(int n_vocab);
 bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream);
 
 // The draft head's tail in one launch (MTP_FUSE_TOP): sample_greedy_cluster's pick, its probability summed as
-// row_top_prob sums it (verify_kernels.hpp), then map_ids through `map` (nullptr: none).  Bitwise those three calls;
+// row_top_prob sums it (below), then map_ids through `map` (nullptr: none).  Bitwise those three calls;
 // false (nothing launched) where sample_greedy_cluster cannot run.  Device pointers; capturable.
 bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, const int32_t* map, int* out, float* probs,
                             void* stream);
+
+// The steps of sample_greedy_top_prob unfused, for a caller whose device cannot run the fused launch (the same
+// outputs, three launches): probs[t] = softmax(logits[t])[ids[t]] for n_rows rows of n_vocab, and
+// ids[t] = table[ids[t]] for n entries (a subset index back to a token id).  Device pointers; capturable.
+void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream);
+void map_ids(int32_t* ids, const int32_t* table, int n, void* stream);
 
 // The penalty-history rows of a verify window, on the host: row t of `out` (T rows of `h` slots) is the last `h`
 // tokens of `tail[0..n_tail)` followed by `window[0..t]`, most recent LAST, -1 in the unused front slots.

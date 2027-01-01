@@ -20,12 +20,19 @@ class ServiceRaw:
     """Service's raw run: the request loop of /v1/completions and the KoboldAI routes."""
 
 
-    def run_raw(self, text, max_new, sampling, cancel, session=None, live=None) -> Iterator[tuple[str, object]]:
+    def run_raw(self, text, max_new, sampling, cancel, session=None, live=None,
+                pin_session=False, generated=None, keep_embeddings=False) -> Iterator[tuple[str, object]]:
         """The raw-completion path (/v1/completions, /api/v1/generate): `text` is the model's prompt as sent -
         no template, no thinking, no tool parsing; what the model writes is what the client gets.  Yields
         ("piece", str) per decoded piece, ("ping", None) as heartbeat, ("done", {...}) last (finish,
         completion_tokens, prompt_tokens, reused, timings).  `text` may be a PromptText (the engine tokenizes)
-        or a list of ids.  The server's sampling defaults fill the fields the request leaves out, as on the chat path."""
+        or a list of ids.  The server's sampling defaults fill the fields the request leaves out, as on the chat path.
+        `generated`, when a list, collects the reply's token ids (the stop token excluded) as they are generated -
+        the streaming session continues its context with them. `keep_embeddings` leaves the embeddings file in
+        place for a streaming session that will reuse it; the session owner removes it when the session ends."""
+        max_new = self.output_cap(max_new)
+        if isinstance(text, PromptText):
+            text.max_new = max_new
         sampling = self.with_defaults(sampling)
         par = bool(getattr(self.engine, "batch", 0))
         st = {} if par else self.status
@@ -40,7 +47,8 @@ class ServiceRaw:
         counted_last = engine_last0
         path = getattr(self.request_ctx, "path", None) or "/v1/completions"
         arrived = getattr(self.request_ctx, "arrived", None) or time.time()
-        stamps, takes_stamps = {}, "stamps" in inspect.signature(self.engine.generate).parameters   # as in run()
+        params = inspect.signature(self.engine.generate).parameters
+        stamps, takes_stamps = {}, "stamps" in params
         kv_refused = None
         emb = getattr(self.embeddings, "path", None)
         with self.status_lock:
@@ -89,6 +97,8 @@ class ServiceRaw:
                                    "prompt_tokens": len(ids)}
                     return
             with turn:
+                if hasattr(self.engine, "request_lines"):
+                    turn.enter_context(self.engine.request_lines())
                 try:
                     with self.status_lock:
                         self.status["queued"] -= 1
@@ -108,6 +118,8 @@ class ServiceRaw:
                     if not takes_stamps:
                         stamps["admitted"] = st["started"]
                     more = {"stamps": stamps} if takes_stamps else {}
+                    if pin_session and "pin_session" in params:
+                        more["pin_session"] = True
                     before = getattr(self.engine, "last", None)
                     if live is not None:
                         live.state = "prompt"
@@ -132,6 +144,7 @@ class ServiceRaw:
                                             and st.get("prompt_tokens") != ids.n:
                                         with self.status_lock:
                                             st.update(prompt_tokens=ids.n, max_tokens=ids.max_new or max_new)
+                                    self._note_read_reused(st)
                                     last_out = time.monotonic()
                                     yield "ping", None
                                     continue
@@ -179,11 +192,18 @@ class ServiceRaw:
                         finally:
                             try:
                                 gen.close()
+                            except EngineError as e:
+                                if finish != "disconnect" and not cancel.is_set():
+                                    finish = "error"
+                                    print(f"[server] error: engine reported {e}", flush=True)
+                                    raise
                             except EngineSilent as e:
                                 finish = "error"
                                 self._say_died(e)
                                 if not cancel.is_set():
                                     raise
+                        if generated is not None:
+                            generated.extend(seg)      # the reply's ids, stop excluded: a session continues with them
                         run_last = getattr(self.engine, "last", None)
                         _, _, hit_cap = pass_effective(
                             self.engine, pass_last0, cap, max_new, n, len(seg), drained=drained,
@@ -216,6 +236,8 @@ class ServiceRaw:
                     finish = "disconnect"
                     raise
                 finally:
+                    if live is not None:            # generation is over: answer now hears "finished" from here on
+                        live.state = "finished"
                     with self.status_lock:
                         if st.get("busy"):
                             last = dict(getattr(self.engine, "last", {}) or {}) \
@@ -235,7 +257,7 @@ class ServiceRaw:
                                 self.status.update(busy=False)
                                 self.status.pop("tail", None)
         finally:
-            if emb:
+            if emb and not keep_embeddings:
                 Path(emb).unlink(missing_ok=True)
         if stops is not None and stops.hit is None and stops.held:
             yield "piece", stops.flush()                # the held tail was not a stop string

@@ -527,8 +527,12 @@ bool parse_basalt_rows(const char* data, size_t len, std::vector<ParsedRow>& out
         const float lp_target = static_cast<float>(std::strtod(s, &ep));
         if (ep == s) { err = "malformed row line: expected lp_target"; return false; }
         s = ep;
-        (void) std::strtod(s, &ep);
+        const double lse = std::strtod(s, &ep);
         if (ep == s) { err = "malformed row line: expected lse"; return false; }
+        if (!std::isfinite(lp_target) || !std::isfinite(lse)) {
+            err = "non-finite target log-probability or normalization at pos " + std::to_string(pos);
+            return false;
+        }
         s = ep;
 
         ParsedRow row;
@@ -555,6 +559,10 @@ bool parse_basalt_rows(const char* data, size_t len, std::vector<ParsedRow>& out
             }
             s = ep;
             const float lp = static_cast<float>(lpd);
+            if (!std::isfinite(lp)) {
+                err = "non-finite log-probability at pos " + std::to_string(pos) + ", token " + std::to_string(id);
+                return false;
+            }
             const int32_t id32 = static_cast<int32_t>(id);
             if (first || lp > best_lp) {
                 best_lp = lp;

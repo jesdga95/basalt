@@ -6,6 +6,9 @@
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/platform/clock.hpp"
+#include "basalt/platform/memory.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <cuda_runtime.h>
 
@@ -13,6 +16,7 @@
 #include <cstdio>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -25,6 +29,18 @@ size_t free_vram() {
     size_t f = 0, t = 0;
     basalt::core::gpu_mem_info(&f, &t);
     return f;
+}
+
+// Drivers that charge allocations against a system commit limit may retire released virtual memory asynchronously.
+size_t wait_for_freed(size_t before, size_t want, size_t tol) {
+    size_t freed = 0;
+    for (int i = 0; i <= 160; ++i) {
+        const size_t cur = free_vram();
+        freed = cur > before ? cur - before : 0;
+        if (freed + tol >= want) return freed;
+        if (i < 160) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return freed;
 }
 
 // every byte of the first `bytes` of `p` equals `v`
@@ -67,10 +83,18 @@ int main() {
     }
     // back 200000 cells: the old cells kept, the new ones zero, the same addresses
     const int64_t c0 = a.cells();
-    const size_t before = free_vram();
+    // On Linux UMA, cudaMemGetInfo includes unrelated host allocations. Check the arena's own mappings there.
+    const bool unified = basalt::core::current_device_unified_memory();
+    const bool shared_commit = unified && basalt::platform::available_commit().has_value();
+    const bool measure_free = !unified || shared_commit;
+    const uint64_t initial_bytes = a.mapped_bytes();
+    const size_t before = measure_free ? free_vram() : 0;
     const uint64_t add = a.grow_bytes(200000);
     if (add == 0 || !a.map(200000, err) || a.cells() < 200000) return fail("map more", err);
-    if (before - free_vram() + (4u << 20) < add) return fail("VRAM taken");
+    if (a.mapped_bytes() != initial_bytes + add) return fail("mapped growth");
+    const size_t tol = shared_commit ? (16u << 20) : (4u << 20);
+    const size_t taken_after = measure_free ? free_vram() : 0;
+    if (measure_free && (before < taken_after || before - taken_after + tol < add)) return fail("VRAM taken");
     for (size_t i = 0; i < page_bytes.size(); ++i) {
         if (a.array(i) != base[i]) return fail("address moved");
         const uint64_t b0 = (uint64_t) c0 / kPage * page_bytes[i], b1 = (uint64_t) 200000 / kPage * page_bytes[i];
@@ -78,9 +102,10 @@ int main() {
         if (!all(a.array(i) + b0, b1 - b0 - page_bytes[i], 0)) return fail("new cells zero");
     }
     // give back down to 10000: the VRAM back, the first cells as they were
-    const size_t mid = free_vram();
+    const size_t mid = measure_free ? free_vram() : 0;
     if (!a.unmap(10000, err) || a.cells() != c0) return fail("unmap", err);
-    if (free_vram() - mid + (4u << 20) < add) return fail("VRAM not given back");
+    if (a.mapped_bytes() != initial_bytes) return fail("mapped shrink");
+    if (measure_free && wait_for_freed(mid, (size_t) add, tol) + tol < add) return fail("VRAM not given back");
     for (size_t i = 0; i < page_bytes.size(); ++i)
         if (!all(a.array(i), (uint64_t) c0 / kPage * page_bytes[i], (uint8_t) (i + 1))) return fail("kept after unmap");
     // to nothing, then the whole context
@@ -204,8 +229,22 @@ int main() {
     {
         constexpr int64_t kGrid = 128 * kPage;
         const uint64_t gran = basalt::core::vmm::granularity();
+        uint64_t created = 0, released = 0;
+        const basalt::core::PageSource pages{
+            [&](uint64_t bytes, bool* oom) {
+                const auto handle = basalt::core::vmm::create(bytes, oom);
+                if (handle) created += bytes;
+                return handle;
+            },
+            [&](unsigned long long handle) {
+                basalt::core::vmm::release(handle);
+                released += gran;
+            },
+        };
+        // A paging driver can move its global free-memory reading when an already-held page is mapped.
+        const bool check_free_vram = measure_free && !basalt::platform::gpu_memory_pages();
         basalt::core::KvReservoir res;
-        if (!res.open(gran, basalt::core::vmm_page_source())) return fail("open the reservoir");
+        if (!res.open(gran, pages)) return fail("open the reservoir");
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess) return fail("the current device");
         basalt::core::KvArena r, plain;   // `r` is opened with the card's reservoir set, `plain` without one
@@ -223,36 +262,45 @@ int main() {
         if (!r.map(kGrid, err) || !plain.map(kGrid, err) || !same()) return fail("map before the floor", err);
         if (res.owned_bytes() != r.mapped_bytes() || res.free_bytes() != 0) return fail("the arena's pages are the reservoir's");
         const uint64_t floor = r.bytes_for(4 * kGrid);
-        if (!res.hold(floor, gran, basalt::core::vmm_page_source(), err)) return fail("hold the floor", err);
+        if (!res.hold(floor, gran, pages, err)) return fail("hold the floor", err);
         if (res.owned_bytes() != floor || res.free_bytes() != floor - r.mapped_bytes()) return fail("the cells backed before count toward the floor");
         // inside the floor
-        const size_t held = free_beside();
+        if (created != floor || released != 0) return fail("the driver holds exactly the floor");
+        const size_t held = check_free_vram ? free_beside() : 0;
         const uint64_t b1 = (uint64_t) kGrid / kPage * page_bytes[0];
         if (cudaMemset(r.array(0), 0x77, (size_t) b1) != cudaSuccess) return fail("fill under the floor");
-        if (!r.map(4 * kGrid, err) || res.free_bytes() != 0 || !near(free_beside(), held)) return fail("a grow inside the floor takes no device memory", err);
+        if (!r.map(4 * kGrid, err) || res.free_bytes() != 0 || created != floor || released != 0 || (check_free_vram && !near(free_beside(), held)))
+            return fail("a grow inside the floor takes no device memory", err);
         if (!all(r.array(0), b1, 0x77) || !all(r.array(0) + b1, 3 * b1, 0)) return fail("old cells kept, new ones zero under the floor");
         if (cudaMemset(r.array(0), 0x33, (size_t) (4 * b1)) != cudaSuccess) return fail("fill the floor");
         if (!plain.map(4 * kGrid, err) || !same()) return fail("the same cells as without a reservoir", err);
         // above the floor: device memory, as without one
-        const size_t before = free_vram();
+        const size_t before = check_free_vram ? free_vram() : 0;
         const uint64_t add = r.grow_bytes(8 * kGrid);
-        if (add == 0 || !r.map(8 * kGrid, err) || res.owned_bytes() != r.mapped_bytes() || before - free_vram() + (4u << 20) < add)
+        if (add == 0 || !r.map(8 * kGrid, err) || res.owned_bytes() != r.mapped_bytes() || created != floor + add || released != 0)
             return fail("a grow above the floor takes device memory", err);
+        if (check_free_vram) {
+            const size_t after = free_vram();
+            const size_t used = before > after ? before - after : 0;
+            if (used + (4u << 20) < add) return fail("a grow above the floor uses free VRAM");
+        }
         if (!plain.map(8 * kGrid, err) || !same()) return fail("the same cells above the floor", err);
         // the same cuts, and the floor is never undercut: its pages come back to it, the rest go to the driver
         for (const int64_t cut : {5 * kGrid + 1, 3 * kGrid, kGrid + 1, (int64_t) 0}) {
             if (r.unmap_bytes(cut) != plain.unmap_bytes(cut)) return fail("the same unmap_bytes with a reservoir");
-            const size_t f0 = free_beside();
+            const size_t f0 = check_free_vram ? free_beside() : 0;
+            const uint64_t released_before = released;
             const uint64_t gone = r.unmap_bytes(cut), above = r.mapped_bytes() > floor ? std::min(gone, r.mapped_bytes() - floor) : 0;
             if (!r.unmap(cut, err)) return fail("unmap with a reservoir", err);
-            if (!near(free_beside(), f0 + above)) return fail("only the pages above the floor go back to the driver");
+            if (created != floor + add || released - released_before != above || (check_free_vram && !near(free_beside(), f0 + above))) return fail("only the pages above the floor go back to the driver");
             if (!plain.unmap(cut, err) || !same()) return fail("the same cut with a reservoir", err);
             if (res.owned_bytes() != std::max(floor, r.mapped_bytes()) || res.free_bytes() != res.owned_bytes() - r.mapped_bytes())
                 return fail("the floor is whole after a cut");
         }
-        if (res.free_bytes() != floor || !near(free_beside(), held)) return fail("the floor stays held with nothing backed");
+        if (res.free_bytes() != floor || released != add || (check_free_vram && !near(free_beside(), held))) return fail("the floor stays held with nothing backed");
         // the floor's pages again: they held 0x33, and read zero
-        if (!r.map(4 * kGrid, err) || !all(r.array(0), 4 * b1, 0) || !near(free_beside(), held)) return fail("a page taken again is zero", err);
+        if (!r.map(4 * kGrid, err) || created != floor + add || released != add || !all(r.array(0), 4 * b1, 0) ||
+            (check_free_vram && !near(free_beside(), held))) return fail("a page taken again is zero", err);
     }
     std::puts("kv arena: whole pages backed and zeroed on demand, given back past the cut, addresses fixed, mappings "
               "on a grid, segments of a borrowed range, a floor's pages kept");

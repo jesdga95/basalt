@@ -21,6 +21,35 @@ int64_t image_lend_floor(const std::vector<int32_t>& slot_of, const std::vector<
 int64_t image_lend_floor_rows(const std::vector<int32_t>& slot_of, const std::vector<uint8_t>& in_ram, int64_t live,
                               size_t row0, size_t row1);
 
+/// Cache slots an encode may borrow from `live` live slots: the tail down to the lower of `floor` (the RAM-backed
+/// floor) and `prompt_first` (the prompt path's loan start, or negative when it holds no loan), or all `live` slots
+/// when `file_refill` is true so refill may read non-RAM experts back from the mapped file.
+int64_t image_lend_room(int64_t live, int64_t floor, int64_t prompt_first, bool file_refill);
+
+/// Whether trimming spare elastic KV cells can help an encode needing `need_slots` from `live` live slots: true when
+/// `need_slots > live` (the cache must grow to fit at all), or when `need_slots > ram_room` and either `file_refill`
+/// is off or the card's rows `[row0, row1)` hold an unplaced expert in RAM that cache regrowth could pull in.
+bool image_kv_giveback_needed(int64_t need_slots, int64_t live, int64_t ram_room,
+                              const std::vector<int32_t>& slot_of, const std::vector<uint8_t>& in_ram,
+                              size_t row0, size_t row1, bool file_refill);
+
+/// Whether the slots still lent (`lent` of them) are an image encode's whose refill failed: no encode holds them any more
+/// and no prompt read took them over (a read's loan names its chunk in `lent_chunk`).
+bool image_loan_owed(bool encoder_attached, size_t lent, int64_t lent_chunk);
+
+/// Whether the slots still lent are a prompt read's: no image was let in beside them, so an image command's cleanup leaves
+/// them, their chunk and their layout as they are.
+bool prompt_loan_out(size_t lent, int64_t lent_chunk);
+
+/// Whether a prompt read's loan has to be returned for it: its slots are still lent and no read is open. The chunk alone
+/// names the owner, not whether its read is over.
+bool prompt_loan_owed(bool read_open, size_t lent, int64_t lent_chunk);
+
+/// Gives the slots of `lent` (expert, slot) their experts back once `landed` says every copy is there. Only then does
+/// `slot_of` name the slots again and the list empty. A failure changes neither, so a later call can try again.
+bool return_loan(std::vector<std::pair<int32_t, int32_t>>& lent, std::vector<int32_t>& slot_of,
+                 const std::function<bool()>& landed);
+
 /// One session's elastic KV: the cells it backs now, the cells it must keep (what it holds, and a decoding slot's
 /// next window), and whether a request is decoding in it.
 struct KvHold {

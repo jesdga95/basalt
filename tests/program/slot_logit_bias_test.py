@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Each Qwen4 or Flash-Next slot draws with its request's logit bias, even across shared windows.
+"""Each slot draws with its request's logit bias, even across shared windows.
 
     slot_logit_bias_test.py ENGINE MODEL.basalt [ENGINE ARGS...]
 """
@@ -39,7 +39,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="basalt_slot_bias_") as tmp:
         for slots in (1, 2):
             eng = Engine([engine, "--model", model, "--serve", "--max-running", str(slots),
-                          "--kv", "int8", "--max-context", "8192", "--prompt-cache", "0", *extra],
+                          "--max-context", "8192", "--prompt-cache", "0", *extra],
                          Path(tmp) / "engine.log")
             try:
                 check(eng, slots)

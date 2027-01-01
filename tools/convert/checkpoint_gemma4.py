@@ -14,9 +14,10 @@ routed experts) straight from the official BF16 checkpoint, for tools/convert/co
                         padded with zero rows and columns to a multiple of 128; with --mlp-nvfp4 the MLP's three
                         projections NVFP4_PLANES (type 45: the experts' rounding, the scales in 128-row tiles) with the
                         tensor scale as `<name>.scale`; the token embedding BF16 as stored; the
-                        output head (the tied embedding) F8_E4M3 rows with an FP32 scale per row (`output.scale`); the
-                        router F32 with its input scale and 1 / sqrt(hidden) folded into the columns; norms and layer
-                        scalars F32 (exact). The assistant drafter's tensors (`--drafter DIR`) as `assistant.*`.
+                        output head (the tied embedding or lm_head.weight) F8_E4M3 rows with an FP32 scale per row
+                        (`output.scale`); the router F32 with its input scale and 1 / sqrt(hidden) folded into the
+                        columns; norms and layer scalars F32 (exact). The assistant drafter's tensors (`--drafter DIR`)
+                        as `assistant.*`.
   vision/mmproj       the vision tower as llama.cpp's clip GGUF (projector gemma4v): the patch embedding as the F32
                         convolution [out][channel][row][column], the column and row position tables F32, the products
                         BF16 as stored, the norms and the standardisation F32, the embedding projection as
@@ -42,19 +43,19 @@ import time
 import numpy as np
 
 import checkpoint as C
+from checkpoint_gemma4_config import normalize_text_config as _normalize_text_config
 import checkpoint_qwen35 as Q
 import model_sections as S
+from checkpoint_gemma4_metadata import ARCH, model_config_kv, tokenizer_kv
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 
-ARCH = "gemma4"
 TYPE_ID = {"F32": 0, "BF16": 30, "NVFP4": 40, "F8_E4M3": 44, "NVFP4_PLANES": 45}
 NVFP4 = 40
 MXFP8 = 46
-BYTE = 6                      # llama.cpp's token type of a byte-fallback token
 ROWS_PER_JOB = 4096
 F8ROWS_SUB_ROWS = 256         # upper bound on rows processed at once by an f8rows job
 _F8ROWS_SUB_ELEMS = 1 << 16   # element budget per f8rows sub-chunk for cache-resident buffers
@@ -70,10 +71,8 @@ ASSIST = "model."             # the assistant's own text model
 MODEL_TYPES = {"gemma4": "gemma4_text", "gemma4_unified": "gemma4_unified_text"}
 ASSIST_TYPES = {"gemma4_assistant": "gemma4_text", "gemma4_unified_assistant": "gemma4_unified_text"}
 
-
 def pad_to(n: int, m: int = PAD) -> int:
     return (n + m - 1) // m * m
-
 
 class Tensor:
     def __init__(self, name, form, src, how, ne, extra=None):
@@ -83,7 +82,6 @@ class Tensor:
     def expected_bytes(self) -> int:
         n = int(np.prod(self.ne))
         return {"F32": 4 * n, "BF16": 2 * n, "F8_E4M3": n, "NVFP4_PLANES": n // 64 * 36}[self.form]
-
 
 # ------------------------------------------------------------------ the dense tensors
 class Plan:
@@ -96,11 +94,22 @@ class Plan:
         if mt not in MODEL_TYPES or tc.get("model_type") != MODEL_TYPES[mt]:
             raise S.ConvertError(f"config.json: model_type {mt} / {tc.get('model_type')}, expected one of "
                                  + ", ".join(f"{a} / {b}" for a, b in MODEL_TYPES.items()))
+        tc = _normalize_text_config(tc)
         for k, want in (("attention_bias", False), ("hidden_size_per_layer_input", 0), ("num_kv_shared_layers", 0),
-                        ("use_double_wide_mlp", False), ("hidden_activation", "gelu_pytorch_tanh"),
-                        ("tie_word_embeddings", True)):
+                        ("use_double_wide_mlp", False), ("hidden_activation", "gelu_pytorch_tanh")):
             if tc.get(k, want) != want:
                 raise S.ConvertError(f"config.json: {k} = {tc.get(k)!r}; the engine runs {want!r}")
+        if ("tie_word_embeddings" in tc and "tie_word_embeddings" in ck.config
+                and tc["tie_word_embeddings"] != ck.config["tie_word_embeddings"]):
+            raise S.ConvertError(
+                f"config.json: tie_word_embeddings ({ck.config['tie_word_embeddings']!r}) disagrees with "
+                f"text_config.tie_word_embeddings ({tc['tie_word_embeddings']!r})")
+        tied = tc.get("tie_word_embeddings", ck.config.get("tie_word_embeddings", True))
+        if not isinstance(tied, bool):
+            raise S.ConvertError(f"config.json: tie_word_embeddings = {tied!r}; expected bool")
+        self.tied = tied
+        if tied and "lm_head.weight" in ck.t:
+            raise S.ConvertError("config.json: tie_word_embeddings is True, but the checkpoint has lm_head.weight")
         self.n_layers = int(tc["num_hidden_layers"])
         self.h = int(tc["hidden_size"])
         self.n_vocab = int(tc["vocab_size"])
@@ -116,10 +125,8 @@ class Plan:
         self.tensors: dict[str, Tensor] = {}
         P = TEXT
         self._f32("token_embd.weight", P + "embed_tokens.weight", [self.h, self.n_vocab], form="BF16")
-        self.tensors["output.weight"] = Tensor("output.weight", "F8_E4M3", P + "embed_tokens.weight", "rows",
-                                               [self.h, self.n_vocab])
-        self.tensors["output.scale"] = Tensor("output.scale", "F32", P + "embed_tokens.weight", "row_scales",
-                                              [self.n_vocab])
+        head_src = P + "embed_tokens.weight" if self.tied else "lm_head.weight"
+        self._f8("output.weight", head_src, [self.h, self.n_vocab], per_row=True)
         self._f32("output_norm.weight", P + "norm.weight", [self.h])
         for l in range(self.n_layers):
             full = self.kinds[l] == "full_attention"
@@ -159,8 +166,9 @@ class Plan:
                                                                  {"scale": L + "router.scale"})
         if drafter is not None:
             self._drafter(drafter)
-        missing = [k for k in ck.t if k.startswith(P) and ".experts." not in k and ".router.per_expert_scale" not in k
-                   and ".router.scale" not in k and not any(t.src == k for t in self.tensors.values())]
+        missing = [k for k in ck.t if k.startswith((P, "lm_head.")) and ".experts." not in k
+                   and ".router.per_expert_scale" not in k and ".router.scale" not in k
+                   and not any(t.src == k for t in self.tensors.values())]
         if missing:
             raise S.ConvertError("checkpoint tensors with no pack counterpart: " + ", ".join(missing[:8]))
 
@@ -170,6 +178,7 @@ class Plan:
         if mt not in ASSIST_TYPES or tc.get("model_type") != ASSIST_TYPES[mt]:
             raise S.ConvertError(f"{dr.dir}/config.json: model_type {mt} / {tc.get('model_type')}, expected one of "
                                  + ", ".join(f"{a} / {b}" for a, b in ASSIST_TYPES.items()))
+        tc = _normalize_text_config(tc)
         if int(c["backbone_hidden_size"]) != self.h:
             raise S.ConvertError("the drafter's backbone width is not the model's")
         if c.get("use_ordered_embeddings"):
@@ -299,7 +308,6 @@ class Plan:
                 raise S.ConvertError(f"{name}: {b}")
             yield b
 
-
 _BF16_U16 = np.arange(65536, dtype=np.uint16)
 _BF16_NONFINITE = (_BF16_U16 & np.uint16(0x7F80)) == np.uint16(0x7F80)
 _BF16_F64 = S._bf16_to_f32(np.where(_BF16_NONFINITE, np.uint16(0), _BF16_U16)).astype(np.float64)
@@ -315,10 +323,8 @@ _F64_SUB_MAGIC = np.float64(1 << 43)                  # ULP 2^-9; rounds subnorm
 _U64_49, _U64_1, _U64_15 = np.uint64(49), np.uint64(1), np.uint64(0xF)
 _U8_0, _U8_7 = np.uint8(0), np.uint8(7)
 
-
 def _f8_scale(amax: float) -> float:
     return float(np.float32(amax) / np.float32(448)) if amax > 0 else 1.0
-
 
 def _f8_lut(sc: float) -> np.ndarray:
     """BF16->E4M3 rounding table for one tensor scale; non-finite BF16 bit patterns carry the 0x7F sentinel."""
@@ -333,9 +339,7 @@ def _f8_lut(sc: float) -> np.ndarray:
     _F8_LUT_LOCAL.entry = (key, lut)
     return lut
 
-
 _AMAX: dict = {}
-
 
 def _amax(ck, src) -> float:
     key = (str(ck.dir), src)
@@ -343,9 +347,7 @@ def _amax(ck, src) -> float:
         _AMAX[key] = float(_row_amax(ck, src).max())
     return _AMAX[key]
 
-
 _ROW_AMAX: dict = {}
-
 
 def _row_amax(ck, src) -> np.ndarray:
     key = (str(ck.dir), src)
@@ -366,7 +368,6 @@ def _row_amax(ck, src) -> np.ndarray:
                 b.max(axis=-1, out=out[r:r + n])
             _ROW_AMAX[key] = (out.astype(np.uint32) << np.uint32(16)).view(np.float32)
     return _ROW_AMAX[key]
-
 
 # ------------------------------------------------------------------ routed experts
 class Experts:
@@ -420,12 +421,10 @@ class Experts:
                 raise S.ConvertError(b)
             yield b
 
-
 def _nvfp4_matrix(u: np.ndarray, x: np.ndarray):
     gs = Q.fp4q_global(float(np.abs(x).max()))
     codes, sc = Q.fp4q_bf16(u, x, gs)
     return C.nvfp4_rows(codes, sc).tobytes(), gs
-
 
 def _expert_blobs_mxfp8(gu_path, gu_off, dn_path, dn_off, h, ff, e0, n, pes) -> bytes:
     out = []
@@ -441,7 +440,6 @@ def _expert_blobs_mxfp8(gu_path, gu_off, dn_path, dn_off, h, ff, e0, n, pes) -> 
         dk[:, :ff] = dn * np.float64(pes[i])   # no tail in an MXFP8 blob: the per-expert scale rides in the down weights (exact)
         out += [C.mxfp8_matrix(gu[:ff]), C.mxfp8_matrix(gu[ff:]), C.mxfp8_matrix(dk)]
     return b"".join(out)
-
 
 def _expert_blobs(gu_path, gu_off, dn_path, dn_off, h, ff, e0, n, pes) -> bytes:
     out = []
@@ -461,7 +459,6 @@ def _expert_blobs(gu_path, gu_off, dn_path, dn_off, h, ff, e0, n, pes) -> bytes:
             return f"expert {e}: a scale that is not finite and positive"
         out += [bg, bu, bd, tail.tobytes()]
     return b"".join(out)
-
 
 def _e4m3_round_f64_inplace(x: np.ndarray, u: np.ndarray, t: np.ndarray, neg: np.ndarray,
                             sub: np.ndarray, sgn: np.ndarray, out: np.ndarray) -> None:
@@ -487,7 +484,6 @@ def _e4m3_round_f64_inplace(x: np.ndarray, u: np.ndarray, t: np.ndarray, neg: np
     np.left_shift(neg.view(np.uint8), _U8_7, out=sgn)
     np.bitwise_or(out, sgn, out=out)
 
-
 def _job_f8(path, off, src_cols, K, row0, rows, src_rows, sc):
     # rows [row0, row0 + rows) of the padded [.][K] matrix; source rows past src_rows and columns past src_cols are 0
     lut = _f8_lut(sc)
@@ -504,7 +500,6 @@ def _job_f8(path, off, src_cols, K, row0, rows, src_rows, sc):
     out[:have, :src_cols] = codes
     raw = out.tobytes()
     return "a non-finite value" if b"\x7f" in raw else raw
-
 
 def _job_f8rows(path, off, src_cols, K, row0, rows, src_rows, sc):
     if rows == 0 or K == 0:
@@ -556,7 +551,6 @@ def _job_f8rows(path, off, src_cols, K, row0, rows, src_rows, sc):
                 out[r:r + n, :src_cols] = Q.e4m3_round(x)
     return out.tobytes()
 
-
 def _job(args):
     if args[0] == "experts":
         return (_expert_blobs_mxfp8 if args[1] == MXFP8 else _expert_blobs)(*args[2:])
@@ -565,171 +559,10 @@ def _job(args):
     return _job_f8(*args[1:])
 
 
-# ------------------------------------------------------------------ tokenizer
-def _byte_spelling():
-    """GPT-2's byte alphabet: a printable byte stands for itself, the others for U+0100 upward in byte order."""
-    out, nxt = {}, 256
-    for b in range(256):
-        plain = 33 <= b <= 126 or 161 <= b <= 172 or 174 <= b <= 255
-        out[b] = chr(b) if plain else chr(nxt)
-        if not plain:
-            nxt += 1
-    return out
-
-
-def tokenizer_kv(ck: C.Checkpoint) -> dict:
-    """The checkpoint's SentencePiece-style BPE (normalizer: space -> U+2581, byte fallback) as the engine's BPE tables:
-    a token's bytes are its text with U+2581 as a space, spelled in GPT-2's byte alphabet; a byte-fallback token keeps
-    its `<0xNN>` text and type 6 (the engine reads it as that byte). The engine starts a piece from its characters (a byte-fallback token
-    for a character the vocabulary lacks) and merges by rank, as the checkpoint's tokenizer does."""
-    d = ck.dir
-    tj = json.loads((d / "tokenizer.json").read_text(encoding="utf-8"))
-    tcfg = json.loads((d / "tokenizer_config.json").read_text(encoding="utf-8"))
-    model = tj.get("model", {})
-    if model.get("type") != "BPE" or not model.get("byte_fallback"):
-        raise S.ConvertError("tokenizer.json: not a BPE model with byte fallback")
-    norm = tj.get("normalizer") or {}
-    if norm.get("type") != "Replace" or norm.get("pattern", {}).get("String") != " " or norm.get("content") != "▁":
-        raise S.ConvertError("tokenizer.json: the normalizer is not the space -> U+2581 replace")
-    pre = tj.get("pre_tokenizer") or {}
-    if pre and not (pre.get("type") == "Split" and pre.get("pattern", {}).get("String") == " "):
-        raise S.ConvertError("tokenizer.json: a pre-tokenizer other than the split on spaces (a no-op after the normalizer)")
-    n_vocab = int(ck.text["vocab_size"])
-    spell = _byte_spelling()
-    vocab = model["vocab"]
-    rev = {int(i): t for t, i in vocab.items()}
-    added = {int(a["id"]): a for a in tj.get("added_tokens", [])}
-    if max(rev) >= n_vocab:
-        raise S.ConvertError(f"tokenizer.json: id {max(rev)} is beyond the vocabulary of {n_vocab}")
-    tokens, types, raw_of = [], [], {}
-    seen = {}
-    for i in range(n_vocab):
-        if i in added:
-            tokens.append(added[i]["content"])
-            types.append(C.CONTROL if added[i].get("special") else C.USER_DEFINED)
-            continue
-        if i not in rev:
-            tokens.append(f"[PAD{i}]")
-            types.append(C.UNUSED)
-            continue
-        t = rev[i]
-        m = re.fullmatch(r"<0x([0-9A-F]{2})>", t)
-        raw = bytes([int(m.group(1), 16)]) if m else t.replace("▁", " ").encode("utf-8")
-        s = "".join(spell[b] for b in raw)
-        if not m:
-            if s in seen:
-                raise S.ConvertError(f"tokenizer.json: tokens {seen[s]} and {i} have the same bytes")
-            seen[s] = i
-        raw_of[t] = s
-        tokens.append(t if m else s)   # a byte-fallback token keeps its <0xNN> text (its byte spells a character's)
-        types.append(BYTE if m else C.NORMAL)
-    merges = []
-    for mg in model["merges"]:
-        a, b = mg if isinstance(mg, list) else mg.split(" ")
-        if a not in raw_of or b not in raw_of or (a + b) not in raw_of:
-            raise S.ConvertError(f"tokenizer.json: merge {a!r} {b!r} outside the vocabulary")
-        merges.append(raw_of[a] + " " + raw_of[b])
-
-    def token_id(key):
-        v = tcfg.get(key)
-        v = v.get("content") if isinstance(v, dict) else v
-        return tokens.index(v) if v in tokens[:1024] else None
-
-    kv = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.pre": ARCH, "tokenizer.ggml.tokens": tokens,
-          "tokenizer.ggml.token_type": types, "tokenizer.ggml.merges": merges}
-    for k, key in (("eos", "eos_token"), ("padding", "pad_token"), ("bos", "bos_token")):
-        v = token_id(key)
-        if v is not None:
-            kv[f"tokenizer.ggml.{k}_token_id"] = int(v)
-    kv["tokenizer.ggml.add_bos_token"] = False   # the chat template writes <bos>
-    tpl = d / "chat_template.jinja"
-    template = tpl.read_text(encoding="utf-8") if tpl.is_file() else tcfg.get("chat_template")
-    if template:
-        kv["tokenizer.chat_template"] = template
-    return kv
-
-
-# ------------------------------------------------------------------ metadata
 def model_kv(ck: C.Checkpoint, drafter: C.Checkpoint | None, name: str | None) -> dict:
-    c, tc = ck.config, ck.text
-    A = ARCH + "."
-    d = ck.dir
-    gen = json.loads((d / "generation_config.json").read_text(encoding="utf-8")) if (d / "generation_config.json").is_file() else {}
-    card = C.front_matter(d / "README.md")
-    rope = tc["rope_parameters"]
-    full_r, swa_r = rope["full_attention"], rope["sliding_attention"]
-    if swa_r.get("rope_type") != "default" or full_r.get("rope_type") != "proportional":
-        raise S.ConvertError("config.json: rope types other than default (sliding) and proportional (full)")
-    if tc.get("final_logit_softcapping") is None:
-        raise S.ConvertError("config.json: no final_logit_softcapping")
-    kinds = tc["layer_types"]
-    kv = {"general.architecture": ARCH, "general.type": "model"}
-    if "top_k" in gen:
-        kv["general.sampling.top_k"] = int(gen["top_k"])
-    if "top_p" in gen:
-        kv["general.sampling.top_p"] = C.f32(gen["top_p"])
-    if "temperature" in gen:
-        kv["general.sampling.temp"] = C.f32(gen["temperature"])
-    if name:
-        kv["general.name"] = name
-    if "license" in card:
-        kv["general.license"] = card["license"]
-    h = int(tc["hidden_size"])
-    kv.update({
-        A + "block_count": int(tc["num_hidden_layers"]),
-        A + "context_length": int(tc["max_position_embeddings"]),
-        A + "embedding_length": h,
-        # the embedding is scaled by sqrt(hidden) rounded to BF16, as the checkpoint's BF16 model multiplies it
-        A + "embedding_scale": _bf16_value(math.sqrt(h)),
-        A + "vocab_size": int(tc["vocab_size"]),
-        A + "feed_forward_length": int(tc["intermediate_size"]),
-        A + "attention.head_count": int(tc["num_attention_heads"]),
-        A + "attention.head_count_kv": int(tc["num_key_value_heads"]),
-        A + "attention.head_count_kv_full": int(tc["num_global_key_value_heads"] if tc.get("attention_k_eq_v")
-                                                else tc["num_key_value_heads"]),
-        A + "attention.key_length": int(tc["head_dim"]),
-        A + "attention.key_length_full": int(tc["global_head_dim"]),
-        A + "attention.k_eq_v": bool(tc.get("attention_k_eq_v")),
-        A + "attention.layer_norm_rms_epsilon": C.f32(tc["rms_norm_eps"]),
-        A + "attention.sliding_window": int(tc["sliding_window"]),
-        A + "attention.sliding_window_pattern": [k == "sliding_attention" for k in kinds],
-        A + "rope.freq_base": C.f32(full_r["rope_theta"]),
-        A + "rope.freq_base_swa": C.f32(swa_r["rope_theta"]),
-        A + "rope.partial_rotary_factor": C.f32(full_r.get("partial_rotary_factor", 1.0)),
-        A + "final_logit_softcapping": C.f32(tc["final_logit_softcapping"]),
-        A + "image_token_id": int(c["image_token_id"]),
-        "general.file_type": 40,
-        "general.quantization_version": 2,
-    })
-    if tc.get("enable_moe_block"):
-        kv.update({A + "expert_count": int(tc["num_experts"]), A + "expert_used_count": int(tc["top_k_experts"]),
-                   A + "expert_feed_forward_length": int(tc["moe_intermediate_size"])})
-    if drafter is not None:
-        dc, dt = drafter.config, drafter.text
-        D = A + "assistant."
-        gen_d = drafter.dir / "generation_config.json"
-        n_draft = json.loads(gen_d.read_text(encoding="utf-8")).get("num_assistant_tokens", 0) if gen_d.is_file() else 0
-        kv.update({
-            D + "block_count": int(dt["num_hidden_layers"]),
-            D + "embedding_length": int(dt["hidden_size"]),
-            D + "feed_forward_length": int(dt["intermediate_size"]),
-            D + "attention.head_count": int(dt["num_attention_heads"]),
-            D + "attention.sliding_window_pattern": [k == "sliding_attention" for k in dt["layer_types"]],
-            D + "draft_tokens": int(n_draft),
-        })
-        for k in ("head_dim", "global_head_dim", "num_key_value_heads", "num_global_key_value_heads", "sliding_window",
-                  "rms_norm_eps"):
-            if dt.get(k) != tc.get(k):
-                raise S.ConvertError(f"the drafter's {k} ({dt.get(k)}) differs from the model's ({tc.get(k)})")
-        if dt.get("rope_parameters") != tc.get("rope_parameters"):
-            raise S.ConvertError("the drafter's rope differs from the model's")
+    kv = model_config_kv(ck, drafter, name)
     kv.update(tokenizer_kv(ck))
     return kv
-
-
-def _bf16_value(v: float) -> float:
-    b = Q.bf16_round(np.array([v], np.float64))[0]
-    return float(np.array([int(b) << 16], np.uint32).view(np.float32)[0])
 
 
 # ------------------------------------------------------------------ the vision tower
@@ -757,10 +590,8 @@ VISION_GLOBAL = {
     "model.embed_vision.embedding_projection.weight": ("mm.input_projection.weight", "BF16"),
 }
 
-
 def has_vision(ck: C.Checkpoint) -> bool:
     return bool(ck.config.get("vision_config")) and VISION + "patch_embedder.input_proj.weight" in ck.t
-
 
 def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
     """The vision tower as the clip GGUF the engine's encoder reads (llama.cpp's gemma4v layout)."""
@@ -817,10 +648,8 @@ def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
             put(f"v.blk.{l}.{g}", ck.values(f"{VISION}encoder.layers.{l}.{k}"), ty)
     w.write(out)
 
-
 # ------------------------------------------------------------------ the pack
 LICENSE = {"apache-2.0": "Apache License 2.0", "gemma": "Gemma Terms of Use"}
-
 
 def mxfp8_note(layers: list[int]) -> str:
     """The meta's account of the layers whose experts are MXFP8."""
@@ -829,16 +658,16 @@ def mxfp8_note(layers: list[int]) -> str:
             "padded with zero columns to whole 128-value blocks; the router's per_expert_scale folded into the down "
             "weights (no tail)")
 
-
 def parse_layers(text: str | None) -> list[int]:
     """`--experts-mxfp8 0,5,10-12` -> [0, 5, 10, 11, 12]."""
     out = []
     for part in (text or "").split(","):
         if part.strip():
-            lo, _, hi = part.partition("-")
-            out += range(int(lo), int(hi or lo) + 1)
+            m = re.fullmatch(r"\s*(\d+)\s*(?:-\s*(\d+)\s*)?", part)
+            if not m or int(m[2] or m[1]) < int(m[1]):
+                raise S.ConvertError(f"layers {text!r}: {part.strip()!r} is neither a layer N nor a range N-M with N <= M")
+            out += range(int(m[1]), int(m[2] or m[1]) + 1)
     return out
-
 
 def build(a, Job, fingerprint, die) -> None:
     import tokenizer
@@ -915,7 +744,8 @@ def build(a, Job, fingerprint, die) -> None:
                     **({"mlp": "NVFP4_PLANES rounded once from BF16: per matrix amax / (6 x 448), per 16 values the UE4M3 "
                                "scale of least squared error among half to four times amax / 6, E2M1 to nearest"}
                        if plan.mlp_nvfp4 else {}),
-                    "head": "the tied embedding as F8_E4M3 rows with an FP32 scale per row, amax / 448",
+                    "head": ("the tied embedding" if plan.tied else "lm_head.weight")
+                            + " as F8_E4M3 rows with an FP32 scale per row, amax / 448",
                     "router": "proj x scale / sqrt(hidden) in float64, rounded once to FP32"},
             }
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))

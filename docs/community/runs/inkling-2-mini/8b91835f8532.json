@@ -1,0 +1,38 @@
+{
+  "submitter": "lem-n",
+  "date": "2026-12-18",
+  "commit": "1a30e60d3f",
+  "engine_version": "0.9.0",
+  "preset": "community-1",
+  "model": "Inkling-2-Mini",
+  "gpus": [
+    {
+      "name": "RTX PRO 4500 Blackwell",
+      "vram_gib": 32,
+      "power_w": 200,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.3,
+      "sm_mhz": 2580,
+      "mem_mhz": 13365
+    }
+  ],
+  "ram_gib": 126,
+  "cpu": "AMD Ryzen Threadripper PRO 3975WX, 32 cores",
+  "ram_gbps": 136.1,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 10206.6,
+  "prefill_64k_tps": 8540.2,
+  "decode_tps": 330.5,
+  "decode_conv_tps": 199.6,
+  "decode_struct_tps": 413.6,
+  "decode_prose_tps": 163.2,
+  "accept_conv_pct": 46.3,
+  "accept_struct_pct": 86.0,
+  "accept_prose_pct": 35.1,
+  "draft_len_conv": 3.0,
+  "draft_len_struct": 7.0,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0 --max-context 63233 --kv int8"
+}

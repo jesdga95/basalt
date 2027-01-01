@@ -215,7 +215,7 @@ sampler_wide_search_kernel(const unsigned* __restrict__ keys, const int* __restr
         }
         return;
     }
-    const double thr = (double) philox_uniform(p.seed, row_counter(p, t)) * r.total2;
+    const double thr = (double) philox_uniform(row_seed(p, t), row_counter(p, t)) * r.total2;
     double cum = pre[(size_t) t * kWideChunks + c];
     for (int i = lo; i < hi; ++i) {
         cum += er[i];
@@ -266,7 +266,7 @@ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const
         for (int j = 0; j < qn; ++j)
             if (qi[j] == d) { qd = (double) qp[j]; break; }
         const double pd = (r.dpos < r.n_keep) ? (er[r.dpos] / r.total2) : 0.0;
-        const float keep = philox_uniform(p.seed, row_counter(p, t), kPhiloxKeep);
+        const float keep = philox_uniform(row_seed(p, t), row_counter(p, t), kPhiloxKeep);
         if (qd > 0.0 && r.dpos < r.n_keep && (pd >= qd || (double) keep * qd < pd)) {
             pick_id = irow[r.dpos];
         } else {
@@ -277,7 +277,7 @@ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const
             }
             const double mass = 1.0 - overlap;
             if (mass > 0.0) {
-                const double thr = (double) philox_uniform(p.seed, row_counter(p, t)) * mass;
+                const double thr = (double) philox_uniform(row_seed(p, t), row_counter(p, t)) * mass;
                 const int C = (r.n_keep + kWideChunks - 1) / kWideChunks;
                 auto cum_before_chunk = [&](int c) {
                     const int clo = min(r.n_keep, c * C);
@@ -455,6 +455,8 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
         SamplerParams pr = p;
         if (p.row_offsets) pr.row_offsets = p.row_offsets + t0;
         else pr.counter = p.counter + (uint64_t) t0;   // row t0 + t draws Philox(seed, counter + t0 + t)
+        if (p.row_seeds) pr.row_seeds = p.row_seeds + t0;
+        if (p.row_counters) pr.row_counters = p.row_counters + t0;
         pr.n_drawn = p.n_drawn > t0 ? (p.n_drawn - t0) : 0;
         if (pr.n_drawn > 0) {
             pr.drafts = p.drafts + t0;

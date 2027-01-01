@@ -166,6 +166,32 @@ class Parts(unittest.TestCase):
             self.assertEqual(Path(a).read_bytes(), Path(b).read_bytes())
         self.check_sections(files[0])
 
+    def test_in_place_trailing_empty_section_matches_resplit(self):
+        limit = 7 * MIB
+        cases = (
+            ("only_empty", {"big": b"x" * (4 * MIB + 1), "empty": b""}),
+            ("tail_empty", {"big": b"x" * (4 * MIB + 1), "tail": b"hello", "empty": b""}),
+        )
+        for label, secs in cases:
+            with self.subTest(case=label):
+                case_dir = self.dir / label
+                src_dir, copy_dir, work_dir = case_dir / "src", case_dir / "copy", case_dir / "work"
+                src_dir.mkdir(parents=True)
+                copy_dir.mkdir()
+                work_dir.mkdir()
+                one = src_dir / "T.basalt"
+                write_pack(one, secs)
+                copy = M.resplit(str(one), str(copy_dir), limit)
+                mine = work_dir / "T.basalt"
+                mine.write_bytes(one.read_bytes())
+                files = M.split_in_place(str(mine), limit)
+                self.assertEqual([Path(f).name for f in files], ["T-01.basalt", "T-02.basalt"])
+                for a, b in zip(copy, files):
+                    self.assertEqual(Path(a).read_bytes(), Path(b).read_bytes())
+                m = M.ModelFile(files[0])
+                for name, data in secs.items():
+                    self.assertEqual(m.read(name), data)
+
     def test_in_place_small_chunks_and_resume_after_a_crash(self):
         copy = self.cut()
         mine = self.dir / "w" / "T.basalt"
@@ -246,6 +272,20 @@ class Parts(unittest.TestCase):
         out2.mkdir()
         self.assertEqual(resplit.main([str(self.one), "--out", str(out2), "--max-part-gb", "0.0168"]), 0)
         self.assertEqual(sorted(p.name for p in out2.iterdir()), ["T-01.basalt", "T-02.basalt"])
+
+    def test_command_in_place_without_final_readback(self):
+        with mock.patch.object(M, "verify_all") as verify:
+            self.assertEqual(resplit.main([str(self.one), "--in-place", "--max-part-gb", "0.0168", "--no-verify"]), 0)
+            verify.assert_not_called()
+        self.assertEqual(sorted(p.name for p in self.one.parent.iterdir()), ["T-01.basalt", "T-02.basalt"])
+        self.check_sections(str(self.one.with_name("T-01.basalt")))
+
+    def test_command_requires_exactly_one_destination(self):
+        for args in ([], ["--in-place", "--out", str(self.dir)]):
+            with self.assertRaises(SystemExit) as err:
+                resplit.main([str(self.one), *args])
+            self.assertEqual(err.exception.code, 2)
+        self.check_sections(str(self.one))
 
     def test_converter_cuts_its_output_over_max_part_gb(self):
         sys.path.insert(0, str(Path(__file__).resolve().parent))

@@ -1,0 +1,38 @@
+{
+  "submitter": "olares",
+  "date": "2026-12-19",
+  "commit": "e013a79b3a",
+  "engine_version": "0.9.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5090 Laptop GPU",
+      "vram_gib": 24,
+      "power_w": 175,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 27.1,
+      "sm_mhz": 2182,
+      "mem_mhz": 14001
+    }
+  ],
+  "ram_gib": 91,
+  "cpu": "Intel Core Ultra 9 275HX, 24 cores",
+  "ram_gbps": 82.0,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 6286.9,
+  "prefill_64k_tps": 6667.2,
+  "decode_tps": 207.1,
+  "decode_conv_tps": 152.7,
+  "decode_struct_tps": 233.8,
+  "decode_prose_tps": 153.2,
+  "accept_conv_pct": 48.6,
+  "accept_struct_pct": 78.6,
+  "accept_prose_pct": 55.9,
+  "draft_len_conv": 1.8,
+  "draft_len_struct": 2.8,
+  "draft_len_prose": 1.4,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+}

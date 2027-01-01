@@ -7,11 +7,7 @@
 // rounded feed-forward chain (SwiGLU bf16 rows into down) against the double chain.
 // --bench: us per call and GB/s of weights, the weights rotated through copies larger than L2 (--bench-dflash2: the
 // Qwen4 DFlash 2 drafter's products in each format).  Exit 77 without a GPU.
-#include "basalt/core/loader.hpp"
-#include "basalt/kernels/dense_ops.hpp"
-#include "basalt/kernels/nvfp4_planes.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/window_gemm.hpp"
+#include "window_gemm_parity_util.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -21,150 +17,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <random>
+#include <string>
 #include <vector>
 
-namespace wg = basalt::kernels::wgemm;
-namespace np = basalt::kernels::nvfp4p;
-
 namespace {
-
-std::mt19937 rng(7);
-int fails = 0;
-constexpr int R = wg::kRows;
-
-float e4m3(uint8_t b) {
-    __nv_fp8_e4m3 v;
-    std::memcpy(&v, &b, 1);
-    return (float) v;
-}
-float e2m1(unsigned n) {
-    static const float mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-    return (n & 8) ? -mag[n & 7] : mag[n & 7];
-}
-float bf16f(uint16_t b) {
-    const uint32_t u = (uint32_t) b << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-uint16_t bf16_of(float v) { return __bfloat16_as_ushort(__float2bfloat16_rn(v)); }
-template <class T> T* up(const std::vector<T>& h) {
-    T* d = nullptr;
-    cudaMalloc(&d, h.size() * sizeof(T));
-    cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
-    return d;
-}
-template <class T> std::vector<T> down(const T* d, size_t n) {
-    std::vector<T> h(n);
-    cudaDeviceSynchronize();
-    cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost);
-    return h;
-}
-
-std::vector<float> bf16_rows(const void* act, size_t n) {
-    const auto h = down((const uint16_t*) act, n);
-    std::vector<float> f(n);
-    for (size_t i = 0; i < n; ++i) f[i] = bf16f(h[i]);
-    return f;
-}
-
-// a matrix's bytes and its values as the reference reads them
-struct Mat {
-    wg::Format fmt;
-    int64_t rows, K;
-    std::vector<uint8_t> bytes;
-    float value(int64_t r, int64_t k) const {
-        if (fmt == wg::Format::F8) return e4m3(bytes[(size_t) r * K + k]);
-        if (fmt == wg::Format::Bf16) return bf16f((uint16_t) (bytes[((size_t) r * K + k) * 2] | (bytes[((size_t) r * K + k) * 2 + 1] << 8)));
-        const uint8_t code = bytes[(size_t) r * (K / 2) + k / 2];
-        const uint8_t sc = bytes[np::scale_offset(rows, K) + (size_t) np::scale_index(r, k / 16, K)];
-        return e2m1((k & 1) ? code >> 4 : code & 15) * e4m3(sc);
-    }
-};
-Mat make_mat(wg::Format fmt, int64_t rows, int64_t K) {
-    Mat m{fmt, rows, K, {}};
-    if (fmt == wg::Format::Bf16) {
-        std::normal_distribution<float> nd;
-        m.bytes.resize((size_t) rows * K * 2);
-        for (size_t i = 0; i < (size_t) rows * K; ++i) {
-            const uint16_t b = bf16_of(0.05f * nd(rng));
-            m.bytes[2 * i] = (uint8_t) b;
-            m.bytes[2 * i + 1] = (uint8_t) (b >> 8);
-        }
-    } else if (fmt == wg::Format::F8) {
-        m.bytes.resize((size_t) rows * K);
-        for (auto& b : m.bytes) {
-            b = (uint8_t) rng();
-            if ((b & 0x7f) == 0x7f) b = 0;   // no NaN
-        }
-    } else {
-        m.bytes.resize(np::bytes(rows, K));
-        const size_t so = np::scale_offset(rows, K);
-        for (size_t i = 0; i < so; ++i) m.bytes[i] = (uint8_t) rng();
-        for (size_t i = so; i < m.bytes.size(); ++i) m.bytes[i] = (uint8_t) (rng() % 0x7f);   // positive, finite, subnormals too
-    }
-    return m;
-}
-
-struct Shape {
-    wg::Format fmt;
-    int64_t rows, K;
-    const char* name;
-};
-const Shape kShapes[] = {{wg::Format::F8, 10240, 5120, "F8 GDN qkv 10240x5120"}, {wg::Format::F8, 6144, 5120, "F8 GDN z 6144x5120"},
-                         {wg::Format::F8, 5120, 6144, "F8 out 5120x6144"},       {wg::Format::F8, 12288, 5120, "F8 attn q 12288x5120"},
-                         {wg::Format::F8, 1024, 5120, "F8 attn k 1024x5120"},    {wg::Format::Nvfp4, 17408, 5120, "FP4 gate 17408x5120"},
-                         {wg::Format::Nvfp4, 5120, 17408, "FP4 down 5120x17408"},
-                         {wg::Format::Bf16, 256, 5120, "BF16 selector 256x5120"}};
-
-wg::Workspace ws;
-void need(const wg::Call& c, int groups = 1) {   // groups: of kRows rows each
-    size_t p, t;
-    wg::workspace_need(c, p, t);
-    p *= (size_t) groups;
-    t *= (size_t) groups;
-    if (p > ws.partial_floats || t > ws.tickets_n) {
-        cudaDeviceSynchronize();
-        cudaFree(ws.partial);
-        cudaFree(ws.tickets);
-        ws.partial_floats = std::max(ws.partial_floats, p);
-        ws.tickets_n = std::max(ws.tickets_n, t);
-        cudaMalloc(&ws.partial, std::max<size_t>(ws.partial_floats, 1) * 4);
-        cudaMalloc(&ws.tickets, ws.tickets_n * 4);
-        cudaMemset(ws.tickets, 0, ws.tickets_n * 4);
-    }
-}
-
-std::vector<float> make_x(int64_t K) {
-    std::normal_distribution<float> nd;
-    std::vector<float> x((size_t) R * K);
-    for (int t = 0; t < R; ++t)
-        for (int64_t k = 0; k < K; ++k) x[(size_t) t * K + k] = std::ldexp(1.0f, (3 * t) % 20 - 10) * nd(rng);
-    x[(size_t) 3 * K + 17] = 3.0e4f;
-    return x;
-}
-
-// max |y - ref| / sum |w x| over a sample of rows (ref in double on the packed activations)
-double check_ref(const Mat& m, const std::vector<float>& hx, const std::vector<float>& fac, const std::vector<float>& y,
-                 int64_t ld, double scale, int T) {
-    double worst = 0;
-    const int64_t step = m.rows > 4096 ? 13 : 1;
-    for (int t = 0; t < T; ++t)
-        for (int64_t r = 0; r < m.rows; r += step) {
-            double s = 0, sa = 0;
-            for (int64_t k = 0; k < m.K; ++k) {
-                const double p = (double) m.value(r, k) * (double) hx[(size_t) t * m.K + k];
-                s += p;
-                sa += std::fabs(p);
-            }
-            s *= fac[t] * scale;
-            sa *= fac[t] * scale;
-            worst = std::max(worst, std::fabs(y[(size_t) t * ld + r] - s) / std::max(sa, 1e-30));
-        }
-    return worst;
-}
 
 void parity(const Shape& sh) {
     const Mat m = make_mat(sh.fmt, sh.rows, sh.K);
@@ -239,6 +99,7 @@ void parity(const Shape& sh) {
 
 // gate and up as one SwiGLU call against the two products and the formula; rows bitwise across T
 void parity_swiglu(int64_t rows, int64_t K) {
+    std::printf("SwiGLU %lld x %lld\n", (long long) rows, (long long) K);
     const Mat g = make_mat(wg::Format::Nvfp4, rows, K), u = make_mat(wg::Format::Nvfp4, rows, K);
     const auto x = make_x(K);
     uint8_t *d_g = up(g.bytes), *d_u = up(u.bytes);
@@ -274,7 +135,7 @@ void parity_swiglu(int64_t rows, int64_t K) {
     }
     const auto hx = bf16_rows(act, (size_t) R * K);
     const std::vector<float> fac(R, 1.0f);
-    double worst = 0;
+    double worst = 0, max_abs = 0, max_rel = 0;
     for (int t = 0; t < R; ++t)
         for (int64_t r = 0; r < rows; r += 29) {
             double sg = 0, su = 0, ag = 0, au = 0;
@@ -288,17 +149,34 @@ void parity_swiglu(int64_t rows, int64_t K) {
             const double gv = sg * fac[t] * 0.02, uv = su * fac[t] * 0.05;
             const double ref = gv / (1.0 + std::exp(-gv)) * uv;
             const double tol = (ag * fac[t] * 0.02 * std::fabs(uv) + au * fac[t] * 0.05 * std::max(std::fabs(gv), 1.0)) + 1e-30;
-            worst = std::max(worst, std::fabs(h16[(size_t) t * rows + r] - ref) / tol);
+            const double error = std::fabs(h16[(size_t) t * rows + r] - ref);
+            max_abs = std::max(max_abs, error);
+            if (ref != 0) max_rel = std::max(max_rel, error / std::fabs(ref));
+            worst = std::max(worst, error / tol);
         }
     const bool ok = worst < 5e-5;
-    std::printf("%-24s SwiGLU vs double: %.3g%s\n", "FP4 gate+up", worst, ok ? "" : "  FAIL");
+    std::printf("%-24s SwiGLU vs double: max abs %.3g, rel %.3g, scaled %.3g%s\n",
+                "FP4 gate+up", max_abs, max_rel, worst, ok ? "" : "  FAIL");
     if (!ok) ++fails;
     int diff = 0;
-    for (int T : {1, 3, 8, 9, 16, 17, 32}) {
-        cudaMemset(d_h, 0xFF, (size_t) R * rows * 4);
+    for (int T : {1, 3, 6, 7, 8, 9, 15, 16, 17, 24, 25, 32, 33, 40, 48, 49, 56, 63}) {
+        // Keep the last input at the end of each window, moving it to a different column each time.
+        wg::pack(d_x + (R - T) * K, K, K, T, act, nullptr);
+        const float* expected = h16.data() + (R - T) * rows;
+        cudaMemset(d_h, 0xFF, (size_t) T * rows * 4);
+        cudaMemset(d_h16, 0xFF, (size_t) T * rows * 2);
         wg::gemm(c, act, T, ws, nullptr);
-        const auto ht = down(d_h, (size_t) R * rows);
-        diff += std::memcmp(ht.data(), h16.data(), (size_t) T * rows * 4) != 0;
+        const auto ht = down(d_h, (size_t) T * rows);
+        diff += std::memcmp(ht.data(), expected, (size_t) T * rows * 4) != 0;
+        const auto packed = down((const uint16_t*) d_h16, (size_t) T * rows);
+        for (size_t i = 0; i < packed.size(); ++i) diff += packed[i] != bf16_of(expected[i]);
+        if (T <= 17) {   // decode feeds the down projection directly, without a float output
+            c.m[0].y = nullptr;
+            cudaMemset(d_h16, 0xFF, (size_t) T * rows * 2);
+            wg::gemm(c, act, T, ws, nullptr);
+            diff += packed != down((const uint16_t*) d_h16, (size_t) T * rows);
+            c.m[0].y = d_h;
+        }
     }
     std::printf("%-24s SwiGLU rows bitwise across T: %s\n", "FP4 gate+up", diff ? "DIFFER  FAIL" : "yes");
     if (diff) ++fails;
@@ -351,7 +229,7 @@ void parity_q8(int64_t rows, int64_t K) {
             worst = std::max(worst, std::fabs(y[(size_t) t * rows + r] - sum) / std::max(sa, 1e-30));
         }
     int diff = 0;
-    for (int T : {1, 5, 8, 9, 16, 17, 32}) {
+    for (int T : {1, 5, 8, 9, 16, 17, 24, 25, 32, 48, 49}) {
         cudaMemset(d_y2, 0, (size_t) R * rows * 4);
         c.m[0].y = d_y2;
         wg::gemm(c, act, T, ws, nullptr);
@@ -365,34 +243,46 @@ void parity_q8(int64_t rows, int64_t K) {
 }
 
 // q, k, v as one call: each matrix against the reference
-void parity_multi() {
+void parity_multi(wg::Format fmt) {
     const int64_t K = 5120;
-    const Mat q = make_mat(wg::Format::F8, 12288, K), k = make_mat(wg::Format::F8, 1024, K), v = make_mat(wg::Format::F8, 1024, K);
-    const auto x = make_x(K);
+    const Mat q = make_mat(fmt, 12288, K), k = make_mat(fmt, 1024, K), v = make_mat(fmt, 1024, K);
+    // For NVFP4, let a block move between matrices and wrap to the next group of columns.
+    // Its short final group repeats three columns from the first group.
+    const int tail = fmt == wg::Format::Nvfp4 ? 3 : 0;
+    const int T = R + tail, groups = (T + R - 1) / R;
+    auto x = make_x(K);
+    x.resize((size_t) T * K);
+    std::copy_n(x.data() + K, (size_t) tail * K, x.data() + (size_t) R * K);
     float* d_x = up(x);
     void* act;
-    cudaMalloc(&act, wg::act_bytes(K));
-    wg::pack(d_x, K, K, R, act, nullptr);
+    cudaMalloc(&act, groups * wg::act_bytes(K));
+    wg::pack(d_x, K, K, T, act, nullptr);
     const Mat* ms[3] = {&q, &k, &v};
     wg::Call c;
-    c.fmt = wg::Format::F8;
+    c.fmt = fmt;
     c.K = K;
     c.n = 3;
     uint8_t* dw[3];
     float* dy[3];
     for (int i = 0; i < 3; ++i) {
         dw[i] = up(ms[i]->bytes);
-        cudaMalloc(&dy[i], (size_t) R * ms[i]->rows * 4);
+        cudaMalloc(&dy[i], (size_t) T * ms[i]->rows * 4);
         c.m[i] = {dw[i], ms[i]->rows, nullptr, dy[i], ms[i]->rows};
     }
-    need(c);
-    wg::gemm(c, act, R, ws, nullptr);
-    const auto hx = bf16_rows(act, (size_t) R * K);
-    const std::vector<float> fac(R, 1.0f);
+    need(c, groups);
+    wg::gemm(c, act, T, ws, nullptr);
+    const auto hx = bf16_rows(act, (size_t) T * K);
+    const std::vector<float> fac(T, 1.0f);
     double worst = 0;
-    for (int i = 0; i < 3; ++i) worst = std::max(worst, check_ref(*ms[i], hx, fac, down(dy[i], (size_t) R * ms[i]->rows), ms[i]->rows, 1.0, R));
-    const bool ok = worst < 5e-5;
-    std::printf("%-24s vs double: %.3g%s\n", "F8 q,k,v in one call", worst, ok ? "" : "  FAIL");
+    bool same = true;
+    for (int i = 0; i < 3; ++i) {
+        const int64_t rows = ms[i]->rows;
+        const auto y = down(dy[i], (size_t) T * rows);
+        worst = std::max(worst, check_ref(*ms[i], hx, fac, y, rows, 1.0, T));
+        if (tail && std::memcmp(y.data() + rows, y.data() + R * rows, (size_t) tail * rows * sizeof(float))) same = false;
+    }
+    const bool ok = worst < 5e-5 && same;
+    std::printf("%-24s vs double: %.3g%s\n", tail ? "NVFP4 grouped q,k,v" : "F8 q,k,v in one call", worst, ok ? "" : "  FAIL");
     if (!ok) ++fails;
     for (int i = 0; i < 3; ++i) { cudaFree(dw[i]); cudaFree(dy[i]); }
     cudaFree(d_x); cudaFree(act);
@@ -431,6 +321,17 @@ void parity_packs() {
         const bool ok16 = c1 == c2 && std::memcmp(m1.data(), m2.data(), m1.size() * 4) == 0;
         std::printf("%-24s norm_pack (BF16 rows) == rms_norm_rows + pack: %s\n", "packs", ok16 ? "yes" : "NO  FAIL");
         if (!ok16) ++fails;
+        // The packed-only caller omits the FP32 copy. Poison the
+        // packed output so a missing store cannot reuse the previous row.
+        for (int t : {1, 3, 8, 16}) {
+            cudaMemset(a2, 0xff, (size_t) t * K * 2);
+            wg::norm_pack(d_x16, d_w, 1e-6f, K, t, a2, nullptr, nullptr);
+            const auto packed = down((const uint8_t*) a2, (size_t) t * K * 2);
+            if (std::memcmp(c1.data(), packed.data(), packed.size()) != 0) {
+                std::printf("BF16 norm_pack without FP32 output T=%d FAIL\n", t);
+                ++fails;
+            }
+        }
         cudaFree(d_x16);
     }
     cudaFree(d_x); cudaFree(d_w); cudaFree(d_xn); cudaFree(d_xn2); cudaFree(a1); cudaFree(a2);
@@ -721,74 +622,7 @@ void parity_drafter_ffn(int64_t N, int64_t ff) {
     cudaFree(d_x); cudaFree(act); cudaFree(h16); cudaFree(d_y);
 }
 
-void bench_call(const char* name, wg::Format fmt, int64_t rows, int64_t K, bool swiglu) {
-    const size_t wb = fmt == wg::Format::F8 ? (size_t) rows * K : fmt == wg::Format::Bf16 ? (size_t) rows * K * 2
-                      : fmt == wg::Format::Q8 ? (size_t) rows * K / 32 * 34 : np::bytes(rows, K);
-    const size_t per = swiglu ? 2 * wb : wb;
-    const int copies = (int) std::max<size_t>(2, (512u << 20) / per + 1);
-    std::vector<uint8_t*> d_w((size_t) copies * (swiglu ? 2 : 1));
-    for (auto& p : d_w) {
-        cudaMalloc(&p, wb);
-        cudaMemset(p, 0x31, wb);
-    }
-    std::vector<float> x((size_t) R * K, 0.5f);
-    float* d_x = up(x);
-    void* act;
-    cudaMalloc(&act, wg::act_bytes(K));
-    float* d_y;
-    cudaMalloc(&d_y, (size_t) R * rows * 4);
-    wg::pack(d_x, K, K, R, act, nullptr);
-    wg::Call c;
-    c.fmt = fmt;
-    c.K = K;
-    if (swiglu) {
-        c.n = 2;
-        c.epi = wg::Epilogue::SwiGLU;
-    }
-    auto set = [&](int i) {
-        if (swiglu) {
-            c.m[0] = {d_w[2 * i], rows, nullptr, d_y, rows};
-            c.m[1] = {d_w[2 * i + 1], rows, nullptr, nullptr, rows};
-        } else {
-            c.m[0] = {d_w[i], rows, nullptr, d_y, rows};
-        }
-    };
-    set(0);
-    need(c);
-    {
-        size_t p, t;
-        wg::workspace_need(c, p, t);
-        std::printf("%-24s tiles %zu, slices %zu\n", name, t, p ? p / R / (swiglu ? 2 * rows : rows) : 1);
-    }
-    basalt::kernels::PdlScope pdl(true);   // as a decode window launches them
-    cudaEvent_t e0, e1;
-    cudaEventCreate(&e0);
-    cudaEventCreate(&e1);
-    for (int T : {1, 8, 16, 32, 48, 64}) {
-        int it = 0;
-        for (int i = 0; i < copies; ++i) {
-            set(it++ % copies);
-            wg::gemm(c, act, T, ws, nullptr);
-        }
-        const int n = 6 * copies;
-        cudaEventRecord(e0);
-        for (int i = 0; i < n; ++i) {
-            set(it++ % copies);
-            wg::gemm(c, act, T, ws, nullptr);
-        }
-        cudaEventRecord(e1);
-        cudaEventSynchronize(e1);
-        float ms;
-        cudaEventElapsedTime(&ms, e0, e1);
-        const double us = 1000.0 * ms / n;
-        const double flop = 2.0 * (double) rows * (double) K * T * (swiglu ? 2 : 1);
-        std::printf("%-24s %6.1f MB  T=%2d %7.1f us (%5.0f GB/s, %5.1f TFLOPS)\n", name, per / 1e6, T, us, per / us / 1e3, flop / us / 1e6);
-    }
-    for (auto p : d_w) cudaFree(p);
-    cudaFree(d_x); cudaFree(act); cudaFree(d_y);
-}
-
-}  // namespace
+#include "window_gemm_parity_bench.inc"
 
 int main(int argc, char** argv) {
     int n = 0;
@@ -798,6 +632,24 @@ int main(int argc, char** argv) {
         bench_call("FP4 out 5120x6144", wg::Format::Nvfp4, 5120, 6144, false);
         bench_call("FP4 gate+up SwiGLU", wg::Format::Nvfp4, 17408, 5120, true);
         bench_call("FP4 down 5120x17408", wg::Format::Nvfp4, 5120, 17408, false);
+        return 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--hashes") == 0) {
+        hashes();
+        return 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--bench-layer") == 0) {   // T, seconds
+        bench_layer(argc > 2 ? std::atoi(argv[2]) : 16, argc > 3 ? std::atof(argv[3]) : 10.0);
+        return 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--bench-glimmer") == 0) {   // Muse Glimmer's layer, random weights
+        const int reps = argc > 2 ? std::atoi(argv[2]) : 1;
+        for (int i = 0; i < reps; ++i) {
+            bench_call("FP4 qgkv 8704x6656", wg::Format::Nvfp4, 8704, 6656, false, true, {8, 16, 24, 32, 48, 64});
+            bench_call("FP4 o 6656x4096", wg::Format::Nvfp4, 6656, 4096, false, true, {8, 16, 24, 32, 48, 64});
+            bench_call("FP4 gate+up 19968x6656", wg::Format::Nvfp4, 19968, 6656, true, true, {8, 16, 24, 32, 48, 64});
+            bench_call("FP4 down 6656x19968", wg::Format::Nvfp4, 6656, 19968, false, true, {8, 16, 24, 32, 48, 64});
+        }
         return 0;
     }
     if (argc > 1 && std::strcmp(argv[1], "--bench-dflash2") == 0) {   // Qwen4 DFlash 2: width 2048, ff 6144, 5 taps
@@ -824,13 +676,16 @@ int main(int argc, char** argv) {
     }
     for (const Shape& sh : kShapes) parity(sh);
     parity_swiglu(17408, 5120);
-    parity_multi();
+    parity_swiglu(19968, 6656);   // Glimmer
+    parity_multi(wg::Format::F8);
     parity_row_scales(8192, 5120);
     parity_q8(5120, 5120);
     parity_drafter_rounding(6144, 2048, "drafter gate 6144x2048");
     parity_drafter_rounding(2048, 6144, "drafter down 2048x6144");
     parity_drafter_ffn(2048, 6144);
     parity_packs();
+    parity_multi(wg::Format::Nvfp4);
+    parity_swiglu(1024, 6656);   // a narrow gate and up projection to split K between blocks
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }

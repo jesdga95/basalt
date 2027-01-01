@@ -6,28 +6,65 @@ reply segment, engines that take ids), and `+` gives the id list those paths ext
 """
 from __future__ import annotations
 
+import re
+from itertools import chain
+
 from serve.engine.errors import KvRoomRefused, split_err
 
 
 CTX_SLACK = 8               # the engine rejects prompt + max_new + 8 > context
 REPLY_KEY = "_reply"        # sampling key: the prompt's token count where the reply this request continues begins
+ADAPTER_KEY = ("adapter",)  # an adapter entry's engine name; no string, so that no request body can hold it
 CLIP_KEY = "_clip"          # an id continuation keeps the text prompt's permission to clip to the remaining room
 
 
-def room_error(n: int, ctx: int) -> ValueError:
-    return ValueError("request exceeds the context window: "
+class ContextOverflow(ValueError):
+    """A context refusal with the counts needed by API-specific error messages."""
+
+    def __init__(self, text: str, *, prompt: int, context: int, max_new: int | None = None):
+        super().__init__(text)
+        self.prompt, self.context, self.max_new = prompt, context, max_new
+
+    def anthropic_text(self) -> str:
+        maximum = self.context - CTX_SLACK - 1
+        if self.max_new is None or self.prompt > maximum:
+            return f"prompt is too long: {self.prompt} tokens > {maximum} maximum; {self}"
+        return (f"input length and `max_tokens` exceed context limit: {self.prompt} + {self.max_new} "
+                f"> {self.context - CTX_SLACK}; {self}")
+
+
+def log_shortening(asked: int, cap: int, n: int, ctx: int) -> None:
+    print(f"[server] max_tokens {asked} shortened to {cap}: the prompt ({n} tokens) leaves that much of the "
+          f"context ({ctx})", flush=True)
+
+
+def room_error(n: int, ctx: int) -> ContextOverflow:
+    return ContextOverflow("request exceeds the context window: "
                       f"prompt ({n} tokens) leaves no room to answer in the context "
-                      f"({ctx}); requests are never truncated")
+                      f"({ctx}); requests are never truncated", prompt=n, context=ctx)
 
 
-def overflow_error(n: int, max_new: int, ctx: int) -> ValueError:
+def pictures_error(rows: dict[int, int], sizes: list[tuple[int, int]], ctx: int) -> ContextOverflow:
+    """The pictures read so far, `rows` by their places among `sizes`, have more tokens than the context. `prompt` takes the
+    others at the same tokens a pixel, none above the largest."""
+    have, most, area = sum(rows.values()), max(rows.values()), [w * h for w, h in sizes]
+    read = max(1, sum(area[i] for i in rows))
+    rest = sum(min(most, have * a // read) for i, a in enumerate(area) if i not in rows)
+    return ContextOverflow("request exceeds the context window: "
+                      f"{len(rows)} of its {len(sizes)} pictures (a page read as a picture is one) already take {have} "
+                      f"tokens, more than the context ({ctx}); requests are never truncated",
+                      prompt=have + rest, context=ctx)
+
+
+def overflow_error(n: int, max_new: int, ctx: int) -> ContextOverflow:
     room = ctx - CTX_SLACK - n
-    return ValueError("request exceeds the context window: "
+    return ContextOverflow("request exceeds the context window: "
                       f"prompt ({n} tokens) + max tokens ({max_new}) exceeds the context "
                       f"({ctx}); requests are never truncated. Send a smaller "
                       f"max_tokens (at most {max(0, room)} here), or start the server with "
                       "--fit-max-tokens (or set \"fit-max-tokens\": true in the \"engine\" section or a "
-                      "model entry of the --config file) to shorten it to the room left")
+                      "model entry of the --config file) to shorten it to the room left",
+                      prompt=n, context=ctx, max_new=max_new)
 
 
 def kv_room_error(message: str) -> KvRoomRefused:
@@ -35,18 +72,35 @@ def kv_room_error(message: str) -> KvRoomRefused:
     return KvRoomRefused(f"request exceeds the context window: {message}; requests are never truncated")
 
 
+_SURROGATES = re.compile(r"[\ud800-\udfff]")
+
+
+def replace_surrogates(text: str) -> str:
+    # One replacement per surrogate keeps character spans and cuts aligned.
+    return text if text.isascii() else _SURROGATES.sub("\ufffd", text)
+
+
 class PromptText:
     def __init__(self, tokenizer, text: str, plain=(), tail: str = "", clip: bool = False, cuts=()):
         self.tok = tokenizer
-        self.text = text            # what the engine tokenizes: the rendered prompt, then `tail`
-        self.body = text[:len(text) - len(tail)] if tail else text
-        self.tail = tail            # the forced opening of a call, encoded on its own like the engine does
-        self.plain = list(plain)    # character spans of `body` where special-token text stays text
-        self.cuts = list(cuts)      # character offsets of `body` where tokenizing starts afresh (an encoder's segments)
+        self.tail = replace_surrogates(tail)    # the forced opening of a call, encoded on its own like the engine does
+        # Keep the measured boundaries fixed for the wire header and any later tokenization in Python.
+        self.plain = tuple(map(tuple, plain))   # character spans of `body` where special-token text stays text
+        self.cuts = tuple(cuts)                 # character offsets of `body` where tokenizing starts afresh
+        try:
+            self._measure(text)
+        except UnicodeEncodeError:
+            self._measure(replace_surrogates(text))
         self.clip = clip            # max_new is a cap: cut to the room the context leaves
-        self.n: int | None = None   # prompt tokens, from the engine's PT line
+        self.n: int | None = None   # prompt tokens, from the engine's PT line or the server's own tokenizer
         self.max_new: int | None = None   # the answer cap the engine settled on
+        self.asked_max_new: int | None = None   # an explicit cap eligible for fitting, for the shortening log
         self._ids: list[int] | None = None
+
+    @property
+    def text(self) -> str:
+        """The exact text the header's byte count describes."""
+        return self._text
 
     def ids(self) -> list[int]:
         if self._ids is None:
@@ -66,42 +120,54 @@ class PromptText:
     def __add__(self, other):
         return self.ids() + list(other)
 
-    def _byte_offsets(self, points) -> dict[int, int]:
-        """Character offsets of the body (normalized like slice bounds) -> their byte offsets in the UTF-8 text."""
-        body = self.body
-        n = len(body)
+    def _measure(self, text: str) -> None:
+        """Count the UTF-8 payload and both sets of byte offsets in one pass. Encoding also checks for surrogates."""
+        self._text = text
+        self.body = text[:len(text) - len(self.tail)] if self.tail else text
+        if not self.plain and not self.cuts:
+            self.nbytes = len(text) if text.isascii() else len(text.encode("utf-8"))
+            self._at = {}
+            return
+        n = len(self.body)
+        points = chain(self.cuts, chain.from_iterable(self.plain))
         norm = {p: p if 0 <= p <= n else (n if p > n else max(n + p, 0)) for p in points}
-        if body.isascii():
-            return norm
+        if text.isascii():
+            self.nbytes, self._at = len(text), norm
+            return
         offsets: dict[int, int] = {}
         pos = byte_off = 0
-        for p in sorted(set(norm.values())):
+        # The header's byte count includes the forced tail. Its offsets name only the body.
+        for p in sorted(set(norm.values()) | {len(text)}):
             if p > pos:
-                byte_off += len(body[pos:p].encode("utf-8"))
+                byte_off += len(text[pos:p].encode("utf-8"))
                 pos = p
             offsets[p] = byte_off
-        return {p: offsets[c] for p, c in norm.items()}
+        self.nbytes = byte_off
+        self._at = {p: offsets[c] for p, c in norm.items()}
 
     def byte_spans(self) -> list[tuple[int, int]]:
         """The plain spans as byte offsets into the UTF-8 text."""
-        if not self.plain:
-            return []
-        at = self._byte_offsets(i for pair in self.plain for i in pair)
-        return [(at[a], at[b]) for a, b in self.plain]
+        return [(self._at[a], self._at[b]) for a, b in self.plain]
 
     def byte_cuts(self) -> list[int]:
         """The cuts as ascending byte offsets into the UTF-8 text."""
-        at = self._byte_offsets(self.cuts)
-        return sorted(set(at.values()))
+        return sorted({self._at[c] for c in self.cuts})
 
     def header_words(self) -> str:
         """The ` plain=a:b,...` and ` cut=c,...` words of the engine's PROMPT and GENT lines (empty when none)."""
+        if not self._at:
+            return ""
         spans, cuts = self.byte_spans(), self.byte_cuts()
         return ((" plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else "") +
                 (" cut=" + ",".join(map(str, cuts)) if cuts else ""))
 
-    def set_counted(self, n: int, max_new: int) -> None:
+    def set_counted(self, n: int, max_new: int, ctx: int | None = None) -> None:
         self.n, self.max_new = n, max_new
+        if self.asked_max_new is not None and ctx is not None:
+            room = ctx - CTX_SLACK - n
+            if self.clip and max_new > 0 and 0 < room < self.asked_max_new:
+                log_shortening(self.asked_max_new, room, n, ctx)
+            self.asked_max_new = None
 
     def settle(self, n: int, max_new: int, ctx: int) -> int:
         """The answer cap for a prompt of `n` tokens counted by the engine, as the engine itself settles a text prompt:
@@ -113,7 +179,7 @@ class PromptText:
             max_new = min(max_new, room)
         elif max_new > room:
             raise overflow_error(n, max_new, ctx)
-        self.set_counted(n, max_new)
+        self.set_counted(n, max_new, ctx)
         return max_new
 
     def resolve(self, max_new: int, ctx: int) -> tuple[list[int], int]:
@@ -138,14 +204,14 @@ class PromptText:
 
 
 def tokens_known(prompt) -> bool:
-    """False for a text prompt the engine has not counted yet."""
+    """False for a text prompt whose token count is not settled yet, by the engine's count or the server's own."""
     return not isinstance(prompt, PromptText) or prompt.n is not None
 
 
 def primed(events, prompt):
-    """`events` (a generator) advanced until the engine has counted a text prompt, so an error the count finds (a prompt
-    over the context) is raised before a stream's headers go out, as it was when the server counted the tokens. The
-    items read on the way are replayed first. A prompt that is not text needs no wait."""
+    """`events` (a generator) advanced until a text prompt's token count is settled, so an error the count finds (a
+    prompt over the context) is raised before a stream's headers go out, as it was when the server counted the
+    tokens. The items read on the way are replayed first. A prompt that is not text needs no wait."""
     if not isinstance(prompt, PromptText) or tokens_known(prompt):
         return events
     held, later = [], None

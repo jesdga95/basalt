@@ -20,6 +20,18 @@ inline constexpr int kCudaCCMinor = kCudaCC % 10;
 /// Whether a card of compute capability major.minor runs this build's main kernels.
 inline constexpr bool cuda_cc_is_ours(int major, int minor) { return major == kCudaCCMajor && minor == kCudaCCMinor; }
 
+/// Whether this build carries peer cubins for a card of compute capability major.minor.
+inline constexpr bool cuda_cc_peer_compiled(int major, int minor) {
+    if (cuda_cc_is_ours(major, minor)) return true;
+#if defined(BASALT_PEER_ADA)
+    if (major == 8 && minor == 9) return true;
+#endif
+#if defined(BASALT_PEER_AMPERE)
+    if (major == 8 && (minor == 6 || minor == 0)) return true;
+#endif
+    return false;
+}
+
 /// "sm_120" / "sm_121", for messages.
 inline std::string cuda_cc_name() { return "sm_" + std::to_string(kCudaCC); }
 /// "12.0" / "12.1", for messages.

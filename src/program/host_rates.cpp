@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +12,7 @@
 #include <sstream>
 #include <thread>
 
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/memory.hpp"
 

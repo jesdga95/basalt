@@ -1,0 +1,39 @@
+{
+  "submitter": "WagWagPup",
+  "date": "2026-12-24",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "DeepSeek-V4.1-Flash",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.0,
+      "sm_mhz": 2887,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 247,
+  "cpu": "AMD Ryzen Threadripper PRO 9975WX, 32 cores",
+  "ram_gbps": 250.0,
+  "os": "Linux",
+  "quant": "Q2_K_XL",
+  "kv": "fp8+fp4",
+  "prefill_16k_tps": 3957.7,
+  "prefill_64k_tps": 6432.8,
+  "decode_tps": 184.4,
+  "decode_conv_tps": 111.8,
+  "decode_struct_tps": 243.0,
+  "decode_prose_tps": 100.1,
+  "accept_conv_pct": 69.9,
+  "accept_struct_pct": 98.7,
+  "accept_prose_pct": 55.4,
+  "draft_len_conv": 1.7,
+  "draft_len_struct": 5.3,
+  "draft_len_prose": 1.2,
+  "engine_args": "--gpu 0 --max-context 61709 --kv fp8",
+  "notes": "DeepSeek-V4.1-Flash-1214, Unsloth UD-Q2_K_XL converted with DeepSeek's own DSpark drafter; 256 GB DDR5-5600, 8 channels"
+}

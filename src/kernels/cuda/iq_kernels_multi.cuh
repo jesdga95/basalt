@@ -195,13 +195,11 @@ struct IqGridWords {
 
 // mmvq_kernel with the columns taken NC at a time.  After warp_sum every lane holds the same sum, so lane c stores
 // column c.
-template<int TY, int NC, bool STAGE_GRID = kStageIqGrid<TY>>
+template<int TY, int NC>
 __global__ void __launch_bounds__(128) mmvq_multi_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                          const block_q8_1* __restrict__ x, float* __restrict__ y,
                                                          int n_in, int n_out, int ncols) {
-    __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TY, STAGE_GRID>::value];
-    const uint32_t* s_grid = stage_iq_grid<TY, STAGE_GRID>(s_grid_buf, threadIdx.y * 32 + threadIdx.x, 128);
-    pdl_wait();   // the grid table above is constant
+    pdl_wait();
     const int row = blockIdx.x * 4 + threadIdx.y;
     if (row >= n_out) return;
     const int lane = threadIdx.x;
@@ -213,7 +211,7 @@ __global__ void __launch_bounds__(128) mmvq_multi_kernel(const uint8_t* __restri
 #pragma unroll
         for (int c = 0; c < NC; ++c) off[c] = (c0 + min(c, n - 1)) * xb;
         float s[NC];
-        row_dot_multi<TY, NC, false, STAGE_GRID>(wr, x, off, n, nb, lane, s, s_grid);
+        row_dot_multi<TY, NC>(wr, x, off, n, nb, lane, s);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (c < n && lane == c) y[(size_t) (c0 + c) * n_out + row] = s[c];
@@ -320,12 +318,6 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
     }
 }
 
-// --exp gu_rows2=1: two rows a warp for the small windows (native_gu_rows2_kernel)
-static bool gu_rows2_on() {
-    static const bool on = basalt::core::exp_flag("gu_rows2", 0) != 0;
-    return on;
-}
-
 // native_gu_multi_kernel<TG, false, KC> with two adjacent rows a warp: a group of one entry (every group of a one-token
 // window) issues both rows' weight loads before the first dot, half the blocks, so the launch is about one wave
 // instead of two.  Each row is row_dot_multi's: the same calls, lane-strided the same way, summed in the same order,
@@ -380,76 +372,6 @@ __global__ void __launch_bounds__(256) native_gu_rows2_kernel(const unsigned lon
                 row_dot_multi<TG, 1, true, false, KC>(wr, xq, off1, 1, nb, lane, s1, nullptr);
                 tail_scale<TG>(s1, sc);
                 if (lane == 0) dst[(size_t) e * L.n_ff + r0 + j] = s1[0];
-            }
-        }
-    }
-}
-
-// native_gu_multi_kernel with the group's activations in shared memory, kGuStageT entries at a time: a q8_1 block
-// is 9 words, so the lanes' block-strided reads fall in distinct banks instead of spanning ~9 cache lines per load.
-// The same loads in the same order from shared memory, so the same bits.
-constexpr int kGuStageT = 8;
-
-template<int TG, bool STAGE_GRID = kStageIqGrid<TG>>
-__global__ void __launch_bounds__(256) native_gu_multi_sx_kernel(const unsigned long long* __restrict__ grp_ptr,
-                                                                 const int32_t* __restrict__ grp_start,
-                                                                 const int32_t* __restrict__ n_groups,
-                                                                 const int32_t* __restrict__ ent_tok,
-                                                                 const block_q8_1* __restrict__ xq, NativeExpertLayout L,
-                                                                 float* __restrict__ gate, float* __restrict__ up) {
-    const int ng = *n_groups;
-    if (blockIdx.y >= ng) return;
-    __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TG, STAGE_GRID>::value];
-    extern __shared__ __align__(16) uint32_t s_x[];
-    const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, 256);
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row = blockIdx.x * GU_ROWS + warp;             // 0 .. 2*n_ff
-    const bool valid = row < 2 * L.n_ff;                     // every thread stages, so none returns early
-    const bool is_up = row >= L.n_ff;
-    const int r = is_up ? row - (int) L.n_ff : row;
-    const size_t w_off = valid ? (is_up ? L.up_off : 0) + (size_t) r * L.gu_row : 0;
-    const int nb = (int) (L.n_embd / Fmt<TG>::qk), xb = (int) (L.n_embd / 32);
-    const int xw = xb * (int) (sizeof(block_q8_1) / sizeof(uint32_t));   // words per entry
-    const block_q8_1* sx = reinterpret_cast<const block_q8_1*>(s_x);
-    float* dst = is_up ? up : gate;
-    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
-        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
-        const int e0 = grp_start[g], e1 = grp_start[g + 1];
-        [[maybe_unused]] const float sc = expert_out_scale<TG>(grp_ptr[g], L, is_up ? 1 : 0);
-        for (int c0 = e0; c0 < e1; c0 += kGuStageT) {
-            const int nc = min(kGuStageT, e1 - c0);
-            __syncthreads();                                 // the previous entries' reads are done
-            for (int i = threadIdx.x; i < nc * xw; i += 256) {
-                const int c = i / xw, w = i - c * xw;
-                s_x[i] = reinterpret_cast<const uint32_t*>(xq + (size_t) ent_tok[c0 + c] * xb)[w];
-            }
-            __syncthreads();
-            if (!valid) continue;
-            for (int e = c0; e < c0 + nc; e += GRP_NC) {     // the GRP_NC passes of native_gu_multi_kernel
-                const int n = min(GRP_NC, c0 + nc - e), b = e - c0;
-                if (n == 1) {
-                    const int off1[1] = { b * xb };
-                    float s1[1];
-                    row_dot_multi<TG, 1, true, STAGE_GRID>(wr, sx, off1, 1, nb, lane, s1, s_grid);
-                    tail_scale<TG>(s1, sc);
-                    if (lane == 0) dst[(size_t) e * L.n_ff + r] = s1[0];
-                } else if (n == 2) {
-                    const int off2[2] = { b * xb, (b + 1) * xb };
-                    float s2[2];
-                    row_dot_multi<TG, 2, true, STAGE_GRID>(wr, sx, off2, 2, nb, lane, s2, s_grid);
-                    tail_scale<TG>(s2, sc);
-                    if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = s2[lane];
-                } else {
-                    int off[GRP_NC];
-#pragma unroll
-                    for (int c = 0; c < GRP_NC; ++c) off[c] = (b + min(c, n - 1)) * xb;
-                    float sm[GRP_NC];
-                    row_dot_multi<TG, GRP_NC, false, STAGE_GRID>(wr, sx, off, n, nb, lane, sm, s_grid);
-                    tail_scale<TG>(sm, sc);
-#pragma unroll
-                    for (int c = 0; c < GRP_NC; ++c)
-                        if (c < n && lane == c) dst[(size_t) (e + c) * L.n_ff + r] = sm[c];
-                }
             }
         }
     }

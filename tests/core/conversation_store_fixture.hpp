@@ -3,17 +3,16 @@
 
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <limits>
 #include <map>
 #include <memory>
@@ -25,6 +24,21 @@
 #include <type_traits>
 #include <vector>
 
+namespace basalt::core {
+struct ConversationStoreFixture {
+    static size_t lose_read_buffers(ConversationStore& st) {
+        for (auto& b : st.read_bufs_) {
+            basalt::platform::DirectFile::free_aligned(b->p);
+            b->p = nullptr;
+        }
+        return st.read_bufs_.size();
+    }
+    static size_t read_buffers(const ConversationStore& st) { return st.read_bufs_.size(); }
+    static std::unique_lock<std::timed_mutex> hold_writer(ConversationStore& st) {
+        return std::unique_lock<std::timed_mutex>(st.write_mu_);
+    }
+};
+}  // namespace basalt::core
 
 namespace conversation_store_test {
 using namespace basalt::core;
@@ -43,7 +57,7 @@ inline std::mt19937_64 rng(7);
 
 inline void fill(CheckpointBytes& b, size_t n) {
     b.resize(n);
-    for (auto& x : b) x = (uint8_t) rng();
+    std::generate_n(b.edit(), n, [] { return (uint8_t) rng(); });
 }
 inline void fill(ConversationBuffer& b, size_t n) {
     b.resize(n);
@@ -245,7 +259,7 @@ inline const Shape kShapes[] = {
     {4096, {}, (17u << 20) + 5},                  // one whole block, no tail; a live state over two write buffers
     {8191, {4096, 8191}, 0},                      // a checkpoint at the live end
     {300, {7}, 0},                                // no whole block
-    {13001, {1000, 2048, 4096, 6000, 9500}, 0},   // only the last three turn ends' states written
+    {13001, {1000, 2048, 4096, 6000, 9500}, 0},   // five checkpoint boundaries
 };
 
 inline SavedConversation shaped(const Shape& c, std::vector<int32_t>& ids) {
@@ -304,7 +318,7 @@ inline ConversationSource source(const SavedConversation& s, int* budget = nullp
     r.geometry = s.geometry;
     r.layer_lo = s.layer_lo;
     r.layer_hi = s.layer_hi;
-    r.cvec = s.cvec;
+    r.adapter = s.adapter;
     r.ids = &s.live.ids;
     r.imgs = &s.live.imgs;
     for (const auto& c : s.checkpoints) r.checkpoints.push_back(&c);
@@ -348,15 +362,27 @@ void the_writers_are_told_apart(const std::string& dir, uint64_t id);
 void written_from_source(const std::string& dir, uint64_t id);
 void cleared_store(const std::string& dir, uint64_t id);
 void failed_write_keeps_stored(const std::string& dir, uint64_t id);
+void put_failure_keeps_stored(const std::string& dir, uint64_t id);
+void dir_lock_fail_closed(const std::string& dir, uint64_t id);
+void permanent_blockers_after_open(const std::string& dir, uint64_t id);
+void index_leaves_the_loads_buffers(const std::string& dir, uint64_t id);
 void index_before_name(const std::string& dir, uint64_t id);
+void failed_allocation_in_load(const std::string& dir, uint64_t id);
+void failed_allocation_in_writer(const std::string& dir, uint64_t id);
 void stale_match(const std::string& dir, uint64_t id);
 void touched_evicted_last(const std::string& dir, uint64_t id);
 void written_within_budget(const std::string& dir, uint64_t id);
+void queued_writes_count_against_budget(const std::string& dir, uint64_t id);
+void read_held_files_count_against_budget(const std::string& dir, uint64_t id);
+void refusal_releases_after_lru_trim(const std::string& dir, uint64_t id);
 void same_name_again(const std::string& dir, uint64_t id);
 void interrupted_write(const std::string& dir, uint64_t id);
 void write_within_a_write(const std::string& dir, uint64_t id);
 void ram_tier_to_store(const std::string& dir, uint64_t id);
+void put_room_names_the_check(const std::string& dir, uint64_t id);
 void kv_left_in_files(const std::string& dir, uint64_t id);
+void kept_apart_by_adapter(const std::string& dir, uint64_t id);
+void value_eviction_keeps_reused_conversation(const std::string& dir, uint64_t id);
 void read_without_buffers(const std::string& dir, uint64_t id);
 void bad_block_after_its_reader_left(const std::string& dir, uint64_t id);
 void compressed_rows(const std::string& dir);

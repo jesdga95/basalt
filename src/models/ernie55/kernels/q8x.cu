@@ -8,12 +8,11 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/ernie55/kernels.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::ernie55 {
 namespace {
@@ -166,11 +165,11 @@ void launch_nc(Q8xArgs a, const Q8xMat* mats, int n, int ncols, cudaStream_t s) 
 
 void q8x_mmvq(const Q8xMat* mats, int n, int n_in, int ncols, void* stream) {
     if (n < 1 || n > kQ8xMats || ncols < 1 || ncols > 8 || n_in % 1024 != 0)
-        throw std::runtime_error("ernie55 q8x_mmvq: matrices, columns or width");
+        basalt::throw_runtime("ernie55 q8x_mmvq: matrices, columns or width");
     Q8xArgs a{};
     a.n = n;
     for (int i = 0; i < n; ++i) {
-        if (mats[i].n_out <= 0) throw std::runtime_error("ernie55 q8x_mmvq: rows");
+        if (mats[i].n_out <= 0) basalt::throw_runtime("ernie55 q8x_mmvq: rows");
         a.w[i] = static_cast<const Q80B*>(mats[i].w);
         a.x[i] = static_cast<const Q81B*>(mats[i].x);
         a.y[i] = mats[i].y;
@@ -183,10 +182,10 @@ void q8x_mmvq(const Q8xMat* mats, int n, int n_in, int ncols, void* stream) {
     case 4: launch_nc<4>(a, mats, n, ncols, s); break;
     case 8: launch_nc<8>(a, mats, n, ncols, s); break;
     case 16: launch_nc<16>(a, mats, n, ncols, s); break;
-    default: throw std::runtime_error("ernie55 q8x_mmvq: width " + std::to_string(n_in));
+    default: basalt::throw_runtime("ernie55 q8x_mmvq: width %lld", (long long) n_in);
     }
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("ernie55 q8x_mmvq: ") + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("ernie55 q8x_mmvq: %s", cudaGetErrorString(e));
 }
 
 void q8_mmvq(const Q8xMat* mats, int n, int n_in, int ncols, void* stream) {

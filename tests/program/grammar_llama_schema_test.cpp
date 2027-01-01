@@ -1,6 +1,7 @@
 // tests/program/grammar_llama_schema_test.cpp - llama.cpp's tests/test-json-schema-to-grammar.cpp run against Basalt's
 // schema converter: every case's grammar text must equal llama.cpp's expected text (up to the whitespace its own
-// trim() ignores). Cases are copied from llama.cpp (MIT, see THIRD_PARTY_LICENSES).
+// trim() ignores), except the cases marked as intentional divergences (JSON-escape-aware pattern strings).
+// Cases are copied from llama.cpp (MIT, see THIRD_PARTY_LICENSES).
 #include "grammar_llama_schema_cases.hpp"
 
 using namespace grammar_llama_schema_test;

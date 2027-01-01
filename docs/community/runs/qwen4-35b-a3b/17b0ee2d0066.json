@@ -1,0 +1,39 @@
+{
+  "submitter": "host10",
+  "date": "2026-12-21",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 324,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.8,
+      "sm_mhz": 2760,
+      "mem_mhz": 14801
+    }
+  ],
+  "ram_gib": 64,
+  "cpu": "AMD Ryzen 9 9950X, 16 cores",
+  "ram_gbps": 80.9,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 13405.1,
+  "prefill_64k_tps": 17855.0,
+  "decode_tps": 623.8,
+  "decode_conv_tps": 384.1,
+  "decode_struct_tps": 830.9,
+  "decode_prose_tps": 313.5,
+  "accept_conv_pct": 60.4,
+  "accept_struct_pct": 93.2,
+  "accept_prose_pct": 50.2,
+  "draft_len_conv": 2.9,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.2,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Qwen4-35B-A3B-NVFP4.basalt (standard pack)."
+}

@@ -44,8 +44,8 @@ class NativeHead;
 struct ConversationKv;
 struct ConversationKvSource;
 
-/// The longest draft chain (the drafter's `max_t`): a verify window holds at most kVerifyMaxT rows, a chain may run on
-/// past it so a window launched ahead has drafts.
+/// The longest draft chain: a draft carries a whole verify window's rows (kVerifySegMaxT at most), and the chain may
+/// run on past the window so a window launched ahead has drafts.
 constexpr int kMtpChainMax = 16;
 
 /// The drafter's files: the `mtp/...` sections of a .basalt.
@@ -105,6 +105,10 @@ public:
     void note_candidates(const int32_t* ids, int n);
     /// At most this many drafts per round (below max_t - 1): a window longer than the MTP's comes from elsewhere.
     void set_max_drafts(int k) { max_drafts_ = k; }
+    /// The auto-sized cache narrowed the verify window below the width this was loaded with: the drafter's row
+    /// buffers, and the drafts `draft` fills, follow the window's rows. Set before the first round (the start's
+    /// narrowing happens in load/cache_size.cpp, before the decode stage captures anything).
+    void narrow_rows(int rows) { if (rows >= 1 && rows < max_t_) max_t_ = rows; }
     /// With one draft a round, its forward also copies the draft row's pre-head hidden (the row that proposed T1)
     /// into the buffer `draft_hidden` reads; set before `prewarm`, so the copy is in the captured graphs.
     void set_capture_hidden(bool on) { capture_h_ = on; }
@@ -121,6 +125,7 @@ public:
     /// The threshold the host waits by: draft() returns after the drafts this rule keeps while the device (a lower
     /// `set_cum_th`) goes on with the chain; `draft_more` collects those.  Negative: the same as set_cum_th's.
     void set_host_th(float th) { host_th_ = th; }
+    float host_th() const { return host_th_; }
     /// The cost-aware rule for the next chains in place of the cumulative threshold (nullptr: the threshold again).
     void set_rule(const DraftRule* r) { rule_ = r != nullptr ? *r : DraftRule{}; }
     /// Fire-and-forget rounds (the DMTP round): draft() launches the round and returns before it runs; the caller
@@ -194,13 +199,9 @@ public:
     /// `lazy`: a store's ring is backed from its owner's pool as the sequence grows (`store_arena`, which the slot's session
     /// maps and gives back with its cells), instead of whole at load.
     void set_stores(int n, std::vector<int64_t> cells = {}, bool lazy = false) { n_stores_ = n; store_cells_ = std::move(cells); lazy_stores_ = lazy; }
-    /// store_floor_bytes of store `id` (a slot's, or main_store()) as load laid it out: 0 for a store it did not make.
-    uint64_t store_floor_bytes(int id, uint64_t gran, int64_t positions) const;
     /// The elastic working K/V without stores, sized from the flags before load (0 for a nonelastic ring).
     static uint64_t working_floor_bytes(const ModelGeometry& g, int64_t max_cells, int max_t, int64_t window, uint64_t gran,
                                         int64_t positions);
-    /// The corresponding bytes from the loaded state (0 without an elastic working K/V).
-    uint64_t working_floor_bytes(uint64_t gran, int64_t positions) const;
     KvArena* store_arena(int id) const { return id >= 0 && (size_t) id < store_arena_.size() ? store_arena_[(size_t) id] : nullptr; }
     int main_store() const { return n_stores_; }
     bool use_store(int id, std::string& err);
@@ -355,6 +356,7 @@ public:
     /// the rows one prefill group takes (prefill_cur splits a call into groups of this many rows)
     int prefill_group() const { return (int) std::min<int64_t>(max_t_, basalt::kernels::kVerifySegMaxT); }
     int device() const { return device_; }
+    const ModelGeometry* geometry() const { return g_; }
     bool idle(std::string& err) {
         if (dead_) { err = kDeadMsg; return false; }
         const OnDevice on_device(device_);
@@ -379,8 +381,8 @@ private:
     /// The round and `steps - 1` chain steps in one graph, step j an IF node on draft j-1's
     /// probability passing the cumulative rule; false (with the per-step path from then on) where it cannot be built
     bool capture_cond(int T, int steps);
-    cudaGraphExec_t cond_exec_[2][9] = {};   ///< [tier_]
-    int cond_steps_[2][9] = {};
+    cudaGraphExec_t cond_exec_[2][basalt::kernels::kVerifySegMaxT + 1] = {};   ///< [tier_]
+    int cond_steps_[2][basalt::kernels::kVerifySegMaxT + 1] = {};
     bool cond_off_ = false;
     int chain_j_ = 0;   ///< record_forward: the chain step being recorded (the diagnostic logits' slot)
     const float* f32(const char* name) const;
@@ -429,10 +431,10 @@ private:
     /// q8_1 row in xqr_); joined before the draft row's attention
     bool kv_defer_ = false, kv_open_ = false;
     uint8_t* xqr_ = nullptr;
-    cudaGraphExec_t prefill_dev_exec_[9] = {};
+    cudaGraphExec_t prefill_dev_exec_[basalt::kernels::kVerifySegMaxT + 1] = {};
     int32_t* pf_dev_ = nullptr;   ///< a prompt's rows' token / step / position records, uploaded at once
     int64_t pf_cap_ = 0;          ///< its capacity in ints
-    cudaGraphExec_t round_exec_[2][9] = {};   ///< [tier_]
+    cudaGraphExec_t round_exec_[2][basalt::kernels::kVerifySegMaxT + 1] = {};   ///< [tier_]
 
     struct Tensor {
         std::string name, kind;

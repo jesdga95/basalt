@@ -113,14 +113,14 @@ __device__ __forceinline__ float swiglu_tail(float g, float u, float4 s) {
 
 // One pipeline stage: the block's activation tiles (runs of the tiled planes, or GATHER: each row's token codes, their
 // 16-byte chunks swizzled as quantize() places them, and its scales) and the block's weight rows
-template <bool GATHER, bool SWIGLU, int TM = 1>
+template <bool GATHER, bool SWIGLU, int TM = 1, int NS = stages<TM>()>
 __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, const uint8_t* a_src, size_t tile_stride,
                                            int ntiles, const uint8_t* const* a_code, const int* a_dst,
                                            const uint8_t* a_scale, int s_dst, const uint8_t* w_src, size_t row_bytes,
                                            int rb, int half) {
     // kt is a weight k-tile; term u of it is activation k-tile TM kt + u, at as + u * kBlockTiles * kAStage
     uint8_t* as0 = smem + stage * TM * kBlockTiles * kAStage;
-    uint8_t* bs = smem + stages<TM>() * TM * kBlockTiles * kAStage + stage * kBStage;
+    uint8_t* bs = smem + NS * TM * kBlockTiles * kAStage + stage * kBStage;
 #pragma unroll
     for (int u = 0; u < TM; ++u) {
         uint8_t* as = as0 + u * kBlockTiles * kAStage;
@@ -143,24 +143,12 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
         const uint8_t* src = w_src + (size_t) b_row<SWIGLU>(rb, row, half) * row_bytes + (size_t) kt * kBRowBytes;
         const int odd = (int) (((uintptr_t) src >> 3) & 1u);
         uint8_t* dst = bs + row * kBRowStride;
-        if (!odd) {
-            if (part == 0) {
-                cp_async16(dst + 0, src + 0);
-                cp_async16(dst + 16, src + 16);
-                cp_async16(dst + 32, src + 32);
-            } else {
-                cp_async16(dst + 48, src + 48);
-                cp_async8(dst + 64, src + 64);
-            }
-        } else {
-            if (part == 0) {
-                cp_async8(dst + 8, src + 0);
-                cp_async16(dst + 16, src + 8);
-                cp_async16(dst + 32, src + 24);
-            } else {
-                cp_async16(dst + 48, src + 40);
-                cp_async16(dst + 64, src + 56);
-            }
+        const int first = part * 16 + odd * 8;
+        cp_async16(dst + first + odd * 8, src + first);
+        cp_async16(dst + first + odd * 8 + 32, src + first + 32);
+        if (part) {
+            const int edge = odd ? 0 : 64;
+            cp_async8(dst + edge + odd * 8, src + edge);
         }
     }
 }

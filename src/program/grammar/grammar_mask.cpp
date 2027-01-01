@@ -629,13 +629,15 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
         if (!patterns_) return scratch.data();
         std::string buf = tail_;
         const size_t prev_tail = buf.size();
-        for (size_t id = 0; id < n; ++id) {
-            if (((scratch[id >> 5] >> (unsigned) (id & 31u)) & 1u) == 0u) continue;
-            if (!triggers_.tokens.empty() &&
-                std::find(triggers_.tokens.begin(), triggers_.tokens.end(), (int32_t) id) != triggers_.tokens.end())
-                continue;
+        auto is_trigger_tok = [&](int32_t id) {
+            return !triggers_.tokens.empty() &&
+                   std::find(triggers_.tokens.begin(), triggers_.tokens.end(), id) != triggers_.tokens.end();
+        };
+        auto check_candidate = [&](size_t id) {
+            if (((scratch[id >> 5] >> (unsigned) (id & 31u)) & 1u) == 0u) return;
+            if (is_trigger_tok((int32_t) id)) return;
             const std::string& b = vocab.bytes((int32_t) id);
-            if (b.empty()) continue;
+            if (b.empty()) return;
             buf.resize(prev_tail);
             buf.append(b.data(), b.size());
             size_t from = std::string::npos;
@@ -654,7 +656,7 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
                     break;
                 }
             }
-            if (from == std::string::npos) continue;
+            if (from == std::string::npos) return;
             int32_t st = rset;
             Utf8 u;
             bool ok = true;
@@ -671,7 +673,135 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
                 if (!advance(st, u, std::string_view(buf).substr(beg, buf.size() - beg), (int32_t) id)) ok = false;
             }
             if (!ok) scratch[id >> 5] &= ~(1u << (unsigned) (id & 31u));
+        };
+        if (patterns_->all_have_prefix) {
+            Arena& a = *arena_;
+            Arena::PatternCache* pc = nullptr;
+            for (Arena::PatternCache& c : a.pattern_caches) {
+                if (c.vocab == vocab.id()) {
+                    c.used = ++a.tick;
+                    pc = &c;
+                    break;
+                }
+            }
+            if (!pc) {
+                if (a.pattern_caches.size() < Arena::kPatternCache) {
+                    a.pattern_caches.emplace_back();
+                    pc = &a.pattern_caches.back();
+                } else {
+                    auto oldest = std::min_element(
+                        a.pattern_caches.begin(), a.pattern_caches.end(),
+                        [](const Arena::PatternCache& x, const Arena::PatternCache& y) { return x.used < y.used; });
+                    *oldest = Arena::PatternCache{};
+                    pc = &*oldest;
+                }
+                pc->vocab = vocab.id();
+                pc->used = ++a.tick;
+                for (const std::string& w : triggers_.words) {
+                    if (!w.empty()) pc->reqs.push_back({w, w.size(), false, {}, {}});
+                }
+                for (size_t i = 0; i < patterns_->literal_prefix.size(); ++i) {
+                    pc->reqs.push_back({patterns_->literal_prefix[i], patterns_->max_bytes[i],
+                                        patterns_->opt_nl[i] != 0u, patterns_->post_literal[i], {}});
+                }
+                for (Arena::PatternCache::ReqInfo& ri : pc->reqs) {
+                    for (size_t k = 1; k < ri.req.size(); ++k) {
+                        const uint32_t node = find_trie_node(vocab, std::string_view(ri.req).substr(k));
+                        if (node != 0) ri.suffixes.push_back({k, node});
+                    }
+                }
+                for (size_t id = 0; id < n; ++id) {
+                    const std::string& b = vocab.bytes((int32_t) id);
+                    if (b.empty()) continue;
+                    for (const Arena::PatternCache::ReqInfo& ri : pc->reqs) {
+                        if (b.size() >= ri.req.size() && b.find(ri.req) != std::string::npos) {
+                            pc->contain_ids.push_back((int32_t) id);
+                            break;
+                        }
+                    }
+                }
+                for (int32_t e : vocab.end_ids()) {
+                    if (e < 0 || (size_t) e >= n || is_trigger_tok(e)) continue;
+                    if (!vocab.bytes(e).empty()) pc->non_empty_end_ids.push_back(e);
+                }
+            }
+            bool full_scan = false;
+            std::vector<uint32_t> extra_nodes;
+            auto check_post = [&](std::string_view rest, std::string_view target) -> bool {
+                if (rest.size() >= target.size()) return rest.compare(0, target.size(), target) != 0;
+                if (rest.compare(0, rest.size(), target, 0, rest.size()) == 0) {
+                    const uint32_t node = find_trie_node(vocab, target.substr(rest.size()));
+                    if (node != 0) extra_nodes.push_back(node);
+                }
+                return true;
+            };
+            for (const Arena::PatternCache::ReqInfo& ri : pc->reqs) {
+                const size_t lo = ri.max_bytes > 0 && prev_tail >= ri.max_bytes - 1 ? prev_tail - (ri.max_bytes - 1) : 0;
+                for (size_t p = tail_.find(ri.req, lo); p != std::string::npos; p = tail_.find(ri.req, p + 1)) {
+                    if (ri.post_literal.empty()) {
+                        full_scan = true;
+                        break;
+                    }
+                    const std::string_view after = std::string_view(tail_).substr(p + ri.req.size());
+                    const std::string_view post = ri.post_literal;
+                    if (!check_post(after, post)) {
+                        full_scan = true;
+                        break;
+                    }
+                    if (ri.opt_nl) {
+                        if (after.empty()) {
+                            std::string nl_post;
+                            nl_post.reserve(1 + post.size());
+                            nl_post.push_back('\n');
+                            nl_post.append(post);
+                            const uint32_t node = find_trie_node(vocab, nl_post);
+                            if (node != 0) extra_nodes.push_back(node);
+                        } else if (after.front() == '\n') {
+                            if (!check_post(after.substr(1), post)) {
+                                full_scan = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (full_scan) break;
+            }
+            if (!full_scan) {
+                for (int32_t id : pc->contain_ids) check_candidate((size_t) id);
+                for (int32_t id : pc->non_empty_end_ids) check_candidate((size_t) id);
+                const Vocab::Node* nodes = vocab.nodes_.data();
+                const uint32_t* trie_tokens = vocab.trie_tokens_.data();
+                if (!extra_nodes.empty()) {
+                    if (extra_nodes.size() > 1) {
+                        std::sort(extra_nodes.begin(), extra_nodes.end());
+                        size_t kept = 0;
+                        for (uint32_t node : extra_nodes) {
+                            if (kept > 0 && node < nodes[extra_nodes[kept - 1]].skip) continue;
+                            extra_nodes[kept++] = node;
+                        }
+                        extra_nodes.resize(kept);
+                    }
+                    for (uint32_t node : extra_nodes) {
+                        const uint32_t p_end = nodes[nodes[node].skip].tok_begin;
+                        for (uint32_t pos = nodes[node].tok_begin; pos < p_end; ++pos)
+                            check_candidate((size_t) trie_tokens[pos]);
+                    }
+                }
+                if (prev_tail > 0) {
+                    for (const Arena::PatternCache::ReqInfo& ri : pc->reqs) {
+                        for (const Arena::PatternCache::SuffixNode& sn : ri.suffixes) {
+                            if (sn.k > prev_tail || tail_.compare(prev_tail - sn.k, sn.k, ri.req, 0, sn.k) != 0)
+                                continue;
+                            const uint32_t p_end = nodes[nodes[sn.node].skip].tok_begin;
+                            for (uint32_t pos = nodes[sn.node].tok_begin; pos < p_end; ++pos)
+                                check_candidate((size_t) trie_tokens[pos]);
+                        }
+                    }
+                }
+                return scratch.data();
+            }
         }
+        for (size_t id = 0; id < n; ++id) check_candidate(id);
         return scratch.data();
     }
     Arena& a = *arena_;
@@ -701,13 +831,12 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
     std::vector<uint32_t>& dst = *target;
     dst.assign(n_words, 0u);
     if (set_id_ != 0) walk(vocab, set_id_, utf8_, dst);
-    if (utf8_.n_remain == 0 && set_id_ != 0 && a.set_has_token(set_id_)) {
+    const bool has_token = utf8_.n_remain == 0 && set_id_ != 0 && a.set_has_token(set_id_);
+    if (has_token) {
         for (uint32_t s : a.sets[(size_t) set_id_]) {
             if (s == 0 || !a.is_token(a.nodes[s].elem)) continue;
             const Element& t = a.el(a.nodes[s].elem);
-            if (t.type == ElemType::Token) {
-                if (t.value < n) dst[(size_t) t.value >> 5] |= 1u << (unsigned) (t.value & 31u);
-            } else {
+            if (t.type == ElemType::TokenNot) {
                 for (size_t id = 0; id < n; ++id) {
                     if (id != t.value && !vocab.bytes((int32_t) id).empty())
                         dst[id >> 5] |= 1u << (unsigned) (id & 31u);
@@ -721,6 +850,14 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
         const uint32_t bit = 1u << (unsigned) ((uint32_t) e & 31u);
         if (end_ok) dst[(size_t) e >> 5] |= bit;
         else dst[(size_t) e >> 5] &= ~bit;
+    }
+    if (has_token) {
+        for (uint32_t s : a.sets[(size_t) set_id_]) {
+            if (s == 0 || !a.is_token(a.nodes[s].elem)) continue;
+            const Element& t = a.el(a.nodes[s].elem);
+            if (t.type == ElemType::Token && t.value < n)
+                dst[(size_t) t.value >> 5] |= 1u << (unsigned) (t.value & 31u);
+        }
     }
     return dst.data();
 }

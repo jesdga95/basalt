@@ -74,12 +74,21 @@ template <typename F> void parallel(int n, F f) {
 
 // one [gate | up | down] expert blob: gate/up rows in the gate's IQ2 format (random code bytes, fp16 block scales
 // in 2^-13 .. 2^-6) and MXFP4 down rows (random codes, E8M0 scale bytes 118..123)
+// A unit-variance Irwin-Hall draw from raw words, as in gqa_window_parity. Twelve uniforms give
+// a near-normal shape without depending on a library's distribution or transcendental functions.
+float activation(std::mt19937& rng) {
+    int sum = 0;
+    for (int i = 0; i < 12; ++i) sum += (int) (rng() >> 8);
+    return (float) (sum - 6 * 16777215) / 16777216.0f;
+}
+
 std::vector<uint8_t> make_blob(const Gate& g, std::mt19937& rng) {
     std::vector<uint8_t> b(g.bytes);
     for (auto& v : b) v = (uint8_t) rng();
-    std::uniform_int_distribution<int> ex(3, 10), man(0, 1023), sgn(0, 3);
+    // Draw all three fields from disjoint bits of one word, with no operand evaluation order dependency.
     for (size_t o = 0; o < g.down_off; o += g.row / (N / 256)) {   // IQ2: the fp16 d at the head of every block
-        const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));
+        const uint32_t bits = rng();
+        const uint16_t h = (uint16_t) (((bits >> 30) == 0 ? 0x8000 : 0) | ((3 + ((bits >> 10) & 7)) << 10) | (bits & 1023));
         std::memcpy(b.data() + o, &h, 2);
     }
     for (size_t o = g.down_off; o < g.bytes; o += 17) b[o] = (uint8_t) (118 + rng() % 6);
@@ -294,8 +303,10 @@ int parity(cudaStream_t s, const Gate& gate) {
         blob[(size_t) e] = dev.back()->as<uint8_t>();
     }
     std::vector<float> x((size_t) T * N);
-    std::normal_distribution<float> nd(0.0f, 1.0f);
-    for (float& v : x) v = nd(rng) * (rng() % 200 == 0 ? 12.0f : 1.0f);
+    for (float& v : x) {
+        v = activation(rng);
+        if (rng() % 200 == 0) v *= 12.0f;
+    }
     // Include half-integer boundaries in addition to the random activation blocks.
     x[0] = 1.3f;
     for (int j = 1; j < 32; ++j)
@@ -445,8 +456,7 @@ void bench(cudaStream_t s, const Gate& gate) {
     std::vector<const uint8_t*> blob((size_t) E);
     for (int e = 0; e < E; ++e) blob[(size_t) e] = all.as<uint8_t>() + stride * e;
     std::vector<float> x((size_t) T * N);
-    std::normal_distribution<float> nd(0.0f, 1.0f);
-    for (float& v : x) v = nd(rng);
+    for (float& v : x) v = activation(rng);
     const Layer L = route(T, E, rng, 0);
     const int64_t rows = (int64_t) T * K;
     Dev x_dev(x.size() * 4), src_dev((size_t) rows * 4);

@@ -44,7 +44,7 @@ constexpr int kMaxN = 16384;
 constexpr int kMaxT = 8;
 
 // Pre-unpacked Q8_0 activation pair for one NVFP4 block (64 weights = 2 Q8_0 blocks): 64 int8 activations in a,
-// and expanded Q8_0 scales (d0 on lanes 0..7, d1 on lanes 8..15) in d.
+// and expanded Q8_0 scales in d. Both follow the packed weights' low nibbles then high nibbles.
 struct alignas(64) TokBlk {
     __m512i a;
     __m512 d;
@@ -57,18 +57,15 @@ TokBlk* tok_buf() {
 
 inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
 
-// One decoded weight block: |w| bytes, the 64-lane negative-weight mask (codes 9..15, matching sign(kvalues_fp4)),
-// and the 16-lane fp32 scale (sub-block s on lanes 4s..4s+3).
-inline void decode(const block_nvfp4* x, const __m512i abs_vals, const __m256i m4b, const __m512i eight,
+// One decoded weight block: |w| bytes, the 64-lane sign mask (code 8 has zero magnitude),
+// and the 16-lane fp32 scale. Each half holds two dot-product lanes per sub-block, in sub-block order.
+inline void decode(const block_nvfp4* x, const __m512i abs_vals, const __m512i eight,
                    const __m512i lane, __m512i& aw, __mmask64& sm, __m512& ws) {
-    const __m256i q = _mm256_loadu_si256((const __m256i*) x->qs);
-    const __m256i lo = _mm256_and_si256(q, m4b);
-    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b);
-    const __m512i c02_13 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_unpacklo_epi64(lo, hi)),
-                                              _mm256_unpackhi_epi64(lo, hi), 1);
-    const __m512i codes = _mm512_shuffle_i64x2(c02_13, c02_13, _MM_SHUFFLE(3, 1, 2, 0));
-    aw = _mm512_shuffle_epi8(abs_vals, codes);
-    sm = _mm512_cmpgt_epu8_mask(codes, eight);
+    const __m512i packed = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*) x->qs));
+    const __m512i both = _mm512_mask_srli_epi16(packed, 0xffff0000u, packed, 4);
+    // The magnitude table repeats every 16 bytes. Bits above the low nibble cannot affect either lookup.
+    aw = _mm512_permutexvar_epi8(both, abs_vals);
+    sm = _mm512_test_epi8_mask(both, eight);
     const __m128 s = _mm_setr_ps(kLut.v[x->d[0] & 0x7F], kLut.v[x->d[1] & 0x7F], kLut.v[x->d[2] & 0x7F],
                                  kLut.v[x->d[3] & 0x7F]);
     ws = _mm512_permutexvar_ps(lane, _mm512_castps128_ps512(s));
@@ -84,7 +81,11 @@ inline void prep_tokens(const block_q8_0* const* y, int nb, TokBlk* tb) {
                                        _mm256_loadu_si256((const __m256i*) y[t][2 * ib + 1].qs), 1);
             const __m256 d0 = _mm256_set1_ps(h2f(y[t][2 * ib].d));
             const __m256 d1 = _mm256_set1_ps(h2f(y[t][2 * ib + 1].d));
-            dst.d = _mm512_insertf32x8(_mm512_castps256_ps512(d0), d1, 1);
+            // Match the low and high nibble halves in memory once per activation, not for each weight row.
+            const __m512i order = _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7);
+            dst.a = _mm512_permutexvar_epi64(order, dst.a);
+            dst.d = _mm512_castpd_ps(_mm512_permutexvar_pd(order, _mm512_castps_pd(
+                _mm512_insertf32x8(_mm512_castps256_ps512(d0), d1, 1))));
         }
     }
 }
@@ -93,9 +94,8 @@ inline void prep_tokens(const block_q8_0* const* y, int nb, TokBlk* tb) {
 template <int R, int NT>
 inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, float (*res)[kMaxT]) {
     const __m512i abs_vals = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kabs_fp4));
-    const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m512i eight = _mm512_set1_epi8(8);
-    const __m512i lane = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    const __m512i lane = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 0, 0, 1, 1, 2, 2, 3, 3);
     const __m512i zero = _mm512_setzero_si512();
     __m512 acc[R][NT];
     for (int k = 0; k < R; ++k)
@@ -104,7 +104,7 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, floa
         __m512i aw[R];
         __mmask64 sm[R];
         __m512 ws[R];
-        for (int k = 0; k < R; ++k) decode(w[k] + ib, abs_vals, m4b, eight, lane, aw[k], sm[k], ws[k]);
+        for (int k = 0; k < R; ++k) decode(w[k] + ib, abs_vals, eight, lane, aw[k], sm[k], ws[k]);
         const TokBlk* tk = tb + (size_t) ib * NT;
         for (int t = 0; t < NT; ++t) {
             const __m512i a = _mm512_load_si512(&tk[t].a);
@@ -117,7 +117,12 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, floa
         }
     }
     for (int k = 0; k < R; ++k)
-        for (int t = 0; t < NT; ++t) res[k][t] = _mm512_reduce_add_ps(acc[k][t]);
+        for (int t = 0; t < NT; ++t) {
+            // Restore the original lane order before the horizontal sum for an identical reduction.
+            const __m512i order = _mm512_setr_epi64(0, 4, 1, 5, 2, 6, 3, 7);
+            const __m512 v = _mm512_castpd_ps(_mm512_permutexvar_pd(order, _mm512_castps_pd(acc[k][t])));
+            res[k][t] = _mm512_reduce_add_ps(v);
+        }
 }
 
 template <int NT>

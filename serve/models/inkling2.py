@@ -246,9 +246,8 @@ class _Blocks:
                 return out
 
     def finish(self) -> list[Event]:
-        """End of generation: flush what is held. A call cut off mid-way gets no "tool_call", and the arguments it
-        streamed are closed into valid JSON (a dangling key, separator or partial literal dropped); text that was only
-        the start of a marker is text."""
+        """End of generation: flush what is held. A call cut off mid-way gets no "tool_call" and its arguments stay
+        open; text that was only the start of a marker is text."""
         out: list[Event] = []
         if self.state == "call":
             pending, self.buf = self.buf, ""    # at most the start of an end marker: not the call's
@@ -256,11 +255,6 @@ class _Blocks:
                 self._start(out)
                 self._stream_args(out)
                 self._end_call(out)
-            elif self.stream_tools and self.call is not None and self.started:
-                self._stream_args(out)
-                close = self.json.closer if self.streamed else "{}"
-                if close:
-                    out.append(Event("tool_args", close, call=self.call))
             elif not self.call.name and not self.started:
                 out.append(Event("content", TOOL_JSON + self.raw + pending))
             self.call = None
@@ -303,42 +297,60 @@ def _skip(s: str, pos: int) -> int:
     return len(s) - len(s[pos:].lstrip())
 
 
-def _json_whole(s: str):
-    """The JSON value at the start of `s`: (value, end) once it is whole, (None, MORE) while more text may complete
-    it, (None, NO) when it is not JSON."""
-    try:
-        return json.JSONDecoder().raw_decode(s)
-    except ValueError:
-        if "}" not in s and "]" not in s:
-            return None, MORE
-        return (None, MORE) if _json_may_grow(s) else (None, NO)
+class _JsonScan:
+    """The strings and brackets of a JSON object's text, read as it grows, each character once."""
 
+    def __init__(self):
+        self.at, self.depth, self.quote, self.esc = 0, 0, False, False
+        self.closed = False             # the brackets have all closed once: only from then on can the object be whole
 
-def _json_may_grow(s: str) -> bool:
-    """Whether `s` (JSON that does not parse yet) may still become JSON: a string or a bracket is still open."""
-    depth, quote, esc = 0, False, False
-    for ch in s:
-        if quote:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
+    def read(self, s: str) -> None:
+        """Reads what `s`, which only grows between calls, has added."""
+        depth, quote, esc = self.depth, self.quote, self.esc
+        for ch in s[self.at:]:
+            if quote:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    quote = False
             elif ch == '"':
-                quote = False
-        elif ch == '"':
-            quote = True
-        elif ch in "{[(":
-            depth += 1
-        elif ch in "}])":
-            depth -= 1
-    return quote or depth > 0
+                quote = True
+            elif ch in "{[(":
+                depth += 1
+            elif ch in "}])":
+                depth -= 1
+                self.closed = self.closed or depth <= 0
+        self.at, self.depth, self.quote, self.esc = len(s), depth, quote, esc
 
 
-def _json_call(s: str, tools: dict, final: bool):
+def _json_whole(s: str, scan: _JsonScan):
+    """The JSON object at the start of `s`: (value, end) once it is whole, (None, MORE) while more text may complete
+    it, (None, NO) when it is not JSON."""
+    fresh = not scan.at
+    if not fresh:
+        scan.read(s)
+    # a first look is the decoder's, which stops where the object ends: what follows a whole one is not read
+    if fresh or scan.closed:
+        try:
+            return json.JSONDecoder().raw_decode(s)
+        except ValueError:
+            pass
+    if s[1:].strip() and not frontend._starts_json_object(s):    # a brace of prose, LaTeX or code
+        return None, NO
+    scan.read(s)
+    # a string or a bracket still open, or no closing bracket yet
+    if scan.quote or scan.depth > 0 or ("}" not in s and "]" not in s):
+        return None, MORE
+    return None, NO
+
+
+def _json_call(s: str, tools: dict, final: bool, scan: _JsonScan):
     """The call written as a JSON object at the start of `s`: {"name": <tool>, "arguments"|"args": {...}}, the form the
     model writes in the answer text when it does not open a call block. ("call", [(name, args)], consumed) / (MORE,) /
     (NO,); an object that names no declared tool is text."""
-    value, end = _json_whole(s)
+    value, end = _json_whole(s, scan)
     if end == MORE:
         return (NO,) if final else (MORE,)
     if end == NO or not isinstance(value, dict):
@@ -387,11 +399,11 @@ def _params(s: str, pos: int, close: str, final: bool):
         pos = i + len("</parameter>")
 
 
-def parse_xml(s: str, tools: dict, final: bool):
+def parse_xml(s: str, tools: dict, final: bool, scans: dict):
     """The calls written at the start of `s` (which begins with an opener): ("call", [(name, params or args)], consumed),
     (MORE,) when the text may still grow into one, or (NO,). params: [(key, text, string flag or None)]; args: the
     object a JSON call carries. `final`: no more text follows, so calls that are whole are calls even where more could
-    have followed."""
+    have followed. `scans`: the JSON objects read so far by their position, kept while `s` only grows."""
     pos, wrap, calls = 0, [], []
     for tag in ("<tool_call>", "<function_calls>"):     # the wrappers, in this order
         if s.startswith(tag, pos):
@@ -401,7 +413,7 @@ def parse_xml(s: str, tools: dict, final: bool):
             return (NO,) if final else (MORE,)
     while True:
         if s.startswith("{", pos):                      # a call written as JSON
-            r = _json_call(s[pos:], tools, final)
+            r = _json_call(s[pos:], tools, final, scans.setdefault(pos, _JsonScan()))
             if r[0] == "call":
                 calls.append(r[1][0])
                 pos = _skip(s, pos + r[2])
@@ -464,6 +476,7 @@ class _XmlCalls(frontend.CodeTracker):
         self.pend = False               # buf starts (after whitespace) with an opener that begins a call's text
         self.wait_gt = False            # inside a parameter value: nothing can change until a closing '>' arrives
         self.lead = False               # a call just ended: the whitespace after it is dropped
+        self.scans: dict = {}           # parse_xml's, for the text it holds
         self._reset_track()
 
     def _call(self, name: str, params) -> list:
@@ -523,9 +536,10 @@ class _XmlCalls(frontend.CodeTracker):
                 cut = len(self.buf[:i].rstrip())
                 content(self.buf[:cut])
                 self.buf, self.pend, self.wait_gt = self.buf[cut:], True, False
+                self.scans = {}
             body = self.buf.lstrip()
             ws = len(self.buf) - len(body)
-            r = parse_xml(body, self.tools, final)
+            r = parse_xml(body, self.tools, final, self.scans)
             if r[0] == MORE:
                 self.wait_gt = len(r) > 1
                 break

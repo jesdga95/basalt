@@ -15,6 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from serve.adapted import AdaptedService
 from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
 from serve.engine.process_lines import PreemptClock
@@ -109,6 +110,10 @@ class Units(unittest.TestCase):
         c.note(0)
         now[0] = 200.0
         self.assertEqual(c.seconds(), 7.5)
+
+    def test_preempt_clock_uses_high_resolution_default_clock(self):
+        c = PreemptClock()
+        self.assertIs(c.clock, time.perf_counter)
 
     def test_peaks_only_rise(self):
         pk = Peaks()
@@ -212,6 +217,7 @@ class Server(unittest.TestCase):
     def test_queueing_counts_the_wait_and_the_peaks(self):
         """Four requests on two slots: two wait for a slot, and their wait is the queue time."""
         self.start(batch=2, delay=0.03)
+        finish = self.enterContext(mock.patch.object(self.svc, "_finish_request", wraps=self.svc._finish_request))
         results = []
         threads = [threading.Thread(target=lambda: results.append(self.post())) for _ in range(4)]
         for t in threads:
@@ -227,7 +233,13 @@ class Server(unittest.TestCase):
         self.assertEqual(sample(text, "basalt_request_queue_time_seconds_count" + M), 4)
         script_s = 0.03 * 19                                  # the reply's tokens at the mock's pace
         self.assertGreater(sample(text, "basalt_request_queue_time_seconds_sum" + M), script_s)   # two waited one reply
-        self.assertEqual(sample(text, 'basalt_request_queue_time_seconds_bucket{model_name="M",le="0.1"}'), 2)
+        # Even the first two requests can take over 100 ms from HTTP arrival to admission on a busy runner.
+        waits = [c.kwargs["admitted"] - c.kwargs["arrived"] for c in finish.call_args_list]
+        self.assertEqual(len(waits), 4)
+        self.assertAlmostEqual(sample(text, "basalt_request_queue_time_seconds_sum" + M), sum(waits))
+        short = sample(text, 'basalt_request_queue_time_seconds_bucket{model_name="M",le="0.1"}')
+        self.assertEqual(short, sum(w <= 0.1 for w in waits))
+        self.assertLessEqual(short, 2)
         self.assertEqual(sample(text, "basalt_requests_running_peak" + M), 2)
         self.assertGreaterEqual(sample(text, "basalt_requests_waiting_peak" + M), 1)
         self.assertGreater(sample(text, "basalt_kv_cache_used_tokens_peak" + M), 0)
@@ -306,6 +318,39 @@ class Server(unittest.TestCase):
 
 
 class PoolCounters(unittest.TestCase):
+    def test_a_pools_decode_windows_and_gaps_include_each_replica(self):
+        from serve.engine.console import ConsoleLines
+        from serve.prometheus import prom_entries
+        from serve.router import Router
+        from serve.tests.test_console_lines import XGAP
+
+        tok = ByteTokenizer()
+        tpl = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
+        first, second = [Service(MockEngine(tok, ["ok"], batch=3), tok, tpl, model_name="M") for _ in range(2)]
+        first.gpu_index, second.gpu_index = 0, 1
+        second.share_model_state(first)
+        router = Router([first], pools={first: [first, second]})
+        first.engine.console, second.engine.console = ConsoleLines(), ConsoleLines()
+
+        def scrape():
+            return render_prometheus(prom_entries(router, [first]))
+
+        self.assertNotIn("basalt_engine_decode_tokens_total", scrape())
+        second.engine.console.feed(XGAP.replace("12.5", "24.5").replace("812", "100"))
+        text = scrape()
+        self.assertEqual(sample(text, "basalt_engine_decode_tokens_total" + M), 100)
+        self.assertEqual(sample(text, 'basalt_decode_gap_last_ms{model_name="M",slot="3"}'), 24.5)
+        self.assertNotIn('basalt_decode_gap_last_ms{model_name="M",slot="0"}', text)
+        first.engine.console.feed(XGAP)
+        text = scrape()
+        self.assertEqual(sample(text, "basalt_engine_decode_tokens_total" + M), 912)
+        self.assertEqual(sample(text, "basalt_engine_decode_busy_seconds_total" + M), 6.5)
+        self.assertEqual(sample(text, 'basalt_decode_gaps_over_bar_total{model_name="M",cause="kv"}'), 14)
+        self.assertEqual(sample(text, "basalt_decode_gap_max_ms" + M), 24.5)
+        for slot, ms in ((0, 12.5), (2, 9), (3, 24.5), (5, 9)):
+            self.assertEqual(sample(text, f'basalt_decode_gap_last_ms{{model_name="M",slot="{slot}"}}'), ms)
+        self.assertEqual(router.metrics(first)["gaps"], first.engine.console.gaps())
+
     def test_a_pools_replicas_sum_preemptions_once(self):
         from serve.router import Router
         tok = ByteTokenizer()
@@ -320,6 +365,8 @@ class PoolCounters(unittest.TestCase):
         engines[1].preempt(0)
         snap = router.prom_snapshot(svcs[0])
         self.assertEqual(snap["preemptions"]["count"], 3)
+        adapter = AdaptedService(svcs[0], "Style", "tone", {})
+        self.assertEqual(router.prom_snapshot(adapter)["preemptions"]["count"], 3)
         engines[0].info["elastic_kv_ceiling"] = 1000
         engines[1].info["elastic_kv_ceiling"] = 500
         m = router.metrics(svcs[0], model_queue=True)
@@ -403,22 +450,24 @@ class EngineProcess(unittest.TestCase):
             real = subprocess.Popen
             with mock.patch.object(subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script)], **kw)):
                 engine = ProcessEngine("basalt", [], log=str(Path(d) / "engine.log"))
-                self.addCleanup(engine.close)
-                stamps = {}
-                before = time.time()
-                self.assertEqual([t for t in engine.generate([1, 2, 3], 4, {}, threading.Event(), stamps=stamps)
-                                  if t is not None], [65])
-                self.assertGreaterEqual(stamps["admitted"], before)
-                first = stamps["admitted"]
-                list(engine.generate([1, 2, 3], 4, {}, threading.Event(), stamps=stamps))
-                self.assertEqual(stamps["admitted"], first)           # a later pass keeps the first read
-                deadline = time.monotonic() + 5
-                while engine.info.get("preempted") != 0 and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                self.assertEqual(engine.info["preemptions"], 1)
-                took = engine.preempts.seconds()
-                self.assertGreater(took, 0)
-                self.assertEqual(engine.preempts.seconds(), took)    # nothing preempted now: it stays
+                try:
+                    stamps = {}
+                    before = time.time()
+                    self.assertEqual([t for t in engine.generate([1, 2, 3], 4, {}, threading.Event(), stamps=stamps)
+                                      if t is not None], [65])
+                    self.assertGreaterEqual(stamps["admitted"], before)
+                    first = stamps["admitted"]
+                    list(engine.generate([1, 2, 3], 4, {}, threading.Event(), stamps=stamps))
+                    self.assertEqual(stamps["admitted"], first)           # a later pass keeps the first read
+                    deadline = time.monotonic() + 5
+                    while engine.info.get("preempted") != 0 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertEqual(engine.info["preemptions"], 1)
+                    took = engine.preempts.seconds()
+                    self.assertGreater(took, 0)
+                    self.assertEqual(engine.preempts.seconds(), took)    # nothing preempted now: it stays
+                finally:
+                    engine.close()
 
 
 if __name__ == "__main__":

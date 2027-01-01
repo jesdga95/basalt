@@ -12,7 +12,12 @@ namespace basalt::kernels {
 namespace {
 
 __device__ __forceinline__ uint64_t row_counter(const SamplerParams& p, int t) {
+    if (p.row_counters) return p.row_counters[t];
     return p.counter + (uint64_t) (p.row_offsets ? p.row_offsets[t] : t);
+}
+
+__device__ __forceinline__ uint64_t row_seed(const SamplerParams& p, int t) {
+    return p.row_seeds ? p.row_seeds[t] : p.seed;
 }
 
 // `count_in_history` and the penalty application, transcribed from `llama_sampler_penalties_apply`.

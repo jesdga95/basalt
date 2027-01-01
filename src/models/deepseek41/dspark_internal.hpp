@@ -12,6 +12,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/mapped_table.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/dense_ops.hpp"
@@ -89,7 +90,9 @@ struct DsparkDrafter::Impl {
     bool head_on_main = false;     // true when head shares main's output.weight & vhead_proxy() on head_dev
     void* owned_vproxy = nullptr;  // 2-bit Q6_K proxy on drafter's own card when !head_on_main (freed in ~Impl)
     float *enc_norm = nullptr, *out_norm = nullptr, *conf_w = nullptr;
-    uint16_t *w1 = nullptr, *w2 = nullptr;
+    uint16_t* h_w1 = nullptr;         // pinned mapped host BF16 markov_w1 (freed in ~Impl)
+    const uint16_t* w1 = nullptr;     // device pointer for markov_w1 (mapped host or VRAM fallback)
+    uint16_t* w2 = nullptr;
     float* freq = nullptr;
     RopeTable rope;
     std::vector<float> mask_emb;
@@ -102,10 +105,10 @@ struct DsparkDrafter::Impl {
           *sh_out = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr, *rlogits = nullptr,
           *rw = nullptr, *kvraw = nullptr, *blockkv = nullptr, *qr = nullptr, *q = nullptr, *attn = nullptr,
           *oa = nullptr, *mws = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr,
-          *moe_d = nullptr, *logits = nullptr, *col = nullptr, *w1p = nullptr, *dconf = nullptr, *hcout = nullptr,
+          *moe_d = nullptr, *logits = nullptr, *col = nullptr, *conf_hp = nullptr, *dconf = nullptr, *hcout = nullptr,
           *feat = nullptr, *mainx = nullptr, *mainxn = nullptr;
-    void *xq = nullptr, *xq2 = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr, *moe_hq = nullptr, *am_ws = nullptr,
-         *am_ws_batch = nullptr, *sample_ws = nullptr, *vhead_ws = nullptr;
+    void *xq = nullptr, *xq2 = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr, *moe_hq = nullptr, *moe_gws = nullptr,
+         *markov_ws = nullptr, *sample_ws = nullptr, *vhead_ws = nullptr;
     int32_t *ids = nullptr, *dmeta = nullptr, *dpos = nullptr, *dstart = nullptr, *dn = nullptr, *dlim = nullptr,
             *dsel = nullptr, *dlive = nullptr, *dtok = nullptr, *dpos1 = nullptr, *d_q_ids = nullptr;
     int32_t *dmeta_b = nullptr, *dpos_b = nullptr, *dsel_b = nullptr, *dlive_b = nullptr, *dtok_b = nullptr;
@@ -158,6 +161,7 @@ struct DsparkDrafter::Impl {
     std::string kept_note;
     uint64_t bytes_taken = 0;
     int64_t blocks = 0;
+    int graph_pause = 0;   // kGraphPause
     double ms_body = 0, ms_head = 0;
 
     explicit Impl(const DsModel& m) : main(m) {}
@@ -189,6 +193,11 @@ struct DsparkDrafter::Impl {
     // Captures `body` into `exec` once, then launches the instance.
     template <class F>
     bool launch(cudaGraphExec_t& exec, F&& body, std::string& err) {
+        if (!exec && graph_pause > 0) {
+            --graph_pause;
+            body();
+            return true;
+        }
         if (!exec) {
             if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
                 err = "dspark: cannot begin a graph capture";
@@ -199,6 +208,13 @@ struct DsparkDrafter::Impl {
             const cudaError_t ce = cudaStreamEndCapture(st, &g);
             const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
             if (g) cudaGraphDestroy(g);
+            if (ce == cudaSuccess && ci == cudaErrorMemoryAllocation) {   // only retry a successfully captured body
+                (void) cudaGetLastError();
+                exec = nullptr;
+                graph_pause = kGraphPause;
+                body();
+                return true;
+            }
             if (ci != cudaSuccess) {
                 err = std::string("dspark: graph capture: ") + cudaGetErrorString(ci);
                 return false;

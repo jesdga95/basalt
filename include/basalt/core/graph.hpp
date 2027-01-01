@@ -56,10 +56,13 @@ public:
     /// Start recording everything the caller launches into `stream`.
     bool begin(void* stream, std::string& err);
 
+    /// Launch uses the replay stream's priority for all kernels. Captured keeps each kernel's stream priority.
+    enum class Priority { Launch, Captured };
+
     /// Stop recording, instantiate, and record the completion event.  A capture that produced ZERO nodes is
     /// reported as an error: it means the body did nothing, which is a wiring mistake and NOT an empty graph
     /// to be replayed happily forever.
-    bool end(void* stream, std::string& err);
+    bool end(void* stream, std::string& err, Priority priority = Priority::Launch);
 
     /// Replay.  Does not synchronise.
     bool launch(void* stream, std::string& err) const;

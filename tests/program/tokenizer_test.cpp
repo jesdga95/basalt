@@ -1,7 +1,6 @@
 // tests/program/tokenizer_test.cpp - the C++ tokenizer: a synthetic vocabulary (always), and, given a pack's tokenizer
 // directory and a golden file made by tokenizer_parity.py, exact ids against the reference tokenizer.
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -9,9 +8,11 @@
 #include <sstream>
 #include <string>
 
+#include "basalt/platform/clock.hpp"
 #include "basalt/program/glm_forms.hpp"
 #include "basalt/program/json_scan.hpp"
 #include "basalt/program/tokenizer.hpp"
+#include "pretok_cased.hpp"
 #include "unicode_flags.hpp"
 
 // The Qwen pre-tokenizer is shared (the tokenizer library); the others belong to the models this build contains.
@@ -21,6 +22,14 @@
 namespace basalt::program::tokenizer { void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends); }
 
 using basalt::program::Tokenizer;
+
+namespace basalt::program {
+struct TokenizerMemoFixture {
+    static size_t entries(const Tokenizer& t) { return t.memo_used_; }
+    static size_t bytes(const Tokenizer& t) { return t.memo_keys_.size(); }
+    static size_t ids(const Tokenizer& t) { return t.memo_ids_.size(); }
+};
+}  // namespace basalt::program
 
 namespace {
 using PreTok = void (*)(const char*, size_t, std::vector<size_t>&);
@@ -61,136 +70,17 @@ std::string spell(const std::string& raw) {
     return out;
 }
 
-void synthetic() {
-    // vocabulary: the 256 byte tokens, then merges a+b, ab+c, b+c, aa, then specials
-    std::string vocab = "{", merges, types = "[";
-    std::vector<std::string> toks;
-    for (int b = 0; b < 256; ++b) toks.push_back(spell(std::string(1, (char) b)));
-    const char* extra[] = {"ab", "abc", "bc", "aa", "aaa"};
-    for (const char* e : extra) toks.push_back(e);
-    toks.push_back("<|ctl|>");
-    toks.push_back("<usr>");
-    for (size_t i = 0; i < toks.size(); ++i) {
-        std::string key;
-        for (char c : toks[i]) { if (c == '"' || c == '\\') key += '\\'; key += c; }
-        vocab += (i ? "," : "") + std::string("\"") + key + "\":" + std::to_string(i);
-        types += (i ? "," : "") + std::string(i == 261 ? "3" : i == 262 ? "4" : "1");
-    }
-    vocab += "}";
-    types += "]";
-    merges = "b c\na b\nab c\na a\naa a";   // ranks: bc 0, ab 1, abc 2, aa 3, aaa 4
-    Tokenizer t;
-    std::string err;
-    t.set_pretokenize(kQwen35);
-    CHECK(t.load(vocab, merges, types, err));
-    std::vector<int32_t> ids;
-    CHECK(t.encode("abc", false, {}, {}, ids, err));
-    // lowest rank first: b+c (0) beats a+b (1), so a, bc
-    CHECK((ids == std::vector<int32_t>{'a', 258}));
-    // the winning merge is the last pair of a 2-byte and of a 3-byte piece
-    CHECK(t.encode("ab", false, {}, {}, ids, err));
-    CHECK((ids == std::vector<int32_t>{256}));
-    CHECK(t.encode("bc", false, {}, {}, ids, err));
-    CHECK((ids == std::vector<int32_t>{258}));
-    CHECK(t.encode("aab", false, {}, {}, ids, err));
-    CHECK((ids == std::vector<int32_t>{'a', 256}));
-    CHECK(t.encode("xbc", false, {}, {}, ids, err));
-    CHECK((ids == std::vector<int32_t>{'x', 258}));
-    CHECK(t.encode("aaa", false, {}, {}, ids, err));
-    CHECK((ids == std::vector<int32_t>{260}));
-    CHECK(t.encode("aaaa", false, {}, {}, ids, err));
-    CHECK((ids == std::vector<int32_t>{259, 259}));
-    // a long run takes the heap path and must equal the rescanning path piece by piece
-    std::string longw(200, 'a');
-    CHECK(t.encode(longw, false, {}, {}, ids, err));
-    size_t total = 0;
-    for (int32_t id : ids) total += t.token_bytes(id).size();
-    CHECK(total == 200);
-    CHECK(t.encode("x<|ctl|>y<usr>", false, {}, {}, ids, err));
-    CHECK(ids.back() == 262 && std::find(ids.begin(), ids.end(), 261) == ids.end());
-    CHECK(t.encode("x<|ctl|>y<usr>", true, {}, {}, ids, err));
-    CHECK((ids == std::vector<int32_t>{'x', 261, 'y', 262}));
-    CHECK(t.encode("x<|ctl|>y", true, {{1, 8}}, {}, ids, err));
-    CHECK(std::find(ids.begin(), ids.end(), 261) == ids.end());
-    // plain-span edge cases: unsorted, overlapping, adjacent, empty and reversed spans match brute-force skip
-    {
-        const std::string ptxt = "<|ctl|>a<|ctl|>b<usr>c<|ctl|>d<usr>";
-        const std::vector<Tokenizer::Span> tricky = {
-            {3, 3}, {15, 10}, {16, 22}, {8, 15}, {10, 18}, {7, 8},
-        };
-        CHECK(t.encode(ptxt, true, tricky, {}, ids, err));
-        // only first <|ctl|> (at 0), third <|ctl|> (at 22), and last <usr> (at 30) remain special
-        std::vector<int32_t> want, mid;
-        want.push_back(261);
-        CHECK(t.encode("a<|ctl|>b<usr>c", true, {{0, 15}}, {}, mid, err));
-        want.insert(want.end(), mid.begin(), mid.end());
-        want.push_back(261);
-        want.push_back('d');
-        want.push_back(262);
-        CHECK(ids == want);
-        // empty and reversed spans only behave identically to no plain spans
-        std::vector<int32_t> empty_ref;
-        CHECK(t.encode(ptxt, true, {}, {}, empty_ref, err));
-        CHECK(t.encode(ptxt, true, {{5, 5}, {12, 4}}, {}, ids, err));
-        CHECK(ids == empty_ref);
-    }
-    // a cut: each side pre-tokenized on its own (ab, c instead of a, bc), also after a literal
-    CHECK(t.encode("abc", false, {}, {2}, ids, err));
-    CHECK((ids == std::vector<int32_t>{256, 'c'}));
-    CHECK(t.encode("abc<|ctl|>abc", true, {}, {2, 12}, ids, err));
-    CHECK((ids == std::vector<int32_t>{256, 'c', 261, 256, 'c'}));
-    CHECK(t.is_special(261) && t.is_special(262));
-    CHECK(!t.is_special('a') && !t.is_special(256) && !t.is_special(-1) && !t.is_special(99999));
-    CHECK(t.encode("", true, {}, {}, ids, err) && ids.empty());
-    // the same piece twice: the memo returns the same ids
-    CHECK(t.encode("abcabc abcabc", false, {}, {}, ids, err));
-    CHECK(t.encode("abcabc abcabc", false, {}, {}, ids, err));
-    // ignore_merges: a piece that is an entry is that token (abc, which the merges build as a, bc); others still merge
-    Tokenizer whole;
-    whole.set_pretokenize(kQwen35);
-    whole.set_ignore_merges(true);
-    CHECK(whole.load(vocab, merges, types, err));
-    CHECK(whole.encode("abc", false, {}, {}, ids, err));
-    CHECK((ids == std::vector<int32_t>{257}));
-    CHECK(whole.encode("abcx", false, {}, {}, ids, err));
-    CHECK((ids == std::vector<int32_t>{'a', 258, 'x'}));
-    CHECK(whole.encode("x<|ctl|>y", true, {}, {}, ids, err));
-    CHECK((ids == std::vector<int32_t>{'x', 261, 'y'}));
-    std::string bad;
-    CHECK(!t.load("{\"a\":1", "", "[]", bad));
-    // a merges.txt saved with CRLF line ends reads like the LF one
-    Tokenizer crlf;
-    crlf.set_pretokenize(kQwen35);
-    CHECK(crlf.load(vocab, "b c\r\na b\r\nab c\r\na a\r\naa a\r\n", types, err));
-    CHECK(crlf.encode("abc", false, {}, {}, ids, err));
-    CHECK((ids == std::vector<int32_t>{'a', 258}));
-    CHECK(crlf.encode("aaa", false, {}, {}, ids, err));
-    CHECK((ids == std::vector<int32_t>{260}));
+#include "tokenizer_test_synthetic.hpp"
 
-    // qwen35 pre-tokenizer edge cases: contractions, numbers, punctuation + CRLF, whitespace lookahead, Unicode, invalid UTF-8
-    auto pieces = [](std::string_view s) {
-        std::vector<size_t> ends;
-        basalt::program::tokenizer::pretok_qwen35(s.data(), s.size(), ends);
-        std::vector<std::string> out;
-        size_t start = 0;
-        for (size_t e : ends) { out.emplace_back(s.substr(start, e - start)); start = e; }
-        return out;
-    };
-    CHECK((pieces("it's YOU'RE 'll 'VE 'D") == std::vector<std::string>{"it", "'s", " YOU", "'RE", " '", "ll", " '", "VE", " '", "D"}));
-    CHECK((pieces("a   b  ") == std::vector<std::string>{"a", "  ", " b", "  "}));
-    CHECK((pieces(" ") == std::vector<std::string>{" "}));
-    CHECK((pieces(" !!\r\n12") == std::vector<std::string>{" !!\r\n", "1", "2"}));
-    CHECK((pieces(" \t\r\n  x") == std::vector<std::string>{" \t\r\n", " ", " x"}));
-    CHECK((pieces("caf\xC3\xA9 \xE4\xB8\xAD\xE6\x96\x87\xE3\x80\x80\xE3\x80\x80x") ==
-           std::vector<std::string>{"caf\xC3\xA9", " \xE4\xB8\xAD\xE6\x96\x87", "\xE3\x80\x80", "\xE3\x80\x80x"}));
-    CHECK((pieces("\xFF\xFE" "abc") == std::vector<std::string>{"\xFF\xFE", "abc"}));
-    CHECK((pieces("\xFF" "abc") == std::vector<std::string>{"\xFF" "abc"}));
-
-    // kAsciiFlags matches cpt_flag_table() for every ASCII code point
-    {
-        const uint16_t* tbl = basalt::program::tokenizer::cpt_flag_table();
-        for (uint32_t c = 0; c < 128; ++c) CHECK(basalt::program::tokenizer::kAsciiFlags[c] == tbl[c]);
-    }
+void cased_digits() {
+    using basalt::program::tokenizer::pretok_cased;
+    // Count digits by code point, emit byte offsets and restart after punctuation.
+    const std::string text = "12\xD9\xA3" "4567.12345";
+    std::vector<size_t> ends;
+    pretok_cased(text.data(), text.size(), ends, {false, true});
+    CHECK((ends == std::vector<size_t>{1, 5, 8, 9, 11, 14}));
+    pretok_cased(text.data(), text.size(), ends, {true, false});
+    CHECK((ends == std::vector<size_t>{4, 7, 8, 9, 12, 14}));
 }
 
 void sentencepiece() {
@@ -352,6 +242,11 @@ void sentencepiece() {
     t_ns.set_pretokenize(pretok_whole);
     t_ns.set_sentencepiece(true);
     CHECK(t_ns.load(v_ns, "a b", ty_ns, err));
+    for (int n : {255, 256, 255, 256}) {
+        CHECK(t_ns.encode(std::string(n, ' '), false, {}, {}, ids, err));
+        CHECK(ids == std::vector<int32_t>(n, 0x20));
+    }
+    CHECK(basalt::program::TokenizerMemoFixture::entries(t_ns) == 0);
     CHECK(t_ns.encode(" ", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{0x20}));
     CHECK(t_ns.encode("\xE2\x96\x81", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{0xE2, 0x96, 0x81}));
     CHECK(t_ns.encode(" \xE2\x96\x81" "ab", false, {}, {}, ids, err) &&
@@ -554,7 +449,9 @@ int parity(const std::string& dir, const std::string& golden) {
         return 1;
     }
     t.set_pretokenize(pre);
-    t.set_ignore_merges(cfg.find("\"pre\": \"qwen4\"") != std::string::npos);   // the qwen35 split, tiktoken-encoded
+    t.set_ignore_merges(cfg.find("\"pre\": \"qwen4\"") != std::string::npos
+                        || cfg.find("\"pre\": \"glm4\"") != std::string::npos
+                        || cfg.find("\"pre\": \"glm5\"") != std::string::npos);
     if (!t.load(read_all(dir + "/vocab.json"), read_all(dir + "/merges.txt"), read_all(dir + "/token_type.json"), err)) {
         std::fprintf(stderr, "load: %s\n", err.c_str());
         return 1;
@@ -665,8 +562,12 @@ void json_scan_edges() {
         check_ok("\"" + p + "\\n\\t\\r\\b\\f\\\"\\\\\\/tail\"", p + "\n\t\r\b\f\"\\/tail");
         check_ok("\"" + p + "\\u0041\\u00e9\\u4E2D\\uD83D\\uDE00end\"", p + "A\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80" "end");
     }
-    // Lone high surrogate and adjacent escapes
+    // Lone high surrogate, valid surrogate pair, high surrogate followed by non-low surrogates, and adjacent escapes
     check_ok("\"\\uD83Dabc\"", "\xED\xA0\xBD" "abc");
+    check_ok("\"\\uD83D\\uDE00\"", "\xF0\x9F\x98\x80");
+    check_ok("\"\\uD83D\\u0041\"", "\xED\xA0\xBD" "A");
+    check_ok("\"\\uD83D\\uFFFF\"", "\xED\xA0\xBD\xEF\xBF\xBF");
+    check_ok("\"\\uD83D\\uD83D\\uDE00\"", "\xED\xA0\xBD\xF0\x9F\x98\x80");
     check_ok("\"\\\\\\\\\\\"\\\"\"", "\\\\\"\"");
     // Embedded NUL byte inside JSON string
     {
@@ -684,6 +585,20 @@ void json_scan_edges() {
     check_bad("\"bad\\u123G\"");
     check_bad("\"bad\\uD83D\\u12\"");
     check_bad("\"bad\\uD83D\\uZZZZ\"");
+
+    // integer(): INT64_MAX fits; 2^63, UINT64_MAX, and negative values fail
+    {
+        int64_t v = -1;
+        Scan s_zero{"0"};
+        CHECK(s_zero.integer(v) && v == 0 && s_zero.i == 1);
+        Scan s_max{"9223372036854775807"};
+        CHECK(s_max.integer(v) && v == INT64_MAX && s_max.i == 19);
+        for (std::string_view bad_num : {"9223372036854775808", "18446744073709551615", "99999999999999999999", "-1"}) {
+            Scan s_bad{bad_num};
+            v = 123;
+            CHECK(!s_bad.integer(v) && v == 123);
+        }
+    }
 }
 
 void memo_and_map_edges() {
@@ -710,6 +625,15 @@ void memo_and_map_edges() {
     // Impure vs pure collision: id 264 is impure ("a" + U+4E2D), id 265 is pure spell of same UTF-8 bytes
     toks.push_back("a\xE4\xB8\xAD"); tys.push_back(1);          // 264 (impure)
     toks.push_back(spell("a\xE4\xB8\xAD")); tys.push_back(1);   // 265 (pure: must win collision)
+    // Merges for 2, 4, ... 128 spaces so a long run has a known binary decomposition.
+    std::string merges = "a b\nc d\nab cd";
+    for (int width = 1; width < 128; width *= 2) {
+        const auto half = spell(std::string(width, ' '));
+        toks.push_back(half + half);
+        tys.push_back(1);
+        merges += "\n" + half + " " + half;
+    }
+    toks.push_back(spell(" a")); tys.push_back(1);             // 273
 
     std::string vocab = "{", types = "[";
     for (size_t i = 0; i < toks.size(); ++i) {
@@ -724,7 +648,6 @@ void memo_and_map_edges() {
     }
     vocab += '}';
     types += ']';
-    const std::string merges = "a b\nc d\nab cd";
 
     // Build with ignore_merges, verify pure wins collision and specials/impure are excluded from whole_.
     Tokenizer t;
@@ -761,6 +684,42 @@ void memo_and_map_edges() {
         CHECK(back == s);
     }
 
+    using Memo = basalt::program::TokenizerMemoFixture;
+    auto space_ids = [](int n) {
+        std::vector<int32_t> want;
+        for (int width = 128, id = 272; width >= 2; width /= 2, --id) {
+            want.insert(want.end(), n / width, id);
+            n %= width;
+        }
+        if (n) want.push_back(' ');
+        return want;
+    };
+    auto check_padding = [&] {
+        for (int n : {65, 128, 255, 257, 997, 4096, 4097}) {
+            CHECK(t.encode(std::string(n, ' '), true, {}, {}, ids, err));
+            CHECK(ids == space_ids(n));
+        }
+        for (char c : {'\t', '\n', '\0', 'x'}) {
+            std::string mixed(255, ' ');
+            mixed[127] = c;
+            CHECK(t.encode(mixed, true, {}, {}, ids, err));
+            const auto side = space_ids(127);
+            auto want = side;
+            want.push_back(c);
+            want.insert(want.end(), side.begin(), side.end());
+            CHECK(ids == want);
+        }
+    };
+    for (int n : {63, 64}) {
+        CHECK(t.encode(std::string(n, ' '), true, {}, {}, ids, err));
+        CHECK(ids == space_ids(n));
+    }
+    const size_t entries = Memo::entries(t), bytes = Memo::bytes(t);
+    for (int i = 0; i < 2; ++i) {
+        check_padding();
+        CHECK(Memo::entries(t) == entries + 6);
+        CHECK(Memo::bytes(t) == bytes);
+    }
     // Trigger memo_grow() past initial 4096 capacity with mix of <=8 and >8 keys, 1-token and multi-token values
     std::vector<std::string> many_pieces;
     std::vector<std::vector<int32_t>> expected_ids;
@@ -785,6 +744,34 @@ void memo_and_map_edges() {
         CHECK(t.encode(many_pieces[i], false, {}, {}, ids, err));
         CHECK(ids == expected_ids[i]);
     }
+    const size_t grown = Memo::entries(t);
+    check_padding();
+    CHECK(Memo::entries(t) == grown);
+
+    // A following word takes the final space. Cutting before it leaves the complete run.
+    {
+        Tokenizer cased = t;
+        cased.set_pretokenize([](const char* p, size_t n, std::vector<size_t>& ends) {
+            basalt::program::tokenizer::pretok_cased(p, n, ends, {false, true});
+        });
+        const std::string text = std::string(128, ' ') + "a";
+        auto want = space_ids(127);
+        want.push_back(273);
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            CHECK(cased.encode(text, true, {}, {}, ids, err) && ids == want);
+            CHECK(cased.encode(text, true, {}, {128}, ids, err) && (ids == std::vector<int32_t>{272, 'a'}));
+        }
+        // Reload with just one merge. Two spaces per token put the runs either side of the id limit.
+        cased.set_ignore_merges(false);
+        CHECK(cased.load(vocab, spell(" ") + " " + spell(" "), types, err));
+        for (int n : {128, 129, 512, 512, 129, 128}) {
+            CHECK(cased.encode(std::string(n, ' '), true, {}, {}, ids, err));
+            std::vector<int32_t> pairs(n / 2, 266);
+            if (n % 2) pairs.push_back(' ');
+            CHECK(ids == pairs);
+            CHECK(Memo::entries(cased) == 1 && Memo::bytes(cased) == 0 && Memo::ids(cased) == 64);
+        }
+    }
 
     // Copy and move semantics: copies/moves own independent tables with no dangling pointers into raw_
     {
@@ -808,6 +795,7 @@ void memo_and_map_edges() {
 
 int main(int argc, char** argv) {
     synthetic();
+    cased_digits();
     sentencepiece();
     glm4_pieces();
     json_scan_edges();

@@ -4,9 +4,10 @@ kernels are checked against.
 A routed expert of an STQ pack is an EXL3 bank (Hadamard-128 on both sides, fp16 suh / svh, 16 x 16 tail-biting
 trellis tiles) whose codebook is a named table:
 
-  pair1   two weights from one codeword: weight 2j and 2j+1 both read the 16-bit window that ends at weight 2j+1's
-          last bit.  product = cw * mult (uint32 wrap); w0 = halfSumScaled(product & mask0), w1 =
-          halfSumScaled(rotl(product, rot) & mask1).  Window 16 only.
+  pair1   two weights from one codeword: weight 2j and 2j+1 both read the `window`-bit window that ends at weight
+          2j+1's last bit (window 16 or 18; W18 rates are 44 .. 64).  product = cw * mult (uint32 wrap); w0 =
+          halfSumScaled(product & mask0), w1 = halfSumScaled(rotl(product, rot) & mask1).  Both windows share
+          PAIR1_ROWS.
   spec1   one weight per codeword: halfSumScaled((cw * mult) & mask), per-rate rows, window 15 or 16.
   std1    the same with one pair at every rate.
 
@@ -26,6 +27,8 @@ HAD = 128
 SCALE = 4096.0
 TILE_VALUES = 256
 PAIR_N_LO, PAIR_N_HI = 24, 64
+PAIR_W18_N_LO, PAIR_W18_N_HI = 44, 64
+PAIR_WINDOWS = (16, 18)
 
 # PAIR1_ROWS, verbatim from Sushi's src/exl3/expert_exl3.zig: (mult, rot, mask0, mask1) per even n = 24 .. 64
 PAIR_ROWS = (
@@ -135,7 +138,9 @@ def half_sum_scaled(h: np.ndarray) -> np.ndarray:
 
 def pair_decode(cw: np.ndarray, n: int) -> np.ndarray:
     """The two fp16 bits of every PAIR1 codeword of rate n, uint16 [..., 2] (w0, w1)."""
-    mult, rot, mask0, mask1 = PAIR_ROWS[(n - PAIR_N_LO) // 2]
+    if n % 2 != 0 or n < 16 or n > PAIR_N_HI:
+        raise StqError(f"unsupported PAIR1 rate n={n}")
+    mult, rot, mask0, mask1 = PAIR_ROWS[0] if n < PAIR_N_LO else PAIR_ROWS[(n - PAIR_N_LO) // 2]
     product = (np.ascontiguousarray(cw, dtype=np.uint32) * np.uint32(mult)).astype(np.uint32)
     rotl = ((product << np.uint32(rot)) | (product >> np.uint32(32 - rot))).astype(np.uint32)
     return np.stack([half_sum_scaled(product & np.uint32(mask0)), half_sum_scaled(rotl & np.uint32(mask1))], axis=-1)
@@ -155,12 +160,17 @@ def step_ends(n: int) -> np.ndarray:
     return ((np.arange(TILE_VALUES, dtype=np.int64) + 1) * n) >> 4
 
 
-def tile_codewords(tiles: np.ndarray, n: int) -> np.ndarray:
-    """uint16 [T, n] PAIR1 tiles -> the 16-bit codeword of every pair, uint16 [T, 128]: pair j's window ends at
-    bit ((2j + 2) n) >> 4, read most significant bit first from little-endian uint32 words, tail-biting."""
+def tile_codewords(tiles: np.ndarray, n: int, window: int = 16) -> np.ndarray:
+    """uint16 [T, n] PAIR1 tiles -> the `window`-bit codeword of every pair (uint16 for 16, uint32 for 18): pair
+    j's window ends at bit ((2j + 2) n) >> 4, read most significant bit first from little-endian uint32 words,
+    tail-biting."""
     tiles = np.ascontiguousarray(tiles, dtype="<u2")
     if tiles.shape[-1] != n:
         raise StqError(f"a PAIR1 tile of {tiles.shape[-1]} uint16 is not rate {n}")
+    if window not in PAIR_WINDOWS:
+        raise StqError(f"a PAIR1 window of {window} bits is not 16 or 18")
+    if window == 18 and (n < PAIR_W18_N_LO or n > PAIR_W18_N_HI or n % 2):
+        raise StqError(f"a PAIR1 W18 tile is not an even rate in {PAIR_W18_N_LO}..{PAIR_W18_N_HI} (n={n})")
     w = tiles.reshape(-1, n).view("<u4").astype(np.uint64)
     nw = w.shape[1]
     e = ((2 * np.arange(TILE_VALUES // 2, dtype=np.int64) + 2) * n) >> 4
@@ -168,7 +178,9 @@ def tile_codewords(tiles: np.ndarray, n: int) -> np.ndarray:
     lo = (hi - 1) % nw
     v = (w[:, lo] << np.uint64(32)) | w[:, hi]
     sh = ((hi + 1) * 32 - e).astype(np.uint64)
-    return ((v >> sh[None, :]) & np.uint64(0xFFFF)).astype(np.uint16)
+    mask = np.uint64((1 << window) - 1)
+    dtype = np.uint16 if window == 16 else np.uint32
+    return ((v >> sh[None, :]) & mask).astype(dtype)
 
 
 def tensor_core_perm() -> np.ndarray:
@@ -182,9 +194,9 @@ def tensor_core_perm() -> np.ndarray:
     return p
 
 
-def tile_weights(tiles: np.ndarray, n: int) -> np.ndarray:
+def tile_weights(tiles: np.ndarray, n: int, window: int = 16) -> np.ndarray:
     """The 256 weights of every PAIR1 tile, fp16 bits uint16 [T, 256] in tile order (row * 16 + column)."""
-    cw = tile_codewords(tiles, n)
+    cw = tile_codewords(tiles, n, window)
     w = pair_decode(cw, n)                     # [T, 128, 2]
     out = np.empty((cw.shape[0], TILE_VALUES), np.uint16)
     perm = tensor_core_perm()
@@ -212,7 +224,7 @@ def weight(trellis: np.ndarray, suh: np.ndarray, svh: np.ndarray, n: int, codebo
     if words != n:
         raise StqError(f"a trellis tile of {words} uint16 is not rate {n}")
     if codebook == "pair1":
-        inner = tile_weights(trellis.reshape(-1, words), n).view("<f2").astype(np.float64)
+        inner = tile_weights(trellis.reshape(-1, words), n, window).view("<f2").astype(np.float64)
     elif codebook in ("spec1", "std1"):
         raise StqError(f"{codebook} dense banks are not read here")
     else:

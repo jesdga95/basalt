@@ -304,6 +304,7 @@ __device__ __forceinline__ unsigned long long kth_key_delta(px::Final& f, int n_
         __syncthreads();
         if (done) break;
         const unsigned long long want = f.want;
+        const int need = f.need;   // snapshot before the histogram barrier and winning lane's update
         for (int t = tid; t < n_tiles; t += 512) {
             const float tm = __ldcg(&part[t].x);
             if (!(tm > ninf && tm >= m - delta)) continue;
@@ -325,7 +326,7 @@ __device__ __forceinline__ unsigned long long kth_key_delta(px::Final& f, int n_
                 const int v = __shfl_up_sync(0xffffffffu, incl, o);
                 if (lane >= o) incl += v;
             }
-            const int need = f.need, excl = incl - s;
+            const int excl = incl - s;
             if (excl < need && incl >= need) {
                 int acc = excl, j = 0;
                 while (acc + b[j] < need) acc += b[j++];
@@ -530,6 +531,7 @@ __global__ void __launch_bounds__(512) head_final_kernel(DsHead h, const Q81* __
     for (int c = warp; c < n; c += 16) {   // by token from here: the pick's tie goes to the lower token
         const int64_t tok = token_of(f.list[c], n_tiles);
         const float y = exact_logit(h, tok, xh, xl, lane);
+        __syncwarp();
         if (lane == 0) {
             f.ex[c] = y;
             f.list[c] = (int) tok;

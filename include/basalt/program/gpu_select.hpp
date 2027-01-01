@@ -46,17 +46,32 @@ bool parse_gpu_spec(const std::string& text, GpuSpec& out, std::string& err);
 /// Parses "" (One) or "peer", "split" or "tensor"; false with `err` for anything else.
 bool parse_gpu_mode(const std::string& text, GpuMode& out, std::string& err);
 
-/// Memory a planned start counts as free on one card, by its --gpu number (--plan-reclaim-mib).
+/// The same reduced ratio identifies a benchmark and supplies the planner's fractions in card order.
+struct GpuShares {
+    std::string ratio;
+    std::vector<double> fractions;
+};
+
+/// Two or more positive decimal weights. An invalid list gives an empty result.
+GpuShares parse_gpu_shares(const std::string& text);
+
+/// Sentinel card index in GpuReclaim for host RAM reclaimed from a replaced server (`host:MIB`).
+inline constexpr int kHostReclaimCard = -1;
+
+/// Memory a planned start counts as free on one card (by its --gpu number) or in host RAM (`kHostReclaimCard`).
 struct GpuReclaim {
     int card = 0;
     uint64_t bytes = 0;
 };
 
-/// Parses "" or "CARD:MIB,..." (like "0:21504,1:3100"); false with `err` naming what is wrong.
+/// Parses "" or "CARD:MIB,..." / "host:MIB" (like "0:21504,1:3100,host:32768"); false with `err` naming what is wrong.
 bool parse_plan_reclaim(const std::string& text, std::vector<GpuReclaim>& out, std::string& err);
 
-/// The bytes `reclaim` names for card `card` (its --gpu number); 0 when it names none.
+/// The bytes `reclaim` names for card `card` (its --gpu number, >= 0); 0 when it names none.
 uint64_t reclaim_of(const std::vector<GpuReclaim>& reclaim, int card);
+
+/// The host RAM bytes `reclaim` names (`host:MIB`); 0 when none was given.
+uint64_t reclaim_host(const std::vector<GpuReclaim>& reclaim);
 
 /// Whether the card can be the main card: compute capability 12.0, or unknown (nothing to check against).
 bool gpu_main_supported(const GpuCard& c);
@@ -86,6 +101,7 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
 struct GpuModes {
     int peer = 0, split = 0, tensor = 0;
     bool peer_ada = false;          ///< its peers' kernels are among those -DPEER_ADA=ON / -DPEER_AMPERE=ON compile for an older card
+    bool split_main_first = false;  ///< its split fills the main card first (GpuCards::main_first)
 };
 
 /// Empty when `model` runs the choice's mode on that many cards of `visible`; else the refusal naming the model and the

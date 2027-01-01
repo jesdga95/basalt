@@ -30,8 +30,9 @@ PROMPTS = ("conv", "struct", "prose")
 
 
 def fixture_ids(fixtures: Path, name: str) -> str:
-    line = (fixtures / f"{name}.ids").read_text().splitlines()[0].strip()
-    return ",".join(t.strip() for t in line.split(",") if t.strip())
+    # A prefill fixture has three lines (before, body, after) forming one prompt.
+    text = (fixtures / f"{name}.ids").read_text()
+    return ",".join(text.replace(",", " ").split())
 
 
 class Engine:
@@ -62,15 +63,15 @@ class Engine:
             self.p.kill()
 
 
-def ram_experts(log: Path) -> int:
+def ram_experts(log: Path) -> int | None:
     """The experts the engine's start put in RAM: its "experts: N of M in RAM" line, or the expert tier's "expert homes of
-    N per layer: ... RAM R" line (R, a layer's); none: every one on the card."""
+    N per layer: ... RAM R" line (R, a layer's). Rounded GiB alone cannot give an expert count."""
     text = log.read_text(errors="replace")
     m = re.search(r"experts: (\d+) of \d+ in RAM", text)
     if m:
         return int(m.group(1))
     m = re.search(r"expert homes of \d+ per layer: .*?RAM (\d+)", text)
-    return int(m.group(1)) if m else 0
+    return int(m.group(1)) if m else None
 
 
 class SlotEngine(Protocol):
@@ -244,7 +245,8 @@ def main() -> int:
         differs |= not all(same)
         rate = total / wall if wall > 0 else 0.0
         ram = ram_experts(log)
-        print(f"{n} slots: {total} tokens in {wall:.2f} s = {rate:.1f} tok/s together, {ram} experts in RAM; " +
+        placement = f"{ram} experts in RAM" if ram is not None else "RAM expert count unknown"
+        print(f"{n} slots: {total} tokens in {wall:.2f} s = {rate:.1f} tok/s together, {placement}; " +
               ", ".join(f"slot {b} {PROMPTS[b % len(PROMPTS)]} {'IDENTICAL' if s else 'DIFFERS'}" for b, s in enumerate(same)))
         report["slots"][str(n)] = {"tok_s": rate, "tokens": total, "wall_s": wall, "ram_experts": ram,
                                    "alone": [row[0] for row in alone], "together": [together[b] for b in range(n)]}

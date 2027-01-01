@@ -15,9 +15,15 @@ namespace basalt::kernels {
 
 /// The widest window the read takes on its stream route, which forms the routed experts' combine (HcFusedArgs::c_parts)
 /// once a feature: a window this narrow leaves its combine to the next read.
-inline constexpr int kHcFp8StreamColumns = 2;
+inline constexpr int kHcFp8StreamColumns = 1;
+/// The widest window whose routed-expert combine is folded into combine_stream_encode (at most kHcFp8CombineColumns).
+inline constexpr int kHcFp8CombineColumns = 4;
 /// The E4M3 copy of the BF16 matrix `w` (codes [rows][cols], BF16 row scales [rows]), on the current device.
-void hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales);
+/// Allocates the device's reads scratch on first registration; returns false without registering `w` if the current
+/// device has no VRAM for it (clearing the CUDA error state).
+bool hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales);
+/// The device memory a card's first registered copy allocates for the reads' scratch.
+std::uint64_t hc_fp8_mix_scratch_bytes();
 /// Whether `w` has a registered copy.
 bool hc_fp8_mix_has(const void* w);
 /// Enqueue the read (a.T up to 512, a.n_embd 2048) on `stream`; false when w_down or w_up has no copy.

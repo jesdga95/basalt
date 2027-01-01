@@ -51,6 +51,13 @@ Vocab::Vocab(std::vector<std::string> bytes, std::vector<int32_t> end_ids)
     for (size_t t = 0; t < bytes_.size(); ++t) {
         if (bytes_[t].empty() || is_end[t]) continue;
         const std::string& s = bytes_[t];
+        bool has_comma = false, has_key_ch = false;
+        for (char c : s) {
+            if (c == ',') { has_comma = true; has_key_ch = true; break; }
+            if (c == '"' || c == '\\') has_key_ch = true;
+        }
+        if (has_comma) json_comma_tokens_.push_back((int32_t) t);
+        if (has_key_ch) json_key_tokens_.push_back((int32_t) t);
         const uint8_t b0 = (uint8_t) s[0];
         uint64_t pfx = 0;
         const size_t rem = s.size() - 1;
@@ -271,6 +278,30 @@ int32_t Vocab::longest_match(std::string_view text, size_t& len) const {
     return best;
 }
 
+void Vocab::prefix_matches(std::string_view text, std::vector<int32_t>& out) const {
+    out.clear();
+    if (nodes_.size() <= 2 || text.empty()) return;
+    uint32_t cur = 0;
+    for (size_t pos = 0; pos < text.size(); ++pos) {
+        const uint8_t target = (uint8_t) text[pos];
+        const uint32_t end = nodes_[cur].skip;
+        uint32_t child = 0;
+        for (uint32_t c = cur + 1; c < end; c = nodes_[c].skip) {
+            const uint8_t b = (uint8_t) (nodes_[c].depth_byte & 0xFFu);
+            if (b == target) {
+                child = c;
+                break;
+            }
+            if (b > target) break;
+        }
+        if (child == 0) break;
+        cur = child;
+        for (uint32_t k = nodes_[cur].tok_begin; k < nodes_[cur + 1].tok_begin; ++k) {
+            out.push_back((int32_t) trie_tokens_[k]);
+        }
+    }
+}
+
 // --------------------------------------------------------------------------------------------- state
 
 // Static upper bound on the byte length of any match of an unanchored ECMAScript regex.
@@ -453,6 +484,12 @@ GrammarState::GrammarState(std::shared_ptr<const Grammar> g, Triggers triggers)
         for (const std::string& p : triggers_.patterns) {
             set->re.emplace_back(p);
             set->src.push_back(p);
+            std::string lp = pattern_literal_prefix(p);
+            if (lp.empty()) set->all_have_prefix = false;
+            PatternPostLiteral post = pattern_post_literal(p, lp);
+            set->literal_prefix.push_back(std::move(lp));
+            set->opt_nl.push_back(post.opt_nl ? 1u : 0u);
+            set->post_literal.push_back(std::move(post.post_literal));
             const size_t mb = pattern_max_match_bytes(p);
             set->max_bytes.push_back(mb);
             if (mb == 0) set->all_bounded = false;
@@ -605,7 +642,20 @@ bool GrammarState::fire(size_t from, bool by_token, int32_t token_id, std::strin
     active_ = true;
     tail_.clear();
     pieces_.clear();
-    if (arena_->set_only_empty(set_id_) && utf8_.n_remain == 0) reset();
+    if (!triggers_.once && arena_->set_only_empty(set_id_) && utf8_.n_remain == 0) reset();
+    return true;
+}
+
+bool GrammarState::start(std::string_view text) {
+    if (!g_ || active_) return false;
+    int32_t st = root_set();
+    Utf8 u;
+    if (!advance(st, u, text, -1)) return false;
+    set_id_ = st;
+    utf8_ = u;
+    active_ = true;
+    tail_.clear();
+    pieces_.clear();
     return true;
 }
 
@@ -617,7 +667,7 @@ bool GrammarState::accept(std::string_view bytes, int32_t token_id) {
         if (!advance(st, u, bytes, token_id)) return false;
         set_id_ = st;
         utf8_ = u;
-        if (triggers_.lazy() && arena_->set_only_empty(set_id_) && utf8_.n_remain == 0) reset();
+        if (triggers_.lazy() && !triggers_.once && arena_->set_only_empty(set_id_) && utf8_.n_remain == 0) reset();
         return true;
     }
     for (int32_t t : triggers_.tokens) {

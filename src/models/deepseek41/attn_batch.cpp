@@ -5,7 +5,9 @@
 // with the positions, window bounds and top-k ids of the whole chunk held on the device. The window rows of a
 // sub-chunk are staged in a larger ring than the decode ring, which still receives the rows decode will read.
 #include "models/deepseek41/attn_batch.hpp"
+#include "models/deepseek41/prefill_plan.hpp"
 
+#include "basalt/adapter/apply.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
@@ -32,16 +34,17 @@ int kv_source(int il) {
 }
 IndexMode index_mode(int il) { return il == 20 ? IndexMode::Level1 : il > 20 ? IndexMode::Level2 : IndexMode::Full; }
 
-constexpr int kSub = 1024;   // tokens per dense sub-chunk
+constexpr int kSub = kAttnBatchRows;
 constexpr int kMqaT = kSub;  // single fused sparse-attention launch per sub-chunk (zero workspace)
 constexpr int kStageSlots = kSub + kWindow;   // staged window ring: a sub-chunk plus the rows before it
 constexpr size_t kIndexBudget = 160u << 20;   // bytes of indexer workspace
 
 // Device bytes of the buffers that do not grow with the chunk, in the order init allocates them.
 struct Sizes {
-    size_t xq, kvraw, qr, q, attn, oa, ident, stage, mws, cws, iws, fixed;
+    size_t xq, kvraw, qr, q, attn, oa, ident, stage, mws, cws, iws, fixed, ad_z;
+    size_t scratch() const { return q + attn + iws + oa + xq; }
 };
-Sizes sizes(CacheFormat f) {
+Sizes sizes(CacheFormat f, int adapter_rank) {
     namespace mmq = basalt::prefill::mmq;
     const size_t S = kSub;
     Sizes z;
@@ -58,6 +61,7 @@ Sizes sizes(CacheFormat f) {
     z.cws = compress_batch_workspace_bytes(kSub);
     z.iws = kIndexBudget;
     z.fixed = (size_t) (kAttnGroups * S + 16) * 4;   // each of the two sub-chunk sizes' index arrays
+    z.ad_z = adapter_rank > 0 ? kernels::adapter::scratch_floats(2, kSub, adapter_rank) * 4 : 0;
     return z;
 }
 // per token of the chunk: positions, window bounds, both visible-row limits, top-k ids and count, candidates and count
@@ -65,37 +69,51 @@ constexpr size_t kTokenBytes = 4 * (5 + kTopK + 1 + kMaxCandBlocks + 1);
 
 class Impl final : public AttnBatch {
 public:
-    Impl(const DsModel& m, const AttnCaches& c, int cap, int max_pos) : m_(m), g_(m.geo()), c_(c), cap_(cap), max_pos_(max_pos) {}
+    Impl(const DsModel& m, const AttnCaches& c, int cap, int max_pos)
+        : m_(m), g_(m.geo()), c_(c), dev_(m.device()), cap_(cap), max_pos_(max_pos) {}
     ~Impl() override {
-        core::OnDevice g(m_.device());
-        if (pos_copied_) {
-            if (pos_live_) cudaEventSynchronize(pos_copied_);
-            cudaEventDestroy(pos_copied_);
-        }
-        if (h_pos_) cudaFreeHost(h_pos_);
+        core::OnDevice g(dev_);
+        for (ChunkSlot& sl : slots_) release_slot(sl);
         for (void* p : allocs_) cudaFree(p);
         for (Fixed& f : fixed_)
             if (f.host) cudaFreeHost(f.host);
     }
 
     bool init(std::string& err) {
+        cudaGetDevice(&dev_);
         namespace mmq = basalt::prefill::mmq;
-        const size_t C = (size_t) cap_, S = kSub;
-        const Sizes z = sizes(c_.format);
-        bool ok = alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && alloc(&q_, z.q) &&
-                  alloc(&attn_, z.attn) && alloc(&oa_, z.oa) && alloc(&ident_, z.ident) && alloc(&stage_, z.stage) &&
-                  alloc(&mws_, z.mws) && alloc(&cws_, z.cws) && alloc(&iws_, z.iws) &&
-                  alloc(&d_pos_buf_, 5 * C * 4) && alloc(&ids_, C * kTopK * 4) && alloc(&idn_, C * 4) &&
-                  alloc(&cand_, C * kMaxCandBlocks * 4) && alloc(&cand_n_, C * 4) &&
-                  cudaHostAlloc((void**) &h_pos_, 5 * C * 4, cudaHostAllocPortable) == cudaSuccess &&
-                  cudaEventCreateWithFlags(&pos_copied_, cudaEventDisableTiming) == cudaSuccess;
-        if (ok) {
-            d_pos_ = d_pos_buf_;
-            d_start_ = d_pos_ + C;
-            d_n_ = d_start_ + C;
-            d_lim_[0] = d_n_ + C;
-            d_lim_[1] = d_lim_[0] + C;
+        // Unlike the norm and compressor tensors, these five projections go
+        // straight to MMQ. Check before quantize selects its activation layout.
+        for (int il = 0; il < g_.n_layers; ++il) {
+            const auto fits = [&](const char* name, int rows) {
+                const DevTensor* w = m_.tensor(il, name);
+                if (!w || mmq::fits(w->type, rows)) return true;  // missing weights are reported by dense_in/out
+                err = "deepseek41: batched attention cannot use blk." + std::to_string(il) + "." + name +
+                      " (ggml type " + std::to_string(w->type) + ", " + std::to_string(rows) + " MMQ rows)";
+                return false;
+            };
+            if (!fits("attn_kv.weight", kLatent) || !fits("attn_q_a.weight", kAttnQRank) ||
+                !fits("attn_q_b.weight", kAttnHeads * kAttnHeadDim) || !fits("attn_output_a.weight", kAttnOutRank) ||
+                !fits("attn_output_b.weight", kAttnEmbd)) return false;
         }
+        const size_t C = (size_t) cap_, S = kSub;
+        const Sizes z = sizes(c_.format, g_.adapter_rank);
+        // Only overwrite scratch. Position metadata and persistent selection tables
+        // keep their own allocations across layers. No borrowed pointer enters allocs_.
+        if (c_.loan) {
+            auto* base = static_cast<uint8_t*>(c_.loan);
+            q_ = reinterpret_cast<float*>(base);
+            attn_ = reinterpret_cast<float*>(base + z.q);
+            iws_ = base + z.q + z.attn;
+            oa_ = reinterpret_cast<float*>(base + z.q + z.attn + z.iws);
+            xq_ = base + z.q + z.attn + z.iws + z.oa;
+        }
+        bool ok = (xq_ || alloc(&xq_, z.xq)) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && (q_ || alloc(&q_, z.q)) &&
+                  (attn_ || alloc(&attn_, z.attn)) && (oa_ || alloc(&oa_, z.oa)) && alloc(&ident_, z.ident) && alloc(&stage_, z.stage) &&
+                  alloc(&mws_, z.mws) && alloc(&cws_, z.cws) && (iws_ || alloc(&iws_, z.iws)) &&
+                  alloc(&cand_, C * kMaxCandBlocks * 4) && alloc(&cand_n_, C * 4) &&
+                  alloc_slot(slots_[0], C);
+        if (ok && z.ad_z > 0) ok = alloc(&ad_z_, z.ad_z);
         // layer-independent index arrays of the full and the tail sub-chunk, uploaded once from pinned memory
         for (Fixed& f : fixed_) {
             f.dev = nullptr;
@@ -115,7 +133,8 @@ public:
             err = "deepseek41: the chunk exceeds the compressed cache capacity";
             return false;
         }
-        if (il == 0 || chunk_pos0_ != pos0 || chunk_n_ != T) upload_positions(pos0, T, st);
+        ChunkSlot& sl = slots_[slot_];
+        if (il == 0 || sl.chunk_pos0 != pos0 || sl.chunk_n != T) upload_positions(sl, pos0, T, st);
         for (int s0 = 0; s0 < T; s0 += kSub) {
             const int S = std::min(kSub, T - s0);
             const float* xs = x + (size_t) s0 * kAttnEmbd;
@@ -132,17 +151,115 @@ public:
             err = "deepseek41: the chunk exceeds the compressed cache capacity";
             return false;
         }
-        if (chunk_pos0_ != pos0 || chunk_n_ != T) upload_positions(pos0, T, (cudaStream_t) stream);
+        ChunkSlot& sl = slots_[slot_];
+        if (sl.chunk_pos0 != pos0 || sl.chunk_n != T) upload_positions(sl, pos0, T, (cudaStream_t) stream);
         for (int s0 = 0; s0 < T; s0 += kSub)
-            if (!compress_sub(il, x + (size_t) s0 * kAttnEmbd, d_pos_ + s0, std::min(kSub, T - s0), stream, err)) return false;
+            if (!compress_sub(il, x + (size_t) s0 * kAttnEmbd, sl.d_pos + s0, std::min(kSub, T - s0), stream, err)) return false;
         return true;
     }
 
+    float* adapter_scratch() const override { return ad_z_; }
+
+    void rebind(const AttnCaches& caches) override {
+        detach();
+        c_ = caches;
+    }
+
+    void detach() override {
+        core::OnDevice g(dev_);
+        for (ChunkSlot& sl : slots_) {
+            if (sl.pos_live) {
+                cudaEventSynchronize(sl.pos_copied);
+                sl.pos_live = false;
+            }
+            sl.chunk_pos0 = -1;
+            sl.chunk_n = 0;
+        }
+        slot_ = 0;
+        c_ = {};
+    }
+
+    bool enable_dual(std::string& err) override {
+        if (slots_[1].d_pos_buf) return true;
+        core::OnDevice g(dev_);
+        if (!alloc_slot(slots_[1], (size_t) cap_)) {
+            release_slot(slots_[1]);
+            cudaGetLastError();
+            err = "out of device memory for dual-chunk attention slot";
+            return false;
+        }
+        return true;
+    }
+
+    void disable_dual() override {
+        core::OnDevice g(dev_);
+        release_slot(slots_[1]);
+        slot_ = 0;
+    }
+
+    void set_slot(int slot) override { slot_ = (slot == 1 && slots_[1].d_pos_buf) ? 1 : 0; }
+
 private:
+    // the steps of the conversation's adapter, behind the products that read x
+    void adapt(int il, std::initializer_list<std::pair<At, float*>> to, const float* x, int S, void* stream) {
+        if (!c_.adapter || *c_.adapter < 0) return;
+        const adapter::Bank& bank = *m_.adapters();
+        std::vector<adapter::Step> steps;
+        for (const auto& [at, y] : to) steps.push_back({place_of(il, at), y, bank.places().list[(size_t) place_of(il, at)].out});
+        adapter::chunk(bank, m_.card_device(m_.card_of(il)), *c_.adapter, steps, x, adapter::Num::F32, adapter::Num::F32, S, ad_z_, stream);
+    }
+
+    struct ChunkSlot {
+        int64_t chunk_pos0 = -1;
+        int chunk_n = 0;
+        int32_t *d_pos_buf = nullptr, *h_pos = nullptr;
+        int32_t *d_pos = nullptr, *d_start = nullptr, *d_n = nullptr, *d_lim[2] = {nullptr, nullptr};
+        int32_t *ids = nullptr, *idn = nullptr;
+        cudaEvent_t pos_copied = nullptr;
+        bool pos_live = false;
+    };
+
+    bool alloc_slot(ChunkSlot& sl, size_t C) {
+        auto alloc_dev = [](int32_t*& p, size_t bytes) {
+            void* v = nullptr;
+            if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
+            cudaMemset(v, 0, bytes);
+            p = (int32_t*) v;
+            return true;
+        };
+        bool ok = alloc_dev(sl.d_pos_buf, 5 * C * 4) && alloc_dev(sl.ids, C * kTopK * 4) && alloc_dev(sl.idn, C * 4) &&
+                  cudaHostAlloc((void**) &sl.h_pos, 5 * C * 4, cudaHostAllocPortable) == cudaSuccess &&
+                  cudaEventCreateWithFlags(&sl.pos_copied, cudaEventDisableTiming) == cudaSuccess;
+        if (ok) {
+            sl.d_pos = sl.d_pos_buf;
+            sl.d_start = sl.d_pos + C;
+            sl.d_n = sl.d_start + C;
+            sl.d_lim[0] = sl.d_n + C;
+            sl.d_lim[1] = sl.d_lim[0] + C;
+        }
+        return ok;
+    }
+
+    void release_slot(ChunkSlot& sl) {
+        if (sl.pos_copied) {
+            if (sl.pos_live) cudaEventSynchronize(sl.pos_copied);
+            cudaEventDestroy(sl.pos_copied);
+            sl.pos_copied = nullptr;
+        }
+        sl.pos_live = false;
+        if (sl.h_pos) { cudaFreeHost(sl.h_pos); sl.h_pos = nullptr; }
+        if (sl.d_pos_buf) { cudaFree(sl.d_pos_buf); sl.d_pos_buf = nullptr; }
+        if (sl.ids) { cudaFree(sl.ids); sl.ids = nullptr; }
+        if (sl.idn) { cudaFree(sl.idn); sl.idn = nullptr; }
+        sl.d_pos = sl.d_start = sl.d_n = sl.d_lim[0] = sl.d_lim[1] = nullptr;
+        sl.chunk_pos0 = -1;
+        sl.chunk_n = 0;
+    }
+
     // positions, window bounds and visible compressed rows of the whole chunk
-    void upload_positions(int64_t pos0, int T, cudaStream_t st) {
-        if (pos_live_) cudaEventSynchronize(pos_copied_);
-        int32_t* pos = h_pos_;
+    void upload_positions(ChunkSlot& sl, int64_t pos0, int T, cudaStream_t st) {
+        if (sl.pos_live) cudaEventSynchronize(sl.pos_copied);
+        int32_t* pos = sl.h_pos;
         int32_t* start = pos + T;
         int32_t* n = start + T;
         int32_t* l1 = n + T;
@@ -155,16 +272,16 @@ private:
             l1[t] = p + 1;
             l2[t] = (p + 1) / 2;
         }
-        d_pos_ = d_pos_buf_;
-        d_start_ = d_pos_ + T;
-        d_n_ = d_start_ + T;
-        d_lim_[0] = d_n_ + T;
-        d_lim_[1] = d_lim_[0] + T;
-        cudaMemcpyAsync(d_pos_buf_, h_pos_, (size_t) 5 * (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st);
-        cudaEventRecord(pos_copied_, st);
-        pos_live_ = true;
-        chunk_pos0_ = pos0;
-        chunk_n_ = T;
+        sl.d_pos = sl.d_pos_buf;
+        sl.d_start = sl.d_pos + T;
+        sl.d_n = sl.d_start + T;
+        sl.d_lim[0] = sl.d_n + T;
+        sl.d_lim[1] = sl.d_lim[0] + T;
+        cudaMemcpyAsync(sl.d_pos_buf, sl.h_pos, (size_t) 5 * (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        cudaEventRecord(sl.pos_copied, st);
+        sl.pos_live = true;
+        sl.chunk_pos0 = pos0;
+        sl.chunk_n = T;
     }
 
     struct Fixed {
@@ -223,10 +340,12 @@ private:
         gemm(wkv, kLatent, kAttnEmbd, xq_, S, kvraw_, stream);
         if (qa->type != wkv->type) mmq::quantize(x, nullptr, xq_, qa->type, kAttnEmbd, kAttnEmbd, S, stream);
         gemm(qa, kAttnQRank, kAttnEmbd, xq_, S, qr_, stream);
+        adapt(il, {{At::Kv, kvraw_}, {At::Qa, qr_}}, x, S, stream);
         rms_norm_rows(qr_, (const float*) qan->ptr, kAttnQRank, g_.rms_eps, S, stream);
         mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
         gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
-        rope_rows(q_, S * kAttnHeads, kAttnHeadDim, kAttnHeads, d_pos_ + s0, c_.rope[g_.compress_ratio[(size_t) il] ? 1 : 0],
+        adapt(il, {{At::Qb, q_}}, qr_, S, stream);
+        rope_rows(q_, S * kAttnHeads, kAttnHeadDim, kAttnHeads, slots_[slot_].d_pos + s0, c_.rope[g_.compress_ratio[(size_t) il] ? 1 : 0],
                   false, stream);
         return true;
     }
@@ -257,6 +376,8 @@ private:
         ctx_.run(p, stream);
         mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
         gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
+        adapt(il, {{At::Out, out}}, oa_, S, stream);
+        adapt(il, {{At::OutAfter, out}}, out, S, stream);
         return true;
     }
 
@@ -300,8 +421,9 @@ private:
             err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
             return false;
         }
-        const int32_t *d_pos = d_pos_ + s0, *d_start = d_start_ + s0, *d_n = d_n_ + s0;
-        const int32_t* d_lim = ratio ? d_lim_[ratio == 2 ? 1 : 0] + s0 : nullptr;
+        const ChunkSlot& sl = slots_[slot_];
+        const int32_t *d_pos = sl.d_pos + s0, *d_start = sl.d_start + s0, *d_n = sl.d_n + s0;
+        const int32_t* d_lim = ratio ? sl.d_lim[ratio == 2 ? 1 : 0] + s0 : nullptr;
         const int64_t p0 = pos0 + s0, pos_last = p0 + S - 1;
         uint8_t* ring = (*c_.ring)[(size_t) il];
 
@@ -340,8 +462,8 @@ private:
                     ia.comp_ik = (*c_.comp_ik)[(size_t) ks];
                     ia.cand_ids = cand_ + (size_t) (s0 + g0) * kMaxCandBlocks;
                     ia.cand_n = cand_n_ + s0 + g0;
-                    ia.out_ids = ids_ + (size_t) (s0 + g0) * kTopK;
-                    ia.out_n = idn_ + s0 + g0;
+                    ia.out_ids = sl.ids + (size_t) (s0 + g0) * kTopK;
+                    ia.out_n = sl.idn + s0 + g0;
                     indexer_select_batch(ia, qr_ + (size_t) g0 * kAttnQRank, x + (size_t) g0 * kAttnEmbd, d_pos + g0, n, iws_,
                                          stream);
                 }
@@ -362,7 +484,7 @@ private:
             if (ratio) {
                 a.comp = (*c_.comp_kv)[(size_t) kv_source(il)];
                 a.comp_type = c_.format == CacheFormat::Fp8 ? LatentType::Fp4 : LatentType::F16;
-                a.sel = ids_ + (size_t) (s0 + l0) * kTopK;
+                a.sel = sl.ids + (size_t) (s0 + l0) * kTopK;
                 a.n_sel = sel;
                 a.comp_limit = d_lim + l0;
             }
@@ -388,28 +510,27 @@ private:
     const DsModel& m_;
     const Geometry& g_;
     AttnCaches c_;
+    int dev_ = 0;
     int cap_, max_pos_;
-    int64_t chunk_pos0_ = -1;
-    int chunk_n_ = 0;
+    ChunkSlot slots_[2];
+    int slot_ = 0;
     Fixed fixed_[2];
     void* stage_ = nullptr;
     std::vector<void*> allocs_;
     void *xq_ = nullptr, *cws_ = nullptr, *iws_ = nullptr;
-    float *kvraw_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr, *mws_ = nullptr;
-    int32_t *d_pos_buf_ = nullptr, *h_pos_ = nullptr;
-    cudaEvent_t pos_copied_ = nullptr;
-    bool pos_live_ = false;
-    int32_t *d_pos_ = nullptr, *d_start_ = nullptr, *d_n_ = nullptr, *d_lim_[2] = {nullptr, nullptr}, *ids_ = nullptr,
-            *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr, *ident_ = nullptr, *wo_ids_ = nullptr, *bounds_ = nullptr;
+    float *kvraw_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr, *mws_ = nullptr, *ad_z_ = nullptr;
+    int32_t *cand_ = nullptr, *cand_n_ = nullptr, *ident_ = nullptr, *wo_ids_ = nullptr, *bounds_ = nullptr;
     basalt::prefill::mmq::Context ctx_;
 };
 
 }  // namespace
 
-uint64_t attn_batch_fixed_bytes(CacheFormat format) {
-    const Sizes z = sizes(format);
-    return z.xq + z.kvraw + z.qr + z.q + z.attn + z.oa + z.ident + z.stage + z.mws + z.cws + z.iws + 2 * z.fixed;
+uint64_t attn_batch_fixed_bytes(CacheFormat format, int adapter_rank) {
+    const Sizes z = sizes(format, adapter_rank);
+    return z.xq + z.kvraw + z.qr + z.q + z.attn + z.oa + z.ident + z.stage + z.mws + z.cws + z.iws + 2 * z.fixed + z.ad_z;
 }
+
+uint64_t attn_batch_scratch_bytes(CacheFormat format, int rank) { return sizes(format, rank).scratch(); }
 
 uint64_t attn_batch_token_bytes() { return kTokenBytes; }
 
