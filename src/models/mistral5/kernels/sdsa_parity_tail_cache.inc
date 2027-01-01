@@ -311,6 +311,137 @@ void test_tail_cache_4way(cudaStream_t st, int heads) {
                 cudaFree(p);
         }
 
+        // 7. sdsa_store_batch invalidates only the matching per-row tail way across sessions (and handles null entries).
+        {
+            constexpr int kIdxH = 4, kIdxK = kIdxDim + kIdxH, kStoreLd = 2 * kSdsaHeadDim;
+            constexpr int kKeyB = 7;
+            const int set_b = host_kv_tail_set(kKeyB);
+            const int base_b = set_b * kKvTailWays;
+
+            uint8_t* d_kv_b = zeros<uint8_t>((size_t) 24 * rb);
+            uint8_t* d_kv_c = zeros<uint8_t>((size_t) kKeys * rb);
+            uint8_t* d_td_b = zeros<uint8_t>((size_t) kKvTailSlots * rb);
+            int32_t* d_tt_b = zeros<int32_t>((size_t) kKvTailTagInts);
+            uint8_t* d_td_c = zeros<uint8_t>((size_t) kKvTailSlots * rb);
+            int32_t* d_tt_c = zeros<int32_t>((size_t) kKvTailTagInts);
+            uint8_t* d_idx_a = zeros<uint8_t>((size_t) kKeys * kIdxRowBytes);
+            uint8_t* d_idx_b = zeros<uint8_t>((size_t) 24 * kIdxRowBytes);
+            uint8_t* d_idx_c = zeros<uint8_t>((size_t) kKeys * kIdxRowBytes);
+            reset_tags(c.tail_tags);
+            reset_tags(d_tt_b);
+            reset_tags(d_tt_c);
+
+            SdsaCache cb{d_kv_b, d_idx_b, fmt, (int64_t) rb, kIdxRowBytes, d_td_b, d_tt_b};
+            SdsaCache cc{d_kv_c, d_idx_c, fmt, (int64_t) rb, kIdxRowBytes, d_td_c, d_tt_c};
+            kv_store(d_k, d_v, kSdsaHeadDim, d_pos_all, 5, c, st);
+            kv_store(d_k, d_v, kSdsaHeadDim, d_pos_seq, 20, cb, st);
+            kv_store(d_k, d_v, kSdsaHeadDim, d_pos_all, 5, cc, st);
+
+            // Populate caches for A (k[0..3]), B (0..19), and C (k[0..3]) via batched sdsa_attend.
+            int32_t* d_pos_att = dev(std::vector<int32_t>{kKeys - 1, 19, kKeys - 1});
+            std::vector<int32_t> sel_att((size_t) 3 * kTop, -999);
+            for (int r : {0, 2}) {
+                sel_att[(size_t) r * kTop + 0] = k[0];
+                sel_att[(size_t) r * kTop + 1] = k[1];
+                sel_att[(size_t) r * kTop + 2] = k[2];
+                sel_att[(size_t) r * kTop + 3] = k[3];
+                for (int j = 4; j < kTop; ++j) sel_att[(size_t) r * kTop + j] = k[0];
+            }
+            int32_t* d_sel_att = dev(sel_att);
+            const uint8_t* h_akv[3] = {d_kv, d_kv_b, d_kv_c};
+            const uint8_t* h_atd[3] = {c.tail_data, d_td_b, d_td_c};
+            int32_t* h_att[3] = {c.tail_tags, d_tt_b, d_tt_c};
+            const uint8_t** d_akv = dev(std::vector<const uint8_t*>(h_akv, h_akv + 3));
+            const uint8_t** d_atd = dev(std::vector<const uint8_t*>(h_atd, h_atd + 3));
+            int32_t** d_att = dev(std::vector<int32_t*>(h_att, h_att + 3));
+            for (int pass = 0; pass < 4; ++pass)
+                sdsa_attend(d_q, ld_q, d_pos_att, d_sel_att, 3, kHeads, kTop, scale, c, kKeys, d_scr, d_out, st, d_akv,
+                            d_atd, d_att);
+            ck(cudaStreamSynchronize(st), "tail cache store_batch prefill");
+
+            const auto ta_before = host(c.tail_tags, (size_t) kKvTailTagInts);
+            const auto da_before = host(c.tail_data + (size_t) base * rb, (size_t) kKvTailWays * rb);
+            const auto tb_before = host(d_tt_b, (size_t) kKvTailTagInts);
+            const auto tc_before = host(d_tt_c, (size_t) kKvTailTagInts);
+            int way_a0 = -1, way_a1 = -1, way_b = -1, way_c = -1;
+            for (int w = 0; w < kKvTailWays; ++w) {
+                if (ta_before[(size_t) (base + w)] == k[0]) way_a0 = w;
+                if (ta_before[(size_t) (base + w)] == k[1]) way_a1 = w;
+                if (tb_before[(size_t) (base_b + w)] == kKeyB) way_b = w;
+                if (tc_before[(size_t) (base + w)] == k[2]) way_c = w;
+            }
+            expect(way_a0 >= 0 && way_a1 >= 0 && way_b >= 0 && way_c >= 0,
+                   "tail cache: store_batch keys cached before overwrite");
+
+            std::vector<uint8_t> old_a0(rb), old_a1(rb), old_b(rb);
+            ck(cudaMemcpy(old_a0.data(), d_kv + (size_t) k[0] * rb, rb, cudaMemcpyDeviceToHost), "save old A@k[0]");
+            ck(cudaMemcpy(old_a1.data(), d_kv + (size_t) k[1] * rb, rb, cudaMemcpyDeviceToHost), "save old A@k[1]");
+            ck(cudaMemcpy(old_b.data(), d_kv_b + (size_t) kKeyB * rb, rb, cudaMemcpyDeviceToHost), "save old B@kKeyB");
+
+            // Overwrite colliding A@k[0] and A@k[1] (same session & set), B@7, and C@k[2] (null tail tags) in one call.
+            float* d_new_kv = dev(rnd((size_t) 4 * kStoreLd, -2.5f, 2.5f, 955));
+            float* d_iq = dev(rnd((size_t) 4 * kIdxH * kIdxDim, -1.0f, 1.0f, 956));
+            float* d_kw = dev(rnd((size_t) 4 * kIdxK, -1.0f, 1.0f, 957));
+            float* d_kn = dev(rnd(kIdxDim, 0.5f, 1.5f, 958));
+            float* d_kb = dev(rnd(kIdxDim, -0.1f, 0.1f, 959));
+            float* d_qf = zeros<float>((size_t) 4 * kIdxH * kIdxDim);
+            float* d_qw = zeros<float>((size_t) 4 * kIdxH);
+            int32_t* d_pos_st = dev(std::vector<int32_t>{k[0], k[1], kKeyB, k[2]});
+            uint8_t* h_skv[4] = {d_kv, d_kv, d_kv_b, d_kv_c};
+            uint8_t* h_sidx[4] = {d_idx_a, d_idx_a, d_idx_b, d_idx_c};
+            int32_t* h_stt[4] = {c.tail_tags, c.tail_tags, d_tt_b, nullptr};
+            uint8_t** d_skv = dev(std::vector<uint8_t*>(h_skv, h_skv + 4));
+            uint8_t** d_sidx = dev(std::vector<uint8_t*>(h_sidx, h_sidx + 4));
+            int32_t** d_stt = dev(std::vector<int32_t*>(h_stt, h_stt + 4));
+            SdsaCache st_layout{nullptr, nullptr, fmt, (int64_t) rb, kIdxRowBytes};
+
+            sdsa_store_batch(d_new_kv, kStoreLd, d_iq, d_kw, kIdxK, d_kn, d_kb, 1e-6f, d_pos_st, 4, kIdxH, 0.125f,
+                             st_layout, d_skv, d_sidx, d_qf, d_qw, st, d_stt);
+            ck(cudaStreamSynchronize(st), "tail cache sdsa_store_batch overwrite");
+
+            std::vector<uint8_t> new_a0(rb), new_a1(rb), new_b(rb);
+            ck(cudaMemcpy(new_a0.data(), d_kv + (size_t) k[0] * rb, rb, cudaMemcpyDeviceToHost), "read new A@k[0]");
+            ck(cudaMemcpy(new_a1.data(), d_kv + (size_t) k[1] * rb, rb, cudaMemcpyDeviceToHost), "read new A@k[1]");
+            ck(cudaMemcpy(new_b.data(), d_kv_b + (size_t) kKeyB * rb, rb, cudaMemcpyDeviceToHost), "read new B@kKeyB");
+            expect(new_a0 != old_a0 && new_a1 != old_a1 && new_b != old_b,
+                   "tail cache: sdsa_store_batch updated backing KV rows");
+
+            const auto ta_after = host(c.tail_tags, (size_t) kKvTailTagInts);
+            const auto da_after = host(c.tail_data + (size_t) base * rb, (size_t) kKvTailWays * rb);
+            const auto tb_after = host(d_tt_b, (size_t) kKvTailTagInts);
+            const auto tc_after = host(d_tt_c, (size_t) kKvTailTagInts);
+            bool a_inv_ok = way_a0 >= 0 && way_a1 >= 0 && ta_after[(size_t) (base + way_a0)] == -1 &&
+                            ta_after[(size_t) (base + way_a1)] == -1;
+            for (int w = 0; w < kKvTailWays; ++w) {
+                if (w == way_a0 || w == way_a1) continue;
+                if (ta_after[(size_t) (base + w)] != ta_before[(size_t) (base + w)] ||
+                    std::memcmp(da_after.data() + (size_t) w * rb, da_before.data() + (size_t) w * rb, rb) != 0)
+                    a_inv_ok = false;
+            }
+            expect(a_inv_ok, "tail cache: sdsa_store_batch invalidates colliding ways in session A without disturbing others");
+            expect(way_b >= 0 && tb_after[(size_t) (base_b + way_b)] == -1,
+                   "tail cache: sdsa_store_batch invalidates overwritten key in session B");
+            expect(way_c >= 0 && tc_after[(size_t) (base + way_c)] == k[2],
+                   "tail cache: sdsa_store_batch leaves session C tag intact when row_tail_tags entry is null");
+
+            // Post-overwrite batched attend for A and B must match uncached reference bit-for-bit (and differ from pre-store).
+            std::vector<float> pre_out = host(d_out, (size_t) 2 * ld_q);
+            sdsa_attend(d_q, ld_q, d_pos_att, d_sel_att, 2, kHeads, kTop, scale, ref_c, kKeys, d_scr, d_ref, st, d_akv);
+            sdsa_attend(d_q, ld_q, d_pos_att, d_sel_att, 2, kHeads, kTop, scale, c, kKeys, d_scr, d_out, st, d_akv,
+                        d_atd, d_att);
+            ck(cudaStreamSynchronize(st), "tail cache store_batch post-attend");
+            const auto post_out = host(d_out, (size_t) 2 * ld_q);
+            expect(post_out == host(d_ref, (size_t) 2 * ld_q) && post_out != pre_out,
+                   "tail cache: batched attend reads updated KV rows after sdsa_store_batch");
+
+            for (void* p : {(void*) d_kv_b, (void*) d_kv_c, (void*) d_td_b, (void*) d_tt_b, (void*) d_td_c,
+                            (void*) d_tt_c, (void*) d_idx_a, (void*) d_idx_b, (void*) d_idx_c, (void*) d_pos_att,
+                            (void*) d_sel_att, (void*) d_akv, (void*) d_atd, (void*) d_att, (void*) d_new_kv,
+                            (void*) d_iq, (void*) d_kw, (void*) d_kn, (void*) d_kb, (void*) d_qf, (void*) d_qw,
+                            (void*) d_pos_st, (void*) d_skv, (void*) d_sidx, (void*) d_stt})
+                cudaFree(p);
+        }
+
         cudaFree(c.tail_data);
         cudaFree(c.tail_tags);
         cudaFree(d_kv);

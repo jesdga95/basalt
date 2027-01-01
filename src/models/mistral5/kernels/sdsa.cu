@@ -347,12 +347,7 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_kernel(
     bk::pdl_wait();
     const int rr = r0 + (int) blockIdx.y;
     const uint8_t* __restrict__ cache = row_cache ? row_cache[rr] : cache0;
-    const KvTail row_tail =
-        row_cache ? (tail.data && tail.tags
-                         ? KvTail{const_cast<uint8_t*>(reinterpret_cast<const uint8_t* const*>(tail.data)[rr]),
-                                  reinterpret_cast<int32_t* const*>(tail.tags)[rr]}
-                         : KvTail{})
-                  : tail;
+    const KvTail row_tail = resolve_row_tail(cache, row_cache, tail, rr);
     attend_tiles_stage<F, false, MAX_H>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, chunks, parts, outs,
                                         nullptr, r0, row_tail);
 }

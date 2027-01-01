@@ -38,21 +38,58 @@ __device__ __forceinline__ void kv_tail_invalidate(int32_t* tail_tags, int key) 
     const int base = kv_tail_set(key) * kKvTailWays;
 #pragma unroll
     for (int w = 0; w < kKvTailWays; ++w) {
-        if (tail_tags[base + w] == key) tail_tags[base + w] = -1;
+        atomicCAS(tail_tags + base + w, key, -1);
     }
 }
 
-__device__ __forceinline__ int4 load_tags_cv(const int32_t* p) {
-    int4 t;
-    asm volatile("ld.global.cv.v4.s32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(t.x), "=r"(t.y), "=r"(t.z), "=r"(t.w)
-                 : "l"(p)
+__device__ __forceinline__ int32_t ld_relaxed_s32(const int32_t* p) {
+    int32_t v;
+    asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint32_t ld_relaxed_u32(const uint32_t* p) {
+    uint32_t v;
+    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint32_t cas_acquire_u32(uint32_t* p, uint32_t expected, uint32_t desired) {
+    uint32_t old;
+    asm volatile("atom.acquire.gpu.global.cas.b32 %0, [%1], %2, %3;"
+                 : "=r"(old)
+                 : "l"(p), "r"(expected), "r"(desired)
                  : "memory");
+    return old;
+}
+
+__device__ __forceinline__ void st_relaxed_s32(int32_t* p, int32_t v) {
+    asm volatile("st.relaxed.gpu.global.s32 [%0], %1;" : : "l"(p), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ void st_release_s32(int32_t* p, int32_t v) {
+    asm volatile("st.release.gpu.global.s32 [%0], %1;" : : "l"(p), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ void st_release_u32(uint32_t* p, uint32_t v) {
+    asm volatile("st.release.gpu.global.u32 [%0], %1;" : : "l"(p), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ KvTail resolve_row_tail(const uint8_t* kv, const uint8_t* const* row_kv, KvTail tail_arg,
+                                                   int rr) {
+    const KvTail t =
+        row_kv ? (tail_arg.data && tail_arg.tags
+                      ? KvTail{const_cast<uint8_t*>(reinterpret_cast<const uint8_t* const*>(tail_arg.data)[rr]),
+                               reinterpret_cast<int32_t* const*>(tail_arg.tags)[rr]}
+                      : KvTail{})
+               : tail_arg;
+    if (!kv || !t.data || !t.tags) return {};
+    if ((((uintptr_t) kv | (uintptr_t) t.data | (uintptr_t) t.tags) & 15u) != 0u) return {};
     return t;
 }
 
 __device__ __forceinline__ const uint8_t* tail_row_ptr(KvTail tail, int key, size_t rb) {
-    if (tail.tags && key >= 0) {
+    if (tail.data && tail.tags && key >= 0) {
         const int set = kv_tail_set(key);
         const int4 t = reinterpret_cast<const int4*>(tail.tags)[set];
         const int base = set * kKvTailWays;
@@ -75,14 +112,8 @@ __global__ void __launch_bounds__(256) kv_tail_fill_kernel(
     const int r = idx / fill_k, j = idx - r * fill_k;
     const int rr = r0 + r;
     const uint8_t* kv = row_kv ? row_kv[rr] : kv_host;
-    const KvTail tail =
-        row_kv ? (tail_arg.data && tail_arg.tags
-                      ? KvTail{const_cast<uint8_t*>(reinterpret_cast<const uint8_t* const*>(tail_arg.data)[rr]),
-                               reinterpret_cast<int32_t* const*>(tail_arg.tags)[rr]}
-                      : KvTail{})
-               : tail_arg;
-    if (!kv || !tail.data || !tail.tags) return;
-    if ((((uintptr_t) kv | (uintptr_t) tail.data | (uintptr_t) tail.tags) & 15u) != 0u) return;
+    const KvTail tail = resolve_row_tail(kv, row_kv, tail_arg, rr);
+    if (!tail.data || !tail.tags) return;
     const int32_t n = pos[r] + 1;
     const int32_t key = (n > top_k) ? __ldg(sel + (size_t) r * top_k + j) : (j < n ? j : -1);
     if (key < 0) return;
@@ -92,31 +123,38 @@ __global__ void __launch_bounds__(256) kv_tail_fill_kernel(
     int slot = -1;
     uint32_t cur_st = 0;
     if (lane == 0) {
-        // Fast path: check all 4 tags in L2 before touching the per-set state word.
-        const int4 fast = load_tags_cv(tail.tags + base);
-        if (fast.x != key && fast.y != key && fast.z != key && fast.w != key) {
-            cur_st = *reinterpret_cast<const volatile uint32_t*>(st_ptr);
+        // Fast path: device-scope atomic relaxed probes before touching the per-set state word.
+        const int32_t f0 = ld_relaxed_s32(tail.tags + base);
+        const int32_t f1 = ld_relaxed_s32(tail.tags + base + 1);
+        const int32_t f2 = ld_relaxed_s32(tail.tags + base + 2);
+        const int32_t f3 = ld_relaxed_s32(tail.tags + base + 3);
+        if (f0 != key && f1 != key && f2 != key && f3 != key) {
+            cur_st = ld_relaxed_u32(st_ptr);
             // Non-blocking claim: if another warp holds this set, skip filling (zero-copy fallback this step).
-            if ((cur_st & 1u) == 1u && atomicCAS(st_ptr, cur_st, cur_st & ~1u) == cur_st) {
-                __threadfence();
-                const int4 t = load_tags_cv(tail.tags + base);
-                if (t.x == key || t.y == key || t.z == key || t.w == key) {
-                    atomicExch(st_ptr, cur_st | 1u);
+            if ((cur_st & 1u) == 1u && cas_acquire_u32(st_ptr, cur_st, cur_st & ~1u) == cur_st) {
+                const int32_t t0 = ld_relaxed_s32(tail.tags + base);
+                const int32_t t1 = ld_relaxed_s32(tail.tags + base + 1);
+                const int32_t t2 = ld_relaxed_s32(tail.tags + base + 2);
+                const int32_t t3 = ld_relaxed_s32(tail.tags + base + 3);
+                if (t0 == key || t1 == key || t2 == key || t3 == key) {
+                    st_release_u32(st_ptr, cur_st | 1u);
                 } else {
                     int w;
-                    if (t.x == -1) w = 0;
-                    else if (t.y == -1) w = 1;
-                    else if (t.z == -1) w = 2;
-                    else if (t.w == -1) w = 3;
+                    if (t0 == -1) w = 0;
+                    else if (t1 == -1) w = 1;
+                    else if (t2 == -1) w = 2;
+                    else if (t3 == -1) w = 3;
                     else w = (int) ((cur_st >> 1) & 3u);
                     slot = base + w;
-                    atomicExch(tail.tags + slot, -2);
+                    st_relaxed_s32(tail.tags + slot, -2);
                 }
             }
         }
     }
     slot = __shfl_sync(0xffffffffu, slot, 0);
     if (slot < 0) return;
+    __syncwarp();
+    __threadfence();
     const uint8_t* src = kv + (size_t) key * kv_cs;
     uint8_t* dst = tail.data + (size_t) slot * rb;
     const int n4 = (int) (rb >> 4);
@@ -125,9 +163,8 @@ __global__ void __launch_bounds__(256) kv_tail_fill_kernel(
     __threadfence();
     __syncwarp();
     if (lane == 0) {
-        atomicExch(tail.tags + slot, key);
-        __threadfence();
-        atomicExch(st_ptr, (cur_st + 2u) | 1u);
+        st_release_s32(tail.tags + slot, key);
+        st_release_u32(st_ptr, (cur_st + 2u) | 1u);
     }
 }
 
