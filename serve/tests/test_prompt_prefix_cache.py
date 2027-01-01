@@ -658,6 +658,17 @@ class TestPromptPrefixCache(unittest.TestCase):
         self.assertIsNotNone(uc.get(u2))
         self.assertEqual(uc._bytes, 70)
 
+    def test_data_uri_hash_cache_counts_multibyte_keys_at_limit(self):
+        from serve.engine.media_file import DataUriHashCache
+        source = "data:,é"
+        raw = b"\xc3\xa9"
+        size = len(source.encode("utf-8")) + len(raw)
+        for limit in (size - 1, size):
+            with self.subTest(limit=limit):
+                cache = DataUriHashCache(max_bytes=limit)
+                cache.put(source, raw, "key")
+                self.assertEqual(cache.get(source), (raw, "key") if limit == size else None)
+
     def test_prefix_bound_helpers_edge_cases(self):
         self.assertEqual(_common_prefix_len("", "", 0), 0)
         self.assertEqual(_common_prefix_len("abc", "abc", 3), 3)
