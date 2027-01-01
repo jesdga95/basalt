@@ -320,7 +320,11 @@ private:
     // kWaitParked, kWaitDone, or its job), printed by the serve watchdog through `diag`
     static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
                              kWaitDone = -12;
-    std::unique_ptr<std::atomic<int32_t>[]> wstate_;
+    // Each worker writes its own state on every claim. Keep those stores on separate cache lines.
+    struct alignas(64) WorkerState {
+        std::atomic<int32_t> state{kParked};
+    };
+    std::unique_ptr<WorkerState[]> wstate_;
     std::atomic<int32_t> hstate_{kIdle};
     std::atomic<int64_t> hstate_ms_{0};
     alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index

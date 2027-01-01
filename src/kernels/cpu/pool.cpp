@@ -141,7 +141,7 @@ void ExpertPool::diag(std::FILE* f) const {
     std::fprintf(f, "  expert pool active workers: %d\n", active_.load());
     std::fprintf(f, "  expert pool threads:");
     for (int i = 0; i < n_; ++i) {
-        const int32_t s = wstate_[(size_t) i].load();
+        const int32_t s = wstate_[(size_t) i].state.load();
         if (s == kParked) std::fprintf(f, " w%d=parked", i);
         else if (s == kSleeping) std::fprintf(f, " w%d=sleeping", i);
         else if (s == kBetween) std::fprintf(f, " w%d=draining", i);
@@ -160,8 +160,7 @@ ExpertPool::ExpertPool(int n_workers, int low_workers, PoolAffinity affinity)
     n_ = n_workers;
     if (n_ < 1) n_ = 1;
     active_.store(n_);
-    wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
-    for (int i = 0; i < n_; ++i) wstate_[(size_t) i].store(kParked);
+    wstate_.reset(new WorkerState[(size_t) n_]);
     hstate_ms_.store(now_ms());
     g_diag_pool.store(this);
     basalt::core::diag_pool_fn().store(&diag_active_pool);
@@ -263,13 +262,13 @@ void ExpertPool::worker(int id) {
                 continue;
             }
             std::unique_lock<std::mutex> lk(sleep_mu_);
-            wstate_[(size_t) id].store(kSleeping, std::memory_order_relaxed);
+            wstate_[(size_t) id].state.store(kSleeping, std::memory_order_relaxed);
             sleepers_.fetch_add(1, std::memory_order_seq_cst);
             sleep_cv_.wait(lk, [&] {
                 return epoch_.load(std::memory_order_seq_cst) != seen || stop_.load(std::memory_order_relaxed);
             });
             sleepers_.fetch_sub(1, std::memory_order_relaxed);
-            wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
+            wstate_[(size_t) id].state.store(kParked, std::memory_order_relaxed);
         }
         if (stop_.load(std::memory_order_acquire)) return;
         // acquire: the batch this epoch published (`head`, and the description before it) is visible from here
@@ -290,9 +289,9 @@ void ExpertPool::worker(int id) {
         // Drain: one claim per iteration, so a slow worker takes fewer experts and a fast one takes more, with no
         // schedule made ahead.  Only this epoch's jobs: if the host has already moved on, the claims fail and the
         // worker parks again.
-        wstate_[(size_t) id].store(kBetween, std::memory_order_relaxed);
+        wstate_[(size_t) id].state.store(kBetween, std::memory_order_relaxed);
         drain(id, seen);
-        wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
+        wstate_[(size_t) id].state.store(kParked, std::memory_order_relaxed);
         parked_.fetch_add(1, std::memory_order_acq_rel);   // back at the park
     }
 }
@@ -409,7 +408,7 @@ void ExpertPool::drain_groups(int id, uint32_t epoch) {
             i = claim_from(ghead_[g].h, epoch, 0xffffu);
         }
         if (i < 0) break;
-        if (id >= 0) wstate_[(size_t) id].store(i, std::memory_order_relaxed);
+        if (id >= 0) wstate_[(size_t) id].state.store(i, std::memory_order_relaxed);
         else { hstate_.store(i, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
         run_group_task(g, i, epoch);
         done_.fetch_add(1, std::memory_order_release);
@@ -483,7 +482,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
         const int ci = claim(epoch);
         if (ci < 0) break;
         const uint32_t i = (uint32_t) ci;
-        if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
+        if (id >= 0) wstate_[(size_t) id].state.store(ci, std::memory_order_relaxed);
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
         if (mode == 7) {
             idle_fn_(idle_ctx_, (int) i, active_.load(std::memory_order_relaxed), idle_halt_);
@@ -690,10 +689,25 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
         if (n_groups_ == 0 && !any_exl3 && f.n_ff % sectors::kQ8Block == 0) {
             fused_gu_gran_ = sectors::kQ8Block;
             fused_gu_parts_ = (std::min)(fused_gu_parts_, (int) f.n_ff / fused_gu_gran_);
+            // Four or more full MXFP4 jobs are typically memory limited.
+            // Limit the size of one fetch stream to four blocks so the last
+            // job cannot leave a small subset of workers servicing a long run.
+            if (nb >= 4 && f.gu_type == 39 && f.d_type == 39 && f.n_ff == 4096 &&
+                f.n_embd == 768 && !topo_.is_hybrid && threads >= 8 && threads <= 20)
+                fused_gu_parts_ = (std::max)(fused_gu_parts_, (int) f.n_ff / (4 * fused_gu_gran_));
         }
         // A whole tile shares the weight loads across both 32-row halves.
         fused_d_gran_ = 32;
         fused_d_parts_ = (std::min)(fused_d_parts_, (int) f.n_embd / fused_d_gran_);
+        // A 64-output sector is shared by adjacent 32-output chunks.
+        // Leave the entire producer queue intact. Pair only when the down
+        // queue would split tiles and has at least three waves of work.
+        if (n_groups_ == 0 && f.n_embd == 768 && f.n_ff == 4096 && f.gu_type == 39 &&
+            f.d_type == 39 && !any_exl3 && !topo_.is_hybrid && nb * 12 >= 3 * threads &&
+            fused_d_parts_ > 12) {
+            fused_d_gran_ = 64;
+            fused_d_parts_ = 12;
+        }
         if (n_groups_ == 0 && f.n_embd % 64 == 0 && f.n_embd / 64 == threads) {
             fused_d_gran_ = 64;
             fused_d_parts_ = threads;
