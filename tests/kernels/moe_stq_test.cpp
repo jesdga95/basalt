@@ -181,8 +181,8 @@ void make_blob(int g_type, int u_type, int d_type, int n_embd, int n_ff, std::ve
 }
 
 void cpu_ref_f64(int g_type, int u_type, int d_type, int n_embd, int n_ff, const uint8_t* blob, const float* x,
-                 const int32_t* src_ids, int rows, float swiglu_limit, std::vector<double>& y_out,
-                 std::vector<double>& h_out) {
+                 const int32_t* src_ids, int rows, float swiglu_limit, float gate_softcap, float up_softcap,
+                 std::vector<double>& y_out, std::vector<double>& h_out) {
     namespace cpu = basalt::kernels::cpu;
     const size_t gb = cpu::stq_pair_matrix_bytes(g_type, n_embd, n_ff);
     const size_t ub = cpu::stq_pair_matrix_bytes(u_type, n_embd, n_ff);
@@ -204,11 +204,17 @@ void cpu_ref_f64(int g_type, int u_type, int d_type, int n_embd, int n_ff, const
                 g += Wg[(size_t) r * (size_t) n_embd + (size_t) c] * xv;
                 u += Wu[(size_t) r * (size_t) n_embd + (size_t) c] * xv;
             }
-            if (swiglu_limit > 0.0f) {
-                g = std::min(g, (double) swiglu_limit);
-                u = std::min(std::max(u, -(double) swiglu_limit), (double) swiglu_limit);
+            if (gate_softcap > 0.0f) {
+                const double sg = (double) gate_softcap * std::tanh(g / (double) gate_softcap) / (1.0 + std::exp(-g));
+                const double su = up_softcap > 0.0f ? ((double) up_softcap * std::tanh(u / (double) up_softcap)) : u;
+                h_out[(size_t) t * (size_t) n_ff + (size_t) r] = sg * su;
+            } else {
+                if (swiglu_limit > 0.0f) {
+                    g = std::min(g, (double) swiglu_limit);
+                    u = std::min(std::max(u, -(double) swiglu_limit), (double) swiglu_limit);
+                }
+                h_out[(size_t) t * (size_t) n_ff + (size_t) r] = (g / (1.0 + std::exp(-g))) * u;
             }
-            h_out[(size_t) t * (size_t) n_ff + (size_t) r] = (g / (1.0 + std::exp(-g))) * u;
         }
         for (int r = 0; r < n_embd; ++r) {
             double acc = 0.0;
@@ -237,7 +243,8 @@ Err calc_err(const float* got, const double* ref, size_t n) {
 }
 
 bool check_parity_case(const char* name, int g_type, int u_type, int d_type, int n_embd, int n_ff, int ne,
-                       float swiglu_limit, bool capture_h, cudaStream_t st) {
+                       float swiglu_limit, bool capture_h, cudaStream_t st, float gate_softcap = 0.0f,
+                       float up_softcap = 0.0f) {
     std::mt19937 rng(1337u + (uint32_t) (g_type + u_type + d_type + n_embd));
     std::normal_distribution<float> nd(0.0f, 0.8f);
     std::vector<float> h_x((size_t) ne * (size_t) n_embd);
@@ -250,8 +257,8 @@ bool check_parity_case(const char* name, int g_type, int u_type, int d_type, int
     make_blob(g_type, u_type, d_type, n_embd, n_ff, h_blob, 5000u + (uint64_t) (g_type * 13 + d_type));
 
     std::vector<double> ref_y, ref_h;
-    cpu_ref_f64(g_type, u_type, d_type, n_embd, n_ff, h_blob.data(), h_x.data(), h_src.data(), ne, swiglu_limit, ref_y,
-                ref_h);
+    cpu_ref_f64(g_type, u_type, d_type, n_embd, n_ff, h_blob.data(), h_x.data(), h_src.data(), ne, swiglu_limit,
+                gate_softcap, up_softcap, ref_y, ref_h);
 
     uint8_t* d_blob = nullptr;
     float *d_x = nullptr, *d_dm = nullptr, *d_h = nullptr;
@@ -285,6 +292,8 @@ bool check_parity_case(const char* name, int g_type, int u_type, int d_type, int
     args.h_out = d_h;
     args.scratch = d_sc;
     args.swiglu_limit = swiglu_limit;
+    args.gate_softcap = gate_softcap;
+    args.up_softcap = up_softcap;
 
     basalt::prefill::stq::run(batch, args, st);
     CK(cudaStreamSynchronize(st));
@@ -294,7 +303,7 @@ bool check_parity_case(const char* name, int g_type, int u_type, int d_type, int
     const Err ey = calc_err(got_y.data(), ref_y.data(), ref_y.size());
     bool ok = ey.rms_rel < 2e-3;
     std::printf("  %-30s (%dx%d ne=%d) vs_f64: rms=%.2e max=%.2e", name, n_embd, n_ff, ne, ey.rms_rel, ey.max_abs);
-    if (g_type == u_type && basalt::kernels::exl3_expert_supported(g_type, d_type, n_embd, n_ff)) {
+    if (gate_softcap == 0.0f && g_type == u_type && basalt::kernels::exl3_expert_supported(g_type, d_type, n_embd, n_ff)) {
         std::vector<double> old_y;
         replaced_f16_ref(g_type, d_type, n_embd, n_ff, d_blob, h_x.data(), h_src.data(), ne, swiglu_limit, st, old_y);
         const Err eo = calc_err(got_y.data(), old_y.data(), old_y.size());
@@ -449,6 +458,8 @@ int main() {
                             2048, 512, 19, 7.0f, true, st);
     ok &= check_parity_case("Non-mult4 nb (640x384)", type_for(40, 16), type_for(48, 18), type_for(22, 16), 640, 384,
                             17, 0.f, true, st);
+    ok &= check_parity_case("SiTU-GLU ERNIE (beta=4,25)", type_for(44, 16), type_for(44, 16), type_for(44, 16), 1024,
+                            512, 23, 0.f, true, st, 4.0f, 25.0f);
     ok &= check_row_invariance(st);
 
     cudaStreamDestroy(st);

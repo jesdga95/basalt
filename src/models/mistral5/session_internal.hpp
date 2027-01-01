@@ -16,6 +16,8 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
+
+struct HostKvCopyTestAccess;
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/adapter/apply.hpp"
 #include "models/mistral5/draft_batch_collect.hpp"
@@ -341,6 +343,7 @@ protected:
     bool batch_end(std::optional<cudaError_t> synced) override;
 
 private:
+    friend struct ::HostKvCopyTestAccess;
     friend class PromptPath;
     friend class TpPromptPath;
     /// A batch window's segment: its session's rows [row0, row0 + rows) at pos, its keys' bound.

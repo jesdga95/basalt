@@ -174,11 +174,125 @@ class RedeclareFoundTools(unittest.TestCase):
         self.assertEqual(names["goals.update_goal"], ("goals", "update_goal", "function"))
         self.assertEqual(names["tool_search"], (None, "tool_search", "tool_search"))
 
-    def test_search_history_only_advertises_functions(self):
-        found = [fn("read"), {"name": "list"}, {"type": "custom", "name": "label"}]
+    def test_search_history_advertises_functions_and_custom_tools(self):
+        found = [fn("read"), {"name": "list"}, {"type": "custom", "name": "label"},
+                 {"type": "web_search", "name": "search"}]
         namespace = {"type": "namespace", "name": "files", "tools": found}
-        _, names, _ = request_tools({"tools": [TS_DECL], "input": [tso("s", [*found, namespace])]})
-        self.assertEqual(set(names), {"tool_search", "read", "list", "files.read", "files.list"})
+        tools, names, _ = request_tools({"tools": [TS_DECL], "input": [tso("s", [*found, namespace])]})
+        self.assertEqual(set(names), {"tool_search", "read", "list", "label",
+                                      "files.read", "files.list", "files.label"})
+        self.assertEqual(names["label"], (None, "label", "custom"))
+        self.assertEqual(names["files.label"], ("files", "label", "custom"))
+        label = next(t for t in tools if t["name"] == "files.label")
+        self.assertEqual(label["parameters"]["required"], ["input"])
+
+    def test_discovered_custom_tool_respects_direct_declaration_and_grammar_format(self):
+        direct = {"type": "custom", "name": "apply", "description": "direct"}
+        discovered_collision = {"type": "custom", "name": "apply", "description": "discovered"}
+        discovered_grammar = {"type": "custom", "name": "patch", "description": "Edit.",
+                              "format": {"type": "grammar", "syntax": "lark", "definition": 'start: "ok"'}}
+        bad_grammar = {"type": "custom", "name": "bad",
+                       "format": {"type": "grammar", "syntax": 123, "definition": "x"}}
+        tools, names, _ = request_tools(
+            {"tools": [TS_DECL, direct],
+             "input": [tso("s", [discovered_collision, discovered_grammar, bad_grammar])]})
+        self.assertEqual(names["apply"], (None, "apply", "custom"))
+        self.assertEqual(names["patch"], (None, "patch", "custom"))
+        self.assertNotIn("bad", names)
+        apply_tools = [t for t in tools if t["name"] == "apply"]
+        self.assertEqual(len(apply_tools), 1)
+        self.assertEqual(apply_tools[0]["description"], "direct")
+        patch = next(t for t in tools if t["name"] == "patch")
+        self.assertIn("lark grammar", patch["description"])
+        self.assertIn('start: "ok"', patch["description"])
+        self.assertNotIn("patch", [t["name"] for t in tools.eager])
+        self.assertIn("patch", [t["name"] for t in tools])
+
+    def test_discovered_namespaced_custom_tool_leaves_as_custom_tool_call(self):
+        found = {"type": "namespace", "name": "notes", "description": "Notes.",
+                 "tools": [{"type": "custom", "name": "write"}]}
+        _, names, _ = request_tools({"tools": [TS_DECL], "input": [tso("s", [found])]})
+        asm = Assembler({}, "qwen4:latest", 0, names, False)
+        tc = ToolCall(name="notes.write", arguments={"input": "hello"})
+        evs = asm.feed(Event("tool_call", call=tc))
+        evs += asm.finish({"finish": "stop"})
+        item = [e["item"] for e in evs if e["type"] == "response.output_item.done"][-1]
+        self.assertEqual(item["type"], "custom_tool_call")
+        self.assertEqual(item.get("namespace"), "notes")
+        self.assertEqual(item.get("name"), "write")
+        self.assertEqual(item.get("input"), "hello")
+
+    def test_discovered_custom_tool_stays_out_of_initial_prompt_prefix(self):
+        from serve.api.responses import input_messages
+        found = {"type": "namespace", "name": "notes", "description": "Notes.",
+                 "tools": [{"type": "custom", "name": "write", "description": "Write a note.",
+                            "format": {"type": "grammar", "syntax": "lark", "definition": 'start: "ok"'}}]}
+        req = {"tools": [TS_DECL], "input": [
+            {"role": "user", "content": "find notes"},
+            {"type": "tool_search_call", "call_id": "s", "execution": "client", "arguments": {"query": "notes"}},
+            tso("s", [found]),
+        ]}
+        tools, names, _ = request_tools(req)
+        self.assertEqual(names["notes.write"], ("notes", "write", "custom"))
+        self.assertEqual([t["name"] for t in tools.eager], ["tool_search"])
+        self.assertEqual(sorted(t["name"] for t in tools), ["notes.write", "tool_search"])
+        msgs = input_messages(req)
+        tool_msg = next(m for m in msgs if m["role"] == "tool")
+        self.assertIn("notes.write", tool_msg["content"])
+        self.assertIn("Write a note.", tool_msg["content"])
+        self.assertIn("lark grammar", tool_msg["content"])
+
+    def test_live_deferred_function_wins_over_inline_search_parameters(self):
+        live = {**fn("write", "Current", {"type": "object", "properties": {"text": {"type": "string"}}}),
+                "defer_loading": True}
+        old = {"type": "object", "properties": {"body": {"type": "string"}}}
+        for ns in (None, "notes"):
+            for key in ("parameters", "inputSchema"):
+                with self.subTest(ns=ns, key=key):
+                    decl = live
+                    found = {"type": "function", "name": "write", "description": "Old", key: old}
+                    if ns:
+                        decl = {"type": "namespace", "name": ns, "tools": [decl]}
+                        found = {"type": "namespace", "name": ns, "tools": [found]}
+                    req = {"tools": [TS_DECL, decl], "input": [tso("s", [found])]}
+                    tools, _, _ = request_tools(req)
+                    expanded, = json.loads(input_messages(req)[-1]["content"])
+                    self.assertEqual(expanded["parameters"], live["parameters"])
+                    self.assertIn(expanded, tools)
+                    req["tools"] = [TS_DECL]
+                    replay, = json.loads(input_messages(req)[-1]["content"])
+                    self.assertEqual(replay["parameters"], old)
+
+    def test_live_deferred_custom_tool_wins_over_replayed_definition_in_prompt(self):
+        from serve.api.responses import input_messages
+        for ns in (None, "notes"):
+            with self.subTest(namespace=ns):
+                live_tool = {"type": "custom", "name": "write", "defer_loading": True,
+                             "format": {"type": "grammar", "syntax": "lark", "definition": 'start: "green"'}}
+                replayed_tool = {"type": "custom", "name": "write",
+                                 "format": {"type": "grammar", "syntax": "lark", "definition": 'start: "RED123"'}}
+                if ns:
+                    decl = {"type": "namespace", "name": ns, "tools": [live_tool]}
+                    found = {"type": "namespace", "name": ns, "tools": [replayed_tool]}
+                    flat = f"{ns}.write"
+                else:
+                    decl, found, flat = live_tool, replayed_tool, "write"
+                req = {"tools": [TS_DECL, decl], "input": [
+                    {"role": "user", "content": "find write"},
+                    {"type": "tool_search_call", "call_id": "s", "execution": "client", "arguments": {"query": "write"}},
+                    tso("s", [found]),
+                ]}
+                tools, names, _ = request_tools(req)
+                self.assertEqual(names[flat], (ns, "write", "custom"))
+                live_desc = next(t for t in tools if t["name"] == flat)["description"]
+                self.assertIn('start: "green"', live_desc)
+                self.assertNotIn('RED123', live_desc)
+                msgs = input_messages(req)
+                tool_msg = next(m for m in msgs if m["role"] == "tool")
+                expanded = json.loads(tool_msg["content"])
+                self.assertEqual(expanded[0]["name"], flat)
+                self.assertIn('start: "green"', expanded[0]["description"])
+                self.assertNotIn("RED123", expanded[0]["description"])
 
     def test_flat_entry_stays_plain(self):
         tools, names, _ = request_tools({"tools": [TS_DECL], "input": [tso("ts2", [fn("update_up_next", "d")])]})

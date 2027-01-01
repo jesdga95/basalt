@@ -234,8 +234,11 @@ public:
     }
     bool attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
                          void* stream, std::string& err) override;
-    bool open_batch(int max_tokens, std::string& err) override;
+    bool open_batch(int max_tokens, std::string& err, void* loan = nullptr) override;
     void close_batch() override;
+    bool enable_batch_dual(std::string& err) override;
+    void disable_batch_dual() override;
+    void set_batch_slot(int slot) override;
     bool batch_open(std::string& err) const;
 
     bool compress_batch(int il, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) override {

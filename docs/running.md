@@ -287,7 +287,8 @@ A model that goes to sleep writes its conversations first.
 
 The disk budget and the write queue have separate limits. `--conversation-cache-disk-queue-mib` (default 4096)
 caps the RAM held by all queued snapshots, including the one being written. A whole snapshot must fit in the
-queue and in free RAM above the guard. The writer releases that RAM after the write. For example, a million
+queue. The part it does not share with the session must also fit in free RAM above the guard. The writer releases that
+RAM after the write. For example, a million
 Qwen4-35B-A3B tokens with int8 KV take about 12 GiB. A queue of 16384 MiB can hold one such snapshot if enough
 RAM and disk space are available. The limit reserves no memory.
 
@@ -477,6 +478,11 @@ The Qwen models read a picture's transparent pixels over white.
 
 `--vision-exe PATH` (config: `"vision-exe"` in a model entry) names the sidecar executable of a GPU-number or `cpu` mode; the
 default is `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary.
+
+Encoded pictures and videos are files in a `basalt-vision-*` folder in the temp directory. Between requests they take up to
+`vision-cache-mib` (1 GiB). A server removes its folder when it ends. If it is killed, or its window is closed, the folder
+stays, and the next start with vision removes it. A folder without a `.lock` file beside it, as older versions made them, is
+never removed: delete it while no server runs.
 
 `dynamic` borrows the cache's last slots per image and refills them afterwards, so the cache is identical after. On a
 layer split (`gpu-mode split`) it lends the main card's slots and the later cards keep their own caches; the picture's rows

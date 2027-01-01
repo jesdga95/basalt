@@ -357,7 +357,8 @@ if(BUILD_TESTING)
 endif()
 add_library(prefill_iq STATIC
   src/prefill/moe_iq.cu src/prefill/moe_iq_q2k.cu src/prefill/moe_iq_iq1s.cu src/prefill/moe_iq_iq2xxs.cu
-  src/prefill/moe_iq_iq2xs.cu src/prefill/moe_iq_iq2s.cu src/prefill/moe_iq_iq3xxs.cu src/prefill/moe_iq_iq3s.cu)
+  src/prefill/moe_iq_iq2xs.cu src/prefill/moe_iq_iq2s.cu src/prefill/moe_iq_iq3xxs.cu src/prefill/moe_iq_iq3s.cu
+  src/prefill/moe_iq_mxfp4.cu)
 set_target_properties(prefill_iq PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_iq PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_iq PUBLIC core ${_gpu_runtime_target})

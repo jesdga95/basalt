@@ -74,6 +74,35 @@ class SessionDatesPersistence(unittest.TestCase):
         self.assertEqual(SessionDates(4, self.path).lookup("s1"), "2026-12-26")
         self.assertEqual([p.name for p in self.path.parent.iterdir()], ["session-dates.json"])
 
+    def test_failed_replace_keeps_the_previous_snapshot_until_retry(self):
+        store = SessionDates(2, self.path)
+        store.seed("a", "2026-01-01")
+        store.seed("b", "2026-01-02")
+        store.seed("a", "2026-01-01")  # refresh a, so c displaces b
+        with mock.patch("serve.session_dates.os.replace", side_effect=OSError("read-only")):
+            with redirect_stdout(io.StringIO()):
+                store.seed("c", "2026-01-03")
+        saved = SessionDates(2, self.path)
+        self.assertEqual(saved.lookup("b"), "2026-01-02")
+        self.assertIsNone(saved.lookup("c"))
+        self.assertIsNone(store.lookup("b"))
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+        store.seed("a", "2026-01-01")  # retry through a different session
+        restored = SessionDates(2, self.path)
+        self.assertIsNone(restored.lookup("b"))
+        self.assertEqual(restored.lookup("c"), "2026-01-03")
+        self.assertEqual(SessionDates(1, self.path).lookup("a"), "2026-01-01")
+
+    def test_reload_skips_invalid_dates_before_trimming(self):
+        store = SessionDates(3, self.path)
+        store.seed("leap", "2024-02-29")
+        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        for i, bad in enumerate(["2025-02-29", "20240229", "2024-W09-4", None, 20240229]):
+            saved[f"{i:032x}"] = bad
+        self.path.write_text(json.dumps(saved), encoding="utf-8")
+        self.assertEqual(SessionDates(1, self.path).lookup("leap"), "2024-02-29")
+
     def test_evicted_pin_stays_absent_after_the_deferred_commit(self):
         # issue #4993 review boundary: a request resolves the session's pinned date and holds the commit
         # while it waits for admission; other sessions fill the store and evict that pin; the late
