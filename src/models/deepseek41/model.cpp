@@ -257,7 +257,7 @@ uint64_t DsModel::context_bytes(int card, int64_t positions) const {
     const Geometry& g = pack_.geo;
     std::vector<int> ratios;
     for (int il = 0; il < g.n_layers; ++il)
-        if (keeps_cache(card, il)) ratios.push_back(g.compress_ratio[(size_t) il]);
+        if (card_of(il) == card && ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
     return ctxp::context_bytes(positions, ratios, cache_format_);
 }
 
@@ -269,7 +269,7 @@ int64_t DsModel::keep_positions(int64_t backed, int card) const {
     const Geometry& g = pack_.geo;
     std::vector<int> ratios;
     for (int il = 0; il < g.n_layers; ++il)
-        if (keeps_cache(card, il)) ratios.push_back(g.compress_ratio[(size_t) il]);
+        if (card_of(il) == card && ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
     return prefillp::keep_positions(backed, ratios, cache_format_);
 }
 
@@ -510,7 +510,7 @@ bool DsModel::resolve_context(int64_t requested, std::string& err) {
         for (int c = 0; c < 2; ++c) {
             std::vector<int> ratios;
             for (int il = 0; il < g.n_layers; ++il)
-                if (keeps_cache(c, il)) ratios.push_back(g.compress_ratio[(size_t) il]);
+                if (card_of(il) == c && ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
             core::OnDevice here(card_device(c));
             uint64_t free_b = 0, total_b = 0;
             std::string why;

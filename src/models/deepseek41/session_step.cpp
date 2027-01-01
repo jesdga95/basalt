@@ -633,7 +633,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     }
     lab.planned = planned;
     if (half == Half::Second) {   // lab: the rows of the first card's half wait in a hand-off slot
-        if (!hand_off_in(T, {{this, pos, T}})) return false;
+        if (!hand_off_in(T)) return false;
         if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_);
         if (drafter_ && drafter_card_ == head_ && !carry_feature_slots(*this, T, 0, head_)) return false;
     }
@@ -645,7 +645,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                 if (!run_tail(il - 1, pos, T)) return false;
                 tail_pending = false;
             }
-            if (!hand_off_rows(T, {{this, pos, T}})) return false;
+            if (!hand_off_rows(T)) return false;
             // the drafter's rows on the head card must not change while one stage still reads them
             if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));
             op_[0]->end_window();   // lab: the first card is done: its waiting copies go now, not behind the other card's half
@@ -785,7 +785,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     }
     if (half == Half::First) {
         if (tail_pending && !run_tail(xcut_ - 1, pos, T)) return false;
-        if (!hand_off_out(T, {{this, pos, T}})) return false;
+        if (!hand_off_out(T)) return false;
         op_[0]->end_window();
         return true;
     }

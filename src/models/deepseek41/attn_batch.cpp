@@ -163,7 +163,6 @@ public:
         return true;
     }
 
-    void lists(int32_t*& ids, int32_t*& n) override { ids = cand_, n = cand_n_; }
     void part(int part, int r0, const AttnCaches& c) override {
         if ((size_t) part >= parts_.size()) parts_.resize((size_t) part + 1);
         part_ = (size_t) part;

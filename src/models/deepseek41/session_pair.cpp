@@ -4,7 +4,7 @@
 
 namespace basalt::models::deepseek41 {
 
-bool Session::halves_apart() const { return split_ && m_.adapters() == nullptr && drafter_ && drafter_card_ == head_ && feat_first_on_[0] < 0 && dump_dir_.empty() && m_.mirrored() < 0; }
+bool Session::halves_apart() const { return split_ && m_.adapters() == nullptr && drafter_ && drafter_card_ == head_ && feat_first_on_[0] < 0 && dump_dir_.empty(); }
 
 bool Session::pairs() const {
     static const bool on = [] { const char* v = std::getenv("LAB_PAIR"); return v != nullptr && std::atoi(v) > 1; }();

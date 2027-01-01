@@ -243,13 +243,6 @@ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool car
     return true;
 }
 
-// lab: the window's conversations for DsModel::mirrored
-std::vector<Session::Crossing> Session::crossing(const model::BatchView& v) {
-    std::vector<Crossing> of;
-    for (int i = 0; i < v.n; ++i) of.push_back({static_cast<Session*>(v.ss[i]), v.reqs[i].pos, v.w.segs[(size_t) i].rows});
-    return of;
-}
-
 // Runs layers [il_lo, il_hi) of a batch window on the card that owns them. When `allow_cross_stage` is true
 // (serial batch_layers), handles the mid-cut hand-off and cross-card drafter staging inline; when false
 // (2-stage split pipeline), stage 0 and stage 1 run on separate threads without touching the other card.
@@ -392,7 +385,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         if (allow_cross_stage && split_ && il == xcut_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross
             hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, st);
             ops_->adapt_window(xcut_ - 1, At::Stream, x_, x_, R, st);
-            if (!hand_off_rows(R, crossing(v))) return false;
+            if (!hand_off_rows(R)) return false;
             if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));   // the last staging has read the head's rows
             set_card(head_);
             ops_->set_ghost(nullptr);
@@ -492,7 +485,7 @@ bool Session::batch_layers_stage0(const model::BatchView& v) {
     if (!batch_layers_range(v, 0, xcut_, /*allow_cross_stage=*/false)) return false;
     hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, stream_);
     ops_->adapt_window(xcut_ - 1, At::Stream, x_, x_, R, stream_);
-    if (!hand_off_out(R, crossing(v))) return false;
+    if (!hand_off_out(R)) return false;
     op_[0]->end_window();
     return true;
 }
@@ -502,7 +495,7 @@ bool Session::batch_layers_stage1(const model::BatchView& v) {
     const size_t n = (size_t) g_.n_embd;
     const int R = v.w.rows;
     set_card(head_);
-    if (!hand_off_in(R, crossing(v))) return false;
+    if (!hand_off_in(R)) return false;
     if (!batch_layers_range(v, xcut_, g_.n_layers, /*allow_cross_stage=*/false)) return false;
     void* st = stream_;
     hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);

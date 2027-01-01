@@ -36,8 +36,6 @@ public:
     virtual bool run(int layer, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// lab: the next calls are for conversation `part` of a chunk that several share: its rows begin at row `r0` of the chunk, its caches are `c`.
     virtual void part(int part, int r0, const AttnCaches& c) = 0;
-    /// lab: the candidate lists of the chunk's rows and their lengths
-    virtual void lists(int32_t*& ids, int32_t*& n) = 0;
     /// Only the compressor of a kv-source layer over T tokens: their compressed latents and index keys.
     virtual bool compress_only(int layer, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) = 0;
     /// The scratch of an adapter's step over up to kAttnBatchRows rows, free between its calls.

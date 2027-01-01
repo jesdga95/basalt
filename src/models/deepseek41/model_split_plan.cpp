@@ -124,7 +124,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
         base_total += s.layer[(size_t) l];
         if ((size_t) l < pack_.experts.size() && pack_.experts[(size_t) l].blob_bytes > 0) ++n_moe;
     }
-    if (c.diag_cut <= 0 && std::getenv("LAB_CUT") == nullptr && c.cards.size() == 2 && c.cards[0].device != c.cards[1].device && n_moe > 0 && room_total > base_total) {
+    if (c.diag_cut <= 0 && c.cards.size() == 2 && c.cards[0].device != c.cards[1].device && n_moe > 0 && room_total > base_total) {
         const uint64_t per_moe = (room_total - base_total) * 3 / 4 / (uint64_t) n_moe;
         for (int l = 0; l < g.n_layers && (size_t) l < pack_.experts.size(); ++l) {
             const uint64_t full_e = pack_.experts[(size_t) l].total_bytes(g.n_expert);
@@ -140,9 +140,7 @@ bool DsModel::split_place(const model::SplitCut& cut, const std::vector<int>& de
     // A layer reads its kv source's and index source's caches through device pointers (ops_kernels.cpp), which stand on
     // the card that runs the layer that owns them: the only cuts whose cards read nothing across are the kv-source
     // layers themselves (context_policy.hpp's split_cuts).
-    std::vector<int> cuts = ctxp::split_cuts(g.n_layers);
-    // lab: LAB_CUT at a later index source: the last kv source's rows are copied to the second card, and that layer makes its own selection from the first card's candidate lists
-    if (std::getenv("LAB_CUT") != nullptr && wanted < g.n_layers && wanted > ctxp::kSplitCuts[3] && index_source(wanted) == wanted) cuts.push_back(wanted);
+    const std::vector<int> cuts = ctxp::split_cuts(g.n_layers);
     if (cuts.empty()) {   // a pack that ends at its last cache layer cannot divide between cards at all
         err = "gpu-mode split: " + std::to_string(g.n_layers) + " layers leave no cut between the cache layers";
         return false;
