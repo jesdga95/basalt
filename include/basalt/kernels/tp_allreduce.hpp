@@ -45,6 +45,19 @@ struct TpSync {
                                     ///< is its own arrival flag (tp_sync.cuh, kWordEmpty until the peer writes it)
     uint64_t* peer_words = nullptr; ///< the peer's my_words
 
+    // Host memory with `lines`: the decode all-reduce of 1..kLineRows rows of kLineWidth values as words that carry
+    // their own arrival tag, so a card reads the peer's partial while its own is still on the link.  One ring of
+    // kSlots slots per row count: every word of a slot is written again each turn, so the tag of the turn before never
+    // passes for this one's.
+    static constexpr int kLineRows = 8;
+    static constexpr int kLineWidth = 2048;
+    static constexpr int kLineWords = kLineWidth / 2 + kLineWidth / 64;   ///< a row: two FP32 a word, then the lent bits
+    static constexpr size_t line_ring(int rows) { return (size_t) kSlots * kLineWords * (rows * (rows - 1) / 2); }
+    uint64_t* my_lines = nullptr;   ///< host region [line_ring(kLineRows + 1)], written by the peer
+    uint64_t* peer_lines = nullptr; ///< the peer's my_lines
+    static constexpr int kLineBlocks = 4;
+    uint64_t* line_epoch = nullptr; ///< local VRAM [kLineRows][kLineBlocks]: each ring's turn, a counter per block
+
     // Separate epoch/signal pair for rank-1 -> rank-0 LM head logit / top-k push
     uint64_t* head_epoch = nullptr;
     uint64_t* head_sig = nullptr;
@@ -102,9 +115,9 @@ struct TpSync {
 /// streams and events (with `sliced_f32`, an FP32 all-gather receive area instead of the BF16 one); a decode pair of
 /// 65536 or more a slot also has rank 0's head top-k inbox. `packed`: the prompt pair of the packed all-reduce
 /// (tp_packed_*), with a send area in place of the all-gather one.  With `words`, a P2P pair also has the inbox of
-/// self-flagging words.
+/// self-flagging words.  With `lines`, a host-memory pair also has the rings of tagged words (my_lines).
 bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_t sliced_elems, TpLink link,
-                   std::string& err, bool sliced_f32 = false, bool packed = false, bool words = false);
+                   std::string& err, bool sliced_f32 = false, bool packed = false, bool words = false, bool lines = false);
 
 /// Frees paired TP=2 sync buffers.
 void tp_sync_free(TpSync pair[2]);
