@@ -214,7 +214,7 @@ public:
     int next_landed(bool* reading, bool* landed, int k, std::string& err);
     /// Run the reading experts on the CPU as each blob lands. `start`/`tok`/`row` are null for single-token decode.
     bool run_reading_cpu(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
-                         float* rows, std::string& err);
+                         float* rows, std::string& err, const kernels::cpu::ExpertPool::AfterDown* after = nullptr);
     /// Whether finish_reading_hybrid can stage `layer`'s landed file reads through fetch scratch: one card, whose RAM tier
     /// caches the file in page-locked places (fetch_spill_hits).
     bool can_stage_ssd_reads(int layer) const;
@@ -228,13 +228,14 @@ public:
                                float* rows, cudaStream_t main, const SsdGpuDispatch& dispatch_gpu, std::string& err);
     /// Run off-card experts on the pool, writing n_embd floats per expert. Keep lk and rows until finish_cpu.
     /// Start the reading subset only after finish_cpu and await_reads.
-    void start_cpu(int layer, const float* x, const Lookup& lk, float* rows, bool reading = false);
+    void start_cpu(int layer, const float* x, const Lookup& lk, float* rows, bool reading = false,
+                   const kernels::cpu::ExpertPool::AfterDown* after = nullptr);
     /// One input row per token, with use[i] naming expert i's input and output rows.
     void start_cpu_window(int layer, const float* x, const Lookup& lk, const Use* use, float* rows, bool reading = false);
     /// The same over a window of up to kMaxRows rows: expert i runs over the entries [start[i], start[i + 1]), entry j being
     /// token tok[j]'s row and output row row[j]. An expert of more rows than a CPU job takes is several jobs of one blob.
     void start_cpu_rows(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row, float* rows,
-                        bool reading = false);
+                        bool reading = false, const kernels::cpu::ExpertPool::AfterDown* after = nullptr);
     void finish_cpu();
     /// Mark the layer sum on main. After the next launch pump can issue pieces of queued promotions and
     /// up to kPeerGapPieces of peer exchanges without delaying a bus fetch by more than one piece.
@@ -549,7 +550,7 @@ private:
     /// v8: the CPU share of a per-expert layer, in jobs grouped by their format (the uniform path above stays untouched).
     /// `start` null: one entry per expert, token 0, output row i; else entries [start[i], start[i + 1)).
     void cpu_start_grouped(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
-                           float* rows, bool reading);
+                           float* rows, bool reading, const kernels::cpu::ExpertPool::AfterDown* after = nullptr);
     /// Visit reads follow their own clock. Frozen tiers retain stamp order even with VRAM counters.
     const uint16_t* ram_looks(size_t base) const {
         return visit_reads_ || frozen() || looks_.empty() ? nullptr : &looks_[base];

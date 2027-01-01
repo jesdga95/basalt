@@ -127,7 +127,7 @@ doesn't tell you how well the LoRA transfers. Compare answers on held-out prompt
 | Qwen3.8-Flash-Next, Qwen4-35B-A3B | The attention and DeltaNet projections, the shared expert, the routed experts' down projection, the output head, the token embedding |
 | Muse Glimmer 1.5 | The attention projections with their gate, the MLP, the token embedding |
 | Mistral 5 Nano | The attention and DeltaProduct projections, the dense MLP, the shared expert, the routed experts' two latent projections |
-| DeepSeek 4.1 | The attention's latent, query and output projections, the shared expert, the Engram projection |
+| DeepSeek 4.1 | The attention's latent, query and output projections, the shared expert, the routed experts' down projection, the Engram projection |
 
 A control vector changes the residual stream, on every one of them. One with several directions a layer takes `mode` `project`,
 and they must stand at right angles to each other.
@@ -180,5 +180,5 @@ all replicas, not just requests for that adapter.
 - **Muse Glimmer 1.5** takes adapters on one card with an NVFP4 or STQ pack. The gate, up and down projections
   within a single MLP cannot mix STQ and NVFP4. An 8-bit pack or a split across cards cannot use adapters.
 - **Mistral 5 Nano** takes them on one card and with `gpu-mode` `peer`, not with `tensor`.
-- **DeepSeek 4.1** does not take factors for routed experts yet: a file that has them stops the start. **Mistral 5 Nano** takes none either.
+- **Mistral 5 Nano** does not take factors for routed experts yet: a file that has them stops the start.
 - **Conversations are kept per adapter.** A chat that goes on under another name is read again from its start, except for `decode-only` control vectors, which share the base model's prompt caches and restore the neutral prompt state after each reply.
