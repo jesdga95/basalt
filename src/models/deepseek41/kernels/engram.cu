@@ -143,7 +143,9 @@ __device__ __forceinline__ uint32_t read_u32_le(const uint8_t* __restrict__ p, i
 __global__ void __launch_bounds__(128)
 engram_dequant_fitq_kernel(int code_idx, float unit, const uint8_t* __restrict__ src, int64_t n_rows,
                            float* __restrict__ dst) {
-    const int64_t row = (int64_t) blockIdx.x * 128 + (int64_t) threadIdx.x;
+    __shared__ uint32_t sm_w[48][128];
+    const int tx = (int) threadIdx.x;
+    const int64_t row = (int64_t) blockIdx.x * 128 + (int64_t) tx;
     if (row >= n_rows) return;
     const EngramFitqDesc& c = kEngramFqCodes[code_idx];
     const size_t rb = 2u + (size_t) c.W * 4u;
@@ -152,31 +154,31 @@ engram_dequant_fitq_kernel(int code_idx, float unit, const uint8_t* __restrict__
     hr.x = (unsigned short) ((unsigned) rp[0] | ((unsigned) rp[1] << 8));
     const float sc = __half2float(__half(hr));
     const uint8_t* wp = rp + 2;
+    for (int i = 0; i < c.W; ++i) sm_w[i][tx] = read_u32_le(wp, i);
     const int n_steps = 256 / c.V;
     const int wc = (n_steps * c.kS_c + 31) / 32;
     const int B = n_steps * c.kS_c;
     const uint32_t l_mask = (c.L == 32) ? 0xFFFFFFFFu : ((1u << c.L) - 1u);
-    const uint8_t* pw = wp + (size_t) wc * 4u;
     float* out = dst + (size_t) row * 256;
     for (int t = 0; t < n_steps; ++t) {
         int s0 = (t + 1) * c.kS_c - c.L;
         if (s0 < 0) s0 += B;
         const int wi = s0 >> 5, off = s0 & 31;
-        const uint32_t hi = read_u32_le(wp, wi);
-        const uint32_t lo = read_u32_le(wp, (wi + 1 < wc) ? (wi + 1) : 0);
+        const uint32_t hi = sm_w[wi][tx];
+        const uint32_t lo = sm_w[(wi + 1 < wc) ? (wi + 1) : 0][tx];
         const uint32_t st = (uint32_t) ((((uint64_t) hi << 32) | (uint64_t) lo) >> (64 - off - c.L)) & l_mask;
         const int ph = t & 3;
         const uint32_t A = st * kEngramFqK0[ph];
         const uint32_t Bw = st * kEngramFqK1[ph];
         uint32_t fw = 0u;
-        if (c.f_bits == 1) fw = (read_u32_le(pw, t >> 3) >> (t & 7)) & 0x01010101u;
-        else if (c.f_bits == 2) fw = (read_u32_le(pw, t >> 2) >> (2 * (t & 3))) & 0x03030303u;
-        else if (c.f_bits == 4) fw = (read_u32_le(pw, t >> 1) >> (4 * (t & 1))) & 0x0F0F0F0Fu;
+        if (c.f_bits == 1) fw = (sm_w[wc + (t >> 3)][tx] >> (t & 7)) & 0x01010101u;
+        else if (c.f_bits == 2) fw = (sm_w[wc + (t >> 2)][tx] >> (2 * (t & 3))) & 0x03030303u;
+        else if (c.f_bits == 4) fw = (sm_w[wc + (t >> 1)][tx] >> (4 * (t & 1))) & 0x0F0F0F0Fu;
         else if (c.f_bits == 3) {
             const int g = t >> 3, s = t & 7;
-            const uint32_t u0 = read_u32_le(pw, 3 * g + 0);
-            const uint32_t u1 = read_u32_le(pw, 3 * g + 1);
-            const uint32_t u2 = read_u32_le(pw, 3 * g + 2);
+            const uint32_t u0 = sm_w[wc + 3 * g + 0][tx];
+            const uint32_t u1 = sm_w[wc + 3 * g + 1][tx];
+            const uint32_t u2 = sm_w[wc + 3 * g + 2][tx];
             if (s == 0) fw = u0 & 0x07070707u;
             else if (s == 1) fw = (u0 >> 3) & 0x07070707u;
             else if (s == 2) fw = u1 & 0x07070707u;
