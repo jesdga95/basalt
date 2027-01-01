@@ -121,14 +121,3 @@ __device__ __forceinline__ T mx_input(const T* p) {
     if constexpr (COHERENT) return *p;
     else return __ldg(p);
 }
-
-/// Stage: rows [row0, row0 + RPB) of `w_base` times columns [col0, col0 + 8 CT) of `x_base` (column c at
-/// `x_base + c * x_col_words`), written to `y_base + (col0 + col) * y_col_stride + row0 + row`.
-/// WPB is 8 (4 chains/warp), 16 (2 chains/warp), or 32 (1 chain/warp); RPB is 8 or 16 rows/block.
-/// BF16_U4 uses 16-byte cache-streaming loads for BF16. GATHER: the block's rows are w_base's rows gather[row0 + i]
-/// (written at row0 + i as before), each the bits it has in place.
-/// STAGE = 1 (MXFP8, 16 rows, non-gather, non-paired): stages the first iteration's read-only weight loads before
-/// pdl_wait() using plain __ldg, then consumes them after pdl_wait() before entering the main loop at m = 1.
-/// PK: the activations are the packed records of native_mxfp8_pack_act, read as two 8-byte loads a column tile.
-template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16, bool GATHER = false, bool COHERENT_X = false,
-          int STAGE = 0, bool PAIRS = false, bool PK = false>
