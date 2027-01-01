@@ -78,3 +78,17 @@ Fill the rows the change needs. For the rest write "n/a" and why.
 - [ ] Shared code stays model-agnostic, and other models keep their output and speed.
 - [ ] Docs updated where the change alters behaviour or numbers.
 - [ ] No personal names, serving configurations or hardware names in comments, messages or docs.
+
+### New models and significant variants only
+
+Follow [Adding a model](https://github.com/jesdga95/basalt/blob/main/docs/architecture/adding-a-model.md).
+Link results in Evidence above.
+For staged work, identify the milestone and list pending checks under Not in this PR.
+
+- [ ] Explain architecture reuse, new operations and numerical assumptions.
+- [ ] Identify the independent reference and verify conversion against real weights.
+- [ ] Measure memory placement, prefill and decode on representative hardware.
+- [ ] Link quality results and the precision page.
+- [ ] Test tokenizer, serving and applicable state transitions.
+- [ ] Check drafting and other optional capabilities independently where supported.
+- [ ] Justify recommended configurations and state limitations and untested cases.
