@@ -184,6 +184,38 @@ class MaxTokens(unittest.TestCase):
         self.enterContext(mock.patch.object(self.svc, "fit_max_tokens", True))
         self.assertEqual(self.svc._fit(ids, {}, 100)[2], 4)
 
+    def test_model_output_floor_raises_a_tiny_explicit_budget(self):
+        self.enterContext(mock.patch.object(self.svc, "min_output_tokens", 32))
+        for api in ("openai", "anthropic"):
+            for value, want in ((10, 32), (32, 32), (100, 100)):
+                with self.subTest(api=api, value=value):
+                    status, body, _, count = self.call(api, max_tokens=value)
+                    self.assertEqual(status, 200, body)
+                    self.assertEqual(self.engine.last_max_new, want)
+                    self.assertEqual(count, want)
+        self.assertEqual(self.svc._fit([1] * 10, {}, 10)[2], 32)     # the ids path, below the floor
+        self.assertEqual(self.svc._fit([1] * 10, {}, 100)[2], 100)   # above the floor: untouched
+        self.assertEqual(self.svc._fit([1] * 10, {}, None)[2], CTX - CTX_SLACK - 10)  # unset: the floor is moot
+        self.assertEqual(self.svc._fit([1] * 10, {}, 0)[2], CTX - CTX_SLACK - 10)
+        with mock.patch.object(self.svc, "max_output_tokens", 16):   # the ceiling still wins over the floor
+            self.assertEqual(self.svc._fit([1] * 10, {}, 10)[2], 16)
+
+    def test_model_output_floor_zero_is_the_current_behaviour(self):
+        self.enterContext(mock.patch.object(self.svc, "min_output_tokens", 0))
+        self.assertEqual(self.svc._fit([1] * 10, {}, 10)[2], 10)
+        self.assertEqual(self.svc._fit([1] * 10, {}, 100)[2], 100)
+        self.assertEqual(self.svc._fit([1] * 10, {}, None)[2], CTX - CTX_SLACK - 10)
+
+    def test_model_output_floor_is_capped_by_the_room(self):
+        self.enterContext(mock.patch.object(self.svc, "min_output_tokens", 32))
+        ids = [1] * (CTX - CTX_SLACK - 4)                            # room 4, below the floor
+        self.assertEqual(self.svc._fit(ids, {}, 1)[2], 4)             # the floor lifts the cap only to the room
+        with self.assertRaises(ValueError):                           # a client cap past the room still 400s
+            self.svc._fit(ids, {}, 100)
+        self.enterContext(mock.patch.object(self.svc, "fit_max_tokens", True))
+        self.assertEqual(self.svc._fit(ids, {}, 1)[2], 4)
+        self.assertEqual(self.svc._fit(ids, {}, 100)[2], 4)           # fit-max-tokens shortens as before
+
     def test_explicit_budget_is_honoured(self):
         for api, budget in [("openai", {"max_tokens": 50}), ("openai", {"max_completion_tokens": 50}),
                             ("openai", {"max_completion_tokens": 50, "max_tokens": 9}),

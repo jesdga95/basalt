@@ -542,6 +542,9 @@ open.doc = {type = "switch", default = "off", text = "Open the web page when rea
 max-output-tokens.flag = {value = "N", type = "budget", default = 0, scope = "entry"}
 max-output-tokens.help = "ceiling on generated tokens per request or streaming input chunk (0: no ceiling)"
 max-output-tokens.doc = {type = "integer", default = "`0`", text = "Cap generated tokens per request or streaming input chunk. An unset limit uses the smaller of this ceiling and the remaining context. Zero disables the ceiling."}
+min-output-tokens.flag = {value = "N", type = "budget", default = 0, scope = "entry"}
+min-output-tokens.help = "floor on generated tokens for an explicit request limit (0: no floor)"
+min-output-tokens.doc = {type = "integer", default = "`0`", text = "Floor for an explicit request limit: a limit below the floor is raised to the floor, a limit at or above it is unchanged, and the remaining context still caps the result. An unset limit already uses the remaining context. Zero disables the floor."}
 
 fit-max-tokens.flag = {action = "switch", scope = "entry"}
 fit-max-tokens.help = "clamp max_tokens to the remaining context instead of rejecting the request with 400"

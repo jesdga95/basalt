@@ -325,6 +325,7 @@ class ServiceCore:
         self._tok, self._template, self._literals, self._marks = tokenizer, template, None, None
         self.dialect = dialect or dialect_for(None)      # how this model's prompts and replies are written
         self.max_output_tokens = 0                   # per-model ceiling, zero leaves the request in control
+        self.min_output_tokens = 0                   # per-model floor for an explicit limit, zero leaves it in control
         self.fit_max_tokens = fit_max_tokens          # clamp the output cap instead of a 400
         self.video_max_tokens = video_max_tokens      # one video's merged tokens over all its groups
         self.grammar = grammar                        # the `grammar` option: every tool or JSON request gets one

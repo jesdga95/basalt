@@ -318,6 +318,15 @@ class ServicePrompt:
         """Apply the model ceiling after resolving defaults, before enforcing context overflow."""
         return min(requested, self.max_output_tokens) if self.max_output_tokens else requested
 
+    def floored_cap(self, requested: int, bound: int) -> int:
+        """An explicit cap raised to the model floor, then under the ceiling and `bound`: the room known at this
+        point. A cap at or above the floor takes the ceiling alone, so an overshoot past `bound` still reaches the
+        context check; only a cap the floor itself lifts is held to `bound`. Zero floor, or no room in `bound` to
+        floor into, takes the ceiling alone."""
+        if not self.min_output_tokens or requested >= self.min_output_tokens or bound < 1:
+            return self.output_cap(requested)
+        return min(self.output_cap(self.min_output_tokens), bound)
+
     def _prepare_text(self, messages, tools, kwargs, max_new, force):
         """The text path: the engine tokenizes, so the server sends the rendered prompt as it is and settles the
         answer cap with the engine (clip: cut to the room the context leaves)."""
@@ -333,8 +342,9 @@ class ServicePrompt:
                 raise EngineStarting("the engine is starting (a minute or two); try again shortly")
         unset = max_new is None or max_new <= 0
         if unset:
-            max_new = ctx - CTX_SLACK
-        max_new = self.output_cap(max_new)
+            max_new = self.output_cap(ctx - CTX_SLACK)
+        else:
+            max_new = self.floored_cap(max_new, ctx - CTX_SLACK)
         prompt = PromptText(self.tok, text + tail, plain, tail, clip=unset or self.fit_max_tokens, cuts=cuts)
         prompt.max_new = max_new
         if self.fit_max_tokens and not unset:
@@ -475,7 +485,7 @@ class ServicePrompt:
         unset = max_new is None or max_new <= 0
         if room < 1 and (unset or self.fit_max_tokens):
             raise room_error(len(ids), ctx)
-        max_new = self.output_cap(room if unset else max_new)
+        max_new = self.output_cap(room) if unset else self.floored_cap(max_new, room)
         if max_new > room:
             if not self.fit_max_tokens:
                 raise overflow_error(len(ids), max_new, ctx)

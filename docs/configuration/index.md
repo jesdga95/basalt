@@ -88,6 +88,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `allowed-host` | server | string, repeatable | none | Also answer to this `Host` name; `"*"` turns the check off. |
 | `cors-origin` | server | string, repeatable | none | Let web pages from this origin call `/v1/*`. |
 | `max-output-tokens` | entry or engine | integer | `0` | Cap generated tokens per request or streaming input chunk. An unset limit uses the smaller of this ceiling and the remaining context. Zero disables the ceiling. |
+| `min-output-tokens` | entry or engine | integer | `0` | Floor for an explicit request limit: a limit below the floor is raised to the floor, a limit at or above it is unchanged, and the remaining context still caps the result. An unset limit already uses the remaining context. Zero disables the floor. |
 | `fit-max-tokens` | entry or engine | switch | off | Clamp `max_tokens` to the remaining context instead of a 400. |
 | `open` | server | switch | off | Open the web page when ready. |
 | `lazy` | server | switch | off | Start unloaded; load on the first request. Drops a sidecar encoder. |
