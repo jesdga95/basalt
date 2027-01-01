@@ -44,8 +44,9 @@ inline int lab_int(const char* name, int least, int most) {
     const int n = v != nullptr ? std::atoi(v) : most;
     return n < least ? least : n > most ? most : n;
 }
-// lab: LAB_MAX_CHUNK=N: a prompt's largest piece. Of a layer's experts most are read from the drive for every piece: 19,593 tokens in pieces of 8,192 read 72 GB
-inline int max_chunk() {
+// lab: LAB_MAX_CHUNK=N: a prompt's largest piece on the two cards of a split. Of a layer's experts most are read from the drive for every piece: 19,593 tokens in pieces of 8,192 read 72 GB
+inline int max_chunk(bool split) {
+    if (!split) return kMaxChunk;
     static const int n = [] { const char* v = std::getenv("LAB_MAX_CHUNK"); return v != nullptr ? std::clamp(std::atoi(v) / 256 * 256, kHomeChunk, 65536) : kMaxChunk; }();
     return n;
 }
@@ -260,7 +261,7 @@ inline uint64_t per_token_bytes(const Dims& d) {
 
 /// (token, slot) rows one expert launch of a chunk handles.
 inline int64_t stage_rows(int64_t n_used, int chunk, int64_t experts = 0) {
-    if (most_stage() < kStageExperts) return std::clamp<int64_t>(chunk, 1024, std::max<int64_t>(kStageRows, max_chunk()));   // lab: an expert that every token uses fits, and the shared expert's step of 1,024
+    if (most_stage() < kStageExperts) return std::max<int64_t>(chunk, 1024);   // lab: an expert that every token uses fits, and the shared expert's step of 1,024
     // Flash 1214: 32 experts average 4096 routed rows at 8K. Allow 3x skew,
     // including a single expert receiving every token. Split larger groups
     // at expert boundaries rather than halving the entire prompt chunk.
@@ -318,7 +319,7 @@ inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
 }
 
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.
-inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = prefillp::max_chunk(), int min_chunk = kMinChunk) {
+inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = kMaxChunk, int min_chunk = kMinChunk) {
     Fit f;
     for (int c = max_chunk; c >= min_chunk; c /= 2) {
         if (c / 2 >= tokens && c / 2 >= min_chunk) continue;   // half of it holds the prompt

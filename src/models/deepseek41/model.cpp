@@ -397,7 +397,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         s.shared_direct = s.keep_direct && sessions() == 1 && s.expert_cache > 0;
         if (s.shared_direct) s.prompt_admit_margin = 1;
     }
-    s.share_max_tokens = prefillp::max_chunk();
+    s.share_max_tokens = prefillp::kMaxChunk;
     // EXL3/STQ packs skip MMQ PeerShare and instead run parallel STQ peer prefill when a peer card has headroom.
     bool has_stq_layer = false;
     uint64_t max_stq_blob = 0;

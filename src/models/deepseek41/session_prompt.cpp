@@ -62,7 +62,7 @@ static bool lab_gives_more(int device) {
     if (ok) cudaFree(p);
     return ok;   // make_prefill_fit clears the error of a refusal
 }
-static int lab_own_chunk(int tokens) { return std::clamp((tokens + 63) / 64 * 64, prefillp::least_chunk(), prefillp::max_chunk()); }
+static int lab_own_chunk(int tokens, bool split) { return std::clamp((tokens + 63) / 64 * 64, prefillp::least_chunk(), prefillp::max_chunk(split)); }
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     settle();   // lab: LAB_PIPE
@@ -555,16 +555,16 @@ bool Session::make_prefill_fit(int tokens, std::string& err, bool lent) {
     // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
     // reads it without lending the VRAM expert tier
     int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
-    prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+    prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t, prefillp::max_chunk(split_));
     // If the budget changed, let the caller retry without the retained slots before narrowing a chunk.
     const auto* direct = !beside && !split_ ? ops_->expert_tier(te) : nullptr;
     const bool retained = direct && direct->keeping_for_prompt();
     if (retained && fit.chunk < prefillp::plan_chunk(d, UINT64_MAX, 0, plan_t).chunk) return false;
     if (beside && !fit.chunk && tokens < plan_t) {
         plan_t = tokens;
-        fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+        fit = prefillp::plan_chunk(d, free_b, margin, plan_t, prefillp::max_chunk(split_));
     }
-    if (const int own = lab_own_chunk(tokens); lab_tight() >= 0 && tokens <= own && (!fit.chunk || own < fit.chunk || fit.chunk < tokens) &&   // one pass, where it has room: a second one reads most experts again
+    if (const int own = lab_own_chunk(tokens, split_); lab_tight() >= 0 && tokens <= own && (!fit.chunk || own < fit.chunk || fit.chunk < tokens) &&   // one pass, where it has room: a second one reads most experts again
                                                prefillp::chunk_bytes(d, own, tokens) + margin <= free_b)
         fit.chunk = own, plan_t = tokens;
     else if (prefillp::small() && !lent && tokens <= own && fit.chunk < tokens)   // the tiers are asked for the rest of the room first: every further pass brings its RAM experts over the bus again
@@ -599,7 +599,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err, bool lent) {
         basalt::log::warn("basalt deepseek41", "the workspaces of a prompt of %d tokens did not fit in chunks of %d: %s (%s), %lld MiB were free", tokens, cap, e.empty() ? "too little stays free" : e.c_str(),
                           cudaGetErrorString(left), (long long) (free_b >> 20));
         if (retained) return false;
-        if (prefillp::small() && !lent && tokens <= lab_own_chunk(tokens)) break;   // the tiers are asked first, as above
+        if (prefillp::small() && !lent && tokens <= lab_own_chunk(tokens, split_)) break;   // the tiers are asked first, as above
     }
     if (err.empty()) err = "deepseek41: not enough free device memory for the prompt workspaces";
     return false;
@@ -607,9 +607,9 @@ bool Session::make_prefill_fit(int tokens, std::string& err, bool lent) {
 
 uint64_t Session::prefill_lend_bytes(int tokens) const {
     const prefillp::Dims d = m_.prompt_dims();
-    int c = prefillp::max_chunk();
+    int c = prefillp::max_chunk(split_);
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
-    if (lab_tight() >= 0) return prefillp::chunk_bytes(d, std::min(c, lab_own_chunk(tokens)), tokens) + ((uint64_t) (lab_tight() + 160) << 20);   // the desktop on the first card takes 50 to 150 MiB more at times: a pass cut in two costs far more
+    if (lab_tight() >= 0) return prefillp::chunk_bytes(d, std::min(c, lab_own_chunk(tokens, split_)), tokens) + ((uint64_t) (lab_tight() + 160) << 20);   // the desktop on the first card takes 50 to 150 MiB more at times: a pass cut in two costs far more
     return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (256ull << 20);
 }
 
@@ -619,9 +619,9 @@ uint64_t Session::prefill_lend_bytes(int tokens) const {
 // lab: LAB_NARROW: what the second card does not need of the scratch for a prompt of `tokens`
 uint64_t Session::narrow_less(int tokens) const {
     if (wide_ || !split_) return 0;
-    int c = prefillp::max_chunk();
+    int c = prefillp::max_chunk(split_);
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
-    if (lab_tight() >= 0) c = std::min(c, lab_own_chunk(tokens));
+    if (lab_tight() >= 0) c = std::min(c, lab_own_chunk(tokens, split_));
     return prefillp::narrow_saving(m_.prompt_dims(), c, narrow_rows(m_));
 }
 

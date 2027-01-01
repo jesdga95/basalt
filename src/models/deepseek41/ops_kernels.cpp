@@ -766,7 +766,7 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
     // caches are small) the largest chunk the context allows
     const uint64_t prompt_room = std::max(caches + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
-                                          prefillp::workspace_bytes(d, (int) std::min<int64_t>(prefillp::max_chunk(), context())));
+                                          prefillp::workspace_bytes(d, (int) std::min<int64_t>(prefillp::max_chunk(cards() > 1), context())));
     // the projector's room rides on vision being on as well as the pack carrying one: with vision off the
     // encoder holds no memory of its own at rest -- its image buffers open with the flag alone -- so the homes take
     // the room back and a text-only start plans what it always planned minus the room.
