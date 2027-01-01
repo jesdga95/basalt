@@ -292,8 +292,10 @@ class MediaFile(os.PathLike):
                         note_image_keys(self.vision, data, raw, key if raw != key else None)
                 fresh = self.vision._gather(jobs, pins, set(range(len(jobs))), stats=stats)
             # Rows _recover_rows verified from this file are neither cached nor encoded; the rest split as _gather
-            # counted them, so a resend of cached features reads differently from an encoder rerun.
-            print(f"[server] media={len(self.jobs)} read again: {len(need - self.with_rows)} "
+            # counted them, so a resend of cached features reads differently from an encoder rerun. The count is
+            # the rows gathered, not only the newly requested ones: a with_rows row whose file bytes failed
+            # verification is gathered too, and cached + encoded must partition the number printed.
+            print(f"[server] media={len(self.jobs)} read again: {len(missing)} "
                   f"cached={stats['cached']} encoded={stats['encoded']}", flush=True)
             for i, m in zip(missing, fresh, strict=True):
                 media[i] = m
