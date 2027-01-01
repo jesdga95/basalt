@@ -92,6 +92,18 @@ void unit_tests() {
         int32_t next = 0;
         for (const int32_t t : {1, 100, 101, 102, 103, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9}) { end.append(t); end.propose(1, &next); }
         check(end.size() == 24, "a source that ends in the break is not read past its end");
+        const auto last = [](const std::vector<int32_t>& prompt, std::initializer_list<int32_t> reply) {
+            SuffixDrafter s(3, 64);
+            s.sync(prompt.data(), prompt.size());
+            int32_t token = 0;
+            for (const int32_t t : reply) { s.append(t); s.propose(1, &token); }
+            return token;
+        };
+        check(last({100, 101, 102, 103, 7, 8, 104, 105, 106, 107, 7}, {8, 100, 101, 102, 103, 9, 104, 105, 106, 107}) == 7 &&
+              last({100, 101, 102, 103, 7, 8, 104, 105, 106, 107, 7, 8}, {1, 100, 101, 102, 103, 9, 104, 105, 106, 107}) == 9,
+              "a name cut by the end of the prompt is not the old name");
+        check(last({110, 111, 112, 7, 8, 113, 100, 101, 102, 103, 7}, {8, 104, 105, 106, 100, 101, 102, 103, 9, 104, 105, 106, 110, 111, 112}) == 7,
+              "no rename is learned past the end of the prompt");
     }
     {   // Only the first field varies. The sequence 13, 51, 17 has no constant step.
         const std::string_view pieces[] = {"", "13", "51", "17", "99", "11", "a", "b", "c", "d", "e", "f", "g", ","};
