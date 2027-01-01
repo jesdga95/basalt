@@ -608,6 +608,91 @@ Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakY
 
 Installing a release for the first time? Follow the [step-by-step installation guide](docs/install.md).
 
+---
+
+# XSLOT draft telemetry fixes + console hardening + expert heatmap restoration — dual-2080Ti production field report
+
+# XSLOT 草稿遥测修复 + 监控台显示加固 + 专家热力图恢复——双 2080Ti 生产实测报告
+
+## Background / 背景
+
+This branch carries one full day of production field work on **Qwen4-35B-A3B TP2** (dual RTX 2080 Ti 22G, batch 2, MTP draft, ctx 524K): the console's draft/telemetry figures were systematically broken or misleading, and the hero numbers jumped around under multi-slot load. 26 commits on top of current `main` (`588bdc41c`), zero divergence, no forced rebase needed.
+
+本分支承载一天生产实测的全部沉淀（Qwen4-35B-A3B TP2，双 2080Ti 22G，batch 2，MTP 草稿，ctx 524K）：控制台草稿/遥测数值曾系统性错乱，多槽负载下 hero 大数字乱跳。26 个提交干净叠在当前 main（`588bdc41c`）之上，零分叉。
+
+## Engine side (C++): XSLOT draft telemetry, three breakpoints / 引擎侧：XSLOT 草稿遥测三层断点
+
+1. `0dc8332c1` — field 4 semantics: it is **hits**, not misses; the parse mapping had them inverted (draft hit-rate was wrong)
+   第 4 字段语义颠倒：是 hits 不是 misses，解析映射写反（草稿命中率显示错误）
+2. `17b58f292` — the fully-resident early-return path skipped `cache_plan`, so GPU-side counters stayed zero even though everything worked; now the plan runs whenever `FNX_CONSOLE` counts, and hits are counted on the early-return path too
+   全驻留 early-return 路径跳过 `cache_plan`，GPU 侧计数恒零；现改为只要 `FNX_CONSOLE` 在计数就跑 plan，early-return 路径也计 hits
+3. `6623c9d37` — per-request hit rate never went through XSLOT at all: serve reads it from the **BDONE tail fields**; `sfnx finish_slot` BDONE extended to 12 fields (hits/lookups/offloaded/ssd), old 8-field format preserved when `FNX_CONSOLE` is off
+   请求级命中率根本不走 XSLOT——serve 从 BDONE 尾字段取数；`sfnx finish_slot` BDONE 扩为 12 字段，`FNX_CONSOLE` 关闭时保持旧 8 字段格式（向后兼容）
+
+Debug method, in case it helps future bisects: temporary `DEBUG-XSLOT` fprintf at each layer (engine.cu stat allocation, ffn_half cache_live/plan entry, sfnx STATS handler, emit_xslots), removed after locating.
+调试方法备查：各层临时 DEBUG-XSLOT fprintf 定位后撤码。
+
+## Console side (serve Python + web frontend) / 监控台侧（serve Python + 前端）
+
+- **Draft display three-state fix** `c020ef8dc` (+ retention chain `df0d2bf82`, `68cc94e01`): the drafting column used to vanish entirely when all slots had no data, and showed "-" during prefill; running rows now fall back to the slot's kept figures, finish carries offered/accepted symmetrically, and the frontend keeps the column sticky once shown. Zero-window requests no longer erase a previous request's average draft window.
+  草稿显示三态修复：全槽无数据时整列消失、prefill 期显 "-"；现 running 行回退槽位保持值、finish 对称携带 offered/accepted、前端粘柱；零窗口请求不再抹掉上一请求的平均窗口。
+- **Hero figure chain**: `4712fd30c` hold through handover gaps (≤3 s, in-flight only); `24a8173a8` serve-side `_pp_hold` so chunk-granular PP lines no longer punch nulls into the hero chart; `777d08215` prefill figure follows **any** slot in prefill (`run_state` folds parallel requests into one state — a decode on another slot used to mask the reader); `cb110282f` the hold now lasts until the next *substantive* read (≥5000 new tokens) replaces it, so dual-decode and idle keep the round's own rate instead of dropping to whatever small continuation request finished last.
+  hero 数值链：转换期保持（≤3s）→ serve 侧 _pp_hold 堵曲线 null 洞 → prefill 大数字池级 any 语义（并行 decode 不再掩蔽 reader）→ 保持值持续到下一次实质性读取（≥5000 新 token）为止，会话续流小读段不再顶掉 headline。
+- **Badges & mobile**: slot badge stays visible when idle (0/N, tab width never jumps) `5657f7e7c`; mobile slot cards ended up as the stacked vertical scroll after the carousel experiment was reverted `5d9112226`→`6856fa808`.
+  徽标空闲常驻 0/N；手机端轮播实验后回退为纵堆上下滑。
+- **Layout polish series** `2e1a11367`…`04883ded0`: frozen 1600×900 design scaled by zoom, split centered, freed vertical space given to the lower panel, hero charts and expert map resized. *This part is opinionated — maintainers can drop these commits if the default re-flow is preferred.*
+  布局打磨系列：冻结 1600×900 设计缩放、分割居中、空闲纵向空间给下方面板。**此部分偏个人口味，维护者不喜欢可单独丢弃这几颗 commit。**
+
+## Expert heatmap restored: XMAP glow on TP2 / 专家热力图恢复：TP2 上的 XMAP 辉光
+
+The console's expert honeycomb stayed a flat single-colour grid on this build. The glow layer needs the engine's per-cell `XMAP` telemetry, and the TP2 engine (`sfnx`) never emitted it — the desktop serve path carries that emission, but it is not compiled into `bin/basalt-tp2`. Ported in `46144fea7`: once armed with `STATS`, sfnx emits standard XMAP lines (at most two a second), aggregating `FNX_ROUTE_COUNT`'s per-expert pick tallies — tensor parallel, so card 0 routes every layer and its counts are the whole picture — into the 576 map cells via `core::expert_map_build`; homes are constant Vram for the resident deployment. Start-up needs `FNX_ROUTE_COUNT=1` plus `FNX_ROUTE_FILE=<path>` (the file is a write-only dump for offline analysis). Verified on both dual-Q5K and dual-IQ4NL containers: glow and ripple animations live, `experts_map` fully populated (10,240 pairs over 576 cells) under two-slot load.
+
+控制台专家蜂窝在此构建上一度是平的单色网格：辉光层需要引擎的 per-cell `XMAP` 遥测，而 TP2 引擎（sfnx）从未发射过——桌面版 serve 路径有这套发射，但不会编进 `bin/basalt-tp2`。`46144fea7` 完成移植：STATS 武装后 sfnx 发射标准 XMAP 行（≤2 次/秒），把 `FNX_ROUTE_COUNT` 的 per-expert picking 计数——张量并行下 card 0 路由所有层，其计数即完整图景——经 `core::expert_map_build` 聚合为 576 格；常驻部署下 homes 恒为 Vram。启动需 `FNX_ROUTE_COUNT=1` + `FNX_ROUTE_FILE=<路径>`（该文件为只写落盘，供离线分析）。双 Q5K 与双 IQ4NL 容器均实测通过：辉光与涟漪动画正常，双槽负载下 `experts_map` 满数据（10,240 对 / 576 格）。
+
+Heatmap restored — dual-Q5K (quality tier) under two-slot load:
+热力图恢复——双 Q5K（质量档）双槽负载中：
+
+![heatmap-q5k](https://raw.githubusercontent.com/kidultwoo/basalt-dual-2080ti22g-fixed/basalt-2080ti-nvlink-fixes-assets/shot-heatmap-q5k.png)
+
+Same fix verified on dual-IQ4NL (daily tier):
+同一修复在双 IQ4NL（日常档）验证通过：
+
+![heatmap-q4](https://raw.githubusercontent.com/kidultwoo/basalt-dual-2080ti22g-fixed/basalt-2080ti-nvlink-fixes-assets/shot-heatmap-q4.png)
+
+## Field numbers / 实测数据（dual 2080Ti, Q5K abl, ctx 524K）
+
+- Prefill: ~218K-token prompt in 32 s @ **6,800 tok/s** (uncontended); a second concurrent reader settles at ~5,700 tok/s while the first slot decodes (scheduler contention, now documented on the panel itself)
+  无竞争单读 ~218K token / 32s @ 6,800 tok/s；并发第二读手 ~5,700（调度竞争，非回归——面板口径已在注释中说明）
+- Dual-slot simultaneous decode: ~250 + ~150 tok/s, 6,144-token generations saturating (end=length)
+  双槽同解 ~250+~150 tok/s，6,144 token 拉满
+- Draft acceptance 54–86% in production traffic; conversation-cache hits up to 100% on continuations
+  生产流量草稿接受率 54–86%；续流会话缓存命中最高 100%
+
+## Screenshots (after the fixes) / 修复后截图
+
+Idle, both slots holding their last figures:
+空闲态（双槽保持各自上一轮数值）：
+
+![idle](https://raw.githubusercontent.com/kidultwoo/basalt-dual-2080ti22g-fixed/basalt-2080ti-nvlink-fixes-assets/shot-idle.png)
+
+Both slots busy — prefill headline live at 6,606 tok/s while two requests decode:
+双槽忙态——prefill 大数字 6,606 tok/s 实时激活，两请求同解：
+
+![dual-busy](https://raw.githubusercontent.com/kidultwoo/basalt-dual-2080ti22g-fixed/basalt-2080ti-nvlink-fixes-assets/shot-dual-busy.png)
+
+## Video / 视频
+
+Douyin (Chinese), field test of the dual-2080Ti build: 《双2080Ti升级Basalt引擎起飞实测》
+https://www.douyin.com/video/7725831067000655104
+
+## Maintenance note / 维护说明
+
+The branch (`turing-tp2-field-fixes`) lives on my fork (kidultwoo/basalt-dual-2080ti22g-fixed). If the fixes are not accepted as-is, I will keep maintaining them against upstream `main` on this branch — either way works for me. Happy to split, reword, or drop the layout-polish series on request.
+
+分支常驻我的 fork。若不便按原样接受，我会在本分支上继续对着上游 main 自行维护——怎样都行。需要拆分/改写/丢弃布局系列随时说。
+
+---
+
 ## Requirements
 
 - Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Blackwell GPU (compute capability 12.0) ([platforms](docs/platforms.md)).
