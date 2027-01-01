@@ -101,6 +101,13 @@ __global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y,
 
 constexpr int kMaxSlots = 16;   // latent_combine's slots a row at most
 
+__global__ void ids_in_range_kernel(const int32_t* __restrict__ ids, int64_t n, int lo, int hi, int32_t* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int32_t e = ids[i];
+    out[i] = e >= lo && e < hi ? e : -1;
+}
+
 template <bool Full>
 __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* __restrict__ e, const float* __restrict__ w,
                                                                    int k, int width, const float* __restrict__ norm,
@@ -505,6 +512,12 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
     auto kernel = k == 10 && width == 3 * kThreads ? latent_combine_kernel<true> : latent_combine_kernel<false>;
     bk::launch_pdl(kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, norm, eps, out);
     check("latent_combine");
+}
+
+void ids_in_range(const int32_t* ids, int64_t n, int lo, int hi, int32_t* out, void* stream) {
+    if (n <= 0) return;
+    ids_in_range_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(ids, n, lo, hi, out);
+    check("ids_in_range");
 }
 
 void bf16_split(const float* x, uint16_t* out, int64_t n, void* stream) {
