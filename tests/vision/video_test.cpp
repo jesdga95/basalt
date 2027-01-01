@@ -278,6 +278,28 @@ void fixture(const std::string& clip) {
         const bool refused = !read_video(rec, two, bad, err);
         check(refused && err.find("the limit is 2 s") != std::string::npos, std::string(name) + " is refused past the length limit: " + err);
     }
+    // One that starts evenly, 30 frames a second, and has fewer later: FFmpeg takes the start's rate for all of it. This one
+    // has 72 frames in 7.5 s.
+    const std::string dir = clip.substr(0, clip.find_last_of("/\\") + 1);
+    const bool even = read_video(dir + "recording_even.webm", VideoOptions{}, v, err);
+    check(even && v.total == 72 && v.groups() == 8 && group_times(v.indices, v.fps).back() > 7,
+          "a recording that starts evenly is sampled to its end" + (err.empty() ? "" : ": " + err));
+    VideoOptions short_limit;
+    short_limit.max_seconds = 5;
+    const bool too_long = !read_video(dir + "recording_even.webm", short_limit, bad, err);
+    check(too_long && err.find("the limit is 5 s") != std::string::npos, "and refused past the length limit: " + err);
+    err.clear();
+    // The last piece of one: its first nine frames build on a key frame that is not there, the other ten take 0.9 s.
+    const bool tail = read_video(dir + "recording_tail.webm", VideoOptions{}, v, err);
+    check(tail && v.total == 10 && std::abs(v.fps - 10) < 0.1, "a recording has the rate of the frames that decode" + (err.empty() ? "" : ": " + err));
+    // One of a tab can change its size a moment after it starts. These do after 0.05 s, from 96x64 to 96x56 and from 160x96 to
+    // 160x64, and have one frame a second from then on. FFmpeg gives the first size for the one and the later for the other,
+    // which is H.264. The first sample is the second frame.
+    for (const auto& [name, height] : {std::pair("tab.webm", 56), std::pair("tab_h264.webm", 64)}) {
+        const bool tab = read_video(dir + name, VideoOptions{}, v, err);
+        check(tab && v.src_h == height && v.indices.size() > 3,
+              std::string(name) + ", whose size changes after its first frame, decodes" + (err.empty() ? "" : ": " + err));
+    }
     // A 4 s clip whose frames are not evenly spaced, as a recorder that writes a frame only when its picture changes
     // makes them: a still picture for 3 s (frames at 0, 1 and 2 s), then ten frames in the last second. Frame f is one
     // flat grey, 20 + 18 f in luma. Each sample is the frame that was on screen at the sample's time, and no sample
