@@ -629,11 +629,15 @@ bool PeerExperts::copy_to(int64_t layer, int64_t expert, uint8_t* dst, cudaStrea
     if (stream && cudaStreamSynchronize(stream) != cudaSuccess) { err = "peer experts: copy_to stream sync failed"; return false; }
     void* h = nullptr;
     if (cudaHostAlloc(&h, n, cudaHostAllocPortable) != cudaSuccess) { err = "peer experts: copy_to staging alloc failed"; return false; }
+    int prev = 0;
+    cudaGetDevice(&prev);   // restore the caller's device on every exit below, including a failed D2H
     bool ok = false;
     if (cudaSetDevice(device_) == cudaSuccess && cudaMemcpy(h, p, n, cudaMemcpyDeviceToHost) == cudaSuccess &&
         cudaSetDevice(0) == cudaSuccess && cudaMemcpy(dst, h, n, cudaMemcpyHostToDevice) == cudaSuccess)
         ok = cudaDeviceSynchronize() == cudaSuccess;
     cudaFreeHost(h);
+    int cur = 0;
+    if (cudaGetDevice(&cur) == cudaSuccess && cur != prev && cudaSetDevice(prev) != cudaSuccess) ok = false;
     if (!ok) err = "peer experts: staged copy to the primary failed";
     return ok;
 }
