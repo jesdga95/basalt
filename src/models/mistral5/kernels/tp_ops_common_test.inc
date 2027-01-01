@@ -1,4 +1,4 @@
-// src/models/mistral5/kernels/tp_ops_test_common.inc - shared CUDA test harness for tp_ops_test.cpp.
+// src/models/mistral5/kernels/tp_ops_common_test.inc - shared CUDA test harness for tp_ops_test.cpp.
 // Included by tp_ops_test.cpp inside its anonymous namespace.
 
 #define CK(x)                                                                                                    \

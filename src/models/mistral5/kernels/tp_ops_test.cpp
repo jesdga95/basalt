@@ -39,7 +39,7 @@ namespace bk = basalt::kernels;
 
 namespace {
 
-#include "tp_ops_test_common.inc"
+#include "tp_ops_common_test.inc"
 
 // ---- MoE latent case: routed rows, a disjoint owner split, each rank's rows NaN where it does not own the slot --------
 
