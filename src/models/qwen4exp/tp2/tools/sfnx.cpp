@@ -464,8 +464,7 @@ struct Server {
             const unsigned long long look = cnt[0] - sl.base[0];
             const unsigned long long hit = cnt[1] - sl.base[1];
             char buf[160];
-            std::snprintf(buf, sizeof buf, "XSLOT %d %d %d %llu %llu 0 0 -", i, sl.rounds, sl.produced,
-                          (unsigned long long)(look > hit ? look - hit : 0), look);
+            std::snprintf(buf, sizeof buf, "XSLOT %d %d %d %llu %llu 0 0 -", i, sl.rounds, sl.produced, hit, look);
             say(buf);
         }
         last_xslot = now;
