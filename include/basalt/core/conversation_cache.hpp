@@ -125,6 +125,7 @@ struct SavedConversation {
     // Value-eviction bookkeeping (the RAM tier only): how many requests took it since it first parked, and the
     // monotonic nanoseconds it parked and was last taken (0: never stamped)
     uint64_t hits = 0, parked_at = 0, last_hit = 0;
+    uint64_t loan = 0;   ///< names the image to the sessions restored from it while it stays parked (0: never lent)
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
 
@@ -229,7 +230,16 @@ public:
     // Retain restored K/V (including later split stages) for this session without evicting parked conversations.
     void retain(std::vector<ConversationKv>&& kv, int64_t tokens,
                 std::vector<std::vector<ConversationKv>>&& stage_kv = {}, const void* owner = nullptr);
-    void limit_reuse(int64_t first_dirty);
+    // Also limits what `owner` still shares with the parked image it was restored from (lend).
+    void limit_reuse(int64_t first_dirty, const void* owner = nullptr);
+    /// `owner` was restored from `image`, which goes back to the cache for other requests: until limit_reuse says
+    /// otherwise, the session's cells and the image's K/V are the same bytes.
+    void lend(SavedConversation& image, const void* owner);
+    /// The outgoing conversation of `owner` replaces the image it was restored from: retain that image's K/V for the
+    /// capture instead of dropping it, so only the new cells are copied. False: nothing lent to `owner` is parked, or the
+    /// image may still serve another conversation.
+    bool reclaim_loan(const void* owner, const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                      const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter);
     // Buffers retained for another session are dropped, never passed to this session's capture.
     void drop_reuse_unless(const void* owner);
     ConversationKvReuse take_reuse(const void* owner = nullptr);
@@ -421,6 +431,12 @@ private:
     ConversationSegmentPool segment_pool_;
     ConversationKvReuse reuse_;
     const void* reuse_owner_ = nullptr;
+    struct Loan {
+        uint64_t image = 0;            // SavedConversation::loan
+        int64_t unchanged_tokens = 0;  // the session has rewritten its cells from here on
+    };
+    std::map<const void*, Loan> loans_;   // by session
+    uint64_t last_loan_ = 0;
 };
 
 } // namespace basalt::core
