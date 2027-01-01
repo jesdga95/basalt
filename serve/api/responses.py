@@ -215,15 +215,30 @@ def _normalize_search_entry(entry, namespace=None, ns_description="", deferred_b
         if isinstance(ref_name, str) and deferred_by_name and ref_name in deferred_by_name:
             yield deferred_by_name[ref_name]
         return
-    if kind not in (None, "function"):
+    if kind not in (None, "function", "custom"):
         return
     name = entry.get("name")
     if not isinstance(name, str) or not name:
         return
     flat = f"{namespace}.{name}" if namespace else name
-    has_params = "parameters" in entry or "inputSchema" in entry
-    if not has_params and deferred_by_name and flat in deferred_by_name:
+    if deferred_by_name and flat in deferred_by_name:
         yield deferred_by_name[flat]
+        return
+    if kind == "custom":
+        desc = entry.get("description")
+        description = desc if isinstance(desc, str) else ""
+        if ns_description:
+            description = ns_description + ("\n\n" + description if description else "")
+        fmt = entry.get("format") or {}
+        if isinstance(fmt, dict) and fmt.get("type") == "grammar" and fmt.get("definition"):
+            syntax = fmt.get("syntax", "")
+            defn = fmt["definition"]
+            if not isinstance(defn, str) or (syntax is not None and not isinstance(syntax, str)):
+                return
+            description += f"\n\nThe input must follow this {syntax or ''} grammar:\n{defn}"
+        params = {"type": "object", "properties": {"input": {"type": "string", "description": "the raw input"}},
+                  "required": ["input"]}
+        yield {"name": flat, "description": description, "parameters": params}
         return
     desc = entry.get("description")
     description = desc if isinstance(desc, str) else ""
@@ -642,7 +657,8 @@ def request_tools(req: dict):
                     for member in members:
                         redeclare(member, ns, desc if isinstance(desc, str) else "")
                 return
-            if entry.get("type") not in (None, "function"):
+            kind = entry.get("type")
+            if kind not in (None, "function", "custom"):
                 return
             name = entry.get("name")
             if not isinstance(name, str) or not name:
@@ -650,8 +666,19 @@ def request_tools(req: dict):
             flat = f"{namespace}.{name}" if namespace else name
             if flat in names:
                 return
-            params = entry.get("parameters", entry.get("inputSchema"))
             desc = entry.get("description")
+            if kind == "custom":
+                redeclared = {"type": "custom", "name": name,
+                              "description": desc if isinstance(desc, str) else ""}
+                fmt = entry.get("format")
+                if isinstance(fmt, dict):
+                    redeclared["format"] = fmt
+                try:
+                    add(redeclared, "input.tool_search_output.tools", namespace, ns_description, defer=True)
+                except ResponsesError:
+                    return
+                return
+            params = entry.get("parameters", entry.get("inputSchema"))
             redeclared = {"type": "function", "name": name,
                           "description": desc if isinstance(desc, str) else "",
                           "parameters": params if isinstance(params, dict) else None}
@@ -732,7 +759,7 @@ def text_format(req: dict):
     raise ResponsesError("text.format.type must be text, json_object or json_schema", "text.format.type")
 
 
-def check_request(req: dict) -> None:
+def check_request(req: dict, *, allow_unset_limit: bool = False) -> None:
     """What this stateless server cannot do, refused before anything runs."""
     if req.get("previous_response_id"):
         raise ResponsesError("this server keeps no responses (stateless): send the whole conversation in input "
@@ -747,8 +774,10 @@ def check_request(req: dict) -> None:
         raise ResponsesError("stored prompt templates are not supported: send instructions and input",
                              "prompt", "unsupported_parameter")
     n = req.get("max_output_tokens")
-    if n is not None and (isinstance(n, bool) or not isinstance(n, int) or n < 1):
-        raise ResponsesError("max_output_tokens must be a positive whole number", "max_output_tokens")
+    minimum = -1 if allow_unset_limit else 1
+    if n is not None and (isinstance(n, bool) or not isinstance(n, int) or n < minimum):
+        expected = "an integer >= -1" if allow_unset_limit else "a positive whole number"
+        raise ResponsesError(f"max_output_tokens must be {expected}", "max_output_tokens")
     reasoning = req.get("reasoning")
     if reasoning is not None and not isinstance(reasoning, dict):
         raise ResponsesError("reasoning must be an object", "reasoning")

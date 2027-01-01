@@ -27,6 +27,9 @@ DEFAULT_ALIGNMENT = 32
 
 _META_IDS = {"u8": 0, "i8": 1, "u16": 2, "i16": 3, "u32": 4, "i32": 5, "f32": 6,
              "bool": 7, "string": 8, "array": 9, "u64": 10, "i64": 11, "f64": 12}
+_SCALAR_FMTS = {"u8": "B", "i8": "b", "u16": "H", "i16": "h", "u32": "I", "i32": "i",
+                "f32": "f", "bool": "?", "u64": "Q", "i64": "q", "f64": "d"}
+_NUMERIC_FMTS = {k: v for k, v in _SCALAR_FMTS.items() if k != "bool"}
 
 
 # ------------------------------------------------------------------ Q2_0, per the Q2_0 contract
@@ -35,34 +38,44 @@ def quantize_q2_0(w: np.ndarray) -> bytes:
     w = np.asarray(w, dtype=np.float32).reshape(-1)
     if w.size % 64:
         raise ValueError(f"Q2_0 needs a multiple of 64 elements, got {w.size}")
-    blocks = w.reshape(-1, 64)
-    out = bytearray()
-    for b in blocks:
-        amax = float(np.max(np.abs(b)))
-        d = amax
-        # d = amax (not amax/2): the grid is asymmetric, symbols are {-1,0,+1,+2}
-        code = np.zeros(64, dtype=np.uint8) if d == 0 else \
-            np.clip(np.rint(b / d).astype(np.int32) + 1, 0, 3).astype(np.uint8)
-        packed = np.zeros(16, dtype=np.uint8)
-        # code j -> byte j//4, bit (j%4)*2
-        for j in range(64):
-            packed[j // 4] |= np.uint8(code[j] << ((j % 4) * 2))
-        out += struct.pack("<e", d)      # fp16 scale
-        out += packed.tobytes()
-    return bytes(out)
+    nblocks = w.size // 64
+    if nblocks == 0:
+        return b""
+    blocks = w.reshape(nblocks, 64)
+    # d = amax (not amax/2): the grid is asymmetric, symbols are {-1,0,+1,+2}
+    d = np.max(np.abs(blocks), axis=1)
+    if np.any(np.isfinite(d) & (d >= np.float32(65520.0))):
+        raise OverflowError("float too large to pack with e format")
+    nonzero = d != 0
+    safe_d = np.where(nonzero, d, np.float32(1.0))[:, None]
+    codes = np.where(
+        nonzero[:, None],
+        np.clip(np.rint(blocks / safe_d).astype(np.int32) + 1, 0, 3),
+        0,
+    ).astype(np.uint8)
+    c = codes.reshape(nblocks, 16, 4)
+    # code j -> byte j//4, bit (j%4)*2
+    packed = c[:, :, 0] | (c[:, :, 1] << 2) | (c[:, :, 2] << 4) | (c[:, :, 3] << 6)
+    out = np.empty((nblocks, 18), dtype=np.uint8)
+    out[:, :2] = d.astype("<f2").view(np.uint8).reshape(nblocks, 2)
+    out[:, 2:] = packed
+    return out.tobytes()
 
 
 def dequantize_q2_0(raw: bytes) -> np.ndarray:
     """Inverse of the above, for the round-trip check. Mirrors `dequantize_row_q2_0`."""
     nblocks = len(raw) // 18
-    out = np.empty(nblocks * 64, dtype=np.float32)
-    for i in range(nblocks):
-        d = struct.unpack_from("<e", raw, i * 18)[0]
-        qs = raw[i * 18 + 2: i * 18 + 18]
-        for j in range(64):
-            c = (qs[j // 4] >> ((j % 4) * 2)) & 0x03
-            out[i * 64 + j] = (c - 1) * d
-    return out
+    if nblocks == 0:
+        return np.empty(0, dtype=np.float32)
+    blocks = np.frombuffer(raw, dtype=np.uint8, count=nblocks * 18).reshape(nblocks, 18)
+    d = blocks[:, :2].copy().view("<f2").astype(np.float32)
+    qs = blocks[:, 2:]
+    codes = np.empty((nblocks, 16, 4), dtype=np.uint8)
+    codes[:, :, 0] = qs & 0x03
+    codes[:, :, 1] = (qs >> 2) & 0x03
+    codes[:, :, 2] = (qs >> 4) & 0x03
+    codes[:, :, 3] = (qs >> 6) & 0x03
+    return ((codes.reshape(nblocks, 64).astype(np.float32) - np.float32(1.0)) * d).reshape(-1)
 
 
 # ------------------------------------------------------------------ writer
@@ -133,8 +146,12 @@ class GGUFWriter:
             out += struct.pack("<I", _META_IDS["array"])
             out += struct.pack("<I", _META_IDS[elem])
             out += struct.pack("<Q", len(value))
-            for v in value:
-                out += self._scalar(elem, v)
+            fmt = _NUMERIC_FMTS.get(elem)
+            if fmt is not None:
+                out += struct.pack(f"<{len(value)}{fmt}", *value)
+            else:
+                for v in value:
+                    out += self._scalar(elem, v)
             return bytes(out)
         out += struct.pack("<I", _META_IDS[type_name])
         out += self._scalar(type_name, value)
@@ -145,9 +162,7 @@ class GGUFWriter:
         if type_name == "string":
             b = v.encode("utf-8")
             return struct.pack("<Q", len(b)) + b
-        fmt = {"u8": "<B", "i8": "<b", "u16": "<H", "i16": "<h", "u32": "<I", "i32": "<i",
-               "f32": "<f", "bool": "<?", "u64": "<Q", "i64": "<q", "f64": "<d"}[type_name]
-        return struct.pack(fmt, v)
+        return struct.pack("<" + _SCALAR_FMTS[type_name], v)
 
     def chunks(self, block: int = 1 << 26):
         """The GGUF file as successive byte strings: the header, then each tensor's blocks padded to the alignment."""

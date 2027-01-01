@@ -65,6 +65,8 @@ Protocol (one line each):
     `ERR media rows needed <place,...>` asks for the records of those this request has to read again.
     `ENCV <video> <out> [k=v ...]`: one `ENC OK <groups> <nx> <ny> <ms> <time,...>`, or `ENC ERR`. At start a
     `VIDEO on|off ...` line says whether the encoder reads video.
+    `INFO encode_yields=1`: after `EYIELD` an encode may end early with `ENC YIELDED <n>`, `n` the images answered or the
+    video's groups written so far. The server asks for the other images, or for the same video with `from=<n>`.
   * Requests share one pipe, serialized by the service FIFO (batch: by the `ctl` lock).
 """
 from __future__ import annotations

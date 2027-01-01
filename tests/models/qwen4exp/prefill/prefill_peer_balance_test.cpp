@@ -60,6 +60,22 @@ void test_analytical_hardware_scaling() {
           "peer without FP4 instructions must pay higher NVFP4 MMQ per-row cost");
     check(slow_bw.main_fp4_a > with_fp4.main_fp4_a && slow_bw.peer_mmq_a > with_fp4.peer_mmq_a,
           "lower device VRAM bandwidth must increase fixed per-expert read cost");
+    const PeerRates equal = analytical_peer_rates(28e9, 2e11, 8.96e11, 28e9, 2e11, 8.96e11, true, false, 2048, 512, 1'769'488);
+    check(std::fabs(equal.main_mmq_a - equal.peer_mmq_a) < 1e-12,
+          "equal cards must price main and peer MMQ per-expert fixed cost identically");
+    check(equal.main_fp4_a < equal.peer_mmq_a,
+          "main NVFP4 fused path must keep lower fixed per-expert cost than peer MMQ");
+    // Short MMQ read (T=128, fp4=false) on equal cards: peer keeps all resident experts instead of spilling to main.
+    std::vector<PeerCand> short_cands;
+    for (int i = 0; i < 64; ++i) short_cands.push_back({i, 2 + (i % 5), 1'769'488});
+    std::vector<PeerCand> short_cands_100 = short_cands;
+    const PeerDecision d_short =
+        balance_peer_layer(equal, false, false, 1024, 150, 700, 0, 8192, 128ull * 2304ull, short_cands);
+    check(d_short.take == 64, "short MMQ read on equal cards must keep all 64 peer experts on peer");
+    const PeerDecision d_short_100 =
+        balance_peer_layer(equal, false, false, 1024, 100, 700, 0, 8192, 128ull * 2304ull, short_cands_100);
+    check(d_short_100.take == 64,
+          "short MMQ read with 100 main experts on equal cards must keep all 64 peer experts on peer");
 }
 
 void test_high_ram_spill_takes_all_peer() {

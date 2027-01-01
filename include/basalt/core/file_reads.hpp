@@ -57,7 +57,8 @@ public:
     /// Waits until more of the entries marked in `reading` have landed, and moves their marks to `landed`, which holds no
     /// others. Entry i of `n` is the blob of `states[index[i]]`; entries may share one. Returns how many landed, 0 when none
     /// was left, -1 when a blob could not be read (the marks mean nothing then). Still call `wait` to drain the batch.
-    int next_landed(const ReadState* states, const int* index, bool* reading, bool* landed, int n);
+    /// With `wait` false it returns at once: 0 also while every entry left is still out, which keep their marks.
+    int next_landed(const ReadState* states, const int* index, bool* reading, bool* landed, int n, bool wait = true);
 
 private:
     struct Piece {
