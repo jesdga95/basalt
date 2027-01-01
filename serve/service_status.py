@@ -170,11 +170,12 @@ class ServiceStatus:
                            prompt_tokens=prompt, prefill_done=done, ctx_used=prompt + gen, reused=st.get("reused"),
                            ttft_s=round(st["first_token"] - st["started"], 2) if decoding and st.get("started")
                            else None,
-                           draft_len=round(win_tokens / windows, 2) if windows else None,
+                           draft_len=round(win_tokens / windows, 2) if windows else held.get("draft_len"),  # no window yet: the kept figure stands
                            started=st.get("started"), path=st.get("path"), prompt_ms=st.get("prompt_ms"),
-                           # a running request's own drafts (the engine's XSLOT counts), none before its first window
-                           drafts_offered=row.get("drafts_offered") if console is None or "drafts_offered" in cons else None,
-                           drafts_accepted=row.get("drafts_accepted") if console is None or "drafts_accepted" in cons else None)
+                           # a running request's own drafts (the engine's XSLOT counts); before its first window the
+                           # kept figures of the slot stand, so a card does not drop to dashes while a prompt is read
+                           drafts_offered=cons.get("drafts_offered", row.get("drafts_offered")),
+                           drafts_accepted=cons.get("drafts_accepted", row.get("drafts_accepted")))
             if i in preempted:                          # its cells wait in RAM for the KV pool's room
                 row["state"] = "preempted"
             rows.append(row)

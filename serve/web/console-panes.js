@@ -12,7 +12,8 @@ const slotWord = s => !s.is_processing ? BTI18N.t('slots.idle') : s.state === "p
 
 const accept = s => s.drafts_offered > 20 ? Math.round(s.drafts_accepted / s.drafts_offered * 100) : null;
 const prefixHit = s => num(s.reused) && s.prompt_tokens > 0 ? Math.round(s.reused / s.prompt_tokens * 100) : null;
-const drafts = s => num(s.drafts_offered) || num(s.draft_len);     // a model with no drafting has no figures to show
+const drafts = s => num(s.drafts_offered) || num(s.draft_len);
+let draftSeen = false;   // once any slot showed the Drafting column it stays for the session: card layout must not collapse mid-read     // a model with no drafting has no figures to show
 // a slot's requests; a request the server did not place in a slot ran in the only one
 const mine = (reqs, s) => reqs.filter(r => r.slot === s.id || (r.slot == null && s.id === 0));
 function slotRows(rows, series, all = rows) {
@@ -167,7 +168,8 @@ function drawSlots(all, allSeries, reqs, total, pool, replicas = [], eng = null)
   // one column per section any slot shows
   // resident (every expert in VRAM) keeps an expert column honest even for a request whose own windows counted nothing
   const res = !!eng && !eng.spill && num(eng.expert_slots) && num(eng.expert_total) && eng.expert_total > 0 && eng.expert_slots >= eng.expert_total;
-  const draft = slots.some(drafts), hit = slots.some(s => s.hit != null) || res;
+  if (slots.some(drafts)) draftSeen = true;
+  const draft = draftSeen, hit = slots.some(s => s.hit != null) || res;
   const want = { draft, hit, res, pool, cols: `repeat(${2 + draft + hit}, minmax(0, 1fr))${size === "full" ? " minmax(0, 1.3fr)" : ""}` };
   pane(`<div class="scards n${n}">${slots.map(s => slotCard(s, series[s.id], reqs, max, size, want)).join("")}</div>`);
 }
