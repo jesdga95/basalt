@@ -835,8 +835,9 @@ def _days(moment: str, start: datetime, leap_1900: bool) -> float:
         hours, minutes, seconds = (float(n or 0) for n in length.groups())
         at = datetime(1899, 12, 30) + timedelta(hours=hours, minutes=minutes, seconds=seconds)      # from this day in every sheet
     else:
-        at = datetime.fromisoformat(moment if "-" in moment else f"{start.date()}T{moment}").replace(tzinfo=None)
-        if leap_1900 and "-" in moment and datetime(1900, 1, 1) <= at < datetime(1900, 3, 1):
+        dated = moment[4:5] == "-"                                     # a minus further on is a time's offset: 14:30:00-05:00
+        at = datetime.fromisoformat(moment if dated else f"{start.date()}T{moment}").replace(tzinfo=None)
+        if leap_1900 and dated and datetime(1900, 1, 1) <= at < datetime(1900, 3, 1):
             at -= timedelta(1)
     return (at - start) / timedelta(days=1)
 
