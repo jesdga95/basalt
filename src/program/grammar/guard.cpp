@@ -56,11 +56,11 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
         for (; at < n_prompt; ++at) {
             const int32_t token = (int32_t) prompt[at];
             if (token < 0 || (size_t) token >= pv_.vocab->size()) continue;
-            const bool recap = token == pv_.header_end && state_.draft != Draft::none;
-            if (token == pv_.header_end && (!state_.header || trim(state_.said).starts_with(role_)))
+            const bool in_thought = state_.draft != Draft::none;
+            if (token == pv_.header_end)
                 note_recipient(state_, state_.header ? recipient(state_.said, role_) : bare_recipient(state_.said));
             note_said(state_, token, pv_.vocab->bytes(token));
-            if (recap) state_.opens = false;
+            if (in_thought && token == pv_.header_end && state_.draft != Draft::none) state_.opens = false;
         }
     }
     if (!rg.grammar) {
