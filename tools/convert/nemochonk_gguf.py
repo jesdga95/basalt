@@ -8,11 +8,11 @@ preserving all quantized dense projections and routed experts byte-for-byte for 
                         - quantized dense projections (attn_q/k/v/gate/out, shexp_up/down, ffn_up/down, output):
                           copied byte-for-byte in their source ggml types; GDP concatenated inputs are stored as
                           gdp_q, gdp_k, gdp_v, gdp_gate when separate/mixed-type, SDSA as attn_q, attn_k, attn_v
-                        - GDP attn_k, attn_v and the K/V slices of ssm_conv1d: row-reordered from GGUF's
+                        - GDP attn_k, attn_v, ssm_beta and the K/V slices of ssm_conv1d: row-reordered from GGUF's
                           step-then-head order to the pack's head-then-step order
                         - hc_* precomputed gates -> logits (read, write, retain) using max_forget = 0.1
                         - ssm_a -> gdp_a_log = log(-ssm_a)
-                        - ssm_alpha + ssm_beta -> gdp_ab (BF16)
+                        - ssm_alpha + reordered ssm_beta -> gdp_ab (BF16)
                         - indexer.attn_k + bf16(indexer.proj) + zero pad -> idx_kw (BF16, padded to 16 rows)
                         - ffn_gate_inp (F32) -> moe_router (BF16)
                         - ffn_latent_down / ffn_latent_up (Q8_0) -> moe_lat_down / moe_lat_up (BF16)
@@ -227,6 +227,7 @@ def _plan_gguf_tensors(src: _SourceMap, mixers: list[dict], gdp_heads: int, gdp_
     items = []
     k_perm = _by_step_perm(gdp_heads, gdp_n, GDP_K)
     v_perm = _by_step_perm(gdp_heads, gdp_n, GDP_V)
+    beta_perm = _by_step_perm(gdp_heads, gdp_n, 1)
     q_cols = gdp_heads * GDP_K
     k_cols = gdp_heads * gdp_n * GDP_K
     v_cols = gdp_heads * gdp_n * GDP_V
@@ -279,7 +280,8 @@ def _plan_gguf_tensors(src: _SourceMap, mixers: list[dict], gdp_heads: int, gdp_
             add_raw(b + "gdp_out", p + "attn_output.weight")
 
             def make_ab(sp=p):
-                return src.read_raw(sp + "ssm_alpha.weight") + src.read_raw(sp + "ssm_beta.weight")
+                beta_raw = _reorder_rows_bytes(src.read_raw(sp + "ssm_beta.weight"), gdp_heads * gdp_n, beta_perm)
+                return src.read_raw(sp + "ssm_alpha.weight") + beta_raw
 
             items.append((b + "gdp_ab", TYPE_BF16, [n_embd, gdp_heads * (1 + gdp_n)], make_ab, "concat_bf16"))
 
