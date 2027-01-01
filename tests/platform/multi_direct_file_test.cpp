@@ -419,6 +419,20 @@ void test_single_and_multi_file_parity() {
         CHECK(woke == 0);
     }
 
+    // The cache mode is the primary file's, whatever the copies use.
+    {
+        DriveSpec d0, d1;
+        d0.path = p_primary;
+        d0.cache = basalt::platform::FileCache::Use;
+        d0.full_coverage = true;
+        d1.path = p_mirror;
+        d1.cache = basalt::platform::FileCache::Bypass;
+        d1.full_coverage = true;
+        MultiDirectFile pool;
+        std::string err;
+        CHECK(pool.open({d0, d1}, err) && !pool.bypasses_cache());
+    }
+
     // 3c. submit_batch dispatches across drives in one batch and accepts only the valid prefix before an invalid entry.
     {
         DriveSpec d0;

@@ -315,6 +315,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     while (in_flight > 0) {
         const int n = direct_.wait(done.data(), depth, -1);
         if (n <= 0) {
+            basalt::log::warn("basalt", "waiting for the expert reads failed: they come from the pack through the file cache from now on");
             direct_.close();
             for (int slot = 0; slot < depth; ++slot) {
                 if (active[(size_t) slot]) {
