@@ -174,9 +174,11 @@ private:
         ~Share() {
             join();
             if (peer) {
-                std::string ignored;
-                for (auto* sh : peer_shares) (void) sh->join(peer_stream, ignored);
-                if (peer_shares.empty() && peer_share) (void) peer_share->join(peer_stream, ignored);
+                std::string jerr;
+                bool joined = true;
+                for (auto* sh : peer_shares) joined = sh->join(peer_stream, jerr) && joined;
+                if (peer_shares.empty() && peer_share) joined = peer_share->join(peer_stream, jerr) && joined;
+                if (!joined) basalt::log::error("basalt deepseek41", "prompt share cleanup join failed: %s", jerr.c_str());
                 peer = false;
             }
         }

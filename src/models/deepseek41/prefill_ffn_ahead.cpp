@@ -198,10 +198,10 @@ bool PrefillFfnImpl::finish_share(Share& s, void* stream, std::string& err) {
             joined = false;
             err = jerr;
         }
+        if (!joined) return false;  // keep the share state: ~Share retries the joins before buffers are reused
         s.peer = false;
         s.peer_share = nullptr;
         s.peer_shares.clear();
-        if (!joined) return false;
     }
     if (s.cpu.pair.empty()) return true;
     const size_t rows = s.cpu.pair.size(), n = (size_t) g_.n_embd;
@@ -656,9 +656,11 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
         std::string jerr;
         auto settle_one = [&](prefill::PeerShare* sh) {
             if (!sh) return;
-            if (!sh->join(st, jerr) && joined) { joined = false; err = jerr; }
-            // a failed join may leave its GPU wait uninstalled: sync the completion event before buffers are reused
-            if (void* ev = sh->done_event()) cudaEventSynchronize((cudaEvent_t) ev);
+            if (!sh->join(st, jerr)) {
+                if (joined) { joined = false; err = jerr; }
+                // a failed join may leave its GPU wait uninstalled: sync the completion event before buffers are reused
+                if (void* ev = sh->done_event()) cudaEventSynchronize((cudaEvent_t) ev);
+            }
         };
         if (tier_ && tier_->peer_split().on()) {
             for (int c = 0; c < tier_->peer_share_count(); ++c) settle_one(tier_->share_card(c));
