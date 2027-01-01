@@ -27,6 +27,8 @@ from checkpoint_file import E2M1, E4M3  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import ModelFile  # noqa: E402
 
+BAD_SCALES = {"nan scale": np.nan, "inf scale": np.inf}     # of the embedding's first Q8_0 block
+
 
 def blocks(codes: bytes, scales: bytes, rows: int, K: int, head_dim: int = 0) -> bytes:
     """ggml's NVFP4 blocks of a release matrix, one value at a time."""
@@ -93,6 +95,8 @@ def model_gguf(rel: T.Release, d: pathlib.Path, out: pathlib.Path, change=None):
         emb = bytearray(q8_embedding(rel.tens, T.TEXT + "embed_tokens"))
         if change == "embedding":
             emb[5 * 34 * (T.H // 32) + 9] ^= 0x40
+        elif change in BAD_SCALES:
+            emb[0:2] = np.array([BAD_SCALES[change]], "<f2").tobytes()
         w.add_raw("token_embd.weight", [T.H, T.V], "Q8_0", emb)
     w.add_raw("output_norm.weight", [T.H], "F32", widen(rel.tens[T.TEXT + "norm.weight"][2]).tobytes())
     for l in range(T.L):
@@ -218,7 +222,8 @@ class MuseGlimmerGgufTest(unittest.TestCase):
             self.assertEqual(got, {n: t for n, t in want.items() if extra or not n.startswith("dflash.")})
 
     def test_refusals(self):
-        for change, text in (("embedding", "embedding was changed"), ("norm", "not BF16"), ("extra", "blk.0.unknown.weight")):
+        for change, text in (("embedding", "embedding was changed"), *((c, "not finite") for c in BAD_SCALES),
+                             ("norm", "not BF16"), ("extra", "blk.0.unknown.weight")):
             model_gguf(self.rel, self.d / "rel", self.d / "x.gguf", change)
             r = run("--gguf", self.d / "x.gguf", "--checkpoint", self.d / "rel", "--out", self.d / "x.basalt")
             self.assertNotEqual(r.returncode, 0)

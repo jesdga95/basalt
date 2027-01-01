@@ -253,6 +253,9 @@ class GgufCheckpoint(GgufTensors):
             q = b[r0:r0 + n]
             d = np.ascontiguousarray(q[:, :, :2]).view("<f2")
             step = d.astype(np.float32)
+            if not np.isfinite(step).all():     # a NaN allowance would let any value pass
+                row = r0 + int(np.argwhere(~np.isfinite(step))[0, 0])
+                raise S.ConvertError(f"token_embd.weight: row {row} has a Q8_0 scale that is not finite")
             # half a step, and what rounding the step itself to fp16 moves the largest code (127) by
             room = 0.501 * np.abs(step) + 64 * np.abs(np.spacing(d)).astype(np.float32)
             c = self.raw_rows(base + ".weight", r0, n, half)
