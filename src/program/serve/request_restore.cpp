@@ -409,7 +409,7 @@ Flow Request::restore() {
         }
     }
     mark_first_phase(FirstTokenTiming::Ram);
-    if (from_disk) {
+    const auto read_disk = [&]() -> Flow {
         // The read is part of the restore: the `CONV restored_ms` figure, and the server's restore seconds, start here
         // rather than after the file has been read, or a restore from disk looks as quick as one from RAM.
         restore_t0 = Clock::now();
@@ -477,7 +477,10 @@ Flow Request::restore() {
                 in_live = again.live;
             }
         }
-    }
+        return Flow::proceed;
+    };
+    if (from_disk)
+        if (const Flow flow = read_disk(); flow != Flow::proceed) return flow;
     mark_first_phase(FirstTokenTiming::Disk);
     if (incoming) slot_source = -1;
     // a read that gave way in this slot, the same request again: on with it as if it had not stopped
@@ -535,18 +538,23 @@ Flow Request::restore() {
             resume = 0;
             from_live = false;
             // The copy came before the admission, which may find it room: idle conversations leave VRAM (the source too, and
-            // is then read back from RAM), or the request waits. One more try then, from wherever the start is held now.
-            if (!room_admitted_) {
+            // is then read back from RAM or disk), or the request waits. One more try then, from wherever the start is held now.
+            const bool was_admitted = room_admitted_;
+            if (!was_admitted) {
                 runtime_.slot_session(slot_b).kv_trim(0);
                 runtime_.park_keep = -1;
                 admit_reused_ = slot_tokens;
                 if (const Flow flow = admit_room(); flow != Flow::proceed) return flow;
                 room_admitted_ = true;
                 select_sources();
-                if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) {
+                if (from_disk) {
+                    if (const Flow flow = read_disk(); flow != Flow::proceed) return flow;
+                } else if (parked.tokens > std::max(resume, slot_tokens)) {
                     incoming_lent = runtime_.conversations->keep_after_restore(parked, runtime_.bs.size());
                     runtime_.conversations->note_hit(parked.index);
                     incoming.emplace(runtime_.conversations->take(parked.index));
+                }
+                if (incoming) {
                     slot_source = -1;
                     validate_incoming();
                 }
@@ -556,8 +564,8 @@ Flow Request::restore() {
                 }
             }
             basalt::log::warn("basalt batch", "restoring slot %d failed (%s); reading the prompt", failed, why.c_str());
-            // Re-verify admitted KV backing (and fail closed if the failed copy left an arena unusable).
-            room_admitted_ = false;
+            // After a copy that failed once admitted, re-verify the KV backing (and fail closed if it left an arena unusable).
+            room_admitted_ = !was_admitted;
         } else {
             runtime_.checks.clear();   // the main session's checkpoints were of the conversation it held before
             runtime_.adapter_cached = want_adapter;   // ... and so was its adapter: the source was read with this one
