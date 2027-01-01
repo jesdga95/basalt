@@ -620,8 +620,22 @@ bool PeerExperts::reassign(int64_t layer, int32_t in, int64_t lout, int32_t out,
 bool PeerExperts::copy_to(int64_t layer, int64_t expert, uint8_t* dst, cudaStream_t stream, std::string& err) {
     const uint8_t* p = slot_ptr(layer, expert);
     if (p == nullptr) { err = "peer experts: an expert to copy out is not resident"; return false; }
-    return ck(cudaMemcpyPeerAsync(dst, 0, p, device_, (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer),
-                                  stream), "copy to the primary", err);
+    const size_t n = (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer);
+    int can = 0;
+    if (cudaDeviceCanAccessPeer(&can, device_, 0) == cudaSuccess && can)
+        return ck(cudaMemcpyPeerAsync(dst, 0, p, device_, n, stream), "copy to the primary", err);
+    // No hardware P2P (Thor iGPU <-> discrete card): stage through pinned host memory. Adapt
+    // calls this between windows, so synchronising here costs nothing the peer was not idle for.
+    if (stream && cudaStreamSynchronize(stream) != cudaSuccess) { err = "peer experts: copy_to stream sync failed"; return false; }
+    void* h = nullptr;
+    if (cudaHostAlloc(&h, n, cudaHostAllocPortable) != cudaSuccess) { err = "peer experts: copy_to staging alloc failed"; return false; }
+    bool ok = false;
+    if (cudaSetDevice(device_) == cudaSuccess && cudaMemcpy(h, p, n, cudaMemcpyDeviceToHost) == cudaSuccess &&
+        cudaSetDevice(0) == cudaSuccess && cudaMemcpy(dst, h, n, cudaMemcpyHostToDevice) == cudaSuccess)
+        ok = cudaDeviceSynchronize() == cudaSuccess;
+    cudaFreeHost(h);
+    if (!ok) err = "peer experts: staged copy to the primary failed";
+    return ok;
 }
 
 bool PeerExperts::lend(int32_t first, std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err) {

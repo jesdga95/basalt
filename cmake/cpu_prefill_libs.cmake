@@ -255,7 +255,12 @@ target_link_libraries(model_qwen4exp_moe_fused PUBLIC mmq ${_gpu_runtime_target}
 target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_moe_fused)
 endif()
 # a prompt chunk's products against FP8 E4M3 weights on the FP8 tensor cores (W8A8)
-add_library(prefill_fp8 STATIC src/prefill/fp8_gemm.cu)
+if(BASALT_CUDA_CC LESS 1200)
+  # sm_110 main: block-scaled MMA is Blackwell-only; host-side FP8 fallback.
+  add_library(prefill_fp8 STATIC src/prefill/fp8_gemm_stub.cu)
+else()
+  add_library(prefill_fp8 STATIC src/prefill/fp8_gemm.cu)
+endif()
 set_target_properties(prefill_fp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # the block-scaled mma
 target_include_directories(prefill_fp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_fp8 PUBLIC core ${_gpu_runtime_target})
@@ -278,7 +283,12 @@ if(BUILD_TESTING)
 endif()
 # NInfer's row-scaled E4M3 W8A8 GEMM (the block-scaled FP8 mma needs the a-variant of the architecture); its device
 # templates are include/basalt/kernels/fp8_tma/*.cuh
-add_library(fp8_tma STATIC src/kernels/cuda/fp8_gemm.cu)
+if(BASALT_CUDA_CC LESS 1200)
+  # sm_110 main: block-scaled MMA + TMA are Blackwell-only; host-side FP8 fallback.
+  add_library(fp8_tma STATIC src/kernels/cuda/fp8_gemm_stub.cu)
+else()
+  add_library(fp8_tma STATIC src/kernels/cuda/fp8_gemm.cu)
+endif()
 set_target_properties(fp8_tma PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(fp8_tma PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(fp8_tma PUBLIC $<LINK_ONLY:platform> ${_gpu_runtime_target})
@@ -297,11 +307,22 @@ add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/
 set_target_properties(window_gemm PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(window_gemm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(window_gemm PUBLIC core ${_gpu_runtime_target})
-add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu src/prefill/fp4_dense.cu src/prefill/fp4_dense_quant.cu)
+if(BASALT_CUDA_CC LESS 1200)
+  # sm_110 main: NVFP4 block-scaled MMA / TMA are Blackwell-only; size/plan functions for
+  # real, compute entry points fatal. Q4_K / IQ packs never call them.
+  add_library(prefill_fp4 STATIC src/prefill/fp4_stub.cu)
+else()
+  add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu src/prefill/fp4_dense.cu src/prefill/fp4_dense_quant.cu)
+endif()
 set_target_properties(prefill_fp4 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_fp4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_fp4 PUBLIC mmq ${_gpu_runtime_target})
-add_library(prefill_mxfp8 STATIC src/prefill/moe_mxfp8.cu src/prefill/mx8_dense.cu)
+if(BASALT_CUDA_CC LESS 1200)
+  # sm_110 main: MXFP8 block-scaled MMA / TMA are Blackwell-only (see fp4_stub.cu).
+  add_library(prefill_mxfp8 STATIC src/prefill/mxfp8_stub.cu)
+else()
+  add_library(prefill_mxfp8 STATIC src/prefill/moe_mxfp8.cu src/prefill/mx8_dense.cu)
+endif()
 set_target_properties(prefill_mxfp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_mxfp8 PUBLIC core ${_gpu_runtime_target})

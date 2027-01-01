@@ -163,8 +163,28 @@ int main() {
             check("layout launches == the main card's tile calls (bitwise)", !std::memcmp(y0.data(), ym.data(), y0.size() * 4));
         }
         if (ndev > 1) {
-            const auto y1 = run(c, 1, kLayout);
-            check("device 1 == device 0 (bitwise)", !std::memcmp(y0.data(), y1.data(), y0.size() * 4));
+            int major1 = 0;
+            cudaDeviceGetAttribute(&major1, cudaDevAttrComputeCapabilityMajor, 1);
+            if (major1 >= 12) {
+                const auto y1 = run(c, 1, kLayout);
+                check("device 1 == device 0 (bitwise)", !std::memcmp(y0.data(), y1.data(), y0.size() * 4));
+            } else {
+                // Tile products are Blackwell-only (peer_experts_run's tile_layer gate); on an
+                // older peer (sm_110 Thor) only rows_xh runs there, so compare the rows.
+                const auto rx = [&](int dev) {
+                    CK(cudaSetDevice(dev));
+                    float* dx = up(c.x);
+                    void* xh;
+                    CK(cudaMalloc(&xh, (size_t) kRows * moe::tile_row_bytes((int64_t) c.L.n_embd)));
+                    moe::rows_xh(c.L, dx, kRows, (uint16_t*) xh, nullptr, nullptr, 0, nullptr);
+                    CK(cudaDeviceSynchronize());
+                    std::vector<uint8_t> b((size_t) kRows * moe::tile_row_bytes((int64_t) c.L.n_embd));
+                    CK(cudaMemcpy(b.data(), xh, b.size(), cudaMemcpyDeviceToHost));
+                    cudaFree(dx); cudaFree(xh);
+                    return b;
+                };
+                check("device 1 rows_xh == device 0 (bitwise)", rx(0) == rx(1));
+            }
         }
         const auto yq = run(c, 0, kQ8);
         double max_ref = 0, sq = 0, sd = 0;

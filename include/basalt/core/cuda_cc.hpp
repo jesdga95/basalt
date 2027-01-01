@@ -29,6 +29,9 @@ inline constexpr bool cuda_cc_peer_compiled(int major, int minor) {
 #if defined(BASALT_PEER_AMPERE)
     if (major == 8 && (minor == 6 || minor == 0)) return true;
 #endif
+#if defined(BASALT_PEER_THOR)
+    if (major == 11 && minor == 0) return true;
+#endif
     return false;
 }
 

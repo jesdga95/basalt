@@ -845,6 +845,22 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 if (ds == nullptr) break;
                 const uint8_t* src = it.from + t.off;
                 cudaError_t e = cudaSetDevice(it.from_device);
+                if (e == cudaSuccess && it.host == nullptr) {
+                    int can = 0;
+                    if (cudaDeviceCanAccessPeer(&can, it.from_device, it.device) != cudaSuccess || !can) {
+                        // No hardware P2P between these devices: stage through pinned host memory.
+                        void* h = nullptr;
+                        if (cudaHostAlloc(&h, (size_t) t.len, cudaHostAllocPortable) != cudaSuccess) {
+                            fail("copy from device " + std::to_string(it.from_device) + ": staging alloc failed"); break;
+                        }
+                        e = cudaMemcpy(h, src, (size_t) t.len, cudaMemcpyDeviceToHost);
+                        if (e == cudaSuccess && cudaSetDevice(it.device) == cudaSuccess)
+                            e = cudaMemcpy((uint8_t*) it.dev + t.off, h, (size_t) t.len, cudaMemcpyHostToDevice);
+                        cudaFreeHost(h);
+                        if (e != cudaSuccess) { fail(std::string("copy from device ") + std::to_string(it.from_device) + ": " + cudaGetErrorString(e)); break; }
+                        continue;
+                    }
+                }
                 if (e == cudaSuccess)
                     e = it.host != nullptr ? cudaMemcpyAsync(it.host + t.off, src, (size_t) t.len, cudaMemcpyDeviceToHost, ds->stream)
                                            : cudaMemcpyPeerAsync((uint8_t*) it.dev + t.off, it.device, src, it.from_device,
