@@ -52,6 +52,13 @@ void unit_tests() {
             int32_t got[32];
             return d.propose((int) want.size(), got) == (int) want.size() && std::equal(want.begin(), want.end(), got);
         };
+        const auto agrees = [](SuffixDrafter& d, std::initializer_list<int32_t> taken) {
+            int32_t ahead[3] = {}, now[3] = {};
+            int match = 0;
+            const int k = d.propose_after(taken.begin(), taken.size(), 3, ahead, &match);
+            d.append(taken.begin(), taken.size());
+            return k > 0 && d.propose(3, now) == k && std::equal(now, now + k, ahead) && d.last_match() == match;
+        };
         auto d = after({100, 101, 102, 103, 9, 104, 105, 106});
         check(proposes(d, {107, 9, 108, 109, 110, 111, 112, 9, 113}), "a rename seen once is proposed wherever the old name stands");
         check(proposes(d, {107, 9}) && proposes(d, {107}), "a shorter proposal is the same one cut");
@@ -62,13 +69,6 @@ void unit_tests() {
         d.append(taken, 4);
         check(k == 3 && d.propose(3, now) == 3 && std::equal(now, now + 3, ahead) && now[0] == 110 && d.last_match() == match && match == 7,
               "the copy keeps its place and its length across a rename, and looking ahead agrees");
-        const auto agrees = [](SuffixDrafter& d, std::initializer_list<int32_t> taken) {
-            int32_t ahead[3] = {}, now[3] = {};
-            int match = 0;
-            const int k = d.propose_after(taken.begin(), taken.size(), 3, ahead, &match);
-            d.append(taken.begin(), taken.size());
-            return k > 0 && d.propose(3, now) == k && std::equal(now, now + k, ahead) && d.last_match() == match;
-        };
         const std::initializer_list<int32_t> renamed{100, 101, 102, 103, 9, 104, 105, 106, 107, 9, 108, 109, 110, 111, 112};
         auto refused = after(renamed), refused_and_on = after(renamed);
         check(agrees(refused, {7}) && agrees(refused_and_on, {7, 8, 113}), "looking ahead agrees where the reply keeps the old name");
