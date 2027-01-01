@@ -231,6 +231,10 @@ public:
     // caches) while a request's pictures are read; images_done gives it back
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
+    int image_tokens(int w, int h) const override {
+        const vision::ImageEncoder& enc = m_.encoder();
+        return enc.staged() ? vision::plan_image(w, h, enc.geometry().max_image_tokens).cells() : 0;
+    }
     model::Result encode_images(const std::vector<std::vector<uint8_t>>& files,
                                 const std::function<bool(size_t, model::ImageEncoding&&)>& done) override;
     bool batches_images() const override { return true; }
