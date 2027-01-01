@@ -438,6 +438,14 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
             for (int b = 0; b < o.batch; ++b)
                 if (&stage_state((size_t) sd.idx, b) == &s) { who = b; break; }
             const std::string who_s = who >= 0 ? "slot " + std::to_string(who) : std::string("a session");
+            if (o.keep_experts_resident && !in_room(add)) {
+                kv_short = true;
+                e = "elastic KV: " + who_s + " grows +" + std::to_string(add >> 20) +
+                    " MiB past " + std::to_string(std::max<int64_t>(0, room) >> 20) +
+                    " MiB free beside " + std::to_string(others) +
+                    " other slots' cells; refusing to evict resident experts";
+                return false;
+            }
             basalt::log::info("basalt serve",
                               "elastic KV: %s grows +%lld MiB past %lld MiB free beside %d other slots' cells; "
                               "taking the cache's tail toward its %lld-slot floor",
