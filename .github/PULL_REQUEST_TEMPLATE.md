@@ -82,13 +82,20 @@ Fill the rows the change needs. For the rest write "n/a" and why.
 ### New models and significant variants only
 
 Follow [Adding a model](https://github.com/jesdga95/basalt/blob/main/docs/architecture/adding-a-model.md).
-Link results in Evidence above.
-For staged work, identify the milestone and list pending checks under Not in this PR.
+Give a result and evidence link or point to the matching row above. Mark missing checks pending
+and explain inapplicable rows. For staged work give the milestone and remaining work under Not in this PR.
 
-- [ ] Explain architecture reuse, new operations and numerical assumptions.
-- [ ] Identify the independent reference and verify conversion against real weights.
-- [ ] Measure memory placement, prefill and decode on representative hardware.
-- [ ] Link quality results and the precision page.
-- [ ] Test tokenizer, serving and applicable state transitions.
-- [ ] Check drafting and other optional capabilities independently where supported.
-- [ ] Justify recommended configurations and state limitations and untested cases.
+| Check | Result or artifact |
+| --- | --- |
+| Checkpoint revision, independent reference and shared assumptions | |
+| Architecture reuse and new operations | |
+| Pack checksum, conversion and loaded weights | |
+| CPU and GPU parity at real shapes | |
+| Quality coverage, exclusions and precision page | |
+| Worst outliers and long-context behavior | |
+| Matched placement ABBA and actual distribution | |
+| Automatic placement, memory, prefill and decode | |
+| Critical-path breakdown and remaining opportunities | |
+| Draft proposals, rollback and identity | |
+| Tokenizer, serving, state and optional capabilities | |
+| Recommended configuration, alternatives and untested cases | |

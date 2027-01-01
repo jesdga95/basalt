@@ -42,6 +42,24 @@ model code. Check the old model again whenever a shared assumption changes.
 Hy4 first computed RAM experts privately. Moving that work into the shared tier also gave it placement
 and admission. Check the shared path before designing a scheduler. See the [three ports](examples.md).
 
+## Compare implementations before writing a kernel
+
+Search `src/kernels/`, `src/models/`, their headers, parity tests and microbenchmarks for the same
+math under other names. Trace the dispatch to see which kernel actually runs. Cover RMSNorm, RoPE,
+fused residuals, attention and GDN, quantized matrix-vector and prompt products, routing and top-k,
+expert dispatch and grouped products, embedding lookup and the vocabulary head where applicable.
+
+Fill one row per viable implementation, including the fastest known equivalent. Use the same
+geometry, dtype, layout, hardware and row count when comparing timings. Mark missing measurements.
+
+| Operation and shape | Implementation and dispatch | Compatible widths and precision | Existing or measured µs/call | Decision and evidence |
+| --- | --- | --- | --- | --- |
+| Layer, rows, strides | Source symbol and path | Constraints, padding and rounding | Benchmark and revision | Reuse, parameterize, share or implement |
+
+For a new kernel identify the specific mismatch or measured cost that prevents reuse or
+parameterization. Move common logic into the shared layer when two models need it. Test both callers.
+A missing benchmark is a reason to measure a plausible candidate before replacing it.
+
 ## Decide what fits
 
 Pick a representative Blackwell card and host RAM budget. State context, slots, expected prompt length,

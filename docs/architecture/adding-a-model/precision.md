@@ -6,6 +6,27 @@ Choose the independent reference before optimizing. Preserve a revision of the f
 implementation, its pack and its placement. The reference measures fidelity to the checkpoint.
 The Basalt revision isolates the effects of subsequent changes.
 
+## Check reference independence
+
+| Evidence | What it can establish |
+| --- | --- |
+| Pinned upstream forward and configuration | Intended model behavior and runtime defaults |
+| Another implementation when available, such as Transformers or vLLM | Cross-check of interpretation, subject to shared code and defaults |
+| Saved upstream inputs and intermediate tensors | First failing operation on real data |
+| Independently written CPU math | Kernel arithmetic at controlled shapes |
+| First correct Basalt build | Baseline for optimization and future regressions |
+| Optimized Basalt build | Candidate to evaluate |
+
+Trace shared dependencies explicitly. A CPU test copied from the CUDA indexing logic can reproduce
+the same wrong layout. Two engines using one tokenizer or normalization helper share its assumptions.
+Derive the CPU operation from the math and compare to upstream intermediate values where possible.
+Check sensitive defaults with hand-verifiable inputs. Record unavailable references and residual risk.
+
+When references disagree, replay identical IDs and isolate the [first difference](troubleshooting.md).
+Resolve the discrepancy from upstream behavior and independent checks. Preserve the old evidence
+and explain any correction before regenerating and rescoring both builds. Never select a reference
+because its score favors the candidate.
+
 ## Establish the arithmetic
 
 For each operation write down its upstream source, input and weight types, accumulator, rounding points
@@ -64,6 +85,19 @@ Begin with the highest-fidelity practical configuration for the intended deploym
 from floating-point source weights, at conversion or from stored floating-point weights at load.
 Keep calibration and evaluation data disjoint. Record calibration sources, sampling, language and
 code coverage, expert hit counts and treatment of rarely selected experts.
+
+Run the following investigation in order. Record a result or an evidence-based reason for omitting
+each applicable experiment. A resource constraint leaves the experiment open.
+
+1. Establish the highest-fidelity fit and compare compatible native formats at actual decode and
+   prompt shapes. Keep routing and other sensitive arithmetic fixed during the first comparison.
+2. Change expert precision by layer group, replay the worst rows, then narrow down sensitive layers.
+   Compare calibrated and uncalibrated rounding at the same layout before combining formats.
+3. Vary dense projections, the head and auxiliary embeddings separately. Measure freed memory and
+   the resulting expert residency. Check router precision independently against the high-fidelity path.
+4. Compare KV formats across context lengths, then drafter precision at matched target settings.
+5. Recheck the combined pack end to end. Individual improvements can interact. Compare the final
+   choice against the original high-fidelity fit and explain which alternatives lost and why.
 
 | Change one factor where practical | Inspect |
 | --- | --- |

@@ -40,8 +40,9 @@ For sampling, verify the intended target distribution and constraints separately
 
 **End-to-end identity.** Follow the [Hy4.1 long-context procedure](../../precision/hy41-flash.md#checking-dfly21-at-long-context).
 Use the same pack, prompt IDs, context, KV and greedy settings. Disable suffix lookup to isolate the
-drafter. Choose a placement that fits with it loaded, freeze promotions and compare actual per-layer
-counts in both logs. Compare the complete emitted token sequences with drafting off and on. Confirm
+drafter. Choose a placement that fits with it loaded. Apply the
+[architecture-specific controls](validation.md#choose-placement-for-the-question) and compare actual
+expert distribution in both logs. Compare the complete emitted token sequences with drafting off and on. Confirm
 that verification windows really ran. The CLI's `--diag-logits` forces single-row execution and would
 invalidate this comparison. Repeat at short and long contexts and after a restore.
 

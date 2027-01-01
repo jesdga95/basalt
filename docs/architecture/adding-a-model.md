@@ -7,6 +7,16 @@ as a baseline so later changes can be measured against it.
 Read [CONTRIBUTING](../../CONTRIBUTING.md) for project requirements. The milestones below let a port
 land in stages. A working development build can still have open questions about quality or speed.
 
+## Before running the port
+
+Follow the [agent workflow](adding-a-model/agent-workflow.md) for resource checks, the optional
+cloud session question and a record of evidence across runs. Continue locally if cloud use is declined.
+Use [troubleshooting](adding-a-model/troubleshooting.md) to isolate failures.
+
+Never infer full support from coherent text, skipped tests, matching partial scores or one timing.
+Keep failing paths visible. Preserve the independent reference, test coverage and quality requirements
+when optimizing. Report only configurations actually verified.
+
 ## Choose the integration path
 
 Compare the upstream forward pass and tensor index with existing implementations. Start at the top
@@ -37,7 +47,7 @@ and follow the first matching row. Check the tokenizer, chat protocol, vision an
 
 - [ ] For a new architecture, register the adapter, guard model-specific build targets and check
       [selected builds](../building.md#building-only-some-models). Reuse existing registration for another release of the same architecture.
-- [ ] Confirm [pack identity and metadata](adding-a-model/conversion.md#the-model-registry), conversion,
+- [ ] Check the [integration matrix](adding-a-model/conversion.md#integration-matrix), conversion,
       flags, fixtures and the server's dialect selection. Check both old and new releases.
 - [ ] Account for [KV and startup memory](adding-a-model/execution.md#the-kv-floor). For supported modes
       check [batching](batching.md#adding-batching-to-a-model), [continuous batching](continuous.md#porting-a-model)

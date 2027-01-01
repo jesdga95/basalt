@@ -69,9 +69,44 @@ is model-specific. Remove profiling and restore normal capture for timing compar
 | Faster kernel, flat end-to-end result | Multiply the saving by calls per window and inspect overlap |
 | Faster windows, fewer tokens per second | Compare accepted drafts, output lengths and emitted tokens per window |
 
+## Optimize one exposed cost at a time
+
+Before tuning, record the user's latency or throughput goal if given, intended fit, workloads and
+the comparison that would demonstrate useful progress. Measure the baseline spread. Keep separate
+tables for decode windows and prompt chunks, with consistent units and shapes within each.
+
+| Stage | Optimistic time and basis | Measured time | Exposed time | Bottleneck and remaining opportunity |
+| --- | --- | --- | --- | --- |
+| Dense projections | | | | |
+| Attention and KV | | | | |
+| Routing and experts by tier | | | | |
+| Embedding lookup | | | | |
+| Output head and sampling | | | | |
+| Drafting | | | | |
+| Host waits and launch gaps | | | | |
+| End-to-end and unexplained remainder | | | | |
+
+1. Start with a correct target. Match each stage to the [operation inventory](assessment.md#compare-implementations-before-writing-a-kernel).
+   Reconcile the non-overlapping exposed times with wall time. Trace any large unexplained remainder.
+2. Rank costs by recoverable time on the critical path. For example, halving a fully exposed 2 ms
+   stage in a 20 ms window can save 1 ms, or 5% of window time, at unchanged acceptance.
+3. Test one justified change against its predecessor. Check parity, applicable quality, matched ABBA,
+   memory and normal placement. Record negative results, including shifts in decode cost after prefill work.
+4. Keep a change only when the intended benefit survives run variation and the quality and decode
+   requirements hold. Revert unsuccessful experiments in your own work and reprofile the winning path.
+5. Continue while an actionable change within scope could materially improve the delivered workload.
+   For each remaining large gap give a measurement showing the limiting resource, a rejected experiment,
+   or a concrete blocker and next test. If a comparable engine is much faster, local improvement alone
+   leaves that gap open. Explain it before recommending the configuration.
+
+Stop when the agreed goals are met and remaining plausible gains are bounded by measured limits,
+run variation or evidence from rejected alternatives. Without a numeric goal, use those bounds and
+the strongest matched comparison. If resources prevent a decision, report the unresolved work.
+
 ## Decide whether the change wins
 
-1. Freeze the same actual [placement](../../configuration/placement.md) to isolate kernel and numerical effects.
+1. Use the [placement controls](validation.md#choose-placement-for-the-question) to isolate numerical
+   effects. Keep diagnostic runs separate from representative performance ABBA.
 2. Separately test normal automatic placement to see whether saved memory improves the delivered configuration.
 3. Where available, compare another engine on the same hardware, checkpoint, precision, context, token IDs,
    output length, power limits, offload and drafting settings. Record engine revisions and quality evidence.

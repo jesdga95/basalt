@@ -54,15 +54,17 @@ model's pack without running it.
   target-only pack, so identification does not depend on loading a drafter.
 - Set the community KV choice when int8 is unavailable or experimental. Test the real pack with
   `model_registry_test PACK` and add shape and quant cases to [registry tests](../../../tests/program/model_registry_test.cpp).
-- Quant normally comes from the gate/up format with the most bytes in `experts.layout`, otherwise the
-  largest quantized dense type by bytes. For mixed layers record the main expert type in
+- For mixed expert formats check [quant selection](../../../src/program/model_registry.cpp).
+  A UD tag can take precedence over a recorded mix. Without either, a mix lacking a strict byte
+  majority can yield `Unknown`. Without an expert layout, the largest quantized dense type by
+  bytes normally wins. For mixed layers record the main expert type in
   `meta.quantized_from.expert_variant` and check the combined label such as `Q6_K-Q5_K`.
   Add a `format_label` override only for a name that differs from ggml's.
 
 ## Publish accurate metadata in the change
 
 Keep `MODELS` in `tools/check_benchmarks.py` and [models.json](../../models/models.json) aligned
-with the registry. Run `tools/test_model_registry.py` and `tools/test_model_metadata.py`.
+with the registry. Check all derived tables using the [integration matrix](#integration-matrix).
 
 | Entry | What to check |
 | --- | --- |
@@ -74,3 +76,30 @@ with the registry. Run `tools/test_model_registry.py` and `tools/test_model_meta
 
 Document the conversion recipe, supported configurations and [measured precision](precision.md).
 Use the release name consistently across the model guide, pack specification and precision page.
+
+## Integration matrix
+
+Run from the repository root. Use pytest to collect the metadata functions. Direct execution of
+`python3 tools/test_model_metadata.py` can exit successfully without running a test.
+
+```sh
+python3 -m pytest -q tools/test_model_registry.py tools/test_model_metadata.py tools/test_bench_fixtures.py
+python3 tools/flags/gen.py --check
+bash tools/check_model_layering.sh
+```
+
+Report collection and result counts, failures and skip reasons for each test suite. Check new cases
+appear in the collected tests. For path examples below substitute the actual architecture, test and
+build directories. Check that newly added sources are tracked when running checks based on `git ls-files`.
+
+| When | Source and dependent files | Verification and expected result |
+| --- | --- | --- |
+| Every release | `src/models/registry_table.cpp`, `tests/program/model_registry_test.cpp`, `tools/check_benchmarks.py` and `docs/models/models.json` | Registry and metadata tests above agree. Run `ctest --test-dir build -R '^model_registry_test$' --no-tests=error` and check the real pack's name and quant |
+| Every release | [README](../../../README.md), [model index](../../models/index.md), model guide and catalog | Metadata tests resolve the guide, context, pack links and inputs. Check [adapter parsing](../../../tools/test_model_metadata.py) for GPU counts and KV formats |
+| Documented results | [Precision index](../../precision/index.md), precision page and [pack documentation](../../model-file.md) | Follow links, compare recipes to the converter and trace results to recorded runs |
+| New architecture | `cmake/models.cmake`, guarded targets, adapter factory and sources | [Build with and without the ID](../../building.md#building-only-some-models). Only the selected build registers the adapter |
+| New architecture or shared code | `tools/check_model_layering.sh` and [Python rules](../../../tools/check_model_layering.py) | Inspect manual owner lists and name patterns for coverage, extend where needed and run the layering check. Shared targets must remain independent |
+| New or changed pack route | Converter registration, tensor mapping and pack reader | Run the relevant suite, for example `python3 -m pytest -q tools/convert/test_convert_hy4flash.py` for Hy4. Confirm positive and negative cases and real rows |
+| Flags or changed support | `data/flags.toml` and generated files | Run [generation](execution.md#register-an-architecture-once) then `--check` above. Expect no stale files |
+| Tokenizer or fixture changes | `data/bench/`, architecture fixtures and [actual token lengths](validation.md#prepare-inputs-and-runs) | Run fixture tests above and verify upstream IDs and boundary lengths separately |
+| Protocol or template changes | `serve/models/`, template fixtures and dialect tests | Run `python3 -m pytest -q serve/tests/test_reasoning_effort.py` and the relevant encoder and dialect suites. Check the advertised tiers and streamed output |
