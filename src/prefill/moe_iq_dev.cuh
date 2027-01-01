@@ -2,6 +2,7 @@
 #pragma once
 
 #include "moe_iq_internal.hpp"
+#include "basalt/kernels/mxfp4_scale.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -20,12 +21,12 @@ constexpr float MAGICF = 12582912.0f;
 
 static_assert(sizeof(block_q2_K) == 84 && sizeof(block_iq1_s) == 50 && sizeof(block_iq2_xxs) == 66 &&
                   sizeof(block_iq2_xs) == 74 && sizeof(block_iq2_s) == 82 && sizeof(block_iq3_xxs) == 98 &&
-                  sizeof(block_iq3_s) == 110,
-              "IQ/Q2_K super-block sizes");
+                  sizeof(block_iq3_s) == 110 && sizeof(block_mxfp4) == 17,
+              "IQ/Q2_K/MXFP4 block sizes");
 
 __host__ __device__ constexpr bool per16(int t) { return t == T_IQ2_XS || t == T_IQ2_S || t == T_Q2_K; }
 __host__ __device__ constexpr int grid_bytes(int t) {
-    return t == T_Q2_K ? 0
+    return (t == T_Q2_K || t == T_MXFP4) ? 0
          : t == T_IQ1_S ? 2048 * 4
          : t == T_IQ2_XXS ? 256 * 8
          : t == T_IQ2_XS ? 512 * 8
@@ -71,6 +72,20 @@ __device__ __forceinline__ uint32_t lds32_2a(const uint8_t* sm, uint32_t off) {
     const uint32_t* q = (const uint32_t*) (sm + (off & ~3u));
     return __byte_perm(q[0], q[1], (off & 2u) ? 0x5432u : 0x3210u);
 }
+__device__ __forceinline__ uint32_t lds32_1a(const uint8_t* sm, uint32_t off) {
+    const uint32_t* q = (const uint32_t*) (sm + (off & ~3u));
+    return __byte_perm(q[0], q[1], 0x3210u + 0x1111u * (off & 3u));
+}
+// Decode 4 packed 4-bit E2M1 nibbles (in the low nibbles of each byte of `nib`) to 4 signed int8 values in
+// kvalues_fp4 ({0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12}) without memory lookups; __vsub4 avoids carry on -0.
+__device__ __forceinline__ uint32_t decode_mxfp4_4(uint32_t nib) {
+    const uint32_t m = nib & 0x07070707u;
+    const uint32_t t0 = m | (m >> 4);
+    const uint32_t sel = __byte_perm(t0, 0u, 0x4420u);
+    const uint32_t mag = __byte_perm(0x03020100u, 0x0C080604u, sel);
+    const uint32_t mask = ((nib & 0x08080808u) >> 3) * 0xFFu;
+    return __vsub4(mag ^ mask, mask);
+}
 __device__ __forceinline__ uint32_t lds16(const uint8_t* sm, uint32_t off) { return *(const uint16_t*) (sm + off); }
 // Two's-complement negate of 4 packed positive bytes (all 5 IQ2/IQ3 grid tables contain only non-zero bytes
 // in 1..62, so ~b + 1 never overflows 0xFF and never carries across byte lanes).
@@ -83,7 +98,7 @@ __device__ __forceinline__ uint32_t ksign_nib(uint32_t s7, uint32_t hn) {
 }
 
 template <int T> __device__ __forceinline__ const void* grid_src() {
-    if constexpr (T == T_Q2_K) return nullptr;
+    if constexpr (T == T_Q2_K || T == T_MXFP4) return nullptr;
     else if constexpr (T == T_IQ1_S) return iq1s_grid_gpu;
     else if constexpr (T == T_IQ2_XXS) return iq2xxs_grid;
     else if constexpr (T == T_IQ2_XS) return iq2xs_grid;
@@ -143,6 +158,15 @@ __device__ __forceinline__ void decode_subblock(const uint8_t* sm, uint32_t ro, 
         const uint32_t sc = sm[ro + 66 + ib];
         sc_packed = (2u * (sc & 15u) + 1u) | ((2u * (sc >> 4) + 1u) << 8);
         dw0 = ds;
+    } else if constexpr (WT == T_MXFP4) {
+        (void) grid;
+        (void) ds;
+        // ro points to a 4-block (68-byte) 128-value chunk in smem; ib & 3 selects the 32-value block inside it.
+        const uint32_t bo = ro + (uint32_t) (ib & 3) * 17u;
+        const uint32_t q4 = lds32_1a(sm, bo + 1u + 4u * t);
+        lo = decode_mxfp4_4(q4);
+        hi = decode_mxfp4_4(q4 >> 4);
+        dw0 = mxfp4_scale(sm[bo]);
     } else {  // T_IQ2_S
         const uint32_t qh = sm[ro + 66 + ib];
         const uint32_t qa = sm[ro + 2 + 4 * ib + l] | (((qh >> (2 * l)) & 3u) << 8);
@@ -162,11 +186,13 @@ constexpr int kPrefetchDepth = 2;
 constexpr int kSmemMax = 99 * 1024;
 
 template <int WT> struct TileCfg {
-    static constexpr int RB = block_bytes(WT);
+    // MXFP4 streams 4 independent 32-value blocks (68 B) per c-iteration so it fits under kSmemMax with CG=16.
+    static constexpr int RB = (WT == T_MXFP4) ? 68 : block_bytes(WT);
     static constexpr bool P16 = per16(WT);
-    // Use 16-byte cp.async for all formats except IQ3_S (RB=110); SLOT=64 for IQ1_S (RB=50), 96 for IQ2_S/IQ2_XS grids.
+    static constexpr bool PER_C = (WT == T_MXFP4);
+    // Use 16-byte cp.async for all formats except IQ3_S (RB=110); SLOT=64 for IQ1_S (RB=50), 96 for IQ2_S/IQ2_XS/MXFP4.
     static constexpr int CG = (WT == T_IQ3_S) ? 4 : 16;
-    static constexpr int SLOT = (WT == T_IQ2_S || WT == T_IQ2_XS) ? 96
+    static constexpr int SLOT = (WT == T_IQ2_S || WT == T_IQ2_XS || WT == T_MXFP4) ? 96
                               : (RB + CG - 2 <= 64 ? 64 : (RB + CG - 2 <= 80 ? 80 : 112));
     static constexpr int NP = SLOT / CG;
     static constexpr int ACT_PARTS = 12;
@@ -207,7 +233,7 @@ moe_iq_kernel(const Geom geo, int n_expert, const void* const* __restrict__ blob
 
     const int K = GU ? geo.n_embd : geo.n_ff;
     const int nc = K >> 7;
-    const int nu = nc >> 1;
+    const int nu = C::PER_C ? nc : (nc >> 1);
     const int nfb = (GU ? (2 * geo.n_ff) : geo.n_embd) / kOutRows;
     const int act_ld = (K >> 6) * AB;
     [[maybe_unused]] const int h_ld = (geo.n_ff >> 6) * AB;
@@ -310,7 +336,11 @@ moe_iq_kernel(const Geom geo, int n_expert, const void* const* __restrict__ blob
             __syncthreads();
             if (c + 1 < nc) {
                 load_act(c + 1);
-                if (((c + 1) & 1) == 0) {
+                if constexpr (C::PER_C) {
+                    const int u = c + 1;
+                    load_raw(u);
+                    if (u + kPrefetchDepth < nu) prefetch_unit(myrow, u + kPrefetchDepth);
+                } else if (((c + 1) & 1) == 0) {
                     const int u = (c + 1) >> 1;
                     load_raw(u);
                     if (u + kPrefetchDepth < nu) prefetch_unit(myrow, u + kPrefetchDepth);
@@ -327,8 +357,8 @@ moe_iq_kernel(const Geom geo, int n_expert, const void* const* __restrict__ blob
                         if (u < nu) prefetch_unit(nrow, u);
                 }
             }
-            if ((c & 1) == 0) {
-                const int u = c >> 1;
+            if (C::PER_C || (c & 1) == 0) {
+                const int u = C::PER_C ? c : (c >> 1);
 #pragma unroll
                 for (int i = 0; i < 2; ++i)
 #pragma unroll
@@ -338,6 +368,8 @@ moe_iq_kernel(const Geom geo, int n_expert, const void* const* __restrict__ blob
                                     ((lo4 + u * C::RB) & (C::CG - 1u));
                         if constexpr (WT == T_Q2_K) {
                             dd[i][hh] = lds32_2a(smem, pr[i][hh] + 80);
+                        } else if constexpr (WT == T_MXFP4) {
+                            dd[i][hh] = 1.0f;
                         } else {
                             dd[i][hh] = half_at(lds16(smem, pr[i][hh])) * dsf(WT);
                         }
@@ -550,6 +582,23 @@ void launch_iq_impl(bool gu, unsigned grid, const Geom& g, int n_expert, const v
 }
 
 }  // namespace basalt::prefill::iq::detail
+
+#define BASALT_DEFINE_IQ_DOWN_FMT(name, WT)                                                                           \
+    namespace basalt::prefill::iq::detail {                                                                           \
+    bool setup_iq_##name(int& occ_gu, int& occ_dn) {                                                                  \
+        occ_gu = 0;                                                                                                   \
+        return setup_one_variant<WT, false>(occ_dn);                                                                  \
+    }                                                                                                                 \
+    void launch_iq_##name(bool gu, unsigned grid, const Geom& g, int n_expert, const void* const* blobs,              \
+                          const Tables& tb, const void* act, const int32_t* src, void* out, float* dm,                \
+                          const int32_t* base_off, int* ctr, cudaStream_t s) {                                        \
+        (void) gu;                                                                                                    \
+        (void) src;                                                                                                   \
+        (void) out;                                                                                                   \
+        moe_iq_kernel<WT, false><<<grid, kThreads, TileCfg<WT>::SMEM, s>>>(                                           \
+            g, n_expert, blobs, tb, (const uint8_t*) act, nullptr, nullptr, dm, base_off, ctr);                       \
+    }                                                                                                                 \
+    }
 
 #define BASALT_DEFINE_IQ_FMT(name, WT)                                                                                \
     namespace basalt::prefill::iq::detail {                                                                           \

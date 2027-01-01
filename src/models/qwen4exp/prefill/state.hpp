@@ -26,10 +26,11 @@ namespace basalt::prefill {
 using namespace detail;
 
 /// TP=2: the amax exchange of the full-row activation scales, a sum all-reduce over the pair (`user`) of the n floats
-/// each rank filled its half of (the buffer has room past n for the round up to 4)
+/// each rank filled its half of (the buffer has room past n for the round up to 4).  The ranks' hosts meet before the
+/// launch: one of them may still be in a layer's first-use work, which the other card's waiting kernel would hold up.
 inline void tp_amax_exchange(void* user, float* buf, int64_t n, void* stream) {
-    basalt::kernels::tp_allreduce_f32(buf, buf, (int) ((n + 3) & ~3LL), *static_cast<const basalt::kernels::TpSync*>(user),
-                                      stream);
+    basalt::kernels::tp_allreduce_f32_met(buf, buf, (int) ((n + 3) & ~3LL),
+                                          *static_cast<const basalt::kernels::TpSync*>(user), stream);
 }
 
 struct Prefill::Impl {

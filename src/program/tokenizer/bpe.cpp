@@ -16,8 +16,12 @@ namespace basalt::program {
 namespace {
 
 constexpr size_t kMemoMaxEntries = 200000;   // pieces remembered
-constexpr size_t kMemoMaxPiece = 64;         // longer pieces are merged each time
-static_assert(kMemoMaxPiece <= 255);
+constexpr size_t kMemoMaxPiece = 64;         // raw bytes or output ids per entry
+constexpr size_t kMaxSpaceRun = 4096;        // bound the number of distinct lengths admitted
+constexpr uint8_t kSpaceRun = 255;           // key_len tag for an inline space count
+static_assert(kMemoMaxPiece < kSpaceRun);
+
+constexpr bool inline_key(uint8_t len) { return len <= 8 || len == kSpaceRun; }
 
 // the byte-level spelling: a printable byte stands for itself, the others for U+0100 upward in byte order
 struct ByteAlphabet {
@@ -285,7 +289,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         if (!sc.eat(']')) {
             do {
                 int64_t t = 0;
-                if (!sc.integer(t)) { err = "token_type.json: bad entry"; return false; }
+                if (!sc.integer(t) || t < 0 || t > INT8_MAX) { err = "token_type.json: bad entry"; return false; }
                 types.push_back((int8_t) t);
             } while (sc.eat(','));
         }
@@ -310,7 +314,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         if (!sc.eat('}')) {
             do {
                 int64_t id = 0;
-                if (!sc.str_view(key_sv, key_scratch) || !sc.eat(':') || !sc.integer(id)) {
+                if (!sc.str_view(key_sv, key_scratch) || !sc.eat(':') || !sc.integer(id) || id < 0 || id > INT32_MAX) {
                     raw_.clear();
                     special_.clear();
                     err = "vocab.json: bad entry";
@@ -527,7 +531,7 @@ void Tokenizer::memo_grow() {
     const size_t mask = cap - 1;
     for (const MemoEntry& e : memo_) {
         if (e.key_len == 0) continue;
-        const uint64_t h = e.key_len <= 8
+        const uint64_t h = inline_key(e.key_len)
             ? hash_inline(e.key, e.key_len)
             : hash_bytes(memo_keys_.data() + (uint32_t) e.key, e.key_len);
         size_t s = (size_t) h & mask;
@@ -563,20 +567,23 @@ bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, s
                 continue;
             }
         }
-        const bool memoable = n <= kMemoMaxPiece;
+        // A word can take the last space of a run. Key only the complete piece left by the splitter.
+        uint8_t key_len = 0;
+        if (n <= kMemoMaxPiece) key_len = (uint8_t) n;
+        else if (n <= kMaxSpaceRun && *p == ' ' && std::memcmp(p, p + 1, n - 1) == 0) key_len = kSpaceRun;
         uint64_t h = 0;
         uint64_t kw = 0;
         size_t slot = 0;
-        if (memoable) {
+        if (key_len) {
             bool hit = false;
-            if (n <= 8) {
-                kw = pack_key8(p, n);
-                h = hash_inline(kw, n);
+            if (inline_key(key_len)) {
+                kw = key_len == kSpaceRun ? n : pack_key8(p, n);
+                h = hash_inline(kw, key_len);
                 slot = (size_t) h & memo_mask;
                 for (;;) {
                     const MemoEntry& e = memo_data[slot];
                     if (e.key_len == 0) break;
-                    if (e.key_len == (uint8_t) n && e.key == kw) {
+                    if (e.key_len == key_len && e.key == kw) {
                         if (e.ids_len == 1) {
                             out.push_back(e.id_or_off);
                         } else if (e.ids_len > 0) {
@@ -595,7 +602,7 @@ bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, s
                 for (;;) {
                     const MemoEntry& e = memo_data[slot];
                     if (e.key_len == 0) break;
-                    if (e.key_len == (uint8_t) n && (uint32_t) (e.key >> 32) == tag &&
+                    if (e.key_len == key_len && (uint32_t) (e.key >> 32) == tag &&
                         std::memcmp(memo_keys_.data() + (uint32_t) e.key, p, n) == 0) {
                         if (e.ids_len == 1) {
                             out.push_back(e.id_or_off);
@@ -613,7 +620,8 @@ bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, s
         }
         const size_t before = out.size();
         if (!merge_piece((const uint8_t*) p, n, out, err)) return false;
-        if (memoable && memo_used_ < kMemoMaxEntries) {
+        const size_t ids_len = out.size() - before;
+        if (key_len && memo_used_ < kMemoMaxEntries && ids_len <= kMemoMaxPiece) {
             if ((memo_used_ + 1) * 2 > memo_.size()) {
                 memo_grow();
                 memo_mask = memo_.size() - 1;
@@ -621,9 +629,8 @@ bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, s
                 slot = (size_t) h & memo_mask;
                 while (memo_data[slot].key_len != 0) slot = (slot + 1) & memo_mask;
             }
-            const size_t ids_len = out.size() - before;
             uint64_t stored_key = kw;
-            if (n > 8) {
+            if (!inline_key(key_len)) {
                 stored_key = (uint64_t) (uint32_t) memo_keys_.size() | (h & 0xFFFFFFFF00000000ull);
                 memo_keys_.append(p, n);
             }
@@ -634,7 +641,7 @@ bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, s
                 id_or_off = (int32_t) memo_ids_.size();
                 memo_ids_.insert(memo_ids_.end(), out.begin() + (std::ptrdiff_t) before, out.end());
             }
-            memo_[slot] = {stored_key, id_or_off, (uint8_t) n, (uint8_t) ids_len, 0};
+            memo_[slot] = {stored_key, id_or_off, key_len, (uint8_t) ids_len, 0};
             ++memo_used_;
         }
     }

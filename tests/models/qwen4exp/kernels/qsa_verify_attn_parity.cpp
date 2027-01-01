@@ -142,11 +142,9 @@ int main(int argc, char** argv) {
         {"16 slots x 8 sparse", std::vector<int>(16, 8), 5000, true},
         {"32 slots x 8 sparse", std::vector<int>(32, 8), 5000, true},
     };
-    if (!fp4) {
-        wins.push_back({"solo, split across pages", {8}, 1919, false, 1});
-        wins.push_back({"solo, split at tail", {6}, 125, false, 4});
-        wins.push_back({"solo, split at width", {3}, 2041, false, 1});
-    }
+    wins.push_back({"solo, split across pages", {8}, 1919, false, 1});
+    wins.push_back({"solo, split at tail", {6}, 125, false, 4});
+    wins.push_back({"solo, split at width", {3}, 2041, false, 1});
     for (const Win& w : wins) {
         const int nseg = (int) w.len.size();
         std::vector<k::QsaSeg> rows(MAXR), segs(MAXR, k::QsaSeg{-1, 0, 0, 0});
