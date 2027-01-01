@@ -13,8 +13,23 @@
 #include <cstring>
 
 namespace basalt::models::museglimmer {
-float* MuseGlimmerModel::f32_of_bf16(const std::string& name, int64_t n, std::string& err) {
+float* MuseGlimmerModel::load_factors(const std::string& name, int64_t n, std::string& err, bool centered) {
     const TensorRef* t = pack_.find(name);
+    if (pack_.geo.native) {
+        // GGUF stores the actual factors, including the centered layer norms.
+        if (!t || t->type != 0 || t->bytes != (uint64_t) n * 4) {
+            err = name + ": invalid F32 factors";
+            return nullptr;
+        }
+        float* out = (float*) device_buf(t->bytes);
+        std::vector<float> host((size_t) n);
+        if (!out || !platform::pread_all(fd_, host.data(), t->bytes, t->offset) ||
+            core::device_copy(out, host.data(), t->bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "cannot load " + name;
+            return nullptr;
+        }
+        return out;
+    }
     if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) n * 2) {
         err = name + (t ? " is not BF16 of " + std::to_string(n) + " values" : " is missing");
         return nullptr;
@@ -27,7 +42,9 @@ float* MuseGlimmerModel::f32_of_bf16(const std::string& name, int64_t n, std::st
     std::vector<float> f((size_t) n);
     for (int64_t i = 0; i < n; ++i) {
         const uint32_t u = (uint32_t) raw[(size_t) i] << 16;
-        std::memcpy(&f[(size_t) i], &u, 4);
+        float w;
+        std::memcpy(&w, &u, 4);
+        f[(size_t) i] = centered ? 1.0f + w : w;
     }
     float* p = (float*) device_buf((uint64_t) n * 4);
     if (!p || core::device_copy(p, f.data(), f.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -123,7 +140,7 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
     if (has_slab) {
         slab_base = static_cast<uint8_t*>(device_buf(slab.slab_bytes));
         if (!slab_base) {
-            err = "out of device memory loading drafter slab";
+            err = "out of device memory loading drafter STQ slab";
             return false;
         }
     }
@@ -131,18 +148,29 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
         const std::string tname = name + ".weight";
         const TensorRef* t = pack_.find(tname);
         int rate_n = 0;
-        if (t && stq_pair_type(t->type, rate_n)) w->has_stq = true;
-        else w->has_nvfp4 = true;
-        const auto it = slab.offsets.find(tname);
-        if (has_slab && it != slab.offsets.end())
-            return proj_mat_into_dev(name, rows, K, reads, file, slab_base + it->second, slab.slab_bytes - it->second,
-                                     nv, stq, err);
-        return proj_mat(name, rows, K, reads, file, nv, stq, err);
+        if (t && stq_pair_type(t->type, rate_n)) {
+            w->has_stq = true;
+            if (has_slab) {
+                auto it = slab.offsets.find(tname);
+                if (it != slab.offsets.end() && it->second <= slab.slab_bytes)
+                    return stq_tensor_into_dev(tname, rows, K, reads, file, slab_base + it->second,
+                                               slab.slab_bytes - it->second, stq, err);
+            }
+            return proj_mat(name, rows, K, reads, file, nv, stq, err);
+        }
+        w->has_nvfp4 = !g.native;
+        if (has_slab) {
+            auto it = slab.offsets.find(tname);
+            if (it != slab.offsets.end() && it->second <= slab.slab_bytes)
+                return proj_mat_into_dev(name, rows, K, reads, file, slab_base + it->second,
+                                         slab.slab_bytes - it->second, nv, stq, err);
+        }
+        return mat(name, rows, K, reads, file, nv, err);
     };
     const int64_t E = g.n_embd, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd, dyn = 4 * E / d.conv_group;
     for (int j = 0; j < kTaps; ++j)
         if (!load_proj("dflash.fc." + std::to_string(j), E, E, w->fc[j], w->stq_fc[j])) return false;
-    if (!(w->hidden_norm = f32_of_bf16("dflash.hidden_norm.weight", E, err)) || !(w->norm = f32_of_bf16("dflash.norm.weight", E, err)) ||
+    if (!(w->hidden_norm = load_factors("dflash.hidden_norm.weight", E, err)) || !(w->norm = load_factors("dflash.norm.weight", E, err)) ||
         !bf16_or_stq("dflash.selector.hidden.weight", d.rank, E, reads, file, slab_base, has_slab ? &slab : nullptr,
                      w->sel_h, w->stq_sel_h, err) ||
         !(w->pred = bf16_as_stored("dflash.selector.pred", g.n_vocab, d.rank, reads, file, err)) ||
@@ -167,9 +195,9 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
                          L.conv_a, L.stq_conv_a, err) ||
             !bf16_or_stq(b + "ffn_conv.weight", dyn, E, reads, file, slab_base, has_slab ? &slab : nullptr,
                          L.conv_f, L.stq_conv_f, err) ||
-            !(L.attn_norm = f32_of_bf16(b + "attn_norm.weight", E, err)) || !(L.ffn_norm = f32_of_bf16(b + "post_attention_norm.weight", E, err)) ||
-            !(L.q_norm = f32_of_bf16(b + "attn_q_norm.weight", d.hd, err)) || !(L.k_norm = f32_of_bf16(b + "attn_k_norm.weight", d.hd, err)) ||
-            !(L.base_a = f32_of_bf16(b + "attn_conv.base", 4 * E, err)) || !(L.base_f = f32_of_bf16(b + "ffn_conv.base", 4 * E, err)))
+            !(L.attn_norm = load_factors(b + "attn_norm.weight", E, err)) || !(L.ffn_norm = load_factors(b + "post_attention_norm.weight", E, err)) ||
+            !(L.q_norm = load_factors(b + "attn_q_norm.weight", d.hd, err)) || !(L.k_norm = load_factors(b + "attn_k_norm.weight", d.hd, err)) ||
+            !(L.base_a = load_factors(b + "attn_conv.base", 4 * E, err)) || !(L.base_f = load_factors(b + "ffn_conv.base", 4 * E, err)))
             return false;
         if (L.stq_conv_a.blob || L.stq_conv_f.blob) w->has_stq = true;
     }

@@ -1,7 +1,7 @@
 // src/models/museglimmer/model.hpp - a loaded Muse Glimmer pack: the weights as the release stores them
 // (NVFP4 planes: the attention's stacked [q; gate; k; v] and output projections, the MLP, the token embedding and the
 // head), the norms as fp32 factors made from their BF16 weights at load. An 8-bit pack holds the same matrices as MXFP8
-// blocks (Pack::mx8), the MLP's gate and up stacked.
+// blocks (Pack::mx8), the MLP's gate and up stacked. Native GGUF weights keep their GGML blocks and fp32 norm factors.
 #pragma once
 
 #include "basalt/adapter/bank.hpp"
@@ -29,7 +29,10 @@ namespace basalt::models::museglimmer {
 constexpr uint64_t kMiB = 1ull << 20, kGiB = 1ull << 30;
 
 constexpr int64_t kDefaultContext = 8192;
+constexpr int kNativeChunk = 512;
 constexpr int kCheckpointGrid = 2048;
+/// Native MMQ subdivides the checkpoint grid into smaller work chunks.
+inline int prompt_chunk(const Geometry& g) { return g.native ? kNativeChunk : g.chunk; }
 /// An interval that cuts a full chunk in half keeps the smaller grid throughout the read.
 constexpr int prompt_grid(int64_t interval, int chunk) {
     return chunk > kCheckpointGrid && interval % chunk ? kCheckpointGrid : chunk;
@@ -50,7 +53,7 @@ inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool spl
     if (split && (req.gpus.cards.size() != 2 || req.gpus.diag_same || req.gpus.cards[0].device == req.gpus.cards[1].device))
         return kRows;
     const bool lone = req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows;
-    if (!lone || pack.mx8) return kRows;   // an 8-bit pack keeps the block width
+    if (!lone || pack.geo.native || pack.mx8) return kRows;   // a native or 8-bit pack keeps the block width
     if (pack.stq_trunk() && !split) return 2 * kRows;
     return kLookupRows;
 }
@@ -117,13 +120,29 @@ inline int prompt_grid(const Pack& pack, const CardCut& cut, int64_t interval) {
     return split_ahead(pack, cut, false) ? kCheckpointGrid : prompt_grid(interval, pack.geo.chunk);
 }
 
-/// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale; in an 8-bit pack an
-/// MXFP8 matrix (type 46 blocks, a row's K / 128 blocks of 132 bytes) with no tensor scale.
+/// Device scratch shared by the products of one serial window.
+struct NativeWork {
+    float *x = nullptr, *gate = nullptr, *up = nullptr, *tmp = nullptr;
+    void* q8 = nullptr;
+};
+
+// The I-quants use the IQ dot products. K-quants use the native MMVQ adapter.
+constexpr bool native_iq(int type) { return type == 18 || type == 21 || type == 22; }  // IQ3_XXS, IQ3_S, IQ2_S
+
+/// An NVFP4 matrix in planes with a scale, MXFP8 blocks, or unmodified GGUF blocks with their type id.
 struct Mat {
     const uint8_t* w = nullptr;
     const float* scale = nullptr;
     int64_t rows = 0, K = 0;
+    int type = 45;
+    NativeWork* native = nullptr;
 };
+
+/// Pass null for bf16 only to reuse the previous product's Q8_1 input, with the same K and row count.
+uint64_t native_bytes(const Pack& pack, bool draft);
+void native_product(const Mat& m, const void* bf16, float* y, int64_t ld, int rows, cudaStream_t st);
+void native_glu(const Mat& gate, const Mat& up, const void* bf16, void* act, int rows, cudaStream_t st);
+void native_embed(const Mat& m, const int32_t* tokens, int rows, float eps, float* out, cudaStream_t st);
 
 struct LayerWeights {
     LayerShape sh;
@@ -131,7 +150,7 @@ struct LayerWeights {
     /// the norms' factors: 1 + w of the release's centered BF16 weights, in fp32 (on a split attn_norm sits on the card
     /// of the layer before, whose ffn_end applies it)
     const float *attn_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
-    Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
+    Mat qgkv, q, k, v, qgate, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
     Mat gate_up;                          ///< an 8-bit pack's MLP input matrices as one: gate's n_ff rows, then up's
     StqMat stq_qgkv, stq_o, stq_gate, stq_up, stq_down;   ///< non-null blob when that projection is STQ_PAIR1
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
@@ -336,7 +355,12 @@ public:
     uint64_t host_position_bytes(int card = -1) const;
 
 private:
-    float* norm(const std::string& name, bool centered, std::string& err);
+    NativeWork native_;
+    uint8_t* blocks_ = nullptr;
+    uint64_t blocks_left_ = 0;
+    model::Result allocate_native(const model::LoadRequest& req);
+    bool native_layer(const std::string& prefix, LayerWeights& w, core::LoadPlan& reads, int file, std::string& err);
+    bool native_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     const uint8_t* matrix_data(const TensorRef& t, core::LoadPlan& reads, int file, bool host, std::string& err, void* dst = nullptr);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err,
              bool host = false);
@@ -350,7 +374,7 @@ private:
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
-    float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
+    float* load_factors(const std::string& name, int64_t n, std::string& err, bool centered = false);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
     bool stq_tensor_into_dev(const std::string& tensor_name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
                              void* dev_dst, uint64_t dst_cap, StqMat& stq, std::string& err);
@@ -414,7 +438,8 @@ private:
 inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int rows, float* out, void* stream, bool norm = true) {
     const Geometry& g = m.geo();
     const Mat& em = m.embedding();
-    if (m.pack().mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
+    if (em.native) native_embed(em, tokens, rows, norm ? g.rms_eps : 0.f, out, static_cast<cudaStream_t>(stream));
+    else if (m.pack().mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
     else embed_rows(em.w, em.scale, em.rows, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
 }
 

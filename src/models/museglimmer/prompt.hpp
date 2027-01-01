@@ -9,6 +9,8 @@
 // MXFP8 per 32 values, the SwiGLU fused into the gate and up product.
 #pragma once
 
+#include "basalt/prefill/moe_mmq.hpp"
+
 #include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "models/museglimmer/split_blas.hpp"
@@ -121,6 +123,10 @@ private:
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
     /// [drafter] y [rows][ld] = act ([rows][w.K], bf16 when x_bf16 else fp32) times w (STQ_PAIR1) using prompt STQ scratch.
     void stq_product(const StqMat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st, bool x_bf16 = true);
+    std::unique_ptr<prefill::mmq::Context> mmq_;
+    float *native_x_ = nullptr, *gate_ = nullptr, *up_ = nullptr;
+    void* q8_ = nullptr;
+    void quant_product(const Mat& w, const float* x, float* y, int64_t ld, int rows, cudaStream_t st);
 
     const MuseGlimmerModel* m_ = nullptr;
     void* base_ = nullptr;
