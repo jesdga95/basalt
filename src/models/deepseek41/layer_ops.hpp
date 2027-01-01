@@ -182,6 +182,13 @@ public:
     virtual void adapt_chunk(int layer, At at, const float* x, float* y, int64_t rows, void* stream) {
         (void) layer; (void) at; (void) x; (void) y; (void) rows; (void) stream;
     }
+    /// Routed experts' down-projection LoRA step on a prompt chunk's expert rows (`h_num`: F16 or F32).
+    virtual void adapt_chunk_experts(int layer, const int32_t* experts, int n, int64_t rows, const int32_t* bounds,
+                                     const void* h, adapter::Num h_num, float* down, const float* const* down_scale,
+                                     void* stream) {
+        (void) layer; (void) experts; (void) n; (void) rows; (void) bounds;
+        (void) h; (void) h_num; (void) down; (void) down_scale; (void) stream;
+    }
 };
 
 /// Ops built from the kernel groups' entry points (ops_kernels.cpp). With gpu-mode split, `card` says which card's layers

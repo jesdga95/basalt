@@ -52,9 +52,10 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     } drain{stq_reads_};
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     const int tl = il - tier_lo_;
+    const bool ed = ops_ && ops_->adapts_chunk(il, At::ExpertDown);
     // --gpu-mode peer / split: a long chunk hands the second card its own experts and/or a priced share of RAM or
     // offloadable experts; under ~64 tokens the per-layer x-copy and return cost more than parallel products save
-    StqPeerPrefill* sp = T >= 64 ? stq_peer_for(tl) : nullptr;
+    StqPeerPrefill* sp = (!ed && T >= 64) ? stq_peer_for(tl) : nullptr;
     if (sp && T > sp->max_tokens()) sp = nullptr;
     const bool is_split_peer = (sp != nullptr && sp == split_stq_);
     const bool can_reduce = (sp != nullptr && sp->has_reduce());
@@ -86,7 +87,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         bool from_ram = true;
     };
     const auto is_pair1 = [&](const kernels::NativeExpertLayout& L) {
-        return stq_scr_ != nullptr && stq_cap_rows_ > 0 && (n % 128 == 0) && (ff % 128 == 0) &&
+        return !ed && stq_scr_ != nullptr && stq_cap_rows_ > 0 && (n % 128 == 0) && (ff % 128 == 0) &&
                kernels::cpu::stq_pair_supported(L.gu_type) && kernels::cpu::stq_pair_supported(L.d_type);
     };
     std::vector<ActiveExp> res_pair1, res_small, other, peer_list, ram_list;
@@ -139,7 +140,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         }
         if (ae.src.dev && p1)
             res_pair1.push_back(ae);
-        else if (ae.src.dev && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows)
+        else if (!ed && ae.src.dev && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows)
             res_small.push_back(ae);
         else
             other.push_back(ae);
@@ -599,6 +600,12 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             cudaMemcpyAsync(dp, &hp, sizeof(StqFusedPlan), cudaMemcpyHostToDevice, st);
             kernels::exl3_expert_grouped(L, &dp->ptr, dp->start, &dp->ng, ident_ + pos, tok_all_ + pos, 1, ne, x,
                                          stq_fused_scr_, rows_, st, 1, limit);
+            if (ed) {
+                const float* h = kernels::exl3_expert_hidden(L, &dp->ptr, dp->start, &dp->ng, ne, stq_fused_scr_, st, limit);
+                const int32_t eid = e;
+                ops_->adapt_chunk_experts(il, &eid, 1, ne, nullptr, h, adapter::Num::F32,
+                                          rows_ + (size_t) pos * (size_t) n, nullptr, st);
+            }
             if (staged) cudaEventRecord(staged->done, st);
             continue;
         }
@@ -630,6 +637,11 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
                 err = "deepseek41: STQ prefill down GEMM failed";
                 return false;
+            }
+            if (ed) {
+                const int32_t eid = e;
+                ops_->adapt_chunk_experts(il, &eid, 1, nc, nullptr, h_f16, adapter::Num::F16,
+                                          rows_ + (size_t) (pos + r0) * (size_t) n, nullptr, st);
             }
         }
         cudaEventRecord(dq_free_[d], st);

@@ -96,6 +96,9 @@ struct Drafts {
     int32_t* io = nullptr;      // [0] the first step's position, [1] its token, [2..] each draft
     int32_t* io_h = nullptr;    // pinned
     float* lp_h = nullptr;      // pinned
+    int32_t* q_ids = nullptr;   // drawn drafts (TP=2): [kMaxDrafts][4] proposal token ids per chain step
+    float* q_p = nullptr;       // drawn drafts (TP=2): the matching proposal probabilities (−1/0 padding)
+    TpDraftDrawParams* draw_params = nullptr;   // drawn drafts (TP=2): per-launch device parameters
     std::map<uint64_t, core::CapturedGraph> graphs;
     std::set<uint64_t> direct;
     int pending = 0;
@@ -133,8 +136,8 @@ struct BatchScratch {
         std::vector<Item> items;
     } hist;
     cudaEvent_t stage_ev[kStage] = {};
-    const uint8_t** row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
-    const uint8_t** row_kv_h = nullptr;   // pinned [kStage][...]: its staging
+    uint8_t** row_kv = nullptr;           // device [KV then index per sparse layer, then MTP KV][kBatchCap]
+    uint8_t** row_kv_h = nullptr;         // pinned [kStage][...]: its staging
     GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
     GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
     uint8_t* seg_of = nullptr;            // device [kBatchCap]: each row's segment index
@@ -250,9 +253,9 @@ public:
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
     // history follows every kept row, drafted or not)
     bool measured_rounds() const override { return true; }
-    // a batch window runs its launches directly: its composition (each slot's rows and keys' bound) rarely repeats, and a
-    // graph's capture and instantiation cost more than the launches it saves
-    bool batch_captured() const override { return false; }
+    bool batch_captured() const override;
+    bool batch_key_per_seg() const override { return false; }
+    bool batch_key_sessions() const override { return false; }
     uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
     bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
     void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
@@ -575,9 +578,24 @@ private:
     size_t d_hist_len_ = 0;
     int history_len_ = 0;
     kernels::SamplerParams sampling_;
+    // Drawn MTP drafts (TP=2): eligibility bundle computed at decode entry + the last chain's record.
+    bool drawn_active_ = false;              // this request may draw its drafts (see decode_window)
+    TpDraftDrawParams* draw_hp_ = nullptr;   // pinned staging for both ranks' draw_params copies
+    uint64_t drawn_seed_ = 0;
+    float drawn_temp_ = 0.0f;
+    uint64_t launch_seq_ = 0;                // incremented per drawn-mode draft_begin (fresh Philox variates)
+    bool rec_valid_ = false;                 // a completed chain's record awaits its verifying draw()
+    bool rec_drawn_ = false;                 // that chain ran in drawn mode
+    int64_t rec_pos_ = -1;                   // the window position it drafted for
+    int32_t rec_anchor_ = 0;                 // the anchor token it started from
+    int rec_drafts_ = 0;                     // drafts draft_end_tp2 returned for it
+    int64_t pend_pos_ = -1;                  // the in-flight chain's stamp (published by draft_end_tp2)
+    int32_t pend_anchor_ = 0;
+    bool pend_drawn_ = false;
     int head_rows_ = 0;
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
+    int64_t batch_keys_ = 0;                // greatest key bucket in the verification window
     bool any_head_ = false;
     int scan_fork_ = -1;
     bool join_pending_ = false;

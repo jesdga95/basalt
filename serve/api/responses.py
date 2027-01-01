@@ -759,7 +759,7 @@ def text_format(req: dict):
     raise ResponsesError("text.format.type must be text, json_object or json_schema", "text.format.type")
 
 
-def check_request(req: dict) -> None:
+def check_request(req: dict, *, allow_unset_limit: bool = False) -> None:
     """What this stateless server cannot do, refused before anything runs."""
     if req.get("previous_response_id"):
         raise ResponsesError("this server keeps no responses (stateless): send the whole conversation in input "
@@ -774,8 +774,10 @@ def check_request(req: dict) -> None:
         raise ResponsesError("stored prompt templates are not supported: send instructions and input",
                              "prompt", "unsupported_parameter")
     n = req.get("max_output_tokens")
-    if n is not None and (isinstance(n, bool) or not isinstance(n, int) or n < 1):
-        raise ResponsesError("max_output_tokens must be a positive whole number", "max_output_tokens")
+    minimum = -1 if allow_unset_limit else 1
+    if n is not None and (isinstance(n, bool) or not isinstance(n, int) or n < minimum):
+        expected = "an integer >= -1" if allow_unset_limit else "a positive whole number"
+        raise ResponsesError(f"max_output_tokens must be {expected}", "max_output_tokens")
     reasoning = req.get("reasoning")
     if reasoning is not None and not isinstance(reasoning, dict):
         raise ResponsesError("reasoning must be an object", "reasoning")

@@ -289,7 +289,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         if (!sc.eat(']')) {
             do {
                 int64_t t = 0;
-                if (!sc.integer(t)) { err = "token_type.json: bad entry"; return false; }
+                if (!sc.integer(t) || t < 0 || t > INT8_MAX) { err = "token_type.json: bad entry"; return false; }
                 types.push_back((int8_t) t);
             } while (sc.eat(','));
         }
@@ -314,7 +314,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         if (!sc.eat('}')) {
             do {
                 int64_t id = 0;
-                if (!sc.str_view(key_sv, key_scratch) || !sc.eat(':') || !sc.integer(id)) {
+                if (!sc.str_view(key_sv, key_scratch) || !sc.eat(':') || !sc.integer(id) || id < 0 || id > INT32_MAX) {
                     raw_.clear();
                     special_.clear();
                     err = "vocab.json: bad entry";

@@ -539,6 +539,10 @@ tokenizer.doc = {type = "directory", default = "`pack/full/tokenizer`", text = "
 open.flag = {action = "switch"}
 open.help = "open the local page in the browser once the model is ready"
 open.doc = {type = "switch", default = "off", text = "Open the web page when ready."}
+max-output-tokens.flag = {value = "N", type = "budget", default = 0, scope = "entry"}
+max-output-tokens.help = "ceiling on generated tokens per request or streaming input chunk (0: no ceiling)"
+max-output-tokens.doc = {type = "integer", default = "`0`", text = "Cap generated tokens per request or streaming input chunk. An unset limit uses the smaller of this ceiling and the remaining context. Zero disables the ceiling."}
+
 fit-max-tokens.flag = {action = "switch", scope = "entry"}
 fit-max-tokens.help = "clamp max_tokens to the remaining context instead of rejecting the request with 400"
 fit-max-tokens.doc = {type = "switch", default = "off", text = "Clamp `max_tokens` to the remaining context instead of a 400."}

@@ -9,7 +9,7 @@ import time
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlsplit
-from serve.adapted import base_of, on_replica
+from serve.adapted import AdaptedService, base_of, on_replica, route_chat
 from serve.api.logs import stream_logs
 from serve.api.responses import error_body as responses_error_body
 from serve import web_files
@@ -26,6 +26,7 @@ from serve.session_dates import session_date_kw
 from serve.startup import RETRY_AFTER_S
 from serve.service_core import QUEUE_BEAT_S
 from serve.service import Service
+from serve.util.console import tagged
 from serve.util.ui_state import stream_state
 from serve.handler_body import HTTP_HEAD_S, BadBody, _json_object, body_reading
 from serve.handler_chat import ChatRoutes, json_bytes
@@ -213,6 +214,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             """A chat response names its request id."""
             if self.live is not None:
                 self.send_header("X-Request-Id", self.live.id)
+                if isinstance(self.svc, AdaptedService) and self.svc.adapter:
+                    self.send_header("X-Basalt-Adapter", self.svc.adapter)
             if getattr(self, "_image_session", None):
                 self.send_header("X-Basalt-Image-Session", self._image_session)
             super().end_headers()
@@ -331,10 +334,20 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             why = "remote-only" if shared.image_sources.remote_only else remote_reason(self.client_address, self.headers)
             return replace(shared.image_sources, local=not why, why=why, peer=peer_of(self.client_address))
 
+        def _route_chat(self, messages):
+            if self.headers.get("X-Basalt-Auto-Adapter", "").lower() != "off":
+                selected = route_chat(self.svc, messages)
+                if selected is not self.svc:
+                    if self.live is not None:
+                        print(tagged("adapter", f"auto {selected.adapter or '[BASE]'}"), flush=True)
+                    self.svc = selected
+
         def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "", forced: bool = False) -> None:
             """Wait for this request's model to be loaded and its turn to come, which may take a swap. A stream gets
             its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone)."""
             live = self.live
+            if messages:
+                self._route_chat(messages)
             prefix = ""
             if live is not None and not live.session and base_of(self.svc) in router.pools:
                 if messages is None:
@@ -433,11 +446,19 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             self._json(503, {"error": {"type": "server_error", "message": str(e)}}, {"Retry-After": str(RETRY_AFTER_S)})
 
         def _json(self, code, obj, headers=None):
+            raw = body = None
+            if not self.sse_open:
+                try:
+                    raw = json.dumps(obj, ensure_ascii=False, allow_nan=False)
+                except (TypeError, ValueError):
+                    if getattr(self, "svc", None) is not None:
+                        self.svc.monitor.json(code, obj)
+                    raise
+                body = raw.encode("utf-8", errors="backslashreplace")
             if getattr(self, "svc", None) is not None:
-                self.svc.monitor.json(code, obj)
+                self.svc.monitor.json(code, obj, encoded=raw)
             if self.sse_open:
                 return self._stream_error(obj)
-            body = json_bytes(obj)
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self._cors()
@@ -666,17 +687,23 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if path in CONFIG_ROUTES:
                     return self._config_text(path.rpartition("/")[2], req)
                 if path in ("/sleep", "/wake"):
-                    if req and set(req) != {"model"}:
-                        raise ValueError('send an empty JSON object, or {"model": NAME}')
-                    if req:                                     # one model, as idle-sleep: its next request wakes it
+                    if set(req) == {"model"}:                   # one model, as idle-sleep: its next request wakes it
                         router.await_model(req["model"])
                         target = router.service_for(req["model"])
                         if target is None:
                             self._json(404, {"error": {"message": "model not found"}})
                             return
                         result = router.sleep_model(target, wake=path == "/wake")
-                    else:                                       # every loaded model, held until POST /wake
+                    elif path == "/sleep" and set(req) == {"wait_s"}:
+                        seconds = req["wait_s"]
+                        if type(seconds) not in (int, float) or not 0 <= seconds <= 3600:
+                            raise ValueError("wait_s must be a number of seconds from 0 to 3600")
+                        result = router.sleep_control(wait_s=seconds)
+                    elif not req:                               # every loaded model, held until POST /wake
                         result = router.sleep_control(wake=path == "/wake")
+                    else:
+                        extra = ', {"wait_s": SECONDS}' if path == "/sleep" else ""
+                        raise ValueError('send an empty JSON object' + extra + ', or {"model": NAME}')
                     code = (200 if result in ("asleep", "awake") else 409 if result == "busy"
                             else 501 if result == "unsupported" else 503)
                     body = {"status": str(result)}

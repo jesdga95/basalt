@@ -25,10 +25,12 @@ class StqPeerPrefill;
 /// blobs + q * stride + tail_off (device, 4-byte aligned), its rows [bounds[q], bounds[q + 1]) of the launch (device,
 /// n + 1 entries).
 struct ExpertTails {
+    const uint8_t* const* ptrs = nullptr;
     const uint8_t* blobs = nullptr;
     size_t stride = 0, tail_off = 0;
     const int32_t* bounds = nullptr;
     int n = 0;
+    bool scale_down = true;
 };
 
 /// h[r][k] = silu(min(gate, limit)) * clamp(up, -limit, limit) over gu[r][2 n_ff] (gate rows, then up rows). With
