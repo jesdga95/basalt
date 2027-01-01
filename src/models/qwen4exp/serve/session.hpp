@@ -5,6 +5,7 @@
 #include "engine.hpp"
 #include "fixed_prefix.hpp"
 #include "prompt_chunks.hpp"
+#include "slot_read.hpp"
 #include "basalt/core/head_draws.hpp"
 #include <limits>
 
@@ -147,9 +148,10 @@ public:
         return e_.o.vision_in_engine && e_.tp.active && e_.aux_vis_enc != nullptr && e_.aux_vis_command;
     }
     basalt::model::Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
-    EncodeTurns encode_turns() const override {   // only measured on one card
-        const bool one_card = !e_.multi_gpu && !e_.tp.active && !e_.peer.valid() && e_.xpeers.empty();
-        return one_card ? EncodeTurns::BetweenImages : EncodeTurns::None;
+    EncodeTurns encode_turns() const override {
+        return allow_between_images_encode_turns(e_.multi_gpu, e_.tp.active, !e_.xpeers.empty())
+                   ? EncodeTurns::BetweenImages
+                   : EncodeTurns::None;
     }
     void images_done() override;
     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid,

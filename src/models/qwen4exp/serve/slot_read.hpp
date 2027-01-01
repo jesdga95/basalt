@@ -10,6 +10,12 @@ constexpr int prompt_store(bool batch_spec, int slot, int main_store) {
     return batch_spec ? slot : main_store;
 }
 
+// Whether image encoding yields decode turns between pictures: allowed on a single-stage main card
+// (with or without a single peer card), disallowed for layer split, tensor parallel, and multi-peer.
+constexpr bool allow_between_images_encode_turns(bool multi_gpu, bool tp_active, bool has_xpeers) {
+    return !multi_gpu && !tp_active && !has_xpeers;
+}
+
 // The positions a slot backs before a part of its prompt is read: the whole of what is left of the prompt, not this
 // part's end. A later part finds the cells in place, while the cache slots an earlier one borrowed are still out.
 constexpr int64_t read_positions(int64_t pos, int64_t n_tokens, int64_t total_tokens) {

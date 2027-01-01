@@ -147,6 +147,15 @@ bool check_read_cells() {
     return read(256, 100, 5000, true, true) && cells == 5256;
 }
 
+bool check_encode_turns() {
+    using basalt::models::qwen4exp::serve::allow_between_images_encode_turns;
+    // Single card and single-peer mode allow BetweenImages; layer split, tensor parallel, and multi-peer do not.
+    return allow_between_images_encode_turns(false, false, false) &&
+           !allow_between_images_encode_turns(true, false, false) &&
+           !allow_between_images_encode_turns(false, true, false) &&
+           !allow_between_images_encode_turns(false, false, true);
+}
+
 bool check_keep_between_loan() {
     using basalt::models::qwen4exp::serve::keep_between_loan;
     // Single-card non-reproducible between-rounds read with a RAM-backed live loan keeps it across decode turns.
@@ -196,6 +205,10 @@ int main() {
     }
     if (!check_read_cells()) {
         std::fprintf(stderr, "a prompt read past its slot's cells\n");
+        return 1;
+    }
+    if (!check_encode_turns()) {
+        std::fprintf(stderr, "encode_turns policy guard failed\n");
         return 1;
     }
     if (!check_keep_between_loan()) {
