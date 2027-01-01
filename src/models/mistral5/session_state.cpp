@@ -635,7 +635,10 @@ size_t copy_workers(bool host, int64_t positions) {
 model::Result Session::save_cells_from(std::vector<core::ConversationKv>& kv, int64_t positions, int64_t copy_from,
                                        core::ConversationSegmentPool* pool, size_t* reused_bytes) {
     if (reused_bytes) *reused_bytes = 0;
-    if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
+    // backed_ can exceed cells_valid_ after kv_back() or a partial restore.
+    if (positions < 0 || positions > cells_valid_ || positions > backed_)
+        return {model::Status::Error, "mistral5: positions that were never run"};
+    if (positions > 0 && !pk_.usable()) return {model::Status::Error, "mistral5: the cell range is not backed"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     const bool reusing = copy_from > 0;
     const size_t n_kv = kv_layers_.size();
@@ -712,9 +715,15 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
     const size_t want_n = !kv_layers_.empty() ? kv_layers_.size() + (idx_cells_ ? 1 : 0) : 1;
     if (kv.size() != want_n) return {model::Status::Error, "mistral5: a parked conversation has other cells"};
+    // The exact serializer shape: one entry per layer (the indexer's its own), no sub-parts, no pooled rows,
+    // no draft provenance - a file that differs in any of these is another model's or another layout's, and
+    // is refused before a byte is written.
     auto check_one = [&](size_t idx, int64_t stride) {
         return kv[idx].format == kCellFormat && kv[idx].cells == positions && kv[idx].head_dim == stride &&
-               kv[idx].k.size() >= (size_t) positions * (size_t) stride;
+               kv[idx].page_size == 1 && kv[idx].heads == 0 && kv[idx].pooled_rows == 0 && kv[idx].idx_dim == 0 &&
+               kv[idx].held_from == -1 && kv[idx].k.size() == (size_t) positions * (size_t) stride &&
+               kv[idx].v.size() == 0 && kv[idx].k_scale.size() == 0 && kv[idx].v_scale.size() == 0 &&
+               kv[idx].pooled.size() == 0;
     };
     if (!kv_layers_.empty()) {
         for (size_t i = 0; i < kv_layers_.size(); ++i)
@@ -725,6 +734,9 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     }
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
+    // ensured() may return early when positions <= backed_ without re-checking usability: a failed trim can
+    // leave the ranges unmapped while backed_ still claims them. Refuse before invalidating anything.
+    if (!pk_.usable() || positions > backed_) return {model::Status::Error, "mistral5: the cell range is not backed"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     if (m_.tp2()) {
         bool ok1 = false;
