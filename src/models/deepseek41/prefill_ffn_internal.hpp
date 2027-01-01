@@ -226,6 +226,7 @@ private:
     bool finish_share(Share& s, void* stream, std::string& err, void* rows_over = nullptr);
     bool start_many(Share& s, int tl, int T, const float* x, int64_t at, int32_t* map_h);   // lab: LAB_CPU_MANY (prefill_ffn_lab.cpp)
     bool finish_many(Share& s, void* rows_over, std::string& err);
+    static void lab_join(Share& s);
     bool lab_skip(int il, int T, const float* w, bool staged, std::vector<std::vector<int32_t>>& by, std::vector<int>& used, int32_t* map_h,
                   cudaStream_t st, std::string& err);
     void lab_order(int il, const std::vector<std::vector<int32_t>>& by, std::vector<int>& used);
@@ -291,24 +292,33 @@ private:
         cudaEvent_t back = nullptr;   // lab: what goes from it to RAM has left it
         void *plan = nullptr, *h_plan = nullptr;   // lab: LAB_TILES=2: the launch's chunks and tiles
     };
-    /// lab: a group of a layer whose products are queued, for lab_keep_hot: `used` its experts, `from_file` those that were read for it, `destination` where expert q lies in the stage.
+    /// lab: what a layer's groups share while experts change places (LAB_PROMPT_HEAT, LAB_COLDEST).
+    struct LabLayer {
+        bool heat = false;
+        int swaps = 0;
+        std::vector<int32_t> card_in, card_out, heat_in, heat_out;
+        std::vector<uint8_t> stays;    // the processor and the other card read the places of the experts they compute until the layer's end
+        std::vector<uint8_t> passed;   // the experts of the groups so far
+        std::vector<uint8_t> moved;    // a swap has just sent them to RAM: their bytes are on their way on another stream than the file experts', so their places stay until the layer's end
+    };
+    /// lab: a group whose products are queued, for lab_keep_hot: `used` its experts, `from_file` those that were read for it, `destination` where expert q lies in the stage.
     struct LabGroup {
         int tl, nb;
-        int& swaps;
         size_t bytes;
         const int* used;
         const std::vector<std::vector<int32_t>>& by;
-        const std::vector<uint8_t>&stays, &passed;
-        std::vector<uint8_t>& moved;
         std::vector<int>& from_file;
-        std::vector<int32_t>&card_in, &card_out, &heat_in, &heat_out;
         std::function<uint8_t*(int)> destination;
         Stage& stage;
         cudaStream_t stream;
     };
-    bool lab_keep_hot(LabGroup& lg, bool heat, std::string& err);
-    void lab_keep_hot_ahead(int tl, int e0, int G, size_t bytes, Stage& D, const std::vector<uint8_t>& away, std::vector<int32_t>& card_in, std::vector<int32_t>& card_out,
-                            std::vector<int32_t>& heat_in, std::vector<int32_t>& heat_out, cudaStream_t st);
+    void lab_heat(int tl, int T, LabLayer& ll);
+    void lab_stays(const std::vector<std::vector<int32_t>>& by, const std::vector<int>& used, LabLayer& ll) const;
+    bool lab_keep_hot(LabGroup& lg, LabLayer& ll, std::string& err);
+    void lab_keep_hot_ahead(int tl, int e0, int G, size_t bytes, Stage& D, const std::vector<uint8_t>& away, LabLayer& ll, cudaStream_t st);
+    bool lab_fits(int il, int e, bool ups, int nb, bool& on_card, int& staged) const;
+    void lab_places(int il, const int* used, int nb, const bool* on_card, int stage, int* place, bool* here) const;
+    void lab_free();
     Stage stage_[2];
     kernels::cpu::ManyRows many_;     // lab: LAB_CPU_MANY
     // lab: LAB_EARLY_UP=N: while the next layer's attention and router run, up to N experts that RAM holds and that this layer's rows would weigh the heaviest there cross into the two stages
@@ -458,6 +468,8 @@ private:
     void next_pump();
     void next_free(int stage) { for (auto& n : next_) if (n->drain == stage) n->drain = -1; }
     int next_piece(int il, int e) const;
+    bool next_take(int il, int e, int parity, size_t bytes, uint8_t* dst, int& k, std::string& err);
+    bool next_rest(const ExpertLayer& el, size_t bytes, const int* used, const std::vector<int>& from_file, const std::function<uint8_t*(int)>& destination, Stage& B, std::string& err);
     void next_end();
     void lab_detach();
     bool own_read_ahead() const;

@@ -65,6 +65,17 @@ bool PrefillFfnImpl::start_many(Share& s, int tl, int T, const float* x, int64_t
     return true;
 }
 
+// Waits for the processor's rows; its part of the prompt's time.
+void PrefillFfnImpl::lab_join(Share& s) {
+    auto& pc = lab::PromptClock::get();
+    auto lap = lab::PromptClock::C::now();
+    s.join();
+    pc.lap(pc.join, lap);
+    pc.cpu_in += s.many_in, pc.cpu_run += s.many_run, pc.cpu_experts += (long) (s.many.empty() ? s.cpu.jobs.size() : s.many.size());
+    for (const auto& x : s.many) pc.cpu_rows += (long) x.pairs.size();
+    pc.cpu_rows += (long) s.cpu.pair.size();
+}
+
 bool PrefillFfnImpl::finish_many(Share& s, void* rows_over, std::string& err) {
     float* const to = rows_ + (size_t) s.cpu_at * (size_t) g_.n_embd;
     if (!s.many_ok || cudaMemcpyAsync(to, m_.prompt_host().many(s.many_rows, (size_t) g_.n_embd), s.many_rows * (size_t) g_.n_embd * sizeof(float), cudaMemcpyHostToDevice, (cudaStream_t) rows_over) != cudaSuccess) {
@@ -416,6 +427,53 @@ void PrefillFfnImpl::next_pump() {
     }
 }
 
+// Expert e of layer il through the ring, to `dst`: k is the piece that held it, or -1 where it found no place or could not be read there (next_rest then reads it).
+bool PrefillFfnImpl::next_take(int il, int e, int parity, size_t bytes, uint8_t* dst, int& k, std::string& err) {
+    auto& pc = lab::PromptClock::get();
+    pc.ahead_used += next_piece(il, e) >= 0 && std::find(need_.begin(), need_.end(), e) == need_.end();
+    if ((k = next_piece(il, e)) < 0) next_pump(), k = next_piece(il, e);
+    if (k < 0) {   // the places are all taken: those the other stage copies from are free when it has them
+        if (!stage_ok(cudaEventSynchronize(stage_[1 - parity].copied), err)) return false;
+        next_free(1 - parity);
+        next_pump(), k = next_piece(il, e);
+    }
+    if (k < 0) {
+        need_.erase(std::remove(need_.begin() + (ptrdiff_t) need_at_, need_.end(), e), need_.end());
+        return true;
+    }
+    auto lap = lab::PromptClock::C::now();
+    const bool ok = next_reads_->wait(&next_[(size_t) k]->job);
+    pc.lap(pc.read, lap);
+    if (!ok) {
+        next_[(size_t) k]->expert = -1;
+        k = -1;
+        return true;
+    }
+    if (!stage_ok(cudaMemcpyAsync(dst, next_[(size_t) k]->job.dst, bytes, cudaMemcpyHostToDevice, copy_), err)) return false;
+    ++pc.blobs, pc.mb += 1e-6 * (double) bytes;
+    return true;
+}
+
+// What a launch found no place for in the ring: through the stage's own memory, the whole launch or a few at a time.
+bool PrefillFfnImpl::next_rest(const ExpertLayer& el, size_t bytes, const int* used, const std::vector<int>& from_file, const std::function<uint8_t*(int)>& destination, Stage& B, std::string& err) {
+    auto& pc = lab::PromptClock::get();
+    const size_t cap = m_.prompt_host().stage_cap;
+    for (size_t i0 = 0; i0 < from_file.size(); i0 += cap) {
+        const size_t i1 = std::min(i0 + cap, from_file.size());
+        std::vector<core::FileReads::Blob> blobs;
+        for (size_t i = i0; i < i1; ++i)
+            blobs.push_back({m_.pack().experts_range.offset + el.offset + (uint64_t) used[from_file[i]] * el.blob_bytes, (uint64_t) bytes, B.host + slot_ * (i - i0)});
+        if (i0 > 0 && !stage_ok(cudaStreamSynchronize(copy_), err)) return false;   // the ones before have left the stage
+        auto lap = lab::PromptClock::C::now();
+        if (!read_blobs(blobs, err)) return false;
+        pc.lap(pc.read, lap);
+        pc.blobs += (long) blobs.size(), pc.mb += 1e-6 * (double) bytes * (double) blobs.size();
+        for (size_t i = i0; i < i1; ++i)
+            if (!stage_ok(cudaMemcpyAsync(destination(from_file[i]), B.host + slot_ * (i - i0), bytes, cudaMemcpyHostToDevice, copy_), err)) return false;
+    }
+    return true;
+}
+
 // Nothing writes into the ring or reads from it any more (the copies have been waited for).
 void PrefillFfnImpl::next_end() {
     need_.clear(), guess_.clear();
@@ -424,6 +482,17 @@ void PrefillFfnImpl::next_end() {
         if (n->job.state.load(std::memory_order_acquire) == 0 && !next_reads_->drop(&n->job)) (void) next_reads_->wait(&n->job);
         n->expert = n->drain = -1;
     }
+}
+
+// The object ends; its copies have been waited for.
+void PrefillFfnImpl::lab_free() {
+    next_reads_.reset();
+    if (back_) cudaStreamSynchronize(back_);
+    if (votes_dev_) cudaFree(votes_dev_);   // behind the last sync of the layers' stream
+    if (votes_) cudaFreeHost(votes_);
+    if (back_) cudaStreamDestroy(back_);
+    for (cudaEvent_t e : {out_ev_, in_ev_, sum_done_, stage_[0].back, stage_[1].back})
+        if (e) cudaEventDestroy(e);
 }
 
 // The workspaces go to another chat: nothing of the last one's prompt stays (detach() has stopped the reads).
@@ -445,16 +514,62 @@ double PrefillFfnImpl::link_rate() const {
     return link;
 }
 
-bool PrefillFfnImpl::lab_keep_hot(LabGroup& lg, bool heat, std::string& err) {
+// lab: LAB_PROMPT_HEAT: the prompt's hottest file experts go from the card's stage back into RAM, into places of RAM experts that
+// the chunk does not use or whose own copy to the card is queued already (the same stream keeps the order)
+void PrefillFfnImpl::lab_heat(int tl, int T, LabLayer& ll) {
+    ll.heat = tier_ && core::ExpertTier::prompt_heat() > 0.0;
+    if (!ll.heat) return;
+    ll.passed.assign((size_t) g_.n_expert, 0);
+    tier_->heat_add(tl, h_ids_, T, g_.n_used);
+    tier_->heat_plan_card(tl, ll.card_in, ll.card_out);
+}
+
+// `by`: the pairs of every expert of the layer, `used`: those the main card computes.
+void PrefillFfnImpl::lab_stays(const std::vector<std::vector<int32_t>>& by, const std::vector<int>& used, LabLayer& ll) const {
+    if (!ll.heat) return;
+    ll.stays.assign((size_t) g_.n_expert, 0);
+    for (int e = 0; e < g_.n_expert; ++e) ll.stays[(size_t) e] = !by[(size_t) e].empty();
+    for (int e : used) ll.stays[(size_t) e] = 0;
+}
+
+// Whether expert `e` still goes into a launch that holds `nb` (LAB_TILES=2): one that lies on the card takes no place in the stage, and one that has crossed ahead has to lie in the stage of this launch.
+bool PrefillFfnImpl::lab_fits(int il, int e, bool ups, int nb, bool& on_card, int& staged) const {
+    on_card = tier_->locate(il - tier_lo_, e).dev != nullptr;
+    if (on_card) return true;
+    if (staged == stage_n_) return false;
+    const Up* const u = ups ? crossed(il, e) : nullptr;
+    if (nb > 0 && u != nullptr && u->stage != (int) (launch_ & 1)) return false;
+    ++staged;
+    return true;
+}
+
+// Where a launch's experts lie in its stage: those that have crossed ahead of the routing (LAB_EARLY_UP) into stage `stage` (-1: none) where they are, the others that are not on the card in the places left.
+void PrefillFfnImpl::lab_places(int il, const int* used, int nb, const bool* on_card, int stage, int* place, bool* here) const {
+    bool full[kStageExperts] = {};
+    for (int q = 0; stage >= 0 && q < nb; ++q)
+        if (const Up* const u = crossed(il, used[q]); u != nullptr && u->stage == stage) place[q] = u->slot, here[q] = full[u->slot] = true, ++lab::PromptClock::get().up_used;
+    for (int q = 0, k = 0; q < nb; ++q) {
+        if (here[q]) continue;
+        place[q] = 0;
+        if (on_card[q]) continue;
+        while (full[k]) ++k;
+        place[q] = k++;
+    }
+}
+
+bool PrefillFfnImpl::lab_keep_hot(LabGroup& lg, LabLayer& ll, std::string& err) {
+    const bool heat = ll.heat;
+    if (!heat) return true;
     const int tl = lg.tl, nb = lg.nb;
-    int& swaps = lg.swaps;
+    int& swaps = ll.swaps;
     const size_t bytes = lg.bytes;
     const int* const used = lg.used;
     const auto& by = lg.by;
-    const std::vector<uint8_t>&stays = lg.stays, &passed = lg.passed;
-    std::vector<uint8_t>& moved = lg.moved;
+    const std::vector<uint8_t>& stays = ll.stays;
+    std::vector<uint8_t>&passed = ll.passed, &moved = ll.moved;
+    for (int q = 0; q < nb; ++q) passed[(size_t) used[q]] = 1;
     std::vector<int>& from_file = lg.from_file;
-    std::vector<int32_t>&card_in = lg.card_in, &card_out = lg.card_out, &heat_in = lg.heat_in, &heat_out = lg.heat_out;
+    std::vector<int32_t>&card_in = ll.card_in, &card_out = ll.card_out, &heat_in = ll.heat_in, &heat_out = ll.heat_out;
     const auto& destination = lg.destination;
     Stage& B = lg.stage;
     const cudaStream_t st = lg.stream;
@@ -539,8 +654,8 @@ bool PrefillFfnImpl::lab_keep_hot(LabGroup& lg, bool heat, std::string& err) {
 }
 
 // As lab_keep_hot, for a group that was staged ahead: first the card's slots, then places in RAM.
-void PrefillFfnImpl::lab_keep_hot_ahead(int tl, int e0, int G, size_t bytes, Stage& D, const std::vector<uint8_t>& away, std::vector<int32_t>& card_in, std::vector<int32_t>& card_out,
-                                        std::vector<int32_t>& heat_in, std::vector<int32_t>& heat_out, cudaStream_t st) {
+void PrefillFfnImpl::lab_keep_hot_ahead(int tl, int e0, int G, size_t bytes, Stage& D, const std::vector<uint8_t>& away, LabLayer& ll, cudaStream_t st) {
+    std::vector<int32_t>&card_in = ll.card_in, &card_out = ll.card_out, &heat_in = ll.heat_in, &heat_out = ll.heat_out;
     const int here_end = e0 + kStageExperts;   // products queued up to here
     const int gone = (int) std::min<int64_t>(issued_ - (int64_t) tl * G, G) * kStageExperts;   // copies to the card queued up to here
     const auto staged = [&](int e) { return e >= e0 && e < here_end && D.h_w_gu[e - e0] != nullptr; };   // (where the group's launch read it)

@@ -25,13 +25,13 @@ inline int lab_tiles() {
 }
 // the width of the tiles (moe_mmq.hpp, Product::opt_rows) that costs least for a launch's experts: a tile costs a fixed part, its weights unpacked, and a part for each column, filled or not
 // (us measured on a 16 GB card; only their ratio counts)
-inline int64_t best_tile(const std::vector<int>& rows) {
+inline int64_t best_tile(const std::vector<std::vector<int32_t>>& by, const int* used, int nb) {
     constexpr double kTile = 20.0, kColumn = 1.0;
     int64_t best = 0;
     double least = 0.0;
     for (int64_t w : {8, 16, 24, 32, 40, 48, 64, 80, 96, 112, 128}) {
         double all = 0.0;
-        for (int r : rows) all += (double) ((r + w - 1) / w) * (kTile + kColumn * (double) w);
+        for (int q = 0; q < nb; ++q) all += (double) (((int64_t) by[(size_t) used[q]].size() + w - 1) / w) * (kTile + kColumn * (double) w);
         if (best == 0 || all < least) best = w, least = all;
     }
     return best;

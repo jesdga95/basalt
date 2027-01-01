@@ -1,11 +1,7 @@
 // src/models/deepseek41/prefill_ffn_ahead.cpp - PrefillFfnImpl peer share, expert read-ahead and the prefetch loop.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
 #include "basalt/core/lab_clock.hpp"
-#include "basalt/core/device.hpp"
 #include "basalt/ggml/ggml.h"
-
-#include <algorithm>
-#include <cstdlib>
 
 namespace basalt::models::deepseek41 {
 
@@ -185,13 +181,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
 // The rows of the CPU and the second card join the others'.
 bool PrefillFfnImpl::finish_share(Share& s, void* stream, std::string& err, void* rows_over) {
     if (rows_over == nullptr) rows_over = stream;   // the stream that carries the processor's rows
-    auto& pc = lab::PromptClock::get();
-    auto lap = lab::PromptClock::C::now();
-    s.join();
-    pc.lap(pc.join, lap);
-    pc.cpu_in += s.many_in, pc.cpu_run += s.many_run, pc.cpu_experts += (long) (s.many.empty() ? s.cpu.jobs.size() : s.many.size());
-    for (const auto& x : s.many) pc.cpu_rows += (long) x.pairs.size();
-    pc.cpu_rows += (long) s.cpu.pair.size();
+    lab_join(s);
     if (s.cpu_err) {
         err = "deepseek41: reading CPU expert inputs failed";
         return false;
@@ -498,15 +488,9 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
         }
         by[(size_t) h_ids_[e]].push_back(e);
     }
-    // lab: LAB_PROMPT_HEAT: the prompt's hottest file experts go from the card's stage back into RAM, into places of RAM experts
-    // whose own copy to the card is queued already (the same stream keeps the order)
     const int tl = il - tier_lo_;
-    const bool heat = core::ExpertTier::prompt_heat() > 0.0;
-    std::vector<int32_t> heat_in, heat_out, card_in, card_out;
-    if (heat) {
-        tier_->heat_add(tl, h_ids_, T, K);
-        tier_->heat_plan_card(tl, card_in, card_out);
-    }
+    LabLayer ll;
+    lab_heat(tl, T, ll);
     // the main card's rows first, expert by expert (the second card's experts take none here); the second card's block
     // after them
     const std::vector<uint8_t>& away = on_peer_[(size_t) (il - tier_lo_)];
@@ -637,7 +621,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
             d.ld_dst = g_.n_embd;
             ctx_.run(d, st);
         }
-        if (heat) lab_keep_hot_ahead(tl, e0, G, el.blob_bytes, D, away, card_in, card_out, heat_in, heat_out, st);
+        if (ll.heat) lab_keep_hot_ahead(tl, e0, G, el.blob_bytes, D, away, ll, st);
         cudaEventRecord(D.done, st);
         ++consumed_;
         while (can_issue_next(lim_layer))
@@ -656,7 +640,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
             if (!issue_next(err)) return false;
     }
     weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st, peer_acc);
-    if (heat) tier_->heat_stamp(tl);
+    if (ll.heat) tier_->heat_stamp(tl);
     if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {
         // The next card reuses the pinned ring. Drain the copies even when the event could not be recorded.
         const cudaError_t recorded = stop_prefetch();

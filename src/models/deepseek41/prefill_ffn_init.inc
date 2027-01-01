@@ -4,10 +4,6 @@
 bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
     core::OnDevice here(device_);
     namespace mmq = basalt::prefill::mmq;
-    if (!ctx_.reserve()) {
-        err = "out of device memory for the prompt's products";
-        return false;
-    }
     namespace iq = basalt::prefill::iq;
     all_stq_ = !m_.pack().experts.empty();
     const bool pair1_geom = (g_.n_embd % 128 == 0) && (g_.n_ff_exp % 128 == 0);
@@ -63,7 +59,7 @@ bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
     tiles_on_ = lab_tiles() >= 2 && tiles_.reserve();
     const size_t xq_tok_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) cap_, g_.n_embd),
                                                  has_iq_ ? iq::act_bytes((int64_t) cap_, g_.n_embd) : 0);
-    bool ok = dev(xq1_, tiles_on_ ? std::max(xq1_bytes, prefill::iq1s::tile_bytes(tiles_most, g_.n_embd)) : xq1_bytes) &&
+    bool ok = ctx_.reserve() && dev(xq1_, tiles_on_ ? std::max(xq1_bytes, prefill::iq1s::tile_bytes(tiles_most, g_.n_embd)) : xq1_bytes) &&
               dev(xq2_, tiles_on_ ? std::max(xq2_bytes, prefill::iq1s::tile_bytes(tiles_most, g_.n_ff_exp)) : xq2_bytes) &&
               (all_stq_ ? dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t))
                         : (dev(xq_tok_, xq_tok_bytes) &&
