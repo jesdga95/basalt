@@ -204,6 +204,22 @@ Flow Request::read_prompt() {
             }
         }
     }
+    // A client that keeps only its last pictures takes one out with every new one, and the prompt changes from that one's
+    // message on, in front of every stop above. Then the read also stops where the message with the next picture to go begins,
+    // if that is --prompt-cache-root tokens or more on. Kept as a stride, it takes no place of a turn's checkpoint.
+    const auto next = std::find_if(runtime_.req_imgs.begin(), runtime_.req_imgs.end(),
+                                   [&](const ImgKey& image) { return image.start >= picture_gone; });
+    if (picture_gone >= 0 && next != runtime_.req_imgs.end() && runtime_.o.prompt_cache_root > 0 && runtime_.check_pool > 0 &&
+        ppl == nullptr && req_score < 0 && ses.shares_prompt_prefixes()) {
+        const int64_t from = std::max(at, root_at);
+        int64_t cut = next->start;
+        while (cut > from && ids[(size_t) cut] != runtime_.o.turn_token) --cut;
+        cut = cut - from >= runtime_.o.prompt_cache_root ? ses.text_turn_cut(cut) : -1;
+        if (cut > from && !is_pad(ids[(size_t) cut]) && ses.can_resume(at, cut) &&
+            !std::binary_search(stops.begin(), stops.end(), cut))
+            for (std::vector<int64_t>* list : {&stride_at, &stops})
+                list->insert(std::upper_bound(list->begin(), list->end(), cut), cut);
+    }
     // the last window of the last windowed part carries the last prompt token too: the first generated
     // token is sampled from it, and the draft layer takes its rows like any accepted window
     fold_p0 = n - 1;

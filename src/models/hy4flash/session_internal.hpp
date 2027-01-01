@@ -9,6 +9,7 @@
 // attention kernels take a block per row, and the experts are run per row.
 #pragma once
 
+#include "basalt/adapter/apply.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/conversation_cache.hpp"
@@ -23,6 +24,7 @@
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/core/file_reads.hpp"
+#include "basalt/kernels/adapter.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -53,6 +55,7 @@
 #include "models/hy4flash/dfly.hpp"   // DFLY HOOK
 #include "models/hy4flash/engram.hpp"
 #include "models/hy4flash/model.hpp"
+#include "models/hy4flash/places.hpp"
 #include "models/hy4flash/session_bufs.hpp"
 #include "models/hy4flash/stq_gemm_lt.hpp"
 #include "models/hy4flash/stq_launches.hpp"
@@ -133,6 +136,13 @@ public:
     // the card's wide buffers, its experts asked of the tier once for all its rows.
     int batch_rows() const override { return m_.batch_rows(); }
     bool split_pipeline_draft_on_stage1() const override { return true; }
+    uint64_t adapter_id(const std::string& name, bool& known) const override {
+        return adapter::id_of(m_.adapters(), name, known);
+    }
+    bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
+    void set_adapter(uint64_t id) override {
+        adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase;
+    }
 
 protected:
     const char* batch_name() const override { return "hy4flash"; }
@@ -230,8 +240,13 @@ public:
     model::Result copy_logits(int row, float* out) override;
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
 private:
+    friend struct Synthetic;
     // session_ops.cpp
     void* alloc(size_t bytes, bool& ok);
+    bool adapts(int l, At at) const;
+    void stage_batch_adapters(int R);
+    void adapt(int l, std::initializer_list<std::pair<At, float*>> to, const float* x, int rows);
+    void adapt_stream(int l, float* x, int rows);
 
     // a window layer's ring: its window and the rows a prompt step writes before they attend (kSwaStep: a slot's ring is its
     // largest piece of memory, and a decode window's rows or a batch segment's are fewer)
@@ -677,6 +692,8 @@ private:
     // the joiner thread (moe_group hands it a group's CPU and second-card share; join_moe waits for its result)
     bool use_joiner_ = true;
     bool use_graphs_ = true;
+    int adapter_ = adapter::Bank::kBase;   ///< this conversation's adapter (set_adapter)
+    bool adapted_ = false;                 ///< current forward has any active adapter row
     core::ExpertTier* lossy_ = nullptr;   ///< in a decode window with --route-tail-skip / --route-prior on: the tier
     std::thread joiner_;
     std::mutex jm_;

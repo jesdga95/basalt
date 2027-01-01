@@ -190,6 +190,8 @@ struct GrammarState::Arena {
         struct ReqInfo {
             std::string req;
             size_t max_bytes = 0;  // 0: unbounded; else match search window bound
+            bool opt_nl = false;   // true iff `\n?` precedes post_literal
+            std::string post_literal;  // non-empty: exact `<req>\n?(<post_literal>)` shape
             std::vector<SuffixNode> suffixes;
         };
         uint64_t vocab = 0;
