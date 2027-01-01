@@ -212,6 +212,7 @@ private:
     int32_t header_open_ = -1;              // hold_calls_: the control token a header follows (the last one of call_join)
     std::string role_;                      // hold_calls_: what a header starts with before its recipient (<start>role to=)
     std::string head_;                      // hold_calls_: what every header begins with, role_ and call_head (role to=)
+    bool track_messages_ = false;   // track thought boundaries for lazy answer and call triggers
     bool hold_calls_ = false;               // the form has a call_start: a call is held from its message's start
     bool text_only_ = false;     // no grammar and no calls: every block of a reply of blocks is a text block
     bool allow_think_ = true;    // a reply of blocks may think

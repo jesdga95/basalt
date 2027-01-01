@@ -320,7 +320,7 @@ class Parse(unittest.TestCase):
         call = ('<atem:function_calls>\n<atem:invoke name="get_weather">\n'
                 '<atem:parameter name="city">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>' + EOT)
         for opener, kind, body in ((" to=commentary", "content", "Checking."), (" to=self", "reasoning", "Plan.")):
-            for sep in (" ", ""):
+            for sep in ((" ", "", START + ROLE + " ") if kind == "reasoning" else (" ", "")):
                 reply = opener + MESSAGE + body + sep + "to=get_weather" + MESSAGE + call
                 for chunk in (None, 1, 3, 7):
                     self.assertEqual(
@@ -328,6 +328,13 @@ class Parse(unittest.TestCase):
                         [(kind, body), ("call", "get_weather", {"city": "Paris"})],
                         (opener, sep, chunk),
                     )
+
+    def test_recap_cannot_interrupt_thinking_with_an_unselected_tool(self):
+        parser = GlimmerParser(True, WEATHER + [{"name": "other"}])
+        parser.forced_tool = "other"
+        body = "Think. to=get_weather" + MESSAGE + "Recap."
+        events = parser.feed(written(" to=self" + MESSAGE + body + EOT))
+        self.assertEqual(merged(events + parser.finish()), [("reasoning", body)])
 
     def test_recap_stays_in_thought_until_message_end(self):
         for prefix in ("\n\nassistant", "<assistant", "Think.", "Ask the assistant",
@@ -512,13 +519,13 @@ class Parse(unittest.TestCase):
                     (lead, chunk),
                 )
         # Review counterexample: 500-char constrain value exceeds the 512-char core cap in both modes.
-        review_reply = " to=self" + MESSAGE + "plan. to=user constrain=" + "a" * 500 + MESSAGE + "answer" + EOT
-        self.assertEqual(merged(parse(review_reply, 1, WEATHER)), merged(parse(review_reply, None, WEATHER)))
+        over = "plan. to=self constrain=" + "a" * 500 + MESSAGE + "answer"
         # An overlong false bare header does not mask a valid short bare header after it.
-        after = " to=a-" + "b" * 500 + "-to=user" + MESSAGE + "ok"
-        reply_after = " to=self" + MESSAGE + "plan." + after + EOT
+        before = "plan. to=a-" + "b" * 500 + "-"
         for chunk in (None, 1, 3, 7):
-            self.assertEqual(merged(parse(reply_after, chunk, WEATHER)), merged(parse(reply_after, None, WEATHER)), chunk)
+            self.assertEqual(merged(parse(" to=user" + MESSAGE + over + EOT, chunk, WEATHER)), [("content", over)])
+            reply = " to=user" + MESSAGE + before + "to=self" + MESSAGE + "ok" + EOT
+            self.assertEqual(merged(parse(reply, chunk, WEATHER)), [("content", before), ("reasoning", "ok")])
         # The streaming holdback buffer stays strictly bounded at _BARE_HEADER_MAX.
         p = GlimmerParser(True, WEATHER)
         for ch in " to=self" + M_MESSAGE + "plan. to=user constrain=" + "a" * 2000:
