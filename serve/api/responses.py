@@ -222,7 +222,7 @@ def _normalize_search_entry(entry, namespace=None, ns_description="", deferred_b
         return
     flat = f"{namespace}.{name}" if namespace else name
     if kind == "custom":
-        if "description" not in entry and "format" not in entry and deferred_by_name and flat in deferred_by_name:
+        if deferred_by_name and flat in deferred_by_name:
             yield deferred_by_name[flat]
             return
         desc = entry.get("description")

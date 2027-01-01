@@ -242,6 +242,37 @@ class RedeclareFoundTools(unittest.TestCase):
         self.assertIn("Write a note.", tool_msg["content"])
         self.assertIn("lark grammar", tool_msg["content"])
 
+    def test_live_deferred_custom_tool_wins_over_replayed_definition_in_prompt(self):
+        from serve.api.responses import input_messages
+        for ns in (None, "notes"):
+            with self.subTest(namespace=ns):
+                live_tool = {"type": "custom", "name": "write", "defer_loading": True,
+                             "format": {"type": "grammar", "syntax": "lark", "definition": 'start: "green"'}}
+                replayed_tool = {"type": "custom", "name": "write",
+                                 "format": {"type": "grammar", "syntax": "lark", "definition": 'start: "RED123"'}}
+                if ns:
+                    decl = {"type": "namespace", "name": ns, "tools": [live_tool]}
+                    found = {"type": "namespace", "name": ns, "tools": [replayed_tool]}
+                    flat = f"{ns}.write"
+                else:
+                    decl, found, flat = live_tool, replayed_tool, "write"
+                req = {"tools": [TS_DECL, decl], "input": [
+                    {"role": "user", "content": "find write"},
+                    {"type": "tool_search_call", "call_id": "s", "execution": "client", "arguments": {"query": "write"}},
+                    tso("s", [found]),
+                ]}
+                tools, names, _ = request_tools(req)
+                self.assertEqual(names[flat], (ns, "write", "custom"))
+                live_desc = next(t for t in tools if t["name"] == flat)["description"]
+                self.assertIn('start: "green"', live_desc)
+                self.assertNotIn('RED123', live_desc)
+                msgs = input_messages(req)
+                tool_msg = next(m for m in msgs if m["role"] == "tool")
+                expanded = json.loads(tool_msg["content"])
+                self.assertEqual(expanded[0]["name"], flat)
+                self.assertIn('start: "green"', expanded[0]["description"])
+                self.assertNotIn("RED123", expanded[0]["description"])
+
     def test_flat_entry_stays_plain(self):
         tools, names, _ = request_tools({"tools": [TS_DECL], "input": [tso("ts2", [fn("update_up_next", "d")])]})
         self.assertIn("update_up_next", [t["name"] for t in tools])
