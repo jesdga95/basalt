@@ -39,7 +39,6 @@ struct LabLaps {
 };
 
 static std::string lab_closed;   // lab: the parts of the last prompt's end
-void lab_trace_mark(int tokens);   // lab: ops_kernels_lab.cpp
 
 // lab: LAB_PROMPT_TIGHT=MiB: a prompt's workspaces hold its own rows instead of the next power of two, and this much stays free beside
 // them instead of 1.25 GiB. The cards' experts give up that much less, which the reply would read again. -1: as before
@@ -166,14 +165,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             take_soon(false);
             laps.lap("shares");
             laps.room(m_, nc_);
-            lab_trace_mark(r.n_tokens);
             if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
                 return prompt_failed(err);
             laps.lap("run");
             laps.room(m_, nc_);
             take_soon(true);
             kv_valid_ = (int64_t) hist_.size();
-            say_state("alone");
             if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
             if (!r.more) {
                 close_prompt_path();
@@ -230,16 +227,6 @@ void Session::take_soon(bool all) {
     if (!all) return;
     soon_.clear();
     std::vector<uint8_t>().swap(soon_raw_);
-}
-
-// lab: LAB_STATE=file: sums over what each layer keeps of the text read so far (window / compressed rows / open group)
-void Session::say_state(const char* how) {
-    static const char* const path = std::getenv("LAB_STATE");
-    std::FILE* const f = path != nullptr && *path != 0 ? std::fopen(path, "a") : nullptr;
-    if (f == nullptr) return;
-    for (int c = 0; c < nc_; ++c)
-        std::fprintf(f, "%s %lld card %d:%s\n", how, (long long) hist_.size(), c, op_[(size_t) c]->lab_state((int64_t) hist_.size()).c_str());
-    std::fclose(f);
 }
 
 // lab: the prompt parts of several conversations in one pass (Prefill::run_parts), on this session's workspaces. Each keeps its caches, history and drafter rows, and what the experts
@@ -301,7 +288,6 @@ model::Result Session::prefill_group(model::ModelSession* const* ss, const model
         c.take_soon(true);
         c.kv_valid_ = (int64_t) c.hist_.size();
         if (parts[(size_t) i].left) c.whole_from_ = prefillp::whole_from(rq[i].pos + rq[i].n_tokens, kWindow);
-        c.say_state("together");
     }
     close_prompt_path();
     laps.lap("close");
@@ -712,7 +698,6 @@ void Session::forget_tier_use() {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) {
             t->forget_use();
-            if (const char* n = std::getenv("LAB_CHECK_TIER")) t->check_held(std::atoi(n));   // lab
         }
     }
 }

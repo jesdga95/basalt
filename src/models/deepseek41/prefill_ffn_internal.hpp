@@ -287,7 +287,6 @@ private:
     bool lab_keep_hot(LabGroup& lg, bool heat, std::string& err);
     void lab_keep_hot_ahead(int tl, int e0, int G, size_t bytes, Stage& D, const std::vector<uint8_t>& away, std::vector<int32_t>& card_in, std::vector<int32_t>& card_out,
                             std::vector<int32_t>& heat_in, std::vector<int32_t>& heat_out, cudaStream_t st);
-    bool lab_trace(int il, int T, const float* w, cudaStream_t st, std::string& err);
     Stage stage_[2];
     kernels::cpu::ManyRows many_;     // lab: LAB_CPU_MANY
     // lab: LAB_EARLY_UP=N: while the next layer's attention and router run, up to N experts that RAM holds and that this layer's rows would weigh the heaviest there cross into the two stages

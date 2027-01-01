@@ -198,35 +198,6 @@ void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens
     k_wsum_window<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add);
 }
 
-__global__ void k_mark_broken_rows(const float* x, int n, unsigned long long* mask) {
-    bool bad = false;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) bad = bad || !isfinite(x[(size_t) blockIdx.x * n + i]);
-    if (__syncthreads_or(bad) && threadIdx.x == 0) atomicOr(mask, 1ull << blockIdx.x);
-}
-void mark_broken_rows(const float* x, int n_rows, int n, unsigned long long* mask, void* stream) {
-    if (n_rows > 0) k_mark_broken_rows<<<std::min(n_rows, 64), 256, 0, (cudaStream_t) stream>>>(x, n, mask);
-}
-
-__global__ void k_row_sizes(WindowRowPtrs rows, const float* w, int N, int n, const float* out, float* host) {
-    const int r = blockIdx.x;
-    const float* const x = r < N ? rows.p[r] : out + (size_t) (r - N) * n;
-    __shared__ float s_sum[256];
-    float s = 0.f;
-    for (int i = threadIdx.x; i < n; i += 256) s += x[i] * x[i];
-    s_sum[threadIdx.x] = s;
-    for (int h = 128; h > 0; h >>= 1) {
-        __syncthreads();
-        if (threadIdx.x < h) s_sum[threadIdx.x] += s_sum[threadIdx.x + h];
-    }
-    __syncthreads();
-    if (threadIdx.x != 0) return;
-    host[r < N ? r : r + N] = s_sum[0];
-    if (r < N) host[N + r] = w[r];
-}
-void row_sizes(const WindowRowPtrs& rows, const float* w, int n_tokens, int k, int n, const float* out, float* host, void* stream) {
-    k_row_sizes<<<n_tokens * k + n_tokens, 256, 0, (cudaStream_t) stream>>>(rows, w, n_tokens * k, n, out, host);
-}
-
 // one block, a thread an entry
 __global__ void k_card_plan(const int* ids, kernels::ResidentTabs held, const unsigned long long* addr, int n, int k, CardPlan* p) {
     __shared__ int s_id[CardPlan::kMax], s_first[CardPlan::kMax];   // the expert (-1: not the card's), and the first entry that names it
@@ -327,34 +298,6 @@ __global__ void k_stage_routes(const int* ids, const float* w, int* to_ids, floa
 
 void stage_routes(const int32_t* ids, const float* w, int32_t* to_ids, float* to_w, int n, void* stream) {
     k_stage_routes<<<1, 64, 0, (cudaStream_t) stream>>>(ids, w, to_ids, to_w, n);
-}
-
-// lab: one block a row; the row's largest value, then the sum of the others' chances against it.
-__global__ void k_row_sure(const float* x, int n, float* out) {
-    __shared__ float s[32];
-    const int r = (int) blockIdx.x, tx = (int) threadIdx.x, nt = (int) blockDim.x, warps = nt / 32;
-    const float* v = x + (size_t) r * n;
-    float m = -INFINITY;
-    for (int i = tx; i < n; i += nt) m = fmaxf(m, v[i]);
-    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, o));
-    if (tx % 32 == 0) s[tx / 32] = m;
-    __syncthreads();
-    m = s[0];
-    for (int w = 1; w < warps; ++w) m = fmaxf(m, s[w]);
-    __syncthreads();
-    float z = 0.0f;
-    for (int i = tx; i < n; i += nt) z += expf(v[i] - m);
-    for (int o = 16; o; o >>= 1) z += __shfl_down_sync(0xffffffffu, z, o);
-    if (tx % 32 == 0) s[tx / 32] = z;
-    __syncthreads();
-    if (tx != 0) return;
-    z = 0.0f;
-    for (int w = 0; w < warps; ++w) z += s[w];
-    out[r] = 1.0f / z;
-}
-
-void row_sure(const float* x, int n_rows, int n, float* out, void* stream) {
-    if (n_rows > 0) k_row_sure<<<(unsigned) n_rows, 1024, 0, (cudaStream_t) stream>>>(x, n, out);
 }
 
 void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void* stream) {

@@ -326,38 +326,6 @@ bool KernelOps::attention_part(LayerOps& lead, int part, int r0, int il, int64_t
     return out != nullptr ? l.batch_->run(il, pos0, n_tokens, x, out, stream, err) : l.batch_->compress_only(il, pos0, n_tokens, x, stream, err);
 }
 
-std::string KernelOps::lab_state(int64_t positions) {
-    core::OnDevice here(dev_);
-    cudaDeviceSynchronize();
-    std::string out;
-    std::vector<uint8_t> h;
-    const auto sum = [&](const void* dev, size_t bytes) -> unsigned {
-        if (dev == nullptr || bytes == 0) return 0;
-        h.resize(bytes);
-        if (cudaMemcpy(h.data(), dev, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return 1;
-        uint64_t x = 14695981039346656037ull;
-        for (uint8_t b : h) x = (x ^ b) * 1099511628211ull;
-        return (unsigned) (x >> 40);
-    };
-    for (size_t il = 0; il < ring_.size(); ++il) {
-        if (!ring_[il]) continue;
-        const int ratio = g_.compress_ratio[il];
-        const size_t rows = pk_[il].empty() || ratio < 1 ? 0 : (size_t) (positions / ratio), state = st_kv_[il] ? (size_t) ratio * kLatent * 4 : 0;
-        char b[120];
-        if (const char* path = std::getenv("LAB_STATE"); path != nullptr && std::getenv("LAB_STATE_RAW") != nullptr) {   // the window's rows as they stand: [layer][rows][row bytes]
-            sum(ring_[il], (size_t) std::min<int64_t>(positions, kWindowSlots) * win_row_bytes(fmt_));
-            if (std::FILE* const f = std::fopen((std::string(path) + "." + std::to_string(positions) + "." + std::to_string(card_) + ".raw").c_str(), il == (size_t) m_.tier_lo(card_) ? "wb" : "ab"); f != nullptr) {
-                std::fwrite(h.data(), 1, h.size(), f);
-                std::fclose(f);
-            }
-        }
-        std::snprintf(b, sizeof b, " %zu:%06x/%06x/%06x", il, sum(ring_[il], (size_t) std::min<int64_t>(positions, kWindowSlots) * win_row_bytes(fmt_)),
-                      rows ? sum(comp_kv_[il], rows * lat_b_) ^ sum(comp_ik_[il], rows * idx_b_) : 0u, state ? sum(st_kv_[il], state) ^ sum(st_sc_[il], state) : 0u);
-        out += b;
-    }
-    return out;
-}
-
 AttnCaches KernelOps::caches() {
     AttnCaches c;
     c.ring = &ring_;

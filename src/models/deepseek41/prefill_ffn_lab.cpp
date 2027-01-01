@@ -7,9 +7,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include <algorithm>
-#include <cstdio>
 #include <cstdlib>
-#include <mutex>
 
 namespace basalt::models::deepseek41 {
 
@@ -618,24 +616,6 @@ bool PrefillFfnImpl::lab_keep_hot(LabGroup& lg, bool heat, std::string& err) {
             *o = -1;
             if (!stage_ok(cudaMemcpyAsync(to, destination(q), bytes, cudaMemcpyDeviceToHost, copy_), err)) return false;
         }
-    }
-    return true;
-}
-
-bool PrefillFfnImpl::lab_trace(int il, int T, const float* w, cudaStream_t st, std::string& err) {
-    const int K = g_.n_used;
-    // lab: LAB_PTRACE names a file; every layer of every prompt chunk appends {layer, tokens, k, 1} int32, the ids int32 and their weights fp32
-    static std::FILE* const lab = [] { const char* v = std::getenv("LAB_PTRACE"); return v != nullptr ? std::fopen(v, "wb") : nullptr; }();
-    if (lab != nullptr) {
-        static std::mutex mu;
-        std::vector<float> hw((size_t) T * K);
-        if (!stage_ok(cudaStreamSynchronize(st), err) || !stage_ok(cudaMemcpy(hw.data(), w, hw.size() * 4, cudaMemcpyDeviceToHost), err)) return false;
-        std::lock_guard<std::mutex> lk(mu);
-        const int32_t head[4] = {il, T, K, 1};
-        std::fwrite(head, sizeof head, 1, lab);
-        std::fwrite(h_ids_, 4, (size_t) T * K, lab);
-        std::fwrite(hw.data(), 4, hw.size(), lab);
-        std::fflush(lab);
     }
     return true;
 }

@@ -193,7 +193,6 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
         DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
     }
     route_tokens(m_, il, normed_, wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
-    if (float* to = ops_->logits_out()) copy_words(rlogits_, to, T * g_.n_expert, st);   // lab: ahead of the ids
     const bool learns = lossy_ && lossy_->learning();   // lab
     const bool chosen = learns && lossy_->route_tail_skip() > 0 && ra.prior == 0.0f && T * g_.n_used <= kernels::kRouteTailSkipMax;   // the wishes are the router's own ids
     if (learns && !chosen)
@@ -529,11 +528,6 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     const int card_lo = half == Half::Second ? head_ : 0, card_hi = half == Half::First ? 1 : nc_;
     auto& lab = lab::Clock::get();
     const auto lab_in = lab::Clock::C::now();
-    ++lab::windows_begun;
-    if (lab::Sens::get().size > 0) {   // lab
-        static std::FILE* const f = [] { const char* v = std::getenv("LAB_SENS_LOG"); return v != nullptr ? std::fopen(v, "w") : nullptr; }();
-        if (f != nullptr) std::fprintf(f, "%lld %d %ld\n", (long long) pos, T, lab::windows_begun), std::fflush(f);
-    }
     struct EndOnFirst {   // every entry point is served from the first card: the window ends where it began
         Session& s;
         ~EndOnFirst() { s.set_card(0); }
@@ -835,8 +829,6 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     if ((T > 1 || half == Half::Second) && draw_kernel_ && sampling_.n_drawn > 0)
         DS_CUDA(cudaMemcpyAsync(d_drawn_, h_drawn_, sizeof(DrawnPack), cudaMemcpyHostToDevice, stream_));
     for (int c = card_lo; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
-    static const bool look_for_nan = std::getenv("LAB_NAN") != nullptr;   // lab
-    if (look_for_nan) row_sure(logits_, T, (int) g_.n_vocab, h_sure_, st);   // lab
     if (T > 1) {
         if (draw_kernel_) {
             kernels::sample_tokens(logits_, T, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
@@ -847,14 +839,6 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         if (logits_out) DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
         DS_CUDA(core::window_sync::host_sync(stream_));
         std::copy(h_next_, h_next_ + T, next);
-        if (look_for_nan) {
-            static long windows = 0, broken = 0;
-            bool bad = false;
-            for (int r = 0; r < T; ++r) bad = bad || !(h_sure_[r] > 0.0f);
-            ++windows, broken += bad;
-            for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->nan_report(pos, T); }
-            if (bad) basalt::log::warn("basalt deepseek41", "lab: the logits of a window of %d rows at position %lld are broken (%ld of %ld windows)", T, (long long) pos, broken, windows);
-        }
         return true;
     }
     if (next) {

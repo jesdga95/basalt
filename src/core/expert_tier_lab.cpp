@@ -15,26 +15,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <random>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace basalt::core {
-
-std::string ExpertTier::lab_where(int l, int e, const uint8_t* bytes, bool on_card) const {
-    const size_t idx = (size_t) l * n_expert_ + (size_t) e;
-    const uint64_t n = blob_bytes_at(l, e);
-    std::vector<uint8_t> want(n), got(n);
-    std::string s = "slot " + std::to_string(res_[idx]) + ", place " + std::to_string(ram_idx_[idx]);
-    if (!bytes || !platform::pread_all(s_.fd, want.data(), n, blob_off_at(l, e))) return s + ", not compared";
-    if (on_card) (void) cudaMemcpy(got.data(), bytes, n, cudaMemcpyDeviceToHost);
-    else std::memcpy(got.data(), bytes, n);
-    uint64_t differ = 0, first = n, last = 0;
-    for (uint64_t i = 0; i < n; ++i)
-        if (got[i] != want[i]) ++differ, first = std::min(first, i), last = i;
-    return s + (differ == 0 ? ", bytes as in the file" : ", " + std::to_string(differ) + " of " + std::to_string(n) + " bytes differ, from " + std::to_string(first) + " to " + std::to_string(last));
-}
 
 void ExpertTier::touch(int layer, const int32_t* ids, int k) {
     for (int i = 0; i < k; ++i)
@@ -59,36 +44,6 @@ bool ExpertTier::open_later(std::string& err) {
     if (lab_rule() == 1 && !hot_.empty()) sq_.assign(hot_.size(), {}), sq_at_.assign(hot_.size(), 0);
     later_reads_ = std::make_unique<core::LabQueueReads>();
     return later_.empty() || later_reads_->open(s_.path, s_.fd, d ? std::atoi(d) : 4, err);
-}
-
-void ExpertTier::check_held(int n) {
-    settle();
-    static std::mt19937_64 rng(1);
-    int card = 0, ram = 0, wrong = 0;
-    std::vector<uint8_t> want, got;
-    for (int i = 0, tries = 0; i < n && tries < 40000; ++tries) {
-        const int l = (int) (rng() % (uint64_t) n_layers_), e = (int) (rng() % (uint64_t) n_expert_);
-        const int32_t slot = res_[(size_t) l * n_expert_ + e];
-        if (slot < 0 && !pinned(l, e)) continue;
-        ++i;
-        const uint64_t bytes = blob_bytes_at(l, e);
-        want.resize(bytes), got.resize(bytes);
-        if (!platform::pread_all(s_.fd, want.data(), bytes, blob_off_at(l, e))) { ++wrong; continue; }
-        if (slot >= 0) {
-            ++card;
-            wrong += cudaMemcpy(got.data(), slot_ptr(slot), bytes, cudaMemcpyDeviceToHost) != cudaSuccess || std::memcmp(got.data(), want.data(), bytes) != 0;
-        }
-        if (pinned(l, e)) {
-            ++ram;
-            wrong += std::memcmp(blob_of(l, e), want.data(), bytes) != 0;
-        }
-    }
-    basalt::log::info(s_.area.c_str(), "check: %d experts on the card and %d in RAM compared with the file, %d differ", card, ram, wrong);
-    static const char* const path = std::getenv("LAB_LOG");
-    if (std::FILE* const f = path != nullptr && *path != 0 ? std::fopen(path, "a") : nullptr; f != nullptr) {
-        std::fprintf(f, "check: %d experts on the card and %d in RAM compared with the file, %d differ\n", card, ram, wrong);
-        std::fclose(f);
-    }
 }
 
 void ExpertTier::pool_open() {

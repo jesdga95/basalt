@@ -122,12 +122,6 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
         return {model::Status::Error, err};
     }
     last_drawn_ = d;
-    static std::FILE* const blocks = [] { const char* v = std::getenv("LAB_BLOCK_LOG"); return v != nullptr ? std::fopen(v, "w") : nullptr; }();   // a line a block: position, the token there, its guesses with their stated chances
-    if (blocks != nullptr) {
-        std::fprintf(blocks, "%lld %d", (long long) d.pos, d.anchor);
-        for (int i = 0; i < d.n; ++i) std::fprintf(blocks, " %d:%.4f", d.token[i], (double) d.conf[i]);
-        std::fputc('\n', blocks), std::fflush(blocks);
-    }
     n = std::min(max_n, d.n);
     std::copy(d.token, d.token + n, ids);
     std::copy(d.conf, d.conf + n, conf);
@@ -153,7 +147,7 @@ const std::vector<std::pair<float, int>>& Session::wait_start() {
 void Session::set_care(uint32_t rows, int64_t pos, int lo, int hi) {
     static const float usual = [] { const char* v = std::getenv("LAB_WAIT"); return v != nullptr ? (float) std::atof(v) : 1.0f; }();
     float fast = usual;
-    // LAB_AUTO=on:off:x: LAB_WAIT and the quick rules for RAM's experts (LAB_RAM_MOST, LAB_PLAN, LAB_PLAN_LATE) hold as long as they leave out less than the part `on` of the routed weight; from `off` on
+    // LAB_AUTO=on:off:x: LAB_WAIT and the quick rules for RAM's experts (LAB_PLAN, LAB_PLAN_LATE) hold as long as they leave out less than the part `on` of the routed weight; from `off` on
     // the limit x and the rules of the mode "fast", until the topic is an easier one again. What they would leave out is counted in every window
     static const std::array<double, 3> automatic = [] {
         std::array<double, 3> v{0.0, 0.0, 0.25};

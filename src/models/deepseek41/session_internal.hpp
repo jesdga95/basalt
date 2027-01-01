@@ -184,7 +184,6 @@ public:
     void batch_care(const model::BatchView& v);   ///< the same for a window that several chats share
     static const std::vector<std::pair<float, int>>& wait_start();
     int64_t reply_from_ = -1;     ///< where the reply began: the first window behind a prompt
-    float* h_sure_ = nullptr;     ///< [kMaxWindow] mapped: the last window's rows' chances (LAB_NAN)
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result prepare() override;
@@ -362,7 +361,6 @@ private:
     void release_short_prompt();
     void close_prompt_path(bool reset_prompt = true);
     void tap_features();
-    void say_state(const char* how);   // lab
     void take_soon(bool all);          // lab: prefill_soon's reads: the first Engram layer's have landed (all: every one)
     std::vector<uint8_t> soon_raw_;
     std::vector<ngram::PleReader::Ticket> soon_;

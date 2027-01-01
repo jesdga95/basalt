@@ -1,147 +1,15 @@
-// src/models/deepseek41/ops_kernels_lab.cpp - lab: KernelOps beside the usual routed experts: windows that the cards plan themselves (LAB_PLAN), a layer's books kept late, what the look ahead is told, traces and checks.
+// src/models/deepseek41/ops_kernels_lab.cpp - lab: KernelOps beside the usual routed experts: windows that the cards plan themselves (LAB_PLAN), a layer's books kept late, what the look ahead is told.
 #include "models/deepseek41/ops_kernels_internal.hpp"
 #include "basalt/core/lab_clock.hpp"
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <vector>
 
 namespace basalt::models::deepseek41 {
 
-// lab: LAB_TRACE names a file; every layer of every decode window appends {layer, rows, k, width or 0} int32, the ids int32 and, with LAB_TRACE_X set,
-// the experts' input rows as fp16 (with LAB_TRACE_L the router's logits of all experts instead)
-static std::FILE* lab_trace_file() {
-    static std::FILE* f = [] { const char* p = std::getenv("LAB_TRACE"); std::FILE* o = p != nullptr ? std::fopen(p, "wb") : nullptr; if (o != nullptr) std::setvbuf(o, nullptr, _IOFBF, 1 << 24); return o; }();
-    return f;
-}
-
-// a prompt of `tokens` tokens stands between the windows here: {-1, tokens, 0, 0}
-void lab_trace_mark(int tokens) {
-    const int32_t head[4] = {-1, tokens, 0, 0};
-    if (std::FILE* const f = lab_trace_file(); f != nullptr) std::fwrite(head, sizeof head, 1, f), std::fflush(f);
-}
-
-void lab_trace(int il, int rows, int k, int width, const int32_t* ids, const float* x, int n_expert, const float* logits) {
-    std::FILE* const f = lab_trace_file();
-    static const bool with_l = std::getenv("LAB_TRACE_L") != nullptr, with_x = std::getenv("LAB_TRACE_X") != nullptr || with_l;
-    if (f == nullptr) return;
-    if (with_l) width = logits != nullptr ? n_expert : 0, x = logits;
-    static const std::string only = [] { const char* v = std::getenv("LAB_TRACE_XL"); std::string s = v != nullptr ? "," + std::string(v) + "," : std::string(); std::replace(s.begin(), s.end(), '+', ','); return s; }();   // LAB_TRACE_XL=3+10: the rows of these layers alone
-    const bool wide = with_x && (only.empty() || only.find("," + std::to_string(il) + ",") != std::string::npos);
-    const int32_t head[4] = {il, rows, k, wide ? width : 0};
-    std::fwrite(head, sizeof head, 1, f);
-    std::fwrite(ids, 4, (size_t) rows * k, f);
-    if (!wide) return;
-    static std::vector<_Float16> h;
-    h.resize((size_t) rows * width);
-    for (size_t i = 0; i < h.size(); ++i) h[i] = (_Float16) x[i];
-    std::fwrite(h.data(), 2, h.size(), f);
-}
-
-static bool finite_row(const float* x, int n) {
-    bool ok = true;
-    for (int i = 0; i < n; ++i) ok = ok && std::isfinite(x[i]);
-    return ok;
-}
-
-// lab: LAB_SIZES=file: for every expert of a window {int32 layer, int32 expert, fp32 weight, fp32 squared length of its output, fp32 squared length of the layer's whole sum}: written when the layer comes round again
-// (the words of its last window have landed by then). For exact runs without the look ahead (LAB_GHOST=0): with it a layer that waits sums in two parts
-static std::FILE* size_file() {
-    static std::FILE* const f = [] { const char* v = std::getenv("LAB_SIZES"); return v != nullptr ? std::fopen(v, "wb") : nullptr; }();
-    return f;
-}
-
-void KernelOps::size_note(int il, int T) {
-    std::FILE* const f = size_file();
-    if (f == nullptr) return;
-    if (size_.empty()) {
-        size_.resize((size_t) g_.n_layers);
-        if (cudaHostAlloc((void**) &size_host_, (size_t) g_.n_layers * kSizeFloats * 4, cudaHostAllocMapped) != cudaSuccess) std::abort();
-    }
-    SizeNote& s = size_[(size_t) il];
-    const float* const h = size_host_ + (size_t) il * kSizeFloats;
-    const int K = g_.n_used, N = (int) s.ids.size();
-    for (int r = 0; s.out && r < N; ++r) {
-        const struct { int32_t il, e; float w, e2, out2; } rec{il, s.ids[(size_t) r], h[N + r], h[r], h[2 * N + r / K]};
-        if (rec.e >= 0) std::fwrite(&rec, sizeof rec, 1, f);
-    }
-    s.ids.assign(h_ids_, h_ids_ + T * K);
-    s.out = false;
-}
-
-float* KernelOps::size_out(int il) {
-    if (size_file() == nullptr || size_.empty() || size_[(size_t) il].ids.size() * 2 + 32 > kSizeFloats) return nullptr;
-    size_[(size_t) il].out = true;
-    return size_host_ + (size_t) il * kSizeFloats;
-}
-
-void KernelOps::nan_inputs(int il, int T, int planned) {
-    if (nan_.empty()) {
-        nan_.resize((size_t) g_.n_layers);
-        if (cudaHostAlloc((void**) &nan_mask_, (size_t) 2 * g_.n_layers * 8, cudaHostAllocMapped) != cudaSuccess) std::abort();
-        std::fill(nan_mask_, nan_mask_ + 2 * g_.n_layers, 0ull);
-    }
-    nan_[(size_t) il].T = T, nan_[(size_t) il].planned = planned;
-    for (int t = 0; t < T; ++t)
-        if (!finite_row(h_x_ + (size_t) t * g_.n_embd, g_.n_embd) && nan_said_++ < 200)
-            basalt::log::warn("basalt deepseek41", "lab nan: layer %d, row %d of %d (%s): the experts' input is broken", il, t, T, planned ? "planned" : "usual");
-}
-
-void KernelOps::nan_places(int il, const core::ExpertTier::Lookup& lk, bool reading, const char* what) {
-    static long looked = 0, lost = 0;
-    for (int i = 0; i < lk.k; ++i) {
-        if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading || lk.host[i] == nullptr) continue;
-        const bool ok = tier_->lab_still(il - tier_lo_, lk.experts[i], lk.host[i]);
-        ++looked, lost += !ok;
-        if (!ok && nan_said_++ < 200)
-            basalt::log::warn("basalt deepseek41", "lab places: layer %d, expert %d (%s, %s) lost its place while the processor was at it", il, lk.experts[i], what, reading ? "read" : "RAM");
-        if (looked % 5000 == 0) basalt::log::info("basalt deepseek41", "lab places: %ld experts of the processor looked at, %ld lost their place", looked, lost);
-    }
-}
-
-void KernelOps::nan_host(const char* what, int il, const core::ExpertTier::Lookup& lk, const int* start, const int* row, const float* rows, bool reading) {
-    nan_places(il, lk, reading, what);
-    for (int i = 0; i < lk.k; ++i) {
-        if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
-        for (int j = start[i]; j < start[i + 1]; ++j) {
-            if (finite_row(rows + (size_t) row[j] * g_.n_embd, g_.n_embd)) continue;
-            if (nan_said_++ < 200)
-                basalt::log::warn("basalt deepseek41", "lab nan: layer %d, entry %d, expert %d (%s, %s): the processor's row is broken; %s", il, row[j], lk.experts[i], what, reading ? "read" : "RAM",
-                                  tier_->lab_where(il - tier_lo_, lk.experts[i], lk.host[i], false).c_str());
-            break;
-        }
-    }
-}
-
-void KernelOps::nan_card(int il, int T, const core::ExpertTier::Lookup& lk, const int* uidx, const float* out, void* stream) {
-    NanLayer& l = nan_[(size_t) il];
-    const int N = std::min(T * g_.n_used, 64);
-    for (int r = 0; r < N; ++r) l.id[r] = lk.experts[uidx[r]], l.dev[r] = lk.dev[uidx[r]];
-    if (stream == nullptr) return;
-    mark_broken_rows(ex_rows_, N, g_.n_embd, nan_mask_ + il, stream);
-    mark_broken_rows(out, T, g_.n_embd, nan_mask_ + g_.n_layers + il, stream);
-}
-
-void KernelOps::nan_report(int64_t pos, int n_tokens) {
-    if (nan_.empty()) return;
-    for (int il = 0; il < g_.n_layers; ++il) {
-        const unsigned long long rows = nan_mask_[il], sum = nan_mask_[g_.n_layers + il];
-        nan_mask_[il] = nan_mask_[g_.n_layers + il] = 0;
-        const NanLayer& l = nan_[(size_t) il];
-        for (int r = 0; r < 64 && rows != 0; ++r)
-            if ((rows >> r & 1ull) && l.dev[r] != nullptr && nan_said_++ < 200)
-                basalt::log::warn("basalt deepseek41", "lab nan: position %lld, layer %d, entry %d, expert %d: the card's row is broken; %s", (long long) pos, il, r, l.id[r],
-                                  tier_->lab_where(il - tier_lo_, l.id[r], l.dev[r], true).c_str());
-        if (sum != 0 && nan_said_++ < 200)
-            basalt::log::warn("basalt deepseek41", "lab nan: position %lld, layer %d (%d rows, %s): the sum is broken in rows %llx", (long long) pos, il, n_tokens, l.planned ? "planned" : "usual", sum);
-    }
-}
-
-// The routed experts of a window. The tier is asked once per distinct expert of the window; each card runs what it holds
-// over every row that routed to it, the CPU does the same for the rest.
 // CUDA loads a kernel at its first launch, and that may wait for the whole card: behind a word that the host has yet to raise it would wait for good. So the kernels that
 // planned_window launches behind its word run once here, with nothing to do.
 void KernelOps::set_plan(const int32_t* ids) {
@@ -153,11 +21,6 @@ void KernelOps::set_plan(const int32_t* ids) {
     make_card_plan(ids, {}, nullptr, 0, 1, static_cast<CardPlan*>(ex_plan_), s);
     weighted_sum_choices(ids, {}, ex_rows_, ex_rows_, ex_rows_, 1, 0, 0, ex_rows_, s, nullptr);
     weighted_sum_late(ids, {}, ex_rows_, ex_rows_, ex_rows_, nullptr, nullptr, ex_rows_, 1.f, 1, 0, 0, ex_rows_, s, nullptr);
-    if (nan_on()) {
-        unsigned long long* m = nullptr;
-        cudaHostAlloc((void**) &m, 8, cudaHostAllocMapped);
-        mark_broken_rows(ex_rows_, 1, 1, m, s);
-    }
     kernels::wait_word(d_join_, *h_join_, s);
     cudaStreamSynchronize(s);
     cudaStreamDestroy(s);
@@ -184,13 +47,6 @@ bool KernelOps::planned_window(int il, int T, const float* w, float* out, float*
     auto* const plan = static_cast<CardPlan*>(ex_plan_);
     make_card_plan(plan_ids_, held, tier_->card_addrs(tl), N, K, plan, stream);
     kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], plan->ptr, plan->start, &plan->ng, plan->dst, plan->tok, N, N, ex_xq_, ex_scr_, ex_rows_, stream);
-    static const bool check = std::getenv("LAB_PLAN_CHECK") != nullptr;   // lab: the host makes the same plan and compares
-    static cudaStream_t check_st[2] = {};
-    static cudaEvent_t check_ev[2] = {};
-    if (check) {
-        if (check_st[card_] == nullptr) cudaStreamCreateWithFlags(&check_st[card_], cudaStreamNonBlocking), cudaEventCreateWithFlags(&check_ev[card_], cudaEventDisableTiming);
-        cudaEventRecord(check_ev[card_], st);
-    }
     core::JoinWord jw;
     CpuJoin join;
     jw.word = h_join_;
@@ -203,7 +59,6 @@ bool KernelOps::planned_window(int il, int T, const float* w, float* out, float*
                           late_most(), T, K, n, out, stream, shared_out);
     else
         weighted_sum_choices(plan_ids_, held, ex_rows_, d_rows_, w, T, K, n, out, stream, shared_out);
-    if (nan_on() && nan_mask_ != nullptr) mark_broken_rows(ex_rows_, std::min(N, 64), n, nan_mask_ + il, stream), mark_broken_rows(out, T, n, nan_mask_ + g_.n_layers + il, stream);
     settle();   // the last layer's books, now that the card has work
     tier_->pump(tl, 0);
     next_head(tl, true, st);
@@ -224,10 +79,8 @@ bool KernelOps::planned_window(int il, int T, const float* w, float* out, float*
         lab.lap(lab::kIds, lap);
         tier_->finish_cpu();
         late_open_ = false;
-        if (nan_on() && books_.promote && books_.tl == tl - 1) nan_places(il - 1, books_.lk, false, "a layer late");   // the last layer's lookup stands in its books
         lab.lap(lab::kCpu, lap);
     }
-    if (nan_on()) nan_inputs(il, T, 1);
     if (tier_->learning()) take_wants(T), lab_quiet(il);
     lab.lap(lab::kIds, lap);
     take_choices(il, T);
@@ -257,25 +110,6 @@ bool KernelOps::planned_window(int il, int T, const float* w, float* out, float*
     sc_->ids_read = false;
     core::ExpertTier::Lookup lk;
     if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
-    if (nan_on()) nan_card(il, T, lk, uidx, nullptr, nullptr);
-    if (check) {
-        static CardPlan* got = [] { void* p = nullptr; cudaHostAlloc(&p, sizeof(CardPlan), cudaHostAllocPortable); return static_cast<CardPlan*>(p); }();
-        static long long plans = 0, wrong = 0, groups = 0;
-        cudaEventSynchronize(check_ev[card_]);
-        cudaMemcpyAsync(got, plan, sizeof(CardPlan), cudaMemcpyDeviceToHost, check_st[card_]);
-        cudaStreamSynchronize(check_st[card_]);
-        int g = 0, e = 0;
-        bool same = true;
-        for (int i = 0; i < nu; ++i) {
-            if (!lk.dev[i]) continue;
-            same = same && got->ptr[g] == (unsigned long long) lk.dev[i] && got->start[g] == e;
-            for (int j = start[i]; j < start[i + 1]; ++j, ++e) same = same && got->dst[e] == row[j] && got->tok[e] == tok[j];
-            ++g;
-        }
-        same = same && got->ng == g && got->start[g] == e;
-        ++plans, wrong += !same, groups += g;
-        if (plans % 4000 == 0) basalt::log::info("basalt deepseek41", "lab plan: %lld plans of the cards compared with the host's (%.1f experts each), %lld differ", plans, (double) groups / (double) plans, wrong);
-    }
     bool cpu = false, reading = false;
     for (int i = 0; i < nu; ++i) {
         reading = reading || lk.reading[i];
@@ -301,10 +135,8 @@ bool KernelOps::planned_window(int il, int T, const float* w, float* out, float*
                     for (int j = start[i]; j < start[i + 1]; ++j) std::memcpy(sc_->h_late[il & 1] + (size_t) row[j] * n, h_rows_ + (size_t) row[j] * n, (size_t) n * 4);
         };
         if (now) tier_->start_cpu_rows(tl, h_x_, here, start, tok, row, h_rows_), tier_->finish_cpu(), also_late(here, false);
-        if (nan_on() && now) nan_host("planned", il, here, start, row, h_rows_, false);
         if (reading) {
             if (!tier_->run_reading_cpu(tl, h_x_, lk, start, tok, row, h_rows_, err)) return false;
-            if (nan_on()) nan_host("planned", il, lk, start, row, h_rows_, true);
             also_late(lk, true);
         }
         lab.lap(lab::kCpu, lap);

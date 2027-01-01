@@ -40,11 +40,6 @@ void put_words(const void* src, void* dst, int n_words, void* stream);
 /// dst[0..n) = src[0..n) (n a multiple of 4, device rows to mapped host memory or back), as a kernel of one vector move
 /// per thread.
 void copy_rows(const float* src, float* dst, int n, void* stream);
-/// lab: sets bit r of *mask (64 bit, mapped) where row r < 64 of x (n floats a row) holds a value that is not finite.
-void mark_broken_rows(const float* x, int n_rows, int n, unsigned long long* mask, void* stream);
-struct WindowRowPtrs;
-/// lab: LAB_SIZES: to mapped host memory: [r] the squared length of row r of `rows` (n_tokens * k of them), [n_tokens * k + r] its weight, then the squared length of each row of `out`.
-void row_sizes(const WindowRowPtrs& rows, const float* w, int n_tokens, int k, int n, const float* out, float* host, void* stream);
 
 /// Copies n_tokens x n_embd floats from `x` to mapped host memory `dst_host` and quantizes `x` to Q8_1 blocks at
 /// `dst_q8_1` in a single pass (bitwise identical to copy_rows + quantize_q8_1_rows).
@@ -102,8 +97,6 @@ void stage_routes(const int32_t* ids, const float* w, int32_t* to_ids, float* to
 
 /// out[r] = index of the first largest of x[r][0..n) for r < n_rows; `ws` is device scratch of argmax_workspace_bytes().
 void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void* stream);
-/// lab: out[r] = the chance of row r's best token (softmax over its n logits); `out` may be mapped host memory.
-void row_sure(const float* x, int n_rows, int n, float* out, void* stream);
 
 /// *out = index of the first largest of x[0..n); `ws` is device scratch of argmax_workspace_bytes().
 void argmax_index(const float* x, int n, int32_t* out, void* ws, void* stream);

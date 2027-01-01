@@ -183,7 +183,6 @@ public:
     void begin_token(int n_tokens = 1);
     /// At prompt start, reset lookup counts for both tiers while keeping placements and recency stamps.
     void forget_use();
-    void check_held(int n);   ///< lab: LAB_CHECK_TIER=N compares N random experts held on the card and in RAM with the file, byte for byte, and logs the result
     /// Land queued copies, stamp and count picks, and start file reads unless visit_reads(). A dropped id
     /// (-1 with route_tail_skip) has no source or stamp and skips fetch, promotion and CPU work.
     bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
@@ -338,8 +337,6 @@ public:
     /// lab: LAB_PLAN=1: a decode window that waits for no read is computed by what publish_held told the card at its start: the card finds its experts itself (card_addrs: [n_expert] the bytes' addresses, 0 where the card has none), and `lookup` with `published` gives the processor the rest, by the same table.
     static bool lab_plan(); const unsigned long long* card_addrs(int layer) const { return addr_dev_ != nullptr ? addr_dev_ + (size_t) layer * n_expert_ : nullptr; }
     void set_published(bool on) { published_ = on; } bool waits_for_reads() const;   ///< may a row of this window wait for the drive more than once in a while?
-    bool lab_still(int layer, int e, const uint8_t* bytes) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0 && blob_of(layer, e) == bytes; }   ///< lab: does the expert still own the place it was computed from?
-    std::string lab_where(int layer, int e, const uint8_t* bytes, bool on_card) const;   ///< lab: do these bytes equal the file's, and where does the tier think the expert is?
     bool published_in_ram(int layer, int e) const { return !held_pub_.empty() && held_pub_[(size_t) layer * n_expert_ + e] == 1; }   ///< does the card think so?
     /// `layer`'s held table as the routing kernels read it (empty without route_lossy()).
     kernels::ResidentTabs held_tabs(int layer) const;

@@ -280,11 +280,6 @@ bool KernelOps::ensure_staging(std::string& err) {
                 return false;
             }
         }
-        if (std::getenv("LAB_TRACE_L") != nullptr && (!c.host((void**) &c.h_logits, (size_t) rows * g_.n_expert * 4, kMapped) ||
-                                                      cudaHostGetDevicePointer((void**) &c.d_logits_host, c.h_logits, 0) != cudaSuccess)) {
-            err = "deepseek41: cannot allocate the lab's logit buffer";
-            return false;
-        }
         if (core::ExpertTier::lab_early() > 0) {
             c.early_rows = rows;
             const size_t words = (size_t) g_.n_layers * rows * g_.n_expert;

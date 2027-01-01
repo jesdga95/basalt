@@ -3,14 +3,12 @@
 #include "basalt/core/lab_clock.hpp"
 
 #include <algorithm>
-#include <cmath>
-#include <cstdio>
 #include <cstdlib>
-#include <functional>
-#include <vector>
 
 namespace basalt::models::deepseek41 {
 
+// The routed experts of a window. The tier is asked once per distinct expert of the window; each card runs what it holds
+// over every row that routed to it, the CPU does the same for the rest.
 bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, float* shared_out, void* stream,
                           std::string& err) {
     // (choices that an earlier layer left behind are found by a sync of the stream, which a planned window must not do: its own word is not up yet)
@@ -57,17 +55,9 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     if (il == 0) lab.window(T);
     auto lap = lab::Clock::C::now();
     await_ids(st, T * K);
-    if (nan_on()) nan_inputs(il, T, 0);
     if (tier_ && tier_->learning()) take_wants(T), lab_quiet(il);
     lab.lap(lab::kIds, lap);
     take_choices(il, T);
-    lab_trace(il, T, K, n, h_ids_, h_x_, g_.n_expert, sc_->h_logits);
-    if (const lab::Sens& q = lab::Sens::get(); q.size > 0) {   // lab: this window's group of layers keeps the heaviest experts only
-        const int groups = (g_.n_layers + q.size - 1) / q.size, turn = (int) (lab::windows_begun % (groups + 1));
-        for (int t = 0; turn < groups && il / q.size == turn && t < T; ++t)
-            for (int k = q.keep; k < K; ++k) h_ids_[t * K + k] = -1;
-    }
-    size_note(il, T);
     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
     int32_t uniq[core::ExpertTier::kMaxK];
     int nu = 0;
@@ -351,21 +341,17 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
             overlap_ctx_ = nullptr;
             if (!fn(ctx)) return false;
         }
-        if (nan_on()) nan_card(il, T, lk, uidx, out, stream);
         lab.lap(lab::kLaunch, lap);
         if (cpu) join.now();
-        if (nan_on()) nan_host("beside reads", il, lk, start, row, h_rows_, false);
         jw.raise();
         lab.lap(lab::kCpu, lap);
         if (lab.every) { int nr = 0; for (int i = 0; i < lk.k; ++i) nr += lk.reading[i]; lab.layer(nr, cpu); }
         if (!ghost_wait(il, T, lk, start, tok, row, err)) return false;
-        if (nan_on()) nan_host("after a look ahead", il, lk, start, row, h_rows_, true);
         lap = lab::Clock::C::now();
         ghost_back(il, T, stream);
         WindowRowPtrs rest{};
         for (int r = 0; r < T * K; ++r) rest.p[r] = lk.reading[uidx[r]] ? d_rows_ + (size_t) r * n : gh_zero_;
         weighted_sum_window(rest, gh_w_, T, K, n, out, stream, gh_sum_);
-        if (nan_on()) mark_broken_rows(out, T, n, nan_mask_ + g_.n_layers + il, stream);
         keep_books(tl, T, lk, uniq, nu, true, 2 + T, st);
         lab.lap(lab::kRest, lap);
         return true;
@@ -373,15 +359,10 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
     // launch and the next layer's are off the path from the last rows to the sum
     WindowRowPtrs rp{};
-    const float* zero = tier_->zero_row();
-    if (zero == nullptr && lab::Sens::get().size > 0) {   // lab: the exact mode has none
-        if (lab_zero_ == nullptr && (!alloc((void**) &lab_zero_, (size_t) n * 4) || cudaMemset(lab_zero_, 0, (size_t) n * 4) != cudaSuccess)) return oom(err);
-        zero = lab_zero_;
-    }
     for (int r = 0; r < T * K; ++r)
         rp.p[r] = (lk.dev[uidx[r]] || (p2p_direct && lk.peer[uidx[r]]))
                       ? ex_rows_ + (size_t) r * n
-                      : lk.dropped[uidx[r]] ? zero : d_rows_ + (size_t) r * n;
+                      : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
     if (p2p_join) {
         kernels::wait_word(d_peer_join_, peer_seq, stream);
     } else if (cpu || reading || on_peer) {
@@ -391,8 +372,6 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         kernels::wait_word(d_join_, jw.value, stream);
     }
     weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
-    if (float* const h = size_out(il)) row_sizes(rp, w, T, K, n, out, h, stream);
-    if (nan_on()) nan_card(il, T, lk, uidx, out, stream);
     if (!reading && !peer) next_head(tl, cpu, st);
     // Run any deferred host overlap work while GPU, peer, and CPU experts are all executing concurrently.
     bool overlap_ok = true;
@@ -410,10 +389,8 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     if (sc_->h_early) tier_->warm_start(card_ & 1);   // lab
     lab.lap(lab::kCpu, lap);
     if (lab.every) { int nr = 0; for (int i = 0; i < lk.k; ++i) nr += lk.reading[i]; lab.layer(nr, cpu); }
-    if (nan_on() && cpu) nan_host("usual", il, lk, start, row, h_rows_, false);
     if (reading) {
         if (!tier_->run_reading_cpu(tl, h_x_, lk, start, tok, row, h_rows_, err)) return false;
-        if (nan_on()) nan_host("usual", il, lk, start, row, h_rows_, true);
     }
     lap = lab::Clock::C::now();   // the reads count their own time
     // When direct P2P signaling orders the primary weighted sum and gap event behind the peer scatter, return before
@@ -518,7 +495,6 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     }
     lab.lap(lab::kIds, lap);
     take_choices(il, 1);
-    lab_trace(il, 1, K, g_.n_embd, h_ids_, h_x_, g_.n_expert, sc_->h_logits);
     core::ExpertTier::Lookup lk;
     if (ghost_) gh_t0_ = std::chrono::steady_clock::now();
     if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;

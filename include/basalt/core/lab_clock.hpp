@@ -9,21 +9,6 @@
 
 namespace basalt::lab {
 
-inline long windows_begun = 0;   // decode windows since the start (Session::step_impl)
-
-/// LAB_SENS=S:KEEP: how much does each group of S layers matter? In every window another group (the last turn: none) keeps only the KEEP heaviest experts of a token. LAB_SENS_LOG=file: position, rows and turn of every window.
-struct Sens {
-    int size = 0, keep = 1;
-    static const Sens& get() {
-        static const Sens s = [] {
-            Sens o;
-            if (const char* v = std::getenv("LAB_SENS")) std::sscanf(v, "%d:%d", &o.size, &o.keep);
-            return o;
-        }();
-        return s;
-    }
-};
-
 enum Part { kIds, kLaunch, kCpu, kReadWait, kReadCpu, kRest, kParts };
 
 struct Clock {

@@ -87,8 +87,6 @@ public:
         err = "deepseek41: this layer ops implementation has no batched compressor";
         return false;
     }
-    /// lab: LAB_STATE=1: a sum over what each layer keeps of the first `positions` tokens, to compare two ways of reading them.
-    virtual std::string lab_state(int64_t positions) { (void) positions; return {}; }
     /// The workspaces of attention_batch and compress_batch for chunks of up to `max_tokens`: a prompt's, opened and
     /// released with its other workspaces so the expert tier plans for them.
     virtual bool open_batch(int max_tokens, std::string& err) { (void) max_tokens; (void) err; return true; }
@@ -150,8 +148,6 @@ public:
     /// What waits for an idle bus goes now, once a token's or window's last launches went out: its copies yield to the
     /// output's and the next window's, and land while the drafter runs.
     virtual void end_window() {}
-    /// lab: LAB_NAN=2: logs where a window's values stopped being numbers (after the window's last sync).
-    virtual void nan_report(int64_t pos, int n_tokens) { (void) pos, (void) n_tokens; }
     /// A verify window: attention of the `n_tokens` staged rows; `x`, `out`: [n_tokens][n_embd].
     virtual bool attention_window(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// A batch window's attention on this card's shared scratch: the projections over all `rows` rows of `x` (`out`:
@@ -176,8 +172,6 @@ public:
     virtual void stage_ids(int n_tokens, const int32_t* ids, void* stream) = 0;
     /// lab: where route_wants writes a window's missing experts for the host, or null.
     virtual int32_t* wants_out() { return nullptr; }
-    /// lab: where a window's router logits go for LAB_TRACE_L, or null.
-    virtual float* logits_out() { return nullptr; }
     /// lab: where layer `il`'s look ahead goes for the host (DsModel::early_gate), or null.
     virtual float* early_out(int il) { (void) il; return nullptr; }
     /// lab: LAB_WARM: the head being launched writes the next layer's names to early_out.

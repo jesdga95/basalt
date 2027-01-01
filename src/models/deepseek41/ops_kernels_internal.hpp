@@ -127,7 +127,6 @@ struct CardScratch {
     float *h_rw = nullptr, *d_rw_host = nullptr;           // lab: LAB_PLAN_LATE: the routed weights beside the ids
     float *h_late[2] = {}, *d_late[2] = {};                // lab: the late experts' rows, of even and of odd layers
     float* d_pend[2] = {};                                 // lab: LAB_PLAN_LATE: their weights, on the card
-    float *h_logits = nullptr, *d_logits_host = nullptr;   // lab: LAB_TRACE_L, the router's logits of a window
     float *h_early = nullptr, *d_early_host = nullptr;     // lab: [layer][row][expert] the look ahead's logits
     int early_rows = 0;
     uint32_t *h_join = nullptr, *d_join = nullptr;   // the word a layer's weighted sum waits for (mapped)
@@ -230,17 +229,6 @@ public:
         settle();
         if (tier_) tier_->begin_token(n_tokens);
     }
-    void nan_report(int64_t pos, int n_tokens) override;
-    /// lab: LAB_NAN=2: a layer's rows as this window computes them: the inputs and the processor's rows are looked at here, the card's by it.
-    struct NanLayer { int T = 0, planned = 0; int32_t id[64]; const uint8_t* dev[64]; };
-    std::vector<NanLayer> nan_;
-    unsigned long long* nan_mask_ = nullptr;   // mapped: [layer] the card's rows, [n_layers + layer] the sum's
-    int nan_said_ = 0;
-    void nan_places(int il, const core::ExpertTier::Lookup& lk, bool reading, const char* what);   // does every expert the processor has just computed still own its place?
-    static bool nan_on() { static const bool on = [] { const char* v = std::getenv("LAB_NAN"); return v != nullptr && std::atoi(v) >= 2; }(); return on; }
-    void nan_inputs(int il, int T, int planned);
-    void nan_host(const char* what, int il, const core::ExpertTier::Lookup& lk, const int* start, const int* row, const float* rows, bool reading);
-    void nan_card(int il, int T, const core::ExpertTier::Lookup& lk, const int* uidx, const float* out, void* stream);
     void end_window() override {
         settle();
         if (tier_) {
@@ -257,7 +245,6 @@ public:
                          void* stream, std::string& err) override;
     bool attention_part(LayerOps& lead, int part, int r0, int il, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) override;
     AttnCaches caches();
-    std::string lab_state(int64_t positions) override;
     bool open_batch(int max_tokens, std::string& err) override;
     void close_batch() override;
     bool batch_open(std::string& err) const;
@@ -332,7 +319,6 @@ public:
     void next_head(int tl, bool copies, cudaStream_t st);
     bool await_ids(cudaStream_t st, int n_ids, bool blocked = false);
     int32_t* wants_out() override { return sc_->d_wants_host; }
-    float* logits_out() override { return sc_->d_logits_host; }
     float* early_out(int il) override { return sc_->d_early_host ? sc_->d_early_host + (size_t) il * sc_->early_rows * g_.n_expert : nullptr; }
     void ask_early(int il, int T);   // lab
     void set_named() override { named_ = true; }
@@ -373,16 +359,6 @@ public:
     void learn_wants(int tl, int T, const int32_t* ids, int k);   // lab
     void take_wants(int T);
     void lab_quiet(int il) const;
-    // lab: LAB_SIZES
-    struct SizeNote {
-        std::vector<int32_t> ids;
-        bool out = false;
-    };
-    static constexpr size_t kSizeFloats = 256;
-    std::vector<SizeNote> size_;
-    float *size_host_ = nullptr, *lab_zero_ = nullptr;
-    void size_note(int il, int T);
-    float* size_out(int il);
     int32_t want_[kLookupK] = {};   // the window's wishes, taken before a look ahead writes its own
     int n_want_ = 0;
     void take_choices(int il, int T);   // lab: LAB_RULE=1: what the router chose, by place, computed or left out
@@ -489,8 +465,5 @@ private:
     double gh_ms_ = 3.0;   // what a layer's reads usually take
     void* overlap_ctx_ = nullptr;
 };
-
-/// lab: LAB_TRACE (ops_kernels_lab.cpp): the experts of a layer of a decode window, written down
-void lab_trace(int il, int rows, int k, int width, const int32_t* ids, const float* x, int n_expert, const float* logits);
 
 }  // namespace basalt::models::deepseek41
