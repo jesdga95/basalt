@@ -1,11 +1,15 @@
 """Tests for tools/quality_suite: the scorer's KLD, top-1 and PPL on a toy reference with known values, the Basalt rows
 reader, the role masks (Gemma 4, Qwen4) and the smoke slice. CPU only; vLLM is not needed."""
+import contextlib
+import io
 import json
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 from safetensors import safe_open
@@ -59,6 +63,42 @@ class ScorerTest(unittest.TestCase):
 
     def tearDown(self):
         self.dir.cleanup()
+
+    def collect(self, *args):
+        script = str(Path(__file__).with_name("basalt_score.py"))
+        pack = self.ref.with_name("toy.basalt")
+        pack.touch()
+        argv = [script, "--pack", str(pack), "--ref", str(self.ref), "--out", self.dir.name, "--eng", sys.executable]
+        with mock.patch.object(sys, "argv", argv + list(args)):
+            runpy.run_path(script)
+
+    def test_collector_preserves_legacy_prefixes_and_quoted_engine_args(self):
+        def launch(cmd, **kwargs):
+            self.addCleanup(kwargs["stderr"].close)
+            Path(cmd[-1]).touch()
+            return mock.Mock(stdin=io.StringIO(), stdout=iter(["READY\n", "DONE\n", "DONE\n"]))
+
+        with mock.patch.object(subprocess, "Popen", side_effect=launch) as popen:
+            self.collect("--gp=1,2", "--gpu-mode", "tensor",
+                         '--engine-args=--kv int8 --diag-tier-frozen --trace-dir "trace folder"')
+        popen.assert_called_once()
+        self.assertEqual(popen.call_args.args[0], [
+            sys.executable, "--serve", "--kv", "int8", "--diag-tier-frozen", "--trace-dir", "trace folder",
+            "--model", str(self.ref.with_name("toy.basalt")), "--gpu", "1,2", "--gpu-mode", "tensor",
+            "--max-context", "5120", "--prompt-cache", "0", "--ppl-out", str(self.ref.with_name("rows.txt"))])
+
+    def test_collector_rejects_conflicts_before_launch(self):
+        cases = [("--kv int8 --gpu=2", "collector-owned flags --gpu"),
+                 ("--diag-tier-frozen --gpu-mode tensor", "collector-owned flags --gpu-mode"),
+                 ("--trace-dir --model", "collector-owned flags --model"),  # model pre-scan sees even values
+                 ("--kv", "needs a value"), ('--trace-dir "open', "--engine-args:")]
+        for extra, reason in cases:
+            with self.subTest(extra=extra), mock.patch.object(subprocess, "Popen") as popen:
+                with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as raised:
+                    self.collect("--engine-args=" + extra)
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn(reason, err.getvalue())
+                popen.assert_not_called()
 
     def stats(self, d, boot=50):
         pr = score.per_row(d)

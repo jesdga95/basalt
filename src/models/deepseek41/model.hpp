@@ -63,11 +63,13 @@ class DsparkDrafter;
 class Prefill;
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
-constexpr int kMaxSecondCards = 4;
+constexpr int kMaxSecondCards = 8;
 
 /// The drafter's weights ride with the card that runs it (context_policy.hpp's choose_drafter_card): its scratch takes
 /// this much beside them whatever the session count.
 constexpr uint64_t kDrafterScratch = 1ull << 30;
+/// A graph that found no device memory runs its kernels one by one, for so many launches before the card is asked again.
+constexpr int kGraphPause = 4096;
 /// The device bytes `name` takes as it loads (BF16 routers stay BF16; verified exact-BF16 F32 routers pack to BF16).
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t, bool exact_bf16_router = false);
 /// The device bytes the drafter's weights take on its card (its scratch is kDrafterScratch beside them): the dspark

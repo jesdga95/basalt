@@ -74,6 +74,17 @@ class DeferredTools(unittest.TestCase):
         self.assertEqual(json.loads(content[1]["text"]), [tools[2]])
         self.assertEqual(json.loads(content[3]["text"]), [tools[3]])
 
+    def test_document_does_not_absorb_adjacent_tool_definitions(self):
+        doc = {"type": "document", "title": "deck", "source": {"type": "content", "content": [
+            {"type": "text", "text": "slide one"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}]}}
+        messages, tools, _ = anthropic_to_messages({
+            "messages": result([ref("TaskCreate"), doc, ref("TaskUpdate")]), "tools": DEFERRED})
+        content = messages[-1]["content"]
+        self.assertEqual(json.loads(content[0]["text"]), [tools[0]])
+        self.assertEqual(json.loads(content[-1]["text"]), [tools[1]])
+        self.assertEqual([p["source"] for p in content if p["type"] == "image"], ["data:image/png;base64,AA=="])
+
     def test_search_expands_only_the_current_requests_definitions(self):
         history = result([ref("TaskUpdate"), ref("TaskCreate")])
         req = {"messages": history, "tools": EAGER + DEFERRED}

@@ -2,6 +2,7 @@
 // layers' body and the draw.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/core/device.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -351,7 +352,8 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
-        // chunk_bound already reaches its 64-block limit at 1024 keys. The grid can cover the whole context
+        a.max_chunks = attn_max_chunks(s, core::plan_sms());   // the planning card's, so a split computes one card's bits
+        // chunk_bound already reaches its limit, at most 64 blocks, at 1024 keys. The grid can cover the whole context
         // on every replay. Each row still selects its own chunks from its staged position on the device.
         a.max_keys = s.window > 0 ? s.window : std::max<int64_t>(1024, m_.context());
         a.scratch = x.attn_scr;

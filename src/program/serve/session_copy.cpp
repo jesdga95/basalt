@@ -75,7 +75,8 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
             return false;
         }
         const size_t estimate = cells + 2 * state + sizeof(ConvCheckpoint);
-        if (!capture_admit(estimate, untiered_park_floor()) || !conversations->make_room(estimate)) {
+        if (!capture_admit(estimate - 2 * at->state_bytes(), untiered_park_floor()) ||   // the image shares the states
+            !conversations->make_room(estimate)) {
             e = "the RAM tier has no room for a shared checkpoint";
             return false;
         }
@@ -93,7 +94,7 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
     if (result.ok()) result = session().set_history(at->ids.data(), pos);
     // The source image stays immutable, including when the destination refuses it.
     (void) conversations->put_back(std::move(*image), park_slots());
-    conversations->limit_reuse(0);
+    conversations->limit_reuse(0, &session());
     if (!result.ok()) { e = result.message; return false; }
     return true;
 }

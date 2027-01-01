@@ -173,6 +173,29 @@ bool Verifier::dm_init(std::string& err) {
              cudaMemset(d->wstat, 0, kDmStatWords * 8) == cudaSuccess;
     if (ok && (route_tail_skip_ > 0 || route_prior_ > 0.0f))
         ok = cudaMalloc((void**) &d->route_counts, 8 * 8) == cudaSuccess && cudaMemset(d->route_counts, 0, 8 * 8) == cudaSuccess;
+    route_file_frac_ = 0.0f;
+    if (ok && route_tail_skip_ > 0 && warm_src_ != nullptr && hits_.h_res != nullptr) {
+        auto peer_holds = [&](int64_t idx) {
+            if (peer_ != nullptr && peer_->valid() && idx < (int64_t) peer_->residency().size() &&
+                peer_->residency()[(size_t) idx] >= 0)
+                return true;
+            for (const PeerExperts* xpe : xpeers_)
+                if (xpe != nullptr && xpe->valid() && idx < (int64_t) xpe->residency().size() &&
+                    xpe->residency()[(size_t) idx] >= 0)
+                    return true;
+            return false;
+        };
+        int64_t n_file = 0, n_off = 0;
+        for (int64_t i = 0; i < LE; ++i) {
+            if (hits_.h_res[i] >= 0 || peer_holds(i)) continue;
+            ++n_off;
+            const int64_t l = i / g.n_expert, e = i % g.n_expert;
+            int fd = -1;
+            uint64_t off = 0;
+            if (warm_src_->resident_blob(l, e) == nullptr && warm_src_->file_extent(l, e, fd, off)) ++n_file;
+        }
+        if (n_file > 0 && n_off > 0) route_file_frac_ = (float) n_file / (float) n_off;
+    }
     if (!ok) { err = "verify: device-planned MoE buffers"; return false; }
     d->rows_words = (size_t) (T * K * N);
     d->tags = d->wstat == nullptr;

@@ -7,7 +7,9 @@ void run_bench() {
         {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS}, {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_XXS},
         {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS},   {GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_S},
         {GGML_TYPE_Q2_K, GGML_TYPE_Q2_K},       {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS},
-        {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S},
+        {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S},     {GGML_TYPE_IQ2_XXS, GGML_TYPE_MXFP4},
+        {GGML_TYPE_IQ2_XS, GGML_TYPE_MXFP4},    {GGML_TYPE_IQ2_S, GGML_TYPE_MXFP4},
+        {GGML_TYPE_IQ3_XXS, GGML_TYPE_MXFP4},
     };
     const int max_T = 8192;
     const int64_t max_pairs = (int64_t) max_T * k;
