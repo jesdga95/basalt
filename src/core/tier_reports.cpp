@@ -96,6 +96,15 @@ void ExpertTier::report(const char* tag) const {
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into %s (%s)", tag, (long long) read_,
                           direct_vram_ssd_ ? "the staging ring" : visit_reads_ ? "the RAM tier by the windows" : "the RAM tier",
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
+    if (reads_.dual()) {   // each queue measured by its own clock (the sum of its piece times): the two rates compare
+        const auto mib_s = [](uint64_t bytes, uint64_t us) {
+            return us ? (double) bytes * 1e6 / (double) us / 1048576.0 : 0.0;
+        };
+        const uint64_t a = reads_.disk_bytes(0), b = reads_.disk_bytes(1);
+        basalt::log::info(s_.area.c_str(), "TIER %s: the file experts streamed off two disks: pack %.1f GiB at %.0f MiB/s, mirror %.1f GiB at %.0f MiB/s",
+                          tag, (double) a / 1073741824.0, mib_s(a, reads_.disk_us(0)), (double) b / 1073741824.0,
+                          mib_s(b, reads_.disk_us(1)));
+    }
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
         for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))

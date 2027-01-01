@@ -23,7 +23,13 @@ void PromptFileReader::ensure_started() {
                     if (idx >= local_n) break;
                     const Job j = jobs[idx];
                     const uint64_t off = base_off + (uint64_t) j.e * (uint64_t) blob_bytes;
-                    if (!platform::pread_all(fd, dst_base + (size_t) j.q * stride, blob_bytes, off)) {
+                    // --expert-mirror: half the working window is one extent, so the 8-deep job stream keeps
+                    // both disks busy; a read that fails on the copy retries on the pack, bytes agreeing
+                    const uint64_t ext = std::max<uint64_t>(blob_bytes * (size_t) kWorkers / 2, 4ull << 20);
+                    const int use_fd = mir && mir->serves(off, blob_bytes, ext) ? mir->fd() : fd;
+                    if (!platform::pread_all(use_fd, dst_base + (size_t) j.q * stride, blob_bytes, off) &&
+                        (use_fd == fd ||
+                         !platform::pread_all(fd, dst_base + (size_t) j.q * stride, blob_bytes, off))) {
                         fail_e.store(j.e, std::memory_order_relaxed);
                     }
                 }
@@ -37,7 +43,7 @@ void PromptFileReader::ensure_started() {
 }
 
 void PromptFileReader::start(int fd_, uint64_t base_off_, size_t blob_bytes_, size_t stride_, uint8_t* dst_,
-           const Job* job_list, int count) {
+           const Job* job_list, int count, const core::MirrorFile* mir_) {
     if (count <= 0) return;
     ensure_started();
     {
@@ -45,6 +51,7 @@ void PromptFileReader::start(int fd_, uint64_t base_off_, size_t blob_bytes_, si
         cv_done.wait(lk, [&]() { return active_workers == 0; });
         fd = fd_;
         base_off = base_off_;
+        mir = mir_;
         blob_bytes = blob_bytes_;
         stride = stride_;
         dst_base = dst_;

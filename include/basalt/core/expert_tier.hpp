@@ -268,6 +268,12 @@ public:
         const uint8_t* pinned = nullptr;
     };
     Source locate(int layer, int e) const;
+    /// The checked --expert-mirror copy of this tier's experts range, for the readers its queue does not
+    /// serve: prompt pools, session readers and the load plan share it. serves(off, bytes) picks which copy
+    /// answers (it only ever says yes inside the checked range, the part a truncated mirror still holds);
+    /// a read that fails on the copy is retried on the pack's descriptor, so a refused or broken mirror
+    /// costs speed, never correctness.
+    const core::MirrorFile& file_mirror() const { return file_mirror_; }
     /// After settle(), keep a staged RAM expert in a copy slot unused by this prompt chunk, if one fits.
     /// offsets holds one prefix sum of row counts per expert plus the end. The prompt stream orders all uses.
     bool retain_staged(int layer, int e, const uint8_t* staged, const std::vector<int32_t>& offsets, cudaStream_t stream);
@@ -779,6 +785,7 @@ private:
     uint64_t token_ = 0;
     platform::MappedFile file_;             ///< the experts section
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
+    core::MirrorFile file_mirror_;                ///< checked --expert-mirror, for the readers outside that queue
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup or visit
     FileReads::ReadState read_states_[kMaxK] = {};
     int read_index_[kMaxK] = {};                 ///< its entry -> blob in the current batch (duplicate picks share a blob)

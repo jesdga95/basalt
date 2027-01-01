@@ -20,7 +20,7 @@
 int main(int argc, char** argv) {
     std::string path;
     uint64_t layers = 2;
-    int threads = 8;
+    int threads = 16;
     uint64_t blob_bytes = 1382400;      // one expert blob
     uint64_t blobs_per_layer = 512;
     bool pin = true;

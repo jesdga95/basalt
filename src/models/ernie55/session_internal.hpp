@@ -196,7 +196,7 @@ struct MmqStage {
 // Persistent parallel file reader for spilled prompt experts (overlaps QD=8 reads with PCIe H2D + GPU MMQ).
 struct PromptFileReader {
     struct Job { int e; int q; };
-    static constexpr int kWorkers = 8;
+    static constexpr int kWorkers = 16;   // 16 so each disk of a mirror pair keeps its own 8-deep stream
 
     std::vector<std::thread> workers;
     std::mutex mu;
@@ -211,13 +211,17 @@ struct PromptFileReader {
     size_t stride = 0;
     uint8_t* dst_base = nullptr;
     Job jobs[kStageExperts]{};
+    ///< --expert-mirror: a checked copy of the experts range on another disk (owned by the tier); blobs inside
+    /// its extents are read there (an extent is half this pool's working window, so both disks feed every
+    /// batch together), and a failed read is retried on the pack - the bytes agree in the checked range
+    const core::MirrorFile* mir = nullptr;
     int n_jobs = 0;
     std::atomic<int> next_job{0};
     std::atomic<int> fail_e{-1};
     // session_prompt.cpp
     void ensure_started();
     void start(int fd_, uint64_t base_off_, size_t blob_bytes_, size_t stride_, uint8_t* dst_,
-               const Job* job_list, int count);
+               const Job* job_list, int count, const core::MirrorFile* mir_ = nullptr);
     bool wait(std::string& err);
     void shutdown();
 

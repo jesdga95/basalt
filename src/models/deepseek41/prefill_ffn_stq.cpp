@@ -36,7 +36,12 @@ bool PrefillFfnImpl::prime_files(int il, int rows, std::string& err) {
         primed_[e] = file_request(il, e, reads.size(), reads);
     }
     if (reads.empty()) return true;
-    if (!stq_reads_.is_open() && !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err)) return false;
+    // --expert-mirror: these reads stream through both disks' queues, piece by piece
+    if (!stq_reads_.is_open() && !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err,
+                                                  platform::FileCache::BypassOnLinux, m_.tiers().expert_mirror,
+                                                  m_.pack().experts_range.offset,
+                                                  m_.pack().experts_range.offset + m_.pack().experts_range.bytes))
+        return false;
     stq_reads_.start(reads);
     return true;
 }
@@ -295,7 +300,10 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             other.swap(ordered);
         }
         for (auto& a : other) if (!a.src.dev && !a.src.pinned && !a.early) disk.push_back(&a);
-        if (!disk.empty() && !stq_reads_.is_open() && !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err))
+        if (!disk.empty() && !stq_reads_.is_open() &&
+            !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err, platform::FileCache::BypassOnLinux,
+                             m_.tiers().expert_mirror, m_.pack().experts_range.offset,
+                             m_.pack().experts_range.offset + m_.pack().experts_range.bytes))
             return false;
     }
     struct PromptFill {
@@ -561,7 +569,12 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             } else {
                 cudaEventSynchronize(B.copied);
                 const uint64_t off = m_.pack().experts_range.offset + el.blob_offset(e);
-                if (!platform::pread_all(m_.experts_fd(), B.host, (size_t) ebytes, off)) {
+                // --expert-mirror: one blob per read on this serial stream, so the extent it belongs to picks
+                // its disk and successive blobs alternate disks by whole stretches (read-ahead intact on
+                // both); a read that fails on the copy retries on the pack, bytes agreeing
+                const bool on_copy = tier_ && tier_->file_mirror().serves(off, (uint64_t) ebytes);
+                if ((!on_copy || !platform::pread_all(tier_->file_mirror().fd(), B.host, (size_t) ebytes, off)) &&
+                    !platform::pread_all(m_.experts_fd(), B.host, (size_t) ebytes, off)) {
                     err = "deepseek41: short read of an STQ expert blob";
                     return false;
                 }

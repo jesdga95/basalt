@@ -106,6 +106,9 @@ public:
         std::string path;
         int fd = -1;
         std::shared_ptr<const platform::OpenedFile> owner{};
+        int mirror_fd = -1;               ///< a checked second copy of this file's `mirror_lo` .. `mirror_hi` bytes
+        uint64_t mirror_lo = 0, mirror_hi = 0;   ///< (a descriptor the caller owns and keeps open; the expert mirror)
+        uint64_t mirror_extent = 0;       ///< the stretch each descriptor streams at once (0: the loader's default)
     };
     /// The index of `path` in this plan, using the checked pack descriptor when supplied.
     int file(const std::string& path, const std::shared_ptr<const platform::OpenedFile>& owner = {});
@@ -113,6 +116,11 @@ public:
     int file(const FileRange& range);
     /// The index of the open descriptor `fd`, added when new.
     int file_fd(int fd, std::shared_ptr<const platform::OpenedFile> owner = {});
+    /// Reads of plan file `index` inside `lo` .. `hi` may run on the checked copy at `mirror_fd`: the loader
+    /// sends the copy's alternating extents of those reads there (`extent` wide, 0: 16 MiB), so both disks
+    /// stream the plan together with a contiguous read-ahead stream each, and retries a failed one on the
+    /// original. Reads of other files, or of ranges outside the checked one, read as always.
+    void set_mirror(int index, int mirror_fd, uint64_t lo, uint64_t hi, uint64_t extent = 0);
     /// Appends an item; a host item adjacent to the last in the file and in memory, with the same conversion and
     /// part, extends it.
     void add(LoadItem item);
@@ -147,13 +155,15 @@ private:
     std::vector<File> files_;
     std::vector<LoadItem> items_;
     std::vector<std::function<bool(std::string&)>> steps_;
+    /// The index of another plan's file entry in this one, keeping its owner and any second copy it vouched for.
+    int take_file(const File& f);
 };
 
 class Loader {
 public:
     static constexpr uint64_t kChunk = 16ull << 20;   ///< what a thread reads at once
 
-    explicit Loader(int threads = 8);
+    explicit Loader(int threads = 16);   // 16 keeps both disks of an expert-mirror pair at their single-disk peak
     ~Loader();
     /// Makes its copy streams on `devices` now, which it keeps until it is destroyed: a start prepares its loader before
     /// it sizes anything from the free memory, so what the streams take on a card is not the caches'.  -1: the calling

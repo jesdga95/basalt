@@ -668,6 +668,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.path = req.paths.front();
     s.fd = fd_;
     s.range = pack_.experts_range;
+    s.expert_mirror = req.expert_mirror;   // --expert-mirror: the file reads split over both copies
     s.gpus = req.gpus;
     s.diag_tier_ram = req.diag_tier_ram;
     s.diag_tier_vram = req.diag_tier_vram;

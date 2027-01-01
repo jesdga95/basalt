@@ -93,7 +93,8 @@ void PromptPath::open_files() {
     if (ok) {
         uint8_t* host = static_cast<uint8_t*>(file_pin_);
         if (const uint64_t in = reinterpret_cast<uintptr_t>(host) % PromptFileRing::kAlign) host += PromptFileRing::kAlign - in;
-        ok = file_ring_.open(experts.path, m_.fd(), experts.offset + experts.bytes, host, banks, largest, why);
+        ok = file_ring_.open(experts.path, m_.fd(), experts.offset + experts.bytes, host, banks, largest,
+                             m_.flags().expert_mirror, experts.offset, why);
     }
     if (!ok) {
         close_files();

@@ -174,6 +174,34 @@ int LoadPlan::file_fd(int fd, std::shared_ptr<const platform::OpenedFile> owner)
     return (int) files_.size() - 1;
 }
 
+// The plan and the copy alternate by whole extents (odd ones the copy's): a stream through either descriptor
+// stays contiguous inside each extent, so the kernel reads both disks ahead, while every batch's bytes still
+// divide near evenly over the two disks. The plan's caller sizes the extent from the model's geometry; this
+// is the fallback width.
+constexpr uint64_t kMirrorExtent = 16ull << 20;
+
+void LoadPlan::set_mirror(int index, int mirror_fd, uint64_t lo, uint64_t hi, uint64_t extent) {
+    if (index < 0 || index >= (int) files_.size() || mirror_fd < 0) return;
+    File& f = files_[(size_t) index];
+    if (f.mirror_fd >= 0) return;   // the first vouching for the copy stands: one plan, one checked range per file
+    f.mirror_fd = mirror_fd;
+    f.mirror_lo = lo;
+    f.mirror_hi = hi;
+    f.mirror_extent = extent ? extent : kMirrorExtent;
+}
+
+// A file of another plan joining this one: the index it takes here, keeping its owner and any second copy.
+int LoadPlan::take_file(const File& f) {
+    const int i = f.fd >= 0 ? file_fd(f.fd, f.owner) : file(f.path);
+    if (f.mirror_fd >= 0 && files_[(size_t) i].mirror_fd < 0) {
+        files_[(size_t) i].mirror_fd = f.mirror_fd;
+        files_[(size_t) i].mirror_lo = f.mirror_lo;
+        files_[(size_t) i].mirror_hi = f.mirror_hi;
+        files_[(size_t) i].mirror_extent = f.mirror_extent;
+    }
+    return i;
+}
+
 void LoadPlan::add(LoadItem it) {
     if (it.bytes == 0) return;
     if (it.count == LoadItem::kOut) it.count = conv_out_bytes(it.conv, it.bytes);
@@ -199,7 +227,7 @@ void LoadPlan::append(const LoadPlan& other) {
     for (LoadItem it : other.items_) {
         if (it.from == nullptr) {
             const File& f = other.files_[(size_t) it.file];
-            it.file = f.fd >= 0 ? file_fd(f.fd, f.owner) : file(f.path);
+            it.file = take_file(f);
         }
         add(it);
     }
@@ -220,7 +248,7 @@ void LoadPlan::append_reusing(const LoadPlan& other) {
         if (found == on_device.end()) {
             if (it.from == nullptr) {
                 const File& f = other.files_[(size_t) it.file];
-                it.file = f.fd >= 0 ? file_fd(f.fd, f.owner) : file(f.path);
+                it.file = take_file(f);
             }
             add(it);
             continue;
@@ -282,6 +310,9 @@ struct FileHandle {
     int buffered = -1;   // ordinary reads: the fallback
     bool owns_buffered = true;
     std::shared_ptr<const platform::OpenedFile> owner;
+    int mirror = -1;                     ///< a checked second copy's descriptor, borrowed from the plan (never closed here)
+    uint64_t mirror_lo = 0, mirror_hi = 0;   ///< the range that copy holds and was checked on
+    uint64_t mirror_extent = kMirrorExtent;  ///< the stretch one descriptor streams before the other's turn
 };
 
 // A staging buffer: read target and, for a conversion, its output; guarded by the copy that last read from it.
@@ -509,6 +540,12 @@ struct Loader::Impl {
             }
             it = files.emplace(mode_key, f).first;
         }
+        if (file.mirror_fd >= 0 && it->second.mirror < 0) {   // the plan vouches for the copy on this very range
+            it->second.mirror = file.mirror_fd;
+            it->second.mirror_lo = file.mirror_lo;
+            it->second.mirror_hi = file.mirror_hi;
+            it->second.mirror_extent = file.mirror_extent;
+        }
         if (it->second.direct < 0) all_direct = false;
         out = &it->second;
         return true;
@@ -573,6 +610,13 @@ namespace {
 
 // `n` bytes of the file at `pos` in `buf` (aligned), the unbuffered way when the file allows it; where they start in `buf`
 const uint8_t* read_staged(const FileHandle& f, uint8_t* buf, uint64_t pos, uint64_t n, std::atomic<uint64_t>& buffered) {
+    // a checked copy of this range answers its odd extents, so both disks stream the plan; the buffered
+    // contract below (the bytes start at buf) is the same one, and a failed read simply takes the old paths
+    if (f.mirror >= 0 && pos >= f.mirror_lo && pos + n <= f.mirror_hi && ((pos / f.mirror_extent) & 1) != 0 &&
+        platform::pread_all(f.mirror, buf, n, pos)) {
+        buffered.fetch_add(n);
+        return buf;
+    }
     if (f.direct >= 0) {
         const uint64_t a0 = pos - pos % kAlign, a1 = round_up(pos + n), need = pos + n - a0;
         uint64_t got = 0;
@@ -593,6 +637,11 @@ const uint8_t* read_staged(const FileHandle& f, uint8_t* buf, uint64_t pos, uint
 
 // `n` bytes at `pos` straight into `dst`: all three aligned
 bool read_direct(const FileHandle& f, uint8_t* dst, uint64_t pos, uint64_t n, std::atomic<uint64_t>& buffered) {
+    if (f.mirror >= 0 && pos >= f.mirror_lo && pos + n <= f.mirror_hi && ((pos / f.mirror_extent) & 1) != 0 &&
+        platform::pread_all(f.mirror, dst, n, pos)) {   // the bytes agree; a failure falls through to the original
+        buffered.fetch_add(n);
+        return true;
+    }
     uint64_t done = 0;
     if (f.direct >= 0) {
         while (done < n) {

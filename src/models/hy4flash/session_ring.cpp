@@ -244,7 +244,10 @@ bool Session::file_open(std::string& err) {
         }
     }
     // The pack is also opened through the file cache on m_.fd() and in the expert tier.
-    if (!file_reads_.is_open() && !file_reads_.open(m_.path(), m_.fd(), err, platform::FileCache::BypassOnLinux)) {
+    // --expert-mirror: the session's file experts stream through both disks' queues, piece by piece
+    if (!file_reads_.is_open() && !file_reads_.open(m_.path(), m_.fd(), err, platform::FileCache::BypassOnLinux,
+                                                    m_.flags().expert_mirror, m_.pack().experts_range.offset,
+                                                    m_.pack().experts_range.offset + m_.pack().experts_range.bytes)) {
         file_close();
         return false;
     }

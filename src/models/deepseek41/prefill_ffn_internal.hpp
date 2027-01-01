@@ -122,7 +122,11 @@ using namespace prefill_ffn_detail;
 class PrefillFfnImpl final : public PrefillFfn {
 public:
     PrefillFfnImpl(const DsModel& m, LayerOps& ops, int cap, int card)
-        : m_(m), g_(m.geo()), ops_(&ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
+        : m_(m), g_(m.geo()), ops_(&ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {
+        // `--expert-mirror`: one set on the pool is enough; every reader it opens streams both disks
+        blob_reads_.set_mirror(m_.tiers().expert_mirror, m_.pack().experts_range.offset,
+                               m_.pack().experts_range.offset + m_.pack().experts_range.bytes);
+    }
     // prefill_ffn.cpp
     ~PrefillFfnImpl() override;
     void* attention_loan() const override {

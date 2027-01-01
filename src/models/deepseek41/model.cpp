@@ -186,7 +186,8 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
                 err = "not enough RAM for --ple-row-cache";
                 return false;
             }
-            if (!engram_->open(e.path, e.file_offset, e.rows, 256, cache_rows, err, e.row_bytes)) return false;
+            if (!engram_->open(e.path, e.file_offset, e.rows, 256, cache_rows, err, e.row_bytes, -1))
+                return false;
         }
     }
     return true;
@@ -255,6 +256,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.path = pack_.experts_range.path;
     s.fd = experts_fd();
     s.range = pack_.experts_range;
+    s.expert_mirror = tiers_.expert_mirror;   // --expert-mirror: the file reads split over both copies
     if (cards() == 1) {
         s.gpus = gpus_;
     } else {   // the card of a split runs its own tier alone: no peers, its homes on its own device
