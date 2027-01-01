@@ -11,8 +11,9 @@ N`) when the builds' VRAM use differs, since auto-sized tiers change rounding. A
 check that its expert count ("peer GPU 1: N experts" in both logs) matches.
 
 --slots: one build, one engine with batch slots. Each prompt runs alone as a solo request, then alone in every slot, then
-all prompts together with the prompt-to-slot order rotated through every slot; each run is compared token by token with
-the solo one. A slot reads its prompt through the batched prompt path, so BASE_SLOTS sets `--short-read 0` (for the models
+together with the prompt-to-slot order rotated through every configured slot. If fewer slots than prompts are available,
+each group that fills the slots runs in every rotation. Each run is compared token by token with the solo one.
+A slot reads its prompt through the batched prompt path, so BASE_SLOTS sets `--short-read 0` (for the models
 that take it) and the solo request reads it that way too (a short read through the decode windows is a different computation, see
 docs/precision/qwen38-flash-next.md#prefill).
 
@@ -21,6 +22,7 @@ Prints "GREEDY IDENTICAL" (exit 0) or "GREEDY DIFFERS" with the first difference
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import struct
 import subprocess
@@ -205,7 +207,7 @@ class Engine:
     def batch(self, placement: dict[int, str], tokens: int) -> dict[int, list[int]]:
         """The prompts of `placement` ({slot: ids}) admitted in that order and decoded together until each is done."""
         jobs = [(b, f"temperature=0 {ids}") for b, ids in placement.items()]
-        return run_slots(self, jobs, tokens)[0]
+        return run_slots(self, jobs, tokens, require_overlap=len(jobs) > 1)[0]
 
     def close(self) -> None:
         try:
@@ -228,21 +230,29 @@ def first_diff(ref: list[int], new: list[int]) -> int | None:
 
 def slots_check(engine_bin: str, args: list[str], names: tuple[str, ...], prompts: list[str], tokens: int,
                 logs: Path) -> int:
-    """--slots: every prompt solo, alone in each slot, and all together under each rotation of the slot order."""
+    """Compare every prompt solo, alone in each slot, and in rotated groups that fit the engine."""
+    try:
+        slots = int(args[args.index("--max-running") + 1])
+    except (ValueError, IndexError):
+        slots = 0
+    if slots < 2:
+        print("greedy_identity: --slots needs --max-running of at least 2", file=sys.stderr)
+        return 2
     e = Engine("slots", engine_bin, args, logs)
     runs: list[tuple[str, int, list[int]]] = []   # (run, prompt index, ids)
     try:
         e.ready()
         solo = [e.gen(p, tokens) for p in prompts]
-        for b in range(SLOTS):
+        for b in range(slots):
             for i, p in enumerate(prompts):
                 runs.append((f"alone in slot {b}", i, e.batch({b: p}, tokens)[b]))
-        for r in range(SLOTS):
-            place = {(i + r) % SLOTS: i for i in range(len(prompts))}
-            got = e.batch({b: prompts[i] for b, i in place.items()}, tokens)
-            order = " ".join(f"{names[i]}@{b}" for b, i in place.items())
-            for b, i in place.items():
-                runs.append((f"together ({order})", i, got[b]))
+        for group in itertools.combinations(range(len(prompts)), min(slots, len(prompts))):
+            for r in range(slots):
+                place = {(j + r) % slots: i for j, i in enumerate(group)}
+                got = e.batch({b: prompts[i] for b, i in place.items()}, tokens)
+                order = " ".join(f"{names[i]}@{b}" for b, i in place.items())
+                for b, i in place.items():
+                    runs.append((f"together ({order})", i, got[b]))
     except (EOFError, BrokenPipeError, OSError, RuntimeError) as x:
         tail = (logs / "slots.err").read_text().strip().splitlines()[-5:]
         print(f"greedy_identity: the engine failed: {x} (logs: {logs})", *tail, sep="\n  ", file=sys.stderr)

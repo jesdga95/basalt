@@ -80,15 +80,18 @@ class SlotEngine(Protocol):
 
 
 def run_slots(eng: SlotEngine, jobs: list[tuple[int, str]], max_new: int, *,
-              logprobs: dict[int, list[float]] | None = None) -> tuple[dict[int, list[int]], float]:
+              logprobs: dict[int, list[float]] | None = None,
+              require_overlap: bool = False) -> tuple[dict[int, list[int]], float]:
     """Starts every (slot, ids) request, one BGEN after the other as each is admitted, and reads until all are done: each
     slot's tokens and the wall time. A request the KV pool has no room for (BWAIT) asks again after the next BDONE, as the
-    server does."""
+    server does. With require_overlap, announce the following admissions and require a BT from every slot while
+    all the jobs are live. A serialized run cannot establish batch parity."""
     toks: dict[int, list[int]] = {b: [] for b, _ in jobs}
     if not jobs or len(toks) != len(jobs) or max_new < 1:
         raise RuntimeError("expected distinct slots and a positive token limit")
     scores: dict[int, list[tuple[int, float]]] = {b: [] for b in toks}
     live: set[int] = set()
+    overlapping: set[int] = set()
     waiting: list[tuple[int, str]] = []
     t0 = time.monotonic()
 
@@ -115,6 +118,8 @@ def run_slots(eng: SlotEngine, jobs: list[tuple[int, str]], max_new: int, *,
             if len(f) < 3 or not f[1].isdecimal() or int(f[1]) not in live or not all(x.isdecimal() for x in f[2:]):
                 raise RuntimeError(f"unexpected slot tokens: {line}")
             toks[int(f[1])].extend(int(x) for x in f[2:])
+            if require_overlap and len(live) == len(jobs):
+                overlapping.add(int(f[1]))
         elif f[0] == "DONE" and admitting >= 0:
             # Admission has its own count (zero when the first pick is deferred to a batch window).
             if len(f) < 6 or f[5] not in ("length", "stop") or f[1] != str(len(toks[admitting])):
@@ -143,9 +148,11 @@ def run_slots(eng: SlotEngine, jobs: list[tuple[int, str]], max_new: int, *,
             raise RuntimeError(line)
         return None
 
-    def admit(b: int, ids: str) -> int:
+    def admit(b: int, ids: str, more: bool = False) -> int:
         """BGEN, then lines until its answer; the BDONE lines read meanwhile."""
         key = " logprobs=0" if logprobs is not None else ""
+        if more:
+            key += " more=1"
         eng.send(f"BGEN {b} {max_new}{key} {ids}")
         ends = 0
         while True:
@@ -158,8 +165,8 @@ def run_slots(eng: SlotEngine, jobs: list[tuple[int, str]], max_new: int, *,
                 waiting.append((b, ids))
                 return ends
 
-    for b, ids in jobs:
-        admit(b, ids)
+    for i, (b, ids) in enumerate(jobs):
+        admit(b, ids, require_overlap and i + 1 < len(jobs))
     while live or waiting:
         if not live:
             raise RuntimeError(f"slot {waiting[0][0]} waits for room with nothing running")
@@ -168,6 +175,8 @@ def run_slots(eng: SlotEngine, jobs: list[tuple[int, str]], max_new: int, *,
             ends -= 1
             ends += admit(*waiting.pop(0))
     wall = time.monotonic() - t0
+    if require_overlap and len(overlapping) != len(jobs):
+        raise RuntimeError(f"no overlapping output from slots {sorted(toks.keys() - overlapping)}")
     if logprobs is not None:
         for b, rows in scores.items():
             if [token for token, _ in rows] != toks[b]:
