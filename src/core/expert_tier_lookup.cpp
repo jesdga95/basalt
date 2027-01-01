@@ -43,17 +43,6 @@ void ExpertTier::apply(const Pending& p) {
     busy_[(size_t) p.slot] = 0;
     free_events_.push_back(p.event);
     if (p.stage >= 0) free_stage_.push_back(p.stage);
-    if (p.kept) {   // lab: LAB_SWAP: what left the card is in RAM now, unless it was read again meanwhile; the one that came keeps its own place until that is needed
-        const size_t out = (size_t) p.layer * n_expert_ + p.out;
-        if (ram_idx_[out] < 0 && res_[out] < 0) {
-            ram_idx_[out] = p.place;
-            ++swapped_;
-        } else {
-            if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
-            vacant_ram_[(size_t) p.layer].push_back(p.place);
-        }
-        return;
-    }
     if (p.out >= 0) {   // the home that left has its RAM place, and the one that came gives its own up
         ram_idx_[(size_t) p.layer * n_expert_ + p.out] = p.place;
         if (ram_idx_[in] >= 0) free_places_[(size_t) p.layer].push_back(ram_idx_[in]);

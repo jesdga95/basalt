@@ -13,7 +13,7 @@
     }
     /// A RAM place for an expert of `layer`: a vacant one or its victim's, never one of `busy` or the source of a copy on its way; -1: none.
     /// `busy_layer`: the layer `busy` are experts of (-1: `layer`).
-    int32_t take_place(int layer, const int32_t* busy, int n_busy, bool keep_twice = false, int busy_layer = -1);
+    int32_t take_place(int layer, const int32_t* busy, int n_busy, int busy_layer = -1);
     /// lab: LAB_HOT=N: up to N experts the routing wanted and the lossy rule left out wait in a list; whenever a background read is free, the one used most of late (a count that halves every 128 tokens) is read next, whatever its layer.
     static int lab_hot(); std::vector<Wish> wishes_;
     std::vector<uint8_t> wished_;            ///< [layer * n_expert + e] in wishes_
@@ -22,11 +22,10 @@
     float hot_now(size_t id) const { return hot_[id] * std::exp2(-(float) (token_ - hot_at_[id]) / 128.0f); }
     void warm(size_t id, float by) { hot_[id] = hot_now(id) + by, hot_at_[id] = token_; }
     void learn_hot(int layer, const int32_t* wants, int n, const int32_t* ids, int k);
-    /// lab: LAB_RULE. 1: which expert leaves RAM and which wish is read first go by the squares of the weights it was chosen with in the last 32, 128 and 512 tokens (by its place among the choices, whose squares are known on average). 2: by its uses. Either needs the counts that LAB_HOT keeps. Both: an expert moves to a card only when it was used LAB_RULE_UP times (4) as often of late as the one that has to leave there, the least used of the layer.
+    /// lab: LAB_RULE. 1: which expert leaves RAM and which wish is read first go by the squares of the weights it was chosen with in the last 32, 128 and 512 tokens (by its place among the choices, whose squares are known on average). 2: by its uses. Either needs the counts that LAB_HOT keeps. Both: an expert moves to a card only when it was used four times as often of late as the one that has to leave there, the least used of the layer.
     std::vector<std::array<float, 3>> sq_;   ///< [layer * n_expert + e] the squares, as of token sq_at_
     static float old(int half, uint64_t tokens);   ///< what a count is worth after `tokens`: half: 0, 1, 2 for a half-life of 32, 128, 512
-    float worth(size_t id) const; bool only_cold_ = false;    ///< lab: LAB_SWAP: take_place gives up nothing that this window has asked for
-    float least_gain_ = 0.0f;   ///< lab: take_place gives up nothing worth this or more (0: whatever is worth the least)
+    float worth(size_t id) const;
     bool earns_card(int layer, int e) const;
 public:
     static int lab_rule();
@@ -34,13 +33,12 @@ public:
     void note_choices(int layer, const int32_t* ids, int n_tokens, int k, const float* reach);
 private:
     uint32_t care_rows_ = 0; float care_fast_ = -1.0f, care_slow_ = -1.0f;
-    int64_t learned_ = 0, unlearned_ = 0, early_reads_ = 0, early_used_ = 0, early_met_ = 0, swapped_ = 0, not_kept_ = 0, not_worth_ = 0;   ///< lab: counts for the report
+    int64_t learned_ = 0, unlearned_ = 0, early_reads_ = 0, early_used_ = 0, early_met_ = 0;   ///< lab: counts for the report
     Later* early_[kMaxK] = {}; int n_early_ = 0;   ///< [read of the last lookup] the early read it waits for (their entries are the last ones)
     std::vector<uint8_t> named_;             ///< [layer * n_expert + e] read early and not asked for yet
     struct { long n = 0, experts = 0; double ms = 0; } wait_[3];   ///< lab: waits for the drive: for an expert nobody had named, for one a learned map had named (late), for one a look ahead had named
     std::vector<float> wait_by_;   ///< lab: [layer * 2 + (0: nobody had named it, 1: somebody had)] ms
     void lab_close();                       ///< the destructor's part for all of the lab's
-    std::vector<uint64_t> heat_at_;         ///< lab: [layer] the token its heat stands at (LAB_HEAT_ALL)
     std::vector<float> heat_;               ///< lab: [layer * n_expert + e]
     int64_t heated_ = 0, heated_card_ = 0; bool open_later(std::string& err); void later_land(bool wait); bool lands_late() const;   ///< lab: LAB_LAZY
     void land_arrived(int layer); std::vector<uint8_t> arrived_;   ///< lab: ... the copies that are there take their places

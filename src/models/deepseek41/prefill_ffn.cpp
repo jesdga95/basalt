@@ -555,7 +555,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     const bool heat = tier_ && core::ExpertTier::prompt_heat() > 0.0;
     std::vector<int32_t> heat_in, heat_out, card_in, card_out;
     if (heat) {
-        tier_->heat_add(il - tier_lo_, h_ids_, T, K, lab_mark_.size() >= (size_t) T ? lab_mark_.data() + (lab_mark_.size() - (size_t) T) : nullptr);
+        tier_->heat_add(il - tier_lo_, h_ids_, T, K);
         tier_->heat_plan_card(il - tier_lo_, card_in, card_out);
     }
     if (!lab_skip(il, T, w, staged, by, used, map_h, st, err)) return false;

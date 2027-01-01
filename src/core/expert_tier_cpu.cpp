@@ -249,9 +249,6 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         return v >= 0 ? std::exchange(ram_idx_[base + v], -1) : take(free);
     };
     read_layer_ = layer;
-    if (!looks_ahead())
-        for (const auto& b : later_)   // needed now and already on its way: that read is waited for, not a second one
-            if (b->layer == layer && std::find(ids, ids + k, b->expert) != ids + k) (void) later_reads_->wait(&b->job);
     later_land(false);
     blobs_.clear();
     n_early_ = 0;
@@ -290,8 +287,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         }
         // An expert that a card holds as well leaves its place in RAM first: nothing has to be read again for it. Its
         // copy has landed (res_ is set then), so no transfer still reads the place.
-        static const bool keep_twice = std::getenv("LAB_KEEP_TWICE") != nullptr;   // lab: as before, for comparisons
-        const int32_t slot = tiered_ram(layer) ? class_place(e) : take_place(layer, ids, k, keep_twice);
+        const int32_t slot = tiered_ram(layer) ? class_place(e) : take_place(layer, ids, k);
         if (slot < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
         ram_idx_[base + e] = slot;
         const auto read = (int) blobs_.size();

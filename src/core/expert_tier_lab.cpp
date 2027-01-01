@@ -35,11 +35,10 @@ bool ExpertTier::warm(int layer, int expert, int list) {
 // What the reads ahead of a layer (or behind the decode) need: the places they land in, the counts they go by and a queue of their own.
 bool ExpertTier::open_later(std::string& err) {
     static const char* const lab_later = [] { const char* v = std::getenv("LAB_LATER"); return v != nullptr ? v : "12"; }();   // experts read ahead at once
-    const char* v = looks_ahead() ? lab_later : std::getenv("LAB_LEARN");
-    if (v == nullptr || direct_vram_ssd_ || visit_reads_ || (!looks_ahead() && s_.route_tail_skip <= 0 && s_.route_prior <= 0.0f)) return true;   // (visits: the layers' RAM places are the other thread's then)
-    if (looks_ahead()) named_.assign((size_t) n_layers_ * n_expert_, 0);
+    if (!looks_ahead() || direct_vram_ssd_ || visit_reads_) return true;   // (visits: the layers' RAM places are the other thread's then)
+    named_.assign((size_t) n_layers_ * n_expert_, 0);
     const char* d = std::getenv("LAB_LEARN_DEPTH");   // pieces of 1 MB in flight
-    for (int i = 0; i < std::atoi(v) + (looks_ahead() ? learn_beside() : 0) && i < 64; ++i) later_.push_back(std::make_unique<Later>());
+    for (int i = 0; i < std::atoi(lab_later) + learn_beside() && i < 64; ++i) later_.push_back(std::make_unique<Later>());
     if (lab_hot() > 0 && learn_beside() > 0) hot_.assign((size_t) n_layers_ * n_expert_, 0.0f), hot_at_.assign(hot_.size(), 0), wished_.assign(hot_.size(), 0);
     if (lab_rule() == 1 && !hot_.empty()) sq_.assign(hot_.size(), {}), sq_at_.assign(hot_.size(), 0);
     later_reads_ = std::make_unique<core::LabQueueReads>();
@@ -69,7 +68,7 @@ void ExpertTier::pool_open() {
     basalt::log::info(s_.area.c_str(), "lab pool: %d layers share %d RAM places", n_layers_, n_layers_ * span_);
 }
 
-int32_t ExpertTier::take_place(int layer, const int32_t* busy, int n_busy, bool keep_twice, int busy_layer) {
+int32_t ExpertTier::take_place(int layer, const int32_t* busy, int n_busy, int busy_layer) {
     if (tiered_ram(layer)) return -1;   // places of several sizes: read_misses finds one that fits, nothing is read ahead
     if (!vacant_ram_.empty() && !vacant_ram_[(size_t) layer].empty()) {
         const int32_t p = vacant_ram_[(size_t) layer].back();
@@ -89,10 +88,10 @@ int32_t ExpertTier::take_place(int layer, const int32_t* busy, int n_busy, bool 
                     [](int32_t) { return uint64_t{0}; },
                     [&](int x) { return (!twice || res_[base + x] >= 0) && std::find(busy, busy + n_busy, x) == busy + n_busy; });
             };
-            if (!keep_twice) e = pick(true);
+            e = pick(true);
             if (e < 0) e = pick(false);
         } else {
-            e = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, busy, n_busy, keep_twice ? nullptr : &res_[base]);
+            e = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, busy, n_busy, &res_[base]);
         }
         if (e >= 0) v = (int64_t) base + e;
     } else {
@@ -109,7 +108,7 @@ int32_t ExpertTier::take_place(int layer, const int32_t* busy, int n_busy, bool 
         // What this window has asked for stays: a layer may still wait for its read, or the processor may be at it, while the layers after it are looked at and take places for
         // theirs. By age it was safe by itself; by worth an expert just read for the first time would be the first to go.
         for (const uint64_t from : {ruled ? window_from_ : ~0ull, ~0ull}) {
-        if (v >= 0 || (only_cold_ && from == ~0ull)) break;
+        if (v >= 0) break;
         for (int64_t i = 0; i < (int64_t) ram_idx_.size(); ++i) {
             const int32_t p = ram_idx_[(size_t) i];
             if (p < 0) continue;
@@ -127,10 +126,6 @@ int32_t ExpertTier::take_place(int layer, const int32_t* busy, int n_busy, bool 
         }
     }
     if (v < 0) return -1;
-    if (least_gain_ > 0.0f && res_[(size_t) v] < 0 && worth((size_t) v) >= least_gain_) {   // lab: LAB_LEARN_OVER: the one that would go is worth too much for this read
-        ++not_worth_;
-        return -1;
-    }
     const int32_t p = ram_idx_[(size_t) v];
     ram_idx_[(size_t) v] = -1;
     if (!named_.empty()) named_[(size_t) v] = 0;
@@ -259,10 +254,9 @@ double ExpertTier::prompt_heat() {
     return h;
 }
 
-void ExpertTier::heat_add(int layer, const int32_t* ids, int n_tokens, int k, const uint8_t* marks) {
+void ExpertTier::heat_add(int layer, const int32_t* ids, int n_tokens, int k) {
     if (heat_.empty()) heat_.assign((size_t) n_layers_ * n_expert_, 0.0f);
     float* const h = &heat_[(size_t) layer * n_expert_];
-    heat_age(layer);
     const double g = std::exp2(-1.0 / prompt_heat());
     const float old = (float) std::pow(g, n_tokens);
     for (int e = 0; e < n_expert_; ++e) h[e] *= old;
@@ -272,13 +266,6 @@ void ExpertTier::heat_add(int layer, const int32_t* ids, int n_tokens, int k, co
             if (const int e = ids[(size_t) t * k + j]; e >= 0 && e < n_expert_) h[e] += (float) w;
     if (!hot_.empty())   // the reply's count goes on from the prompt's; that one halves every prompt_heat() tokens, so it adds up to more
         for (int e = 0; e < n_expert_; ++e) hot_[(size_t) layer * n_expert_ + e] = h[e] * (float) (128.0 / prompt_heat()), hot_at_[(size_t) layer * n_expert_ + e] = token_;
-    // lab: LAB_MARK_HEAT=N: a use by a chat's mark (the user's, the assistant's, the end of a turn) counts N times. Marks may lose nothing, so what is missing for them has to be read, and every turn has the same ones:
-    // counted once, their experts were gone again each time (half the reads of a prompt of 150 tokens)
-    static const float mark_heat = [] { const char* v = std::getenv("LAB_MARK_HEAT"); return v != nullptr ? (float) std::atof(v) : 1.0f; }();
-    if (marks != nullptr && mark_heat > 1.0f)
-        for (int t = 0; t < n_tokens; ++t)
-            for (int j = 0; j < k && marks[t]; ++j)
-                if (const int e = ids[(size_t) t * k + j]; e >= 0 && e < n_expert_) h[e] += mark_heat - 1.0f;
     if (sq_.empty()) return;
     for (int e = 0; e < n_expert_; ++e) {   // the reply's tokens count on from here; the prompt's are older by the tokens behind them
         const size_t id = (size_t) layer * n_expert_ + e;
@@ -290,23 +277,6 @@ void ExpertTier::heat_add(int layer, const int32_t* ids, int n_tokens, int k, co
         for (int j = 0; j < k; ++j)
             if (const int e = ids[(size_t) t * k + j]; e >= 0 && e < n_expert_)
                 for (int g3 = 0; g3 < 3; ++g3) sq_[(size_t) layer * n_expert_ + e][(size_t) g3] += kPlace[std::min(j, 5)] * ExpertTier::old(g3, (uint64_t) (n_tokens - 1 - t));
-}
-
-// lab: LAB_HEAT_ALL=1: what the replies choose counts toward the heat as well. An agent's turns are short prompts between replies: by the prompts alone each of them moved the cards back to the prompt before.
-bool ExpertTier::heat_all() {
-    static const bool on = [] { const char* v = std::getenv("LAB_HEAT_ALL"); return v != nullptr && v[0] == '1' && prompt_heat() > 0.0; }();
-    return on;
-}
-
-void ExpertTier::heat_age(int layer) {   // the layer's heat, older by the reply's tokens since it was last looked at
-    if (!heat_all()) return;
-    if (heat_at_.empty()) heat_at_.assign((size_t) n_layers_, token_);
-    const uint64_t d = token_ - heat_at_[(size_t) layer];
-    heat_at_[(size_t) layer] = token_;
-    if (d == 0 || heat_.empty()) return;
-    const float f = (float) std::exp2(-(double) d / prompt_heat());
-    float* const h = &heat_[(size_t) layer * n_expert_];
-    for (int e = 0; e < n_expert_; ++e) h[e] *= f;
 }
 
 void ExpertTier::heat_plan(int layer, std::vector<int32_t>& in, std::vector<int32_t>& out) const {
@@ -478,11 +448,7 @@ void ExpertTier::learn_hot(int layer, const int32_t* wants, int n, const int32_t
         const auto best = std::max_element(wishes_.begin(), wishes_.end(), [&](const Wish& a, const Wish& b) { return worth(id(a)) < worth(id(b)); });
         const Wish w = *best;
         if (span_ == 0) land(w.layer);   // a copy to the card may still be read from the place that is given up
-        // lab: LAB_LEARN_OVER=x: only for an expert worth x times the one that leaves memory for it. The drive has slow phases after much reading, and every step's small reads wait behind these.
-        static const float over = [] { const char* v = std::getenv("LAB_LEARN_OVER"); return v != nullptr ? (float) std::atof(v) : 0.0f; }();
-        least_gain_ = over > 0.0f ? worth(id(w)) / over : 0.0f;
-        const int32_t slot = take_place(w.layer, ids, k, false, layer);
-        least_gain_ = 0.0f;
+        const int32_t slot = take_place(w.layer, ids, k, layer);
         if (slot < 0) return;
         wished_[id(w)] = 0;
         wishes_.erase(best);
@@ -500,8 +466,7 @@ void ExpertTier::learn(int layer, const int32_t* wants, int n, const int32_t* id
     later_land(false);
     static const int uses = [] { const char* v = std::getenv("LAB_USES"); return v ? std::atoi(v) : core::policy::kPromoteUses; }();
     std::vector<int32_t> stay(ids, ids + k);   // their places in RAM are being read
-    const bool low = looks_ahead();   // behind the reads the look ahead starts, and never more than its share of the readers
-    int mine = 0;
+    int mine = 0;   // behind the reads the look ahead starts, and never more than their share of the readers
     for (const auto& b : later_) mine += b->layer != -1 && b->job.low;
     for (int i = 0; i < n; ++i) {
         const int e = wants[i];
@@ -514,7 +479,7 @@ void ExpertTier::learn(int layer, const int32_t* wants, int n, const int32_t* id
                 stay.push_back(e);
             continue;
         }
-        if (!hot_.empty() && low) continue;   // learn_hot's
+        if (!hot_.empty()) continue;   // learn_hot's
         stamp_[base + e] = tick_;
         Later* to = nullptr;
         bool coming = false;
@@ -523,7 +488,7 @@ void ExpertTier::learn(int layer, const int32_t* wants, int n, const int32_t* id
             if (to == nullptr && b->layer == -1) to = b.get();
         }
         if (coming) continue;
-        if (to == nullptr || (low && mine >= learn_beside())) {
+        if (to == nullptr || mine >= learn_beside()) {
             ++unlearned_;
             continue;
         }
@@ -533,11 +498,11 @@ void ExpertTier::learn(int layer, const int32_t* wants, int n, const int32_t* id
         to->job.off = blob_off_at(layer, e), to->job.bytes = blob_bytes_at(layer, e);
         to->job.dst = place_ptr(layer, slot, e);
         to->job.slack = slack_ > 0;
-        to->job.low = low, to->job.patient = to->job.near = false;
+        to->job.low = true, to->job.patient = to->job.near = false;
         ++mine;
         later_reads_->push(&to->job);
     }
-    if (!hot_.empty() && low) learn_hot(layer, wants, n, ids, k);
+    if (!hot_.empty()) learn_hot(layer, wants, n, ids, k);
 }
 
 int ExpertTier::lab_rule() {
@@ -564,12 +529,6 @@ float ExpertTier::worth(size_t id) const {
 }
 
 void ExpertTier::note_choices(int layer, const int32_t* ids, int n_tokens, int k, const float* reach) {
-    if (heat_all() && !heat_.empty()) {
-        heat_age(layer);
-        for (int t = 0; t < n_tokens; ++t)
-            for (int j = 0; j < k; ++j)
-                if (const int e = ids[t * k + j]; e >= 0 && e < n_expert_) heat_[(size_t) layer * n_expert_ + e] += reach != nullptr ? reach[t] : 1.0f;
-    }
     if (sq_.empty()) return;
     static constexpr float kPlace[6] = {0.091f, 0.044f, 0.026f, 0.018f, 0.013f, 0.010f};   // the mean square of the part of a token's weight its first, second, ... choice has
     for (int t = 0; t < n_tokens; ++t)
@@ -585,13 +544,13 @@ void ExpertTier::note_choices(int layer, const int32_t* ids, int n_tokens, int k
 
 bool ExpertTier::earns_card(int layer, int e) const {
     if (lab_rule() == 0 || hot_.empty()) return true;
-    static const float up = [] { const char* v = std::getenv("LAB_RULE_UP"); return v != nullptr ? (float) std::atof(v) : 4.0f; }();
+    constexpr float kUp = 4.0f;
     uint64_t best = 0;
     const int32_t s = oldest_slot(layer, /*homes_too=*/true, best, blob_bytes_at(layer, e));
     if (s < 0) return false;
     const int32_t o = owner_[(size_t) s];
     const size_t base = (size_t) layer * n_expert_;
-    return o < 0 || hot_now(base + e) >= up * hot_now(base + o);
+    return o < 0 || hot_now(base + e) >= kUp * hot_now(base + o);
 }
 
 // lab: LAB_LAZY=1: a lookup does not wait for the copies to its layer's card places. Until one has landed the processor goes on computing

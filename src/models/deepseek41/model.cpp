@@ -372,7 +372,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         return layer.expert_gu_type.empty() && compact_iq(layer.gu_type) && compact_iq(layer.d_type);
     }));
     s.claims_per_row = kClaimsPerRow;
-    s.victim_half_life = std::getenv("LAB_HALF_LIFE") != nullptr ? std::atoi(std::getenv("LAB_HALF_LIFE")) : kVictimHalfLife;   // lab; 0: the slot used longest ago gives way
+    s.victim_half_life = kVictimHalfLife;
     s.admit_margin = std::getenv("LAB_MARGIN") != nullptr ? std::atoi(std::getenv("LAB_MARGIN")) : kAdmitMargin;   // lab
     s.shared_ram_ok = true;  // pool replicas may share one canonical RAM expert region (ExpertTier gates it)
     s.lend_segment = 128ull << 20;

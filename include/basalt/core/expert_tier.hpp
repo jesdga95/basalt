@@ -407,7 +407,6 @@ private:
         int layer, expert, slot, event;
         int out = -1, place = -1;
         int stage = -1;
-        bool kept = false;   ///< lab: LAB_SWAP: `out` goes to a place in RAM that another expert gave up
     };
     /// A promotion whose copies wait for an idle bus: the home's bytes out to `home_to` (on the out stream), then `src`
     /// into `dst` once they are out.

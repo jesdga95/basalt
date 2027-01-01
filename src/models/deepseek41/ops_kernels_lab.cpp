@@ -169,14 +169,11 @@ bool KernelOps::planned_window(int il, int T, const float* w, float* out, float*
 }
 
 void KernelOps::keep_books(int tl, int T, const core::ExpertTier::Lookup& lk, const int32_t* ids, int n, bool promote, int pieces, cudaStream_t st) {
-    static const bool later = [] { const char* v = std::getenv("LAB_BOOKS"); return v == nullptr || v[0] != '0'; }();
     books_.open = true, books_.promote = promote, books_.tl = tl, books_.T = T, books_.n = n, books_.pieces = pieces;
     std::copy(ids, ids + n, books_.ids);
     if (promote) books_.lk = lk;
-    if (!later && promote) tier_->promote(tl, lk), books_.promote = false;
-    if (!gap_marked_) tier_->mark_gap(st, later && promote);
+    if (!gap_marked_) tier_->mark_gap(st, promote);
     gap_marked_ = false;
-    if (!later) settle();
 }
 
 // The next layer's head behind this layer's sum, while the processor still computes. The mark for the copies to the card stands between the two.
@@ -219,9 +216,9 @@ void KernelOps::learn_wants(int tl, int T, const int32_t* ids, int k) {
 }
 
 // lab: from the last layer to the second no background read starts: the next window's n-gram rows are read meanwhile, and layer 1 waits for them.
-// LAB_QUIET=N: the last layers it goes for (what is out has to land by then: one, and one more for every 3 pieces in flight).
+// What is out has to land by then: it goes for the last layer, and for one more for every 3 pieces in flight.
 void KernelOps::lab_quiet(int il) const {
-    static const int last = [] { const char* v = std::getenv("LAB_QUIET"); return v != nullptr ? std::atoi(v) : 1 + core::LabQueueReads::low_depth() / 3; }();
+    static const int last = 1 + core::LabQueueReads::low_depth() / 3;
     core::LabQueueReads::quiet(1, !two_windows_ && (il == 0 || il >= g_.n_layers - last));
     if (!two_windows_ && il > 0) core::LabQueueReads::quiet(2, false);   // nothing stays behind of two windows in flight
 }

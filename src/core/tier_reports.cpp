@@ -105,8 +105,6 @@ void ExpertTier::report(const char* tag) const {
         for (int l = 0; l < n_layers_; ++l) by += " " + std::to_string((int) wait_by_[(size_t) l * 2]) + "+" + std::to_string((int) wait_by_[(size_t) l * 2 + 1]);
         basalt::log::info(s_.area.c_str(), "TIER %s: lab waits by layer, ms, not named + named:%s", tag, by.c_str());
     }
-    if (swapped_ + not_kept_ > 0)
-        basalt::log::info(s_.area.c_str(), "TIER %s: lab swap: %lld experts went from the card to RAM, %lld were worth less than all there", tag, (long long) swapped_, (long long) not_kept_);
     if (learning())
         basalt::log::info(s_.area.c_str(), "TIER %s: lab learn: %lld experts read behind the decode, %lld wishes found every reader busy", tag,
                           (long long) learned_, (long long) unlearned_);

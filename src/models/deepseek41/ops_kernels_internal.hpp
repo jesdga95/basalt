@@ -441,7 +441,7 @@ private:
     // lab: the look ahead
     const Ghost* ghost_ = nullptr;
     // lab: a layer's books (the experts that earned a place on the card, the copies there, the wishes of the background loader): done by the host once
-    // the next layer is launched, not before (LAB_BOOKS=0: at once, as it was)
+    // the next layer is launched, not before
     struct Books {
         bool open = false, promote = false;
         int tl = 0, T = 0, n = 0, pieces = 0;

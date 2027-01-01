@@ -1,4 +1,4 @@
-// include/basalt/core/lab_queue_reads.hpp - lab: expert reads behind the decode (LAB_LEARN). A queue, first wished first read, with
+// include/basalt/core/lab_queue_reads.hpp - lab: expert reads ahead of a layer and behind the decode (LAB_LATER, LAB_LEARN_BESIDE). A queue, first wished first read, with
 // a few pieces of 1 MB in flight; it starts no new piece while a read the decode waits for is out (`blocking`).
 #pragma once
 

@@ -5,9 +5,7 @@
 #include "basalt/log.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -115,7 +113,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     if (home && need_stage) return -1;   // pageable RAM has no pinned swap spare; homes stay pinned
     const int32_t o = owner_[(size_t) slot];
     const uint64_t home_bytes = o >= 0 ? blob_bytes_at(layer, o) : s_.layers[(size_t) layer].blob_bytes;
-    int32_t place = home ? take_home_place(layer, e, home_bytes) : -1;
+    const int32_t place = home ? take_home_place(layer, e, home_bytes) : -1;
     if (home && place < 0) return -1;   // nowhere for the home to go: it stays
     if (o >= 0) res_[(size_t) layer * n_expert_ + o] = -1;
     owner_[(size_t) slot] = e;
@@ -129,20 +127,6 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
         for (uint64_t off = 0; off < len && ce == cudaSuccess; off += piece)
             ce = cudaMemcpyAsync(to + off, from + off, std::min(piece, len - off), kind, stream);
     };
-    // lab: LAB_SWAP=1: what leaves the card gets a place in RAM: one whose expert a card holds as well, else the least worthy one's, if that is worth less than it. As it was, it was gone, and it is only the least used of
-    // its own layer's places, often worth more than what RAM holds: 2.9 waits for the drive a token instead of 2.4
-    static const bool swaps = [] { const char* v = std::getenv("LAB_SWAP"); return v != nullptr && v[0] == '1'; }();
-    const size_t base = (size_t) layer * n_expert_;
-    bool kept = false;
-    if (swaps && later && !home && !need_stage && o >= 0 && span_ > 0 && homes_.main == 0 && peers_.empty() && ram_idx_[base + o] < 0) {
-        const int32_t stay[2] = {e, o};
-        const float over = std::exchange(least_gain_, std::max(worth(base + o), 1e-9f));
-        only_cold_ = true;
-        place = take_place(layer, stay, 2);
-        only_cold_ = false, least_gain_ = over;
-        kept = place >= 0;
-        if (!kept) ++not_kept_;
-    }
     int stage = -1;
     const uint8_t* dma_src = src;
     if (need_stage) {
@@ -158,8 +142,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     if (home) ++promoted_home_;
     ++claims_;
     if (later) {
-        Queued q{{layer, e, slot, ev, home || kept ? o : -1, place, stage, kept}, dst, dma_src,
-                 home ? home_to : kept ? place_ptr(layer, place, o) : nullptr, bytes, home_bytes};
+        Queued q{{layer, e, slot, ev, home ? o : -1, place, stage}, dst, dma_src, home_to, bytes, home_bytes};
         queue_.push_back(q);
         return slot;
     }
