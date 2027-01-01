@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from serve.api import documents, pdf_fonts
@@ -102,8 +103,14 @@ class FontsReadOnce(unittest.TestCase):
 
     def test_a_file_keeps_no_more_than_so_many_characters(self):
         pages = [(f"page {k}", k) for k in (0, 1, 2, 2, 0, 0)]
-        with mock.patch.object(pdf_fonts, "MAX_KEPT", 2 * 65536):
+        with mock.patch.object(pdf_fonts, "MAX_KEPT", 3 * 65536):       # the encoding's name counts, too
             self.assertEqual(self.read(pages), ([text for text, _ in pages], 4))      # the third makes the first two go
+        # a font with codes of one byte has its 256 characters in the encoding, and often no other table
+        file, read = SimpleNamespace(), mock.Mock(side_effect=lambda font: (dict.fromkeys(range(256), "a"), {}))
+        for k in range(3000):
+            pdf_fonts._once(read, SimpleNamespace(indirect_reference=SimpleNamespace(pdf=file, idnum=k, generation=0)))
+        self.assertEqual(read.call_count, 3000)
+        self.assertLessEqual(256 * (len(file.font_tables) - 1), pdf_fonts.MAX_KEPT)
 
 
 if __name__ == "__main__":

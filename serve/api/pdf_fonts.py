@@ -9,7 +9,7 @@ import functools
 # takes the codes of an unknown map for UTF-16, and other characters come out. A pypdf that has these names needs no list.
 _CODECS = {"KSC-EUC": "cp949", "KSCms-UHC": "cp949", "KSCms-UHC-HW": "cp949", "90msp-RKSJ": "cp932", "EUC": "euc_jp",
            "GBKp-EUC": "gb18030", "B5pc": "cp950", "HKscs-B5": "big5hkscs"}
-MAX_KEPT = 1 << 18              # characters in the tables kept of one file: four of 65,536 take about 43 MB
+MAX_KEPT = 1 << 18              # characters in the tables kept of one file, which usually take up to about 43 MB
 
 
 def _table_by_character(known, font) -> tuple:
@@ -36,11 +36,10 @@ def _once(read, font) -> tuple:
     kept, key = vars(at.pdf).setdefault("font_tables", {}), (at.idnum, at.generation)
     if key not in kept:
         found = read(font)
-        size = kept.get("size", 0) + len(found[1])
-        if size > MAX_KEPT:
+        size = sum(map(len, found))                             # the encoding of a font with codes of one byte is a table, too
+        if kept.get("size", 0) + size > MAX_KEPT:
             kept.clear()
-            size = len(found[1])
-        kept["size"], kept[key] = size, found
+        kept["size"], kept[key] = kept.get("size", 0) + size, found
     return kept[key]
 
 
