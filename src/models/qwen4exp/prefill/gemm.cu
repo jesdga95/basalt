@@ -2,6 +2,7 @@
 // src/models/qwen4exp/prefill/gemm.cu - see include/basalt/models/qwen4exp/prefill/gemm.hpp.
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
@@ -488,12 +489,30 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
         if (p.ok && p.need_ws <= ws_bytes_) {
             const PinnedWidth w = pinned_layouts(p, (cublasLtHandle_t) lt_, device_, type, N, K, T, ldy);
             if (w.b != nullptr && w.ok && w.need_ws <= ws_bytes_) {
-                ck(cublasLtMatmul((cublasLtHandle_t) lt_, p.op, &alpha, W, p.a, X, w.b, &beta, Y, w.c, Y, w.c,
-                                  &p.algo, workspace_, ws_bytes_, (cudaStream_t) stream_),
-                   "cublasLtMatmul");
-                return;
+                const cublasStatus_t s = cublasLtMatmul((cublasLtHandle_t) lt_, p.op, &alpha, W, p.a, X, w.b, &beta, Y, w.c, Y, w.c,
+                                                        &p.algo, workspace_, ws_bytes_, (cudaStream_t) stream_);
+                if (s == CUBLAS_STATUS_SUCCESS) return;
+                // Capability 11.0's runtime answers these shapes with NOT_SUPPORTED or ARCH_MISMATCH: it hands back
+                // an algorithm its own heuristic passed and then refuses to run.  Neither status enqueues anything,
+                // so Y still holds what the caller passed and the plain product below starts from the same input -
+                // which is why that fallback is safe to take there, and not a claim that the two reductions agree
+                // bit for bit.  Everywhere else the fatal ck stays as it was: on a shipped card a silently different
+                // reduction is worse than a loud failure.
+                if constexpr (basalt::core::kCudaCCMajor == 11) {
+                    if (s == CUBLAS_STATUS_NOT_SUPPORTED || s == CUBLAS_STATUS_ARCH_MISMATCH) {
+                        static std::atomic<bool> lt_fallback_warned{false};
+                        if (!lt_fallback_warned.exchange(true))
+                            basalt::log::warn("basalt", "prefill gemm: cublasLtMatmul: cuBLAS status %d on these shapes: the plain product is used instead",
+                                              (int) s);
+                    } else {
+                        ck(s, "cublasLtMatmul");
+                    }
+                } else {
+                    ck(s, "cublasLtMatmul");
+                }
+            } else {
+                warn_width_fallback(p, T, N, K);
             }
-            warn_width_fallback(p, T, N, K);
         }
     }
     // Column-major view: Y^T[N, T] = W[N, K] (stored K x N col-major, transposed) . X^T[K, T].

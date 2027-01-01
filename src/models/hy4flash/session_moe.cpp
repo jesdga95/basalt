@@ -463,6 +463,9 @@ bool Session::fp4_bufs_fit(int R) const {
 
 bool Session::layer_fp4_prompt(int l, int R) const {
     if (R < kFp4MinRows || !fp4_bounds_ || !fp4_blobs_[0] || !h_fp4_blobs_[0] || !tier_ || g_.n_expert > 512) return false;
+    // Without the block-scaled kind, moe_fp4's substitution costs more than 512 experts' rows are worth; MMQ's
+    // INT8 tensor cores read the same NVFP4 blobs, so the layer keeps its MMQ route.
+    if (!basalt::prefill::fp4::kBlockScaledPromptProducts) return false;
     const int tl = l - tier_lo_c_;
     if (tier_->share_for(tl)) return false;
     const ExpertLayer& el = m_.pack().experts[(size_t) l];
