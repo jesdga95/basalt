@@ -8,7 +8,9 @@
 //   must equal rank 0's partial plus rank 1's in float (one rounding) bit for bit, on both ranks.
 // - the same over host memory for 1 to 8 rows, whose words carry their own tag: 300 sums of mixed widths with either rank
 //   late, and NaNs, signed zeros, infinities and subnormals bit for bit as the kernel with a flag sums them, a row's bits
-//   the same at every width and place; the mixed widths and these values again with the ranks on the other cards.
+//   the same at every width and place; the mixed widths and these values again with the ranks on the other cards.  A rank
+//   alone with some of the peer's words missing reports the failure, and a block without one of its words stores nothing;
+//   the sums are right again after the reset, and after two idle seconds.
 // - the sliced prompt all-reduce (tp_sliced_*): 300 to 9,000 rows of 2,048, with and without a per-slice producer.
 //   Each rank's BF16 rows must equal the BF16 rounding of that float sum bit for bit, on both ranks, at every row
 //   count and slice count (so a row's bits do not depend on the call's rows or its place in them).
@@ -21,9 +23,9 @@
 // - stress: 2,000 back-to-back all-reduces of mixed sizes with random spin delays on either rank before each one,
 //   decode and prompt calls interleaved, a prompt exchange after each prompt call (250 prompt calls, each with its
 //   exchange, with both ranks on one card).
-// - abort and reset: the host raises the abort word while rank 0 waits alone in a decode all-reduce, and while its
-//   host thread waits alone in a sliced one or before a prompt exchange; a decode all-reduce rank 1 never joins times
-//   out on its own.  Each time the pair reports the failure, tp_sync_recover resets it, and 100 all-reduces of mixed
+// - abort and reset: the host raises the abort word while rank 0 waits alone in a decode all-reduce (9 rows, and 8), and
+//   while its host thread waits alone in a sliced one or before a prompt exchange; a decode all-reduce rank 1 never joins
+//   times out on its own.  Each time the pair reports the failure, tp_sync_recover resets it, and 100 all-reduces of mixed
 //   sizes are correct after.
 // - the shared primitives (a third pair, its FP32 all-gather area allocated): tp_allmax_f32; the distributed LM head
 //   (tp_head_push / tp_head_finish: greedy, per-slice top-k and full logits, contiguous halves and striped 128-row
@@ -575,7 +577,7 @@ void check_decode(Pair& p, Dev d[2]) {
         }
         CK(cudaFreeHost(stage));
     }
-    for (int rows : {1, 9}) {
+    for (int rows : {1, 4, 8, 9}) {
         CK(cudaSetDevice(g_dev[0]));
         const int n = rows * N;
         CK(cudaMemsetAsync(d[0].out, 0xa5, n * sizeof(float), p.s[0]));
@@ -590,6 +592,10 @@ void check_decode(Pair& p, Dev d[2]) {
         std::string err;
         if (!tp_sync_recover(p.dec, 5000, err)) { fail("decode recovery", p.name, rows, 0); return; }
         check_f32(p, d, rows, 200 + rows, 0, 0, true);
+    }
+    if (p.link == TpLink::Host) {
+        check_lines_partial(p, d);
+        check_lines_idle(p, d);
     }
     std::printf("%s: in-place, distributed head, abort and reuse %s\n", p.name, before == fails ? "ok" : "FAILED");
 }
@@ -646,8 +652,13 @@ void run_link(TpLink link, const char* name, bool bench, bool decode_only = fals
     }
     std::printf("%s: stress %s\n", p.name, fails == f1 ? "ok" : "FAILED");
     const int f2 = fails;
-    // 0: host abort (decode), 1: (sliced), 2: decode timeout, 3: host abort (packed), 4: (before a prompt exchange)
-    for (int mode = 0; mode < 5; ++mode) {
+    // 0: host abort (decode), 1: (sliced), 2: decode timeout, 3: host abort (packed), 4: (before a prompt exchange); the
+    // decode ones also with 8 rows, which cross host memory as tagged words
+    const struct { int mode, rows; const char* name; } cases[] = {
+        {0, 9, "host abort (decode, 9 rows)"}, {0, 8, "host abort (decode, 8 rows)"}, {1, 300, "host abort (sliced)"},
+        {2, 9, "lone decode all-reduce of 9 rows"}, {2, 8, "lone decode all-reduce of 8 rows"},
+        {3, 300, "host abort (packed)"}, {4, 0, "host abort (prompt exchange)"}};
+    for (const auto& [mode, rows, name] : cases) {
         d[0].ensure(0, (size_t) 64 * N);
         CK(cudaSetDevice(g_dev[0]));
         const auto t0 = std::chrono::steady_clock::now();
@@ -659,15 +670,15 @@ void run_link(TpLink link, const char* name, bool bench, bool decode_only = fals
             tp_sync_abort(p.pk[0]);
         });
         if (mode == 1) {
-            const TpSliced t = tp_sliced_begin(d[0].in, d[0].out16, 300, N, p.pf[0], p.s[0]);
+            const TpSliced t = tp_sliced_begin(d[0].in, d[0].out16, rows, N, p.pf[0], p.s[0]);
             if (t.live) fail("sliced begin alone did not see the abort", p.name, 0, 0);
         } else if (mode == 3) {
-            const TpSliced t = tp_packed_begin(d[0].in, d[0].out16, 300, N, p.pk[0], p.s[0]);
+            const TpSliced t = tp_packed_begin(d[0].in, d[0].out16, rows, N, p.pk[0], p.s[0]);
             if (t.live) fail("packed begin alone did not see the abort", p.name, 0, 0);
         } else if (mode == 4) {
             tp_allreduce_f32_met(d[0].in, d[0].out, 184, p.pk[0], p.s[0]);
         } else {
-            tp_allreduce_f32(d[0].in, d[0].out, 9 * N, p.dec[0], p.s[0]);
+            tp_allreduce_f32(d[0].in, d[0].out, rows * N, p.dec[0], p.s[0]);
         }
         CK(cudaStreamSynchronize(p.s[0]));
         if (raiser.joinable()) raiser.join();
@@ -680,9 +691,7 @@ void run_link(TpLink link, const char* name, bool bench, bool decode_only = fals
             std::printf("    %s\n", e.c_str());
         }
         if (tp_sync_timed_out(pair[0])) fail("still failed after recover", p.name, mode, 0);
-        std::printf("%s: %s ended after %.0f ms, reset\n", p.name,
-                    mode == 0 ? "host abort (decode)" : mode == 1 ? "host abort (sliced)" : mode == 3 ? "host abort (packed)"
-                    : mode == 4 ? "host abort (prompt exchange)" : "lone decode all-reduce", ms);
+        std::printf("%s: %s ended after %.0f ms, reset\n", p.name, name, ms);
         for (int i = 0; i < 100; ++i) {
             if (i % 20 == 0) check_sliced(p, d, 257 + i * 80, i & 1, 900u + (uint32_t) i);
             else if (i % 20 == 10) check_packed(p, d, 257 + i * 80, i & 1, 900u + (uint32_t) i);
