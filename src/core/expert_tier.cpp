@@ -453,11 +453,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             return;
         }
         // Places per layer for the prompt's swap runway: enough to lend the deepest slots at the full context; each
-        // place is sized to the slot capacity in load_ram(). Always keep a runway: with every expert resident, a prompt
-        // that borrows would otherwise fall to the copies lend, which drops unique homes that have no RAM copy and
-        // leaves the tier inconsistent.
-        unique_swap_ = std::min(20, std::max(0, h.ram - 1));
-        const int drop = std::min(h.ram, unique_swap_ + 1);
+        // place is sized to the slot capacity in load_ram(). Keep a runway whenever RAM room allows: with every expert
+        // resident, a prompt that borrows would otherwise fall to the copies lend, which drops unique homes that have no
+        // RAM copy and leaves the tier inconsistent. Leave at least one RAM home so small RAM tiers still have a runway.
+        unique_swap_ = std::min(20, std::max(0, h.ram - 2));
+        const int drop = unique_swap_ > 0 ? std::min(h.ram, unique_swap_ + 1) : 0;
         h.ram -= drop;
         h.file += drop;
     };
