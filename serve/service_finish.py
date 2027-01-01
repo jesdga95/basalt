@@ -118,8 +118,12 @@ class ServiceFinish:
             account.totals[key] += add
         account._save_totals()
         if st.get("slot") is not None:
+            prev = self.slot_last.get(st["slot"]) or {}
+            # carry the held average window over: this replacement keeps the new request's draft counts, but a
+            # request without decode windows (dl below stays None) must not erase the slot's last known figure
             self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
-                                          "accepted": last.get("drafts_accepted"), "at": time.time()}
+                                          "accepted": last.get("drafts_accepted"), "draft_len": prev.get("draft_len"),
+                                          "at": time.time()}
         ft = st.get("first_token")
         ttft = ft - st["started"] if ft and st.get("started") else None
         now_done = time.time()
