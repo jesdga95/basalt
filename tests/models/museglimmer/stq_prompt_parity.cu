@@ -278,7 +278,7 @@ void test_short_reads_match_strip_reads(const sk::StqPromptScratch& sc, cudaStre
 
 void test_short_norm_mlp_matches_strip_read(const sk::StqPromptScratch& sc, cudaStream_t st) {
     sk::stq_set_prompt_mode(sk::StqPromptMode::Mxfp8All);
-    constexpr int E = 512, F = 8192, kLongestShortRead = 768;
+    constexpr int E = 512, F = 12288, kLongestShortRead = 768;
     check(F > sc.max_rows * sk::StqPromptScratch::kStripRows / kLongestShortRead,
           "[mxfp8] the longest short read takes two gate/up launches");
     HostStqMat mgate, mup, mdown;
@@ -312,7 +312,7 @@ void test_short_norm_mlp_matches_strip_read(const sk::StqPromptScratch& sc, cuda
 void test_prompt_mlp(const sk::StqPromptScratch& sc, cudaStream_t st, sk::StqPromptMode mode, const char* tag,
                      double tol) {
     sk::stq_set_prompt_mode(mode);
-    // Use F > kStripRows (4608 = 2048 + 2048 + 512) so multi-strip + partial tail strip are both exercised!
+    // Use F > kStripRows (4608 = 3328 + 1280) so multi-strip + partial tail strip are both exercised!
     constexpr int E = 512, F = 4608, kFull = 1300;
     HostStqMat mgate, mup, mdown;
     mgate.fill_random(F, E, 48, 8001);
@@ -464,6 +464,7 @@ void test_w18_prompt(const sk::StqPromptScratch& sc, cudaStream_t st) {
     cudaFree(d_ym);
 }
 
+// Exercise both the packed short read and the multi-strip gate/up path with mixed weight rates.
 void test_mixed_rate_mlp(const sk::StqPromptScratch& sc, cudaStream_t st, const char* tag, double tol) {
     sk::stq_set_prompt_mode(sk::StqPromptMode::Mxfp8All);
     constexpr int E = 512, F = 4608;
@@ -490,7 +491,7 @@ void test_mixed_rate_mlp(const sk::StqPromptScratch& sc, cudaStream_t st, const 
         const int tid_u = c.up_window == 18 ? cpu::kStqPairW18TypeBase + (c.up_n - 44) / 2
                                            : cpu::kStqPairTypeBase + (c.up_n - 24) / 2;
         const int tid_d = cpu::kStqPairTypeBase + (c.down_n - 24) / 2;
-        for (int M : {128, 640, 1024}) {
+        for (int M : {128, 256, 640, 1024, 2048}) {
             const std::vector<float> x = make_inputs(M, E, (uint32_t) (8500 + M));
             float *d_x = nullptr, *d_y = nullptr;
             need_cuda(cudaMalloc(&d_x, x.size() * 4), "malloc x");
@@ -669,6 +670,7 @@ int main(int argc, char** argv) {
     need_cuda(cudaMalloc(&sc_buf, sc_bytes), "malloc scratch");
     sk::StqPromptScratch sc;
     sk::stq_prompt_scratch_init(sc, sc_buf, 2048, 6656, 19968);
+    sc.async_dequant = true;
 
     test_all_rates(sc, st, sk::StqPromptMode::Fp16, "fp16->f32", 1e-3);
     test_all_rates(sc, st, sk::StqPromptMode::Hybrid, "fp16->f16", 2e-3);

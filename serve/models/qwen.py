@@ -25,6 +25,7 @@ class Qwen(Dialect):
     reasoning_close = "\n</think>\n\n"
     reasoning_wrap_up = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
     effort_turn = "<|im_start|>system\n{}<|im_end|>\n"
+    image_end = "<|vision_end|>"            # complete caller-supplied image wrappers include this close
     video_pad = "<|video_pad|>"
     video_marker = "<|vision_start|><|video_pad|><|vision_end|>"
     grammar_bans_thinking = True        # a prompt with thinking off already holds its <think></think>

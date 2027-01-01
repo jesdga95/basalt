@@ -22,8 +22,10 @@
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "basalt/throw.hpp"
 
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <cstdint>
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -86,6 +88,28 @@ __global__ void engram_kernel(const float* __restrict__ kv, const float* __restr
                 keep ? keep[t] : 1.f, n_embd, rms_eps, x + ((size_t) t * kHcMult + c) * n_embd, red);
 }
 
+__device__ __forceinline__ float ue8m0_to_f32_dev(uint8_t u) {
+    if (u == 0xFFu) return 0.0f;
+    return u == 0u ? __uint_as_float(0x00400000u) : __uint_as_float((uint32_t) u << 23);
+}
+
+// Stage: one 32-value MXFP8 block (1 UE8M0 scale byte + 32 E4M3 code bytes) -> 32 floats, one lane per value.
+__device__ __forceinline__ void engram_dequant_mxfp8_block(const uint8_t* __restrict__ src, int64_t blk,
+                                                           float* __restrict__ dst, int lane) {
+    const uint8_t* b = src + blk * 33;
+    const float sc = __shfl_sync(0xffffffffu, lane == 0 ? ue8m0_to_f32_dev(b[0]) : 0.0f, 0);
+    const uint8_t raw = b[1 + lane];
+    const uint8_t code = (raw & 0x7Fu) == 0x7Fu ? 0u : raw;
+    const float v = __half2float(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) code, __NV_E4M3));
+    dst[blk * 32 + lane] = v * sc;
+}
+
+__global__ void __launch_bounds__(kThreads)
+engram_dequant_mxfp8_kernel(const uint8_t* __restrict__ src, int64_t n_blocks, float* __restrict__ dst) {
+    const int64_t blk = (int64_t) blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
+    if (blk < n_blocks) engram_dequant_mxfp8_block(src, blk, dst, threadIdx.x & 31);
+}
+
 }  // namespace
 
 void engram_apply(const float* kv, const float* gate_w, const float* keep, int n_tokens, const EngramArgs& a,
@@ -93,6 +117,16 @@ void engram_apply(const float* kv, const float* gate_w, const float* keep, int n
     if (a.n_embd % 4) basalt::throw_invalid("deepseek41 engram_apply: n_embd");
     engram_kernel<<<n_tokens * kHcMult, kThreads, 0, (cudaStream_t) stream>>>(kv, gate_w, keep, a.n_embd,
                                                                                a.rms_eps, x);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void engram_dequant_mxfp8_f32(const uint8_t* src, int64_t n_values, float* dst, void* stream) {
+    if (n_values <= 0) return;
+    if (n_values % 32 != 0) basalt::throw_invalid("deepseek41 engram_dequant_mxfp8_f32: n_values");
+    const int64_t n_blocks = n_values / 32;
+    constexpr int kWarpsPerBlock = kThreads / 32;
+    const unsigned grid = (unsigned) ((n_blocks + kWarpsPerBlock - 1) / kWarpsPerBlock);
+    engram_dequant_mxfp8_kernel<<<grid, kThreads, 0, (cudaStream_t) stream>>>(src, n_blocks, dst);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

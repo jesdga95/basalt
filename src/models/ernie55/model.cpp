@@ -2,6 +2,8 @@
 // BF16 token embeddings to host RAM, output head BF16->Q8_0 on GPU 0, and MXFP4 routed experts via core::ExpertTier.
 #include "models/ernie55/model.hpp"
 
+#include "basalt/prefill/moe_stq.hpp"
+
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/loader.hpp"
@@ -137,6 +139,47 @@ bool ErnieModel::all_stq_layers() const {
     return any;
 }
 
+bool ErnieModel::has_stq_pair1() const {
+    if (!has_stq_layers()) return false;
+    const Geometry& g = pack_.geo;
+    if ((g.n_latent % 128) != 0 || (g.n_ff_exp % 128) != 0) return false;
+    for (const ExpertLayer& el : pack_.experts) {
+        if (!el.present) continue;
+        if (el.has_per_expert()) {
+            for (int i = 0; i < g.n_expert; ++i)
+                if (kernels::cpu::stq_pair_supported(el.gu_type_of(i)) &&
+                    kernels::cpu::stq_pair_supported(el.d_type_of(i)))
+                    return true;
+        } else if (kernels::cpu::stq_pair_supported(el.gu_type) && kernels::cpu::stq_pair_supported(el.d_type)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ErnieModel::all_stq_pair1() const {
+    if (!has_stq_layers()) return false;
+    const Geometry& g = pack_.geo;
+    if ((g.n_latent % 128) != 0 || (g.n_ff_exp % 128) != 0) return false;
+    bool any = false;
+    for (const ExpertLayer& el : pack_.experts) {
+        if (!el.present) continue;
+        const bool is_stq = kernels::cpu::exl3_supported(el.gu_type) || kernels::cpu::stq_pair_supported(el.gu_type) ||
+                            kernels::cpu::exl3_supported(el.d_type) || kernels::cpu::stq_pair_supported(el.d_type);
+        if (!is_stq) continue;
+        any = true;
+        if (el.has_per_expert()) {
+            for (int i = 0; i < g.n_expert; ++i)
+                if (!kernels::cpu::stq_pair_supported(el.gu_type_of(i)) ||
+                    !kernels::cpu::stq_pair_supported(el.d_type_of(i)))
+                    return false;
+        } else if (!kernels::cpu::stq_pair_supported(el.gu_type) || !kernels::cpu::stq_pair_supported(el.d_type)) {
+            return false;
+        }
+    }
+    return any;
+}
+
 core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
     const Geometry& g = pack_.geo;
     const int lo = tier_lo(card), n = tier_n(card);
@@ -231,6 +274,7 @@ core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
         sp.max_tokens = s.share_max_tokens;
         sp.max_rows = (int64_t) s.share_max_tokens * g.n_used;
         sp.max_blob_bytes = max_stq_blob;
+        sp.pair1_only = all_stq_pair1();
         s.peer_prefill_reserve_bytes = StqPeerPrefill::min_reserve_bytes(sp);
     }
     s.lend_segment = kExpertLendSegment;
@@ -280,10 +324,10 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
         head_side += ErnieDsparkDrafter::device_weight_bytes(pack_, std::max(0, req_->draft_experts));   // auto: as if none
     s.fixed = {kSplitPromptFloor, kSplitPromptFloor + head_side};
     if (has_stq_layers()) {
-        // Per-card STQ prompt scratch: FP16 dequant ring (2x gate/up + 2x down), gate/up FP32 buffer, FP16 x staging & fused scratch.
-        const uint64_t stq_room =
-            6ull * (uint64_t) g.n_latent * (uint64_t) g.n_ff_exp * 2ull +
-            2048ull * (uint64_t) g.n_latent * 4ull + (64ull << 20);
+        const uint64_t stq_room = all_stq_pair1()
+            ? (uint64_t) basalt::prefill::stq::scratch_bytes(1024, 32, g.n_latent, g.n_ff_exp) + (32ull << 20)
+            : (6ull * (uint64_t) g.n_latent * (uint64_t) g.n_ff_exp * 2ull +
+               2048ull * (uint64_t) g.n_latent * 4ull + (64ull << 20));
         for (uint64_t& f : s.fixed) f += stq_room;
     }
     split_room_.clear();

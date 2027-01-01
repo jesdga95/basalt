@@ -22,9 +22,9 @@ inline bool prompt_peer_resident(int64_t gpu_slots, int64_t experts, int peer_ho
            (int64_t) peer_homes * 100 >= (int64_t) layer_experts * kPromptPeerMinHomesPercent;
 }
 
-/// `tensor_resident`: a tensor pair with every expert on its cards, which reads in chunks from two windows on.
+/// `tensor_resident`: a tensor pair with every expert on its cards, which reads in chunks from six windows on.
 inline int prompt_chunk_from(bool tensor_resident, bool peer_windows, int window_rows) {
-    if (tensor_resident) return 2 * window_rows;
+    if (tensor_resident) return 6 * window_rows;
     return peer_windows ? kPromptChunkFromPeer : kPromptChunkFrom;
 }
 

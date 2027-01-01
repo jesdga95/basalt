@@ -110,6 +110,16 @@ bool cpu_avx512_novbmi_ok() {
     return ok;
 }
 
+bool cpu_gfni_ok() {
+    static const bool ok = [] {
+        if (!cpu_avx2_ok()) return false;
+        unsigned r[4] = {};
+        platform::cpuid(7, 0, r);
+        return (r[2] & (1u << 8)) != 0;
+    }();
+    return ok;
+}
+
 bool cpu_avxvnni_ok() {
     static const bool ok = [] {
         if (!cpu_avx2_ok()) return false;

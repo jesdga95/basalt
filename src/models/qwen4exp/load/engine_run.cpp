@@ -528,6 +528,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             // MXFP8 at 2048 x 512: the tensor-core tiles on the GPU in every window, the FP8 block-scaled products in
             // the prompt path
             const bool mx8 = f.gu_type == 46 && f.up_type == 46 && f.d_type == 46 && f.n_embd == 2048 && f.n_ff == 512;
+            const bool stq_pf = basalt::kernels::cpu::stq_pair_supported(f.gu_type) &&
+                                basalt::kernels::cpu::stq_pair_supported(f.up_type) &&
+                                basalt::kernels::cpu::stq_pair_supported(f.d_type) &&
+                                f.n_embd % 128 == 0 && f.n_ff % 128 == 0;
             const bool xl_mixed = lay.has_per_expert((int) l) && (o.peer_device >= 1 || split_mode);
             const bool tail = basalt::kernels::dec_moe_layer_ok(f, o.peer_device >= 1 || split_mode) && !xl_mixed;
             basalt::log::info("basalt generate", "experts %s%s%s/%s, layers %lld-%lld: decode %s, prefill %s, CPU tier dot",
@@ -537,6 +541,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                          mx8 ? (tail ? "device-planned tail + tensor-core tiles" : "tensor-core tiles")
                              : tail ? "device-planned tail + grouped kernels" : "grouped kernels",
                          mx8 ? "MXFP8 tensor cores"
+                             : stq_pf ? "fused FP16 block-MMA"
                              : basalt::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) && basalt::prefill::mmq::fits(f.up_type, 2 * f.n_ff) &&
                                        basalt::prefill::mmq::fits(f.d_type, f.n_embd)
                                    ? "MMQ" : "dequant GEMM");
