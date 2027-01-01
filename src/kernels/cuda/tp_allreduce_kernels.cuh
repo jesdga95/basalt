@@ -70,13 +70,17 @@ tp_allreduce_f32_1blk_kernel(const float* in_local, float* out,
 // writes are ever queued, and both directions of the link run at once.  No fence and no signal: a word holds two FP32 and
 // lends its top bit to the turn's tag; the 32 lent bits of a warp travel in a word of their own, with the turn.
 // A thread stores only sums of values it loaded itself, so `out` may be `in_local` without a signal between the blocks.
-// A block that misses a word stores nothing.  The others may have stored their part: the wait that gave up marks the pair
-// as failed and the host drops the window, as after a flag that never came.
+// Block b of a card waits for block b of the other, so the four must be on the card at the same time; if they are not, a
+// wait ends at its time limit and the failure is reported.  A block that misses a word stores nothing.  The others may
+// have stored their part: the wait that gave up marks the pair as failed and the host drops the window, as after a flag
+// that never came.
 __global__ void __launch_bounds__(512)
 tp_allreduce_f32_lines_kernel(const float* in_local, float* out, const uint64_t* my_ring, uint64_t* peer_ring, int n_words,
                               int rank, uint64_t* epoch, const uint32_t* abort_flag, uint32_t* timeout_flag) {
-    // a step is a word for each thread of four blocks of 512; it goes out once the peer's step kAhead before it is in
-    constexpr int kSteps = 4, kStride = 2048, kAhead = 1;
+    // a step is a word for each thread of four blocks of 512; it goes out once the peer's step before it is in
+    constexpr int kSteps = 4, kStride = 2048;
+    static_assert(kStride == 512 * TpSync::kLineBlocks && 2 * kSteps * kStride == TpSync::kLineRows * TpSync::kLineWidth,
+                  "the blocks and the steps cover the widest window");
     constexpr uint64_t kTop = 1ull << 63;
     __shared__ uint64_t s_ep;
     __shared__ uint32_t s_lent[kSteps * 16];
@@ -108,8 +112,9 @@ tp_allreduce_f32_lines_kernel(const float* in_local, float* out, const uint64_t*
     const int lent_at = n_words + blockIdx.x * 16 + (tid & 15) + (kStride >> 5) * (tid >> 4);
     const bool carries = tid < kSteps * 16 && (int) blockIdx.x * 512 + 32 * (tid & 15) + kStride * (tid >> 4) < n_words;
     bool ok = true;
+    // a thread that gave up waits for nothing more, but goes on sending: the other card still gets all its words
     const auto await = [&](const uint64_t* p, uint64_t& v, auto here) {
-        if (here(v)) return;
+        if (!ok || here(v)) return;
         const uint64_t t0 = global_ns();
         uint32_t spins = 0;
         while (!here(v = ld_relaxed_sys_u64(p))) {
@@ -126,7 +131,7 @@ tp_allreduce_f32_lines_kernel(const float* in_local, float* out, const uint64_t*
     for (int k = 0; k < kSteps; ++k) {
         const int i = first + kStride * k;
         if (i < n_words) {
-            if (k >= kAhead) await(own + i - kStride * kAhead, theirs[k >= kAhead ? k - kAhead : 0], tagged);
+            if (k > 0) await(own + i - kStride, theirs[k - 1], tagged);
             st_relaxed_sys_u64(peer + i, (mine[k] & ~kTop) | tag << 63);
             theirs[k] = ld_relaxed_sys_u64(own + i);
         }
