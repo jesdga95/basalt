@@ -386,9 +386,12 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
                 return refuse("gpu-mode peer: " + who + " is " + arch_name(g) +
                               (!flag.empty() ? "; peer takes " + arch_name(g) + " in a " + flag + " build"
                                              : "; peer runs on " + core::cuda_cc_name() + " cards"));
-        } else if (!gpu_main_supported(g)) {
+        } else if (!gpu_main_supported(g) &&
+                   !(mode == GpuMode::Split && core::cuda_cc_split_compiled(g.cc_major, g.cc_minor))) {
+            const std::string split_hint = mode == GpuMode::Split && g.cc_major == 11 && g.cc_minor == 0
+                                               ? "; split takes sm_110 in a -DSPLIT_THOR=ON build" : std::string();
             return refuse("gpu-mode " + mode_text + ": " + who + " is " + arch_name(g) + "; split and tensor run on " + core::cuda_cc_name() + " cards" +
-                          (!flag.empty() ? " (peer takes " + arch_name(g) + " in a " + flag + " build)" : std::string()));
+                          (!flag.empty() ? " (peer takes " + arch_name(g) + " in a " + flag + " build)" + split_hint : split_hint));
         }
     }
     return c;

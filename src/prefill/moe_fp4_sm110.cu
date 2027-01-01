@@ -242,7 +242,7 @@ __global__ void quantize_f16_kernel(const uint16_t* __restrict__ x, const int32_
     const int64_t pos = (int64_t) tile_off[lo] * kTileTokens + (r - bounds[lo]);
     const int64_t tile = pos / kTileTokens;
     const int rr = (int)(pos % kTileTokens);
-    const int nkt = cols / kKTile * 2, nb = cols / 16;
+    const int nkt = (cols + kKTile - 1) / kKTile * 2, nb = cols / 16;
     const uint16_t* xr = x + r * ld;
     float xv[NBL][16];
     float bm[NBL];
@@ -515,7 +515,7 @@ __global__ void __launch_bounds__(128) gemm_kernel(const GemmArgs a) {
     const int64_t cnt = (int64_t) a.bounds[j + 1] - a.bounds[j];
     const int nlive = (int) ((cnt - (first_row - a.bounds[j]) < 128 ? cnt - (first_row - a.bounds[j]) : 128));
     if (nlive <= 0) return;
-    const int nkt = a.w_cols / kKTile;
+    const int nkt = (a.w_cols + kKTile - 1) / kKTile;
     const size_t row_bytes = (size_t) (a.w_cols / 64) * 36;
     const int64_t tile_stride = (int64_t) nkt * terms * kAStage;
     const int rb = (int) blockIdx.x;  // 64-row block of (gate) rows
@@ -591,6 +591,9 @@ __global__ void __launch_bounds__(128) gemm_kernel(const GemmArgs a) {
     for (int kt = 0; kt < nkt; ++kt) {
 #pragma unroll
         for (int ht = 0; ht < 2; ++ht) {
+            // A partial last k-tile (w_cols % kKTile == 64, e.g. 704) has only its first 64 values:
+            // the second half's stage and weight chunk do not exist. Other remainders are not supported.
+            if (ht == 1 && kt == nkt - 1 && a.w_cols % kKTile != 0) continue;
             load_stage(kt, ht);
             __syncthreads();
 
@@ -790,10 +793,7 @@ void quantize(const float* x, const int32_t* ids, const int32_t* bounds, const i
               float* gs, int64_t cols, int64_t ld, int64_t rows, void* stream, bool two) {
     if (rows <= 0) return;
     if (two) {
-        if (cols % kKTile) {
-            basalt::log::error("basalt", "prefill fp4: %lld columns (two terms)", (long long) cols);
-            std::exit(1);
-        }
+        // Partial last k-tiles (w_cols % kKTile == 64, e.g. 704) are handled by the GEMM's ht skip.
         launch_quantize<false, true>(x, ids, bounds, tile_off, n, a4, gs, cols, ld, rows, (cudaStream_t) stream);
     } else {
         launch_quantize<false, false>(x, ids, bounds, tile_off, n, a4, gs, cols, ld, rows, (cudaStream_t) stream);

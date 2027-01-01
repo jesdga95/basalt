@@ -56,19 +56,34 @@ cmake -S . -B build-thor110 -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DBASALT_MODELS=qwen4exp -DBASALT_BIN_DIR=$PWD/bin-110
 ```
 
-`cmake/target_arch.cmake` accepts 110. Blackwell-only libraries get fallbacks
-for CC < 1200 (selected in `qwen4exp.cmake` / `cmake/cpu_prefill_libs.cmake`):
+`cmake/target_arch.cmake` accepts 110. The Blackwell-only tensor-core
+instructions (block-scaled FP8 / FP4 `mma.sync.kind`) are replaced for
+CC < 1200 inside the same sources (`#if __CUDA_ARCH__ < 1200`); no stub
+files are linked:
 
-- `hc_fp8_mix_stub.cu` — no-op registration, so dispatch falls back to the
-  hc8 / BF16 paths (FP8 hyper-connection packs do not run on sm_110 main).
-- `fp8_gemm_stub.cu`, `fp8_gemm_stub.cu` (fp8_tma) — host-side E4M3
-  implementations with the same contracts.
-- `fp4_stub.cu`, `mxfp8_stub.cu` — size/plan functions implemented for real;
-  compute entry points are fatal. NVFP4/MXFP8 packs are refused on an
-  sm_110 main card; Q4_K / IQ packs never call them.
+- `fp8_tma` / `prefill_fp8`: plain `m16n8k16` E4M3 MMA, two k16 steps per
+  k32 block (the k32 fragment splits as a0/a1 + b0 = K 0..15, a2/a3 + b1 =
+  K 16..31). Callers use unit block scales, so the row scales stay in the
+  epilogue. `hc_fp8_mix` builds the same way.
+- `fp4_dense` / `moe_fp4` (`src/prefill/moe_fp4_sm110.cu`): dequantize the
+  E2M1 tiles to BF16 in registers and run plain BF16 k16 MMAs, folding
+  each 16-value group's UE4M3 scale product into FP32; the quantizer uses
+  a software E2M1 round-to-nearest-even encoder.
+- `prefill_mxfp8` (`moe_mxfp8.cu`, `mx8_dense.cu`, helpers in
+  `include/basalt/prefill/mxfp8_scale.cuh`): plain `m16n8k16` E4M3 MMAs;
+  the k32 block's activation and weight UE8M0 scales are gathered across
+  the warp (scale distribution of the block-scaled MMA) and folded into
+  FP32 per output element; E2M1 (MXFP4) weight codes convert losslessly to
+  E4M3 before the MMA. `run` (GATHER/SWIGLU/MXFP4/column-major), `dense`,
+  `dense_paired` and `dense_relu2_mxfp8` all share the helper, so they are
+  bitwise equal to each other.
 
-Verified: `--gpu 0` generates token-identical output to the dual-GPU build;
-sustained 68.6 tok/s decode, 1,344 tok/s prefill @ 16.7k tokens.
+Verified on the Thor iGPU: `fp8_gemm_test`, `fp8_a8_gemm_test`,
+`hc_fp8_mix_parity`, `fp4_dense_tma_test`, `moe_fp4_tma_test`,
+`moe_mxfp8_test`, `mx8_dense_test` (all bitwise equal), and
+`qwen4_mx8_prefill_parity` pass. `--gpu 0` generates token-identical output
+to the dual-GPU build; sustained 68.6 tok/s decode, 1,344 tok/s prefill @
+16.7k tokens (Qwen4-35B-A3B Q4_K_XL).
 
 ## DeepSeek-V4.1-Flash on the dual-GPU stack
 
@@ -91,3 +106,23 @@ refused. Thor VRAM is unified RAM, so `expert-cache` and `resident-budget`
 both eat host RAM: resident-budget ≥ 20 hits the 1,024 MiB RAM hard floor
 during prefill. Measured: decode 89 tok/s, pp16384 1,565 t/s, 350k-token
 prompt in 156.4 s.
+
+## sm_110 prefill and the stall watchdog (2026-12-24)
+
+Dense-model prefill on the Thor iGPU runs at ~31-33 tok/s (Qwen3.8-27B
+QUASAR NVFP4: pp2048 31 t/s, pp16384 33 t/s). That is slow enough that a
+prompt over ~2000 tokens takes longer than the serve watchdog's default
+`--stall-seconds 60` (`flag_defaults.hpp`), which ends the engine mid-prompt.
+`basalt-bench` then reports "the engine exited during the request", and
+older builds surfaced a misattributed `prefill fp4: batch gate/up: an
+illegal memory access` from the same watchdog-killed state. It is not a
+kernel bug: all depths pass with `--stall-seconds 0` (or raise the limit
+for serving). Decode is unaffected.
+
+The candidate build must include `qwen4exp` in `BASALT_MODELS` — the
+qwen35/qwen35moe prefill (`fp4_fused`, `src/models/qwen4exp/prefill/
+expert_fp4.cpp`) lives in `model_qwen4exp`. Without it the configure
+succeeds but `build.ninja` contains no `expert_fp4` objects and ninja
+relinks from stale objects silently. Verify before trusting a binary:
+
+    grep -c expert_fp4 build-thor110-cand/build.ninja   # must be > 0

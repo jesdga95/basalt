@@ -20,6 +20,16 @@ inline constexpr int kCudaCCMinor = kCudaCC % 10;
 /// Whether a card of compute capability major.minor runs this build's main kernels.
 inline constexpr bool cuda_cc_is_ours(int major, int minor) { return major == kCudaCCMajor && minor == kCudaCCMinor; }
 
+/// Whether this build carries the split stage's cubins for a card of compute capability major.minor:
+/// this build's own capability, or sm_110 (the Thor iGPU) as the second card of a -DSPLIT_THOR=ON sm_120 build.
+inline constexpr bool cuda_cc_split_compiled(int major, int minor) {
+    if (cuda_cc_is_ours(major, minor)) return true;
+#if defined(BASALT_SPLIT_THOR)
+    if (major == 11 && minor == 0) return true;
+#endif
+    return false;
+}
+
 /// Whether this build carries peer cubins for a card of compute capability major.minor.
 inline constexpr bool cuda_cc_peer_compiled(int major, int minor) {
     if (cuda_cc_is_ours(major, minor)) return true;

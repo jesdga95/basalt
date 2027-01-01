@@ -75,6 +75,9 @@ __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((r
 template <int KS, bool BF4 = false>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+    (void) c; (void) a; (void) b0; (void) b1; (void) sfa; (void) sfb;   // sm_110 calls mma_mxfp8_scaled
+#else
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
     if constexpr (BF4) {
@@ -91,6 +94,7 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                        "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+#endif
 }
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
@@ -509,6 +513,35 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                     }
                 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+                // sm_110: the block-scaled MMA's scale distribution, gathered by hand. sfa[mt] is the scale word
+                // of row g (even lanes) or g+8 (odd lanes); sfb[r] is the word (E4M3) or one block's byte (W4)
+                // of the column held by this lane's group. Output columns 2t and 2t+1 live in groups 2t and 2t+1.
+                unsigned sfa_lo[LiveMT], sfa_hi[LiveMT], sfb_lo[4], sfb_hi[4];
+#pragma unroll
+                for (int mt = 0; mt < LiveMT; ++mt) {
+                    sfa_lo[mt] = __shfl_sync(0xffffffffu, sfa[mt], lane & ~1);
+                    sfa_hi[mt] = __shfl_sync(0xffffffffu, sfa[mt], lane | 1);
+                }
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    if constexpr (W4) {
+                        unsigned lo = 0u, hi = 0u;
+                        const int c0 = 2 * tig, c1 = c0 + 1;
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            lo |= (__shfl_sync(0xffffffffu, sfb[r], c0 * 4 + k) & 0xFFu) << (8 * k);
+                            hi |= (__shfl_sync(0xffffffffu, sfb[r], c1 * 4 + k) & 0xFFu) << (8 * k);
+                        }
+                        sfb_lo[r] = lo;
+                        sfb_hi[r] = hi;
+                    } else {
+                        sfb_lo[r] = __shfl_sync(0xffffffffu, sfb[r], (2 * tig) * 4);
+                        sfb_hi[r] = __shfl_sync(0xffffffffu, sfb[r], (2 * tig + 1) * 4);
+                    }
+                }
+#endif
+
                 auto step = [&]<int KS>() {
                     unsigned af[LiveMT][4];
 #pragma unroll
@@ -546,8 +579,22 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                             b1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig) & mask;
                         }
 #pragma unroll
-                        for (int mt = 0; mt < LiveMT; ++mt)
+                        for (int mt = 0; mt < LiveMT; ++mt) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+                            unsigned bb0 = b0, bb1 = b1;
+                            if constexpr (W4) {   // E2M1 is exact in E4M3: feed the plain E4M3 MMA
+                                bb0 = e2m1x4_to_e4m3x4(b0);
+                                bb1 = e2m1x4_to_e4m3x4(b1);
+                            }
+                            mma_mxfp8_scaled(acc[mt][r], af[mt], bb0, bb1,
+                                             ue8m0_scale((sfa_lo[mt] >> (8 * KS)) & 0xFFu),
+                                             ue8m0_scale((sfa_hi[mt] >> (8 * KS)) & 0xFFu),
+                                             ue8m0_scale((sfb_lo[r] >> (8 * KS)) & 0xFFu),
+                                             ue8m0_scale((sfb_hi[r] >> (8 * KS)) & 0xFFu));
+#else
                             mma_mxfp8<KS, W4>(acc[mt][r], af[mt], b0, b1, sfa[mt], sfb[r]);
+#endif
+                        }
                     }
                 };
                 step.template operator()<0>();
