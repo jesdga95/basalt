@@ -17,6 +17,10 @@
 #include <string>
 #include <vector>
 
+namespace basalt::kernels {
+struct Exl3ExpertDesc;
+}
+
 namespace basalt::core {
 
 struct Verifier::WindowRecorder {
@@ -51,9 +55,13 @@ struct Verifier::WindowRecorder {
     void adapt_embedding();   // emb_ [T][N]
     void adapt_head();        // head_logits_ from head_mixed_
     /// The routed experts of one launch: the plan it ran and the scratch and rows it wrote. `tile`: the tile kernels' type, 0 the
-    /// grouped ones, whose layout is `L`.
+    /// grouped ones, whose layout is `L` (and whose group blobs are `grp_ptr` for EXL3/STQ layers).
     void adapt_experts(int64_t l, int tile, const kernels::NativeExpertLayout& L, const int32_t* start, const int32_t* groups,
-                       const int32_t* dst, void* scratch, float* down);
+                       const int32_t* dst, void* scratch, float* down, const unsigned long long* grp_ptr = nullptr);
+    /// Same for a per-expert STQ-PAIR1 v8 device-planned launch (`exl3_expert_grouped_v8_dev`).
+    void adapt_experts_v8_dev(int64_t l, int64_t n_embd, int64_t n_ff, const kernels::Exl3ExpertDesc* descs,
+                              const unsigned long long* grp_ptr, const int32_t* start, const int32_t* groups,
+                              const int32_t* dst, void* scratch, float* down);
     /// The same around the shared expert's (a dense model's feed-forward's) products, given to `nw`, which `step` outlives.
     struct AdShared { WindowRecorder* r; int64_t l; const float* x; float *gate, *up, *out; cudaStream_t on; };
     void adapt_shared(AdShared& step, kernels::NativeSharedWeights& nw);

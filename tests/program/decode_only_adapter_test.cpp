@@ -258,11 +258,11 @@ int main() {
         s1.x = 78;
         ConvCheckpoint ck;
         ck.ids = {1, 2, 3};
-        ck.state_a = {9, 9};
+        ck.state_a.assign(2, 9);
         s1.checks = {ck};
         ConvCheckpoint snap;
         snap.ids = {1, 2, 3, 4};
-        snap.state_a = {5, 5, 5};
+        snap.state_a.assign(3, 5);
         s1.neutral_snap = snap;
         h.rt.sessions[1].set_adapter(kDecodeOnlyId);
 

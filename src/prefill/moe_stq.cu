@@ -537,7 +537,7 @@ __device__ __forceinline__ void swiglu_in_stage(unsigned bx, unsigned by, unsign
                                                 const TileWork* __restrict__ work, const float* __restrict__ u_gu,
                                                 __half* __restrict__ hi_d, float* __restrict__ inv_d,
                                                 float* __restrict__ h_out, int n_embd, int n_ff, int cap_rows,
-                                                float swiglu_limit) {
+                                                float swiglu_limit, float gate_softcap, float up_softcap) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     const int tid = (int) by;
@@ -583,11 +583,17 @@ __device__ __forceinline__ void swiglu_in_stage(unsigned bx, unsigned by, unsign
         for (int j = 0; j < 4; ++j) {
             float g = gv[j] * svg[j];
             float u = uv[j] * svu[j];
-            if (swiglu_limit > 0.0f) {
-                g = fminf(g, swiglu_limit);
-                u = fminf(fmaxf(u, -swiglu_limit), swiglu_limit);
+            if (gate_softcap > 0.0f) {
+                const float sg = __fmul_rn(gate_softcap * tanhf(g / gate_softcap), 1.0f / (1.0f + expf(-g)));
+                const float su = up_softcap > 0.0f ? (up_softcap * tanhf(u / up_softcap)) : u;
+                hv[j] = __fmul_rn(sg, su);
+            } else {
+                if (swiglu_limit > 0.0f) {
+                    g = fminf(g, swiglu_limit);
+                    u = fminf(fmaxf(u, -swiglu_limit), swiglu_limit);
+                }
+                hv[j] = (g / (1.0f + expf(-g))) * u;
             }
-            hv[j] = (g / (1.0f + expf(-g))) * u;
             dv[j] = hv[j] * sud[j];
         }
         if (h_out) {
@@ -627,10 +633,11 @@ __device__ __forceinline__ void swiglu_in_stage(unsigned bx, unsigned by, unsign
 template<int T_TILE>
 __global__ void __launch_bounds__(kHad)
 stq_moe_swiglu_in_kernel(const Expert* descs, const TileWork* work, const float* u_gu, __half* hi_d, float* inv_d,
-                         float* h_out, int n_embd, int n_ff, int cap_rows, float swiglu_limit) {
+                         float* h_out, int n_embd, int n_ff, int cap_rows, float swiglu_limit, float gate_softcap,
+                         float up_softcap) {
     alignas(16) __shared__ __half sm_hi[8][4][16];
     swiglu_in_stage<T_TILE>(blockIdx.x, blockIdx.y, blockIdx.z, threadIdx.x, sm_hi, descs, work, u_gu, hi_d, inv_d,
-                            h_out, n_embd, n_ff, cap_rows, swiglu_limit);
+                            h_out, n_embd, n_ff, cap_rows, swiglu_limit, gate_softcap, up_softcap);
 }
 
 // ---- Stage 4: 4-token down output Hadamard-128 * svh_d -> Dm (4 warps = 4 tokens, 0 barriers, 0 SMEM) -------------
@@ -711,7 +718,7 @@ void launch_pipeline(const BatchParam& bp, int total_tiles, const ScratchView& s
     ck("gu");
 
     bk::launch_pdl(stq_moe_swiglu_in_kernel<T_TILE>, grd_sw, dim3(kHad), 0, st, sc.descs, sc.work, sc.u, sc.hi, sc.inv,
-                   a.h_out, n_embd, n_ff, cap_rows, a.swiglu_limit);
+                   a.h_out, n_embd, n_ff, cap_rows, a.swiglu_limit, a.gate_softcap, a.up_softcap);
     ck("swiglu_in");
 
     if constexpr (T_TILE == 8) {
