@@ -332,10 +332,12 @@ def _schemas() -> dict:
         "Model": {"type": "object", "required": ["id", "object", "created", "owned_by", "status", "meta"], "properties": {
             "id": {"type": "string"}, "object": {"const": "model"}, "created": {"type": "integer"},
             "owned_by": {"type": "string"}, "source": {"type": "string"},
+            "can_remove": {"type": "boolean", "description": "llama-server's field: always false, no model can be deleted"},
             "status": {"type": "object", "required": ["value"], "properties": {
                 "value": {"type": "string", "enum": ["starting", "loading", "loaded", "unloaded", "failed"],
                           "description": "starting while the server checks the model; loading while it loads or wakes"},
-                "error": {"type": "string", "description": "why the check or load failed"}}},
+                "error": {"type": "string", "description": "why the check or load failed"},
+                "failed": {"type": "boolean", "description": "llama-server's flag: true beside a failed load"}}},
             "asleep": {"type": "boolean"},
             "parked_mib": {"type": ["integer", "null"], "description": "RAM held for a parked model, null if not parked"},
             "running": {"type": "integer", "description": "requests granted to this model with max-loaded-models above one"},

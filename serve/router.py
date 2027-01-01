@@ -35,10 +35,12 @@ from serve.engine.errors import (EngineDied, EngineStuck, GpuBusy, ModelUnavaila
                                  QueueTimeout, ServerPaused, ServerStarting)
 from serve.adapted import base_of
 from serve.live import LiveRequests
+from serve.model_feed import ModelFeed
 from serve.parking import ModelCache
 from serve.pool_load import load_replicas_parallel, parallel_loads_admitted
 from serve.prometheus import Peaks, note_peaks
 from serve.router_status import RouterStatus
+from serve.router_models import RouterModels
 from serve.service_core import Outcome
 from serve.session_dates import SessionDates
 from serve.service_sleep import available_ram_mib
@@ -57,7 +59,7 @@ def gib(mib: int) -> str:
     return f"{mib / 1024:.1f} GiB"
 
 
-class Router(RouterQueue, RouterStatus):
+class Router(RouterQueue, RouterStatus, RouterModels):
     clock = staticmethod(time.time)                     # when a request arrived and how long it waited (tests set it)
 
     def __init__(self, services: list, cache_mib: int = 0, ram_floor_mib: int = 0, shared=None, registry=None, *, pools=None,
@@ -108,6 +110,9 @@ class Router(RouterQueue, RouterStatus):
         self.live = LiveRequests()                      # the running requests, for answer now
         self.peaks = Peaks()                            # each model's high-water marks since start, for /metrics
         self.session_dates = SessionDates(POOL_SESSION_LIMIT, session_dates_path)   # one pin per session, shared by all replicas
+        self.pending: set[int] = set()                  # id(service) of each background load not yet finished
+        self.load_turns: dict[int, Turn] = {}           # each background load's turn once it has one, by id(service)
+        self.feed: ModelFeed | None = None              # GET /models/sse, made with its first subscriber
 
     def replicas_for(self, svc):
         return self.pools.get(base_of(svc), (base_of(svc),))
@@ -245,37 +250,6 @@ class Router(RouterQueue, RouterStatus):
             return ceiling
         return None
 
-    def models(self) -> list[dict]:
-        """The rows listed by id. Pending and refused rows come from the config."""
-        if self.registry is not None:
-            return [row for slot in self.registry.listed() for row in (
-                [self._row(svc) for svc in (slot.svc, *slot.views)] if slot.state == READY else
-                [self.registry.placeholder(slot, self.created), *self.registry.adapted_rows(slot, self.created)])]
-        return [self._row(svc) for svc in [*self.services, *self.adapted]]
-
-    def _row(self, svc) -> dict:
-        model = svc.model_entry()
-        svc = base_of(svc)
-        ceiling = self.limited_context(svc)
-        if ceiling is not None:
-            model["elastic_kv_ceiling"] = ceiling
-        if svc in self.pools and any(r.loading for r in self.pools[svc]):
-            model["status"] = {"value": "loading"}
-        elif svc in self.pools and any(r.loaded() for r in self.pools[svc]):
-            model["status"] = {"value": "loaded"}
-        why = self.errors.get(id(svc))
-        if why and model["status"]["value"] == "unloaded":
-            model["status"] = {"value": "failed", "error": why}
-        if self.cache is not None:
-            with self.park_lock:
-                held = [self.cache.held_mib(r) for r in self.replicas_for(svc) if r in self.cache]
-                model["parked_mib"] = sum(held) if held else None
-        if self.max_loaded > 1:                         # each loaded model's own load: its requests granted and waiting
-            with self.cv:
-                model["running"] = self.busy[svc]
-                model["queued"] = sum(t.holds for t in self.queue if t.svc is svc)
-        return model
-
     def starting_frame(self) -> dict:
         """What the page shows before any model is registered: the configured models and how far their checks are."""
         return {"live": {"state": "starting"}, "engine": {}, "history": {}, "requests": [], "slots": [],
@@ -401,6 +375,9 @@ class Router(RouterQueue, RouterStatus):
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
             self.queue.clear()
             self.cv.notify_all()
+            feed = self.feed
+        if feed is not None:
+            feed.close()
         for svc in self.engines:
             svc.stop()
         with self.cv:
