@@ -93,16 +93,19 @@ __global__ void __launch_bounds__(512, 2)
     sector_down(const unsigned long long* __restrict__ grp_ptr, const int* __restrict__ start, const int* __restrict__ ng,
                 const int* __restrict__ ent, const block_q8_1* __restrict__ hq, NativeExpertLayout L,
                 float* __restrict__ out) {
-    __shared__ float partial[3 * 1024];
+    // A mapped response can have four rows referencing the same
+    // expert. Visit the data once for that case, preserving row order.
+    constexpr int batch = Mapped && Paired ? 4 : 3;
+    __shared__ float partial[batch * 1024];
     // All 32 outputs share each quantized input strip.
-    __shared__ alignas(16) uint8_t staged[3 * 4608];
+    __shared__ alignas(16) uint8_t staged[batch * 4608];
     pdl_wait();
     for (int g = blockIdx.y; g < *ng; g += gridDim.y) {
         const auto* tile = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + L.down_off + (blockIdx.x >> 1) * 139264;
         int end = start[g + 1];
-        for (int e = start[g]; e < end; e += 3) {
+        for (int e = start[g]; e < end; e += batch) {
             if (e != start[g] || g != (int)blockIdx.y) __syncthreads();
-            for (int r = threadIdx.x; r < min(end - e, 3) * 288; r += 512)
+            for (int r = threadIdx.x; r < min(end - e, batch) * 288; r += 512)
                 mxfp4_cp_async_ca_16(staged + r * 16, reinterpret_cast<const uint8_t*>(hq + 128 * e) + r * 16);
             mxfp4_cp_async_commit();
             mxfp4_cp_async_wait<0>();
@@ -111,8 +114,12 @@ __global__ void __launch_bounds__(512, 2)
                 sector_dot<1, Paired, Mapped>(tile, staged, ent + e, out, partial);
             else if (end - e == 2)
                 sector_dot<2, Paired, Mapped>(tile, staged, ent + e, out, partial);
-            else
-                sector_dot<3, Paired, Mapped>(tile, staged, ent + e, out, partial);
+            else if constexpr (batch == 4) {
+                if (end - e == 3)
+                    sector_dot<3, Paired, Mapped>(tile, staged, ent + e, out, partial);
+                else
+                    sector_dot<4, Paired, Mapped>(tile, staged, ent + e, out, partial);
+            } else sector_dot<3, Paired, Mapped>(tile, staged, ent + e, out, partial);
         }
     }
 }

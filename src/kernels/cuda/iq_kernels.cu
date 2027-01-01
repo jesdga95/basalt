@@ -606,6 +606,10 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
             launch_dependent_smem<512>(sector_down<true, false>, grid, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else if (chain)
             launch_dependent_smem<512>(sector_down<false, false>, grid, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else if (mapped_output && cap_entries <= 4 * 10)
+            // The partner has already grouped equal experts. Keep the mapped
+            // writeback and exact reduction tree, only change nibble decoding.
+            sector_down<true, true><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else if (mapped_output)
             sector_down<false, true><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else

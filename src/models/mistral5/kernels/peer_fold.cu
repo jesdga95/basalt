@@ -92,9 +92,19 @@ __global__ void __launch_bounds__(128) prep(float* proj, const float* remote, in
     }
     if (vec < 132 && c >= cut) {
         if (r) return;
+        // The helper finished all its rows before the wait in product().
+        // Issue the independent mapped reads together, then preserve the
+        // scalar recurrence and its original accumulation order.
+        const float* p = remote + (c - cut);
+        float lane[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) lane[j] = j < rows ? __ldcv(p + j * n) : 0.f;
+        asm volatile("" : "+f"(lane[0]), "+f"(lane[1]), "+f"(lane[2]), "+f"(lane[3]) :: "memory");
         float a = state[c], b = state[cols + c], d = state[2 * cols + c];
-        for (int j = 0; j < rows; ++j) {
-            float e = remote[j * n + c - cut];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (j >= rows) break;
+            float e = lane[j];
             float acc = 0.f;
             acc += wt[0] * a;
             acc += wt[1] * b;
@@ -114,6 +124,7 @@ __global__ void __launch_bounds__(128) prep(float* proj, const float* remote, in
 } // namespace fold
 void fold_prep(float* proj, const float* remote, int n, const float* w, const float* state, int rows, float* out, float* in, float* ab,
                const float* a_log, const float* bias, cudaStream_t st) {
+    if (rows < 1 || rows > 4) basalt::throw_runtime("peer projection prep width");
     basalt::kernels::launch_pdl(fold::prep, dim3(145, rows), dim3(128), 0, st, proj, remote, n, w, state, rows, out, in, ab, a_log,
                                 bias);
     if (cudaPeekAtLastError() != cudaSuccess) basalt::throw_runtime("peer projection kernel");

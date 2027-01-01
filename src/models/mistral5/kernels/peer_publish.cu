@@ -54,25 +54,29 @@ template <int Width, int Reads> __device__ __forceinline__ void step(const StepA
     __shared__ float2 part[kThreads / 32];
     __shared__ float2 slice_sum[kSplit];
     const int W = full ? Width : a.width, n = W / kSplit, base = slice * n;
-    // the sublayers' gates and norms are weights: in registers before the wait, during the previous kernel's tail
-    float wr[kStreams], ret[kStreams];
-    if (a.write) {
+    // Make the destination CTAs resident while the immutable gates are read.
+    // The local barrier below still covers every warp's freshly produced sum.
+    cg::cluster_group cl = cg::this_cluster();
+    auto started = cl.barrier_arrive();
+    const int lane = threadIdx.x & 31;
+    const int bank = (lane >> 2) & 3, member = lane & 3;
+    const float* p = bank < 2 ? (bank == 0 ? a.write : a.retain)
+                              : (bank == 2 ? a.read[0].logit : a.read[Reads - 1].logit);
+    const float gate = p ? p[member == 3 ? 0 : member] : 0.f;
+    float f[Reads][kStreams], nrm[Reads][per];
 #pragma unroll
-        for (int s = 0; s < kStreams; ++s) {
-            wr[s] = 2.0f * sigmoidf(a.write[s]);
-            ret[s] = 1.0f - a.max_forget * sigmoidf(-a.retain[s]);
-        }
-    }
-    float f[2][kStreams], nrm[2][per];
-#pragma unroll
-    for (int j = 0; j < Reads; ++j) {
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s)
-            f[j][s] = j < Reads ? sigmoidf(a.read[j].logit[s]) : 0.f;
+    for (int j = 0; j < Reads; ++j)
 #pragma unroll
         for (int k = 0; k < per; ++k)
-            nrm[j][k] =
-                j < Reads && (full || threadIdx.x + k * kThreads < n) ? a.read[j].norm[base + threadIdx.x + k * kThreads] : 0.f;
+            nrm[j][k] = a.read[j].norm[base + threadIdx.x + k * kThreads];
+    const float sig = sigmoidf(bank == 1 ? -gate : gate);
+    float wr[kStreams], ret[kStreams];
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        wr[s] = 2.0f * __shfl_sync(0xffffffffu, sig, s);
+        ret[s] = 1.0f - a.max_forget * __shfl_sync(0xffffffffu, sig, 4 + s);
+#pragma unroll
+        for (int j = 0; j < Reads; ++j) f[j][s] = __shfl_sync(0xffffffffu, sig, 8 + 4 * j + s);
     }
     bk::pdl_wait();
     float* x = a.streams + (size_t)r * kStreams * W;
@@ -119,10 +123,8 @@ template <int Width, int Reads> __device__ __forceinline__ void step(const StepA
         ss[1] += __shfl_xor_sync(0xffffffffu, ss[1], o2);
     }
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = make_float2(ss[0], ss[1]);
-    cg::cluster_group cl = cg::this_cluster();
-    // Every destination must have started before its first remote write. Send this
-    // slice to each block once so all its warps can sum the slices locally.
-    cl.sync();
+    cl.barrier_wait(static_cast<decltype(started)&&>(started));
+    __syncthreads();
     if (threadIdx.x < kSplit) {
         float2 t = make_float2(0.f, 0.f);
         for (int w = 0; w < kThreads / 32; ++w)

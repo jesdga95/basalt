@@ -50,7 +50,7 @@ inline bool test_latent_combine() {
     }
     // Mix device and mapped pairs, poisoning the unused side. Shift the same last row through every window position.
     float *mapped = nullptr, *remote = nullptr;
-    if (cudaHostAlloc((void**) &mapped, e.size() * sizeof(float), cudaHostAllocMapped) != cudaSuccess ||
+    if (cudaHostAlloc((void**) &mapped, (2 * e.size() + 1) * sizeof(float), cudaHostAllocMapped) != cudaSuccess ||
         cudaHostGetDevicePointer((void**) &remote, mapped, 0) != cudaSuccess)
         throw std::runtime_error("latent merge mapped buffer");
     auto local = e;
@@ -63,6 +63,8 @@ inline bool test_latent_combine() {
             if (away) local[i] = -42.f;
         }
     }
+    const size_t skew = e.size() + 1;
+    std::copy_n(mapped, e.size(), mapped + skew);
     auto* parts = dev(local);
     auto* picks = dev(ids);
     auto* table = dev<unsigned long long>({1, 0});
@@ -71,6 +73,8 @@ inline bool test_latent_combine() {
     done.done = 7;
     auto* bell = dev<MoeBell>({done});
     auto* scratch = zeros<float>(R * K * L);
+    constexpr size_t up_bytes = (size_t) L * 3072 * sizeof(uint16_t);
+    auto* up = zeros<uint8_t>(up_bytes);
     for (int n : {1, 2, 3, 4}) {
         const int start = (R - n) * K;
         auto fuse = [&] {
@@ -94,7 +98,43 @@ inline bool test_latent_combine() {
         const double before = time_us(separate, 500), after = time_us(fuse, 500);
         const double bytes = 4. * (n * (K * L + K + L) + L);
         std::printf("bench mapped T%d %.3f -> %.3f us %.1f effective GB/s\n", n, before, after, bytes / (after * 1000.));
+
+        // A one-float offset on either input forces the original scalar loads with identical data.
+        cudaMemcpy(scratch + 1, parts + start * L, n * K * L * sizeof(float), cudaMemcpyDeviceToDevice);
+        auto check_merge = [&](const float* card, const float* reply) {
+            cudaMemset(d_lc, 0, n * L * sizeof(float));
+            latent_merge_mapped(card, reply, picks + start, table, bell, ticket, d_wr + start, n,
+                                d_nm, eps, d_lc, nullptr, up, up_bytes);
+            ok &= std::memcmp(host(d_lc, n * L).data(), got.data(), n * L * sizeof(float)) == 0;
+        };
+        check_merge(parts + start * L, remote + start * L);
+        check_merge(scratch + 1, remote + start * L);
+        check_merge(parts + start * L, remote + skew + start * L);
     }
+    // Exercise every ten-bit mask. Poison both unused sources and compare with the frozen row outputs.
+    constexpr int n = 4;
+    for (int first = 0; first < (1 << K); first += n) {
+        for (int p = 0; p < n * K; ++p) {
+            ids[p] = ((first + p / K) >> (p % K)) & 1;
+            for (int i = p * L; i < (p + 1) * L; ++i) {
+                local[i] = ids[p] ? -42.f : e[i];
+                mapped[i] = ids[p] ? e[i] : 42.f;
+            }
+        }
+        cudaMemcpy(parts, local.data(), n * K * L * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(picks, ids.data(), n * K * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaMemset(d_lc, 0, n * L * sizeof(float));
+        latent_merge_mapped(parts, remote, picks, table, bell, ticket, d_wr, n, d_nm, eps, d_lc, nullptr);
+        ok &= std::memcmp(host(d_lc, n * L).data(), combined.data(), n * L * sizeof(float)) == 0;
+    }
+    // Stale ticket and abort must select only local data even with every slot remote in the last row.
+    done.done = 6;
+    done.abort = 1;
+    cudaMemcpy(bell, &done, sizeof(done), cudaMemcpyHostToDevice);
+    cudaMemset(d_lc, 0, n * L * sizeof(float));
+    latent_merge_mapped(d_e, nullptr, picks, table, bell, ticket, d_wr, n, d_nm, eps, d_lc, nullptr);
+    ok &= std::memcmp(host(d_lc, n * L).data(), combined.data(), n * L * sizeof(float)) == 0;
+    cudaFree(up);
     cudaFree(parts), cudaFree(picks), cudaFree(table), cudaFree(ticket), cudaFree(bell), cudaFree(scratch);
     cudaFreeHost(mapped);
     cudaFree(d_e), cudaFree(d_wr), cudaFree(d_nm), cudaFree(d_lc);

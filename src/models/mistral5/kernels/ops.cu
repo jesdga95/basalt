@@ -139,8 +139,39 @@ __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* _
     }
 }
 
+// A vector owns four adjacent features throughout the ten-slot sum. Only the sums
+// cross shared memory, so the RMS still sees the same three features per thread.
+__device__ __forceinline__ void mapped_sums4(int r, int t, unsigned mask, const float* local,
+                                              const float* mapped, const float* weights, float (&v)[3]) {
+    constexpr int k = 10, width = 3 * kThreads;
+    __shared__ __align__(16) float sums[width];
+    if (t < width / 4) {
+        float4 x[k];
+#pragma unroll
+        for (int j = 0; j < k; ++j) {
+            const int i = (r * k + j) * width + 4 * t;
+            x[j] = (mask & (1u << j)) ? __ldcv(reinterpret_cast<const float4*>(mapped + i))
+                                      : *reinterpret_cast<const float4*>(local + i);
+        }
+        float4 s = {};
+#pragma unroll
+        for (int j = 0; j < k; ++j) {
+            const float w = weights[r * k + j];
+            s.x += w * x[j].x;
+            s.y += w * x[j].y;
+            s.z += w * x[j].z;
+            s.w += w * x[j].w;
+        }
+        reinterpret_cast<float4*>(sums)[t] = s;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int c = 0; c < 3; ++c) v[c] = sums[t + c * kThreads];
+}
+
 // Mapped peers and the CPU finish under one ticket. A row with only local experts can proceed immediately.
 // Keep the slot order and reduction tree of latent_combine_kernel<true>, including the order of the three columns.
+template <bool Vector>
 __device__ __forceinline__ void combine_mapped(int r, int t, const float* local, const float* mapped,
                                                const int32_t* ids, const unsigned long long* tab, MoeBell* bell,
                                                const uint32_t* seq, const float* weights, const float* norm,
@@ -158,14 +189,18 @@ __device__ __forceinline__ void combine_mapped(int r, int t, const float* local,
     }
     __syncthreads();
     float v[3] = {};
+    if (Vector && mask) {
+        mapped_sums4(r, t, mask, local, mapped, weights, v);
+    } else {
 #pragma unroll
-    for (int j = 0; j < k; ++j) {
-        const int p = r * k + j;
-        const float w = weights[p];
+        for (int j = 0; j < k; ++j) {
+            const int p = r * k + j;
+            const float w = weights[p];
 #pragma unroll
-        for (int c = 0; c < 3; ++c) {
-            const int i = p * width + t + c * kThreads;
-            v[c] += w * ((mask & (1u << j)) ? __ldcv(mapped + i) : local[i]);
+            for (int c = 0; c < 3; ++c) {
+                const int i = p * width + t + c * kThreads;
+                v[c] += w * ((mask & (1u << j)) ? __ldcv(mapped + i) : local[i]);
+            }
         }
     }
     float ss = 0.f;
@@ -179,6 +214,7 @@ __device__ __forceinline__ void combine_mapped(int r, int t, const float* local,
     }
 }
 
+template <bool Vector>
 __global__ void __launch_bounds__(kThreads) latent_merge_mapped_kernel(
     const float* local, const float* mapped, const int32_t* ids, const unsigned long long* tab,
     MoeBell* bell, const uint32_t* seq, const float* weights, const float* norm, float eps, float* out,
@@ -191,7 +227,33 @@ __global__ void __launch_bounds__(kThreads) latent_merge_mapped_kernel(
             asm volatile("prefetch.global.L2 [%0];" :: "l"(warm + line * 128));
         return;
     }
-    combine_mapped(blockIdx.x, threadIdx.x, local, mapped, ids, tab, bell, seq, weights, norm, eps, out);
+    combine_mapped<Vector>(blockIdx.x, threadIdx.x, local, mapped, ids, tab, bell, seq, weights, norm, eps, out);
+}
+
+// Two disjoint halves of a single MTP input. Keep the 256-thread
+// RMS tree, issuing the 12 loads before the dependent arithmetic.
+__global__ void __launch_bounds__(kThreads) mtp_halves(const uint16_t* table, const int32_t* token,
+                                                      const float* h, const float* we, const float* wh,
+                                                      float eps, float* out) {
+    constexpr int width = 3072;
+    static_assert(width == 12 * kThreads);
+    const bool hidden = blockIdx.x != 0;
+    const auto* row = hidden ? nullptr : table + (size_t) *token * width;
+    const float* w = hidden ? wh : we;
+    float x[12], scale[12];
+#pragma unroll
+    for (int j = 0; j < 12; ++j) {
+        const int i = threadIdx.x + kThreads * j;
+        scale[j] = w[i];
+        x[j] = hidden ? h[i] : __uint_as_float((uint32_t) row[i] << 16);
+    }
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < 12; ++j) ss += x[j] * x[j];
+    const float inv = 1.f / sqrtf(block_sum(ss) / (float) width + eps);
+#pragma unroll
+    for (int j = 0; j < 12; ++j)
+        out[blockIdx.x * width + threadIdx.x + kThreads * j] = x[j] * inv * scale[j];
 }
 
 __global__ void __launch_bounds__(kThreads) mtp_concat_kernel(const float* __restrict__ e, const float* __restrict__ h,
@@ -536,6 +598,12 @@ void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int w
     check("embed_streams");
 }
 
+void mtp_embed_halves(const uint16_t* table, const int32_t* token, const float* h,
+                      const float* we, const float* wh, float eps, float* out, void* stream) {
+    mtp_halves<<<2, kThreads, 0, (cudaStream_t) stream>>>(table, token, h, we, wh, eps, out);
+    check("mtp_embed_halves");
+}
+
 void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float* out, void* stream) {
     if (rows <= 0) return;
     embed_streams_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(table, tokens, width, 1, out);
@@ -558,7 +626,10 @@ void latent_merge_mapped(const float* local, const float* mapped, const int32_t*
                          MoeBell* bell, const uint32_t* seq, const float* weights, int rows, const float* norm,
                          float eps, float* out, void* stream, const void* warm, size_t bytes) {
     if (rows <= 0) return;
-    latent_merge_mapped_kernel<<<rows + (warm && bytes ? 64 : 0), kThreads, 0, (cudaStream_t) stream>>>(
+    // With a 768-float stride every slot preserves the base alignment.
+    const bool packed = rows >= 2 && rows <= 4 && !(((uintptr_t) local | (uintptr_t) mapped) & 15u);
+    auto kernel = packed ? latent_merge_mapped_kernel<true> : latent_merge_mapped_kernel<false>;
+    kernel<<<rows + (warm && bytes ? 64 : 0), kThreads, 0, (cudaStream_t) stream>>>(
         local, mapped, ids, tab, bell, seq, weights, norm, eps, out, rows, static_cast<const char*>(warm), bytes);
     check("latent_merge_mapped");
 }

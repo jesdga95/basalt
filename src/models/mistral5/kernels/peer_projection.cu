@@ -167,7 +167,8 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
             }
         }
     }
-#pragma unroll 4
+    constexpr int stripe_unroll = FOUR && WPB == 16 && !VEC && !READER396 ? 6 : 4;
+#pragma unroll stripe_unroll
     for (int m = kStage; m < (nb + WPB - 1) / WPB; ++m) {
         const int u = wp + WPB * m;
         if (u >= nb) break; // warp-uniform: the warps past the row's last block
@@ -560,7 +561,7 @@ void branch_finish(float* y, const float* odd, const float* remote, int rows, cu
 namespace basalt::models::mistral5::asym {
 namespace fold {
 // A grid on the helper stages the compact activation once, then reuses it across output tiles.
-__global__ void __launch_bounds__(512, 2) four_main(const uint8_t* w, const uint32_t* x, float* y, int stride, int rows) {
+__global__ void __launch_bounds__(512, 3) four_main(const uint8_t* w, const uint32_t* x, float* y, int stride, int rows) {
     __shared__ float buf[16 * 64];
     mx_mmvq_stage<46, 1, 16, false, 16, false, true, 0, false, false, false, true>(w, x, y, 3072, rows, 864, stride, blockIdx.x * 16,
                                                                                    0, threadIdx.x, buf);
