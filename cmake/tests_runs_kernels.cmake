@@ -1,7 +1,7 @@
 # cmake/tests_runs_kernels.cmake - tests (BUILD_TESTING): real-engine runs on a model pack, and the GPU kernel parity programs.
 # Included from the top-level CMakeLists.txt at its place in the order.
 
-include(cmake/tests_model_runs.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/tests_model_runs.cmake)
 
 # the route tail skip against a plain CPU rule: which entries it drops over random windows, tables and ranks at each MoE
 # model's geometry (GPU, synthetic, no model; --bench times the window kernel)
