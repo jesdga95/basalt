@@ -72,6 +72,22 @@ class ContextOverflow(unittest.TestCase):
                 finally:
                     c.close()
 
+    def test_fit_prompt_preserves_output_ceiling_for_text_and_token_engines(self):
+        self.svc.fit_prompt = True
+        messages = [{"role": "user", "content": "x" * CTX}, {"role": "assistant", "content": "old"},
+                    {"role": "user", "content": "hello"}]
+        with mock.patch.object(self.svc, "max_output_tokens", 32):
+            for takes_text in (True, False):
+                with mock.patch.object(self.engine, "takes_text", takes_text, create=True):
+                    for requested, expected in ((None, 32), (CTX, 32), (8, 8)):
+                        prompt, _, limit = self.svc._prepare_text(messages, None, {}, requested, None)
+                        self.assertEqual(limit, expected)
+                        if takes_text:
+                            self.assertNotIn("old", prompt.text)
+                            self.assertIsNone(prompt.n)
+                        else:
+                            self.assertLess(len(prompt), CTX)
+
     def test_fitting_probe_waits_for_engine_before_streaming(self):
         self.svc.fit_prompt = True
 

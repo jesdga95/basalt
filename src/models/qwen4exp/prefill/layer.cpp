@@ -28,8 +28,7 @@ static bool hc_read_ok(const core::WeightRef* wn, const core::WeightRef* wi, con
     return false;
 }
 
-static int64_t hc_slice_tokens(int64_t D, int64_t LR, bool bf) {
-    constexpr int64_t kMinSlice = 256, kMaxSlice = 3072;
+static int64_t hc_slice_tokens(int64_t rows, int64_t D, int64_t LR, bool bf) {
     static std::atomic<int> l2_bytes[64];   // 0 = not asked yet, -1 = a discrete GPU or no answer
     int dev = 0;
     cudaGetDevice(&dev);
@@ -44,17 +43,7 @@ static int64_t hc_slice_tokens(int64_t D, int64_t LR, bool bf) {
             l2_bytes[dev].store(l2, std::memory_order_relaxed);
         }
     }
-    // A discrete GPU takes the largest slice: small ones cost it more time than the DRAM traffic they save.
-    if (l2 <= 0) return kMaxSlice;
-    // Keep R, xq/xn16, lo, lq/lo16, and the hc_down/hc_up weights resident in L2 across
-    // hc_read -> hc_down -> gr_up_mix so intermediates do not round-trip through DRAM.
-    const int64_t bytes_per_tok = D * (bf ? 4 : 3) + LR * (bf ? 6 : 5);
-    const int64_t weight_bytes = 2 * D * LR * (bf ? 2 : 1);
-    int64_t target = ((int64_t) l2 * 17 / 20 - weight_bytes) / bytes_per_tok;
-    target = (target / 128) * 128;   // align to gr_up_mix's 128-token tile
-    if (target < kMinSlice) target = kMinSlice;
-    if (target > kMaxSlice) target = kMaxSlice;
-    return target;
+    return hc_l2_slice(rows, l2, D, LR, bf);
 }
 
 // a QSA layer's attention half reads only the FP16 rows when its five projections all run int8 (qsa.cpp's dense_proj);
@@ -153,7 +142,8 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                 err = "prefill: " + r_su + " is not a resident BF16 tensor of the hc shape";
                 return false;
             }
-            const int64_t step = hc_read_step(T, hc_slice_tokens(D, LR, rbf), rbf, r_write && r_cb.Dm != nullptr, LR, g.n_expert);
+            const int64_t slice = hc_slice_tokens(T, D, LR, rbf);
+            const int64_t step = hc_read_step(T, slice, rbf, r_write && r_cb.Dm != nullptr, LR, g.n_expert);
             uint8_t* const plane = (uint8_t*) m.gemm.i8_plane();
             for (int64_t r = 0; r < T; r += step) {
                 int64_t nr = std::min<int64_t>(step, T - r);

@@ -61,7 +61,8 @@ const ctx = {
 // files are wrapped (their code sits between the wrapper line and the final return); the test runs that code at the top level to reach its functions.
 // CRLF checkouts (Windows) keep a \r before every \n; the wrapper lines below are \n-anchored, so unwrap normalizes first.
 const unwrap = src => src.replace(/\r\n/g, "\n").replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");
-const page = () => ["topbar.js", "lock.js", "console-kit.js", "console-panes.js", "console-experts.js", "app.js"].map(f => { const src = fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"); return /^(?:console-|app)/.test(f) ? unwrap(src) : src; }).join("\n");
+const consoleScripts = ["topbar.js", "lock.js", "console-kit.js", "console-panes.js", "console-experts.js", "app.js"];
+const page = () => consoleScripts.map(f => { const src = fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"); return /^(?:console-|app)/.test(f) ? unwrap(src) : src; }).join("\n");
 // app.js resolves UI strings through BTI18N; give the vm the English dictionary.
 {
   const enCtx = { window: {} };
@@ -152,7 +153,7 @@ assert.equal(restrictedCtx.restrictedTab, "logs");
   for (const tabName of ["req", "stats", "slots", "hw", "logs"]) {
     let finishDraw;  // Flush the console's 120 ms redraw window between snapshots.
     const pageCtx = vm.createContext({ ...ctx, setTimeout(fn, ms) { if (ms === 120) finishDraw = fn; return 1; }, location: { hash: "#tab=" + tabName, host: "localhost" } });
-    for (const f of ["topbar.js", "lock.js", "console-kit.js", "console-panes.js", "console-experts.js", "app.js"]) vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"), pageCtx, { filename: f });
+    for (const f of consoleScripts) vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"), pageCtx, { filename: f });
     vm.runInContext(`BTViews.console.start(); BTViews.console.state(${JSON.stringify(snapshot)});`, pageCtx);
     const pane = { req: "#p-req", stats: "#p-stats", slots: "#p-slots", hw: "#p-hw" }[tabName];
     if (pane) assert.ok(getEl(pane).innerHTML.length > 100, `${tabName}: the pane was not drawn`);
@@ -256,7 +257,7 @@ assert.equal(restrictedCtx.restrictedTab, "logs");
     setTimeout(fn, ms) { if (ms === 120) finishDraw = fn; return 1; },   // the console's 120 ms redraw window
     cancelAnimationFrame: id => { cancelledRafs.push(id); for (const item of rafQueue) if (item.id === id) item.cancelled = true; },
   });
-  for (const f of ["topbar.js", "lock.js", "console-kit.js", "console-panes.js", "console-experts.js", "app.js"])
+  for (const f of consoleScripts)
     vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"), visCtx, { filename: f });
 
   const makeSnap = (id, tiers, recent, routed) => ({
@@ -377,4 +378,153 @@ assert.equal(restrictedCtx.restrictedTab, "logs");
   assert.equal((listeners.get("visibilitychange") || new Set()).size, 0, "stop() unregisters visibilitychange");
 }
 
-console.log("Log SSE parser and web log handler: passed");
+
+// The console reports idle and busy averages separately, and missing samples break a graph.
+{
+  const box = { ...ctx, sessionStorage: { getItem(k) { return this[k]; }, setItem(k, v) { this[k] = v; } } };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../web/console-kit.js"), "utf8") + "\nglobalThis.kit = BTConsoleKit;", box);
+  const k = box.kit;
+  const values = k.tail([0, 12, NaN, 18, Infinity, 0]);
+  assert.equal(values.length, 60);
+  assert.deepEqual(Array.from(values.slice(-7)), [null, 0, 12, null, 18, null, 0]);
+  assert.deepEqual({ ...k.stats(values) }, { min: 0, max: 18, last: 0, avg: 7.5 });
+  assert.deepEqual({ ...k.busyStats(values) }, { min: 12, max: 18, last: 18, avg: 15 });
+  assert.equal(k.busyStats([null, 0, 0]), null);
+  assert.equal(k.tail(Array.from({ length: 63 }, (_, i) => i))[0], 3);
+  const a = [20, 30, null, 10, 0];
+  const segments = k.lines(a, x => 100 - x);
+  assert.deepEqual(Array.from(segments, s => Array.from(s)), [["0.00,80.00", "25.00,70.00"], ["75.00,90.00", "100.00,100.00"]]);
+  assert.match(k.poly(segments[0], ""), /points="0.00,80.00 25.00,70.00"/);
+  assert.match(k.area(segments[1], "red"), /points="75.00,100 75.00,90.00 100.00,100.00 100.00,100"/);
+  assert.equal(k.spark(a, 30).match(/<polyline/g).length, 2);
+  assert.equal(k.nice(40), 50);
+  assert.match(k.miniChart(a, "red", "blue", 40), /data-max="50"/);
+  assert.equal(k.heatTop(0, 0), 400);
+  assert.equal(k.heatTop(510, 90), 600);
+  assert.equal(k.heatAt(-1), k.heatAt(0));
+  assert.equal(k.heatAt(2), k.heatAt(1));
+  assert.equal(k.clamp(7, 0, 5), 5);
+
+  // Keep the pointer on the same sample as new data arrives, and remove the guide on exit.
+  const handlers = {}, svg = { dataset: { max: "50" }, getBoundingClientRect: () => ({ left: 10, width: 100 }) };
+  const el = makeEl();
+  el.addEventListener = (type, f) => { handlers[type] = f; };
+  el.querySelector = sel => sel === "svg" ? svg : el.children[0];
+  box.document = { ...ctx.document, createElement: () => Object.assign(makeEl(), { children: [makeEl(), makeEl(), makeEl()] }) };
+  k.hoverChart(el, a);
+  handlers.pointermove({ clientX: 60 });
+  const guide = el.children[0];
+  assert.equal(guide.children[2].textContent, "idle · 2 s ago");
+  k.hoverChart(el, [20, 30, 25, 10, 0]);
+  assert.equal(guide.children[2].textContent, "25 tok/s · 2 s ago");
+  assert.equal(guide.children[1].style.top, "52%");
+  handlers.pointerdown({ clientX: 130 });
+  assert.equal(guide.children[2].textContent, "0 tok/s · now");
+  handlers.pointerleave();
+  assert.equal(el.children.length, 0);
+
+  assert.equal(k.num("1"), false);
+  assert.equal(k.fmt(1234.5, 2), "1,234.50");
+  assert.equal(k.p2(3), "03");
+  assert.equal(k.clock(new Date(2020, 0, 1, 9, 5, 1).getTime()), "09:05:01");
+  assert.equal(k.gib(3 * 1024 ** 3 / 2), "1.5");
+  assert.equal(k.kt(41200), "41.2k");
+  assert.equal(k.lim(8192), "8,192");
+  assert.equal(k.tick(2000), "2k");
+  assert.equal(k.big(1500000), "1.5M");
+  assert.deepEqual([0, 3000, 60000, 5400000].map(k.dur), ["-", "3 s", "1 min", "1.5 h"]);
+  assert.deepEqual([0, .005, .25, 25, 2000].map(k.usd), ["$0", "$0.0050", "$0.250", "$25.00", "$2,000.00"]);
+  assert.equal(k.cached({ parked: 1 }, { state: "asleep" }), false);
+  assert.equal(k.cached({ parked: 1 }, { state: "idle" }), true);
+  k.storeSet("tab", "logs"); assert.equal(k.storeGet("tab"), "logs");
+  const node = k.$("#stats");
+  k.html(node, k.esc("rate < 1")); k.title(node, "Average"); k.text(el, "Samples");
+  assert.deepEqual([node.innerHTML, node.title, el.textContent], ["rate &lt; 1", "Average", "Samples"]);
+}
+
+// Past four active slots the console draws two columns, omitting long-idle slots.
+{
+  const box = vm.createContext({ ...ctx });
+  for (const f of ["topbar.js", "console-kit.js", "console-panes.js"])
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"), box, { filename: f });
+  const panes = vm.runInContext("BTConsolePanes", box);
+  const slots = Array.from({ length: 6 }, (_, id) => ({ id, is_processing: id < 4, state: "prefill", prompt_tokens: 200, prefill_done: 50 }));
+  panes.drawSlots(slots, [[], [], [], [], [10, 0], [0, 0]], [], 6, false);
+  const h = getEl("#p-slots").innerHTML;
+  assert.equal(h.match(/class="sl dense"/g).length, 2);
+  assert.equal(h.match(/>25%<\/span>/g).length, 4);
+  assert.match(h, /Slot 5/); assert.doesNotMatch(h, /Slot 6/);
+  assert.equal(panes.link({ pcie_gen: 2, pcie_gen_max: 5, pcie_width: 16 }), "Gen5 x16");
+  assert.match(panes.bar(1.8), /width:100\.0%/);
+  assert.match(panes.kv("Loaded", "2"), /<dt>Loaded<\/dt><dd>2<\/dd>/);
+  const requests = [{ prompt_tokens: 1000, reused: 900, output_tokens: 100, decode_tok_s: 40 }];
+  const heights = [...panes.ctxHistory(requests).matchAll(/<rect .*?height="([^"]+)"/g)].map(m => +m[1]);
+  assert.deepEqual(heights, [50, 50], "read and written tokens exclude the reused prefix");
+  assert.match(panes.lastList(requests, {}), /<dd>90%<\/dd>/);
+  const gib = 1024 ** 3;
+  const conv = { disk_files: 1, disk_counted: gib, disk_bytes: 2 * gib, disk_budget: 4 * gib, restored: 1200, restored_ms: 10.4 };
+  const cache = panes.cacheList(conv, { state: "idle" });
+  assert.match(cache, /1\.0 GiB \/ 4\.0 GiB/);
+  assert.match(cache, /1,200 tok in 10 ms/);
+  assert.equal(panes.cacheList(conv, { state: "asleep" }), "");
+}
+
+// Reconnect from the last log cursor. Overlapping frames arrive once and a new server starts afresh.
+(async () => {
+  const urls = [], chunks = [], controls = {}, log = makeEl();
+  const doc = { ...ctx.document, querySelector: s => s === "#log" ? log : getEl(s) };
+  const box = vm.createContext({ ...ctx, document: doc, fetch: async url => {
+    urls.push(url);
+    const packet = chunks.shift();
+    let sent = false;
+    return { ok: true, body: { getReader: () => ({
+      async read() {
+        if (sent) return { done: true };
+        sent = true;
+        return { value: new TextEncoder().encode("data: " + JSON.stringify(packet) + "\n\n") };
+      },
+      cancel() {}, releaseLock() {},
+    }) } };
+  } });
+  for (const f of consoleScripts)
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"), box, { filename: f });
+  // Pausing before a response arrives must silence it, even if the fetch still resolves.
+  const status = [], received = [];
+  const open = box.stream(() => "api/state/stream", data => received.push(data), value => status.push(value), () => "");
+  chunks.push({ live: { state: "loading" } });
+  const pending = open(); open.stop(); await pending;
+  assert.equal(urls.shift(), "api/state/stream");
+  assert.deepEqual([status, received], [["connecting"], []]);
+
+  const bar = vm.runInContext("BTBar", box), states = [];
+  chunks.push({ live: { state: "idle" }, models: [] });
+  const connect = bar.follow(state => { states.push(state); if (state) connect.stop(); });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(urls.shift(), "api/state/stream");
+  assert.equal(states.length, 1);
+  assert.equal(states[0].live.state, "idle");
+  assert.equal(bar.snapshot(), states[0]);
+  const line = id => ({ id, t: id, msg: "entry " + id, lvl: "info", src: "srv" });
+  const resume = async (instance_id, next, ids) => {
+    chunks.push({ instance_id, next, lines: ids.map(line) });
+    box.BTViews.console.unlocked(); await new Promise(resolve => setImmediate(resolve));
+  };
+  await resume("first run", 2, [1, 2]);
+  await resume("first run", 3, [2, 3]);
+  assert.equal(log.children.length, 3);
+  await resume("second", 1, [1]);
+  assert.equal(log.children.length, 1);
+  assert.deepEqual(urls, ["api/logs/stream", "api/logs/stream?after=2&instance=first%20run", "api/logs/stream?after=3&instance=first%20run"]);
+
+  const dlg = getEl("#ask-dlg");
+  dlg.showModal = () => {};
+  dlg.querySelector = s => controls[s] ||= makeEl();
+  for (const result of ["yes", ""]) {
+    const answer = box.BTViews.console.confirm({ title: "cfg.leave", yes: "cfg.discard", no: "cfg.edit" });
+    assert.equal(dlg.returnValue, "");
+    assert.equal(controls[".price-ghost"].textContent, ctx.BTI18N.t("cfg.discard"));
+    dlg.returnValue = result; dlg.onclose();
+    assert.equal(await answer, result === "yes");
+  }
+  console.log("Log SSE parser and web log handler: passed");
+})().catch(e => { console.error(e); process.exit(1); });
