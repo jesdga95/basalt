@@ -12,8 +12,7 @@ trained weights), for tools/convert/convert.py. The vision tower's tensors are w
                         an attention layer's q, gate, k and v projections as one matrix `attn_qgkv` (rows q, then gate,
                           then k, then v), moved whole: the four share one `weight_scale_2` (checked)
                         the MLP's `input_scale` (the release's static activation scales) as `<name>.input_scale` (F32 [1]),
-                          kept with the release's bytes; the engine rounds the MLP's prompt activations with a scale per
-                          token, as the model was trained
+                          kept with the release's bytes; the engine rounds the MLP's prompt activations with them
                         norms BF16 as stored (a layer's four centered norms hold w; the engine applies 1 + w)
                         the vision tower under v.* (checkpoint_museglimmer_vision.py): MXFP8 in blocks, fc1 NVFP4_PLANES,
                           the rest BF16 as stored
@@ -25,14 +24,25 @@ A BF16 checkpoint of the model (meta-models/Muse-Glimmer-1.5-30B, or a tune of i
 becomes an 8-bit pack instead: every text matrix MXFP8 (type 46), rounded here as checkpoint_mistral5.py rounds (one
 power-of-two scale per 32 values from their largest magnitude, E4M3 codes to nearest even), the gate and up projections
 stacked as `ffn_gate_up`, no `.scale` or `.input_scale`; norms BF16 as stored. Its vision tower is not rounded here: with
---vision-from DIR it is the NVFP4 release's, byte for byte as above; without, the pack has none.
+--vision-from DIR it is the NVFP4 release's, byte for byte as above; without, the pack has none. --drafter-from-basalt and
+--vision-from-basalt take the drafter and the tower from a pack that holds them (checkpoint_museglimmer_pack.py).
+
+With --mx8-layers SPEC only the layers it names (mx8_layers) are MXFP8. The others are rounded here from the same BF16
+weights to NVFP4_PLANES as checkpoint_qwen35.py rounds (fp4q_rows: the tensor scale from the largest magnitude, each
+16-value group's scale the one of least squared error), a layer's q, gate, k and v under one tensor scale, `ffn_gate` and
+`ffn_up` apart, each with its `.scale`. They have no `.input_scale`: the checkpoint holds no calibrated one, and without it
+the engine scales the MLP's prompt activations by each token's row. The embedding and the head stay MXFP8 unless
+--embd-nvfp4.
 
 Needs numpy.
 """
 from __future__ import annotations
 
+import contextlib
+import functools
 import hashlib
 import json
+import multiprocessing
 import pathlib
 import sys
 import tempfile
@@ -42,7 +52,9 @@ import numpy as np
 
 import checkpoint as C
 import checkpoint_museglimmer_drafter as D
+import checkpoint_museglimmer_pack as PK
 import checkpoint_museglimmer_vision as V
+import checkpoint_qwen35 as Q
 import model_sections as S
 from fp8_fp4_codecs import mxfp8_scaled
 
@@ -79,6 +91,31 @@ def scale_tiles(sc: np.ndarray) -> np.ndarray:
     (tiles row-block major), byte (r % 32) * 16 + ((r % 128) // 32) * 4 + g % 4 (include/basalt/kernels/nvfp4_planes.hpp)."""
     rows, groups = sc.shape
     return np.ascontiguousarray(sc.reshape(rows // 128, 4, 32, groups // 4, 4).transpose(0, 3, 2, 1, 4)).reshape(-1)
+
+
+def mx8_layers(spec: str, kinds: list[str]) -> list[int]:
+    """--mx8-layers -> the 8-bit layers, ascending: "all"; a list of layers and ranges ("0-5,7,50-51"); or "auto:N", N
+    layers picked by place alone: the global layers, then the sliding-window ones, each kind from both ends of the model
+    inward. `kinds` are config.json's layer_types."""
+    n, s = len(kinds), spec.strip()
+    if s == "all":
+        return list(range(n))
+    if s.startswith("auto:"):
+        count = s[len("auto:"):]
+        if not count.isdecimal() or int(count) > n:
+            raise S.ConvertError(f"--mx8-layers {spec}: auto:N takes 0 to {n} layers")
+        order = sorted(range(n), key=lambda l: (kinds[l] != "full_attention", min(l, n - 1 - l), l))
+        return sorted(order[:int(count)])
+    out = set()
+    for part in s.split(","):
+        lo, dash, hi = (x.strip() for x in part.partition("-"))
+        if not lo.isdecimal() or (dash and not hi.isdecimal()):
+            raise S.ConvertError(f"--mx8-layers {spec}: {part.strip()!r} is not a layer or a range of layers")
+        a, b = int(lo), int(hi or lo)
+        if a > b or b >= n:
+            raise S.ConvertError(f"--mx8-layers {spec}: {part.strip()} is not within layers 0-{n - 1}")
+        out.update(range(a, b + 1))
+    return sorted(out)
 
 
 class Checkpoint(C.Checkpoint):
@@ -152,6 +189,8 @@ class Geometry:
         self.context = int(tc["max_position_embeddings"])
         q = c.get("quantization_config") or {}
         self.mx8 = not q                 # BF16 weights: the text matrices are rounded to MXFP8 here
+        self.eight = frozenset(range(self.n_layers)) if self.mx8 else frozenset()   # the layers that are (mix)
+        self.embd_mx8 = self.mx8         # and whether the embedding and the head are
         if self.mx8:
             return
         if q.get("quant_method") != "modelopt" or q.get("quant_algo") != "MIXED_PRECISION":
@@ -169,15 +208,34 @@ class Geometry:
             if layers.get(n, {}).get("quant_algo") != "W4A16_NVFP4":
                 raise S.ConvertError(f"quantization_config: {n} is not W4A16_NVFP4")
 
+    def mix(self, layers, embd_nvfp4: bool) -> None:
+        """A BF16 checkpoint's text model in two formats: `layers` MXFP8 (None: every layer) and the rest NVFP4, the
+        embedding and the head NVFP4 with `embd_nvfp4`."""
+        if not self.mx8:
+            raise S.ConvertError("--mx8-layers and --embd-nvfp4 go with a BF16 checkpoint; the NVFP4 release's weights are kept")
+        if layers is not None:
+            self.eight = frozenset(layers)
+        self.embd_mx8 = not embd_nvfp4
+
+    @property
+    def mixed(self) -> bool:
+        """A BF16 checkpoint of which some matrix is rounded to NVFP4."""
+        return self.mx8 and not (self.embd_mx8 and len(self.eight) == self.n_layers)
+
 
 class Plan:
-    """The pack's `gguf` tensors in order: (name, type, ne [K, rows] or [n], bytes function or chunk generator, how)."""
+    """The pack's `gguf` tensors in order: (name, type, ne [K, rows] or [n], bytes function or chunk generator, how, the
+    checkpoint tensors it holds). `dpart` and `vpart` are the drafter and the tower of an existing pack
+    (checkpoint_museglimmer_pack.PackPart), in place of `dck` and `vck`."""
 
-    def __init__(self, ck: Checkpoint, g: Geometry, dck: Checkpoint | None = None, vck: Checkpoint | None = None):
+    def __init__(self, ck: Checkpoint, g: Geometry, dck: Checkpoint | None = None, vck: Checkpoint | None = None,
+                 dpart: PK.PackPart | None = None, vpart: PK.PackPart | None = None):
         self.ck, self.g = ck, g
+        self.parts = [p for p in (dpart, vpart) if p is not None]
+        self.pool = None                 # the processes that round BF16 to NVFP4 (rounding), None: this one
         self.items: list[tuple] = []
         if g.mx8:
-            self.text_mx8()
+            self.text_own()
         else:
             self.text_fp4()
         used = {s for it in self.items for s in it[5]}
@@ -187,9 +245,25 @@ class Plan:
         self.dg = None
         if dck is not None:
             D.add(self, dck)
+        elif dpart is not None:
+            dpart.add(self)
         self.vck = tower(ck, g, vck)
         if self.vck is not None:
             V.add(self, self.vck)
+        elif vpart is not None:
+            vpart.add(self)
+
+    @contextlib.contextmanager
+    def rounding(self, workers: int):
+        """Within it, the matrices rounded to NVFP4 here are rounded by `workers` processes."""
+        if workers < 2 or not self.g.mixed:
+            yield
+            return
+        with multiprocessing.Pool(workers) as self.pool:
+            try:
+                yield
+            finally:
+                self.pool = None
 
     def text_fp4(self):
         """The NVFP4 release's text tensors, every value its bytes."""
@@ -218,23 +292,30 @@ class Plan:
             if ck.f32(L + "mlp.gate_proj.input_scale") != ck.f32(L + "mlp.up_proj.input_scale"):
                 raise S.ConvertError(f"layer {l}: the MLP's gate and up projections have different input scales")
 
-    def text_mx8(self):
-        """A BF16 checkpoint's text tensors: every matrix rounded to MXFP8, the tensors in text_fp4's order. The gate and
-        up projections are one matrix (the prompt's fused SwiGLU product takes them stacked)."""
+    def text_own(self):
+        """A BF16 checkpoint's text tensors, the tensors in text_fp4's order: each layer's matrices, and the embedding and
+        the head, rounded to MXFP8 or to NVFP4 (Geometry.mix). An 8-bit layer's gate and up projections are one matrix
+        (the prompt's fused SwiGLU product takes them stacked)."""
         g, P = self.g, TEXT
         h, qd, kd = g.h, g.n_head * g.hd, g.n_kv * g.hd
-        self.mx8("token_embd", [P + "embed_tokens"], h, [g.n_vocab], pad=True)
-        self.mx8("output", ["lm_head"], h, [g.n_vocab], pad=True)
+        table = functools.partial(self.mx8, pad=True) if g.embd_mx8 else self.fp4_own
+        table("token_embd", [P + "embed_tokens"], h, [g.n_vocab])
+        table("output", ["lm_head"], h, [g.n_vocab])
         self.norm("output_norm.weight", P + "norm.weight")
         for l in range(g.n_layers):
             L, b = f"{P}layers.{l}.", f"blk.{l}."
+            mat = self.mx8 if l in g.eight else self.fp4_own
             self.norm(b + "attn_norm.weight", L + "input_layernorm.weight")
-            self.mx8(b + "attn_qgkv", [L + "self_attn." + n for n in QGKV], h, [qd, qd, kd, kd])
-            self.mx8(b + "attn_output", [L + "self_attn.o_proj"], qd, [h])
+            mat(b + "attn_qgkv", [L + "self_attn." + n for n in QGKV], h, [qd, qd, kd, kd])
+            mat(b + "attn_output", [L + "self_attn.o_proj"], qd, [h])
             self.norm(b + "post_attention_norm.weight", L + "post_attention_layernorm.weight")
             self.norm(b + "ffn_norm.weight", L + "pre_feedforward_layernorm.weight")
-            self.mx8(b + "ffn_gate_up", [L + "mlp.gate_proj", L + "mlp.up_proj"], h, [g.ff, g.ff])
-            self.mx8(b + "ffn_down", [L + "mlp.down_proj"], g.ff, [h])
+            if l in g.eight:
+                mat(b + "ffn_gate_up", [L + "mlp.gate_proj", L + "mlp.up_proj"], h, [g.ff, g.ff])
+            else:
+                mat(b + "ffn_gate", [L + "mlp.gate_proj"], h, [g.ff])
+                mat(b + "ffn_up", [L + "mlp.up_proj"], h, [g.ff])
+            mat(b + "ffn_down", [L + "mlp.down_proj"], g.ff, [h])
             self.norm(b + "post_ffw_norm.weight", L + "post_feedforward_layernorm.weight")
 
     def add(self, name, type_name, ne, fn, how, srcs):
@@ -310,6 +391,42 @@ class Plan:
                 yield bytes((R - n) * K // 128 * 132)     # what zero rows round to: scale byte 0, code 0
         self.add(name + ".weight", "MXFP8", [K, R], chunks, "mxfp8_own", [b + ".weight" for b in bases])
 
+    def fp4_own(self, name, bases, K, rows):
+        """BF16 matrices `bases` stacked by rows into one NVFP4_PLANES matrix, padded to whole 128-row tiles, and its
+        tensor scale: one for the stack, from its largest magnitude."""
+        ck = self.ck
+        for b, r in zip(bases, rows):
+            ck.need(b + ".weight", "BF16", [r, K])
+        n, R = sum(rows), pad128(sum(rows))
+        srcs = [b + ".weight" for b in bases]
+
+        @functools.cache
+        def tensor_scale() -> np.float32:
+            amax = max(Q._bf16_amax(ck.t[s][0], ck.t[s][1], (r, K)) for s, r in zip(srcs, rows))
+            if not np.isfinite(amax):
+                raise S.ConvertError(f"{name}: non-finite weight in {', '.join(srcs)}")
+            return Q.fp4q_global(amax)
+
+        def chunks():
+            gs = float(tensor_scale())
+            step = max(1, MX8_CHUNK // (2 * K))
+            jobs = (("fp4q", str(ck.t[s][0]), ck.t[s][1], K, r0, min(step, r - r0), gs)
+                    for s, r in zip(srcs, rows) for r0 in range(0, r, step))
+            sc = np.zeros((R, K // 16), np.uint8)
+            at = 0
+            for done in S.bounded_imap(self.pool, Q._job, jobs, 64) if self.pool else map(Q._job, jobs):
+                if isinstance(done, str):
+                    raise S.ConvertError(f"{name}: non-finite weight in {', '.join(srcs)}")
+                codes, u = done
+                sc[at:at + len(u)] = u
+                at += len(u)
+                yield codes
+            if R > n:
+                yield bytes((R - n) * K // 2)
+            yield scale_tiles(sc).tobytes()
+        self.add(name + ".weight", "NVFP4_PLANES", [K, R], chunks, "nvfp4_own", srcs)
+        self.add(name + ".scale", "F32", [1], lambda: np.array([tensor_scale()], "<f4").tobytes(), "nvfp4_own_scale", srcs)
+
     @staticmethod
     def type_bytes(type_name, ne):
         if type_name == "NVFP4_PLANES":
@@ -353,8 +470,9 @@ def tower(ck: Checkpoint, g: Geometry, vck: Checkpoint | None) -> Checkpoint | N
     return vck
 
 
-def model_kv(ck: Checkpoint, g: Geometry, name: str, dg=None, vck: Checkpoint | None = None) -> dict:
-    """The GGUF metadata the engine reads, from config.json, generation_config.json, the tokenizer and the card."""
+def model_kv(ck: Checkpoint, g: Geometry, name: str, dg=None, vck: Checkpoint | None = None, parts=()) -> dict:
+    """The GGUF metadata the engine reads, from config.json, generation_config.json, the tokenizer and the card; `parts`
+    (Plan.parts) add an existing pack's drafter and tower settings."""
     c, d = ck.config, ck.dir
     gen = json.loads((d / "generation_config.json").read_text(encoding="utf-8")) if (d / "generation_config.json").is_file() else {}
     card = C.front_matter(d / "README.md")
@@ -392,7 +510,7 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, dg=None, vck: Checkpoint | 
         A + "final_logit_softcapping": C.f32(g.softcap),
         A + "image_token_id": int(c["image_token_id"]),
         A + "video_token_id": int(c["video_token_id"]),
-        "general.file_type": TYPE_ID["MXFP8" if g.mx8 else "NVFP4_PLANES"],
+        "general.file_type": TYPE_ID["MXFP8" if g.eight or g.embd_mx8 else "NVFP4_PLANES"],
         "general.quantization_version": 2,
     })
     if dg is not None:
@@ -400,6 +518,8 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, dg=None, vck: Checkpoint | 
     vck = tower(ck, g, vck)
     if vck is not None:
         kv.update(V.kv(vck))
+    for p in parts:
+        kv.update(p.kv)
     kv.update(C.tokenizer_kv(ck, ARCH, SPLIT))
     return kv
 
@@ -412,18 +532,26 @@ def build(a, Job, fingerprint, die) -> None:
     try:
         ck = Checkpoint(a.checkpoint)
         g = Geometry(ck)
+        if a.mx8_layers is not None or a.embd_nvfp4:
+            g.mix(None if a.mx8_layers is None else mx8_layers(a.mx8_layers, g.kinds), a.embd_nvfp4)
         dck = Checkpoint(a.drafter, single=True) if D.present(a) else None
         vck = Checkpoint(a.vision_from) if getattr(a, "vision_from", None) else None
-        plan = Plan(ck, g, dck, vck)
-        name = a.name or ("Muse Glimmer 1.5 30B MXFP8" if g.mx8 else "Muse Glimmer 1.5 30B NVFP4")
-        kv = model_kv(ck, g, name, plan.dg, vck)
+        dpart = PK.drafter(a.drafter_from_basalt, g) if a.drafter_from_basalt else None
+        vpart = PK.tower(a.vision_from_basalt, ck, g) if a.vision_from_basalt else None
+        plan = Plan(ck, g, dck, vck, dpart, vpart)
+        name = a.name or "Muse Glimmer 1.5 30B " + ("MXFP8 + NVFP4" if g.mixed else "MXFP8" if g.mx8 else "NVFP4")
+        kv = model_kv(ck, g, name, plan.dg, vck, plan.parts)
     except S.ConvertError as e:
         die(str(e))
+    if g.mixed:
+        text = sum(Plan.type_bytes(it[1], it[2]) for it in plan.items if not it[0].startswith(("dflash.", "v.")))
+        print(f"mixed: {len(g.eight)} of {g.n_layers} layers MXFP8 ({', '.join(map(str, sorted(g.eight))) or 'none'}), the others "
+              f"NVFP4; embedding and head {'MXFP8' if g.embd_mx8 else 'NVFP4'}; text model {text / (1 << 30):.2f} GiB", flush=True)
     partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
     try:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, plan.rounding(a.workers):
             tokenizer.extract_metadata(kv, pathlib.Path(tmp))
             print("writing sections:", flush=True)
             for p in sorted(q for q in (pathlib.Path(tmp) / "tokenizer").iterdir() if q.is_file()):
@@ -435,7 +563,7 @@ def build(a, Job, fingerprint, die) -> None:
             for (name_, type_name, ne, _, how, _), off in zip(plan.items, offs):
                 tens[name_] = {"type": type_name, "type_id": TYPE_ID[type_name], "shape": [int(x) for x in ne],
                                "bytes": Plan.type_bytes(type_name, ne), "offset": off, "how": how}
-            meta = meta_json(a, ck, kv, tens, name, fingerprint, dck, g.mx8, plan.vck)
+            meta = meta_json(a, ck, kv, tens, name, fingerprint, g, dck, plan.vck, dpart, vpart)
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True
@@ -452,9 +580,11 @@ def build(a, Job, fingerprint, die) -> None:
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
-def meta_json(a, ck: Checkpoint, kv: dict, tens: dict, name: str, fingerprint, dck=None, mx8=False, vck=None) -> dict:
-    """The pack's meta; for an 8-bit pack (`mx8`) `vck` is the release its tower came from (--vision-from), recorded as the
-    drafter's is."""
+def meta_json(a, ck: Checkpoint, kv: dict, tens: dict, name: str, fingerprint, g: Geometry, dck=None, vck=None, dpart=None,
+              vpart=None) -> dict:
+    """The pack's meta; for a BF16 checkpoint's pack `vck` is the release its tower came from (--vision-from), recorded as
+    the drafter's is, and `dpart` and `vpart` the pack they were copied from (Plan). A mixed pack's `checkpoint.mx8_layers`
+    and `embd_nvfp4` are what verify_museglimmer repeats the conversion with."""
     meta = {
         "format": "basalt",
         "version": 2,
@@ -482,7 +612,9 @@ def meta_json(a, ck: Checkpoint, kv: dict, tens: dict, name: str, fingerprint, d
     }
     if dck is not None:
         meta["drafter"] = D.record(dck, fingerprint)
-    if mx8:
+    elif dpart is not None:
+        meta["drafter"] = dpart.record(fingerprint)
+    if g.mx8:
         vision = meta["checkpoint"]["vision"]
         meta["checkpoint"] = {
             "dir": meta["checkpoint"]["dir"],
@@ -497,4 +629,16 @@ def meta_json(a, ck: Checkpoint, kv: dict, tens: dict, name: str, fingerprint, d
         if vck is not None:
             meta["checkpoint"]["vision"] = vision
             meta["vision"] = V.record(vck, fingerprint)
+        elif vpart is not None:
+            meta["checkpoint"]["vision"] = vision
+            meta["vision"] = vpart.record(fingerprint)
+        if g.mixed:
+            meta["checkpoint"].update({
+                "mx8_layers": sorted(g.eight),
+                "embd_nvfp4": not g.embd_mx8,
+                "nvfp4": "the layers not in mx8_layers (and with embd_nvfp4 the embedding and the head) NVFP4_PLANES rounded "
+                         "from the checkpoint's BF16 weights: <name>.scale the largest magnitude / (6 x 448), each 16-value "
+                         "group's UE4M3 scale the one of least squared error near its largest magnitude / 6, E2M1 codes "
+                         "(nearest even); q, gate, k and v of a layer stacked by rows as attn_qgkv under one scale, the "
+                         "MLP's gate and up apart; no .input_scale (a prompt's MLP activations are scaled per token)"})
     return meta

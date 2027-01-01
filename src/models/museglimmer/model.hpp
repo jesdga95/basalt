@@ -1,7 +1,8 @@
 // src/models/museglimmer/model.hpp - a loaded Muse Glimmer pack: the weights as the release stores them
 // (NVFP4 planes: the attention's stacked [q; gate; k; v] and output projections, the MLP, the token embedding and the
-// head), the norms as fp32 factors made from their BF16 weights at load. An 8-bit pack holds the same matrices as MXFP8
-// blocks (Pack::mx8), the MLP's gate and up stacked.
+// head), the norms as fp32 factors made from their BF16 weights at load. An 8-bit layer, embedding or head holds the same
+// matrices as MXFP8 blocks (Mat::mx8, LayerWeights::mx8), a layer's gate and up stacked: all of a pack's (Pack::mx8) or
+// some (a mixed pack).
 #pragma once
 
 #include "basalt/adapter/bank.hpp"
@@ -50,7 +51,7 @@ inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool spl
     if (split && (req.gpus.cards.size() != 2 || req.gpus.diag_same || req.gpus.cards[0].device == req.gpus.cards[1].device))
         return kRows;
     const bool lone = req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows;
-    if (!lone || pack.mx8) return kRows;   // an 8-bit pack keeps the block width
+    if (!lone || pack.mx8_use().any) return kRows;   // a pack with 8-bit matrices keeps the block width
     if (pack.stq_trunk() && !split) return 2 * kRows;
     return kLookupRows;
 }
@@ -94,7 +95,7 @@ inline bool share_head_window(int rows, int64_t pos, int64_t mirrored, int64_t r
 /// Whether a split session and pack allow sharing a global attention group across the two cards (PeerHeads::init):
 /// single-session INT8 KV in VRAM on an NVFP4 trunk (with or without an STQ drafter) over two distinct cards.
 inline bool peer_heads_eligible(const Pack& pack, const CardCut& cut, int sessions, bool kv_host_vmm, KvType kv) {
-    return sessions == 1 && !kv_host_vmm && kv == KvType::I8 && !pack.stq_trunk() && !pack.mx8 &&
+    return sessions == 1 && !kv_host_vmm && kv == KvType::I8 && !pack.stq_trunk() && !pack.mx8_use().any &&
            cut.cards() == 2 && cut.device_of(0) != cut.device_of(1);
 }
 
@@ -102,7 +103,7 @@ inline bool peer_heads_eligible(const Pack& pack, const CardCut& cut, int sessio
 // the others in its unused projection matrix, kCheckpointGrid rows of each (prompt_grid below). STQ and MXFP8 use the
 // second sum buffer for layer inputs, so only their plain reads overlap.
 inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
-    if (pack.mx8 || cut.cards() != 2 || cut.device_of(0) == cut.device_of(1)) return false;
+    if (pack.mx8_use().any || cut.cards() != 2 || cut.device_of(0) == cut.device_of(1)) return false;
     if (pack.stq_trunk()) return !draft;
     if (!draft) return true;
     if (!pack.drafter_blas) return false;   // pure STQ drafter skips wb_
@@ -117,27 +118,33 @@ inline int prompt_grid(const Pack& pack, const CardCut& cut, int64_t interval) {
     return split_ahead(pack, cut, false) ? kCheckpointGrid : prompt_grid(interval, pack.geo.chunk);
 }
 
-/// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale; in an 8-bit pack an
-/// MXFP8 matrix (type 46 blocks, a row's K / 128 blocks of 132 bytes) with no tensor scale.
+/// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale; or, `mx8`, an MXFP8
+/// matrix (type 46 blocks, a row's K / 128 blocks of 132 bytes) with no tensor scale.
 struct Mat {
     const uint8_t* w = nullptr;
     const float* scale = nullptr;
     int64_t rows = 0, K = 0;
+    bool mx8 = false;
 };
 
 struct LayerWeights {
+    bool mx8 = false;                     ///< an 8-bit layer: qgkv, o, gate_up and down are MXFP8, nothing else is set
     LayerShape sh;
     RopeTab rope;                         ///< the layer kind's rotary tables (a global layer's rotate nothing)
     /// the norms' factors: 1 + w of the release's centered BF16 weights, in fp32 (on a split attn_norm sits on the card
     /// of the layer before, whose ffn_end applies it)
     const float *attn_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
     Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
-    Mat gate_up;                          ///< an 8-bit pack's MLP input matrices as one: gate's n_ff rows, then up's
+    Mat gate_up;                          ///< an 8-bit layer's MLP input matrices as one: gate's n_ff rows, then up's
     StqMat stq_qgkv, stq_o, stq_gate, stq_up, stq_down;   ///< non-null blob when that projection is STQ_PAIR1
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
-    /// (the release gives up the same one) and down's
+    /// (the release gives up the same one) and down's. Both null in an NVFP4 layer rounded from BF16 weights, which has none:
+    /// its MLP takes a scale from every token's row
     const float *in_gate_up = nullptr, *in_down = nullptr;
 };
+
+/// The prompt path hands this layer its attention input as normed fp32 rows (its own kernels round them), not as NVFP4.
+inline bool f32_input(const LayerWeights& w) { return w.mx8 || w.stq_qgkv.blob != nullptr; }
 
 // The dense STQ-Trellis kernels are a shared library (basalt::kernels); these declarations keep the model's
 // call sites unqualified.
@@ -287,7 +294,7 @@ public:
     const float* ones() const { return ones_; }               ///< [n_embd], with an adapter on the embedding: its norm has no weight
     const Geometry& geo() const { return pack_.geo; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
-    const Mat& embedding() const { return embd_; }            ///< [vocab_rows][n_embd], NVFP4 or MXFP8 (Pack::mx8)
+    const Mat& embedding() const { return embd_; }            ///< [vocab_rows][n_embd], NVFP4 or MXFP8 (Mat::mx8)
     const Mat& head() const { return head_; }                 ///< [vocab_rows][n_embd], the same
     const float* output_norm() const { return output_norm_; }
     KvType kv_type() const { return kv_; }
@@ -412,11 +419,11 @@ private:
 };
 
 /// The embedding's rows of `tokens` (device) into `out` [rows][n_embd], normed without a weight unless `norm` is false
-/// (the drafter's anchor and mask rows): embed_rows, or embed_rows_mx8 over an 8-bit pack's table.
+/// (the drafter's anchor and mask rows): embed_rows, or embed_rows_mx8 over an MXFP8 table.
 inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int rows, float* out, void* stream, bool norm = true) {
     const Geometry& g = m.geo();
     const Mat& em = m.embedding();
-    if (m.pack().mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
+    if (em.mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
     else embed_rows(em.w, em.scale, em.rows, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
 }
 
@@ -435,7 +442,7 @@ constexpr uint64_t kSessionGraphs = 48ull << 20;
 /// A text-only split can use a prompt projection plane for the wide head between prompts. The main card of a `split` keeps
 /// its attention scratches and head rows apart.
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq = false,
-                      bool mx8 = false, int rows = kRows, bool kv_host_vmm = false, int kv_stage_slots = -1,
+                      Mx8Use mx8 = {}, int rows = kRows, bool kv_host_vmm = false, int kv_stage_slots = -1,
                       bool text_split = false, bool split = false, bool has_stq_drafter = false,
                       bool drafter_blas = true);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
@@ -485,7 +492,7 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
                                   int resident_globals = -1);
 /// [split] A later card's device bytes beside its layers and pool: its forward scratch (no head) and its prompt path's
 /// buffers (session.cpp).
-uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false, bool mx8 = false,
+uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false, Mx8Use mx8 = {},
                           int rows = kRows, int64_t stage_cells = 0, size_t kv_stage_bytes = 0, int kv_stage_slots = 2,
                           bool has_stq_drafter = false, bool drafter_blas = true);
 /// Allow wider verification only if both cards have room at the original cut. For explicit shares,
@@ -494,7 +501,7 @@ int split_verify_rows(const Pack& pack, const model::LoadRequest& req, int64_t w
 /// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored (model.cpp).
 uint64_t drafter_card_bytes(const Pack& pack);
 /// The split-K workspace of the decode window's products (floats of partial sums, tickets): the text model's NVFP4
-/// products (an 8-bit pack's, `mx8`, take none) and the drafter's.
+/// products (none with `mx8`: every text matrix is MXFP8) and the drafter's.
 void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool mx8 = false);
 
 }  // namespace basalt::models::museglimmer

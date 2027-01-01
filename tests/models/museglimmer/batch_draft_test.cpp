@@ -325,7 +325,7 @@ int main(int argc, char** argv) {
     // Keep the additional one-row test on one card, separate from the eight-slot split's memory budget.
     if (split) return g_failures ? 1 : 0;
     const auto& loaded = static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model);
-    const bool crowded = !loaded.pack().mx8 && !loaded.pack().has_stq && loaded.geo().draft.block == 16 &&
+    const bool crowded = !loaded.pack().mx8_use().any && !loaded.pack().has_stq && loaded.geo().draft.block == 16 &&
                          !loaded.kv_host_vmm() && loaded.kv_type() == models::museglimmer::KvType::F16;
     s.clear();
     started.sessions.clear();

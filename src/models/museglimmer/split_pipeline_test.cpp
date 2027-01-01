@@ -60,6 +60,10 @@ void check_split_pipeline(void (*check)(bool, const char*)) {
             ask8.req.sessions = 8;
             plan_split_memory(ask8, pb, 65536, KvType::I8, p8);
             const uint64_t pipe4 = split_pipe_bytes(pb.geo, 4, false, false);
+            Mx8Use mixed_mx8;
+            mixed_mx8.any = true;
+            check(split_pipe_bytes(pb.geo, 4, false, mixed_mx8) > pipe4,
+                  "mixed split pipe reserves MXFP8 head scratch");
             const uint64_t base_ws4 = attach_bytes(pb, 0, KvType::I8, 4, false, kRows, false, 0, true, true);
             check(pipe4 > 0 && p4.cards.size() == 2 && p4.cards[0].workspace == base_ws4 + pipe4,
                   "2-card multi-session workspace includes split_pipe_bytes");

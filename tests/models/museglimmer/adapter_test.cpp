@@ -326,24 +326,30 @@ int main(int argc, char** argv) {
         }
         if (!real.mx8) {
             uint64_t separate = 0, packed = 0;
+            int slab_layers = 0;
             for (int l = 0; l < real.geo.n_layers; ++l) {
                 mg::LayerSlab slab;
                 if (!mg::make_layer_slab(real, l, slab)) {
                     std::printf("FAIL: cannot pack layer %d\n", l);
                     return 1;
                 }
+                const bool mx8 = real.layer_is_mx8(l);   // gate and up stacked at off_gate: off_up is off_down
+                check(!mx8 || slab.off_up == slab.off_down, "an 8-bit layer of a mixed pack stacks gate and up");
                 const uint64_t offsets[] = {slab.off_qgkv, slab.off_o, slab.off_gate, slab.off_up, slab.off_down, slab.slab_bytes};
-                const char* names[] = {"attn_qgkv", "attn_output", "ffn_gate", "ffn_up", "ffn_down"};
+                const char* names[] = {"attn_qgkv", "attn_output", mx8 ? "ffn_gate_up" : "ffn_gate", "ffn_up", "ffn_down"};
                 for (int j = 0; j < 5; ++j) {
+                    if (mx8 && j == 3) continue;
                     const auto* t = real.find("blk." + std::to_string(l) + "." + names[j] + ".weight");
                     check(t && offsets[j] % 4096 == 0 && offsets[j] + t->bytes <= offsets[j + 1],
                           "each real projection fits its aligned slab slice");
                     if (t) separate += core::cuda_malloc_bytes(t->bytes);
                 }
                 packed += core::cuda_malloc_bytes(slab.slab_bytes);
+                ++slab_layers;
             }
-            std::printf("%d layers, rounded projection bytes: %llu separate, %llu packed\n", real.geo.n_layers,
-                        (unsigned long long) separate, (unsigned long long) packed);
+            if (slab_layers > 0)
+                std::printf("%d layers, rounded projection bytes: %llu separate, %llu packed\n", slab_layers,
+                            (unsigned long long) separate, (unsigned long long) packed);
         }
         core::ModelFile file;
         std::string err;

@@ -94,7 +94,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         }
     }
     const auto need_with = [&](int alloc_slots) {
-        const uint64_t sh = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.stq_trunk(), pack.mx8, rows, kv_host_vmm,
+        const uint64_t sh = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.stq_trunk(), pack.mx8_use(), rows, kv_host_vmm,
                                          alloc_slots, false, false, pack.stq_drafter(), pack.drafter_blas);
         return sh + c.reserve + c.kv_full;
     };
@@ -102,7 +102,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const int alloc_slots = !kv_host_vmm ? 0
                           : (n_sess == 1 && prompt_aliases_two(g, want, kv)) ? 0
                           : (staging_fits(need_with(2), free_b, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 ? 0 : 1));
-    const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.stq_trunk(), pack.mx8, rows, kv_host_vmm,
+    const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.stq_trunk(), pack.mx8_use(), rows, kv_host_vmm,
                                          alloc_slots, false, false, pack.stq_drafter(), pack.drafter_blas);
     c.workspace = shared;
     const uint64_t need = shared + c.reserve + c.kv_full;
