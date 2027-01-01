@@ -7,206 +7,15 @@
 //   - NaN/inf activation isolation (bitwise equal vs moe_mxfp8 n=1, clean rows untouched);
 //   - sampled rows vs FP64 CPU reference on the quantized MXFP8 planes;
 //   - fused dense_relu2_mxfp8 and 3D+2D TMA dense_paired parity against moe_mxfp8::run (and unpaired dense when K%512==0);
+//   - fused dense_swiglu_mxfp8 against moe_mxfp8::run (swiglu, dst_f16) + quantize_f16: its contract, byte equality of
+//     the codes and scales at ragged M, the FP64 reference, and a token's rows unchanged by the token count and place;
 //   - compact microbench timing comparison printed directly (full sweep with --bench).
 // Exit 77 without a GPU.
-#include "basalt/prefill/moe_mxfp8.hpp"
-#include "basalt/prefill/mx8_dense.hpp"
+#include "mx8_dense_test_helpers.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
-
-#include <algorithm>
-#include <cmath>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <random>
 #include <string>
-#include <vector>
-
-namespace mx = basalt::prefill::mxfp8;
 
 namespace {
-inline size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
-
-void ck(cudaError_t e, const char* what) {
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "mx8_dense_test: CUDA error (%s): %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
-    }
-}
-
-struct Shape {
-    const char* name;
-    int64_t K;
-    std::vector<int64_t> N;
-};
-
-// Fitting dense shapes ((3072, 768) is explicitly tested in fits_cases() as refused)
-// plus a 5-output (kDenseMaxOut) multi-output fusion case.
-const std::vector<Shape> kShapes = {
-    {"gdp in", 3072, {9216}},
-    {"qkv", 3072, {2560}},
-    {"out", 2048, {3072}},
-    {"ffn up", 3072, {6144}},
-    {"down", 6144, {3072}},
-    {"idx q", 3072, {512}},
-    {"K512", 512, {3072}},
-    {"5 outputs", 2048, {2048, 512, 512, 1024, 256}},
-};
-
-void fill_blocks(std::vector<uint8_t>& b, std::mt19937& rng) {
-    for (size_t i = 0; i < b.size() / 132; ++i) {
-        uint8_t* blk = b.data() + i * 132;
-        for (int s = 0; s < 4; ++s) blk[s] = (uint8_t) (115 + rng() % 6);
-        if (rng() % 50000 == 0) blk[rng() % 4] = 0xFF;  // NaN scale byte -> 2^-127
-        for (int k = 4; k < 132; ++k) {
-            uint8_t c = (uint8_t) rng();
-            if ((c & 0x7F) == 0x7F) c = 0x38;
-            blk[k] = c;
-        }
-    }
-}
-
-void fill_x(std::vector<uint16_t>& x, std::mt19937& rng) {
-    std::normal_distribution<float> nd(0.0f, 1.0f);
-    for (size_t i = 0; i < x.size(); i += 32) {
-        const int r = (int) (rng() % 64);
-        const float m = r == 0 ? 0.0f : std::ldexp(1.0f, (int) (rng() % 15) - 8);
-        for (int k = 0; k < 32; ++k) {
-            const __half h = __float2half(nd(rng) * m);
-            x[i + k] = *reinterpret_cast<const uint16_t*>(&h);
-        }
-    }
-}
-
-struct Bufs {
-    std::vector<uint8_t*> w;
-    uint16_t* x = nullptr;
-    void* act = nullptr;
-    int32_t* bounds = nullptr;
-    std::vector<void*> y_n1, y_tma;
-};
-
-void per_output(const Shape& s, const Bufs& b, int64_t T, int64_t pad, const std::vector<void*>& y) {
-    const int32_t hb[2] = {0, (int32_t) T};
-    ck(cudaMemcpy(b.bounds, hb, 8, cudaMemcpyHostToDevice), "bounds");
-    mx::plan_blocks(b.bounds, 1, b.bounds + 2, nullptr);
-    for (size_t i = 0; i < s.N.size(); ++i) {
-        mx::Product p;
-        p.base = b.w[i];
-        p.w_rows = s.N[i];
-        p.w_cols = s.K;
-        p.n = 1;
-        p.act = b.act;
-        p.act_rows = T;
-        p.bounds = b.bounds;
-        p.blk_off = b.bounds + 2;
-        p.blocks = mx::max_blocks(T, 1);
-        p.ld_dst = s.N[i] + pad;
-        p.dst = static_cast<float*>(y[i]);
-        mx::run(p, nullptr);
-    }
-}
-
-void tma_path(const Shape& s, const Bufs& b, int64_t T, bool bf16, int64_t pad, const std::vector<void*>& y) {
-    mx::DenseOut o[mx::kDenseMaxOut];
-    for (size_t i = 0; i < s.N.size(); ++i) o[i] = {b.w[i], s.N[i], y[i], s.N[i] + pad};
-    mx::dense(o, (int) s.N.size(), s.K, b.act, T, bf16, nullptr);
-}
-
-struct Cmp {
-    int64_t bad = 0, total = 0;
-    double maxd = 0.0;
-};
-
-uint16_t bf16_rne(float f) {
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t) ((u >> 16) | 0x40u);
-    return (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
-}
-float as_f32(uint32_t u) {
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-uint32_t bits(const std::vector<uint8_t>& v, size_t i, size_t esz, bool bf16) {
-    if (esz == 2) return (uint32_t) (v[2 * i] | (v[2 * i + 1] << 8));
-    uint32_t u;
-    std::memcpy(&u, v.data() + 4 * i, 4);
-    return bf16 ? bf16_rne(as_f32(u)) : u;
-}
-float value(uint32_t b, bool bf16) { return bf16 ? as_f32(b << 16) : as_f32(b); }
-
-void compare(const Shape& s, const std::vector<void*>& ya, bool a_f32, const std::vector<void*>& yb, int64_t rows,
-             bool bf16, int64_t pad, Cmp& c) {
-    const size_t ea = a_f32 || !bf16 ? 4 : 2, eb = bf16 ? 2 : 4;
-    for (size_t i = 0; i < s.N.size(); ++i) {
-        const int64_t ld = s.N[i] + pad;
-        std::vector<uint8_t> a((size_t) rows * ld * ea), b((size_t) rows * ld * eb);
-        ck(cudaMemcpy(a.data(), ya[i], a.size(), cudaMemcpyDeviceToHost), "d2h a");
-        ck(cudaMemcpy(b.data(), yb[i], b.size(), cudaMemcpyDeviceToHost), "d2h b");
-        for (int64_t t = 0; t < rows; ++t)
-            for (int64_t r = 0; r < s.N[i]; ++r) {
-                const size_t k = (size_t) (t * ld + r);
-                ++c.total;
-                const uint32_t va = bits(a, k, ea, bf16), vb = bits(b, k, eb, bf16);
-                if (va != vb) {
-                    ++c.bad;
-                    c.maxd = std::max(c.maxd, (double) std::fabs(value(va, bf16) - value(vb, bf16)));
-                }
-            }
-    }
-}
-
-double e4m3(uint8_t c) {
-    return (double) __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) c, __NV_E4M3)));
-}
-double ue8m0(uint8_t e) { return e == 0xFF ? 0.0 : std::ldexp(1.0, (int) e - 127); }
-
-bool reference_fp64(const Shape& s, const std::vector<std::vector<uint8_t>>& hw, const Bufs& b, int64_t T) {
-    const int64_t K = s.K;
-    std::vector<int64_t> toks;
-    for (int64_t i = 0; i < 32; ++i) toks.push_back(i * (T - 1) / 31);
-    std::vector<uint8_t> act(mx::act_bytes(T, K));
-    ck(cudaMemcpy(act.data(), b.act, act.size(), cudaMemcpyDeviceToHost), "act");
-    const size_t soff = scale_off(T, K);
-    std::vector<double> xq((size_t) toks.size() * K);
-    for (size_t i = 0; i < toks.size(); ++i)
-        for (int64_t k = 0; k < K; ++k) {
-            const int64_t t = toks[i];
-            xq[i * K + k] = e4m3(act[(size_t) t * K + k]) * ue8m0(act[soff + (size_t) t * (K / 32) + k / 32]);
-        }
-    double max_abs = 0.0, max_ref = 0.0;
-    std::vector<double> w(K);
-    for (size_t o = 0; o < s.N.size(); ++o) {
-        const int64_t N = s.N[o];
-        std::vector<float> ynew((size_t) T * N);
-        ck(cudaMemcpy(ynew.data(), b.y_tma[o], ynew.size() * 4, cudaMemcpyDeviceToHost), "ynew");
-        for (int64_t r = 0; r < N; r += std::max<int64_t>(1, N / 64)) {
-            const uint8_t* row = hw[o].data() + (size_t) r * (K / 128) * 132;
-            for (int64_t k = 0; k < K; ++k) {
-                const uint8_t* blk = row + (k / 128) * 132;
-                w[k] = e4m3(blk[4 + k % 128]) * ue8m0(blk[(k % 128) / 32]);
-            }
-            for (size_t i = 0; i < toks.size(); ++i) {
-                double rq = 0.0;
-                for (int64_t k = 0; k < K; ++k) rq += w[k] * xq[i * K + k];
-                const double got = ynew[(size_t) toks[i] * N + r];
-                max_abs = std::max(max_abs, std::fabs(got - rq));
-                max_ref = std::max(max_ref, std::fabs(rq));
-            }
-        }
-    }
-    const double rel = max_ref > 0.0 ? max_abs / max_ref : max_abs;
-    const bool ok = rel <= 1e-5;
-    std::printf("  fp64 ref %-10s K=%5lld T=%5lld: max_abs=%.3e rel=%.3e %s\n", s.name, (long long) K, (long long) T,
-                max_abs, rel, ok ? "OK" : "FAIL");
-    return ok;
-}
 
 int fits_cases() {
     alignas(16) static uint8_t w[16], y[64];
@@ -761,7 +570,227 @@ int run_paired_tests(bool bench_full) {
         cudaFree(d_bounds);
     }
     return fails;
+}// `rows` token rows of MXFP8 planes, `pitch` bytes a row from byte `at`
+std::vector<uint8_t> plane_rows(const void* planes, size_t pitch, size_t at, int64_t rows) {
+    std::vector<uint8_t> h((size_t) rows * pitch);
+    ck(cudaMemcpy2D(h.data(), pitch, static_cast<const uint8_t*>(planes) + at, pitch, pitch, (size_t) rows,
+                    cudaMemcpyDeviceToHost), "plane rows to host");
+    return h;
 }
+
+// `f` three times untimed, then its average over `reps` calls, in microseconds
+double timed_us(int reps, const auto& f) {
+    cudaEvent_t e0, e1;
+    ck(cudaEventCreate(&e0), "event"), ck(cudaEventCreate(&e1), "event");
+    for (int i = 0; i < 3; ++i) f();
+    ck(cudaEventRecord(e0), "record");
+    for (int i = 0; i < reps; ++i) f();
+    ck(cudaEventRecord(e1), "record"), ck(cudaEventSynchronize(e1), "event sync");
+    float ms = 0.0f;
+    ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed"), cudaEventDestroy(e0), cudaEventDestroy(e1);
+    return 1000.0 * ms / reps;
+}
+
+struct SwShape {
+    const char* name;
+    int64_t F, K;   // the FFN's hidden and embedding sizes; the gate and up weight is [2 F][K]
+};
+
+// The fused SwiGLU's sampled blocks against the FP64 reference on the quantized planes: dequantized gate and up rows
+// times dequantized activations, g sigmoid(g) u in double, rounded to FP16. An element passes inside half an E4M3 step
+// (2^-4) of its block's largest value, and the FP32 products' error (a few epsilons of their absolute terms). A block
+// with a value beyond the FP16 range is counted and left to the parity checks.
+bool swiglu_fp64(const SwShape& s, const std::vector<uint8_t>& hw, const void* d_act, const void* d_planes, int64_t T) {
+    const int64_t K = s.K, F = s.F, nb = std::min<int64_t>(F / 32, 48), bs = F / 32 / nb;   // blocks of 32 F rows
+    constexpr int nt = 16;   // the sampled tokens, spread over the rows
+    const auto act = plane_rows(d_act, (size_t) K, 0, T), got = plane_rows(d_planes, (size_t) F, 0, T);
+    const size_t as = scale_off(T, K), gs = scale_off(T, F);
+    const auto sc = plane_rows(d_act, (size_t) (K / 32), as, T), gsc = plane_rows(d_planes, (size_t) (F / 32), gs, T);
+    std::vector<double> xq((size_t) nt * K);
+    for (int i = 0; i < nt; ++i)
+        for (int64_t k = 0; k < K; ++k) xq[i * K + k] = e4m3(act[(size_t) i * K + k]) * ue8m0(sc[i * (K / 32) + k / 32]);
+    const int64_t rp = (K / 128) * 132;   // a gate or up row's blocks
+    std::vector<double> wg((size_t) 32 * K), wu((size_t) 32 * K), gv(32), gg(32), uv(32), lg(32), lu(32);
+    double max_abs = 0.0, max_ref = 0.0;
+    int64_t over = 0, beyond = 0;
+    for (int64_t b = 0; b < nb; ++b) {
+        const int64_t r0 = b * bs * 32;
+        for (int64_t j = 0; j < 32; ++j)
+            for (int64_t k = 0; k < K; ++k) {
+                const uint8_t* bg = hw.data() + (size_t) (r0 + j) * rp + (k / 128) * 132;
+                const uint8_t* bu = bg + (size_t) F * rp;
+                wg[j * K + k] = e4m3(bg[4 + k % 128]) * ue8m0(bg[(k % 128) / 32]);
+                wu[j * K + k] = e4m3(bu[4 + k % 128]) * ue8m0(bu[(k % 128) / 32]);
+            }
+        for (int i = 0; i < nt; ++i) {
+            double amax = 0.0;
+            for (int64_t j = 0; j < 32; ++j) {
+                double g = 0.0, u = 0.0;
+                lg[j] = lu[j] = 0.0;
+                for (int64_t k = 0; k < K; ++k) {
+                    const double pg = wg[j * K + k] * xq[i * K + k], pu = wu[j * K + k] * xq[i * K + k];
+                    g += pg, u += pu, lg[j] += std::fabs(pg), lu[j] += std::fabs(pu);
+                }
+                gg[j] = g, uv[j] = u, gv[j] = (double) __half2float(__double2half(g * (1.0 / (1.0 + std::exp(-g))) * u));
+                amax = std::max(amax, std::fabs(gv[j]));
+            }
+            if (!std::isfinite(amax)) {   // a value beyond the FP16 range
+                ++beyond;
+                continue;
+            }
+            for (int64_t j = 0; j < 32; ++j) {
+                const double ref = e4m3(got[(size_t) i * F + r0 + j]) * ue8m0(gsc[i * (F / 32) + r0 / 32]);
+                const double tol = 0.0645 * amax + 6e-4 * std::fabs(gv[j]) +
+                                   1e-4 * (lg[j] * std::fabs(uv[j]) + lu[j] * std::fabs(gg[j]));
+                over += std::fabs(ref - gv[j]) > tol;
+                max_abs = std::max(max_abs, std::fabs(ref - gv[j])), max_ref = std::max(max_ref, std::fabs(gv[j]));
+            }
+        }
+    }
+    const double rel = max_ref > 0.0 ? max_abs / max_ref : max_abs;
+    std::printf("  fp64 ref %-12s K=%5lld F=%5lld T=%5lld: max_abs=%.3e rel=%.3e over=%lld beyond FP16=%lld %s\n", s.name,
+                (long long) K, (long long) F, (long long) T, max_abs, rel, (long long) over, (long long) beyond,
+                over == 0 ? "OK" : "FAIL");
+    return over == 0;
+}
+
+int run_swiglu_tests(bool bench_full) {
+    int fails = 0;
+    alignas(16) static uint8_t w16[16], o16[16];
+    struct FitCase {
+        const char* what;
+        bool got, want;
+    } fcs[] = {
+        {"(19968,6656)", mx::dense_swiglu_fits(6656, w16, 19968, o16), true},
+        {"(6144,3072)", mx::dense_swiglu_fits(3072, w16, 6144, o16), true},
+        {"cols 768 (not mult 512)", mx::dense_swiglu_fits(768, w16, 19968, o16), false},
+        {"n_ff 19904 (not mult 128)", mx::dense_swiglu_fits(6656, w16, 19904, o16), false},
+        {"n_ff 64 (not mult 128)", mx::dense_swiglu_fits(3072, w16, 64, o16), false},
+        {"w 8B off 16", mx::dense_swiglu_fits(6656, w16 + 8, 19968, o16), false},
+        {"out 8B off 16", mx::dense_swiglu_fits(6656, w16, 19968, o16 + 8), false},
+    };
+    if (!bench_full)
+        for (const FitCase& c : fcs) {
+            fails += c.got != c.want;
+            std::printf("dense_swiglu_fits %-26s %s (%s)\n", c.what, c.got ? "accept" : "refuse",
+                        c.got == c.want ? "OK" : "FAIL");
+        }
+    const SwShape shapes[] = {{"ffn gate_up", 19968, 6656}, {"small", 256, 512}};
+    const std::vector<int64_t> parity_m = {1, 13, 193, 512, 2048, 4096};
+    const int64_t bench_m[] = {4096, 8192};
+    constexpr int64_t Tmax = 8192;
+    std::mt19937 rng(0x5751474cu);
+    std::printf("\n| swiglu shape | F | K | M | moe+quant us | TFLOP/s | TMA us | TFLOP/s | speedup |\n"
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+    for (const SwShape& s : shapes) {
+        std::vector<uint8_t> hw((size_t) 2 * s.F * (s.K / 128) * 132);
+        fill_blocks(hw, rng);
+        std::vector<uint16_t> hx((size_t) Tmax * s.K);
+        fill_x(hx, rng);
+        for (uint16_t& v : hx)   // a 32nd of the magnitudes (the smaller flush to zero): the SwiGLU inside the FP16 range
+            v = (uint16_t) ((v & 0x8000u) | ((v & 0x7FFFu) < (6u << 10) ? 0u : (v & 0x7FFFu) - (5u << 10)));
+        uint8_t *dw = nullptr, *d_ref = nullptr, *d_got = nullptr, *d_keep = nullptr;
+        uint16_t *dx = nullptr, *d_h16 = nullptr;
+        void* d_act = nullptr;
+        int32_t* d_bounds = nullptr;
+        ck(cudaMalloc(&dw, hw.size()), "sw w"), ck(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice), "sw w h2d");
+        ck(cudaMalloc(&dx, hx.size() * 2), "sw x");
+        ck(cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice), "sw x h2d");
+        ck(cudaMalloc(&d_h16, (size_t) Tmax * s.F * 2), "sw h16"), ck(cudaMalloc(&d_bounds, 64), "sw bounds");
+        ck(cudaMalloc(&d_act, mx::act_bytes(Tmax, s.K)), "sw act"), ck(cudaMalloc(&d_ref, mx::act_bytes(Tmax, s.F)), "sw ref");
+        ck(cudaMalloc(&d_got, mx::act_bytes(Tmax, s.F)), "sw got"), ck(cudaMalloc(&d_keep, mx::act_bytes(4096, s.F)), "sw keep");
+        // the two launches this kernel replaces: the gate and up product with its SwiGLU into FP16 rows, rounded again
+        const auto run_ref = [&](int64_t T, bool plan) {
+            if (plan) {
+                const int32_t hb[2] = {0, (int32_t) T};
+                ck(cudaMemcpy(d_bounds, hb, 8, cudaMemcpyHostToDevice), "sw bounds");
+                mx::plan_blocks(d_bounds, 1, d_bounds + 2, nullptr);
+            }
+            mx::Product p;
+            p.base = dw, p.w_rows = 2 * s.F, p.w_cols = s.K, p.n = 1;
+            p.act = d_act, p.act_rows = T, p.bounds = d_bounds, p.blk_off = d_bounds + 2, p.blocks = mx::max_blocks(T, 1);
+            p.swiglu = true, p.dst_f16 = d_h16, p.ld_dst = s.F;
+            mx::run(p, nullptr), mx::quantize_f16(d_h16, T, s.F, s.F, d_ref, nullptr);
+        };
+        // both paths over T rows of `x`: the reference planes in d_ref, the kernel's in d_got
+        const auto both = [&](int64_t T, const uint16_t* x) {
+            mx::quantize_f16(x, T, s.K, s.K, d_act, nullptr);
+            ck(cudaMemset(d_ref, 0xA5, mx::act_bytes(T, s.F)), "sw clear ref");
+            ck(cudaMemset(d_got, 0x5A, mx::act_bytes(T, s.F)), "sw clear got");
+            run_ref(T, true), mx::dense_swiglu_mxfp8(dw, s.F, s.K, d_act, T, d_got, nullptr);
+            ck(cudaDeviceSynchronize(), "sw sync");
+        };
+        // whether the codes and scales of `rows` tokens differ: `ref`'s from token `ra` of a `Tr`-row run, the kernel's
+        // (d_got) from token `ga` of a `Tg`-row one
+        const auto rows_differ = [&](const void* ref, int64_t rows, int64_t ra, int64_t ga, int64_t Tr, int64_t Tg) {
+            const size_t ns = (size_t) (s.F / 32);
+            const auto a = plane_rows(ref, (size_t) s.F, (size_t) ra * s.F, rows);
+            const auto b = plane_rows(d_got, (size_t) s.F, (size_t) ga * s.F, rows);
+            const auto as = plane_rows(ref, ns, scale_off(Tr, s.F) + (size_t) ra * ns, rows);
+            const auto bs = plane_rows(d_got, ns, scale_off(Tg, s.F) + (size_t) ga * ns, rows);
+            return a != b || as != bs;
+        };
+        const auto report = [&](const char* what, int64_t T, bool same) {
+            fails += !same;
+            std::printf("swiglu %-12s T=%5lld %-22s codes and scales %s\n", s.name, (long long) T, what,
+                        same ? "identical" : "DIFFER");
+        };
+        if (!bench_full) {
+            for (int64_t T : parity_m) {
+                both(T, dx);
+                report("random", T, !rows_differ(d_ref, T, 0, 0, T, T));
+            }
+            fails += !swiglu_fp64(s, hw, d_act, d_got, 4096);
+            // Edge cases: negative and positive constants, the half maximum, the random rows, a wide dynamic range
+            // (2^-14 .. 2^15 a 32-value block), a NaN and both infinities, each in otherwise zero rows
+            const int64_t Te = 512;
+            std::vector<uint16_t> he((size_t) Te * s.K, 0);
+            const uint16_t h_pos = 0x5640 /*100.0*/, h_neg = 0xD640 /*-100.0*/, h_big = 0x7BFF /*65504*/;
+            const uint16_t h_nan = 0x7E00, h_pinf = 0x7C00, h_ninf = 0xFC00;
+            for (int64_t t = 0; t < 480; ++t)
+                for (int64_t k = 0; k < s.K; ++k) {
+                    uint16_t v = 0;
+                    if (t >= 32 && t < 96) v = (t & 1) ? h_neg : h_pos;
+                    else if (t < 160) v = h_big;
+                    else if (t < 224) v = hx[(size_t) t * s.K + k];
+                    else {
+                        const int e = (int) ((t * 7 + (k / 32) * 13) % 30) - 14;
+                        const __half hs = __float2half_rn(std::ldexp((k & 1) ? 1.0f : -1.0f, e));
+                        v = *reinterpret_cast<const uint16_t*>(&hs);
+                    }
+                    he[(size_t) t * s.K + k] = v;
+                }
+            he[(size_t) 480 * s.K + 7] = h_nan, he[(size_t) 481 * s.K + 11] = h_pinf, he[(size_t) 482 * s.K + s.K - 1] = h_ninf;
+            uint16_t* dxe = nullptr;
+            ck(cudaMalloc(&dxe, he.size() * 2), "swe x");
+            ck(cudaMemcpy(dxe, he.data(), he.size() * 2, cudaMemcpyHostToDevice), "swe h2d");
+            both(Te, dxe), cudaFree(dxe);
+            report("edge values", Te, !rows_differ(d_ref, Te, 0, 0, Te, Te));
+            // A token's rows are the same at another token count and in another place in the chunk: shorter runs from
+            // token 0 and from later tokens against the 4096-row run
+            both(4096, dx);
+            ck(cudaMemcpy(d_keep, d_got, mx::act_bytes(4096, s.F), cudaMemcpyDeviceToDevice), "sw keep");
+            for (const auto& [T, from] : {std::pair<int64_t, int64_t>{193, 0}, {193, 100}, {13, 1000}, {512, 3581}}) {
+                both(T, dx + from * s.K);
+                report("short run vs T=4096", T, !rows_differ(d_keep, T, from, 0, 4096, T));
+            }
+        }
+        for (int64_t T : bench_m) {
+            mx::quantize_f16(dx, T, s.K, s.K, d_act, nullptr), run_ref(T, true);   // the plan is set, not timed
+            const int reps = bench_full ? 20 : 10;
+            const double us_old = timed_us(reps, [&] { run_ref(T, false); });
+            const double us_new =
+                timed_us(reps, [&] { mx::dense_swiglu_mxfp8(dw, s.F, s.K, d_act, T, d_got, nullptr); });
+            const double fl = 4.0 * (double) T * (double) s.F * (double) s.K;   // the gate's and the up's products
+            std::printf("| %-12s | %5lld | %4lld | %5lld | %12.1f | %6.1f | %6.1f | %6.1f | %5.2fx |\n", s.name,
+                        (long long) s.F, (long long) s.K, (long long) T, us_old, fl / us_old * 1e-6, us_new,
+                        fl / us_new * 1e-6, us_old / us_new);
+        }
+        cudaFree(dw), cudaFree(dx), cudaFree(d_h16), cudaFree(d_act), cudaFree(d_ref), cudaFree(d_got), cudaFree(d_keep), cudaFree(d_bounds);
+    }
+    return fails;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -771,7 +800,8 @@ int main(int argc, char** argv) {
         return 77;
     }
     const bool bench_full = argc > 1 && std::string(argv[1]) == "--bench";
-    const int fails = run(bench_full) + run_relu2_tests(bench_full) + run_paired_tests(bench_full);
+    const int fails =
+        run(bench_full) + run_relu2_tests(bench_full) + run_paired_tests(bench_full) + run_swiglu_tests(bench_full);
     if (!bench_full) std::printf("mx8_dense_test: %s\n", fails == 0 ? "all bitwise equal" : "FAILED");
     return fails == 0 ? 0 : 1;
 }

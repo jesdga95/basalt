@@ -207,53 +207,130 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
         std::printf("%-22s %s\n", "batch markov+argmax", ok ? "bitwise" : "FAIL");
         if (!ok) ++failures;
 
-        // 4b. Fused batched Markov + conf + argmax and bias_conf across S = 1..8 (both reg and lane-owned paths)
+        // 4b. Fused batched Markov + conf + argmax and bias_conf across S = 1..8 (device and host-mapped w1)
+        struct MappedU16 {
+            uint16_t* host = nullptr;
+            uint16_t* dev = nullptr;
+            explicit MappedU16(size_t elems, const uint16_t* dev_src) {
+                check(cudaHostAlloc((void**) &host, elems * sizeof(uint16_t),
+                                    cudaHostAllocMapped | cudaHostAllocPortable),
+                      "batch w1 mapped alloc");
+                check(cudaHostGetDevicePointer((void**) &dev, host, 0), "batch w1 mapped devptr");
+                check(cudaMemcpy(host, dev_src, elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "batch w1 copy");
+            }
+            ~MappedU16() {
+                if (host) cudaFreeHost(host);
+            }
+        } mw1((size_t) kV * 256, dw2.p);
         {
             Dev<float> dchp_b((size_t) kS * kT * 256), dfconf((size_t) kS * kT), dfcol((size_t) kS * kV);
             Dev<uint8_t> dfws(dspark_markov_workspace_bytes());
             check(cudaMemset(dfws.p, 0, dfws.n), "fws zero");
             bool fok = true;
-            for (int ns : {1, 2, 3, 4, 5, 6, 7, 8}) {
-                Dev<int32_t> dftok(btok);
-                check(cudaMemset(dfconf.p, 0, dfconf.n * sizeof(float)), "fconf zero");
-                cudaGraph_t fg = nullptr;
-                cudaGraphExec_t fge = nullptr;
-                check(cudaStreamBeginCapture(qs, cudaStreamCaptureModeThreadLocal), "fused batch capture begin");
-                dspark_conf_h(dcw.p, dbhc.p, kT, kSteps, kIn, ns, kT, dchp_b.p, qs);
-                for (int i = 0; i < kSteps; ++i) {
-                    dspark_markov_step_greedy_batch(dw2.p, dw2.p, dblog.p, dcw.p + kIn, dchp_b.p, dftok.p, kT + 1, i,
-                                                    kV, ns, kSteps, kT, dfconf.p, dfws.p, qs);
-                }
-                check(cudaStreamEndCapture(qs, &fg), "fused batch capture end");
-                check(cudaGraphInstantiateWithFlags(&fge, fg, 0), "fused batch instantiate");
-                cudaGraphDestroy(fg);
-                check(cudaGraphLaunch(fge, qs), "fused batch launch");
-                check(cudaStreamSynchronize(qs), "fused batch sync");
-                cudaGraphExecDestroy(fge);
+            uint64_t fnv_dev = 0, fnv_mapped = 0;
+            for (int mapped = 0; mapped < 2; ++mapped) {
+                const uint16_t* w1_ptr = mapped ? mw1.dev : dw2.p;
+                uint64_t h = 1469598103934665603ull;
+                const auto feed = [&](const void* ptr, size_t bytes) {
+                    const auto* p = static_cast<const uint8_t*>(ptr);
+                    for (size_t i = 0; i < bytes; ++i) h = (h ^ p[i]) * 1099511628211ull;
+                };
+                for (int ns : {1, 2, 3, 4, 5, 6, 7, 8}) {
+                    Dev<int32_t> dftok(btok);
+                    check(cudaMemset(dfconf.p, 0, dfconf.n * sizeof(float)), "fconf zero");
+                    cudaGraph_t fg = nullptr;
+                    cudaGraphExec_t fge = nullptr;
+                    check(cudaStreamBeginCapture(qs, cudaStreamCaptureModeThreadLocal), "fused batch capture begin");
+                    dspark_conf_h(dcw.p, dbhc.p, kT, kSteps, kIn, ns, kT, dchp_b.p, qs);
+                    dspark_markov_stage_w1(w1_ptr, dftok.p, kT + 1, 0, ns, dfws.p, qs);
+                    for (int i = 0; i < kSteps; ++i) {
+                        dspark_markov_step_greedy_batch(i + 1 < kSteps ? w1_ptr : nullptr, dw2.p, dblog.p,
+                                                        dcw.p + kIn, dchp_b.p, dftok.p, kT + 1, i, kV, ns, kSteps, kT,
+                                                        dfconf.p, dfws.p, qs);
+                    }
+                    check(cudaStreamEndCapture(qs, &fg), "fused batch capture end");
+                    check(cudaGraphInstantiateWithFlags(&fge, fg, 0), "fused batch instantiate");
+                    cudaGraphDestroy(fg);
+                    check(cudaGraphLaunch(fge, qs), "fused batch launch");
+                    check(cudaStreamSynchronize(qs), "fused batch sync");
+                    cudaGraphExecDestroy(fge);
 
-                const auto ft = dftok.down();
-                const auto fc = dfconf.down();
-                for (int s = 0; s < ns && fok; ++s) {
-                    for (int i = 0; i <= kSteps && fok; ++i)
-                        fok = ft[(size_t) s * (kT + 1) + i] == got_tok[(size_t) s * (kT + 1) + i];
-                    for (int i = 0; i < kSteps && fok; ++i)
-                        fok = std::memcmp(&fc[(size_t) s * kT + i], &got_conf[(size_t) s * kT + i], sizeof(float)) ==
-                              0;
+                    const auto ft = dftok.down();
+                    const auto fc = dfconf.down();
+                    for (int s = 0; s < ns && fok; ++s) {
+                        for (int i = 0; i <= kSteps && fok; ++i) {
+                            fok = ft[(size_t) s * (kT + 1) + i] == got_tok[(size_t) s * (kT + 1) + i];
+                            feed(&ft[(size_t) s * (kT + 1) + i], sizeof(int32_t));
+                        }
+                        for (int i = 0; i < kSteps && fok; ++i) {
+                            fok = std::memcmp(&fc[(size_t) s * kT + i], &got_conf[(size_t) s * kT + i],
+                                              sizeof(float)) == 0;
+                            feed(&fc[(size_t) s * kT + i], sizeof(float));
+                        }
+                    }
+                    // Also verify staged dspark_markov_bias_conf_batch on the last step against got_col_last
+                    dspark_markov_stage_w1(w1_ptr, dftok.p, kT + 1, kSteps - 1, ns, dfws.p, qs);
+                    dspark_markov_bias_conf_batch(dw2.p, dblog.p, dcw.p + kIn, dchp_b.p, kSteps - 1, kV, ns, kSteps,
+                                                  kT, dfcol.p, dfconf.p, dfws.p, qs);
+                    check(cudaStreamSynchronize(qs), "fused batch bias_conf");
+                    const auto fcol = dfcol.down(), fc2 = dfconf.down();
+                    for (int s = 0; s < ns && fok; ++s) {
+                        fok = std::memcmp(fcol.data() + (size_t) s * kV, got_col_last.data() + (size_t) s * kV,
+                                          (size_t) kV * sizeof(float)) == 0;
+                        fok = fok && std::memcmp(&fc2[(size_t) s * kT + (kSteps - 1)],
+                                                 &got_conf[(size_t) s * kT + (kSteps - 1)], sizeof(float)) == 0;
+                    }
                 }
-                // Also verify dspark_markov_bias_conf_batch on the last step against got_col_last
-                dspark_markov_bias_conf_batch(dw2.p, dw2.p, dblog.p, dcw.p + kIn, dchp_b.p, dftok.p, kT + 1,
-                                              kSteps - 1, kV, ns, kSteps, kT, dfcol.p, dfconf.p, qs);
-                check(cudaStreamSynchronize(qs), "fused batch bias_conf");
-                const auto fcol = dfcol.down(), fc2 = dfconf.down();
-                for (int s = 0; s < ns && fok; ++s) {
-                    fok = std::memcmp(fcol.data() + (size_t) s * kV, got_col_last.data() + (size_t) s * kV,
-                                      (size_t) kV * sizeof(float)) == 0;
-                    fok = fok && std::memcmp(&fc2[(size_t) s * kT + (kSteps - 1)],
-                                             &got_conf[(size_t) s * kT + (kSteps - 1)], sizeof(float)) == 0;
-                }
+                (mapped ? fnv_mapped : fnv_dev) = h;
             }
-            std::printf("%-22s %s\n", "batch markov fused", fok ? "bitwise" : "FAIL");
+            fok = fok && fnv_dev == fnv_mapped;
+            std::printf("%-22s %s (fnv=%016llx mapped=%016llx)\n", "batch markov fused", fok ? "bitwise" : "FAIL",
+                        (unsigned long long) fnv_dev, (unsigned long long) fnv_mapped);
             if (!fok) ++failures;
+
+            // 4c. Microbench: 3-step graph-captured fused Markov greedy (VRAM vs mapped host w1, solo & S=8)
+            {
+                constexpr int kFReps = 50;
+                auto bench_fused = [&](const char* label, const uint16_t* w1_ptr, int ns) {
+                    Dev<int32_t> bt(btok);
+                    cudaGraph_t bg = nullptr;
+                    cudaGraphExec_t bge = nullptr;
+                    check(cudaStreamBeginCapture(qs, cudaStreamCaptureModeThreadLocal), "mb cap begin");
+                    dspark_markov_stage_w1(w1_ptr, bt.p, kT + 1, 0, ns, dfws.p, qs);
+                    for (int i = 0; i < kSteps; ++i) {
+                        if (ns == 1) {
+                            dspark_markov_step_greedy(i + 1 < kSteps ? w1_ptr : nullptr, dw2.p,
+                                                      dblog.p + (size_t) i * kV, dcw.p + kIn,
+                                                      dchp_b.p + (size_t) i * 256, kV, bt.p + i + 1, dfconf.p + i,
+                                                      dfws.p, qs);
+                        } else {
+                            dspark_markov_step_greedy_batch(i + 1 < kSteps ? w1_ptr : nullptr, dw2.p, dblog.p,
+                                                            dcw.p + kIn, dchp_b.p, bt.p, kT + 1, i, kV, ns, kSteps, kT,
+                                                            dfconf.p, dfws.p, qs);
+                        }
+                    }
+                    check(cudaStreamEndCapture(qs, &bg), "mb cap end");
+                    check(cudaGraphInstantiateWithFlags(&bge, bg, 0), "mb inst");
+                    cudaGraphDestroy(bg);
+                    for (int r = 0; r < 5; ++r) check(cudaGraphLaunch(bge, qs), "mb warm");
+                    check(cudaStreamSynchronize(qs), "mb warm sync");
+                    check(cudaEventRecord(e0, qs), "mb e0");
+                    for (int r = 0; r < kFReps; ++r) check(cudaGraphLaunch(bge, qs), "mb launch");
+                    check(cudaEventRecord(e1, qs), "mb e1");
+                    check(cudaEventSynchronize(e1), "mb sync");
+                    float ms = 0.0f;
+                    check(cudaEventElapsedTime(&ms, e0, e1), "mb elapsed");
+                    cudaGraphExecDestroy(bge);
+                    const double us_step = (double) ms * 1000.0 / (kFReps * kSteps);
+                    const double bytes_step = (double) kV * (256.0 * 2.0 + (double) ns * 4.0);
+                    std::printf("bench: %-26s %6.2f us/step (%6.0f GB/s, L2-warm)\n", label, us_step,
+                                bytes_step / (us_step * 1e-6) / 1e9);
+                };
+                bench_fused("fused solo VRAM w1", dw2.p, 1);
+                bench_fused("fused solo mapped w1", mw1.dev, 1);
+                bench_fused("fused S=8  VRAM w1", dw2.p, kS);
+                bench_fused("fused S=8  mapped w1", mw1.dev, kS);
+            }
         }
 
         // 5. dspark_sample_batch (mixed greedy + stochastic slots, graph-captured) vs solo dspark_sample_row

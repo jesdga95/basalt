@@ -10,8 +10,9 @@
 
 #include <cuda_runtime.h>
 
+#include "basalt/platform/clock.hpp"
+
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <thread>

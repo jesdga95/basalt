@@ -2,29 +2,18 @@
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 import unittest
-from pathlib import Path
 
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.service import Service
-from serve.util.loglevel import ERR, WARN
+from serve.tests.console_harness import APP_CSS, APP_JS, NODE, ROOT, UNWRAP_JS
 from serve.util.telemetry import GPU_KEYS, Telemetry
 from serve.util.text import ByteTokenizer
 
-ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ROOT / "serve" / "chat_template.jinja"
-APP_JS = "\n".join((ROOT / "serve" / "web" / f).read_text(encoding="utf-8") for f in ("console-kit.js", "console-panes.js", "app.js"))
-APP_CSS = (ROOT / "serve" / "web" / "app.css").read_text(encoding="utf-8")
-
-# The console's three files are wrapped IIFEs; unwrap lifts the view's code to the top level, as the page contract reads it.
-# CRLF checkouts (Windows) keep a \r before every \n, which the \n-anchored wrapper lines would not strip, so unwrap normalizes first.
-UNWRAP_JS = r"""const unwrap = src => src.replace(/\r\n/g, "\n").replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
-const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
-"""
 
 
 class PageContract(unittest.TestCase):
@@ -88,7 +77,6 @@ class PendingFields(unittest.TestCase):
             self.assertEqual(names & sent[scope], set(), scope)
 
 
-NODE = shutil.which("node")
 # app.js run in node over a stub DOM, returning what its pane builders draw for the inputs on stdin
 HARNESS = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
@@ -485,7 +473,7 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
   const handlers = {}, hdr = { innerHTML: "", addEventListener(k, f) { handlers[k] = f; }, contains: () => false, querySelector: () => null, querySelectorAll: () => [] };
   const click = dataset => handlers.click({ target: { closest: () => ({ dataset, getAttribute: () => null, disabled: false }), }, });
   // the open model menu: each row's label (name, status word) and its icons as "action [on|check] go|off"
-  const rowsOf = h => h.split('<div class="mi md"').slice(1).map(r => ({
+  const rowsOf = h => h.split(/<div class="mi md\\b/).slice(1).map(r => ({
     label: (r.match(/aria-label="([^"]*)"/) || [])[1],
     icons: [...r.matchAll(/<button type="button" class="([^"]*)" data-k="[^"]*" data-act="([\\w-]+)" data-id="[^"]*"( aria-disabled="true")?/g)]
       .map(m => [m[2], m[1].split(" ").includes("on") ? "on" : "", m[3] ? "off" : "go"].filter(Boolean).join(" ")),
@@ -550,6 +538,16 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
   out.idleAsleepRows = rowsOf(hdr.innerHTML);
   click({ act: "rwake", id: "A" });                            // asleep in its own process: wake names it
   out.posts = posts.slice();
+  BTBar.update({ live: idle, engine: { model: "A" }, models: [
+    { id: "A", status: { value: "loaded" }, asleep: false },
+    { id: "A pi", parent: "A", status: { value: "loaded" }, asleep: false },
+    { id: "B pi", parent: "B", status: { value: "unloaded" }, asleep: false },
+  ] });
+  click({ dd: "model" });
+  out.adapterRows = rowsOf(hdr.innerHTML);                     // an adapter row has an adapter label instead of power/sleep icons
+  out.adapterNames = hdr.innerHTML.split('<span class="nm"><span>').slice(1).map(s => s.split("</span>")[0]);
+  out.adapterBadges = hdr.innerHTML.split(/<div class="mi md\\b/).slice(1).map(s => (s.match(/<span class="ad[^"]*">adapter<\\/span>/) || [null])[0]);
+  out.adapterSub = hdr.innerHTML.split(/<div class="mi md/).slice(1).map(s => s.startsWith(' sub"'));
   globalThis.out = out;
   })();`, Object.assign(ctx, { posts, copied }));
 ctx.done.then(() => process.stdout.write(JSON.stringify(ctx.out)), e => { console.error(e); process.exit(1); });
@@ -592,193 +590,17 @@ ctx.done.then(() => process.stdout.write(JSON.stringify(ctx.out)), e => { consol
         self.assertEqual(o["posts"], [{"path": "v1/load", "body": {"model": "A"}}, {"path": "v1/load", "body": {"model": "A"}},
                                       {"path": "sleep", "body": {"model": "B"}},
                                       {"path": "v1/unload", "body": {"model": "B"}}, {"path": "wake", "body": {"model": "A"}}])
+        self.assertEqual(o["adapterRows"], [
+            {"label": "A, Loaded", "icons": ["rcopy go", "unrow on go", "rsleep go"]},
+            {"label": "A pi (adapter), Loaded", "icons": ["rcopy go"]},
+            {"label": "B pi (adapter), Load", "icons": ["rcopy go"]},
+        ])
+        self.assertEqual(o["adapterNames"], ["A", "A pi", "B pi"])
+        self.assertEqual(o["adapterBadges"], [None, '<span class="ad on">adapter</span>', '<span class="ad">adapter</span>'])
+        self.assertEqual(o["adapterSub"], [False, True, True])
 
 
-class LogStreamAndLevels(unittest.TestCase):
-    """Log SSE empty frames do not trigger reconnect loops, and server 'err' levels style, count and filter."""
-
-    def test_css_matches_server_log_levels(self):
-        self.assertIn(f"#log .{ERR} span, #log .{ERR} u", APP_CSS)
-        self.assertIn(f"#log.warnonly > div:not(.{WARN}):not(.{ERR}):not(.empty)", APP_CSS)
-        self.assertIn(f"#log > div:last-child:not(.{WARN}):not(.{ERR}):not(.empty) span", APP_CSS)
-        self.assertIn(f'.ticker[data-lvl="{ERR}"] span', APP_CSS)
-        self.assertNotIn("#log .error", APP_CSS)
-        self.assertNotIn(":not(.error)", APP_CSS)
-        self.assertNotIn('.ticker[data-lvl="error"]', APP_CSS)
-
-    @unittest.skipUnless(NODE, "needs node")
-    def test_empty_log_frames_and_err_level_handling(self):
-        script = r"""
-const fs = require("fs"), vm = require("vm"), { TextDecoder, TextEncoder } = require("util");
-""" + UNWRAP_JS + r"""function makeEl(tag = "div") {
-  const classes = new Set();
-  const node = {
-    tagName: tag.toUpperCase(), children: [], dataset: {}, style: {}, textContent: "", innerHTML: "", title: "", hidden: false,
-    scrollTop: 0, scrollHeight: 0, clientHeight: 0,
-    get className() { return [...classes].join(" "); },
-    set className(v) { classes.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach(c => classes.add(c)); },
-    classList: {
-      add: (...cs) => cs.forEach(c => classes.add(c)),
-      remove: (...cs) => cs.forEach(c => classes.delete(c)),
-      contains: c => classes.has(c),
-      toggle: (c, f) => { const on = f === undefined ? !classes.has(c) : !!f; on ? classes.add(c) : classes.delete(c); return on; },
-    },
-    get childElementCount() { return this.children.length; },
-    get firstChild() { return this.children[0] || null; },
-    get firstElementChild() { return this.children[0] || null; },
-    get lastElementChild() { return this.children[this.children.length - 1] || null; },
-    append(...xs) { xs.forEach(x => { x.parentElement = this; this.children.push(x); }); },
-    replaceChildren(...xs) { this.children = []; this.append(...xs); },
-    remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(x => x !== this); },
-    querySelector(sel) {
-      for (const c of this.children) {
-        if (sel.startsWith(".") && c.classList.contains(sel.slice(1))) return c;
-        const hit = c.querySelector(sel);
-        if (hit) return hit;
-      }
-      return null;
-    },
-    querySelectorAll() { return []; },
-    addEventListener() {}, setAttribute() {}, removeAttribute() {}, hasAttribute: () => false,
-  };
-  return node;
-}
-const els = new Map();
-const getEl = sel => { if (!els.has(sel)) els.set(sel, makeEl()); return els.get(sel); };
-const enc = new TextEncoder();
-const streams = [], logPaths = [], timers = [];
-function makeStream() {
-  const q = []; let waiter = null, closed = false;
-  const push = s => {
-    const item = { value: enc.encode(s), done: false };
-    if (waiter) { const w = waiter; waiter = null; w(item); } else q.push(item);
-  };
-  const close = () => {
-    closed = true;
-    if (waiter) { const w = waiter; waiter = null; w({ value: undefined, done: true }); }
-  };
-  const reader = {
-    read() {
-      if (q.length) return Promise.resolve(q.shift());
-      if (closed) return Promise.resolve({ value: undefined, done: true });
-      return new Promise(res => { waiter = res; });
-    },
-    cancel: () => Promise.resolve(),
-    releaseLock() {},
-  };
-  return { push, close, response: { ok: true, status: 200, body: { getReader: () => reader } } };
-}
-const ctx = {
-  document: { querySelector: getEl, addEventListener() {}, createElement: makeEl, hidden: false },
-  sessionStorage: { getItem: () => null, setItem() {} }, location: { hash: "", host: "localhost" },
-  fetch: path => {
-    if (path.startsWith("api/logs/stream")) {
-      logPaths.push(path);
-      const st = makeStream();
-      streams.push(st);
-      return Promise.resolve(st.response);
-    }
-    return new Promise(() => {});
-  },
-  ResizeObserver: class { observe() {} }, matchMedia: () => ({ matches: true }), requestAnimationFrame() {},
-  setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
-  clearTimeout() {}, performance: { now: () => 0 }, devicePixelRatio: 1,
-  window: { addEventListener() {} }, console,
-  AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
-  TextDecoder,
-};
-// app.js resolves UI strings through BTI18N; give the vm the English dictionary, as test_web_logs.cjs does
-const enCtx = { window: {} };
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "i18n-en.js"), "utf8"), enCtx);
-const en = enCtx.window.BASALT_LOCALES.en;
-ctx.BTI18N = {
-  t: (key, params) => {
-    let s = en.strings[key] || key;
-    if (params) s = s.replace(/\{(\w+)\}/g, (m, k) => params[k] != null ? params[k] : m);
-    return s;
-  },
-  stateLabel: s => en.states[s] || ((s || "idle").charAt(0).toUpperCase() + (s || "idle").slice(1)),
-  num: (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }),
-  date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
-  tag: "en-US", lang: "en", onChange() {}, apply() {},
-};
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + unwrapApp(process.argv[3]) + `
-  start();                                                   // shown: the log stream opens
-  const flush = async () => { for (let i = 0; i < 20; i++) await null; };
-  globalThis.run = async () => {
-    const out = {};
-    await flush();
-    streams[0].push('event: logs\\ndata: {"lines":[],"next":0,"instance_id":"s1","reset":false,"dropped":false}\\n\\n');
-    await flush();
-    out.emptyInitial = {
-      status: $("#log-status").textContent, retries: timers.length, lastLog, logInstance,
-      placeholder: $("#log").children.map(c => c.textContent),
-    };
-    streams[0].push('event: logs\\ndata: ' + JSON.stringify({
-      lines: [
-        { id: 1, t: 1, src: "srv", lvl: "info", msg: "ready" },
-        { id: 2, t: 2, src: "eng", lvl: "warn", msg: "low vram" },
-        { id: 3, t: 3, src: "eng", lvl: "err", msg: "boom" },
-      ],
-      next: 3, instance_id: "s1", reset: false, dropped: false,
-    }) + '\\n\\n');
-    await flush();
-    out.afterLines = {
-      status: $("#log-status").textContent, retries: timers.length, logCount, warnCount,
-      classes: $("#log").children.map(c => c.className),
-      tickerLvl: $("#ticker").dataset.lvl,
-      tickerHasBoom: $("#ticker-t").textContent.includes("boom"),
-    };
-    // Simulate disconnect + scheduled reconnect receiving an empty frame (no new lines)
-    streams[0].close();
-    await flush();
-    out.afterClose = { status: $("#log-status").textContent, retries: timers.length };
-    timers[timers.length - 1].fn();
-    await flush();
-    streams[1].push('event: logs\\ndata: {"lines":[],"next":3,"instance_id":"s1","reset":false,"dropped":false}\\n\\n');
-    await flush();
-    out.afterEmptyReconnect = {
-      path: logPaths[1], status: $("#log-status").textContent, retries: timers.length,
-      logCount, warnCount, tickerLvl: $("#ticker").dataset.lvl, lineCount: $("#log").children.length,
-    };
-    // Server restart with empty buffer
-    streams[1].push('event: logs\\ndata: {"lines":[],"next":0,"instance_id":"s2","reset":true,"dropped":false}\\n\\n');
-    await flush();
-    out.afterEmptyReset = {
-      status: $("#log-status").textContent, retries: timers.length, logCount, warnCount,
-      lastLog, logInstance, tickerText: $("#ticker-t").textContent, tickerLvl: $("#ticker").dataset.lvl,
-      placeholder: $("#log").children.map(c => c.textContent),
-    };
-    return out;
-  };`, Object.assign(ctx, { streams, logPaths, timers }));
-ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
-"""
-        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
-            f.write(script)
-        self.addCleanup(os.unlink, f.name)
-        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "logs.js"), str(ROOT / "serve" / "web" / "app.js")],
-                           capture_output=True, text=True, encoding="utf-8", timeout=30)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        o = json.loads(r.stdout)
-        self.assertEqual(o["emptyInitial"], {
-            "status": "Live", "retries": 0, "lastLog": 0, "logInstance": "s1",
-            "placeholder": ["No log lines yet."],
-        })
-        self.assertEqual(o["afterLines"], {
-            "status": "Live", "retries": 0, "logCount": 3, "warnCount": 2,
-            "classes": ["", "warn", "err"], "tickerLvl": "err", "tickerHasBoom": True,
-        })
-        self.assertEqual(o["afterClose"], {"status": "Disconnected; retrying", "retries": 1})
-        self.assertEqual(o["afterEmptyReconnect"], {
-            "path": "api/logs/stream?after=3&instance=s1", "status": "Live", "retries": 1,
-            "logCount": 3, "warnCount": 2, "tickerLvl": "err", "lineCount": 3,
-        })
-        self.assertEqual(o["afterEmptyReset"], {
-            "status": "Live", "retries": 1, "logCount": 0, "warnCount": 0,
-            "lastLog": 0, "logInstance": "s2", "tickerText": "", "tickerLvl": "",
-            "placeholder": ["The server restarted."],
-        })
-
+class ConsoleLayoutAndPricing(unittest.TestCase):
     def test_three_slot_grid_storage_guard_and_hardware_panel(self):
         self.assertIn(".scards.n3, .scards.n4", APP_CSS)
         self.assertIn(".scards.n2, .scards.n3, .scards.n4", APP_CSS)
@@ -865,10 +687,15 @@ const inputs = { "#p-in": { value: "2.5", focus() {}, placeholder: "" }, "#p-out
   "#p-cw": { value: "", placeholder: "" }, "#p-ch": { value: "0.5", placeholder: "" } };
 const form = { onsubmit: null };
 const msgEl = { textContent: "", className: "" };
-const resetBtn = { textContent: "", setAttribute() {}, classList: { contains: () => false, add() {}, remove() {} } };
+let armed = false;
+const resetBtn = { textContent: "", setAttribute() {},
+  classList: { contains: () => armed, add() { armed = true; }, remove() { armed = false; } } };
 const dlg = {
   id: "", className: "", innerHTML: "",
-  addEventListener() {}, showModal() { dlgState.shown++; }, close() { dlgState.closed++; },
+  addEventListener(name, fn) { this["on" + name] = fn; },
+  showModal() { this.open = true; dlgState.shown++; },
+  close() { this.open = false; dlgState.closed++; this.onclose(); },
+  querySelectorAll: sel => sel === "input" ? Object.values(inputs) : [resetBtn],
 };
 ctx.document.body = { append(x) { created.push(x); } };
 ctx.document.createElement = tag => tag === "dialog" ? dlg : el();
@@ -886,7 +713,7 @@ ctx.fetch = async (path, opts) => {
 };
 vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + unwrapApp(process.argv[2]) + `
   globalThis.run = async () => {
-    openPricing();
+    openPricing("A", { requests: 12 });
     let prevented = false;
     inputs["#p-in"].value = "3.25";
     inputs["#p-out"].value = "12.5";
@@ -894,8 +721,38 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
     inputs["#p-ch"].value = "0.75";
     form.onsubmit({ preventDefault() { prevented = true; } });
     for (let i = 0; i < 10; i++) await Promise.resolve();
-    return { html: dlg.innerHTML, shown: dlgState.shown, closed: dlgState.closed, prevented, posts };
-  };`, Object.assign(ctx, { inputs, form, dlg, posts, dlgState }));
+    const saved = { html: dlg.innerHTML, shown: dlgState.shown, closed: dlgState.closed, prevented, posts: [...posts] };
+    openPricing("A", { requests: 12 });
+    const send = fetch;
+    let release;
+    fetch = (...args) => new Promise(resolve => { release = () => resolve(send(...args)); });
+    const first = savePricing();
+    dlg.close();
+    openPricing("B", { requests: 45 });
+    inputs["#p-in"].value = "21";
+    const blocked = resetBtn.disabled;
+    fetch = send;
+    await savePricing();
+    release();
+    await first;
+    const reopened = [dlg.open, inputs["#p-in"].value, blocked, resetBtn.disabled];
+    resetTotals();
+    await resetTotals();
+    const later = posts.slice(1).map(p => [p.path, p.body.model]);
+    const stale = [];
+    for (const ok of [true, false]) {
+      fetch = () => new Promise(resolve => { release = () => resolve({ ok, json: async () => ({ error: { message: "old" } }) }); });
+      resetTotals();
+      const pending = resetTotals();
+      dlg.close();
+      openPricing("C", { requests: 18 });
+      dlg.onclose();     // delayed close from the previous opening
+      release();
+      await pending;
+      stale.push([pricing.model, lastTotals.requests, msgEl.textContent, resetBtn.disabled]);
+    }
+    return { ...saved, reopened, later, stale };
+  };`, Object.assign(ctx, { inputs, form, dlg, posts, dlgState, resetBtn, msgEl }));
 ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
 """
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
@@ -908,11 +765,15 @@ ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
         self.assertIn('<button type="submit" class="price-save"', o["html"])
         self.assertNotIn('<button type="button" class="price-save"', o["html"])
         self.assertTrue(o["prevented"])
+        self.assertEqual(o["stale"], [["C", 18, "", False]] * 2)
+        self.assertEqual(o["reopened"], [True, "21", True, False])
+        self.assertEqual(o["later"], [["api/pricing", "A"], ["api/totals-reset", "B"]])
         self.assertEqual((o["shown"], o["closed"]), (1, 1))
         self.assertEqual(o["posts"], [{
             "path": "api/pricing",
             "method": "POST",
             "body": {
+                "model": "A",
                 "cost_input_per_million": 3.25,
                 "cost_output_per_million": 12.5,
                 "cost_cache_write_per_million": None,

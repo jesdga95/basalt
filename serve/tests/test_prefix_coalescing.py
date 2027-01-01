@@ -39,10 +39,10 @@ class RequestThread(threading.Thread):
 
 
 class PrefixCoalescing(test_parallel.ParallelCase):
-    def start_prefix(self, slots=6, *, gate=False, continuous=True):
+    def start_prefix(self, slots=6, *, gate=False, continuous=True, left=False):
         self.workers = []
         self.start(slots, ready=200000, reuse=True, prefix=True, prefill_gate=gate,
-                   continuous=continuous, slot_cache=True)
+                   continuous=continuous, slot_cache=True, left=left)
 
     def worker(self, ids, **kwargs):
         worker = RequestThread(self.engine, ids, **kwargs)
@@ -376,6 +376,22 @@ class PrefixCoalescing(test_parallel.ParallelCase):
             self.engine._send("PREFILL ok")
             self.joined([first, *rest])
         self.assertEqual(self.reads(), [(8193, 0), (8193, 8192), (8193, 8192)])
+        self.clean()
+
+    def test_the_next_turn_of_a_held_conversation_waits_for_no_shared_start(self):
+        self.start_prefix(gate=True, left=True)
+        self.engine._send("PREFILL ok")
+        tok, head = ByteTokenizer(), "a" * 8192
+        chat = head + "b" * 4000
+        self.joined([self.worker(PromptText(tok, chat))])
+        self.engine._send("PREFILL hold")
+        other = self.worker(PromptText(tok, head + "c" * 9000))
+        self.wait_for(lambda: len(self.reads()) == 2, "another conversation reads the start they share")
+        turn = self.worker(PromptText(tok, chat + "next"))
+        self.wait_for(lambda: self.engine.waiting == 1, "the next turn stands in the line")
+        self.assertEqual(getattr(self.engine, "prefix_waiting", 0), 0, "it waits for a start its own slot holds")
+        self.engine._send("PREFILL ok")
+        self.joined([other, turn])
         self.clean()
 
     def test_context_failure_before_admission_releases_the_flight(self):

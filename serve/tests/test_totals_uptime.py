@@ -5,11 +5,14 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from serve.engine.errors import ServerStarting
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
+from serve.router import Router
 from serve.service import Service
 from serve.totals import totals_write_file
 from serve.util.text import ByteTokenizer
@@ -54,6 +57,39 @@ class TotalsUptime(unittest.TestCase):
         with urlopen(req, timeout=5) as response:
             return json.load(response)
 
+    def test_dialog_targets_its_model_even_after_a_swap(self):
+        tok = ByteTokenizer()
+        other = Service(UnloadableEngine(tok), tok, ChatTemplate.from_file(TEMPLATE), "other")
+        other.totals_path = str(self.saved_path.with_name("other.json"))
+        other.requests_done = 45
+        router = Router([self.service, other])
+        self.addCleanup(router.stop)
+        router.current = other
+        httpd = serve(router, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        self.request("/api/pricing", {"model": "basalt", "cost_input_per_million": 17})
+        self.assertEqual(self.service.cost_input_per_million, 17)
+        self.assertNotEqual(other.cost_input_per_million, 17)
+        self.request("/api/totals-reset", {"model": "basalt"})
+        self.assertEqual(self.service.requests_done, 0)
+        self.assertEqual(other.requests_done, 45)
+        for path in ("/api/pricing", "/api/totals-reset"):
+            with patch.object(router, "await_model", side_effect=ServerStarting("still starting")) as wait:
+                with self.assertRaises(HTTPError) as starting:
+                    self.request(path, {"model": "loading"})
+                self.assertEqual(starting.exception.code, 503)
+                wait.assert_called_once_with("loading")
+            with self.assertRaises(HTTPError) as error:
+                self.request(path, {"model": "gone"})
+            self.assertEqual(error.exception.code, 404)
+            for name in (None, "", 0):
+                with self.assertRaises(HTTPError) as invalid:
+                    self.request(path, {"model": name})
+                self.assertEqual(invalid.exception.code, 400)
+        self.assertEqual(other.requests_done, 45)
+
     def test_totals_recover_after_access_denied(self):
         service = self.service
         with service.status_lock:
@@ -90,6 +126,20 @@ class TotalsUptime(unittest.TestCase):
         priced = self.request("/api/pricing", {"cost_input_per_million": 2})["totals"]
         self.assertEqual(priced["since"], self.saved_since)
         self.assertEqual(json.loads(self.saved_path.read_text(encoding="utf-8"))["since"], self.saved_since)
+
+    def test_large_finite_rate_keeps_pricing_and_metrics_valid(self):
+        # The saved 500 tokens cost a representable amount even if their count times the rate overflows.
+        priced = self.request("/api/pricing", {"cost_output_per_million": 1e308})["totals"]
+        self.assertEqual(priced["cost_usd"], 5e304)
+        self.assertEqual(self.request("/metrics")["totals"]["cost_usd"], priced["cost_usd"])
+        with self.service.status_lock:
+            self.service.totals["written"] = 2_000_000
+        # Once the cost itself overflows, the rate and counts are still usable.
+        priced = self.request("/api/pricing", {})["totals"]
+        self.assertIsNone(priced["cost_usd"])
+        self.assertEqual(priced["cost_output_per_million"], 1e308)
+        self.assertEqual(self.request("/metrics")["totals"], priced)
+        self.assertIsNone(json.loads(self.saved_path.read_text())["cost_usd"])
 
     def test_reset_moves_only_the_totals_clock(self):
         reset_start = int(time.time())

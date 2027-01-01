@@ -11,6 +11,7 @@
 #define GGML_COMMON_IMPL_CPP
 #include "basalt/ggml/ggml_common.h"
 
+#include <arm_neon.h>
 #include <bit>
 #include <cstring>
 

@@ -65,7 +65,7 @@ double time_us(cudaStream_t st, int iters, char* flush, size_t flush_n, const st
 // sums exact, so a misplaced score or a changed head sum cannot hide behind an error tolerance.
 void prompt_scores(cudaStream_t st) {
     if (!k::qsa_block_scores_bf16_ready(S_)) return;
-    constexpr int rows = 37, cols = 8195;
+    constexpr int rows = 135, cols = 8195;
     std::mt19937 rng(21);
     auto fill = [&](std::vector<float>& x) {
         for (auto& v : x) v = ((int) (rng() % 63) - 31) / 32.f;
@@ -611,7 +611,7 @@ int main(int argc, char** argv) {
     }
 
     {   // the cluster top-k against the reference top-k
-        const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, S_);
+        const int64_t cap = k::qsa_selection_capacity(S_);
         int64_t same_n = 0, total = 0;
         float* d_sc = dalloc<float>((size_t) 16 * MAXB);
         int32_t* d_st = dalloc<int32_t>(16 * k::kStepCount);
@@ -666,7 +666,7 @@ int main(int argc, char** argv) {
         up(d_steps, steps);
         const size_t flush_n = 256u << 20;
         char* flush = dalloc<char>(flush_n);
-        const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, S_);
+        const int64_t cap = k::qsa_selection_capacity(S_);
         int32_t* d_ids = dalloc<int32_t>((size_t) 3 * cap);
         const double bytes = 12501.0 * ID * 4;
         for (int cold = 0; cold < 2; ++cold) {

@@ -34,10 +34,12 @@ using engine_local::peer_hot_share_order;
 
 int fatal_start_error(const std::string& text);
 std::string vram_free_note();
-// A checkpoint's bytes over every session (the primary, then each stage's) and each session's part the checkpoint pool
-// reserves page-locked blocks of (0: none, for a session whose sizes are unknown or a part too small to pool).
+// A running-state checkpoint's bytes over every session (the primary, each split stage, and the TP peer when active,
+// plus the running-state head) and the whole-state block size the checkpoint pool reserves page-locked blocks of
+// (0: none, if the checkpoint is too small to pool).
 void checkpoint_parts(const basalt::core::ModelGeometry& g, const basalt::core::SessionState& ss,
-                      const std::vector<std::unique_ptr<GpuStage>>& stages, uint64_t& bytes, std::vector<uint64_t>& parts);
+                      const std::vector<std::unique_ptr<GpuStage>>& stages, const basalt::core::SessionState* tp_ss,
+                      uint64_t& bytes, std::vector<uint64_t>& parts);
 bool for_each_index_name(const basalt::core::FileRange& index, const std::function<void(const std::string&)>& f);
 /// The tensors the weight arena leaves out because another copy serves them: the native shards' projections, those the pack
 /// holds as int8 copies (meta.dense_i8), the head and the token embedding; a PLE key the dense index holds in BF16 stays.

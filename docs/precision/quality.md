@@ -20,7 +20,11 @@ refuses it.
 
 - `--route-tail-skip [R]`: in a decode window, an expert no GPU holds is neither copied nor computed when every entry of the window
   that names it ranks R or lower by router weight (0-based of the model's k routed experts). Its entries get weight 0; the other
-  weights stay as the router gave them (no renormalisation). R is 1 to k-1, lower drops more; the flag alone is k-1.
+  weights stay as the router gave them (no renormalisation). R is 1 to k-1, lower drops more; the flag alone is k-1. When all
+  off-GPU experts fit in RAM (`file_frac == 0`), this rule is exact. When off-GPU experts spill to disk (`file_frac > 0`), it
+  progressively shifts a per-token linear and L2 energy budget (single constant `0.5`, bounded against `w_R` and `sum_{r>=R} w_r^2`)
+  from RAM misses (`rank >= R`) to weaker disk misses (`rank > 0`, lightest first), always keeping rank 0 and backing off RAM drops
+  in tokens that already dropped disk misses.
 - `--route-prior [LAMBDA]`: a decode window picks its top k as if every expert a GPU holds had LAMBDA added to the score the
   router ranks by: the log probability for a softmax router (Flash-Next), the biased score `s + bias` for a sqrt-softplus or
   sigmoid one (DeepSeek, Hy4, ERNIE-5.5). The weights stay the router's own scores of the picked experts, normalised over the picks as the
@@ -96,6 +100,16 @@ for quick checks and reproducing those numbers.
   (used from 1,024-token chunks) and split prompt across cards the gate does not reach; those are measured separately
   ([Flash-Next prefill](qwen38-flash-next.md#prefill)). Inkling 2 Mini's halves run its FP4 experts.
 - **Determinism:** two runs of one build match row for row, with the tiers pinned (see [greedy identity](#greedy-identity)).
+- **Batch slots:** `tools/ppl_gate.py --parallel N` scores the chunks N at a time in batch slots (waves of `BGEN` requests with
+  `--max-running N`). Requests that get `BWAIT` retry in submission order after the admitted slots finish. An entire round
+  waiting, five minutes without an admission or slot completion, or missing or duplicate scores fails the run. Each chunk
+  must cover the same positions in `rows.tsv` as in a solo run, once per pass. Only `ppl=K` rows identify their chunk.
+  Use a solo `GEN` for `score=N`. A batch slot rejects it before writing any text or binary rows.
+- **Paired report:** `tools/concurrent_kld.py suite OUT.json` writes the fixed-window manifest (the bench fixtures plus
+  degenerate controls, deterministic by seed), and `concurrent_kld.py report --base DIR --arm NAME=DIR` summarises each arm's
+  `rows.tsv` paired against the base run on their common rows (the paired row count, the mean paired |ΔKLD| and the identical-row
+  percentage beside each arm's own summary). Repeated passes pair in order. The report and `ppl_gate.py --diff` stop when a
+  pair has another target token or another reference.
 
 ### The BF16 reference
 

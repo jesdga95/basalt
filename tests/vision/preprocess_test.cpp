@@ -278,6 +278,50 @@ int main() {
         }
     }
 
+    // another kernel's taps, the sizes of a sample's weights summing to 1.95: black and white pixels give what 64-bit sums do
+    {
+        const double k[5] = {-0.2375, 0.4, 0.675, 0.4, -0.2375};
+        const auto five = [&](int in, int out) {
+            Taps t;
+            t.ksize = t.max_count = 5;
+            for (int o = 0; o < out; ++o) {
+                t.start.push_back(std::min(o * in / out, in - 5));
+                t.count.push_back(5);
+                for (const double v : k) t.w.push_back((int32_t) std::lround(v * (1 << Taps::kBits)));
+            }
+            return t;
+        };
+        struct Case { int iw, ih, ow, oh; };
+        for (const Case& c : {Case{61, 43, 97, 29}, Case{61, 43, 40, 90}, Case{61, 43, 61, 29}, Case{61, 43, 97, 43}}) {
+            Image in{c.iw, c.ih, std::vector<uint8_t>((size_t) c.iw * c.ih * 3)};
+            for (size_t i = 0; i < in.rgb.size(); ++i) in.rgb[i] = (i * 2654435761u >> 13 & 3) != 0 ? 255 : 0;
+            std::vector<uint8_t> want = in.rgb;
+            int w = c.iw, h = c.ih;
+            for (const bool across : {true, false}) {
+                if (across ? c.ow == c.iw : c.oh == c.ih) continue;
+                const Taps t = across ? five(c.iw, c.ow) : five(c.ih, c.oh);
+                const int W = across ? c.ow : w, H = across ? h : c.oh;
+                std::vector<uint8_t> next((size_t) W * H * 3);
+                for (int y = 0; y < H; ++y)
+                    for (int x = 0; x < W; ++x)
+                        for (int ch = 0; ch < 3; ++ch) {
+                            const int o = across ? x : y;
+                            int64_t sum = 1 << (Taps::kBits - 1);
+                            for (int j = t.start[o]; j < t.start[o] + 5; ++j)
+                                sum += (int64_t) want[((size_t) (across ? y : j) * w + (across ? j : x)) * 3 + ch] * t.w[o * 5 + j - t.start[o]];
+                            next[((size_t) y * W + x) * 3 + ch] = (uint8_t) std::clamp<int64_t>(sum >> Taps::kBits, 0, 255);
+                        }
+                want = std::move(next);
+                w = W;
+                h = H;
+            }
+            if (resample(in, c.ow, c.oh, five).rgb != want) {
+                std::fprintf(stderr, "FAIL resample %dx%d->%dx%d with five taps a sample\n", c.iw, c.ih, c.ow, c.oh);
+                ++failures;
+            }
+        }
+    }
+
     if (failures) {
         std::fprintf(stderr, "preprocess_test: %d failures\n", failures);
         return 1;

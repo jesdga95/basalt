@@ -11,11 +11,36 @@
 #include <vector>
 #include "basalt/platform/compiler.hpp"
 #include <sstream>
+#if defined(BASALT_ARCH_X86)
+#include <emmintrin.h>
+#endif
 
 namespace basalt::kernels::cpu {
 namespace {
 ExpertLayout g_layout;
+
+// Only signatures with a hardware PDEP implementation are accepted. Unknown signatures stay on the base rung.
+bool intel_fast_pdep_signature(unsigned family, unsigned model) {
+    if (family == 6) {
+        switch (model) {
+            case 0x3c: case 0x3d: case 0x3f: case 0x45: case 0x46: case 0x47:
+            case 0x4e: case 0x4f: case 0x55: case 0x56: case 0x5e: case 0x66:
+            case 0x6a: case 0x6c: case 0x7d: case 0x7e: case 0x8c: case 0x8d:
+            case 0x8e: case 0x8f: case 0x97: case 0x9a: case 0x9d: case 0x9e: case 0xa5:
+            case 0xa6: case 0xa7: case 0xaa: case 0xac: case 0xad: case 0xae:
+            case 0xb5: case 0xb7: case 0xba: case 0xbf: case 0xc5: case 0xc6:
+            case 0xcc: case 0xcf: case 0xd5: case 0xd7: case 0xe5:
+                return true;
+            default:
+                return false;
+        }
+    }
+    if (family == 18) return model == 0x01 || model == 0x03 || model == 0x06 || model == 0x07 || model == 0x09 ||
+                             model == 0x0a;
+    if (family == 19) return model == 0x01 || model == 0x08;
+    return false;
 }
+}  // namespace
 
 const ExpertLayout& expert_layout() { return g_layout; }
 
@@ -85,6 +110,16 @@ bool cpu_avx512_novbmi_ok() {
     return ok;
 }
 
+bool cpu_gfni_ok() {
+    static const bool ok = [] {
+        if (!cpu_avx2_ok()) return false;
+        unsigned r[4] = {};
+        platform::cpuid(7, 0, r);
+        return (r[2] & (1u << 8)) != 0;
+    }();
+    return ok;
+}
+
 bool cpu_avxvnni_ok() {
     static const bool ok = [] {
         if (!cpu_avx2_ok()) return false;
@@ -100,6 +135,33 @@ bool cpu_avxvnni_ok() {
     return ok;
 }
 
+bool cpu_bmi2_fast_ok() {
+    static const bool ok = [] {
+        if (!cpu_avx2_ok()) return false;
+        unsigned r[4] = {0, 0, 0, 0};
+        platform::cpuid(0, 0, r);
+        if (r[0] < 7) return false;
+        const bool intel = r[1] == 0x756e6547u && r[3] == 0x49656e69u && r[2] == 0x6c65746eu;
+        const bool amd = r[1] == 0x68747541u && r[3] == 0x69746e65u && r[2] == 0x444d4163u;
+        if (!intel && !amd) return false;
+        platform::cpuid(7, 0, r);
+        if (!((r[1] >> 8) & 1u)) return false;             // BMI2
+        platform::cpuid(1, 0, r);
+        const unsigned eax = r[0];
+        // Display family adds the extended family; display model shifts the extended model by four.
+        const unsigned base_family = (eax >> 8) & 0xfu;
+        const unsigned family = base_family + (base_family == 0xfu ? ((eax >> 20) & 0xffu) : 0u);
+        const unsigned model = ((eax >> 4) & 0xfu) +
+                               ((base_family == 0x6u || base_family == 0xfu ? ((eax >> 16) & 0xfu) << 4 : 0u));
+        if (amd) {
+            if (family == 0x17u || family == 0x18u) return false;  // microcoded PDEP/PEXT
+            return family >= 0x19u;
+        }
+        return intel_fast_pdep_signature(family, model);
+    }();
+    return ok;
+}
+
 bool cpu_avxvnni_int8_ok() {
     static const bool ok = [] {
         if (!cpu_avx2_ok()) return false;
@@ -110,6 +172,18 @@ bool cpu_avxvnni_int8_ok() {
         if (r[0] < 1) return false;                        // leaf 7 has no sub-leaf 1
         platform::cpuid(7, 1, r);
         return ((r[3] >> 4) & 1u) != 0;                    // AVX-VNNI-INT8
+    }();
+    return ok;
+}
+
+bool cpu_avxneconvert_ok() {
+    static const bool ok = [] {
+        if (!cpu_avx2_ok()) return false;
+        unsigned r[4] = {};
+        platform::cpuid(7, 0, r);
+        if (r[0] < 1) return false;
+        platform::cpuid(7, 1, r);
+        return (r[3] & (1u << 5)) != 0;
     }();
     return ok;
 }
@@ -367,9 +441,9 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
     return true;
 }
 
-static bool can_halve_ff() {
-    if (!g_layout.native || g_layout.fmt.empty()) return false;
-    for (const auto& f : g_layout.fmt) {
+static bool can_halve_ff(const ExpertLayout& full) {
+    if (!full.native || full.fmt.empty()) return false;
+    for (const auto& f : full.fmt) {
         if (f.gu_type != 40 || f.up_type != 40 || f.d_type != 40) return false;
         if (f.n_embd != 2048 || f.n_ff != 512) return false;
         if (f.tail != 16) return false;
@@ -377,17 +451,17 @@ static bool can_halve_ff() {
     return true;
 }
 
-bool expert_layout_halve_ff(std::string& err) {
-    if (!can_halve_ff()) {
+bool expert_layout_halved(const ExpertLayout& full, ExpertLayout& half, std::string& err) {
+    if (!can_halve_ff(full)) {
         err = "the experts are not all NVFP4 2048 x 512, the only experts it splits";
         return false;
     }
-    ExpertLayout L = g_layout;
+    ExpertLayout L = full;
     L.max_blob = 0;
     uint64_t at = 0;
     const uint64_t ne = (uint64_t) L.n_expert;
     for (int64_t l = 0; l < L.n_layers; ++l) {
-        const auto& old = g_layout.fmt[(size_t) l];
+        const auto& old = full.fmt[(size_t) l];
         NativeFmt f;
         if (!native_fmt(old.gu_type, old.d_type, old.n_embd, old.n_ff / 2, f, err, old.swiglu_limit, old.up_type))
             return false;
@@ -398,15 +472,101 @@ bool expert_layout_halve_ff(std::string& err) {
         at += f.bytes * ne;
     }
     L.total = at;
-    g_layout = std::move(L);
+    half = std::move(L);
     return true;
 }
+
+bool expert_layout_halve_ff(std::string& err) { return expert_layout_halved(g_layout, g_layout, err); }
+
+ExpertLayoutScope::ExpertLayoutScope(ExpertLayout layout) : before_(std::move(layout)) { std::swap(g_layout, before_); }
+ExpertLayoutScope::~ExpertLayoutScope() { std::swap(g_layout, before_); }
 
 // ---- the column-major MXFP4 W_down (mxfp4_avx512.hpp): plain bytes, so every build has it ----
 bool mxfp4_sparse_down_fits(int n_embd, int n_ff) noexcept {
     constexpr int kMaxN = 16384;   // the sparse rows' per-token column masks
     return n_embd > 0 && n_ff > 0 && n_embd % 64 == 0 && n_ff % 32 == 0 && n_embd <= kMaxN && n_ff <= kMaxN;
 }
+
+namespace {
+#if defined(BASALT_ARCH_X86)
+BASALT_FORCEINLINE void transpose_16x16_u8(__m128i r[16]) {
+    __m128i a[16], b[16], c[16];
+    for (int i = 0; i < 8; ++i) {
+        a[2 * i + 0] = _mm_unpacklo_epi8(r[2 * i + 0], r[2 * i + 1]);
+        a[2 * i + 1] = _mm_unpackhi_epi8(r[2 * i + 0], r[2 * i + 1]);
+    }
+    for (int g = 0; g < 4; ++g) {
+        b[4 * g + 0] = _mm_unpacklo_epi16(a[4 * g + 0], a[4 * g + 2]);
+        b[4 * g + 1] = _mm_unpackhi_epi16(a[4 * g + 0], a[4 * g + 2]);
+        b[4 * g + 2] = _mm_unpacklo_epi16(a[4 * g + 1], a[4 * g + 3]);
+        b[4 * g + 3] = _mm_unpackhi_epi16(a[4 * g + 1], a[4 * g + 3]);
+    }
+    for (int g = 0; g < 2; ++g) {
+        for (int j = 0; j < 4; ++j) {
+            c[8 * g + 2 * j + 0] = _mm_unpacklo_epi32(b[8 * g + j], b[8 * g + 4 + j]);
+            c[8 * g + 2 * j + 1] = _mm_unpackhi_epi32(b[8 * g + j], b[8 * g + 4 + j]);
+        }
+    }
+    for (int j = 0; j < 8; ++j) {
+        r[2 * j + 0] = _mm_unpacklo_epi64(c[j], c[8 + j]);
+        r[2 * j + 1] = _mm_unpackhi_epi64(c[j], c[8 + j]);
+    }
+}
+#endif
+
+BASALT_FORCEINLINE void permute_chunk_group(const uint8_t* src, uint8_t* g_dst, int n_embd, size_t row_bytes,
+                                            size_t col_stride, int ch, int cg) {
+    const int r_lo_base = ch * 64;
+    const int r_hi_base = r_lo_base + 32;
+    const size_t ch_off = (size_t) ch * 32u;
+    const size_t cg_off = (size_t) cg * 17u;
+    uint8_t* cols = g_dst + (size_t) n_embd;
+    const uint8_t* p_lo = src + (size_t) r_lo_base * row_bytes + cg_off;
+    const uint8_t* p_hi = src + (size_t) r_hi_base * row_bytes + cg_off;
+    for (int k = 0; k < 32; ++k) {
+        g_dst[r_lo_base + k] = p_lo[(size_t) k * row_bytes];
+        g_dst[r_hi_base + k] = p_hi[(size_t) k * row_bytes];
+    }
+#if defined(BASALT_ARCH_X86)
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m128i mf0 = _mm_set1_epi8(static_cast<char>(0xF0));
+    for (int half = 0; half < 2; ++half) {
+        __m128i lo[16], hi[16];
+        const size_t base_k = (size_t) half * 16u;
+        for (int i = 0; i < 16; ++i) {
+            const size_t roff = (base_k + (size_t) i) * row_bytes + 1u;
+            const __m128i vlo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p_lo + roff));
+            const __m128i vhi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p_hi + roff));
+            lo[i] = _mm_or_si128(_mm_and_si128(vlo, m0f), _mm_slli_epi16(_mm_and_si128(vhi, m0f), 4));
+            hi[i] = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(vlo, 4), m0f), _mm_and_si128(vhi, mf0));
+        }
+        transpose_16x16_u8(lo);
+        transpose_16x16_u8(hi);
+        const size_t dst_off = ch_off + base_k;
+        for (int m = 0; m < 16; ++m) {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(cols + (size_t) m * col_stride + dst_off), lo[m]);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(cols + (size_t) (m + 16) * col_stride + dst_off), hi[m]);
+        }
+    }
+#else
+    uint8_t t_lo[16][32], t_hi[16][32];
+    for (int k = 0; k < 32; ++k) {
+        const uint8_t* b_lo = p_lo + (size_t) k * row_bytes + 1u;
+        const uint8_t* b_hi = p_hi + (size_t) k * row_bytes + 1u;
+        for (int m = 0; m < 16; ++m) {
+            const uint8_t vlo = b_lo[m];
+            const uint8_t vhi = b_hi[m];
+            t_lo[m][k] = (uint8_t) ((vlo & 0x0Fu) | ((vhi & 0x0Fu) << 4));
+            t_hi[m][k] = (uint8_t) (((vlo >> 4) & 0x0Fu) | (vhi & 0xF0u));
+        }
+    }
+    for (int m = 0; m < 16; ++m) {
+        std::memcpy(cols + (size_t) m * col_stride + ch_off, t_lo[m], 32);
+        std::memcpy(cols + (size_t) (m + 16) * col_stride + ch_off, t_hi[m], 32);
+    }
+#endif
+}
+}  // namespace
 
 void mxfp4_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff) {
     if (!down_blob || !mxfp4_sparse_down_fits(n_embd, n_ff)) return;
@@ -415,34 +575,22 @@ void mxfp4_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff) {
     const size_t total = (size_t) n_embd * (size_t) n_groups * 17u;
     thread_local std::vector<uint8_t> tmp;
     if (tmp.size() < total) tmp.resize(total);
-    std::memcpy(tmp.data(), down_blob, total);
 
-    const uint8_t* src = tmp.data();
+    uint8_t* dst = tmp.data();
     const size_t group_bytes = (size_t) n_embd * 17u;
     const size_t col_stride = (size_t) (n_embd >> 1);
     const size_t row_bytes = (size_t) n_groups * 17u;
-    for (int cg = 0; cg < n_groups; ++cg) {
-        uint8_t* g_dst = down_blob + (size_t) cg * group_bytes;
-        uint8_t* cols = g_dst + (size_t) n_embd;
-        for (int r = 0; r < n_embd; ++r) g_dst[r] = src[(size_t) r * row_bytes + (size_t) cg * 17u];
-        for (int ch = 0; ch < n_chunks; ++ch) {
-            const int r_lo_base = ch * 64;
-            const int r_hi_base = r_lo_base + 32;
-            const size_t ch_off = (size_t) ch * 32u;
-            for (int k = 0; k < 32; ++k) {
-                // block byte m holds column m (low nibble) and column m + 16 (high nibble)
-                const uint8_t* b_lo = src + (size_t) (r_lo_base + k) * row_bytes + (size_t) cg * 17u + 1u;
-                const uint8_t* b_hi = src + (size_t) (r_hi_base + k) * row_bytes + (size_t) cg * 17u + 1u;
-                for (int m = 0; m < 16; ++m) {
-                    const uint8_t vlo = b_lo[m];
-                    const uint8_t vhi = b_hi[m];
-                    cols[(size_t) m * col_stride + ch_off + (size_t) k] = (uint8_t) ((vlo & 0x0Fu) | ((vhi & 0x0Fu) << 4));
-                    cols[(size_t) (m + 16) * col_stride + ch_off + (size_t) k] =
-                        (uint8_t) (((vlo >> 4) & 0x0Fu) | (vhi & 0xF0u));
-                }
-            }
+    // Process source row chunks in L2-resident pairs (128 rows) so each column writes a full 64B cache line into TLS tmp,
+    // then stream the finished column-major plane back into down_blob with one contiguous copy.
+    for (int ch0 = 0; ch0 < n_chunks; ch0 += 2) {
+        const bool has_pair = ch0 + 1 < n_chunks;
+        for (int cg = 0; cg < n_groups; ++cg) {
+            uint8_t* g_dst = dst + (size_t) cg * group_bytes;
+            permute_chunk_group(down_blob, g_dst, n_embd, row_bytes, col_stride, ch0, cg);
+            if (has_pair) permute_chunk_group(down_blob, g_dst, n_embd, row_bytes, col_stride, ch0 + 1, cg);
         }
     }
+    std::memcpy(down_blob, dst, total);
 }
 
 }  // namespace basalt::kernels::cpu

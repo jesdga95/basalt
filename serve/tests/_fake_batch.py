@@ -78,6 +78,11 @@ def reader():
             else:
                 prefill_gate.set()
             continue
+        if l.startswith("LEFT "):          # what the slots hold of the prompt, up to a checkpoint anywhere
+            pids = prompts.get(int(l.split()[1]), [])
+            if "--left" in args:
+                print(f"LEFT {l.split()[1]} {max((min(lcp(h, pids), len(pids) - 1) for h in list(held_slot.values())), default=0)}", flush=True)
+            continue
         if l.startswith("PHEAD "):
             f = l.split()
             own = prompts.get(int(f[1]), [])
@@ -105,6 +110,8 @@ print("INFO engine=0.0.1" + (" text_prompt=1" if fit >= 2 or prefix and fit == 1
       (" solo_any_slot=1" if s0 and "--soloany" in args else "") + (" continuous=1" if "--continuous" in args else ""), flush=True)
 if prefix:
     print("INFO prefix_min=2048", flush=True)
+if "--left" in args:
+    print("INFO left=1", flush=True)
 print(f"READY {ready} stop", flush=True)
 LONG = list(b"LONGREPLY")
 def reply(ids):            # the rest of the reply after what the prompt already ends with (a request continued)

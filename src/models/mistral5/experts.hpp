@@ -20,7 +20,8 @@ class Mistral5Model;
 /// out); when any pair's expert is off the card the layer rings a doorbell in mapped memory (moe_ring) and a host thread
 /// spinning on it has the CPU pool compute those pairs from the RAM tier into mapped rows, which the card's merge
 /// (moe_merge) takes once the ticket is done. A layer without such a pair neither rings nor waits; with every expert on the
-/// card (off_card() false) the windows hold no hand-off at all.
+/// card (off_card() false) the windows hold no hand-off at all. With ExpertTier::visit_reads(), that thread also has the
+/// experts only the file holds read into the RAM tier (visit), and the pool computes each as it lands.
 ///
 /// The tables follow the placement a window late: a window's choices go through the tier's lookups and promotions once
 /// the next window is launched (issue_copies, on the host while that window runs), the promotions' copies go out behind
@@ -38,6 +39,9 @@ public:
     void report_copies(int64_t& slots, uint64_t& bytes) const;
     int64_t copy_hits() const;
     void new_request();
+    void rearm_copies();
+    /// Release temporary decode copies, synchronize, and rebuild device tables without consuming pending window choices.
+    bool release_copies(cudaStream_t stream, std::string& err);
 
     /// The current tables have at least one expert off the main card.
     bool off_card() const;
@@ -47,6 +51,12 @@ public:
     bool draft_ram_step0() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
+
+    /// Layer l's running count of each expert's pairs on the card, for its plan to add to; null for a drafter's layer and
+    /// while an expert is off the card (the host's lookups count those windows).
+    uint32_t* tally(int l) const;
+    /// Between windows: the pairs the card counted since the last call go to the tier's expert map.
+    void note_routes();
 
     /// The off-card tier's choice log doubles as the window router's output, rows * k IDs per layer.
     int32_t* choices(int l, int rows) const;
@@ -74,9 +84,16 @@ public:
     /// it waits on the host, `warm_bytes` at `warm` (the next weights the window reads) come into L2.
     void merge(int l, int rows, float* out, cudaStream_t stream, const void* warm = nullptr,
                size_t warm_bytes = 0);
+    /// Single-card fused merge and latent_combine (k = 10, width = 768) with L2 warming of critical-path ranges.
+    void merge_combine(int l, int rows, const float* weights, const float* card_rows, const float* norm, float eps,
+                       float* out, cudaStream_t stream, const WarmRanges& warm);
+    /// L2 prefetch budget for merge-time warming (7/12 of device L2).
+    size_t l2_warm_bytes() const;
     /// Once the window is launched: the window before's choices through the tier's lookups and promotions, then each
-    /// layer's queued copies go out behind its group's event.
+    /// layer's queued copies go out behind its group's event or a later merge.
     void issue_copies();
+    /// Retire any peer post without publishing choices from an incomplete window.
+    void abort_window(const std::string& err, cudaStream_t stream);
     /// At the window's end (before its sync): the choices' log to the host, for the next window's issue_copies.
     void end_window(int rows, cudaStream_t stream);
     /// A session settled at a position: of the last window's rows, the `kept` from `row0` are tokens it kept. Only kept rows are learned (the tier's recency is a function of the accepted tokens, not of the window shapes);
@@ -84,7 +101,7 @@ public:
     void settle_rows(int row0, int kept);
     /// Before a prompt: every queued copy lands, the tables follow (the prompt reads the places as they are) and the last
     /// window's choices go through the lookups.
-    bool prompt_begin(cudaStream_t stream, std::string& err);
+    bool prompt_begin(cudaStream_t stream, std::string& err, bool drain_restore = true);
     /// Park the doorbell thread while asleep (no periodic wakeups) and unpark it on wake.
     void set_parked(bool parked);
     /// Whether the doorbell's thread hit an error: the bell is aborted for good.

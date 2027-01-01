@@ -104,6 +104,11 @@ struct Q8xMat {
 /// bit-for-bit identical to calling kernels::native_q8_0_mmvq on each matrix.
 void q8x_mmvq(const Q8xMat* mats, int n, int n_in, int ncols, void* stream);
 
+/// Small windows: gate and project to 3072 outputs using standalone Q8_0 planes.
+/// scratch holds native_q8_1_bytes(cols, rows). False leaves the buffers untouched.
+bool try_output_q8(const void* planes, const float* gate, const float* x, void* scratch, float* y,
+                   int rows, int cols, int outputs, void* stream);
+
 /// x[i] *= sigmoid(g[i]).
 void mul_sigmoid(const float* g, float* x, int n, void* stream);
 
@@ -211,6 +216,21 @@ void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, flo
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tok, int K, int n, float* out, void* stream);
 /// out[t][i] = sum_k w[t * K + k] * rows[(t * K + k) * n + i] for k < K, fp16 rows to fp32 out.
 void weighted_sum_tokens_f16(const uint16_t* rows, const float* w, int n_tok, int K, int n, float* out, void* stream);
+
+// ---- the STQ / EXL3 prompt path ------------------------------------------------------------------------------------
+
+/// dst[r][c] = fp16(x[tok[r] * n + c]), r < rows: a launch's rows gathered from the latent and narrowed for the FP16 GEMMs.
+void gather_f32_to_f16(const float* x, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream);
+/// h[t][j] = fp16(clamp(gu[t][2j]) * sigmoid(gu[t][2j]) * clamp(gu[t][2j + 1])) with gate capped at `limit` and up clamped
+/// to [-limit, limit] (limit 0: unclamped) -- the gate/up GEMM's interleaved rows read by the down GEMM's activation.
+void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, int n_ff, float limit, void* stream);
+/// dst[i] = fp16(x[i]), i < total: the chunk's latent rows narrowed once per layer, so the main card's and the second
+/// card's products gather FP16 rows at half the copy volume.
+void f32_to_f16(const float* x, uint16_t* dst, int64_t total, void* stream);
+/// dst[i] = fp32(x[i]), i < total: widens half-size peer FP16 activations back to FP32 on the peer card.
+void f16_to_f32(const uint16_t* x, float* dst, int64_t total, void* stream);
+/// dst[r][c] = x_f16[tok[r] * n + c], r < rows: a launch's rows gathered from the chunk's FP16 latent rows.
+void gather_f16_to_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream);
 
 // ---- hyper-connection streams -------------------------------------------------------------------------------------
 

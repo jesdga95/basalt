@@ -213,11 +213,10 @@ class Parser(unittest.TestCase):
                 _, answer, calls, _ = parse(text, thinking=False)
                 self.assertEqual((answer, calls), ("", []))
 
-    def test_a_call_cut_off_after_an_argument_closes_streamed_json(self):
+    def test_a_call_cut_off_after_an_argument_stays_open(self):
         text = CALL + "get_weather" + KEY + "city" + KEY_END + VALUE + "Paris" + VALUE_END + KEY + "days"
         _, answer, calls, streamed = parse(text, thinking=False)
-        self.assertEqual((answer, calls), ("", []))
-        self.assertEqual(json.loads(streamed), {"city": "Paris"})
+        self.assertEqual((answer, calls, streamed), ("", [], '{"city": "Paris"'))
         parser = GlmParser(thinking=False, tools=TOOLS, stream_tools=False)
         parser.feed(text)
         self.assertEqual(parser.finish(), [])

@@ -14,11 +14,11 @@
 // burst; the kernels do not wait for it.
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>

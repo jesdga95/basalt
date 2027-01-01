@@ -1,18 +1,21 @@
 // src/kernels/cuda/elementwise.cu - the glue kernels.  See the header for why each exists.
+#include "basalt/kernels/host_wait.cuh"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/doorbell.cuh"
 
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/pdl.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <stdexcept>
 #include "basalt/log.hpp"
+#include "basalt/throw.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -184,10 +187,8 @@ void silu_inplace(float* x, int64_t n, void* stream) {
     sync_if_needed(stream, "silu_inplace");
 }
 
-__global__ void doorbell_wait_kernel(const volatile uint32_t* flag, const volatile uint32_t* seq) {
-    const uint32_t want = *seq;
-    while (*flag != want) spin_pause();
-    __threadfence_system();
+__global__ void doorbell_wait_kernel(const uint32_t* flag, const uint32_t* seq) {
+    doorbell_spin(flag, doorbell_load_relaxed(seq), nullptr, 1);
 }
 
 void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) {
@@ -197,7 +198,7 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) 
 }
 
 __global__ void doorbell_abort_wait_kernel(const uint32_t* flag, const uint32_t* seq, const uint32_t* abort) {
-    doorbell_spin(flag, *seq, abort, 1);
+    doorbell_spin(flag, doorbell_load_relaxed(seq), abort, 1);
 }
 
 void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, const uint32_t* d_abort, void* stream) {
@@ -215,20 +216,19 @@ void wait_word(const uint32_t* word, uint32_t value, void* stream) {
     check_launch("wait_word");
 }
 
-__global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {
-    while (*flag < value) spin_pause();
-    __threadfence_system();
+__global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value, unsigned long long* abort) {
+    if (abort != nullptr) host_wait([&] { return doorbell_load_relaxed(flag) >= value; }, abort, 1u);
+    else while (doorbell_load_relaxed(flag) < value) spin_pause();
+    fence_acquire_system();
 }
 
-void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
-    wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value);
+void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream, unsigned long long* abort) {
+    wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, abort);
     check_launch("wait_flag_ge");
 }
 
-__global__ void signal_flag_kernel(volatile uint32_t* flag, uint32_t value) {
-    __threadfence_system();
-    *flag = value;
-    __threadfence_system();
+__global__ void signal_flag_kernel(uint32_t* flag, uint32_t value) {
+    doorbell_store_release(flag, value);
 }
 
 void signal_flag(uint32_t* flag, uint32_t value, void* stream) {
@@ -411,6 +411,41 @@ void copy_2d_to_mapped(float* dst, int64_t dst_ld, const float* src, int64_t col
     check_launch("copy_2d_to_mapped");
 }
 
+__global__ void copy_2d_f32_to_bf16_kernel(uint2* __restrict__ dst, const float4* __restrict__ src,
+                                           int64_t dst_ld4, int64_t cols4, int64_t total_f4) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total_f4; i += stride) {
+        const int64_t r = i / cols4;
+        const int64_t c4 = i - r * cols4;
+        const float4 v = src[i];
+        const __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
+        const __nv_bfloat162 b = __floats2bfloat162_rn(v.z, v.w);
+        uint2 u;
+        u.x = *reinterpret_cast<const unsigned*>(&a);
+        u.y = *reinterpret_cast<const unsigned*>(&b);
+        dst[r * dst_ld4 + c4] = u;
+    }
+}
+
+void copy_2d_f32_to_bf16(uint16_t* dst, int64_t dst_ld, const float* src, int64_t cols, int64_t rows, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    if ((cols & 3) != 0 || (dst_ld & 3) != 0 || ((uintptr_t) dst & 7) != 0 || ((uintptr_t) src & 15) != 0) {
+        basalt::log::error("basalt", "copy_2d_f32_to_bf16: cols and dst_ld must be multiples of 4 and pointers aligned");
+        std::exit(1);
+    }
+    const int64_t cols4 = cols / 4;
+    const int64_t dst_ld4 = dst_ld / 4;
+    const int64_t total_f4 = rows * cols4;
+    int64_t blocks = (total_f4 + 255) / 256;
+    if (blocks > 64) blocks = 64;
+    if (blocks < 1) blocks = 1;
+    launch_pdl(copy_2d_f32_to_bf16_kernel, dim3((unsigned) blocks), dim3(256), 0, (cudaStream_t) stream,
+               (uint2*) dst, (const float4*) src, dst_ld4, cols4, total_f4);
+    check_launch("copy_2d_f32_to_bf16");
+}
+
 __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                         const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
                                         float* w_out, uint32_t* seq) {
@@ -422,7 +457,7 @@ __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
-        *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+        doorbell_store_release(seq, doorbell_load_relaxed(seq) + 1u);
     }
 }
 
@@ -443,7 +478,7 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+        doorbell_store_release(seq, doorbell_load_relaxed(seq) + 1u);
     }
 }
 
@@ -503,7 +538,7 @@ __global__ void copy_i32_segs_from_mapped_kernel(MappedSegs s) {
 }
 
 void copy_i32_segs_from_mapped(const MappedSegs& s, void* stream) {
-    if (s.count < 1 || s.count > kMappedSegs) throw std::invalid_argument("copy_i32_segs_from_mapped: 1 to 6 segments");
+    if (s.count < 1 || s.count > kMappedSegs) basalt::throw_invalid("copy_i32_segs_from_mapped: 1 to 6 segments");
     int64_t n = 0;
     for (int k = 0; k < s.count; ++k) n += s.n[k];
     if (n <= 0) return;

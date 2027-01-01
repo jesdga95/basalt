@@ -10,6 +10,7 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
@@ -28,14 +29,9 @@ const char* image_failure_reason() {
     return (reason && reason[0] != '\0') ? reason : "unreadable image";
 }
 
-}  // namespace
-
-bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err, int64_t max_pixels, std::vector<uint8_t>* alpha) {
+bool image_header(const uint8_t* data, size_t len, int64_t max_pixels, int& w, int& h, int& c, std::string& err) {
     if (data == nullptr || len == 0) { err = "empty image"; return false; }
     const int n = (int) std::min<size_t>(len, 0x7fffffff);
-    int w = 0, h = 0, c = 0;
-    // The header first: a file that claims more pixels than the guard allows is refused before the decode allocates
-    // anything.  stb's own size checks still apply afterwards.
     if (!stbi_info_from_memory(data, n, &w, &h, &c) || w <= 0 || h <= 0) {
         err = image_failure_reason();
         return false;
@@ -46,9 +42,55 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
         err = "the image is " + std::to_string(w) + "x" + std::to_string(h) + " pixels; the limit is " + limit;
         return false;
     }
+    return true;
+}
+
+// The turn of a JPEG that begins with an EXIF block of one tag, its Orientation, as serve/engine/vision.py writes it.
+Turn orientation(const uint8_t* data, size_t len) {
+    static constexpr uint8_t kBlock[] = {0xff, 0xd8, 0xff, 0xe1, 0, 34, 'E', 'x', 'i', 'f', 0, 0, 'M', 'M', 0, 42, 0, 0, 0, 8,
+                                         0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0};
+    const int o = len > sizeof kBlock && std::memcmp(data, kBlock, sizeof kBlock) == 0 ? data[sizeof kBlock] : 1;
+    return {o >= 5 && o <= 8, o == 2 || o == 3 || o == 7 || o == 8, o == 3 || o == 4 || o == 6 || o == 7};
+}
+
+}  // namespace
+
+Image upright(Image c, const Turn& t) {
+    if (!t.transpose && !t.flip_x && !t.flip_y) return c;
+    Image u;
+    u.w = t.transpose ? c.h : c.w;
+    u.h = t.transpose ? c.w : c.h;
+    u.rgb.resize(c.rgb.size());
+    const ptrdiff_t across = t.flip_x ? -3 : 3, along = (ptrdiff_t) c.w * (t.flip_y ? -3 : 3);
+    const uint8_t* first = &c.rgb[((size_t) (t.flip_y ? c.h - 1 : 0) * c.w + (t.flip_x ? c.w - 1 : 0)) * 3];
+    const ptrdiff_t right = t.transpose ? along : across, down = t.transpose ? across : along;
+    // A row of a picture that lies on its side is a column of the stored one, each pixel in another cache line: in small squares.
+    const int side = t.transpose ? 64 : std::max(u.w, u.h);
+    for (int y0 = 0; y0 < u.h; y0 += side)
+        for (int x0 = 0; x0 < u.w; x0 += side)
+            for (int y = y0; y < std::min(y0 + side, u.h); ++y)
+                for (int x = x0; x < std::min(x0 + side, u.w); ++x)
+                    std::memcpy(&u.rgb[((size_t) y * u.w + x) * 3], first + y * down + x * right, 3);
+    return u;
+}
+
+bool image_dimensions(const uint8_t* data, size_t len, Size& out, std::string& err, int64_t max_pixels) {
+    int w = 0, h = 0, c = 0;
+    if (!image_header(data, len, max_pixels, w, h, c, err)) return false;
+    out = orientation(data, len).transpose ? Size{h, w} : Size{w, h};
+    return true;
+}
+
+bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err, int64_t max_pixels, std::vector<uint8_t>* alpha) {
+    const int n = (int) std::min<size_t>(len, 0x7fffffff);
+    int w = 0, h = 0, c = 0;
+    // The header first: a file that claims more pixels than the guard allows is refused before the decode allocates
+    // anything.  stb's own size checks still apply afterwards.
+    if (!image_header(data, len, max_pixels, w, h, c, err)) return false;
     if (alpha) alpha->clear();
     const bool keep = alpha && (c == 2 || c == 4);   // grey or colour with an alpha channel (or a transparent colour)
-    uint8_t* px = stbi_load_from_memory(data, n, &w, &h, &c, keep ? 4 : 3);
+    std::unique_ptr<uint8_t, decltype(&stbi_image_free)> px(
+        stbi_load_from_memory(data, n, &w, &h, &c, keep ? 4 : 3), &stbi_image_free);
     if (!px) {
         err = image_failure_reason();
         return false;
@@ -59,16 +101,18 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
         const size_t np = (size_t) w * h;
         out.rgb.resize(np * 3);
         alpha->resize(np);
+        const uint8_t* p = px.get();
         for (size_t i = 0; i < np; ++i) {
-            out.rgb[i * 3] = px[i * 4];
-            out.rgb[i * 3 + 1] = px[i * 4 + 1];
-            out.rgb[i * 3 + 2] = px[i * 4 + 2];
-            (*alpha)[i] = px[i * 4 + 3];
+            out.rgb[i * 3] = p[i * 4];
+            out.rgb[i * 3 + 1] = p[i * 4 + 1];
+            out.rgb[i * 3 + 2] = p[i * 4 + 2];
+            (*alpha)[i] = p[i * 4 + 3];
         }
     } else {
-        out.rgb.assign(px, px + (size_t) w * h * 3);
+        out.rgb.assign(px.get(), px.get() + (size_t) w * h * 3);
+        px.reset();
+        out = upright(std::move(out), orientation(data, len));
     }
-    stbi_image_free(px);
     return true;
 }
 
@@ -250,14 +294,14 @@ void resample_y_scalar(const uint8_t* src, uint8_t* dst, int iw, int oh, const T
 
 namespace {
 
-void resample_x(const uint8_t* src, uint8_t* dst, int iw, int ih, int ow, const detail::Taps& t) {
+void resample_x(const uint8_t* src, uint8_t* dst, int iw, int ih, int ow, const Taps& t) {
 #if defined(BASALT_ARCH_X86)
     if (use_avx2()) { detail::resample_x_avx2(src, dst, iw, ih, ow, t); return; }
 #endif
     detail::resample_x_scalar(src, dst, iw, ih, ow, t);
 }
 
-void resample_y(const uint8_t* src, uint8_t* dst, int iw, int oh, const detail::Taps& t) {
+void resample_y(const uint8_t* src, uint8_t* dst, int iw, int oh, const Taps& t) {
 #if defined(BASALT_ARCH_X86)
     if (use_avx2()) { detail::resample_y_avx2(src, dst, iw, oh, t); return; }
 #endif
@@ -275,7 +319,9 @@ void resample_y_row_ring(const uint8_t* ring, int ring_cap, int start_slot, int 
     detail::resample_y_row_ring_scalar(ring, ring_cap, start_slot, cnt, k, dst_row, row_bytes);
 }
 
-Image resize_bicubic(const Image& s, int ow, int oh) {
+}  // namespace
+
+Image resample(const Image& s, int ow, int oh, const std::function<Taps(int in, int out)>& taps) {
     Image d;
     d.w = ow;
     d.h = oh;
@@ -285,8 +331,7 @@ Image resize_bicubic(const Image& s, int ow, int oh) {
         // the vertical pass first when the height shrinks by more than twice what the width does.
         // Stream 8-row horizontal batches through an L2-resident ring buffer instead of materialising the full ow x s.h
         // intermediate image, keeping the exact same uint8 intermediate values byte for byte.
-        const auto tx = detail::make_taps(s.w, ow);
-        const auto ty = detail::make_taps(s.h, oh);
+        const Taps tx = taps(s.w, ow), ty = taps(s.h, oh);
         d.rgb.resize((size_t) ow * oh * 3);
         if (s.w <= 0 || s.h <= 0 || ow <= 0 || oh <= 0) return d;
         const int ring_cap = std::min(s.h, (ty.max_count + 15) & ~7);
@@ -308,23 +353,19 @@ Image resize_bicubic(const Image& s, int ow, int oh) {
         }
     } else if (hx) {
         d.rgb.resize((size_t) ow * s.h * 3);
-        resample_x(s.rgb.data(), d.rgb.data(), s.w, s.h, ow, detail::make_taps(s.w, ow));
+        resample_x(s.rgb.data(), d.rgb.data(), s.w, s.h, ow, taps(s.w, ow));
     } else if (hy) {
         d.rgb.resize((size_t) s.w * oh * 3);
-        resample_y(s.rgb.data(), d.rgb.data(), s.w, oh, detail::make_taps(s.h, oh));
+        resample_y(s.rgb.data(), d.rgb.data(), s.w, oh, taps(s.h, oh));
     } else {
         d.rgb = s.rgb;
     }
     return d;
 }
 
-}  // namespace
+Image resize_bicubic_to(const Image& src, int w, int h) { return resample(src, w, h, detail::make_taps); }
 
-Image resize_bicubic_to(const Image& src, int w, int h) { return resize_bicubic(src, w, h); }
-
-Image to_canvas(const Image& src, Size target) {
-    return resize_bicubic(src, target.w, target.h);
-}
+Image to_canvas(const Image& src, Size target) { return resize_bicubic_to(src, target.w, target.h); }
 
 void normalize_planar(const Image& c, std::vector<float>& out) {
     const size_t n = (size_t) c.w * c.h;

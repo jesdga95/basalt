@@ -9,12 +9,12 @@
 #include "basalt/kernels/cpu/mxfp4_neon.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "../../../src/kernels/cpu/sectors/async.hpp"
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -503,7 +503,7 @@ int check_sparse_down(int H, int FF) {
     int bad_sp = (!moved || !round) ? 1 : 0;
     std::printf("  permute_down_colmajor (%dx%d): %zu bytes, round trip %s\n", H, FF, w_perm.size(),
                 moved && round ? "byte-exact" : "FAIL");
-    if (!cpu::cpu_avx2_ok()) return bad_sp;
+    if (!cpu::cpu_avx2_ok() || FF % 64 != 0) return bad_sp;
     for (bool wide : {false, true}) {
         if (wide && !cpu::cpu_avx512_novbmi_ok()) continue;
         rng.seed(4051 + H);   // the same h on both ISAs
@@ -579,9 +579,10 @@ int check_sparse_down(int H, int FF) {
                 if (nt == 3 && off == 0) {   // 64-row parts: the same bits as the whole rows
                     std::vector<std::vector<float>> sl(3, std::vector<float>(H, -99.f));
                     float* sp[3] = {sl[0].data(), sl[1].data(), sl[2].data()};
-                    sparse(w_perm.data(), H, FF, ffp, 3, sp, 0, 64);
-                    sparse(w_perm.data(), H, FF, ffp, 3, sp, 64, 320);
-                    sparse(w_perm.data(), H, FF, ffp, 3, sp, 320, H);
+                    const int cut1 = std::min(H, 64), cut2 = std::min(H, 320);
+                    if (cut1 > 0) sparse(w_perm.data(), H, FF, ffp, 3, sp, 0, cut1);
+                    if (cut2 > cut1) sparse(w_perm.data(), H, FF, ffp, 3, sp, cut1, cut2);
+                    if (H > cut2) sparse(w_perm.data(), H, FF, ffp, 3, sp, cut2, H);
                     for (int t = 0; t < 3; ++t)
                         if (std::memcmp(sp[t], dn_out[t], (size_t) H * sizeof(float)) != 0) ++bad_sp;
                 }
@@ -836,6 +837,10 @@ int main(int argc, char** argv) {
         bad += check(256, 33, true, false, m, cpu::SwiGlu{0.f, 0.f, 0.f, true});
         bad += check(2048, 37, true, false, m, cpu::SwiGlu{0.f, 4.f, 25.f, false});
         bad += check(2304, 37, false, false, m);
+        if (m == Mode::Avx512) {   // odd npairs (n % 128 == 64) + R=4/R=2/R=1 row tails
+            bad += check(192, 11, true, false, m);
+            bad += check(192, 11, false, false, m);
+        }
         if (m == Mode::Neon) {   // odd block counts (nb = 1, 3, 5) exercise the 1..3 block tail loop
             bad += check(32, 17, false, false, m);
             bad += check(96, 17, true, false, m);
@@ -860,10 +865,14 @@ int main(int argc, char** argv) {
         cpu::mxfp4_neon_down_rows(nullptr, 0, 256, nullptr, 0, nullptr, 0, 1);
     } else if (cpu::cpu_avx512_novbmi_ok()) {
         cpu::mxfp4_512_gu_rows(nullptr, 0, 0, 256, cpu::SwiGlu{}, nullptr, 0, nullptr, 0, 1);
+        cpu::mxfp4_512_gu_rows(nullptr, 0, 0, 256, cpu::SwiGlu{}, nullptr, 4, nullptr, 3, 3);
         cpu::mxfp4_512_down_rows(nullptr, 0, 256, nullptr, 0, nullptr, 0, 1);
+        cpu::mxfp4_512_down_rows(nullptr, 0, 256, nullptr, 4, nullptr, 5, 2);
     }
     bad += check_sectors(bench);
     bad += check_dispatch();
+    bad += check_sparse_down(64, 32);      // single chunk, single group
+    bad += check_sparse_down(192, 96);     // odd chunk count (3) and odd group count (3)
     bad += check_sparse_down(1024, 2048);
     bad += check_sparse_down(768, 4096);   // a gateless MXFP4 expert of 768 x 4096
     std::printf("mxfp4_cpu_rows_test: %s\n", bad ? "FAIL" : "PASS");

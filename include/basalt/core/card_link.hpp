@@ -32,6 +32,8 @@ int enable_peer_access(int n, int& tried);
 /// run. `samples`, when given, gets every accepted burst's reading, rounds separated by |.
 /// `quiet` drains concurrent host reads before the last round so at least one round has the link to itself.
 double probe_h2d_gbps(std::string* samples = nullptr, const std::function<void()>& quiet = {});
+/// What it page-locks while it runs.
+inline constexpr uint64_t kLinkProbeBytes = 256ull << 20;
 
 /// Bytes free on `device` now; 0 when it cannot be read.
 uint64_t card_free_bytes(int device);

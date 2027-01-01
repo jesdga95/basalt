@@ -219,17 +219,26 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
 
 // Up to 8 entries of one expert on one band: each of the block's NWARP warps takes a run of the band's 128-input
 // blocks, and their sums are added in warp order.
+// Both PAIR1 launchers select six warps only for an even split. Divide
+// once before multiplying so the preload and row loops share the stride.
+template<int NWARP>
+__device__ __forceinline__ int row_block_start(int warp, int nb) {
+    if constexpr (NWARP == 6) return warp * (nb / NWARP);
+    return warp * nb / NWARP;
+}
+
 template<int K2, int N, int NWARP, int W = 16>
 __device__ __forceinline__ void band_entries(const uint32_t* __restrict__ tiles, const ActRef& x, size_t row0, int nc,
                                              int n_in, float* __restrict__ out, int n_out, int band,
                                              float (*part)[8][16], uint32_t (*wsmem)[2][4][32], bool preloaded,
                                              bool more) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = n_in / kHad;
+    const int b0 = row_block_start<NWARP>(warp, nb), b1 = row_block_start<NWARP>(warp + 1, nb);
     if (nc <= 4)
-        band_rows<K2, N, true, W>(tiles, warp * nb / NWARP, (warp + 1) * nb / NWARP, x, row0, nc, n_in, part[warp],
+        band_rows<K2, N, true, W>(tiles, b0, b1, x, row0, nc, n_in, part[warp],
                                   N > 0 ? wsmem[warp] : nullptr, lane, preloaded);
     else
-        band_rows<K2, N, false, W>(tiles, warp * nb / NWARP, (warp + 1) * nb / NWARP, x, row0, nc, n_in, part[warp],
+        band_rows<K2, N, false, W>(tiles, b0, b1, x, row0, nc, n_in, part[warp],
                                    N > 0 ? wsmem[warp] : nullptr, lane, preloaded);
     __syncthreads();
     if (threadIdx.x < 16 * nc) {

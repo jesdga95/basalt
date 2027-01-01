@@ -4,6 +4,7 @@ import http.client
 import json
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
@@ -71,6 +72,18 @@ class TextService(unittest.TestCase):
         self.assertEqual(usage["prompt_tokens"], want)
         self.assertIn("<|im_start|>user\nhi<|im_end|>", self.engine.seen_text)
 
+    def test_lone_surrogates_in_chat_content_reach_both_prompt_paths_as_replacement_text(self):
+        request = self.chat("broken \ud83d, intact 🚀, and broken \udfff", max_tokens=8)
+        expected = "broken �, intact 🚀, and broken �"
+        for takes_text in (True, False):
+            with self.subTest(takes_text=takes_text), mock.patch.object(self.engine, "takes_text", takes_text):
+                status, body = self.post("/v1/chat/completions", request)
+                self.assertEqual(status, 200, body)
+                self.assertIn(expected, self.engine.tok.decode(self.engine.last_prompt))
+        status, body = self.post("/apply-template", request)
+        self.assertEqual(status, 200, body)
+        self.assertIn(expected, json.loads(body)["prompt"])
+
     def test_anthropic_message_start_has_the_counted_input_tokens(self):
         status, body = self.post("/v1/messages", {"model": "basalt", "max_tokens": 8, "stream": True,
                                                   "messages": [{"role": "user", "content": "hi"}]})
@@ -93,6 +106,13 @@ class TextService(unittest.TestCase):
             usage = response["usage"]
             self.assertEqual(usage["input_tokens"], len(ByteTokenizer().encode(self.engine.seen_text, parse_special=True)))
             self.assertEqual(usage["total_tokens"], usage["input_tokens"] + usage["output_tokens"])
+
+    def test_ceiling_before_engine_tokenization(self):
+        with mock.patch.object(self.svc, "max_output_tokens", 1):
+            for args in ({}, {"max_tokens": CTX * 2}):
+                status, body = self.post("/v1/chat/completions", self.chat("hi", **args))
+                self.assertEqual(status, 200, body)
+                self.assertEqual(json.loads(body)["usage"]["completion_tokens"], 1)
 
     def test_a_prompt_over_the_context_is_a_400_before_streaming(self):
         for stream in (False, True):

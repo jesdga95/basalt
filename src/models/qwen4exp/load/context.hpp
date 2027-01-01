@@ -6,6 +6,7 @@
 #include "basalt/model/stage_tuner.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "dense_i8.hpp"
+#include "dense_stq.hpp"
 #include "helpers.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
@@ -36,6 +37,7 @@ struct Context {
     std::vector<int>* split_devs = nullptr;
     bool* split_same = nullptr;
     const DenseI8* dense_i8 = nullptr;   ///< the int8 projections by layer (meta.dense_i8)
+    const DenseStq* dense_stq = nullptr;   ///< the dense STQ-Trellis projections by layer (meta.dense_stq)
     LayerSplit* split = nullptr;   ///< gpu-mode split: the stages' cut, behind the shared SplitHooks driver
     bool* multi_gpu = nullptr;
     bool* pipe_batch_want = nullptr;
@@ -72,6 +74,7 @@ struct Context {
     basalt::core::Doorbell* db = nullptr;
     basalt::kernels::PleTable* ple_table = nullptr;
     basalt::vision::CudaEncoder* vis_enc = nullptr;
+    basalt::vision::CudaEncoder* aux_vis_enc = nullptr;
     float ** d_parts = nullptr;
     std::vector<std::unique_ptr<GpuStage>>* stages = nullptr;
     GpuStage *const* last_st = nullptr;

@@ -77,8 +77,14 @@ bool cpu_avx512_novbmi_ok();
 bool cpu_avx2_ok();
 /// Whether this CPU (and its OS) also has the 256-bit AVX-VNNI instructions (`vpdpwssd`, `vpdpbusd`) and BMI2.
 bool cpu_avxvnni_ok();
+/// Whether AVX2 code can use GFNI byte transforms.
+bool cpu_gfni_ok();
+/// Whether AVX2 and BMI2 are available with the hardware-fast PDEP/PEXT implementation. Unknown processors and
+/// processors with the older microcoded implementation return false.
+bool cpu_bmi2_fast_ok();
 /// Whether this CPU (and its OS) also has the 256-bit AVX-VNNI-INT8 instructions (`vpdpbssd`).
 bool cpu_avxvnni_int8_ok();
+bool cpu_avxneconvert_ok();
 /// Whether this CPU (and its OS) runs AVX (Sandy Bridge and newer): the AVX1 router dot (kq_avx1.cpp).
 bool cpu_avx1_ok();
 /// The cap on the probes above (3 = no cap, 2 = AVX2, 1 = AVX, 0 = SSE4.2); always 3.
@@ -111,9 +117,22 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
                              int64_t n_embd, int64_t n_ff, float swiglu_limit = 0.f);
 /// The layout of a model with no routed experts (a dense model): `n_layers` layers, no expert, every blob 0 bytes, nothing native.
 void expert_layout_none(int64_t n_layers);
+/// `full` with n_ff halved (512 -> 256) in `half`, the process-wide layout untouched; refuses what `expert_layout_halve_ff` does.
+bool expert_layout_halved(const ExpertLayout& full, ExpertLayout& half, std::string& err);
 /// Halves n_ff (512 -> 256) in the global expert layout for TP=2 tensor-parallel MoE; refuses a layout whose layers
 /// are not all NVFP4 2048 x 512.  Must be called AFTER ExpertSource::open() has snapshotted the full on-disk blob sizes.
 bool expert_layout_halve_ff(std::string& err);
+/// `layout` as the process-wide layout until the end of the scope, then the one before it again.
+class ExpertLayoutScope {
+public:
+    explicit ExpertLayoutScope(ExpertLayout layout);
+    ~ExpertLayoutScope();
+    ExpertLayoutScope(const ExpertLayoutScope&) = delete;
+    ExpertLayoutScope& operator=(const ExpertLayoutScope&) = delete;
+
+private:
+    ExpertLayout before_;
+};
 /// The newest layout version this engine reads.
 inline constexpr int kExpertLayoutVersion = 8;   // v6: NVFP4 scale tail; v7: up_type column; v8: per-expert types/sizes
 

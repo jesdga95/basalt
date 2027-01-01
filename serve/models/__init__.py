@@ -34,6 +34,7 @@ class Dialect:
     call_newlines = 2                       # newlines the model writes between its thinking and a call
     image_pad = "<|image_pad|>"             # the prompt token that stands for one row of an image's embeddings
     image_start = "<|vision_start|>"        # the token an image's pad run follows ("" : every pad is an image row)
+    image_end = ""                          # optional closing token; when set, streaming wrappers must close after the pad run
     video_pad = ""                          # the prompt token for one row of a video group ("": the model reads no video)
     video_marker = ""                       # what the template writes for a video, replaced by video_text
     video_max_tokens = 0                    # one video's merged tokens when --video-max-tokens is not given (0: the server's)
@@ -49,6 +50,7 @@ class Dialect:
     none_effort = False                     # the template has a `none` level that still opens a short thinking block
     late_system = False                     # a system message after the first keeps its role (else it is sent as the user's)
     capped_finish = False                   # the parser's finish() takes `capped`: the token cap ended the output
+    cancel_capped_finish = False            # a cancelled generation also passes `capped=True` to finish()
     # what the model's template does with a conversation, as llama.cpp's /props `chat_template_caps` names it
     caps = {"supports_tool_calls": False, "supports_parallel_tool_calls": False, "supports_reasoning_effort": False,
             "supports_system_role": False, "supports_preserve_reasoning": False}
@@ -99,6 +101,12 @@ class Dialect:
     def parser_for_prompt(self, prompt, tokenizer, thinking, tools, stream_tools=True, grammar=None):
         """Start a parser for a rendered prompt; some templates may have already opened the reasoning channel."""
         return self.parser(thinking, tools, stream_tools=stream_tools)
+
+    def configure_tool_calls(self, parser, force: str | None, parallel: bool = True) -> None:
+        """Pass request-level tool-call constraints (`force`, `parallel`) to `parser`."""
+
+    def configure_streaming(self, parser, stream_tool_args: bool = False) -> None:
+        """Pass optional streaming behavior to a parser."""
 
     def literal_tags(self, controls) -> dict[str, str]:
         """Texts that stay plain text inside a message, with the private-use mark standing for each while the

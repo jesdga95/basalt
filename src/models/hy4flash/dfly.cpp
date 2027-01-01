@@ -549,7 +549,7 @@ void DflyRunner::copy_block(float* host, int rows, void* stream) const {
 }
 
 bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std::string& err,
-                        const std::function<void(int, int32_t)>& on_row, const std::function<bool(const float*, int)>& need) {
+                        const std::function<void(int, int32_t)>& on_row, const std::function<bool(const float*, int)>& need, bool sampled_chance) {
     Impl& p = *p_;
     const core::OnDevice on(p.device);
     made = 0;
@@ -623,7 +623,14 @@ bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std:
                 if (j == 0) p.mm(w.head_q8, p.z, E, p.logits, d.vocab, E, d.vocab, p.n, st);
                 p.mm(w.lc_out, p.hcout + E, d.lc_rank, p.delta, d.vocab, d.lc_rank, d.vocab, 1, st);
                 bk::add_scaled(p.delta, p.logits + (size_t) j * d.vocab, nullptr, d.vocab, st);
-                if (!bk::sample_greedy_cluster(p.delta, 1, d.vocab, p.pick, st)) {
+                if (sampled_chance && need) {
+                    // need already consumed the raw confidence. Reuse its buffers for the winner's probability.
+                    if (!bk::sample_greedy_top_prob(p.delta, 1, d.vocab, nullptr, p.pick, p.craw, st)) {
+                        why = "dfly: corrected top probability unavailable";
+                        return false;
+                    }
+                    cudaMemcpyAsync(p.h_conf, p.craw, sizeof(float), cudaMemcpyDeviceToHost, st);
+                } else if (!bk::sample_greedy_cluster(p.delta, 1, d.vocab, p.pick, st)) {
                     why = "dfly: corrected greedy selection unavailable";
                     return false;
                 }
@@ -639,6 +646,7 @@ bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std:
             return false;
         }
         tok = *p.h_tok;
+        if (sampled_chance && need && d.lc_rank) chance = dfly_sampled_chance(chance, *p.h_conf);
         if (!need) chance = 1.0f / (1.0f + std::exp(-(*p.h_conf + p.bias)));
         return true;
     };
@@ -714,7 +722,7 @@ model::Result DflyHook::draft_begin(int32_t anchor, int64_t pos, int n, const st
 }
 
 model::Result DflyHook::draft_end(int32_t* ids, float* conf, int max_n, int& n, void* stream,
-                                  const model::ModelSession::DraftNeed& need) {
+                                  const model::ModelSession::DraftNeed& need, bool sampled_chance) {
     if (!runner_) return {model::Status::NotImplemented, "hy4flash: the pack has no drafter, or --spec is 0"};
     n = 0;
     if (pending_ == 0) return {};
@@ -726,7 +734,7 @@ model::Result DflyHook::draft_end(int32_t* ids, float* conf, int max_n, int& n, 
     int made = 0;
     std::function<bool(const float*, int)> wanted;
     if (need) wanted = [&](const float* c, int j) { return j < most && need(c, j, most); };
-    if (!runner_->finish(tok, ch, made, stream, err, on_row_, wanted)) return {model::Status::Error, "hy4flash: " + err};
+    if (!runner_->finish(tok, ch, made, stream, err, on_row_, wanted, sampled_chance)) return {model::Status::Error, "hy4flash: " + err};
     if (dump_pos_ >= 0 && !dump_.empty()) {   // --diag-dump: what the block computed
         std::vector<float> z((size_t) w_->dims.query_rows(block) * w_->dims.E), a(w_->dims.E), m(w_->dims.E);
         runner_->copy_block(z.data(), w_->dims.query_rows(block), stream);

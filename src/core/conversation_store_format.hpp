@@ -8,6 +8,7 @@
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -162,6 +163,89 @@ uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImag
 
 uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, uint64_t adapter);
 
+// Computes prefix keys for a conversation's token stream and images in a single Xxh64Stream pass.
+// Records the root checkpoint and block boundaries while advancing so load's call order (live, root, blocks)
+// never re-hashes tokens from 0, and advances an image cursor monotonically when `imgs` is sorted by `start`.
+// Any query behind the stream cursor that was not cached falls back to key_of().
+class PrefixKeyCursor {
+public:
+    PrefixKeyCursor(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, uint64_t adapter,
+                    int64_t root_tokens = -1, int64_t block_step = 0, int64_t n_blocks = 0)
+        : ids_(ids), imgs_(imgs), adapter_(adapter), stream_(adapter_seed(adapter)),
+          imgs_sorted_(std::is_sorted(imgs.begin(), imgs.end(),
+                                      [](const ConversationImageKey& a, const ConversationImageKey& b) {
+                                          return a.start < b.start;
+                                      })),
+          root_tokens_(root_tokens) {
+        if (block_step > 0 && n_blocks > 0) {
+            const int64_t max_blocks = static_cast<int64_t>(ids.size() / static_cast<size_t>(block_step));
+            n_blocks_ = std::min(n_blocks, max_blocks);
+            if (n_blocks_ > 0) block_step_ = block_step;
+        }
+    }
+
+    uint64_t at(int64_t prefix_tokens) {
+        if (root_ready_ && prefix_tokens == root_tokens_) return root_key_;
+        if (block_step_ > 0 && prefix_tokens > 0 && prefix_tokens % block_step_ == 0) {
+            const int64_t b = prefix_tokens / block_step_ - 1;
+            if (b >= 0 && static_cast<size_t>(b) < block_keys_.size()) return block_keys_[static_cast<size_t>(b)];
+        }
+        if (static_cast<size_t>(prefix_tokens) < hashed_)
+            return key_of(ids_.data(), static_cast<size_t>(prefix_tokens), imgs_, adapter_);
+        for (;;) {
+            int64_t stop = prefix_tokens;
+            if (!root_ready_ && root_tokens_ >= 0 && static_cast<size_t>(root_tokens_) >= hashed_ && root_tokens_ < stop)
+                stop = root_tokens_;
+            if (next_block_ < n_blocks_) {
+                const int64_t bt = (next_block_ + 1) * block_step_;
+                if (bt >= static_cast<int64_t>(hashed_) && bt < stop) stop = bt;
+            }
+            const size_t n = static_cast<size_t>(stop);
+            if (n > hashed_) {
+                stream_.update(ids_.data() + hashed_, (n - hashed_) * sizeof(int32_t));
+                hashed_ = n;
+            }
+            const uint64_t k = key_at(stream_.digest(), stop);
+            if (!root_ready_ && stop == root_tokens_) {
+                root_key_ = k;
+                root_ready_ = true;
+            }
+            if (next_block_ < n_blocks_ && stop == (next_block_ + 1) * block_step_) {
+                block_keys_.push_back(k);
+                ++next_block_;
+            }
+            if (stop == prefix_tokens) return k;
+        }
+    }
+
+private:
+    uint64_t key_at(uint64_t ids_hash, int64_t tokens) {
+        if (!imgs_sorted_) return key_from_ids_hash(ids_hash, static_cast<size_t>(tokens), imgs_);
+        while (img_end_ < imgs_.size() && imgs_[img_end_].start < tokens) ++img_end_;
+        uint64_t h = ids_hash;
+        for (size_t i = 0; i < img_end_; ++i) {
+            h = conversation_store_hash(&imgs_[i].start, sizeof imgs_[i].start, h);
+            h = conversation_store_hash(&imgs_[i].hash, sizeof imgs_[i].hash, h);
+        }
+        return h;
+    }
+
+    const std::vector<int32_t>& ids_;
+    const std::vector<ConversationImageKey>& imgs_;
+    uint64_t adapter_ = 0;
+    Xxh64Stream stream_;
+    bool imgs_sorted_ = true;
+    size_t hashed_ = 0;
+    size_t img_end_ = 0;
+    int64_t root_tokens_ = -1;
+    uint64_t root_key_ = 0;
+    bool root_ready_ = false;
+    int64_t block_step_ = 0;
+    int64_t n_blocks_ = 0;
+    int64_t next_block_ = 0;
+    std::vector<uint64_t> block_keys_;
+};
+
 // the images of `all` that start before `tokens`
 std::vector<ConversationImageKey> imgs_below(const std::vector<ConversationImageKey>& all, int64_t tokens);
 
@@ -234,9 +318,10 @@ bool read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& ta
 
 // Reads the parts with a few threads (each its own aligned buffer of kPiece bytes from `bufs`, allocated on first
 // use and kept; one that could not be allocated is tried again on the next read), up to the first failure; a fault
-// names the file it was in.
+// names the file it was in.  `landed` grows by each piece as it lands.
 Read read_parts(const std::vector<Source>& files, const std::vector<Part>& parts, uint64_t& bytes_read,
-                std::string& error, size_t& bad_file, std::vector<std::unique_ptr<Aligned>>& bufs);
+                std::string& error, size_t& bad_file, std::vector<std::unique_ptr<Aligned>>& bufs,
+                std::atomic<uint64_t>* landed = nullptr);
 
 // the K/V shapes a conversation file records: a layer's bytes per cell (k, v and their scales) and per pooled row
 struct Rate {
@@ -332,6 +417,7 @@ struct ConversationStore::Entry {
     uint64_t id = 0;                          ///< monotonic entry identity (stable across vector erasures)
     std::string name;                         ///< file name in the directory
     uint64_t key = 0, bytes = 0, used = 0;
+    uint64_t hits = 0;                        ///< restores (including RAM-tier hits before spilling to disk)
     int64_t mtime = 0;                        ///< last written or read, by any process (the file's write time)
     bool mine = true;                         ///< written under this identity (others count for the budget only)
     uint64_t adapter = 0;

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import sys
@@ -102,7 +103,10 @@ class LiveRate(unittest.TestCase):
         self.assertEqual(done_line(0, 100, 0, "stop", False, None, None, 0.0),
                          "[server] s1 done  pp=100/0c  tg=0  end=stop")
         self.assertEqual(done_line(None, 100, 7, "error", False, None, 0.5, 21.0),
-                         "[server] s? done  pp=100/0c  tg=7  ttft=0.5s  end=error")
+                         "[server] s? done  input=100  pp=?/?c  tg=7  ttft=0.5s  end=error")
+        self.assertEqual(done_line(0, 80203, 0, "error", False, None, None, 0.0),
+                         "[server] s1 done  input=80203  pp=?/?c  tg=0  end=error")
+        self.assertIn("pp=3839/3838c", done_line(0, 3839, 10, "error", False, tm, None, 0.0))
         self.assertIn("tg=20 21.0t/s", done_line(0, 100, 20, "stop", False, None, 0.5, 21.0))
 
     def live(self, rows, now):
@@ -308,11 +312,13 @@ class LiveRate(unittest.TestCase):
         try:
             body = json.dumps({"model": "basalt", "max_tokens": self.TOKENS, "stream": True,
                                "messages": [{"role": "user", "content": "hi"}]}).encode()
-            with urllib.request.urlopen(urllib.request.Request(base + "/v1/chat/completions", data=body,
-                                                               headers={"Content-Type": "application/json"}),
-                                        timeout=30) as r:
+            log = io.StringIO()
+            req = urllib.request.Request(base + "/v1/chat/completions", data=body,
+                                         headers={"Content-Type": "application/json"})
+            with contextlib.redirect_stdout(log), urllib.request.urlopen(req, timeout=30) as r:
                 text = r.read().decode()
             self.assertIn('"error"', text)
+            self.assertIn("pp=?/?c  tg=3", log.getvalue())
             row = svc.metrics()["requests"][0]
             self.assertEqual(row["finish"], "error")
             self.assertEqual(row["output_tokens"], 3)
@@ -415,14 +421,21 @@ class WebApp(unittest.TestCase):
         code, ctype, body = self.get("/")
         self.assertEqual(code, 200)
         self.assertIn("text/html", ctype)
-        self.assertIn(b"\"web/app.js\"", body)   # relative (works behind a path-prefixed proxy)
-        for icon in (b'"web/favicon.svg"', b'"web/favicon-32.png"', b'"web/apple-touch-icon.png"'):
-            self.assertIn(icon, body)
-        self.assertLess(body.index(b'"web/app.css"'), body.index(b'"web/rtl.css"'))
-        for path, want in (("/web/app.js", "javascript"), ("/web/app.css", "text/css"), ("/web/rtl.css", "text/css"),
+        web = ROOT / "serve" / "web"
+        for name in ("app.js", "favicon.svg", "favicon-32.png", "apple-touch-icon.png",
+                     "app.css", "monitor_share.css", "chat_bench.css", "buddy.css", "rtl.css"):
+            with self.subTest(name=name):   # relative (works behind a path-prefixed proxy), versioned by content hash
+                v = hashlib.sha256((web / name).read_bytes()).hexdigest()[:10]
+                self.assertIn(b'"web/' + name.encode() + b'?v=' + v.encode() + b'"', body)
+        self.assertLess(body.index(b'"web/app.css?v='), body.index(b'"web/monitor_share.css?v='))
+        self.assertLess(body.index(b'"web/monitor_share.css?v='), body.index(b'"web/chat_bench.css?v='))
+        self.assertLess(body.index(b'"web/chat_bench.css?v='), body.index(b'"web/buddy.css?v='))
+        self.assertLess(body.index(b'"web/buddy.css?v='), body.index(b'"web/rtl.css?v='))
+        for path, want in (("/web/app.js", "javascript"), ("/web/app.css", "text/css"),
+                           ("/web/monitor_share.css", "text/css"), ("/web/chat_bench.css", "text/css"), ("/web/rtl.css", "text/css"),
                            ("/web/mark.svg", "image/svg+xml"),
                            ("/web/favicon.svg", "image/svg+xml"), ("/web/favicon-32.png", "image/png"),
-                           ("/web/apple-touch-icon.png", "image/png"), ("/web/salty-card-wave.webp", "image/webp"),
+                           ("/web/apple-touch-icon.png", "image/png"), ("/web/salty-cards.webp", "image/webp"),
                            ("/web/buddy.css", "text/css"), ("/web/buddy-art.js", "javascript"), ("/web/salty-pixel.webp", "image/webp"),
                            ("/fonts/geist-latin-wght.woff2", "font/woff2"),
                            ("/fonts/geist-mono-latin-wght.woff2", "font/woff2")):
@@ -652,6 +665,33 @@ class UsageAndStatus(unittest.TestCase):
         last = self.chat("/v1/chat/completions", stream=True)[-1]
         self.assertEqual(last["usage"]["prompt_tokens_details"]["cached_tokens"], ClockedEngine.REUSED)
         self.assertEqual(last["timings"]["cache_n"], ClockedEngine.REUSED)
+
+    def test_responses_timings(self):
+        for stream in (False, True):
+            for limit, want in ((20, "completed"), (1, "incomplete")):
+                with self.subTest(stream=stream, max_output_tokens=limit):
+                    body = {"model": "basalt", "input": "hi", "max_output_tokens": limit, "stream": stream}
+                    status, raw = self.request("/v1/responses", body)
+                    self.assertEqual(status, 200)
+                    if stream:
+                        events = [json.loads(line[6:]) for line in raw.decode().splitlines()
+                                  if line.startswith("data: {")]
+                        for event in events[:-1]:
+                            self.assertNotIn("timings", event)
+                            self.assertNotIn("timings", event.get("response", {}))
+                        self.assertEqual(events[-1]["type"], f"response.{want}")
+                        b = events[-1]["response"]
+                        self.assertNotIn("timings", b)
+                        t = events[-1]["timings"]
+                    else:
+                        b = json.loads(raw)
+                        t = b["timings"]
+                    self.assertEqual(b["status"], want)
+                    u = b["usage"]
+                    self.assertEqual(t["cache_n"], ClockedEngine.REUSED)
+                    self.assertEqual(t["prompt_n"] + t["cache_n"], u["input_tokens"])
+                    self.assertEqual(t["predicted_n"], u["output_tokens"])
+                    self.assertEqual(t["prompt_ms"], 40.0)
 
     def test_anthropic(self):
         b = self.chat("/v1/messages")

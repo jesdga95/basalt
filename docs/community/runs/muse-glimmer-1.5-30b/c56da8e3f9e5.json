@@ -1,0 +1,38 @@
+{
+  "submitter": "arsfabula",
+  "date": "2026-12-29",
+  "commit": "09a63c2896",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 56.5,
+      "sm_mhz": 2647,
+      "mem_mhz": 14801
+    }
+  ],
+  "ram_gib": 123,
+  "cpu": "AMD Ryzen 7 9800X3D, 8 cores",
+  "ram_gbps": 55.8,
+  "os": "Linux",
+  "quant": "STQ_PAIR1",
+  "kv": "int8",
+  "prefill_16k_tps": 4228.5,
+  "prefill_64k_tps": 3593.0,
+  "decode_tps": 456.0,
+  "decode_conv_tps": 204.5,
+  "decode_struct_tps": 1016.7,
+  "decode_prose_tps": 148.7,
+  "accept_conv_pct": 20.1,
+  "accept_struct_pct": 95.9,
+  "accept_prose_pct": 12.6,
+  "draft_len_conv": 15.1,
+  "draft_len_struct": 25.0,
+  "draft_len_prose": 15.0,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8"
+}

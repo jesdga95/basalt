@@ -109,6 +109,49 @@ int main() {
         CHECK(h.main == 22 && h.ram == 316 && h.file == 0);
     }
 
+    // swap_sizes_of_ranks: matches place_of_rank(h, 0, r), skipping peer homes and file experts.
+    {
+        // Minimal peer fixture: main=[1024, 2048], peer=[1024], ram=[4096, 2048] -> only 2048 can swap with RAM.
+        const uint64_t sz_peer[5] = {1024, 2048, 1024, 4096, 2048};
+        const Homes hp{2, 1, 2, 0};
+        const auto got_peer = swap_sizes_of_ranks(hp, 5, [&](int r) { return sz_peer[r]; });
+        CHECK(got_peer.size() == 1 && got_peer[0] == 2048);
+
+        // Single card: main=[1024, 2048], ram=[4096, 2048, 1024] -> {2048, 1024}.
+        const Homes h1{2, 0, 3, 0};
+        const auto got_one = swap_sizes_of_ranks(h1, 5, [&](int r) { return sz_peer[r]; });
+        CHECK(got_one.size() == 2 && got_one[0] == 1024 && got_one[1] == 2048);
+
+        // Empty when main or RAM has no homes, or when main and RAM sizes are disjoint.
+        CHECK(swap_sizes_of_ranks(Homes{0, 1, 4, 0}, 5, [&](int r) { return sz_peer[r]; }).empty());
+        CHECK(swap_sizes_of_ranks(Homes{2, 3, 0, 0}, 5, [&](int r) { return sz_peer[r]; }).empty());
+        const uint64_t sz_disjoint[5] = {1024, 1024, 1024, 2048, 4096};
+        CHECK(swap_sizes_of_ranks(hp, 5, [&](int r) { return sz_disjoint[r]; }).empty());
+
+        // Exhaustive small 2-size layouts across single-card and peer placements.
+        constexpr int kN = 8;
+        for (int mask = 0; mask < (1 << kN); ++mask) {
+            auto at = [&](int r) -> uint64_t { return ((mask >> r) & 1) ? 2048ull : 1024ull; };
+            for (int main = 1; main <= 4; ++main)
+                for (int peer = 0; peer <= 3; ++peer) {
+                    const int ram = kN - main - peer;
+                    if (ram < 1) continue;
+                    const Homes hm{main, peer, ram, 0};
+                    const auto got = swap_sizes_of_ranks(hm, kN, at);
+                    bool m0 = false, m1 = false, r0 = false, r1 = false;
+                    for (int r = 0; r < kN; ++r) {
+                        const Place pl = place_of_rank(hm, 0, r);
+                        if (pl == Place::Main) (at(r) == 1024 ? m0 : m1) = true;
+                        else if (pl == Place::Ram) (at(r) == 1024 ? r0 : r1) = true;
+                    }
+                    const bool want0 = m0 && r0, want1 = m1 && r1;
+                    const bool has0 = std::find(got.begin(), got.end(), 1024ull) != got.end();
+                    const bool has1 = std::find(got.begin(), got.end(), 2048ull) != got.end();
+                    CHECK(has0 == want0 && has1 == want1 && got.size() == (size_t) want0 + (size_t) want1);
+                }
+        }
+    }
+
     if (g_fail) return 1;
     std::printf("tier_homes_test: ok\n");
     return 0;

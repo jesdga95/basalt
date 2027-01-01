@@ -37,13 +37,27 @@ void LoanReturnState::begin(std::vector<LentEntry> lent, size_t n_experts) {
     entries = std::move(lent);
     protected_experts.assign(n_experts, 0);
     for (const LentEntry& entry : entries) protected_experts[(size_t) entry.first] = 1;
-    landed = published = 0;
+    claimed_ = landed = published = 0;
 }
 
 void LoanReturnState::clear() {
     entries.clear();
     protected_experts.clear();
-    landed = published = 0;
+    before_.clear();
+    claimed_ = landed = published = 0;
+}
+
+void LoanReturnState::end_window(const std::vector<float>& usage) {
+    // Usage decays between rounds. Its increase within this window identifies the experts
+    // just routed, independent of previous requests and the prompt's usage seed.
+    if (usage.size() != protected_experts.size() || before_.size() != usage.size()) return;
+    std::lock_guard lock(order_mu_);
+    if (entries.size() - claimed_ <= kLoanReturnBatch) return;
+    // Within each group keep the order learned from earlier windows of this loan.
+    std::stable_partition(entries.begin() + claimed_, entries.end(), [&](const LentEntry& entry) {
+        const size_t expert = (size_t) entry.first;
+        return usage[expert] > before_[expert];
+    });
 }
 
 void publish_loan_return(const std::vector<LentEntry>& entries, size_t published, size_t landed,

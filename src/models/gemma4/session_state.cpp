@@ -115,7 +115,7 @@ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positi
 
 size_t Session::cell_bytes(int l) const {
     const LayerShape s = g_.shape(l);
-    return (size_t) s.n_kv * s.hd * kv_elem_bytes(m_.kv_type());
+    return (size_t) s.n_kv * (size_t) kv_row_bytes(s.hd, m_.kv_type());
 }
 
 size_t Session::cells_bytes(int64_t positions) const {
@@ -190,10 +190,114 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
 // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp)
 model::Result Session::kv_back(int64_t positions) {
     if (pooled_.empty()) return {};
-    bool refused = false;
-    std::string err;
-    if (pooled_.back(std::min<int64_t>(positions, m_.context()), m_.kv_pool(), m_.clear_stream(), refused, err)) return {};
-    return {refused ? model::Status::Refused : model::Status::Error, "gemma4: " + err};
+    const int64_t want = std::min<int64_t>(positions, m_.context());
+    if (want <= pooled_.backed()) return {};
+    core::ExpertTier* tier = m_.tier();
+    bool lent = false;
+    bool lent_all = false;
+    for (int attempt = 0;; ++attempt) {
+        bool refused = false;
+        bool query_failed = false;
+        std::string err;
+        bool backed_ok = false;
+        {
+            const std::lock_guard<std::mutex> lk(m_.kv_back_mu());
+            bool room_ok = true;
+            if (m_.pool_spare() > 0) {
+                const uint64_t need = pooled_.growth(want);
+                const uint64_t unmapped = pooled_.backed() == 0 && want > 0 ? pooled_.unmapped() : 0;
+                const uint64_t page_need = need > unmapped ? need - unmapped : 0;
+                const uint64_t free_res = page_need > 0 ? m_.kv_pool().reservoir.free_bytes() : 0;
+                const uint64_t fresh = page_need > free_res ? page_need - free_res : 0;
+                if (fresh > 0) {
+                    const core::OnDevice on(m_.device());
+                    uint64_t room = 0;
+                    if (!on.ok()) {
+                        err = "cannot select device " + std::to_string(m_.device());
+                        (void) cudaGetLastError();
+                        room_ok = false;
+                        query_failed = true;
+                    } else if (!m_.pool_room(room, err)) {
+                        room_ok = false;
+                        query_failed = true;
+                    } else if (fresh > room) {
+                        room_ok = false;
+                        refused = true;
+                        err = "the VRAM reserve of " + std::to_string(m_.pool_spare() >> 20) + " MiB stays free";
+                    }
+                }
+            }
+            if (room_ok) backed_ok = pooled_.back(want, m_.kv_pool(), m_.clear_stream(), refused, err, 0);
+        }
+        if (query_failed) {
+            if (lent && tier) {
+                std::string r;
+                tier->reclaim(r);
+                tier->grow();
+            }
+            return {model::Status::Error, "gemma4: " + err};
+        }
+        if (backed_ok) {
+            if (lent_all && tier) {
+                std::string r;
+                if (!tier->reclaim(r))
+                    basalt::log::warn("basalt gemma4", "the KV caches took expert slots at %lld positions: %s", (long long) want, r.c_str());
+            }
+            return {};
+        }
+        if (!pooled_.usable() || pooled_.growth(want) > m_.kv_pool().pool.free() || !tier || tier->frozen() ||
+            tier->main_card_homes() > 0 || attempt == 3 || lent_all) {
+            if (lent && tier) {
+                std::string r;
+                tier->reclaim(r);
+                tier->grow();
+            }
+            return {refused ? model::Status::Refused : model::Status::Error, "gemma4: " + err};
+        }
+        core::window_sync::host_sync(stream_);
+        tier->settle();
+        if (attempt == 0) {
+            tier->shrink();
+            lent = true;
+        } else if (attempt == 1 && tier->partial_lend()) {
+            const uint64_t need_b = pooled_.growth(want);
+            if (tier->lend(need_b)) lent = true;
+            else {
+                tier->lend_all();
+                lent = lent_all = true;
+            }
+        } else {
+            tier->lend_all();
+            lent = lent_all = true;
+        }
+    }
+}
+
+uint64_t Session::kv_room_wanted(int64_t) {
+    core::ExpertTier* t = m_.tier();
+    if (!t || t->main_card_homes() > 0) return 0;
+    size_t free_b = 0, total_b = 0;
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return 0;
+    return t->closed_wanted(free_b);
+}
+
+void Session::kv_room_take() {
+    core::ExpertTier* t = m_.tier();
+    if (!t || t->main_card_homes() > 0) return;
+    const uint64_t need = t->closed_wanted(0);
+    const uint64_t closed = need > t->free_floor() ? need - t->free_floor() : 0;
+    if (closed == 0) return;
+    size_t free_b = 0, total_b = 0;
+    const uint64_t need_full = t->free_floor() + closed;
+    const uint64_t need_one = t->free_floor() + (256ull << 20);
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && t->partial_lend() &&
+        free_b < std::min(need_full, need_one))
+        return;
+    cudaDeviceSynchronize();
+    t->settle();
+    std::string e;
+    if (!t->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt gemma4", "the expert tier stays small: %s", e.c_str());
+    t->grow();
 }
 
 // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
@@ -204,8 +308,10 @@ void Session::kv_trim(int64_t positions) {
         cudaStreamSynchronize(stream_);
         graphs_.clear();
         direct_.clear();
+        nocapture_.clear();
         ds_.graphs.clear();
         ds_.direct.clear();
+        ds_.nocapture.clear();
     }
     pooled_.trim(positions, m_.kv_pool());
 }
