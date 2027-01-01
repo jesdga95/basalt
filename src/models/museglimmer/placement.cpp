@@ -1,4 +1,4 @@
-// src/models/museglimmer/placement.cpp - per-layer slab packing (NVFP4/STQ) and single-card embedding placement decisions.
+// src/models/museglimmer/placement.cpp - per-layer slab packing and single-card embedding placement decisions.
 #include "models/museglimmer/model.hpp"
 
 #include "models/museglimmer/drafter.hpp"
@@ -28,13 +28,17 @@ int parse_blk_layer(const std::string& name) {
 bool is_layer_proj_weight(const std::string& name) {
     return name.ends_with(".attn_qgkv.weight") || name.ends_with(".attn_output.weight") ||
            name.ends_with(".ffn_gate.weight") || name.ends_with(".ffn_up.weight") ||
-           name.ends_with(".ffn_down.weight");
+           name.ends_with(".ffn_gate_up.weight") || name.ends_with(".ffn_down.weight");
 }
 
 bool layer_proj_slab_bytes(const Pack& pack, const std::string& name, int64_t rows, int64_t K, uint64_t& bytes) {
     namespace nvfp4p = basalt::kernels::nvfp4p;
     const TensorRef* t = pack.find(name);
     if (!t || t->bytes == 0) return false;
+    if (pack.mx8) {
+        bytes = mx8_bytes(rows, K);
+        return t->type == kTypeMxfp8 && t->bytes == bytes;
+    }
     if (t->type == kTypeNvfp4Planes) {
         const uint64_t need = (uint64_t) nvfp4p::bytes(rows, K);
         if (t->bytes != need) return false;
@@ -62,16 +66,18 @@ uint64_t conv_host_bytes(const Geometry& g, int64_t context, KvType kv) {
 }  // namespace
 
 bool make_layer_slab(const Pack& pack, int l, LayerSlab& out) {
-    if (pack.mx8) return false;
     const Geometry& g = pack.geo;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
     const std::string b = "blk." + std::to_string(l) + ".";
     uint64_t b_qgkv = 0, b_o = 0, b_gate = 0, b_up = 0, b_down = 0;
     if (!layer_proj_slab_bytes(pack, b + "attn_qgkv.weight", 2 * qd + 2 * kd, E, b_qgkv) ||
         !layer_proj_slab_bytes(pack, b + "attn_output.weight", E, qd, b_o) ||
-        !layer_proj_slab_bytes(pack, b + "ffn_gate.weight", g.n_ff, E, b_gate) ||
-        !layer_proj_slab_bytes(pack, b + "ffn_up.weight", g.n_ff, E, b_up) ||
         !layer_proj_slab_bytes(pack, b + "ffn_down.weight", E, g.n_ff, b_down))
+        return false;
+    if (pack.mx8) {
+        if (!layer_proj_slab_bytes(pack, b + "ffn_gate_up.weight", 2 * (int64_t) g.n_ff, E, b_gate)) return false;
+    } else if (!layer_proj_slab_bytes(pack, b + "ffn_gate.weight", g.n_ff, E, b_gate) ||
+               !layer_proj_slab_bytes(pack, b + "ffn_up.weight", g.n_ff, E, b_up))
         return false;
     out.off_qgkv   = 0;
     out.off_o      = align4k(out.off_qgkv + b_qgkv);
@@ -126,7 +132,7 @@ std::vector<uint64_t> packed_layer_weight_bytes(const Pack& pack) {
         if (l < 0 || l >= g.n_layers) continue;
         if (name.ends_with(".ffn_up.input_scale")) continue;   // prompt path reads gate's for both
         int rate_n = 0;
-        if (packed[(size_t) l] && (t.type == kTypeNvfp4Planes || stq_pair_type(t.type, rate_n)) &&
+        if (packed[(size_t) l] && (t.type == kTypeNvfp4Planes || t.type == kTypeMxfp8 || stq_pair_type(t.type, rate_n)) &&
             is_layer_proj_weight(name))
             continue;
         per_layer[(size_t) l] += core::cuda_malloc_bytes(t.type == kTypeBF16 ? t.bytes * 2 : t.bytes);
