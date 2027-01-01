@@ -54,11 +54,19 @@ class ServiceStatus:
                    if s.get("busy") and s.get("first_token"))
 
     def _prefill_tok_s_mean(self):
-        """Engine-reported mean over newly read tokens, excluding the cached prefix."""
+        """Engine-reported mean over newly read tokens, excluding the cached prefix.
+        While a read is in flight the last reported value is held (chunk-granular PP lines
+        and per-request resets otherwise punch nulls into the chart between chunks)."""
         with self.status_lock:
             many = [st for st, _ in self.live_reqs.values()] or [self.status]
             reading = any(s.get("busy") and s.get("first_token") is None for s in many)
-        return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
+        if not reading:
+            self._pp_hold = None
+            return 0.0
+        val = getattr(self.engine, "prefill_tok_s_mean", None)
+        if val is not None:
+            self._pp_hold = val
+        return getattr(self, "_pp_hold", None) or 0.0
 
     def slot_stats(self) -> dict:
         """Request slots: how many exist, how many requests run in them, and how many wait for one."""
