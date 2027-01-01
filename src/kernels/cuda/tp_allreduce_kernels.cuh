@@ -68,16 +68,15 @@ tp_allreduce_f32_1blk_kernel(const float* in_local, float* out,
 // behind the writes posted before it, so a card that sends its whole partial first reads the peer's only once the link is
 // drained.  Here a thread sends a step, asks for the peer's same step and waits for it before it sends the next one: few
 // writes are ever queued, and both directions of the link run at once.  No fence and no signal: a word holds two FP32 and
-// lends its top bit to the turn's tag; the 32 lent bits of a warp travel in a word of their own, with the turn.
+// lends its top bit to the turn's tag; the 32 lent bits of a warp travel in a word of their own, with the turn's whole
+// number: a card that runs alone finds words of two turns ago in its ring, whose tag is the right one.
 // A thread stores only sums of values it loaded itself, so `out` may be `in_local` without a signal between the blocks.
-// Block b of a card waits for block b of the other, so the four must be on the card at the same time; if they are not, a
-// wait ends at its time limit and the failure is reported.  A block that misses a word stores nothing.  The others may
-// have stored their part: the wait that gave up marks the pair as failed and the host drops the window, as after a flag
-// that never came.
+// Block b of a card waits for block b of the other.  A block that misses a word stores nothing; another may have stored
+// its part: the wait that gave up marks the pair as failed and the host drops the window, as after a flag that never came.
 __global__ void __launch_bounds__(512)
 tp_allreduce_f32_lines_kernel(const float* in_local, float* out, const uint64_t* my_ring, uint64_t* peer_ring, int n_words,
                               int rank, uint64_t* epoch, const uint32_t* abort_flag, uint32_t* timeout_flag) {
-    // a step is a word for each thread of four blocks of 512; it goes out once the peer's step before it is in
+    // a step is a word for each thread of four blocks of 512
     constexpr int kSteps = 4, kStride = 2048;
     static_assert(kStride == 512 * TpSync::kLineBlocks && 2 * kSteps * kStride == TpSync::kLineRows * TpSync::kLineWidth,
                   "the blocks and the steps cover the widest window");

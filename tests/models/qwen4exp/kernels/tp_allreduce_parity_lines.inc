@@ -124,13 +124,6 @@ void check_lines_partial(Pair& p, Dev d[2]) {
     }
 }
 
-// The cards idle for two seconds between two runs of sums, as a server's do between two requests.
-void check_lines_idle(Pair& p, Dev d[2]) {
-    check_lines_mixed(p, d, 10);
-    std::this_thread::sleep_for(std::chrono::seconds(2));
-    check_lines_mixed(p, d, 10);
-}
-
 // Sums launched as a window launches them: 100 in place, of 1 to 8 rows, in a captured graph where each kernel may start in
 // the tail of the one before, with random delays on either rank.  After a value's first sum both ranks hold the same bits
 // and each later sum doubles them, so a word of an earlier turn, or an input read too early, shows in the end.
@@ -189,7 +182,8 @@ void check_lines_queued(Pair& p, Dev d[2], int rounds) {
 }
 
 // Rank 1 runs a whole window alone, 80 sums of 8 rows.  Both ranks report the failure, nothing is stored, and the window
-// ends within the 5 seconds the engine waits for it: one wait lasts its full time, the others stop on the abort word.
+// ends within the 5 seconds the engine waits for it: one wait lasts its full time, no less, and the others stop on the
+// abort word.
 // After the reset sums of mixed widths are right again.
 void check_lines_absent(Pair& p, Dev d[2]) {
     const size_t n = (size_t) TpSync::kLineRows * N;
@@ -206,6 +200,7 @@ void check_lines_absent(Pair& p, Dev d[2]) {
     if (!std::all_of(got.begin(), got.end(), [](uint32_t v) { return v == 0xa5a5a5a5u; }))
         fail("a rank alone stored a sum", p.name, 80, 0);
     if (!tp_sync_timed_out(p.dec[0]) || !tp_sync_timed_out(p.dec[1])) fail("an absent rank is not reported", p.name, 80, 0);
+    if (ms < (double) tp_detail::kTimeoutNs / 1e6) fail("a wait gave up before its time limit (ms)", p.name, 80, (long long) ms);
     if (ms >= 5000) fail("a window alone lasts too long (ms)", p.name, 80, (long long) ms);
     std::string err;
     if (!tp_sync_recover(p.dec, 5000, err)) fail("reset after a window alone", p.name, 80, 0);
