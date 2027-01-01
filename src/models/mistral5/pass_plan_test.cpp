@@ -313,6 +313,24 @@ int main() {
         expect_mib(prompt_room_shortfall(1500, 3500, 32, 3800, 512, frozen_homes.ext_bytes, frozen_homes.arena_bytes), 1200,
                    "frozen tier reports shortfall without assuming ext/arena loans");
     }
+    // No-P2P peer prompt cutoff applies to the total rows across a grouped pass (not just per-stream chunk width).
+    {
+        using basalt::models::mistral5::peer_prompt_no_p2p_allows;
+        using basalt::models::mistral5::peer_prompt_total_rows;
+        const int single_ok = peer_prompt_total_rows(4096, 4096, 1);
+        const int single_over = peer_prompt_total_rows(4097, 4096, 1);
+        const int group2_ok = peer_prompt_total_rows(2048, 2048, 2);
+        const int group3_over = peer_prompt_total_rows(2048, 2048, 3);
+        expect(single_ok, 4096, "single-stream total rows at no-P2P cutoff");
+        expect(single_over, 4097, "single-stream total rows past no-P2P cutoff");
+        expect(group2_ok, 4096, "2-stream grouped image pass total rows at no-P2P cutoff");
+        expect(group3_over, 6144, "3-stream grouped image pass total rows past no-P2P cutoff");
+        expect_bool(peer_prompt_no_p2p_allows(false, single_ok), true, "no-P2P allows 4096 single-stream rows");
+        expect_bool(peer_prompt_no_p2p_allows(false, single_over), false, "no-P2P rejects 4097 single-stream rows");
+        expect_bool(peer_prompt_no_p2p_allows(false, group2_ok), true, "no-P2P allows 2x2048=4096 grouped image rows");
+        expect_bool(peer_prompt_no_p2p_allows(false, group3_over), false, "no-P2P rejects 3x2048=6144 grouped image rows");
+        expect_bool(peer_prompt_no_p2p_allows(true, group3_over), true, "P2P allows 3x2048=6144 grouped image rows");
+    }
     if (failures == 0) std::printf("mistral5_pass_plan_test: all passed\n");
     return failures == 0 ? 0 : 1;
 }

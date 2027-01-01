@@ -4,6 +4,7 @@
 // of expert weights across PCIe per chunk.
 #pragma once
 
+#include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt.hpp"
 
 #include <cuda_runtime.h>
@@ -24,6 +25,8 @@ public:
     bool eligible() const { return eligible_; }
     /// True after begin() succeeded for the current prompt read.
     bool active() const { return active_; }
+    /// True when the active peer state may be reused for a read/group of `total_rows` rows.
+    bool allows_total_rows(int total_rows) const { return peer_prompt_no_p2p_allows(all_p2p_, total_rows); }
     /// True when expert (l, e) is executed on a peer card instead of staged on the main card.
     bool owns(int l, int e) const;
 
@@ -53,9 +56,7 @@ private:
     static constexpr int kMaxSubRows = 4096;
     static constexpr int kMinSubRows = 512;
     static constexpr int kAsymMaxRows = 1024;
-    // Exact 0..k-1 slot-order return sends [n_active][768] FP32 (~5x the old [rows][768] partial), crossing PCIe twice
-    // without P2P; keep non-P2P peer prefill limited to short prompts where peer weight staging dominates.
-    static constexpr int kNoP2pMaxPromptTokens = 4096;
+    static constexpr int kNoP2pMaxPromptTokens = kNoP2pPeerPromptMaxTokens;
     static constexpr size_t kPeerMargin = 128ull << 20;
 
     struct Card {
