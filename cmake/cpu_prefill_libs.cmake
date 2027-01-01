@@ -144,7 +144,7 @@ endforeach()
 # part of kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
 # one-pass static linking has no cycle to resolve)
 target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
-                                         src/kernels/cpu/iq_novbmi_avx512.cpp
+                                         src/kernels/cpu/iq_novbmi_avx512.cpp src/kernels/cpu/iq_planes_avx512.cpp
                                          src/kernels/cpu/nvfp4_avx512.cpp
                                          src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/nvfp4_avx2_vnni.cpp
                                          src/kernels/cpu/nvfp4_avx2_dpbusd.cpp
@@ -168,12 +168,12 @@ target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels
 if(MSVC)
   set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS
                               "${_isa_avx512_flags}")
-  set_source_files_properties(src/kernels/cpu/iq_novbmi_avx512.cpp PROPERTIES COMPILE_OPTIONS
+  set_source_files_properties(src/kernels/cpu/iq_novbmi_avx512.cpp src/kernels/cpu/iq_planes_avx512.cpp PROPERTIES COMPILE_OPTIONS
                               "/arch:AVX512;-D__F16C__=1;-D__AVX512VNNI__=1")
 else()
   set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS
                               "${_isa_avx512_flags};-mbmi2")
-  set_source_files_properties(src/kernels/cpu/iq_novbmi_avx512.cpp PROPERTIES COMPILE_OPTIONS
+  set_source_files_properties(src/kernels/cpu/iq_novbmi_avx512.cpp src/kernels/cpu/iq_planes_avx512.cpp PROPERTIES COMPILE_OPTIONS
                               "-march=x86-64;-mavx2;-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mno-avx512vbmi;-mf16c;-mfma;-mbmi2")
 endif()
 set_source_files_properties(src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
@@ -197,7 +197,7 @@ set_source_files_properties(src/kernels/cpu/mxfp4_avx2.cpp PROPERTIES COMPILE_OP
 set_source_files_properties(src/kernels/cpu/mxfp4_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
 set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 set_source_files_properties(src/kernels/cpu/kq_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
-set_source_files_properties(src/kernels/cpu/kq_avx2_vnni_int8.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnniint8_flags}")
+set_source_files_properties(src/kernels/cpu/kq_avx2_vnni_int8.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_and_int8_flags}")
 # the router lookahead's AVX1 dot (called behind cpu_avx1_ok)
 set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx1_flags}")
 # the EXL3/STQ experts' AVX2, AVX-VNNI and no-VBMI AVX-512 rows (called behind cpu_avx2_ok / cpu_avxvnni_ok / cpu_avx512_novbmi_ok)
@@ -305,9 +305,17 @@ add_library(prefill_mxfp8 STATIC src/prefill/moe_mxfp8.cu src/prefill/mx8_dense.
 set_target_properties(prefill_mxfp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_mxfp8 PUBLIC core ${_gpu_runtime_target})
+add_library(prefill_stq STATIC src/prefill/moe_stq.cu)
+set_target_properties(prefill_stq PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(prefill_stq PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(prefill_stq PUBLIC core kernels_cpu ${_gpu_runtime_target})
 # MMQ's MXFP8 products run on this GEMM
 target_link_libraries(mmq PUBLIC prefill_mxfp8)
 if(BUILD_TESTING)
+  add_executable(moe_stq_test tests/kernels/moe_stq_test.cpp)
+  target_link_libraries(moe_stq_test PRIVATE prefill_stq kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME moe_stq_test COMMAND moe_stq_test)
+  set_tests_properties(moe_stq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   add_executable(moe_mxfp8_test tests/kernels/moe_mxfp8_test.cpp)
   target_link_libraries(moe_mxfp8_test PRIVATE prefill_mxfp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME moe_mxfp8_test COMMAND moe_mxfp8_test)
@@ -349,7 +357,8 @@ if(BUILD_TESTING)
 endif()
 add_library(prefill_iq STATIC
   src/prefill/moe_iq.cu src/prefill/moe_iq_q2k.cu src/prefill/moe_iq_iq1s.cu src/prefill/moe_iq_iq2xxs.cu
-  src/prefill/moe_iq_iq2xs.cu src/prefill/moe_iq_iq2s.cu src/prefill/moe_iq_iq3xxs.cu src/prefill/moe_iq_iq3s.cu)
+  src/prefill/moe_iq_iq2xs.cu src/prefill/moe_iq_iq2s.cu src/prefill/moe_iq_iq3xxs.cu src/prefill/moe_iq_iq3s.cu
+  src/prefill/moe_iq_mxfp4.cu)
 set_target_properties(prefill_iq PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_iq PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_iq PUBLIC core ${_gpu_runtime_target})

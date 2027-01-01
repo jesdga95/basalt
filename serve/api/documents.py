@@ -1,8 +1,9 @@
 """Documents in message content: Anthropic `document` blocks, Chat Completions `file` parts and Responses `input_file`
 parts become the text and image items every API's content is made of. A PDF gives its text layer page by page; a page
-with little or no text gives its main embedded image (a scan, a slide's picture) to the vision encoder too, and what a form's
-fields are filled in with follows their page. Plain-text documents give their text. Reading the same bytes again is a cache
-hit, so a document resent on every turn of a conversation renders the same prompt and costs no second parse."""
+with little or no text gives its main embedded image (a scan, a slide's picture) to the vision encoder too, what a form's
+fields are filled in with follows their page, and text typed onto a page is in its text. Plain-text documents give their
+text, and so do Anthropic `search_result` blocks. Reading the same bytes again is a cache hit, so a document resent on
+every turn of a conversation renders the same prompt and costs no second parse."""
 from __future__ import annotations
 
 import base64
@@ -11,8 +12,6 @@ import contextlib
 import hashlib
 import io
 import logging
-import math
-import operator
 import posixpath
 import re
 import threading
@@ -20,13 +19,15 @@ import time
 import urllib.parse
 import zipfile
 from collections import OrderedDict
-from datetime import date, timedelta
 from xml.etree import ElementTree
 
+from serve.api._office_sheets import _dates, _sheet
+from serve.api.pdf_fonts import add_character_maps
+from serve.api.pdf_png import stored_png
 from serve.engine.image_source import _WS, IMAGE_MAX_BYTES, ImageRefused, ImageSources, load_image
 from serve.engine.vision import IMAGE_MAX_PIXELS
 
-DOCUMENT_PARTS = ("document", "file", "input_file")
+DOCUMENT_PARTS = ("document", "file", "input_file", "search_result")
 MAX_DOCUMENT_BYTES = 64 << 20       # one document's bytes after base64
 MAX_PAGES = 600                     # pages read from one PDF
 MIN_SCAN_PIXELS = 64 * 64           # a smaller image on a page without text is decoration, not the page
@@ -117,6 +118,8 @@ def _document_items(part: dict) -> tuple:
     kind = part["type"]
     if kind == "document":                                   # Anthropic Messages
         return _anthropic(part)
+    if kind == "search_result":                              # Anthropic Messages: a client's own search
+        return _search_result(part)
     spec = part.get("file") if kind == "file" else part      # Chat Completions nests the fields under "file"
     if not isinstance(spec, dict):
         raise ValueError(f"a {kind} part needs a \"file\" object with file_data")
@@ -181,6 +184,21 @@ def _anthropic(part: dict) -> tuple:
     raise ValueError(f"document source type {kind!r} is not supported (base64, text, content and url are)")
 
 
+def _search_result(part: dict) -> tuple:
+    """A search result's text blocks, one per line, under its source and title."""
+    for key in ("source", "title"):
+        if not isinstance(part.get(key), str):
+            raise ValueError(f"a search_result block needs a string {key}")
+    body = part.get("content")
+    if not isinstance(body, list):
+        raise ValueError("a search_result block needs a content list of text blocks")
+    if not all(isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str) for b in body):
+        raise ValueError("a search_result block's content holds text blocks only, each with a string text")
+    text = "\n".join(b["text"] for b in body)
+    return (_text_item(f"<search_result source={_quoted(part['source'])} title={_quoted(part['title'])}>\n"
+                       f"{text}\n</search_result>"),)
+
+
 def _data_url(value, kind: str) -> tuple[str, bytes]:
     """file_data as (media type, bytes): a data: URL, or bare base64 as some clients send it."""
     if not isinstance(value, str):
@@ -239,7 +257,7 @@ def _read(data: bytes, media: str, name: str, context: str | None, want=None) ->
         raise ValueError(f"document {name!r}: pages are named in PDF documents only")
     office = _office_kind(data) if media in _OFFICE_TYPES or media in ("", "application/octet-stream") else None
     if office:
-        body, count = _read_office(data, name, office)
+        body, count = _read_office(data, name, *office)
         return (_text_item(_wrap(name, None, context, body, count)),)
     if media in _OFFICE_TYPES:
         raise ValueError(f"document {name!r} is not a {_OFFICE_TYPES[media]} file")
@@ -261,7 +279,9 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
     except ImportError:
         raise ValueError("this server cannot read PDF documents: pypdf is missing (`uv sync` in the Basalt folder)") \
             from None
+    from serve.api import pdf_notes
     logging.getLogger("pypdf").setLevel(logging.ERROR)     # damaged-but-readable files warn on every object
+    add_character_maps()
     t0 = time.monotonic()
     try:
         reader = PdfReader(io.BytesIO(data), strict=False)
@@ -276,31 +296,37 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
     if len(chosen) > MAX_PAGES:
         raise ValueError(f"document {name!r}: {len(chosen)} pages; at most {MAX_PAGES} are read per document "
                          "(name the ones to read with \"pages\")")
-    items, text, scans, chars, filled = [], [], 0, 0, 0
+    items, text, scans, chars, filled, noted = [], [], 0, 0, 0, 0
     for k in chosen:
         try:
             page = reader.pages[k]
             body = _clean(page.extract_text() or "")
+            notes = pdf_notes.added(page)
         except Exception as e:  # noqa: BLE001
             raise ValueError(f"document {name!r}: page {k + 1} could not be read: {e}") from None
         chars += len(body)
+        noted += len(notes)
         fields = _filled_fields(page)
         filled += len(fields)
         form = f"[page {k + 1}: filled form fields]\n" + "\n".join(fields) + "\n" if fields else ""
         image = None if len(body) >= SPARSE_TEXT else _scan_of(page, MIN_PICTURE_PIXELS if body else MIN_SCAN_PIXELS)
         if image is None:
+            body = pdf_notes.read_with(body, page, notes)[0] if notes else body
             text.append((f"[page {k + 1}]\n{body}\n" if body else f"[page {k + 1}: no text]\n") + form)
             continue
         scans += 1
+        if notes:
+            body, notes = pdf_notes.read_with(body, page, notes, pictured=True)
         text.append(f"[page {k + 1}, with its image]\n{body}\n" if body else f"[page {k + 1}: scanned, as an image]\n")
         items.append(_text_item("\n".join(text)))
         items.append({"type": "image_url", "image_url": image})
-        text = [form] if form else []
+        text = [pdf_notes.boxes(page, k + 1, notes)] if notes else []
+        text += [form] if form else []
     if text:
         items.append(_text_item("\n".join(text)))
     print(f"[server] document: {_quoted(name)} {n} pages" + (f", read {read}" if read else "") +
           f", {scans} as images, {chars} chars of text" + (f", {filled} filled form fields" if filled else "") +
-          f", {time.monotonic() - t0:.2f}s", flush=True)
+          (f", {noted} notes" if noted else "") + f", {time.monotonic() - t0:.2f}s", flush=True)
     return n, read, tuple(items)
 
 
@@ -500,13 +526,19 @@ def _plain_jpeg(stored: dict) -> bool:
     return (kind[-1] if isinstance(kind, list) and kind else kind) == "/DCTDecode" and "/SMask" not in stored
 
 
-def _largest(page, images: dict) -> tuple:
-    """The largest of these images as pypdf decodes it, its pixels, and the plain JPEGs that are over pypdf's size limit."""
+def _largest(page, images: dict, colour_pixels: int = 75_000_000 // 4) -> tuple:
+    """The largest of these images, as a file and as a Pillow image, its pixels, and those left out for their size: plain JPEGs
+    over pypdf's limit and PNGs with more than `colour_pixels` in colour."""
     best, size, over = None, 0, {}
     for key, stored in images.items():
+        png = stored if isinstance(stored, bytes) else stored_png(stored, IMAGE_MAX_PIXELS)
         try:
-            img = page.images[key]
-            pil = img.image
+            if png:
+                from PIL import Image
+                data, pil = png, Image.open(io.BytesIO(png))
+            else:
+                img = page.images[key]
+                data, pil = img.data, img.image
         except Exception as e:  # noqa: BLE001  over the limit, or an image filter pypdf cannot decode
             if type(e).__name__ == "LimitReachedError" and _plain_jpeg(stored):
                 over[key] = stored
@@ -514,8 +546,10 @@ def _largest(page, images: dict) -> tuple:
         if pil is None:
             continue
         pixels = pil.width * pil.height
-        if pixels > size:
-            best, size = (img, pil), pixels
+        if png and pixels > colour_pixels and png[25] != 0:        # 0: a PNG in grey
+            over[key] = png
+        elif pixels > size:
+            best, size = (data, pil), pixels
     return best, size, over
 
 
@@ -526,9 +560,9 @@ def _png(pil) -> bytes:
 
 
 def _scan_of(page, min_pixels: int) -> str | None:
-    """The largest image a page draws as a data: URL, or None when it has fewer than `min_pixels`. A plain JPEG over pypdf's
-    limit, as a colour photo of 24 megapixels is, counts only where no image within it has MIN_PICTURE_PIXELS: beside one it
-    may be no more than the background. An image the encoder would refuse for its size is halved until it fits."""
+    """The largest image a page draws as a data: URL, or None when it has fewer than `min_pixels`. A plain JPEG or PNG over
+    pypdf's limit, as a colour photo of 24 megapixels is, counts only where no image within it has MIN_PICTURE_PIXELS: beside
+    one it may be no more than the background. An image the encoder would refuse for its size is halved until it fits."""
     try:
         images = _drawn_images(page)
     except Exception:  # noqa: BLE001  content or resources pypdf cannot read
@@ -538,15 +572,19 @@ def _scan_of(page, min_pixels: int) -> str | None:
         with contextlib.suppress(ImportError):         # the pypdf of an externally managed Python may lack the setting
             from pypdf import apply_configuration
             with apply_configuration(image_maximum_buffer_size=4 * IMAGE_MAX_PIXELS):    # 4 bytes for a colour pixel
-                large, pixels, _ = _largest(page, over)
+                large, pixels, _ = _largest(page, over, IMAGE_MAX_PIXELS)
             if pixels > size:
                 best, size = large, pixels
     if best is None or size < min_pixels:
         return None
-    img, pil = best
-    if (pil.format or "").upper() == "JPEG" and img.data[:2] == b"\xff\xd8":
-        raw, media = img.data, "image/jpeg"           # the scan's own bytes, not a second encoding
+    data, pil = best
+    if (pil.format or "").upper() == "JPEG" and data[:2] == b"\xff\xd8":
+        raw, media = data, "image/jpeg"               # the scan's own bytes, not a second encoding
+    elif data[:4] == b"\x89PNG" and size <= IMAGE_MAX_PIXELS and len(data) <= IMAGE_MAX_BYTES:
+        raw, media = data, "image/png"                # written by stored_png or by pypdf already
     else:
+        if pil.mode == "I;16":
+            pil = pil.point(lambda v: v / 256).convert("L")            # convert() alone makes white of all over 255
         if pil.mode not in ("RGB", "L", "RGBA", "LA"):
             pil = pil.convert("RGB")
         raw, media = _png(pil) if size <= IMAGE_MAX_PIXELS else b"", "image/png"
@@ -564,6 +602,9 @@ _R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _PR = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 _MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 _M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+# Match CDATA as a whole so examples of Strict Open XML inside it stay literal. Only group 1 is a tag to rewrite.
+_STRICT_TAG = re.compile(rb"<!\[CDATA\[.*?\]\]>|(<[^<>]*http://purl\.oclc\.org/ooxml/[^<>]*>)", re.DOTALL)
+_STRICT = re.compile(rb"""(xmlns(?::[\w.-]+)?\s*=\s*["'])http://purl\.oclc\.org/ooxml/(\w+)/""")
 
 
 def _archive(data: bytes) -> zipfile.ZipFile:
@@ -575,45 +616,60 @@ def _archive(data: bytes) -> zipfile.ZipFile:
     return zipfile.ZipFile(io.BytesIO(data))
 
 
-def _office_kind(data: bytes) -> str | None:
+def _names(z: zipfile.ZipFile) -> dict[str, str]:
+    """The parts of an archive by their names in lower case: names that differ in case alone mean one part, as xl/SharedStrings.xml."""
+    return {name.lower(): name for name in z.namelist()}
+
+
+def _office_kind(data: bytes) -> tuple[str, str] | None:
+    """An Office file's kind and its main part: the one its list of parts names, word/document2.xml in some files of Word for the web,
+    or else the one with the usual name."""
     if not data.startswith(b"PK\x03\x04"):
         return None
     try:
         with _archive(data) as z:
-            names = {i.filename for i in z.infolist()}
+            names, main = _names(z), ["word/document.xml", "ppt/presentation.xml", "xl/workbook.xml"]
+            with contextlib.suppress(Exception):                       # the list is missing, damaged or larger than 1 MiB
+                main[:0] = [_resolve_ooxml_target("", link.get("Target", ""))
+                            for link in _xml(z, names["_rels/.rels"], [MAX_OFFICE_BYTES - (1 << 20), 0])
+                            if link.get("Type", "").endswith("/officeDocument")]
     except (zipfile.BadZipFile, ValueError) as e:
         if isinstance(e, ValueError) and "too many entries" in str(e):
             raise
         return None
-    for part, kind in (("word/document.xml", "docx"), ("ppt/presentation.xml", "pptx"), ("xl/workbook.xml", "xlsx")):
-        if part in names:
-            return kind
+    for part in main:
+        kind = {"word": "docx", "ppt": "pptx", "xl": "xlsx"}.get(part.lower().partition("/")[0])
+        if kind and part.lower().endswith(".xml") and part.lower() in names:
+            return kind, part
     return None
 
 
-def _read_office(data: bytes, name: str, kind: str) -> tuple[str, str]:
+def _read_office(data: bytes, name: str, kind: str, main: str) -> tuple[str, str]:
     """(text, the frame's count attribute) of a Word, PowerPoint or Excel file."""
     try:
         with _archive(data) as z:
-            names = {i.filename for i in z.infolist()}
-            state = [0, 0]   # [cumulative unpacked bytes read, XML parts read]
-            part = lambda path: _xml(z, path, state)   # noqa: E731
+            names, state = _names(z), [0, 0]   # [cumulative unpacked bytes read, XML parts read]
+            part = lambda path: _xml(z, names.get(path.lower(), path), state)   # noqa: E731
+            folder, _, file = main.rpartition("/")
+            base, rels = f"{folder}/", f"{folder}/_rels/{file}.rels"   # where the targets start, and their list
             if kind == "docx":
-                return _word(part), ""
+                return _word(part, main, rels, base), ""
             if kind == "pptx":
-                slides = _targets(part("ppt/presentation.xml"), part("ppt/_rels/presentation.xml.rels"), "ppt/", "sldIdLst")
+                slides = _targets(part(main), part(rels), base, "sldIdLst")
                 body = "\n\n".join(f"[slide {k}]\n" + _pptx(part(path))
                                     for k, (_, path) in enumerate(slides, 1))
                 return body, f'slides="{len(slides)}"'
-            workbook = part("xl/workbook.xml")
-            sheets = _targets(workbook, part("xl/_rels/workbook.xml.rels"), "xl/", "sheets")
-            dates = _dates(workbook, part("xl/styles.xml") if "xl/styles.xml" in names else None)
+            workbook, links = part(main), part(rels)
+            sheets = _targets(workbook, links, base, "sheets")
+            listed = {link.get("Type", "").rpartition("/")[2]: _resolve_ooxml_target(base, link.get("Target", "")).lower()
+                      for link in links.iter(f"{_PR}Relationship")}
+            strings, styles = (listed[k] if listed.get(k) in names else f"{base}{k}.xml".lower() for k in ("sharedStrings", "styles"))
+            dates = _dates(workbook, part(styles) if styles in names else None)
             del workbook
-            shared = [_text_of_node(si, f"{_S}t") for si in part("xl/sharedStrings.xml").iter(f"{_S}si")] \
-                if "xl/sharedStrings.xml" in names else []
+            shared = [_text_of_node(si, f"{_S}t") for si in part(strings).iter(f"{_S}si")] if strings in names else []
             room, texts = [MAX_OFFICE_BYTES], []   # characters of cell text still allowed, over all sheets
             for title, path in sheets:
-                texts.append(f"[sheet {title}]\n" + _sheet(part(path), shared, dates, room))
+                texts.append(f"[sheet {title}]\n" + _sheet(part(path), shared, dates, room, MAX_OFFICE_BYTES, _text_of_node))
             return "\n\n".join(texts), f'sheets="{len(sheets)}"'
     except ValueError:
         raise
@@ -641,6 +697,8 @@ def _xml(z: zipfile.ZipFile, path: str, state: list[int] | None = None):
         raise ValueError(f"an Office part is larger than {MAX_PART_BYTES >> 20} MiB unpacked")
     if len(raw) > remaining:
         raise ValueError(f"an Office file is larger than {MAX_OFFICE_BYTES >> 20} MiB unpacked")
+    if b"http://purl.oclc.org/ooxml/" in raw:
+        raw = _STRICT_TAG.sub(lambda m: _STRICT.sub(rb"\1http://schemas.openxmlformats.org/\2/2006/", m[1]) if m[1] else m[0], raw)
     return ElementTree.fromstring(raw)
 
 
@@ -716,8 +774,9 @@ def _pptx(root) -> str:
     return "\n".join(line for line in lines() if line.strip())
 
 
-def _word(part) -> str:
-    """A Word file's text: what the headers of its pages say, the body with its notes and comments, and what the footers say."""
+def _word(part, main: str, rels: str, base: str) -> str:
+    """A Word file's text: what the headers of its pages say, the body with its notes and comments, and what the footers say.
+    `part` reads a part by its path: `main` is the body, `rels` its links, whose targets start at `base`."""
     def beside(path: str | None, read=lambda tree: tree):
         """What `read` makes of a part that the text can do without."""
         try:
@@ -730,9 +789,9 @@ def _word(part) -> str:
         switch = tree.find(f"{_W}{tag}")
         return switch is not None and switch.get(f"{_W}val") not in ("0", "false", "off")
 
-    root, links, kinds, notes = part("word/document.xml"), {}, {}, {}
-    for link in beside("word/_rels/document.xml.rels"):                # paths by the id of the relationship, and by its kind
-        path = _resolve_ooxml_target("word/", link.get("Target", ""))
+    root, links, kinds, notes = part(main), {}, {}, {}
+    for link in beside(rels):                                          # paths by the id of the relationship, and by its kind
+        path = _resolve_ooxml_target(base, link.get("Target", ""))
         links[link.get("Id")] = kinds[link.get("Type", "").rpartition("/")[2]] = path
     before = {section for change in root.iter(f"{_W}sectPrChange") for section in change}            # a tracked change's
     settings, sections = beside(kinds.get("settings")), [s for s in root.iter(f"{_W}sectPr") if s not in before]
@@ -820,119 +879,6 @@ def _docx(root, notes: dict, counted: bool = True) -> str:
         return found
 
     return _clean("\n".join(lines(root) if root is not None else []))
-
-
-def _column(ref: str | None) -> int:
-    """The column a cell reference names, counted from 0 ("C7" is 2); -1 when it names none a sheet has."""
-    m = re.match(r"([A-Z]{1,3})[0-9]", ref or "")
-    n = 0
-    for letter in m.group(1) if m else "":
-        n = n * 26 + ord(letter) - 64
-    return n - 1 if n <= 16384 else -1
-
-
-# The number formats a workbook names by an id alone: d shows a date, t a time, e a time that runs past 24 hours, and a dot parts
-# of a second. The ids from 27 on are East Asian; those marked dt show a date in one language and a time in another.
-_NAMED_FORMATS = {str(i): shows for shows, ids in (
-    ("d", (14, 15, 16, 17, 27, 28, 29, 30, 31, 36, 50, 51, 54, 57, 58)), ("t", (18, 19, 20, 21, 32, 33, 45)), ("t.", (47,)),
-    ("e", (46,)), ("dt", (22, 34, 35, 52, 53, 55, 56))) for i in ids}
-
-
-_TESTS = {"=": operator.eq, "<>": operator.ne, "<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
-
-
-def _shows(code: str) -> list[tuple]:
-    """What a number format's code shows numbers as: for each of its sections a test, the test's limit and letters of _NAMED_FORMATS,
-    "" for a number. The first section whose test a number passes shows it. [] where all stay numbers."""
-    def letters(section: str) -> str:
-        parts = "." * bool(re.search(r"s\]?\.0", section))
-        if re.search(r"\[(h+|m+|s+)\]", section):
-            return "e" + parts
-        section = re.sub(r"\[[^][]*\]", "", section)                   # a colour, a condition, a currency, a language
-        clock = bool(re.search(r"[hs]|am/pm", section))                # an m beside a clock's letters is a minute
-        return "d" * bool(re.search(r"[yd]|mmm|aaa" if clock else r"[ydm]|aaa", section)) + "t" * clock + parts
-
-    code = re.sub(r'"[^"]*"|[\\_*].', "", code).lower()                # without literal text
-    sections = [s for s in code.split(";")[:3] if "@" not in s]        # without the one for text
-    own = [re.search(r"\[(<=|>=|<>|[<>=])(-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)\]", s) for s in sections]
-    last = len(sections) - 1                                           # it takes what the others leave: they are for > 0 and < 0
-    usual = [(">=" if last == 1 and not own[1] else ">", 0), ("<", 0)][:last] + [(">=", "-inf")]
-    tests = [test.groups() if test else default for test, default in zip(own, usual)]
-    found = [(_TESTS[sign], float(limit), letters(s)) for (sign, limit), s in zip(tests, sections)]
-    return found if any(shows for *_, shows in found) else []
-
-
-def _dates(workbook, styles):
-    """A function of a cell's style and number: a date as 2026-12-31, a time as 14:30, both as 2026-12-31 14:30, any other number
-    as it is. A sheet stores all of them as a number, a date as days, and only the cell's style tells which it is."""
-    formats, shown = {k: [(operator.ge, -math.inf, shows)] for k, shows in _NAMED_FORMATS.items()}, {}
-    if styles is not None:
-        formats.update((f.get("numFmtId"), _shows(f.get("formatCode") or "")) for f in styles.iter(f"{_S}numFmt"))
-        cells = styles.find(f"{_S}cellXfs")
-        shown = {str(k): formats.get(xf.get("numFmtId")) for k, xf in enumerate(cells if cells is not None else ())}
-    settings = workbook.find(f"{_S}workbookPr")
-    from_1904 = settings is not None and settings.get("date1904") in ("1", "true")
-
-    def write(style: str, number: str) -> str:
-        sections = shown.get(style)
-        if not sections:
-            return number
-        try:
-            value = float(number)
-            shows = next((shows for test, limit, shows in sections if test(value, limit)), "")
-            if not shows:
-                return number
-            unit = 1000 if "." in shows else 1
-            seconds, rest = divmod(round(value * 86400 * unit), unit)
-        except (ValueError, OverflowError):                            # no number after all
-            return number
-        days, seconds = divmod(seconds, 86400)
-        if days < 0:
-            return number
-        hours, minutes = seconds // 3600 + (24 * days if "e" in shows else 0), seconds // 60 % 60
-        clock = f"{hours:02}:{minutes:02}" + (f":{seconds % 60:02}" if seconds % 60 or rest else "")
-        clock += f".{rest:03}".rstrip("0") if rest else ""
-        days += 1462 if from_1904 else 0
-        if "d" not in shows or (days == 0 and "t" in shows):
-            return clock
-        if not 0 < days <= 2958465:                                    # from 1900 to 9999
-            return number
-        day = date(1899, 12, 31) + timedelta(days - (days > 59))       # a sheet counts a 29 February 1900
-        return f"{day} {clock}" if "t" in shows and (seconds or rest) else str(day)
-    return write
-
-
-def _sheet(root, shared: list[str], dates, room: list[int]) -> str:
-    """A sheet's rows as text, each value in its column: a sheet stores no blank cell, so a value is put where its cell
-    says, with empty places before it and none after the row's last one. `dates` writes the numbers that are
-    dates or times. `room[0]` is the characters of cell text still allowed in the whole file: a cell that names a shared
-    string is as long as the string, so the size of the file does not bound it."""
-    rows = []
-    for row in root.iter(f"{_S}row"):
-        cells, at = [], -1
-        for c in row.iter(f"{_S}c"):
-            at = max(at + 1, _column(c.get("r")))
-            kind, v = c.get("t"), c.find(f"{_S}v")
-            if kind == "s" and v is not None and (v.text or "").isdigit() and int(v.text) < len(shared):
-                cell = shared[int(v.text)]
-            elif kind == "inlineStr":
-                cell = _text_of_node(c, f"{_S}t")
-            elif kind == "b" and v is not None:
-                cell = "TRUE" if v.text == "1" else "FALSE"
-            else:
-                cell = (v.text or "") if v is not None else ""
-                if kind in (None, "n"):
-                    cell = dates(c.get("s", "0"), cell)
-            if not cell:
-                continue
-            blank = at - len(cells)
-            room[0] -= len(cell) + 3 * (blank + 1)
-            if room[0] < 0:
-                raise ValueError(f"the text of an Office file is larger than {MAX_OFFICE_BYTES >> 20} MiB")
-            cells += [""] * blank + [cell]
-        if cells:
-            rows.append(" | ".join(cells))
-    return "\n".join(rows)
 
 
 # ------------------------------------------------------------------------------------------------ text

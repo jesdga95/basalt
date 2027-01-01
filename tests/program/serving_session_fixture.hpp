@@ -21,7 +21,7 @@ inline void check(bool value, const char* message) {
 
 struct Counts {
     int full_reads = 0, copies = 0, restored = 0, captured = 0, host_restores = 0;
-    int64_t read_tokens = 0;
+    int64_t read_tokens = 0, reused_cells = 0;
 };
 
 struct Session final : basalt::model::ModelSession {
@@ -32,6 +32,8 @@ struct Session final : basalt::model::ModelSession {
     Status copy_status = Status::Ok, restore_status = Status::Ok;
     int refuse_backs = 0;
     int window_rows_ = 0;
+    int64_t fold_turn_limit = 0;
+    int64_t prompt_fold_turn_limit() const override { return fold_turn_limit; }
     int64_t between_min_rows_ = 0, burst_rows_ = 0;
     int max_win = 1, max_lookup = 1, max_greedy_lookup = 1;
     bool copy_drafts_on = false;
@@ -159,6 +161,19 @@ struct Session final : basalt::model::ModelSession {
         ++counts.host_restores;
         return {};
     }
+    bool reuse_cells = false;   // as Qwen4: a park takes over the K/V the session was restored from
+    bool reuses_restored_cells() const override { return reuse_cells; }
+    Result save_reusing_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
+                              basalt::core::ConversationKvReuse& reuse, size_t* reused_bytes) override {
+        const int64_t kept = reuse.kv.empty() ? 0 : std::min(reuse.unchanged_tokens, positions);
+        std::vector<int32_t> old((size_t) kept);
+        if (kept && !reuse.kv[0].k.read(old.data(), 0, old.size() * sizeof(int32_t)))
+            return {Status::Error, "the retained cells are short"};
+        if (!std::equal(old.begin(), old.end(), cells.begin())) return {Status::Error, "the retained cells are stale"};
+        counts.reused_cells = kept;
+        if (reused_bytes) *reused_bytes = old.size() * sizeof(int32_t);
+        return save_cells(kv, positions);
+    }
     bool copies_cells() const override { return copying; }
     bool shares_prompt_prefixes() const override { return sharing_prefixes; }
     bool streams_cells() const override { return true; }
@@ -268,7 +283,7 @@ struct Fixture {
         basalt::core::SavedConversation saved;
         saved.live.ids = ids;
         saved.live.state_a.resize(sizeof(Session::Head));
-        std::memcpy(saved.live.state_a.data(), &source.state, sizeof source.state);
+        std::memcpy(saved.live.state_a.edit(), &source.state, sizeof source.state);
         saved.checkpoints.push_back(saved.live);
         check(source.save_cells(saved.kv, (int64_t) ids.size()).ok(), "the fixture image has all positional cells");
         return saved;

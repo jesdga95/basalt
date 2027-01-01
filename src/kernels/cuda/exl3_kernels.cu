@@ -236,7 +236,7 @@ Exl3ExpertDesc exl3_expert_desc_pair1(int gu_type, int d_type, int64_t n_embd, i
 }
 
 bool exl3_expert_v8_dev_supported(int64_t n_embd, int64_t n_ff) noexcept {
-    const auto ok = [](int64_t n) { return n > 0 && n % kHad == 0 && pair_v8_warps((int) n) != 8; };
+    const auto ok = [](int64_t n) { return n > 0 && n % kHad == 0 && pair_v8_warps((int) n) < 6; };
     return ok(n_embd) && ok(n_ff);
 }
 
@@ -290,6 +290,80 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
     launch_pdl(exl3_out_v8_dev_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
                ent_dst, ent_expert_ids, expert_descs, (const float*) dn, out, ne, nf);
     check("exl3_expert_grouped_v8_dev");
+}
+
+const float* exl3_expert_hidden(const NativeExpertLayout& L, const unsigned long long* grp_ptr,
+                                const int32_t* grp_start, const int32_t* n_groups, int64_t cap_entries,
+                                void* scratch, void* stream, float swiglu_limit,
+                                float gate_softcap, float up_softcap) {
+    if (cap_entries <= 0) return nullptr;
+    if (!exl3_expert_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff) || cap_entries > 65535 || !grp_ptr) {
+        basalt::log::error("basalt", "exl3_expert_hidden: types %d / %d at %lld x %lld, entries %lld", L.gu_type,
+                           L.d_type, (long long) L.n_embd, (long long) L.n_ff, (long long) cap_entries);
+        std::exit(1);
+    }
+    load_modules();
+    cudaStream_t s = (cudaStream_t) stream;
+    const int ne = (int) L.n_embd, nf = (int) L.n_ff;
+    const size_t c = (size_t) cap_entries, f = sizeof(float);
+    const size_t xa_bytes = 2 * al256(2 * c * (size_t) ne * sizeof(__half)) + al256(2 * c * (size_t) (ne / kHad) * f);
+    float* gu = (float*) ((uint8_t*) scratch + xa_bytes);
+    const size_t vec_off = L.bytes - cpu::exl3_vec_bytes(ne, nf);
+    exl3_hidden_kernel<<<dim3((unsigned) (nf / kHad), (unsigned) cap_entries), kHad, 0, s>>>(
+        grp_ptr, grp_start, n_groups, gu, vec_off, nullptr, ne, nf, (long long) cap_entries, swiglu_limit,
+        gate_softcap, up_softcap);
+    check("exl3_expert_hidden");
+    return gu;
+}
+
+const float* exl3_expert_hidden_v8(int64_t n_embd, int64_t n_ff, const unsigned long long* grp_ptr,
+                                   const int32_t* grp_start, const int32_t* n_groups, const uint32_t* grp_vec_off,
+                                   int64_t cap_entries, void* scratch, void* stream, float swiglu_limit,
+                                   float gate_softcap, float up_softcap) {
+    if (cap_entries <= 0) return nullptr;
+    if (n_embd <= 0 || n_ff <= 0 || n_embd % kHad != 0 || n_ff % kHad != 0 || cap_entries > 65535 || !grp_ptr ||
+        !grp_vec_off) {
+        basalt::log::error("basalt", "exl3_expert_hidden_v8: bad geometry %lld x %lld, entries %lld",
+                           (long long) n_embd, (long long) n_ff, (long long) cap_entries);
+        std::exit(1);
+    }
+    load_modules();
+    cudaStream_t s = (cudaStream_t) stream;
+    const int ne = (int) n_embd, nf = (int) n_ff;
+    const size_t c = (size_t) cap_entries, f = sizeof(float);
+    const size_t xa_bytes = 2 * al256(2 * c * (size_t) ne * sizeof(__half)) + al256(2 * c * (size_t) (ne / kHad) * f);
+    float* gu = (float*) ((uint8_t*) scratch + xa_bytes);
+    exl3_hidden_kernel<<<dim3((unsigned) (nf / kHad), (unsigned) cap_entries), kHad, 0, s>>>(
+        grp_ptr, grp_start, n_groups, gu, (size_t) 0, grp_vec_off, ne, nf, (long long) cap_entries, swiglu_limit,
+        gate_softcap, up_softcap);
+    check("exl3_expert_hidden_v8");
+    return gu;
+}
+
+const float* exl3_expert_hidden_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDesc* expert_descs,
+                                       const int32_t* ent_expert_ids, const unsigned long long* grp_ptr,
+                                       const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                                       int64_t cap_entries, void* scratch, void* stream, float swiglu_limit) {
+    if (cap_entries <= 0) return nullptr;
+    if (!exl3_expert_v8_dev_supported(n_embd, n_ff) || cap_entries > 65535 || !expert_descs || !ent_expert_ids ||
+        !grp_ptr || !ent_dst) {
+        basalt::log::error("basalt", "exl3_expert_hidden_v8_dev: bad geometry %lld x %lld, entries %lld",
+                           (long long) n_embd, (long long) n_ff, (long long) cap_entries);
+        std::exit(1);
+    }
+    load_modules();
+    cudaStream_t s = (cudaStream_t) stream;
+    const int ne = (int) n_embd, nf = (int) n_ff;
+    const size_t c = (size_t) cap_entries, f = sizeof(float);
+    // Matches exl3_expert_grouped_v8_dev's scratch layout: xa, then ha, then gu.
+    const size_t xa_bytes = 2 * al256(2 * c * (size_t) ne * sizeof(__half)) + al256(2 * c * (size_t) (ne / kHad) * f);
+    const size_t ha_bytes = 2 * al256(c * (size_t) nf * sizeof(__half)) + al256(c * (size_t) (nf / kHad) * f);
+    float* gu = (float*) ((uint8_t*) scratch + xa_bytes + ha_bytes);
+    exl3_hidden_v8_dev_kernel<<<dim3((unsigned) (nf / kHad), (unsigned) cap_entries), kHad, 0, s>>>(
+        grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, gu, ne, nf, (long long) cap_entries,
+        swiglu_limit);
+    check("exl3_expert_hidden_v8_dev");
+    return gu;
 }
 
 void exl3_dequant_gu_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream) {

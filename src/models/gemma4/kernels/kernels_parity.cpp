@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 using namespace basalt::models::gemma4;
@@ -473,7 +474,8 @@ void bench(std::mt19937& rng) {
 }
 
 // The prompt attention of `C` rows after `past` positions against the decode attention of the same rows over the same
-// cache (fp16 queries, keys and probabilities: a looser bound), and the rows split in two calls bitwise equal to one.
+// cache (fp16 queries, keys and probabilities: a looser bound), and the rows split in two calls, or in calls of a few rows
+// (their blocks a query head's, over keys the attention derives or reads as fp16), bitwise equal to one.
 void prompt_case(const char* name, const LayerShape& sh, int past, int C, KvType kv, std::mt19937& rng) {
     const int hd = sh.hd, nq = sh.n_head, nk = sh.n_kv, qd = nq * hd, kd = nk * hd, N = past + C;
     const int64_t cap = sh.window > 0 ? sh.window + C : N;
@@ -532,6 +534,20 @@ void prompt_case(const char* name, const LayerShape& sh, int past, int C, KvType
     attn_prompt(a2, C - c1, nullptr);
     const std::vector<float> split = host(ref, (size_t) C * qd);
     expect(std::memcmp(split.data(), o.data(), o.size() * 4) == 0, "  split in two calls: bitwise the same", 0.0);
+    const auto in_calls = [&](const AttnPrompt& whole, const char* what) {
+        for (const int width : {1, 7, 16, 17, 64}) {
+            cudaMemset(ref, 0xff, (size_t) C * qd * 4);
+            for (int r0 = 0; r0 < C; r0 += width) {
+                AttnPrompt p = whole;
+                p.q = qp + (size_t) r0 * qd, p.pos0 = past + r0, p.out = ref + (size_t) r0 * qd;
+                attn_prompt(p, std::min(width, C - r0), nullptr);
+            }
+            const std::vector<float> part = host(ref, (size_t) C * qd);
+            const std::string line = std::string("  ") + what + " in calls of " + std::to_string(width) + ": bitwise the same";
+            expect(std::memcmp(part.data(), o.data(), o.size() * 4) == 0, line.c_str(), 0.0);
+        }
+    };
+    in_calls(ap, "the rows");
     if (sh.one) {   // the keys rotated once into fp16 and read in place: bitwise the tiles the attention derives itself
         void *k16 = nullptr, *v16 = nullptr;
         cudaMalloc(&k16, (size_t) cap * kd * 2);
@@ -542,6 +558,7 @@ void prompt_case(const char* name, const LayerShape& sh, int past, int C, KvType
         attn_prompt(ad, C, nullptr);
         const std::vector<float> dk16 = host(ref, (size_t) C * qd);
         expect(std::memcmp(dk16.data(), o.data(), o.size() * 4) == 0, "  derive_keys then fp16 tiles in place: bitwise the same", 0.0);
+        in_calls(ad, "over fp16 tiles in place, the rows");
         cudaFree(k16);
         if (v16) cudaFree(v16);
     }
@@ -769,6 +786,8 @@ int main(int argc, char** argv) {
     bench(rng);
     prompt_bench("window layer (16x256, 8 kv, window 1024) 2048 rows after 8192", {16, 8, 256, 128, 1024, false}, 8192, 2048, rng);
     prompt_bench("full layer (16x512, 2 kv, one cache) 2048 rows after 8192", {16, 2, 512, 64, 0, true}, 8192, 2048, rng);
+    prompt_bench("full layer (16x512, 2 kv, one cache) 1 row after 30000", {16, 2, 512, 64, 0, true}, 30000, 1, rng);
+    prompt_bench("full layer (16x512, 2 kv, one cache) 64 rows after 30000", {16, 2, 512, 64, 0, true}, 30000, 64, rng);
     if (fused_bench) prompt_fused_bench(rng);
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;

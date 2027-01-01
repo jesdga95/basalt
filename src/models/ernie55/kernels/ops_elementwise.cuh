@@ -464,6 +464,21 @@ __global__ void cast_f32_to_f16_kernel(const float* __restrict__ x, uint16_t* __
     dst[i] = __half_as_ushort(__float2half_rn(x[i]));
 }
 
+__global__ void cast_f16_to_f32_vec4_kernel(const uint2* __restrict__ x, float4* __restrict__ dst, int64_t n4) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const uint2 v = x[i];
+    const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+    const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+    dst[i] = make_float4(a.x, a.y, b.x, b.y);
+}
+
+__global__ void cast_f16_to_f32_kernel(const uint16_t* __restrict__ x, float* __restrict__ dst, int64_t total) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    dst[i] = __half2float(__ushort_as_half(x[i]));
+}
+
 __global__ void gather_f16_vec8_kernel(const uint4* __restrict__ x, const int32_t* __restrict__ tok,
                                        uint4* __restrict__ dst, int64_t rows, int n8) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;

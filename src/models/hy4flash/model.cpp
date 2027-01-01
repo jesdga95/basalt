@@ -6,12 +6,15 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "models/hy4flash/model.hpp"
 
+#include "basalt/prefill/moe_stq.hpp"
+
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
@@ -88,6 +91,44 @@ bool Hy4Model::all_stq_layers() const {
         if (!e.present) continue;
         any = true;
         if (!layer_is_exl3(e)) return false;
+    }
+    return any;
+}
+
+bool Hy4Model::has_stq_pair1() const {
+    if (!has_stq_layers()) return false;
+    const Geometry& g = pack_.geo;
+    if ((g.n_latent % 128) != 0 || (g.n_ff_exp % 128) != 0) return false;
+    for (const ExpertLayer& e : pack_.experts) {
+        if (!e.present || !layer_is_exl3(e)) continue;
+        if (e.has_per_expert()) {
+            for (int i = 0; i < g.n_expert; ++i)
+                if (kernels::cpu::stq_pair_supported(e.gu_type_of(i)) &&
+                    kernels::cpu::stq_pair_supported(e.d_type_of(i)))
+                    return true;
+        } else if (kernels::cpu::stq_pair_supported(e.gu_type) && kernels::cpu::stq_pair_supported(e.d_type)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Hy4Model::all_stq_pair1() const {
+    if (!has_stq_layers()) return false;
+    const Geometry& g = pack_.geo;
+    if ((g.n_latent % 128) != 0 || (g.n_ff_exp % 128) != 0) return false;
+    bool any = false;
+    for (const ExpertLayer& e : pack_.experts) {
+        if (!e.present || !layer_is_exl3(e)) continue;
+        any = true;
+        if (e.has_per_expert()) {
+            for (int i = 0; i < g.n_expert; ++i)
+                if (!kernels::cpu::stq_pair_supported(e.gu_type_of(i)) ||
+                    !kernels::cpu::stq_pair_supported(e.d_type_of(i)))
+                    return false;
+        } else if (!kernels::cpu::stq_pair_supported(e.gu_type) || !kernels::cpu::stq_pair_supported(e.d_type)) {
+            return false;
+        }
     }
     return any;
 }
@@ -236,8 +277,17 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
         // plus the 64 MiB its open() keeps back for streams and driver overhead: 384 MiB covers the worst chunk.
         s.peer_prefill_reserve_bytes = 384ull << 20;
     }
-    if (card == 0) s.host.bytes = [this] { return engram_ ? engram_->ram_bytes() : 0; };
+    if (card == 0) s.host.bytes = [this] { return (engram_ ? engram_->ram_bytes() : 0) + kv_host_bytes_for(-1); };
     return s;
+}
+
+uint64_t Hy4Model::kv_host_bytes_for(int card) const {
+    if (!kv_host_vmm_) return 0;
+    const Geometry& g = pack_.geo;
+    int sparse = 0;
+    for (int l = 0; l < g.n_layers; ++l)
+        sparse += (card < 0 || card_of(l) == card) && !g.swa[(size_t) l];
+    return ctxp::host_cache_bytes(ctx_, sparse, kv_row_);
 }
 
 // ---- gpu-mode split: the layer split (model/split_hooks.hpp)
@@ -291,7 +341,7 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
         if (g.swa[(size_t) l])
             bytes += (uint64_t) (g.window + kSplitSwaStep) * ctxp::kRowWidth * (cache_f32() ? 4 : 2);   // the window layer's ring
         else
-            bytes += (uint64_t) want * srow + pools * ctxp::kPoolRowBytes + 2ull * kSplitRawRing * g.idx_dim * 4;   // caches, pool, raw rings
+            bytes += (kv_host_vmm_ ? 0 : (uint64_t) want * srow) + pools * ctxp::kPoolRowBytes + 2ull * kSplitRawRing * g.idx_dim * 4;   // caches, pool, raw rings
         s.layer.push_back(bytes);
     }
     // what each card holds whatever its layers: the head side's global tensors and the drafter on card 1, the prompt
@@ -306,8 +356,10 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
         if (dfly_weight_bytes(pack_, dfly_b, derr)) head_side += dfly_b;   // a broken meta: dfly_plan refuses it with its words
     }
     s.fixed = {kSplitPromptFloor, kSplitPromptFloor + head_side};
-    if (has_stq_layers()) {   // the STQ prompt path's per-card scratch: the FP16 dequant ring, the gate/up intermediate,
-        const uint64_t stq_room = ctxp::stq_split_room_bytes(g.n_latent, g.n_ff_exp);   // the fused path and the staging (session's build_scratch)
+    if (has_stq_layers()) {
+        const uint64_t stq_room = all_stq_pair1()
+            ? (uint64_t) basalt::prefill::stq::scratch_bytes(1024, 32, g.n_latent, g.n_ff_exp) + (32ull << 20)
+            : ctxp::stq_split_room_bytes(g.n_latent, g.n_ff_exp);
         for (uint64_t& f : s.fixed) f += stq_room;
     }
     split_room_.clear();
@@ -521,6 +573,9 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     if (fd_ < 0) return {model::Status::Error, "hy4flash: cannot open " + path};
     const int file = reads.file_fd(fd_);
     kv_row_ = kv_row_format(req.kv);
+    kv_host_vmm_ = req.kv_host_vmm && core::vmm::host_granularity() > 0;
+    if (req.kv_host_vmm && !kv_host_vmm_)
+        basalt::log::warn("basalt hy4flash", "--kv-resident host requested, but host NUMA VMM is unavailable; using VRAM KV cells");
     diag_rows_ = req.diag_rows;
     // gpu-mode split: the layer split cut before any tensor is placed, so every allocation below knows its card
     req_ = &req;
@@ -640,7 +695,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
                 OnDevice here(card_device(c));
                 size_t free_b = 0, total_b = 0;
                 basalt::core::gpu_mem_info(&free_b, &total_b);
-                const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, kv_row_);
+                const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, kv_row_, kv_host_vmm_);
                 if (!p.error.empty())
                     return {model::Status::Error, "hy4flash: card " + std::to_string(c) + ": " + p.error};
                 least = least == 0 ? p.context : std::min(least, p.context);
@@ -651,10 +706,17 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
             basalt::core::gpu_mem_info(&free_b, &total_b);
             int sparse = 0;
             for (int l = 0; l < g.n_layers; ++l) sparse += !g.swa[(size_t) l];
-            const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, kv_row_);
+            const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, kv_row_, kv_host_vmm_);
             if (!p.error.empty()) return {model::Status::Error, "hy4flash: " + p.error};
             ctx_ = p.context;
         }
+    }
+    if (kv_host_vmm_) {
+        const uint64_t kv_host = kv_host_bytes_for(-1);
+        reads.planned_ram_bytes += kv_host;
+        basalt::log::info("basalt hy4flash",
+                          "--kv-resident host: sparse latent KV rows backed in host NUMA VMM (%.2f GiB at %lld ctx; pooled indexer keys and SWA rings in VRAM)",
+                          (double) kv_host / (double) kGiB, (long long) ctx_);
     }
     basalt::log::info("basalt hy4flash", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(), (double) dense / (double) kGiB);
 

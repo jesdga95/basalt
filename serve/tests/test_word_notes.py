@@ -25,12 +25,16 @@ def note(kind: str, key: int, *texts: str, more: str = "") -> str:
     return f'<w:{kind} {more} w:id="{key}">{"".join(map(para, texts))}</w:{kind}>'
 
 
-def read(body: str, **parts: str) -> str:
-    """What the model is given for a Word file with this body and these parts beside it."""
+def read(body: str, main: str = "word/document.xml", **parts: str) -> str:
+    """What the model is given for a Word file with this body, in the part `main`, and these parts beside it. An older body can be
+    left at the usual place."""
+    folder, _, file = main.rpartition("/")
     links = "".join(f'<Relationship Id="{name}" Type="http://x/relationships/{name.rstrip("123")}" Target="{name}.xml"/>' for name in PARTS)
-    files = {f"word/{name}.xml": text if text.startswith("<broken") else f"<w:{name} {W}>{text}</w:{name}>" for name, text in parts.items()}
-    files["word/_rels/document.xml.rels"] = f"<Relationships {PR}>{links}</Relationships>"
-    files["word/document.xml"] = f"<w:document {W} {R}><w:body>{body}</w:body></w:document>"
+    files = {f"{folder}/{name}.xml": text if text.startswith("<broken") else f"<w:{name} {W}>{text}</w:{name}>" for name, text in parts.items()}
+    files[f"{folder}/_rels/{file}.rels"] = f"<Relationships {PR}>{links}</Relationships>"
+    files["word/document.xml"] = f"<w:document {W}><w:body>{para('Old')}</w:body></w:document>"
+    files[main] = f"<w:document {W} {R}><w:body>{body}</w:body></w:document>"
+    files["_rels/.rels"] = f'<Relationships {PR}><Relationship Type="http://x/officeDocument" Target="{main}"/></Relationships>'
     documents._cache.clear()
     item, = documents.expand_documents([anthropic_doc(office(files), "a.docx", "")])
     return item["text"].removeprefix('<document name="a.docx">\n').removesuffix("\n</document>")
@@ -103,6 +107,13 @@ class BesideTheBody(unittest.TestCase):
                 body = f"<w:p><w:pPr>{first.format(more[0])}</w:pPr></w:p>{para('Text')}{second.format(more[1])}"
                 text = read(body, header1=para("Cover"), header2=para("Old"))
                 self.assertEqual(text, "".join(f"[header: {name}]\n" for name in want) + "Text")
+
+    def test_the_parts_are_found_beside_a_body_with_another_name(self):
+        body = f'<w:p><w:r><w:t>Text</w:t></w:r>{mark("footnote", 1)}</w:p>' + section(("header", "default", "header1"))
+        for main in ("word/document2.xml", "word/sub/document2.xml"):
+            with self.subTest(main=main):
+                self.assertEqual(read(body, main, footnotes=note("footnote", 1, "Oslo"), header1=para("Draft")),
+                                 "[header: Draft]\nText [footnote 1: Oslo]")
 
     def test_a_missing_or_damaged_part_leaves_the_body(self):
         body = f'<w:p><w:r><w:t>Text</w:t></w:r>{mark("footnote", 1)}{mark("comment", 1)}</w:p>' + section(("header", "default", "header1"))

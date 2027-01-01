@@ -10,6 +10,7 @@
 // Every kernel launched through launch_pdl calls pdl_wait() before its first global load (tools/check_pdl_order.py).
 #include "basalt/throw.hpp"
 #include "tp_exchange.cuh"
+#include "../../../kernels/cuda/philox.cuh"
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -218,6 +219,117 @@ tp_draft_screen_reduce_kernel(const float4* local, int32_t* out_id, float* out_p
     const float s = (p0.w > 0.f ? p0.w * expf(p0.z - m) : 0.f) + (p1.w > 0.f ? p1.w * expf(p1.z - m) : 0.f);
     *out_id = id;
     if (out_prob) *out_prob = s > 0.f ? expf(best - m) / s : 1.0f;
+}
+
+// Drawn-draft variant of tp_draft_screen_reduce_kernel over MxScreenTopkPartial (48 bytes: {ids[4], ex[4],
+// lse_m, lse_sum, pad} as three float4s), rank 0's partial first on both ranks (its slots then rank 1's).
+// Phase 1 exchanges the partials exactly as the top-1 reduce; the merge and the top-1 confidence are
+// replicated. Rank 0 then tempers per row, aggregates duplicate token ids, draws (`kPhiloxDraft`, counter
+// (launch_seq << 32) | (counter0 + step)), writes its q row, and phase 2 publishes the drawn id through a
+// second two-sided epoch handshake (tp_broadcast_i32_kernel's shape) before either rank writes out_id.
+__global__ void __launch_bounds__(32)
+tp_draft_screen_reduce_topk_kernel(const float4* __restrict__ local, int32_t* out_id, float* out_prob,
+                                   int32_t* __restrict__ q_ids, float* __restrict__ q_p,
+                                   const TpDraftDrawParams* __restrict__ prm, int step, SyncArgs sa) {
+    bk::pdl_wait();
+    if (threadIdx.x != 0) return;
+    const float4 mine0 = ld_cg_v4_f32(local), mine1 = ld_cg_v4_f32(local + 1), mine2 = ld_cg_v4_f32(local + 2);
+    const uint64_t ep = next_epoch<false>(sa.my_epoch);
+    const int slot = (int) (ep & (TpSync::kSlots - 1));
+    float4* peer_v = reinterpret_cast<float4*>(sa.peer_recv + (size_t) slot * sa.stride);
+    st_wt_v4_f32(peer_v, mine0);
+    st_wt_v4_f32(peer_v + 1, mine1);
+    st_wt_v4_f32(peer_v + 2, mine2);
+    __threadfence_system();
+    st_release_sys_u64(sa.peer_sig, ep);
+    if (!spin_wait_sig(sa.my_sig, ep, sa.abort_flag, sa.timeout_flag)) return;
+    const float4* my_v = reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot * sa.stride);
+    const float4 peer0 = ld_cg_v4_f32(my_v), peer1 = ld_cg_v4_f32(my_v + 1), peer2 = ld_cg_v4_f32(my_v + 2);
+    const float4 a0 = sa.rank == 0 ? mine0 : peer0, a1 = sa.rank == 0 ? mine1 : peer1, a2 = sa.rank == 0 ? mine2 : peer2;
+    const float4 b0 = sa.rank == 0 ? peer0 : mine0, b1 = sa.rank == 0 ? peer1 : mine1, b2 = sa.rank == 0 ? peer2 : mine2;
+    const int32_t ids[8] = {__float_as_int(a0.x), __float_as_int(a0.y), __float_as_int(a0.z), __float_as_int(a0.w),
+                            __float_as_int(b0.x), __float_as_int(b0.y), __float_as_int(b0.z), __float_as_int(b0.w)};
+    const float exs[8] = {a1.x, a1.y, a1.z, a1.w, b1.x, b1.y, b1.z, b1.w};
+    float best = __int_as_float(0xff800000);
+    for (int i = 0; i < 8; ++i) best = fmaxf(best, exs[i] == exs[i] ? exs[i] : best);
+    float prob = 1.0f;
+    if (isfinite(best)) {
+        const float m = fmaxf(a2.x, b2.x);
+        const float s = (a2.y > 0.f ? a2.y * expf(a2.x - m) : 0.f) + (b2.y > 0.f ? b2.y * expf(b2.x - m) : 0.f);
+        prob = s > 0.f ? expf(best - m) / s : 1.0f;
+    }
+    int32_t drawn = 0;
+    if (sa.rank == 0) {
+        const float temp = prm->temperature > 0.f ? prm->temperature : 1.0f;
+        float max_ex = __int_as_float(0xff800000);
+        for (int i = 0; i < 8; ++i) if (isfinite(exs[i])) max_ex = fmaxf(max_ex, exs[i]);
+        int32_t uniq[8];
+        float mass[8];
+        int u = 0;
+        float total = 0.0f;
+        if (isfinite(max_ex)) {
+            const float inv_t = 1.0f / temp;
+            for (int i = 0; i < 8; ++i) {
+                if (!isfinite(exs[i])) continue;
+                const float w = expf((exs[i] - max_ex) * inv_t);
+                int at = -1;
+                for (int j = 0; j < u; ++j) at = uniq[j] == ids[i] ? j : at;
+                if (at < 0) { uniq[u] = ids[i]; mass[u] = w; ++u; }
+                else mass[at] += w;
+                total += w;
+            }
+        }
+        if (u > 0 && total > 0.0f) {
+            // Publish (and draw from) the top-4 unique tokens by tempered mass, renormalized: the draw
+            // distribution is exactly the published proposal the verifier sees.
+            int32_t sel[4];
+            float sm[4];
+            int ns = 0;
+            bool used[8] = {};
+            for (int s = 0; s < 4 && s < u; ++s) {
+                int bj = -1;
+                float bm = -1.0f;
+                for (int j = 0; j < u; ++j)
+                    if (!used[j] && mass[j] > bm) { bm = mass[j]; bj = j; }
+                used[bj] = true;
+                sel[ns] = uniq[bj];
+                sm[ns] = bm;
+                ++ns;
+            }
+            float tot4 = 0.0f;
+            for (int s = 0; s < ns; ++s) tot4 += sm[s];
+            const uint64_t counter =
+                (prm->launch_seq << 32) | (uint32_t) (prm->counter0 + (uint64_t) (uint32_t) step);
+            const float thr = bk::philox_uniform(prm->seed, counter, bk::kPhiloxDraft) * tot4;
+            float cum = 0.0f;
+            drawn = sel[ns - 1];
+            for (int j = 0; j < ns; ++j) {
+                cum += sm[j];
+                if (thr < cum) { drawn = sel[j]; break; }
+            }
+            if (q_ids && q_p)
+                for (int s = 0; s < 4; ++s) {
+                    q_ids[s] = s < ns ? sel[s] : -1;
+                    q_p[s] = s < ns ? sm[s] / tot4 : 0.0f;
+                }
+        } else if (q_ids && q_p) {
+            for (int s = 0; s < 4; ++s) { q_ids[s] = -1; q_p[s] = 0.0f; }
+        }
+    }
+    // Phase 2: rank 0 publishes the drawn id (two-sided rendezvous, abort-aware) before either rank consumes it.
+    const uint64_t ep2 = next_epoch<false>(sa.my_epoch);
+    const int slot2 = (int) (ep2 & (TpSync::kSlots - 1));
+    if (sa.rank == 0)
+        st_wt_v4_f32(reinterpret_cast<float4*>(sa.peer_recv + (size_t) slot2 * sa.stride),
+                     make_float4(__int_as_float(drawn), 0.f, 0.f, 0.f));
+    __threadfence_system();
+    st_release_sys_u64(sa.peer_sig, ep2);
+    if (!spin_wait_sig(sa.my_sig, ep2, sa.abort_flag, sa.timeout_flag)) return;
+    if (sa.rank == 1)
+        drawn = __float_as_int(
+            ld_cg_v4_f32(reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot2 * sa.stride)).x);
+    *out_id = drawn;
+    if (out_prob) *out_prob = prob;
 }
 
 // ---- tp_add_allreduce_f32 -------------------------------------------------------------------------------------------
@@ -584,6 +696,17 @@ void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* o
     bk::launch_pdl(tp_draft_screen_reduce_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream,
                    (const float4*) local_partial, out_id, out_prob, sync_args(sync));
     check("tp_draft_screen_reduce");
+}
+
+void tp_draft_screen_reduce_topk(const void* local_partial, int32_t* out_id, float* out_prob, int32_t* q_ids,
+                                 float* q_p, const TpDraftDrawParams* params, int step,
+                                 const basalt::kernels::TpSync& sync, void* stream) {
+    need_sync(sync, "tp_draft_screen_reduce_topk");
+    if (!aligned16(local_partial))
+        basalt::throw_runtime("mistral5 tp_draft_screen_reduce_topk: 16-byte partial required");
+    bk::launch_pdl(tp_draft_screen_reduce_topk_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream,
+                   (const float4*) local_partial, out_id, out_prob, q_ids, q_p, params, step, sync_args(sync));
+    check("tp_draft_screen_reduce_topk");
 }
 
 namespace {
