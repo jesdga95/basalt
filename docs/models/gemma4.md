@@ -41,7 +41,8 @@ The `gemma4` architecture (code in `src/models/gemma4`):
   straight to their cells; a checkpoint holds while the session has not read a chunk past it), never the whole context. A
   full layer keeps one cell per position. A full layer whose keys are its values (`attention_k_eq_v`) stores each position
   once, the normed projection: V is that cell, K is rotated from it times the key norm's weights as the attention reads
-  it. `--kv fp8` stores both as unit-scale E4M3.
+  it. `--kv fp8` stores both as unit-scale E4M3. `--kv nvfp4` stores 4-bit codes with a scale per 16 values, about half of
+  `fp8`'s bytes, at a measured quality cost ([precision](../precision/gemma4.md)).
 - **Feed-forward:** a dense GELU MLP on every layer; on a layer with experts it runs beside the routed experts (softmax router,
   top-k renormalised), each part post-normed, then the sum normed into the residual and scaled by the layer's scalar.
 - **Head:** the final norm, the tied embedding, the logit softcap.
@@ -56,12 +57,15 @@ The `gemma4` architecture (code in `src/models/gemma4`):
 
 ## Prompt and decode
 
-- **Prompt:** a read longer than a decode window runs in chunks of up to 2,048 rows: the projections and the MLP as W8A8
+- **Prompt:** a read runs in chunks of up to 2,048 rows, each ending at a multiple of 2,048 (a piece that ends within
+  its chunk's first 16 rows runs as decode windows, so a read cut there and carried past row 16 rounds those rows unlike
+  one call; a cut at a chunk boundary or more than 16 rows past it does not): the projections and the MLP as W8A8
   products on the FP8 tensor cores (activations rounded per row; an NVFP4 MLP W4A4 on the FP4 tensor cores), the router
   over the chunk in fp32, the experts on the FP4 tensor cores (two FP4 terms per activation, about 8 bits), an MXFP8
   layer's on the MXFP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values), with the GELU between the
   two products, the attention flash style on the fp16 tensor cores. A full layer's keys are rotated from its values once
-  a chunk into an fp16 buffer the attention reads in place.
+  a chunk into an fp16 buffer the attention reads in place; with `--kv fp8` in passes, as many keys at a time as the
+  chunk's spent buffers hold, so no buffer grows with the context.
 - **Decode:** the projections and the head read their FP8 (or the MLP's NVFP4) weights once per window of up to 16 rows;
   the experts run grouped by expert; the attention splits each row's keys in chunks by its own position, each chunk on the
   fp16 tensor cores (the query as two fp16 terms, so the scores keep its fp32 precision), then merges them, so a row's
@@ -98,9 +102,15 @@ between the windows). One request runs at a time unless `--max-running N` asks f
 | 12B | 16 GB | 11.5 GiB | about 73,700 | about 192,500 |
 
 The 31B's weights do not fit a 16 GB card.
++
++If a pack with an assistant is short of VRAM, compare the [GPU plan](../configuration/gpus.md#what-fits-the-plans-memory-section)
++with your usual settings and with `--spec 0`. Check `memory.cards[0].weights` as well as the KV cache. Any window of
++two tokens or more loads the assistant's weights, so shortening the window from 32 to 2 does not free them. `--spec 0`
++leaves them out and turns off drafting. Shortening `--max-context` does not unload the assistant.
 
-With `--vision dynamic` the image encoder keeps no card memory beside the caches: its kernels' few MiB come out of the
-card's spare, and vision on or off give the same context.
+With `--vision dynamic` the image encoder's kernels' few MiB come out of the card's spare. Pictures borrow the prompt path's
+buffers. Where those are smaller than a picture's region (as on the 26B A4B with `--kv fp8`), the start keeps the difference free,
+under 0.1 GiB.
 
 ## Chat
 

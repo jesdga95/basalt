@@ -4,6 +4,7 @@
 #include "basalt/kernels/expert_plan.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "basalt/throw.hpp"
 #include "prep.cuh"
 
 #include <cuda_fp16.h>
@@ -11,7 +12,6 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
-#include <stdexcept>
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
 // any of its kernels (the engine loads kernels lazily).  The .cuh parts are this file's sections by role, included
@@ -570,13 +570,13 @@ __global__ void softcap_kernel(float* __restrict__ x, int n, int64_t ld, float c
 void attnres_mix(const MixStates& st, const float* queries, int n_q, int rows, float eps, float* out, int64_t out_stride,
                  void* stream) {
     if (rows <= 0) return;
-    if (st.n < 1 || st.n > kMaxMix) throw std::runtime_error("inkling2 attnres_mix: state count");
+    if (st.n < 1 || st.n > kMaxMix) basalt::throw_runtime("inkling2 attnres_mix: state count");
     cudaStream_t s = (cudaStream_t) stream;
     switch (n_q) {
         case 1: attnres_mix_kernel<1><<<rows, kMixThreads, 0, s>>>(st, queries, eps, out, out_stride); break;
         case 3: attnres_mix_kernel<3><<<rows, kMixThreads, 0, s>>>(st, queries, eps, out, out_stride); break;
         case 4: attnres_mix_kernel<4><<<rows, kMixThreads, 0, s>>>(st, queries, eps, out, out_stride); break;
-        default: throw std::runtime_error("inkling2 attnres_mix: query count");
+        default: basalt::throw_runtime("inkling2 attnres_mix: query count");
     }
     check("attnres_mix");
 }
@@ -639,7 +639,7 @@ void heat_fold(const int32_t* ids, const int32_t* layer, int visits, int row_str
 
 void moe_cpu_rows(const float* x, int rows, int layer, float* x_m, CpuBell* bell, uint32_t* seq, void* stream) {
     if (rows <= 0) return;
-    if (rows > kBatchRows || layer < 0 || layer > 0xff) throw std::runtime_error("inkling2 moe_cpu_rows: rows or layer");
+    if (rows > kBatchRows || layer < 0 || layer > 0xff) basalt::throw_runtime("inkling2 moe_cpu_rows: rows or layer");
     moe_cpu_rows_kernel<<<1, kRingThreads, 0, (cudaStream_t) stream>>>(x, rows, layer, x_m, bell, seq);
     check("moe_cpu_rows");
 }
@@ -648,7 +648,7 @@ void moe_cpu_ring(const int32_t* ids, int rows, int k, const unsigned long long*
                   uint32_t* seq, void* stream) {
     if (rows <= 0) return;
     if (rows > kBatchRows || rows * k > kMaxPairs || layer < 0 || layer > 0xff)
-        throw std::runtime_error("inkling2 moe_cpu_ring: rows, pairs or layer");
+        basalt::throw_runtime("inkling2 moe_cpu_ring: rows, pairs or layer");
     moe_cpu_ring_kernel<<<1, kRingThreads, 0, (cudaStream_t) stream>>>(ids, rows, k, blobs, layer, ids_m, bell, seq);
     check("moe_cpu_ring");
 }
@@ -673,20 +673,20 @@ __global__ void __launch_bounds__(256) l2_fill_kernel(const uint4* __restrict__ 
 }
 
 void l2_fill(const void* p, uint64_t bytes, int blocks, uint32_t* sink, void* stream) {
-    if (bytes == 0 || bytes % 16 || blocks <= 0) throw std::runtime_error("inkling2 l2_fill: bytes or blocks");
+    if (bytes == 0 || bytes % 16 || blocks <= 0) basalt::throw_runtime("inkling2 l2_fill: bytes or blocks");
     l2_fill_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((const uint4*) p, bytes / 16, sink);
     check("l2_fill");
 }
 
 void expert_read_ahead(const unsigned long long* blobs, const int32_t* n, uint64_t bytes, void* stream) {
-    if (bytes == 0 || bytes % 16) throw std::runtime_error("inkling2 expert_read_ahead: bytes");
+    if (bytes == 0 || bytes % 16) basalt::throw_runtime("inkling2 expert_read_ahead: bytes");
     expert_read_ahead_kernel<<<kAheadBlocks, 32, 0, (cudaStream_t) stream>>>(blobs, n, bytes);
     check("expert_read_ahead");
 }
 
 void expert_prefetch(const int32_t* ids, int n, const unsigned long long* blobs, uint64_t bytes, uint32_t* sink, void* stream) {
     if (n <= 0) return;
-    if (n > kPrefetchMax || bytes == 0 || bytes % 16) throw std::runtime_error("inkling2 expert_prefetch: experts or bytes");
+    if (n > kPrefetchMax || bytes == 0 || bytes % 16) basalt::throw_runtime("inkling2 expert_prefetch: experts or bytes");
     expert_prefetch_kernel<<<kPrefetchBlocks, kPrefetchThreads, 0, (cudaStream_t) stream>>>(ids, n, blobs, bytes, sink);
     check("expert_prefetch");
 }
@@ -703,7 +703,7 @@ void router_select_plan(const float* logits, const float* bias, int rows, int k,
                         uint32_t* tally, unsigned long long* rec_blobs, int32_t* rec_n) {
     if (rows <= 0) return;
     if (n_expert != 128 || rows * k > kMaxPairs || k > 16)
-        throw std::runtime_error("inkling2 router_select_plan: unsupported geometry");
+        basalt::throw_runtime("inkling2 router_select_plan: unsupported geometry");
     if (rows == 1) {
         bk::launch_pdl(router_select_plan_kernel, dim3(1), dim3(128), 0, (cudaStream_t) stream, logits, bias, k,
                        weight_scale, ids, weights, blobs, ptr, start, n_groups, dst, tok, tally, rec_blobs, rec_n);

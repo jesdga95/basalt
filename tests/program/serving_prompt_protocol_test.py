@@ -9,10 +9,30 @@ ENGINE = None
 
 class PromptProtocol(unittest.TestCase):
     def run_protocol(self, lines):
-        result = subprocess.run([ENGINE, "--prompt-protocol"], input="\n".join(lines) + "\n",
-                                text=True, capture_output=True, timeout=10)
+        return self.run_bytes(("\n".join(lines) + "\n").encode())
+
+    def run_bytes(self, data):
+        result = subprocess.run([ENGINE, "--prompt-protocol"], input=data, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
-        return result.stdout.splitlines()
+        return result.stdout.decode().splitlines()
+
+    def test_long_lines_and_queued_commands(self):
+        command = b"BGEN 0 3 " + b"42," * 32768 + b"43"
+        lines = self.run_bytes(command + b"\r\nBSTOP 0\nQUIT")
+        self.assertEqual(lines, ["MAIN " + command.decode(), "MAIN BSTOP 0", "MAIN QUIT"])
+
+    def test_rejected_text_frame_consumes_only_its_payload(self):
+        # The host fixture has no tokenizer. Command bytes inside a rejected
+        # payload still belong to that frame, even across several reads.
+        body = b"\0\r\nQUIT\n" * 1025
+        frame = f"GENT 4 {len(body)}\n".encode() + body
+        lines = self.run_bytes(frame + b"GEN 1 7,8\nBGENT 0 4 0\nQUIT\n")
+        rejected = "MAIN ERR_GENT this pack has no tokenizer tables this engine can read"
+        self.assertEqual(lines, [rejected, "MAIN GEN 1 7,8", rejected, "MAIN QUIT"])
+
+    def test_incomplete_text_frame_does_not_dispatch_partial_bytes(self):
+        lines = self.run_bytes(b"GEN 1 3\nSGENT 0 4 2147483648\nQUIT\n")
+        self.assertEqual(lines, ["MAIN GEN 1 3", "MAIN ERR_GENT the prompt text was cut short"])
 
     def test_exact_common_shorter_self_empty_and_missing_handles(self):
         lines = self.run_protocol(["PROMPTI 1,2,3,4", "PROMPTI 1,2,3,9", "PROMPTI 1,2",

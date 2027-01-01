@@ -1,4 +1,4 @@
-// src/kernels/cuda/gdn_gates.cuh - a DeltaNet layer's alpha and beta gates (gdn_window.cu).
+// src/kernels/cuda/gdn_gates.cuh - a DeltaNet layer's alpha and beta gates (gdn_window.cuh).
 #pragma once
 
 #include "basalt/kernels/gdn_window.hpp"

@@ -24,10 +24,10 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"
 #include "basalt/models/deepseek41/attn.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_runtime.h>
 
-#include <stdexcept>
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -81,14 +81,14 @@ void q_latent_norm(const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1
 }
 
 void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream) {
-    if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("q_latent: n_tokens");
+    if (n_tokens < 1 || n_tokens > kAttnMaxRows) basalt::throw_invalid("q_latent: n_tokens");
     kernels::native_mmvq(w.wq_a_type, w.wq_a, x_q8_1, qr, kAttnEmbd, kAttnQRank, n_tokens, stream);
     q_latent_norm(w, n_tokens, qr, qr_q8_1, stream);
 }
 
 void q_heads(const QPathWeights& w, int n_tokens, const int32_t* pos, const RopeTable& rope, const void* qr_q8_1,
              float* q, void* stream) {
-    if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("q_heads: n_tokens");
+    if (n_tokens < 1 || n_tokens > kAttnMaxRows) basalt::throw_invalid("q_heads: n_tokens");
     kernels::native_mmvq(w.wq_b_type, w.wq_b, qr_q8_1, q, kAttnQRank, kAttnHeads * kAttnHeadDim, n_tokens, stream);
     rope_rows(q, n_tokens * kAttnHeads, kAttnHeadDim, kAttnHeads, pos, rope, false, stream);
 }

@@ -1,6 +1,8 @@
 // tests/spec/suffix_drafter_test.cpp - suffix-lookup drafter unit tests.
 #include "basalt/spec/suffix_drafter.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -34,6 +36,79 @@ void unit_tests() {
               out[7] == 7 && out[13] == 10 && out[16] == 0, "series advances both counters and repeats a cycle within budget");
         d.append(0);
         check(!d.propose_series(d.size(), 16, out, bytes, piece), "a break in the pattern leaves no pending proposal");
+    }
+    {   // The reply renames 7 8 to 9 in a source from the prompt.
+        const std::vector<int32_t> src{100, 101, 102, 103, 7, 8, 104, 105, 106, 107, 7, 8, 108, 109, 110, 111, 112, 7, 8, 113, 114, 115};
+        const auto after = [&](std::initializer_list<int32_t> reply, bool prompt = true) {
+            SuffixDrafter d(3, 64);
+            if (prompt) d.sync(src.data(), src.size());
+            else d.append(src.data(), src.size());
+            d.append(1);
+            int32_t next = 0;
+            for (const int32_t t : reply) { d.append(t); d.propose(1, &next); }   // as a server does: propose, then take tokens
+            return d;
+        };
+        const auto proposes = [](SuffixDrafter& d, std::initializer_list<int32_t> want) {
+            int32_t got[32];
+            return d.propose((int) want.size(), got) == (int) want.size() && std::equal(want.begin(), want.end(), got);
+        };
+        const auto agrees = [](SuffixDrafter& d, std::initializer_list<int32_t> taken) {
+            int32_t ahead[3] = {}, now[3] = {};
+            int match = 0;
+            const int k = d.propose_after(taken.begin(), taken.size(), 3, ahead, &match);
+            d.append(taken.begin(), taken.size());
+            return k > 0 && d.propose(3, now) == k && std::equal(now, now + k, ahead) && d.last_match() == match;
+        };
+        auto d = after({100, 101, 102, 103, 9, 104, 105, 106});
+        check(proposes(d, {107, 9, 108, 109, 110, 111, 112, 9, 113}), "a rename seen once is proposed wherever the old name stands");
+        check(proposes(d, {107, 9}) && proposes(d, {107}), "a shorter proposal is the same one cut");
+        const int32_t taken[] = {107, 9, 108, 109};
+        int32_t ahead[3] = {}, now[3] = {};
+        int match = 0;
+        const int k = d.propose_after(taken, 4, 3, ahead, &match);
+        d.append(taken, 4);
+        check(k == 3 && d.propose(3, now) == 3 && std::equal(now, now + 3, ahead) && now[0] == 110 && d.last_match() == match && match == 7,
+              "the copy keeps its place and its length across a rename, and looking ahead agrees");
+        const std::initializer_list<int32_t> renamed{100, 101, 102, 103, 9, 104, 105, 106, 107, 9, 108, 109, 110, 111, 112};
+        auto refused = after(renamed), refused_and_on = after(renamed);
+        check(agrees(refused, {7}) && agrees(refused_and_on, {7, 8, 113}), "looking ahead agrees where the reply keeps the old name");
+        auto learned = after({100, 101, 102, 103});
+        check(agrees(learned, {9, 104, 105, 106}), "looking ahead agrees where the rename is learned on the way");
+        auto inside = after({100, 101, 102, 103, 9, 9, 9, 104, 105, 106, 107, 9});
+        check(proposes(inside, {9, 9, 108}), "a proposal can start inside a longer new name");
+        auto kept = after({100, 101, 102, 103, 9, 104, 105, 106, 107, 7, 8, 108, 109, 110});
+        check(proposes(kept, {111, 112, 7, 8, 113}), "a rename the reply did not follow is forgotten");
+        auto again = after({100, 101, 102, 103, 9, 104, 105, 106, 107, 9, 108, 109, 110, 111, 112, 7, 8, 113});
+        check(proposes(again, {114, 115}) && again.last_match() == 13, "the copy goes on where the reply keeps the old name");
+        auto added = after({100, 101, 102, 103, 50, 7, 8, 104, 105, 106});
+        check(proposes(added, {107, 7, 8, 108}), "a token only added is no rename");
+        auto own = after({100, 101, 102, 103, 9, 104, 105, 106}, false);
+        check(proposes(own, {107, 7, 8, 108}), "a reply that copies itself has no renames");
+        d.sync(src.data(), src.size());
+        for (const int32_t t : {1, 104, 105, 106}) d.append(t);
+        check(proposes(d, {107, 7, 8, 108}), "a new history forgets the renames");
+        SuffixDrafter end(3, 64);   // the break is two tokens before the end of the prompt
+        end.sync(src.data(), 7);
+        int32_t next = 0;
+        for (const int32_t t : {1, 100, 101, 102, 103, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9}) { end.append(t); end.propose(1, &next); }
+        check(end.size() == 24, "a source that ends in the break is not read past its end");
+        const auto last = [](const std::vector<int32_t>& prompt, std::initializer_list<int32_t> reply) {
+            SuffixDrafter s(3, 64);
+            s.sync(prompt.data(), prompt.size());
+            int32_t token = 0;
+            for (const int32_t t : reply) { s.append(t); s.propose(1, &token); }
+            return token;
+        };
+        check(last({100, 101, 102, 103, 7, 8, 104, 105, 106, 107, 7}, {8, 100, 101, 102, 103, 9, 104, 105, 106, 107}) == 7 &&
+              last({100, 101, 102, 103, 7, 8, 104, 105, 106, 107, 7, 8}, {1, 100, 101, 102, 103, 9, 104, 105, 106, 107}) == 9,
+              "a name cut by the end of the prompt is not the old name");
+        check(last({110, 111, 112, 7, 8, 113, 100, 101, 102, 103, 7}, {8, 104, 105, 106, 100, 101, 102, 103, 9, 104, 105, 106, 110, 111, 112}) == 7,
+              "no rename is learned past the end of the prompt");
+        SuffixDrafter alike(3, 64);   // 5 to 6, 7 8 to 10; the 5 that stays frees its place for 7 to 9
+        const std::vector<int32_t> names{11, 12, 13, 5, 14, 15, 16, 7, 8, 17, 18, 19, 5, 20, 21, 22, 7, 23, 24, 25, 7, 8, 26, 27, 28, 7, 29, 30, 31};
+        alike.sync(names.data(), names.size());
+        for (const int32_t t : {11, 12, 13, 6, 14, 15, 16, 10, 17, 18, 19, 5, 20, 21, 22, 9, 23, 24, 25}) { alike.append(t); alike.propose(1, &next); }
+        check(proposes(alike, {10, 26, 27, 28, 9, 29}), "of two old names that start alike, the longer one is proposed");
     }
     {   // Only the first field varies. The sequence 13, 51, 17 has no constant step.
         const std::string_view pieces[] = {"", "13", "51", "17", "99", "11", "a", "b", "c", "d", "e", "f", "g", ","};
@@ -644,6 +719,39 @@ void unit_tests() {
         int32_t out[4] = {};
         check(d.propose(4, out) == 4 && out[0] == 13 && out[1] == 14 && d.last_match() == 3,
               "ctor clamps max_match_ to clamped min_match_");
+    }
+    {   // Equality-conditioned lookup adoption biases sampled row 0; lookup_adopt_allowed removes it.
+        const auto exact_p0 = [](bool adopt0, bool adopt1) {
+            const double p[2] = {0.5, 0.5};
+            const double q[2] = {0.9, 0.1};
+            const bool adopt[2] = {adopt0, adopt1};
+            const double r0 = std::max(0.0, p[0] - q[0]);
+            const double r1 = std::max(0.0, p[1] - q[1]);
+            const double res0 = r0 / (r0 + r1);
+            double out = 0.0;
+            for (int d = 0; d < 2; ++d) {
+                if (adopt[d]) {
+                    out += q[d] * p[0];  // from_sfx=true draws row 0 directly from p
+                } else {
+                    const double a = std::min(1.0, p[d] / q[d]);
+                    out += q[d] * (a * (d == 0 ? 1.0 : 0.0) + (1.0 - a) * res0);
+                }
+            }
+            return out;
+        };
+        const bool old0 = true, old1 = false;
+        const bool fix0 = SuffixDrafter::lookup_adopt_allowed(1, 0, 0, false, true);
+        const bool fix1 = SuffixDrafter::lookup_adopt_allowed(1, 0, 1, false, true);
+        check(std::fabs(exact_p0(old0, old1) - 0.45) < 1e-12, "equality-conditioned lookup skews P(0)=0.45");
+        check(!fix0 && !fix1 && std::fabs(exact_p0(fix0, fix1) - 0.50) < 1e-12,
+              "sampled lookup_adopt_allowed gives exact P(0)=0.50");
+        check(SuffixDrafter::lookup_adopt_allowed(1, 0, 0, false, false) &&
+                  !SuffixDrafter::lookup_adopt_allowed(1, 0, 1, false, false),
+              "greedy lookup_adopt_allowed keeps equality check");
+        check(SuffixDrafter::lookup_adopt_allowed(1, 0, 1, true, true),
+              "allow_override ignores draft0");
+        check(SuffixDrafter::lookup_adopt_allowed(0, 0, -1, false, true),
+              "no neural drafts allows lookup");
     }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }

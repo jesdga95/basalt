@@ -14,6 +14,7 @@ from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.frontend import ChatTemplate, forced_call, tool_choice_of  # noqa: E402
 from serve.handler import serve  # noqa: E402
+from serve.prompt import CTX_SLACK  # noqa: E402
 from serve.service_core import REASONING_WRAP_UP  # noqa: E402
 from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
@@ -219,6 +220,30 @@ class OpenAI(Base):
     def test_cut_by_max_tokens_is_not_a_tool_call(self):
         finish, calls, _ = self.call_of(*self.chat(tool_choice="required", max_tokens=5, **self.NO_THINKING), False)
         self.assertEqual((finish, calls), ("length", []))
+
+    def test_length_before_an_auto_call_leaves_only_the_text(self):
+        lead = "I'll look it up."
+        self.engine.ANSWER = lead + self.opening("search") + ARGS
+        cap = len(self.tok.encode(lead))
+        for stream in (False, True):
+            self.engine.max_context = 32768
+            self.svc.fit_max_tokens = False
+            finish, calls, _ = self.call_of(*self.chat(stream=stream, **self.NO_THINKING), stream)
+            self.assertEqual((finish, calls), ("tool_calls", [("search", {"q": "2+2"})]))
+            prompt = len(self.engine.prompts[-1])
+            for fit in (False, True):
+                with self.subTest(stream=stream, fit=fit):
+                    self.svc.fit_max_tokens = fit
+                    if fit:
+                        self.engine.max_context = prompt + CTX_SLACK + cap
+                    code, body = self.chat(stream=stream, max_tokens=600 if fit else cap, **self.NO_THINKING)
+                    self.assertEqual(self.call_of(code, body, stream)[:2], ("length", []))
+                    if stream:
+                        text = "".join(json.loads(line[6:])["choices"][0]["delta"].get("content") or ""
+                                       for line in body.splitlines() if line.startswith("data: {"))
+                    else:
+                        text = body["choices"][0]["message"]["content"]
+                    self.assertEqual(text, lead)
 
     def test_invalid_choices_are_400s_naming_tool_choice(self):
         missing = {"type": "function", "function": {"name": "nope"}}

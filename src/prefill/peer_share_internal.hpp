@@ -70,6 +70,7 @@ inline void layout(const PeerShare::Dims& d, Peer&& peer, Host&& host) {
     peer((size_t) d.max_rows * 4);                                   // pair
     peer((size_t) d.max_rows * 4);                                   // w_dev
     peer((size_t) G * (size_t) (d.launch_experts + 1) * 4);          // bounds
+    if (d.reduce_tokens > 0) peer((size_t) d.reduce_tokens * (size_t) d.n_embd * 4);   // d_acc (fixed)
     for (int s = 0; s < 2; ++s) {
         host((size_t) d.max_rows * 4);                               // tok
         host((size_t) d.max_rows * 4);                               // pair
@@ -104,8 +105,9 @@ struct PeerShare::Impl {
     bool h_lazy = false;
     bool out_lazy[kMaxBufs] = {};
     float* w_dev = nullptr;
-    float* d_acc = nullptr;                 // on-demand peer-side [n_tokens, n_embd] accumulator (freed by release_reduce)
+    float* d_acc = nullptr;                 // peer-side [n_tokens, n_embd] accumulator (fixed when d_acc_fixed, else on-demand)
     size_t d_acc_bytes = 0;
+    bool d_acc_fixed = false;
     int32_t *ident = nullptr, *tok_dev = nullptr, *pair_dev = nullptr, *bounds_dev = nullptr;
     std::unique_ptr<mmq::Context> ctx;
     // pinned, portable; the activations and rows mapped too

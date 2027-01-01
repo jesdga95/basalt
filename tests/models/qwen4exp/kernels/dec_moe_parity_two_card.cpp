@@ -44,7 +44,7 @@ void two_card_checks(LayerCase& c) {
             ck(cudaMemcpy(d_lay, lays.data(), 64 * sizeof(K::NativeExpertLayout), cudaMemcpyHostToDevice), "lay");
             void* pscr = dmal<uint8_t>(K::dec_moe_peer_scratch_bytes((int) H, (int) FF));
             unsigned int* parr = dmal<unsigned int>(16);
-            const int pblocks = K::dec_moe_peer_blocks(L.gu_type == 42);
+            const int pblocks = K::dec_moe_peer_blocks();
             ck(cudaSetDevice(0), "dev0");
             const int T = 3, n = T * (int) KK;
             // one routing for every ring; peer entries guaranteed
@@ -73,7 +73,7 @@ void two_card_checks(LayerCase& c) {
                     pa.done_m = h_words + 32; pa.rows_m = h_peer; pa.ptr = pt != nullptr ? pt : d_ptab; pa.lay = d_lay;
                     pa.n_expert = (int) NE; pa.k = (int) KK; pa.n_embd = (int) H; pa.n_ff = (int) FF; pa.steps = rings;
                     pa.scratch = pscr; pa.arrive = parr;
-                    if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42)) std::exit(2);
+                    if (!K::dec_moe_peer_launch(pa, pblocks, s1)) std::exit(2);
                     ck(cudaSetDevice(0), "dev0");
                 }
                 for (int r = 0; r < rings; ++r) {
@@ -144,7 +144,7 @@ void two_card_checks(LayerCase& c) {
                         pa.rows_m = h_peer; pa.ptr = d_ptab; pa.lay = d_lay;
                         pa.n_expert = NE; pa.k = KK; pa.n_embd = H; pa.n_ff = FF;
                         pa.steps = RINGS; pa.scratch = pscr; pa.arrive = parr; pa.rq = rq; pa.rs = rs;
-                        if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42)) std::exit(2);
+                        if (!K::dec_moe_peer_launch(pa, pblocks, s1)) std::exit(2);
                         std::atomic_ref<uint32_t> seq(h_words[16]), done(h_words[32]);
                         for (uint32_t r = 1; r <= (uint32_t) count; ++r) {
                             if (r == 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -351,7 +351,7 @@ void two_card_checks(LayerCase& c) {
                     pa.done_m = h_words + 32; pa.rows_m = h_peer; pa.ptr = d_ptab; pa.lay = d_lay;
                     pa.n_expert = (int) NE; pa.k = (int) KK; pa.n_embd = (int) H; pa.n_ff = (int) FF; pa.steps = RINGS;
                     pa.scratch = pscr; pa.arrive = parr; pa.stamps_m = h_st;
-                    if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42)) std::exit(2);
+                    if (!K::dec_moe_peer_launch(pa, pblocks, s1)) std::exit(2);
                     ck(cudaSetDevice(0), "dev0");
                     std::vector<double> rt;
                     for (int r = 0; r < RINGS; ++r) {
@@ -407,7 +407,7 @@ void two_card_checks(LayerCase& c) {
                             pa.done_m = h_words + 32; pa.rows_m = h_peer; pa.ptr = d_ptab; pa.lay = d_lay;
                             pa.n_expert = (int) NE; pa.k = (int) KK; pa.n_embd = (int) H; pa.n_ff = (int) FF;
                             pa.steps = RINGS; pa.scratch = pscr; pa.arrive = parr;
-                            if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42)) std::exit(2);
+                            if (!K::dec_moe_peer_launch(pa, pblocks, s1)) std::exit(2);
                             bool active = false;
                             int quiet = 0;
                             for (int r = 0; r < RINGS; ++r) {
@@ -523,7 +523,7 @@ void two_card_checks(LayerCase& c) {
                         pa.n_expert = (int) NE; pa.k = (int) KK; pa.n_embd = (int) H; pa.n_ff = (int) FF;
                         pa.steps = RINGS; pa.scratch = pscr; pa.arrive = warr;
                         if (warm) { pa.rq = d_rq; pa.rs = d_rs; }
-                        if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42)) std::exit(2);
+                        if (!K::dec_moe_peer_launch(pa, pblocks, s1)) std::exit(2);
                         ck(cudaSetDevice(0), "dev0");
                         std::vector<double> rt;
                         for (int r = 0; r < RINGS; ++r) {

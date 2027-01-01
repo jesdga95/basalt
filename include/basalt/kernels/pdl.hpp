@@ -55,9 +55,6 @@ private:
 
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12030
 #define PDL_LAUNCH 1
-#include <map>
-#include <mutex>
-#include <utility>
 #endif
 
 namespace basalt::kernels {
@@ -78,32 +75,7 @@ __device__ __forceinline__ void pdl_launch_dependents() {
 
 #if defined(PDL_LAUNCH)
 /// The current device and the kernel's build both have griddepcontrol (compute capability 9.0+), per device.
-inline bool pdl_kernel_ok(const void* func) {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    static std::mutex mu;
-    static std::map<std::pair<const void*, int>, bool> known;
-    std::lock_guard<std::mutex> lock(mu);
-    const auto key = std::make_pair(func, dev);
-    const auto it = known.find(key);
-    if (it != known.end()) return it->second;
-    int major = 0;
-    cudaFuncAttributes fa{};
-    bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 9;
-    if (ok) {
-        if (cudaFuncGetAttributes(&fa, func) != cudaSuccess) {
-            (void) cudaGetLastError();
-            ok = false;
-        } else {
-            ok = fa.ptxVersion >= 90 && fa.binaryVersion >= 90;
-        }
-    }
-    known[key] = ok;
-    return ok;
-}
+bool pdl_kernel_ok(const void* func);
 #endif
 
 /// For a launch made by hand (cudaLaunchKernelEx): true when the scope asks for the programmatic attribute here

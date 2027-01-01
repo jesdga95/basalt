@@ -24,8 +24,8 @@ static std::vector<uint8_t> bytes_of(const std::vector<int32_t>& ids) {
 
 static bool accepted(const std::vector<int32_t>& ids, int64_t n_vocab) { return draft_list_check(bytes_of(ids), n_vocab).empty(); }
 
-static std::string write_file(const std::string& name, const std::vector<uint8_t>& b) {
-    const std::string path = "draft_list_test_" + name + ".bin";
+static std::string write_file(const std::string& name, const std::vector<uint8_t>& b, const char* suffix = ".bin") {
+    const std::string path = "draft_list_test_" + name + suffix;
     FILE* f = std::fopen(path.c_str(), "wb");
     if (f == nullptr) {
         std::printf("FAIL   cannot write the fixture %s\n", path.c_str());
@@ -87,6 +87,50 @@ int main() {
     check(!read_range_at(r, 16, &third, 8, err), "a read past the held bytes: refused");
     std::vector<int32_t> base;
     check(dflash2_read_list(r, V, 2, base, err) && base == std::vector<int32_t>({2, 6, 30}), "a block drafter reads its base tier");
+    // plain-text (.txt) draft vocabularies: comments, optional n_vocab header, whitespace-separated decimal ids
+    const std::string txt_good = "draft_list_test_good.txt";
+    {
+        FILE* f = std::fopen(txt_good.c_str(), "wb");
+        const char* body = "# sample (n_vocab=4096)\n2 6 30\n1 4\n";
+        if (f != nullptr) { std::fwrite(body, 1, std::strlen(body), f); std::fclose(f); }
+    }
+    FileRange tr;
+    err.clear();
+    check(draft_list_read(txt_good, V, tr, err) && err.empty() && tr.held != nullptr && tr.size() == ids.size() * 4,
+          "a valid text file: held as int32 bytes");
+    std::vector<uint8_t> tback;
+    check(read_range(tr, tback, err) && tback == bytes_of(ids), "a valid text file: bytes match binary");
+    const std::string packed = write_file("packed", bytes_of(ids), ".txt");
+    check(draft_list_read(packed, V, tr, err) && read_range(tr, tback, err) && tback == bytes_of(ids),
+          "a packed list with a .txt name keeps both tiers");
+    const std::string repeated = write_file("repeated", bytes_of({12, 12}), ".TxT");
+    check(!draft_list_read(repeated, V, tr, err) && err == "token id 12 is listed twice",
+          "a malformed packed list with a text suffix gets the binary diagnostic");
+    const std::string control = write_file("control", {'1', ' ', 'x', 1, 'y'}, ".txt");
+    check(!draft_list_read(control, V, tr, err) && err.find("not a token id") != std::string::npos &&
+          err.find(char(1)) == std::string::npos, "a text error does not echo control bytes");
+    std::remove(packed.c_str());
+    std::remove(repeated.c_str());
+    std::remove(control.c_str());
+    const std::string txt_wrong_vocab = "draft_list_test_wrong_vocab.txt";
+    {
+        FILE* f = std::fopen(txt_wrong_vocab.c_str(), "wb");
+        const char* body = "# sample (n_vocab=9999)\n1 2 3\n";
+        if (f != nullptr) { std::fwrite(body, 1, std::strlen(body), f); std::fclose(f); }
+    }
+    check(!draft_list_read(txt_wrong_vocab, V, tr, err) && err.find("9999") != std::string::npos,
+          "a text file for another vocabulary: refused");
+    const std::string txt_bad = "draft_list_test_bad.txt";
+    {
+        FILE* f = std::fopen(txt_bad.c_str(), "wb");
+        const char* body = "1 two 3\n";
+        if (f != nullptr) { std::fwrite(body, 1, std::strlen(body), f); std::fclose(f); }
+    }
+    check(!draft_list_read(txt_bad, V, tr, err) && err.find("not a token id") != std::string::npos,
+          "a text file with a non-numeric token: refused");
+    std::remove(txt_good.c_str());
+    std::remove(txt_wrong_vocab.c_str());
+    std::remove(txt_bad.c_str());
     std::remove(bad.c_str());
     std::remove(good.c_str());
     std::printf("qwen4exp_draft_list_test: %d failures\n", failures);

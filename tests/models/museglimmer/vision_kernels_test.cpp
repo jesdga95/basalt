@@ -1,16 +1,19 @@
 // tests/models/museglimmer/vision_kernels_test.cpp - the vision tower's position resampling and its video pool against host
 // references, on non-square patch grids, without a pack: launch_embed reads the position table at the reference's
-// coordinates (a window-order permutation of the rows, a gh != gw grid, and the transposed reading differs), and
+// coordinates (a window-order permutation of the rows, a gh != gw grid, and Muse Glimmer 1.0's reading differs), and
 // launch_post_pool_shuffle's LayerNorm, pool x pool average and 2 x 2 shuffle land each value in its place within one bf16
-// step of a double reference. Exits 77 without a GPU.
+// step of a double reference. Window and frame attention agree with a double reference across key and query tiles.
+// Exits 77 without a GPU.
 #include "models/museglimmer/vision/kernels.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -77,18 +80,18 @@ void layernorm(std::vector<double>& row, const std::vector<float>& w, const std:
     for (size_t c = 0; c < W; ++c) row[c] = (row[c] - mean) * inv * w[c] + b[c];
 }
 
-// The reference's position row for raster patch r of a gh x gw frame. HF's MuseGlimmerVisionEmbeddings passes the grid as
-// (t, w, h) to its interpolation helper, so raster index r reads table row (r / gh) resampled over gw and column (r % gh)
-// over gh; `transposed` is the other reading (row r / gw over gh, column r % gw over gw).
-std::vector<double> position(const std::vector<float>& table, int grid, int W, int gh, int gw, int r, bool transposed) {
+// The reference's position row for raster patch r of a gh x gw frame, as the release's use_ij_pos_encoding asks: table row
+// r / gw resampled over gh and column r % gw over gw. `swapped` is the reading of Muse Glimmer 1.0, which has no such
+// setting: raster index r reads row r / gh over gw and column r % gh over gh.
+std::vector<double> position(const std::vector<float>& table, int grid, int W, int gh, int gw, int r, bool swapped) {
     int ta[2], tb[2];
     double wa[2], wb[2];
-    if (!transposed) {
-        taps(r / gh, gw, grid, ta, wa);
-        taps(r % gh, gh, grid, tb, wb);
-    } else {
+    if (!swapped) {
         taps(r / gw, gh, grid, ta, wa);
         taps(r % gw, gw, grid, tb, wb);
+    } else {
+        taps(r / gh, gw, grid, ta, wa);
+        taps(r % gh, gh, grid, tb, wb);
     }
     std::vector<double> p(W, 0.0);
     for (int u = 0; u < 2; ++u)
@@ -97,8 +100,8 @@ std::vector<double> position(const std::vector<float>& table, int grid, int W, i
     return p;
 }
 
-void embed_case(int gh, int gw) {
-    constexpr int grid = 32, W = 96;
+void embed_case(int gh, int gw, int W = 96) {
+    constexpr int grid = 32;
     constexpr float eps = 1e-6f;
     const int n = gh * gw;
     std::mt19937 rng(11u + (unsigned) (gh * 64 + gw));
@@ -134,7 +137,7 @@ void embed_case(int gh, int gw) {
     std::snprintf(what, sizeof what, "position rows of a %d x %d grid in window order: max |diff| %.2e from the reference's reading",
                   gh, gw, worst);
     check(worst < 1e-4, what);
-    std::snprintf(what, sizeof what, "the transposed reading is %.2e away, so the test tells the two apart", worst_other);
+    std::snprintf(what, sizeof what, "1.0's reading is %.2e away, so the test tells the two apart", worst_other);
     if (gh != gw) check(worst_other > 1e-2, what);
     cudaFree(de), cudaFree(dt), cudaFree(dw), cudaFree(db), cudaFree(dx), cudaFree(dord);
 }
@@ -189,6 +192,84 @@ void pool_case(int gh, int gw, int pool) {
     cudaFree(dx), cudaFree(dw), cudaFree(db), cudaFree(dat), cudaFree(dy);
 }
 
+// Concatenate unequal key ranges. Moving a query between blocks or launches must leave its result unchanged.
+void attention_case(int heads, const std::vector<int>& lengths) {
+    constexpr int D = 96;
+    const int n = std::accumulate(lengths.begin(), lengths.end(), 0), width = heads * D;
+    const size_t count = (size_t) n * width;
+    std::mt19937 rng(834);
+    auto samples = [&]() {
+        std::vector<uint16_t> bits(count);
+        for (auto& x : bits) {
+            const __half_raw h = __float2half_rn(((int) (rng() % 257) - 128) / 64.f);
+            x = h.x;
+        }
+        return bits;
+    };
+    const auto q = samples(), k = samples(), v = samples();
+    auto *dq = upload(q), *dk = upload(k), *dv = upload(v);
+    float* out = nullptr;
+    CU(cudaMalloc(&out, count * sizeof(float)));
+    auto run = [&](int step) {
+        std::vector<AttnBlock> table;
+        int begin = 0;
+        for (int len : lengths) {
+            const int end = begin + len;
+            for (int t = begin; t < end; t += step) table.push_back({t, std::min(t + step, end), begin, end});
+            begin = end;
+        }
+        auto* tab = upload(table);
+        CU(cudaMemset(out, step == 64 ? 0xff : 0, count * sizeof(float)));
+        const int split = step == 64 ? (int) table.size() : 1;
+        for (int i = 0; i < (int) table.size(); i += split)
+            launch_attention(dq, dk, dv, tab + i, std::min(split, (int) table.size() - i), n, heads, out, nullptr);
+        const auto result = download(out, count);
+        CU(cudaFree(tab));
+        return result;
+    };
+    const auto y = run(64), sliced = run(37);
+    check(std::memcmp(y.data(), sliced.data(), count * sizeof(float)) == 0, "attention: query slicing is bitwise identical");
+    CU(cudaFree(dq));
+    CU(cudaFree(dk));
+    CU(cudaFree(dv));
+    CU(cudaFree(out));
+
+    auto value = [](uint16_t x) { return (double) __half2float(__half(__half_raw{x})); };
+    double err = 0, norm = 0;
+    int begin = 0;
+    for (int len : lengths) {
+        for (int r : {0, len / 2, len - 1}) {
+            for (int h = 0; h < heads; ++h) {
+                const size_t offset = ((size_t) h * n + begin) * D;
+                std::vector<double> scores(len);
+                for (int j = 0; j < len; ++j) {
+                    double dot = 0;
+                    for (int d = 0; d < D; ++d)
+                        dot += value(q[offset + r * D + d]) * value(k[offset + j * D + d]);
+                    scores[j] = dot / std::sqrt((double) D);
+                }
+                const double mx = *std::max_element(scores.begin(), scores.end());
+                double sum = 0;
+                for (double& a : scores) {
+                    a = std::exp(a - mx);
+                    sum += a;
+                }
+                for (int d = 0; d < D; ++d) {
+                    double ref = 0;
+                    for (int j = 0; j < len; ++j) ref += scores[j] * value(v[offset + j * D + d]);
+                    ref /= sum;
+                    const double diff = y[(size_t) (begin + r) * width + h * D + d] - ref;
+                    err += diff * diff;
+                    norm += ref * ref;
+                }
+            }
+        }
+        begin += len;
+    }
+    std::printf("attention, %d heads, %d rows: relative L2 %.6g\n", heads, n, std::sqrt(err / norm));
+    check(std::sqrt(err / norm) < 1e-3, "attention: fp16 windows and frames match double");
+}
+
 }  // namespace
 
 int main() {
@@ -197,9 +278,12 @@ int main() {
         std::printf("skip: no GPU\n");
         return 77;
     }
+    attention_case(3, {1, 63, 64, 65, 129});
+    attention_case(16, {1024, 128, 1152});
     embed_case(8, 4);
     embed_case(6, 20);
     embed_case(24, 24);
+    embed_case(36, 50, 1536);   // more patches than the table has rows, at the release's width
     pool_case(8, 4, 2);    // a video group: 4 x 2 pooled patches, 2 x 1 merged rows
     pool_case(12, 20, 2);
     pool_case(4, 6, 1);    // a picture: no pooling, the shuffle alone

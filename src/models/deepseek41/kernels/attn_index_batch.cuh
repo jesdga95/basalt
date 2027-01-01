@@ -42,7 +42,6 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <stdexcept>
 
 namespace basalt::models::deepseek41 {
 namespace {

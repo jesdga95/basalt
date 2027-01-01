@@ -5,6 +5,7 @@
 #pragma once
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/platform/clock.hpp"
 #include "../cpu_expert_drain.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/expert_rows.hpp"
@@ -19,7 +20,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

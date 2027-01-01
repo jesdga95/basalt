@@ -67,6 +67,16 @@ class TestContinuedReply(unittest.TestCase):
         self.assertEqual(svc.render_text([USER, BEGUN], None, OFF),
                          ("<s>hi三匹の猫が", [(3, 5), (5, 10)], [3, 5]))
 
+    def test_repairs_on_both_sides_of_the_reply_cut_preserve_the_segments(self):
+        svc = service()
+        svc.template = Segmented()
+        svc.engine.takes_text = True
+        messages = [{"role": "user", "content": "é\ud800"}, {"role": "assistant", "content": "\udfff🚀"}]
+        prompt, _, _ = svc.prepare(messages, None, OFF, 8)
+        self.assertEqual(prompt.text, "<s>é��🚀")
+        self.assertEqual(prompt.header_words(), " plain=3:8,8:15 cut=3,8")
+        self.assertEqual(prompt.ids(), svc.encode_prompt(messages, None, OFF))
+
     def test_the_count_and_the_rendered_prompt_agree(self):
         svc = service()
         ids = svc.encode_prompt([USER, BEGUN], None, OFF)

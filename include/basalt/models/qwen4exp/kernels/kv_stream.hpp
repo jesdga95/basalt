@@ -142,6 +142,19 @@ struct KvStreamCounters {
 /// Synchronous read of the counters (debug and the end-of-request summary).
 KvStreamCounters kv_stream_counters(const KvStreamMap& m);
 
+/// Warm-seeds a streamed layer's resident VRAM pool (`slots` + `m`) directly from the prompt path's identity-layout
+/// VRAM staging pool (`stage`) at the end of prefill, before decode starts. Ranks blocks selected by the trailing rows
+/// of `ids[n_rows][cap]` (width from `steps[q * kStepCount + kStepWidth]`) by recency-weighted frequency, guarantees
+/// the final prompt token's selections and recent appended blocks `[b_append_lo, total_blocks)`, skips `skip_block`
+/// when `>= 0` (used for a partially staged boundary block under sparse staging), refreshes already-resident hits
+/// without copying, and (when `stage_full` is true) backfills any remaining empty slots with sinks and recent blocks
+/// marked unreferenced (`slot_ref = 0`). Leaves decode counters untouched. `scratch` is device memory of at least
+/// `scratch_bytes >= total_blocks * sizeof(uint32_t)` bytes. Returns false on CUDA error.
+bool kv_stream_warm_seed(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& stage, int fmt,
+                         const int32_t* ids, const int32_t* steps, int64_t n_rows, int64_t cap, int64_t b_append_lo,
+                         int64_t total_blocks, int64_t skip_block, bool stage_full, const QsaShapes& s,
+                         uint32_t* scratch, uint64_t scratch_bytes, void* stream);
+
 /// Bytes of one block (page) of K and V together.
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt);
 

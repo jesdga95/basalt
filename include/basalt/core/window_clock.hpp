@@ -19,11 +19,11 @@
 #pragma once
 
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 
 #include "basalt/core/trace.hpp"
 #include "basalt/core/window_parts.hpp"
+#include "basalt/platform/clock.hpp"
 
 namespace basalt::core::window_clock {
 

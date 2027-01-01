@@ -8,8 +8,8 @@
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/region_copy.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/platform/clock.hpp"
 
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

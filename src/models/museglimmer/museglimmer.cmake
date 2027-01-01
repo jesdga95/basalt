@@ -4,7 +4,7 @@ add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu sr
 set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(museglimmer_kernels PUBLIC stq_dense_kernels ${_gpu_runtime_target})
-add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
+add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp src/models/museglimmer/plan.cpp
   src/models/museglimmer/placement.cpp src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
   src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
   src/models/museglimmer/drafter.cpp src/models/museglimmer/drafter_load.cpp
@@ -17,6 +17,9 @@ include(src/models/museglimmer/vision/vision.cmake)
 include(src/models/museglimmer/split.cmake)
 
 if(BUILD_TESTING)
+  add_executable(museglimmer_image_pair_plan_test src/models/museglimmer/image_pair_plan_test.cpp)
+  target_include_directories(museglimmer_image_pair_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  basalt_cpu_test(NAME museglimmer_image_pair_plan COMMAND museglimmer_image_pair_plan_test)
   # what the adapter answers, and a given pack's metadata (CPU)
   add_executable(museglimmer_adapter_test tests/models/museglimmer/adapter_test.cpp)
   target_include_directories(museglimmer_adapter_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
@@ -54,6 +57,11 @@ if(BUILD_TESTING)
   target_include_directories(museglimmer_draft_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(museglimmer_draft_test PRIVATE model_museglimmer ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_draft COMMAND museglimmer_draft_test)
+  # a read stopped after a chunk that passed the drafter by, resumed to a sooner stop, against a whole read (pack and device)
+  add_executable(museglimmer_skip_resume_test tests/models/museglimmer/skip_resume_test.cpp)
+  target_include_directories(museglimmer_skip_resume_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(museglimmer_skip_resume_test PRIVATE model_museglimmer ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_skip_resume COMMAND museglimmer_skip_resume_test)
   # the drafter in batch rounds: a batch window's commit and a shared drafting pass against lone twins (pack and device)
   add_executable(museglimmer_batch_draft_test tests/models/museglimmer/batch_draft_test.cpp)
   target_include_directories(museglimmer_batch_draft_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
@@ -103,4 +111,9 @@ if(BUILD_TESTING)
   target_link_libraries(museglimmer_stq_prompt_parity PRIVATE museglimmer_kernels kernels kernels_cpu ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_stq_prompt_parity COMMAND museglimmer_stq_prompt_parity)
   set_tests_properties(museglimmer_stq_prompt_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # DFlash 2 drafter STQ_PAIR1 projections (5-way fc, attn, FFN, conv, selector): FP64 parity, T/pos bit-identity, CUDA graph (GPU, synthetic)
+  add_executable(museglimmer_stq_drafter_parity tests/models/museglimmer/stq_drafter_parity.cu)
+  target_link_libraries(museglimmer_stq_drafter_parity PRIVATE museglimmer_kernels kernels kernels_cpu window_gemm ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_stq_drafter_parity COMMAND museglimmer_stq_drafter_parity)
+  set_tests_properties(museglimmer_stq_drafter_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()

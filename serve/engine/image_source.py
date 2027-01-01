@@ -232,10 +232,8 @@ def _read_handle(fd: int, limit: int) -> bytes:
         os.close(fd)
         raise
     with os.fdopen(fd, "rb") as f:
-        data = f.read(limit + 1)                        # also for a file that grew, or that reports no size
-    if len(data) > limit:
-        raise OverflowError
-    return data
+        data = f.read(max(info.st_size, 0))             # not the cap: read(n) allocates n bytes first, read(-1) has no cap
+        return data + _read_response(f, limit - len(data))      # more if it grew, or reports no size
 
 
 def _open_flags() -> int:
@@ -381,7 +379,8 @@ class _WatchedHTTPS(_Watched, urllib.request.HTTPSHandler):
 
 
 def _read_response(r, limit: int) -> bytes:
-    """The response's bytes up to the cap. At the deadline _bounded ends the connection, which ends this loop."""
+    """A response's bytes, or the rest of an open file, up to the cap. At the deadline _bounded ends a connection, which
+    ends this loop."""
     parts, total = [], 0
     while True:
         piece = r.read1(1 << 16)

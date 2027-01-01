@@ -1,0 +1,198 @@
+// src/models/qwen4exp/decode/dflash2_vocab.cpp - the block drafter's vocabulary list and its context rows (dflash2_vocab.hpp).
+#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
+
+#include <cctype>
+
+namespace basalt::core {
+
+namespace {
+
+bool draft_list_is_text(const std::string& path) {
+    if (path.size() < 4) return false;
+    const size_t n = path.size();
+    return path[n - 4] == '.' && std::tolower((unsigned char) path[n - 3]) == 't' &&
+           std::tolower((unsigned char) path[n - 2]) == 'x' && std::tolower((unsigned char) path[n - 1]) == 't';
+}
+
+std::string draft_list_parse_text(const std::vector<uint8_t>& raw, int64_t n_vocab, std::vector<uint8_t>& out) {
+    out.clear();
+    const std::string text(reinterpret_cast<const char*>(raw.data()), raw.size());
+    auto decimal = [](const std::string& w, int64_t& v) {
+        if (w.empty() || w.size() > 9) return false;
+        v = 0;
+        for (const char ch : w) {
+            if (ch < '0' || ch > '9') return false;
+            v = v * 10 + (ch - '0');
+        }
+        return true;
+    };
+    int64_t made_for = -1;
+    std::vector<int32_t> ids;
+    for (size_t at = 0; at < text.size();) {
+        const size_t eol = std::min(text.find('\n', at), text.size());
+        const std::string line = text.substr(at, eol - at);
+        at = eol + 1;
+        if (!line.empty() && line[0] == '#') {
+            for (size_t p = line.find("n_vocab="); p != std::string::npos; p = line.find("n_vocab=", p + 8)) {
+                size_t q = p + 8;
+                while (q < line.size() && line[q] >= '0' && line[q] <= '9') ++q;
+                int64_t v = -1;
+                const bool ended = q == line.size() || std::isspace((unsigned char) line[q]) || line[q] == ')';
+                if (!ended || !decimal(line.substr(p + 8, q - p - 8), v) || (made_for >= 0 && v != made_for))
+                    return "its n_vocab header is not one whole number";
+                made_for = v;
+            }
+            continue;
+        }
+        for (size_t i = 0; i < line.size();) {
+            if (std::isspace((unsigned char) line[i])) { ++i; continue; }
+            size_t j = i;
+            while (j < line.size() && !std::isspace((unsigned char) line[j])) ++j;
+            const std::string word = line.substr(i, j - i);
+            i = j;
+            int64_t id = -1;
+            if (!decimal(word, id)) return "entry " + std::to_string(ids.size() + 1) + " is not a token id";
+            ids.push_back((int32_t) id);
+        }
+    }
+    if (made_for >= 0 && made_for != n_vocab)
+        return "made for a vocabulary of " + std::to_string(made_for) + " tokens, this pack has " + std::to_string(n_vocab);
+    if (ids.empty()) return "not a file of int32 token ids";
+    out.resize(ids.size() * 4);
+    std::memcpy(out.data(), ids.data(), out.size());
+    return "";
+}
+
+}  // namespace
+
+int64_t dflash2_list_base(const int32_t* ids, int64_t n, int64_t n_vocab, int top_k, std::string& why) {
+    if (n < 1 || n > n_vocab) { why = "holds no ids or more ids than the vocabulary"; return 0; }
+    int64_t n_base = n;
+    for (int64_t i = 1; i < n; ++i)
+        if (ids[i] <= ids[i - 1]) {
+            if (ids[i] == ids[i - 1]) { why = "repeats a token id"; return 0; }
+            n_base = i;
+            break;
+        }
+    if (ids[0] < 0 || ids[n_base - 1] >= n_vocab) { why = "holds a token id outside the vocabulary"; return 0; }
+    if (n_base < top_k) { why = "lists fewer tokens than the head's candidates"; return 0; }
+    return n_base;
+}
+
+bool dflash2_read_list(const FileRange& r, int64_t n_vocab, int top_k, std::vector<int32_t>& base, std::string& err,
+                       const char* tag) {
+    const uint64_t bytes = r.size();
+    if (bytes == 0 || bytes % 4 != 0 || bytes / 4 > (uint64_t) n_vocab) {
+        err = std::string(tag) + ": the draft vocabulary is not 1 .. n_vocab int32 token ids";
+        return false;
+    }
+    std::vector<int32_t> ids((size_t) (bytes / 4));
+    if (!read_range_at(r, 0, ids.data(), bytes, err)) return false;
+    std::string why;
+    const int64_t n_base = dflash2_list_base(ids.data(), (int64_t) ids.size(), n_vocab, top_k, why);
+    if (n_base == 0) { err = std::string(tag) + ": the draft vocabulary " + why; return false; }
+    ids.resize((size_t) n_base);
+    base = std::move(ids);
+    return true;
+}
+
+void Dflash2CtxRows::note_prompt(const int32_t* ids, int64_t n) {
+    const int64_t nv = (int64_t) scored_.size();
+    int64_t from = 0, distinct = 0;
+    for (int64_t i = n - 1; i >= 0; --i) {
+        const int32_t t = ids[i];
+        if (t < 0 || t >= nv || scored_[(size_t) t] != 0) continue;
+        if (distinct == kPromptRows) { from = i + 1; break; }
+        scored_[(size_t) t] = 3;
+        ++distinct;
+    }
+    for (int64_t i = from; i < n; ++i) {
+        const int32_t t = ids[i];
+        if (t < 0 || t >= nv || scored_[(size_t) t] != 3) continue;
+        scored_[(size_t) t] = 0;
+        note(t);
+    }
+}
+
+Dflash2CtxRows::Upload Dflash2CtxRows::stage(int32_t* stage) {
+    Upload u;
+    const int64_t n = std::min(at_ - sent_, kRows);
+    if (busy_ || n == 0) return u;
+    const int64_t first = (at_ - n) % kRows, n1 = std::min(n, kRows - first);
+    u.first[0] = first;
+    u.n[0] = n1;
+    u.spans = 1;
+    if (n > n1) {
+        u.n[1] = n - n1;
+        u.spans = 2;
+    }
+    for (int k = 0; k < u.spans; ++k)
+        std::copy(ring_.begin() + u.first[k], ring_.begin() + u.first[k] + u.n[k], stage + u.first[k]);
+    u.upto = at_;
+    busy_ = true;
+    return u;
+}
+
+std::string draft_list_check(const std::vector<uint8_t>& bytes, int64_t n_vocab) {
+    if (bytes.empty() || bytes.size() % 4 != 0) return "not a file of int32 token ids";
+    const int64_t n = (int64_t) (bytes.size() / 4);
+    if (n > n_vocab - Dflash2CtxRows::kRows)
+        return std::to_string(n) + " ids: more than the " + std::to_string(n_vocab - Dflash2CtxRows::kRows) +
+               " a vocabulary of " + std::to_string(n_vocab) + " leaves beside the context rows";
+    std::vector<int32_t> ids((size_t) n);
+    std::memcpy(ids.data(), bytes.data(), bytes.size());
+    std::vector<uint8_t> seen((size_t) n_vocab, 0);
+    int descents = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t t = ids[(size_t) i];
+        if (t < 0 || t >= n_vocab) return "token id " + std::to_string(t) + " is outside the vocabulary";
+        if (seen[(size_t) t] != 0) return "token id " + std::to_string(t) + " is listed twice";
+        seen[(size_t) t] = 1;
+        if (i > 0 && t < ids[(size_t) i - 1] && ++descents > 1) return "the ids are not one or two ascending runs";
+    }
+    return "";
+}
+
+bool draft_list_read(const std::string& path, int64_t n_vocab, FileRange& out, std::string& err) {
+    FileRange file(path);
+    uint64_t sz = 0;
+    if (!platform::file_size(path, sz)) { err = "cannot open " + path; return false; }
+    auto bytes = std::make_shared<std::vector<uint8_t>>();
+    if (draft_list_is_text(path)) {
+        constexpr uint64_t kMaxTextBytes = 64ULL << 20;
+        if (sz == 0) { err = "not a file of int32 token ids"; return false; }
+        if (sz > kMaxTextBytes) {
+            err = std::to_string(sz) + " bytes: more than the " + std::to_string(kMaxTextBytes) +
+                  " a text draft vocabulary can take";
+            return false;
+        }
+        file.bytes = sz;
+        std::vector<uint8_t> raw;
+        if (!read_range(file, raw, err)) return false;
+        // Packed Qwen ids have a zero high byte. Keep reading old binary lists even under a .txt name.
+        if (std::find(raw.begin(), raw.end(), 0) != raw.end()) {
+            bytes->swap(raw);
+        } else {
+            err = draft_list_parse_text(raw, n_vocab, *bytes);
+            if (!err.empty()) return false;
+            file.bytes = bytes->size();
+        }
+    } else {
+        const uint64_t most = (uint64_t) std::max<int64_t>(n_vocab - Dflash2CtxRows::kRows, 0) * 4;
+        if (sz == 0 || sz % 4 != 0) { err = "not a file of int32 token ids"; return false; }
+        if (sz > most) {
+            err = std::to_string(sz) + " bytes: more than the " + std::to_string(most) + " a list for a vocabulary of " +
+                  std::to_string(n_vocab) + " can take";
+            return false;
+        }
+        file.bytes = sz;   // read the size checked, not what the file holds by then
+        if (!read_range(file, *bytes, err)) return false;
+    }
+    err = draft_list_check(*bytes, n_vocab);
+    if (!err.empty()) return false;
+    file.held = std::move(bytes);
+    out = std::move(file);
+    return true;
+}
+
+}  // namespace basalt::core
