@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 from json.encoder import encode_basestring as _encode_json_str
+import math
 import re
 
 from serve import frontend
@@ -192,7 +193,12 @@ def _scalar(s: str, i: int):
     if raw in _WORDS:
         return _WORDS[raw], min(ends)
     if _NUMBER.fullmatch(raw):
-        return (float(raw) if any(c in raw for c in ".eE") else int(raw)), min(ends)
+        if any(c in raw for c in ".eE"):
+            val = float(raw)
+            if not math.isfinite(val):
+                raise ValueError("non-finite tool argument")
+            return val, min(ends)
+        return int(raw), min(ends)
     raise ValueError(f"{raw!r} is no value")
 
 
