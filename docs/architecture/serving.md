@@ -188,6 +188,11 @@ tokens, and sends `EYIELD` when a request under half of that waits. The engine e
 groups under way and answers `ENC YIELDED <n>`; the server admits the other request and then sends the rest. A video's
 frames stay in RAM until its encode goes on.
 
+A request's pictures go to the engine in commands of up to 32 megapixels (three A4 pages scanned at 300 dpi), and each
+command has the time limit of 300 s for itself. Between two commands the server adds up the tokens of the pictures it knows.
+Once they alone are more than the context, it refuses the request without encoding the others.
+`/v1/messages/count_tokens` encodes them all.
+
 ### Image embedding handles
 
 The server's opt-in diagnostic `--media-cache` reuses immutable image embeddings with

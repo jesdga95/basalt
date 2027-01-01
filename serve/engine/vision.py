@@ -594,6 +594,10 @@ class Vision:
             blob, _ = self._remember(key, out, rows.groups * rows.rows)
             return self._carried(key, blob)
 
+    def _refusal(self):
+        """What the request under way is asked with during its encode (image_memo), or None."""
+        return getattr(getattr(self, "_hash_local", None), "refusal", None)
+
     def _encoding(self, keys: set[str]):
         """Around the encode of `keys` (lock held): the sidecar encodes one request at a time."""
         return contextlib.nullcontext()
@@ -631,8 +635,14 @@ class Vision:
             self.cache[key] = self.cache.pop(key)
 
     def _encode_pinned(self, images: list[bytes], pins: list[str], need: set = frozenset()) -> list[Media]:
+        media: list[Media] = []
+        refusal = self._refusal()
         try:
-            return [self._encode_one(data, pins, i in need) for i, data in enumerate(images)]
+            for i, data in enumerate(images):
+                if refusal and (error := refusal({k: m.rows for k, m in enumerate(media)}, images)):
+                    raise error
+                media.append(self._encode_one(data, pins, i in need))
+            return media
         except ValueError:
             debug.note(None)
             raise
@@ -855,8 +865,8 @@ class EngineVision(Vision):
         self._close_workdir()
 
     def _encode_pinned(self, images: list[bytes], pins: list[str], need: set = frozenset()) -> list[Media]:
-        """Every image whose rows the request has to carry and that is not cached goes to the engine in one ENC, so it
-        borrows its slots once."""
+        """Every image whose rows the request has to carry and that is not cached goes to the engine in one call, so it
+        borrows its slots once for a few of them."""
         keys, datas = [], {}                              # each key is pinned where it is known; datas[k] hashes to k
         parsed = {}
         named = {}                                        # index -> an image sent by its name
@@ -923,8 +933,19 @@ class EngineVision(Vision):
                 for (img, _), k in zip(jobs, todo):
                     img.write_bytes(datas[k])
                 register = self.media_cache and getattr(self.engine, "info", {}).get("media_cache") == 1
+                sizes = [debug.image_size(datas[k]) or (0, 0) for k in todo]
+                more, error = {"register": True} if register else {}, None
+                if refusal := self._refusal():
+                    known = {i: m.rows for i, k in enumerate(keys) if (m := named.get(i) or results.get(k)) is not None}
+
+                    def enough(lines: list[str]) -> bool:
+                        nonlocal error
+                        new = {k: int(line.split()[1]) for k, line in zip(todo, lines)}
+                        error = refusal(known | {i: new[k] for i, k in enumerate(keys) if i not in known and k in new}, images)
+                        return error is not None
+                    more["enough"] = enough
                 with self._encoding(set(todo)):
-                    lines = self.engine.encode_images(jobs, register=True) if register else self.engine.encode_images(jobs)
+                    lines = self.engine.encode_images(jobs, pixels=[w * h for w, h in sizes], **more)
                 for k, (_, part), line in zip(todo, jobs, lines):
                     info = debug.encoded(line)
                     out = directory / f"{k}.sve"
@@ -935,6 +956,8 @@ class EngineVision(Vision):
                     handle = next((w[6:] for w in line.split() if w.startswith("media=")), None)
                     if register and handle:
                         self._media_handles[k] = handle
+                if error is not None:                     # what was encoded stays in the cache
+                    raise error
             finally:
                 for img, part in jobs:
                     _unlink_quietly(img)

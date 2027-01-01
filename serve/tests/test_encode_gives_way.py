@@ -201,7 +201,7 @@ class TwoRequests(unittest.TestCase):
         go, sent = threading.Event(), []
 
         class Eng:
-            def encode_images(self, jobs):
+            def encode_images(self, jobs, **_):
                 data = [img.read_bytes() for img, _ in jobs]
                 sent.append(data)
                 if data == [b"a"]:

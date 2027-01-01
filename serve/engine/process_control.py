@@ -1,6 +1,7 @@
 """The engine's control channel: VRAM, sleep and wake, traces, image and video encoding, and control lines."""
 from __future__ import annotations
 
+import itertools
 import queue
 import subprocess
 import threading
@@ -426,22 +427,27 @@ class EngineControl:
             return out
 
     ENC_TIMEOUT_S = 300.0
+    ENC_PIXELS = 32 << 20   # the most in one command of several pictures: three A4 pages at 300 dpi
     # What an encode weighs in the line for the control lines, in tokens to read: requests under half of it pass.
     IMAGE_WEIGHT = 2048     # each picture still to encode
     VIDEO_WEIGHT = 32768
 
-    def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False) -> list[str]:
+    def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False, pixels: list | None = None,
+                      enough=None) -> list[str]:
         """ENC: the engine's in-process image encoder reads each (image file, output file) of `jobs` and answers one
         `OK <n> <nx> <ny> <ms>` line per image. With batch slots the control lines are taken here, and given up between
-        images for much shorter requests that wait; without them the caller holds the service FIFO.
-        ValueError carries the engine's refusal."""
+        images for much shorter requests that wait; without them the caller holds the service FIFO. With the images'
+        `pixels` a command takes ENC_PIXELS of them, and has the time limit for itself. `enough(lines)` is asked before
+        each command, with the lines so far: when it is true, no more are encoded. ValueError carries the engine's refusal."""
         got: list[str] = []
         way = _GiveWay(len(jobs) * self.IMAGE_WEIGHT)
-        while len(got) < len(jobs):
-            left = jobs[len(got):]
-            fields = " ".join(f"{_enc_path(img)} {_enc_path(out)}" for img, out in left)
+        while len(got) < len(jobs) and not (enough is not None and enough(got)):
+            left = part = jobs[len(got):]
+            if pixels:
+                part = left[:max(1, sum(n <= self.ENC_PIXELS for n in itertools.accumulate(pixels[len(got):])))]
+            fields = " ".join(f"{_enc_path(img)} {_enc_path(out)}" for img, out in part)
             word = "ENCM" if register else "ENC"
-            got += self._encode(f"{word} {fields}", len(left), "image", timeout, len(left) * self.IMAGE_WEIGHT, way)
+            got += self._encode(f"{word} {fields}", len(part), "image", timeout, len(left) * self.IMAGE_WEIGHT, way)
         return got
 
     def encode_video(self, video, out, words: str = "", timeout: float | None = None) -> str:
