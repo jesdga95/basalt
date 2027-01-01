@@ -8,6 +8,7 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/route_lossy.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
@@ -63,16 +64,45 @@ bool Verifier::dm_sync(std::string& err) {
                          : 0ull;
     };
     std::vector<uint32_t>& ch = d->put_i;
+    std::vector<int32_t> file_res;
+    const int32_t* h_res0 = hits_.h_res;
+    if (route_tail_skip_ > 0 && route_file_frac_ > 0.0f && warm_src_ != nullptr && g_ != nullptr) {
+        auto peer_holds = [&](size_t idx) {
+            if (peer_ != nullptr && peer_->valid() && idx < peer_->residency().size() && peer_->residency()[idx] >= 0)
+                return true;
+            for (const PeerExperts* xpe : xpeers_)
+                if (xpe != nullptr && xpe->valid() && idx < xpe->residency().size() && xpe->residency()[idx] >= 0)
+                    return true;
+            return false;
+        };
+        file_res.resize(LE);
+        const int64_t ne = g_->n_expert;
+        for (size_t i = 0; i < LE; ++i) {
+            const int32_t v = hits_.h_res[i];
+            if (v >= 0) {
+                file_res[i] = v;
+            } else if (peer_holds(i)) {
+                file_res[i] = -1;
+            } else {
+                const int64_t l = (int64_t) i / ne, e = (int64_t) i % ne;
+                int fd = -1;
+                uint64_t off = 0;
+                const bool on_disk = warm_src_->resident_blob(l, e) == nullptr && warm_src_->file_extent(l, e, fd, off);
+                file_res[i] = on_disk ? basalt::kernels::ResidentTabs::kInFile : -1;
+            }
+        }
+        h_res0 = file_res.data();
+    }
     // A few changed entries (a swap round's): the table-put kernel writes them from its launch arguments on the
     // window's stream, in place of copies of the span between the first and the last.
-    const bool moved0 = std::memcmp(hits_.h_res, d->shadow0.data(), LE * 4) != 0;
+    const bool moved0 = std::memcmp(h_res0, d->shadow0.data(), LE * 4) != 0;
     bool put0 = false;
     if (moved0) {
         basalt::kernels::DmTablePut rp, tp;
         rp.tab = reinterpret_cast<unsigned long long*>(d->res0);
         tp.tab = d->ptab0;
         const OnDevice on(device_);
-        const TablePuts r = publish_table_puts(hits_.h_res, d->shadow0, slot_addr0, rp, tp, ch,
+        const TablePuts r = publish_table_puts(h_res0, d->shadow0, slot_addr0, rp, tp, ch,
                                                [&](const basalt::kernels::DmTablePut& p) {
                                                    return basalt::kernels::dec_moe_table_put(p, cs_);
                                                });
@@ -83,7 +113,7 @@ bool Verifier::dm_sync(std::string& err) {
         put0 = r == TablePuts::Published;
         if (put0) decode_events().tag(1u << 4);
     }
-    const bool up0 = moved0 && !put0 && span(hits_.h_res, d->shadow0, a, b);
+    const bool up0 = moved0 && !put0 && span(h_res0, d->shadow0, a, b);
     if (up0) {
         decode_events().tag(1u << 4);
         const int32_t* src = d->shadow0.data() + a;

@@ -4,6 +4,7 @@
 
 #include "engine.hpp"
 #include "fixed_prefix.hpp"
+#include "prompt_chunks.hpp"
 #include "basalt/core/head_draws.hpp"
 #include <limits>
 
@@ -13,8 +14,6 @@ class Session final : public basalt::model::BatchSession {
 public:
     static constexpr int kBetweenRows = 8192;   ///< a read's chunk while other slots decode (prefill_window_rows)
     static constexpr int kBetweenRowsPeer = 4096;   ///< with a peer card (= Engine::kBesideChunkFloor)
-    static constexpr int kAloneRows = 65536;    ///< a read's part while none does (prefill_alone_rows)
-    static constexpr int kAloneMinRows = 16384; ///< the fewest rows of such a part (prefill_alone_min_rows)
     static constexpr int kBesideMinRows = 2048;   ///< beside the windows, the fewest rows of a longer read's chunk
     static constexpr int kBesideOnePartRows = 1024;   ///< beside the windows, a read shorter than this goes whole
     Session(Engine& e, int b);
@@ -31,11 +30,11 @@ public:
     // alone, a read goes in parts of whole chunks, so that it can give way to a shorter request (BYIELD) between two
     int prefill_alone_rows() const override;
     // a short part's chunks run the experts below the streamed chunk's size, on another path with other bits
-    int prefill_alone_min_rows() const override { return kAloneMinRows; }
+    int prefill_alone_min_rows() const override;
     int prefill_running_min_rows() const override;
     /// Beside the rounds while Engine::read_beside_ok holds (checked at every chunk), else between them.
     int prefill_beside_rows() const override;
-    void prefill_from(int64_t pos, bool pictures) override { read_from_ = pos; read_pictures_ = pictures; }
+    void prefill_from(int64_t pos, int64_t end, bool pictures) override;
     bool prefill_beside_paced() const override { return false; }
     void beside_service() override { e_.mail_.service(); }
     int64_t prefill_between_min_rows() const override;
@@ -140,6 +139,7 @@ public:
     void images_begin(const std::vector<ImageKvHold>& holds) override;
     basalt::model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                        basalt::model::ImageGrid& grid) override;
+    int image_tokens(int w, int h) const override;
     basalt::model::Result encode_image_pair(const uint8_t* first_data, size_t first_bytes, const uint8_t* second_data,
                                             size_t second_bytes, basalt::model::ImageEncoding& first,
                                             basalt::model::ImageEncoding& second) override;
@@ -147,6 +147,10 @@ public:
         return e_.o.vision_in_engine && e_.tp.active && e_.aux_vis_enc != nullptr && e_.aux_vis_command;
     }
     basalt::model::Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
+    EncodeTurns encode_turns() const override {   // only measured on one card
+        const bool one_card = !e_.multi_gpu && !e_.tp.active && !e_.peer.valid() && e_.xpeers.empty();
+        return one_card ? EncodeTurns::BetweenImages : EncodeTurns::None;
+    }
     void images_done() override;
     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid,
                                              const basalt::model::PrefillCallbacks&) override;
@@ -188,6 +192,7 @@ private:
     friend class Engine;
     Engine& e_;
     const int b_;
+    const bool integrated_;
     // the GDN fold's generation of the slot's state when this session took it (a zero at position 0 or a restore): a keep
     // names it, and the verifier refuses one whose slot changed hands since
     uint32_t gen_ = 0;
@@ -201,6 +206,7 @@ private:
         sp.logit_bias = draws_.bias();
         return sp;
     }
+    int alone_rows_ = kAloneRows;  ///< the grid for this span while no other slot is running
     int64_t read_from_ = INT64_MAX;   ///< prefill_from (a picture before it keeps the read between the windows)
     bool read_pictures_ = false;      ///< prefill_from: the request brings pictures, which keep it there too
     /// Engine::read_beside_ok for this slot's read; else `why`.

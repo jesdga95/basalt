@@ -13,8 +13,7 @@ uint64_t least_room(const std::function<bool(uint64_t)>& fits) {
 }
 
 void check_prompt_chunk(void (*check)(bool, const char*), const Pack& pack, KvType kv, int64_t ctx, uint64_t gran, int rows) {
-    // auto reads in the larger chunk down to the last byte that keeps the whole KV beside it, then in the smaller one down
-    // to its own last byte, and below that, where both spill, in the larger one again.
+    // Test both sides of each exact fit boundary with the same weights and KV geometry.
     Pack whole = pack;
     whole.geo.n_ff = 9216, whole.geo.draft = {};
     whole.mx8 = true;   // size the workspace without querying window GEMM occupancy on a GPU
@@ -34,8 +33,17 @@ void check_prompt_chunk(void (*check)(bool, const char*), const Pack& pack, KvTy
     const uint64_t large_room = room(whole), small_room = room(small);
     check(small_room < large_room && chunk_at(large_room) == kChunk && chunk_at(large_room - 1) == kSmallChunk,
           "auto drops to the smaller prompt chunk one byte below the larger one's room");
-    check(chunk_at(small_room) == kSmallChunk && chunk_at(small_room - 1) == kChunk && chunk_at(0) == kChunk,
-          "auto keeps the larger prompt chunk where the smaller one would spill too");
+    Pack minimum = whole;
+    minimum.geo.chunk = kMinChunk;
+    const uint64_t min_room = room(minimum);
+    check(min_room < small_room && chunk_at(small_room) == kSmallChunk && chunk_at(small_room - 1) == kMinChunk,
+          "auto avoids spilling a global layer just below the smaller chunk's threshold");
+    check(chunk_at(min_room) == kMinChunk && chunk_at(min_room - 1) == kChunk && chunk_at(0) == kChunk,
+          "auto keeps the larger prompt chunk only where every size spills");
+    check(auto_chunk(whole, lone_req, ctx, kv, gran, rows, 512 * kMiB, min_room + 512 * kMiB) == kMinChunk,
+          "auto respects the reserve even at the minimum chunk threshold");
+    check(prompt_grid(kCheckpointGrid, kMinChunk) == kMinChunk && prompt_grid(0, kMinChunk) == kMinChunk,
+          "the prompt grid stays inside the smallest chunk's buffers");
     check(ring_cells(small.geo) == (512 + kSmallChunk + 95) / 96 * 96 && prompt_grid(0, kSmallChunk) == kSmallChunk,
           "a start's chunk sizes its rings and its grid");
 }

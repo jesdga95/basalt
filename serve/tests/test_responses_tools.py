@@ -99,6 +99,62 @@ class ToolRoundTrip(test_responses.Server):
         self.assertEqual((call["type"], call["namespace"], call["name"], json.loads(call["arguments"])),
                          ("function_call", "goals", "update_goal", {"status": "complete"}))
 
+    def test_hosted_search_reuses_prompt_prefix_across_discoveries(self):
+        self.engine.scripts = [
+            self.tok.encode(
+                "</think>\n\n<tool_call>\n<function=tool_search>\n<parameter=query>\nalpha\n</parameter>\n"
+                "</function>\n</tool_call><|im_end|>", parse_special=True),
+            self.tok.encode(
+                "</think>\n\n<tool_call>\n<function=alpha_fn>\n<parameter=key>\nk1\n</parameter>\n"
+                "</function>\n</tool_call><|im_end|>", parse_special=True),
+            self.tok.encode(
+                "</think>\n\n<tool_call>\n<function=tool_search>\n<parameter=query>\nbeta\n</parameter>\n"
+                "</function>\n</tool_call><|im_end|>", parse_special=True),
+            self.tok.encode(
+                "</think>\n\n<tool_call>\n<function=beta_fn>\n<parameter=item>\nb2\n</parameter>\n"
+                "</function>\n</tool_call><|im_end|>", parse_special=True),
+        ]
+        self.engine.script = self.engine.scripts[0]
+        tools = [{"type": "tool_search", "execution": "client"}]
+        user1 = {"role": "user", "content": "Long context prefix. " * 60}
+        code, r1 = self.post({"model": "basalt", "input": [user1], "tools": tools})
+        self.assertEqual(code, 200, r1)
+        s1, = r1["output"]
+        self.assertEqual(s1["type"], "tool_search_call")
+        p1 = self.engine.last_prompt
+
+        fn1 = {"type": "function", "name": "alpha_fn", "description": "Fetch alpha.", "defer_loading": True,
+               "parameters": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}}
+        res1 = {"type": "tool_search_output", "call_id": s1["call_id"], "execution": "client", "tools": [fn1]}
+        code, r2 = self.post({"model": "basalt", "input": [user1, s1, res1], "tools": tools})
+        self.assertEqual(code, 200, r2)
+        p2 = self.engine.last_prompt
+        self.assertEqual(p2[:len(p1)], p1)
+        c1, = r2["output"]
+        self.assertEqual((c1["type"], c1["name"], json.loads(c1["arguments"])),
+                         ("function_call", "alpha_fn", {"key": "k1"}))
+
+        out1 = {"type": "function_call_output", "call_id": c1["call_id"], "output": "alpha-ok"}
+        user2 = {"role": "user", "content": "Now find beta."}
+        code, r3 = self.post({"model": "basalt", "input": [user1, s1, res1, c1, out1, user2], "tools": tools})
+        self.assertEqual(code, 200, r3)
+        p3 = self.engine.last_prompt
+        self.assertEqual(p3[:len(p2)], p2)
+        s2, = r3["output"]
+        self.assertEqual(s2["type"], "tool_search_call")
+
+        fn2 = {"type": "function", "name": "beta_fn", "description": "Fetch beta.", "defer_loading": True,
+               "parameters": {"type": "object", "properties": {"item": {"type": "string"}}, "required": ["item"]}}
+        res2 = {"type": "tool_search_output", "call_id": s2["call_id"], "execution": "client", "tools": [fn2]}
+        code, r4 = self.post({"model": "basalt", "input": [user1, s1, res1, c1, out1, user2, s2, res2],
+                              "tools": tools})
+        self.assertEqual(code, 200, r4)
+        p4 = self.engine.last_prompt
+        self.assertEqual(p4[:len(p3)], p3)
+        c2, = r4["output"]
+        self.assertEqual((c2["type"], c2["name"], json.loads(c2["arguments"])),
+                         ("function_call", "beta_fn", {"item": "b2"}))
+
 
 class InterruptedToolCall(test_responses.Server):
     script = ("</think>\n\n<tool_call>\n<function=read_forecast>\n"
