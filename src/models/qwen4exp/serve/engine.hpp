@@ -825,8 +825,8 @@ private:
     std::atomic<bool> beside_busy_{false};   ///< the chunk's worker runs the prompt path's layers, or is about to (set on the serving thread)
     std::string beside_why_ = "unset";    ///< why the last chunk read between rounds ("" beside them): logged when it changes
     /// Whether a chunk of a read beside running slots may read beside their windows: one card, every expert of every layer
-    /// in its slot on the card now, the K/V on the card, no expert move in flight, the read's buffers in free memory of its own, no MTP drafter,
-    /// no adapter on the request and no picture in the part of the slot the read keeps. Else `why` names the first condition that failed.
+    /// in its slot on the card now, the K/V on the card, no expert move in flight, the read's buffers in free memory of its own, no MTP drafter
+    /// and no picture in the part of the slot the read keeps. Else `why` names the first condition that failed.
     /// b: the reading slot (-1: none in hand), reading from `from` (its pictures at or past it are dropped)
     bool read_beside_ok(std::string& why, int b = -1, int64_t from = INT64_MAX);
     /// Logs where a chunk read while other slots run goes ("": beside their windows, else why between them), when it changes.

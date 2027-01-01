@@ -448,7 +448,6 @@ bool Engine::read_beside_ok(std::string& why, int b, int64_t from) {
         why = "the model is not on one card";
     else if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) why = "the K/V is in host memory";
     else if (mtp_on) why = "the MTP drafter";
-    else if (adapter_of(b) >= 0) why = "the request's adapter";
     // a first launch on the read's thread would load its kernel there, which can wait on a window that waits on the load
     else if (!kernels_loaded_at_start()) why = "kernels load on first use";
     // a slot that keeps pictures reads through its own table rows (slot_read): one with none reads the identity rows as without vision
