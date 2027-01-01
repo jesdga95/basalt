@@ -587,8 +587,8 @@ _R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _PR = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 _MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 _M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
-# A file saved as Strict Open XML declares all of these but _PR and _MC by another address: a tag with one, and the declaration in it.
-_STRICT_TAG = re.compile(rb"<[^<>]*http://purl\.oclc\.org/ooxml/[^<>]*>")
+# Match CDATA as a whole so examples of Strict Open XML inside it stay literal. Only group 1 is a tag to rewrite.
+_STRICT_TAG = re.compile(rb"<!\[CDATA\[.*?\]\]>|(<[^<>]*http://purl\.oclc\.org/ooxml/[^<>]*>)", re.DOTALL)
 _STRICT = re.compile(rb"""(xmlns(?::[\w.-]+)?\s*=\s*["'])http://purl\.oclc\.org/ooxml/(\w+)/""")
 
 
@@ -683,7 +683,7 @@ def _xml(z: zipfile.ZipFile, path: str, state: list[int] | None = None):
     if state is not None:
         state[0] += len(raw)
     if b"http://purl.oclc.org/ooxml/" in raw:
-        raw = _STRICT_TAG.sub(lambda tag: _STRICT.sub(rb"\1http://schemas.openxmlformats.org/\2/2006/", tag[0]), raw)
+        raw = _STRICT_TAG.sub(lambda m: _STRICT.sub(rb"\1http://schemas.openxmlformats.org/\2/2006/", m[1]) if m[1] else m[0], raw)
     return ElementTree.fromstring(raw)
 
 
