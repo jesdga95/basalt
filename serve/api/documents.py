@@ -726,10 +726,19 @@ def _targets(main, rels, base: str, list_tag: str) -> list[tuple[str, str]]:
     return out
 
 
+def _xlsx_text(text: str) -> str:
+    """Decode ST_Xstring escapes in one pass, so an escaped underscore keeps a literal escape literal."""
+    if "_x" not in text:
+        return text
+    text = re.sub(r"_x([0-9A-Fa-f]{4})_", lambda m: chr(int(m[1], 16)), text)
+    # The escapes are UTF-16 code units: join surrogate pairs and replace unpaired surrogates.
+    return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
 def _text_of_node(node, tag: str) -> str:
     """The text below `node`, without the phonetic readings Excel keeps beside words, such as the kana of a Japanese name."""
     readings = {t for reading in node.iter(f"{_S}rPh") for t in reading.iter(tag)}
-    return "".join([t.text or "" for t in node.iter(tag) if t not in readings])
+    return "".join([_xlsx_text(t.text or "") for t in node.iter(tag) if t not in readings])
 
 
 def _pptx(root) -> str:
