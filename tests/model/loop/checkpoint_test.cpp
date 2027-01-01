@@ -2,7 +2,7 @@
 // F16 tensors, one file or a directory bundle, the pass folds, the identity, and the refusals.  Host only.
 #include "basalt/model/loop/checkpoint.hpp"
 
-#include <chrono>
+#include "basalt/platform/clock.hpp"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
