@@ -168,7 +168,7 @@ basalt_cpu_test(NAME first_token_timing_test COMMAND first_token_timing_test)
 set_tests_properties(first_token_timing_test PROPERTIES TIMEOUT 30)
 
 add_executable(serving_session_test tests/program/serving_session_test.cpp tests/program/serving_session_edges.cpp
-    tests/program/serving_session_lifetime.cpp)
+    tests/program/serving_session_lifetime.cpp tests/program/serving_session_nodisk.cpp)
 target_include_directories(serving_session_test PRIVATE src ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(serving_session_test PRIVATE serve_shared warnings)
 basalt_embed_manifest(serving_session_test)

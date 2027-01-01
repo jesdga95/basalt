@@ -49,6 +49,10 @@ check that both pages still render.
 - To serialize requests for one conversation on a batched engine, send `x-session-conversations: 1` alongside
   a stable session identifier such as `x-opencode-session-id`. This also applies to raw completions and Kobold
   generation. Give independent workers distinct identifiers to let them run concurrently.
+- `X-Basalt-No-Disk-Cache: 1` keeps a request's conversation off the disk tier (`--conversation-cache-dir`): it stays in
+  VRAM and RAM, and the request reads nothing from the disk tier. A conversation that goes on at its end stays off the
+  disk without the header too. One that only shares its start, such as a system prompt, is written as usual. The header
+  covers the conversation cache alone, not the server's temporary files for pictures and long streamed input.
 - A session identifier also pins Muse Glimmer's `Current date:` line: the date of the session's first render is
   kept for the session, so the prompt prefix survives midnight. An explicit `chat_template_kwargs.current_date`
   wins and becomes the pin; a request with no session identity uses the current date each render.

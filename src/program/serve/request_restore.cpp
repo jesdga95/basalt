@@ -113,11 +113,11 @@ void Request::respell_prompt() {
             best_imgs = &stored_imgs;
         }
     };
-    if (runtime_.disk.enabled()) runtime_.disk.each_live(want_adapter, offer_disk);
+    if (!req_no_disk && runtime_.disk.enabled()) runtime_.disk.each_live(want_adapter, offer_disk);
     runtime_.conversations->each_checkpoint(want_adapter, [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs) {
         offer(held, imgs, [] { return std::string("a checkpoint parked in RAM"); });
     });
-    if (runtime_.disk.enabled()) runtime_.disk.each_checkpoint(want_adapter, offer_disk);
+    if (!req_no_disk && runtime_.disk.enabled()) runtime_.disk.each_checkpoint(want_adapter, offer_disk);
     if (left.held > meet.held)
         basalt::log::info("basalt serve",
                           "a held spelling of %s was left: the respell grows the prompt to %lld tokens, "
@@ -213,7 +213,7 @@ Flow Request::restore() {
     };
     if (in_slot) {
         slot_draft_out();
-        solo_book = {std::move(runtime_.live), std::move(runtime_.live_imgs), runtime_.live_ok, runtime_.adapter_cached, std::move(runtime_.checks)};
+        solo_book = {std::move(runtime_.live), std::move(runtime_.live_imgs), runtime_.live_ok, runtime_.live_no_disk, runtime_.adapter_cached, std::move(runtime_.checks)};
         runtime_.solo_out = &solo_book;   // idle while this request works in its slot
         slot_swapped = true;
         BSlot& sb = runtime_.bs[(size_t) slot_b];
@@ -221,16 +221,19 @@ Flow Request::restore() {
         runtime_.live_imgs.clear();
         runtime_.checks.clear();
         runtime_.live_ok = false;
+        runtime_.live_no_disk = false;
         runtime_.adapter_cached = sb.adapter;
         if (sb.cached) {
             runtime_.live = sb.ids;
             runtime_.live_imgs = sb.imgs;
             runtime_.live_ok = runtime_.o.prompt_cache > 0;
+            runtime_.live_no_disk = sb.no_disk;
             runtime_.checks = std::move(sb.checks);
             if (!slot_draft_in(slot_b)) runtime_.live_ok = false;
             take_partial(sb);
         }
         sb.cached = false;
+        sb.no_disk = false;   // `live` has it now
         sb.end_partial();
         sb.checks.clear();
         if (const Flow flow = slot_bind(); flow != Flow::proceed) return flow;
@@ -245,12 +248,14 @@ Flow Request::restore() {
         runtime_.live = std::move(s0.ids);
         runtime_.live_imgs = std::move(s0.imgs);
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
+        runtime_.live_no_disk = s0.no_disk;
         runtime_.adapter_cached = s0.adapter;
         merge_slot_checkpoints(s0.checks, runtime_.checks,
                                [](const int32_t* a, size_t n_ids, const int32_t* b) {
                                    return basalt::core::conversation_ids_equal(a, n_ids, b);
                                });
         s0.cached = false;
+        s0.no_disk = false;
         s0.end_partial();
         if (!slot_draft_in(0)) runtime_.live_ok = false;   // the draft K/V with it
     }
@@ -313,7 +318,7 @@ Flow Request::restore() {
         in_live = parked.live;
         // the disk tier, when it holds a longer start than every other source: read back cut at its match, after the
         // RAM guard's wait below (the read takes RAM)
-        on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_adapter)
+        on_disk = !req_no_disk && runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_adapter)
                            : basalt::core::ConversationStore::Match{};
         from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
     };
@@ -628,6 +633,8 @@ Flow Request::restore() {
                 slot_tokens = (int64_t) source.ids.size();
             }
             runtime_.live_imgs = slot_ck != nullptr ? slot_ck->imgs : runtime_.bs[(size_t) slot_source].imgs;
+            // the solo session's chain is lent under slot 0, whose own flag is not that conversation's
+            runtime_.live_no_disk = slot_chain == &solo_book.checks ? solo_book.no_disk : source.no_disk;
             resume = slot_tokens;
             from_live = true;
             basalt::log::info("basalt batch", "slot %d gave back %lld tokens of this conversation (%s) in "
@@ -668,6 +675,7 @@ Flow Request::restore() {
         for (const ConvCheckpoint& c : incoming->checkpoints)
             if (is_stride(c) ? (int64_t) c.ids.size() == in_tokens : (int64_t) c.ids.size() <= in_tokens) runtime_.checks.push_back(c);
         runtime_.adapter_cached = incoming->adapter;
+        runtime_.live_no_disk = incoming->no_disk;
         resume = in_tokens;
         from_live = in_live;
         lend_image();
@@ -677,6 +685,7 @@ Flow Request::restore() {
         runtime_.live_imgs = std::move(incoming->live.imgs);
         adopt_checkpoints();
         runtime_.adapter_cached = incoming->adapter;
+        runtime_.live_no_disk = incoming->no_disk;
         resume = in_tokens;
         from_live = in_live;
         retain_image();
@@ -736,6 +745,11 @@ Flow Request::restore() {
         if (!session_reset()) return Flow::error;
         runtime_.checks.clear();
     }
+    // nodisk stays with a conversation that goes on at its end. A request that starts at a checkpoint is a conversation of
+    // its own: what it takes over is the start of its own prompt, so only its own nodisk=1 keeps it off the disk.
+    const bool branches = resume == 0 || !from_live ||
+        std::any_of(runtime_.checks.begin(), runtime_.checks.end(), [&](const ConvCheckpoint& c) { return (int64_t) c.ids.size() == resume; });
+    runtime_.live_no_disk = req_no_disk != 0 || (runtime_.live_no_disk && !branches);
     runtime_.trim_check_pool(/*strides_only=*/true);   // the copies a slot or a parked conversation gave count too
     draft_begin();
     mark_first_phase(FirstTokenTiming::Restore);

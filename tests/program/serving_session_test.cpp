@@ -8,6 +8,7 @@
 using namespace serving_session_test;
 void serving_session_edges();
 void serving_session_lifetime();
+void serving_session_nodisk();
 void serving_session_greedy_lookup();
 
 int main(int argc, char** argv) {
@@ -142,6 +143,7 @@ int main(int argc, char** argv) {
     }
     serving_session_edges();
     serving_session_lifetime();
+    serving_session_nodisk();
     serving_session_greedy_lookup();
     std::printf("serving_session_test: %d checks passed\n", assertions);
     return 0;

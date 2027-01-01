@@ -107,12 +107,12 @@ int64_t SessionRequest::held_tokens(int* source) {
         tiers = runtime_.conversations->best(ids32, runtime_.req_imgs, adapter).tokens;
         runtime_.conversations->each_live(adapter, offer_parked);
     }
-    if (runtime_.disk.enabled()) {
+    if (!req_no_disk && runtime_.disk.enabled()) {   // as restore(): such a request reads nothing from disk
         tiers = std::max(tiers, runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, adapter).tokens);
         runtime_.disk.each_live(adapter, offer_parked);
     }
     if (runtime_.conversations) runtime_.conversations->each_checkpoint(adapter, offer_parked);
-    if (runtime_.disk.enabled()) runtime_.disk.each_checkpoint(adapter, offer_parked);
+    if (!req_no_disk && runtime_.disk.enabled()) runtime_.disk.each_checkpoint(adapter, offer_parked);
     // The held ids replace the prompt's: what matched it by ids past them no longer does.
     if (spelled.respelled()) {
         if (source != nullptr) *source = spelled_from;

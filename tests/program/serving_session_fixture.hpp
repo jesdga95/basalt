@@ -28,7 +28,7 @@ struct Session final : basalt::model::ModelSession {
     struct Head { uint64_t hash = 0; int64_t position = 0; } state;
     const void* owner;
     Counts& counts;
-    bool copying, eligible = true, sharing_prefixes = true;
+    bool copying, eligible = true, sharing_prefixes = true, yieldable = false;
     Status copy_status = Status::Ok, restore_status = Status::Ok;
     int refuse_backs = 0;
     bool refuse_host_pressure = false;
@@ -46,6 +46,7 @@ struct Session final : basalt::model::ModelSession {
     int64_t step_tokens_ = basalt::model::kStepTokens;
     std::atomic<int> beside_calls{0};
     int64_t max_restore_positions = -1;
+    int64_t admitted_read = -1;   // the prompt tokens the last admission beside an idle conversation expected to read
     std::function<void()> on_restore, on_read, on_save;
     std::function<int32_t(int64_t)> next_token;
     std::vector<int32_t> cells;
@@ -71,6 +72,7 @@ struct Session final : basalt::model::ModelSession {
         return pos == 0 || pos >= whole_from || (pos >= state.position && stop - kWindow >= whole_from);
     }
     int prefill_window_rows() const override { return window_rows_; }
+    bool prefill_yieldable() const override { return yieldable; }
     int64_t prefill_between_min_rows() const override { return between_min_rows_; }
     int64_t prefill_burst_rows() const override { return burst_rows_; }
     int64_t beside_step_tokens() const override { return step_tokens_; }
@@ -91,7 +93,13 @@ struct Session final : basalt::model::ModelSession {
                 basalt::model::beside_take(basalt::model::beside_slice_cost(r.n_tokens, 2, 8, r.pos));
             }
         }
-        auto result = feed(r.tokens, r.n_tokens, r.pos);
+        const int rows = r.n_tokens / 4;
+        const bool yields = r.yield && rows > 0 && r.yield->requested(rows, rows);
+        auto result = feed(r.tokens, yields ? rows : r.n_tokens, r.pos);
+        if (yields && result.ok()) {
+            r.yield->tokens = r.yield->chunk_rows = rows;
+            return result;
+        }
         if (result.ok() && r.progress) r.progress(r.n_tokens);
         if (on_read) on_read();
         return result;
@@ -228,6 +236,10 @@ struct Session final : basalt::model::ModelSession {
         if ((size_t) n > cells.size() || !std::equal(tokens, tokens + n, cells.begin()))
             return {Status::Error, "history differs from copied cells"};
         return {};
+    }
+    uint64_t prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens, const basalt::model::ModelSession* const*, int) override {
+        if (positions > 0) admitted_read = prompt_tokens;   // 0: right before a read, no admission
+        return 0;
     }
     Result kv_back(int64_t) override {
         if (host_pressure_pred && host_pressure_pred())

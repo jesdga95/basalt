@@ -84,6 +84,7 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
         image->live = *at;
         image->checkpoints.push_back(*at);
         image->adapter = adapter;
+        image->no_disk = b == 0 && solo_out != nullptr ? solo_out->no_disk : bs[(size_t) b].no_disk;
         result = source.save_cells(image->kv, pos);
         if (!result.ok()) { e = result.message; return false; }
     }

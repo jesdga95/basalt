@@ -338,6 +338,7 @@ public:
     std::vector<ImgKey> live_imgs{};
     std::vector<ImgKey> req_imgs{};
     bool live_ok{};
+    bool live_no_disk{};
     std::vector<ConvCheckpoint> checks{};
     /// The checkpoint save in flight (see ckd_finish).  Declared after `checks`: its wait runs before their bytes are freed.
     basalt::core::CheckpointDeferral ckd{};
@@ -537,6 +538,7 @@ public:
         // instead of reading its history again (see `slot_source` in the request path).
         std::vector<int32_t> ids;
         bool cached = false;           ///< idle, and its sessions still hold `ids`
+        bool no_disk = false;          ///< never write this slot's conversation to the disk tier (until another one starts here)
         double idle_busy = 0;          ///< the busy clock (busy_now) when it last became idle holding `ids`
         double idle_decode_busy = 0;   ///< decode_busy_s when it last became idle holding `ids`
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
@@ -689,6 +691,7 @@ public:
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs;
         bool live_ok = false;
+        bool no_disk = false;
         uint64_t adapter = 0;
         std::vector<ConvCheckpoint> checks;
     };
