@@ -797,4 +797,8 @@ class Vision:
         self._close_workdir()
 
 
-from serve.engine.vision_engine import EngineVision  # noqa: E402, F401
+def __getattr__(name: str):
+    if name == "EngineVision":
+        from serve.engine.vision_engine import EngineVision
+        return EngineVision
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -681,7 +681,14 @@ class OverHttp(unittest.TestCase):
         self.assertIn("could not be read as a PDF", reply["error"]["message"])
 
 
-from serve.tests.test_office_files import DOCX, PPTX, XLSX, office  # noqa: E402, F401
+_OFFICE_EXPORTS = frozenset({"DOCX", "PPTX", "XLSX", "office"})
+
+
+def __getattr__(name: str):
+    if name in _OFFICE_EXPORTS:
+        from serve.tests import test_office_files
+        return getattr(test_office_files, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 if __name__ == "__main__":
