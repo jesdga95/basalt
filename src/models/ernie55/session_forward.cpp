@@ -650,7 +650,7 @@ bool ErnieSession::forward_part(const int32_t* tokens, int64_t pos0, int T, bool
                     kernels::route_tail_skip(p_exp_ids + (size_t) g0 * g_.n_used,
                                              p_exp_w + (size_t) g0 * g_.n_used, held, tw * g_.n_used, g_.n_used,
                                              tier_ptr->route_tail_skip(), g_.n_expert, tier_ptr->route_counts(),
-                                             stream_);
+                                             stream_, tier_ptr->route_file_frac());
                 }
             }
 

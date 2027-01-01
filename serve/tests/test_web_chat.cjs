@@ -2,9 +2,10 @@
 (async () => {
 const assert = require("node:assert/strict");
 const fs = require("node:fs"), path = require("node:path");
-const { chatRender, chatSplit, chatFrames, chatSnapshotInput, chatSnapshot, chatMessages, chatTokens,
+const { chatEsc, chatRender, chatSplit, chatFrames, chatSnapshotInput, chatSnapshot, chatMessages, chatTokens,
   chatTools, chatToolDeltas, chatCalls, chatRun, chatLiveState, chatProposalText, chatCard, chatSearchText, chatToolArgs, chatClip, SALTY_PROMPT, SALTY_TOOLS, SALTY_MAX_ROUNDS, SALTY_LAST_ROUND } = require("../web/chat.js");
 
+assert.equal(chatEsc('A & B < C'), "A &amp; B &lt; C");
 const tight = s => s.replace(/>\s+</g, "><");
 const h = tight(chatRender("hi <img src=x onerror=1> `a<b`\n\n- one\n- two\n\n1. x\n\n```js\nif (a<b) { \"q\" }\n```"));
 assert.ok(!/<img/.test(h) && h.includes("&lt;img"));
@@ -466,6 +467,13 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
       return { ...h, posts, opened, msg, saveIn: i => h.ctx.BTChat.apply(msg(i)) };
     };
     let h = boot(() => [200, { status: "saved", backup: "b.prev.json" }]), html = await settle(h);
+    assert.ok(h.ctx.BTChat.isOpen());
+    assert.equal(h.ctx.BTChat.card(), h.msg(2));
+    assert.deepEqual({ ...h.ctx.BTChat.change({ op: "remove" }) }, { remove: true });
+    let focused;
+    h.log._sub = { '[data-cf="2"]': { focus: opts => { focused = opts.preventScroll; } } };
+    h.ctx.BTChat.focus(h.msg(2));
+    assert.equal(focused, true, "focus returns to the proposal without scrolling the log");
     assert.match(html, /<div class="cm a wc"><div class="bb">.*Here\.<\/p>\s*<div class="cfg"[^>]*title="Model: q&lt;b&gt;".*data-cs="2".*<\/div><\/div><\/div><\/div>$/s, "in the bubble, under the words");
     assert.deepEqual([h.ctx.BTBuddy.last.open, h.ctx.BTBuddy.last.empty, h.ctx.BTBuddy.last.talk, h.ctx.BTBuddy.last.mood], [true, false, false, "waiting"], "Salty waits with an open card, without a tip");
     h.click(["data-cs"], { cs: "2" }); await settle(h);
@@ -473,6 +481,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     h.saveIn(2); h.saveIn(2);
     html = await settle(h);
     assert.deepEqual(h.posts, [["api/salty/save", { target: "models[0]", changes: { gpu: [0, 1], "gpu-mode": "peer", spec: null }, revision: "r1" }, "application/json"]], "two presses save once");
+    assert.equal(h.ctx.BTChat.card(), null, "a saved change no longer awaits approval");
     assert.equal(h.ctx.BTBuddy.last.mood, "idle", "nothing to wait for once it is applied");
     assert.ok(html.includes("Restart the server to use it.<") && html.includes("</svg>Applied<") && !html.includes("data-cs"), html);
     assert.match(JSON.parse(h.ctx.sessionStorage.getItem("basalt.chat")).msgs[2].content, /^The user applied this change: .*after a restart.*b\.prev\.json/);
@@ -543,6 +552,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     h.ta.value = "hello";
     h.click(["data-send"]);
     await new Promise(r => setImmediate(r));
+    assert.equal(h.ctx.BTChat.auth().Authorization, "Bearer private-chat-key");
     assert.ok(seenAuth.some(([u, a]) => u.startsWith("api/docs/search") && a === "Bearer private-chat-key"), "probeDocs sends BTLock key");
     assert.ok(seenAuth.some(([u, a]) => u === "v1/chat/completions" && a === "Bearer private-chat-key"), "chat completion sends BTLock key");
   }
@@ -843,71 +853,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     assert.match(pk.innerHTML, /<span>Alpha<\/span>/, "and the header follows");
   }
 
-  // a reply grows: the log stays at its end until the reader scrolls up, by however little; back near the end it follows again
-  {
-    const enc = new TextEncoder();
-    let step = null, top = 0;
-    const h = bootChat({ btLock: { key: () => "" }, onFetch: async url => url.startsWith("api/docs/search") ? { ok: true, status: 200, json: async () => ({ results: [] }) }
-      : { ok: true, status: 200, body: { getReader: () => ({ read: () => new Promise(res => { step = () => res({ value: enc.encode('data: {"choices":[{"delta":{"content":"more "}}]}\n\n'), done: false }); }) }) } } });
-    const told = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); };
-    Object.defineProperty(h.log, "scrollTop", { get: () => top, set(v) { const was = top; top = Math.max(0, Math.min(v, h.log.scrollHeight - h.log.clientHeight)); if (top !== was) this.dispatch("scroll"); } });
-    h.ctx.BTChat.toggle(); h.ta.value = "q"; h.click(["data-send"]); await told(); h.flushRaf();
-    const grow = async () => { step(); await told(); h.log.scrollHeight += 20; h.flushRaf(); return top; };      // the text of one frame, 20 px of it
-    assert.equal(await grow(), 20, "follows");
-    h.log.scrollTop = 15; assert.equal(await grow(), 15, "5 px up is enough to stay there");
-    h.log.scrollTop = 10; assert.equal(await grow(), 10, "slowly further up");
-    h.log.scrollTop = 30; assert.equal(await grow(), 80, "down near the end: it follows again");
-  }
-
-  // streamed reasoning_content from turn 1 is replayed on turn 2's request
-  {
-    const enc = new TextEncoder();
-    const bodies = [];
-    const h = bootChat({
-      btLock: { key: () => "" },
-      onFetch: async (url, opts) => {
-        if (url.startsWith("api/docs/search")) return { ok: true, status: 200, json: async () => ({ results: [] }) };
-        bodies.push(JSON.parse(opts.body));
-        const chunks = bodies.length === 1
-          ? ['data: {"choices":[{"delta":{"reasoning_content":"step 1"}}]}\n\n',
-             'data: {"choices":[{"delta":{"content":"ans 1"},"finish_reason":"stop"}]}\n\n',
-             'data: [DONE]\n\n']
-          : ['data: {"choices":[{"delta":{"content":"ans 2"},"finish_reason":"stop"}]}\n\n',
-             'data: [DONE]\n\n'];
-        return { ok: true, status: 200, body: { getReader: () => ({ read: async () => chunks.length ? { value: enc.encode(chunks.shift()), done: false } : { value: undefined, done: true } }) } };
-      },
-    });
-    const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r)); h.flushRaf(); };
-    h.ctx.BTChat.toggle();
-    h.ta.value = "first"; h.click(["data-send"]); await settle();
-    h.ta.value = "second"; h.click(["data-send"]); await settle();
-    assert.equal(bodies.length, 2);
-    assert.deepEqual(bodies[1].messages, [
-      { role: "user", content: "first" },
-      { role: "assistant", content: "ans 1", reasoning_content: "step 1" },
-      { role: "user", content: "second" },
-    ]);
-  }
-
-  // what Salty is told to show: the reply from the first wait to its end, then what outweighs a finished one
-  {
-    const enc = new TextEncoder(), parts = ['{"reasoning_content":"hm"}', '{"content":"hi"}'];
-    let step = null, live = {};
-    const h = bootChat({ btLock: { key: () => "" }, onFetch: async url => url.startsWith("api/docs/search") ? { ok: true, status: 200, json: async () => ({ results: [] }) }
-      : { ok: true, status: 200, body: { getReader: () => ({ read: () => new Promise(res => { step = () => { const d = parts.shift(); res(d ? { value: enc.encode(`data: {"choices":[{"delta":${d}}]}\n\n`), done: false } : { value: undefined, done: true }); }; }) }) } } });
-    h.ctx.BTBar.snapshot = () => ({ engine: { max_context: 8192 }, live });
-    const told = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); h.flushRaf(); return h.ctx.BTBuddy.last.mood; };
-    h.ctx.BTChat.toggle(); assert.equal(await told(), "idle");
-    live = { state: "asleep" }; h.ctx.BTChat.sync(); assert.equal(await told(), "sleep");
-    h.ta.value = "hello"; h.click(["data-send"]);
-    assert.equal(await told(), "send");
-    step(); assert.equal(await told(), "think");
-    live = { state: "loading" }; h.ctx.BTChat.sync(); assert.equal(await told(), "load", "a load goes before the reply that waits for it");
-    live = {}; step(); assert.equal(await told(), "write");
-    step(); assert.equal(await told(), "done");
-    h.click(["data-new"]); assert.equal(await told(), "idle");
-    assert.equal(h.ctx.BTBuddy.last.empty, true);
-  }
+  await require("./test_web_chat_extra.cjs")(bootChat);
 }
 
 console.log("ok");
