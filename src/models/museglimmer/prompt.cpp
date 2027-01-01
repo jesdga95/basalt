@@ -54,16 +54,18 @@ struct PromptPath::Carve {
 
 void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8,
                         size_t min_stage_bytes, bool split, bool has_stq_drafter, bool drafter_blas) {
-    const size_t C = (size_t) prompt_chunk(g), E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
+    const size_t C = prompt_chunk(g), E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
     const bool need_stq_draft = use_draft && has_stq_drafter;
-    io_ = c.take<int32_t>(2 * C);
+    io_ = c.take<int32_t>(2 * (size_t) g.chunk);
+    x_ = c.take<float>(C * E);
+    Carve ffn = c;
     // Device KV expands in slices that fit the two idle projection outputs.
     // Host VMM needs full planes and may also alias two decode slots here.
     const size_t min_floats = (min_stage_bytes + sizeof(float) - 1) / sizeof(float);
     const size_t plane = std::max({C * E, ((size_t) stage_cells * kd + 1) / 2, min_floats});
     stage_bytes_ = plane * sizeof(float);
-    x_ = c.take<float>(C * E), tmp_ = c.take<float>(plane), mlp_ = c.take<float>(plane);
+    tmp_ = c.take<float>(plane), mlp_ = c.take<float>(plane);
     // Lay out qp_, qg_, att_ contiguously with qp_ first: during attn_qgkv (writes qg_) and attn_output (reads att_)
     // qp_ is dead and holds STQ's single-matrix hi_in[0]; during the MLP all three (qp_ + qg_ + att_) are dead and hold
     // both hi_in[0..1] and hi_down, saving ~130 MiB per card without touching attention/MLP lifetimes.
@@ -76,18 +78,17 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     ad_z_ = g.adapter_rank > 0 ? c.take<float>(bk::adapter::scratch_floats(bk::adapter::kMaxDests, (int64_t) C, g.adapter_rank)) : nullptr;
     a4_ = a4d_ = mxa_ = mxh_ = nullptr, gs_ = gsd_ = nullptr, h16_ = nullptr, plan_ = nullptr;
     if (g.native) {
-        gate_ = c.take<float>(C * F);
-        up_ = c.take<float>(C * F);
+        // On the same stream, attention and its residual add finish before gate/up.
+        // SwiGLU consumes both before down writes mlp_ and the drafter reuses tmp_ or mlp_.
+        gate_ = ffn.take<float>(C * F);
+        up_ = ffn.take<float>(C * F);
+        c.at = std::max(c.at, ffn.at);
         native_x_ = c.take<float>(C * E);
         q8_ = c.take<uint8_t>(prefill::mmq::q8_bytes(C, F));
     } else if (mx8) {
         mxa_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
         mxh_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) F));
-        // The unfused SwiGLU writes its FP16 rows after attention and consumes them before the next tap.
-        // Keep mxh_ separate because it also holds running sums during staged attention.
-        Carve dead{c.base, qp_at};
-        Carve& hidden = !split && C * F * sizeof(uint16_t) <= attn_pool_bytes ? dead : c;
-        h16_ = hidden.take<uint16_t>(C * F);
+        h16_ = c.take<uint16_t>(C * F);
         plan_ = c.take<int32_t>(4);
         plan_rows_ = 0;
     } else {
@@ -132,7 +133,6 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     } else {
         stq_ = StqPromptScratch{};
     }
-    stq_.async_dequant = split && has_stq;
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
     if (use_draft) {
         // A tap and the commit run at a layer's end, where the attention's rows (qp_, qg_, att_) are dead. A split's first
@@ -626,6 +626,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
         if (g.native) {
+            // MMQ packs Q8_1 scales and sums according to the consuming weight type.
+            // Keep Q beside K and V so mixed layers also need just two input quantizations.
             quant_product(w.qgate, native_x_, qg_ + qd, QG, rows, st);
             quant_product(w.q, w.q.type == w.qgate.type ? nullptr : native_x_, qg_, QG, rows, st);
             quant_product(w.k, w.k.type == w.q.type ? nullptr : native_x_, qg_ + 2 * qd, QG, rows, st);
@@ -686,11 +688,13 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             }
             if (stage == SplitStage::Slabs || (!m.cut().split() && !stage_host && !s.window)) {
                 if (g.native) {
+                    // Q/K/V have consumed the normalized input. The gate and up buffers alias the staging planes.
                     a.stage_state = native_x_;
                     a.stage_state_bytes = (size_t) prompt_chunk(g) * E * sizeof(float);
                 } else {
+                    // The packed down input is idle until the feed-forward step.
                     a.stage_state = mx8 ? mxh_ : a4d_;
-                    a.stage_state_bytes = mx8 ? mx::act_bytes(m_->geo().chunk, F) : fp4d::act_bytes(m_->geo().chunk, F);
+                    a.stage_state_bytes = mx8 ? mx::act_bytes(g.chunk, F) : fp4d::act_bytes(g.chunk, F);
                 }
             }
         }
@@ -756,9 +760,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             adapt(l, {{At::Stream, x_}}, E, x_);
             if (l + 1 < g.n_layers) attn_input(l + 1);
         }
-        if (g.native && l + 1 < g.n_layers) attn_input(l + 1);
         for (int j = 0; taps && j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
+        if (g.native && l + 1 < g.n_layers) attn_input(l + 1);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
 }
