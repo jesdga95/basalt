@@ -84,7 +84,7 @@
 "                       (GENI requests)\n"
 "  --no-prompt-skip     a model that stops far prompt rows short runs them through every layer: slower\n"
 "                       reads, the same math from the last prompt token on, another batch shape's rounding\n"
-"  --exl3-mxfp8-prompt  Hy4-flash only: card-resident EXL3 routed experts of uniform-rate layers run their prompt rows on\n"
+"  --exl3-mxfp8-prompt  models that support it: card-resident EXL3 routed experts of uniform-rate layers run their prompt rows on\n"
 "                       a block-MXFP8 path: faster at 8K, slightly slower at 32K and 128K, and output changes\n"
 "                       (default: the fp16 dequant ring, lossless)\n"
 "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
