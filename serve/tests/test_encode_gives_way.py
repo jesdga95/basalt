@@ -55,6 +55,19 @@ class GivesWay(unittest.TestCase):
         self.assertEqual(seen, ["ENC /a /a.o /b /b.o /c /c.o /d /d.o", "EYIELD"])
         self.assertEqual(e.sent[2:], ["ENC /c /c.o /d /d.o"])
 
+    def test_the_lines_stay_taken_from_one_command_to_the_next(self):
+        def answer(command):
+            return ["ENC OK 5 1 1 9"] * (len(command.split()) // 2)
+        jobs = [(f"/{k}", f"/{k}.o") for k in "abcd"]
+        e = self.engine(answer)
+        before = e.ctl_epoch
+        self.assertEqual(e.encode_images(jobs, pixels=[e.ENC_PIXELS] * 4), ["OK 5 1 1 9"] * 4)
+        self.assertEqual((len(e.sent), e.ctl_epoch), (4, before + 1))
+        # a command that ends before the engine reads that it should give way: the next one waits behind the short request
+        e = self.engine(lambda command: ["ENC OK 5 1 1 9"] if command == "EYIELD" else None if command == "ENC /a /a.o" else answer(command))
+        got, seen = self.beside(e, 100, lambda: e.encode_images(jobs, pixels=[e.ENC_PIXELS] * 4))
+        self.assertEqual((got, seen), (["OK 5 1 1 9"] * 4, ["ENC /a /a.o", "EYIELD"]))
+
     def test_a_video_goes_on_from_its_next_group(self):
         def answer(command):
             return ["ENC YIELDED 3"] if command == "EYIELD" else ["ENC OK 9 1 1 9 0.5"] if "from=3" in command else None

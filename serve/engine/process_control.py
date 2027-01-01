@@ -441,13 +441,19 @@ class EngineControl:
         each command, with the lines so far: when it is true, no more are encoded. ValueError carries the engine's refusal."""
         got: list[str] = []
         way = _GiveWay(len(jobs) * self.IMAGE_WEIGHT)
-        while len(got) < len(jobs) and not (enough is not None and enough(got)):
-            left = part = jobs[len(got):]
+
+        def command(new: list[str]) -> tuple[str, int] | None:
+            """The next command and how many images it has, after the lines of those before it."""
+            at = len(got) + len(new)
+            if at == len(jobs) or enough is not None and enough(got + new):
+                return None
+            part = jobs[at:]
             if pixels:
-                part = left[:max(1, sum(n <= self.ENC_PIXELS for n in itertools.accumulate(pixels[len(got):])))]
+                part = part[:max(1, sum(n <= self.ENC_PIXELS for n in itertools.accumulate(pixels[at:])))]
             fields = " ".join(f"{_enc_path(img)} {_enc_path(out)}" for img, out in part)
-            word = "ENCM" if register else "ENC"
-            got += self._encode(f"{word} {fields}", len(part), "image", timeout, len(left) * self.IMAGE_WEIGHT, way)
+            return f"{'ENCM' if register else 'ENC'} {fields}", len(part)
+        while first := command([]):
+            got += self._encode(*first, "image", timeout, (len(jobs) - len(got)) * self.IMAGE_WEIGHT, way, command)
         return got
 
     def encode_video(self, video, out, words: str = "", timeout: float | None = None) -> str:
@@ -474,8 +480,10 @@ class EngineControl:
             except (OSError, subprocess.TimeoutExpired):
                 pass
 
-    def _encode(self, command: str, replies: int, what: str, timeout: float | None, weight: int = 1, way=None) -> list[str]:
-        """One command and its replies: fewer than `replies` when it gave way (`way`) to a request that waits."""
+    def _encode(self, command: str, replies: int, what: str, timeout: float | None, weight: int = 1, way=None,
+                more=None) -> list[str]:
+        """One command and its replies, and those of the next ones that `more(replies so far)` gives, without the control
+        lines changing hands in between: fewer when it gave way (`way`) to a request that waits."""
         if not self.alive():
             raise EngineDied("the engine is not running")
         timeout = self.ENC_TIMEOUT_S if timeout is None else timeout
@@ -516,6 +524,13 @@ class EngineControl:
                     raise ValueError(f"the {what} could not be read: " + (line[8:].strip() or "the engine refused it"))
                 if line.startswith("ENC OK "):
                     got.append(line[4:])
+                    if len(got) < replies or more is None:
+                        continue
+                    if passing:                         # the command ended first: what is left waits in the line
+                        way.room -= max(passing, self.PASS_MIN)
+                    elif following := more(got):
+                        self._send(following[0])
+                        replies, deadline = replies + following[1], time.monotonic() + timeout
                 elif line.startswith("ENC YIELDED "):
                     way.done = int(line.split()[2])
                     way.room -= max(passing, self.PASS_MIN)     # as a prompt read counts those that pass it

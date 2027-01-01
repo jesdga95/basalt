@@ -113,6 +113,20 @@ class LongScans(unittest.TestCase):
         self.assertEqual(refused.exception.prompt, self.count(messages))
         self.assertEqual(e.commands, [8] * 5)
 
+    def test_a_picture_that_comes_again_counts_each_time(self):
+        e, pages = self.svc.vision.engine, [page(i) for i in range(12)]
+        with self.assertRaisesRegex(ContextOverflow, "24 of its 32 pictures .* already take 2400 tokens"):
+            self.svc.prepare(self.messages([*pages[:8] * 3, *pages[8:], *pages[8:]]), None, {})
+        self.assertEqual(e.commands, [8])
+
+    def test_a_prompt_is_refused_early_after_one_was_counted(self):
+        e = self.svc.vision.engine
+        self.assertGreater(self.count(self.messages([page(i) for i in range(40)])), 4000)
+        self.assertEqual(e.commands, [8] * 5)
+        with self.assertRaises(ContextOverflow):
+            self.svc.prepare(self.messages([page(100 + i) for i in range(40)]), None, {})
+        self.assertEqual(e.commands, [8] * 8)
+
     def test_the_count_of_a_refusal_goes_by_the_size_of_the_pictures(self):
         scans, icons = [page(i, 160, 160) for i in range(10)], [page(100 + i, 16, 16) for i in range(60)]
         for pages, text in ((scans + icons, "a" * 3000), (icons + scans, ""), (scans[:3] + icons + scans[3:], "b")):
