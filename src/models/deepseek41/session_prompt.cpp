@@ -46,12 +46,6 @@ static int64_t lab_tight() {
     static const int64_t mib = [] { const char* v = std::getenv("LAB_PROMPT_TIGHT"); return v != nullptr ? (int64_t) std::atoll(v) : (int64_t) -1; }();
     return mib;
 }
-// lab: LAB_STEP_PROMPT=N: a prompt of at most N new tokens runs through decode windows (8 tokens a step). They need no workspaces, so no
-// expert leaves the cards for them, the look ahead works, and what they read stays for the reply
-static int lab_step_prompt() {
-    static const int n = [] { const char* v = std::getenv("LAB_STEP_PROMPT"); return v != nullptr ? std::atoi(v) : 0; }();
-    return n;
-}
 // lab: whether a card really gives another 32 MiB. The one with the screen calls 125 MiB free that it never gives (the other one here
 // 4 MiB): when a prompt's workspaces had just fitted, the read's first kernel found nothing left and ended the engine
 static bool lab_gives_more(int device) {
@@ -88,18 +82,6 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         // a final short tail after a yield boundary runs decode windows on the whole tier
         // instead of reopening a prompt workspace just for a handful of tokens
         const int step_tail = m_.prompt_dims().stq_dq_bytes > 0 ? kStqStepTailTokens : kStepTailTokens;
-        if (!prefill_ && !r.more && std::max(r.total_tokens, r.n_tokens) <= lab_step_prompt()) {
-            LabLaps laps;
-            if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
-            if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
-                in_prompt_ = false;
-                return {model::Status::Error, err};
-            }
-            in_prompt_ = false;
-            laps.lap("windows");
-            laps.say(r.n_tokens);
-            return {};
-        }
         if (!prefill_ && !r.more && r.n_tokens < step_tail && std::max(prev_plan, plan_tokens) >= kLendTierTokens) {
             if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
             if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
@@ -162,14 +144,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (split_ && prefillp::shares()) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
             tap_features();
             kv_valid_ = std::min(kv_valid_, r.pos);
-            take_soon(false);
             laps.lap("shares");
             laps.room(m_, nc_);
             if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
                 return prompt_failed(err);
             laps.lap("run");
             laps.room(m_, nc_);
-            take_soon(true);
             kv_valid_ = (int64_t) hist_.size();
             if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
             if (!r.more) {
@@ -196,37 +176,6 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
     }
     return {};
-}
-
-// lab: LAB_ROWS_SOON=1: the word table's rows of a text are asked for when its request arrives, not when the pass begins: 48 small reads a token, half a second for 3,000 tokens. The
-// reader keeps them (its cache of rows), where the pass finds them.
-void Session::prefill_soon(const int32_t* ids, int64_t from, int64_t to) {
-    static const bool on = [] { const char* v = std::getenv("LAB_ROWS_SOON"); return v != nullptr && v[0] == '1'; }();
-    const EngramInfo& en = m_.pack().engram;
-    const int n = (int) std::min<int64_t>(to - from, 8192), cols = en.hash.n_cols(), np = en.hash.n_gram - 1;
-    if (!on || en.layers.empty() || n < 32 || np > 8) return;
-    take_soon(true);
-    int32_t prev[8] = {0};
-    for (int j = 0; j < np; ++j)
-        if (const int64_t q = from - np + j; q >= 0) prev[j] = ids[q];
-    const size_t one = (size_t) n * (size_t) cols;
-    std::vector<int32_t> id(one);
-    std::vector<uint32_t> rows(one);
-    soon_raw_.resize(one * en.row_bytes * en.layers.size());
-    for (size_t k = 0; k < en.layers.size(); ++k) {
-        engram_hash(en.hash, (int) k, ids + from, n, from, from == 0 ? nullptr : prev, id.data());
-        rows.assign(id.begin(), id.end());
-        soon_.push_back(m_.engram_reader().issue(rows.data(), rows.size(), soon_raw_.data() + k * one * en.row_bytes));
-    }
-}
-
-void Session::take_soon(bool all) {
-    std::string ignored;
-    for (size_t k = 0; k < soon_.size(); ++k)
-        if (soon_[k].id && (all || k == 0 || m_.engram_reader().ready(soon_[k]))) m_.engram_reader().collect(soon_[k], ignored), soon_[k] = {};
-    if (!all) return;
-    soon_.clear();
-    std::vector<uint8_t>().swap(soon_raw_);
 }
 
 // lab: the prompt parts of several conversations in one pass (Prefill::run_parts), on this session's workspaces. Each keeps its caches, history and drafter rows, and what the experts
@@ -279,13 +228,11 @@ model::Result Session::prefill_group(model::ModelSession* const* ss, const model
         p.pos0 = rq[i].pos;
         p.hist = &c.hist_;
         if (c.drafter_) p.tap = c.layer_tap(), p.done = c.chunk_tap();
-        c.take_soon(false);
     }
     if (!prefill_->run_parts(parts, err, rq[0])) return prompt_failed(err);
     laps.lap("run");
     for (int i = 0; i < n; ++i) {
         Session& c = *s[(size_t) i];
-        c.take_soon(true);
         c.kv_valid_ = (int64_t) c.hist_.size();
         if (parts[(size_t) i].left) c.whole_from_ = prefillp::whole_from(rq[i].pos + rq[i].n_tokens, kWindow);
     }

@@ -105,7 +105,7 @@ __global__ void k_swiglu_interleaved_clamped_f16(const float* __restrict__ gu, u
 }
 
 // one block a row, a thread an expert (n_expert <= 512)
-__global__ void __launch_bounds__(512) k_prompt_votes(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert, int k, int power, float* __restrict__ sums) {
+__global__ void __launch_bounds__(512) k_prompt_votes(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert, int k, float* __restrict__ sums) {
     __shared__ float s_b[512], s_w[16];
     const int e = threadIdx.x;
     float b = -INFINITY, w = 0.f;
@@ -126,9 +126,7 @@ __global__ void __launch_bounds__(512) k_prompt_votes(const float* __restrict__ 
     if (!in) return;
     float sum = 0.f;
     for (int j = 0; j < k; ++j) sum += s_w[j];
-    float part = w / (sum + 1e-20f), worth = 1.f;
-    for (int i = 0; i < power; ++i) worth *= part;
-    atomicAdd(&sums[e], worth);
+    atomicAdd(&sums[e], w / (sum + 1e-20f));
 }
 
 __global__ void k_votes_out(float* sums, float* out, int n, uint32_t seq) {
@@ -140,9 +138,9 @@ __global__ void k_votes_out(float* sums, float* out, int n, uint32_t seq) {
 
 }  // namespace
 
-void prompt_votes(const float* logits, const float* bias, int n_tokens, int n_expert, int k, int power, float* sums, float* out, uint32_t seq, void* stream) {
+void prompt_votes(const float* logits, const float* bias, int n_tokens, int n_expert, int k, float* sums, float* out, uint32_t seq, void* stream) {
     if (n_tokens < 1 || n_expert > 512 || k > 16) return;
-    k_prompt_votes<<<n_tokens, (n_expert + 31) / 32 * 32, 0, (cudaStream_t) stream>>>(logits, bias, n_expert, k, power, sums);
+    k_prompt_votes<<<n_tokens, (n_expert + 31) / 32 * 32, 0, (cudaStream_t) stream>>>(logits, bias, n_expert, k, sums);
     k_votes_out<<<1, 128, 0, (cudaStream_t) stream>>>(sums, out, n_expert, seq);
 }
 

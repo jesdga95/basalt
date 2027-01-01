@@ -21,7 +21,6 @@ Session::~Session() {
         if (row_st_) cudaStreamSynchronize(row_st_);
     }
     set_card(0);
-    take_soon(true);   // lab
     for (auto& reads : eread_)   // reads still out land in eraw_ before it goes
         for (ngram::PleReader::Ticket& t : reads) finish_read(t);
     vis_.reset();

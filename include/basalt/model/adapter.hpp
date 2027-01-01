@@ -251,12 +251,6 @@ public:
     /// Whether a read that goes on from `pos`, the end of what the session holds, to `stop` has every row it needs: a read
     /// given up before its own stop may have left some short (PrefillRequest::rows_after).
     virtual bool can_resume(int64_t pos, int64_t stop) const { (void) pos; (void) stop; return true; }
-    /// lab: ids[from..to) is about to be read, after ids[0..from): what the read takes from the drive for the tokens alone may be asked for now.
-    virtual void prefill_soon(const int32_t* ids, int64_t from, int64_t to) {
-        (void) ids;
-        (void) from;
-        (void) to;
-    }
     /// lab: this chat's reply goes on after other chats had the cards (LAB_TURNS): what it needs may have left the memory.
     virtual void turn_begins() {}
     /// lab: whether prefill_group reads several sessions' prompt parts in one pass. A slot then enters with any length of its text unread, and a round reads what waits together.

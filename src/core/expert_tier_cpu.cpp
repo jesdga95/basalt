@@ -279,7 +279,6 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
                 read_states_[at].store(FileReads::State::Pending, std::memory_order_relaxed);
                 read_index_[i] = at;
                 reading[i] = true;
-                on->job.first.store(true, std::memory_order_relaxed);
                 later_reads_->raise(&on->job, /*now=*/true);
                 ++early_met_;
                 continue;
@@ -297,12 +296,11 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
                           place_ptr(layer, slot, e), &read_states_[read], slack_ > 0});
         reading[i] = true;
     }
-    if (n_early_ > 0 && core::LabQueueReads::beside() >= 0) core::LabQueueReads::blocking().store(1, std::memory_order_relaxed);
     if (n_early_ > 0 || !blobs_.empty()) core::LabQueueReads::needed().store(1, std::memory_order_relaxed);
     if (blobs_.empty()) return true;
     read_ += (int64_t) blobs_.size();
     static const bool share = std::getenv("LAB_GHOST_SHARE") != nullptr;   // lab: reads ahead go on beside the ones a layer waits for
-    if (!later_.empty() && (!share || core::LabQueueReads::beside() >= 0)) core::LabQueueReads::blocking().store(1, std::memory_order_relaxed);
+    if (!later_.empty() && !share) core::LabQueueReads::blocking().store(1, std::memory_order_relaxed);
     reads_.start(blobs_);
     return true;
 }

@@ -28,7 +28,6 @@ public:
         uint64_t off = 0, bytes = 0;
         uint8_t* dst = nullptr;
         std::atomic<int> state{1};   ///< 0 on its way, 1 landed, 2 failed
-        std::atomic<bool> first{false};   ///< a layer waits for it by now (LAB_SHARE_DEPTH): its pieces go ahead of the others'
         uint64_t next = 0;           ///< the reader's own: bytes submitted, pieces out, all right so far
         int out = 0;
         bool ok = true;
@@ -66,13 +65,6 @@ public:
         return n;
     }
 
-    /// LAB_SHARE_DEPTH=N: pieces of these reads that may be out while the decode waits for a read (`blocking`): -1 (as before) none, or with
-    /// LAB_GHOST_SHARE all of them.
-    static int beside() {
-        static const int n = [] { const char* v = std::getenv("LAB_SHARE_DEPTH"); return v != nullptr ? std::atoi(v) : -1; }();
-        return n;
-    }
-
     ~LabQueueReads() {
         if (!thread_.joinable()) return;
         {
@@ -98,13 +90,10 @@ public:
         thread_ = std::thread([this] { run(); });
         return true;
     }
-    /// Pieces of this reader's low jobs in flight at once, in place of LAB_LOW_DEPTH.
-    void low_most(int n) { low_most_ = std::clamp(n, 1, kMost); }
     /// The job stays the caller's and lives until its state is no longer 0.
     void push(Job* j) {
         j->state.store(0, std::memory_order_relaxed);
         j->next = 0, j->out = 0, j->ok = true, j->begun = false;
-        j->first.store(false, std::memory_order_relaxed);
         if (j->patient && j->near) nearer().fetch_add(1, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> g(mu_);
@@ -185,10 +174,10 @@ private:
         cv_.notify_all();
     }
     /// The next piece of the job at the head of the queue (the urgent one first); null when nothing may start.
-    Job* pick(int out, bool& low, bool& patient) {
+    Job* pick(bool& low, bool& patient) {
         std::lock_guard<std::mutex> g(mu_);
         by_small_ = false;
-        Job* const j = choose(out);
+        Job* const j = choose();
         if (j != nullptr) j->begun = true, low = j->low, patient = j->patient;
         return j;
     }
@@ -197,12 +186,9 @@ private:
         static const int n = [] { const char* v = std::getenv("LAB_PATIENT_DEPTH"); return v != nullptr ? std::max(1, std::atoi(v)) : 3; }();
         return n;
     }
-    Job* choose(int out) {   // under mu_
+    Job* choose() {   // under mu_
         if (urgent_ != nullptr && urgent_->next < urgent_->bytes) return urgent_;
-        if (beside() >= 0)
-            for (Job* j : q_)
-                if (j->first.load(std::memory_order_relaxed) && j->next < j->bytes) return j;
-        if (blocking().load(std::memory_order_relaxed) > 0 && out >= std::max(0, beside())) return nullptr;
+        if (blocking().load(std::memory_order_relaxed) > 0) return nullptr;
         while (!q_.empty() && q_.front()->next >= q_.front()->bytes) q_.pop_front();
         const bool waits = needed().load(std::memory_order_relaxed) > 0, others = nearer().load(std::memory_order_relaxed) > 0;
         bool held_back = false;
@@ -213,7 +199,7 @@ private:
         }
         if (held_back) return nullptr;
         while (!low_.empty() && low_.front()->next >= low_.front()->bytes) low_.pop_front();
-        const bool held = low_out_ >= (low_most_ > 0 ? low_most_ : low_depth()) || needed().load(std::memory_order_relaxed) > 0 || quiet().load(std::memory_order_relaxed) > 0;
+        const bool held = low_out_ >= low_depth() || needed().load(std::memory_order_relaxed) > 0 || quiet().load(std::memory_order_relaxed) > 0;
         if (low_.empty() || held) return nullptr;
         by_small_ = platform::lab_small_reads().load(std::memory_order_relaxed) > 0;
         return by_small_ ? nullptr : low_.front();
@@ -227,8 +213,8 @@ private:
             for (int b = 0; b < depth_; ++b) {
                 if (at[b].j != nullptr) continue;
                 bool low = false, patient = false;
-                Job* j = pick(out, low, patient);
-                if (j == nullptr && by_small_ && platform::lab_small_reads_done()) j = pick(out, low, patient);
+                Job* j = pick(low, patient);
+                if (j == nullptr && by_small_ && platform::lab_small_reads_done()) j = pick(low, patient);
                 if (j == nullptr) break;
                 const uint64_t lo = j->off + j->next, from = lo / kAlign * kAlign, hi = std::min(from + kPiece, j->off + j->bytes);
                 const uint64_t len = (hi - from + kAlign - 1) / kAlign * kAlign;
@@ -269,7 +255,6 @@ private:
     std::condition_variable cv_;
     std::deque<Job*> q_, low_;
     int low_out_ = 0, patient_out_ = 0;   // the reader's own: pieces of low and of patient jobs in flight
-    int low_most_ = 0;
     bool by_small_ = false;   // the reader's own: a low job would go out now but for the n-gram table's small reads
     Job* urgent_ = nullptr;
     bool quit_ = false;

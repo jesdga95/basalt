@@ -399,25 +399,8 @@ bool Session::step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, cons
     const bool can_win = dump_dir_.empty() && op_[0] && op_[0]->graph_capable() &&
                          (!split_ || (op_[(size_t) head_] && op_[(size_t) head_]->graph_capable()));
     const int wmax = can_win ? kMaxWindow : 1;
-    // lab: LAB_STEP_WAIT=x: as in a reply, a missing expert is waited for only where it carries the part x of a token's weight or more; the marks of the dialect and a conversation's
-    // first tokens, which every later one looks at, wait from a twentieth on. Without it a message of 30 tokens waits for every expert of its own, longer than one of 60 that is
-    // read as a prompt.
-    static const float wait = [] { const char* v = std::getenv("LAB_STEP_WAIT"); return v != nullptr ? (float) std::atof(v) : 0.0f; }();
-    std::optional<LossyWindow> lossy;
-    if (wait > 0.0f && can_win) lossy.emplace(*this);
     for (int i = 0; i < n;) {
         const int w = std::min(wmax, n - i);
-        if (lossy) {
-            uint32_t marks = 0;
-            for (int t = 0; t < w; ++t)
-                if (pos + i + t < 4 || tokens[i + t] < 3 || tokens[i + t] >= 128798) marks |= 1u << t;
-            const int was = card_;
-            for (int c = 0; c < nc_; ++c) {
-                set_card(c);
-                if (lossy_) lossy_->set_care(marks, wait, std::min(wait, 0.05f));
-            }
-            set_card(was);
-        }
         if (!step(tokens + i, w, pos + i, false, nullptr, nullptr, err)) return false;
         i += w;
         if (progress) progress(i);

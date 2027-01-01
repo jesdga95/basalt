@@ -276,7 +276,6 @@ void SessionRequest::limit_parts() {
 // Positions at..to: text through the model's prompt path, or a short part before the last token as decode windows,
 // pictures as rows, then the checkpoint of a turn or root part.
 Flow SessionRequest::read_to(int64_t to) {
-    if (at == read_from) rt_.session().prefill_soon(ids32.data(), at, n - 1);   // lab
     const bool as_text = rt_.session().prefill_pictures_as_text();
     if (at == read_from) rt_.prefault_during_prefill(n, rt_.active_slot());
     // The checkpoint this part ends with. A turn checkpoint the model may save behind its read end is read past to the

@@ -78,7 +78,7 @@ bool PrefillFfnImpl::finish_many(Share& s, void* rows_over, std::string& err) {
 bool PrefillFfnImpl::votes_there() const {
     bool there = false;
     for (int s = 0; s < 1 << 18 && !there; ++s) {   // a few milliseconds at most
-        there = *(const volatile uint32_t*) (votes_ + g_.n_expert) == votes_seqs_[0];
+        there = *(const volatile uint32_t*) (votes_ + g_.n_expert) == votes_seq_;
         if (!there) platform::cpu_relax();
     }
     std::atomic_thread_fence(std::memory_order_acquire);
@@ -101,8 +101,7 @@ bool PrefillFfnImpl::early_up(int il, std::string& err) {
     std::sort(want.begin(), want.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
     const size_t stride = staged_stride(en);
     // as many as cross while attention and router run, some 10 us a token; more would stand in the way of what the routing asks for
-    static const double token_ms = [] { const char* v = std::getenv("LAB_EARLY_MS"); return v != nullptr ? std::atof(v) : 0.010; }();
-    const int fit = (int) (token_ms * layer_tokens_[(size_t) next] / (1e3 * (double) en.blob_bytes / link_rate()));
+    const int fit = (int) (0.010 * layer_tokens_[(size_t) next] / (1e3 * (double) en.blob_bytes / link_rate()));
     for (int i = 0; i < std::min({early_up_most(), fit, 2 * stage_n_, (int) want.size()}); ++i) {
         if (want[(size_t) i].first < 2e-4 * all) break;   // too light to count on
         const int s = (int) ((launch_ + (uint64_t) (i / stage_n_)) & 1), q = i % stage_n_, e = want[(size_t) i].second;
@@ -193,8 +192,8 @@ bool PrefillFfnImpl::lab_cpu_share(int il, int T, const float* w, const std::vec
 }
 
 // lab: LAB_PROMPT_SKIP=P: of the experts that would have to be read from the file, those that carry the least routed
-// weight are left out (their entries add nothing), up to the part P of the layer's weight. No word may lose more than
-// the part LAB_PROMPT_LOSS of its own, a mark or first word LAB_PROMPT_MARK. Changes the output.
+// weight are left out (their entries add nothing), up to the part P of the layer's weight. A mark or a first word loses
+// nothing. Changes the output.
 bool PrefillFfnImpl::lab_skip(int il, int T, const float* w, bool staged, std::vector<std::vector<int32_t>>& by, std::vector<int>& used,
                               int32_t* map_h, cudaStream_t st, std::string& err) {
     many_hw_.clear();
@@ -212,20 +211,11 @@ bool PrefillFfnImpl::lab_skip(int il, int T, const float* w, bool staged, std::v
         bool ram;
     };
     std::vector<Light> file;
-    double all = 0.0, lost = 0.0, weight = 0.0, weight_lost = 0.0, fourth = 0.0, fourth_lost = 0.0;
+    double all = 0.0, lost = 0.0;
     int left = 0, left_ram = 0, of_file = 0;
-    std::vector<double> sum((size_t) T, 0.0), gone((size_t) T, 0.0), one((size_t) g_.n_expert, 0.0), four((size_t) g_.n_expert, 0.0);
-    for (int p = 0; p < T * K; ++p) sum[(size_t) (p / K)] += hw[(size_t) p];
     for (int e : used) {
         double s = 0.0;
-        for (int32_t p : by[(size_t) e]) {
-            const double w1 = hw[(size_t) p], part = w1 / (sum[(size_t) (p / K)] + 1e-30);
-            one[(size_t) e] += w1, four[(size_t) e] += part * part * part * part;
-            double worth = part;
-            for (int i = 1; i < prompt_power(); ++i) worth *= part;
-            s += prompt_power() == 1 ? w1 : worth;
-        }
-        weight += one[(size_t) e], fourth += four[(size_t) e];
+        for (int32_t p : by[(size_t) e]) s += hw[(size_t) p];
         all += s;
         const core::ExpertTier::Source src = tier_->locate(il - tier_lo_, e);
         if (!src.dev && !src.pinned && !src.peer && next_piece(il, e) < 0) file.push_back({s, s, e, false}), ++of_file;
@@ -233,26 +223,19 @@ bool PrefillFfnImpl::lab_skip(int il, int T, const float* w, bool staged, std::v
     }
     std::sort(file.begin(), file.end(), [](const Light& a, const Light& b) { return a.key != b.key ? a.key < b.key : a.e < b.e; });
     const size_t shift = lab_mark_.size() > (size_t) T ? lab_mark_.size() - (size_t) T : 0;   // late layers take the chunk's last rows only
-    const auto most = [&](int t) { return (size_t) t + shift < lab_mark_.size() && lab_mark_[(size_t) t + shift] ? prompt_mark() : prompt_loss(); };
+    const auto marked = [&](int t) { return (size_t) t + shift < lab_mark_.size() && lab_mark_[(size_t) t + shift] != 0; };
     for (const auto& [key, s, e, ram] : file) {
         if (lost + s > skip_ * all) break;
-        bool fits = true;
-        for (int32_t p : by[(size_t) e]) {
-            const int t = p / K;
-            if (gone[(size_t) t] + hw[(size_t) p] > most(t) * sum[(size_t) t] + 1e-9) { fits = false; break; }
-        }
-        if (!fits) continue;
-        for (int32_t p : by[(size_t) e]) gone[(size_t) (p / K)] += hw[(size_t) p];
+        if (std::any_of(by[(size_t) e].begin(), by[(size_t) e].end(), [&](int32_t p) { return hw[(size_t) p] > 1e-9f && marked(p / K); })) continue;
         lost += s;
-        weight_lost += one[(size_t) e], fourth_lost += four[(size_t) e];
         ++(ram ? left_ram : left);
         for (int32_t p : by[(size_t) e]) map_h[(size_t) p] = -1;
         by[(size_t) e].clear();
     }
     used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return by[(size_t) e].empty(); }), used.end());
     if (il % 10 == 0)
-        basalt::log::info("basalt deepseek41", "lab prompt skip: layer %d, %d tokens: %d of %d experts from the file left out, %d of RAM's, %.2f%% of the weight, %.2f%% of its fourth powers", il, T,
-                          left, of_file, left_ram, 100.0 * weight_lost / weight, 100.0 * fourth_lost / fourth);
+        basalt::log::info("basalt deepseek41", "lab prompt skip: layer %d, %d tokens: %d of %d experts from the file left out, %d of RAM's, %.2f%% of the weight", il, T,
+                          left, of_file, left_ram, 100.0 * lost / all);
     return true;
 }
 
@@ -305,16 +288,15 @@ bool PrefillFfnImpl::next_open() {
     if (next_reads_) return true;
     const PromptHost& host = m_.prompt_host();
     if (next_most() < 0 || !tier_ || tier_->peer() || !host.ring || slot_ % 4096 != 0 || reinterpret_cast<uintptr_t>(host.ring) % 4096 != 0) return false;
-    static const int depth = [] { const char* v = std::getenv("LAB_NEXT_DEPTH"); return v != nullptr ? std::atoi(v) : 48; }();   // requests of 1 MB in flight
+    constexpr int kDepth = 48;   // requests of 1 MB in flight
     std::string err;
     next_reads_ = std::make_unique<core::LabQueueReads>();
-    if (!next_reads_->open(m_.pack().experts_range.path, m_.experts_fd(), depth, err, /*bounce=*/false)) {
+    if (!next_reads_->open(m_.pack().experts_range.path, m_.experts_fd(), kDepth, err, /*bounce=*/false)) {
         basalt::log::warn("basalt deepseek41", "LAB_NEXT is off: %s", err.c_str());
         next_reads_.reset();
         return false;
     }
     for (int k = 0; k < host.ring_pieces; ++k) next_.push_back(std::make_unique<Next>());
-    if (guess_depth() > 0) next_reads_->low_most(guess_depth());
     (void) cudaEventSynchronize(ring_free_);   // the copies of the reads that had the ring before
     return true;
 }
@@ -330,25 +312,19 @@ void PrefillFfnImpl::next_routed(int il, const std::vector<std::vector<int32_t>>
     need_at_ = guess_at_ = 0;
     need_layer_ = il;
     for (auto& n : next_) {
-        if (n->expert < 0 || (n->layer > il && votes_far() > 1)) continue;
+        if (n->expert < 0) continue;
         const bool wanted = n->layer == il && !by[(size_t) n->expert].empty();
-        if (wanted && guess_depth() > 0) next_reads_->raise(&n->job, false);   // the guess was right: with the needed ones now
-        else if (n->layer != il || next_reads_->drop(&n->job) || !wanted) n->expert = -1;
+        if (n->layer != il || next_reads_->drop(&n->job) || !wanted) n->expert = -1;
     }
 }
 
-int PrefillFfnImpl::votes_far() const {
-    static const int n = [] { const char* v = std::getenv("LAB_VOTES_FAR"); return v != nullptr ? std::clamp(std::atoi(v), 1, kVotesFar) : 1; }();
-    return n;
-}
-
-void PrefillFfnImpl::votes(int il, int ahead, int T, const float* x, float* logits, void* stream) {
-    if (ahead == 1) votes_layer_ = -1;
-    if (!tier_ || !((prompt_votes_most() > 0 && next_most() >= 0) || early_up_most() > 0) || ahead < 1 || ahead > kVotesFar) return;
+void PrefillFfnImpl::votes(int il, int T, const float* x, float* logits, void* stream) {
+    votes_layer_ = -1;
+    if (!tier_ || !((prompt_votes_most() > 0 && next_most() >= 0) || early_up_most() > 0)) return;
     core::OnDevice here(device_);
     const int E = g_.n_expert;
     if (votes_dev_ == nullptr) {
-        const size_t room = (size_t) kVotesFar * (size_t) (E + 1) * 4;
+        const size_t room = (size_t) (E + 1) * 4;
         if (cudaMalloc((void**) &votes_dev_, (size_t) E * 4) != cudaSuccess || cudaMemset(votes_dev_, 0, (size_t) E * 4) != cudaSuccess ||
             cudaHostAlloc((void**) &votes_, room, cudaHostAllocMapped) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -358,59 +334,10 @@ void PrefillFfnImpl::votes(int il, int ahead, int T, const float* x, float* logi
     }
     const DevTensor *gate = m_.tensor(il, "ffn_gate_inp.weight"), *bias = m_.tensor(il, "exp_probs_b.bias");
     if (gate == nullptr || bias == nullptr) return;
-    if (ahead > 1) votes_take(ahead);   // what stands in its place goes before it is written over
     if (gate->type == 30) kernels::f32_rows_dot(x, (const uint16_t*) gate->ptr, logits, T, E, (int64_t) g_.n_embd, stream);
     else kernels::f32_rows_dot(x, (const float*) gate->ptr, logits, T, E, (int64_t) g_.n_embd, stream);
-    votes_seqs_[ahead - 1] = ++votes_seq_, votes_layers_[ahead - 1] = il;
-    prompt_votes(logits, (const float*) bias->ptr, T, E, g_.n_used, prompt_power(), votes_dev_, votes_ + (size_t) (ahead - 1) * (size_t) (E + 1), votes_seq_, stream);
-    if (ahead == 1) votes_layer_ = il;
-}
-
-// The votes `ahead` layers on, if they have arrived, become the freshest of their layer unless nearer ones are there.
-void PrefillFfnImpl::votes_take(int ahead) {
-    const int il = votes_layers_[ahead - 1];
-    const float* const v = votes_ + (size_t) (ahead - 1) * (size_t) (g_.n_expert + 1);
-    if (il < 0 || *(const volatile uint32_t*) (v + g_.n_expert) != votes_seqs_[ahead - 1]) return;
-    std::atomic_thread_fence(std::memory_order_acquire);
-    votes_layers_[ahead - 1] = -1;
-    Fresh& f = fresh_[il & 7];
-    if (f.layer == il && f.ahead < ahead) return;
-    f.layer = il, f.ahead = ahead, f.v.assign(v, v + g_.n_expert);
-}
-
-// lab: LAB_VOTES_FAR > 1: the experts that the next layers will probably read from the drive, the nearest layer first, each layer's heaviest first. The queue is sorted anew at every layer: what is not begun yet is dropped before.
-void PrefillFfnImpl::guess(int il) {
-    static const double keep = [] { const char* v = std::getenv("LAB_VOTES_KEEP"); return v != nullptr ? std::atof(v) : 1.0; }();
-    static const double keep_far = [] { const char* v = std::getenv("LAB_VOTES_KEEP_FAR"); return v != nullptr ? std::atof(v) : 0.0; }();   // ... of the layers behind the next one (0: half as much again for each)
-    for (auto& n : next_)
-        if (n->expert >= 0 && n->layer > il && n->job.state.load(std::memory_order_acquire) == 0 && next_reads_->drop(&n->job)) n->expert = -1;
-    for (int far = 2; far <= votes_far(); ++far) votes_take(far);
-    for (int far = 1; far <= votes_far(); ++far) {
-        const int nl = il + far - tier_lo_;
-        if (nl >= run_layers_) break;
-        const float* v = nullptr;
-        int ahead = far;
-        if (far == 1 && votes_layer_ == il + 1 && votes_there()) v = votes_;
-        else if (const Fresh& f = fresh_[(il + far) & 7]; f.layer == il + far) v = f.v.data(), ahead = f.ahead;
-        if (v == nullptr) continue;
-        const ExpertLayer& en = m_.pack().experts[(size_t) (il + far)];
-        if (layer_is_exl3(en) || en.has_per_expert() || slot_ < (en.blob_bytes + 4095) / 4096 * 4096 + 4096) continue;
-        const double k = ahead == 1 ? keep : keep_far > 0.0 ? keep_far : keep * (1.0 + 0.5 * (ahead - 1)), spare = prompt_skip() > 0.0 ? k * prompt_skip() : 0.03 * ahead;
-        std::vector<std::pair<float, int>> want;
-        double all = 0.0, rest = 0.0;
-        for (int e = 0; e < g_.n_expert; ++e) {
-            all += v[e];
-            const core::ExpertTier::Source src = tier_->locate(nl, e);
-            if (v[e] > 0.0f && !src.dev && !src.pinned && !src.peer) want.push_back({v[e], e}), rest += v[e];
-        }
-        std::sort(want.begin(), want.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        int taken = 0;
-        for (const auto& [weight, e] : want) {
-            if (rest <= spare * all || ++taken > prompt_votes_most()) break;
-            rest -= weight;
-            if (next_piece(il + far, e) < 0) guess_.push_back({il + far, e});
-        }
-    }
+    prompt_votes(logits, (const float*) bias->ptr, T, E, g_.n_used, votes_dev_, votes_, ++votes_seq_, stream);
+    votes_layer_ = il;
 }
 
 // `used`: the experts the main card computes, in the products' order.
@@ -427,9 +354,7 @@ void PrefillFfnImpl::next_need(int il, const std::vector<int>& used) {
     // the next layer's experts that are not at hand, by their uses in the prompts before: one is worth a read when this chunk probably uses it.
     // Uses fade by half in LAB_PROMPT_HEAT tokens, so h uses mean about h * T / 700 in a chunk of T. Before the first prompt: the profile's order
     const int nl = tl + 1;
-    if (votes_far() > 1) {
-        if (prompt_votes_most() > 0) guess(il);
-    } else if (votes_layer_ == il + 1 && nl < run_layers_) {   // the next layer's own router has looked at this layer's rows: what it would read, the most valuable first
+    if (votes_layer_ == il + 1 && nl < run_layers_) {   // the next layer's own router has looked at this layer's rows: what it would read, the most valuable first
         const ExpertLayer& en = m_.pack().experts[(size_t) (il + 1)];
         const bool there = prompt_votes_most() > 0 && votes_there();
         // LAB_VOTES_KEEP=x (1): the guesses end where the experts not at hand carry less than x times the part that may be left out. What is there is used, so a guess at a light expert is a read that would have been spared: with 1 a prompt on a
@@ -448,7 +373,7 @@ void PrefillFfnImpl::next_need(int il, const std::vector<int>& used) {
             for (const auto& w : want) {
                 if (rest <= spare * all || ++taken > prompt_votes_most()) break;
                 rest -= w.first;
-                guess_.push_back({il + 1, w.second});
+                guess_.push_back(w.second);
             }
         }
     } else if (next_most() > 0 && nl < run_layers_ && (size_t) nl < layer_tokens_.size() && layer_tokens_[(size_t) nl] >= 256) {
@@ -465,7 +390,7 @@ void PrefillFfnImpl::next_need(int il, const std::vector<int>& used) {
             }
             std::stable_sort(want.begin(), want.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
             if ((int) want.size() > next_most()) want.resize((size_t) next_most());
-            for (const auto& w : want) guess_.push_back({il + 1, w.second});
+            for (const auto& w : want) guess_.push_back(w.second);
         }
     }
     next_pump();
@@ -475,15 +400,12 @@ void PrefillFfnImpl::next_need(int il, const std::vector<int>& used) {
 void PrefillFfnImpl::next_pump() {
     for (int p = 0; p < 2; ++p)
         if (std::any_of(next_.begin(), next_.end(), [&](const auto& n) { return n->drain == p; }) && cudaEventQuery(stage_[p].copied) == cudaSuccess) next_free(p);
-    int held = 0;   // places that experts of later layers take: 16 stay for the layer at work
-    if (votes_far() > 1)
-        for (const auto& n : next_) held += n->expert >= 0 && n->layer > need_layer_;
     for (size_t k = 0; k < next_.size(); ++k) {
         Next& n = *next_[k];
         if (n.expert >= 0 || n.drain >= 0 || n.job.state.load(std::memory_order_acquire) == 0) continue;
         n.job.low = false;
         if (need_at_ < need_.size()) n.layer = need_layer_, n.expert = need_[need_at_++];
-        else if (guess_at_ < guess_.size() && (votes_far() <= 1 || held < (int) next_.size() - 16)) n.layer = guess_[guess_at_].layer, n.expert = guess_[guess_at_++].expert, n.job.low = guess_depth() > 0, ++held, ++lab::PromptClock::get().ahead;
+        else if (guess_at_ < guess_.size()) n.layer = need_layer_ + 1, n.expert = guess_[guess_at_++], ++lab::PromptClock::get().ahead;
         else return;
         const ExpertLayer& el = m_.pack().experts[(size_t) n.layer];
         n.job.off = m_.pack().experts_range.offset + el.offset + (uint64_t) n.expert * el.blob_bytes;
@@ -496,8 +418,6 @@ void PrefillFfnImpl::next_pump() {
 
 // Nothing writes into the ring or reads from it any more (the copies have been waited for).
 void PrefillFfnImpl::next_end() {
-    for (Fresh& f : fresh_) f.layer = -1;
-    for (int& l : votes_layers_) l = -1;
     need_.clear(), guess_.clear();
     need_at_ = guess_at_ = 0;
     for (auto& n : next_) {
@@ -511,8 +431,6 @@ void PrefillFfnImpl::lab_detach() {
     if (back_) cudaStreamSynchronize(back_);
     up_.clear(), up_layer_ = -1;
     votes_layer_ = -1;
-    for (int& l : votes_layers_) l = -1;
-    for (Fresh& f : fresh_) f.layer = -1;
     many_hw_.clear();
     w_staged_ = false;
     lab_mark_.clear();

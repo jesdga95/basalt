@@ -261,7 +261,6 @@ public:
         return on && m_.sessions() > 1;
     }
     model::Result prefill_group(model::ModelSession* const* ss, const model::PrefillRequest* rq, int n) override;
-    void prefill_soon(const int32_t* ids, int64_t from, int64_t to) override;
     void turn_begins() override { reply_from_ = -1; }   // its first tokens wait for their experts again (LAB_WAIT_START)
     int prompt_fold_window() const override { return prefill_groups() ? max_window() : 1; }
     bool prompt_fold_with_company() const override { return true; }
@@ -357,9 +356,6 @@ private:
     void release_short_prompt();
     void close_prompt_path(bool reset_prompt = true);
     void tap_features();
-    void take_soon(bool all);          // lab: prefill_soon's reads: the first Engram layer's have landed (all: every one)
-    std::vector<uint8_t> soon_raw_;
-    std::vector<ngram::PleReader::Ticket> soon_;
     std::function<void(int, const float*, int, void*)> layer_tap();   // what of a chunk's rows this conversation's drafter reads later
     std::function<bool(int, int64_t, std::string&)> chunk_tap();
     bool flush_features(int64_t upto, std::string& err);
