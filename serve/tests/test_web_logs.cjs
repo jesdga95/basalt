@@ -485,7 +485,7 @@ assert.equal(restrictedCtx.restrictedTab, "logs");
       cancel() {}, releaseLock() {},
     }) } };
   } });
-  for (const f of ["topbar.js", "lock.js", "console-kit.js", "console-panes.js", "app.js"])
+  for (const f of ["topbar.js", "lock.js", "console-kit.js", "console-panes.js", "console-experts.js", "app.js"])
     vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"), box, { filename: f });
   // Pausing before a response arrives must silence it, even if the fetch still resolves.
   const status = [], received = [];
