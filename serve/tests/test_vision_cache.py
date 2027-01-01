@@ -1,16 +1,19 @@
 """The encoded-image cache on the sidecar and `--vision dynamic` paths."""
 import builtins
+import contextlib
 import hashlib
 import os
 import shutil
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from serve.engine import media_file, vision
 from serve.engine.media_file import MEDIA_HEAD, MEDIA_MAGIC, Media, ReadMedia, VideoRows
 from serve.engine.vision import EngineVision, Vision
+from serve.service_prompt import ServicePrompt
 
 SVE = b"sve"
 BUDGET = 64 * len(SVE)
@@ -34,7 +37,7 @@ def carried(file) -> list:
 
 
 class Eng:
-    def encode_images(self, jobs):
+    def encode_images(self, jobs, **_):
         for img, out in jobs:
             out.write_bytes(self.rows(img.read_bytes()))
         return ["OK 7 2 2 5"] * len(jobs)
@@ -49,13 +52,14 @@ class RecordingEng(Eng):
     def __init__(self, seen: list):
         self.seen = seen
 
-    def encode_images(self, jobs):
+    def encode_images(self, jobs, **_):
         self.seen.extend(img.name for img, _ in jobs)
         return super().encode_images(jobs)
 
 
 def sidecar():
     v = Vision.__new__(Vision)
+    v._hash_local = threading.local()
     v._init_workdir("basalt-vision")
     v.lock, v.cache, v.cache_bytes, v.pinned, v.videos, v.seen = threading.Lock(), {}, 0, {}, {}, ReadMedia()
 
@@ -336,7 +340,7 @@ class VisionCache(BothPaths):
         class CachedEng(Eng):
             info = {"media_cache": 1}
 
-            def encode_images(self, jobs, *, register=False):
+            def encode_images(self, jobs, *, register=False, **_):
                 self.assert_registered = register
                 return [line + f" media=epoch:{i}" for i, line in enumerate(super().encode_images(jobs))]
 
@@ -358,7 +362,7 @@ class VisionCache(BothPaths):
         class CachedEng(Eng):
             info = {"media_cache": 1}
 
-            def encode_images(self, jobs, *, register=False):
+            def encode_images(self, jobs, *, register=False, **_):
                 return [line + " media=old:1" for line in super().encode_images(jobs)]
 
         v = EngineVision({"media_cache": True})
@@ -540,6 +544,32 @@ class VisionCache(BothPaths):
                 v.cache_bytes = 0
                 v.encode(imgs2)
                 self.assertEqual(len(norm_calls), 2)
+
+    def test_normalized_image_outlives_its_raw_key_while_waiting_for_the_encoder(self):
+        for lose_rows in (False, True):
+            for v in self.each_path():
+                v.raw_keys = {}
+                v.normalize = mock.Mock(side_effect=lambda raw: b"norm:" + raw)
+                seen = handed(v)
+
+                @contextlib.contextmanager
+                def turn():
+                    # Other requests read pictures before this one gets its turn.
+                    self.assertIn(key("pic"), v.raw_keys)
+                    v.raw_keys.clear()
+                    if lose_rows:
+                        v._forget(key("norm:pic"))
+                    yield
+
+                svc = SimpleNamespace(vision=v, engine=None, fifo=turn(), images_lock=threading.Lock(), images_waiting=0,
+                                      embeddings=SimpleNamespace(), _vision_down=lambda: False, ensure_loaded=lambda: None,
+                                      _too_long=None)
+                with mock.patch.object(vision, "load_image", return_value=b"pic"):
+                    v.encode(v.read(["first"]))
+                    counts, _ = ServicePrompt._encode_items(svc, [{"type": "image"}], ["again"], [], None)
+                self.assertEqual(seen, [b"norm:pic"] * (2 if lose_rows else 1))
+                self.assertEqual(v.normalize.call_count, len(seen))
+                self.assertEqual((counts, v.pinned, v._hash_local.memo), ([7], {}, None))
 
     def test_raw_keys_map_stays_bounded(self):
         v = sidecar()
@@ -786,6 +816,25 @@ class ReadBefore(BothPaths):
                 self.assertTrue(request.supply("media rows needed 0"))
                 self.assertEqual((carried(request), seen), ([SVE], [b"norm:img"]))
                 self.assertLessEqual(len(v.raw_keys), 512)
+
+    def test_normalized_image_outlives_its_raw_key_during_retry(self):
+        for v in self.each_path():
+            v.raw_keys, v.cache_limit = {}, 0
+            v.normalize = lambda raw: b"norm:" + raw
+            with mock.patch.object(vision, "load_image", return_value=b"pic"):
+                v.encode(v.read(["first"]))[0].read()
+                request, _ = v.encode(v.read(["again"]))
+            self.assertEqual(carried(request), [None])
+            seen = handed(v)
+            gather = v._gather
+
+            def after_other_reads(*args, **kwargs):
+                v.raw_keys.clear()
+                return gather(*args, **kwargs)
+
+            with mock.patch.object(v, "_gather", after_other_reads):
+                self.assertTrue(request.supply("media rows needed 0"))
+            self.assertEqual((seen, carried(request), v.pinned), ([b"norm:pic"], [SVE], {}))
 
     def test_a_video_is_named_whole(self):
         for v in self.each_path():

@@ -1,6 +1,7 @@
 #include "basalt/core/staged_copy.hpp"
 
 #include "basalt/core/cuda_error.hpp"
+#include "basalt/core/progress.hpp"
 
 #include <cuda_runtime.h>
 
@@ -12,6 +13,29 @@
 #include <vector>
 
 using basalt::core::StagedCopy;
+
+#if defined(BASALT_TEST_STAGED_FAILURE)
+// Return errors without poisoning the CUDA context. Fail the sync on the stream whose record failed.
+static thread_local int fail_record = 0, fail_sync = 0, sync_calls = 0;
+static thread_local cudaStream_t failed_stream = nullptr;
+extern "C" cudaError_t __real_cudaEventRecord(cudaEvent_t, cudaStream_t);
+extern "C" cudaError_t __wrap_cudaEventRecord(cudaEvent_t event, cudaStream_t stream) {
+    if (fail_record > 0 && --fail_record == 0) {
+        failed_stream = stream;
+        return cudaErrorInvalidValue;
+    }
+    return __real_cudaEventRecord(event, stream);
+}
+extern "C" cudaError_t __real_cudaStreamSynchronize(cudaStream_t);
+extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t stream) {
+    ++sync_calls;
+    if (fail_sync > 0 && (!failed_stream || stream == failed_stream)) {
+        --fail_sync;
+        return cudaErrorUnknown;
+    }
+    return __real_cudaStreamSynchronize(stream);
+}
+#endif
 
 namespace {
 
@@ -58,6 +82,13 @@ void check_unready_calls_fail(StagedCopy& copy) {
     CHECK(!copy.copy_2d(&dst, 1, &src, 1, 1, 1, err) && !err.empty());
     err.clear();
     CHECK(!copy.wait(err) && !err.empty());
+    bool ok = true;
+    err.clear();
+    copy.wait_and_update(ok, err);
+    CHECK(!ok && !err.empty());
+    err = "first error";
+    copy.wait_and_update(ok, err);
+    CHECK(!ok && err == "first error");
     (void) cudaGetLastError();
 }
 
@@ -102,6 +133,63 @@ void check_transfer_works(StagedCopy& copy, int src_dev, int dst_dev, int caller
         CHECK(cudaSetDevice(caller) == cudaSuccess);
 
         err.clear();
+#if defined(BASALT_TEST_STAGED_FAILURE)
+        // A single failed wait reports the original error, even if the cleanup drain succeeds.
+        CHECK(copy.copy(d_dst, d_src, kBytes, err));
+        sync_calls = 0;
+        fail_sync = 1;
+        CHECK(!copy.wait(err));
+        CHECK(sync_calls == 2 && fail_sync == 0 && copy.ready());
+        CHECK(err.find(basalt::core::cuda_error_text(cudaErrorUnknown)) != std::string::npos);
+        check_caller_device(caller);
+
+        // A failed stage must not skip the wait on a different stream.
+        StagedCopy other;
+        CHECK(other.init(src_dev, dst_dev, kPiece, err));
+        CHECK(copy.copy(d_dst, d_src, kPiece, err));
+        CHECK(other.copy(static_cast<uint8_t*>(d_dst) + kPiece, d_src, kPiece, err));
+        bool ok = true;
+        err.clear();
+        sync_calls = 0;
+        fail_sync = 1;
+        copy.wait_and_update(ok, err);
+        other.wait_and_update(ok, err);
+        CHECK(!ok && sync_calls == 3 && fail_sync == 0);
+        CHECK(err.find(basalt::core::cuda_error_text(cudaErrorUnknown)) != std::string::npos);
+        CHECK(copy.ready() && other.ready());
+        CHECK(!basalt::core::gpu_left_running().load());
+        check_caller_device(caller);
+
+        // An earlier queue error is still the one reported if waiting fails too.
+        CHECK(other.copy(d_dst, d_src, kPiece, err));
+        ok = false;
+        err = "queue error";
+        sync_calls = 0;
+        fail_sync = 1;
+        other.wait_and_update(ok, err);
+        CHECK(!ok && sync_calls == 2 && fail_sync == 0 && err == "queue error");
+        CHECK(other.ready());
+        check_caller_device(caller);
+
+        // Drop the first or second event after the copy on its stream was submitted. Even if the
+        // first cleanup sync fails, finish both streams and report the original record error.
+        for (bool pitched : {false, true}) {
+            for (int event : {1, 2}) {
+                err.clear();
+                fail_record = event;
+                fail_sync = 1;
+                sync_calls = 0;
+                const bool copied = pitched ? copy.copy_2d(d_dst, 64, d_src, 64, 32, 2, err)
+                                            : copy.copy(d_dst, d_src, kPiece, err);
+                CHECK(!copied && !fail_record && !fail_sync && sync_calls == 3);
+                CHECK(err.find(basalt::core::cuda_error_text(cudaErrorInvalidValue)) != std::string::npos);
+                CHECK(copy.ready() && !basalt::core::gpu_left_running().load());
+                failed_stream = nullptr;
+                check_caller_device(caller);
+            }
+        }
+        err.clear();
+#endif
         CHECK(copy.copy(d_dst, d_src, kBytes, err));
         CHECK(copy.wait(err));
         check_caller_device(caller);

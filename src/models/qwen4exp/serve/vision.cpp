@@ -270,10 +270,29 @@ Result Engine::slot_embeddings(int b, const float* rows, int n_rows, int64_t pos
 
 // ---- the encoder
 
-// Tensor mode keeps both halves of every expert resident, so an image is read in the second card's free VRAM. The limit
-// is taken once, after the last startup allocation: an image keeps its size, and so its rows, between a conversation's turns.
-void Engine::size_tp_vision() {
-    if (!tp.active || !o.vision_in_engine) return;
+// Take the limit once so an image keeps its rows across turns, even as the cache lends slots to KV.
+void Engine::size_vision() {
+    if (!o.vision_in_engine) return;
+    const auto geo = vision_geometry();
+    const auto bytes = [&](int tokens) { return vis_enc.arena_bytes(tokens); };
+    if (!tp.active) {
+        if (pf_parts.empty()) return;
+        // Only the main card lends to the encoder. vis_attach still checks the live loan and can reclaim spare KV.
+        const size_t room = (size_t) pf_parts.front().cache->full_bytes();
+        const int fit = image_tokens_for_bytes(room, geo.min_tokens, geo.max_tokens, bytes);
+        if (fit == geo.max_tokens) return;
+        if (!fit) {
+            basalt::log::warn("basalt serve", "dynamic vision: CUDA0 expert cache holds %zu MiB, a %d-token "
+                              "image needs %zu MiB", room >> 20, geo.min_tokens, bytes(geo.min_tokens) >> 20);
+            return;
+        }
+        vis_cache_limit = fit;
+        basalt::log::warn("basalt serve", "dynamic vision: CUDA0 expert cache holds %zu MiB, %zu MiB needed for "
+                          "%d image tokens. Larger images fit within %d tokens",
+                          room >> 20, bytes(geo.max_tokens) >> 20, geo.max_tokens, fit);
+        return;
+    }
+    // Tensor mode keeps both halves of every expert resident and uses the second card's free VRAM.
     const basalt::core::OnDevice on_vis(tp.dev);
     size_t free_b = 0, total_b = 0;
     if (const cudaError_t status = basalt::core::gpu_mem_info(&free_b, &total_b); status != cudaSuccess) {
@@ -283,9 +302,7 @@ void Engine::size_tp_vision() {
         return;
     }
     const size_t room = free_b > kTensorVisionSpare ? free_b - kTensorVisionSpare : 0;
-    const auto geo = vision_geometry();
-    const auto bytes = [&](int tokens) { return vis_enc.arena_bytes(tokens); };
-    const int fit = tensor_image_tokens(room, geo.min_tokens, geo.max_tokens, bytes);
+    const int fit = image_tokens_for_bytes(room, geo.min_tokens, geo.max_tokens, bytes);
     if (fit == geo.max_tokens) return;
     if (!fit) {
         basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d has %zu MiB for images, even a %d-token "
@@ -360,9 +377,10 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive swap failed"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("device: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (!prompt_loan_return(e) || !vis_loan_return(e)) return false;
     PfPart& p = pf_parts[0];
     for (const PfPart& q : pf_parts)
-        if (!q.lent.empty()) { e = "a prompt's loan is still out (transient; the next read returns it)"; return false; }
+        if (!q.lent.empty()) { e = "a prompt's loan is still out (transient; its read returns it)"; return false; }
     const uint64_t need = vis_enc.arena_bytes(tokens);
     // The room: prefer the main card's cache tail down to the first slot whose expert has no RAM copy (or the prompt
     // path's loan), and fall back to the mapped experts file when the live cache holds the encode. A layer split keeps
@@ -421,6 +439,7 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
         return false;
     }
     const int32_t first = (int32_t) (p.cache->slots() - k);
+    p.lent_chunk = 0;   // the encoder's loan: a read that lent nothing may have left its chunk here
     for (int64_t l = p.lb; l < p.le; ++l)
         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
             const size_t i = (size_t) (l * g.n_expert + ex);
@@ -440,7 +459,9 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     return true;
 }
 
-// the lent slots get their experts back from RAM or the mapped file, in the same slots, then the table goes up again
+// the encoder leaves the lent slots and their experts go back. A refill that fails leaves the slots lent and their experts
+// off the card: what next needs every loan home (an image, a KV move, VRAM) tries it again, and a prompt read may take
+// the slots over.
 void Engine::vis_detach() {
     if (tp.active) {
         const basalt::core::OnDevice on_vis(tp.dev);
@@ -453,21 +474,35 @@ void Engine::vis_detach() {
         return;
     }
     if (pf_parts.empty()) return;
-    // the refill targets the main card's cache: its own device must be current while the copies are queued
     const basalt::core::OnDevice on_main(0);
     PfPart& p = pf_parts[0];
     if (vis_attached_tokens > 0) vis_enc.detach();
     vis_attached_tokens = 0;
+    // a prompt read's loan refused the encoder: its slots, chunk and layout stay the read's
+    if (basalt::program::prompt_loan_out(p.lent.size(), p.lent_chunk)) return;
+    p.first_now = -1;   // the encoder wrote over the prompt path's buffers: its next loan lays them out again
     std::string e;
-    if (!p.lent.empty() && !(p.cache->refill_queued(*srcp, p.lent, e) && p.cache->sync_queued(e))) {
-        basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
-        return;
+    if (!vis_loan_return(e)) basalt::log::error("basalt serve", "%s", e.c_str());
+}
+
+// the slots an encode left lent get their experts back from RAM or the mapped file, in the same slots, then the table
+// goes up again. True when nothing is owed; a prompt read's loan is left alone.
+bool Engine::vis_loan_return(std::string& e) {
+    if (tp.active || pf_parts.empty()) return true;
+    PfPart& p = pf_parts[0];
+    if (!basalt::program::image_loan_owed(vis_attached_tokens > 0, p.lent.size(), p.lent_chunk)) return true;
+    // the refill targets the main card's cache: its own device must be current while the copies are queued
+    const basalt::core::OnDevice on_main(0);
+    std::string why;
+    if (!basalt::program::return_loan(p.lent, host_res, [&] {
+            return p.cache->refill_queued(*srcp, p.lent, why) &&
+                   p.cache->sync_queued(why, /*drain_on_failure=*/true);
+        })) {
+        e = "image encoder: refilling the expert cache failed: " + why;
+        return false;
     }
-    for (const auto& [i, slot] : p.lent) host_res[(size_t) i] = slot;
-    p.lent.clear();
-    p.lent_chunk = 0;
-    p.first_now = -1;   // the prompt path lays its buffers out again at its next loan
     res_upload();
+    return true;
 }
 
 bool Engine::aux_vis_attach(int64_t tokens, std::string& e) {
@@ -568,14 +603,15 @@ struct PreparedImage {
     basalt::model::ImageGrid grid{};
 };
 
-Result prepare_image(const uint8_t* data, size_t bytes, const basalt::vision::Geometry& geo, PreparedImage& out) {
+Result prepare_image(const uint8_t* data, size_t bytes, const basalt::vision::Geometry& geo, PreparedImage& out,
+                     int cache_limit = 0) {
     basalt::vision::Image img;
     std::vector<uint8_t> alpha;
     std::string err;
     if (!basalt::vision::decode_image(data, bytes, img, err, basalt::vision::kMaxImagePixels, &alpha))
         return {Status::Error, err};
     basalt::vision::over_white(img, alpha);
-    out.size = basalt::vision::fit_size(img.w, img.h, geo);
+    out.size = cache_image_size(img.w, img.h, geo, cache_limit);
     std::vector<float> planar;
     basalt::vision::normalize_planar(basalt::vision::to_canvas(img, out.size), planar);
     basalt::vision::patchify(planar, out.size, geo, out.patches);
@@ -585,11 +621,17 @@ Result prepare_image(const uint8_t* data, size_t bytes, const basalt::vision::Ge
 
 }  // namespace
 
+int Session::image_tokens(int w, int h) const {
+    const auto geo = image_geometry(vision_geometry(), e_.vis_max_tokens);
+    const basalt::vision::Size size = basalt::vision::fit_size(w, h, geo);
+    return size.w / (geo.patch * geo.merge) * (size.h / (geo.patch * geo.merge));
+}
+
 Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, basalt::model::ImageGrid& grid) {
     if (!e_.o.vision_in_engine) return {Status::NotImplemented, "qwen4exp: started without --vision"};
     PreparedImage image;
     const auto geo = image_geometry(vision_geometry(), e_.vis_max_tokens);
-    if (Result r = prepare_image(data, bytes, geo, image); !r.ok()) return r;
+    if (Result r = prepare_image(data, bytes, geo, image, e_.vis_cache_limit); !r.ok()) return r;
     if (Result r = encode_patches(image.patches, image.size.w, image.size.h, rows); !r.ok()) return r;
     n_rows = (int) (rows.size() / (size_t) e_.g.n_embd);
     grid = image.grid;

@@ -10,6 +10,7 @@ namespace {
 using basalt::models::mistral5::DecodePlan;
 using basalt::models::mistral5::ResidencyState;
 using basalt::models::mistral5::append_batch_graph_key;
+using basalt::models::mistral5::automatic_vram_placement;
 using basalt::models::mistral5::single_window_graph_key;
 using basalt::models::mistral5::single_window_graph_keys;
 using basalt::models::mistral5::draft_graph_key;
@@ -142,9 +143,30 @@ void test_decode_plan() {
           "already resident draft, skip partly pinned layer without reserving it");
 }
 
+void test_resident_routes() {
+    basalt::models::mistral5::ResidentRoutes routes;
+    routes.reset(2);
+    auto sample = [&](uint32_t a, uint32_t b, bool complete = true) {
+        return routes.sample([&](uint32_t* dst, size_t n) {
+            if (n != 2) return false;
+            dst[0] = a;
+            if (!complete) return false;
+            dst[1] = b;
+            return true;
+        });
+    };
+    check(sample(0xfffffffeu, 7) && routes.delta == std::vector<uint32_t>{0xfffffffeu, 7}, "first route counts");
+    check(!sample(0, 0, false), "a partial read publishes no interval");
+    check(sample(1, 9) && routes.delta == std::vector<uint32_t>{3, 2}, "wrap and missed interval counted once");
+    check(sample(1, 9) && routes.delta == std::vector<uint32_t>{0, 0}, "idle interval does not replay routes");
+    routes.reset(2);
+    check(sample(1, 9) && routes.delta == std::vector<uint32_t>{1, 9}, "reset drops the previous counters");
+}
+
 }  // namespace
 
 int main() {
+    test_resident_routes();
     test_peer_window();
     test_decode_plan();
     for (int64_t bucket : {1024, 2048, 8192, 16384, 262144}) {
@@ -285,6 +307,14 @@ int main() {
     const auto b11 = make_batch_key(1024, true, true);
     check(b00 != b01 && b00 != b10 && b00 != b11 && b01 != b10 && b01 != b11 && b10 != b11,
           "batch keys are distinct across all (any_head, all_on_card) pairs");
+
+    // Automatic VRAM placement: only explicit VRAM/diagnostic overrides disable KV-tail lending;
+    // host-RAM budgeting (--resident-budget-gib) leaves automatic VRAM placement enabled.
+    check(automatic_vram_placement(0, false, -1, -1), "default placement is automatic");
+    check(!automatic_vram_placement(64, false, -1, -1), "explicit --expert-cache disables automatic VRAM placement");
+    check(!automatic_vram_placement(0, true, -1, -1), "--diag-tier-frozen disables automatic VRAM placement");
+    check(!automatic_vram_placement(0, false, 0, -1), "--diag-tier-vram disables automatic VRAM placement");
+    check(!automatic_vram_placement(0, false, -1, 0), "--diag-tier-ram disables automatic VRAM placement");
 
     std::printf(g_fail ? "FAIL (%d)\n" : "PASS\n", g_fail);
     return g_fail ? 1 : 0;

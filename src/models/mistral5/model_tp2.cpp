@@ -2,6 +2,7 @@
 // products' inner dimension, or whole), the experts' store, the attach, the draft head's spare rows and the pair's sync
 // recovery.
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/residency.hpp"
 
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
@@ -207,8 +208,8 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
         if (!g.vision) return fail("--vision: the pack has no image encoder");
         if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
         basalt::log::info("basalt mistral5",
-                          "image encoder (tp2): %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of GPU 0 while read",
-                          (double) vis_.weights_bytes() / (double) kGiB, (double) ImageEncoder::region_bytes(g) / (double) kGiB);
+                          "image encoder (tp2): %.2f GiB staged in %s RAM, a picture takes %.2f GiB of GPU 0 while read",
+                          (double) vis_.weights_bytes() / (double) kGiB, vis_.weights_pinned() ? "page-locked" : "pageable", (double) ImageEncoder::region_bytes(g) / (double) kGiB);
     }
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
@@ -490,8 +491,8 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     // Automatic copies can use the unbacked KV tail past the default context; Session::ensure_tp2 lends segments back
     // as the conversation grows (matching one-card ExpertTier).
     uint64_t lendable = 0;
-    if (want > kDefaultContext && req.expert_cache <= 0 && !req.resident_budget &&
-        !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
+    if (want > kDefaultContext &&
+        automatic_vram_placement(req.expert_cache, req.diag_tier_frozen, req.diag_tier_vram, req.diag_tier_ram))
         lendable = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) (want - kDefaultContext);
     ecfg.need_r0 = need0 - lendable;
     ecfg.need_r1 = need1 - lendable;

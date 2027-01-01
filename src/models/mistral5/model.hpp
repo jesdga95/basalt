@@ -16,6 +16,9 @@
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/tp_experts.hpp"
 #include "models/mistral5/tp_worker.hpp"
+
+struct HostKvCopyTestAccess;
+struct SaveReusingCellsTestAccess;
 #include "models/mistral5/vision.hpp"
 
 #include <cstdint>
@@ -115,6 +118,7 @@ public:
     model::PeerHooks* peer() const override;
 
     const Pack& pack() const { return pack_; }
+    int fd() const { return fd_; }   ///< the pack's descriptor, for positional reads through the file cache
     /// The adapters served beside the weights; null: none.
     const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
     const Geometry& geo() const { return pack_.geo; }
@@ -223,6 +227,8 @@ public:
     void tp_recover_or_exit(int wait_ms);
 
 private:
+    friend struct ::HostKvCopyTestAccess;
+    friend struct ::SaveReusingCellsTestAccess;
     struct KSplitJob {
         uint64_t stage_off = 0;
         void* dst0 = nullptr;

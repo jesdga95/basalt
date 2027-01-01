@@ -3,10 +3,12 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/platform/clock.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "pin_plan.hpp"
 #include "split_budget.hpp"
 #include <atomic>
 #include <condition_variable>
@@ -123,12 +125,12 @@ int cache_fill(Context& context) {
         (void) cudaGetLastError();
         return room;
     };
-    if (model_bytes > 0 && o.mmap_experts) {
+    const bool tp_moe = context.tp != nullptr && context.tp->active;
+    if (check_file_tier_ssd_warning(model_bytes, o.mmap_experts, tp_moe)) {
         const auto free_ram = basalt::core::conversation_available_memory();
         if (free_ram) {
             uint64_t cache_bytes_now = 0;
-            const bool tp_moe = context.tp != nullptr && context.tp->active;
-    if (!tp_moe && !profile.empty() && srcp != nullptr) {
+            if (!profile.empty() && srcp != nullptr) {
                 const int64_t n = xcache.per_layer_admission()
                                       ? (int64_t) profile.size()
                                       : std::min<int64_t>((int64_t) profile.size(), xcache.slots());
@@ -160,7 +162,6 @@ int cache_fill(Context& context) {
             }
         }
     }
-    const bool tp_moe = context.tp != nullptr && context.tp->active;
     if (!tp_moe && !profile.empty() && srcp != nullptr) {
         // per layer, a full layer skips only its own pairs - each layer takes its hottest experts until its range is
         // full
@@ -548,6 +549,11 @@ int cache_fill(Context& context) {
                             }
                             slice_nvfp4_expert(full, stage0[buf] + (size_t) k * half_bytes,
                                                stage1[buf] + (size_t) k * half_bytes, lay.fmt[(size_t) l]);
+                            // Its mapped pages go back now: kept until the load ends, they count as used RAM on Windows.
+                            if (srcp->resident_blob(l, e) == nullptr) {
+                                const uint64_t read = 2 * (uint64_t) lay.fmt[(size_t) l].bytes - lay.fmt[(size_t) l].tail;
+                                (void) basalt::platform::drop_mapped_view(full, read, 0, read);
+                            }
                         }
                         {
                             std::lock_guard<std::mutex> lk(mu);

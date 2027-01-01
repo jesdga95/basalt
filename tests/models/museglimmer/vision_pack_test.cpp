@@ -4,6 +4,7 @@
 // bf16 ln_post rows averaged in float32, then the 2 x 2 shuffle), within two bf16 steps of the largest input and a row
 // cosine of 0.9999 (tools/museglimmer_video_pool_check.py's bounds). Needs a pack (argument or BASALT_MUSEGLIMMER_PACK)
 // and a GPU; exits 77 without either. The cases follow PierpaoloPernici's Muse Glimmer vision parity test.
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/vision/encoder.hpp"
@@ -192,9 +193,101 @@ void scratch_case(ImageEncoder& enc, const Geometry& g) {
     check(returns == 3 && cudaFree(ptr) == cudaSuccess, "scratch remains caller-owned");
 }
 
+bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
+}
+
+void weights_fallback_cpu_case() {
+    constexpr uint64_t kBytes = 64 * 1024 + 137;
+    uint8_t* ptr = nullptr;
+    bool pinned = true;
+    std::string err;
+    check(!alloc_staged_weights(ptr, pinned, 0, err, (int) cudaErrorMemoryAllocation) &&
+              ptr == nullptr && !pinned && !err.empty(),
+          "empty allocation fails cleanly");
+    for (const int sim : {(int) cudaErrorMemoryAllocation, (int) cudaErrorOperatingSystem, (int) cudaErrorNotSupported}) {
+        ptr = nullptr;
+        pinned = true;
+        err.clear();
+        const bool ok = alloc_staged_weights(ptr, pinned, kBytes, err, sim);
+        check(ok && ptr != nullptr && !pinned && ((uintptr_t) ptr % 4096) == 0,
+              "pin refusal " + std::to_string(sim) + " falls back to 4 KiB-aligned pageable RAM");
+        if (ok && ptr != nullptr) {
+            ptr[0] = 0x5a;
+            ptr[kBytes - 1] = 0xa5;
+            check(ptr[0] == 0x5a && ptr[kBytes - 1] == 0xa5 &&
+                      free_staged_weights(ptr, pinned) == (int) cudaSuccess && ptr == nullptr && !pinned,
+                  "pageable buffer is writable and released for pin refusal " + std::to_string(sim));
+        }
+    }
+    for (const int sim : {(int) cudaErrorInvalidValue, (int) cudaErrorNoDevice}) {
+        ptr = nullptr;
+        pinned = true;
+        err.clear();
+        const std::string want = basalt::core::cuda_error_text(static_cast<cudaError_t>(sim));
+        check(!alloc_staged_weights(ptr, pinned, kBytes, err, sim) && ptr == nullptr && !pinned &&
+                  err.find(want) != std::string::npos,
+              "non-pin CUDA error " + std::to_string(sim) + " propagates diagnostic without fallback");
+    }
+    ptr = nullptr;
+    pinned = true;
+    check(free_staged_weights(ptr, pinned) == (int) cudaSuccess && ptr == nullptr && !pinned,
+          "free_staged_weights ignores null pointer and clears pinned flag");
+    ImageEncoder enc;
+    enc.set_fail_pinned_weights(true);
+    check(!enc.staged() && !enc.weights_pinned(), "unstaged encoder reports unpinned weights");
+}
+
+void pageable_fallback_case(ImageEncoder& enc, const Geometry& g, int fd, const TensorFind& find) {
+    const Rgb still = pattern(224, 112), other = pattern(112, 224);
+    const ImageEncoder::Frame frames[] = {{&still, nullptr}, {&other, nullptr}};
+    std::vector<float> ref_still, ref_vid, got_still, got_vid, got_shared;
+    std::vector<std::vector<float>> ref_batch, got_batch;
+    std::string err;
+    const bool ref_ok = enc.run(still, nullptr, 1, ref_still, err) && enc.run_batch(frames, 1, ref_batch, err) &&
+                        enc.run(still, &still, g.video_pool, ref_vid, err);
+    enc.release();
+    check(ref_ok && !ref_still.empty() && !ref_vid.empty(), "reference encode before pageable fallback " + err);
+    if (!ref_ok) return;
+    std::printf("ok   baseline encoder weights staged in %s RAM\n", enc.weights_pinned() ? "page-locked" : "pageable");
+
+    ImageEncoder pageable;
+    pageable.set_fail_pinned_weights(true);
+    if (!pageable.stage(g, fd, find, err)) {
+        check(false, "stage pageable fallback encoder " + err);
+        return;
+    }
+    check(!pageable.weights_pinned() && pageable.weights_bytes() == enc.weights_bytes() &&
+              cudaGetLastError() == cudaSuccess,
+          "simulated pin refusal stages pageable weights with matching size");
+    const bool got_ok = pageable.run(still, nullptr, 1, got_still, err) &&
+                        pageable.run_batch(frames, 1, got_batch, err) &&
+                        pageable.run(still, &still, g.video_pool, got_vid, err);
+    pageable.release();
+    const bool batch_same = got_batch.size() == ref_batch.size() &&
+                            std::equal(got_batch.begin(), got_batch.end(), ref_batch.begin(), same_bits);
+    check(got_ok && same_bits(got_still, ref_still) && batch_same && same_bits(got_vid, ref_vid),
+          "pageable fallback matches baseline bits across still, batch, and video " + err);
+
+    ImageEncoder shared;
+    int device = 0;
+    err.clear();
+    const bool shared_ok = cudaGetDevice(&device) == cudaSuccess &&
+                           shared.stage_shared(pageable, device, err) == ImageEncoder::ResourceResult::Ready &&
+                           !shared.weights_pinned() && shared.run(still, nullptr, 1, got_shared, err) &&
+                           same_bits(got_shared, ref_still);
+    shared.release();
+    check(shared_ok, "shared staging of pageable weights preserves mode and still bits " + err);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--weights-cpu") == 0) {
+        weights_fallback_cpu_case();
+        std::printf("%s\n", failures ? "FAILED" : "all ok");
+        return failures ? 1 : 0;
+    }
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
     const std::string path = argc > 1 ? argv[1] : env ? env : "";
     int devices = 0;
@@ -226,6 +319,7 @@ int main(int argc, char** argv) {
     batch_case(enc, g);
     enc.release();
     scratch_case(enc, g);
+    pageable_fallback_case(enc, g, fd, find);
     basalt::platform::close_fd(fd);
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;

@@ -57,6 +57,11 @@ int main() {
         check(detail::core_owners({id(2, 0, 0, {2, 3}), id(3, 0, 0, {2, 3}), id(4, 0, 2, {}), id(5, 0, 2, {})}) ==
                   std::vector<int>({2, 4}),
               "a pair-matched core is not taken by a sibling group of the same number");
+        check(detail::core_owners({id(9, 0, 1, {1, 9}), id(6, 0, 6, {6, 14}), id(1, 0, 1, {1, 9})}) ==
+                  std::vector<int>({9, 6}),
+              "the first allowed sibling owns the core even when its CPU number is higher");
+        check(detail::core_owners({id(2, 0, 2, {}), id(10, 1, 2, {}), id(6, 0, 2, {})}) == std::vector<int>({2, 10}),
+              "matching core numbers on different packages keep a worker each");
         check(detail::core_owners({id(6, 0, 6, {}), id(7, 0, 6, {6, 7})}) == std::vector<int>({6}),
               "a CPU whose own list is missing joins the sibling group that names it");
     }

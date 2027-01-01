@@ -1,9 +1,11 @@
 // src/models/museglimmer/vision/encoder.cpp - see encoder.hpp.
 #include "models/museglimmer/vision/encoder.hpp"
 
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/vision/preprocess.hpp"
 #include "models/museglimmer/vision/kernels.hpp"
@@ -21,251 +23,22 @@ namespace basalt::models::museglimmer::vision {
 
 namespace mx = basalt::prefill::mxfp8;
 
-namespace {
-
-constexpr int kTypeF32 = 0, kTypeBF16 = 30, kTypeNvfp4 = 45, kTypeMxfp8 = 46;
-constexpr int kPatchRow = 2 * 3 * 14 * 14;
-constexpr int kChunk = 2048;                    // rows of a product's chunk
-constexpr int kMaxBatch = 32;                     // pictures or frame pairs in one pass of the tower
-constexpr int kWindow = 32;                      // patches a window side
-constexpr uint64_t kCublasWorkspace = 32ull << 20;
-
-uint64_t align(uint64_t v) { return (v + 255) & ~255ull; }
-uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (K / 128) * 132; }
-uint64_t planes_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * K / 2 + (uint64_t) rows * K / 16; }
-
-bool cuda_ok(cudaError_t e, const char* what, std::string& err) {
-    if (e == cudaSuccess) return true;
-    err = std::string(what) + ": " + cudaGetErrorString(e);
-    return false;
-}
-
-bool blas_ok(cublasStatus_t s, const char* what, std::string& err) {
-    if (s == CUBLAS_STATUS_SUCCESS) return true;
-    err = std::string(what) + ": cuBLAS status " + std::to_string((int) s);
-    return false;
-}
-
-float bf16f(uint16_t b) {
-    const uint32_t u = (uint32_t) b << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-
-}  // namespace
-
-// a layer's slices in the staged image and in a device layer buffer
-struct Slices {
-    uint64_t ln1w, ln1b, ln2w, ln2b, qkv, qkv_b, out, out_b, up, up_b, down, down_b, bytes;
-};
-
-struct ImageEncoder::Impl {
-    Geometry g;
-    Slices ls{};
-    // the globals' offsets
-    uint64_t g_patch = 0, g_pos = 0, g_pre_w = 0, g_pre_b = 0, g_post_w = 0, g_post_b = 0, g_fc1 = 0, g_fc2 = 0, g_proj = 0,
-             g_bytes = 0;              // the ones a picture needs before its last layer; the adapter's follow them
-    uint64_t g_tail = 0;           // the adapter's bytes (g_fc1, g_fc2 and g_proj count from their start)
-    std::vector<float> up_scale;   // each layer's fc1 tensor scale
-    uint8_t* host = nullptr;       // page-locked: globals, the adapter, then every layer
-    uint64_t host_bytes = 0;
-    bool owns_host = true;
-    int device = -1;
-    float inv_freq[24] = {};
-
-    basalt::vision::RegionLender lender;
-    std::span<uint8_t> scratch;
-    bool lent = false;
-    bool reuse_logged = false;
-    uint8_t* base = nullptr;       // the open region
-    uint8_t* owned = nullptr;      // only a separate allocation goes back to the driver
-    int region_patches = 0;
-    cudaStream_t s = nullptr, cs = nullptr;
-    cudaEvent_t start = nullptr, ready[2] = {}, freed[2] = {};
-    cublasHandle_t blas = nullptr;
-
-    struct Region {
-        uint8_t *globals, *layer[2];
-        uint8_t* tail;           // the adapter's weights, over the layers' buffers once the last layer is done
-        uint16_t* fc1w;          // [F][W] bf16
-        float* x;                // [n][W]
-        uint8_t* big1;           // q, k, v fp16 [3][n][W]; the patch rows; the shuffled rows; the projection
-        uint8_t* big2;           // the attention's rows fp32 [n][W]; the raster embedding; the adapter's products
-        float* cbuf;             // [kChunk][max(3W, F)]
-        uint8_t* act;            // MXFP8 planes [kChunk][max(W, F)]
-        uint16_t* hb;            // [kChunk][W] bf16
-        uint8_t* rgb;            // two frames, over fc1w: read before the first layer
-        int32_t* order;          // [n] the window order's raster patches
-        int32_t* at;             // [n] each raster patch's place in it
-        AttnBlock* blocks;       // window blocks, then frame blocks
-        float* inv;              // [24]
-        int32_t* bounds;         // [2]
-        int32_t* blk_off;        // [2]
-        void* ws;
-        uint64_t bytes;
-        uint64_t big1_bytes, big2_bytes;
-    };
-    static int max_blocks(int n) { return n / 64 + 2 * (n / (kWindow * kWindow) + 2) + n / kWindow + 64; }
-    Region carve(uint8_t* at, int n) const {
-        Region r{};
-        uint64_t o = 0;
-        auto take = [&](uint64_t b) {
-            uint8_t* p = at ? at + o : nullptr;
-            o += align(b);
-            return p;
-        };
-        const int W = g.width, F = g.ff, P = g.proj_hidden, E = g.text_width, m = n / 4;
-        r.globals = take(g_bytes);
-        const int wide = std::max(3 * W, F);
-        const uint64_t rgb = (uint64_t) 2 * n * 14 * 14 * 3, layers_at = o;
-        r.tail = r.layer[0] = take(ls.bytes);
-        r.layer[1] = take(ls.bytes);
-        r.fc1w = (uint16_t*) take(std::max((uint64_t) F * W * 2, rgb));
-        r.rgb = (uint8_t*) r.fc1w;
-        r.cbuf = (float*) take((uint64_t) kChunk * wide * 4);
-        r.act = take(mx::act_bytes(kChunk, std::max(W, F)));
-        r.hb = (uint16_t*) take((uint64_t) kChunk * W * 2);
-        o = std::max(o, layers_at + align(g_tail));
-        r.x = (float*) take((uint64_t) n * W * 4);
-        r.big1_bytes = std::max({(uint64_t) 3 * n * W * 2, (uint64_t) n * kPatchRow * 4, (uint64_t) m * E * 4,
-                                 (uint64_t) m * 4 * W * 2});
-        r.big1 = take(r.big1_bytes);
-        r.big2_bytes = std::max({(uint64_t) n * W * 4, (uint64_t) m * P * 4});
-        r.big2 = take(r.big2_bytes);
-        r.order = (int32_t*) take((uint64_t) n * 4);
-        r.at = (int32_t*) take((uint64_t) n * 4);
-        r.blocks = (AttnBlock*) take((uint64_t) 2 * max_blocks(n) * sizeof(AttnBlock));
-        r.inv = (float*) take(24 * 4);
-        r.bounds = (int32_t*) take(8);
-        r.blk_off = (int32_t*) take(8);
-        r.ws = take(kCublasWorkspace);
-        r.bytes = o;
-        return r;
-    }
-
-    ~Impl() {
-        drop();
-        const core::OnDevice on(device);
-        if (blas) cublasDestroy(blas);
-        if (start) cudaEventDestroy(start);
-        for (int i = 0; i < 2; ++i) {
-            if (ready[i]) cudaEventDestroy(ready[i]);
-            if (freed[i]) cudaEventDestroy(freed[i]);
-        }
-        if (s) cudaStreamDestroy(s);
-        if (cs) cudaStreamDestroy(cs);
-        if (host && owns_host) cudaFreeHost(host);
-    }
-    void drop() {
-        if (!base) return;
-        const core::OnDevice on(device);
-        if (s) cudaStreamSynchronize(s);
-        if (cs) cudaStreamSynchronize(cs);
-        if (owned) cudaFree(owned);
-        owned = nullptr;
-        base = nullptr;
-        region_patches = 0;
-    }
-    ImageEncoder::ResourceResult open(int n, std::string& err) {
-        const core::OnDevice on(device);
-        if (!on.ok()) {
-            err = "selecting the encoder's device";
-            return ImageEncoder::ResourceResult::Error;
-        }
-        if (base && region_patches >= n) return ImageEncoder::ResourceResult::Ready;
-        drop();
-        const uint64_t bytes = carve(nullptr, n).bytes;
-        if (bytes <= scratch.size()) {
-            lent = true;
-            base = scratch.data();
-            if (!reuse_logged) {
-                basalt::log::info("basalt museglimmer", "image encoder reuses %llu MiB of %llu MiB of prompt scratch",
-                                  (unsigned long long) (bytes >> 20), (unsigned long long) (scratch.size() >> 20));
-                reuse_logged = true;
-            }
-        } else {
-            scratch = {};   // making room can free the prompt allocation
-            if (lender.room) {
-                lent = true;
-                if (!lender.room(bytes, err)) return ImageEncoder::ResourceResult::NoRoom;
-            }
-            const cudaError_t alloc = cudaMalloc((void**) &owned, bytes);
-            if (alloc != cudaSuccess) {
-                (void) cudaGetLastError();
-                owned = nullptr;
-                err = "no device memory for the image encoder (" + std::to_string((unsigned long long) (bytes >> 20)) + " MiB)";
-                return alloc == cudaErrorMemoryAllocation ? ImageEncoder::ResourceResult::NoRoom
-                                                          : ImageEncoder::ResourceResult::Error;
-            }
-            base = owned;
-        }
-        region_patches = n;
-        const Region r = carve(base, n);
-        const bool ok = cuda_ok(cudaMemcpyAsync(r.globals, host, g_bytes, cudaMemcpyHostToDevice, s), "the encoder's weights", err) &&
-                        cuda_ok(cudaMemcpyAsync(r.inv, inv_freq, sizeof inv_freq, cudaMemcpyHostToDevice, s),
-                                "the encoder's tables", err) &&
-                        cuda_ok(cudaStreamSynchronize(s), "the encoder's weights", err);
-        return ok ? ImageEncoder::ResourceResult::Ready : ImageEncoder::ResourceResult::Error;
-    }
-};
-
-static ImageEncoder::ResourceResult init_execution(ImageEncoder::Impl& m, int device, std::string& err) {
-    m.device = device;
-    const core::OnDevice on(device);
-    if (!on.ok()) {
-        err = "selecting the encoder's device";
-        return ImageEncoder::ResourceResult::Error;
-    }
-    const auto setup = [&](cudaError_t e, const char* what) {
-        if (e == cudaSuccess) return ImageEncoder::ResourceResult::Ready;
-        err = std::string(what) + ": " + cudaGetErrorString(e);
-        return e == cudaErrorMemoryAllocation ? ImageEncoder::ResourceResult::NoRoom : ImageEncoder::ResourceResult::Error;
-    };
-    ImageEncoder::ResourceResult result = setup(cudaStreamCreateWithFlags(&m.s, cudaStreamNonBlocking), "stream");
-    if (result == ImageEncoder::ResourceResult::Ready)
-        result = setup(cudaStreamCreateWithFlags(&m.cs, cudaStreamNonBlocking), "stream");
-    if (result == ImageEncoder::ResourceResult::Ready)
-        result = setup(cudaEventCreateWithFlags(&m.start, cudaEventDisableTiming), "event");
-    for (int i = 0; result == ImageEncoder::ResourceResult::Ready && i < 2; ++i) {
-        result = setup(cudaEventCreateWithFlags(&m.ready[i], cudaEventDisableTiming), "event");
-        if (result == ImageEncoder::ResourceResult::Ready)
-            result = setup(cudaEventCreateWithFlags(&m.freed[i], cudaEventDisableTiming), "event");
-    }
-    if (result == ImageEncoder::ResourceResult::Ready) {
-        const cublasStatus_t s = cublasCreate(&m.blas);
-        if (s != CUBLAS_STATUS_SUCCESS) {
-            err = "cublasCreate: cuBLAS status " + std::to_string((int) s);
-            result = s == CUBLAS_STATUS_ALLOC_FAILED ? ImageEncoder::ResourceResult::NoRoom
-                                                     : ImageEncoder::ResourceResult::Error;
-        }
-    }
-    const auto blas_setup = [&](cublasStatus_t s, const char* what) {
-        if (s == CUBLAS_STATUS_SUCCESS) return ImageEncoder::ResourceResult::Ready;
-        err = std::string(what) + ": cuBLAS status " + std::to_string((int) s);
-        return s == CUBLAS_STATUS_ALLOC_FAILED ? ImageEncoder::ResourceResult::NoRoom : ImageEncoder::ResourceResult::Error;
-    };
-    if (result == ImageEncoder::ResourceResult::Ready) result = blas_setup(cublasSetStream(m.blas, m.s), "cublasSetStream");
-    if (result == ImageEncoder::ResourceResult::Ready)
-        result = blas_setup(cublasSetMathMode(m.blas, CUBLAS_DEFAULT_MATH), "cublasSetMathMode");
-    if (result == ImageEncoder::ResourceResult::NoRoom) {
-        const cudaError_t last = cudaGetLastError();
-        if (last != cudaSuccess && last != cudaErrorMemoryAllocation) {
-            err = std::string("initializing the image encoder: ") + cudaGetErrorString(last);
-            return ImageEncoder::ResourceResult::Error;
-        }
-    }
-    return result;
-}
+#include "encoder_impl.hpp"
 
 ImageEncoder::ImageEncoder() = default;
 ImageEncoder::~ImageEncoder() = default;
+
+bool ImageEncoder::weights_pinned() const { return impl_ && impl_->weights_pinned; }
+void ImageEncoder::set_fail_pinned_weights(bool fail) { fail_pinned_weights_ = fail; }
 
 const Geometry& ImageEncoder::geometry() const { return impl_->g; }
 void ImageEncoder::set_lender(basalt::vision::RegionLender lender, std::span<uint8_t> scratch) {
     if (!impl_) return;
     impl_->lender = std::move(lender);
     impl_->scratch = scratch;
+}
+void ImageEncoder::set_turn(std::function<bool()> turn) {
+    if (impl_) impl_->turn = std::move(turn);
 }
 uint64_t ImageEncoder::weights_bytes() const { return impl_ ? impl_->host_bytes : 0; }
 uint64_t ImageEncoder::region_bytes(int cells) const { return impl_ ? vision::region_bytes(impl_->g, cells) : 0; }
@@ -407,9 +180,10 @@ bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std:
     const std::vector<Want> globals = lay_out(*m);
     const Slices& ls = m->ls;
     m->host_bytes = m->g_bytes + m->g_tail + (uint64_t) g.layers * ls.bytes;
-    if (!cuda_ok(cudaHostAlloc((void**) &m->host, m->host_bytes, cudaHostAllocPortable), "pinning the encoder's weights", err))
+    if (!alloc_staged_weights(m->host, m->weights_pinned, m->host_bytes, err,
+                              fail_pinned_weights_ ? (int) cudaErrorMemoryAllocation : 0))
         return false;
-    // Only the caller touches CUDA. The CPU reader owns the pinned payload and scales
+    // Only the caller touches CUDA. The CPU reader owns the staged payload and scales
     // until get() joins it, including when stream or cuBLAS setup fails.
     auto weights = std::async(std::launch::async | std::launch::deferred, [&] {
         return read_weights(m.get(), fd, find, globals, err);
@@ -458,6 +232,7 @@ ImageEncoder::ResourceResult ImageEncoder::stage_shared(const ImageEncoder& sour
     m->up_scale = source.impl_->up_scale;
     m->host = source.impl_->host;
     m->host_bytes = source.impl_->host_bytes;
+    m->weights_pinned = source.impl_->weights_pinned;
     m->owns_host = false;
     std::copy(std::begin(source.impl_->inv_freq), std::end(source.impl_->inv_freq), std::begin(m->inv_freq));
     const ResourceResult initialized = init_execution(*m, device, err);
@@ -549,11 +324,12 @@ bool ImageEncoder::encode_images(std::span<const std::vector<uint8_t>> files,
         std::vector<Frame> frames;
         for (const Rgb& p : pics) frames.push_back({&p, nullptr});
         if (!run_batch(frames, 1, rows, err)) return false;
-        for (size_t i = 0; i < pics.size(); ++i)
-            if (!done(first + i, std::move(rows[i]), plans[i].cells(), plans[i].w(), plans[i].h())) {
-                err = "a picture's rows could not be written";
-                return false;
-            }
+        bool on = true;
+        for (size_t i = 0; i < pics.size(); ++i) on = done(first + i, std::move(rows[i]), plans[i].cells(), plans[i].w(), plans[i].h()) && on;
+        if (!on) {
+            err = "stopped after a picture's rows";
+            return false;
+        }
         first += pics.size();
         pics.clear();
         plans.clear();
@@ -577,7 +353,7 @@ bool ImageEncoder::encode_images(std::span<const std::vector<uint8_t>> files,
     return pics.empty() || flush();
 }
 
-bool ImageEncoder::encode_frames(const std::vector<uint8_t>& frames, int n, int w, int h,
+bool ImageEncoder::encode_frames(const std::vector<uint8_t>& frames, int n, int w, int h, int from,
                                  const std::function<bool(const std::vector<float>&, int)>& group, int& per_group, std::string& err) {
     if (!impl_) {
         err = "started without --vision";
@@ -599,17 +375,18 @@ bool ImageEncoder::encode_frames(const std::vector<uint8_t>& frames, int n, int 
     };
     std::vector<std::vector<float>> rows;
     const int pairs = std::clamp(batch_patches() / std::max(1, (w / 14) * (h / 14)), 1, kMaxBatch);
-    for (int i = 0; i < n; i += 2 * pairs) {
+    for (int i = 2 * from; i < n; i += 2 * pairs) {
         std::vector<Rgb> held;
         for (int j = i; j < std::min(i + 2 * pairs, n + n % 2); ++j) held.push_back(frame(std::min(j, n - 1)));
         std::vector<Frame> batch;
         for (size_t j = 0; j < held.size(); j += 2) batch.push_back({&held[j], &held[j + 1]});
         if (!run_batch(batch, g.video_pool, rows, err)) return false;
-        for (size_t j = 0; j < batch.size(); ++j)
-            if (!group(rows[j], per_group)) {
-                err = "the video's rows could not be written";
-                return false;
-            }
+        bool on = true;
+        for (size_t j = 0; j < batch.size(); ++j) on = group(rows[j], per_group) && on;
+        if (!on && i + 2 * pairs < n) {
+            err = "stopped after a group's rows";
+            return false;
+        }
     }
     return true;
 }
@@ -833,6 +610,13 @@ bool ImageEncoder::run_batch(std::span<const Frame> frames, int pool, std::vecto
         }
         cudaEventRecord(m.freed[bi], s);
         if (ok && l + 2 < g.layers) fetch(l + 2);
+        if (ok && m.turn && (l + 1) % kTurnLayers == 0) {
+            ok = cuda_ok(cudaStreamSynchronize(s), "the encoder", err);
+            if (ok && !m.turn()) {
+                err = "stopped";
+                ok = false;
+            }
+        }
     }
     // The last layer has consumed both staging buffers on s. Reuse them for one adapter upload per batch.
     ok = ok && cuda_ok(cudaMemcpyAsync(r.tail, m.host + m.g_bytes, m.g_tail, cudaMemcpyHostToDevice, s), "the adapter's weights", err);

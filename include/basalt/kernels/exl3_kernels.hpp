@@ -85,6 +85,25 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
                                 void* scratch, float* out, void* stream, int64_t grid_groups = 0,
                                 float swiglu_limit = 0.f);
 
+/// SwiGLU hidden activations h[e] (in the original basis, before suh_d / Hadamard) computed from the `gu` buffer left
+/// in `scratch` by the preceding `exl3_expert_grouped` call; overwritten in place and returned as [cap_entries][n_ff].
+const float* exl3_expert_hidden(const NativeExpertLayout& L, const unsigned long long* grp_ptr,
+                                const int32_t* grp_start, const int32_t* n_groups, int64_t cap_entries,
+                                void* scratch, void* stream, float swiglu_limit = 0.f,
+                                float gate_softcap = 0.f, float up_softcap = 0.f);
+
+/// Same for `exl3_expert_grouped_v8` (per-group `grp_vec_off`).
+const float* exl3_expert_hidden_v8(int64_t n_embd, int64_t n_ff, const unsigned long long* grp_ptr,
+                                   const int32_t* grp_start, const int32_t* n_groups, const uint32_t* grp_vec_off,
+                                   int64_t cap_entries, void* scratch, void* stream, float swiglu_limit = 0.f,
+                                   float gate_softcap = 0.f, float up_softcap = 0.f);
+
+/// Same for `exl3_expert_grouped_v8_dev` (device-planned per-expert descriptors; matches its `ha`-before-`gu` scratch layout).
+const float* exl3_expert_hidden_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDesc* expert_descs,
+                                       const int32_t* ent_expert_ids, const unsigned long long* grp_ptr,
+                                       const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                                       int64_t cap_entries, void* scratch, void* stream, float swiglu_limit = 0.f);
+
 /// One expert blob's gate and up in the original basis as fp16, interleaved as the prompt path reads them: row 2r =
 /// gate row r, row 2r+1 = up row r, n_embd values each.
 void exl3_dequant_gu_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream);
@@ -96,5 +115,8 @@ void exl3_dequant_gu_f16_multi(const NativeExpertLayout& L, const void* const* b
                                void* stream);
 void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const* blobs, uint16_t* const* dst, int n,
                                  void* stream);
+/// One expert blob's gate/up and down matrices as fp16 in a single launch when gu_type == d_type.
+void exl3_dequant_expert_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst_gu, uint16_t* dst_dn,
+                             void* stream);
 
 }  // namespace basalt::kernels

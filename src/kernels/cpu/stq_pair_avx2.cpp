@@ -596,12 +596,34 @@ STQ_FORCEINLINE void prep_block_q_split(const Exl3Act* const* a, int b, __m256i 
     }
 }
 
+// Prefetch the next 8-tile pair-major block (512..2048 B) into L1D when entering a pair-major block
+// (even j, or n_bands == 1). Repeated reads of the current block across g = 0..7 hide the block-to-block
+// stride from hardware prefetchers. Pair-aligned bases avoid shifting by +tile when band is odd.
+STQ_FORCEINLINE void prefetch_next_pair_block(const uint8_t* w, const uint8_t* const* band_base, int j, int n_bands,
+                                              int b, int n_blk, int band, int band1, int it, size_t blk_off,
+                                              size_t tile_stride) {
+    if (n_bands != 1 && (j & 1)) return;
+    const uint8_t* pf = nullptr;
+    if (j + 2 < n_bands) {
+        pf = band_base[j + 2] + blk_off;
+    } else if (b + 1 < n_blk) {
+        pf = w + ((size_t) (band / 2) * (size_t) it + (size_t) (8 * (b + 1))) * tile_stride;
+    } else if (band + n_bands < band1) {
+        pf = w + (size_t) ((band + n_bands) / 2) * (size_t) it * tile_stride;
+    }
+    if (pf) {
+        const size_t blk_bytes = (size_t) 8 * tile_stride;
+        for (size_t off = 0; off < blk_bytes; off += 64) _mm_prefetch((const char*) (pf + off), _MM_HINT_T0);
+    }
+}
+
 // L16: sixteen codewords a register (accum_band_block16), else eight.
 template<int NT, int SH, bool L16>
 void stq_rows_as(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1,
                 const OddTables& tb) {
     const StqPair& p = stq_pair_row(n);
     const int it = n_in / 16;
+    const int n_blk = it / 8;
     const size_t tile = (size_t) 2 * n;
     const size_t tile_stride = (size_t) 4 * n;   // pair-major: 2 tiles per (pair, kt)
     const int band0 = r0 / 16, band1 = r1 / 16;
@@ -616,26 +638,32 @@ void stq_rows_as(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, flo
             band_base[j] = w + (size_t) ((bd / 2) * it) * tile_stride + (size_t) (bd % 2) * tile;
             for (int t = 0; t < NT; ++t) facc[j][t][0] = facc[j][t][1] = _mm256_setzero_ps();
         }
-        for (int b = 0; b < it / 8; ++b) {
+        for (int b = 0; b < n_blk; ++b) {
             const size_t blk_off = (size_t) (8 * b) * tile_stride;
             if constexpr (L16) {
                 __m256i qe[8][NT], qo[8][NT];
                 prep_block_q16<NT>(a, b, qe, qo);
-                for (int j = 0; j < n_bands; ++j)
+                for (int j = 0; j < n_bands; ++j) {
+                    prefetch_next_pair_block(w, band_base, j, n_bands, b, n_blk, band, band1, it, blk_off, tile_stride);
                     accum_band_block16<NT, SH>(tb, p, band_base[j] + blk_off, tile, tile_stride,
                                                       qe, qo, a, b, facc[j]);
+                }
             } else if constexpr (NT <= 2) {
                 __m256i qa0[8][NT], qa1[8][NT], qb0[8][NT], qb1[8][NT];
                 prep_block_q_split<NT>(a, b, qa0, qa1, qb0, qb1);
-                for (int j = 0; j < n_bands; ++j)
+                for (int j = 0; j < n_bands; ++j) {
+                    prefetch_next_pair_block(w, band_base, j, n_bands, b, n_blk, band, band1, it, blk_off, tile_stride);
                     accum_band_block_split<NT, SH>(tb, p, band_base[j] + blk_off, tile, tile_stride,
                                                           qa0, qa1, qb0, qb1, a, b, facc[j]);
+                }
             } else {
                 __m256i qa[8][NT], qb[8][NT];
                 prep_block_q<NT>(a, b, qa, qb);
-                for (int j = 0; j < n_bands; ++j)
+                for (int j = 0; j < n_bands; ++j) {
+                    prefetch_next_pair_block(w, band_base, j, n_bands, b, n_blk, band, band1, it, blk_off, tile_stride);
                     accum_band_block<NT, SH>(tb, p, band_base[j] + blk_off, tile, tile_stride,
                                                     qa, qb, a, b, facc[j]);
+                }
             }
         }
         for (int j = 0; j < n_bands; ++j)

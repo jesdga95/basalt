@@ -28,7 +28,7 @@ constexpr int kDraftQ = 20;       // candidates a block drafter's position keeps
 constexpr int64_t kDraftVocab = 262144;   // vocabulary rows the block drafter's head scores (a multiple of 128)
 constexpr int64_t kMtpVocab = 65536;      // and the MTP drafter's: its picks are proposals the full head verifies
 constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once (at most: see Model::chunk)
-constexpr int kMinChunk = 512;    // the fewest a chunk is cut down to on a card short of memory
+constexpr int kMinChunk = 512;    // the smallest memory fallback when the context can hold it
 constexpr size_t kChunkHeadroom = 256ull << 20;   // device memory a cut-down chunk leaves for the windows' graphs
 constexpr int kAttnSplits = 3;    // key splits the prompt attention may use: the most its plan picks for a full chunk
 constexpr int kTypeF8 = 44;       // F8_E4M3 projections (Linear::type)
@@ -302,10 +302,9 @@ struct SessionState {
     int32_t* dq_ids = nullptr;
     float* dq_p = nullptr;
     kernels::DraftTree* dtree = nullptr;   // UBTree draft proposal (node 0 = anchor, up to kWindow nodes)
-    kernels::TreeVerifyOut* dtree_out = nullptr;   // GPU SpecInfer multi-child rejection sampling output
     // how the block drafter picks (temperature 0: its best candidates; above, drawn), set by the request's sampling
     float dtemp = 0.0f;
-    bool dgreedy = true;   // sampled requests verify a causal chain so draws stay indexed by token position
+    bool dgreedy = true;   // the drafts are the best candidates (always so with a UBTree drafter), not draws
     uint64_t dseed = 0;
     // the layer split: the second card's state of this conversation (its layers' cells and recurrent state; null: none),
     // and the device a second card's state lives on

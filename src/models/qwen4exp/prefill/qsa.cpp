@@ -19,6 +19,7 @@
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -84,6 +85,12 @@ bool Prefill::Run::Chunk::stage_history(int64_t l) {
     if (qsa_l == LE) return true;
     const auto& st = ss.qsa_states[qsa_index];
     if (st.kv_mode != 1 || st.kv_disk != nullptr) return true;
+    const bool need_warm_seed = !st.kv_hybrid && c0 + T == run.n && st.map.ctl != nullptr &&
+                                st.map.n_slots >= basalt::kernels::kKvStreamMinSlots && m.sel_scores != nullptr;
+    if (skip_last_layer_tail(qsa_l) && !need_warm_seed) {
+        history_stage = HistoryStage::InlineFull;
+        return true;
+    }
     static const int stage_mode = (int) basalt::core::exp_flag("kv_stage_mode", 0);
     if (stage_mode == 1) {
         history_stage = HistoryStage::InlineFull;
@@ -120,7 +127,7 @@ bool Prefill::Run::Chunk::stage_history(int64_t l) {
     return true;
 }
 
-bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
     // ======================= QSA =======================
     const core::QsaState& st = ss.qsa_states[qsa_index];
     const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
@@ -131,41 +138,97 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                           *wiqn = need(v, "indexer.q_norm.weight", err),
                           *wikn = need(v, "indexer.k_norm.weight", err);
     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+    const bool staged = st.kv_mode == 1;
+    const bool disk_kv = staged && st.kv_disk != nullptr;
+    const bool need_warm_seed = staged && !st.kv_hybrid && c0 + T == run.n && st.map.ctl != nullptr &&
+                                st.map.n_slots >= basalt::kernels::kKvStreamMinSlots && m.sel_scores != nullptr;
+    const bool need_select = !kv_only || need_warm_seed;
     using basalt::models::qwen4exp::Proj;
     const int64_t KVW = s.n_head_kv * s.head_dim;
-    // the indexer's products read the int8 copies the first product's plane holds, or are BF16 matrices of their own
-    const bool idx_i8 = wiq->i8 != nullptr && wik->i8 != nullptr;
+    // the indexer's products read the int8 copies the first product's plane holds, are BF16 matrices of their own,
+    // or hold the dense STQ-Trellis form (meta.dense_stq): the BF16 image's rows, their FP32 rows left as they are
+    const bool idx_i8 = need_select ? (wiq->i8 != nullptr && wik->i8 != nullptr) : wik->i8 != nullptr;
+    const bool idx_stq = need_select ? (wiq->has_stq() || wik->has_stq()) : wik->has_stq();
     auto indexer_bf16 = [&]() {
-        return bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err) &&
-               bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err);
+        if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err)) return false;
+        return !need_select || bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err);
+    };
+    auto indexer_i8 = [&](const uint16_t* x) {
+        if (need_select)
+            return dense_proj(m.gemm, false, v, x, T,
+                              {{"indexer.q_proj.weight", wiq, m.q_idx}, {"indexer.k_proj.weight", wik, m.idx_raw}}, err);
+        return dense_proj(m.gemm, false, v, x, T, {{"indexer.k_proj.weight", wik, m.idx_raw}}, err);
+    };
+    auto indexer_stq = [&]() {
+        if (need_select)
+            return dense_proj(m.gemm, false, v, m.mixed_h, T,
+                              {{"indexer.q_proj.weight", wiq, m.q_idx}, {"indexer.k_proj.weight", wik, m.idx_raw}}, err,
+                              i8::Epilogue::Store, &m, m.mixed_bf);
+        return dense_proj(m.gemm, false, v, m.mixed_h, T, {{"indexer.k_proj.weight", wik, m.idx_raw}}, err,
+                          i8::Epilogue::Store, &m, m.mixed_bf);
     };
     if (m.qsa_bf16) {
         // q_full, K and V leave the product as BF16 rows; the indexer's two products reuse the plane the first one
         // filled (a native first product fills none: they round the FP16 rows themselves) and stay FP32 (their rows
         // are small)
-        if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb},
-                                                                  {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16) ||
-            !(idx_i8 ? dense_proj(m.gemm, false, v, g.native_dense ? m.mixed_h : nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
-                                                                 {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
-                     : indexer_bf16()))
-            return false;
-        adapt(v.layer(), {{Proj::Q, m.Qfb, 2 * ZV}, {Proj::K, m.Kb, KVW}, {Proj::V, m.Vb, KVW}}, m.mixed_h);
+        if (kv_only) {
+            if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
+                            {{"attn_k.weight", wk, m.Kb}, {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16,
+                            &m, m.mixed_bf) ||
+                !(idx_stq ? indexer_stq()
+                          : idx_i8 ? indexer_i8((g.native_dense || (wk->has_stq() && wv->has_stq())) ? m.mixed_h : nullptr)
+                                   : indexer_bf16()))
+                return false;
+            adapt(v.layer(), {{Proj::K, m.Kb, KVW}, {Proj::V, m.Vb, KVW}}, m.mixed_h);
+        } else {
+            if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
+                            {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb}, {"attn_v.weight", wv, m.Vb}}, err,
+                            i8::Epilogue::StoreBF16, &m, m.mixed_bf) ||
+                !(idx_stq ? indexer_stq()
+                          : idx_i8 ? indexer_i8((g.native_dense || (wq->has_stq() && wk->has_stq() && wv->has_stq())) ? m.mixed_h : nullptr)
+                                   : indexer_bf16()))
+                return false;
+            adapt(v.layer(), {{Proj::Q, m.Qfb, 2 * ZV}, {Proj::K, m.Kb, KVW}, {Proj::V, m.Vb, KVW}}, m.mixed_h);
+        }
         norm_rope(m.Kb, s.n_head_kv * 256, 256, m.Kb, s.n_head_kv * 256, 256, (const float*) wkn->data, T, s.n_head_kv, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     } else {
-        if (idx_i8 && !g.native_dense) {
-            if (!dense_proj(m.gemm, false, v, m.mixed_h, T,
-                            {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc},
-                             {"indexer.q_proj.weight", wiq, m.q_idx}, {"indexer.k_proj.weight", wik, m.idx_raw}}, err))
+        if (kv_only) {
+            if ((idx_i8 || idx_stq) && !g.native_dense) {
+                if (need_select) {
+                    if (!dense_proj(m.gemm, false, v, m.mixed_h, T,
+                                    {{"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc},
+                                     {"indexer.q_proj.weight", wiq, m.q_idx}, {"indexer.k_proj.weight", wik, m.idx_raw}}, err,
+                                    i8::Epilogue::Store, &m, m.mixed_bf))
+                        return false;
+                } else if (!dense_proj(m.gemm, false, v, m.mixed_h, T,
+                                       {{"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc},
+                                        {"indexer.k_proj.weight", wik, m.idx_raw}}, err,
+                                       i8::Epilogue::Store, &m, m.mixed_bf)) {
+                    return false;
+                }
+            } else if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
+                                   {{"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc}}, err,
+                                   i8::Epilogue::Store, &m, m.mixed_bf) ||
+                       !(idx_stq ? indexer_stq() : idx_i8 ? indexer_i8(m.mixed_h) : indexer_bf16())) {
                 return false;
-        } else if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
-                               {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc}}, err) ||
-                   !(idx_i8 ? dense_proj(m.gemm, false, v, m.mixed_h, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
-                                                                          {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
-                            : indexer_bf16())) {
-            return false;
+            }
+            adapt(v.layer(), {{Proj::K, m.Kc, KVW}, {Proj::V, m.Vc, KVW}}, m.mixed_h, true);
+        } else {
+            if ((idx_i8 || idx_stq) && !g.native_dense) {
+                if (!dense_proj(m.gemm, false, v, m.mixed_h, T,
+                                {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc},
+                                 {"indexer.q_proj.weight", wiq, m.q_idx}, {"indexer.k_proj.weight", wik, m.idx_raw}}, err,
+                                i8::Epilogue::Store, &m, m.mixed_bf))
+                    return false;
+            } else if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
+                                   {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc}}, err,
+                                   i8::Epilogue::Store, &m, m.mixed_bf) ||
+                       !(idx_stq ? indexer_stq() : idx_i8 ? indexer_i8(m.mixed_h) : indexer_bf16())) {
+                return false;
+            }
+            adapt(v.layer(), {{Proj::Q, m.Qf, 2 * ZV}, {Proj::K, m.Kc, KVW}, {Proj::V, m.Vc, KVW}}, m.mixed_h, true);
         }
-        adapt(v.layer(), {{Proj::Q, m.Qf, 2 * ZV}, {Proj::K, m.Kc, KVW}, {Proj::V, m.Vc, KVW}}, m.mixed_h, true);
         norm_rope(m.Kc, s.n_head_kv * 256, 256, m.Kc, s.n_head_kv * 256, 256, (const float*) wkn->data, T, s.n_head_kv, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     }
@@ -173,8 +236,6 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // (overlapped on history_copy during the preceding GDN layers or sparsely after selection on deep
     // continuations), and the chunk's cells go to the staging pool, VRAM resident slots, and either disk backing or
     // async bulk D2H to the host copy when page-aligned.
-    const bool staged = st.kv_mode == 1;
-    const bool disk_kv = staged && st.kv_disk != nullptr;
     const basalt::kernels::KvHostPools& stage_pool =
         (grouped_stages != nullptr && qsa_index >= grouped_qsa_base &&
          qsa_index < grouped_qsa_base + grouped_qsa_count)
@@ -182,14 +243,15 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             : m.stage;
     const HistoryStage mode = history_stage;
     history_stage = HistoryStage::Undecided;
-    const bool sparse_history = staged && !disk_kv && mode == HistoryStage::Sparse;
+    const bool kv_only_no_hist = kv_only && !need_warm_seed;
+    const bool sparse_history = !kv_only_no_hist && staged && !disk_kv && mode == HistoryStage::Sparse;
     // Disk backing: a chunk that is short against its history (at least 3 history blocks a token) reads only the
     // selected blocks, after the selection.  A longer one selects nearly every block, so it reads them all here, while
     // the GPU still projects the chunk.  The block the chunk starts inside is always read here: the append completes
     // it.  --exp kv_stage_mode=1 reads all.
     static const bool disk_full = basalt::core::exp_flag("kv_stage_mode", 0) == 1;
     const int64_t disk_blocks = disk_kv ? p0 / s.page_size : 0;
-    const bool disk_selected = !grouped_stage_live && disk_blocks >= 3 * T && !disk_full &&
+    const bool disk_selected = !kv_only_no_hist && !grouped_stage_live && disk_blocks >= 3 * T && !disk_full &&
                                (uint64_t) ((disk_blocks + 31) / 32) * sizeof(uint32_t) <= m.attn_bytes;
     if (staged && !grouped_stage_live && m.history_busy) {
         if (cudaStreamWaitEvent(m.cs, m.history_done, 0) != cudaSuccess) {
@@ -200,11 +262,13 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     }
     if (staged && !grouped_stage_live && mode != HistoryStage::AsyncFull && !sparse_history) {
         if (disk_kv) {
-            if (!st.kv_disk->stage_to_device(st.kv_disk_layer, pools_of(stage_pool, m.ident_table),
-                                             (p0 + s.page_size - 1) / s.page_size, m.cs, err,
-                                             disk_selected ? disk_blocks : 0))
+            const int64_t need_blocks = (p0 + s.page_size - 1) / s.page_size;
+            const int64_t skip_blocks = (kv_only_no_hist || disk_selected) ? disk_blocks : 0;
+            if ((!kv_only_no_hist || need_blocks > skip_blocks) &&
+                !st.kv_disk->stage_to_device(st.kv_disk_layer, pools_of(stage_pool, m.ident_table),
+                                             need_blocks, m.cs, err, skip_blocks))
                 return false;
-        } else if (p0 > 0) {
+        } else if (p0 > 0 && !kv_only_no_hist) {
             if (!basalt::kernels::kv_stage_from_host(pools_of(stage_pool, m.ident_table), st.host,
                                                      core::qsa_kv_format(st),
                                                      (p0 + s.page_size - 1) / s.page_size, s, m.cs)) {
@@ -327,17 +391,20 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // NVFP4 (kv_fp4 implies kv_rot) over the pools the gated kernel takes: the gated prompt attention rotates q
     // in its prologue and the output back in its epilogue and runs the gate itself, so q stays UNROTATED here.
     const bool fused = st.kv_fp4 && !st.kv_hybrid;
-    // q from q_full's q halves, normed and rotated
-    if (m.qsa_bf16)
-        norm_rope(m.Qfb, NH * 512, 512, m.qb, ZV, 256, (const float*) wqn->data, T, NH, 256, EPS, p0,
+    if (!kv_only) {
+        // q from q_full's q halves, normed and rotated
+        if (m.qsa_bf16)
+            norm_rope(m.Qfb, NH * 512, 512, m.qb, ZV, 256, (const float*) wqn->data, T, NH, 256, EPS, p0,
+                      basalt::kernels::rope_scaling(), m.cs);
+        else
+            norm_rope(m.Qf, NH * 512, 512, m.q, ZV, 256, (const float*) wqn->data, T, NH, 256, EPS, p0,
+                      basalt::kernels::rope_scaling(), m.cs);
+        // nothing reads m.q between here and the attention calls below (m.q_idx is a separate buffer)
+        if (st.kv_rot && !fused) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
+    }
+    if (need_select)
+        norm_rope(m.q_idx, IDXQ, IDXD, m.q_idx, IDXQ, IDXD, (const float*) wiqn->data, T, 4, IDXD, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
-    else
-        norm_rope(m.Qf, NH * 512, 512, m.q, ZV, 256, (const float*) wqn->data, T, NH, 256, EPS, p0,
-                  basalt::kernels::rope_scaling(), m.cs);
-    // nothing reads m.q between here and the attention calls below (m.q_idx is a separate buffer)
-    if (st.kv_rot && !fused) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
-    norm_rope(m.q_idx, IDXQ, IDXD, m.q_idx, IDXQ, IDXD, (const float*) wiqn->data, T, 4, IDXD, EPS, p0,
-              basalt::kernels::rope_scaling(), m.cs);
     // the indexer appends, token by token; then scores + selection for many queries at once:
     // a query reads completed blocks (final once completed) and `dead` for its own tail block
     const basalt::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_pooled_stride, st.idx_block_pos};
@@ -364,6 +431,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             basalt::kernels::kv_disk_idx_q8p_quantize_range(st.idx_pooled, st.idx_pooled_stride,
                                                             st.kv_disk->prefetch_dev(st.kv_disk_layer), b0, b1, m.cs);
     }
+    if (!need_select) {
+        ++qsa_index;
+        return true;
+    }
     // A call whose last query has two_pass::kMinBlocks blocks or more takes the two-pass scores (qsa_two_pass.hpp):
     // qsa_block_topk returns the cells it returns from the 3xTF32 row.  Its scratch is m.attn, which the attention below
     // writes and nothing reads before; the key norms are this layer's and chunk's (the appends above are complete).
@@ -381,28 +452,49 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // allows: the scores scratch (sel_batch rows of max_blocks) holds proportionally more queries a call, so a short
     // context scores and selects wide windows (full grids, few launches) where a long one keeps its rows.  Every
     // kernel takes the row stride as a parameter and writes only below the query's own block count: the ids do not change.
-    int64_t sel_win = m.sel_batch, sel_stride = m.max_blocks;
+    int64_t sel_win = m.sel_batch, stream_win = m.sel_batch, sel_stride = m.max_blocks;
     const bool bf_ready = basalt::kernels::qsa_block_scores_bf16_ready(s);
     if (bf_ready) {
-        const int64_t cols = std::min<int64_t>(m.max_blocks, (tp_nbid + 2 + 63) / 64 * 64);
-        // a window's scores stay in the L2 between the scorer and the select (96 MB on the 5090)
-        constexpr int64_t kWindowScoreBytes = 24ll << 20;
-        const int64_t rows = std::min((m.sel_batch * m.max_blocks) / cols, kWindowScoreBytes / (cols * 4)) / 256 * 256;
-        if (rows > m.sel_batch) {
-            sel_win = std::min<int64_t>(rows, 4096);
-            sel_stride = cols;
+        static std::atomic<int> l2_bytes[64];
+        int dev = 0;
+        cudaGetDevice(&dev);
+        int l2 = (dev >= 0 && dev < 64) ? l2_bytes[dev].load(std::memory_order_relaxed) : 0;
+        if (l2 == 0 && dev >= 0 && dev < 64) {
+            cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+            l2_bytes[dev].store(l2 > 0 ? l2 : -1, std::memory_order_relaxed);
         }
+        const int64_t cols = std::min<int64_t>(m.max_blocks, (tp_nbid + 2 + 63) / 64 * 64);
+        // Keep a materialized score window resident in L2 between scorer and top-k: cap at 24 MiB on large L2 cards
+        // and 3/4 of smaller L2s, aligned to BF_QT = 128. Streaming selection does not materialize scores, so keep
+        // its window at full 256-row slices (stream_win) instead of shrinking it with the L2 score cap.
+        const int64_t l2_cap = l2 > 0 ? (int64_t) l2 * 3 / 4 : (24ll << 20);
+        const int64_t budget = std::min<int64_t>(24ll << 20, l2_cap);
+        const int64_t max_rows = std::min<int64_t>((m.sel_batch * m.max_blocks) / cols, 4096);
+        const int64_t lo = std::min<int64_t>(128, max_rows);
+        sel_win = std::clamp<int64_t>((budget / (cols * 4)) / 128 * 128, lo, max_rows);
+        stream_win = max_rows >= 256 ? (max_rows / 256 * 256) : max_rows;
+        sel_stride = cols;
     }
-    for (int64_t t0 = 0; t0 < T; t0 += sel_win) {
-        const int64_t nb = std::min(sel_win, T - t0);
+    const bool stream_ok = bf_ready && IDXQ == 512 && IDXD == 128 && !tp_check;
+    for (int64_t t0 = 0; t0 < T;) {
         const int32_t* steps0 = m.steps_dev + t0 * basalt::kernels::kStepCount;
+        if (stream_ok) {
+            const int64_t snb = std::min<int64_t>(stream_win, T - t0);
+            const int64_t sact = (int64_t) m.steps_host[(size_t) ((t0 + snb - 1) * basalt::kernels::kStepCount +
+                                                                  basalt::kernels::kStepNBid)] + 1;
+            if (sact > 16384 &&
+                basalt::kernels::qsa_prompt_stream(st.idx_pooled, st.idx_pooled_stride, m.q_idx + t0 * IDXQ, steps0,
+                                                    m.steps_host.data() + t0 * basalt::kernels::kStepCount, snb,
+                                                    sel_stride, m.cap, s, m.sel_scores, m.sel_ids + t0 * m.cap,
+                                                    m.attn, tp_bytes, m.cs)) {
+                t0 += snb;
+                continue;
+            }
+        }
+        const int64_t nb = std::min<int64_t>(sel_win, T - t0);
         // the grid reaches the batch's last query's n_bid (they rise with the position)
         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * basalt::kernels::kStepCount +
                                                                 basalt::kernels::kStepNBid)] + 1;
-        if (bf_ready && active > 16384 && IDXQ == 512 && IDXD == 128 && !tp_check &&
-            basalt::kernels::qsa_prompt_stream(st.idx_pooled, st.idx_pooled_stride, m.q_idx + t0 * IDXQ, steps0,
-                                                m.steps_host.data() + t0 * basalt::kernels::kStepCount, nb, sel_stride, m.cap,
-                                                s, m.sel_scores, m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs)) continue;
         // the scores in BF16 MMA (NInfer's indexer scorer); a card without tensor cores keeps the FP32 scorers
         const bool bf_call = basalt::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
                                                                     steps0, nb, sel_stride, s, m.sel_scores, m.cs,
@@ -462,6 +554,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                       (long long) m.max_blocks);
             }
         }
+        t0 += nb;
     }
     // debugging aid: BASALT_QSA_DUMP=path appends each chunk's selection (qsa layer, p0, T, cap, then T x cap ids) for a
     // comparison against another implementation's selected cells
@@ -493,65 +586,68 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                     disk_blocks, T, m.cap, m.sel_ids, m.steps_dev, reinterpret_cast<uint32_t*>(m.attn),
                                     m.cs, err))
         return false;
-    basalt::kernels::QsaAttnPools pools = staged ? pools_of(stage_pool, m.ident_table)
-                                                 : core::qsa_attn_pools(st);
-    pools.kv_fp4 = st.kv_fp4;
-    // the whole chunk on tensor cores, one block per (query, KV head), FP32-level
-    // accuracy but not bitwise (qsa_prompt_attn.hpp). For a shape it does not take: the
-    // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
-    // V dequantized from its q4_0 blocks to fp16 at gather)
-    // INT8 / FP16 KV without the rotation, and NVFP4 (fused, where q arrives unrotated): the gate runs in the
-    // attention kernel's epilogue
-    // 16 query heads (Qwen4-35B-A3B, Qwen4-MoE): the block-union kernel, its unions in m.attn (free on the gated path)
-    // the union path's epilogue also writes the o-projection's int8 activations into the bound plane
-    // under TP the plane is filled after the attention, each row scaled by the full row's amax (both ranks' heads)
-    const bool tp_rows = m.tp_sync != nullptr && !g.native_dense;
-    void* plane = !g.native_dense && !tp_rows ? m.gemm.i8_plane() : nullptr;
-    if (m.qsa_bf16 && (!basalt::kernels::qsa_prompt_attn_union_bf16(
-                                               m.qb, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qfb, m.attn_h, T, m.attn,
-                                               tp_bytes, m.cs, (int8_t*) plane,
-                                               plane != nullptr ? i8::plane_scales(plane, T, ZV) : nullptr))) {
-        err = "prefill: " + v.name("attn_output.weight") + ": the union attention did not run on the BF16 rows";
-        return false;
+    if (!kv_only) {
+        basalt::kernels::QsaAttnPools pools = staged ? pools_of(stage_pool, m.ident_table)
+                                                     : core::qsa_attn_pools(st);
+        pools.kv_fp4 = st.kv_fp4;
+        // the whole chunk on tensor cores, one block per (query, KV head), FP32-level
+        // accuracy but not bitwise (qsa_prompt_attn.hpp). For a shape it does not take: the
+        // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
+        // V dequantized from its q4_0 blocks to fp16 at gather)
+        // INT8 / FP16 KV without the rotation, and NVFP4 (fused, where q arrives unrotated): the gate runs in the
+        // attention kernel's epilogue
+        // 16 query heads (Qwen4-35B-A3B, Qwen4-MoE): the block-union kernel, its unions in m.attn (free on the gated path)
+        // the union path's epilogue also writes the o-projection's int8 activations into the bound plane
+        // under TP the plane is filled after the attention, each row scaled by the full row's amax (both ranks' heads)
+        // a dense STQ-Trellis attn_output reads the attention's FP16 rows: no plane for the attention's epilogue to fill
+        const bool stq_o = wo->has_stq();
+        const bool tp_rows = m.tp_sync != nullptr && !g.native_dense;
+        void* plane = !g.native_dense && !tp_rows && !stq_o ? m.gemm.i8_plane() : nullptr;
+        if (m.qsa_bf16 && (!basalt::kernels::qsa_prompt_attn_union_bf16(
+                                                   m.qb, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qfb, m.attn_h, T, m.attn,
+                                                   tp_bytes, m.cs, (int8_t*) plane,
+                                                   plane != nullptr ? i8::plane_scales(plane, T, ZV) : nullptr))) {
+            err = "prefill: " + v.name("attn_output.weight") + ": the union attention did not run on the BF16 rows";
+            return false;
+        }
+        const bool rows_i8 = (m.qsa_bf16 && plane != nullptr) || (!m.qsa_bf16 && !st.kv_rot && !st.kv_hybrid && plane != nullptr &&
+                             basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
+                                                                    m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs,
+                                                                    (int8_t*) plane, i8::plane_scales(plane, T, ZV)));
+        const bool gated = m.qsa_bf16 || rows_i8 ||
+                           (fused && basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                                                                            m.Qf, m.attn_h, T, m.cs)) ||
+                           (!st.kv_rot && !st.kv_hybrid &&
+                            (basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
+                                                                    m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs) ||
+                             basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
+                                                                   m.attn_h, T, m.cs)));
+        if (!gated) {
+            if (fused) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);   // the fallback kernels take rotated q
+            if (!basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T, m.cs))
+                for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
+                    const int64_t nb = std::min(m.attn_batch, T - t0);
+                    basalt::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,
+                                                           m.steps_dev + t0 * basalt::kernels::kStepCount, m.cap,
+                                                           s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
+                }
+            if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
+            gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, NH);
+        }
+        // the o-projection: from the plane the attention filled (rows_i8) or the TP rows filled, else from its FP16 rows
+        if (tp_rows)
+            tp_quant_rows_f16(m.attn_h, m.gemm.i8_plane(), T, ZV, m.tp_amax, m.tp_sync->rank, tp_amax_exchange,
+                              (void*) m.tp_sync, m.cs);
+        const bool from_plane = rows_i8 || tp_rows;
+        if (!(from_plane && defer_output(wo)) &&
+            !dense_proj(m.gemm, g.native_dense, v, (from_plane && !stq_o) ? nullptr : m.attn_h, T,
+                        {{"attn_output.weight", wo, out_rows()}}, err, out_epi(), &m, nullptr))
+            return false;
+        adapt(v.layer(), {{Proj::O, m.bo, N}}, m.attn_h);
     }
-    const bool rows_i8 = (m.qsa_bf16 && plane != nullptr) || (!m.qsa_bf16 && !st.kv_rot && !st.kv_hybrid && plane != nullptr &&
-                         basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
-                                                                m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs,
-                                                                (int8_t*) plane, i8::plane_scales(plane, T, ZV)));
-    const bool gated = m.qsa_bf16 || rows_i8 ||
-                       (fused && basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                                        m.Qf, m.attn_h, T, m.cs)) ||
-                       (!st.kv_rot && !st.kv_hybrid &&
-                        (basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
-                                                                m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs) ||
-                         basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
-                                                               m.attn_h, T, m.cs)));
-    if (!gated) {
-        if (fused) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);   // the fallback kernels take rotated q
-        if (!basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T, m.cs))
-            for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
-                const int64_t nb = std::min(m.attn_batch, T - t0);
-                basalt::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,
-                                                       m.steps_dev + t0 * basalt::kernels::kStepCount, m.cap,
-                                                       s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
-            }
-        if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
-        gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, NH);
-    }
-    // the o-projection: from the plane the attention filled (rows_i8) or the TP rows filled, else from its FP16 rows
-    if (tp_rows)
-        tp_quant_rows_f16(m.attn_h, m.gemm.i8_plane(), T, ZV, m.tp_amax, m.tp_sync->rank, tp_amax_exchange,
-                          (void*) m.tp_sync, m.cs);
-    const bool from_plane = rows_i8 || tp_rows;
-    if (!(from_plane && defer_output(wo)) &&
-        !dense_proj(m.gemm, g.native_dense, v, from_plane ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, out_rows()}},
-                    err, out_epi()))
-        return false;
-    adapt(v.layer(), {{Proj::O, m.bo, N}}, m.attn_h);
     // Warm-seed the streamed layer's resident VRAM pool from the current stage pool on the prompt's final chunk so decode
     // starts with hot blocks already resident instead of hitting a cold-start NVMe/PCIe miss wave.
-    if (staged && !st.kv_hybrid && c0 + T == run.n && st.map.ctl != nullptr &&
-        st.map.n_slots >= basalt::kernels::kKvStreamMinSlots && m.sel_scores != nullptr) {
+    if (need_warm_seed) {
         const int64_t total_blocks = (p0 + T + s.page_size - 1) / s.page_size;
         const bool stage_full = !sparse_history && !disk_selected;
         // Under sparse history with unaligned p0, the boundary block p0 / page_size only receives its historical

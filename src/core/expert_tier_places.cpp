@@ -166,33 +166,29 @@ int32_t ExpertTier::take_home_place(int layer, int incoming_e, uint64_t need_byt
     if (const int32_t p = take(free_places_[(size_t) layer]); p >= 0) return p;
     if ((size_t) layer < vacant_ram_.size())
         if (const int32_t p = take(vacant_ram_[(size_t) layer]); p >= 0) return p;
-    // RAM caches the file here, so its least recently used expert can go without being written anywhere.
+    // The file still holds the victim. Protect the incoming copy and any other active readers.
     const size_t base = (size_t) layer * n_expert_;
     const std::vector<uint64_t>& used = visit_reads_ ? visited_ : stamp_;
-    int best = -1;
-    uint64_t best_cap = 0;
-    for (int v = 0; v < n_expert_; ++v) {
-        const int32_t p = ram_idx_[base + v];
-        if (p < 0 || v == incoming_e) continue;
-        const uint64_t cap = place_cap(layer, p);
-        if (cap < need_bytes) continue;
-        if (best >= 0 && (used[base + v] != used[base + best] ? used[base + v] > used[base + best] : cap >= best_cap)) continue;
-        if (!ram_evictable(layer, v)) continue;
-        best = v;
-        best_cap = cap;
-    }
+    const auto evictable = [&](int v) { return v != incoming_e && ram_evictable(layer, v); };
+    const int best = core::policy::pick_fitting_victim_by_use(
+        &ram_idx_[base], &used[base], ram_looks(base), n_expert_, tick_, core::policy::recent_look_span(n_layers_),
+        need_bytes, cap_of, evictable);
     return best < 0 ? -1 : std::exchange(ram_idx_[base + best], -1);
 }
 
 std::vector<uint64_t> ExpertTier::swap_sizes(int layer) const {
+    const bool inc_peer = peer_compact_ && homes_.peer > 0 && !lead_on_;
+    const int copies = homes_.main > 0 ? 0 : (int) base_n(layer);
     return core::policy::swap_sizes_of_ranks(
-        homes_, n_expert_, [&](int r) { return blob_bytes_at(layer, ranked(layer, r)); });
+        homes_, n_expert_, [&](int r) { return blob_bytes_at(layer, ranked(layer, r)); }, copies, inc_peer);
 }
 
 uint64_t ExpertTier::plan_home_swaps(bool any_per_expert, uint64_t base_ram_bytes, uint64_t swap_ram_room) {
     home_swaps_ = false;
+    const bool peer_swap = homes_.peer > 0 && peer_compact_;
     const bool may_swap =
-        any_per_expert && homes_.ram > 0 && homes_.file == 0 && homes_.main > 0 && !split_stage() && !s_.diag_tier_frozen;
+        any_per_expert && homes_.ram > 0 && homes_.file == 0 && (homes_.main > 0 || peer_swap) &&
+        !lead_on_ && !split_stage() && !s_.diag_tier_frozen;
     if (!may_swap) return base_ram_bytes;
     uint64_t swap_ram_bytes = base_ram_bytes;
     for (int l = 0; l < n_layers_; ++l)
@@ -200,14 +196,17 @@ uint64_t ExpertTier::plan_home_swaps(bool any_per_expert, uint64_t base_ram_byte
             for (const uint64_t b : swap_sizes(l)) swap_ram_bytes += b;
     home_swaps_ = swap_ram_bytes > base_ram_bytes && swap_ram_bytes <= swap_ram_room;
     if (home_swaps_)
-        basalt::log::info(s_.area.c_str(), "the main card's homes follow use");
+        basalt::log::info(s_.area.c_str(), "%s follow use",
+                          homes_.main > 0 && peer_swap ? "the main and second card's homes"
+                          : homes_.main > 0            ? "the main card's homes"
+                                                       : "the second card's homes");
     else if (swap_ram_bytes == base_ram_bytes)
         basalt::log::warn(s_.area.c_str(),
-                          "the main card's homes in layers with per-expert sizes stay fixed, which slows decode: "
+                          "the GPU homes in layers with per-expert sizes stay fixed, which slows decode: "
                           "none has the size of an expert in RAM");
     else
         basalt::log::warn(s_.area.c_str(),
-                          "the main card's homes in layers with per-expert sizes stay fixed, which slows decode: "
+                          "the GPU homes in layers with per-expert sizes stay fixed, which slows decode: "
                           "to follow use they need %.1f GiB of RAM for the other experts, %llu MiB more than there is",
                           (double) swap_ram_bytes / 1073741824.0,
                           (unsigned long long) ((swap_ram_bytes - swap_ram_room + 1048575) / 1048576));

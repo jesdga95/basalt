@@ -11,6 +11,8 @@ using basalt::models::mistral5::chunk_by_chunk;
 using basalt::models::mistral5::grid_lead;
 using basalt::models::mistral5::pass_chunks;
 using basalt::models::mistral5::pass_serves;
+using basalt::models::mistral5::progress_due;
+using basalt::models::mistral5::prompt_borrowable_bytes;
 using basalt::models::mistral5::prompt_chunk_from;
 using basalt::models::mistral5::prompt_need;
 using basalt::models::mistral5::prompt_peer_resident;
@@ -20,6 +22,7 @@ using basalt::models::mistral5::room_after;
 using basalt::models::mistral5::room_chunks;
 using basalt::models::mistral5::rows_to_come;
 using basalt::models::mistral5::staging_need;
+using basalt::models::mistral5::tier_can_lend_for_prompt;
 using basalt::models::mistral5::whole_rest;
 
 int failures = 0;
@@ -61,9 +64,13 @@ std::vector<int64_t> chunk_ends(int64_t from, int64_t to, int call) {
 }  // namespace
 
 int main() {
-    // where a read runs as chunks: 320 rows, two windows on a resident tensor pair, 1,024 rows beside a peer that holds enough
+    // windows report as they pass a multiple of 1,024 rows, which they need not meet behind a lead of any length
+    expect(progress_due(1032, W, 3 * R, W, 64 * W), true, "a window past a multiple reports");
+    expect(progress_due(R, R, 3 * R, W, 64 * W), true, "a chunk reports");
+    expect(progress_due(1016, W, 3 * R, W, 64 * W), false, "a window short of a multiple does not");
+    // where a read runs as chunks: 320 rows, six windows on a resident tensor pair, 1,024 rows beside a peer that holds enough
     expect(prompt_chunk_from(false, false, W), 320, "one card, or a peer that holds little");
-    expect(prompt_chunk_from(true, false, W), 2 * W, "a resident tensor pair");
+    expect(prompt_chunk_from(true, false, W), 6 * W, "a resident tensor pair");
     expect(prompt_chunk_from(false, true, W), 1024, "a peer placement with most experts on the cards");
     // 14,336 experts, 512 a layer
     expect(prompt_peer_resident(10752, 14336, 128, 512), true, "75% on the cards, 25% of a layer on the peers");
@@ -285,6 +292,27 @@ int main() {
                                 ++failures;
                             }
                         }
+    // Frozen tiers (--diag-tier-frozen) never lend or shrink during prompt/vision work and contribute zero borrowable room.
+    expect_bool(tier_can_lend_for_prompt(false), true, "unfrozen tier may lend for prompt");
+    expect_bool(tier_can_lend_for_prompt(true), false, "frozen tier never lends for prompt");
+    {
+        const auto unfrozen_copies = prompt_borrowable_bytes(false, true, true, 1200, 3000);
+        expect_mib(unfrozen_copies.ext_bytes, 0, "unfrozen copies-only partial_lend uses arena, not ext");
+        expect_mib(unfrozen_copies.arena_bytes, 3000, "unfrozen copies-only partial_lend reports base arena");
+        const auto unfrozen_homes = prompt_borrowable_bytes(false, false, false, 1200, 3000);
+        expect_mib(unfrozen_homes.ext_bytes, 1200, "unfrozen homes-on-card reports ext");
+        expect_mib(unfrozen_homes.arena_bytes, 0, "unfrozen homes-on-card does not borrow base homes");
+        const auto frozen_copies = prompt_borrowable_bytes(true, true, true, 1200, 3000);
+        expect_mib(frozen_copies.ext_bytes, 0, "frozen copies-only reports zero borrowable ext");
+        expect_mib(frozen_copies.arena_bytes, 0, "frozen copies-only reports zero borrowable arena");
+        const auto frozen_homes = prompt_borrowable_bytes(true, false, false, 1200, 3000);
+        expect_mib(frozen_homes.ext_bytes, 0, "frozen homes-on-card reports zero borrowable ext");
+        expect_mib(frozen_homes.arena_bytes, 0, "frozen homes-on-card reports zero borrowable arena");
+        expect_mib(prompt_room_shortfall(1500, 3500, 32, 3800, 512, unfrozen_homes.ext_bytes, unfrozen_homes.arena_bytes), 0,
+                   "unfrozen tier covers shortfall via ext");
+        expect_mib(prompt_room_shortfall(1500, 3500, 32, 3800, 512, frozen_homes.ext_bytes, frozen_homes.arena_bytes), 1200,
+                   "frozen tier reports shortfall without assuming ext/arena loans");
+    }
     if (failures == 0) std::printf("mistral5_pass_plan_test: all passed\n");
     return failures == 0 ? 0 : 1;
 }

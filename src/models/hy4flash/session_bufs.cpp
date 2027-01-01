@@ -76,10 +76,14 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
             b.w_dn = (const void**) alloc((size_t) kStageExperts * sizeof(void*), ok);
         }
     }
-    const size_t stq_x_b = m_.has_stq_layers() ? (size_t) kStqChunkRows * (size_t) g_.n_latent * 2 : 0;
-    const size_t stq_h_b = m_.has_stq_layers() ? (size_t) kStqChunkRows * (size_t) g_.n_ff_exp * 2 : 0;
-    sc.xq1 = alloc(scratch_xq_bytes(all_stq, mmq::q8_bytes(kLaunchRows, g_.n_latent), stq_x_b), ok);
-    sc.xq2 = alloc(scratch_xq_bytes(all_stq, mmq::q8_bytes(kLaunchRows, g_.n_ff_exp), stq_h_b), ok);
+    const bool has_pair1 = m_.has_stq_pair1();
+    const bool need_exl3_dq = m_.has_stq_layers() && !m_.all_stq_pair1();
+    const size_t stq_x_b = need_exl3_dq ? (size_t) kStqChunkRows * (size_t) g_.n_latent * 2 : 0;
+    const size_t stq_h_b = need_exl3_dq ? (size_t) kStqChunkRows * (size_t) g_.n_ff_exp * 2 : 0;
+    const size_t xq1_b = scratch_xq_bytes(all_stq, mmq::q8_bytes(kLaunchRows, g_.n_latent), stq_x_b);
+    const size_t xq2_b = scratch_xq_bytes(all_stq, mmq::q8_bytes(kLaunchRows, g_.n_ff_exp), stq_h_b);
+    if (xq1_b > 0) sc.xq1 = alloc(xq1_b, ok);
+    if (xq2_b > 0) sc.xq2 = alloc(xq2_b, ok);
     sc.heads_ids = (int32_t*) alloc(((size_t) max_heads_ * kAttRows + kMmqTile) * 4, ok);
     sc.heads_bounds = (int32_t*) alloc((size_t) (max_heads_ + 1) * 4, ok);
     sc.rowptr_d = (const float**) alloc(kLookupK * sizeof(void*), ok);
@@ -97,26 +101,41 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
     }
     if (cudaHostAlloc(&sc.h_plan, sizeof(WindowPlan), cudaHostAllocPortable) != cudaSuccess) ok = false;
     else sc.pinned.push_back(sc.h_plan);
-    // the STQ / EXL3 prompt path: the FP16 dequant ring (the gate/up and down rows of two experts), the fused path's
-    // scratch and plans, the gate/up GEMM's intermediate, and the stream and events that overlap dequant with GEMMs
+    if (g_.adapter_rank > 0) {
+        constexpr int64_t kAdChunkRows = 512;
+        const int64_t ad_rows_cap = std::max<int64_t>((int64_t) rows * g_.hc_mult, kAdChunkRows * g_.hc_mult);
+        sc.ad_rows = (int32_t*) alloc((size_t) rows * 4, ok);
+        sc.ad_z = (float*) alloc(bk::adapter::scratch_floats(2, ad_rows_cap, g_.adapter_rank) * 4, ok);
+    }
+    // the STQ / EXL3 prompt path: fused on-the-fly PAIR1 scratch (zero FP16 weight dequant) plus legacy EXL3 FP16
+    // dequant ring only when non-PAIR1 EXL3 experts are present.
     if (m_.has_stq_layers()) {
         const int64_t L = g_.n_latent, F = g_.n_ff_exp;
-        for (int i = 0; i < 2; ++i) {
-            sc.stq_dq_gu[i] = alloc((size_t) 2 * F * L * 2, ok);
-            sc.stq_dq_dn[i] = alloc((size_t) L * F * 2, ok);
-        }
-        sc.stq_gu = alloc((size_t) kStqChunkRows * 2 * F * 4, ok);
-        sc.stq_fused_scr = alloc(bk::exl3_expert_scratch_bytes(kStqFusedRows, L, F), ok);
         for (uint8_t*& b : sc.stq_stage_dev) b = (uint8_t*) alloc(stride, ok);   // one expert's blob per slot
-        const size_t fpin = sizeof(StqFusedPlan) * (size_t) 2 * g_.n_expert;
-        sc.stq_fused_plan = (StqFusedPlan*) alloc(fpin, ok);
-        if (ok && cudaHostAlloc((void**) &sc.h_stq_fused_plan, fpin, cudaHostAllocPortable) == cudaSuccess)
-            sc.pinned.push_back(sc.h_stq_fused_plan);
-        else ok = false;
-        if (ok && cudaStreamCreateWithFlags(&sc.stq_dq_stream, cudaStreamNonBlocking) != cudaSuccess) ok = false;
-        for (int i = 0; ok && i < 2; ++i)
-            ok = cudaEventCreateWithFlags(&sc.stq_dq_done[i], cudaEventDisableTiming) == cudaSuccess &&
-                 cudaEventCreateWithFlags(&sc.stq_dq_free[i], cudaEventDisableTiming) == cudaSuccess;
+        if (has_pair1) {
+            sc.stq_pair1_cap_rows = 1024;
+            sc.stq_pair1_max_group = 32;
+            sc.stq_pair1_scr = alloc(basalt::prefill::stq::scratch_bytes(sc.stq_pair1_cap_rows,
+                                                                         sc.stq_pair1_max_group, L, F),
+                                     ok);
+        }
+        if (need_exl3_dq) {
+            for (int i = 0; i < kStqDqSlots; ++i) {
+                sc.stq_dq_gu[i] = alloc((size_t) 2 * F * L * 2, ok);
+                sc.stq_dq_dn[i] = alloc((size_t) L * F * 2, ok);
+            }
+            sc.stq_gu = alloc((size_t) kStqChunkRows * 2 * F * 4, ok);
+            sc.stq_fused_scr = alloc(bk::exl3_expert_scratch_bytes(kStqFusedRows, L, F), ok);
+            const size_t fpin = sizeof(StqFusedPlan) * (size_t) 2 * g_.n_expert;
+            sc.stq_fused_plan = (StqFusedPlan*) alloc(fpin, ok);
+            if (ok && cudaHostAlloc((void**) &sc.h_stq_fused_plan, fpin, cudaHostAllocPortable) == cudaSuccess)
+                sc.pinned.push_back(sc.h_stq_fused_plan);
+            else ok = false;
+            if (ok && cudaStreamCreateWithFlags(&sc.stq_dq_stream, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+            for (int i = 0; ok && i < kStqDqSlots; ++i)
+                ok = cudaEventCreateWithFlags(&sc.stq_dq_done[i], cudaEventDisableTiming) == cudaSuccess &&
+                     cudaEventCreateWithFlags(&sc.stq_dq_free[i], cudaEventDisableTiming) == cudaSuccess;
+        }
     }
     alloc_to_ = &bufs_;
     pin_to_ = &pinned_;
@@ -141,7 +160,7 @@ void Session::adopt(Scratch& sc) {
     xq1_ = sc.xq1; xq2_ = sc.xq2; heads_ids_ = sc.heads_ids; heads_bounds_ = sc.heads_bounds; rowptr_d_ = sc.rowptr_d;
     h_rowptr_ = sc.h_rowptr; bounds_tab_ = sc.bounds_tab; h_plan_ = (WindowPlan*) sc.h_plan;
     h_ids_ = sc.h_ids; d_ids_ = sc.d_ids; h_words_ = sc.h_words; d_words_ = sc.d_words; stage_h_ = sc.stage_h; stage_d_ = sc.stage_d;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kStqDqSlots; ++i) {
         stq_dq_gu_[i] = (uint16_t*) sc.stq_dq_gu[i];
         stq_dq_dn_[i] = (uint16_t*) sc.stq_dq_dn[i];
         stq_dq_done_[i] = sc.stq_dq_done[i];
@@ -150,6 +169,9 @@ void Session::adopt(Scratch& sc) {
     stq_dq_stream_ = sc.stq_dq_stream;
     stq_gu_ = sc.stq_gu;
     stq_fused_scr_ = sc.stq_fused_scr;
+    stq_pair1_scr_ = sc.stq_pair1_scr;
+    stq_pair1_cap_rows_ = sc.stq_pair1_cap_rows;
+    stq_pair1_max_group_ = sc.stq_pair1_max_group;
     stq_fused_plan_ = sc.stq_fused_plan;
     h_stq_fused_plan_ = sc.h_stq_fused_plan;
     for (int i = 0; i < 2; ++i) stq_stage_[i].blobs = sc.stq_stage_dev[i];
@@ -305,17 +327,22 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     // staging of the launches' token rows and of the v8 plans (the streams read them asynchronously), and the
     // largest grouped batch whose scratch fits gu
     const bool stq_prompt = m_.has_stq_layers() && R > kMaxWindow;
+    const bool need_exl3_dq = stq_prompt && !m_.all_stq_pair1();
+    const bool need_stq_x_f16 = need_exl3_dq || (stq_prompt && tier_ && tier_->peer() != nullptr);
     int64_t stq_v8_max = 0;
     if (stq_prompt) {
-        int64_t lo = 0, hi = std::min<int64_t>((int64_t) R * g_.n_used, 65535);
-        while (lo < hi) {
-            const int64_t mid = (lo + hi + 1) / 2;
-            if (bk::exl3_expert_scratch_bytes(mid, g_.n_latent, g_.n_ff_exp) <= b.gu_bytes) lo = mid;
-            else hi = mid - 1;
+        if (need_exl3_dq) {
+            int64_t lo = 0, hi = std::min<int64_t>((int64_t) R * g_.n_used, 65535);
+            while (lo < hi) {
+                const int64_t mid = (lo + hi + 1) / 2;
+                if (bk::exl3_expert_scratch_bytes(mid, g_.n_latent, g_.n_ff_exp) <= b.gu_bytes) lo = mid;
+                else hi = mid - 1;
+            }
+            stq_v8_max = lo;
         }
-        stq_v8_max = lo;
         // Only the prompt and its size probe need batch slots. The wide decode window also uses make_bufs.
-        if ((count || &b == &big_) && stq_v8_max >= kStqFusedRows && (!tier_ || !tier_->all_on_main())) {
+        if ((count || &b == &big_) && (m_.has_stq_pair1() || stq_v8_max >= kStqFusedRows) &&
+            (!tier_ || !tier_->all_on_main())) {
             const size_t stq_batch_b = (size_t) kStageExperts * m_.expert_stride();
             for (uint8_t*& blobs : b.stq_batch_blobs) blobs = (uint8_t*) f((int64_t) ((stq_batch_b + 3) / 4));
         }
@@ -350,7 +377,7 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
         if (xq_xn_b > 0) f((int64_t) ((xq_xn_b + 3) / 4));
         if (q8_sc_b > 0) f((int64_t) ((q8_sc_b + 3) / 4));
         if (prompt_mmq) f((int64_t) ((basalt::prefill::mmq::q8_bytes(R, g_.n_latent) + 3) / 4));
-        if (stq_prompt) f((int64_t) ((((size_t) R * g_.n_latent * 2) + 3) / 4));
+        if (need_stq_x_f16) f((int64_t) ((((size_t) R * g_.n_latent * 2) + 3) / 4));
         b = Bufs();
         return true;
     }
@@ -389,17 +416,19 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
         }
     }
     if (ok && stq_prompt) {
-        void* q = nullptr;
-        if (cudaMalloc(&q, (size_t) R * (size_t) g_.n_latent * sizeof(uint16_t)) != cudaSuccess) ok = false;
-        else {
-            b.dev.push_back(q);
-            b.stq_x_f16 = (uint16_t*) q;
+        if (need_stq_x_f16) {
+            void* q = nullptr;
+            if (cudaMalloc(&q, (size_t) R * (size_t) g_.n_latent * sizeof(uint16_t)) != cudaSuccess) ok = false;
+            else {
+                b.dev.push_back(q);
+                b.stq_x_f16 = (uint16_t*) q;
+            }
         }
         const int64_t n_pairs = (int64_t) R * g_.n_used;
         const int64_t v8_words = stq_v8_host_words(g_.n_expert);
         for (int i = 0; ok && i < 2; ++i) {
             b.stq_tok_h[i] = (int32_t*) pin(n_pairs);
-            b.stq_v8_h[i] = (uint32_t*) pin(v8_words);
+            if (need_exl3_dq) b.stq_v8_h[i] = (uint32_t*) pin(v8_words);
         }
         b.stq_v8_max_rows = stq_v8_max;
     }

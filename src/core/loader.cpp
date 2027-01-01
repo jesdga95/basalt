@@ -2,6 +2,7 @@
 #include "basalt/core/loader.hpp"
 
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/clock.hpp"
@@ -18,149 +19,32 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <tuple>
 #include <utility>
 
 namespace basalt::core {
 
-namespace {
+#include "loader_convert.hpp"
 
-constexpr uint64_t kAlign = 4096;
-
-uint64_t round_up(uint64_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
-
-/// `out` bytes of destination for the file bytes [0, x) of an item of `bytes` whose bar count is `count`; exact at both ends.
-uint64_t scaled(uint64_t count, uint64_t x, uint64_t bytes) {
-    if (x >= bytes) return count;
-    return (uint64_t) ((long double) count * (long double) x / (long double) bytes);
-}
-
-void convert(Conv conv, const uint8_t* src, uint64_t n, uint8_t* out) {
-    switch (conv) {
-        case Conv::Copy: std::memcpy(out, src, (size_t) n); break;
-        case Conv::Bf16High:   // the high half of the f32 image is the bf16 encoding
-            for (uint64_t i = 0; i < n / 4; ++i) std::memcpy(out + i * 2, src + i * 4 + 2, 2);
-            break;
-        case Conv::ToF16:
-            for (uint64_t i = 0; i < n / 4; ++i) {
-                float v;
-                std::memcpy(&v, src + i * 4, 4);
-                const uint16_t h = basalt::kernels::f16_from_f32(v);
-                std::memcpy(out + i * 2, &h, 2);
-            }
-            break;
-        case Conv::WidenF16:
-            for (uint64_t i = 0; i < n / 2; ++i) {
-                uint16_t h;
-                std::memcpy(&h, src + i * 2, 2);
-                const float v = basalt::kernels::f32_from_f16(h);
-                std::memcpy(out + i * 4, &v, 4);
-            }
-            break;
-        case Conv::Bf16ToF32:
-            for (uint64_t i = 0; i < n / 2; ++i) {
-                uint16_t h;
-                std::memcpy(&h, src + i * 2, 2);
-                const uint32_t v = (uint32_t) h << 16;
-                std::memcpy(out + i * 4, &v, 4);
-            }
-            break;
-        case Conv::Bf16ToQ8_0: {
-            uint16_t h[32];
-            for (uint64_t b = 0; b < n / 64; ++b) {
-                std::memcpy(h, src + b * 64, 64);
-                quantize_bf16_q8_0(h, 32, out + b * 34);
-            }
-            break;
-        }
-        case Conv::Bf16ToQ4_0: {
-            uint16_t h[32];
-            for (uint64_t b = 0; b < n / 64; ++b) {
-                std::memcpy(h, src + b * 64, 64);
-                quantize_bf16_q4_0(h, 32, out + b * 18);
-            }
-            break;
-        }
-    }
-}
-
-uint64_t conv_unit(Conv c) {   // the bytes of one source element (of a block, for a block format)
-    switch (c) {
-        case Conv::Bf16High:
-        case Conv::ToF16: return 4;
-        case Conv::WidenF16:
-        case Conv::Bf16ToF32: return 2;
-        case Conv::Bf16ToQ8_0:
-        case Conv::Bf16ToQ4_0: return 64;
-        default: return 1;
-    }
-}
-
-}  // namespace
-
-uint64_t conv_out_bytes(Conv conv, uint64_t in) {
-    switch (conv) {
-        case Conv::Bf16High:
-        case Conv::ToF16: return in / 2;
-        case Conv::WidenF16:
-        case Conv::Bf16ToF32: return in * 2;
-        case Conv::Bf16ToQ8_0: return in / 64 * 34;
-        case Conv::Bf16ToQ4_0: return in / 64 * 18;
-        default: return in;
-    }
-}
-
-void quantize_bf16_q8_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks) {
-    for (uint64_t b = 0; b < n / 32; ++b) {
-        float x[32], amax = 0.0f;
-        for (int i = 0; i < 32; ++i) {
-            const uint32_t u = (uint32_t) bf16[b * 32 + (uint64_t) i] << 16;
-            std::memcpy(&x[i], &u, 4);
-            amax = std::max(amax, std::fabs(x[i]));
-        }
-        const float d = amax / 127.0f;
-        const float id = d != 0.0f ? 1.0f / d : 0.0f;
-        uint8_t* o = blocks + b * 34;
-        const uint16_t dh = basalt::kernels::f16_from_f32(d);
-        std::memcpy(o, &dh, 2);
-        for (int i = 0; i < 32; ++i) o[2 + i] = (uint8_t) (int8_t) std::round(x[i] * id);
-    }
-}
-
-void quantize_bf16_q4_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks) {
-    for (uint64_t b = 0; b < n / 32; ++b) {
-        float x[32], amax = 0.0f, m = 0.0f;
-        for (int i = 0; i < 32; ++i) {
-            const uint32_t u = (uint32_t) bf16[b * 32 + (uint64_t) i] << 16;
-            std::memcpy(&x[i], &u, 4);
-            if (amax < std::fabs(x[i])) {
-                amax = std::fabs(x[i]);
-                m = x[i];
-            }
-        }
-        const float d = m / -8.0f;
-        const float id = d != 0.0f ? 1.0f / d : 0.0f;
-        uint8_t* o = blocks + b * 18;
-        const uint16_t dh = basalt::kernels::f16_from_f32(d);
-        std::memcpy(o, &dh, 2);
-        for (int i = 0; i < 16; ++i) {
-            const int lo = std::min(15, (int) (int8_t) (x[i] * id + 8.5f));
-            const int hi = std::min(15, (int) (int8_t) (x[16 + i] * id + 8.5f));
-            o[2 + i] = (uint8_t) (lo | (hi << 4));
-        }
-    }
-}
-
-int LoadPlan::file(const std::string& path) {
+int LoadPlan::file(const std::string& path, const std::shared_ptr<const platform::OpenedFile>& owner) {
+    if (owner) return file_fd(owner->fd(), owner);
     for (size_t i = 0; i < files_.size(); ++i)
         if (files_[i].fd < 0 && files_[i].path == path) return (int) i;
     files_.push_back(File{path, -1});
     return (int) files_.size() - 1;
 }
 
-int LoadPlan::file_fd(int fd) {
-    for (size_t i = 0; i < files_.size(); ++i)
-        if (files_[i].fd == fd) return (int) i;
-    files_.push_back(File{std::string(), fd});
+int LoadPlan::file(const FileRange& range) {
+    return file(range.path, range.file);
+}
+
+int LoadPlan::file_fd(int fd, std::shared_ptr<const platform::OpenedFile> owner) {
+    for (size_t i = 0; i < files_.size(); ++i) {
+        if (files_[i].fd != fd) continue;
+        if (owner) files_[i].owner = std::move(owner);
+        return (int) i;
+    }
+    files_.push_back(File{std::string(), fd, std::move(owner)});
     return (int) files_.size() - 1;
 }
 
@@ -189,7 +73,7 @@ void LoadPlan::append(const LoadPlan& other) {
     for (LoadItem it : other.items_) {
         if (it.from == nullptr) {
             const File& f = other.files_[(size_t) it.file];
-            it.file = f.fd >= 0 ? file_fd(f.fd) : file(f.path);
+            it.file = f.fd >= 0 ? file_fd(f.fd, f.owner) : file(f.path);
         }
         add(it);
     }
@@ -210,7 +94,7 @@ void LoadPlan::append_reusing(const LoadPlan& other) {
         if (found == on_device.end()) {
             if (it.from == nullptr) {
                 const File& f = other.files_[(size_t) it.file];
-                it.file = f.fd >= 0 ? file_fd(f.fd) : file(f.path);
+                it.file = f.fd >= 0 ? file_fd(f.fd, f.owner) : file(f.path);
             }
             add(it);
             continue;
@@ -271,6 +155,7 @@ struct FileHandle {
     int direct = -1;     // reads around the file cache
     int buffered = -1;   // ordinary reads: the fallback
     bool owns_buffered = true;
+    std::shared_ptr<const platform::OpenedFile> owner;
 };
 
 // A staging buffer: read target and, for a conversion, its output; guarded by the copy that last read from it.
@@ -338,7 +223,7 @@ struct DevState {
 
 struct Loader::Impl {
     int threads;
-    std::map<std::pair<std::string, bool>, FileHandle> files;   // path or "fd:<n>", and this run's direct I/O policy
+    std::map<std::tuple<std::string, int, bool, bool>, FileHandle> files;
     std::vector<std::unique_ptr<Worker>> workers;
     bool pinned = false;
     bool pinned_unavailable = false;
@@ -479,8 +364,7 @@ struct Loader::Impl {
     }
 
     bool open(const LoadPlan::File& file, bool allow_direct, FileHandle*& out, std::string& err) {
-        const std::string key = file.fd >= 0 ? "fd:" + std::to_string(file.fd) : file.path;
-        const auto mode_key = std::make_pair(key, allow_direct);
+        const auto mode_key = std::make_tuple(file.path, file.fd, file.owner != nullptr, allow_direct);
         auto it = files.find(mode_key);
         if (it == files.end()) {
             FileHandle f;
@@ -488,12 +372,13 @@ struct Loader::Impl {
                 f.direct = allow_direct ? platform::open_unbuffered(file.fd) : -1;
                 f.buffered = file.fd;
                 f.owns_buffered = false;
+                f.owner = file.owner;
             } else {
                 f.direct = allow_direct ? platform::open_unbuffered(file.path) : -1;
                 f.buffered = platform::open_fd_utf8(file.path);
             }
             if (f.direct < 0 && f.buffered < 0) {
-                err = "cannot open " + (file.fd >= 0 ? key : file.path);
+                err = "cannot open " + (file.fd >= 0 ? "fd:" + std::to_string(file.fd) : file.path);
                 return false;
             }
             it = files.emplace(mode_key, f).first;
@@ -546,10 +431,16 @@ bool should_keep_page_cache(uint64_t file_bytes, uint64_t extra_host_bytes,
     if (file_bytes < kPageCacheMinBytes) return false;
     platform::HostMemory hm;
     if (!platform::host_available_memory(hm)) return false;
+    const uint64_t reserve = platform::ram_reserve();
     // cached file pages take RAM and no commit charge; the host buffers beside them take both
-    const uint64_t ram = hm.physical().available;
+    const uint64_t ram = platform::ram_usable(hm.physical(), reserve, /*pinned=*/false);
+    const uint64_t avail = platform::ram_usable(hm, reserve, /*pinned=*/false);
     if (available_bytes_out != nullptr) *available_bytes_out = ram;
-    return extra_host_bytes <= hm.available && page_cache_fits(file_bytes, extra_host_bytes, ram, hm.cgroup_limit);
+    const uint64_t cg_res = platform::cgroup_ram_reserve(reserve);
+    const uint64_t cg_lim = hm.cgroup_limit == ~uint64_t{0}
+                                ? hm.cgroup_limit
+                                : (hm.cgroup_limit > cg_res ? hm.cgroup_limit - cg_res : 0);
+    return extra_host_bytes <= avail && page_cache_fits(file_bytes, extra_host_bytes, ram, cg_lim);
 }
 
 namespace {

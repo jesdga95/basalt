@@ -182,7 +182,7 @@ bool Session::batch_end(std::optional<cudaError_t> synced) {
 // streams (h_emb4_; row 0's may have been made while the drafter ran) and their Engram reads.
 bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only) {
     const size_t n = (size_t) g_.n_embd;
-    if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return fail(kSkippedRows);
+    if (!prefillp::may_decode(pos, whole_from_)) return fail(kSkippedRows);
     if (pos > 0 && (int64_t) hist_.size() < pos)
         return fail("positions must be consecutive from 0 (the session keeps one sequence)");
     const int c_end = card0_only ? 1 : nc_;
@@ -340,7 +340,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         route_tokens(m_, il, normed_, wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
         if (lossy_ && lossy_->route_tail_skip() > 0)
             kernels::route_tail_skip(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
-                                     lossy_->route_counts(), st);
+                                     lossy_->route_counts(), st, lossy_->route_file_frac());
         DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
         ops_->stage_ids(R, ids_, st);
         if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;

@@ -23,6 +23,8 @@
 //  16. an untimed policy always drafts.
 // A draft tree, which states no chances, against a copy that does not go on as it does (choose's `parts`):
 //  17. the tree keeps the window while its last one held to its end; once one broke off, the long match has it again.
+// Over a long run:
+//  18. uneven round times never carry a cost out of the measured range, nor do rounds without a time after them.
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
 
@@ -328,6 +330,27 @@ int run_draft_policy_test() {
         for (int t = 1; t <= DraftPolicy::kMaxT; ++t)
             finite_after = finite_after && std::isfinite(full.cost_ms(t)) && full.cost_ms(t) > 0.0;
         check(finite_after, "observe_cost(17, 40.0) keeps every cost finite and positive");
+    }
+    {   // uneven round times move the scale and the bases apart: over a long run no cost may leave the measured range
+        DraftPolicy p(6);
+        const float sure[5] = {0.99f, 0.99f, 0.99f, 0.99f, 0.99f};
+        p.observe_cost(1, 10.0);        // goes stale: the drift must not come back through its base
+        bool held = true;
+        for (int i = 0; i < 1000000; ++i) {
+            p.observe_cost(4, i % 2 ? 10.0 : 40.0);
+            const double c = p.cost_ms(4);
+            held = held && c > 10.0 && c < 40.0;
+        }
+        check(held, "a million uneven rounds keep a size's cost between its fastest and slowest round");
+        const double before = p.cost_ms(4), one = p.cost_ms(1);
+        for (int i = 0; i < 100; ++i) p.observe_cost(4, 0.0);
+        check(p.cost_ms(4) == before && p.cost_ms(1) == one, "rounds without a time leave every cost as it was");
+        p.observe_cost(4, before);
+        check(std::fabs(p.cost_ms(4) - before) < 1e-9 * before, "the next timed round goes on from there");
+        for (int i = 0; i < 300; ++i) p.observe_cost(1 + i % 6, 25.0);
+        bool settled = true;
+        for (int t = 1; t <= 6; ++t) settled = settled && std::fabs(p.cost_ms(t) - 25.0) < 1.0;
+        check(settled && p.window(sure, 5) == 6, "after them, even rounds settle every cost and sure drafts fill the window");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

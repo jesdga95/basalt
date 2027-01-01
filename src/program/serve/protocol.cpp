@@ -11,6 +11,8 @@
 
 #include <iostream>
 #include <sstream>
+#include <string_view>
+#include <utility>
 
 namespace basalt::program::serve {
 
@@ -49,6 +51,7 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
         }
         if (auto fn = basalt::core::diag_pool_fn().load()) fn(f);
         if (auto fn = basalt::core::diag_verify_fn().load()) fn(f);
+        if (auto fn = basalt::core::diag_reads_fn().load()) fn(f);
         disk_wait_threads(f);
         const auto m = basalt::platform::process_memory();
         std::fputs(m.stall_line().c_str(), f);
@@ -137,33 +140,59 @@ bool Runtime::capture_admit(uint64_t need, basalt::core::ConversationFloor floor
     const std::optional<uint64_t> avail = reading ? std::optional<uint64_t>(reading->available) : std::nullopt;
     const uint64_t eff_floor = reading ? reading->floor : floor.host;
     basalt::core::Admission a =
-        basalt::core::conversation_admission(guard_ok, eff_guard_floor, avail, need, eff_floor);
+        basalt::core::conversation_admission(guard_ok, eff_guard_floor, avail, need + restore_reserved, eff_floor);
     a.commit = reading && reading->commit;
     if (verdict) *verdict = a;
     return (bool) a;
 }
 
+// Windows keeps a mapped view's read pages in the process and does not count them as available, although the OS can
+// reclaim them, and the RAM guard gives that view back only within 1 GiB of its floor, far below what a long
+// conversation's image needs.
+bool Runtime::capture_admit_reclaiming(uint64_t need, basalt::core::ConversationFloor floor, const char* what,
+                                       basalt::core::Admission* verdict) {
+    basalt::core::Admission why;
+    bool admitted = capture_admit(need, floor, &why);
+    if (!admitted && why.check != basalt::core::AdmitCheck::NoTelemetry) {
+        const uint64_t before = why.available;
+        if (!why.commit) basalt::platform::ram_guard_reclaim_now();   // a view's pages take no commit charge
+        basalt::platform::release_free_heap();
+        basalt::platform::ram_guard_refresh();
+        admitted = capture_admit(need, floor, &why);
+        if (admitted)
+            basalt::log::info("basalt serve", "conversation cache: RAM short for %s (need %llu MiB, %llu MiB free); "
+                              "reclaimable pages given back, %llu MiB free now", what, (unsigned long long) (need >> 20),
+                              (unsigned long long) (before >> 20), (unsigned long long) (why.available >> 20));
+    }
+    if (verdict) *verdict = why;
+    return admitted;
+}
+
 bool Runtime::capture_admit_shedding(uint64_t need, basalt::core::ConversationFloor floor, basalt::core::Admission* verdict) {
     basalt::core::Admission why;
-    if (capture_admit(need, floor, &why)) return true;
+    if (capture_admit_reclaiming(need, floor, "parking", &why)) return true;
     if (!conversations || why.check == basalt::core::AdmitCheck::NoTelemetry) {
         if (verdict) *verdict = why;
         return false;
     }
     (void) shed_park_pool();
-    (void) conversations->take_freed();
-    basalt::platform::release_free_heap();
+    // the checkpoint pool keeps freed blocks for reuse, so they go back to the OS as well
+    const auto give_back = [this] {
+        (void) conversations->take_freed();
+        (void) basalt::core::CheckpointBytes::allocator_type::release_pooled();
+        basalt::platform::release_free_heap();
+    };
+    give_back();
     if (capture_admit(need, floor, &why)) return true;
     // Physical-pressure eviction can also drop idle slots, but never the retained reuse buffers.
-    if (!why.may_admit_after_reclaim(conversations->evictable_bytes())) {
+    if (!why.may_admit_after_reclaim(conversations->reclaimable_bytes())) {
         if (verdict) *verdict = why;
         return false;
     }
     size_t handed = 0;
     const size_t shed = conversations->evict_until_fits(
         [&] {
-            (void) conversations->take_freed();
-            basalt::platform::release_free_heap();
+            give_back();
             return capture_admit(need, floor);
         },
         [&] {
@@ -367,8 +396,9 @@ int Runtime::init_protocol() {
             return (std::ptrdiff_t) basalt::platform::pipe_read(0, chunk, sizeof chunk);
         };
         auto getline_fd = [&](std::string& out) -> bool {
+            size_t searched = 0;   // the previous line or payload can leave unexamined bytes in buf
             for (;;) {
-                const size_t nlpos = buf.find('\n');
+                const size_t nlpos = buf.find('\n', searched);
                 if (nlpos != std::string::npos) {
                     out.assign(buf, 0, nlpos);
                     buf.erase(0, nlpos + 1);
@@ -383,11 +413,12 @@ int Runtime::init_protocol() {
                     buf.clear();
                     return true;
                 }
+                searched = buf.size();
                 buf.append(chunk, (size_t) n);
             }
         };
-        // exactly n raw bytes: what the line reader already holds, then the pipe
-        auto read_exact = [&](size_t n, std::string& out) -> bool {
+        // Wait for n raw bytes. Do not commit a partial frame on error or stop.
+        auto fill_text = [&](size_t n) -> bool {
             while (buf.size() < n) {
                 const std::ptrdiff_t got = read_some();
                 if (got == -2) return false;
@@ -395,8 +426,6 @@ int Runtime::init_protocol() {
                 if (got <= 0) return false;
                 buf.append(chunk, (size_t) got);
             }
-            out.assign(buf, 0, n);
-            buf.erase(0, n);
             return true;
         };
         // PROMPT <nbytes> [plain=a:b,...] [cut=c,...] + nbytes of text: the same, held by handle and answered at once
@@ -433,8 +462,15 @@ int Runtime::init_protocol() {
                 line_out = "ERR_GENT bad header: GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...] [cut=c,...]";
                 return true;
             }
-            std::string payload;
-            if (!read_exact((size_t) nbytes, payload)) { line_out = "ERR_GENT the prompt text was cut short"; return false; }
+            if (!fill_text((size_t) nbytes)) { line_out = "ERR_GENT the prompt text was cut short"; return false; }
+            // This reader owns buf until take_text returns. Consume even a rejected
+            // complete frame, keeping any pipelined bytes for the next command.
+            struct ConsumeFrame {
+                std::string& input;
+                size_t size;
+                ~ConsumeFrame() { input.erase(0, size); }
+            } frame{buf, (size_t) nbytes};
+            const std::string_view payload(buf.data(), frame.size);
             if (!text_tokenizer_note.empty()) { line_out = "ERR_GENT " + text_tokenizer_note; return true; }
             std::vector<basalt::program::Tokenizer::Span> spans;
             for (size_t p = 0; p < plain_text.size();) {
@@ -528,7 +564,7 @@ int Runtime::init_protocol() {
                 }
             }
             std::lock_guard<std::mutex> lk(in_mu);
-            in_lines.push_back(l);
+            in_lines.push_back(std::move(l));
             in_cv.notify_one();
         }
         std::lock_guard<std::mutex> lk(in_mu);
@@ -609,8 +645,9 @@ int Runtime::announce() {
                 for (;;) {
                     std::this_thread::sleep_for(std::chrono::seconds(1));
                     const auto now = std::chrono::steady_clock::now();
+                    const bool busy = p.busy.load();   // BusyScope publishes the entry beat before setting busy
                     const uint64_t b = p.beats.load();
-                    if (!p.busy.load() || b != last) { last = b; ticks_at = p.ticks.load(); since = now; continue; }
+                    if (!busy || b != last) { last = b; ticks_at = p.ticks.load(); since = now; continue; }
                     if (now - since < std::chrono::seconds(limit)) continue;
                     basalt::platform::arm_hard_exit_deadline(basalt::core::kStallExit,
                                                              basalt::core::kStallHardDeadlineMs);

@@ -458,6 +458,19 @@ class OverHttp(Server):
                     self.assertEqual(chunks[-1]["choices"], [])          # the usage-only chunk
                 self.assertEqual(u["completion_tokens_details"]["reasoning_tokens"], len("Read it.\n</think>"))
 
+    def test_stream_escapes_lone_surrogates_in_echoed_fields(self):
+        value = "high \ud83d, low \udfff, intact café 🚀, literal \\ud83d"
+        echoed = {"instructions": value, "metadata": {"label": value},
+                  "tools": [{**TOOLS[0], "description": value}]}
+        code, events = self.post({"model": "basalt", "input": "hi", "stream": True, **echoed})
+        self.assertEqual(code, 200)
+        snapshots = [e for e in events if "response" in e]
+        self.assertEqual([e["type"] for e in snapshots],
+                         ["response.created", "response.in_progress", "response.completed"])
+        for event in snapshots:
+            for key, expected in echoed.items():
+                self.assertEqual(event["response"][key], expected)
+
     def test_stream_event_order(self):
         code, events = self.post({"model": "basalt", "input": "hi", "stream": True,
                                   "include": ["reasoning.encrypted_content"]})
@@ -576,6 +589,18 @@ class OverHttp(Server):
         self.assertEqual(code, 200, r)
         self.assertEqual(self.tok.decode(self.engine.last_prompt).count("Read it."), 1)
 
+    def test_model_ceiling_ends_responses(self):
+        self.svc.max_output_tokens = 5
+        for args in ({}, {"max_output_tokens": 0}, {"max_output_tokens": -1}, {"max_output_tokens": 100}):
+            code, r = self.post({"model": "basalt", "input": "hi", **args})
+            self.assertEqual(code, 200, r)
+            self.assertEqual(r["incomplete_details"], {"reason": "max_output_tokens"})
+            self.assertEqual(r["usage"]["output_tokens"], 5)
+
+    def test_no_ceiling_keeps_responses_strict_about_nonpositive_limits(self):
+        for value in (0, -1):
+            self.assertEqual(self.post({"model": "basalt", "input": "hi", "max_output_tokens": value})[0], 400)
+
     def test_max_output_tokens_ends_incomplete(self):
         code, r = self.post({"model": "basalt", "input": "hi", "max_output_tokens": 5})
         self.assertEqual(code, 200)
@@ -584,6 +609,21 @@ class OverHttp(Server):
         self.assertEqual(r["output"][0]["status"], "incomplete")
         code, events = self.post({"model": "basalt", "input": "hi", "max_output_tokens": 5, "stream": True})
         self.assertEqual(events[-1]["type"], "response.incomplete")
+
+    def test_no_timings_without_engine_times(self):
+        for limit, want in ((100, "completed"), (5, "incomplete")):
+            with self.subTest(max_output_tokens=limit):
+                body = {"model": "basalt", "input": "hi", "max_output_tokens": limit}
+                code, reply = self.post(body)
+                self.assertEqual(code, 200)
+                self.assertEqual(reply["status"], want)
+                self.assertNotIn("timings", reply)
+                code, events = self.post({**body, "stream": True})
+                self.assertEqual(code, 200)
+                self.assertEqual(events[-1]["type"], f"response.{want}")
+                for event in events:
+                    self.assertNotIn("timings", event)
+                    self.assertNotIn("timings", event.get("response", {}))
 
     def test_effort_none_does_not_think(self):
         self.engine.scripts = [self.tok.encode("Hello.<|im_end|>", parse_special=True)]
@@ -738,6 +778,112 @@ class OverHttp(Server):
                 self.assertEqual(code, 400, reply)
                 self.assertEqual(reply["error"]["param"], param)
         self.assertFalse(self.engine.last_prompt)
+
+
+class SnapshotIsolation(unittest.TestCase):
+    def test_mutating_emitted_events_does_not_mutate_assembler_or_later_events(self):
+        from serve.api.logprobs import REQUEST_KEY as LP_KEY
+        from serve.api.responses import Assembler
+        from serve.frontend import Event, ToolCall
+
+        def lp(tok):
+            return {"token": tok, "logprob": -0.1, "bytes": list(tok.encode()), "top_logprobs": []}
+
+        for summary in (None, "auto"):
+            with self.subTest(summary=summary):
+                req = {"input": "hi", "tools": TOOLS, "metadata": {"k": "v"},
+                       "reasoning": {"summary": summary}, LP_KEY: 0}
+                asm = Assembler(req, "basalt", 4, {}, False, rid="resp_iso")
+                started = asm.start()
+                created = started[0]["response"]
+                self.assertIs(created["tools"], asm.response["tools"])
+                self.assertIs(created["metadata"], asm.response["metadata"])
+                self.assertIs(created["text"], asm.response["text"])
+                self.assertIs(created["reasoning"], asm.response["reasoning"])
+                created["status"] = "mutated"
+                created["output"].append({"type": "junk"})
+
+                r_entry = lp("think")
+                asm.logprob("reasoning", r_entry)
+                r_evs = asm.feed(Event("reasoning", "think"))
+                r_added = next(e["item"] for e in r_evs if e["type"] == "response.output_item.added")
+                r_added["status"] = "mutated"
+                r_added["logprobs"].append({"token": "bad"})
+                if summary == "auto":
+                    r_added["summary"].append({"type": "junk"})
+                    p_added = next(e["part"] for e in r_evs if e["type"] == "response.reasoning_summary_part.added")
+                    p_added["text"] = "bad"
+                else:
+                    r_added["content"].append({"type": "junk"})
+
+                mid_r = asm.in_progress()["response"]
+                mid_r["output"][0]["logprobs"].append({"token": "bad"})
+                if summary == "auto":
+                    mid_r["output"][0]["summary"][0]["text"] = "bad"
+                    mid_r["output"][0]["summary"].clear()
+                else:
+                    mid_r["output"][0]["content"][0]["text"] = "bad"
+                    mid_r["output"][0]["content"].clear()
+                mid_r["output"].clear()
+
+                c_entry = lp("Hi")
+                asm.logprob("content", c_entry)
+                c_evs = asm.feed(Event("content", "Hi"))
+                r_done = next(e["item"] for e in c_evs if e["type"] == "response.output_item.done")
+                r_done["logprobs"].append({"token": "bad"})
+                if summary == "auto":
+                    r_sum_done = next(e["part"] for e in c_evs if e["type"] == "response.reasoning_summary_part.done")
+                    r_sum_done["text"] = "bad"
+                m_added = next(e["item"] for e in c_evs if e["type"] == "response.output_item.added")
+                m_added["content"].append({"type": "junk"})
+                m_part_added = next(e["part"] for e in c_evs if e["type"] == "response.content_part.added")
+                m_part_added["annotations"].append({"type": "bad"})
+                m_part_added["logprobs"].append({"token": "bad"})
+
+                mid_m = asm.in_progress()["response"]
+                mid_m["output"][1]["content"][0]["annotations"].append({"type": "bad"})
+                mid_m["output"][1]["content"][0]["logprobs"].append({"token": "bad"})
+                mid_m["output"][1]["content"][0]["text"] = "bad"
+                mid_m["output"][1]["content"].clear()
+                mid_m["output"].pop()
+
+                call = ToolCall("exec_command", {"cmd": "ls"}, id="c1")
+                asm.logprob("tool", lp("arg"), 0)
+                t_evs = asm.feed(Event("tool_start", call=call))
+                t_evs += asm.feed(Event("tool_args", '{"cmd":"ls"}', call=call))
+                t_evs += asm.feed(Event("tool_call", call=call))
+                text_done = next(e for e in t_evs if e["type"] == "response.output_text.done")
+                text_done["logprobs"].append({"token": "bad"})
+                part_done = next(e for e in t_evs if e["type"] == "response.content_part.done")
+                part_done["part"]["annotations"].append({"type": "bad"})
+                part_done["part"]["logprobs"].append({"token": "bad"})
+                msg_done = next(e for e in t_evs if e["type"] == "response.output_item.done"
+                                and e["item"]["type"] == "message")
+                msg_done["item"]["content"][0]["logprobs"].append({"token": "bad"})
+                call_done = next(e for e in t_evs if e["type"] == "response.output_item.done"
+                                 and e["item"]["type"] == "function_call")
+                call_done["item"]["logprobs"].append({"token": "bad"})
+
+                done = asm.finish({"finish": "stop", "completion_tokens": 3})[-1]["response"]
+                done_rs, done_msg, done_fc = done["output"]
+                self.assertEqual(done["status"], "completed")
+                self.assertEqual([x["token"] for x in done_rs["logprobs"]], ["think"])
+                self.assertIs(done_rs["logprobs"][0], r_entry)
+                if summary == "auto":
+                    self.assertEqual(done_rs["summary"], [{"type": "summary_text", "text": "think"}])
+                else:
+                    self.assertEqual(done_rs["content"], [{"type": "reasoning_text", "text": "think"}])
+                self.assertEqual(done_msg["content"][0]["text"], "Hi")
+                self.assertEqual(done_msg["content"][0]["annotations"], [])
+                self.assertEqual([x["token"] for x in done_msg["content"][0]["logprobs"]], ["Hi"])
+                self.assertIs(done_msg["content"][0]["logprobs"][0], c_entry)
+                self.assertEqual([x["token"] for x in done_fc["logprobs"]], ["arg"])
+
+                # Mutating the final event does not mutate asm.response either.
+                done["output"].clear()
+                done_msg["content"][0]["logprobs"].append({"token": "bad"})
+                self.assertEqual(len(asm.response["output"]), 3)
+                self.assertEqual([x["token"] for x in asm.response["output"][1]["content"][0]["logprobs"]], ["Hi"])
 
 
 if __name__ == "__main__":

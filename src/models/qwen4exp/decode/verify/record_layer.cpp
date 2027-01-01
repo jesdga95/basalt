@@ -40,6 +40,7 @@
 
 namespace basalt::core {
 using namespace verify_detail;
+using basalt::models::qwen4exp::Proj;
 
 // --exp hc_pf_next: a read ends by pulling the next read's int8-row w_down and w_up into L2 (the weights are constant data), so
 // the next read's dependent hops run against L2 rather than DRAM
@@ -57,6 +58,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     using namespace basalt::kernels;
     const int n = T;
     stamp(l, 0);
+    if (l == 0 && v_.fork_offsets(n)) v_.fork_ready_[n] = true;
     const LayerView v(wt, l);
     const char* pfx[2] = {"hc_attn_", "hc_ffn_"};
     const WeightRef *wn[2], *wd[2], *wu[2], *wi[2];
@@ -117,6 +119,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         pa.key = ple_side ? v_.ple_key_ : v_.xn_;
         pa.value = ple_side ? v_.ple_val_ : v_.z_;
         pa.history = v_.batch_rec_ ? v_.ple_work_ : ss.ple.hist; pa.segs = v_.batch_rec_ ? v_.segb_ : nullptr;
+        if (auto* dep = v_.fork_offsets(n)) pa.last_depth = dep + n - 1;
         pa.hist_snap = v_.hist_snap_; pa.scratch = v_.ple_win_; pa.T = n;
         try {
             native_ple_window(pa, ss.ple.w, cs);
@@ -199,9 +202,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ma.out = mid_chain_out_exact(ma.type_o, ma.wo, (int) ZV, (int) N);
             ma.in_place = n == 1 && v_.gdn_in_place_;
             ma.rec_flags = v_.mid_rec_flags_;
+            if (auto* dep = v_.fork_offsets(n)) ma.last_depth = dep + n - 1;
             mid_ok = mid_chain_supported(ma);
         }
     }
+    if (v_.fork_offsets(n) && !is_qsa_layer(g, l) && (!mid_ok || ma.type_q != kNativeI8Row))
+        v_.fork_ready_[n] = false;
     if (!v_.batch_rec_ && n == 1 && !is_qsa_layer(g, l)) {   // the commit passes the layers the window wrote in place
         std::vector<uint8_t>& ip = v_.in_place_[v_.ar_off_ ? 1 : 0];
         const size_t gi = (size_t) gdn_idx[(size_t) l];
@@ -235,7 +241,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             // a QSA layer's query projection follows (qsaf_wide path): its blocks start with the read
             if (read_q8 && is_qsa_layer(g, l) && (N == 2560 || N == 2048) && n <= kGlueMaxT) {
                 const QsaState& st0 = ss.qsa_states[qsa_idx[(size_t) l]];
-                h.next_early = ((st0.kv_int8 && !st0.kv_rot && !st0.kv_hybrid && !st0.kv_q4) ||
+                h.next_early = (solo_fp16(st0) || (st0.kv_int8 && !st0.kv_rot && !st0.kv_hybrid && !st0.kv_q4) ||
                                 (st0.kv_q4 && st0.kv_rot)) &&
                                qsa_dec_fused_supported(s) &&
                                v_.qs_[0] != nullptr;
@@ -309,7 +315,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         tp_allreduce_f32(v_.bo_, v_.bo_, n * (int) N, *v_.tp_sync_, cs);
     }
     if (ple_side && l == 0 && !ple_fork()) return false;   // after layer 0's middle: no mid chain before layer 1's join
-    stamp(l, 16);
+    stamp(l, 15);
     bool routed = false;   // the fused read ran the router too
     const bool sh_fork = !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr &&
                          v_.ev_join_ != nullptr;
@@ -443,6 +449,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // the window's rows routed in 2 launches (one router GEMV reading the weight once, one top-10) instead of 2
     // per token; every row's arithmetic is the single-token call's
     // the zero-doorbell graph's plan written by the router's own launch
+    packed_xh = false;
+    dm_fused = false;
     const bool route_planned = !routed && router_multi && !dm && v_.ar_on() && n * (int) K <= kRoutePlanMax;
     // the shared expert's gate input as one more row of the router's launch (the same input, each output's own bits);
     // not where the shared expert's fused one-token kernel dots it
@@ -453,8 +461,13 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                          ((uintptr_t) w_gi->data & 3u) == 0 && w_sg && w_su && w_sd &&
                          !(n == 1 && native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
                                                          (int) N, (int) g.ffn_width()));
+    const bool dm_pair = dm && pk_ring && !glue_on && sh_pair && v_.dm_->pdev < 0 && v_.dm_->xp.empty() &&
+                         v_.route_prior_ == 0.0f && v_.route_tail_skip_ == 0 && v_.hits_.routing == nullptr &&
+                         v_.tile_type(l) != 0 && v_.route_done_ != nullptr &&
+                         native_router_pair_plan_supported((int) N, (int) NE, (int) K, n);
+    dm_fused = dm_pair;
     // the gate those rows give is applied by post's combine where that is a launch of its own (its last branch)
-    sh_gate_late = sh_pair && !dm && v_.tp_sync_ == nullptr && n > 1 && !comb_next(l);
+    sh_gate_late = sh_pair && v_.tp_sync_ == nullptr && ((!dm && n > 1 && !comb_next(l)) || dm_pair);
     if (routed) {
     } else if (router_multi) {
         try {
@@ -466,7 +479,17 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 pa.plan = v_.plan_; pa.capx = (long long) v_.max_t_ * K; pa.plan_err = v_.m_plan_err_;
                 pa.tally = v_.tally_ != nullptr ? v_.tally_ + l * g.n_expert : nullptr;
             }
-            if (sh_pair && route_planned && v_.route_done_ != nullptr && native_router_pair_plan_supported((int) N, (int) NE, (int) K, n)) {
+            if ((sh_pair && route_planned && v_.route_done_ != nullptr &&
+                 native_router_pair_plan_supported((int) N, (int) NE, (int) K, n)) || dm_pair) {
+                if (dm_pair) {
+                    pa.res = v_.dm_->res0 + l * g.n_expert; pa.n_expert = (int) g.n_expert;
+                    pa.cache_base = v_.hits_.cache_base; pa.slot_off = v_.dm_->slot_off;
+                    pa.blob = (long long) v_.hits_.blob;
+                    pa.dm_plan = v_.dm_->plan;
+                    pa.sh_sigmoid = sh_gate_late;
+                }
+                packed_xh = n > 1 && v_.tile_type(l) == 40;
+                if (packed_xh) pa.xh = v_.xh16_;
                 native_router_pair_plan_2048(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_,
                                              (const uint16_t*) w_gi->data, v_.sh_g_, v_.ids_, v_.w_, n, g.norm_topk, pa,
                                              v_.route_done_, cs);
@@ -504,7 +527,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         } catch (const std::exception& e) { err = "verify route-prior: " + std::string(e.what()); return false; }
         if (v_.route_tail_skip_ > 0)   // then drop the tail experts no GPU holds
             route_tail_skip(v_.ids_, v_.w_, held, n * (int) K, (int) K, v_.route_tail_skip_, (int) g.n_expert,
-                            v_.dm_->route_counts, cs);
+                            v_.dm_->route_counts, cs, v_.route_file_frac_);
     }
     if (v_.hits_.routing) {
         // The resident graph never rings the host pool. Save both arrays before the next layer reuses them.
@@ -561,7 +584,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ra.mode = 1;
             if (v_.tile_type(l) != 0) ra.xq = nullptr;   // tile layers read mixed_ directly; skip unused q8_1 rows
         }
-        if (!glue_on) dec_moe_route(ra, cs);
+        if (!glue_on && !dm_pair) dec_moe_route(ra, cs);
     } else if (route_planned) {
     } else if (v_.ar_on()) {
         resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,
@@ -578,11 +601,43 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         doorbell_publish_res(xm, v_.ids_, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                              v_.m_x_, v_.m_ids_, v_.m_seq_, cs);
     }
-    stamp(l, 17);
+    stamp(l, 16);
     {
         const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
                         *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
         if (!wgi || !wsg || !wsu || !wsd) return false;
+        // the dense STQ-Trellis shared expert (meta.dense_stq): all three projections in that form run as ONE fused
+        // MLP (stq_dense_mlp) on the side branch, then the scalar gate - the same arithmetic shared_expert_multi's
+        // gate step is.  A pack mixing forms here is refused (the canonical path cannot read an STQ projection's
+        // planes), and no adapter can ride an STQ projection.  sh_read's and sh_gate_late's gate dots are applied
+        // by post's combine; otherwise the gate is dotted and applied here.
+        if (wsg->has_stq() || wsu->has_stq() || wsd->has_stq()) {
+            if (!wsg->has_stq() || !wsu->has_stq() || !wsd->has_stq()) {
+                err = v.name("ffn_gate/up/down_shexp.weight") +
+                      ": the dense STQ shared expert needs all three projections in STQ form";
+                return false;
+            }
+            if (touched(l, Proj::Gate) || touched(l, Proj::Up) || touched(l, Proj::Down)) {
+                err = v.name("ffn_gate/up/down_shexp.weight") + ": no adapter can ride a dense STQ projection";
+                return false;
+            }
+            StqDenseMat m_gate, m_up, m_down;
+            if (!stq_mat_of(*wsg, m_gate) || !stq_mat_of(*wsu, m_up) || !stq_mat_of(*wsd, m_down)) {
+                err = v.name("ffn_gate/up/down_shexp.weight") + ": the dense STQ form is incomplete";
+                return false;
+            }
+            try {
+                PdlScope psh(false);   // the side chain's kernels follow each other
+                if (!stq_mlp_chunked(m_gate, m_up, m_down, xm, v_.shared_, n, v_.stq_sc_, sh_stream, err)) return false;
+                if (!sh_read && !sh_gate_late)
+                    shared_expert_apply_gate(xm, sh_pair ? nullptr : (const uint16_t*) wgi->data, v_.sh_g_, v_.shared_,
+                                             N, n, sh_stream, sh_pair && sh_fork ? (void*) v_.ev_rg_ : nullptr);
+            } catch (const std::exception& e) {
+                err = std::string("verify shared expert: ") + e.what();
+                return false;
+            }
+            if (sh_fork) cudaEventRecord(v_.ev_join_, sh_stream);
+        } else {
         if (!native_of(wsg, v.name("ffn_gate_shexp.weight"), err) || !native_of(wsu, v.name("ffn_up_shexp.weight"), err) ||
             !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
             return false;
@@ -610,6 +665,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
         if (sh_fork) cudaEventRecord(v_.ev_join_, sh_stream);
         }
+        }
     }
     // dm: the route kernel wrote nat_xq_ (q8_1 rows); a float-row layer's grouped call and a tile layer's gate/up read
     // mixed_, which stays live until post
@@ -618,7 +674,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         native_expert_act_rows(basalt::kernels::cpu::expert_layout().fmt[(size_t) l], xm, n, v_.nat_xq_, cs);
     else
         quantize_q8_0_scaled(xm, v_.hit_xq_, v_.hit_xs_, (int64_t) n * N, cs);
-    stamp(l, 18);
+    stamp(l, 17);
     return true;
 }
 

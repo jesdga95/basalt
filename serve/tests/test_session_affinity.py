@@ -37,6 +37,61 @@ class SessionAffinity(test_parallel.PickSlot):
         e.claim_slot(1, "other")
         self.assertEqual(e.pick_slot(meet, 30000, "live"), 2)
 
+    def test_new_serial_sessions_keep_separate_slots(self):
+        for same_head in (False, True):
+            with self.subTest(same_head=same_head):
+                e = self.engine(3)
+                tick = 0
+                for group in ("old", "new"):
+                    for turn in range(4):
+                        size = 14152 + 165 * turn
+                        picks, reused = [], []
+                        for branch in "ABC":
+                            session = f"{group}-{branch}"
+                            meet = [0] * e.batch
+                            with e.slot_cv:
+                                for b, owner in e.slot_owner.items():
+                                    if owner == session:
+                                        meet[b] = e.slot_held[b]
+                                    elif same_head or owner.startswith(group):
+                                        meet[b] = 3167
+                                b = e.pick_slot(meet, size, session)
+                                e.claim_slot(b, session)
+                                tick += 1
+                                e.slot_held[b], e.slot_used[b] = size, tick
+                            picks.append(b)
+                            reused.append(meet[b])
+                        self.assertEqual(picks, [0, 1, 2], (group, turn))
+                        if turn:
+                            self.assertEqual(reused, [size - 165] * 3)
+
+    def test_new_serial_session_can_take_an_older_comparable_history(self):
+        e = self.engine(3)
+        for b, owner in enumerate(("long", "old", "recent")):
+            e.claim_slot(b, owner)
+        e.slot_held, e.slot_used = [30000, 16000, 14000], [1, 2, 3]
+        meet = [0, 0, 3167]
+        self.assertEqual(e.pick_slot(meet, 14152, "new"), 1)
+        self.assertEqual(e.slot_owner, {0: "long", 1: "old", 2: "recent"})
+        e.slot_held[1] = 17168    # the older histories exceed the permitted displacement
+        self.assertEqual(e.pick_slot(meet, 14152, "new"), 2)
+
+    def test_new_serial_session_preserves_strong_matches_and_busy_policy(self):
+        e = self.engine(3)
+        for b, owner in enumerate(("old", "old", "recent")):
+            e.claim_slot(b, owner)
+        e.slot_held, e.slot_used = [30000, 16000, 14000], [1, 2, 3]
+        meet = [0, 0, 3167]
+        self.assertEqual(e.pick_slot(meet, 6000, "new"), 2)  # more than half the prompt
+        self.assertEqual(e.pick_slot([0, 0, 7000], 14152, "new"), 2)  # half the held conversation
+        self.assertEqual(e.pick_slot([0, 0, 14000], 14152, "new"), 2)
+        self.assertEqual(e.pick_slot(meet, 14152, "new", turns={2}), 2)
+        e.slot_cancelled = [False, False, True]
+        self.assertEqual(e.pick_slot(meet, 14152, "new"), 2)
+        e.slot_cancelled[2] = False
+        e.slot_busy[0] = True
+        self.assertEqual(e.pick_slot(meet, 14152, "new"), 2)
+
     def test_a_client_can_omit_the_replys_thinking(self):
         e = self.engine(3)
         e.claim_slot(0, "s")
@@ -205,6 +260,47 @@ class SessionAffinity(test_parallel.PickSlot):
         # When slot 0 holds a non-matching cached conversation, s1 still takes an unowned slot instead of clobbering it.
         self.hold(e, [[9, 8, 7], [], []])
         self.assertEqual(self.pick(e, [1, 2, 3], session="s1"), 1)
+
+    def test_sessionless_miss_reclaims_an_older_idle_tiny_owned_slot(self):
+        e = self.engine(2)
+        e.slot_owner, e.slot_held, e.slot_used = {0: "old", 1: "old"}, [167, 167], [1.0, 2.0]
+        for tick, (size, meet, held, want, owners) in enumerate((
+            (34638, [0, 0], 34938, 0, {1: "old"}),
+            (36695, [34938, 0], 36795, 0, {1: "old"}),
+            (187299, [0, 0], 187324, 1, {}),
+            (187383, [0, 187324], 187394, 1, {}),
+            (36669, [34938, 0], 36795, 0, {}),
+        ), start=3):
+            slot = e.pick_slot(meet, size)
+            self.assertEqual(slot, want)
+            e.claim_slot(slot, None)
+            e.slot_held[slot], e.slot_used[slot] = held, float(tick)
+            self.assertEqual(e.slot_owner, owners)
+
+        e.claim_slot(1, "old")
+        e.slot_held, e.slot_used = [1337, 167], [2.0, 1.0]
+        self.assertEqual(e.pick_slot([0, 0], 100000), 1)
+        self.assertEqual(e.slot_owner, {1: "old"})
+        for held in ([1336, 167], [500, 0], [187394, 1024]):
+            e.slot_held = list(held)
+            self.assertEqual(e.pick_slot([0, 0], 100000), 0)
+        e.slot_held = [187394, 167]
+        self.assertEqual(e.pick_slot([2400, 0], 100000), 1)
+        self.assertEqual(e.pick_slot([0, 0], 100000, "s3"), 0)
+        self.assertEqual(e.pick_slot([0, 0], 100000, prefer=0), 0)
+        self.assertEqual(e.pick_slot([0, 0], 100000, turns={0}), 0)
+        e.slot_held = [10000, 167]
+        self.assertEqual(e.pick_slot([2400, 0], 100000), 0)
+        e.slot_held, e.slot_cancelled = [187394, 167], [True, False]
+        self.assertEqual(e.pick_slot([0, 0], 100000), 0)
+
+        e3 = self.engine(3)
+        e3.slot_owner, e3.slot_held, e3.slot_used = {1: "old", 2: "old"}, [187394, 167, 50000], [2.0, 1.0, 1.5]
+        self.assertEqual(e3.pick_slot([0, 0, 0], 100000), 1)
+        e3.slot_busy[2] = True
+        self.assertEqual(e3.pick_slot([0, 0, 0], 100000), 0)
+        e3.slot_busy[2], e3.slot_used[2] = False, 2.0
+        self.assertEqual(e3.pick_slot([0, 0, 0], 100000), 0)
 
 
 if __name__ == "__main__":

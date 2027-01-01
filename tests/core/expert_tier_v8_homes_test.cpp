@@ -56,6 +56,8 @@ bool plan_counts(const core::LoadPlan& plan, uint64_t bytes) {
 
 }  // namespace
 
+#include "expert_tier_v8_homes_extra.hpp"
+
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) return 77;
@@ -523,21 +525,28 @@ int main() {
                 CHECK(tier.ram_bytes() == want_ram);
                 CHECK(plan_counts(plan, want_ram));
 
-                // Verify every expert's bytes across GPU 0, GPU 1 (peer), and RAM, and assert peer homes never move.
+                // Verify every expert's bytes across GPU 0, GPU 1 (peer), and RAM, exact home exclusivity,
+                // and that peer homes stay fixed when !pc.homes_move (and preserve exact peer_n count when swapping).
                 auto check_all_bytes = [&]() {
                     std::vector<uint8_t> buf(l_xl.bytes);
                     for (int l = 0; l < kLayers; ++l) {
                         const auto& ly = layers[(size_t) l];
+                        int n_peer_l = 0;
                         for (int e = 0; e < kExperts; ++e) {
                             const core::ExpertTier::Source src = tier.locate(l, e);
                             const uint64_t sz = ly.expert_bytes[(size_t) e];
                             const uint8_t* want = data.data() + ly.offset + ly.expert_offset[(size_t) e];
-                            const bool expect_peer = e >= kPeerMain && e < kPeerMain + peer_n;
-                            CHECK((src.peer != nullptr) == expect_peer);
+                            const int places = (src.dev != nullptr) + (src.peer != nullptr) + (src.pinned != nullptr);
+                            CHECK(places == 1);
+                            if (!pc.homes_move) {
+                                const bool expect_peer = e >= kPeerMain && e < kPeerMain + peer_n;
+                                CHECK((src.peer != nullptr) == expect_peer);
+                            }
                             if (src.dev) {
                                 CHECK(cudaMemcpy(buf.data(), src.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
                                 CHECK(std::memcmp(buf.data(), want, sz) == 0);
                             } else if (src.peer) {
+                                ++n_peer_l;
                                 copy_peer_bytes(buf.data(), src.peer, sz);
                                 CHECK(std::memcmp(buf.data(), want, sz) == 0);
                             } else {
@@ -545,6 +554,7 @@ int main() {
                                 if (src.pinned) CHECK(std::memcmp(src.pinned, want, sz) == 0);
                             }
                         }
+                        CHECK(n_peer_l == peer_n);
                     }
                 };
                 check_all_bytes();
@@ -759,6 +769,8 @@ int main() {
                         s7.name.c_str(), in_ram, (unsigned long long) tier7->ram_bytes(), kUniform);
         }
     }
+
+    run_v8_homes_extra_tests(n_dev, fd, path, data, layers, l_xl, l_md, l_sm, h_rows);
 
     cudaFreeHost(h_rows);
     platform::close_fd(fd);

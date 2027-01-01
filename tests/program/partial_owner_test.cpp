@@ -252,6 +252,10 @@ struct MediaYieldSession final : basalt::model::ModelSession {
     int grid = 128;
     int mixed_rows = 128;
     int img_calls = 0;
+    static constexpr int64_t kWindow = 16;   // window width including the current row
+    bool leaves_rows = false;   // a read's rows are whole only from one window before its stop
+    int64_t whole_from = 0;
+    std::function<void()> on_image;
     std::vector<std::pair<int64_t, int>> chunks;
     std::function<void(int64_t, int)> on_chunk;
 
@@ -263,9 +267,16 @@ struct MediaYieldSession final : basalt::model::ModelSession {
     basalt::model::Result prefill_embeddings(const float*, int, int64_t, basalt::model::ImageGrid,
                                              const basalt::model::PrefillCallbacks&) override {
         ++img_calls;
+        if (on_image) on_image();
         return {};
     }
+    bool can_resume(int64_t pos, int64_t stop) const override {
+        return pos == 0 || pos >= whole_from || stop - kWindow >= whole_from;
+    }
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& pr) override {
+        const int64_t stop = pr.pos + pr.n_tokens + std::max<int64_t>(pr.rows_after, 0);
+        CHECK(can_resume(pr.pos, stop));
+        if (leaves_rows) whole_from = std::max<int64_t>(stop - kWindow, 0);
         chunks.emplace_back(pr.pos, pr.n_tokens);
         if (on_chunk) on_chunk(pr.pos, pr.n_tokens);
         return {};
@@ -419,6 +430,46 @@ void test_media_yield_skips_mid_image_boundary() {
     CHECK(h.rt->bs[0].imgs.size() == 1 && h.rt->bs[0].imgs[0].start == 120);
 }
 
+void test_a_picture_after_a_part_keeps_its_limit() {
+    // With a short window: text read toward 511 gives way at 128 and its request goes. A prompt with a picture at [128, 144) goes on from there and
+    // gives way right after the picture: what follows still has to end at 511 or later.
+    for (const bool longer : {false, true}) {
+        MediaYieldHarness h(/*as_text=*/false, /*mixed=*/false, /*img_at=*/128, /*img_rows=*/16, /*total=*/512, "after_part");
+        h.s0->leaves_rows = true;
+        const auto yield = [&] {
+            std::lock_guard<std::mutex> lk(h.rt->in_mu);
+            h.rt->in_lines.push_back("BYIELD 0");
+        };
+        const auto text = h.rt->hold_prompt({std::vector<int32_t>(512, 10), false});
+        h.s0->on_chunk = [&](int64_t, int) { yield(); };
+        h.rt->admit_slot = 0;
+        h.rt->admit_max_new = 4;
+        h.rt->line = "GEN 1 #" + std::to_string(text);
+        {
+            SessionRequest req(*h.rt);
+            CHECK(req.execute() == Flow::next);
+        }
+        CHECK(h.rt->bs[0].partial && h.rt->bs[0].ids.size() == 128 && h.s0->whole_from == 495);
+        h.rt->prompt_command("PFREE " + std::to_string(text));
+        h.s0->on_chunk = {};
+        h.s0->on_image = yield;
+        h.s0->chunks.clear();
+        CHECK(h.run_bgeni(0) == Flow::next);
+        CHECK(h.s0->img_calls == 1 && h.s0->chunks.empty());
+        CHECK(h.rt->bs[0].partial && h.rt->bs[0].ids.size() == 144 && h.s0->whole_from == 495);
+        h.s0->on_image = {};
+        if (!longer) {
+            std::vector<int32_t> next(h.rt->bs[0].ids);
+            next.push_back(10);
+            h.rt->prompt_command("PFREE " + std::to_string(h.owner));
+            h.owner = h.rt->hold_prompt({next, true});
+        }
+        CHECK(h.run_bgeni(0) == Flow::next);
+        CHECK(!h.s0->chunks.empty() && h.s0->chunks.front().first == (longer ? 144 : 0));
+        CHECK(h.s0->img_calls == (longer ? 1 : 2));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -435,6 +486,7 @@ int main() {
     test_media_yield_after_image_checkpoint();
     test_media_yield_mixed_images();
     test_media_yield_skips_mid_image_boundary();
+    test_a_picture_after_a_part_keeps_its_limit();
     if (g_fail) return 1;
     std::printf("partial_owner_test: ok\n");
     return 0;

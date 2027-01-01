@@ -41,7 +41,7 @@ credentials and prompt data. Review any backtraces for sensitive values before s
 | `--vision-external` | serve | off | The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it). |
 | `--list-flags` | engine | | Print the flags this build accepts and exit, touching no GPU; the server asks for them to check a config. |
 | `--gpu-plan` | engine | | Print the `--gpu`, `--gpu-mode` and `--gpu-share` choice as JSON, with what the start would place on each card and in RAM ([the memory section](gpus.md#what-fits-the-plans-memory-section)), and exit. |
-| `--plan-reclaim-mib CARD:MIB,..` | engine | none | With `--gpu-plan`: memory per card, in MiB and by `--gpu` number, to count as free on top of what the driver reports, for a start that replaces processes running now (a server it restarts). [GPUs](gpus.md#a-start-that-replaces-a-running-server) |
+| `--plan-reclaim-mib CARD:MIB,..` | engine | none | With `--gpu-plan`: memory per card (by `--gpu` number) or in host RAM (`host:MIB`), in MiB, to count as free on top of what the OS and driver report, for a start that replaces processes running now (a server it restarts). [GPUs](gpus.md#a-start-that-replaces-a-running-server) |
 
 ## Timing and profiles
 
@@ -64,6 +64,11 @@ credentials and prompt data. Review any backtraces for sensitive values before s
 | `--decode-timing` | serve | Qwen4: decode windows, host phases, adaptive swap bytes and the time to the first token by phase. |
 | `--draft-log FILE` | serve | One line per verify window (width, accepted, time), and a `K` line each time prompt lookup skips the drafter launch (match, proposals, window). |
 | `--reproducible` | serve | Decisions that otherwise follow measured times use fixed costs: the draft policy prices a window by its size's prior shape, batch rounds take their fixed rules, the adaptive tier takes each step at a fixed round (waiting for its copies), the prompt split keeps its first cut, and the expert split plans with the link rate the driver reports (generation and width, not probed) and the pool's prior cost. Greedy requests replayed one at a time from the same start then repeat their text and expert placement; concurrent requests repeat only when they are admitted at the same windows. The elastic KV plans its expert-cache cuts from the free VRAM after startup checkpoint reservation (rounded to 32 MiB). If that query fails, it uses live room; otherwise only live room more than 256 MiB below the plan overrides it. Both fallbacks warn. It changes which path computes an expert (GPU or CPU), not the arithmetic of either. `qwen4exp` packs (Flash-Next, Qwen4-MoE) have all of these; other models the draft policy, and the batch rounds where the model measures them (DeepSeek V4.1, Mistral 5). For benchmarks; against `--diag-tier-frozen`: [placement](placement.md). Config: `"reproducible": true` under `engine`. |
+
+On Qwen4, `--profile` reports GPU stages when the last active request finishes and every 256 batch
+windows during longer runs. On host-planned windows, `waitB` measures the wait for the PCIe plan,
+`PCIe stage` the weight copies and pointer updates, and `PCIe grp` the expert computation. Windows
+planned on the GPU skip these stages.
 
 For `--reproducible` replays with a partially resident [adaptive expert tier](adaptive.md), check the expert
 cache slot count in the startup log. With [`--expert-cache auto`](index.md#expert-cache-and-memory), available
@@ -164,6 +169,7 @@ threads and stays the same when the comparison parks some of them.
 <!-- flag rows: bench engine -->
 | Flag or key | Binary | Default | What it does |
 |---|---|---|---|
+| `--concurrency N` | bench | 1 | Run N copies of each selected performance case concurrently. For example, `basalt-bench --model FILE -t conv -p 16k -r 3 --concurrency 4`. Sets `--max-running N` unless supplied explicitly; the engine must provide at least N slots. Not available for community or quality-only runs. |
 | `--quality FILE` | bench | | Run the quality suite against a stored BF16 `.safetensors` reference. [quality suite](../precision/quality-suite.md) |
 | `--smoke` | bench | | Quality suite: deterministic smoke slice (every 20th conversation shorter than 5,000 tokens). |
 | `--quality-top K` | bench | 256 | Quality suite: top-K ids written per row (`score_top=K`, 1..256). |

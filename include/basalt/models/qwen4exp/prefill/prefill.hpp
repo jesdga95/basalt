@@ -75,6 +75,10 @@ struct PeerOptions {
 
 class Prefill {
 public:
+    /// The device state (src/models/qwen4exp/prefill/state.hpp).  Publicly named: the prompt path's internal headers
+    /// (common.hpp's dense_proj) take a `const Prefill::Impl*` for the dense STQ-Trellis rows.
+    struct Impl;
+
     /// The draft layer's K/V for prompt cells [cell0, cell0 + n) from their final residual rows `R_rows`
     /// (device) and `next_tokens` (host: the token at cell+1), in batches through this path's GEMMs and its idle
     /// scratch - call it from on_chunk.  false with `err` empty: not applicable here (a hybrid K/V, another
@@ -178,6 +182,8 @@ public:
     /// at most this: the largest chunk `auto` reads when experts stream from RAM stays streamed.
     static constexpr int64_t kStreamAllMinCap = 16384;
     static void set_stream_all_min(int64_t tokens);
+    /// A chunk at least this long clears the expert streaming and fused NVFP4 thresholds.
+    static int64_t expert_chunk_floor();
     /// Some adapter changes routed experts: the layouts made from now on hold the buffers of their unfused path.
     static void set_adapted_experts(bool on);
 
@@ -190,15 +196,19 @@ public:
 
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).
     /// `tp`: use the TP=2 shared scratch layout and omit the staging ring for resident experts.
+    /// `wt` (when non-null): scan this card's dense STQ projections in layers `[lb, le)` (`le < 0`: all layers)
+    /// instead of falling back to the pack-wide bounds in `g`.
     static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                 bool tp = false);
+                                 bool tp = false, const core::WeightTable* wt = nullptr,
+                                 int64_t lb = 0, int64_t le = -1);
 
     /// Lays every buffer of a chunk of `chunk` tokens out over a region of exactly `bytes_needed` bytes without
     /// touching device memory (the pointers are never dereferenced) and reports the bytes the layout took; false when
     /// a buffer, or one of the sets that share the scratch region, does not fit.  `with_source`: the layout streams
     /// experts.  For tests of the sizing.
     static bool layout_fits(const core::ModelGeometry& g, core::SessionState& ss, int64_t chunk, bool with_source,
-                            uint64_t* used, uint64_t* capacity, bool tp = false);
+                            uint64_t* used, uint64_t* capacity, bool tp = false,
+                            const core::WeightTable* wt = nullptr, int64_t lb = 0, int64_t le = -1);
 
     /// The streamed ring's slot count for a chunk of `chunk` tokens.
     static int64_t ring_slots_for(int64_t chunk);
@@ -263,6 +273,10 @@ public:
     /// K/V from them.  The prefill stream is synchronized before the call.
     std::function<bool(const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_chunk;
 
+    /// True (default) when `on_chunk` reads `R_rows`. Set false when `on_chunk` only commits drafter taps or reports
+    /// progress so the model's final layer can skip dead post-KV work and `r_widen` (passing `nullptr` as `R_rows`).
+    bool on_chunk_needs_rows = true;
+
     /// Called on the host before each layer of a chunk with the layers done so far, the layer count, the chunk's
     /// length and first position.  No device work is added; the MoE layers' routing readback keeps the host in step
     /// with the GPU.  Not called under a layer split.
@@ -288,21 +302,24 @@ public:
     /// LAYER SPLIT (multi-GPU): this prompt path runs layers [layer_begin, layer_end) (-1: to the last) on the
     /// device `init` runs on.  A stage that does not start at layer 0 reads each chunk's residual rows from the
     /// previous stage instead of embedding the tokens; a stage that does not end at the last layer copies its rows
-    /// to pinned host buffers (two, allocated by `init`) and runs `next` on them - on a thread, so the next stage
-    /// reads chunk c while this one reads chunk c + 1.  `on_chunk` belongs on the last stage.  Set before `init`, or
-    /// between runs (a successor set after `init` needs `reserve_hand_off` first).
+    /// to host hand-off buffers (two, page-locked with pageable fallback, allocated by `init`) and runs `next` on them -
+    /// on a thread, so the next stage reads chunk c while this one reads chunk c + 1.  `on_chunk` belongs on the last
+    /// stage.  Set before `init`, or between runs (a successor set after `init` needs `reserve_hand_off` first).
     void set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next);
-    /// The two pinned hand-off buffers for chunks of up to `rows` tokens, for a successor set after `init`.
+    /// The two host hand-off buffers (page-locked, or pageable fallback when pinning is refused) for chunks of up to
+    /// `rows` tokens, for a successor set after `init`.
     bool reserve_hand_off(int64_t rows, std::string& err);
     /// Layer split: the first stage keeps a run's last chunk - it reads that chunk's layers and neither hands it on nor
     /// reports it - for its card to read the later layers too (`continue_in_place`) once the later stages are done.
     void set_keep_last(bool on) { keep_last_ = on; }
     /// The next run reads the rows this stage's own buffers hold (the chunk it kept), not tokens or a hand-off.
     void continue_in_place() { rows_in_place_ = true; hand_in_ = nullptr; }
-    /// A later stage: the hand-off buffer it read its last chunk from (pinned host, the stage before's), or null.
+    /// A later stage: the hand-off buffer it read its last chunk from (host, page-locked or pageable fallback, the stage
+    /// before's), or null.
     const float* hand_in() const { return hand_in_; }
-    /// A stage that hands chunks on: its hand-off buffer `b` (0 or 1, pinned host, null before any), and the rows of
-    /// the full residual width each holds.  A run writes a chunk's rows at the start of one of them.
+    /// A stage that hands chunks on: its hand-off buffer `b` (0 or 1, host, page-locked or pageable fallback, null
+    /// before any), and the rows of the full residual width each holds.  A run writes a chunk's rows at the start of
+    /// one of them.
     float* hand_buffer(int b) const;
     int64_t hand_rows() const;
 
@@ -328,7 +345,7 @@ private:
     bool df_hc_mean_ = false;
     Prefill* next_ = nullptr;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
-    const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
+    const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, page-locked or pageable)
     bool beside_ = false;               ///< set_beside
     bool hand_in_bf16_ = false;         ///< ... in BF16, as they are inside a chunk (else FP32)
     bool rows_in_place_ = false;        ///< the next run's rows are in this stage's own buffers (continue_in_place)
@@ -340,9 +357,15 @@ private:
 
     bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (src/models/qwen4exp/prefill/layout.hpp's Alloc)
     void release();                          // the destructor's cleanup (also `reset`'s)
-    struct Impl;
     std::unique_ptr<Impl> impl_;
     PrefillStats stats_;
 };
+
+/// Allocates a layer-split hand-off buffer: tries portable page-locked host memory first and falls back to 4 KiB
+/// aligned pageable memory only on known pin refusals (e.g. WDDM/WSL2 pin ceiling); other CUDA errors are propagated
+/// via `err` without clearing the runtime error state. Paired with `free_hand_off_buffer`.
+bool alloc_hand_off_buffer(float*& ptr, bool& pinned, size_t bytes, int index, std::string& err,
+                           int simulated_pin_error = 0);
+void free_hand_off_buffer(float*& ptr, bool& pinned);
 
 }  // namespace basalt::prefill

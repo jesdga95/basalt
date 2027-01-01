@@ -5,7 +5,9 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/prefill/moe_stq.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
+#include "models/hy4flash/context_policy.hpp"
 
 #include <cuda_runtime.h>
 
@@ -33,8 +35,9 @@ constexpr int kMaxUsed = 16;                   // routed experts of a row at mos
 constexpr int kSoloK = kMaxWindow * kMaxUsed;  // entries of a session's own decode window (its rows times their experts)
 constexpr int kLookupK = kBatchRows * kMaxUsed;   // entries of the widest batch window
 constexpr int kTypeNvfp4 = 40;                 // ggml's NVFP4: blobs end in the FP32 scales {s_gate, s_up, s_down, 0}
-constexpr int kStqChunkRows = 2048;            // row sub-chunk for the STQ prompt's FP16 GEMMs (fits the FP16 activation buffers and stq_gu_)
+using ctxp::kStqChunkRows;                     // row sub-chunk for the STQ prompt's FP16 GEMMs (fits the FP16 activation buffers and stq_gu_)
 constexpr int kStqFusedRows = 24;              // experts with at most this many rows run fused exl3_expert_grouped (no FP16 materialization)
+using ctxp::kStqDqSlots;                       // FP16 dequant ring depth (per-slot events overlap dequant with GEMMs)
 constexpr int kStqMaxBuckets = kernels::cpu::kExl3MaxRateBuckets; // rate buckets of one v8 grouped dispatch (covers all EXL3 + 36 W16/sub-24/W18 PAIR1 types)
 static_assert(kLaunchRows >= kStqChunkRows, "STQ prompt sub-chunk fits stage.tok");
 // The most words a v8 grouped dispatch packs: [ptr(2*ng) | start(ng+1) | ng(1) | dst(ne) | tok(ne) | vec(ng) | dn(ng) | gui(ng) | di(ng)]
@@ -147,16 +150,19 @@ struct Scratch {
     int32_t *iidx_meta = nullptr, *pos_d = nullptr, *pos_h = nullptr, *heads_ids = nullptr, *heads_bounds = nullptr, *bounds_tab = nullptr;
     void *attw = nullptr, *q8 = nullptr, *xq_n = nullptr, *ex_xq = nullptr, *ex_scr = nullptr, *ex_plan = nullptr, *ex_plan2 = nullptr;
     void *xq1 = nullptr, *xq2 = nullptr;
-    // STQ / EXL3 layers (the pack has any): the prompt path's FP16 dequant ring (two experts in flight: the gate/up rows
-    // and the down rows, per slot), its fused-path scratch and plans, its gate/up intermediate, one expert staged per
-    // slot, and the stream and events that overlap the dequant with the GEMMs (build_scratch)
-    void *stq_dq_gu[2] = {nullptr, nullptr}, *stq_dq_dn[2] = {nullptr, nullptr};
+    // STQ / EXL3 layers (the pack has any): the prompt path's FP16 dequant ring (kStqDqSlots experts in flight: the
+    // gate/up rows and the down rows, per slot), its fused-path scratch and plans, its gate/up intermediate, one expert
+    // staged per slot, and the stream and events that overlap the dequant with the GEMMs (build_scratch)
+    void *stq_dq_gu[kStqDqSlots] = {}, *stq_dq_dn[kStqDqSlots] = {};
     void *stq_gu = nullptr, *stq_fused_scr = nullptr;
+    void* stq_pair1_scr = nullptr;
+    int64_t stq_pair1_cap_rows = 0;
+    int stq_pair1_max_group = 0;
     uint8_t* stq_stage_dev[2] = {nullptr, nullptr};
     StqFusedPlan *stq_fused_plan = nullptr;    // device: [layer parity][expert] plans of the fused prompt path
     StqFusedPlan *h_stq_fused_plan = nullptr;  // pinned host twin
     cudaStream_t stq_dq_stream = nullptr;
-    cudaEvent_t stq_dq_done[2] = {nullptr, nullptr}, stq_dq_free[2] = {nullptr, nullptr};
+    cudaEvent_t stq_dq_done[kStqDqSlots] = {}, stq_dq_free[kStqDqSlots] = {};
     struct Staged {
         uint8_t* blobs = nullptr;
         int32_t *tok = nullptr, *bounds = nullptr;
@@ -165,11 +171,13 @@ struct Scratch {
     const float** rowptr_d = nullptr;
     const float** h_rowptr = nullptr;
     void* h_plan = nullptr;
+    int32_t* ad_rows = nullptr;
+    float* ad_z = nullptr;
     ~Scratch() {
         const core::OnDevice on(device);
         for (cudaGraphExec_t& g : gbx)
             if (g) cudaGraphExecDestroy(g);
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < kStqDqSlots; ++i) {
             if (stq_dq_done[i]) cudaEventDestroy(stq_dq_done[i]);
             if (stq_dq_free[i]) cudaEventDestroy(stq_dq_free[i]);
         }

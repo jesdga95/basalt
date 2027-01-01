@@ -25,10 +25,23 @@ class StreamingInput:
     `prompt`: the chunk's text, or its token ids (a session's chunks are one or the other).
     `sampling`: the chunk's sampling overrides, merged over the request's for this chunk only;
     `max_new` among them caps this chunk's generation. None: the request's sampling stands.
+    `multi_modal_data`: the chunk's image, {"image": "data:..."} - a token-id chunk only, one image,
+    a data URI (vLLM's TokensPrompt.multi_modal_data). The chunk's ids carry the model's vision
+    wrapper with one pad where the image belongs; a dialect with a closing image marker requires it
+    immediately after the pad. The session encodes the image and expands the pad to the encoder's token count.
     """
 
     prompt: str | list[int]
     sampling: dict | None = None
+    multi_modal_data: dict | None = None
+
+
+def validate_multi_modal_data(mm) -> None:
+    """Validate the one-image data-URI shape shared by HTTP and direct stream callers."""
+    if not isinstance(mm, dict) or set(mm) != {"image"} or not isinstance(mm["image"], str):
+        raise ValueError('multi_modal_data: {"image": "data:..."} - one image, a data URI')
+    if not mm["image"].startswith("data:"):
+        raise ValueError("multi_modal_data: this route reads data: URIs only")
 
 
 class StreamError(Exception):
@@ -68,7 +81,7 @@ class InputStream:
 
     def __init__(self):
         self._cv = threading.Condition()
-        self._chunks: collections.deque = collections.deque()
+        self._chunks = collections.deque()
         self._closed = False
         self._cancelled = False
         self._error: BaseException | None = None
@@ -88,7 +101,9 @@ class InputStream:
     def push(self, item) -> None:
         """One chunk: text, token ids, or a StreamingInput. StreamClosed once closed, StreamCancelled once
         cancelled (the session has ended; a chunk already sent precedes the stop)."""
-        chunk = _normalize(item)
+        self._push(_normalize(item))
+
+    def _push(self, chunk) -> None:
         with self._cv:
             if self._cancelled:
                 raise StreamCancelled("the input stream was cancelled")

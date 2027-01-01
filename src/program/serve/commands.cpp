@@ -1,4 +1,5 @@
 // src/program/serve/commands.cpp - scheduling and protocol command dispatch.
+#include "busy_scope.hpp"
 #include "err_line.hpp"
 #include "basalt/log_text.hpp"
 #include "park_due.hpp"
@@ -22,20 +23,6 @@ struct BusyClock {
     ~BusyClock() {
         total += std::chrono::duration<double>(Clock::now() - t0).count();
         on = false;
-    }
-};
-
-// arms the stall watchdog over a request, batch window, or heavy idle GPU/disk command
-struct BusyScope {
-    bool prev;
-    explicit BusyScope(const char* where = "request") : prev(basalt::core::progress().busy.load()) {
-        basalt::core::progress_beat();
-        basalt::core::progress_at(where);
-        basalt::core::progress().busy.store(true);
-    }
-    ~BusyScope() {
-        basalt::core::progress().busy.store(prev);
-        if (!prev) basalt::core::progress_at("idle");
     }
 };
 
@@ -222,7 +209,10 @@ Flow Runtime::dispatch() {
         round_end_ = {};   // idle: the gap from here to a later first round is not command work
         // asleep, the GPU is not the engine's to call (sleep_order.hpp): the idle work below, all of which reads it,
         // waits for the WAKE
-        if (!asleep) kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
+        if (!asleep) {
+            const BusyScope busy_scope("idle KV ceiling");
+            kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
+        }
         // idle: once no line has come for a second (a client's next turn usually comes sooner), what a crash would
         // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
         // waits
@@ -275,10 +265,10 @@ Flow Runtime::dispatch() {
         if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
         return Flow::next;
     }
-    if (line.rfind("BYIELD", 0) == 0) return Flow::next;   // for a prompt read that has ended meanwhile
+    if (line.rfind("BYIELD", 0) == 0 || line == "EYIELD") return Flow::next;   // for a prompt read or an encode that has ended meanwhile
     if (line.rfind("ENC ", 0) == 0 || line.rfind("ENCM ", 0) == 0 || line.rfind("ENCV ", 0) == 0) {   // the in-engine encoder, between requests and windows
-        enc_command(line);
-        return Flow::next;
+        const BusyScope busy_scope("encode");
+        return enc_command(line) ? Flow::next : Flow::error;
     }
     if (line.rfind("VRAM", 0) == 0) {   // between requests, not a request
         std::string verr;
@@ -392,11 +382,14 @@ Flow Runtime::dispatch() {
         }
         admit_slot = (int) b;
         admit_max_new = mn;
-        std::string rest(e2);
-        const size_t more = rest.find(" more=1");
+        // Rewrite the owned command in place. The tail ends at the first NUL.
+        const size_t body = size_t(e2 - line.c_str());
+        const size_t nul = line.find('\0', body);
+        if (nul != std::string::npos) line.resize(nul);
+        const size_t more = line.find(" more=1", body);
         admit_hold = more != std::string::npos;
-        if (admit_hold) rest.erase(more, 7);
-        line = std::string(bimg ? "GENI 1" : "GEN 1") + rest;
+        if (admit_hold) line.erase(more, 7);
+        line.replace(0, body, bimg ? "GENI 1" : "GEN 1");
     }
     if (line == "QUIT") return Flow::quit;
     // the watchdog watches a request from here until this iteration ends, whichever way it ends

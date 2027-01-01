@@ -1,7 +1,9 @@
 // src/models/gemma4/prompt.cpp - the prompt path of a Gemma 4 session (prompt.hpp).
 #include "models/gemma4/prompt.hpp"
 
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/model/beside.hpp"
 
 #include "basalt/kernels/dense_ops.hpp"
@@ -17,6 +19,8 @@
 #include "models/gemma4/model.hpp"
 
 #include <algorithm>
+#include <exception>
+#include <stdexcept>
 
 namespace basalt::models::gemma4 {
 
@@ -47,37 +51,51 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
         qmax = std::max(qmax, (size_t) s.n_head * s.hd);
         kmax = std::max(kmax, (size_t) s.n_kv * s.hd);
     }
+    // the routed experts, none in a dense model; an MXFP8 down reads whole 128-value blocks of H, Fk columns
+    const size_t NE = (size_t) g.n_expert, P = C * (size_t) g.n_used, Fe = (size_t) g.n_ff_exp, Fk = (Fe + 127) / 128 * 128;
     io_ = c.take<int32_t>(2 * C);
-    x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E), xn_ = c.take<float>(C * E);
-    q_ = c.take<float>(C * qmax), qp_ = c.take<float>(C * qmax), k_ = c.take<float>(C * kmax), v_ = c.take<float>(C * kmax);
+    x_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E);
+    tmp_ = mlp_;   // the attention's output is in x_ before the MLP writes its own
+    Carve moe = c;
+    q_ = c.take<float>(C * qmax), qp_ = c.take<float>(C * qmax);
+    k_ = c.take<float>(C * kmax), v_ = c.take<float>(C * kmax);
+    if (g.moe()) {
+        // The routed experts' rows lie over the attention's: a layer's experts start once the attention's output is in x_,
+        // and the next layer's attention once theirs is. Among them the outputs lie over what the down product does not
+        // read: the normed rows, their codes and H itself.
+        a4h_ = moe.take<uint8_t>(fp4::a4_bytes((int64_t) P, 2 * (int64_t) Fk, (int) NE));
+        gsh_ = moe.take<float>(fp4::scale_count((int64_t) P, (int) NE));
+        if (mxfp8) mxh_ = moe.take<uint8_t>(mx8::act_bytes((int64_t) P, (int64_t) Fk));
+        Carve out = moe;
+        xn_ = moe.take<float>(C * E);
+        a4x_ = moe.take<uint8_t>(fp4::token_bytes((int64_t) C, 2 * (int64_t) E)), gsx_ = moe.take<float>(C);
+        if (mxfp8) mxx_ = moe.take<uint8_t>(mx8::act_bytes((int64_t) C, (int64_t) E));
+        h_ = moe.take<float>(P * Fe);
+        ex_ = out.take<float>(P * E);
+        c.at = std::max({c.at, moe.at, out.at});
+    }
     g_ = c.take<float>(C * (size_t) F), u_ = c.take<float>(C * (size_t) F);
     act_ = c.take<uint8_t>(fp8::act_bytes((int64_t) C, (int64_t) std::max({E, qmax, (size_t) F})));
-    // A dense model's E4M3 caches take no context-wide fp16 buffers: a full layer's attention derives its keys in passes
+    // E4M3 caches take no context-wide fp16 buffers: a full layer's attention derives its keys in passes
     // (AttnPrompt::planes) over the run from k_ to act_'s end. While it runs the preparation has read the projections k_
-    // and v_ hold, the products have read act_, and g_ and u_ are not written yet; its own rows, q_ and qp_, lie before k_.
+    // and v_ hold, the products have read act_, the layer before's experts are in x_, and g_ and u_ are not written yet;
+    // its own rows, q_ and qp_, lie before k_.
     if (c.base) planes_ = k_, plane_bytes_ = (size_t) (c.base + c.at - reinterpret_cast<uint8_t*>(k_));
     if (mlp_nvfp4) a4m_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, (size_t) F))), gsm_ = c.take<float>(C);
     size_t one = 0;   // a full layer's cache cell whose keys are its values, where they take context-wide buffers
-    if (g.moe() || kv != KvType::F8)
+    if (kv != KvType::F8)
         for (int l = 0; l < g.n_layers; ++l)
             if (g.shape(l).one) one = std::max(one, (size_t) g.shape(l).n_kv * g.shape(l).hd);
     k16_ = one ? c.take<uint16_t>((size_t) context * one) : nullptr;
     v16_ = one && kv != KvType::F16 ? c.take<uint16_t>((size_t) context * one) : nullptr;
     if (!g.moe()) return;
-    const size_t NE = (size_t) g.n_expert, P = C * (size_t) g.n_used, Fe = (size_t) g.n_ff_exp;
     tabs_ = c.take<unsigned long long>((size_t) g.n_layers * NE);
     rlog_ = c.take<float>(C * NE), rw_ = c.take<float>(P), ids_ = c.take<int32_t>(P);
     bounds_ = c.take<int32_t>(NE + 1), tile_off_ = c.take<int32_t>(NE + 1), blk_off_ = c.take<int32_t>(NE + 1);
     tok_ = c.take<int32_t>(P), dst_ = c.take<int32_t>(P), exp_ = c.take<int32_t>(P);
     sort_scr_ = c.take<uint8_t>(bk::moe_sort_scratch((int) P, (int) NE));
-    a4x_ = c.take<uint8_t>(fp4::token_bytes((int64_t) C, 2 * (int64_t) E)), gsx_ = c.take<float>(C);
-    a4h_ = c.take<uint8_t>(fp4::a4_bytes((int64_t) P, 2 * (int64_t) ((Fe + 127) / 128 * 128), (int) NE));
-    gsh_ = c.take<float>(fp4::scale_count((int64_t) P, (int) NE));
-    h_ = c.take<float>(P * Fe), ex_ = c.take<float>(P * E);
     if (!mxfp8) return;
-    const size_t Fk = (Fe + 127) / 128 * 128;   // an MXFP8 down reads whole 128-value blocks: H's columns past Fe stay zero
-    mxx_ = c.take<uint8_t>(mx8::act_bytes((int64_t) C, (int64_t) E));
-    mxh_ = c.take<uint8_t>(mx8::act_bytes((int64_t) P, (int64_t) Fk));
+    // H's columns past Fe stay zero, so nothing else may lie over it
     h16_ = c.take<uint16_t>(P * Fk), mx_blk_ = c.take<int32_t>(NE + 1);
 }
 
@@ -153,7 +171,7 @@ bool PromptPath::unpark(std::string& err) {
     }
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), m.context(), m.kv_type(), m.mxfp8_experts());
-    if (h16_) cudaMemset(h16_, 0, (size_t) kChunk * m.geo().n_used * ((m.geo().n_ff_exp + 127) / 128 * 128) * 2);   // the pad columns stay zero
+    if (h16_) cudaMemsetAsync(h16_, 0, (size_t) kChunk * m.geo().n_used * ((m.geo().n_ff_exp + 127) / 128 * 128) * 2, moe_);   // the pad columns stay zero
     return true;
 }
 
@@ -178,7 +196,8 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
         return hi;
     };
     int most = most_off();
-    if (m.stage_experts() > 0 && most > 0 && tier->mapped_ext() > 0) {
+    const bool allow_base_prelend = tier->main_card_homes() == 0 && !tier->frozen() && tier->partial_lend();
+    if (m.stage_experts() > 0 && most > 0 && (tier->mapped_ext() > 0 || allow_base_prelend)) {
         bool shrunk_full = false;
         const uint64_t floor = std::max<uint64_t>(m.pool_spare(), tier->free_floor());
         for (int round = 0; round < 6; ++round) {
@@ -186,22 +205,26 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
             size_t free_b = 0, total_b = 0;
             const bool measured = core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
             if (measured && free_b >= need + floor) break;
-            // Preserve the base cache for decode. Only an actual staging allocation failure below can borrow it.
+            // In copies-only mode (main_card_homes == 0), pre-lend base segments before cudaMalloc so the
+            // allocation stays in dedicated VRAM instead of spilling into shared host memory.
             const uint64_t miss = measured ? need + floor - free_b : 0;
-            if (measured && !tier->frozen() && tier->partial_lend() && miss <= (uint64_t) tier->mapped_ext() &&
+            if (measured && !tier->frozen() && tier->partial_lend() &&
+                (allow_base_prelend || miss <= (uint64_t) tier->mapped_ext()) &&
                 tier->lend_bytes(miss)) {
                 lent_ = true;
                 tier->settle();
                 most = most_off();
                 continue;
             }
-            tier->shrink();
-            tier->settle();
-            most = most_off();
-            shrunk_full = true;
+            if (tier->mapped_ext() > 0) {
+                tier->shrink();
+                tier->settle();
+                most = most_off();
+                shrunk_full = true;
+            }
             break;
         }
-        if (!shrunk_full && most > m.stage_experts()) {
+        if (!shrunk_full && tier->mapped_ext() > 0 && most > m.stage_experts()) {
             tier->shrink();
             tier->settle();
             most = most_off();
@@ -221,7 +244,7 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
         stage_n_ = most;
         // zeroed bytes after the last blob: the products' last loads read past it
         const size_t bytes = 2 * (size_t) most * m.stage_slot() + 4096;
-        if (cudaMalloc((void**) &staging_, bytes) == cudaSuccess && cudaMemset(staging_, 0, bytes) == cudaSuccess) break;
+        if (cudaMalloc((void**) &staging_, bytes) == cudaSuccess && cudaMemsetAsync(staging_, 0, bytes, copy_) == cudaSuccess) break;
         cudaGetLastError();
         if (staging_) { cudaFree(staging_); staging_ = nullptr; }
         stage_n_ = 0;
@@ -285,12 +308,40 @@ void PromptPath::end() {
     if (m_->stage_experts() > 0 && m_->tier()) m_->tier()->grow();
 }
 
-void PromptPath::issue(int l) {
+void PromptPath::check_staging(cudaError_t status, const char* operation, cudaStream_t st) {
+    if (status == cudaSuccess) return;
+    const auto retire = [&](const char* reason) {
+        platform::arm_hard_exit_deadline(1, core::kEndEngineDeadlineMs);
+        try {
+            basalt::log::error("basalt gemma4", "expert staging %s failed (%s), %s",
+                               operation, core::cuda_error_text(status).c_str(), reason);
+            core::end_engine(1);
+        } catch (...) {
+            platform::hard_exit(1);
+        }
+    };
+    // The current layer can have products queued before its join is recorded.
+    (void) cudaGetLastError();
+    for (cudaStream_t pending : {st, moe_, copy_}) {
+        if (cudaStreamSynchronize(pending) == cudaSuccess) continue;
+        (void) cudaGetLastError();
+        if (cudaStreamSynchronize(pending) != cudaSuccess) retire("cannot drain the prompt");
+    }
+    try {
+        end();
+    } catch (...) {
+        retire("cannot release the expert staging");
+    }
+    throw std::runtime_error(std::string("expert staging ") + operation + " failed (" + core::cuda_error_text(status) + ")");
+}
+
+void PromptPath::issue(int l, cudaStream_t st) {
     const int b = l & 1;
-    cudaStreamWaitEvent(copy_, done_[b], 0);
+    check_staging(cudaStreamWaitEvent(copy_, done_[b], 0), "reuse wait", st);
     for (const Staged& x : ram_[(size_t) l])
-        cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * m_->stage_slot(), x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
-    cudaEventRecord(copied_[b], copy_);
+        check_staging(cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * m_->stage_slot(), x.host, x.bytes,
+                                     cudaMemcpyHostToDevice, copy_), "copy", st);
+    check_staging(cudaEventRecord(copied_[b], copy_), "ready record", st);
 }
 
 void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
@@ -324,8 +375,19 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
     const int64_t F = m.n_ff_pad();
     const float eps = g.rms_eps;
     const int32_t* pos = io_ + kChunk;
+    // The experts' rows lie over the attention's: when a layer is left between its fork and its join, what moe_ still runs
+    // ends before another chunk's attention starts.
+    struct Drain {
+        cudaStream_t st, moe;
+        int thrown = std::uncaught_exceptions();
+        ~Drain() {
+            if (std::uncaught_exceptions() == thrown) return;
+            for (cudaStream_t s : {st, moe})
+                if (s && cudaStreamSynchronize(s) != cudaSuccess) (void) cudaGetLastError();
+        }
+    } drain{st, moe_};
     if (staging_)
-        for (int l = 0; l < std::min(2, g.n_layers); ++l) issue(l);
+        for (int l = 0; l < std::min(2, g.n_layers); ++l) issue(l, st);
     constexpr int kSlice = 2;   // layers a paced slice launches
     for (int l = 0; l < g.n_layers; ++l) {
         if (paced && l % kSlice == 0) {   // the slice's share of the step budget: its rows times its part of the layers
@@ -378,7 +440,7 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             bk::rms_norm_rows(x_, w.pre_ffw2, rows, E, eps, xn_, moe_);
             bk::moe_sort(ids_, rows, k, NE, sort_scr_, bounds_, tok_, dst_, exp_, moe_);
             const unsigned long long* blobs = tabs_ + (size_t) l * NE;
-            if (staging_) cudaStreamWaitEvent(moe_, copied_[l & 1], 0);
+            if (staging_) check_staging(cudaStreamWaitEvent(moe_, copied_[l & 1], 0), "ready wait", st);
             const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, Fe);
             if (w.gu_type == kTypeMxfp8) {   // E4M3 activations per 32 values; H rounded to fp16 between the products
                 const int64_t Fk = (Fe + 127) / 128 * 128;   // the down rows' padded width: H's columns past Fe stay zero
@@ -409,8 +471,8 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
                 fp4::run(dn, moe_);
             }
             if (staging_) {   // the buffer is free for the layer after the next
-                cudaEventRecord(done_[l & 1], moe_);
-                if (l + 2 < g.n_layers) issue(l + 2);
+                check_staging(cudaEventRecord(done_[l & 1], moe_), "reuse record", st);
+                if (l + 2 < g.n_layers) issue(l + 2, st);
             }
             cudaEventRecord(join_ev_, moe_);
             fe.experts = ex_, fe.weights = rw_, fe.k = k, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;

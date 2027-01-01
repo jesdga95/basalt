@@ -18,7 +18,10 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
 #include "models/inkling2/adapter.hpp"
+#include "models/inkling2/model.hpp"
 #include "../../common/session_copy.hpp"
+
+#include <cuda_runtime.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -172,6 +175,9 @@ void exercise_length(model::ModelSession& s, model::ModelSession& copy, int64_t 
     if (at >= 2048) check(state.size() == s.running_bytes(), "the running state of full rings is running_bytes() long" + tag);
     else check(state.size() < s.running_bytes(), "the running state of part-filled rings is below running_bytes()" + tag);
 
+    std::string words;
+    check(s.disk_identity_extra(words) && words.starts_with("rings cut "), "the disk tier's words name the cut" + tag);
+
     std::vector<core::ConversationKv> kv;
     check(s.save_cells(kv, at).ok(), "save_cells succeeds" + tag);
     size_t kv_payload = 0;
@@ -282,16 +288,61 @@ void round_trip(const model::ModelAdapter& a, const std::string& pack, bool draf
     if (draft) exercise_length(*s, copy, started.model->desc().n_vocab, 2297, true);   // past the sliding window
 }
 
+void check_spill_host() {
+    constexpr uint64_t kBytes = 128ull * 1024;
+    std::vector<uint8_t> src(kBytes), dst(kBytes, 0);
+    for (uint64_t i = 0; i < kBytes; ++i) src[i] = (uint8_t) ((i * 131 + 17) & 0xff);
+    uint8_t* dev = nullptr;
+    check(cudaMalloc((void**) &dev, kBytes) == cudaSuccess, "alloc GPU buffer for spill host round-trip");
+    if (!dev) return;
+    for (const int sim : {(int) cudaSuccess, (int) cudaErrorMemoryAllocation, (int) cudaErrorOperatingSystem}) {
+        uint8_t* host = nullptr;
+        bool pinned = false;
+        std::string err;
+        const bool ok = models::inkling2::alloc_spill_host(host, pinned, kBytes, err, sim);
+        check(ok && host != nullptr,
+              std::string("alloc_spill_host succeeds (sim=") + std::to_string(sim) + "): " + err);
+        if (ok && host != nullptr) {
+            if (sim != 0)
+                check(!pinned && ((uintptr_t) host % 4096) == 0,
+                      "pageable spill host fallback is unpinned and 4 KiB aligned");
+            std::memcpy(host, src.data(), kBytes);
+            check(cudaMemcpyAsync(dev, host, kBytes, cudaMemcpyHostToDevice, nullptr) == cudaSuccess &&
+                      cudaStreamSynchronize(nullptr) == cudaSuccess &&
+                      cudaMemcpy(dst.data(), dev, kBytes, cudaMemcpyDeviceToHost) == cudaSuccess && dst == src,
+                  std::string("spill host H2D transfer preserves bytes (sim=") + std::to_string(sim) + ")");
+            const int st = models::inkling2::free_spill_host(host, pinned);
+            check(st == (int) cudaSuccess && host == nullptr && !pinned, "free_spill_host releases and clears state");
+        }
+    }
+    for (const int sim : {(int) cudaErrorInvalidValue, (int) cudaErrorNoDevice}) {
+        uint8_t* host = nullptr;
+        bool pinned = false;
+        std::string err;
+        const bool ok = models::inkling2::alloc_spill_host(host, pinned, kBytes, err, sim);
+        check(!ok && host == nullptr && !pinned && !err.empty(),
+              std::string("alloc_spill_host preserves non-pin failure (sim=") + std::to_string(sim) + ")");
+    }
+    (void) cudaFree(dev);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    int devices = 0;
+    if (argc > 1 && std::strcmp(argv[1], "--spill-host") == 0) {
+        if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
+        check_spill_host();
+        std::printf("%s\n", failures ? "FAILED" : "all ok");
+        return failures ? 1 : 0;
+    }
     const char* env = std::getenv("BASALT_INKLING2_PACK");
     const std::string pack = argc > 1 ? argv[1] : env ? env : "";
-    int devices = 0;
     if (pack.empty() || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("skip: no Inkling 2 pack (argument or BASALT_INKLING2_PACK) or no GPU\n");
         return 77;
     }
+    check_spill_host();
     core::ModelFile file;
     std::string err;
     if (!file.open(pack, err) || !file.load_meta(err) || !file.register_gguf_view(err)) {

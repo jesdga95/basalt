@@ -150,7 +150,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     {
         if (!parse_index(files.index, tensors_, err)) return false;
         if (files.dense.empty() || !files.dense.exists()) { err = "mtp: cannot read " + files.dense.path; return false; }
-        const int dense_file = plan.file(files.dense.path);
+        const int dense_file = plan.file(files.dense);
         const uint64_t dense_in = files.dense.size();
         uint64_t dense_size = dense_in;
         std::vector<uint64_t> from;   // each tensor's offset in the file's dense section, before it is re-placed
@@ -217,7 +217,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         }
         if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the draft layer's experts do not fit in VRAM"; return false; }
         LoadItem it;
-        it.file = plan.file(files.experts.path);
+        it.file = plan.file(files.experts);
         it.off = files.experts.offset;
         it.bytes = bytes;
         it.dev = experts_;
