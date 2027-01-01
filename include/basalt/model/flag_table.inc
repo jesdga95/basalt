@@ -1,7 +1,7 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
 // table preamble 3557 sha256 ae4442590b8ed6369c176ddb799da725c1dfa5fc0ecec55536da84e8ec6db305
 //
-// table engine 73293 sha256 f3278639009625f37469398c4df0d36b9ee10a1b09b307a3dd7681bfae62e92b
+// table engine 74192 sha256 9d59190eafca5f4690fe6ca25b8e1e54dbc0267f87fb77fda381baf61a2b4291
 //
 // table server 34014 sha256 5f1ef1f14ef091a406cf79e91ed2d8974cd94646845de98856ae61e6e081d7b6
 //
@@ -67,6 +67,7 @@ BASALT_FLAG(dump_mixed, "--dump-mixed", String, false, false, 0x1, 0x0, 0, "", "
 BASALT_FLAG(dump_residual, "--dump-residual", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(dump_routing, "--dump-routing", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(eos_ids, "--eos-ids", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(exl3_mxfp8_prompt, "--exl3-mxfp8-prompt", Switch, false, false, 0x10, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(exp, "--exp", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(expert_cache, "--expert-cache", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(expert_profile, "--expert-profile", String, true, false, 0x0, 0x0, 0, "", "", "basalt")

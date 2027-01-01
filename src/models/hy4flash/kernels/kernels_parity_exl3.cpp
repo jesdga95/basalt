@@ -459,7 +459,8 @@ double bench_us(F&& f, int iters) {
     return (double) ms * 1e3 / iters;
 }
 void bench_line(const char* what, int64_t cols, int64_t rows, double us, double bytes) {
-    std::printf("bench: %-22s %dx%d: %.1f us (%.1f GB/s)\n", what, cols, rows, us, bytes / us / 1e3);
+    std::printf("bench: %-22s %lldx%lld: %.1f us (%.1f GB/s)\n", what, (long long) cols, (long long) rows, us,
+                bytes / us / 1e3);
 }
 
 // Dense EXL3 kernels: dense_mul1_gemm (decode-path product) and dense_mul1_to_q8 (prompt Q8 dequant).
