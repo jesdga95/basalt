@@ -178,6 +178,46 @@ class Gate(unittest.TestCase):
         r["gpus"][0]["name"] = "RTX PRO 9999 Blackwell"
         self.assertEqual(run([r]).status, "human")
 
+    def test_mixed_cards_need_the_same_ordered_pair_for_the_band(self):
+        def pair(first, second, rate=100.0):
+            r = good_row(decode_tps=rate, engine_args="--gpu 0,1 --gpu-mode peer")
+            r["gpus"] = [dict(r["gpus"][0], name=name) for name in (first, second)]
+            return r
+
+        def submit(previous, row, count=1):
+            base = {}
+            for i in range(count):
+                earlier = dict(previous, submitter=f"earlier{i}")
+                base[path_of(earlier)] = cb.canonical_row(earlier)
+            path = path_of(row)
+            return gate.run_gate(base, {path: cb.canonical_row(row)}, "newuser", [(path, "added")], lambda s: True)
+
+        mixed = pair("RTX 5080", "RTX 5070 Ti")
+        for other in (pair("RTX 5080", "RTX 5080"), pair("RTX 5070 Ti", "RTX 5080")):
+            g = submit(other, mixed)
+            self.assertEqual(g.status, "human", g.reasons)
+            self.assertIn("RTX 5080 + RTX 5070 Ti", g.reasons[0])
+        self.assertEqual(submit(mixed, mixed).status, "pass")
+        spill = submit(mixed, dict(mixed, ssd_experts=5, ssd_experts_gib=12.5))
+        self.assertEqual(spill.status, "pass", spill.reasons)
+        self.assertTrue(any("SSD spill" in note for note in spill.notes), spill.notes)
+        self.assertTrue(any("RTX 5080 + RTX 5070 Ti" in note for note in spill.notes), spill.notes)
+        outlier = pair("RTX 5080", "RTX 5070 Ti", 400.0)
+        g = submit(mixed, outlier)
+        self.assertEqual(g.status, "human", g.reasons)
+        self.assertIn("only one multi-GPU reference", g.reasons[0])
+        self.assertEqual(submit(mixed, outlier, count=2).status, "fail")
+        # A request for review must not override a ceiling or ratio failure.
+        self.assertEqual(submit(mixed, dict(outlier, decode_tps=2100.0)).status, "fail")
+        self.assertEqual(submit(mixed, dict(outlier, prefill_64k_tps=1.0)).status, "fail")
+
+        same = pair("RTX 5070", "RTX 5070")
+        slow = dict(same, prefill_16k_tps=707.3, prefill_64k_tps=709.2)
+        fast = dict(same, prefill_16k_tps=3323.9, prefill_64k_tps=4272.0)
+        self.assertEqual(submit(slow, fast).status, "human")
+        single = good_row(decode_tps=100.0)
+        self.assertEqual(submit(single, dict(single, decode_tps=400.0)).status, "fail")
+
     def test_files_outside_the_runs_folder_fail(self):
         for extra in ([("src/main.cpp", "modified")], [("README.md", "modified")], [("docs/community/preset.json", "modified")],
                       [("docs/community/runs/readme.md", "added")], [("docs/community/runs/x.json", "added")],

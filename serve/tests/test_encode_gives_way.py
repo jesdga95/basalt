@@ -55,6 +55,30 @@ class GivesWay(unittest.TestCase):
         self.assertEqual(seen, ["ENC /a /a.o /b /b.o /c /c.o /d /d.o", "EYIELD"])
         self.assertEqual(e.sent[2:], ["ENC /c /c.o /d /d.o"])
 
+    def test_the_lines_stay_taken_from_one_command_to_the_next(self):
+        def answer(command):
+            return ["ENC OK 5 1 1 9"] * (len(command.split()) // 2)
+        jobs = [(f"/{k}", f"/{k}.o") for k in "abcd"]
+        e = self.engine(answer)
+        before = e.ctl_epoch
+        self.assertEqual(e.encode_images(jobs, pixels=[e.ENC_PIXELS] * 4), ["OK 5 1 1 9"] * 4)
+        self.assertEqual((len(e.sent), e.ctl_epoch), (4, before + 1))
+        # a command that ends before the engine reads that it should give way: the next one waits behind the short request
+        e = self.engine(lambda command: ["ENC OK 5 1 1 9"] if command == "EYIELD" else None if command == "ENC /a /a.o" else answer(command))
+        got, seen = self.beside(e, 100, lambda: e.encode_images(jobs, pixels=[e.ENC_PIXELS] * 4))
+        self.assertEqual((got, seen), (["OK 5 1 1 9"] * 4, ["ENC /a /a.o", "EYIELD"]))
+
+    def test_pictures_weigh_the_tokens_of_their_size(self):
+        # four pages in a command each, ten icons, one of unknown size: what is left at each command
+        for pixels, left in (([8 << 20] * 4, [16384, 12288, 8192, 4096]), ([4096] * 10, [40]), ([0, 1 << 20], [3072])):
+            e, weights = self.engine(lambda command: ["ENC OK 5 1 1 9"] * (len(command.split()) // 2)), []
+            e.ENC_PIXELS = 8 << 20
+            e.info |= {"image_tokens_mp": 1024, "image_tokens_most": 4096}
+            e._shorter_waiting = lambda weight, room, weights=weights: weights.append(weight) or 0
+            e.encode_images([(f"/{k}", f"/{k}.o") for k in range(len(pixels))], pixels=pixels)
+            with self.subTest(pixels=pixels):
+                self.assertEqual(list(dict.fromkeys(weights)), left)
+
     def test_a_video_goes_on_from_its_next_group(self):
         def answer(command):
             return ["ENC YIELDED 3"] if command == "EYIELD" else ["ENC OK 9 1 1 9 0.5"] if "from=3" in command else None
@@ -201,7 +225,7 @@ class TwoRequests(unittest.TestCase):
         go, sent = threading.Event(), []
 
         class Eng:
-            def encode_images(self, jobs):
+            def encode_images(self, jobs, **_):
                 data = [img.read_bytes() for img, _ in jobs]
                 sent.append(data)
                 if data == [b"a"]:

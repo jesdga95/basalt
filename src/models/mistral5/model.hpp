@@ -18,6 +18,7 @@
 #include "models/mistral5/tp_worker.hpp"
 
 struct HostKvCopyTestAccess;
+struct SaveReusingCellsTestAccess;
 #include "models/mistral5/vision.hpp"
 
 #include <cstdint>
@@ -227,6 +228,7 @@ public:
 
 private:
     friend struct ::HostKvCopyTestAccess;
+    friend struct ::SaveReusingCellsTestAccess;
     struct KSplitJob {
         uint64_t stage_off = 0;
         void* dst0 = nullptr;

@@ -47,7 +47,8 @@ class DataUriHashCache:
         return None
 
     def put(self, source: str, raw: bytes, rkey: str) -> None:
-        entry_bytes = len(source.encode("utf-8")) + len(raw)
+        uri_bytes = len(source) if source.isascii() else len(source.encode("utf-8"))
+        entry_bytes = uri_bytes + len(raw)
         if entry_bytes > (16 << 20) or entry_bytes > self._max_bytes:
             return
         old = self._cache.pop(source, None)
@@ -83,18 +84,19 @@ def read_cached_raw(obj, source: str, allowed, load_fn) -> tuple[bytes, str | No
 
 
 @contextmanager
-def image_memo(obj):
-    """Keep a request's image keys from read to encode, including time waiting for the encoder."""
+def image_memo(obj, refusal=None):
+    """Keep a request's image keys from read to encode, including time waiting for the encoder. `refusal(rows, images)` is
+    asked during the encode, with the rows of the pictures known so far by their places: the error that ends it, or None."""
     local = getattr(obj, "_hash_local", None)
     if local is None:
         yield
         return
-    previous = getattr(local, "memo", None)
-    local.memo = {}
+    previous = getattr(local, "memo", None), getattr(local, "refusal", None)
+    local.memo, local.refusal = {}, refusal
     try:
         yield
     finally:
-        local.memo = previous
+        local.memo, local.refusal = previous
 
 
 def image_keys(obj, data: bytes) -> tuple[str, str | None]:

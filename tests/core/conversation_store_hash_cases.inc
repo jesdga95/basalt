@@ -141,6 +141,57 @@ void xxh64_and_parallel_hash_parity() {
         }
     }
 
+    // PrefixKeyCursor parity against key_of / key_from_ids_hash across live/root/block orderings,
+    // duplicate/boundary/unsorted image positions, non-zero adapters, and non-monotonic queries.
+    {
+        const int64_t B = fmt::kBlockCells;
+        std::vector<int32_t> ids(static_cast<size_t>(B * 6 + 333));
+        for (size_t i = 0; i < ids.size(); ++i) ids[i] = static_cast<int32_t>(i * 41 - 19);
+        const std::vector<std::vector<ConversationImageKey>> img_sets = {
+            {},
+            {{0, 0x1111ull}, {512, 0x2222ull}, {B - 1, 0x3333ull}, {B, 0x4444ull},
+             {B, 0x5555ull}, {B * 2 + 7, 0x6666ull}, {B * 4, 0x7777ull}, {static_cast<int64_t>(ids.size()) - 1, 0x8888ull}},
+            {{B * 5, 0x9999ull}, {100, 0xaaaaull}, {B, 0xbbbbull}, {100, 0xccccull}, {B * 2 - 1, 0xddddull}},
+        };
+        const auto check_exact = [&](fmt::PrefixKeyCursor& cursor, int64_t len,
+                                     const std::vector<ConversationImageKey>& imgs, uint64_t adapter) {
+            const uint64_t ids_hash =
+                conversation_store_hash(ids.data(), static_cast<size_t>(len) * sizeof(int32_t), fmt::adapter_seed(adapter));
+            const uint64_t want = fmt::key_from_ids_hash(ids_hash, static_cast<size_t>(len), imgs);
+            CHECK(cursor.at(len) == want);
+            CHECK(want == fmt::key_of(ids.data(), static_cast<size_t>(len), imgs, adapter));
+        };
+        for (uint64_t adapter : {uint64_t{0}, uint64_t{1}, uint64_t{0xfeedfacecafe1234ull}}) {
+            for (const auto& imgs : img_sets) {
+                // Typical load order: live -> root -> blocks (including block extending past live, and block == live/root).
+                for (const auto& [root, live] : std::vector<std::pair<int64_t, int64_t>>{
+                         {0, B * 3 + 50},
+                         {512, B * 5 + 123},
+                         {B, B * 4},
+                         {B * 2 + 10, B - 1},        // root > live (unsorted checkpoint pair)
+                         {B * 2, B * 2},             // root == live == block boundary
+                         {B + 17, B * 6 + 333},      // live at end of ids
+                         {-1, B * 3 - 1},            // no root, last block past live
+                         {B * 3 + 5, -1},            // no live state file, root past early blocks
+                     }) {
+                    fmt::PrefixKeyCursor cursor(ids, imgs, adapter, root, B, 6);
+                    if (live >= 0) check_exact(cursor, live, imgs, adapter);
+                    if (root >= 0) check_exact(cursor, root, imgs, adapter);
+                    for (int64_t b = 0; b < 6; ++b) check_exact(cursor, (b + 1) * B, imgs, adapter);
+                    // Re-queries hit cache or fall back identically.
+                    if (root >= 0) check_exact(cursor, root, imgs, adapter);
+                    if (live >= 0) check_exact(cursor, live, imgs, adapter);
+                }
+                // No blocks (n_blocks == 0) and non-monotonic arbitrary queries.
+                {
+                    fmt::PrefixKeyCursor cursor(ids, imgs, adapter, 1024, 0, 0);
+                    for (int64_t pos : {B * 5 + 10, int64_t(1024), int64_t(0), B * 2 + 3, B * 6 + 333, int64_t(77)})
+                        check_exact(cursor, pos, imgs, adapter);
+                }
+            }
+        }
+    }
+
     // Parallel hash_srcs parity: multi-source, single-large-source, mixed view+copy, kLive seed, and failure.
     {
         fmt::Aligned stage(fmt::kStage);
