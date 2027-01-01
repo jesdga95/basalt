@@ -38,6 +38,7 @@ struct TierExperts::Impl {
     core::ExpertTier* tier = nullptr;
     int n_layers = 0, n_expert = 0, k = 0, width = 0, learn_layers = 0;
     int sm_count = 0, mtp_on_card = 0;
+    size_t l2_warm = 16ull << 20;
     int rows_cap = 0, pairs = 0;         // a window's rows and (row, slot) pairs at most: the model's batch rows
     bool off = false;
     ResidencyState residency;            // on-card count, all_on_card flag, and [layer * n_expert + e] mask
@@ -418,6 +419,17 @@ struct TierExperts::Impl {
         log_rows = 0;
         return true;
     }
+    void record_merge_event(int l, cudaStream_t stream) {
+        if (l >= learn_layers) return;   // draft experts do not participate in promotions
+        if ((l + 1) % layers_per_event && l + 1 < learn_layers) return;
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(stream, &cs);   // a captured window records the event as its own node
+        const cudaEvent_t done = done_ev[(size_t) (l / layers_per_event)];
+        if (const cudaError_t ce = cudaEventRecordWithFlags(done, stream,
+                                                           cs == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault);
+            ce != cudaSuccess)
+            fail(std::string("merge event: ") + cudaGetErrorString(ce));
+    }
 };
 
 TierExperts::TierExperts() : impl_(std::make_unique<Impl>()) {}
@@ -442,8 +454,12 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.pairs = rows_cap * g.n_used;
     p.learn_layers = g.n_moe;
     int dev = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess)
+    if (cudaGetDevice(&dev) == cudaSuccess) {
         (void) cudaDeviceGetAttribute(&p.sm_count, cudaDevAttrMultiProcessorCount, dev);
+        int l2 = 0;
+        if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) == cudaSuccess && l2 > 0)
+            p.l2_warm = ((size_t) l2 * 7u / 12u) & ~size_t(127);
+    }
     p.quant.assign((size_t) rows_cap, 0);
     p.row_kept.assign((size_t) rows_cap, 0);
     p.before.assign((size_t) p.pairs, 0);
@@ -637,21 +653,23 @@ void TierExperts::merge_peer(int l, int rows, const int32_t* ids, float* out, cu
     moe_merge(ids, rows, p.k, p.d_tab + p.tab_n() + (size_t) l * p.n_expert, p.out_dev, out, p.width, p.bell_dev, p.seq, stream);
 }
 
+size_t TierExperts::l2_warm_bytes() const { return impl_->l2_warm; }
+
 void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const void* warm,
                         size_t warm_bytes) {
     Impl& p = *impl_;
     if (l >= p.learn_layers || !p.residency.all_on_card || !p.tier->peers().empty())
         moe_merge(choices(l, rows), rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, warm, warm_bytes,
                   p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{});
-    if (l >= p.learn_layers) return;   // draft experts do not participate in promotions
-    if ((l + 1) % p.layers_per_event && l + 1 < p.learn_layers) return;
-    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-    cudaStreamIsCapturing(stream, &cs);   // a captured window records the event as its own node
-    const cudaEvent_t done = p.done_ev[(size_t) (l / p.layers_per_event)];
-    if (const cudaError_t ce = cudaEventRecordWithFlags(done, stream,
-                                                       cs == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault);
-        ce != cudaSuccess)
-        p.fail(std::string("merge event: ") + cudaGetErrorString(ce));
+    p.record_merge_event(l, stream);
+}
+
+void TierExperts::merge_combine(int l, int rows, const float* weights, const float* card_rows, const float* norm,
+                                float eps, float* out, cudaStream_t stream, const WarmRanges& warm) {
+    Impl& p = *impl_;
+    moe_merge_combine(choices(l, rows), weights, rows, tab(l), p.out_dev, card_rows, norm, eps, out, p.bell_dev, p.seq,
+                      stream, warm, p.sm_count);
+    p.record_merge_event(l, stream);
 }
 
 void TierExperts::abort_window(const std::string& err, cudaStream_t stream) {

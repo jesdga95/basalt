@@ -64,14 +64,14 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 ## Prompt and decode
 
 - **Prompt:** a read longer than 320 rows on one card or with off-card experts, 1,024 rows beside a peer when the cards start
-  with most of the experts (at least 75% of all, and at least 25% of a layer's on the peers), or 32 rows on fully resident TP2
+  with most of the experts (at least 75% of all, and at least 25% of a layer's on the peers), or 96 rows on fully resident TP2
   runs in chunks of up to 16,384 rows. A pass takes the rows of up to three full chunks, in as many chunks as the room beside the buffers
   (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk cannot fit,
   more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
   streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
   again at that width.
-  A final tail of up to that many rows stays on the decode windows. `--reproducible` and `--diag-tier-frozen` keep the 320 rows
-  beside a peer too.
+  A final tail of up to that many rows stays on the decode windows. `--reproducible` keeps the 320 rows on fully resident TP2
+  and, with `--diag-tier-frozen`, beside a peer too.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
   With every off-card expert in RAM on one card, a read of at most one chunk (also a tail that joins no pass) can be a
@@ -277,6 +277,9 @@ the other (the hot ones, half the drafter's layer on each), every expert stays i
 computes the ones neither card holds. Both cards read every token; the sums cross over P2P, or pinned host memory when CUDA
 reports no peer access (`--diag-tensor-link host|p2p` picks one). It runs one slot (`--max-running 1`), no batch windows,
 no `--vision` and no `--kv-pool`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`).
+For an unseeded sampled request the drafter draws its drafts from the draft-head distribution (top-4 screened
+candidates per shard) and the verifier accepts them by speculative sampling; seeded and greedy requests keep the
+top-1 draft path, so replay stays reproducible.
 `mistral5_tp2_parity <pack>` checks it against one card (it skips without two GPUs).
 
 On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory

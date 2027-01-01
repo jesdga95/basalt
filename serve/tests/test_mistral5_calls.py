@@ -211,6 +211,37 @@ class Replies(Base):
         self.assertEqual(self.streamed({"messages": self.MSG, "tools": TOOLS}),
                          ("", bad, [("time", "{}")], "tool_calls"))
 
+    def test_valid_call_after_opener_without_args_streams_and_keeps_logprobs(self):
+        second = '[TOOL_CALLS]time[ARGS]{}'
+
+        def post_with_logprobs(script, extra):
+            self.serve(script)
+            run = self.engine.generate
+            self.engine.generate = lambda *a, **k: (t if t is None else logprobs.token(t, (t, -0.5, []))
+                                                    for t in run(*a, **k))
+            return self.post({"messages": self.MSG, "tools": TOOLS, "logprobs": True, **extra})["choices"][0]
+
+        for bad in ('[TOOL_CALLS]get_weather', '[TOOL_CALLS]'):
+            with self.subTest(bad=bad):
+                choice = post_with_logprobs(bad + second, {})
+                self.assertEqual(choice["finish_reason"], "tool_calls")
+                self.assertEqual(choice["message"]["content"], bad)
+                self.assertEqual([(c["function"]["name"], c["function"]["arguments"]) for c in choice["message"]["tool_calls"]],
+                                 [("time", "{}")])
+                probs = choice["logprobs"]
+                self.assertEqual("".join(e["token"] for e in probs["content"]), bad)
+                self.assertEqual(["".join(e["token"] for e in g["content"]) for g in probs["tool_calls"]], [second])
+                self.assertEqual(self.streamed({"messages": self.MSG, "tools": TOOLS}),
+                                 ("", bad, [("time", "{}")], "tool_calls"))
+                # Under tool_choice="required" with thinking off, the prompt supplies the first opener.
+                tail = bad[len("[TOOL_CALLS]"):]
+                choice = post_with_logprobs(tail + second, {"tool_choice": "required",
+                                                            "chat_template_kwargs": {"enable_thinking": False}})
+                probs = choice["logprobs"]
+                self.assertEqual(choice["message"]["content"], bad)
+                self.assertEqual("".join(e["token"] for e in probs["content"]), tail)
+                self.assertEqual(["".join(e["token"] for e in g["content"]) for g in probs["tool_calls"]], [second])
+
     def test_malformed_arguments_stay_text_in_messages_and_responses(self):
         text = '[TOOL_CALLS]get_weather[ARGS]{"city":"Paris}'
         self.serve(text)
