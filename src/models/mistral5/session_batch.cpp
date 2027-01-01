@@ -40,6 +40,9 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     return true;
 }
 
+// Both the recurrence and the indexer read the current window's row ranges and cache addresses on device.
+bool Session::batch_captured() const { return !segs_.empty() && !m_.experts()->peer(); }
+
 // On the leader: the experts' tables follow the last window's choices, the segments and their keys' bounds (the graph's
 // launches depend on them), every row's token and position to the card.
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) {
@@ -57,22 +60,25 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     if (!m_.experts()->begin_window(stream_, err) || !m_.experts()->launch_peers(v.w.rows, err)) return false;
     segs_.clear();
     any_head_ = false;
+    batch_keys_ = 1;
     for (int i = 0; i < v.n; ++i) {
         Session* s = static_cast<Session*>(v.ss[i]);
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         const int64_t keys = s->keys_of(sg.pos0 + sg.rows - 1);
         segs_.push_back({s, sg.row0, sg.rows, sg.pos0, keys});
-        key.push_back((uint64_t) keys);
+        batch_keys_ = std::max(batch_keys_, keys);
         any_head_ = any_head_ || v.head[i] > 0;
     }
-    append_batch_graph_key(key, any_head_, m_.experts()->all_on_card());
+    adapted_ = adapter_ >= 0;   // a batch's rows are all the base model's or all adapters'
+    // keys_of rounds up to a power of two capped at context. Only this bucket changes the indexer's grid and pitch.
+    key.insert(key.end(), {(uint64_t) v.n, (uint64_t) batch_keys_, m_.experts()->off_card()});
+    append_batch_graph_key(key, any_head_, m_.experts()->all_on_card(), adapted_);
     const int slot = (int) (b.stage_n++ % kStage);
     core::window_sync::host_sync(b.stage_ev[slot]);
     int32_t* io = b.io_h + batch_io_slot_offset(slot, b.w.R);
     std::fill(io, io + 2 * b.w.R, 0);
     std::copy(v.w.tokens.begin(), v.w.tokens.end(), io);
     std::copy(v.w.positions.begin(), v.w.positions.end(), io + b.w.R);
-    adapted_ = adapter_ >= 0;   // (a batch's rows are all the base model's or all adapters')
     for (const Seg& sg : segs_)
         if (adapted_) std::fill_n(io + 2 * b.w.R + sg.row0, sg.rows, sg.s->adapter_);
     cudaMemcpyAsync(b.w.io, io, (size_t) (adapted_ ? 3 : 2) * b.w.R * 4, cudaMemcpyHostToDevice, stream_);
@@ -85,13 +91,17 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 // MTP block's.
 void Session::stage_row_kv(int slot, bool mtp) {
     BatchScratch& b = m_.batch();
-    const int L = g_.sdsa_layers() + 1;
-    const uint8_t** h = b.row_kv_h + (size_t) slot * L * kBatchCap;
+    const int layers = g_.sdsa_layers(), L = 2 * layers + 1;
+    uint8_t** h = b.row_kv_h + (size_t) slot * L * kBatchCap;
     for (const Seg& sg : segs_)
         for (int r = sg.row0; r < sg.row0 + sg.rows; ++r) {
             if (mtp) h[(size_t) (L - 1) * kBatchCap + r] = sg.s->mtp_cache_.kv;
             else
-                for (int l = 0; l + 1 < L; ++l) h[(size_t) l * kBatchCap + r] = sg.s->caches_[(size_t) l].kv;
+                for (int l = 0; l < layers; ++l) {
+                    const SdsaCache& c = sg.s->caches_[(size_t) l];
+                    h[(size_t) (2 * l) * kBatchCap + r] = c.kv;
+                    h[(size_t) (2 * l + 1) * kBatchCap + r] = c.idx;
+                }
         }
     const size_t first = mtp ? (size_t) (L - 1) * kBatchCap : 0, n = mtp ? kBatchCap : (size_t) (L - 1) * kBatchCap;
     cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
@@ -125,7 +135,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
-        body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true);
+        body(w, v.w.rows, any_head_ ? v.w.rows : 0, batch_keys_, true);
     } catch (const std::exception& e) {
         err = e.what();
         return false;

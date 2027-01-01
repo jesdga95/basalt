@@ -183,6 +183,10 @@ modes it runs.
   engine reads missing experts in launch order. Unused predictions cost a file read but no GPU copy.
 - `--no-prompt-skip` runs every row through every layer, the last one up to its attention (nothing reads its experts' output in a prompt). Without it, rows further than 2,668 positions from the read's end stop
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
+- On one card with prompt-skip on and native non-STQ experts, two consecutive prompt chunks whose leading chunk stops whole at the prompt-skip layer
+  (each at least 128 tokens, at the read-ahead threshold, with headroom for `dual_extra_bytes` and the read-ahead pool) run layers below that skip layer
+  two chunks at a time: attention and routing run per layer in causal order, then one read-ahead pass stages each expert group for both chunks. The
+  tier lends the extra second-chunk workspace for the prompt and gets it back at prompt end; without headroom, or on image reads, chunks stay single.
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. After a long read gives way and its
   request goes away, a shorter prompt may need to read part or all of the held tokens again. `pp=N/Mc` in
   the `done` line shows how many tokens were kept.

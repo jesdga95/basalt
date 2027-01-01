@@ -60,6 +60,8 @@ struct RunArgs {
     float* h_out = nullptr;           ///< optional [rows_total, n_ff] FP32 SwiGLU rows (for routed adapters)
     void* scratch = nullptr;          ///< device buffer of at least `scratch_bytes(...)` bytes
     float swiglu_limit = 0.0f;        ///< > 0: gate capped at limit, up clamped to [-limit, limit]
+    float gate_softcap = 0.0f;        ///< > 0: SiTU-GLU gate softcap beta * tanh(g / beta) * sigmoid(g)
+    float up_softcap = 0.0f;          ///< > 0 (with gate_softcap > 0): SiTU-GLU up softcap linear_beta * tanh(u / linear_beta)
 };
 
 /// Execute gate+up -> SwiGLU -> down for every expert slice in `b` on `stream`.

@@ -280,8 +280,8 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
             CheckpointBytes a;
             a.resize(big);
             first = a.data();
-            a[0] = 9;
-            a[big - 1] = 4;
+            a.edit()[0] = 9;
+            a.edit()[big - 1] = 4;
         }
         CheckpointBytes b;
         b.resize(big);
@@ -331,7 +331,7 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         check((reinterpret_cast<uintptr_t>(a.data()) & 4095) == 0, "a large block starts on a page");
         CheckpointBytes none;
         none.resize(big);
-        a[0] = 5;
+        a.edit()[0] = 5;
         std::vector<CheckpointBytes> extra(8);
         for (auto& e : extra) e.resize(big);   // past the reserved ones: ordinary blocks, never locked
         check(pins == 4, "blocks beyond the reserved ones are not locked");
@@ -354,8 +354,8 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
             CheckpointBytes first;
             first.resize(req_bytes);
             p1 = first.data();
-            first[0] = 1;
-            first[req_bytes - 1] = 2;
+            first.edit()[0] = 1;
+            first.edit()[req_bytes - 1] = 2;
             check(CheckpointBytes::allocator_type::release_pooled() == 0,
                   "no bogus unreserved split piece remains while whole block is held");
         }
@@ -483,6 +483,75 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         check(cache.slot_size() == slot_pinned, "RAM-shed: an idle slot's park stays while a budgeted one can go");
         check(cache.size() == 2, "RAM-shed: newest park and the slot survive");
         check(cache.evictable_bytes() < reclaimable, "RAM-shed: evicted parks no longer contribute to reclaimable bytes");
+    }
+    {
+        // Running states shared between parks and with a slot's chain: the budget charges each holder, the RAM estimate
+        // counts a state once, and not at all while the slot keeps it.
+        const size_t one = CheckpointPool::kMinBytes / 2;   // below the size the checkpoint pool serves
+        ConversationCache cache(one * 16, 4);
+        std::vector<ConversationCheckpoint> chain(2);
+        chain[0].ids = {1};
+        chain[0].state_a.assign(one, 1);
+        chain[1].ids = {1, 2};
+        chain[1].stage_parts.resize(1);
+        chain[1].stage_parts[0].state_b.assign(one, 2);
+        for (int32_t last : {3, 4}) {
+            SavedConversation s;
+            s.live.ids = {1, 2, last};
+            s.live.state_a.assign(one, 3);
+            s.checkpoints = chain;
+            s.checkpoints.push_back(s.live);   // shares its state inside the image
+            s.checkpoints.back().source = ConversationCheckpoint::kPeriodic;
+            check(cache.put(std::move(s)), "shared states: parked");
+        }
+        check(cache.size() == 2 && cache.evictable_bytes() > 8 * one, "shared states: the budget charges every holder");
+        check(cache.reclaimable_bytes() == cache.evictable_bytes() - 6 * one,
+              "shared states: the slot's two stay, each park's own counts once");
+        chain.clear();
+        check(cache.reclaimable_bytes() == cache.evictable_bytes() - 4 * one,
+              "shared states: with the slot's chain gone each counts once");
+        const size_t before = cache.evictable_bytes();
+        const SavedConversation gone = cache.take(0);
+        check(cache.evictable_bytes() == before - gone.bytes() &&
+              cache.reclaimable_bytes() == cache.evictable_bytes() - 3 * one,
+              "shared states: a taken image holds them outside the cache");
+        // A state in a reserved block goes back to the checkpoint pool, not to the RAM a park asks for.
+        const size_t large = CheckpointPool::kMinBytes;
+        check(CheckpointPool::reserve(large, 1), "a block reserved for a checkpoint");
+        SavedConversation s;
+        s.live.ids = {9};
+        s.live.state_a.assign(large, 5);
+        const size_t held = cache.reclaimable_bytes(), state = s.live.state_a.capacity();
+        const size_t added = s.bytes() - state;
+        check(cache.put(std::move(s)) && cache.reclaimable_bytes() == held + added,
+              "a state in a reserved block is no RAM to reclaim");
+    }
+    {
+        // While an image is away (reserve_return), a park made since stays, and so does a running state it shares.
+        const size_t one = CheckpointPool::kMinBytes / 2;
+        ConversationCache cache(one * 16, 4);
+        ConversationCheckpoint shared;
+        shared.ids = {1};
+        shared.state_a.assign(one, 1);
+        const auto park = [&](int32_t last) {
+            SavedConversation s;
+            s.live.ids = {1, last};
+            s.live.state_a.assign(one, 2);
+            s.checkpoints = {shared, s.live};
+            s.checkpoints.back().source = ConversationCheckpoint::kPeriodic;
+            check(cache.put(std::move(s)), "kept parks: parked");
+        };
+        park(2);
+        const uint64_t since = after_the_parks();
+        const size_t older = cache.bytes();
+        park(3);
+        shared = {};
+        check(cache.reclaimable_bytes() == cache.evictable_bytes() - 3 * one, "kept parks: each state counts once");
+        cache.reserve_return(since, 0, false);
+        check(cache.evictable_bytes() == older && cache.reclaimable_bytes() == older - 2 * one,
+              "kept parks: the older one gives back its own state, not the shared one");
+        cache.end_return();
+        check(cache.reclaimable_bytes() == cache.evictable_bytes() - 3 * one, "kept parks: both can leave again");
     }
     {
         // A tier that holds only idle slots' parks (every park of a shared KV pool is one): the caller's RAM check
