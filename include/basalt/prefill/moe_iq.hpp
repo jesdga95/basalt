@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "basalt/ggml/ggml.h"
+
 namespace basalt::prefill::iq {
 
 constexpr int kTileRows = 128;
@@ -25,6 +27,25 @@ struct Geom {
 // True when (gu_type, d_type) are supported IQ/Q2_K formats, dimensions are multiples of 256,
 // n_expert fits within kMaxExperts, and the active device can run the INT8 tensor-core kernels.
 bool supported(int gu_type, int d_type, int n_embd, int n_ff, int n_expert = 1);
+
+// Multiply-adds an SM retires per cycle in run() for one weight format (measured on the architecture Basalt targets,
+// at a long prompt chunk's rows per expert).
+constexpr double format_macs_per_sm_cycle(int type) {
+    switch (type) {
+        case GGML_TYPE_IQ2_S: return 194;
+        case GGML_TYPE_IQ2_XS: return 204;
+        case GGML_TYPE_IQ3_S: return 258;
+        case GGML_TYPE_IQ3_XXS: return 269;
+        case GGML_TYPE_IQ2_XXS: return 281;
+        case GGML_TYPE_IQ1_S: return 288;
+        default: return 144;   // Q2_K, the slowest
+    }
+}
+
+// The same for a whole expert: two of its three matrices are gate and up.
+constexpr double macs_per_sm_cycle(int gu_type, int d_type) {
+    return 3.0 / (2.0 / format_macs_per_sm_cycle(gu_type) + 1.0 / format_macs_per_sm_cycle(d_type));
+}
 
 // Device byte sizes for quantized activations (80 B per 64 elements) and grouping scratch.
 size_t act_bytes(int64_t rows, int64_t cols);

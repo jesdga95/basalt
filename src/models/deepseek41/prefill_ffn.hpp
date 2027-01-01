@@ -59,6 +59,8 @@ void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, 
 class PrefillFfn {
 public:
     virtual ~PrefillFfn() = default;
+    // Scratch is valid only on the layer stream before prepare_routed and after join.
+    virtual void* attention_loan() const { return nullptr; }
     /// Start a bounded set of file reads while the layer computes attention.
     virtual bool prime_files(int layer, int rows, std::string& err) = 0;
     /// Starts async D2H of router `ids` on a side stream right after the router kernel on `stream`, and primes the
@@ -100,7 +102,7 @@ public:
 /// buffers live on that card's device and it stages experts from that card's tier. Default 0: every layer, the way a
 /// single card runs them.
 std::unique_ptr<PrefillFfn> make_prefill_ffn(const DsModel& model, LayerOps& ops, int max_tokens, std::string& err,
-                                             int card = 0);
+                                             int card = 0, bool peer_windows = false);
 
 /// Pre-calibrates per-format CPU prefill rates during model attach so the first eligible prompt request incurs zero
 /// calibration latency. No-op when adaptive CPU prefill is not eligible (peer/split/STQ/reproducible/single-worker/

@@ -367,10 +367,11 @@ bool KernelOps::attention_batch(int il, int64_t pos0, int n_tokens, const int32_
     return batch_->run(il, pos0, n_tokens, x, out, stream, err);
 }
 
-bool KernelOps::open_batch(int max_tokens, std::string& err) {
+bool KernelOps::open_batch(int max_tokens, std::string& err, void* loan) {
     close_batch();
     core::OnDevice here(dev_);   // the batch attention's workspaces live on this card
     AttnCaches c;
+    c.loan = loan;
     c.ring = &ring_;
     c.comp_kv = &comp_kv_;
     c.comp_ik = &comp_ik_;
@@ -383,7 +384,7 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
     c.adapter = &adapter_;
     auto& shared = m_.shared_attn_batch(card_);
     int& shared_cap = m_.shared_attn_batch_cap(card_);
-    const bool cacheable = prefillp::attn_batch_cacheable(max_tokens);
+    const bool cacheable = !loan && prefillp::attn_batch_cacheable(max_tokens);
     const bool shared_idle = !shared || shared.use_count() == 1;
     if (cacheable && shared && shared_idle && shared_cap >= max_tokens) {
         shared->rebind(c);

@@ -80,7 +80,7 @@ public:
     }
     /// The workspaces of attention_batch and compress_batch for chunks of up to `max_tokens`: a prompt's, opened and
     /// released with its other workspaces so the expert tier plans for them.
-    virtual bool open_batch(int max_tokens, std::string& err) { (void) max_tokens; (void) err; return true; }
+    virtual bool open_batch(int max_tokens, std::string& err, void* = nullptr) { (void) max_tokens; (void) err; return true; }
     virtual void close_batch() {}
     /// Pre-allocates the card's small pinned expert staging buffers before any card's ExpertTier pins host RAM.
     virtual bool ensure_staging(std::string& err) { (void) err; return true; }

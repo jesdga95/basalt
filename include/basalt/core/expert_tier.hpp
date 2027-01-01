@@ -326,8 +326,11 @@ public:
     void release_peer_reduce();
     /// How many pinned experts in ram_rows order the peer can take beside its own work at this layer's rates.
     /// For ringed chunks pre_route_cycles is the main card's read-ahead time per row in SM cycles.
+    /// `main_macs`: multiply-adds an SM retires per cycle in the kernel that runs this layer's experts on the main card.
+    /// `add_return`: see `prefill::peer_plan`.
     int peer_take(int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
-                  int tokens, double pre_route_cycles) const;
+                  int tokens, double pre_route_cycles, double main_macs = prefill::kMmqMacsPerSmCycle,
+                  bool add_return = false) const;
     kernels::cpu::ExpertPool* pool() const { return pool_.get(); }
     /// Pass as shared_pool to share one CPU worker budget across split stages.
     const std::shared_ptr<kernels::cpu::ExpertPool>& pool_shared() const { return pool_; }

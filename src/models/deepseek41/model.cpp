@@ -401,6 +401,8 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
 prefillp::Dims DsModel::prompt_dims() const {
     const Geometry& g = pack_.geo;
     prefillp::Dims d;
+    d.peer_group = !tiers_.reproducible && gpus_.mode == program::GpuMode::Peer && gpus_.cards.size() > 1 && cards() == 1;
+    d.attn_scratch = attn_batch_scratch_bytes(cache_format_, g.adapter_rank);
     d.n_embd = g.n_embd;
     d.n_used = g.n_used;
     d.n_expert = g.n_expert;
