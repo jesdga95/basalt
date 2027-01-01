@@ -160,6 +160,24 @@ void peer_return(const PeerChain& c, const float* out, float* rows, const int32_
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
               float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only = false,
               const uint8_t* peer_has = nullptr);
+/// Up to three device byte ranges pulled into L2 while waiting for off-card experts.
+struct WarmRanges {
+    static constexpr int kMax = 3;
+    const void* ptr[kMax] = {};
+    size_t bytes[kMax] = {};
+    int count = 0;
+
+    void add(const void* p, size_t n, size_t& budget) {
+        if (!p || !n || count >= kMax || !budget) return;
+        const size_t take = (n < budget ? n : budget) & ~size_t(127);
+        if (!take) return;
+        ptr[count] = p;
+        bytes[count] = take;
+        ++count;
+        budget -= take;
+    }
+};
+
 /// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`; with
 /// `link` (link.has non-null) a pair the peer card computes takes its row from link.rows instead (the peer's flag has been
 /// waited for by peer_wait, which the caller launches first). With
@@ -167,6 +185,13 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm = nullptr,
                size_t warm_bytes = 0, const PeerLink& link = PeerLink{});
+/// Single-card fused merge and latent_combine (k = 10, width = 768): waits on the bell only for rows with an off-card
+/// pick, reads off-card slots directly from mapped `host_rows`, writes the normed weighted sum into `out`, and pulls
+/// `warm` ranges into L2 while any row waits on the host.
+void moe_merge_combine(const int32_t* ids, const float* weights, int rows, const unsigned long long* tab,
+                       const float* host_rows, const float* card_rows, const float* norm, float eps, float* out,
+                       MoeBell* bell, const uint32_t* seq, void* stream, const WarmRanges& warm = WarmRanges{},
+                       int sm_count = 0);
 /// Fused on-card expert plan (k=10, 512 experts, rows <= 32) and latent q8_1 quantization (width 768), bit-identical
 /// to native_quantize_q8_1 followed by moe_plan. `tally` [512] as moe_plan's: each expert on the card adds its pairs.
 void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, const float* lat, void* q8,
@@ -296,6 +321,12 @@ void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, in
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
                  const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c, float* qf, float* qw,
                  void* stream);
+/// Store contiguous K/V pairs and prepare the indexer in a batch. Each row has its own cache bases and
+/// uses the model's common format and strides. The tables are device inputs refreshed before each window.
+void sdsa_store_batch(const float* kv, int64_t ld, const float* q, const float* kw, int64_t ld_kw,
+                      const float* k_norm, const float* k_bias, float eps, const int32_t* pos, int rows, int heads,
+                      float head_scale, const SdsaCache& layout, uint8_t* const* row_kv, uint8_t* const* row_idx,
+                      float* qf, float* qw, void* stream);
 /// Bytes of key panels for `count` cached indexer rows (128-key tiles, 4224 uint32_t words per tile).
 constexpr size_t idx_panel_key_bytes(int count) {
     return count > 0 ? (size_t) ((count + 127) / 128) * 4224u * sizeof(uint32_t) : 0u;
@@ -356,6 +387,11 @@ struct IdxSeg {
 /// scratch is sized by idx_topk_scratch_bytes for the whole window and context. Both are reused between tiles.
 void idx_select_segs(const float* qf, const float* qw, const int32_t* pos, const IdxSeg* segs, int count, int heads,
                      int top_k, float* scores, int64_t score_cap, int32_t* sel, void* scratch, void* stream);
+/// Verification: device segment ranges and per-row index caches, one common stride and key bucket. The staged
+/// positions give each row's exact length. Scores hold at least one row of max_keys floats.
+void idx_select_batch(const float* qf, const float* qw, const int32_t* pos, int rows, const GdpSeg* segs, int count,
+                      const uint8_t* const* row_idx, int64_t stride, int heads, int top_k, int64_t max_keys,
+                      float* scores, int64_t score_cap, int32_t* sel, void* scratch, void* stream);
 /// Bytes of attention scratch for `rows` rows attending to at most top_k of at most `max_keys` keys.
 size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 /// Each row's attention over its keys (sel's top_k when pos[r] + 1 > top_k, else 0..pos[r]): q [rows][heads][256] at
@@ -476,6 +512,25 @@ void rms_norm_bf16_halves_kshard(const uint16_t* lo, const uint16_t* hi, const f
 /// on both ranks over `sync`'s 4-slot ring. Graph-capture & PDL safe.
 void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* out_prob,
                             const basalt::kernels::TpSync& sync, void* stream);
+
+/// Device-side drawn-draft parameters for `tp_draft_screen_reduce_topk`, rewritten per drafter launch
+/// (stream-ordered H2D before replay; graph-safe indirection).
+struct TpDraftDrawParams {
+    uint64_t seed = 0;
+    float temperature = 1.0f;
+    uint32_t pad = 0;
+    uint64_t counter0 = 0;    ///< absolute token index chain step 0 produces (step j: counter0 + j)
+    uint64_t launch_seq = 0;  ///< per-launch sequence: Philox counter = (launch_seq << 32) | token index
+};
+
+/// Drawn-draft variant over `MxScreenTopkPartial` (48 bytes per rank): same exchange and `(out_id, out_prob)`
+/// (`out_prob` = top-1 confidence, as `tp_draft_screen_reduce`), then rank 0 tempers the merged candidates,
+/// aggregates duplicate token ids, draws the draft (`kPhiloxDraft`), writes its `q_ids`/`q_p` row (4 slots,
+/// −1/0 padding), and publishes the drawn id to rank 1 through a second two-sided epoch handshake before
+/// either rank consumes it — both ranks write the same `out_id`. Graph-capture & PDL safe.
+void tp_draft_screen_reduce_topk(const void* local_partial, int32_t* out_id, float* out_prob, int32_t* q_ids,
+                                 float* q_p, const TpDraftDrawParams* params, int step,
+                                 const basalt::kernels::TpSync& sync, void* stream);
 
 /// SM-balanced TP=2 DeltaProduct prompt recurrence (bit-identical to `gdp_scan_prompt`, finer value-row blocking for
 /// sharded head counts).

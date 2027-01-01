@@ -2,7 +2,9 @@
 #include "basalt/core/conversation_pool.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -89,11 +91,50 @@ void test_live_pool_whole_state_accounting() {
     CHECK(CheckpointPool::reserved_states(s) == want);
 }
 
+void test_shared_states() {
+    constexpr size_t s = 3 * CheckpointPool::kMinBytes;
+    CHECK(CheckpointBytes::allocator_type::reserve(s, 3));
+    const size_t free = CheckpointPool::reserved_states(s);
+    {
+        CheckpointBytes a(s, 1);
+        CheckpointBytes b = a, c;
+        c = b;
+        CHECK(CheckpointPool::reserved_states(s) == free - 1);   // copies take no block
+        CHECK(CheckpointPool::is_reserved(a.data()) && a.holders() == 3 && b.data() == a.data() && a == b);
+        b.resize(s);   // sized as it was: nothing to write yet
+        CHECK(b.data() == a.data());
+
+        b.edit()[0] = 2;
+        CHECK(b.data() != a.data() && a[0] == 1 && a.holders() == 2 && b.holders() == 1);
+        CHECK(b[0] == 2 && b[1] == 1 && b[s - 1] == 1 && !(a == b));
+        const uint8_t* own = b.data();
+        b.edit()[1] = 2;
+        CHECK(b.data() == own);   // a sole holder writes in place
+
+        c.assign(s, 3);
+        CHECK(a[0] == 1 && a.holders() == 1 && c.size() == s && c[0] == 3);
+        c = a;
+        c.resize(5);
+        CHECK(c.size() == 5 && c[4] == 1 && a.size() == s && a.holders() == 1);
+        c.resize(7, 9);
+        CHECK(c.size() == 7 && c[4] == 1 && c[6] == 9);
+
+        c = a;
+        const uint8_t* block = a.data();
+        const CheckpointBytes moved = std::move(a);
+        CHECK(a.empty() && a.data() == nullptr && moved.data() == block);
+        b = CheckpointBytes();
+        CHECK(CheckpointPool::reserved_states(s) == free - 1);   // two holders, one block
+    }
+    CHECK(CheckpointPool::reserved_states(s) == free);   // the last holder gives it back
+}
+
 }  // namespace
 
 int main() {
     test_states_in_piece_boundaries();
     test_live_pool_whole_state_accounting();
+    test_shared_states();
     if (g_fail) return 1;
     std::printf("checkpoint_pool_states_test: ok\n");
     return 0;

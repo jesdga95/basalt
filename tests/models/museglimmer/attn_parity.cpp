@@ -200,6 +200,7 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
         mg::Attn d;
         d.q = a.q, d.pos = dp, d.gate = a.gate, d.ld_gate = a.ld_gate, d.sh = a.sh;
         d.kv.c[0] = a.kv, d.kv_type = type, d.max_keys = keys;
+        d.max_chunks = mg::attn_max_chunks(d.sh, 84);   // 63 for a full layer, on any card
         d.scratch = scratch, d.act = dout;
         mg::attn_decode(d, n, nullptr);
         std::vector<uint16_t> bits(count);
@@ -406,6 +407,8 @@ int main(int argc, char** argv) {
         bench_prompt("fp8 staged 1024x131072", mg::KvType::F8, 130048, 1024, true);
         bench_prompt("fp8 inline 1024x131072", mg::KvType::F8, 130048, 1024, false);
         bench_prompt("fp16 direct 1024x131072", mg::KvType::F16, 130048, 1024, false);
+        bench_prompt("int8 staged 2048x131072", mg::KvType::I8, 129024, 2048, true);
+        bench_prompt("int8 staged 4096x131072", mg::KvType::I8, 126976, 4096, true);
         return 0;
     }
     run("sliding window 2048, ring of 4128, rows 3000..3299", 2048, 4128, 3000, 300, 0.25);
