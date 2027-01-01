@@ -10,6 +10,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -411,6 +412,48 @@ class Exl3CheckpointTest(unittest.TestCase):
             with self.assertRaises(S.ConvertError):
                 E.Exl3Checkpoint(d)
 
+    def test_expert_job_opens_each_shard_once_and_closes_handles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            make(d)
+            ck = E.Exl3Checkpoint(d)
+            ex = E.Exl3Experts(ck)
+            shards = set(ck.shards)
+            real_open = open
+            counts, opened = {}, []
+
+            def spy_open(file, *args, **kwargs):
+                fh = real_open(file, *args, **kwargs)
+                if isinstance(file, (str, os.PathLike)) and Path(file) in shards:
+                    p = Path(file)
+                    counts[p] = counts.get(p, 0) + 1
+                    opened.append(fh)
+                return fh
+
+            with mock.patch("builtins.open", side_effect=spy_open):
+                blob = E._expert_job(ex.entries[0] + ex.entries[1])
+            self.assertEqual(len(blob), ex.total)
+            self.assertEqual(counts, {s: 1 for s in shards})
+            self.assertTrue(all(fh.closed for fh in opened))
+
+            # Early error return on a non-finite scale vector still closes opened shard handles.
+            p = "model.language_model.layers.0.mlp.experts.0.gate_proj.suh"
+            bad_suh = np.zeros(H, "<f2")
+            bad_suh[0] = np.nan
+            make(d, extra={p: ("F16", (H,), bad_suh.tobytes())})
+            ck2 = E.Exl3Checkpoint(d)
+            # Build entries without failing in _check_range so _expert_job sees the NaN vector.
+            with mock.patch.object(E.Exl3Experts, "_check_range", lambda self: None):
+                ex2 = E.Exl3Experts(ck2)
+            counts.clear()
+            opened.clear()
+            with mock.patch("builtins.open", side_effect=spy_open):
+                err = E._expert_job(ex2.entries[0] + ex2.entries[1])
+            self.assertIsInstance(err, str)
+            self.assertIn("non-finite", err)
+            self.assertTrue(opened)
+            self.assertTrue(all(fh.closed for fh in opened))
+
 
 class ExtentTest(unittest.TestCase):
     """A tensor's bytes are its shape's worth, wherever it lies in a shard."""
@@ -513,6 +556,58 @@ class RangeTest(unittest.TestCase):
         w = X.weight(tr, np.full(128, 16, "<f2"), np.full(128, 16, "<f2"))
         self.assertGreater(np.abs(w).max(), 65504)
         self.assertLessEqual(np.abs(w).max(), np.abs(X.mul1_table().astype(np.float32)).max() * 16 * 16 * 128 * (1 + 1e-9))
+
+    def test_non_finite_scales_are_refused(self):
+        p = "model.language_model.layers.1.mlp.experts.2.down_proj."
+        for part, n, other, other_n in (("suh", FF, "svh", H), ("svh", H, "suh", FF)):
+            for val in (np.nan, np.inf, -np.inf):
+                with self.subTest(part=part, val=val):
+                    vec = np.ones(n, "<f2")
+                    vec[3] = val
+                    zeros = np.zeros(other_n, "<f2")   # even with the partner vector at 0 (inf * 0 -> nan)
+                    self.refused(f"layer 1 expert 2 down_proj: {part} has a non-finite value",
+                                 extra={p + part: ("F16", (n,), vec.tobytes()),
+                                        p + other: ("F16", (other_n,), zeros.tobytes())})
+        with tempfile.TemporaryDirectory() as tmp:
+            make(Path(tmp))
+            with mock.patch.object(X, "mul1_table", return_value=np.array([np.nan], dtype=np.float32)):
+                with self.assertRaisesRegex(S.ConvertError, "weight bound is non-finite"):
+                    E.Exl3Experts(E.Exl3Checkpoint(Path(tmp)))
+
+    def test_check_range_opens_each_shard_once_and_closes_handles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            make(d)
+            ck = E.Exl3Checkpoint(d)
+            shards = set(ck.shards)
+            real_open = open
+            counts, opened = {}, []
+
+            def spy_open(file, *args, **kwargs):
+                fh = real_open(file, *args, **kwargs)
+                if isinstance(file, (str, os.PathLike)) and Path(file) in shards:
+                    p = Path(file)
+                    counts[p] = counts.get(p, 0) + 1
+                    opened.append(fh)
+                return fh
+
+            with mock.patch("builtins.open", side_effect=spy_open):
+                E.Exl3Experts(ck)
+            self.assertEqual(counts, {s: 1 for s in shards})
+            self.assertTrue(all(fh.closed for fh in opened))
+
+            # Closing also happens when _check_range raises on a NaN scale.
+            p = "model.language_model.layers.1.mlp.experts.2.down_proj.svh"
+            bad = np.ones(H, "<f2")
+            bad[0] = np.nan
+            make(d, extra={p: ("F16", (H,), bad.tobytes())})
+            ck2 = E.Exl3Checkpoint(d)
+            counts.clear()
+            opened.clear()
+            with mock.patch("builtins.open", side_effect=spy_open), self.assertRaises(S.ConvertError):
+                E.Exl3Experts(ck2)
+            self.assertTrue(opened)
+            self.assertTrue(all(fh.closed for fh in opened))
 
 
 class PlainTensorTest(unittest.TestCase):
