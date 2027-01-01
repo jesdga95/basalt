@@ -436,6 +436,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         report_conversations();
     };
     bool stream_tried = false;
+    bool stream_refused_before = false;   // a pre-capture stream refused before it began: nothing was written
     // RAM does not admit the whole image: what the disk tier takes is written from the session instead, before the
     // RAM tier makes room for an image that will not come
     if (disk_wants && chosen_park_route(session().streams_cells(), tier_refuses || queue_refuses,
@@ -450,6 +451,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
             report_stream_park(result, t0);
             return true;
         }
+        stream_refused_before = true;   // the post-capture stream may still be asked once the image exists
         // Refused before it began - a write from a session already going on, the disk tier's own byte check, or RAM
         // for the write's buffers - so nothing was written and no admission was spent: the routes below are the ones
         // the whole image would have been offered, which is why a park the stream could not make is not a park lost.
@@ -519,8 +521,10 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     }
     if (to_disk) {
         // SavedConversation::bytes() charges vector capacities; recheck the actual image before queuing it.
+        bool queue_put = true;
         if (basalt::program::serve::spill_streams_after_capture(
-                park_mode_route(), session().streams_cells(), stream_tried, image.bytes(), disk_queue_cap())) {
+                park_mode_route(), session().streams_cells(), stream_tried && !stream_refused_before,
+                image.bytes(), disk_queue_cap())) {
             const auto t0 = Clock::now();
             std::string se;
             const auto result = stream_park(se);
@@ -530,11 +534,17 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
                 report_stream_park(result, t0);
                 return true;
             }
-            basalt::log::info("basalt serve", "conversation cache: the post-capture stream of %zu tokens was refused "
-                              "before it began (%s); the captured image is offered to the writer's queue instead",
-                              live.size(), se.empty() ? "the disk tier or RAM would not take the write" : se.c_str());
+            // Refused before it began, and image.bytes() > queue_cap is the reason this branch runs:
+            // disk.put would refuse the same image, so offering it to the queue keeps nothing.
+            // Drop the capture and say so; the request itself is unaffected.
+            queue_put = false;
+            image = {};
+            basalt::log::warn("basalt serve", "conversation cache: the post-capture stream of %zu tokens was refused "
+                              "before it began (%s); the captured image is larger than the writer's queue cap, so "
+                              "neither route keeps this park", live.size(),
+                              se.empty() ? "the disk tier or RAM would not take the write" : se.c_str());
         }
-        (void) disk.put(std::move(image), disk_queue_cap());
+        if (queue_put) (void) disk.put(std::move(image), disk_queue_cap());
     } else {
         const size_t bytes = image.bytes();
         if (conversations->put(std::move(image), held))
