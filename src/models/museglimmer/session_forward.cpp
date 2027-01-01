@@ -2,6 +2,7 @@
 // layers' body and the draw.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/core/device.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -283,10 +284,11 @@ void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, 
 // layer's
 constexpr int64_t kWarmKeys = 8192;
 
-void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree, int64_t dma_prefix, SplitGraph* share) {
+void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree, int64_t dma_prefix, SplitGraph* share,
+                     const int32_t* pos_override, float* dacc, float* const* tap_out, bool do_taps) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
-    const int32_t* pos = x.io + x.R;
+    const int32_t* pos = pos_override ? pos_override : (x.io + x.R);
     const int32_t* tree_pos = tree ? x.tree : nullptr;
     const bool async_stage = m_.kv_host_vmm() && x.kv_copy != nullptr && x.kv_stage_slots >= 2;
     const auto next_global = [&](int from) {
@@ -350,7 +352,8 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
-        // chunk_bound already reaches its 64-block limit at 1024 keys. The grid can cover the whole context
+        a.max_chunks = attn_max_chunks(s, core::plan_sms());   // the planning card's, so a split computes one card's bits
+        // chunk_bound already reaches its limit, at most 64 blocks, at 1024 keys. The grid can cover the whole context
         // on every replay. Each row still selects its own chunks from its staged position on the device.
         a.max_keys = s.window > 0 ? s.window : std::max<int64_t>(1024, m_.context());
         a.scratch = x.attn_scr;
@@ -428,9 +431,14 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             else wg::norm_pack(x.x, fe.next_w, g_.rms_eps, E, rows, x.act, nullptr, st);
         }
         for (int j = 0; j < kTaps; ++j) {
-            if (kTapLayers[j] != l) continue;
-            if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);
-            else if (sh_->split->tap[(size_t) j]) bk::copy_from_mapped(sh_->split->tap[(size_t) j], x.x, (int64_t) rows * E, st);   // [split]
+            if (!do_taps || kTapLayers[j] != l) continue;
+            if (m_.card_of(l) == 0) {
+                if (dacc) drafter_tap_into(j, x.x, rows, x.draft.dact, dacc, x.draft.dtmp, x.ws, st);
+                else drafter_tap(j, x.x, rows);
+            } else {
+                float* dst = tap_out ? tap_out[(size_t) j] : sh_->split->tap[(size_t) j];
+                if (dst) bk::copy_from_mapped(dst, x.x, (int64_t) rows * E, st);   // [split]
+            }
         }
     }
 }
@@ -461,8 +469,9 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     sampling_ = sp;
     sp.row_offsets = offsets;
     bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
-    if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
-        err = "the pick failed";
+    if (const cudaError_t ce = cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st);
+        ce != cudaSuccess) {
+        err = std::string("pick copy: ") + cudaGetErrorString(ce);
         return nullptr;
     }
     return pick_h_;

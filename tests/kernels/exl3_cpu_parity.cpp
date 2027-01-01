@@ -18,11 +18,11 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/platform/clock.hpp"
 #include "exl3_reference.hpp"
 
 #include <algorithm>
 #include <climits>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>

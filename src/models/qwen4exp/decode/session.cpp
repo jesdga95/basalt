@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/platform/clock.hpp"
 #include <algorithm>
 
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -21,7 +22,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -234,12 +234,14 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
 
 bool slot_state_remap(SessionState& s, std::string& err) {
     // the state's ranges were backed again, zeroed (mode 0 page tables are the shared identity, outside them;
-    // mode 1 resets its residency map so a lazy slot starts empty).
+    // mode 1 resets its residency map and disk state so a fresh slot starts empty).
+    if (s.kv_disk != nullptr) s.kv_disk->reset_state();
     bool reset = false;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
         QsaState& st = s.qsa_states[s.qsa_ord0 + j];
         if (st.kv_mode == 1) {
             if (!basalt::kernels::kv_stream_reset(st.map, nullptr, &err)) return false;
+            if (st.kv_disk != nullptr) st.kv_disk->rewind_blocks(st.kv_disk_layer, 0);
             reset = true;
         }
     }

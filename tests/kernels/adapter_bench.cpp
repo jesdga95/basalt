@@ -2,11 +2,11 @@
 // Each figure is the replay of one graph of 64 launches in a row on one stream, over 64.
 #include "basalt/kernels/adapter.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>

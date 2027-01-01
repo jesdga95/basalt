@@ -1,5 +1,6 @@
 // src/platform/cpu.cpp - see include/basalt/platform/cpu.hpp.
 #include "basalt/platform/cpu.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -447,6 +448,7 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
     const detail::CoreClasses classes = detail::core_classes(allowed, caps, in_core, in_atom);
     for (size_t i = 0; i < all_cpus.size(); ++i) all_cpus[i].cap = caps[i];
     const long mid_cap = classes.split;
+    topo.guest_topology = host_os_name() == "WSL2";
     topo.is_hybrid = classes.hybrid;
     topo.cpus = (int) all_cpus.size();
     if (topo.is_hybrid) {

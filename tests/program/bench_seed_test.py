@@ -1,4 +1,4 @@
-"""Only a seeded decode or prefill run records a seed in the bench report."""
+"""Check the seed and the prompt counts recorded in the bench report."""
 import json
 import subprocess
 import sys
@@ -14,7 +14,11 @@ def main(bench, engine):
 
     largest = str(2**64 - 1)
     assert report("-t", "prose", "--seed", largest)["seed"] == largest
-    assert report("-p", "1024", "--seed", "11")["seed"] == "11"
+    prefill = report("-p", "1024", "--seed", "11")
+    assert prefill["seed"] == "11"
+    row, = prefill["results"]
+    assert row["reused_tokens"] == 2 and row["prompt_ms"] == 2, row
+    assert row["engine_tok_s"] == (row["prompt_tokens"] - 2) * 500, row
     assert "seed" not in report("-t", "prose")
     # Missing references give an error report without running a model.
     with tempfile.TemporaryDirectory() as tmp:

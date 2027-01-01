@@ -120,8 +120,9 @@ The cogwheel in the top bar opens the server's `--config` file as text, over the
 new line with a `+`, the old one dim above it. Save writes the file, and the line beside it says how
 things stand. The X, Escape or a click outside closes the editor, after a question when there is an unsaved edit.
 
-- **Checks while you type:** the ones a start makes, each with its line, and the closest real name for an unknown key. Key names
-  complete as you type them. Save is off while something is wrong.
+- **Checks while you type:** the ones a start makes, each with its line, and the closest real name for an unknown key. The editor
+  also flags a repeated key in a block or at the top of the file, such as a second `models` list. Key names complete as you type
+  them. Save is off while something is wrong.
 - **Salty's changes:** Apply on his card opens the file with his lines marked, beside the chat where the window has room for both.
   Save writes them. Closing leaves the file as it is and the card in the chat. With an unsaved edit in the editor his change is
   put on that, and Save writes both.
@@ -182,7 +183,11 @@ before the cost of the hardware and its power.
 The counts and prices are kept in a totals file beside the config (with several models, one per model), so they survive
 a restart; with no config file and no `totals-file` they last until the server stops. Reset totals starts the count fresh and keeps the old file
 as `.prev.json`. The same prices can be set at start, where the command line wins over the saved ones, or changed with
-`POST /api/pricing`: the `cost-*` and `totals-*` [settings](configuration/index.md).
+`POST /api/pricing`. See the `cost-*` and `totals-*` [settings](configuration/index.md).
+
+The pricing dialog keeps the model shown when you opened it, even if another model starts serving requests.
+For `POST /api/pricing` and `POST /api/totals-reset`, the optional `model` field names the configured model whose
+totals to change. Omitting it selects the model shown when the server handles the request.
 
 If access to the totals file is denied, the server warns once and tries again after each completed request.
 The next successful save includes the counts accumulated while the file was unavailable.

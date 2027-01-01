@@ -73,9 +73,10 @@ void bf16_gemv_fp32_mmvf_multi_rb(const float* x, int64_t ldx, const uint16_t* w
                                   int64_t n_in, int64_t n_out, int n_tok, int rb, void* stream);
 /// Two matrices of the same input width over the same n_tok rows in one launch: y0[t * ldy0 + j] = w0 row j . x row
 /// t (j < n0), y1[t * ldy1 + j] = w1 row j . x row t (j < n1); every output bit-identical to its own single-row
-/// bf16_gemv_fp32_mmvf call.
+/// bf16_gemv_fp32_mmvf call. When the optional device count is at most skip_through, the caller does
+/// not consume y1. Blocks working only on that output may skip their rows. y0 is always complete.
 void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, float* y0, int64_t ldy0, int64_t n0,
                               const uint16_t* w1, float* y1, int64_t ldy1, int64_t n1, int64_t n_in, int n_tok,
-                              void* stream);
+                              void* stream, const int32_t* count = nullptr, int skip_through = 0);
 
 }  // namespace basalt::kernels

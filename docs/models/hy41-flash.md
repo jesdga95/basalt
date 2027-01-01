@@ -121,6 +121,12 @@ python3 tools/convert/convert.py --into Hy4.1-INT4-copy.basalt --undo-dir undo-d
 The converter compares the target and donor drafter settings, allowing the head and its provenance
 to differ. It preserves the original target config. The standalone FP8 drafter head remains unsupported.
 
+If the engine reports a missing correction projection, check that the engine and converter both support
+DFly2.1. The `dfly2` record in the pack's `meta` section should have `logit_correction_rank` 128 and
+`vocab_size` 120832. If either is missing, rebuild from a target-only copy with the matching BF16 shard
+and config. Keep the `logit_correction.*` names. DFly2's `hidden_correction.*` uses different shapes,
+and DFly2.1 still needs the fusion and confidence tensors.
+
 ## Smaller intermediate GGUF
 
 To save intermediate disk space during either conversion, the BF16 GGUF can omit **all** routed expert

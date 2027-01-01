@@ -3,6 +3,7 @@
 // functions the start calls) and the tier's placement (model::plan_tier) from the tier's own reserve. With gpu-mode tensor,
 // each card's share of plan_tp2's split (model_tp2.cpp) and the expert store's slots (tp_split_slots).
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/residency.hpp"
 #include "models/mistral5/routed_split.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
@@ -35,8 +36,6 @@ constexpr uint64_t kContextBytes = 4ull << 20;
 // In gpu-mode peer, measured the same way: the main card holds this much less beside its tier (the prompt path takes less of
 // it), and each second card this much more beside its slots (the exchange's buffers and kernel modules).
 constexpr uint64_t kPeerMainLess = 27ull << 20, kPeerCardBytes = 99ull << 20;
-
-uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
 // The 256-byte-aligned pieces of plan()'s single dense weight arena. `missing` names the first tensor the pack lacks.
 struct Dense {
@@ -216,8 +215,8 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         slot = std::max(slot, (e.blob_bytes + 255) / 256 * 256);
     }
     const uint64_t lendable =
-        (want > kDefaultContext && req.expert_cache <= 0 && !req.resident_budget &&
-         !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
+        (want > kDefaultContext &&
+         automatic_vram_placement(req.expert_cache, req.diag_tier_frozen, req.diag_tier_vram, req.diag_tier_ram))
             ? cell_bytes(lg, kv, mtp) * (uint64_t) (want - kDefaultContext)
             : 0;
     const uint64_t side = tp_cache_side_bytes(floor, ram_total, layers, g.n_expert, vr * g.n_used);
@@ -252,8 +251,10 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     }
     if (const TensorRef* t = pk.find("token_embd")) p.host.pinned += t->bytes;
     p.host.pinned += TpPromptPath::host_bytes(vr);
+    const uint64_t phys = platform::total_physical_memory();
     platform::HostMemory hm;
     const bool have_hm = platform::host_available_memory(hm);
+    if (have_hm) model::reclaim_host(hm, ask.host_reclaimed, phys);
     const uint64_t pin = have_hm ? hm.pinnable : ask.host_available;
     // plan_tp2 stages the encoder before opening the expert store. The dry run has not paid for it yet.
     if (req.vision && g.vision)
@@ -422,6 +423,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         } else {
             platform::HostMemory vis_hm;
             const bool have_hm = platform::host_available_memory(vis_hm);
+            if (have_hm) model::reclaim_host(vis_hm, ask.host_reclaimed, platform::total_physical_memory());
             p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, vis_hm, platform::ram_reserve())
                                      : ImageEncoder::staged_bytes_ring(g);
         }
@@ -464,8 +466,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.cap = req.expert_cache > 0 ? req.expert_cache / layers : -1;
     t.resident_budget = req.resident_budget;
     if (req.mmap_experts) t.diag_tier_ram = 0;
+    const uint64_t phys = platform::total_physical_memory();
     platform::HostMemory hm;
     if (platform::host_available_memory(hm)) {
+        model::reclaim_host(hm, ask.host_reclaimed, phys);
         t.host_available = hm.shared_room(true);
         t.host_physical = hm.physical().shared_room(true);
         t.cgroup_available = hm.cgroup_available;
@@ -473,7 +477,6 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     } else {
         t.host_available = ask.host_available;
     }
-    const uint64_t phys = platform::total_physical_memory();
     t.host_total = hm.capacity(phys).shared_room(true);
     t.host_buffers = p.host.pinned;
     t.ram_reserve = platform::ram_reserve();

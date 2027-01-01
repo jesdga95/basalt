@@ -1,6 +1,7 @@
 // src/core/pinned.cu - the pinned host arena.
 #include "basalt/core/pinned.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -11,9 +12,6 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
-#include <mutex>
-#include <thread>
 #include "basalt/log.hpp"
 
 namespace basalt::core {

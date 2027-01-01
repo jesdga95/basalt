@@ -253,7 +253,7 @@ inline std::vector<int32_t> ref_select(const std::vector<double>& scores, int64_
     std::vector<int32_t> idx((size_t) n_kv);
     for (int64_t j = 0; j < n_kv; ++j) idx[(size_t) j] = (int32_t) j;
     if (dense) return idx;
-    const int64_t width = std::min<int64_t>(n_kv, top_k + REF_R - 1);
+    const int64_t width = std::min(n_kv / REF_R, top_k / REF_R) * REF_R + n_kv % REF_R;
     std::stable_sort(idx.begin(), idx.end(), [&](int32_t a, int32_t b) {
         const double sa = scores[(size_t) a], sb = scores[(size_t) b];
         if (sa != sb) return sa > sb;

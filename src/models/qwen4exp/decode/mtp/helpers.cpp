@@ -16,25 +16,9 @@ basalt::kernels::QsaShapes shapes_of(const ModelGeometry& g) {
 }
 
 bool read_file(const FileRange& r, std::vector<uint8_t>& out) {
-    if (r.empty() || !r.exists()) return false;
-    if (r.held) {
-        out = *r.held;
-        return true;
-    }
-    // `fread` passes a request bigger than the stream buffer straight to the read call.
-    FILE* f = basalt::platform::open_file_utf8(r.path, "rb");
-    if (f == nullptr) return false;
-    // A `FILE*` has no destructor and the short-read path below returns early: the guard closes on every path.
-    struct Closer {
-        FILE* f;
-        ~Closer() { if (f != nullptr) std::fclose(f); }
-    } closer{f};
-    const uint64_t n = r.size();
-    // The expert files are far larger than 4 GiB, so the seek has to be a 64-bit one.
-    if (basalt::platform::fseek64(f, r.offset, SEEK_SET) != 0) return false;
-    basalt::platform::advise_willneed(basalt::platform::file_fd(f), r.offset, n);
-    out.resize((size_t) n);
-    return n == 0 || std::fread(out.data(), 1, (size_t) n, f) == (size_t) n;
+    if (r.empty()) return false;
+    std::string err;
+    return read_range(r, out, err);
 }
 
 

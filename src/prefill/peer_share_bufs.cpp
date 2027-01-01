@@ -168,6 +168,7 @@ bool PeerShare::Impl::ensure_act_dev(size_t need) {
 
 bool PeerShare::Impl::ensure_reduce(size_t need) {
     if (need == 0) return false;
+    if (d_acc_fixed) return d_acc != nullptr && d_acc_bytes >= need;
     if (d_acc && d_acc_bytes >= need && (!d.reduce_primary || d_acc_bytes < need + (64ull << 20))) return true;
     if (d.reduce_primary && d_acc_bytes < need) free_extra_stage();
     drain();
@@ -242,7 +243,7 @@ void PeerShare::Impl::ensure_extra_stage(int prepared_n) {
 
 void PeerShare::Impl::free_reduce() {
     free_extra_stage();
-    if (d_acc) {
+    if (d_acc && !d_acc_fixed) {
         drain();
         const core::OnDevice od(peer);
         if (s_prod) cudaStreamSynchronize(s_prod);
@@ -309,7 +310,7 @@ PeerShare::Impl::~Impl() {
             for (cudaEvent_t e : {ev_done[b], ev_out[b]})
                 if (e) cudaEventDestroy(e);
         ctx.reset();
-        if (d_acc) cudaFree(d_acc);
+        if (d_acc && !d_acc_fixed) cudaFree(d_acc);
         if (d.reduce_primary) {
             if (d_act) cudaFree(d_act);
             if (xq) cudaFree(xq);
@@ -353,6 +354,7 @@ uint64_t PeerShare::host_bytes(const Dims& d) {
 bool PeerShare::can_reduce(int n_tokens) const {
     if (!m_ || n_tokens <= 0 || n_tokens > m_->d.max_tokens) return false;
     const size_t need = (size_t) n_tokens * (size_t) m_->d.n_embd * 4;
+    if (m_->d_acc_fixed) return m_->d_acc != nullptr && m_->d_acc_bytes >= need;
     if (m_->d_acc_bytes >= need) return true;
     const core::OnDevice od(m_->peer);
     size_t free_b = 0, total_b = 0;

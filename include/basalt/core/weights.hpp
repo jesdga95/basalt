@@ -95,6 +95,14 @@ struct WeightRef {
     /// scales [ne1]; null when the pack has none for this tensor.
     const void* i8 = nullptr;
     const void* i8_scales = nullptr;
+    /// Dense STQ-Trellis (PAIR1) form of a projection (meta.dense_stq): pair-major trellis + suh[ne0] + svh[ne1] fp16.
+    const uint8_t* stq_trellis = nullptr;
+    const uint16_t* stq_suh = nullptr;
+    const uint16_t* stq_svh = nullptr;
+    int stq_rate_n = 0;            ///< even rate in 24..64 (0 = not STQ)
+    int stq_window = 16;           ///< codeword width: 16 (W16) or 18 (W18)
+    const void* stq_scratch = nullptr;   ///< shared StqDecodeScratch* for single-token decode (same ordered-stream contract as native_q8_1)
+    bool has_stq() const { return stq_trellis != nullptr && stq_rate_n > 0; }
     /// An E4M3 matrix (the pack's hc_fp8 rows, WeightTable::add_fp8): `data` holds the codes [ne1][ne0], this the BF16
     /// row scales [ne1]; null for every other row.
     const void* fp8_scales = nullptr;
@@ -159,6 +167,10 @@ public:
     bool add_fp8(const std::string& name, int64_t ne0, int64_t ne1, const void* codes, const void* scales);
     /// Attach a row's int8 form (WeightRef::i8).  False when there is no such row.
     bool set_i8(const std::string& name, const void* codes, const void* scales);
+    /// Attach a row's dense STQ-Trellis (PAIR1) form. False when the row does not exist, already has another form
+    /// (native_data, i8, or stq), or rate_n/window is invalid.
+    bool set_stq(const std::string& name, const uint8_t* trellis, const uint16_t* suh, const uint16_t* svh,
+                 int rate_n, int window, const void* decode_scratch);
     /// Serve a row from a native matrix (WeightRef::native_data) of another form. False when there is no such row or it
     /// already has one.
     bool set_native(const std::string& name, const void* data, int type, void* q8_1_scratch);

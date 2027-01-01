@@ -3,6 +3,8 @@
 // conversation_checkpoint_bytes): each equals what the allocator it stands for lays out (host only, no pack file).
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
@@ -153,6 +155,49 @@ int main() {
     la.serve = true;
     la.slot0_is_solo = true;
     la.prompt_reads = true;
+    {
+        kernels::cpu::NativeFmt f;
+        std::string err;
+        check(kernels::cpu::native_fmt(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, g.n_embd, g.n_ff, f, err), "NVFP4 expert layout");
+        kernels::cpu::ExpertLayout layout;
+        layout.native = true;
+        layout.n_layers = g.n_layers;
+        layout.n_expert = g.n_expert;
+        layout.max_blob = f.bytes;
+        layout.fmt.assign((size_t) g.n_layers, f);
+        Options o;
+        o.serve = true;
+        o.batch = 1;
+        auto solo = la;
+        solo.solo = generate::solo_verify(o);
+        o.kv_resident = 4096;
+        check(!generate::solo_verify(o), "streamed windows keep host storage");
+        o.kv_resident = 0;
+        o.batch = 2;
+        check(!generate::solo_verify(o), "multiple slots keep host storage");
+        o.batch = 1;
+        o.gpus.mode = program::GpuMode::Peer;
+        check(!generate::solo_verify(o), "peer windows keep host storage");
+        const auto bytes = [&](int rows) {
+            return core::Verifier::arena_bytes(g, nullptr, la.n_vocab, la.k, la.max_cells, rows, true);
+        };
+        {
+            kernels::cpu::ExpertLayoutScope scope(layout);
+            for (int rows : {2, 8, 32, 33, 256}) {
+                const uint64_t saved = rows <= 32 ? ((48 * f.bytes + 255) & ~255ull) + rows * la.k * g.n_embd * 4 : 0;
+                check(generate::window_bytes(la, rows) == bytes(rows) + saved && bytes(rows) % 256 == 0 &&
+                          generate::late_bytes(solo, rows, 0, false).windows == bytes(rows),
+                      "only a complete device window drops staging and hit rows");
+            }
+            check(!generate::late_bytes(solo, 0, 0, false).windows, "no arena for zero rows");
+            check(core::Verifier::arena_bytes(g, nullptr, la.n_vocab, 9, la.max_cells, 29, true) ==
+                      core::Verifier::arena_bytes(g, nullptr, la.n_vocab, 9, la.max_cells, 29),
+                  "a window over the device plan entry limit keeps host storage");
+        }
+        layout.fmt.back().d_type = GGML_TYPE_Q5_K;
+        kernels::cpu::ExpertLayoutScope mixed(layout);
+        check(generate::window_bytes(la, 8) == bytes(8), "one non-NVFP4 layer keeps the host path");
+    }
     la.window_slots = 4;
     la.checkpoint_layers = g.n_layers;
     la.draft_bind = 3ull << 20;
@@ -168,6 +213,19 @@ int main() {
     la.peer_prompt = 5ull << 20;
     check(generate::late_bytes(la, 32, budget, false).held() == sized.held() + la.peer_prompt,
           "the peer prompt's main-card allocation is reserved before the cache");
+    // ---- the GDN fold's pending rows: counted only where its rule holds
+    using V = core::Verifier;
+    check(V::fold_rule(g, true, 4, true, true, true, false, 8), "the fold's rule: two or more slots on one card, MTP alone, text");
+    check(!V::fold_rule(g, true, 4, true, true, true, false, 9) &&
+              !V::fold_rule(g, true, 1, true, true, true, false, 8) && !V::fold_rule(g, true, 4, false, true, true, false, 8) &&
+              !V::fold_rule(g, true, 4, true, false, true, false, 8) && !V::fold_rule(g, true, 4, true, true, false, false, 8) &&
+              !V::fold_rule(g, true, 4, true, true, true, true, 8) && !V::fold_rule(g, false, 4, true, true, true, false, 8),
+          "no fold with one slot, a layer split, slots taking turns, a block drafter, image input or no server");
+    la.gdn_fold = true;
+    const uint64_t fold_rows = V::slots_arena_bytes(g, la.k, 4, 32, true) - V::slots_arena_bytes(g, la.k, 4, 32, false);
+    check(fold_rows > 0 && generate::window_bytes(la, 32) == sized.windows + fold_rows,
+          "the fold's pending rows in the windows' bytes");
+    la.gdn_fold = false;
 
     // ---- what a batch start without the elastic KV's tail leaves out of its cache for the slots' first use
     const uint64_t counts = (uint64_t) core::Verifier::batch_graph_count(32), per = 8ull << 20;
@@ -428,7 +486,39 @@ int main() {
                   "split streamed int8 keeps batch elastic floor (4096)");
             check(generate::elastic_kv_floor_cells(split_int8, 65536, false, false) == 0, "missing VMM forces eager KV");
             split_int8.kv_disk = "cache";
-            check(generate::elastic_kv_floor_cells(split_int8, 65536, false, true) == 0, "disk KV stays eager");
+            split_int8.batch = 0;
+            check(generate::elastic_kv_floor_cells(split_int8, 32768, false, true) == 0,
+                  "solo disk KV at 32768 fits solo floor (0)");
+            check(generate::elastic_kv_floor_cells(split_int8, 65536, false, true) == core::kElasticKvBase,
+                  "solo disk KV past 32768 uses solo elastic floor (32768)");
+            split_int8.batch = 1;
+            check(generate::elastic_kv_floor_cells(split_int8, 65536, false, true) == core::kElasticKvBaseBatch,
+                  "single-slot disk KV uses batch elastic floor (4096)");
+            {
+                core::qsa_set_kv_int8(true);
+                core::qsa_set_kv_resident(20480);
+                core::qsa_set_kv_disk_dir("cache");
+                model::CardMemory disk_card{};
+                const int64_t disk_ctx = 524288;
+                const uint64_t gran_disk = core::KvArena::map_granularity();
+                const int64_t disk_floor = generate::elastic_kv_floor_cells(split_int8, disk_ctx, false, true);
+                const uint64_t disk_fixed = core::session_bytes(g, disk_ctx, g.n_expert_used, 0, g.n_layers, true);
+                const uint64_t disk_floor_b =
+                    core::session_kv_floor_bytes(g, disk_ctx, 0, g.n_layers, true, gran_disk, disk_floor);
+                const uint64_t disk_full_b =
+                    core::session_kv_floor_bytes(g, disk_ctx, 0, g.n_layers, true, gran_disk, disk_ctx);
+                const uint64_t disk_tail =
+                    generate::size_sessions(disk_card, split_int8, g, nullptr, 8, disk_ctx, disk_floor, 0);
+                check(disk_floor == core::kElasticKvBaseBatch && disk_card.kv == disk_fixed + disk_floor_b &&
+                          disk_card.kv_full == disk_fixed + disk_full_b && disk_tail == disk_full_b - disk_floor_b &&
+                          disk_tail > 0,
+                      "512K disk KV elastic size_sessions matches elastic floor/full/tail bytes");
+                core::qsa_set_kv_disk_dir("");
+            }
+            split_int8.vram_elastic = true;
+            check(generate::elastic_kv_floor_cells(split_int8, 65536, false, true) == 0,
+                  "disk KV with --vram-elastic forces eager KV");
+            split_int8.vram_elastic = false;
             split_int8.kv_disk.clear();
             split_int8.gpus.mode = program::GpuMode::Tensor;
             check(generate::elastic_kv_floor_cells(split_int8, 65536, false, true) == 0, "TP forces eager KV");

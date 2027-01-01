@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "gdn_fold.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
 #include "basalt/kernels/wait_abort.hpp"
@@ -47,7 +48,7 @@ bool Verifier::WindowRecorder::ple_fork() {
 
 bool Verifier::WindowRecorder::inputs() {
     using namespace basalt::kernels;
-    if (v_.prof_on_ && !v_.batch_rec_) gpu_stamp(v_.prof_, (int) (g.n_layers * kProfPer + 2), cs);
+    stamp(g.n_layers, 2);
     // layer 1's PLE projections read only the host-gated rows: they run on a side branch, forked once no mid chain is
     // left before layer 1's join (ple_fork), so its spin kernel never holds an SM the mid chain needs; in the
     // zero-doorbell graph too, where ar_handoff raises the rows' flag with its own
@@ -68,7 +69,7 @@ bool Verifier::WindowRecorder::inputs() {
     // ---- the window's inputs, from mapped staging
     {   // the window's rows of each section only (the position sections are MT rows apart)
         MappedSegs sg;
-        sg.add(v_.tok_, v_.m_tok_, T);
+        sg.add(v_.tok_, v_.m_tok_, v_.fork_offsets(T) ? 2 * T : T);
         sg.add(v_.step_, v_.m_step_, (int64_t) T * kStepCount);
         sg.add(v_.pos_, v_.m_pos_, (int64_t) T * NH);
         sg.add(v_.pos_ + MT * NH, v_.m_pos_ + MT * NH, (int64_t) T * NKV);
@@ -85,6 +86,7 @@ bool Verifier::WindowRecorder::inputs() {
         copy_i32_from_mapped((int32_t*) v_.segf_, (const int32_t*) v_.m_segf_, (int64_t) std::min(T, v_.segf_cap_) * kSegRowWords, cs);
         copy_i32_from_mapped((int32_t*) v_.d_qrows_, (const int32_t*) v_.m_qseg_, (int64_t) (kQsaSegMaxRows + kVerifyMaxT) * kQsaSegWords, cs);
         if (ple_on) ple_hist_gather(v_.ple_work_, v_.d_ple_slots_, v_.segb_, HS, T, cs);
+        if (v_.fold_ != nullptr) v_.fold_record_inputs(T, cs);
     }
     // per-row positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
     pos_k = v_.pos_ + MT * NH;

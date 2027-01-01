@@ -5,6 +5,8 @@ namespace basalt::models::ernie55 {
 
 bool ErnieSession::moe_prompt(int l, int moe_l, int T, const float* x_lat, const float* exp_w, float* lat_sum,
                 std::string& err) {
+    if (layer_is_exl3(m_.pack().experts[(size_t) l]))
+        return moe_prompt_stq(l, moe_l, T, x_lat, exp_w, lat_sum, err);
     namespace mmq = prefill::mmq;
     core::ExpertTier* tier = m_.shared_tier(card_).tier.get();
     if (!tier) { err = "ernie55: expert tier not prepared"; return false; }

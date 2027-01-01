@@ -129,6 +129,7 @@ struct GdnCommitSeg {
     const float *h = nullptr, *qkv = nullptr, *gate = nullptr, *beta = nullptr;
     int C = 0, h_k = 0, h_v = 0, n_layers = 0, n_rows = 0;
     int single_in_place = 0;   // a one-row segment's window wrote its state: its commit is the conv history alone
+    int conv_only = 0;         // every segment's commit is its conv history alone (the state's rows go to gdn_fold_stash)
 };
 void gdn_commit_layers_seg(const GdnCommitSeg& a, void* stream, int blocks = 32, int max_n = kVerifySegMaxT);
 /// The PLE history of each row's slot as data: `slots[slot]` is that slot's history (`n` floats).  Gather: work row t =
@@ -231,5 +232,32 @@ void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream);
 /// A sliding attention window: for `n` step records (kStepCount ints each, n_kv at [1]) the selection becomes the
 /// last `window` cells: ids[q * ids_stride + j] = max(0, n_kv - window) + j and the record's width = the count.
 void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, void* stream);
+/// `n` bytes of mapped host memory into device memory.
+void copy_bytes_from_mapped(void* dst, const void* src, size_t n, void* stream);
+/// A draft block's `n` ids and chances into mapped host memory, then *seq_src to `done` once they are visible to the host.
+void draft_finish_signal(const int32_t* ids_src, const float* conf_src, int32_t* ids_dst, float* conf_dst, int n, uint32_t* done,
+                         const uint32_t* seq_src, void* stream);
+
+/// Stage the two selector rows of each new token in the draft vocabulary ring.
+void stage_selector(const int32_t* ids, int32_t* old_ids, int32_t* col_of, int base, int first, int n, int rank,
+                    const uint16_t* pred_all, const uint16_t* succ_all, uint16_t* pred, uint16_t* succ, void* stream);
+
+/// An accepted final sibling replaces one speculative row before the normal prefix commit.
+/// GDN and the indexer keep replay inputs. K/V, the head, history and draft taps hold outputs.
+struct ForkRows {
+    float *qkv, *h, *gate, *beta, *index, *history;
+    uint16_t* taps;
+    float *mixed, *logits;
+    int dim, vocab;
+    int channels, heads, index_dim, history_dim, tap_dim;
+    int layers, qsa, mt, first, from, to, page, kv_heads, width, nvfp4_row_bytes;
+    struct Pools {
+        int8_t *k, *v;
+        uint16_t *ks, *vs;
+        uint8_t *k4, *v4;
+        const int32_t* table;
+    } pool[16];
+};
+void compact_fork(ForkRows rows, void* stream);
 
 }  // namespace basalt::kernels

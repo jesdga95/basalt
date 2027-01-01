@@ -4,6 +4,7 @@
 #include "basalt/core/weights.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -65,10 +66,12 @@ struct Cursor {    uint8_t* p;    uint64_t used = 0;    template <typename T>   
 /// `s_gemv_q8k` takes the canonical-form attributes; a `WeightRef` carries them, and a tensor that is NOT
 /// quantized has none.  Returns false and names the tensor rather than building a form out of zeroes - which
 /// would decode every code as `0 + bias` and produce a perfectly finite wrong answer.
-static inline bool sform_of(const WeightRef& r, basalt::kernels::SForm& f, const std::string& name, std::string& err) {    if (!r.quantized()) {        err = name + " is not a quantized tensor, so it has no S-form";        return false;    }    f.code_bits = r.code_bits;    f.code_bias = r.code_bias;    f.group_elems = r.group_elems;    f.codebook = r.codebook_iq4nl ? basalt::kernels::Codebook::Iq4Nl : basalt::kernels::Codebook::Affine;    f.has_offset = r.has_offset;    f.act_kind = r.act_kind;
+static inline bool sform_of(const WeightRef& r, basalt::kernels::SForm& f, const std::string& name, std::string& err) {    if (r.has_stq()) return true;    // a dense STQ-Trellis projection (meta.dense_stq): `gemv_quantized` dispatches on it, no S-form is read
+    if (!r.quantized()) {        err = name + " is not a quantized tensor, so it has no S-form";        return false;    }    f.code_bits = r.code_bits;    f.code_bias = r.code_bias;    f.group_elems = r.group_elems;    f.codebook = r.codebook_iq4nl ? basalt::kernels::Codebook::Iq4Nl : basalt::kernels::Codebook::Affine;    f.has_offset = r.has_offset;    f.act_kind = r.act_kind;
 // carried, not derived - see the note on `SForm::act_kind`
 return true;}
 static inline bool plane_ptrs(const WeightRef& r, const std::string& name, Planes& out, std::string& err) {
+if (r.has_stq()) return true;    // a dense STQ-Trellis projection (meta.dense_stq): no canonical planes; `gemv_quantized` dispatches on it
 // S2, S4 AND S8 ALL SPLIT THE SAME WAY.  The plane LOCATION does not depend on the code width - the three sizes come
 // from the index and are checked against the tensor below - so the guard is here to catch a tensor that is not
 // quantized at all, not to pick a decoder.  WHICH KERNEL reads the planes is the caller's choice and the two differ: an
@@ -88,8 +91,40 @@ if (r.code_bits != 2 && r.code_bits != 4 && r.code_bits != 8) {        err = nam
 //
 // `x80` and `xq8k` are the two quantized images of the SAME activation; a caller produces both once and this
 // picks.  Producing only the one it thinks it needs is how the assumption gets baked in.
+/// A row's dense STQ-Trellis form (meta.dense_stq) as the decode kernel's matrix: false when the row has none.
+static inline bool stq_mat_of(const WeightRef& r, basalt::kernels::StqDenseMat& m) {
+    if (!r.has_stq()) return false;
+    m.trellis = r.stq_trellis;
+    m.suh = r.stq_suh;
+    m.svh = r.stq_svh;
+    m.rows = r.ne1;
+    m.K = r.ne0;
+    m.rate_n = r.stq_rate_n;
+    m.window = r.stq_window;
+    return true;
+}
 static inline bool gemv_quantized(const WeightRef& w, const Planes& p, const basalt::kernels::SForm& f, const uint8_t* x80, const uint8_t* xq8k,                    float* y, int64_t n_in, int64_t n_out, const std::string& name, void* stream,                    std::string& err, const float* x_f32 = nullptr, bool x_q8_1_ready = false) {
     using namespace basalt::kernels;
+    if (w.has_stq()) {
+        // the dense STQ-Trellis form: FP32 activation in, FP32 out, one token, on the row's shared decode scratch
+        if (!x_f32 || !w.stq_scratch || !stream || n_in != w.ne0 || n_out != w.ne1) {
+            err = name + ": the dense STQ projection requires matching FP32 input, its decode scratch and shape";
+            return false;
+        }
+        try {
+            StqDenseMat m;
+            if (!stq_mat_of(w, m)) {
+                err = name + ": the dense STQ form is incomplete";
+                return false;
+            }
+            const StqDecodeScratch& sc = *reinterpret_cast<const StqDecodeScratch*>(w.stq_scratch);
+            stq_dense_gemm(m, x_f32, false, y, n_out, 1, sc, stream);
+        } catch (const std::exception& error) {
+            err = name + ": " + error.what();
+            return false;
+        }
+        return true;
+    }
     if (w.native_data) {
         if (!x_f32 || !w.native_q8_1 || !stream || n_in != w.ne0 || n_out != w.ne1) {
             err = name + ": native projection requires matching FP32 input and session scratch";
