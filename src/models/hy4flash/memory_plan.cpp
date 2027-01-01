@@ -78,7 +78,37 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         uint64_t dfly = 0;
         if (dfly_weight_bytes(m.pack_, dfly, err)) c.weights += dfly;
     }
-    if (req.vision) p.host.pinned += m.pack_.vision.bytes;
+    std::vector<model::CardRoom> tier_rooms = ask.cards;
+    uint64_t peer_vision = 0;
+    int peer_vision_at = -1;
+    if (req.vision && p.why.empty()) {
+        const bool off = req.vision_device >= 0 && req.vision_device != ask.cards[0].device;
+        if (!off) {
+            p.host.pinned += m.pack_.vision.bytes;
+        } else {
+            size_t weights = 0, need = 0;
+            if (!ImageEncoder::resident_sizing(m.pack_.vision, g.n_embd, weights, need, err)) {
+                p.why = "hy4flash: vision: " + err;
+            } else {
+                int at = -1;
+                for (size_t i = 1; i < ask.cards.size(); ++i)
+                    if (ask.cards[i].device == req.vision_device) at = (int) i;
+                if (at >= 0) {   // a peer card: the encoder's bytes come out of the room its expert slots are dealt from
+                    if (need > ask.cards[(size_t) at].free) {
+                        p.why = "--vision-gpu " + std::to_string(req.vision_device) + " needs " + std::to_string(need >> 20) +
+                                " MiB, " + std::to_string(ask.cards[(size_t) at].free >> 20) + " MiB are free on GPU " +
+                                std::to_string(req.vision_device);
+                    } else {
+                        tier_rooms[(size_t) at].free -= need;
+                        peer_vision = need;
+                        peer_vision_at = at;
+                    }
+                } else {
+                    model::plan_offload(p, ask, "vision", req.vision_device, weights, need > weights ? need - weights : 0);
+                }
+            }
+        }
+    }
     if (m.pack_.engram.present) {
         p.host.ple_mode = req.ple_io.empty() ? "direct" : req.ple_io;
         if (req.ple_io == "ram") p.host.ple = m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes;
@@ -137,11 +167,15 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.ram_reserve = platform::ram_reserve();
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first
     peers.cards = &req.gpus;
-    peers.rooms = ask.cards;
+    peers.rooms = tier_rooms;
     peers.keep = core::PeerExperts::device_overhead_bytes(spec.n_embd, spec.n_ff);
     peers.reserve = (uint64_t) spec.peer_reserve_mib << 20;
     for (size_t i = 0; i < spec.peer_reserves_mib.size(); ++i) peers.reserves.push_back((uint64_t) spec.peer_reserve_for(i) << 20);
     model::plan_tier_card(c, t, n_moe, "hy4flash: not enough device memory for the expert tier", p, req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
+    if (peer_vision_at >= 0 && peer_vision_at < (int) p.cards.size()) {   // its expert room already excludes these bytes
+        p.cards[(size_t) peer_vision_at].free = ask.cards[(size_t) peer_vision_at].free;
+        p.cards[(size_t) peer_vision_at].vision += peer_vision;
+    }
 }
 
 }  // namespace basalt::models::hy4flash

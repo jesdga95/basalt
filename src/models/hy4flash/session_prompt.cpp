@@ -382,9 +382,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 // contribution is masked (valid 0) and, to the rows after it, it is a padded history entry. The history therefore holds -1 for
 // an image row, which engram_ids reads as "no n-gram" on both counts.
 model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
-    const core::OnDevice on(m_.device());
     ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "hy4flash: started without --vision"};
+    const core::OnDevice on(enc.device());
+    if (!on.ok()) return {model::Status::Error, "hy4flash: cannot select the image encoder's CUDA device"};
     vision::Image img;
     ImagePlan plan;
     std::string err;
@@ -392,7 +393,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     // the encoder's region goes where a short prompt's buffers go (open_prompt): in what the tier left free, then in the
     // slots beside the base arena, then in the fewest base slots that make room for it (a bounded lend), and only then in
     // the room of every slot the tier lends; images_done gives them back with their experts
-    for (int step = 0; enc.needs_region(plan); ++step) {
+    for (int step = 0; !enc.offloaded() && enc.needs_region(plan); ++step) {
         if (enc.reserve(plan, err)) break;
         if (!tier_ || step == 2) return {model::Status::Error, "hy4flash: " + err};
         cudaStreamSynchronize(stream_);
@@ -410,9 +411,13 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
 }
 
 void Session::images_done() {
-    const core::OnDevice on(m_.device());
-    m_.encoder().release();
+    ImageEncoder& enc = m_.encoder();
+    if (enc.staged()) {
+        const core::OnDevice on(enc.device());
+        enc.release();
+    }
     if (!vis_shrunk_) return;
+    const core::OnDevice on(m_.device());
     std::string e;
     if (vis_lent_ && !tier_->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt hy4flash", "the expert tier stays small: %s", e.c_str());
     tier_->grow();

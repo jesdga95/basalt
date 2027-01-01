@@ -32,12 +32,12 @@ prints the choice and shares as one JSON object, and exits. The `basalt serve` s
 
 ### Offload cards (`--vision-gpu`, `--drafter-gpu`)
 
-Mistral 5 Nano and Muse Glimmer accept `vision-gpu` (their in-engine image encoder, with `--vision`) and Muse Glimmer accepts
+Mistral 5 Nano, Muse Glimmer and Hy4-flash accept `vision-gpu` (their in-engine image encoder, with `--vision`) and Muse Glimmer accepts
 `drafter-gpu` (its DFlash 2 drafter). Both name a card like `gpu` does (an nvidia-smi number, or a number in
 `CUDA_VISIBLE_DEVICES`). The card must be visible and a Blackwell card this build runs kernels on; any other card is refused
-before loading. The flag may name the main card (default placement) or one of the model's other cards (Mistral peer: the
-encoder lives on that peer card and its bytes come out of the room the peer's expert slots are dealt from); Muse Glimmer's
-`gpu-mode split` refuses both flags.
+before loading. The flag may name the main card (default placement) or one of the model's other cards (Mistral 5 Nano and Hy4-flash peer: the
+encoder lives on that peer card and its bytes come out of the room the peer's expert slots are dealt from); Muse Glimmer's and Hy4-flash's
+`gpu-mode split` refuse `vision-gpu` on another card (Muse Glimmer refuses both flags).
 
 The start line names the offload cards (`; offload: image encoder on GPU 1 (RTX 5080); drafter on GPU 1 (RTX 5080)`). The
 plan's JSON carries an `"offload"` array only when flags were given:
@@ -95,7 +95,7 @@ The memory section of that answer on a 16 GB card, two of its five `largest_cont
 | `why` | For `no`, what is short, in the start's own words. |
 | `experts` | The model's routed experts and their bytes (0 for a dense model). |
 | `cards[]` | Each card in the start's order: `device` (the start's CUDA number, 0 the main card), `visible` (its place in the plan's `cards` list), `role` (`main`, `peer` for a card that holds experts beside it, `split` for a card that runs later layers). |
-| `offload_cards[]` | Present when `--vision-gpu` or `--drafter-gpu` names a card outside the model's `cards`: one entry per such card, with the same fields as `cards[]` and `role` `vision`, `drafter` or `vision+drafter` when both share the card. `weights` and `workspace` hold the resident encoder/drafter bytes and work region/scratch, `reserve` any room kept free, and `used` their sum; a refusal sets `why` naming the flag, card and both numbers. An offload flag on a model card (Mistral peer) is counted on that card's `vision` field and its expert room instead. |
+| `offload_cards[]` | Present when `--vision-gpu` or `--drafter-gpu` names a card outside the model's `cards`: one entry per such card, with the same fields as `cards[]` and `role` `vision`, `drafter` or `vision+drafter` when both share the card. `weights` and `workspace` hold the resident encoder/drafter bytes and work region/scratch, `reserve` any room kept free, and `used` their sum; a refusal sets `why` naming the flag, card and both numbers. An offload flag on a model card (Mistral 5 Nano or Hy4-flash peer) is counted on that card's `vision` field and its expert room instead. |
 | `free`, `total` | The card's memory as read before the start, `free` with `reclaimed`. |
 | `reclaimed` | What `--plan-reclaim-mib` counted free on the card on top of the driver's figure (0 without it). |
 | `reserve` | What the start keeps free on it: the VRAM reserve, and for a KV pool the spare it leaves beside it. |
@@ -147,6 +147,10 @@ The dry run covers:
 - DeepSeek V4.1 Flash, Hy4-flash and ERNIE 5.5 Flash: one card, and peer with any number of peers. The expert tier's placement as
   the start sizes it: the homes each card holds through a prompt at the whole context, the copies beside a short prompt at start,
   the second cards' blocks of layers, and what the RAM tier and the file hold.
+  Hy4-flash's `--vision-gpu N` moves the in-engine image encoder to card N, resident there (weights, stream,
+  cuBLAS handle and a region sized for the largest picture) and encoded on a worker beside the decode slots; the plan
+  checks its bytes against that card's room (or takes them out of a peer card's expert room when N is that peer), and
+  `gpu-mode split` refuses the flag on another card.
 
 The other modes and models answer `null` with the reason, Qwen3.8-27B's peer mode (prompt layers on the second card) among them.
 The plan of a split is the start's cut: a card's `kv` is the cells the cut makes room for, which the start backs as conversations

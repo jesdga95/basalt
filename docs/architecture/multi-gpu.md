@@ -237,6 +237,10 @@ Model-specific peer behaviour worth knowing when extending:
   host-staged main-card path borrows tier slots and pins its weights in system memory). Its attention is a fused BF16 flash
   pass over token-major Q/K/V, its rotary table is built once at stage, and `stage` warms the resident card's cuBLAS and
   encoder kernels with one picture so the first request does not pay driver/kernel setup.
+- **Hy4-flash** `--vision-gpu N` (one card or peer, no split): the shared SigLIP2-derived tower on card N keeps its
+  weights, stream, cuBLAS handle and a region sized for the largest picture resident in that card's VRAM (instead of
+  page-locked RAM with a region lent from the expert tier), and an encode runs on a worker beside the decode slots.
+  cuBLAS picks device-specific algorithms, so the encoded rows are equivalent across cards, not bitwise.
 - **Muse Glimmer** `--vision-gpu N` (one card, no split): the image encoder runs on card N: its streams, cuBLAS handle,
   picture region, tower weights and first MLP's BF16 cache stay resident in that card's VRAM, releasing their pinned
   host copy, while the main-card streaming path stays for vision on the main card. An encode runs on a worker beside the

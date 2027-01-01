@@ -42,6 +42,9 @@ public:
     /// when the file system refuses unbuffered reads), parses the header and checks it is the `projector` type.  False
     /// with `err` otherwise.
     bool open(const core::FileRange& range, std::string& err, const char* projector = "qwen3vl_merger");
+    /// Reads only the GGUF header and tensor directory of range (no tensor data read or mapped): hyper-parameters and
+    /// tensor shapes for sizing an encoder. TensorRef::data is null.
+    bool open_meta(const core::FileRange& range, std::string& err, const char* projector = "qwen3vl_merger");
 
     /// Drops the file's bytes: tensor pointers are invalid afterwards, hp() stays.  For callers that copied the weights.
     void release();
@@ -55,6 +58,8 @@ public:
     const TensorRef* need(const std::string& name, uint32_t type, int64_t elems, std::string& err) const;
 
 private:
+    bool parse(const uint8_t* base, const uint8_t* dir_end, uint64_t file_bytes, bool with_data,
+               const std::string& path, std::string& err, const char* projector);
     void* map_ = nullptr;
     platform::MappedFile mapping_;   ///< the file's view, when `map_` is one
     bool mapped_ = false;   ///< `map_` is a file mapping (else allocated memory the file was read into)

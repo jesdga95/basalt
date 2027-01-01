@@ -107,60 +107,19 @@ void Mmproj::release() {
 
 Mmproj::~Mmproj() { release(); }
 
-bool Mmproj::open(const core::FileRange& range, std::string& err, const char* projector) {
-    release();
+bool Mmproj::parse(const uint8_t* base, const uint8_t* dir_end, uint64_t file_bytes, bool with_data,
+                   const std::string& path, std::string& err, const char* projector) {
     hp_ = {};
     projector_.clear();
-    size_ = 0;
-    err.clear();
+    tensors_.clear();
     auto fail = [&](const std::string& msg) {
-        release();
+        hp_ = {};
+        projector_.clear();
+        tensors_.clear();
         err = msg;
         return false;
     };
-    const std::string& path = range.path;
-    const uint64_t offset = range.offset, file_bytes = range.size();
-    uint64_t whole = 0;
-    if (range.file) whole = range.file->size();
-    else if (!platform::file_size(path, whole)) return fail("cannot open " + path);
-    if (file_bytes < 32 || offset > whole || file_bytes > whole - offset || (uint64_t) (size_t) file_bytes != file_bytes)
-        return fail("cannot read " + path);
-    size_ = (size_t) file_bytes;
-    // read whole with block-aligned unbuffered reads, so the file cache neither copies nor keeps it; a file system that
-    // refuses them, and a platform with no unbuffered descriptor, is mapped instead
-    {
-        constexpr size_t kAlign = 4096, kChunk = 16u << 20;
-        const int dfd = range.file ? platform::open_unbuffered(range.file->fd()) : platform::open_unbuffered(path);
-        void* mem = nullptr;
-        if (dfd >= 0 && offset % kAlign == 0 && size_ <= SIZE_MAX - (kAlign - 1))
-            mem = basalt::platform::alloc_aligned((size_ + kAlign - 1) / kAlign * kAlign, kAlign);
-        if (mem != nullptr) {
-            size_t got = 0;
-            while (got < size_) {
-                const size_t want = std::min<size_t>(kChunk, (size_ - got + kAlign - 1) / kAlign * kAlign);
-                const int64_t r = basalt::platform::pread(dfd, (uint8_t*) mem + got, want, offset + got);
-                if (r <= 0) break;
-                got += (size_t) r;
-            }
-            if (got >= size_) { map_ = mem; mapped_ = false; }
-            else basalt::platform::free_aligned(mem);
-        }
-        if (dfd >= 0) platform::close_fd(dfd);
-    }
-    if (map_ == nullptr) {
-        std::string why;
-        platform::MapOptions window;   // only the projector's bytes: a section of a pack must not map the whole pack
-        window.offset = offset;
-        window.bytes = file_bytes;
-        auto m = range.file ? platform::MappedFile::open_ro_fd(range.file->fd(), path, &why, window)
-                            : platform::MappedFile::open_ro(path, &why, window);
-        if (!m) return fail("cannot map " + path);
-        mapping_ = std::move(*m);
-        map_ = const_cast<uint8_t*>(mapping_.data());
-        mapped_ = true;
-    }
-    const uint8_t* base = (const uint8_t*) map_;
-    Cursor c{base, base + size_};
+    Cursor c{base, dir_end};
     if (c.get<uint32_t>() != 0x46554747u) return fail(path + " is not a GGUF file");
     if (c.get<uint32_t>() != 3) return fail("unsupported GGUF version");
     const uint64_t n_tensors = c.get<uint64_t>(), n_kv = c.get<uint64_t>();
@@ -258,10 +217,10 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
     }
     if (!c.ok) return fail("truncated GGUF tensor directory");
     const size_t hdr = (size_t) (c.p - base);
-    if (hdr > size_ || (size_t) (align - 1) > SIZE_MAX - hdr) return fail("GGUF header exceeds file size");
+    if (hdr > file_bytes || (size_t) (align - 1) > SIZE_MAX - hdr) return fail("GGUF header exceeds file size");
     const size_t data0 = (hdr + align - 1) / align * align;
-    if (data0 > size_) return fail("GGUF tensor data starts past the end of the file");
-    const uint64_t avail = (uint64_t) (size_ - data0);
+    if (data0 > file_bytes) return fail("GGUF tensor data starts past the end of the file");
+    const uint64_t avail = file_bytes - data0;
     for (auto& t : infos) {
         TensorRef r;
         r.name = t.name;
@@ -278,10 +237,101 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
         r.bytes = (size_t) (elems * esz);
         if (t.off > avail || (uint64_t) r.bytes > avail - t.off)
             return fail("tensor " + t.name + " runs past the end of the file");
-        r.data = base + data0 + (size_t) t.off;
+        r.data = with_data ? base + data0 + (size_t) t.off : nullptr;
         tensors_[t.name] = std::move(r);
     }
     return true;
+}
+
+
+bool Mmproj::open(const core::FileRange& range, std::string& err, const char* projector) {
+    release();
+    hp_ = {};
+    projector_.clear();
+    size_ = 0;
+    err.clear();
+    auto fail = [&](const std::string& msg) {
+        release();
+        hp_ = {};
+        projector_.clear();
+        err = msg;
+        return false;
+    };
+    const std::string& path = range.path;
+    const uint64_t offset = range.offset, file_bytes = range.size();
+    uint64_t whole = 0;
+    if (range.file) whole = range.file->size();
+    else if (!platform::file_size(path, whole)) return fail("cannot open " + path);
+    if (file_bytes < 32 || offset > whole || file_bytes > whole - offset || (uint64_t) (size_t) file_bytes != file_bytes)
+        return fail("cannot read " + path);
+    size_ = (size_t) file_bytes;
+    // read whole with block-aligned unbuffered reads, so the file cache neither copies nor keeps it; a file system that
+    // refuses them, and a platform with no unbuffered descriptor, is mapped instead
+    {
+        constexpr size_t kAlign = 4096, kChunk = 16u << 20;
+        const int dfd = range.file ? platform::open_unbuffered(range.file->fd()) : platform::open_unbuffered(path);
+        void* mem = nullptr;
+        if (dfd >= 0 && offset % kAlign == 0 && size_ <= SIZE_MAX - (kAlign - 1))
+            mem = basalt::platform::alloc_aligned((size_ + kAlign - 1) / kAlign * kAlign, kAlign);
+        if (mem != nullptr) {
+            size_t got = 0;
+            while (got < size_) {
+                const size_t want = std::min<size_t>(kChunk, (size_ - got + kAlign - 1) / kAlign * kAlign);
+                const int64_t r = basalt::platform::pread(dfd, (uint8_t*) mem + got, want, offset + got);
+                if (r <= 0) break;
+                got += (size_t) r;
+            }
+            if (got >= size_) { map_ = mem; mapped_ = false; }
+            else basalt::platform::free_aligned(mem);
+        }
+        if (dfd >= 0) platform::close_fd(dfd);
+    }
+    if (map_ == nullptr) {
+        std::string why;
+        platform::MapOptions window;   // only the projector's bytes: a section of a pack must not map the whole pack
+        window.offset = offset;
+        window.bytes = file_bytes;
+        auto m = range.file ? platform::MappedFile::open_ro_fd(range.file->fd(), path, &why, window)
+                            : platform::MappedFile::open_ro(path, &why, window);
+        if (!m) return fail("cannot map " + path);
+        mapping_ = std::move(*m);
+        map_ = const_cast<uint8_t*>(mapping_.data());
+        mapped_ = true;
+    }
+    if (!parse((const uint8_t*) map_, (const uint8_t*) map_ + size_, file_bytes, true, path, err, projector)) {
+        release();
+        return false;
+    }
+    return true;
+}
+
+bool Mmproj::open_meta(const core::FileRange& range, std::string& err, const char* projector) {
+    release();
+    hp_ = {};
+    projector_.clear();
+    size_ = 0;
+    err.clear();
+    const std::string& path = range.path;
+    const uint64_t offset = range.offset, file_bytes = range.size();
+    uint64_t whole = 0;
+    if (range.file) whole = range.file->size();
+    else if (!platform::file_size(path, whole)) { err = "cannot open " + path; return false; }
+    if (file_bytes < 32 || offset > whole || file_bytes > whole - offset || (uint64_t) (size_t) file_bytes != file_bytes) {
+        err = "cannot read " + path;
+        return false;
+    }
+    // Only the header and tensor directory are parsed: read the smallest prefix that holds them (up to 16 MiB).
+    constexpr size_t kMaxProbe = 16u << 20;
+    size_t want = (size_t) std::min<uint64_t>(file_bytes, 64ull * 1024);
+    for (;;) {
+        std::vector<uint8_t> buf(want);
+        std::string rerr;
+        if (!core::read_range_at(range, 0, buf.data(), want, rerr)) { err = rerr; return false; }
+        err.clear();
+        if (parse(buf.data(), buf.data() + want, file_bytes, false, path, err, projector)) return true;
+        if (want >= file_bytes || want >= kMaxProbe || err.find("truncated") == std::string::npos) return false;
+        want = (size_t) std::min<uint64_t>(file_bytes, (uint64_t) want * 2);
+    }
 }
 
 const TensorRef* Mmproj::find(const std::string& name) const {

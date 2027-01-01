@@ -179,7 +179,7 @@
     "dump-routing": {"type": ["string", "number"], "description": "Routed expert ids and weights per layer and position."},
     "no-capture": {"type": "boolean", "description": "Run layers directly, not as graphs. Needs `--no-pool`."},
     "vision-external": {"type": "boolean", "description": "The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it)."},
-    "vision-gpu": {"type": ["string", "number"], "description": "Mistral 5 Nano and Muse Glimmer: the card the in-engine image encoder runs on (`--vision`); on another card its weights, streams and region stay resident there, and encodes run on a worker beside the decode slots."},
+    "vision-gpu": {"type": ["string", "number"], "description": "Mistral 5 Nano, Muse Glimmer and Hy4-flash: the card the in-engine image encoder runs on (`--vision`); on another card its weights, streams and region stay resident there, and encodes run on a worker beside the decode slots."},
     "drafter-gpu": {"type": ["string", "number"], "description": "Muse Glimmer: the card its DFlash 2 drafter and its rings run on; the tap projection and selector stay with the model."},
     "no-prompt-skip": {"type": "boolean", "description": "DeepSeek only. Run every row through every layer, the last one up to its attention. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"},
     "prompt-cache": {"type": ["string", "number"], "description": "Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start."},

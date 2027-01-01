@@ -430,6 +430,9 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "hy4flash: " + err};
     cudaGetDevice(&device_);
+    vision_device_ = req.vision && req.vision_device >= 0 ? req.vision_device : device_;
+    if (req.vision && req.vision_device >= 0 && req.vision_device != device_ && req.gpus.mode == program::GpuMode::Split)
+        return {model::Status::Error, "hy4flash: --vision-gpu is not supported with gpu-mode split"};
     const Geometry& g = pack_.geo;
     tier_lo_ = {g.n_dense, g.n_dense};
     tier_n_ = {g.n_layers - g.n_dense, g.n_layers - g.n_dense};
@@ -608,11 +611,44 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         if (!out_w || !out_w->ptr) return {model::Status::Error, "hy4flash: pack has no output.weight tensor"};
         dfly_->head_q8 = out_w->ptr;   // the drafts read the target's own Q8_0 head
     }
-    // [vision] the image encoder staged before the context and the tier are sized: it holds no VRAM afterwards
+    // [vision] the image encoder staged before the context and the tier are sized: on the model's card it holds no VRAM
+    // afterwards (a picture borrows the expert tier's slots); with --vision-gpu on another card it stays resident in
+    // that card's VRAM with its stream, cuBLAS handle and a region sized for the largest picture.
     if (req.vision) {
-        if (!vis_.stage(pack_.vision, g.n_embd, err)) return {model::Status::Error, "hy4flash: vision: " + err};
-        basalt::log::info("basalt hy4flash", "image encoder staged: %.0f MiB of weights in pinned memory, an image borrows the "
-                          "expert tier's slots while it is read", (double) vis_.weights_bytes() / 1048576.0);
+        const bool off = vision_device_ != device_;
+        size_t need = 0;
+        if (off) {
+            size_t weights = 0;
+            if (!ImageEncoder::resident_sizing(pack_.vision, g.n_embd, weights, need, err))
+                return {model::Status::Error, "hy4flash: vision: " + err};
+            size_t free_b = 0, total_b = 0;
+            {
+                const core::OnDevice on(vision_device_);
+                if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return {model::Status::Error, "hy4flash: --vision-gpu " + std::to_string(vision_device_) +
+                                                      ": its free memory cannot be read"};
+                }
+            }
+            if (need > free_b)
+                return {model::Status::Error, "--vision-gpu " + std::to_string(vision_device_) + " needs " +
+                                                  std::to_string(need >> 20) + " MiB for the image encoder, GPU " +
+                                                  std::to_string(vision_device_) + " has " +
+                                                  std::to_string(free_b >> 20) +
+                                                  " MiB free; use another card or free memory on it"};
+        }
+        if (!vis_.stage(pack_.vision, g.n_embd, vision_device_, off, err))
+            return {model::Status::Error, "hy4flash: vision: " + err};
+        if (off) {
+            const size_t weights = vis_.weights_bytes(), arena = vis_.device_bytes();
+            basalt::log::info("basalt hy4flash", "image encoder: %.2f GiB resident in VRAM on GPU %d, a picture takes up to "
+                              "%.2f GiB of that card while it is read; its stream, cuBLAS handle and region are there too",
+                              (double) weights / (double) kGiB, vision_device_,
+                              (double) (arena > weights ? arena - weights : 0) / (double) kGiB);
+        } else {
+            basalt::log::info("basalt hy4flash", "image encoder staged: %.0f MiB of weights in pinned memory, an image borrows the "
+                              "expert tier's slots while it is read", (double) vis_.weights_bytes() / 1048576.0);
+        }
     }
     // the Engram table before the context and the tier are sized: under --ple-io ram its RAM is taken and held here,
     // and its bytes are a part of the start's one pass

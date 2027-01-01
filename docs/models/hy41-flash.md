@@ -157,6 +157,14 @@ llama-perplexity -m Hy4.1-flash-BF16.gguf -f wikitext-2-raw/wiki.test.raw --no-e
     --load-mode mmap --no-repack
 ```
 
+## Vision
+
+The SigLIP2 image tower runs in the engine with `--vision`. By default its weights stay in page-locked RAM and
+a picture borrows a work region from the expert tier's slots on the model's card. With `--vision-gpu N` on another card
+the weights, stream, cuBLAS handle and a region sized for the largest picture stay resident in that card's VRAM, the
+expert tier is not touched, and an encode runs on a worker beside the decode slots. One card and `gpu-mode peer`
+accept the flag; `gpu-mode split` refuses it on another card.
+
 ## Drafting
 
 Hy4.1-flash uses DFly2.1. It drafts up to seven tokens starting at the anchor, with an eight-token verification

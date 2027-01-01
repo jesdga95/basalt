@@ -71,6 +71,14 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+/// Device bytes a resident encoder for max_tokens merged tokens takes on the current device, from the projector's
+/// metadata alone (no weight read or allocation).
+struct EncoderSizing {
+    size_t weights = 0;
+    size_t arena = 0;
+};
+bool encoder_sizing(const Mmproj& mp, int max_tokens, EncoderSizing& out, std::string& err);
+
 /// Launches one empty kernel on the current device. False with CUDA's own text when this binary holds no code for
 /// the card it runs on: the way a build made for another compute capability reports itself at startup.
 bool probe_device(std::string& err);

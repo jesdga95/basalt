@@ -1,7 +1,7 @@
 // Weight staging for CudaEncoder::Impl inside basalt::vision.
 #pragma once
 
-inline bool CudaEncoder::Impl::stage(const Mmproj& m, bool pinned, std::string& e, bool stream_layers) {
+inline bool CudaEncoder::Impl::layout(const Mmproj& m, std::string& e) {
     streamable = false;
     layerwise = false;
     const Hparams& h = m.hp();
@@ -25,8 +25,7 @@ inline bool CudaEncoder::Impl::stage(const Mmproj& m, bool pinned, std::string& 
         e = "unexpected projector hyper-parameters";
         return false;
     }
-    if (cls) return stage_cls(m, pinned, e);
-    if (pool) return stage_pool(m, pinned, e);
+    if (cls || pool) return true;
     hy4 = m.projector() == "hy_v4_flash";
     if (hy4) {
         const TensorRef* pt = m.find("v.position_embd.weight");
@@ -63,6 +62,13 @@ inline bool CudaEncoder::Impl::stage(const Mmproj& m, bool pinned, std::string& 
     }
     layer_bytes = (cur - o_layers) / (size_t) layers;
     wbytes = cur;
+    return true;
+}
+
+inline bool CudaEncoder::Impl::stage(const Mmproj& m, bool pinned, std::string& e, bool stream_layers) {
+    if (!layout(m, e)) return false;
+    if (cls) return stage_cls(m, pinned, e);
+    if (pool) return stage_pool(m, pinned, e);
     if (!alloc_image(pinned, e)) return false;
     // Async host-to-device copies overlap kernels only from actual page-locked memory. A failed pin request uses
     // the resident layout, whose one upload remains correct from pageable memory.
