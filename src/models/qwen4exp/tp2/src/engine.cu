@@ -780,6 +780,11 @@ std::vector<unsigned> Engine::route_counts() const {
     return v;
 }
 
+void Engine::console_facts(long long& slots, long long& total) const {
+    slots = m_.cards[0].ec.n_slots;
+    total = (long long) NL * NEXP;
+}
+
 bool Engine::ec_stats(unsigned long long out[3]) const {
     const CardBuf& b = *cb_[0];
     if (!b.ec_stat) return false;

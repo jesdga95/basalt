@@ -155,6 +155,8 @@ public:
     std::vector<unsigned long long> probe_counts() const;
     // with FNX_CONSOLE=1: card 0's expert-cache plan counts [lookups, hits, misses] (false when the counters are off)
     bool ec_stats(unsigned long long out[3]) const;
+    // panel facts for the console resident fallback: card 0's expert-cache slot capacity and the routed (layer, expert) pair total
+    void console_facts(long long& slots, long long& total) const;
     // with FNX_ROUTE_TRACE=M: decode's picks in order, layer << 16 | expert (a window's layers run 0 .. NL - 1)
     std::vector<unsigned> route_trace(size_t from = 0) const;   // the picks from index `from` on
     void use_lane(int i);

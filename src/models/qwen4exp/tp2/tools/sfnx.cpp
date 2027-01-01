@@ -1187,6 +1187,11 @@ struct Server {
                 console_on = e.ec_stats(cnt);
                 std::fprintf(stderr, "sfnx: XSLOT console %s (counters since start: %llu/%llu/%llu)\n", console_on ? "armed" : "off",
                              cnt[0], cnt[1], cnt[2]);
+                if (console_on) {   // panel resident fallback: cache capacity vs routed pair total, as INFO words
+                    long long es = 0, et = 0;
+                    e.console_facts(es, et);
+                    say("INFO expert_slots=" + std::to_string(es) + " spill_total=" + std::to_string(et));
+                }
                 continue;
             }
             if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
