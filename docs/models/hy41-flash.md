@@ -157,6 +157,14 @@ llama-perplexity -m Hy4.1-flash-BF16.gguf -f wikitext-2-raw/wiki.test.raw --no-e
     --load-mode mmap --no-repack
 ```
 
+## Vision
+
+The SigLIP2 image tower runs in the engine with `--vision`. By default its weights stay in page-locked RAM and
+a picture borrows a work region from the expert tier's slots on the model's card. With `--vision-gpu N` on another card
+the weights, stream, cuBLAS handle and a region sized for the largest picture stay resident in that card's VRAM, the
+expert tier is not touched, and an encode runs on a worker beside the decode slots. One card and `gpu-mode peer`
+accept the flag; `gpu-mode split` refuses it on another card.
+
 ## Drafting
 
 Hy4.1-flash uses DFly2.1. It drafts up to seven tokens starting at the anchor, with an eight-token verification
@@ -178,6 +186,13 @@ As with DFly2, the attention's gate and output and the MLP matrices are rounded 
 to Q8_0. The KV expansion stays BF16. The drafter then takes 0.56 GiB of GPU memory instead of 1.59 GiB in BF16, which
 made decoding about 7% faster with no measurable loss in acceptance.
 The target checks every draft, so the drafter's rounding affects speed only. Packs converted earlier need no rebuild.
+
+`--drafter-gpu N` (one card or `gpu-mode peer`) moves the DFly2.1 drafter to card N: its Q8_0/Q4_0 projections, a
+copy of the shared target Q8_0 head and each slot's runner scratch live there, and the plan counts them on that card (or a
+peer card's expert room). The target head's copy is 376 MiB for the 120,832-token vocabulary. The tap and target caches
+stay on the head card, and each block crosses the tap row, gathered target cache rows and draft state through pinned host
+staging ordered by an event, with no peer-access assumption. Drafts are the head-card run's. `gpu-mode split` refuses
+the flag on another card, and `--spec 0` loads no drafter so the flag has no effect.
 
 ## Speed
 

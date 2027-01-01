@@ -86,6 +86,9 @@ public:
     core::ExpertTierSpec tier_spec(int card = 0) const;
     /// The dry run of a start (memory_plan.hpp).
     static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
+    /// Checks the offloaded drafter card's room and returns its per-slot runner sizes (--drafter-gpu).
+    bool prepare_drafter_offload(const model::LoadRequest& req, const Geometry& g, int drafter_dev, uint64_t head_bytes,
+                                 DflyRunnerSizes& sizes, std::string& err);
     /// A session's sizes from the pack and the flags: a sparse layer's latent row (--kv format) and pooled key a
     /// position, a window layer's ring, the indexer's rows of the last positions.
     uint64_t cache_row_bytes() const;
@@ -164,6 +167,13 @@ public:
     int diag_rows() const { return diag_rows_; }
     /// DFLY HOOK: the drafter's weights (null: none in the pack, or no drafting) and the verify window --spec asked for.
     const DflyWeights* dfly() const { return dfly_.get(); }
+    /// The CUDA device the drafter runs on (the head card unless --drafter-gpu named another; -1 without a drafter).
+    int drafter_device() const { return dfly_ ? dfly_->device() : -1; }
+    /// True when the drafter's weights and scratch live on another card (--drafter-gpu).
+    bool drafter_offloaded() const { return dfly_ && dfly_->device() != card_device(head_card()); }
+    /// Frees one per-slot scratch reservation on the offloaded drafter's card before a slot makes its runner (no-op
+    /// without a reserve).
+    void take_drafter_offload_reserve();
     int spec() const { return spec_; }
     const std::string& diag_dump() const { return diag_dump_; }
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests.
@@ -201,6 +211,7 @@ private:
     mutable std::array<std::shared_ptr<void>, 2> scratch_;
     mutable std::array<core::SharedKvPool, 2> kv_pool_;
     mutable uint64_t drafter_bytes_ = 0;
+    mutable std::vector<void*> drafter_offload_reserve_;  ///< per-slot runner scratch held on the drafter's card until a slot takes it
     mutable std::vector<void*> solo_owners_;
     model::GpuCards gpus_;                    ///< the cards the load received
     model::LoadRequest flags_;
@@ -211,6 +222,7 @@ private:
     core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
     std::unique_ptr<ngram::PleReader> engram_;
     int device_ = 0, fd_ = -1;
+    int vision_device_ = -1;               ///< the image encoder's CUDA device (--vision-gpu or the main card)
     int cut_ = 0, second_ = -1;               ///< the split: card 1's first layer and its CUDA device (-1: no split)
     std::array<int, 2> tier_lo_ {0, 0};       ///< the first global layer each card's tier covers
     std::array<int, 2> tier_n_ {0, 0};        ///< the MoE layers each card's tier holds

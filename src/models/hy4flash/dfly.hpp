@@ -125,14 +125,21 @@ struct DflyLayer {
     const float *in_ln, *q_a_ln, *kv_a_ln, *post_proj_ln, *post_attn_ln, *sink;
 };
 
-/// The drafter's weights on the main card: its projections rounded as they load (so the expert tier is sized after the
-/// smaller drafter), the attention's gate and output and the MLP to Q4_0 and the rest to Q8_0, kv_b in BF16 as stored and
-/// FP32 vectors. Only DFly2 allocates the 2-bit copy of the target's head that screens its drafts.
+/// The drafter's weights on its card (the head's card, or --drafter-gpu's): its projections rounded as they load (so the
+/// expert tier is sized after the smaller drafter), the attention's gate and output and the MLP to Q4_0 and the rest to Q8_0,
+/// kv_b in BF16 as stored and FP32 vectors. Only DFly2 allocates the 2-bit copy of the target's head that screens its drafts.
+/// An offloaded drafter also holds a copy of the target's Q8_0 head on its card, so the drafts read it without peer access.
 class DflyWeights {
 public:
     ~DflyWeights();
     /// Device memory for every tensor of `dims` and the head's copy on the current device; `slot` then says where each goes.
-    bool allocate(const DflyDims& dims, std::string& err);
+    /// With `head_copy_bytes` > 0 an owned copy of the target's head is allocated on the same device.
+    bool allocate(const DflyDims& dims, std::string& err, uint64_t head_copy_bytes = 0);
+    /// Copies `bytes` of the target's Q8_0 head from `src` on `src_device` into this weights' card through pinned host staging,
+    /// then points `head_q8` at the copy (the public non-owned head pointer is the target's own when not offloaded).
+    bool copy_head(const void* src, int src_device, uint64_t bytes, std::string& err);
+    bool copies_head() const { return head_copy_ != nullptr; }
+    int device() const { return device_; }
     void* slot(const std::string& name) const;   ///< null for an unknown name
     uint64_t bytes() const { return bytes_; }
     /// Packs the head's copy from head_q8 (once its bytes are on the card).
@@ -150,13 +157,17 @@ public:
 
 private:
     std::map<std::string, void*> slots_;
+    void* head_copy_ = nullptr;      ///< owned copy of the target's Q8_0 head on an offloaded drafter's card
+    uint64_t head_copy_bytes_ = 0;
     uint64_t bytes_ = 0;
     int device_ = -1;
 };
 
 /// The pack's drafter queued onto `reads` (file `file`, device `device`) when `pack` has one: `out` is null otherwise.
-/// An error when it has one that does not fit the target (`geometry`).
-model::Result dfly_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<DflyWeights>& out);
+/// An error when it has one that does not fit the target (`geometry`). `head_device` names the card of the target's
+/// head: when it differs from `device` the drafter owns a copy of the `head_bytes`-byte Q8_0 head loaded later by copy_head().
+model::Result dfly_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<DflyWeights>& out,
+                        int head_device = -1, uint64_t head_bytes = 0);
 
 /// The target layers the pack's drafter reads (its KV and selection shares), false when the pack has none or the meta is
 /// broken. The layer split places every one of them on the drafter's card.
@@ -165,6 +176,26 @@ bool dfly_target_layers(const Pack& pack, std::vector<int>& kv, std::vector<int>
 /// The device bytes the pack's drafter would take (its head screen and converted projections), false when the pack has one
 /// that does not parse. A split counts them for the head card before the weights are allocated.
 bool dfly_weight_bytes(const Pack& pack, uint64_t& bytes, std::string& err);
+
+/// Device bytes of the target's Q8_0 output head that an offloaded drafter copies to its card (0 when the pack has no
+/// target head shape).
+uint64_t dfly_head_q8_bytes(const Pack& pack);
+
+/// The per-session bytes of a drafter offloaded to another card: `device` is its scratch plus the staged tap row on that
+/// card, `head` is the target cache gather scratch on the head card, and `pinned` is its pinned host staging.
+struct DflyRunnerSizes {
+    uint64_t device = 0;
+    uint64_t head = 0;
+    uint64_t pinned = 0;
+};
+/// Sizes the offloaded runner's allocations from the pack's drafter metadata and shapes; false when a drafter is malformed
+/// (the same errors dfly_weight_bytes reports). Zeroes `out` when the pack has no drafter.
+bool dfly_runner_sizes(const Pack& pack, int sel_cap, KvRow row, DflyRunnerSizes& out, std::string& err);
+
+/// Reserves `sessions` chunks of `per_slot` bytes on `device` (the offloaded drafter's per-slot runner scratch) in `out`;
+/// a slot frees one chunk before it makes its runner, and any left are freed by dfly_release_scratch().
+bool dfly_reserve_scratch(int device, uint64_t per_slot, int sessions, std::vector<void*>& out, std::string& err);
+void dfly_release_scratch(int device, std::vector<void*>& out);
 
 /// The window row whose output chose the token at `pos`: row pos - 1 - pos0 of a window that began at `pos0`, when its hidden
 /// state (bit r of `hid_ok`) and every one of the `layers` selections (bits of sel_ok[r]) were kept; else -1.
@@ -209,7 +240,8 @@ class DflyRunner {
 public:
     struct Env {
         const DflyWeights* w = nullptr;
-        int device = -1;
+        int device = -1;                         ///< the runner's CUDA device
+        int main_device = -1;                    ///< the target/tap/cache card (-1: device)
         std::function<bool(int32_t, float*)> embed;              ///< a token's embedding row (E floats, host)
         int sel_cap = 2056;                                      ///< cells of a selection
         KvRow row = KvRow::Fp16;                                ///< target sparse cache storage
@@ -252,7 +284,7 @@ public:
     /// `row`: the target's sparse cache format.
     bool init(const DflyWeights* w, int sel_cap, int64_t ctx, std::function<bool(int32_t, float*)> embed,
               const std::string& dump, KvRow row, std::string& err);
-    void release() { tap_.reset(); runner_.reset(); row0_ = -1; pending_ = 0; }
+    void release() { runner_.reset(); tap_.reset(); row0_ = -1; pending_ = 0; }
     bool on() const { return runner_ != nullptr; }
     void begin_window(int64_t pos0) { if (tap_) tap_->begin_window(pos0); }
     void invalidate() { if (tap_) tap_->invalidate(); row0_ = -1; pending_ = 0; }

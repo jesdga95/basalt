@@ -185,7 +185,12 @@ public:
         return total_rows > n_slots || total_rows > batch_rows() / 2;
     }
     static constexpr int kFullWindowSlots = 3;
+    /// With the drafter on another card the batch rounds learn what its handoff costs: from four concurrent slots the
+    /// batch policy toggles drafting off for a class of rounds when plain rounds give more tokens a millisecond
+    /// (basalt/spec/draft_policy.hpp). The main-card drafter keeps the fixed rules.
+    bool measured_rounds() const override { return m_.drafter_offloaded(); }
     int packed_draft_rows(int slots) const override {
+        if (m_.drafter_offloaded()) return 0;
         if ((slots != 3 && slots != 4) || m_.cut().split() || m_.adapters() || m_.pack().mx8 || m_.pack().has_stq ||
             m_.kv_type() != KvType::N4 || max_window() != kRows || m_.flags().spec != kRows ||
             g_.draft.block != kRows || batch_rows() < 4 * kRows) return 0;
@@ -201,7 +206,9 @@ protected:
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
     bool batch_forward(const model::BatchView& v, std::string&) override;
-    // A split submits the per-card graphs and optional head in split_window.
+    bool batch_post_forward(const model::BatchView& v, std::string& err) override;
+    // A split runs its windows' graphs itself, one a card (split_window); the body stays capturable with the drafter
+    // on another card (its cross-device context commit runs in batch_post_forward, outside the graph)
     bool batch_captured() const override { return !m_.cut().split(); }
     bool batch_stage0_capable() const override {
         const bool two = m_.cut().cards() == 2;
@@ -241,6 +248,7 @@ public:
                                const std::function<VideoNext(const std::vector<float>& rows, int n)>& group, int& groups,
                                model::ImageGrid& grid, std::vector<double>& times) override;
     bool reads_video() const override { return m_.encoder().staged(); }
+    bool encode_on_worker() const override { return m_.encoder().staged() && m_.vision_device() != m_.device(); }
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
                                      const model::PrefillCallbacks&) override;
     // session_decode.cpp
@@ -396,6 +404,7 @@ private:
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold
     model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);
+    model::Result draft_blocks_offload(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);
     // batch_draft.cpp: a lone session's block of B rows, its tree left in ds_->tree; and the stages of any pass on the main
     // scratch: the embedding and the layers, the head and the selector over normed rows, a single block's tree
     void draft_solo(int32_t anchor, int64_t pos, int B);
@@ -455,6 +464,7 @@ private:
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
+    std::vector<void*> d_own_;               // with --drafter-gpu: this session's rings on that card
     SoloGraph block_graph_;                  // draft_solo's
     std::map<int, SoloGraph> commit_graphs_; // draft_commit's, by rows
 };

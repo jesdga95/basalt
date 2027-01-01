@@ -107,6 +107,9 @@ protected:
     virtual bool batch_key_sessions() const { return true; }
     /// False while this session holds state its batch path does not cover: the batch's windows run in turn.
     virtual bool batch_ready() const { return true; }
+    /// On the leader, after the window's forward has been launched (direct, replayed graph or captured): work that
+    /// cannot be captured, such as a cross-device drafter commit, runs here on v.stream.
+    virtual bool batch_post_forward(const BatchView&, std::string&) { return true; }
     /// On session i, queued on v.stream: segment i's head rows into its own logits (what row_logprobs, copy_logits and
     /// resample_row read next), its r.logits, and its host bookkeeping (history).
     virtual void batch_take(const BatchView& v, int i) = 0;

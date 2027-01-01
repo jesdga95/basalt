@@ -268,9 +268,24 @@ std::vector<int> stage_cuts(const GpuCards& c, int n_layers, int lo) {
     return first;
 }
 
+namespace {
+std::string offload_suffix(const GpuCards& c) {
+    if (c.offloads.empty()) return {};
+    std::string s = "; offload:";
+    for (size_t i = 0; i < c.offloads.size(); ++i) {
+        const program::OffloadPlacement& o = c.offloads[i];
+        const char* what = o.role == "vision" ? "image encoder" : o.role == "drafter" ? "drafter" : o.role.c_str();
+        s += (i ? "; " : " ");
+        s += std::string(what) + " on " + (o.label.empty() ? "GPU " + std::to_string(o.card) : o.label);
+        if (o.device != o.card) s += " (CUDA device " + std::to_string(o.device) + ")";
+    }
+    return s;
+}
+}  // namespace
+
 std::string gpu_start_line(const GpuCards& c) {
     if (c.cards.empty()) return "gpus: none";
-    if (c.cards.size() == 1) return "gpus: " + card_name(c.cards[0]);
+    if (c.cards.size() == 1) return "gpus: " + card_name(c.cards[0]) + offload_suffix(c);
     const char* mode = mode_name(c.mode);
     Shares sh;
     if (c.mode == program::GpuMode::Peer) sh = shares_for(c, ShareUse::Stages);
@@ -280,11 +295,11 @@ std::string gpu_start_line(const GpuCards& c) {
     std::string line = std::string("gpus: ") + mode;
     if (c.mode == program::GpuMode::Split && c.main_first && c.given.empty()) {   // the cut comes with the layers' bytes
         for (size_t i = 0; i < c.cards.size(); ++i) line += "; " + card_name(c.cards[i]) + (i == 0 ? " main" : " split");
-        return line + " (main card first)";
+        return line + " (main card first)" + offload_suffix(c);
     }
     for (size_t i = 0; i < c.cards.size(); ++i)
         line += "; " + card_name(c.cards[i]) + (i == 0 ? " main" : std::string(" ") + mode) + ", share " + share_text(sh.of[i]);
-    return line + " (" + sh.from + ")";
+    return line + " (" + sh.from + ")" + offload_suffix(c);
 }
 
 std::string gpu_parts_line(const GpuCards& c, const std::vector<std::string>& parts) {

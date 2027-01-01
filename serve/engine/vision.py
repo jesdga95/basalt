@@ -20,8 +20,8 @@ from serve.engine.media_file import (DataUriHashCache, Media, MediaFile, MediaMa
                                      _unlink_quietly, enc_path as _enc_path, image_keys, note_image_keys, read_cached_raw,
                                      trim_raw_keys, video_rows)
 from serve.engine.vision_env import (GPU_MODES, VISION_MODES, VISION_USAGE, check_gpu, child_env, engine_args,
-                                     gpu_card_name, gpu_list, gpu_text, gpus_in_play, vision_card, vision_env,
-                                     vision_item, vision_mode)
+                                     gpu_card_name, gpu_list, gpu_text, gpus_in_play, offload_gpu_card, vision_card,
+                                     vision_env, vision_item, vision_mode)
 from serve.util.console import tagged
 
 # Reads of the encoder's pipe have a timeout: a read that never returns would hold the request turn for good.

@@ -50,6 +50,7 @@
 32	basalt::models::mistral5::(anonymous namespace)::gdp_conv_commit_kernel(float const*, long, long, float*, long, int, int, int)
 40	basalt::models::mistral5::(anonymous namespace)::gdp_conv_prep_segs_kernel(float const*, long, float const*, int, int, float const*, long, float const*, float const*, int, int, basalt::models::mistral5::GdpSeg const*, int, basalt::models::mistral5::GdpOff, unsigned char const*)
 32	basalt::models::mistral5::(anonymous namespace)::qkv_rope_kernel(float const*, int, int, int, float, unsigned short*, unsigned short*, unsigned short*)
+32	basalt::models::mistral5::(anonymous namespace)::rope_table_kernel(float*, int, int, int, float)
 144	basalt::models::mistral5::(anonymous namespace)::tp_draft_screen_reduce_topk_kernel(float4 const*, int*, float*, int*, float*, basalt::models::mistral5::TpDraftDrawParams const*, int, basalt::models::mistral5::(anonymous namespace)::SyncArgs)
 16	basalt::models::museglimmer::(anonymous namespace)::embed_kernel(unsigned char const*, float const*, long, int const*, int, float, bool, float*)
 128	basalt::prefill::mmq::point_group_kernel(basalt::prefill::mmq::PointArgs, int, int, unsigned long, unsigned long, void const**, unsigned long, unsigned char*)

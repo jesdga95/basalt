@@ -111,6 +111,7 @@ Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeReques
             sh.graphs.insert(std::move(key), std::move(fresh));
         }
     }
+    if (!batch_post_forward(v, err)) return {Status::Error, who + ": " + err};
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return {Status::Error, who + ": CUDA: " + cudaGetErrorString(e)};
     // each session its rows back, then its draws, all queued; one sync, then the picks
     std::vector<const int32_t*> picks((size_t) n, nullptr);

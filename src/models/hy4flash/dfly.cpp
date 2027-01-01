@@ -25,6 +25,24 @@
 namespace basalt::models::hy4flash {
 namespace {
 namespace bk = basalt::kernels;
+
+// The pack's drafter shape from its metadata and tensor shapes, when it has one.
+bool read_dfly_dims(const Pack& pack, DflyDims& d, bool& present, std::string& err) {
+    present = false;
+    const core::Json* meta = pack.file.meta().get("dfly2");
+    if (!meta || !meta->is_object()) return true;
+    present = true;
+    const core::ModelFile::Section* sec = pack.file.find("dfly");
+    if (!sec) {
+        err = "meta.dfly2 names no dfly section";
+        return false;
+    }
+    DflyPack dp;
+    if (!parse_dfly_meta(*meta, sec->offset, dp, err) || !dfly_check_shapes(dp.tensors, dp.dims, err)) return false;
+    d = dp.dims;
+    d.vocab = pack.geo.n_vocab;
+    return true;
+}
 }  // namespace
 
 // ---- weights ------------------------------------------------------------------------------------------------------------
@@ -34,9 +52,10 @@ DflyWeights::~DflyWeights() {
     for (auto& [name, p] : slots_)
         if (p) cudaFree(p);
     if (head_screen) cudaFree(head_screen);
+    if (head_copy_) cudaFree(head_copy_);
 }
 
-bool DflyWeights::allocate(const DflyDims& d, std::string& err) {
+bool DflyWeights::allocate(const DflyDims& d, std::string& err, uint64_t head_copy_bytes) {
     cudaGetDevice(&device_);
     dims = d;
     if (!d.lc_rank && !bk::q80_screen_supported(d.E)) {
@@ -49,6 +68,14 @@ bool DflyWeights::allocate(const DflyDims& d, std::string& err) {
         return false;
     }
     bytes_ += screen;
+    if (head_copy_bytes) {
+        if (cudaMalloc(&head_copy_, (size_t) head_copy_bytes) != cudaSuccess) {
+            err = "out of device memory for the drafter's copy of the target head";
+            return false;
+        }
+        head_copy_bytes_ = head_copy_bytes;
+        bytes_ += head_copy_bytes;
+    }
     for (const DflySpec& s : dfly_specs(d)) {
         if ((s.q8 || s.q4) && (s.shape.size() != 2 || s.shape[1] % 32 != 0)) {
             err = "the drafter's " + s.name + " rows are not whole blocks of 32";
@@ -112,6 +139,47 @@ void* DflyWeights::slot(const std::string& name) const {
     return it == slots_.end() ? nullptr : it->second;
 }
 
+bool DflyWeights::copy_head(const void* src, int src_device, uint64_t bytes, std::string& err) {
+    head_q8 = nullptr;
+    if (!head_copy_ || !src) {
+        err = "the drafter has no head copy to fill";
+        return false;
+    }
+    if (bytes != head_copy_bytes_) {
+        err = "the target head is " + std::to_string(bytes) + " bytes, the drafter's copy " +
+              std::to_string(head_copy_bytes_);
+        return false;
+    }
+    constexpr uint64_t kChunk = 8ull << 20;
+    const size_t chunk = (size_t) std::min<uint64_t>(bytes, kChunk);
+    void* stage = nullptr;
+    if (cudaMallocHost(&stage, chunk) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "out of pinned host memory for the drafter's head copy";
+        return false;
+    }
+    cudaError_t ce = cudaSuccess;
+    for (uint64_t off = 0; off < bytes && ce == cudaSuccess; off += chunk) {
+        const size_t n = (size_t) std::min<uint64_t>(chunk, bytes - off);
+        {
+            const core::OnDevice on(src_device);
+            ce = cudaMemcpy(stage, (const uint8_t*) src + off, n, cudaMemcpyDeviceToHost);
+        }
+        if (ce != cudaSuccess) break;
+        {
+            const core::OnDevice on(device_);
+            ce = cudaMemcpy((uint8_t*) head_copy_ + off, stage, n, cudaMemcpyHostToDevice);
+        }
+    }
+    cudaFreeHost(stage);
+    if (ce != cudaSuccess) {
+        err = std::string("copying the target head to the drafter's GPU: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    head_q8 = head_copy_;
+    return true;
+}
+
 bool DflyWeights::pack_screen(void* stream, std::string& err) {
     if (dims.lc_rank && head_q8) return true;   // logit correction needs the whole vocabulary
     const core::OnDevice on(device_);
@@ -127,7 +195,8 @@ bool DflyWeights::pack_screen(void* stream, std::string& err) {
     return true;
 }
 
-model::Result dfly_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<DflyWeights>& out) {
+model::Result dfly_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<DflyWeights>& out,
+                        int head_device, uint64_t head_bytes) {
     out.reset();
     const core::Json* meta = pack.file.meta().get("dfly2");
     if (!meta || !meta->is_object()) return {};
@@ -154,9 +223,10 @@ model::Result dfly_plan(const Pack& pack, core::LoadPlan& reads, int file, int d
             return {model::Status::Error, "hy4flash: draft layer " + std::to_string(i) + "'s head count does not match target layer " + std::to_string(kv)};
     }
     auto w = std::make_unique<DflyWeights>();
+    const uint64_t head_copy = head_device >= 0 && head_device != device ? head_bytes : 0;
     {
         const core::OnDevice on(device);
-        if (!w->allocate(d, err)) return {model::Status::Error, "hy4flash: " + err};
+        if (!w->allocate(d, err, head_copy)) return {model::Status::Error, "hy4flash: " + err};
     }
     for (const DflySpec& s : dfly_specs(d)) {
         const DflyTensor& t = dp.tensors.at(s.name);
@@ -169,8 +239,15 @@ model::Result dfly_plan(const Pack& pack, core::LoadPlan& reads, int file, int d
         it.conv = s.f32 ? core::Conv::Bf16ToF32 : s.q4 ? core::Conv::Bf16ToQ4_0 : s.q8 ? core::Conv::Bf16ToQ8_0 : core::Conv::Copy;
         reads.add(it);
     }
-    basalt::log::info("basalt hy4flash", "drafter: %d layers reading target layers %d..%d, %.2f GiB on the GPU (Q8_0 and Q4_0 projections)", d.layers,
-                      d.kv_layers.front(), d.kv_layers.back(), (double) w->bytes() / (double) (1ull << 30));
+    if (head_copy)
+        basalt::log::info("basalt hy4flash",
+                          "drafter: %d layers reading target layers %d..%d, %.2f GiB on GPU %d (Q8_0 and Q4_0 projections, "
+                          "%.2f GiB copy of the target head)",
+                          d.layers, d.kv_layers.front(), d.kv_layers.back(), (double) w->bytes() / (double) (1ull << 30), device,
+                          (double) head_copy / (double) (1ull << 30));
+    else
+        basalt::log::info("basalt hy4flash", "drafter: %d layers reading target layers %d..%d, %.2f GiB on the GPU (Q8_0 and Q4_0 projections)",
+                          d.layers, d.kv_layers.front(), d.kv_layers.back(), (double) w->bytes() / (double) (1ull << 30));
     out = std::move(w);
     return {};
 }
@@ -199,18 +276,10 @@ bool dfly_target_layers(const Pack& pack, std::vector<int>& kv, std::vector<int>
 
 bool dfly_weight_bytes(const Pack& pack, uint64_t& bytes, std::string& err) {
     bytes = 0;
-    const core::Json* meta = pack.file.meta().get("dfly2");
-    if (!meta || !meta->is_object()) return true;   // no drafter
-    const core::ModelFile::Section* sec = pack.file.find("dfly");
-    if (!sec) {
-        err = "meta.dfly2 names no dfly section";
-        return false;
-    }
-    DflyPack dp;
-    if (!parse_dfly_meta(*meta, sec->offset, dp, err)) return false;
-    DflyDims d = dp.dims;
-    if (!dfly_check_shapes(dp.tensors, d, err)) return false;   // the widths come from the tensors: without them every spec would count 0
-    d.vocab = pack.geo.n_vocab;
+    DflyDims d;
+    bool present = false;
+    if (!read_dfly_dims(pack, d, present, err)) return false;
+    if (!present) return true;   // no drafter
     bytes = d.lc_rank ? 0 : bk::q80_screen_bytes(d.E, d.vocab);
     for (const DflySpec& s : dfly_specs(d)) {
         if ((s.q8 || s.q4) && (s.shape.size() != 2 || s.shape[1] % 32 != 0)) {
@@ -220,6 +289,76 @@ bool dfly_weight_bytes(const Pack& pack, uint64_t& bytes, std::string& err) {
         bytes += s.bytes();
     }
     return true;
+}
+
+uint64_t dfly_head_q8_bytes(const Pack& pack) {
+    const auto it = pack.tensors.find("output.weight");
+    if (it != pack.tensors.end() && it->second.shape.size() == 2) {
+        const uint64_t rows = it->second.shape[0], cols = it->second.shape[1];
+        if (rows > 0 && cols > 0 && (rows % 32) == 0) return rows * cols / 32 * 34;
+    }
+    const Geometry& g = pack.geo;
+    if (g.n_embd <= 0 || g.n_vocab <= 0 || (g.n_embd % 32) != 0) return 0;
+    return (uint64_t) g.n_vocab * (uint64_t) (g.n_embd / 32) * 34;
+}
+
+bool dfly_runner_sizes(const Pack& pack, int sel_cap, KvRow row, DflyRunnerSizes& out, std::string& err) {
+    out = {};
+    DflyDims d;
+    bool present = false;
+    if (!read_dfly_dims(pack, d, present, err)) return false;
+    if (!present) return true;
+    const uint64_t R = kDflyMaxDrafts, E = (uint64_t) d.E, H = (uint64_t) d.heads;
+    const uint64_t cap = (uint64_t) std::max(sel_cap, 0);
+    auto dev = [&](uint64_t floats) { out.device += std::max<uint64_t>(floats * 4, 16); };
+    dev(R * E); dev(R * E); dev(R * E); dev(R * E); dev(R * E); dev(R * E); dev(R * E);
+    dev(R * (uint64_t) d.q_lora); dev(R * (uint64_t) d.q_lora); dev(R * H * 256); dev(R * kDflyRowWidth);
+    dev(R * H * kDflyRank); dev(R * H * kDflyRowWidth); dev(R * H * kDflyRank); dev(R * H * kDflyV); dev(R * H * kDflyV);
+    dev(R * (uint64_t) d.ffn); dev(R * (uint64_t) d.ffn); dev(R * (uint64_t) d.ffn);
+    dev((uint64_t) (cap + kDflyMaxDrafts) * kDflyRowWidth / 2 + 1);
+    if (kv_packed(row)) dev((uint64_t) kDflyMaxDrafts * kv_row_bytes(row) / 4);
+    dev((uint64_t) kDflyMaxLayers * 16);
+    const size_t attw = mla_attend_work_bytes((int) H, (int) cap + kDflyMaxDrafts, kDflyMaxDrafts);
+    dev((attw + 3) / 4);
+    dev(2 * E); dev(E); dev(E);
+    dev((uint64_t) d.hc_ffn); dev((uint64_t) d.hc_ffn); dev((uint64_t) d.hc_ffn);
+    dev(E + (uint64_t) d.lc_rank); dev(1);
+    if (d.lc_rank) {
+        dev(R * (uint64_t) d.vocab); dev((uint64_t) d.vocab);
+    } else {
+        dev(E); dev(bk::q80_screen_scratch_bytes(d.vocab) / 4 + 1);
+    }
+    const uint64_t widest_in = std::max<uint64_t>({2 * E, (uint64_t) d.q_lora, H * (uint64_t) kDflyV, (uint64_t) d.ffn,
+                                                  (uint64_t) d.hc_ffn});
+    dev(bk::native_q8_1_bytes((int) widest_in, kDflyMaxDrafts) / 4 + 1);
+    dev(bk::native_q8_1_bytes((int) widest_in, kDflyMaxDrafts) / 4 + 1);
+    dev(1);
+    dev((uint64_t) d.mask_rows() * E);
+    dev(E);   // the staged tap row
+    out.head = std::max<uint64_t>(cap * (uint64_t) kDflyRowWidth * 2, 16);
+    out.pinned = 2 * std::max<uint64_t>(E * 4, 16) + 16 + 16 + (uint64_t) kDflyMaxLayers * 16 * 4 +
+                 std::max<uint64_t>((uint64_t) d.layers * cap * (uint64_t) kDflyRowWidth * 2, 16);
+    return true;
+}
+bool dfly_reserve_scratch(int device, uint64_t per_slot, int sessions, std::vector<void*>& out, std::string& err) {
+    const core::OnDevice on(device);
+    for (int i = 0; i < sessions; ++i) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, (size_t) per_slot) != cudaSuccess) {
+            (void) cudaGetLastError();
+            dfly_release_scratch(device, out);
+            err = "--drafter-gpu " + std::to_string(device) + ": out of device memory reserving the drafter's per-slot scratch";
+            return false;
+        }
+        out.push_back(p);
+    }
+    return true;
+}
+void dfly_release_scratch(int device, std::vector<void*>& out) {
+    if (out.empty()) return;
+    const core::OnDevice on(device);
+    for (void* p : out) cudaFree(p);
+    out.clear();
 }
 
 // ---- the tap ------------------------------------------------------------------------------------------------------------
@@ -300,11 +439,39 @@ struct DflyRunner::Impl {
     int n = 0;                 ///< drafts of the block begin() enqueued
     int32_t anchor = 0;
     int device = -1;
+    int main_device = -1;
     bool pending = false;
+    cudaStream_t off_stream = nullptr;   ///< the runner's own stream when offloaded
+    cudaStream_t main_stream = nullptr;  ///< the last target stream that staged into it
+    cudaEvent_t head_done = nullptr;     ///< recorded on the target stream after the head-side staging copies
+    uint16_t* head_ctx = nullptr;        ///< target cache rows gathered on the main card, one layer at a time
+    float* hidden = nullptr;             ///< the tap's source hidden row on the runner card
+    float* h_hidden = nullptr;           ///< pinned staging of the tap's hidden row
+    uint16_t* h_ctx = nullptr;           ///< pinned staging of every layer's gathered target cache rows
+
+    bool offloaded() const { return main_device >= 0 && main_device != device; }
 
     ~Impl() {
-        const core::OnDevice on(device);
-        for (void* p : bufs) cudaFree(p);
+        if (offloaded()) {
+            if (off_stream) {
+                const core::OnDevice on(device);
+                (void) cudaStreamSynchronize(off_stream);
+            }
+            {
+                const core::OnDevice on(main_device);
+                if (main_stream) (void) cudaStreamSynchronize(main_stream);
+                if (head_done) cudaEventDestroy(head_done);
+                if (head_ctx) cudaFree(head_ctx);
+            }
+            if (off_stream) {
+                const core::OnDevice on(device);
+                cudaStreamDestroy(off_stream);
+            }
+        }
+        {
+            const core::OnDevice on(device);
+            for (void* p : bufs) cudaFree(p);
+        }
         for (void* p : pinned) cudaFreeHost(p);
     }
     float* dev(size_t floats, bool& ok) {
@@ -345,13 +512,16 @@ struct DflyRunner::Impl {
 std::unique_ptr<DflyRunner> DflyRunner::create(const Env& env, std::string& err) {
     int dev = env.device;
     if (dev < 0) cudaGetDevice(&dev);
+    const int main_dev = env.main_device >= 0 ? env.main_device : dev;
     const core::OnDevice on(dev);
     std::unique_ptr<DflyRunner> r(new DflyRunner());
     r->p_ = std::make_unique<Impl>();
     Impl& p = *r->p_;
     p.device = dev;
+    p.main_device = main_dev;
     p.env = env;
     p.env.device = dev;
+    p.env.main_device = main_dev;
     p.w = env.w;
     p.d = env.w->dims;
     const DflyDims& d = p.d;
@@ -388,6 +558,28 @@ std::unique_ptr<DflyRunner> DflyRunner::create(const Env& env, std::string& err)
     p.mask = p.dev((size_t) d.mask_rows() * E, ok);
     p.h_tok = (int32_t*) p.host(1, ok);
     p.meta_h = (int32_t*) p.host(kDflyMaxLayers * 16, ok);
+    if (ok && p.offloaded()) {
+        p.hidden = p.dev(E, ok);
+        p.h_hidden = p.host(E, ok);
+        const size_t stride = (size_t) std::max(env.sel_cap, 0) * (size_t) kDflyRowWidth;
+        const size_t hc_bytes = std::max<size_t>((size_t) d.layers * stride * 2, 16);
+        void* hc = nullptr;
+        if (ok && cudaMallocHost(&hc, hc_bytes) == cudaSuccess) {
+            p.h_ctx = (uint16_t*) hc;
+            p.pinned.push_back(hc);
+        } else {
+            ok = false;
+        }
+        {
+            const core::OnDevice mon(main_dev);
+            if (ok && cudaMalloc(&p.head_ctx, std::max<size_t>(stride * 2, 16)) != cudaSuccess) ok = false;
+        }
+        if (ok && cudaStreamCreateWithFlags(&p.off_stream, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+        {
+            const core::OnDevice mon(main_dev);
+            if (ok && cudaEventCreateWithFlags(&p.head_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
+        }
+    }
     if (!ok) {
         err = "out of memory for the drafter's scratch";
         return nullptr;
@@ -400,16 +592,29 @@ DflyRunner::~DflyRunner() = default;
 bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, int row, const void* const* cache, void* stream,
                        std::string& err, int64_t rope_pos) {
     Impl& p = *p_;
-    const core::OnDevice on(p.device);
     const DflyDims& d = p.d;
     const DflyWeights& w = *p.w;
     if (n < 1 || n > d.max_drafts() || row < 0) {
         err = "dfly: a block of " + std::to_string(n) + " drafts";
         return false;
     }
-    cudaStream_t st = (cudaStream_t) stream;
-    if (p.pending) cudaStreamSynchronize(st);   // the host rows the last block copied from are free again
+    const bool off = p.offloaded();
     const int R = d.query_rows(n), E = d.E, H = d.heads;
+    cudaStream_t main_st = (cudaStream_t) stream;
+    cudaStream_t st = off ? p.off_stream : main_st;
+    // the rows each layer attends: nctx of the target's (the cells its row selected, or every position before the anchor),
+    // then the block's rows up to the query's own
+    int nctxs[kDflyMaxLayers];
+    for (int i = 0; i < d.layers; ++i) {
+        const int cnt = tap.count(i, row);
+        nctxs[i] = cnt < 0 ? (int) pos : cnt;
+        if (nctxs[i] < 0 || nctxs[i] + R > 4096 || nctxs[i] > p.env.sel_cap) {
+            err = "dfly: " + std::to_string(nctxs[i]) + " selected rows";
+            return false;
+        }
+    }
+    const core::OnDevice on(p.device);
+    if (p.pending) cudaStreamSynchronize(st);   // the host rows the last block copied from are free again
     if (!p.ready) {   // a session is made before the load places the embedding and the weights: these are read now
         std::vector<float> mask((size_t) d.mask_rows() * E);
         if (!p.env.embed || !p.env.embed(d.mask_id, mask.data())) {
@@ -424,6 +629,45 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
         }
         p.ready = true;
     }
+    for (int i = 0; i < d.layers; ++i) {
+        for (int r = 0; r < kDflyMaxDrafts; ++r) {
+            p.meta_h[i * 16 + r] = 0;
+            p.meta_h[i * 16 + 8 + r] = r < R ? nctxs[i] + r + 1 : 1;
+        }
+    }
+    if (off) {
+        // Stage the tap row, the selected cells and the gathered target rows on the head card, then cross through pinned
+        // host memory (no peer-access assumption between the runner and the head card).
+        {
+            const core::OnDevice mon(p.main_device);
+            p.main_stream = main_st;
+            if (cudaMemcpyAsync(p.h_hidden, tap.hidden_row(row), (size_t) E * 4, cudaMemcpyDeviceToHost, main_st) != cudaSuccess) {
+                err = std::string("dfly: staging the tap row: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            for (int i = 0; i < d.layers; ++i) {
+                const int cnt = tap.count(i, row), nctx = nctxs[i];
+                const int32_t* cells = cnt < 0 ? nullptr : tap.cells(i, row);
+                if (kv_packed(p.env.row)) dfly_gather_packed((const uint8_t*) cache[i], cells, nctx, p.env.row, p.head_ctx, main_st);
+                else if (p.env.row == KvRow::F32) dfly_gather_rows((const float*) cache[i], cells, nctx, kDflyRowWidth, p.head_ctx, main_st);
+                else dfly_gather_rows((const uint16_t*) cache[i], cells, nctx, kDflyRowWidth, p.head_ctx, main_st);
+                uint16_t* dst = p.h_ctx + (size_t) i * (size_t) std::max(p.env.sel_cap, 0) * kDflyRowWidth;
+                if (cudaMemcpyAsync(dst, p.head_ctx, (size_t) nctx * kDflyRowWidth * 2, cudaMemcpyDeviceToHost, main_st) != cudaSuccess) {
+                    err = std::string("dfly: staging target cache rows: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            }
+            if (cudaEventRecord(p.head_done, main_st) != cudaSuccess) {
+                err = std::string("dfly: recording the head staging event: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        if (cudaStreamWaitEvent(st, p.head_done, 0) != cudaSuccess ||
+            cudaMemcpyAsync(p.hidden, p.h_hidden, (size_t) E * 4, cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            err = std::string("dfly: staging into the runner GPU: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
     try {
         if (!p.env.embed(anchor, p.h_emb)) {
             err = "dfly: the anchor token has no embedding row";
@@ -432,10 +676,12 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
         cudaMemcpyAsync(p.emb0, p.h_emb, (size_t) E * 4, cudaMemcpyHostToDevice, st);
         const int first = d.fusion_rows();
         if (R > first) cudaMemcpyAsync(p.X + first * E, p.mask, (size_t) (R - first) * E * sizeof(float), cudaMemcpyDeviceToDevice, st);
+        cudaMemcpyAsync(p.meta_d, p.meta_h, (size_t) d.layers * 16 * 4, cudaMemcpyHostToDevice, st);
 
         // Gated Fusion on the anchor's row: x0 = e + gate * eh_proj(enorm(e) :: hnorm(h))
+        const float* hidden_row = off ? p.hidden : tap.hidden_row(row);
         bk::rms_norm_rows(p.emb0, w.enorm, p.cat, 1, E, d.rms_eps, st, 2 * E);
-        bk::rms_norm_rows(tap.hidden_row(row), w.hnorm, p.cat + E, 1, E, d.rms_eps, st, 2 * E);
+        bk::rms_norm_rows(hidden_row, w.hnorm, p.cat + E, 1, E, d.rms_eps, st, 2 * E);
         p.mm(w.eh_proj, p.cat, 2 * E, p.fused, E, 2 * E, E, 1, st);
         dfly_gate_add(p.emb0, p.fused, w.fuse_gate, E, p.X, st);
         if (d.lc_rank && R > 1) {
@@ -454,30 +700,23 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
         a.scale = 1.0f / std::sqrt((float) (kDflyNope + kDflyRopeDim));
         a.rms_eps = d.rms_eps;
         const int QW = 256;
-        // the rows each layer attends: nctx of the target's (the cells its row selected, or every position before the anchor),
-        // then the block's rows up to the query's own
-        int nctxs[kDflyMaxLayers];
-        for (int i = 0; i < d.layers; ++i) {
-            const int cnt = tap.count(i, row);
-            nctxs[i] = cnt < 0 ? (int) pos : cnt;
-            if (nctxs[i] < 0 || nctxs[i] + R > 4096 || nctxs[i] > p.env.sel_cap) {
-                err = "dfly: " + std::to_string(nctxs[i]) + " selected rows";
-                return false;
-            }
-            for (int r = 0; r < kDflyMaxDrafts; ++r) {
-                p.meta_h[i * 16 + r] = 0;
-                p.meta_h[i * 16 + 8 + r] = r < R ? nctxs[i] + r + 1 : 1;
-            }
-        }
-        cudaMemcpyAsync(p.meta_d, p.meta_h, (size_t) d.layers * 16 * 4, cudaMemcpyHostToDevice, st);
         for (int i = 0; i < d.layers; ++i) {
             const DflyLayer& L = w.layer[(size_t) i];
-            // the target's rows this block reads: the cells its row selected (or every position before the anchor)
-            const int cnt = tap.count(i, row), nctx = nctxs[i];
-            const int32_t* cells = cnt < 0 ? nullptr : tap.cells(i, row);
-            if (kv_packed(a.row)) dfly_gather_packed((const uint8_t*) cache[i], cells, nctx, a.row, p.ctx, st);
-            else if (a.row == KvRow::F32) dfly_gather_rows((const float*) cache[i], cells, nctx, kDflyRowWidth, p.ctx, st);
-            else dfly_gather_rows((const uint16_t*) cache[i], cells, nctx, kDflyRowWidth, p.ctx, st);
+            const int nctx = nctxs[i];
+            if (off) {
+                const uint16_t* src = p.h_ctx + (size_t) i * (size_t) std::max(p.env.sel_cap, 0) * kDflyRowWidth;
+                if (nctx > 0 && cudaMemcpyAsync(p.ctx, src, (size_t) nctx * kDflyRowWidth * 2, cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                    err = std::string("dfly: uploading target cache rows: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            } else {
+                // the target's rows this block reads: the cells its row selected (or every position before the anchor)
+                const int cnt = tap.count(i, row);
+                const int32_t* cells = cnt < 0 ? nullptr : tap.cells(i, row);
+                if (kv_packed(a.row)) dfly_gather_packed((const uint8_t*) cache[i], cells, nctx, a.row, p.ctx, st);
+                else if (a.row == KvRow::F32) dfly_gather_rows((const float*) cache[i], cells, nctx, kDflyRowWidth, p.ctx, st);
+                else dfly_gather_rows((const uint16_t*) cache[i], cells, nctx, kDflyRowWidth, p.ctx, st);
+            }
 
             {
             bk::PdlScope pdl(true, /*first_plain=*/true);
@@ -544,8 +783,9 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
 
 void DflyRunner::copy_block(float* host, int rows, void* stream) const {
     const core::OnDevice on(p_->device);
-    cudaMemcpyAsync(host, p_->z, (size_t) rows * p_->d.E * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
-    cudaStreamSynchronize((cudaStream_t) stream);
+    cudaStream_t st = p_->offloaded() ? p_->off_stream : (cudaStream_t) stream;
+    cudaMemcpyAsync(host, p_->z, (size_t) rows * p_->d.E * 4, cudaMemcpyDeviceToHost, st);
+    cudaStreamSynchronize(st);
 }
 
 bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std::string& err,
@@ -560,7 +800,7 @@ bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std:
     p.pending = false;
     const DflyDims& d = p.d;
     const DflyWeights& w = *p.w;
-    cudaStream_t st = (cudaStream_t) stream;
+    cudaStream_t st = p.offloaded() ? p.off_stream : (cudaStream_t) stream;
     const int E = d.E;
     std::string why;
     const auto synced = [&] {
@@ -673,7 +913,8 @@ bool DflyHook::init(const DflyWeights* w, int sel_cap, int64_t ctx, std::functio
     if (!tap_) return false;
     DflyRunner::Env env;
     env.w = w;
-    cudaGetDevice(&env.device);
+    cudaGetDevice(&env.main_device);
+    env.device = w->device();
     env.embed = std::move(embed);
     env.sel_cap = sel_cap;
     env.row = row;

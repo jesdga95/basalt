@@ -139,7 +139,7 @@ int pageable_fallback_gpu_case() {
         basalt::platform::HostMemory hm{};
         hm.host_available = hm.host_pinnable = hm.available = hm.pinnable = gib << 30;
         enc.set_fail_pinned_weights(fail_pin);
-        const bool staged = enc.stage(pack, tmp.fd, err, 0, &hm);
+        const bool staged = enc.stage(pack, tmp.fd, err, -1, false, 0, &hm);
         const cudaError_t cu = cudaGetLastError();
         return staged && cu == cudaSuccess;
     };

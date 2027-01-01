@@ -9,6 +9,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/prompt.hpp"
 #include "models/museglimmer/session_internal.hpp"
 
@@ -571,6 +572,9 @@ int main() {
         const std::string msg = "wide-K (19968) CPU PAIR1 chunked SIMD matches f64 reference (rel=" + std::to_string(rel) + ")";
         check(rel < 5e-4, msg.c_str());
     }
+
+    #include "split_offload_cases.inc"
+
     // Hybrid host-VMM floor: exact endpoints at 0/partial/full residency and 16-slot --kv-pool full budget check.
     {
         Pack mp;

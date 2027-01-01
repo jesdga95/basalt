@@ -140,6 +140,7 @@ bool Hy4Model::all_stq_pair1() const {
 }
 
 Hy4Model::~Hy4Model() {
+    dfly_release_scratch(drafter_device() >= 0 ? drafter_device() : device_, drafter_offload_reserve_);
     {
         const core::OnDevice on(card_device(head_card()));
         dfly_.reset();
@@ -488,6 +489,9 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "hy4flash: " + err};
     cudaGetDevice(&device_);
+    vision_device_ = req.vision && req.vision_device >= 0 ? req.vision_device : device_;
+    if (req.vision && req.vision_device >= 0 && req.vision_device != device_ && req.gpus.mode == program::GpuMode::Split)
+        return {model::Status::Error, "hy4flash: --vision-gpu is not supported with gpu-mode split"};
     const Geometry& g = pack_.geo;
     tier_lo_ = {g.n_dense, g.n_dense};
     tier_n_ = {g.n_layers - g.n_dense, g.n_layers - g.n_dense};
@@ -598,6 +602,8 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     const bool split_ok = split_open(req.gpus, err);
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "hy4flash: " + err};
+    const int head_dev = card_device(head_card());
+    if (req.draft && req.drafter_gpu >= 0 && req.drafter_gpu != head_dev && req.gpus.mode == program::GpuMode::Split) return {model::Status::Error, "hy4flash: --drafter-gpu is not supported with gpu-mode split"};
 
     uint64_t dense = 0;
     for (const auto& [name, t] : pack_.tensors) {
@@ -666,8 +672,24 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     }
     // DFLY HOOK: the drafter's weights, with the dense ones so the context is sized after them (no pack drafter, or --spec 0: none)
     spec_ = req.spec;
-    if (req.draft)
-        if (model::Result r = dfly_plan(pack_, reads, file, card_device(head_card()), dfly_); !r.ok()) return r;
+    if (req.draft) {
+        const int drafter_dev = req.drafter_gpu >= 0 ? req.drafter_gpu : head_dev;
+        const bool offload = drafter_dev != head_dev;
+        const uint64_t head_bytes = dfly_head_q8_bytes(pack_);
+        DflyRunnerSizes sizes;
+        if (offload && !prepare_drafter_offload(req, g, drafter_dev, head_bytes, sizes, err))
+            return {model::Status::Error, err};
+        if (model::Result r = dfly_plan(pack_, reads, file, drafter_dev, dfly_, head_dev, offload ? head_bytes : 0); !r.ok())
+            return r;
+        if (offload && dfly_) {
+            basalt::log::info("basalt hy4flash", "drafter: running on GPU %d with a copy of the target head from GPU %d; its "
+                                                  "context crosses through pinned host staging (no peer access)", drafter_dev, head_dev);
+            // hold each slot's runner scratch until its slot starts: the peer tier and vision see it taken
+            if (sizes.device > 0 && !dfly_reserve_scratch(drafter_dev, sizes.device, std::max(req.sessions, 1),
+                                                          drafter_offload_reserve_, err))
+                return {model::Status::Error, err};
+        }
+    }
     for (int c = 0; adapters() != nullptr && c < cards(); ++c) {
         OnDevice here(card_device(c));
         if (!bank_.upload(err) || !bank_.holds(0, g.n_layers, false, err))
@@ -676,13 +698,46 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     if (dfly_) {
         const DevTensor* out_w = tensor("output.weight");
         if (!out_w || !out_w->ptr) return {model::Status::Error, "hy4flash: pack has no output.weight tensor"};
-        dfly_->head_q8 = out_w->ptr;   // the drafts read the target's own Q8_0 head
+        if (!dfly_->copies_head()) dfly_->head_q8 = out_w->ptr;   // offloaded: attach copies it to the drafter's card
     }
-    // [vision] the image encoder staged before the context and the tier are sized: it holds no VRAM afterwards
+    // [vision] the image encoder staged before the context and the tier are sized: on the model's card it holds no VRAM
+    // afterwards (a picture borrows the expert tier's slots); with --vision-gpu on another card it stays resident in
+    // that card's VRAM with its stream, cuBLAS handle and a region sized for the largest picture.
     if (req.vision) {
-        if (!vis_.stage(pack_.vision, g.n_embd, err)) return {model::Status::Error, "hy4flash: vision: " + err};
-        basalt::log::info("basalt hy4flash", "image encoder staged: %.0f MiB of weights in pinned memory, an image borrows the "
-                          "expert tier's slots while it is read", (double) vis_.weights_bytes() / 1048576.0);
+        const bool off = vision_device_ != device_;
+        size_t need = 0;
+        if (off) {
+            size_t weights = 0;
+            if (!ImageEncoder::resident_sizing(pack_.vision, g.n_embd, weights, need, err))
+                return {model::Status::Error, "hy4flash: vision: " + err};
+            size_t free_b = 0, total_b = 0;
+            {
+                const core::OnDevice on(vision_device_);
+                if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return {model::Status::Error, "hy4flash: --vision-gpu " + std::to_string(vision_device_) +
+                                                      ": its free memory cannot be read"};
+                }
+            }
+            if (need > free_b)
+                return {model::Status::Error, "--vision-gpu " + std::to_string(vision_device_) + " needs " +
+                                                  std::to_string(need >> 20) + " MiB for the image encoder, GPU " +
+                                                  std::to_string(vision_device_) + " has " +
+                                                  std::to_string(free_b >> 20) +
+                                                  " MiB free; use another card or free memory on it"};
+        }
+        if (!vis_.stage(pack_.vision, g.n_embd, vision_device_, off, err))
+            return {model::Status::Error, "hy4flash: vision: " + err};
+        if (off) {
+            const size_t weights = vis_.weights_bytes(), arena = vis_.device_bytes();
+            basalt::log::info("basalt hy4flash", "image encoder: %.2f GiB resident in VRAM on GPU %d, a picture takes up to "
+                              "%.2f GiB of that card while it is read; its stream, cuBLAS handle and region are there too",
+                              (double) weights / (double) kGiB, vision_device_,
+                              (double) (arena > weights ? arena - weights : 0) / (double) kGiB);
+        } else {
+            basalt::log::info("basalt hy4flash", "image encoder staged: %.0f MiB of weights in pinned memory, an image borrows the "
+                              "expert tier's slots while it is read", (double) vis_.weights_bytes() / 1048576.0);
+        }
     }
     // the Engram table before the context and the tier are sized: under --ple-io ram its RAM is taken and held here,
     // and its bytes are a part of the start's one pass
@@ -910,8 +965,14 @@ model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::uniqu
         OnDevice here(card_device((int) c));
         if (!shared_tier_[c].tier->attach(err)) return {model::Status::Error, "hy4flash: " + err};
     }
-    if (dfly_) {   // the drafts' head screen, made from the head the reads placed
-        OnDevice here(card_device(head_card()));
+    if (dfly_) {   // the drafts' head screen (and an offloaded drafter's head copy), made from the head the reads placed
+        if (dfly_->copies_head()) {
+            const DevTensor* out_w = tensor("output.weight");
+            if (!out_w || !out_w->ptr) return {model::Status::Error, "hy4flash: pack has no output.weight tensor"};
+            if (!dfly_->copy_head(out_w->ptr, out_w->device, out_w->bytes, err))
+                return {model::Status::Error, "hy4flash: " + err};
+        }
+        OnDevice here(dfly_->device());
         if (!dfly_->pack_screen(nullptr, err)) return {model::Status::Error, "hy4flash: " + err};
     }
     return {};

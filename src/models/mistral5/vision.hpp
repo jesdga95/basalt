@@ -53,10 +53,15 @@ public:
     ImageEncoder(const ImageEncoder&) = delete;
     ImageEncoder& operator=(const ImageEncoder&) = delete;
 
-    /// Stages the pack's v.* tensors (read from `fd`).
-    bool stage(const Pack& pack, int fd, std::string& err, uint64_t ram_reserve = 0,
+    /// Stages the pack's v.* tensors (read from `fd`) into page-locked RAM (all layers when host memory allows, else a
+    /// 2-layer streaming ring), or with `resident` into VRAM on `device` and releases the host copy; an offloaded
+    /// (resident) encoder keeps its weights, streams, cuBLAS handle and region there.
+    bool stage(const Pack& pack, int fd, std::string& err, int device = -1, bool resident = false, uint64_t ram_reserve = 0,
                const platform::HostMemory* hm_override = nullptr);
     bool staged() const { return impl_ != nullptr; }
+    /// True: the encoder runs on another card with its weights and persistent region in that card's VRAM.
+    bool offloaded() const;
+    int device() const;
     bool weights_pinned() const;
     bool full_pin_refused() const;
     void set_fail_pinned_weights(bool fail);
@@ -98,6 +103,9 @@ public:
     }
     /// The device bytes an encode of a `cols x rows` cell picture takes (0 x 0: the largest picture of `g`).
     static uint64_t region_bytes(const Geometry& g, int cols = 0, int rows = 0);
+    /// The device bytes a resident (offloaded) encoder needs on its card: its weights, the largest picture's work
+    /// region, the rotary table and the encoder's runtime overhead.
+    static uint64_t resident_bytes(const Geometry& g);
 
     /// Decodes a picture file, lays a transparent one over white and plans its cells.
     bool prepare(const uint8_t* data, size_t bytes, Picture& pic, std::string& err);

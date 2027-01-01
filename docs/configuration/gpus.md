@@ -30,6 +30,31 @@ gpus: peer; RTX 5090 (nvidia-smi 0) main, share 0.80; RTX 5060 Ti (nvidia-smi 1)
 The start prints this line before the load and each card's part after it. The direct engine's `--gpu-plan` checks the model's modes,
 prints the choice and shares as one JSON object, and exits. The `basalt serve` subcommand starts the Python server.
 
+### Offload cards (`--vision-gpu`, `--drafter-gpu`)
+
+Mistral 5 Nano, Muse Glimmer and Hy4-flash accept `vision-gpu` (their in-engine image encoder, with `--vision`), and Muse
+Glimmer and Hy4-flash accept `drafter-gpu` (their DFlash 2 or DFly2 drafter). Both name a card like `gpu` does (an
+nvidia-smi number, or a number in `CUDA_VISIBLE_DEVICES`). The card must be visible and a Blackwell card this build runs kernels on;
+any other card is refused before loading. The flag may name the main card (default placement) or one of the model's other cards
+(Mistral 5 Nano and Hy4-flash peer: the encoder or Hy4-flash's drafter lives on that peer card and its bytes come out of the room the
+peer's expert slots are dealt from); Muse Glimmer's and Hy4-flash's `gpu-mode split` refuse an offload flag on another card.
+
+The start line names the offload cards (`; offload: image encoder on GPU 1 (RTX 5080); drafter on GPU 1 (RTX 5080)`). The
+plan's JSON carries an `"offload"` array only when flags were given:
+`[{"role":"vision","flag":"--vision-gpu","card":1,"visible":1,"device":1,"name":"RTX 5080","label":"GPU 1 (RTX 5080)"}]`
+(`card`: the number given, `visible`: its place in the visible table, `device`: its CUDA ordinal in the narrowed view). Its
+`memory` section lists the resident encoder and/or drafter bytes in a separate `offload_cards` array (below) and refuses the
+start with numbers when the card cannot hold them.
+
+The server and the engine put every offload card into `CUDA_VISIBLE_DEVICES` after the model's cards; the engine narrows it
+again itself. An offloaded image encoder encodes on a worker beside the decode slots, so a picture does not pause them; when
+the worker's queue is full (twice `max-running`, at least four jobs in flight) the engine answers `ENC ERR image encoder queue
+full (... pending); retry` instead of growing the queue without bound. An offloaded Muse Glimmer drafter runs its batch rounds
+through the measured round policy: with four or more concurrent slots, a slot class whose plain rounds give more tokens per
+millisecond skips the proposal rows (the solo window and two to three slots keep them). An offloaded Hy4-flash drafter keeps its
+weights, a copy of the target head and each slot's scratch on the offload card; each block stages the target tap row, selected
+cells and gathered cache rows through pinned host memory ordered by an event, with no peer-access assumption.
+
 ### What fits: the plan's memory section
 
 `--gpu-plan` also dry-runs the start's memory on the chosen cards: it opens a context on each card to read its free memory, reads
@@ -72,6 +97,7 @@ The memory section of that answer on a 16 GB card, two of its five `largest_cont
 | `why` | For `no`, what is short, in the start's own words. |
 | `experts` | The model's routed experts and their bytes (0 for a dense model). |
 | `cards[]` | Each card in the start's order: `device` (the start's CUDA number, 0 the main card), `visible` (its place in the plan's `cards` list), `role` (`main`, `peer` for a card that holds experts beside it, `split` for a card that runs later layers). |
+| `offload_cards[]` | Present when `--vision-gpu` or `--drafter-gpu` names a card outside the model's `cards`: one entry per such card, with the same fields as `cards[]` and `role` `vision`, `drafter` or `vision+drafter` when both share the card. `weights` and `workspace` hold the resident encoder/drafter bytes and work region/scratch, `reserve` any room kept free, and `used` their sum; a refusal sets `why` naming the flag, card and both numbers. An offload flag on a model card (Mistral 5 Nano or Hy4-flash peer) is counted on that card's `vision` field (Hy4-flash image encoder) or `weights` and `workspace` (Hy4-flash drafter), and its expert room instead. |
 | `free`, `total` | The card's memory as read before the start, `free` with `reclaimed`. |
 | `reclaimed` | What `--plan-reclaim-mib` counted free on the card on top of the driver's figure (0 without it). |
 | `reserve` | What the start keeps free on it: the VRAM reserve, and for a KV pool the spare it leaves beside it. |
@@ -104,9 +130,18 @@ The dry run covers:
   weights and cells.
 - Gemma 4: one card. On paged drivers, when the runtime budget is below physical free memory, the dry run stays conservative because it still subtracts the full reserve from the capped reading.
 - Muse Glimmer 1.5: one card, and split over any number of cards at the start's cut (the main card filled first), each card's
-  layers, weights and cells.
+  layers, weights and cells. `--vision-gpu N` moves the in-engine image encoder to card N, resident there (weights,
+  streams, cuBLAS handle, region and first MLP's BF16 cache) with encodes on a worker beside the decode slots; the model
+  stays on its own cards and the flag is refused with `gpu-mode split`. `--drafter-gpu N` moves the DFlash 2 drafter
+  (weights except the tap projection and selector, rings, commits and drafts) to card N while the model stays on its own
+  cards; it is refused with `gpu-mode split`. The plan checks each offloaded component's bytes against its card's room
+  (the start refuses with the same numbers) and lists them under `offload_cards`.
 - Mistral 5 Nano: one card, and peer with up to five cards (experts; with two or more peers each holds a share of every layer);
-  split is refused. A decode or batch window's pairs for the second cards go from card to card, with no host step, when there are
+  split is refused. `--vision-gpu N` moves the in-engine image encoder to card N, resident there (weights, stream, cuBLAS
+  handle and region) and encoded on a worker beside the decode slots; the plan checks its bytes against that card's room
+  (or takes them out of a peer card's expert room when N is that peer). `gpu-mode tensor` does not offload the encoder
+  (`--vision-gpu` on another card is refused). A decode or batch window's pairs for the second
+  cards go from card to card, with no host step, when there are
   at most two second cards and each can reach the main card in both directions; otherwise they go through the host. Prompt chunks
   and the drafter always use the host.
 - Inkling 2: one card (the experts that leave for RAM, as the start picks them); peer, those experts dealt to the second card;
@@ -114,6 +149,12 @@ The dry run covers:
 - DeepSeek V4.1 Flash, Hy4-flash and ERNIE 5.5 Flash: one card, and peer with any number of peers. The expert tier's placement as
   the start sizes it: the homes each card holds through a prompt at the whole context, the copies beside a short prompt at start,
   the second cards' blocks of layers, and what the RAM tier and the file hold.
+  Hy4-flash's `--vision-gpu N` moves the in-engine image encoder to card N, resident there (weights, stream,
+  cuBLAS handle and a region sized for the largest picture) and encoded on a worker beside the decode slots; the plan
+  checks its bytes against that card's room (or takes them out of a peer card's expert room when N is that peer), and
+  `gpu-mode split` refuses the flag on another card. Hy4-flash's `--drafter-gpu N` moves its DFly2 drafter and a copy
+  of the target head to card N, with per-slot scratch and pinned staging counted there; the plan checks those bytes against
+  that card's room (or a peer card's expert room), and `gpu-mode split` refuses the flag on another card.
 
 The other modes and models answer `null` with the reason, Qwen3.8-27B's peer mode (prompt layers on the second card) among them.
 The plan of a split is the start's cut: a card's `kv` is the cells the cut makes room for, which the start backs as conversations
@@ -130,7 +171,8 @@ processes hold is in `nvidia-smi --query-compute-apps=pid,gpu_uuid,used_memory`.
 basalt --model pack.basalt --serve --kv int8 --gpu 0,1 --gpu-mode peer --plan-reclaim-mib 0:21504,1:3100,host:32768 --gpu-plan
 ```
 
-A card the plan does not use is left out; the flag is refused without `--gpu-plan`.
+A card the plan does not use is left out; the flag is refused without `--gpu-plan`. The same reclaim is counted for an
+offload card named by `--vision-gpu` / `--drafter-gpu`, using the card number given to that flag.
 
 ## Modes
 

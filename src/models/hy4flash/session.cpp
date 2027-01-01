@@ -263,6 +263,7 @@ model::Result Session::prepare() {
     set_card(0);
     // what a slot's drafter takes, for the pool's count: one made and given back
     if (m_.dfly() && m_.drafter_bytes() == 0) {
+        if (m_.drafter_offloaded()) m_.take_drafter_offload_reserve();
         ToCard hc(*this, m_.head_card());
         size_t free0 = 0, free1 = 0, total = 0;
         cudaDeviceSynchronize();
@@ -272,11 +273,24 @@ model::Result Session::prepare() {
         basalt::core::gpu_mem_info(&free1, &total);
         m_.drafter_bytes() = free0 > free1 ? free0 - free1 : 0;
         dfly_.release();
-        basalt::log::info("basalt hy4flash", "a slot's drafter takes %.0f MiB, its rings %.0f MiB", (double) m_.drafter_bytes() / 1048576.0,
-                          (double) running_bytes() / 1048576.0);
+        if (m_.drafter_offloaded())
+            basalt::log::info("basalt hy4flash",
+                              "a slot's drafter takes %.0f MiB of gather scratch on GPU %d; its runner scratch is reserved on GPU %d",
+                              (double) m_.drafter_bytes() / 1048576.0, m_.card_device(m_.head_card()), m_.drafter_device());
+        else
+            basalt::log::info("basalt hy4flash", "a slot's drafter takes %.0f MiB, its rings %.0f MiB",
+                              (double) m_.drafter_bytes() / 1048576.0, (double) running_bytes() / 1048576.0);
     }
     set_card(0);
     return {};
+}
+
+void Hy4Model::take_drafter_offload_reserve() {
+    if (drafter_offload_reserve_.empty()) return;
+    const int dev = drafter_device();
+    const core::OnDevice on(dev >= 0 ? dev : device_);
+    cudaFree(drafter_offload_reserve_.back());
+    drafter_offload_reserve_.pop_back();
 }
 
 bool Session::drafter_init(std::string& e) {
@@ -303,6 +317,7 @@ bool Session::ensure_slot_active(std::string& err) {
     }
     if (m_.dfly()) {
         ToCard hc(*this, m_.head_card());   // the drafter runs where the head and the logits do, on its card
+        if (m_.drafter_offloaded()) m_.take_drafter_offload_reserve();
         bool lent = false;
         for (int attempt = 0;; ++attempt) {
             std::string e;

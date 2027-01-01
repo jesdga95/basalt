@@ -6,6 +6,7 @@
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -55,7 +56,7 @@ const uint16_t* MuseGlimmerModel::bf16_as_stored(const std::string& name, int64_
     it.off = t->offset;
     it.bytes = t->bytes;
     it.dev = p;
-    it.device = device_;
+    it.device = load_dev_;
     reads.add(it);
     weight_bytes_ += t->bytes;
     return static_cast<const uint16_t*>(p);
@@ -114,12 +115,18 @@ bool MuseGlimmerModel::bf16_or_stq(const std::string& name, int64_t rows, int64_
 bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string& err) {
     const Geometry& g = pack_.geo;
     const DraftGeometry& d = g.draft;
+    const bool offloaded = drafter_device_ >= 0 && drafter_device_ != device_;
+    if (offloaded && pack_.stq_drafter()) {
+        err = "--drafter-gpu does not support the STQ_PAIR1 DFlash 2 drafter";
+        return false;
+    }
     auto w = std::make_unique<DraftWeights>();
     w->g = d;
     const uint64_t before = weight_bytes_;
+    const int main_dev = device_, drafter_dev = offloaded ? drafter_device_ : device_;
     DraftSlab slab;
     uint8_t* slab_base = nullptr;
-    const bool has_slab = make_draft_slab(pack_, slab);
+    const bool has_slab = !offloaded && make_draft_slab(pack_, slab);
     if (has_slab) {
         slab_base = static_cast<uint8_t*>(device_buf(slab.slab_bytes));
         if (!slab_base) {
@@ -140,41 +147,65 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
         return proj_mat(name, rows, K, reads, file, nv, stq, err);
     };
     const int64_t E = g.n_embd, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd, dyn = 4 * E / d.conv_group;
-    for (int j = 0; j < kTaps; ++j)
-        if (!load_proj("dflash.fc." + std::to_string(j), E, E, w->fc[j], w->stq_fc[j])) return false;
-    if (!(w->hidden_norm = f32_of_bf16("dflash.hidden_norm.weight", E, err)) || !(w->norm = f32_of_bf16("dflash.norm.weight", E, err)) ||
-        !bf16_or_stq("dflash.selector.hidden.weight", d.rank, E, reads, file, slab_base, has_slab ? &slab : nullptr,
-                     w->sel_h, w->stq_sel_h, err) ||
-        !(w->pred = bf16_as_stored("dflash.selector.pred", g.n_vocab, d.rank, reads, file, err)) ||
-        !(w->succ = bf16_as_stored("dflash.selector.succ", g.n_vocab, d.rank, reads, file, err)))
-        return false;
-    if (w->stq_sel_h.blob) w->has_stq = true;
-    w->layers.assign((size_t) d.layers, DraftLayer{});
-    for (int l = 0; l < d.layers; ++l) {
-        DraftLayer& L = w->layers[(size_t) l];
-        const std::string b = "dflash.blk." + std::to_string(l) + ".";
-        if (!load_proj(b + "attn_q", qd, E, L.q, L.stq_q) || !load_proj(b + "attn_k", kd, E, L.k, L.stq_k) ||
-            !load_proj(b + "attn_v", kd, E, L.v, L.stq_v) || !load_proj(b + "attn_output", E, qd, L.o, L.stq_o) ||
-            !load_proj(b + "ffn_gate", d.n_ff, E, L.gate, L.stq_gate) ||
-            !load_proj(b + "ffn_up", d.n_ff, E, L.up, L.stq_up) ||
-            !load_proj(b + "ffn_down", E, d.n_ff, L.down, L.stq_down))
-            return false;
-        if ((L.stq_gate.blob != nullptr) != (L.stq_up.blob != nullptr)) {
-            err = b + "ffn: mixed STQ_PAIR1 and NVFP4 between gate and up is not supported";
-            return false;
+    // The tap projection (fc), hidden_norm and the selector (input projection and codebooks) stay with the model; with
+    // --drafter-gpu the rest (norm and every block layer) is loaded on the drafter's card.
+    {
+        const core::OnDevice on(main_dev);
+        load_dev_ = main_dev;
+        if (has_slab) {
+            slab_base = static_cast<uint8_t*>(device_buf(slab.slab_bytes));
+            if (!slab_base) {
+                err = "out of device memory loading drafter STQ slab";
+                return false;
+            }
         }
-        if (!bf16_or_stq(b + "attn_conv.weight", dyn, E, reads, file, slab_base, has_slab ? &slab : nullptr,
-                         L.conv_a, L.stq_conv_a, err) ||
-            !bf16_or_stq(b + "ffn_conv.weight", dyn, E, reads, file, slab_base, has_slab ? &slab : nullptr,
-                         L.conv_f, L.stq_conv_f, err) ||
-            !(L.attn_norm = f32_of_bf16(b + "attn_norm.weight", E, err)) || !(L.ffn_norm = f32_of_bf16(b + "post_attention_norm.weight", E, err)) ||
-            !(L.q_norm = f32_of_bf16(b + "attn_q_norm.weight", d.hd, err)) || !(L.k_norm = f32_of_bf16(b + "attn_k_norm.weight", d.hd, err)) ||
-            !(L.base_a = f32_of_bf16(b + "attn_conv.base", 4 * E, err)) || !(L.base_f = f32_of_bf16(b + "ffn_conv.base", 4 * E, err)))
+        for (int j = 0; j < kTaps; ++j)
+            if (!load_proj("dflash.fc." + std::to_string(j), E, E, w->fc[j], w->stq_fc[j])) return false;
+        if (!(w->hidden_norm = f32_of_bf16("dflash.hidden_norm.weight", E, err)) ||
+            !bf16_or_stq("dflash.selector.hidden.weight", d.rank, E, reads, file, slab_base, has_slab ? &slab : nullptr,
+                         w->sel_h, w->stq_sel_h, err) ||
+            !(w->pred = bf16_as_stored("dflash.selector.pred", g.n_vocab, d.rank, reads, file, err)) ||
+            !(w->succ = bf16_as_stored("dflash.selector.succ", g.n_vocab, d.rank, reads, file, err)))
             return false;
-        if (L.stq_conv_a.blob || L.stq_conv_f.blob) w->has_stq = true;
+        if (w->stq_sel_h.blob) w->has_stq = true;
     }
+    {
+        const core::OnDevice on(drafter_dev);
+        load_dev_ = drafter_dev;
+        if (!(w->norm = f32_of_bf16("dflash.norm.weight", E, err))) return false;
+        w->layers.assign((size_t) d.layers, DraftLayer{});
+        for (int l = 0; l < d.layers; ++l) {
+            DraftLayer& L = w->layers[(size_t) l];
+            const std::string b = "dflash.blk." + std::to_string(l) + ".";
+            if (!load_proj(b + "attn_q", qd, E, L.q, L.stq_q) || !load_proj(b + "attn_k", kd, E, L.k, L.stq_k) ||
+                !load_proj(b + "attn_v", kd, E, L.v, L.stq_v) || !load_proj(b + "attn_output", E, qd, L.o, L.stq_o) ||
+                !load_proj(b + "ffn_gate", d.n_ff, E, L.gate, L.stq_gate) ||
+                !load_proj(b + "ffn_up", d.n_ff, E, L.up, L.stq_up) ||
+                !load_proj(b + "ffn_down", E, d.n_ff, L.down, L.stq_down))
+                return false;
+            if ((L.stq_gate.blob != nullptr) != (L.stq_up.blob != nullptr)) {
+                err = b + "ffn: mixed STQ_PAIR1 and NVFP4 between gate and up is not supported";
+                return false;
+            }
+            if (!bf16_or_stq(b + "attn_conv.weight", dyn, E, reads, file, slab_base, has_slab ? &slab : nullptr,
+                             L.conv_a, L.stq_conv_a, err) ||
+                !bf16_or_stq(b + "ffn_conv.weight", dyn, E, reads, file, slab_base, has_slab ? &slab : nullptr,
+                             L.conv_f, L.stq_conv_f, err) ||
+                !(L.attn_norm = f32_of_bf16(b + "attn_norm.weight", E, err)) || !(L.ffn_norm = f32_of_bf16(b + "post_attention_norm.weight", E, err)) ||
+                !(L.q_norm = f32_of_bf16(b + "attn_q_norm.weight", d.hd, err)) || !(L.k_norm = f32_of_bf16(b + "attn_k_norm.weight", d.hd, err)) ||
+                !(L.base_a = f32_of_bf16(b + "attn_conv.base", 4 * E, err)) || !(L.base_f = f32_of_bf16(b + "ffn_conv.base", 4 * E, err)))
+                return false;
+            if (L.stq_conv_a.blob || L.stq_conv_f.blob) w->has_stq = true;
+        }
+    }
+    load_dev_ = main_dev;
     w->bytes = weight_bytes_ - before;
-    if (w->has_stq) {
+    if (offloaded) {
+        const uint64_t main_bytes = drafter_main_card_bytes(pack_);
+        basalt::log::info("basalt museglimmer", "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB on GPU %d (%.2f GiB of it the tap "
+                          "projection and selector on GPU %d)", d.layers, d.block, (double) w->bytes / (double) (1ull << 30), drafter_dev,
+                          (double) main_bytes / (double) (1ull << 30), main_dev);
+    } else if (w->has_stq) {
         basalt::log::info("basalt museglimmer", "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB on the card (%s)",
                           d.layers, d.block, (double) w->bytes / (double) (1ull << 30),
                           w->has_nvfp4 ? "STQ_PAIR1 + NVFP4" : "STQ_PAIR1");

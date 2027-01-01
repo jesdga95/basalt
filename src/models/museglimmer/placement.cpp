@@ -56,14 +56,14 @@ bool layer_proj_slab_bytes(const Pack& pack, const std::string& name, int64_t ro
     return false;
 }
 
+}  // namespace
+
 uint64_t conv_host_bytes(const Geometry& g, int64_t context, KvType kv) {
     uint64_t n = 0;
     for (int l = 0; l < g.n_layers; ++l)
         if (!g.swa[(size_t) l]) n += 2 * cell_bytes(g, kv, false) * (uint64_t) context;
     return n;
 }
-
-}  // namespace
 
 bool make_layer_slab(const Pack& pack, int l, LayerSlab& out) {
     const Geometry& g = pack.geo;
@@ -242,25 +242,31 @@ bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv) {
 
 SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv,
                                                uint64_t free_vram, bool vram_known, std::optional<uint64_t> host_pinnable,
-                                               uint64_t adapter_bytes) {
+                                               uint64_t adapter_bytes, int main_device) {
     const Geometry& g = pack.geo;
     const bool drafter = req.draft && g.draft.layers > 0;
+    const bool drafter_off = drafter && req.drafter_gpu >= 0 && req.drafter_gpu != main_device;
+    const bool draft_rings = drafter && !drafter_off;
+    const bool vision_on_main = req.vision_device < 0 || req.vision_device == main_device;
     const bool kv_host_vmm = req.kv_host_vmm && core::vmm::host_granularity() > 0;
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
     const int64_t stage_cells = kv_host_vmm ? want : 0;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     const int rows = verify_rows(pack, req, false);
-    const uint64_t packed_w = packed_card_weight_bytes(pack, req, want) + adapter_bytes;
-    const uint64_t res_b = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter, stage_cells);
-    const uint64_t conv_b = kSessionOwn + conv_bytes(g, want, kv, drafter, rows, kv_host_vmm);
+    uint64_t packed_w = packed_card_weight_bytes(pack, req, want);
+    if (drafter_off) packed_w = packed_w - drafter_card_bytes(pack) + drafter_main_card_bytes(pack);
+    packed_w += adapter_bytes;
+    const uint64_t res_b = (uint64_t) reserve.mib * kMiB +
+                           (vision_on_main ? vision_room(pack, req.vision, drafter, stage_cells) : 0);
+    const uint64_t conv_b = kSessionOwn + conv_bytes(g, want, kv, draft_rings, rows, kv_host_vmm);
     int alloc_slots = 0;
     if (kv_host_vmm) {
         if (n_sess == 1 && prompt_aliases_two(g, want, kv)) {
             alloc_slots = 0;
         } else {
             const uint64_t free_b0 = vram_known && free_vram > packed_w ? free_vram - packed_w : 0;
-            const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows,
+            const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, draft_rings, rows,
                                                             core::vmm::supported() ? core::vmm::granularity() : 0, 0, -1, true, kv_host_vmm);
             const uint64_t need2 = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.stq_trunk(), pack.mx8, rows, kv_host_vmm, 2,
                                                 false, false, pack.stq_drafter(), pack.drafter_blas) + res_b + conv_b;
@@ -291,25 +297,30 @@ static uint64_t auto_attach_margin(int slots) { return slots > 1 ? kAutoUncounte
 // an image encoder's modules past their estimate) comes off the free bytes, or a card short of it alone would keep the
 // embedding and spill layers.
 SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t free_vram,
-                                        bool vram_known, std::optional<uint64_t> host_pinnable, uint64_t adapter_bytes) {
+                                        bool vram_known, std::optional<uint64_t> host_pinnable, uint64_t adapter_bytes,
+                                        int main_device) {
     const uint64_t past = kSessionGraphs + auto_attach_margin(req.sessions) + kAutoTableSlack;
     model::LoadRequest device = req;
     device.kv_host_vmm = device.kv_host_vmm_auto = false;
     return plan_single_card_placement(pack, device, want, kv, free_vram > past ? free_vram - past : 0, vram_known, host_pinnable,
-                                      adapter_bytes);
+                                      adapter_bytes, main_device);
 }
 
 int auto_chunk(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t gran, int rows, uint64_t spare,
-               uint64_t free_b) {
+               uint64_t free_b, int main_device) {
     Pack p = pack;
     const bool drafter = req.draft && p.geo.draft.layers > 0;
+    const bool drafter_off = drafter && main_device >= 0 && req.drafter_gpu >= 0 && req.drafter_gpu != main_device;
+    const bool draft_rings = drafter && !drafter_off;
+    const bool vision_on_main = main_device < 0 || req.vision_device < 0 || req.vision_device == main_device;
     const int n = std::max(req.sessions, 1);
     const auto fits = [&](int chunk) {
         p.geo.chunk = chunk;
-        return device_kv_fits(kv_floor_shape(p, kv, want, n, drafter, rows, gran), req.kv_floor,
+        return device_kv_fits(kv_floor_shape(p, kv, want, n, draft_rings, rows, gran), req.kv_floor,
                               shared_bytes(p.geo, want, kv, n, drafter, p.stq_trunk(), p.mx8, rows, false, 0,
                                            false, false, p.stq_drafter(), p.drafter_blas),
-                              spare + vision_room(p, req.vision, drafter), kSessionOwn + conv_bytes(p.geo, want, kv, drafter, rows), free_b);
+                              spare + (vision_on_main ? vision_room(p, req.vision, drafter) : 0),
+                              kSessionOwn + conv_bytes(p.geo, want, kv, draft_rings, rows), free_b);
     };
     // Just below the two larger chunks' thresholds, avoid the extra staging cost of host KV.
     for (int chunk : {kChunk, kSmallChunk, kMinChunk})

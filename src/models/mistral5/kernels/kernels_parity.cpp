@@ -5,7 +5,7 @@
 //   2. the DeltaProduct: gdp_conv, gdp_prep and gdp_scan (one call against row by row, bitwise),
 //      gdp_gate_norm
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
-//   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
+//   4. the vision glue: v_rope_table, v_qkv_rope, v_attention, v_unfold2, v_swiglu
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -450,7 +450,11 @@ void test_vision() {
     float* d_qkv = dev(qkv);
     uint16_t *d_q = zeros<uint16_t>((size_t) rows * heads * hd), *d_k = zeros<uint16_t>((size_t) rows * heads * hd),
              *d_v = zeros<uint16_t>((size_t) rows * heads * hd);
-    v_qkv_rope(d_qkv, rows, gx, heads, hd, theta, d_q, d_k, d_v, nullptr);
+    const int positions = 2 * std::max(gx, gy), tab_half = hd / 2;
+    float* d_tab = nullptr;
+    cudaMalloc((void**) &d_tab, (size_t) positions * tab_half * 2 * 4);
+    v_rope_table(d_tab, positions, tab_half, hd, theta, nullptr);
+    v_qkv_rope(d_qkv, rows, gx, heads, hd, d_tab, d_q, d_k, d_v, nullptr);
     const auto q = host(d_q, (size_t) rows * heads * hd), v = host(d_v, (size_t) rows * heads * hd);
     // pair i of a head: (2i, 2i + 1); the first half of the pairs turn by the row, the second by the column, frequency
     // theta^(-2m / hd) with m = 2i (first half) or 2(i - half) + 1 (second half)
@@ -469,19 +473,7 @@ void test_vision() {
             }
     expect(qerr < 0.02 && verr < 0.01, "v_qkv_rope");
 
-    auto s = rnd(5 * 77, -8, 8, 62);
-    float* d_s = dev(s);
-    uint16_t* d_p = zeros<uint16_t>(s.size());
-    v_softmax_bf16(d_s, 5, 77, d_p, nullptr);
-    const auto p = host(d_p, s.size());
-    double perr = 0;
-    for (int r = 0; r < 5; ++r) {
-        double mx = -1e300, sum = 0;
-        for (int i = 0; i < 77; ++i) mx = std::max(mx, (double) s[r * 77 + i]);
-        for (int i = 0; i < 77; ++i) sum += std::exp(s[r * 77 + i] - mx);
-        for (int i = 0; i < 77; ++i) perr = std::max(perr, std::fabs(bf16(p[r * 77 + i]) - std::exp(s[r * 77 + i] - mx) / sum));
-    }
-    expect(perr < 4e-3, "v_softmax_bf16");
+    #include "vision_attention.inc"
 
     // unfold: merged row (y, x) holds, for each channel c, the patches (2y + dy, 2x + dx) at c * 4 + dy * 2 + dx
     const int w = 8;
@@ -513,11 +505,13 @@ void test_vision() {
             herr = std::max(herr, std::fabs(bf16(hh[r * 40 + i]) - ref) / (std::fabs(ref) + 1e-2));
         }
     expect(herr < 8e-3, "v_swiglu");
-    for (void* x : {(void*) d_qkv, (void*) d_q, (void*) d_k, (void*) d_v, (void*) d_s, (void*) d_p, (void*) d_x, (void*) d_u,
+    for (void* x : {(void*) d_qkv, (void*) d_q, (void*) d_k, (void*) d_v, (void*) d_tab, (void*) d_x, (void*) d_u,
                     (void*) d_gu, (void*) d_h})
         cudaFree(x);
 }
 
+
+#include "vision_bench.inc"
 
 // The head's 2-bit screen (mx_screen_top1) and its exact rows (native_mxfp8_mmvq_rows) against the full MXFP8 head.
 void test_head_screen() {
@@ -656,33 +650,41 @@ void run_batch_exact_bench() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool do_bench = false;
-    for (int i = 1; i < argc; ++i)
+    bool do_bench = false, vision_only = false;
+    for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
+        if (std::strcmp(argv[i], "--vision-only") == 0) vision_only = true;
+    }
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         std::printf("mistral5_kernels_parity: no GPU\n");
         return 1;
     }
     try {
-        test_residual(expect);
-        expect(test_latent_combine(), "latent_combine: weighted rows, normalization and offset");
-        expect(test_moe_ring(), "moe_ring host visibility, masks and abort");
-        test_gdp();
-        expect(test_gate_norm_projection(), "gate norm and output projection as programmatic dependents");
-        expect(test_scan_bits(), "gdp_scan_prompt seeded state and output");
-        test_gdp_commit();
-        test_idx_batch();
-        test_sdsa(KvFmt::Fp8);
-        test_sdsa(KvFmt::Int8);
-        test_topk_split();
-        test_vision();
-        test_head_screen();
-        if (do_bench) {
-            run_batch_exact_bench();
-            decode_bench_detail::run_decode_grouped_bench();
-            mma_peak_detail::run_mma_peak_bench();
-            prefill_bench_detail::run_prompt_prefill_bench();
+        if (vision_only) {
+            test_vision();
+            bench_vision();
+        } else {
+            test_residual(expect);
+            expect(test_latent_combine(), "latent_combine: weighted rows, normalization and offset");
+            expect(test_moe_ring(), "moe_ring host visibility, masks and abort");
+            test_gdp();
+            expect(test_gate_norm_projection(), "gate norm and output projection as programmatic dependents");
+            expect(test_scan_bits(), "gdp_scan_prompt seeded state and output");
+            test_gdp_commit();
+            test_idx_batch();
+            test_sdsa(KvFmt::Fp8);
+            test_sdsa(KvFmt::Int8);
+            test_topk_split();
+            test_vision();
+            test_head_screen();
+            if (do_bench) {
+                run_batch_exact_bench();
+                decode_bench_detail::run_decode_grouped_bench();
+                mma_peak_detail::run_mma_peak_bench();
+                prefill_bench_detail::run_prompt_prefill_bench();
+                bench_vision();
+            }
         }
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());

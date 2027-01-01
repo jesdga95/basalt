@@ -129,6 +129,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     }
     stq_.async_dequant = split && has_stq;
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
+    d_ws_ = {};
     if (use_draft) {
         // A tap and the commit run at a layer's end, where the attention's rows (qp_, qg_, att_) are dead. A split's first
         // card has the next chunk's attention there then, and a later card keeps taps in wb_.
@@ -142,6 +143,18 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         }
         dact_ = d.take<uint16_t>(C * E);
         dacc_ = c.take<float>(C * E), cpos_ = c.take<int32_t>(C * 3);
+        // Sizing only: a CPU process without a CUDA device (or dry-run tests) keeps the workspace count at zero.
+        int devices = 0;
+        const bool have_cuda = cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0;
+        if (!have_cuda) (void) cudaGetLastError();
+        if (have_cuda) {
+            size_t partial = 0, tickets = 0;
+            window_workspace(g, partial, tickets, mx8);
+            d_ws_.partial_floats = partial;
+            d_ws_.tickets_n = tickets;
+            d_ws_.partial = c.take<float>(partial);
+            d_ws_.tickets = c.take<int32_t>(tickets);
+        }
     }
 }
 
@@ -322,6 +335,7 @@ bool PromptPath::unpark(std::string& err) {
     layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes, split, has_stq_drafter, drafter_blas);
     base_bytes_ = c.at;
     if (zero_) cudaMemset(zero_, 0, sizeof(float));
+    if (d_ws_.tickets_n && d_ws_.tickets) cudaMemset(d_ws_.tickets, 0, d_ws_.tickets_n * sizeof(int32_t));
     return true;
 }
 

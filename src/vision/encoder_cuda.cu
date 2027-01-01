@@ -298,6 +298,7 @@ struct CudaEncoder::Impl {
         return true;
     }
 
+    bool layout(const Mmproj& m, std::string& e);
     bool stage(const Mmproj& m, bool pinned, std::string& e, bool stream_layers = false);
     bool stage_cls(const Mmproj& m, bool pinned, std::string& e);
     bool stage_pool(const Mmproj& m, bool pinned, std::string& e);
@@ -677,6 +678,19 @@ struct CudaEncoder::Impl {
 };
 
 #include "encoder_stage.cuh"
+
+bool encoder_sizing(const Mmproj& mp, int max_tokens, EncoderSizing& out, std::string& err) {
+    out = {};
+    if (max_tokens <= 0) { err = "invalid max_tokens"; return false; }
+    CudaEncoder::Impl impl;
+    std::string e;
+    if (!impl.layout(mp, e)) { err = e.empty() ? impl.err : e; return false; }
+    if (impl.cls || impl.pool) { err = "encoder sizing covers the patch-row projector"; return false; }
+    if (impl.K <= 0 || max_tokens > INT_MAX / (impl.K * impl.K)) { err = "invalid max_tokens"; return false; }
+    out.weights = impl.resident_weights();
+    out.arena = impl.arena_bytes(max_tokens);
+    return true;
+}
 
 CudaEncoder::CudaEncoder() : impl_(new Impl) {}
 CudaEncoder::~CudaEncoder() = default;

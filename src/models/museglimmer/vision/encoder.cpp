@@ -49,11 +49,6 @@ bool blas_ok(cublasStatus_t s, const char* what, std::string& err) {
     return false;
 }
 
-bool is_pin_refusal(cudaError_t status) {
-    return status == cudaErrorMemoryAllocation || status == cudaErrorOperatingSystem ||
-           status == cudaErrorNotSupported;
-}
-
 float bf16f(uint16_t b) {
     const uint32_t u = (uint32_t) b << 16;
     float f;
@@ -76,7 +71,9 @@ struct ImageEncoder::Impl {
              g_bytes = 0;              // the ones a picture needs before its last layer; the adapter's follow them
     uint64_t g_tail = 0;           // the adapter's bytes (g_fc1, g_fc2 and g_proj count from their start)
     std::vector<float> up_scale;   // each layer's fc1 tensor scale
-    uint8_t* host = nullptr;       // staged host image: globals, the adapter, then every layer
+    uint8_t* host = nullptr;       // staged host image: globals, the adapter, then every layer (null when resident)
+    uint8_t* dev = nullptr;        // optional: the same layout resident in VRAM on `device`
+    uint16_t* fc1_w = nullptr;     // resident only: [layers][ff][width] BF16 widened once at stage
     uint64_t host_bytes = 0;
     bool weights_pinned = false;
     bool owns_host = true;
@@ -88,6 +85,7 @@ struct ImageEncoder::Impl {
     std::function<bool()> turn;
     bool lent = false;
     bool reuse_logged = false;
+    bool keep_region = false;      // an offloaded resident encoder keeps its region between pictures
     uint8_t* base = nullptr;       // the open region
     uint8_t* owned = nullptr;      // only a separate allocation goes back to the driver
     int region_patches = 0;
@@ -165,6 +163,8 @@ struct ImageEncoder::Impl {
         }
         if (s) cudaStreamDestroy(s);
         if (cs) cudaStreamDestroy(cs);
+        if (fc1_w) cudaFree(fc1_w);
+        if (dev) cudaFree(dev);
         if (host && owns_host) (void) free_staged_weights(host, weights_pinned);
     }
     void drop() {
@@ -212,7 +212,8 @@ struct ImageEncoder::Impl {
         }
         region_patches = n;
         const Region r = carve(base, n);
-        const bool ok = cuda_ok(cudaMemcpyAsync(r.globals, host, g_bytes, cudaMemcpyHostToDevice, s), "the encoder's weights", err) &&
+        const bool ok = (dev ? true : cuda_ok(cudaMemcpyAsync(r.globals, host, g_bytes, cudaMemcpyHostToDevice, s),
+                                              "the encoder's weights", err)) &&
                         cuda_ok(cudaMemcpyAsync(r.inv, inv_freq, sizeof inv_freq, cudaMemcpyHostToDevice, s),
                                 "the encoder's tables", err) &&
                         cuda_ok(cudaStreamSynchronize(s), "the encoder's weights", err);
@@ -268,50 +269,6 @@ static ImageEncoder::ResourceResult init_execution(ImageEncoder::Impl& m, int de
     return result;
 }
 
-bool alloc_staged_weights(uint8_t*& ptr, bool& pinned, uint64_t bytes, std::string& err, int simulated_pin_error) {
-    ptr = nullptr;
-    pinned = false;
-    if (bytes == 0) {
-        err = "staging the encoder's weights: empty allocation";
-        return false;
-    }
-    void* raw = nullptr;
-    const cudaError_t status = simulated_pin_error != 0
-                                   ? static_cast<cudaError_t>(simulated_pin_error)
-                                   : cudaHostAlloc(&raw, (size_t) bytes, cudaHostAllocPortable);
-    if (status == cudaSuccess) {
-        ptr = static_cast<uint8_t*>(raw);
-        pinned = true;
-        return true;
-    }
-    if (!is_pin_refusal(status)) {
-        err = "pinning the encoder's weights: " + core::cuda_error_text(status);
-        return false;
-    }
-    if (simulated_pin_error == 0) (void) cudaGetLastError();
-    ptr = static_cast<uint8_t*>(platform::alloc_aligned((size_t) bytes, 4096));
-    if (ptr == nullptr) {
-        err = "staging the encoder's weights: " + core::cuda_error_text(status) +
-              " (pageable fallback failed)" + platform::commit_headroom_note();
-        return false;
-    }
-    basalt::log::warn("basalt museglimmer",
-                      "cannot pin %.0f MiB for the image encoder weights (%s), falling back to pageable memory",
-                      (double) bytes / 1048576.0, core::cuda_error_text(status).c_str());
-    return true;
-}
-
-int free_staged_weights(uint8_t*& ptr, bool& pinned) {
-    if (ptr == nullptr) {
-        pinned = false;
-        return (int) cudaSuccess;
-    }
-    const cudaError_t status = pinned ? cudaFreeHost(ptr) : (platform::free_aligned(ptr), cudaSuccess);
-    ptr = nullptr;
-    pinned = false;
-    return (int) status;
-}
-
 ImageEncoder::ImageEncoder() = default;
 ImageEncoder::~ImageEncoder() = default;
 
@@ -328,10 +285,12 @@ void ImageEncoder::set_turn(std::function<bool()> turn) {
     if (impl_) impl_->turn = std::move(turn);
 }
 uint64_t ImageEncoder::weights_bytes() const { return impl_ ? impl_->host_bytes : 0; }
+bool ImageEncoder::weights_on_device() const { return impl_ && impl_->dev != nullptr; }
 uint64_t ImageEncoder::region_bytes(int cells) const { return impl_ ? vision::region_bytes(impl_->g, cells) : 0; }
 
 void ImageEncoder::release() {
     if (!impl_) return;
+    if (impl_->keep_region && impl_->base) return;
     impl_->drop();
     impl_->scratch = {};
     if (impl_->lent) {
@@ -403,6 +362,19 @@ uint64_t region_bytes(const Geometry& g, int cells) {
     return m.carve(nullptr, cells > 0 ? 4 * cells : g.max_patches()).bytes;
 }
 
+uint64_t weights_bytes(const Geometry& g) {
+    ImageEncoder::Impl m;
+    m.g = g;
+    lay_out(m);
+    return m.g_bytes + m.g_tail + (uint64_t) g.layers * m.ls.bytes;
+}
+
+uint64_t resident_bytes(const Geometry& g) {
+    const uint64_t weights = weights_bytes(g);
+    const uint64_t fc1 = (uint64_t) g.layers * (uint64_t) g.ff * (uint64_t) g.width * 2;
+    return weights + fc1 + region_bytes(g) + (4ull << 20);
+}
+
 static bool read_weights(ImageEncoder::Impl* m, int fd, const TensorFind& find,
                          const std::vector<Want>& globals, std::string& err) {
     const Geometry& g = m->g;
@@ -461,8 +433,14 @@ static bool read_weights(ImageEncoder::Impl* m, int fd, const TensorFind& find,
     return true;
 }
 
-bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std::string& err) {
+bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std::string& err, int device, bool resident) {
     auto m = std::make_unique<Impl>();
+    if (device < 0 && cudaGetDevice(&device) != cudaSuccess) {
+        err = "cannot read the current CUDA device";
+        return false;
+    }
+    m->device = device;
+    const core::OnDevice on(device);
     m->g = g;
     const std::vector<Want> globals = lay_out(*m);
     const Slices& ls = m->ls;
@@ -477,16 +455,58 @@ bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std:
     });
     // the rotary frequencies as the reference makes them in float: 1 / theta^(2j / 48)
     for (int j = 0; j < 24; ++j) m->inv_freq[j] = 1.0f / std::pow(g.theta, (float) (2 * j) / 48.0f);
-    int device = -1;
     std::string init_error;
-    const bool have_device = cuda_ok(cudaGetDevice(&device), "the encoder's device", init_error);
-    const ResourceResult initialized = have_device ? init_execution(*m, device, init_error) : ResourceResult::Error;
+    const ResourceResult initialized = init_execution(*m, device, init_error);
     if (!weights.get()) return false;
     if (initialized != ResourceResult::Ready) {
         err = init_error;
         return false;
     }
+    if (resident) {
+        if (cudaMalloc((void**) &m->dev, m->host_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "no device memory for the image encoder's weights (" +
+                  std::to_string((unsigned long long) (m->host_bytes >> 20)) + " MiB)";
+            return false;
+        }
+        if (cudaMemcpy(m->dev, m->host, m->host_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "the image encoder's weights cannot be copied to the device";
+            return false;
+        }
+        // Widen every layer's NVFP4 fc1 weights to BF16 once into VRAM, so an encode does not rewrite them per layer.
+        // Failed allocation falls back to the per-encode widening in the region.
+        const size_t fc1_layer = (size_t) g.ff * (size_t) g.width;
+        if (cudaMalloc((void**) &m->fc1_w, (size_t) g.layers * fc1_layer * 2) != cudaSuccess) {
+            (void) cudaGetLastError();
+            m->fc1_w = nullptr;
+        } else {
+            for (int l = 0; l < g.layers; ++l)
+                launch_nvfp4_bf16(m->dev + m->g_bytes + m->g_tail + (uint64_t) l * ls.bytes + ls.up, g.ff, g.width,
+                                  m->fc1_w + (size_t) l * fc1_layer, m->s);
+            if (cudaStreamSynchronize(m->s) != cudaSuccess) {
+                (void) cudaGetLastError();
+                cudaFree(m->fc1_w);
+                m->fc1_w = nullptr;
+            }
+        }
+        (void) free_staged_weights(m->host, m->weights_pinned);
+        m->host = nullptr;
+        m->keep_region = true;
+    }
     impl_ = std::move(m);
+    {
+        // Load the card's cuBLAS and encoder kernels before the first picture: a cold first encode pays driver and
+        // kernel setup that does not belong on a request. The resident region stays open; the host-staged path gives
+        // its transient region back.
+        Rgb pic;
+        pic.w = pic.h = 448;
+        pic.px.assign((size_t) pic.w * pic.h * 3, 127);
+        std::vector<float> rows;
+        std::string werr;
+        if (!run(pic, nullptr, 1, rows, werr))
+            basalt::log::warn("basalt museglimmer", "image encoder warmup failed: %s", werr.c_str());
+        if (!resident) release();
+    }
     return true;
 }
 
@@ -824,7 +844,8 @@ bool ImageEncoder::run_batch(std::span<const Frame> frames, int pool, std::vecto
         mx::run(p, s);
     };
 
-    const uint8_t* host_layers = m.host + m.g_bytes + m.g_tail;
+    const bool resident = m.dev != nullptr;
+    const uint8_t* host_layers = m.host ? m.host + m.g_bytes + m.g_tail : nullptr;
     auto fetch = [&](int l) {   // layer l into buffer l % 2 on the copy stream, once the layer before it there is done
         const int bi = l & 1;
         if (l >= 2) cudaStreamWaitEvent(m.cs, m.freed[bi], 0);
@@ -833,15 +854,17 @@ bool ImageEncoder::run_batch(std::span<const Frame> frames, int pool, std::vecto
         cudaEventRecord(m.ready[bi], m.cs);
     };
     // the copies wait for what the stream queued so far (the region's globals)
-    if (ok) {
-        ok = cuda_ok(cudaEventRecord(m.start, s), "recording the globals", err) &&
-             cuda_ok(cudaStreamWaitEvent(m.cs, m.start, 0), "waiting for the globals", err);
+    if (!resident) {
+        if (ok) {
+            ok = cuda_ok(cudaEventRecord(m.start, s), "recording the globals", err) &&
+                 cuda_ok(cudaStreamWaitEvent(m.cs, m.start, 0), "waiting for the globals", err);
+        }
+        if (ok && g.layers > 0) fetch(0);
+        if (ok && g.layers > 1) fetch(1);
     }
-    if (ok && g.layers > 0) fetch(0);
-    if (ok && g.layers > 1) fetch(1);
 
     // the patch rows, their embedding (fp32), the position table and ln_pre into window order
-    const uint8_t* G0 = r.globals;
+    const uint8_t* G0 = resident ? m.dev : r.globals;
     for (size_t i = 0; ok && i < pics.size(); ++i) {
         const Pic& p = pics[i];
         const uint8_t* rgb = r.rgb + (size_t) 2 * p.at * kPatchBytes;
@@ -862,8 +885,8 @@ bool ImageEncoder::run_batch(std::span<const Frame> frames, int pool, std::vecto
     float* att = (float*) r.big2;
     for (int l = 0; ok && l < g.layers; ++l) {
         const int bi = l & 1;
-        cudaStreamWaitEvent(s, m.ready[bi], 0);
-        const uint8_t* L = r.layer[bi];
+        if (!resident) cudaStreamWaitEvent(s, m.ready[bi], 0);
+        const uint8_t* L = resident ? m.dev + m.g_bytes + m.g_tail + (uint64_t) l * m.ls.bytes : r.layer[bi];
         auto F32 = [&](uint64_t off) { return (const float*) (L + off); };
         // attention: q, k, v a chunk of rows at a time, then the window's or frame's attention, then proj
         for (const Chunk& c : chunks) {
@@ -882,21 +905,27 @@ bool ImageEncoder::run_batch(std::span<const Frame> frames, int pool, std::vecto
             mx8(L + m.ls.out, W, W, rc, r.cbuf);
             launch_bias_residual(r.x + (size_t) r0 * W, r.cbuf, F32(m.ls.out_b), rc, W, s);
         }
-        // the MLP: fc1's codes widened to BF16 once (exact), BF16 rows; GELU into MXFP8 rows for fc2
-        launch_nvfp4_bf16(L + m.ls.up, F, W, r.fc1w, s);
+        // the MLP: fc1's codes widened to BF16 once (exact), BF16 rows; GELU into MXFP8 rows for fc2.
+        // A resident encoder keeps each layer's widened fc1 weights in VRAM (built once at stage); otherwise widen
+        // this layer's codes into the region now.
+        const uint16_t* fc1_w = r.fc1w;
+        if (resident && m.fc1_w) fc1_w = m.fc1_w + (size_t) l * F * W;
+        else launch_nvfp4_bf16(L + m.ls.up, F, W, r.fc1w, s);
         for (const Chunk& c : chunks) {
             const int r0 = c.r0, rc = c.rows;
             launch_ln_bf16(r.x + (size_t) r0 * W, F32(m.ls.ln2w), F32(m.ls.ln2b), rc, W, g.eps, r.hb, s);
             for (const Piece& p : c.pieces)
-                linear(r.hb + (size_t) (p.r0 - r0) * W, r.fc1w, r.cbuf + (size_t) (p.r0 - r0) * F, p.rows, W, F, CUDA_R_16BF,
+                linear(r.hb + (size_t) (p.r0 - r0) * W, fc1_w, r.cbuf + (size_t) (p.r0 - r0) * F, p.rows, W, F, CUDA_R_16BF,
                        CUDA_R_16BF, m.up_scale[(size_t) l]);
             if (!ok) break;
             launch_mx8(r.cbuf, F32(m.ls.up_b), true, rc, F, F, r.act, s);
             mx8(L + m.ls.down, W, F, rc, r.cbuf);
             launch_bias_residual(r.x + (size_t) r0 * W, r.cbuf, F32(m.ls.down_b), rc, W, s);
         }
-        cudaEventRecord(m.freed[bi], s);
-        if (ok && l + 2 < g.layers) fetch(l + 2);
+        if (!resident) {
+            cudaEventRecord(m.freed[bi], s);
+            if (ok && l + 2 < g.layers) fetch(l + 2);
+        }
         if (ok && m.turn && (l + 1) % kTurnLayers == 0) {
             ok = cuda_ok(cudaStreamSynchronize(s), "the encoder", err);
             if (ok && !m.turn()) {
@@ -906,7 +935,9 @@ bool ImageEncoder::run_batch(std::span<const Frame> frames, int pool, std::vecto
         }
     }
     // The last layer has consumed both staging buffers on s. Reuse them for one adapter upload per batch.
-    ok = ok && cuda_ok(cudaMemcpyAsync(r.tail, m.host + m.g_bytes, m.g_tail, cudaMemcpyHostToDevice, s), "the adapter's weights", err);
+    const uint8_t* tail = resident ? m.dev + m.g_bytes : r.tail;
+    if (!resident)
+        ok = ok && cuda_ok(cudaMemcpyAsync(r.tail, m.host + m.g_bytes, m.g_tail, cudaMemcpyHostToDevice, s), "the adapter's weights", err);
     // ln_post, the pool x pool average and the 2 x 2 shuffle (raster order again), then gelu(fc2(gelu(fc1 x))), the projection,
     // its RMS norm: a picture at a time, each in its own part of the buffers
     out.resize(pics.size());
@@ -930,18 +961,18 @@ bool ImageEncoder::run_batch(std::span<const Frame> frames, int pool, std::vecto
         }
         float* a1 = (float*) r.big2 + (size_t) p.at * W;
         uint16_t* h1 = (uint16_t*) x;
-        linear(sh, r.tail + m.g_fc1, a1, nm, 4 * W, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
+        linear(sh, tail + m.g_fc1, a1, nm, 4 * W, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
         if (ok) launch_gelu_bf16(a1, h1, (int64_t) nm * P, s);
-        linear(h1, r.tail + m.g_fc2, a1, nm, P, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
+        linear(h1, tail + m.g_fc2, a1, nm, P, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
         if (ok) launch_gelu_bf16(a1, h1, (int64_t) nm * P, s);
         float* y = (float*) big1;
-        linear(h1, r.tail + m.g_proj, y, nm, P, E, CUDA_R_16BF, CUDA_R_16BF, 1.f);
+        linear(h1, tail + m.g_proj, y, nm, P, E, CUDA_R_16BF, CUDA_R_16BF, 1.f);
         if (ok) launch_rms(y, nm, E, g.text_eps, s);
         out[i].resize((size_t) nm * E);
         ok = ok && cuda_ok(cudaMemcpyAsync(out[i].data(), y, out[i].size() * 4, cudaMemcpyDeviceToHost, s), "the rows", err);
     }
     ok = cuda_ok(cudaStreamSynchronize(s), "the encoder", err) && ok;
-    cudaStreamSynchronize(m.cs);
+    if (!resident) cudaStreamSynchronize(m.cs);
     if (ok) ok = cuda_ok(cudaGetLastError(), "the encoder's kernels", err);
     return ok;
 }

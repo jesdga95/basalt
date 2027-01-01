@@ -329,29 +329,18 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
                                     model::ImageGrid& grid) {
     ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "mistral5: started without --vision"};
-    if (std::string e; !prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
-    const int E = g_.n_embd;
-    std::vector<float> brk((size_t) E), end((size_t) E);
-    std::vector<uint16_t> raw((size_t) E);
-    for (int t = 0; t < 2; ++t) {
-        const int64_t id = t == 0 ? g_.img_break : g_.img_end;
-        if (const uint16_t* h = m_.embedding_host()) {
-            std::copy(h + (size_t) id * E, h + (size_t) (id + 1) * E, raw.begin());
-        } else if (core::device_copy(raw.data(), m_.embedding() + (size_t) id * E, (size_t) E * 2, cudaMemcpyDeviceToHost) !=
-                   cudaSuccess) {
-            return {model::Status::Error, "mistral5: reading the image tokens' embeddings failed"};
-        }
-        float* o = t == 0 ? brk.data() : end.data();
-        for (int i = 0; i < E; ++i) {
-            const uint32_t u = (uint32_t) raw[(size_t) i] << 16;
-            std::memcpy(o + i, &u, 4);
-        }
+    const bool offloaded = enc.offloaded();
+    if (!offloaded) {
+        if (std::string e; !prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
     }
+    const float* brk = m_.image_break();
+    const float* end = m_.image_end();
     std::string err;
     Picture pic;
     if (!enc.prepare(data, bytes, pic, err)) return {model::Status::Error, "mistral5: " + err};
     // the encoder's buffers: what the card has free above the tier's floor, else slots the tier lends (copies) or
     // grown ext slots it shrinks (homes) for the encode and restores after it (idea from #3055 by fortun8te)
+    // An offloaded encoder owns its region on its own card and borrows nothing from this one.
     const uint64_t room = ImageEncoder::region_bytes(m_.geo(), pic.plan.cols, pic.plan.rows);
     if (m_.tp2()) {
         TpExpertStore* ex = m_.tp_experts();
@@ -361,7 +350,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
         if (st != cudaSuccess) (void) cudaGetLastError();
         grid = {};
         if (!tier_can_lend_for_prompt(ex->frozen())) {
-            if (!enc.encode(pic, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err))
+            if (!enc.encode(pic, brk, end, rows, n_rows, grid.w, grid.h, err))
                 return {model::Status::Error, "mistral5: " + err};
             return {};
         }
@@ -372,7 +361,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
                 cudaStreamSynchronize(stream_);
                 ex->lend(room, 0, m_.tp_worker(), /*allow_mtp=*/true);
             },
-            [&] { return enc.encode(pic, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err); },
+            [&] { return enc.encode(pic, brk, end, rows, n_rows, grid.w, grid.h, err); },
             [&] { return ex->reclaim(m_.tp_worker(), rerr, true); });
         if (rc == 2) return {model::Status::Error, "mistral5: " + rerr};
         if (rc != 0) return {model::Status::Error, "mistral5: " + err};
@@ -381,11 +370,11 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     core::ExpertTier* tier = m_.tier();
     // During an external loan the reserved bytes may already be in use. Pay for the
     // encoder from the remaining copies and return only the segments it closed.
-    const int64_t boundary = tier && m_.vram_loan() ? tier->mapped_base() : -1;
+    const int64_t boundary = !offloaded && tier && m_.vram_loan() ? tier->mapped_base() : -1;
     size_t free_b = 0, total_b = 0;
-    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
+    if (!offloaded && core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
     const uint64_t required = tier ? room + (boundary >= 0 ? 0 : tier->free_floor()) : 0;
-    bool borrow = tier && tier_can_lend_for_prompt(tier->frozen()) && (boundary >= 0 || free_b < required);
+    bool borrow = !offloaded && tier && tier_can_lend_for_prompt(tier->frozen()) && (boundary >= 0 || free_b < required);
     if (borrow) {
         if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.experts()->prompt_begin(stream_, err) ||
             cudaStreamSynchronize(stream_) != cudaSuccess)
@@ -443,7 +432,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
         }
     }
     grid = {};
-    const bool encoded = enc.encode(pic, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err);
+    const bool encoded = enc.encode(pic, brk, end, rows, n_rows, grid.w, grid.h, err);
     if (borrow) {
         std::string rerr;
         if (!prompt_->restore_tier(stream_, rerr, boundary)) return {model::Status::Error, "mistral5: " + rerr};
