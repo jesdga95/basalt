@@ -29,14 +29,16 @@ _TESTS = {"=": operator.eq, "<>": operator.ne, "<": operator.lt, "<=": operator.
 
 def _shows(code: str) -> list[tuple]:
     """What a number format's code shows numbers as: for each of its sections a test, the test's limit and letters of _NAMED_FORMATS,
-    "" for a number. The first section whose test a number passes shows it. [] where all stay numbers."""
+    "" for a number. A comma behind the % is a comma behind the format's digits: the percentage is shown in thousands. The first
+    section whose test a number passes shows it. [] where all stay numbers."""
     def letters(section: str) -> str:
         parts = "." * bool(re.search(r"s\]?\.0", section))
         if re.search(r"\[(h+|m+|s+)\]", section):
             return "e" + parts
         section = re.sub(r"\[[^][]*\]", "", section)                   # a colour, a condition, a currency, a language
         if "%" in section:
-            return "%"
+            behind = re.search(r"[0#?](,+)(?![0#?,])", section)        # 0,% and not #,##0%, whose comma groups the digits
+            return "%" + (behind[1] if behind else "")
         clock = bool(re.search(r"[hs]|am/pm", section))                # an m beside a clock's letters is a minute
         return "d" * bool(re.search(r"[yd]|mmm|aaa" if clock else r"[ydm]|aaa", section)) + "t" * clock + parts
 
@@ -100,9 +102,9 @@ def _numbers(workbook, styles):
         try:
             value = _days(number, start, leap_1900) if written else float(number)
             shows = next((shows for test, limit, shows in sections if test(value, limit)), "")
-            if shows == "%" and not written and math.isfinite(value * 100):
-                return f"{value * 100:.15G}%"
-            if shows in ("", "%"):
+            if shows[:1] == "%" and not written and math.isfinite(value * 100):
+                return f"{value * 100 / 1000 ** shows.count(','):.15G}%"
+            if shows[:1] in ("", "%"):
                 return plain
             unit = 1000 if "." in shows else 1
             seconds, rest = divmod(round(value * 86400 * unit), unit)
