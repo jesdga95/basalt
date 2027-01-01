@@ -118,7 +118,10 @@ function drawHero(live, hist, reqs, best, slots, total) {
   // the live read rate while reading, else the newest finished request's that really read its prompt (a follow-up that read a
   // few tokens past its cache has no meaningful rate)
   const rp = reqs.find(realRead), lastPre = rp ? readRate(rp) : null;
-  const preNow = reading && num(live.prefill_tok_s_mean) && live.prefill_tok_s_mean > 0;
+  // any slot row in prefill counts as reading: run_state folds parallel requests into one state, and another
+  // slot decoding would mask the reader (the PP mean is engine-level and tracks whoever reads now)
+  const readingSlot = slots.some(x => x.is_processing && x.state === "prefill");
+  const preNow = (reading || readingSlot) && num(live.prefill_tok_s_mean) && live.prefill_tok_s_mean > 0;
   if (preNow) { HERO_HOLD.pre = live.prefill_tok_s_mean; HERO_HOLD.preAt = nowMs; }
   // the same hold covers the read→decoding handover: keep the last live read rate until this request's own figure lands
   const livePre = preNow || (inflight && HERO_HOLD.pre != null && nowMs - HERO_HOLD.preAt < 3000);
