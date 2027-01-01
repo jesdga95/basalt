@@ -31,6 +31,7 @@ struct MoeGroupWs {
     int32_t ent_pair[kMaxGroupPairs];
     int32_t ent_tok[kMaxGroupPairs];
     int32_t dead_pair[kMaxGroupPairs];
+    unsigned long long grp_ptr[kMaxGroupPairs];
 };
 
 // E2M1 values doubled to signed bytes via register prmt.b32, matching e2m1x4 bit-for-bit.
@@ -497,6 +498,27 @@ __global__ void __launch_bounds__(256, 4) k_down_cpasync(const uint8_t* __restri
     }
 }
 
+__global__ void __launch_bounds__(256) k_moe_fitq_prep(const void* base, size_t blob_stride,
+                                                       MoeGroupWs* __restrict__ ws) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
+    const int tid = (int) threadIdx.x;
+    if (tid < ws->n_groups) {
+        ws->grp_ptr[tid] = reinterpret_cast<unsigned long long>(base) +
+                           (unsigned long long) ws->grp_exp[tid] * (unsigned long long) blob_stride;
+    }
+}
+
+__global__ void __launch_bounds__(128) k_moe_zero_dead(const MoeGroupWs* __restrict__ ws, int n_out,
+                                                       float* __restrict__ d) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
+    const int by = (int) blockIdx.y;
+    if (by >= ws->n_dead) return;
+    const int c = (int) blockIdx.x * 128 + (int) threadIdx.x;
+    if (c < n_out) d[(size_t) ws->dead_pair[by] * (size_t) n_out + c] = 0.f;
+}
+
 }  // namespace
 
 size_t dspark_moe_group_workspace_bytes() { return sizeof(MoeGroupWs); }
@@ -543,6 +565,24 @@ void dspark_moe_down_grouped(const void* down_w, int n_ff, int n_out, const void
                         static_cast<const uint8_t*>(down_w), n_out, static_cast<const Q81*>(h_q8_1),
                         static_cast<const MoeGroupWs*>(group_ws), has_live, d);
     check_cuda("dspark_moe_down_grouped");
+}
+
+void dspark_moe_fitq_grouped(const kernels::NativeExpertLayout& L, const void* fitq_exps, void* group_ws,
+                             int max_pairs, bool has_live, float clamp, const float* x, void* scratch, float* d,
+                             void* stream) {
+    if (max_pairs <= 0 || max_pairs > kMaxGroupPairs || L.n_embd <= 0 || L.n_ff <= 0 ||
+        (reinterpret_cast<uintptr_t>(fitq_exps) & 15u) != 0u || (L.bytes & 15u) != 0u) {
+        basalt::throw_invalid("dspark_moe_fitq_grouped: shape or alignment");
+    }
+    auto* ws = static_cast<MoeGroupWs*>(group_ws);
+    kernels::launch_pdl(k_moe_fitq_prep, dim3(1), dim3(256), 0, (cudaStream_t) stream, fitq_exps, L.bytes, ws);
+    kernels::fitq_expert_grouped(L, ws->grp_ptr, ws->grp_start, &ws->n_groups, ws->ent_pair, ws->ent_tok,
+                                 max_pairs, max_pairs, x, scratch, d, stream, max_pairs, clamp);
+    if (has_live) {
+        kernels::launch_pdl(k_moe_zero_dead, dim3((unsigned) ((L.n_embd + 127) / 128), (unsigned) max_pairs),
+                            dim3(128), 0, (cudaStream_t) stream, ws, (int) L.n_embd, d);
+    }
+    check_cuda("dspark_moe_fitq_grouped");
 }
 
 }  // namespace basalt::models::deepseek41

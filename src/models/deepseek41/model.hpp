@@ -8,6 +8,8 @@
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/ram_table.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/fitq_kernels.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
@@ -49,11 +51,16 @@ struct DevTensor {
     uint64_t bytes = 0;
     int device = 0;
     std::vector<uint64_t> shape;
+    kernels::cpu::FitqMatHeader fitq_hdr{};
 };
 
-/// y[c][r] = W[r] . x[c] for `ncols` float columns, quantized through `scratch_q8_1`, whatever W's type.
+/// y[c][r] = W[r] . x[c] for `ncols` float columns, quantized through `scratch_q8_1` (or FITQ2 scratch), whatever W's type.
 inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, float* y, int n_in, int n_out, int ncols,
                       void* stream) {
+    if (kernels::cpu::fitq_dense_supported(w.type)) {
+        kernels::fitq_dense_gemm(w.type, w.fitq_hdr, w.ptr, x, y, n_in, n_out, ncols, scratch_q8_1, stream);
+        return;
+    }
     kernels::native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
     kernels::native_mmvq(w.type, w.ptr, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
@@ -116,9 +123,14 @@ public:
     bool router_stored_bf16(const std::string& name, const TensorRef& t) const {
         return is_router_weight(name) && (t.type == 30 || router_bf16_.count(name) != 0);
     }
-    /// 2-bit proxy and shared scratch for kernels::q6k_vhead (live on card_device(head_card())); null when absent.
+    /// True when layer `il`'s FITQ 2.0 shared gate and up projections share identical `rot_in` and `sign_in`.
+    bool sh_gu_same_sign_in(int il) const {
+        return il >= 0 && (size_t) il < sh_gu_same_sign_in_.size() && sh_gu_same_sign_in_[(size_t) il] != 0;
+    }
+    /// 2-bit proxy and shared scratch for kernels::q6k_vhead / fitq_plain8_vhead (live on head_card()).
     void* vhead_proxy() const { return vhead_proxy_; }
     void* vhead_ws() const { return vhead_ws_; }
+    bool vhead_plain8() const { return vhead_plain8_; }
     /// The adapters served beside the weights; null: none.
     const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
     adapter::Places places() const { return adapter_places(pack_.geo, pack_.engram.layers, pack_.engram.hash.n_cols() * 256); }
@@ -252,8 +264,10 @@ private:
     std::map<std::string, DevTensor> dev_;
     adapter::Bank bank_;
     std::unordered_set<std::string> router_bf16_;   ///< F32 router tensors verified exact BF16 at open/plan time
+    std::vector<uint8_t> sh_gu_same_sign_in_;       ///< per-layer flag: shared gate/up FITQ sign_in vectors match
     void* vhead_proxy_ = nullptr;             ///< 2-bit proxy of Q6_K output.weight on card_device(head_card())
-    void* vhead_ws_ = nullptr;                ///< shared 256 KiB scratch for kernels::q6k_vhead on head_card()
+    void* vhead_ws_ = nullptr;                ///< shared 256 KiB scratch for kernels::q6k_vhead / fitq_plain8_vhead
+    bool vhead_plain8_ = false;               ///< true when output.weight is packed in-place as hi3+lo5 bit planes
     std::string diag_dump_, path_;
     int diag_tier_ram_ = -1, diag_tier_vram_ = -1;
     model::GpuCards gpus_;                    ///< the cards the load received

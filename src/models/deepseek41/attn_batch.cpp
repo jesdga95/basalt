@@ -50,7 +50,8 @@ Sizes sizes(CacheFormat f, int adapter_rank) {
     Sizes z;
     z.xq = std::max({mmq::q8_bytes((int64_t) S, kAttnEmbd), mmq::q8_bytes((int64_t) S, kAttnQRank),
                      mmq::q8_bytes((int64_t) S * kAttnGroups, kAttnGroupIn),
-                     mmq::q8_bytes((int64_t) S, kAttnGroups * kAttnOutRank), (size_t) 1 << 16});
+                     mmq::q8_bytes((int64_t) S, kAttnGroups * kAttnOutRank),
+                     kernels::fitq_dense_scratch_bytes(kAttnGroups * kAttnGroupIn, kSub), (size_t) 1 << 16});
     z.kvraw = S * kLatent * 4;
     z.qr = S * kAttnQRank * 4;
     z.q = z.attn = S * kAttnHeads * kAttnHeadDim * 4;
@@ -87,7 +88,7 @@ public:
         for (int il = 0; il < g_.n_layers; ++il) {
             const auto fits = [&](const char* name, int rows) {
                 const DevTensor* w = m_.tensor(il, name);
-                if (!w || mmq::fits(w->type, rows)) return true;  // missing weights are reported by dense_in/out
+                if (!w || mmq::fits(w->type, rows) || kernels::cpu::fitq_dense_supported(w->type)) return true;
                 err = "deepseek41: batched attention cannot use blk." + std::to_string(il) + "." + name +
                       " (ggml type " + std::to_string(w->type) + ", " + std::to_string(rows) + " MMQ rows)";
                 return false;
@@ -336,14 +337,29 @@ private:
             err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
             return false;
         }
-        mmq::quantize(x, nullptr, xq_, wkv->type, kAttnEmbd, kAttnEmbd, S, stream);
-        gemm(wkv, kLatent, kAttnEmbd, xq_, S, kvraw_, stream);
-        if (qa->type != wkv->type) mmq::quantize(x, nullptr, xq_, qa->type, kAttnEmbd, kAttnEmbd, S, stream);
-        gemm(qa, kAttnQRank, kAttnEmbd, xq_, S, qr_, stream);
+        const bool wkv_fq = kernels::cpu::fitq_dense_supported(wkv->type);
+        const bool qa_fq = kernels::cpu::fitq_dense_supported(qa->type);
+        const bool qb_fq = kernels::cpu::fitq_dense_supported(qb->type);
+        if (wkv_fq) {
+            kernels::fitq_dense_gemm(wkv->type, wkv->fitq_hdr, wkv->ptr, x, kvraw_, kAttnEmbd, kLatent, S, xq_, stream);
+        } else {
+            mmq::quantize(x, nullptr, xq_, wkv->type, kAttnEmbd, kAttnEmbd, S, stream);
+            gemm(wkv, kLatent, kAttnEmbd, xq_, S, kvraw_, stream);
+        }
+        if (qa_fq) {
+            kernels::fitq_dense_gemm(qa->type, qa->fitq_hdr, qa->ptr, x, qr_, kAttnEmbd, kAttnQRank, S, xq_, stream);
+        } else {
+            if (wkv_fq || qa->type != wkv->type) mmq::quantize(x, nullptr, xq_, qa->type, kAttnEmbd, kAttnEmbd, S, stream);
+            gemm(qa, kAttnQRank, kAttnEmbd, xq_, S, qr_, stream);
+        }
         adapt(il, {{At::Kv, kvraw_}, {At::Qa, qr_}}, x, S, stream);
         rms_norm_rows(qr_, (const float*) qan->ptr, kAttnQRank, g_.rms_eps, S, stream);
-        mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
-        gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
+        if (qb_fq) {
+            kernels::fitq_dense_gemm(qb->type, qb->fitq_hdr, qb->ptr, qr_, q_, kAttnQRank, kAttnHeads * kAttnHeadDim, S, xq_, stream);
+        } else {
+            mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
+            gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
+        }
         adapt(il, {{At::Qb, q_}}, qr_, S, stream);
         rope_rows(q_, S * kAttnHeads, kAttnHeadDim, kAttnHeads, slots_[slot_].d_pos + s0, c_.rope[g_.compress_ratio[(size_t) il] ? 1 : 0],
                   false, stream);
@@ -358,24 +374,34 @@ private:
             return false;
         }
         // wo_a is block-diagonal: group g multiplies column g of every token's [8][4096] attention row
-        mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
-        mmq::Product p;
-        p.w = oa->ptr;
-        p.type = oa->type;
-        p.w_rows = kAttnOutRank;
-        p.w_cols = kAttnGroupIn;
-        p.expert_bytes = mmq::matrix_bytes(oa->type, kAttnOutRank, kAttnGroupIn);
-        p.n = kAttnGroups;
-        p.xq = xq_;
-        p.bounds = bounds_ + 2;
-        p.ids = wo_ids_;
-        p.total_rows = (int64_t) kAttnGroups * S;
-        p.max_rows = S;
-        p.dst = oa_;
-        p.ld_dst = kAttnOutRank;
-        ctx_.run(p, stream);
-        mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
-        gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
+        if (kernels::cpu::fitq_dense_supported(oa->type)) {
+            kernels::fitq_dense_grouped_gemm(oa->type, oa->fitq_hdr, oa->ptr, attn_, oa_,
+                                             kAttnGroupIn, kAttnOutRank, kAttnGroups, S, xq_, stream);
+        } else {
+            mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
+            mmq::Product p;
+            p.w = oa->ptr;
+            p.type = oa->type;
+            p.w_rows = kAttnOutRank;
+            p.w_cols = kAttnGroupIn;
+            p.expert_bytes = mmq::matrix_bytes(oa->type, kAttnOutRank, kAttnGroupIn);
+            p.n = kAttnGroups;
+            p.xq = xq_;
+            p.bounds = bounds_ + 2;
+            p.ids = wo_ids_;
+            p.total_rows = (int64_t) kAttnGroups * S;
+            p.max_rows = S;
+            p.dst = oa_;
+            p.ld_dst = kAttnOutRank;
+            ctx_.run(p, stream);
+        }
+        if (kernels::cpu::fitq_dense_supported(ob->type)) {
+            kernels::fitq_dense_gemm(ob->type, ob->fitq_hdr, ob->ptr, oa_, out,
+                                     kAttnGroups * kAttnOutRank, kAttnEmbd, S, xq_, stream);
+        } else {
+            mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
+            gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
+        }
         adapt(il, {{At::Out, out}}, oa_, S, stream);
         adapt(il, {{At::OutAfter, out}}, out, S, stream);
         return true;

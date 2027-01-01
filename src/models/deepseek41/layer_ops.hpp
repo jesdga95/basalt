@@ -5,6 +5,7 @@
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "models/deepseek41/pack.hpp"
 #include "models/deepseek41/places.hpp"
 
@@ -25,12 +26,23 @@ class DsModel;
 inline bool is_exl3_type(int t) {
     return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
 }
+// True for the expert types that run through the FITQ 2.0 kernels.
+inline bool is_fitq_type(int t) { return kernels::cpu::fitq_supported(t); }
+// True for any trellis routed-expert type (EXL3, STQ-Trellis, or FITQ 2.0).
+inline bool is_trellis_type(int t) { return is_exl3_type(t) || is_fitq_type(t); }
 inline bool layer_is_exl3(const ExpertLayer& el) {
     if (is_exl3_type(el.gu_type)) return true;
     for (int t : el.expert_gu_type)
         if (is_exl3_type(t)) return true;
     return false;
 }
+inline bool layer_is_fitq(const ExpertLayer& el) {
+    if (is_fitq_type(el.gu_type)) return true;
+    for (int t : el.expert_gu_type)
+        if (is_fitq_type(t)) return true;
+    return false;
+}
+inline bool layer_is_trellis(const ExpertLayer& el) { return layer_is_exl3(el) || layer_is_fitq(el); }
 
 // The latest index source at or below layer il (-1 before the first).
 inline int index_source(int il) {

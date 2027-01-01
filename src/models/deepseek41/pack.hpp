@@ -67,9 +67,10 @@ struct EngramInfo {
     uint64_t file_offset = 0;      ///< offset of row 0 in `path`
     uint64_t rows = 0;
     int type = 20;                 ///< ggml row type: IQ4_NL (20), Q5_K (13), Q6_K (14), MXFP4 (39), MXFP8 (43),
-                                   ///< Q2_0 (42) or Q4_K (12)
+                                   ///< Q2_0 (42), Q4_K (12), or FITQ 2.0 packedrow (260..274)
     uint32_t row_bytes = 144;
     int row_values = 256;
+    float fitq_unit = 0.0f;        ///< FITQ 2.0 packedrow scale unit (0 for non-FITQ tables)
     std::vector<int> layers;       ///< model layers with an Engram
     EngramHashParams hash;
 };

@@ -25,8 +25,8 @@ uint64_t staged_stride(const ExpertLayer& e) {
     // so 16-byte cp.async loads in gate_up never overlap concurrent down-weight H2D writes on mixed-format layers.
     uint64_t unit = 16;
     auto take = [&](int t) {
-        // EXL3 / STQ-Trellis types are outside ggml's type table (ggml_type_size == 0): align to 256 bytes.
-        const uint64_t bs = (kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t))
+        // EXL3 / STQ-Trellis / FITQ 2.0 types are outside ggml's type table (ggml_type_size == 0): align to 256 bytes.
+        const uint64_t bs = is_trellis_type(t)
                                 ? 256ull
                                 : (uint64_t) ggml_type_size((ggml_type) t);
         if (bs > 1) unit = unit / std::gcd(unit, bs) * bs;
@@ -70,7 +70,7 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     bool all_stq = !m.pack().experts.empty();
     for (const ExpertLayer& e : m.pack().experts) {
         slot = std::max<size_t>(slot, (size_t) staged_stride(e));
-        const bool stq = layer_is_exl3(e);
+        const bool stq = layer_is_trellis(e);
         has_stq |= stq;
         all_stq &= stq;
     }

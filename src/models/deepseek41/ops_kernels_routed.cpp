@@ -2,6 +2,65 @@
 #include "models/deepseek41/ops_kernels_internal.hpp"
 
 namespace basalt::models::deepseek41 {
+namespace {
+
+void launch_fitq_v8_plan(int n_embd, int n_ff, int ng, int ne, const unsigned long long* ptr, const int32_t* gstart,
+                         const int32_t* dst, const int32_t* tok_i, const int* gu_t_of, const int* d_t_of,
+                         void* dev_plan_base, const void* act_buf, void* ex_scr, float* ex_rows, float clamp,
+                         void* stream) {
+    const size_t tail_bytes = kernels::cpu::fitq_expert_tail_bytes(n_embd, n_ff);
+    uint32_t vec_off[core::ExpertTier::kMaxK], dn_off[core::ExpertTier::kMaxK];
+    size_t up_off_of[core::ExpertTier::kMaxK];
+    for (int g = 0; g < ng; ++g) {
+        const kernels::NativeExpertLayout lb = kernels::fitq_expert_layout(gu_t_of[g], d_t_of[g], n_embd, n_ff);
+        vec_off[g] = (uint32_t) (lb.bytes - tail_bytes);
+        dn_off[g] = (uint32_t) lb.down_off;
+        up_off_of[g] = lb.up_off;
+    }
+    int32_t gu_idx[core::ExpertTier::kMaxK], d_idx[core::ExpertTier::kMaxK];
+    constexpr int kMaxFqBuckets = kernels::cpu::kFitqCodeCount;
+    kernels::FitqRateBucket gu_b[kMaxFqBuckets], d_b[kMaxFqBuckets];
+    int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
+    bool gdone[core::ExpertTier::kMaxK] = {}, ddone[core::ExpertTier::kMaxK] = {};
+    for (int g0 = 0; g0 < ng; ++g0) {
+        if (!gdone[g0]) {
+            const int t = gu_t_of[g0], off = gpos;
+            for (int g = g0; g < ng; ++g)
+                if (!gdone[g] && gu_t_of[g] == t) { gdone[g] = true; gu_idx[gpos++] = g; }
+            gu_b[n_gu++] = {t, off, gpos - off, up_off_of[g0]};
+        }
+        if (!ddone[g0]) {
+            const int t = d_t_of[g0], off = dpos;
+            for (int g = g0; g < ng; ++g)
+                if (!ddone[g] && d_t_of[g] == t) { ddone[g] = true; d_idx[dpos++] = g; }
+            d_b[n_d++] = {t, off, dpos - off, 0};
+        }
+    }
+    constexpr size_t kMaxV8Words = 7 * core::ExpertTier::kMaxK + 2 * kLookupK + 4;
+    uint32_t words[kMaxV8Words];
+    const int off_start = 2 * ng, off_ng = off_start + ng + 1, off_dst = off_ng + 1;
+    const int off_tok = off_dst + ne, off_vec = off_tok + ne, off_dn = off_vec + ng;
+    const int off_gui = off_dn + ng, off_di = off_gui + ng, total_words = off_di + ng;
+    std::memcpy(words, ptr, (size_t) ng * sizeof(unsigned long long));
+    std::memcpy(words + off_start, gstart, (size_t) (ng + 1) * 4);
+    words[off_ng] = (uint32_t) ng;
+    std::memcpy(words + off_dst, dst, (size_t) ne * 4);
+    std::memcpy(words + off_tok, tok_i, (size_t) ne * 4);
+    std::memcpy(words + off_vec, vec_off, (size_t) ng * 4);
+    std::memcpy(words + off_dn, dn_off, (size_t) ng * 4);
+    std::memcpy(words + off_gui, gu_idx, (size_t) ng * 4);
+    std::memcpy(words + off_di, d_idx, (size_t) ng * 4);
+    put_words(words, dev_plan_base, total_words, stream);
+    auto* dp = (uint32_t*) dev_plan_base;
+    kernels::fitq_expert_grouped_v8(n_embd, n_ff, (const unsigned long long*) dp,
+                                    (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
+                                    (const int32_t*) (dp + off_dst), (const int32_t*) (dp + off_tok),
+                                    dp + off_vec, dp + off_dn, (const int32_t*) (dp + off_gui), gu_b, n_gu,
+                                    (const int32_t*) (dp + off_di), d_b, n_d, ne, (const float*) act_buf,
+                                    ex_scr, ex_rows, stream, clamp);
+}
+
+}  // namespace
 
 // The routed experts of a window. The tier is asked once per distinct expert of the window; each card runs what it holds
 // over every row that routed to it, the CPU does the same for the rest.
@@ -16,8 +75,8 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     }
     const int n = g_.n_embd;
     const bool per_expert = el.has_per_expert();
-    const void* act_buf = layer_is_exl3(el) ? (const void*) staged_x_ : ex_xq_;
-    if (layer_is_exl3(el) && !act_buf) {
+    const void* act_buf = layer_is_trellis(el) ? (const void*) staged_x_ : ex_xq_;
+    if (layer_is_trellis(el) && !act_buf) {
         err = "deepseek41: routed experts called without staged activations";
         return false;
     }
@@ -251,6 +310,30 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         return true;
     };
     const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base, const bool* mask = nullptr) -> bool {
+        if (layer_is_fitq(el)) {
+            unsigned long long ptr[core::ExpertTier::kMaxK];
+            int32_t gstart[core::ExpertTier::kMaxK + 1], dst[kLookupK], tok_i[kLookupK];
+            int gu_t_of[core::ExpertTier::kMaxK], d_t_of[core::ExpertTier::kMaxK];
+            int ng = 0, ne = 0;
+            for (int i = 0; i < nu; ++i) {
+                if (!lk.dev[i] || lk.fetched[i] != fetched || (mask && !mask[i])) continue;
+                ptr[ng] = (unsigned long long) lk.dev[i];
+                gstart[ng] = ne;
+                gu_t_of[ng] = el.gu_type_of(uniq[i]);
+                d_t_of[ng] = el.d_type_of(uniq[i]);
+                for (int j = start[i]; j < start[i + 1]; ++j) {
+                    dst[ne] = row[j];
+                    tok_i[ne] = tok[j];
+                    ++ne;
+                }
+                ++ng;
+            }
+            if (ng == 0) return true;
+            gstart[ng] = ne;
+            launch_fitq_v8_plan(n, g_.n_ff_exp, ng, ne, ptr, gstart, dst, tok_i, gu_t_of, d_t_of, dev_plan_base,
+                                act_buf, ex_scr_, ex_rows_, g_.clamp_exp[(size_t) il], stream);
+            return true;
+        }
         if (layer_is_exl3(el)) return dispatch_v8_exl3(fetched, dev_plan_base, mask);
         bool done[core::ExpertTier::kMaxK] = {};
         int bucket = 0;
@@ -451,8 +534,8 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         return false;
     }
     const bool per_expert = el.has_per_expert();
-    const void* act_buf = layer_is_exl3(el) ? (const void*) (x ? x : staged_x_) : ex_xq_;
-    if (layer_is_exl3(el) && !act_buf) {
+    const void* act_buf = layer_is_trellis(el) ? (const void*) (x ? x : staged_x_) : ex_xq_;
+    if (layer_is_trellis(el) && !act_buf) {
         err = "deepseek41: routed experts called without staged activations";
         return false;
     }
@@ -536,6 +619,25 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     // fetched ones in a second plan, once their copies landed, so the hits and the shared expert do not wait for them
     // (`mask`, of the lookup's experts, narrows a dispatch to the file reads that just landed; null: all of them)
     const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base, const bool* mask = nullptr) {
+        if (layer_is_fitq(el)) {
+            unsigned long long ptr[kMaxK];
+            int32_t gstart[kMaxK + 1], dst[kMaxK], tok_i[kMaxK];
+            int gu_t_of[kMaxK], d_t_of[kMaxK];
+            int ng = 0;
+            for (int k = 0; k < K; ++k) {
+                if (!lk.dev[k] || lk.fetched[k] != fetched || (mask && !mask[k])) continue;
+                ptr[ng] = (unsigned long long) lk.dev[k];
+                gstart[ng] = ng; dst[ng] = k; tok_i[ng] = 0;
+                gu_t_of[ng] = el.gu_type_of(lk.experts[k]);
+                d_t_of[ng] = el.d_type_of(lk.experts[k]);
+                ++ng;
+            }
+            if (ng == 0) return;
+            gstart[ng] = ng;
+            launch_fitq_v8_plan(g_.n_embd, g_.n_ff_exp, ng, ng, ptr, gstart, dst, tok_i, gu_t_of, d_t_of,
+                                dev_plan_base, act_buf, ex_scr_, ex_rows_, g_.clamp_exp[(size_t) il], stream);
+            return;
+        }
         if (layer_is_exl3(el)) {
             unsigned long long ptr[kMaxK];
             int32_t gstart[kMaxK + 1], dst[kMaxK], tok_i[kMaxK];
@@ -818,19 +920,40 @@ bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* str
         return false;
     }
     const int nf = g_.n_ff_exp * std::max(g_.n_shared, 1);
-    kernels::native_quantize_q8_1(x, sh_q1_, kAttnEmbd, T, stream);
-    if (gt->type == 46 && up->type == 46) {
-        kernels::native_mxfp8_mmvq_pair(gt->ptr, up->ptr, sh_q1_, sh_g_, sh_u_, kAttnEmbd, nf, T, stream);
+    const bool gu_fq = kernels::cpu::fitq_dense_supported(gt->type) || kernels::cpu::fitq_dense_supported(up->type);
+    const bool dn_fq = kernels::cpu::fitq_dense_supported(dn->type);
+    if (gu_fq && dn_fq && gt->type == up->type && m_.sh_gu_same_sign_in(il) &&
+        !touched(il, At::Gate) && !touched(il, At::Up) && !touched(il, At::Down)) {
+        kernels::fitq_dense_pair_swiglu_down(gt->type, gt->fitq_hdr, gt->ptr, up->fitq_hdr, up->ptr,
+                                             dn->type, dn->fitq_hdr, dn->ptr, x, sh_g_, sh_u_, out,
+                                             kAttnEmbd, nf, T, g_.clamp_shexp[(size_t) il], sh_q1_, sh_q2_, stream);
+        adapt(il, {{At::DownAfter, out}}, out, T, 0, stream);
+        return true;
+    }
+    if (gu_fq) {
+        dense_f32(*gt, x, sh_q1_, sh_g_, kAttnEmbd, nf, T, stream);
+        dense_f32(*up, x, sh_q1_, sh_u_, kAttnEmbd, nf, T, stream);
     } else {
-        kernels::native_mmvq(gt->type, gt->ptr, sh_q1_, sh_g_, kAttnEmbd, nf, T, stream);
-        kernels::native_mmvq(up->type, up->ptr, sh_q1_, sh_u_, kAttnEmbd, nf, T, stream);
+        kernels::native_quantize_q8_1(x, sh_q1_, kAttnEmbd, T, stream);
+        if (gt->type == 46 && up->type == 46) {
+            kernels::native_mxfp8_mmvq_pair(gt->ptr, up->ptr, sh_q1_, sh_g_, sh_u_, kAttnEmbd, nf, T, stream);
+        } else {
+            kernels::native_mmvq(gt->type, gt->ptr, sh_q1_, sh_g_, kAttnEmbd, nf, T, stream);
+            kernels::native_mmvq(up->type, up->ptr, sh_q1_, sh_u_, kAttnEmbd, nf, T, stream);
+        }
     }
     adapt(il, {{At::Gate, sh_g_}, {At::Up, sh_u_}}, x, T, 0, stream);
-    kernels::swiglu_clamped_q8_1(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_q2_, (int64_t) nf * T, stream);
-    kernels::native_mmvq(dn->type, dn->ptr, sh_q2_, out, nf, kAttnEmbd, T, stream);
-    if (touched(il, At::Down)) {
+    if (dn_fq) {
         kernels::swiglu_clamped(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_h_, T, nf, nf, stream);
-        adapt(il, {{At::Down, out}}, sh_h_, T, 0, stream);
+        kernels::fitq_dense_gemm(dn->type, dn->fitq_hdr, dn->ptr, sh_h_, out, nf, kAttnEmbd, T, sh_q2_, stream);
+        if (touched(il, At::Down)) adapt(il, {{At::Down, out}}, sh_h_, T, 0, stream);
+    } else {
+        kernels::swiglu_clamped_q8_1(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_q2_, (int64_t) nf * T, stream);
+        kernels::native_mmvq(dn->type, dn->ptr, sh_q2_, out, nf, kAttnEmbd, T, stream);
+        if (touched(il, At::Down)) {
+            kernels::swiglu_clamped(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_h_, T, nf, nf, stream);
+            adapt(il, {{At::Down, out}}, sh_h_, T, 0, stream);
+        }
     }
     adapt(il, {{At::DownAfter, out}}, out, T, 0, stream);
     return true;

@@ -14,10 +14,10 @@ void PrefillImpl::open_split_shares(int total_tokens, bool allow_skip) {
     uint64_t max_stq_blob[2] = {0, 0};
     for (size_t il = 0; il < m_.pack().experts.size(); ++il) {
         const ExpertLayer& e = m_.pack().experts[il];
-        bool exl3 = kernels::cpu::exl3_supported(e.gu_type) || kernels::cpu::stq_pair_supported(e.gu_type);
+        bool exl3 = is_trellis_type(e.gu_type);
         if (!exl3)
             for (int t : e.expert_gu_type)
-                if (kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t)) { exl3 = true; break; }
+                if (is_trellis_type(t)) { exl3 = true; break; }
         if (exl3) {
             any_exl3 = true;
             const int c = m_.card_of((int) il);

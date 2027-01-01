@@ -2,6 +2,8 @@
 // MXFP4 routed experts, the window-latent rotation without a ring write, the Markov head and the confidence dot.
 #pragma once
 
+#include "basalt/kernels/fitq_kernels.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -48,6 +50,12 @@ void dspark_moe_gate_up_grouped(const void* gate_w, const void* up_w, int n_in, 
 /// `n_ff == 2304`, `n_out` a multiple of 16.
 void dspark_moe_down_grouped(const void* down_w, int n_ff, int n_out, const void* h_q8_1, const void* group_ws,
                              int max_pairs, bool has_live, float* d, void* stream);
+
+/// Grouped FITQ 2.0 routed experts over `group_ws` from `dspark_moe_group`. Runs `fitq_expert_grouped` on device
+/// (zero host syncs, CUDA-graph capturable) and zeros inactive pairs when `has_live` is true.
+void dspark_moe_fitq_grouped(const kernels::NativeExpertLayout& L, const void* fitq_exps, void* group_ws,
+                             int max_pairs, bool has_live, float clamp, const float* x, void* scratch, float* d,
+                             void* stream);
 
 /// out[t][i] = sum_k w[t*K + k] * d[(t*K + k)][i] + shared[t][i].
 void dspark_moe_combine(const float* d, const float* w, const float* shared, int n_tokens, int k, int n, float* out,

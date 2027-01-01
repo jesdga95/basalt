@@ -59,6 +59,9 @@ void engram_apply(const float* kv, const float* gate_w, const float* keep, int n
 /// E4M3 codes) from `src` to FP32 `dst` on `stream`. Bit-exact with `engram_row_f32(kEngramMxfp8, ...)`.
 void engram_dequant_mxfp8_f32(const uint8_t* src, int64_t n_values, float* dst, void* stream);
 
+/// Dequantize `n_rows` FITQ 2.0 packedrow Engram rows (types 260..274: 2B F16 scale + 4*W B streams) to FP32 `dst`.
+void engram_dequant_fitq_f32(int row_type, float unit, const uint8_t* src, int64_t n_rows, float* dst, void* stream);
+
 /// Hash constants of the Engram row lookup (the pack's meta.engram and the GGUF's token map).
 struct EngramHashParams {
     int n_gram = 4;                       ///< longest n-gram

@@ -92,9 +92,14 @@ bool KernelOps::shared_scratch() {
         auto c = std::make_shared<CardScratch>();
         c->dev = dev_;
         const int R = m_.batch_rows();
-        const size_t xq = std::max<size_t>({kernels::native_q8_1_bytes(kAttnEmbd, R), attn_out_scratch_bytes(R), 1 << 16});
+        const size_t xq = std::max<size_t>({kernels::native_q8_1_bytes(kAttnEmbd, R), attn_out_scratch_bytes(R),
+                                            kernels::fitq_dense_scratch_bytes(kAttnHeads * kAttnHeadDim, R), 1 << 16});
+        const size_t xq2 = std::max<size_t>({q_path_scratch_bytes(R), kernels::fitq_dense_scratch_bytes(kAttnQRank, R), 1 << 16});
         const int nf = g_.n_ff_exp * std::max(g_.n_shared, 1);
-        if (!c->alloc(&c->xq, xq) || !c->alloc(&c->xq2, std::max<size_t>(q_path_scratch_bytes(R), 1 << 16)) ||
+        const size_t sh_q1_b = std::max(kernels::native_q8_1_bytes(kAttnEmbd, R), kernels::fitq_dense_scratch_bytes(kAttnEmbd, R));
+        const size_t sh_q2_b = std::max(kernels::native_q8_1_bytes(nf, R), kernels::fitq_dense_scratch_bytes(nf, R));
+        const size_t fitq_kv_b = std::max<size_t>(kernels::fitq_dense_scratch_bytes(kAttnEmbd, R), 1 << 12);
+        if (!c->alloc(&c->xq, xq) || !c->alloc(&c->xq2, xq2) || !c->alloc(&c->fitq_kv, fitq_kv_b) ||
             !c->alloc((void**) &c->kvraw, (size_t) R * kLatent * 4) || !c->alloc((void**) &c->qr, (size_t) R * kAttnQRank * 4) ||
             !c->alloc((void**) &c->q, (size_t) R * kAttnHeads * kAttnHeadDim * 4) ||
             !c->alloc((void**) &c->attn, (size_t) R * kAttnHeads * kAttnHeadDim * 4) ||
@@ -104,8 +109,8 @@ bool KernelOps::shared_scratch() {
             !c->alloc((void**) &c->idn, (size_t) R * 4) || !c->alloc((void**) &c->cand, (size_t) R * kMaxCandBlocks * 4) ||
             !c->alloc((void**) &c->cand_n, (size_t) R * 4) || !c->alloc((void**) &c->wpos, (size_t) R * 4) ||
             !c->alloc((void**) &c->sh_g, (size_t) nf * R * 4) || !c->alloc((void**) &c->sh_u, (size_t) nf * R * 4) ||
-            !c->alloc((void**) &c->sh_h, (size_t) nf * R * 4) || !c->alloc(&c->sh_q1, kernels::native_q8_1_bytes(kAttnEmbd, R)) ||
-            !c->alloc(&c->sh_q2, kernels::native_q8_1_bytes(nf, R)))
+            !c->alloc((void**) &c->sh_h, (size_t) nf * R * 4) || !c->alloc(&c->sh_q1, sh_q1_b) ||
+            !c->alloc(&c->sh_q2, sh_q2_b))
             return false;
         if (const int rank = g_.adapter_rank; rank > 0) {
             namespace ka = kernels::adapter;

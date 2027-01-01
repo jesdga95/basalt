@@ -49,7 +49,8 @@ bool Session::engram_rows_of(size_t k, int T, std::string& err) {
         t = {};
     }
     for (int r = 0; r < en.hash.n_cols() * T; ++r)
-        engram_row_f32(en.type, en.row_values, eraw_[k].data() + (size_t) r * en.row_bytes, erow_h_[k] + (size_t) r * 256);
+        engram_row_f32(en.type, en.row_values, eraw_[k].data() + (size_t) r * en.row_bytes,
+                       erow_h_[k] + (size_t) r * 256, en.fitq_unit);
     return true;
 }
 
@@ -510,7 +511,17 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         dump("result_norm", -1, pos, normed_, n * sizeof(float));
         const DevTensor* head = m_.tensor("output.weight");
         if (!head || !head->ptr) return fail("deepseek41: missing output.weight");
-        if (can_use_vhead(T, logits_out != nullptr)) {
+        if (m_.vhead_plain8()) {
+            if (can_use_vhead(T, logits_out != nullptr)) {
+                kernels::fitq_plain8_vhead(head->fitq_hdr, head->ptr, normed_, logits_, (int) n, g_.n_vocab, T,
+                                           head_q8_, m_.vhead_ws(), st);
+                head_vstate_.record(true, T);
+            } else {
+                kernels::fitq_plain8_vexact(head->fitq_hdr, head->ptr, normed_, logits_, (int) n, g_.n_vocab, T, q8_,
+                                            st);
+                head_vstate_.record(false, T);
+            }
+        } else if (can_use_vhead(T, logits_out != nullptr)) {
             kernels::native_quantize_q8_1(normed_, head_q8_, (int) n, T, st);
             kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, head_q8_, logits_, (int) n, g_.n_vocab, T, m_.vhead_ws(),
                                st);

@@ -2,7 +2,11 @@
 #include "dspark_parity_util.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
+#include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/kernels/fitq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/dspark.hpp"
@@ -405,6 +409,192 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
                         1000.0 * ms_serial / kMReps, 1000.0 * ms_batch / kMReps,
                         ms_batch > 0.0f ? ms_serial / ms_batch : 0.0f);
         }
+    }
+
+    // 7. FITQ 2.0 (fq4) grouped MoE: accuracy vs CPU ref, live=2, live=0, heavy sharing, PDL + CUDA graph capture
+    {
+        namespace cpu = basalt::kernels::cpu;
+        constexpr int kFq4 = cpu::kFitqTypeBase + 10;   // fq4 (type 250)
+        const auto L = basalt::kernels::fitq_expert_layout(kFq4, kFq4, kIn, kFF);
+        const size_t tail_b = cpu::fitq_expert_tail_bytes(kIn, kFF);
+        const size_t gu_mat_b = L.up_off;
+        const size_t dn_mat_b = cpu::fitq_matrix_bytes(kFq4, kFF, kIn);
+        const uint32_t unit_u32 = cpu::kFitqCodes[10].default_unit_u32;
+        float unit_f = 0.0f;
+        std::memcpy(&unit_f, &unit_u32, 4);
+
+        auto fill_u32 = [&](void* p, size_t bytes, uint64_t& st) {
+            auto* u = static_cast<uint32_t*>(p);
+            const size_t n = bytes / 4;
+            for (size_t i = 0; i < n; ++i) {
+                st = st * 6364136223846793005ULL + 1442695040888963407ULL;
+                u[i] = (uint32_t) (st >> 32);
+            }
+        };
+        auto fill_srow = [&](float* p, size_t n, uint64_t& st) {
+            for (size_t i = 0; i < n; ++i) {
+                st = st * 6364136223846793005ULL + 1442695040888963407ULL;
+                const float r = (float) ((int32_t) (st >> 40)) * (1.0f / 8388608.0f);
+                p[i] = 0.01f + 0.02f * std::fabs(r);
+            }
+        };
+
+        std::vector<uint8_t> exps((size_t) kE * L.bytes, 0);
+        uint64_t st = 0xD541F17C2026ULL;
+        for (int e = 0; e < kE; ++e) {
+            uint8_t* blob = exps.data() + (size_t) e * L.bytes;
+            fill_u32(blob, 2 * gu_mat_b + dn_mat_b, st);
+            uint8_t* tail = blob + L.bytes - tail_b;
+            size_t off = 0;
+            fill_srow(reinterpret_cast<float*>(tail + off), (size_t) 2 * kFF, st);
+            off += cpu::fitq_align16((size_t) 2 * kFF * 4u);
+            fill_srow(reinterpret_cast<float*>(tail + off), (size_t) kIn, st);
+            off += cpu::fitq_align16((size_t) kIn * 4u);
+            fill_u32(tail + off, cpu::fitq_sign_bytes(kIn), st);
+            off += cpu::fitq_sign_bytes(kIn);
+            fill_u32(tail + off, cpu::fitq_sign_bytes(2 * kFF), st);
+            off += cpu::fitq_sign_bytes(2 * kFF);
+            fill_u32(tail + off, cpu::fitq_sign_bytes(kFF), st);
+            off += cpu::fitq_sign_bytes(kFF);
+            fill_u32(tail + off, cpu::fitq_sign_bytes(kIn), st);
+            off += cpu::fitq_sign_bytes(kIn);
+            float* units = reinterpret_cast<float*>(tail + off);
+            units[0] = unit_f;
+            units[1] = unit_f;
+            units[2] = 0.0f;
+            units[3] = 0.0f;
+        }
+
+        std::vector<float> hx((size_t) kT * kIn);
+        for (float& v : hx) v = 0.3f * nd(rng);
+        std::vector<int32_t> hids(kT * kK);
+        for (int p = 0; p < kT * kK; ++p) hids[p] = (int32_t) (rng() % kE);
+
+        cpu::NativeFmt fmt{};
+        fmt.gu_type = kFq4;
+        fmt.up_type = kFq4;
+        fmt.d_type = kFq4;
+        fmt.n_embd = kIn;
+        fmt.n_ff = kFF;
+        fmt.gu_row = L.gu_row;
+        fmt.up_row = L.up_row;
+        fmt.d_row = L.d_row;
+        fmt.up_off = L.up_off;
+        fmt.down_off = L.down_off;
+        fmt.bytes = L.bytes;
+        fmt.tail = tail_b;
+        const auto isa = cpu::Exl3Isa::scalar;
+        auto cpu_ref_run = [&](const std::vector<int32_t>& ids_v) {
+            std::vector<float> ref((size_t) kT * kK * kOut, 0.0f);
+            std::vector<float> gbuf(kFF), ubuf(kFF), hbuf(kFF);
+            for (int p = 0; p < kT * kK; ++p) {
+                const int t = p / kK, e = ids_v[(size_t) p];
+                const uint8_t* blob = exps.data() + (size_t) e * L.bytes;
+                const auto tl = cpu::fitq_expert_tail(blob + L.bytes - tail_b, kIn, kFF);
+                const float* xp = hx.data() + (size_t) t * kIn;
+                float *gp = gbuf.data(), *up = ubuf.data(), *op = ref.data() + (size_t) p * kOut;
+                cpu::fitq_gu_rows_raw(isa, fmt, blob, &xp, 1, &gp, &up, 0, kFF);
+                cpu::fitq_finish(isa, gbuf.data(), tl.gu_sign_out, 0, kFF);
+                cpu::fitq_finish(isa, ubuf.data(), tl.gu_sign_out + (kFF / 32), 0, kFF);
+                for (int i = 0; i < kFF; ++i) {
+                    const float gv = std::fmin(gbuf[(size_t) i], 10.0f);
+                    const float uv = std::fmax(std::fmin(ubuf[(size_t) i], 10.0f), -10.0f);
+                    hbuf[(size_t) i] = (gv / (1.0f + std::exp(-gv))) * uv;
+                }
+                const float* hp = hbuf.data();
+                cpu::fitq_down_rows(isa, fmt, blob, &hp, 1, &op, 0, kOut);
+            }
+            return ref;
+        };
+
+        auto rel_err = [](const std::vector<float>& a, const std::vector<float>& b) {
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                const double d = (double) a[i] - (double) b[i];
+                num += d * d;
+                den += (double) b[i] * (double) b[i];
+            }
+            return std::sqrt(num / std::max(den, 1e-30));
+        };
+
+        Dev<uint8_t> dexps(exps), dgws(dspark_moe_group_workspace_bytes()),
+            dscr(basalt::kernels::fitq_expert_scratch_bytes(kT * kK, kIn, kFF));
+        Dev<float> dfx(hx), dfout((size_t) kT * kK * kOut);
+        Dev<int32_t> dfids(hids);
+
+        const auto ref_full = cpu_ref_run(hids);
+        dspark_moe_group(dfids.p, kT, kK, nullptr, 0, dgws.p, qs);
+        dspark_moe_fitq_grouped(L, dexps.p, dgws.p, kT * kK, false, 10.f, dfx.p, dscr.p, dfout.p, qs);
+        check(cudaStreamSynchronize(qs), "fitq moe full");
+        const auto got_full = dfout.down();
+        const double err_full = rel_err(got_full, ref_full);
+        bool fok = err_full < 2e-4;
+
+        // live = 2 (live pairs match full bitwise, dead pairs exact 0.0f)
+        Dev<int32_t> dl2(std::vector<int32_t>{2});
+        check(cudaMemset(dfout.p, 0x55, dfout.n * sizeof(float)), "fitq poison2");
+        dspark_moe_group(dfids.p, kT, kK, dl2.p, 0, dgws.p, qs);
+        dspark_moe_fitq_grouped(L, dexps.p, dgws.p, kT * kK, true, 10.f, dfx.p, dscr.p, dfout.p, qs);
+        check(cudaStreamSynchronize(qs), "fitq moe live=2");
+        const auto got_l2 = dfout.down();
+        const size_t live_o = (size_t) 2 * kK * kOut;
+        fok = fok && std::memcmp(got_full.data(), got_l2.data(), live_o * sizeof(float)) == 0;
+        for (size_t i = live_o; i < got_l2.size(); ++i) fok = fok && got_l2[i] == 0.f;
+
+        // live = 0 (all exact zero)
+        Dev<int32_t> dl0(std::vector<int32_t>{0});
+        check(cudaMemset(dfout.p, 0x55, dfout.n * sizeof(float)), "fitq poison0");
+        dspark_moe_group(dfids.p, kT, kK, dl0.p, 0, dgws.p, qs);
+        dspark_moe_fitq_grouped(L, dexps.p, dgws.p, kT * kK, true, 10.f, dfx.p, dscr.p, dfout.p, qs);
+        check(cudaStreamSynchronize(qs), "fitq moe live=0");
+        for (float v : dfout.down()) fok = fok && v == 0.f;
+
+        // heavy expert sharing (>5 pairs on same expert)
+        std::vector<int32_t> dup_ids(kT * kK);
+        for (int p = 0; p < kT * kK; ++p) dup_ids[(size_t) p] = (p % 2 == 0) ? 3 : 11;
+        Dev<int32_t> ddup(dup_ids);
+        dspark_moe_group(ddup.p, kT, kK, nullptr, 0, dgws.p, qs);
+        dspark_moe_fitq_grouped(L, dexps.p, dgws.p, kT * kK, false, 10.f, dfx.p, dscr.p, dfout.p, qs);
+        check(cudaStreamSynchronize(qs), "fitq moe dup");
+        const auto ref_dup = cpu_ref_run(dup_ids);
+        const double err_dup = rel_err(dfout.down(), ref_dup);
+        fok = fok && err_dup < 2e-4;
+
+        // PDL + CUDA graph capture replay (must match got_full bitwise)
+        check(cudaMemset(dfout.p, 0, dfout.n * sizeof(float)), "fitq graph zero");
+        cudaGraph_t fg = nullptr;
+        cudaGraphExec_t fge = nullptr;
+        check(cudaStreamBeginCapture(qs, cudaStreamCaptureModeRelaxed), "fitq graph begin");
+        {
+            const basalt::kernels::PdlScope pdl(true, true);
+            dspark_moe_group(dfids.p, kT, kK, nullptr, 0, dgws.p, qs);
+            dspark_moe_fitq_grouped(L, dexps.p, dgws.p, kT * kK, false, 10.f, dfx.p, dscr.p, dfout.p, qs);
+        }
+        check(cudaStreamEndCapture(qs, &fg), "fitq graph end");
+        check(cudaGraphInstantiateWithFlags(&fge, fg, 0), "fitq graph inst");
+        cudaGraphDestroy(fg);
+        check(cudaGraphLaunch(fge, qs), "fitq graph launch");
+        check(cudaStreamSynchronize(qs), "fitq graph sync");
+        fok = fok && dfout.down() == got_full;
+        cudaGraphExecDestroy(fge);
+
+        std::printf("%-22s %s (rel %.2e, dup %.2e)\n", "moe fitq4 grouped+g", fok ? "ok" : "FAIL", err_full, err_dup);
+        if (!fok) ++failures;
+
+        constexpr int kFReps = 20;
+        cudaEventRecord(e0, qs);
+        for (int i = 0; i < kFReps; ++i) {
+            const basalt::kernels::PdlScope pdl(true, true);
+            dspark_moe_group(dfids.p, kT, kK, nullptr, 0, dgws.p, qs);
+            dspark_moe_fitq_grouped(L, dexps.p, dgws.p, kT * kK, false, 10.f, dfx.p, dscr.p, dfout.p, qs);
+        }
+        cudaEventRecord(e1, qs);
+        cudaEventSynchronize(e1);
+        float ms_f = 0.0f;
+        cudaEventElapsedTime(&ms_f, e0, e1);
+        const double fbytes = (double) kT * kK * (double) L.bytes;
+        std::printf("bench: 5 rows x top-3 FITQ2 fq4 grouped+PDL %.1f us (%.0f GB/s of pair-reads)\n",
+                    1000.0 * ms_f / kFReps, fbytes / (ms_f / kFReps * 1e-3) / 1e9);
     }
 }
 

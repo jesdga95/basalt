@@ -70,7 +70,8 @@ struct VheadLazyState {
 };
 
 struct VheadProxyBudget {
-    bool has_q6k_head = false;       ///< output.weight is Q6_K and kernels::q6k_vhead_supported(...)
+    bool has_q6k_head = false;       ///< output.weight is Q6_K (or in-place FITQ_PLAIN8) and vhead supported
+    bool in_place = false;           ///< true for zero-extra-VRAM in-place bit-plane repack (ignores tier cap)
     bool explicit_tier_cap = false;  ///< caller capped VRAM tier (--expert-cache or --diag-tier-vram)
     bool all_experts_on_gpu = false; ///< every expert of this card's layers is already GPU-resident
     uint64_t free_bytes = 0;         ///< free device memory on this card AFTER ExpertTier::attach()
@@ -79,13 +80,14 @@ struct VheadProxyBudget {
     uint64_t proxy_bytes = 0;        ///< q6k_vproxy_bytes(...) + optional workspace / per-session scratch
 };
 
-/// True when allocating the 2-bit Q6_K verify-head proxy on a card AFTER ExpertTier::attach() displaces zero
-/// expert slots and preserves `free_floor + headroom_bytes` of free VRAM.
+/// True when allocating the verify-head proxy/scratch on a card AFTER ExpertTier::attach() displaces zero
+/// expert slots and preserves `free_floor` (plus `headroom_bytes` when allocating a separate weight proxy).
 inline bool vhead_proxy_fits(const VheadProxyBudget& b) {
     if (!b.has_q6k_head || b.proxy_bytes == 0) return false;
-    if (!b.all_experts_on_gpu && !b.explicit_tier_cap) return false;
+    if (!b.in_place && !b.all_experts_on_gpu && !b.explicit_tier_cap) return false;
     if (b.free_bytes < b.free_floor) return false;
     const uint64_t above_floor = b.free_bytes - b.free_floor;
+    if (b.in_place) return above_floor >= b.proxy_bytes;
     if (above_floor < b.headroom_bytes) return false;
     return (above_floor - b.headroom_bytes) >= b.proxy_bytes;
 }

@@ -17,6 +17,8 @@
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/prefill/moe_stq.hpp"
+#include "basalt/kernels/fitq_kernels.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"   // gather_f32_to_f16, swiglu_interleaved_clamped_f16
 #include "models/deepseek41/prefill_plan.hpp"
 
@@ -56,7 +58,10 @@ prefillp::StqPeerDims to_plan_dims(const StqPeerPrefill::Dims& d) {
     pd.max_rows = d.max_rows;
     pd.max_blob_bytes = d.max_blob_bytes;
     pd.fused_scratch_bytes =
-        (d.n_embd > 0 && d.n_ff > 0) ? (uint64_t) basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, d.n_embd, d.n_ff) : 0;
+        (d.n_embd > 0 && d.n_ff > 0)
+            ? (uint64_t) std::max(basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, d.n_embd, d.n_ff),
+                                  basalt::kernels::fitq_expert_scratch_bytes(kFusedRows, d.n_embd, d.n_ff))
+            : 0;
     pd.fused_plan_bytes = kFusedPlanBytes;
     return pd;
 }
@@ -219,7 +224,9 @@ struct StqPeerPrefill::Impl {
                   dv(d_out_[0], (size_t) cr * (size_t) n * 4) && dv(d_out_[1], (size_t) cr * (size_t) n * 4) &&
                   pv(h_tok_[0], (size_t) d.max_rows * 4) && pv(h_tok_[1], (size_t) d.max_rows * 4);
         if (ok && !fp16_x_only_) {
-            ok = dv(d_fused_scr_, basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, n, ff)) &&
+            const size_t scr_b = std::max(basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, n, ff),
+                                          basalt::kernels::fitq_expert_scratch_bytes(kFusedRows, n, ff));
+            ok = dv(d_fused_scr_, scr_b) &&
                  dv(d_fused_plan_, kFusedPlanBytes) && pv(h_fused_plan_[0], sizeof(FusedPlan)) &&
                  pv(h_fused_plan_[1], sizeof(FusedPlan));
         }
@@ -480,8 +487,12 @@ struct StqPeerPrefill::Impl {
         if (blob_slot >= 0 && !ck(cudaStreamWaitEvent(comp_st_, blob_ready_ev_[blob_slot], 0), "comp wait blob"))
             return false;
         FusedPlan* const dp = d_fused_plan_ + b;
-        basalt::kernels::exl3_expert_grouped(e.L, &dp->ptr, dp->start, &dp->ng, d_ident_, d_tok_ + tok_off, 1, e.n,
-                                             d_x_, d_fused_scr_, d_out_[ob], comp_st_, 1, job.clamp_limit);
+        if (basalt::kernels::cpu::fitq_supported(e.L.gu_type))
+            basalt::kernels::fitq_expert_grouped(e.L, &dp->ptr, dp->start, &dp->ng, d_ident_, d_tok_ + tok_off, 1, e.n,
+                                                 d_x_, d_fused_scr_, d_out_[ob], comp_st_, 1, job.clamp_limit);
+        else
+            basalt::kernels::exl3_expert_grouped(e.L, &dp->ptr, dp->start, &dp->ng, d_ident_, d_tok_ + tok_off, 1, e.n,
+                                                 d_x_, d_fused_scr_, d_out_[ob], comp_st_, 1, job.clamp_limit);
         if (!ck(cudaEventRecord(plan_safe_ev_[b], comp_st_), "record plan_safe")) return false;
         if (blob_slot >= 0 && !ck(cudaEventRecord(blob_free_ev_[blob_slot], comp_st_), "record blob_free"))
             return false;
@@ -512,8 +523,13 @@ struct StqPeerPrefill::Impl {
         if (!ck(cudaStreamWaitEvent(dq_st_, dq_free_ev_[dq], 0), "wait dq_free")) return false;
         if (blob_slot >= 0 && !ck(cudaStreamWaitEvent(dq_st_, blob_ready_ev_[blob_slot], 0), "dq wait blob"))
             return false;
-        basalt::kernels::exl3_dequant_gu_f16(e.L, blob_dev, dq_gu_[dq], dq_st_);
-        basalt::kernels::exl3_dequant_down_f16(e.L, blob_dev, dq_dn_[dq], dq_st_);
+        if (basalt::kernels::cpu::fitq_supported(e.L.gu_type)) {
+            basalt::kernels::fitq_dequant_gu_f16(e.L, blob_dev, dq_gu_[dq], dq_st_);
+            basalt::kernels::fitq_dequant_down_f16(e.L, blob_dev, dq_dn_[dq], dq_st_);
+        } else {
+            basalt::kernels::exl3_dequant_gu_f16(e.L, blob_dev, dq_gu_[dq], dq_st_);
+            basalt::kernels::exl3_dequant_down_f16(e.L, blob_dev, dq_dn_[dq], dq_st_);
+        }
         if (!ck(cudaEventRecord(dq_ready_ev_[dq], dq_st_), "record dq_ready")) return false;
         if (blob_slot >= 0 && !ck(cudaEventRecord(blob_free_ev_[blob_slot], dq_st_), "record blob_free"))
             return false;

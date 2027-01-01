@@ -295,7 +295,7 @@ int main() {
             R"("ple.layers":[1],"ple.ngram_size":3,"ple.heads_per_ngram":1,"engram.pad_token_id":2,)"
             R"("ple.layer_multipliers":[7,11,13],"ple.head_vocab_sizes":[2,3],"ple.head_offsets":[0,2]})";
         sp.engram_bytes = 5 * 272;
-        expect_reject(sp, "unsupported engram type Q8_0", "IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8, Q2_0 and Q4_K");
+        expect_reject(sp, "unsupported engram type Q8_0", "IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8, Q2_0, Q4_K and FITQ2 packedrow rows are read");
     }
     // wrong row_bytes for Q2_0 (4 * 18 = 72) and Q4_K (one 144-byte super-block)
     for (const auto& [type, want_bytes, wrong_bytes, label] :
