@@ -222,6 +222,35 @@ void run(const std::string& pack, const char* kv, std::string& identity, bool ho
     need(s.save_cells(after, n), "save_cells after restore");
     check(image_bytes(after) == m, "every altered byte landed where save_cells reads it" + at_kv);
     need(s.cells_source(src, n), "cells_source after a good restore");
+    // restored-image identity: a streamed restore must not leave a whole-image restore's identity behind,
+    // or a later save would reuse a prefix from the wrong image.
+    {
+        auto imgA = img;  // restore stamps this vector's data() address as the restored image
+        need(s.restore_cells(imgA, n), "whole-image restore A for identity check" + at_kv);
+        bc::ConversationKvReuse reuseA{std::move(imgA), n, n, {}};
+        Chunked fakeB;
+        fakeB.data = m;
+        need(s.restore_cells_read(shape_of(img, n), fakeB, n), "streamed restore B for identity check" + at_kv);
+        size_t reused = SIZE_MAX;
+        std::vector<bc::ConversationKv> out;
+        need(s.save_reusing_cells(out, n, reuseA, &reused), "save after streamed restore B" + at_kv);
+        check(reused == 0, "streamed restore drops the whole-image restore's reuse identity" + at_kv);
+        check(image_bytes(out) == m, "save after streamed restore B copies live B bytes in full" + at_kv);
+        // a failed streamed restore leaves the range unserveable; a good whole-image restore re-arms reuse
+        Chunked fakeFail;
+        fakeFail.data = m;
+        fakeFail.fail_after = 3;
+        check(!s.restore_cells_read(shape_of(img, n), fakeFail, n).ok(), "failed streamed restore is refused" + at_kv);
+        std::vector<bc::ConversationKv> invalid;
+        check(!s.save_cells(invalid, n).ok(), "failed streamed restore leaves the range unserveable" + at_kv);
+        auto imgA2 = img;
+        need(s.restore_cells(imgA2, n), "whole-image restore A again" + at_kv);
+        bc::ConversationKvReuse reuseA2{std::move(imgA2), n, n, {}};
+        size_t reused2 = SIZE_MAX;
+        std::vector<bc::ConversationKv> out2;
+        need(s.save_reusing_cells(out2, n, reuseA2, &reused2), "save after re-restore A" + at_kv);
+        check(reused2 == s.cells_bytes(n - 16), "reuse re-armed by a good whole-image restore" + at_kv);
+    }
     {
         auto extra = img;
         extra.back().k.resize(extra.back().k.size() + 1);

@@ -695,6 +695,9 @@ model::Result Session::save_reusing_cells(std::vector<core::ConversationKv>& kv,
     if (stale_) return {model::Status::Error, "mistral5: the conversation has no state to save"};
     if (positions < 0 || positions > backed_ || positions > cells_valid_)
         return {model::Status::Error, "mistral5: positions that were never run"};
+    // Refuse before clearing the restored identity: save_cells_from re-checks usability, but only after
+    // keep_restored(0) below would have dropped the reuse opportunity on a failed save.
+    if (positions > 0 && !pk_.usable()) return {model::Status::Error, "mistral5: the cell range is not backed"};
     const int64_t copy_from = reusable_prefix(positions, reuse);
     keep_restored(0);
     if (!copy_from) {
@@ -842,6 +845,9 @@ model::Result Session::restore_cells_read(const std::vector<core::ConversationKv
     if (!pk_.usable() || positions > backed_) return {model::Status::Error, "mistral5: the cell range is not backed"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     cells_valid_ = 0;  // nothing may serve from a range mid-restore
+    // A streamed restore leaves the K/V in shapes only: drop the whole-image restore's identity so a later
+    // save_reusing_cells cannot reuse a prefix that did not come from that image.
+    keep_restored(0);
     std::vector<core::ConversationKvLayer> layers(want_n);
     auto dest_one = [&](core::ConversationKvLayer& l, uint8_t* ptr, int64_t stride) {
         l.parts[0] = {ptr, (uint64_t) positions * (uint64_t) stride, 0, 0, (int) m_.device()};
