@@ -27,6 +27,28 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
+// CC < 12 has no cvt.e2m1x2: software round-to-nearest-even onto the E2M1 grid (see fp4_dense.cu).
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1200
+__device__ __forceinline__ unsigned e2m1_round_code_q(float v) {
+    if (std::isnan(v)) return 0x7u;
+    const bool neg = std::signbit(v);
+    const float a = std::fabs(v);
+    unsigned code;
+    if (a > 5.0f) code = 7u;
+    else if (a >= 3.5f) code = 6u;
+    else if (a > 2.5f) code = 5u;
+    else if (a >= 1.75f) code = 4u;
+    else if (a > 1.25f) code = 3u;
+    else if (a >= 0.75f) code = 2u;
+    else if (a > 0.25f) code = 1u;
+    else code = 0u;
+    return code | (neg ? 8u : 0u);
+}
+__device__ __forceinline__ uint8_t e2m1_pair_byte_q(float first, float second) {
+    return (uint8_t) ((e2m1_round_code_q(first) << 4) | e2m1_round_code_q(second));
+}
+#endif
+
 __device__ __forceinline__ void quant_group(int64_t r, int b, int cols, int64_t tile_base, uint8_t* codes, uint8_t* srow,
                                             const float (&v)[16], float m, float g, float inv_g) {
     const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(m * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
@@ -37,10 +59,14 @@ __device__ __forceinline__ void quant_group(int64_t r, int b, int cols, int64_t 
     uint32_t w2[2] = {0, 0};
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
         unsigned short c;
         asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
             : "=h"(c) : "f"(v[2 * j] * inv), "f"(v[2 * j + 1] * inv));
         w2[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
+#else
+        w2[j >> 2] |= (uint32_t) e2m1_pair_byte_q(v[2 * j + 1] * inv, v[2 * j] * inv) << (8 * (j & 3));
+#endif
     }
     *reinterpret_cast<uint2*>(codes + r * (cols / 2) + 8 * b) = make_uint2(w2[0], w2[1]);
     srow[(tile_base + b / 16) * kScaleTileBytes + (b & 15)] = (uint8_t) sb;

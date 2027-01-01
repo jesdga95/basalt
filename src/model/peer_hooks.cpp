@@ -19,11 +19,12 @@ PeerPlacement deal_peers(const GpuCards& c, const PeerSpec& s, const std::vector
         reserves.push_back(s.reserve_for(i - 1));
     }
     // Room was measured at plan time, before the main card dense weights and drafter load; on unified memory
-    // those draw from the same pool, so deal with a safety margin or the peer cache refuses at open. The
-    // un-dealt experts fall back to the main card tier.
-    for (uint64_t& r : rooms) {
-        const uint64_t margin = std::max<uint64_t>(2ull << 30, r / 50);
-        r = r > margin ? r - margin : 0;
+    // (the sm_110 Thor iGPU) those draw from the same pool, so deal with a safety margin or the peer cache
+    // refuses at open. The un-dealt experts fall back to the main card tier. Discrete peers are untouched.
+    for (size_t k = 0; k < rooms.size(); ++k) {
+        if (c.cards[k + 1].info.cc_major != 11) continue;
+        const uint64_t margin = std::max<uint64_t>(2ull << 30, rooms[k] / 50);
+        rooms[k] = rooms[k] > margin ? rooms[k] - margin : 0;
     }
     if (s.deal == PeerDeal::Blocks) {
         // with gpu-share, each peer's room is capped at its share of them all; without, the rooms are the shares

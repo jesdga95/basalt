@@ -278,12 +278,7 @@ if(BUILD_TESTING)
 endif()
 # NInfer's row-scaled E4M3 W8A8 GEMM (the block-scaled FP8 mma needs the a-variant of the architecture); its device
 # templates are include/basalt/kernels/fp8_tma/*.cuh
-if(BASALT_CUDA_CC LESS 120)
-  # sm_110 main: block-scaled MMA + TMA are Blackwell-only; host-side FP8 fallback.
-  add_library(fp8_tma STATIC src/kernels/cuda/fp8_gemm_stub.cu)
-else()
-  add_library(fp8_tma STATIC src/kernels/cuda/fp8_gemm.cu)
-endif()
+add_library(fp8_tma STATIC src/kernels/cuda/fp8_gemm.cu)  # sm_110 uses the plain k16 MMA (see common.cuh)
 set_target_properties(fp8_tma PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(fp8_tma PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(fp8_tma PUBLIC $<LINK_ONLY:platform> ${_gpu_runtime_target})
@@ -302,7 +297,7 @@ add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/
 set_target_properties(window_gemm PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(window_gemm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(window_gemm PUBLIC core ${_gpu_runtime_target})
-add_library(fp4_dense STATIC src/prefill/fp4_dense.cu)   # sm_110 uses the dequant-to-BF16 kernel
+add_library(fp4_dense STATIC src/prefill/fp4_dense.cu src/prefill/fp4_dense_quant.cu)   # sm_110 uses the dequant-to-BF16 kernel
 set_target_properties(fp4_dense PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(fp4_dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(fp4_dense PUBLIC ${_gpu_runtime_target})
@@ -311,7 +306,7 @@ if(BASALT_CUDA_CC LESS 120)
   # functions for real, compute entry points fatal. Q4_K / IQ packs never call them.
   add_library(prefill_fp4 STATIC src/prefill/moe_fp4_sm110.cu)
 else()
-  add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu src/prefill/fp4_dense_quant.cu)
+  add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu)
 endif()
 set_target_properties(prefill_fp4 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_fp4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

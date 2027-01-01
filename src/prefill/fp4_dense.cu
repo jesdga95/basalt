@@ -128,13 +128,13 @@ __device__ __forceinline__ unsigned e2m1_round_code(float v) {
     const bool neg = std::signbit(v);
     const float a = std::fabs(v);
     unsigned code;
-    // ties go to the even code: 0.25->0, 0.75->2, 1.25->2, 1.75->4, 2.5->4, 3.5->6, 5.5->6
-    if (a > 5.5f) code = 7u;
-    else if (a > 3.5f) code = 6u;
+    // ties go to the even code: 0.25->0, 0.75->2, 1.25->2, 1.75->4, 2.5->4, 3.5->6, 5.0->6
+    if (a > 5.0f) code = 7u;
+    else if (a >= 3.5f) code = 6u;
     else if (a > 2.5f) code = 5u;
-    else if (a > 1.75f) code = 4u;
+    else if (a >= 1.75f) code = 4u;
     else if (a > 1.25f) code = 3u;
-    else if (a > 0.75f) code = 2u;
+    else if (a >= 0.75f) code = 2u;
     else if (a > 0.25f) code = 1u;
     else code = 0u;
     return code | (neg ? 8u : 0u);
@@ -156,22 +156,21 @@ __device__ __forceinline__ void mma_bf16_k16(float& c0, float& c1, float& c2, fl
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-// CC < 12: the block-scaled kind does not exist; launch() routes those devices to the dequant kernel.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-#else
-    (void) c; (void) a; (void) b0; (void) b1; (void) sfa; (void) sfb;
-    __trap();
-#endif
-
 // c += A (16 tokens x 64 values, E2M1 with a UE4M3 scale per 16) * B (64 x 8 weight rows, same format)
+// CC < 12: the block-scaled kind does not exist; launch() routes those devices to the dequant kernel.
 __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                         unsigned sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     constexpr unsigned short kId = 0;
     asm volatile("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(kId), "h"(kId),
                    "r"(sfb), "h"(kId), "h"(kId));
+#else
+    (void) c; (void) a; (void) b0; (void) b1; (void) sfa; (void) sfb;
+    __trap();
+#endif
 }
 
 // A tensor map as a kernel argument: the descriptor type is aligned more strictly than the hardware needs on newer
