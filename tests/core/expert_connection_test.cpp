@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdio>
 #include <functional>
+#include <stdexcept>
 #include <thread>
 
 namespace {

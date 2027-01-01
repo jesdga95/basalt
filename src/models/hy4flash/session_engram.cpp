@@ -248,6 +248,7 @@ bool Session::engram_step(int l, int64_t pos0, int R, const int32_t* tokens, std
     engram_norm_e4m3(eraw_, F(l, "engram_lookup_norm.weight"), evalid_, R, n_cols, W, erows_, stream_);
     if (off == 0) q8_sc_reset();
     gemm(T(l, "engram_kv.weight"), erows_, ekv_, n_cols * W, 5 * g_.n_embd, R);
+    adapt(l, {{At::Engram, ekv_}}, erows_, R);
     EngramArgs a;
     a.n_embd = g_.n_embd;
     engram_apply(ekv_, F(l, "engram_kv_b.weight"), F(l, "engram_gate.weight"), F(l, "engram_pre_gamma.weight"),

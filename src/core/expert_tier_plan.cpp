@@ -469,7 +469,7 @@ bool ExpertTier::plan_ext(std::string& err) {
         err = s_.name + ": cannot query the free device memory: " + why;
         return false;
     }
-    const bool no_ext_source = homes_.main > 0 && cover_ == 0 && !direct_vram_ssd_ && exact_per_layer_ <= 0;
+    const bool no_ext_source = homes_.main > 0 && cover_ == 0 && !copies_from_file() && exact_per_layer_ <= 0;
     // a lead-copies tier holds every expert its copy slots can take in the base slots (its RAM holds no more), so extra slots
     // beside the prompt workspaces could not be filled; an exact --expert-cache still opens them to honour the count
     const bool no_ext_filler = lead_on_ && exact_per_layer_ <= 0;
@@ -523,7 +523,7 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
             return false;
         }
     }
-    const bool no_ext_source = homes_.main > 0 && cover_ == 0 && !direct_vram_ssd_ && exact_per_layer_ <= 0;
+    const bool no_ext_source = homes_.main > 0 && cover_ == 0 && !copies_from_file() && exact_per_layer_ <= 0;
     const bool no_ext_filler = lead_on_ && exact_per_layer_ <= 0;   // as in plan_ext
     if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source || no_ext_filler) {
         ext_n_ = 0;
@@ -639,14 +639,14 @@ void ExpertTier::grow_start(bool live_fit) {
                             bulk_submit_failed_ = true;
                         tail_zeroed = (p0 != nullptr);
                     }
-                    if (direct_vram_ssd_) seed_direct_ext();
+                    if (copies_from_file()) seed_direct_ext();
                     else if (recalled()) restore_enqueue(true);
                     if (tail_zeroed && bulk_pending_.empty() && d2d_pending_.empty() &&
                         cudaStreamSynchronize(copy_stream_) != cudaSuccess)
                         bulk_submit_failed_ = true;
                 }
             } else if (recalled()) {
-                if (direct_vram_ssd_) seed_direct_ext();
+                if (copies_from_file()) seed_direct_ext();
                 else restore_enqueue(true);
             }
             return;
@@ -762,7 +762,7 @@ void ExpertTier::grow_start(bool live_fit) {
     else
         basalt::log::info(s_.area.c_str(), "VRAM expert tier %lld of %d experts per layer (%lld beside the prompt workspaces)",
                           (long long) (per_layer_ + n), n_expert_, (long long) per_layer_);
-    if (direct_vram_ssd_) seed_direct_ext();
+    if (copies_from_file()) seed_direct_ext();
     else if (recalled() && live_fit && s_.refill_beside_windows && !reads_.is_open()) refill_ = true;
     else if (recalled()) restore_enqueue(true);   // what a shrink or lend took off the card goes back first
     else seed_copies_enqueue(n, /*base_shares=*/false);

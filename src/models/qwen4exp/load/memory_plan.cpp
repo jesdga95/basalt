@@ -6,6 +6,7 @@
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/exact_slots.hpp"
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
@@ -722,6 +723,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     la.k = g.n_expert_used;
     la.max_cells = want;
     la.serve = o.serve;
+    la.solo = generate::solo_verify(o);
     la.one_card = !split;
     la.slot0_is_solo = o.batch > 0 && !split;
     la.mtp = mtp_on;
@@ -857,11 +859,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         }
     }
 
-    // the host: the experts the cards do not hold once the full context's KV has taken its slots run from RAM, from a
-    // page-locked copy the start sizes up to the whole expert set (the cache's complement, the prompt path's loans and the
-    // adaptive swaps' spares); the start refuses a machine whose RAM cannot hold every expert (weights)
+    // The CPU count is for a full context. The host copy is chosen at load, before the KV grows.
     p.host.experts = n_experts - on_gpus_full;
-    p.host.expert_bytes = experts_bytes;
+    const bool skip_copy = n_cards == 1 && !r.resident_budget_given && !p.cards.empty() &&
+                           p.cards.front().experts == n_experts && !k.profile_blobs.empty() && core::current_device_integrated();
+    p.host.expert_bytes = generate::host_expert_bound(experts_bytes, r.mmap_experts, r.resident_cpu_experts,
+                                                     r.resident_budget, skip_copy);
     p.host.pinned += checkpoints + peer_prompt.host;
     if (const uint64_t ple = tensor_bytes(tensors, "per_layer_token_embd.weight"); ple > 0) {
         p.host.ple_mode = ask.req.ple_io;

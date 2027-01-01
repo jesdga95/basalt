@@ -37,7 +37,7 @@ def with_conversation_dir(words: list[str], cdir: Path) -> list[str]:
     """`words` plus the default conversation directory (inside the model cache folder `cdir`) when the disk budget
     is above zero and no directory is named."""
     budget = flag_value(words, "--conversation-cache-disk-mib")
-    if budget and budget.isdigit() and int(budget) > 0 and not flag_value(words, "--conversation-cache-dir"):
+    if budget and budget.isascii() and budget.isdigit() and int(budget) > 0 and not flag_value(words, "--conversation-cache-dir"):
         return words + ["--conversation-cache-dir", str(cdir / "conversations")]
     return words
 

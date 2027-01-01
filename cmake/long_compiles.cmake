@@ -20,5 +20,5 @@ endif()
 
 # the CPU kernels: the AVX2 rows unroll one function a rate (cpu_prefill_libs.cmake has the flags)
 add_library(kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/pool_groups.cpp
-            src/kernels/cpu/pool_native.cpp src/kernels/cpu/cpu_quota.cpp src/kernels/cpu/expert_layout.cpp
+            src/kernels/cpu/pool_native.cpp src/kernels/cpu/iq_planes.cpp src/kernels/cpu/cpu_quota.cpp src/kernels/cpu/expert_layout.cpp
             src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/q2_avx2_vnni.cpp)

@@ -698,10 +698,11 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
                 pc->vocab = vocab.id();
                 pc->used = ++a.tick;
                 for (const std::string& w : triggers_.words) {
-                    if (!w.empty()) pc->reqs.push_back({w, w.size(), {}});
+                    if (!w.empty()) pc->reqs.push_back({w, w.size(), false, {}, {}});
                 }
                 for (size_t i = 0; i < patterns_->literal_prefix.size(); ++i) {
-                    pc->reqs.push_back({patterns_->literal_prefix[i], patterns_->max_bytes[i], {}});
+                    pc->reqs.push_back({patterns_->literal_prefix[i], patterns_->max_bytes[i],
+                                        patterns_->opt_nl[i] != 0u, patterns_->post_literal[i], {}});
                 }
                 for (Arena::PatternCache::ReqInfo& ri : pc->reqs) {
                     for (size_t k = 1; k < ri.req.size(); ++k) {
@@ -725,19 +726,68 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
                 }
             }
             bool full_scan = false;
+            std::vector<uint32_t> extra_nodes;
+            auto check_post = [&](std::string_view rest, std::string_view target) -> bool {
+                if (rest.size() >= target.size()) return rest.compare(0, target.size(), target) != 0;
+                if (rest.compare(0, rest.size(), target, 0, rest.size()) == 0) {
+                    const uint32_t node = find_trie_node(vocab, target.substr(rest.size()));
+                    if (node != 0) extra_nodes.push_back(node);
+                }
+                return true;
+            };
             for (const Arena::PatternCache::ReqInfo& ri : pc->reqs) {
                 const size_t lo = ri.max_bytes > 0 && prev_tail >= ri.max_bytes - 1 ? prev_tail - (ri.max_bytes - 1) : 0;
-                if (tail_.find(ri.req, lo) != std::string::npos) {
-                    full_scan = true;
-                    break;
+                for (size_t p = tail_.find(ri.req, lo); p != std::string::npos; p = tail_.find(ri.req, p + 1)) {
+                    if (ri.post_literal.empty()) {
+                        full_scan = true;
+                        break;
+                    }
+                    const std::string_view after = std::string_view(tail_).substr(p + ri.req.size());
+                    const std::string_view post = ri.post_literal;
+                    if (!check_post(after, post)) {
+                        full_scan = true;
+                        break;
+                    }
+                    if (ri.opt_nl) {
+                        if (after.empty()) {
+                            std::string nl_post;
+                            nl_post.reserve(1 + post.size());
+                            nl_post.push_back('\n');
+                            nl_post.append(post);
+                            const uint32_t node = find_trie_node(vocab, nl_post);
+                            if (node != 0) extra_nodes.push_back(node);
+                        } else if (after.front() == '\n') {
+                            if (!check_post(after.substr(1), post)) {
+                                full_scan = true;
+                                break;
+                            }
+                        }
+                    }
                 }
+                if (full_scan) break;
             }
             if (!full_scan) {
                 for (int32_t id : pc->contain_ids) check_candidate((size_t) id);
                 for (int32_t id : pc->non_empty_end_ids) check_candidate((size_t) id);
+                const Vocab::Node* nodes = vocab.nodes_.data();
+                const uint32_t* trie_tokens = vocab.trie_tokens_.data();
+                if (!extra_nodes.empty()) {
+                    if (extra_nodes.size() > 1) {
+                        std::sort(extra_nodes.begin(), extra_nodes.end());
+                        size_t kept = 0;
+                        for (uint32_t node : extra_nodes) {
+                            if (kept > 0 && node < nodes[extra_nodes[kept - 1]].skip) continue;
+                            extra_nodes[kept++] = node;
+                        }
+                        extra_nodes.resize(kept);
+                    }
+                    for (uint32_t node : extra_nodes) {
+                        const uint32_t p_end = nodes[nodes[node].skip].tok_begin;
+                        for (uint32_t pos = nodes[node].tok_begin; pos < p_end; ++pos)
+                            check_candidate((size_t) trie_tokens[pos]);
+                    }
+                }
                 if (prev_tail > 0) {
-                    const Vocab::Node* nodes = vocab.nodes_.data();
-                    const uint32_t* trie_tokens = vocab.trie_tokens_.data();
                     for (const Arena::PatternCache::ReqInfo& ri : pc->reqs) {
                         for (const Arena::PatternCache::SuffixNode& sn : ri.suffixes) {
                             if (sn.k > prev_tail || tail_.compare(prev_tail - sn.k, sn.k, ri.req, 0, sn.k) != 0)

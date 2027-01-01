@@ -192,7 +192,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     route_tokens(m_, il, normed_, wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
     if (lossy_ && lossy_->route_tail_skip() > 0)
         kernels::route_tail_skip(ids_, rw_, ra.held, T * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
-                                 lossy_->route_counts(), st);
+                                 lossy_->route_counts(), st, lossy_->route_file_frac());
     dump("ffn_moe_logits", il, pos, rlogits_, (size_t) g_.n_expert * sizeof(float));
     dump("ffn_moe_topk", il, pos, ids_, (size_t) g_.n_used * sizeof(int32_t));
     dump("ffn_moe_weights_scaled", il, pos, rw_, (size_t) g_.n_used * sizeof(float));
@@ -227,6 +227,7 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
 bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T) {
     const size_t set = (size_t) g_.n_layers * 2 * kMaxWindow, at = (lossy_ ? set : 0) + (adapter_ >= 0 ? 2 * set : 0);
     return run_graph(head_g_[at + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)],
+                     ctxp::graph_use_node_priority(true, T, m_.tiers().reproducible),
                      [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T); });
 }
 

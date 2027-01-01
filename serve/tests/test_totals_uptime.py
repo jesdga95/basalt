@@ -127,6 +127,20 @@ class TotalsUptime(unittest.TestCase):
         self.assertEqual(priced["since"], self.saved_since)
         self.assertEqual(json.loads(self.saved_path.read_text(encoding="utf-8"))["since"], self.saved_since)
 
+    def test_large_finite_rate_keeps_pricing_and_metrics_valid(self):
+        # The saved 500 tokens cost a representable amount even if their count times the rate overflows.
+        priced = self.request("/api/pricing", {"cost_output_per_million": 1e308})["totals"]
+        self.assertEqual(priced["cost_usd"], 5e304)
+        self.assertEqual(self.request("/metrics")["totals"]["cost_usd"], priced["cost_usd"])
+        with self.service.status_lock:
+            self.service.totals["written"] = 2_000_000
+        # Once the cost itself overflows, the rate and counts are still usable.
+        priced = self.request("/api/pricing", {})["totals"]
+        self.assertIsNone(priced["cost_usd"])
+        self.assertEqual(priced["cost_output_per_million"], 1e308)
+        self.assertEqual(self.request("/metrics")["totals"], priced)
+        self.assertIsNone(json.loads(self.saved_path.read_text())["cost_usd"])
+
     def test_reset_moves_only_the_totals_clock(self):
         reset_start = int(time.time())
         self.assertEqual(self.request("/api/totals-reset", {})["status"], "reset")

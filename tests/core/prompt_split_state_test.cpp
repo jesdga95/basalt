@@ -215,9 +215,12 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
     c.ids.assign((size_t) c1, 1);
     CHECK(conversation_checkpoint_save(c, ss, g, err));
     fill_state(ss, g, gdn_row);   // the whole session moves on; the checkpoint keeps the range's state from `ps`
+    // `w` starts as a copy of `c`: writing its layers leaves `c` as it was
+    const std::vector<uint8_t> tail_before(c.state_c.begin(), c.state_c.end());
     ConversationCheckpoint w = c;
     CHECK(conversation_checkpoint_save_layers(w, ps, g, lb, g.n_layers, err));
     std::vector<uint8_t> want(c.state_a.begin(), c.state_a.end());
+    CHECK(std::vector<uint8_t>(c.state_c.begin(), c.state_c.end()) == tail_before);
     {
         const std::vector<uint8_t> p = get(ps.gdn_state, ps.gdn_alloc * gdn_row);
         std::copy(p.begin(), p.end(), want.begin() + (std::ptrdiff_t) (g0 * gdn_row));
