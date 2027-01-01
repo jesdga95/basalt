@@ -64,6 +64,92 @@ tp_allreduce_f32_1blk_kernel(const float* in_local, float* out,
     }
 }
 
+// The same sum over host memory, for 1..8 rows of 2,048 (TpSync::my_lines).  PCIe keeps a read request behind the
+// writes posted before it, so a card that sends its whole partial first reads the peer's only once the link is drained.
+// Here each thread sends step k, asks for the peer's step k and waits for step k - kAhead before it sends the next: few
+// writes are ever queued and both directions of the link run at once.  No fence and no signal: a word holds two FP32,
+// its top bit lent to the turn's tag; the 32 lent bits of a warp travel in a word of their own, with the turn.  The sum
+// is tp_allreduce_f32_1blk_kernel's, bit for bit.  A thread stores only sums of values it loaded itself, so `out` may be
+// `in_local` without a signal between the blocks.
+__global__ void __launch_bounds__(512)
+tp_allreduce_f32_lines_kernel(const float* in_local, float* out, const uint64_t* my_ring, uint64_t* peer_ring, int n_words,
+                              int rank, uint64_t* epoch, const uint32_t* abort_flag, uint32_t* timeout_flag) {
+    constexpr int kSteps = 4, kStride = 2048, kAhead = 1;   // four blocks of 512 threads
+    constexpr uint64_t kTop = 1ull << 63;
+    __shared__ uint64_t s_ep;
+    __shared__ uint32_t s_lent[kSteps * 16];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, first = blockIdx.x * 512 + tid;
+    pdl_wait();
+    if (tid == 0) {
+        s_ep = epoch[blockIdx.x] + 1;
+        epoch[blockIdx.x] = s_ep;
+    }
+    uint64_t mine[kSteps], theirs[kSteps], lent = 0;
+#pragma unroll
+    for (int k = 0; k < kSteps; ++k)
+        if (first + kStride * k < n_words) mine[k] = reinterpret_cast<const uint64_t*>(in_local)[first + kStride * k];
+#pragma unroll
+    for (int k = 0; k < kSteps; ++k)
+        if (first + kStride * k < n_words) {
+            const uint32_t m = __ballot_sync(0xffffffffu, (mine[k] >> 63) != 0);
+            if (lane == 0) s_lent[16 * k + warp] = m;
+        }
+    __syncthreads();
+    // the input is read: the next kernel may stage its constant weights during the exchange (it waits at pdl_wait
+    // before it reads `out`)
+    pdl_launch_dependents();
+    const uint64_t ep = s_ep, turn = (uint32_t) ((ep + TpSync::kSlots - 1) / TpSync::kSlots), tag = turn & 1;
+    const size_t slot = (size_t) (ep & (TpSync::kSlots - 1)) * (size_t) (n_words + n_words / 32);
+    uint64_t* const peer = peer_ring + slot;
+    const uint64_t* const own = my_ring + slot;
+    // the lent bits' word this thread carries: step tid / 16, warp tid % 16 of this block
+    const int lent_at = n_words + blockIdx.x * 16 + (tid & 15) + (kStride >> 5) * (tid >> 4);
+    const bool carries = tid < kSteps * 16 && (int) blockIdx.x * 512 + 32 * (tid & 15) + kStride * (tid >> 4) < n_words;
+    bool ok = true;
+    const auto await = [&](const uint64_t* p, uint64_t& v, auto here) {
+        if (here(v)) return;
+        const uint64_t t0 = global_ns();
+        uint32_t spins = 0;
+        while (!here(v = ld_relaxed_sys_u64(p))) {
+            if ((++spins & 1023u) == 0u && (doorbell_load_relaxed(abort_flag) != 0u || (global_ns() - t0) > kTimeoutNs)) {
+                give_up(abort_flag, timeout_flag);
+                ok = false;
+                return;
+            }
+        }
+    };
+    const auto tagged = [&](uint64_t v) { return (v >> 63) == tag; };
+    if (carries) st_relaxed_sys_u64(peer + lent_at, turn << 32 | s_lent[tid]);
+#pragma unroll
+    for (int k = 0; k < kSteps; ++k) {
+        const int i = first + kStride * k;
+        if (i < n_words) {
+            if (k >= kAhead) await(own + i - kStride * kAhead, theirs[k >= kAhead ? k - kAhead : 0], tagged);
+            st_relaxed_sys_u64(peer + i, (mine[k] & ~kTop) | tag << 63);
+            theirs[k] = ld_relaxed_sys_u64(own + i);
+        }
+    }
+    if (carries) lent = ld_relaxed_sys_u64(own + lent_at);
+#pragma unroll
+    for (int k = 0; k < kSteps; ++k)
+        if (first + kStride * k < n_words) await(own + first + kStride * k, theirs[k], tagged);
+    if (carries) {
+        await(own + lent_at, lent, [&](uint64_t v) { return (v >> 32) == turn; });
+        s_lent[tid] = (uint32_t) lent;
+    }
+    if (__syncthreads_or(!ok)) return;
+#pragma unroll
+    for (int k = 0; k < kSteps; ++k) {
+        const int i = first + kStride * k;
+        if (i < n_words) {
+            const uint64_t b = (theirs[k] & ~kTop) | (uint64_t) (s_lent[16 * k + warp] >> lane & 1u) << 63;
+            const float2 x = make_float2(__uint_as_float((uint32_t) mine[k]), __uint_as_float((uint32_t) (mine[k] >> 32)));
+            const float2 y = make_float2(__uint_as_float((uint32_t) b), __uint_as_float((uint32_t) (b >> 32)));
+            reinterpret_cast<float2*>(out)[i] = rank == 0 ? make_float2(x.x + y.x, x.y + y.y) : make_float2(y.x + x.x, y.y + x.y);
+        }
+    }
+}
+
 // One-warp PUSH FP32 all-max of up to 64 floats in place (both ranks take fmaxf(rank 0's, rank 1's) in that order).
 __global__ void __launch_bounds__(32)
 tp_allmax_f32_kernel(float* __restrict__ buf, float* __restrict__ my_recv_base, float* __restrict__ peer_recv_base,

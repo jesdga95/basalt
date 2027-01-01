@@ -4,8 +4,11 @@
 //
 // Over every link the pair has (host memory always, P2P when CUDA reports peer access both ways), and with both ranks
 // on GPU 0 in the P2P layout (every mailbox in VRAM, no peer access needed; runs on one card too):
-// - tp_allreduce_f32 (decode): rows of 2,048 at T 1, 2, 3, 9, 16, 17, 64 and past the inbox (pieces).  Each rank's
-//   output must equal rank 0's partial plus rank 1's in float (one rounding) bit for bit, on both ranks.
+// - tp_allreduce_f32 (decode): rows of 2,048 at T 1 to 9, 16, 17, 64 and past the inbox (pieces).  Each rank's output
+//   must equal rank 0's partial plus rank 1's in float (one rounding) bit for bit, on both ranks.
+// - the same over host memory for 1 to 8 rows, whose words carry their own tag: 300 sums of mixed widths with either rank
+//   late, and NaNs, signed zeros, infinities and subnormals bit for bit as the kernel with a flag sums them, a row's bits
+//   the same at every width and place; the mixed widths and these values again with the ranks on the other cards.
 // - the sliced prompt all-reduce (tp_sliced_*): 300 to 9,000 rows of 2,048, with and without a per-slice producer.
 //   Each rank's BF16 rows must equal the BF16 rounding of that float sum bit for bit, on both ranks, at every row
 //   count and slice count (so a row's bits do not depend on the call's rows or its place in them).
@@ -104,7 +107,7 @@ struct Pair {
     int max_rows = 9000;
     bool open(TpLink l, std::string& err) {
         link = l;
-        if (!tp_sync_alloc(dec, g_dev[0], g_dev[1], 64 * N, 0, l, err)) return false;
+        if (!tp_sync_alloc(dec, g_dev[0], g_dev[1], 64 * N, 0, l, err, false, false, false, /*lines=*/true)) return false;
         if (!tp_sync_alloc(pf, g_dev[0], g_dev[1], 1 << 20, (int64_t) max_rows * N, l, err)) return false;
         if (!tp_sync_alloc(pk, g_dev[0], g_dev[1], 4096, (int64_t) max_rows * N, l, err, false, true)) return false;
         if (!tp_sync_alloc(pf32, g_dev[0], g_dev[1], 4096, (int64_t) max_rows * N, l, err, true)) return false;
@@ -283,6 +286,7 @@ void check_sliced(Pair& p, Dev d[2], int rows, bool produce, uint32_t seed, std:
     if (keep) *keep = o[0];
 }
 
+#include "tp_allreduce_parity_lines.inc"
 #include "tp_allreduce_parity_packed.inc"
 
 #include "tp_allreduce_sliced_cases.inc"
@@ -522,6 +526,11 @@ void check_decode(Pair& p, Dev d[2]) {
             fail("accepted invalid capacity", p.name, cap, 0);
         }
     }
+    for (int r = 0; r < 2; ++r) {
+        if (p.pf[r].my_lines != nullptr) fail("rings of tagged words without `lines`", p.name, r, 0);
+        if ((p.dec[r].my_lines != nullptr) != (p.link == TpLink::Host))
+            fail("rings of tagged words: for host memory, and only there", p.name, r, 0);
+    }
     // Lazy loading a delay kernel while its peer spins can synchronize the
     // entire context. Load it first, then prime both head kernels in order.
     for (int r = 0; r < 2; ++r) {
@@ -530,8 +539,12 @@ void check_decode(Pair& p, Dev d[2]) {
         CK(cudaFuncGetAttributes(&attr, spin_kernel));
     }
     check_head(p, 5, 1, false, 101);
-    for (int rows : {1, 8, 9, 64, 65}) check_f32(p, d, rows, 101 + rows, 0, 20000, true);
+    for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 9, 64, 65}) check_f32(p, d, rows, 101 + rows, 0, 20000, true);
     check_f32(p, d, 8, 181, 20000, 0, true, 4);
+    if (p.link == TpLink::Host) {
+        check_lines_mixed(p, d, 300);
+        check_lines_special(p, d);
+    }
     if (tp_sync_timed_out(p.dec[0])) fail("unexpected timeout before head", p.name, 0, 0);
     // Force the greedy winner into each rank and slice in the concurrent T=1 case.
     for (int j = 0; j < 2 * TpSync::kHeadSub; ++j) check_head(p, 1, 1, false, 69, j);
@@ -756,7 +769,7 @@ int main(int argc, char** argv) {
         run_link(TpLink::Host, tp_link_name(TpLink::Host), bench, decode_only, quick);
         if (tp_link_choose(0, 1, "p2p", l, err)) run_link(TpLink::P2P, tp_link_name(TpLink::P2P), bench, decode_only, quick);
         else std::printf("p2p: not available (%s)\n", err.c_str());
-        if (!decode_only && !quick) {   // the late host again with the ranks on the other cards
+        if (!decode_only && !quick) {   // the tagged words and the late host again with the ranks on the other cards
             g_dev[0] = 1;
             g_dev[1] = 0;
             Pair p;
@@ -767,12 +780,14 @@ int main(int argc, char** argv) {
                 std::printf("FAIL open %s: %s\n", p.name, err.c_str());
                 ++fails;
             } else {
+                check_lines_mixed(p, d, 300);
+                check_lines_special(p, d);
                 check_met(p, d, 184, 420u);
                 for (int late : {0, 1}) check_met(p, d, 184, 430u + (uint32_t) late, late);
                 for (int r = 0; r < 2; ++r) d[r].release(r);
                 p.close();
             }
-            std::printf("%s: prompt exchange with a late host %s\n", p.name, fails == fl ? "ok" : "FAILED");
+            std::printf("%s: tagged words, prompt exchange with a late host %s\n", p.name, fails == fl ? "ok" : "FAILED");
         }
     }
     std::printf("packed sums against the exact sums: max abs %.3e, rms relative %.3e\n", g_coded.most, std::sqrt(g_coded.err / g_coded.all));
