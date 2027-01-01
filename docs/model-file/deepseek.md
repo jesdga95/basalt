@@ -58,3 +58,26 @@ used, so the disk holds the output and a shard or two: all 48 shards are read, t
 python3 tools/convert/convert.py --checkpoint DeepSeek-V4.1-Flash-1214 --stream-shards \
     --out DeepSeek-V4.1-Flash-1214.basalt --name DeepSeek-V4.1-Flash-1214
 ```
+
+## DeepSeek FITQ 2.0 pack
+
+From a FITQ 2.0 safetensors folder (container version 2) with `--fitq`:
+
+```sh
+python3 tools/convert/convert.py --fitq DeepSeek-V4.1-Flash-1214-FITQ2 --stream-shards \
+    --out DeepSeek-V4.1-Flash-1214-FITQ2.basalt --name DeepSeek-V4.1-Flash-1214-FITQ2
+```
+
+All supported FITQ 2.0 tensors are copied without re-quantization; `streams` are transposed from `input_major` to
+`output_major` (`[n_out / 16, n_in / 16, W]` `u32`):
+
+| Source | Pack |
+|---|---|
+| routed experts (`fq0p5..fq6`) | `experts`: types `240..254`, layout v8 (per-expert types), fixed 16B-aligned tail (`gu_s_row`, `dn_s_row`, `gu_sign_in`, `gu_sign_out`, `dn_sign_in`, `dn_sign_out`, `units[4]`) |
+| dense projections (`attn`, `shared`, `engram_kv`, `output.weight`) | `gguf`: types `240..254` or `plain8` (`255`) with a 32-byte `FitqMatHeader` (`magic`, `rot_in`, `rot_out`, `unit_bits`, `groups`, `n_out`, `n_in`) |
+| `token_embd.weight` (`int8row`) | `gguf`: type `256`, rows of `[F16 scale | U8 q[d]]` decoded as `scale * (q - 128)` |
+| Engram tables (`packedrow`) | `engram`: types `260..274` (`[F16 scale | u32[W]]`, 256 values/row); `meta.engram.fitq_unit` stores the code unit |
+| indexer `wk`/`wq_b`, `vision.*`, `aligner.*` | reconstructed in FP64 and stored as BF16 (`gguf` and `vision/mmproj`; omit vision with `--no-vision`) |
+| `mtp.*` (DSpark drafter) | `dspark/gguf`: converted natively as FITQ 2.0 projections, `ffn_fitq_exps.weight` routed experts, and BF16 Markov tables; override or splice an existing drafter with `--dspark` or `--sections-from` |
+
+See [docs/precision/fitq.md](../precision/fitq.md) for arithmetic, activation quantization, and validation details.
