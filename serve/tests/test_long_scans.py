@@ -89,8 +89,9 @@ class LongScans(unittest.TestCase):
 
     def test_a_command_is_filled_by_the_size_of_the_pictures(self):
         e = self.engine()
-        small, large, over = [page(i, 8, 8) for i in range(60)], [page(i, 160, 160) for i in range(5)], page(0, 800, 800)
-        for pages, commands in ((small, [60]), (large, [2, 2, 1]), ([*small, *large], [61, 2, 2]), ([large[0], over, *small], [1, 1, 60])):
+        small, large, over = [page(i, 8, 8) for i in range(70)], [page(i, 160, 160) for i in range(5)], page(0, 800, 800)
+        for pages, commands in ((small, [64, 6]), (large, [2, 2, 1]), ([*small[:60], *large], [61, 2, 2]),
+                                ([large[0], over, *small[:60]], [1, 1, 60])):
             e.commands.clear()
             with self.subTest(commands=commands):
                 self.assertEqual(self.vision(e).encode(pages)[1], [rows(p) for p in pages])
