@@ -149,7 +149,7 @@ class ServiceStatus:
                 if console is not None else {"accept_pos": None, "accept_hist": None, "hit": None}
             row = {"id": i, "n_ctx": self.engine.max_context, "is_processing": i in by_slot, "state": "idle",
                    "api": None, "model": None, "tok_s": 0.0, "generated": 0, "max_tokens": None, "prompt_tokens": 0,
-                   "prefill_done": 0, "reused": None, "ttft_s": None, "draft_len": None,
+                   "prefill_done": 0, "reused": None, "ttft_s": None, "draft_len": held.get("draft_len"),  # this slot last finished request average window, kept like its draft counts
                    "ctx_used": held.get("ctx", 0), "drafts_offered": held.get("offered"),
                    "drafts_accepted": held.get("accepted"),       # draft counts are the slot's last finished request's
                    "started": None, "path": None, "prompt_ms": None,

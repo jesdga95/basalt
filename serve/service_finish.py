@@ -134,6 +134,11 @@ class ServiceFinish:
         )
         windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
         dl = window_tokens / windows if windows else None
+        if dl is not None and st.get("slot") is not None:
+            # keep the average window the way the offered/accepted counts are kept: an idle slot row then reports
+            # the draft figures of its last finished request, so a card never falls back to a dash between
+            # requests; a request with no decode windows leaves the previous figure in place instead of erasing it
+            self.slot_last.setdefault(st["slot"], {})["draft_len"] = round(dl, 2)
         self.history.append({
             **({"gpu": self.pool_gpu} if self.pool_gpu is not None else {}),
             "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),
