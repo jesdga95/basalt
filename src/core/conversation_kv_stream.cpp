@@ -35,7 +35,7 @@ bool paged_h2d(ConversationKvPart p, const uint8_t* image, uint64_t n, uint64_t 
         if (off != 0 || n - done < p.page) {
             const uint64_t w = std::min(p.page - off, n - done);
             const cudaError_t e = device_copy_2d(static_cast<uint8_t*>(p.dst) + first, p.stride, image + done, p.page,
-                                                 w, 1, cudaMemcpyDefault);
+                                                 w, 1, cudaMemcpyHostToDevice);
             if (e != cudaSuccess) {
                 error = std::string(kWhat) + ": " + cudaGetErrorString(e);
                 return false;
@@ -44,7 +44,7 @@ bool paged_h2d(ConversationKvPart p, const uint8_t* image, uint64_t n, uint64_t 
         } else {  // whole pages: `h` device rows of `page` bytes, host rows `page` apart
             const uint64_t h = (n - done) / p.page;
             const cudaError_t e = device_copy_2d(static_cast<uint8_t*>(p.dst) + first, p.stride, image + done, p.page,
-                                                 p.page, h, cudaMemcpyDefault);
+                                                 p.page, h, cudaMemcpyHostToDevice);
             if (e != cudaSuccess) {
                 error = std::string(kWhat) + ": " + cudaGetErrorString(e);
                 return false;

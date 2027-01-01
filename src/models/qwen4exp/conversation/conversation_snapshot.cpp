@@ -164,10 +164,11 @@ bool paged_transfer(bool to_dev, void* dev, size_t page, size_t stride, void* im
     const auto copy2d = [&](size_t first, size_t offset, size_t width, size_t height, size_t done) {
         uint8_t* d = static_cast<uint8_t*>(dev) + first * stride + offset;
         uint8_t* h = static_cast<uint8_t*>(image) + done;
-        // the same landing contract as 1-D transfers: a staged 2-D copy may lag its return on an integrated GPU
+        // The explicit kind matters: device_copy_2d synchronizes the default stream only for a host-to-device
+        // copy on an integrated GPU, and a cudaMemcpyDefault here would take that barrier for D2H too.
         const cudaError_t e =
-            to_dev ? device_copy_2d(d, stride, h, page, width, height, cudaMemcpyDefault)
-                   : device_copy_2d(h, page, d, stride, width, height, cudaMemcpyDefault);
+            to_dev ? device_copy_2d(d, stride, h, page, width, height, cudaMemcpyHostToDevice)
+                   : device_copy_2d(h, page, d, stride, width, height, cudaMemcpyDeviceToHost);
         if (e == cudaSuccess) return true;
         error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
         return false;
@@ -479,7 +480,7 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
             if (!transfer(d_at, s_at, rem_pages * page, error)) return false;
         } else {   // pages of the shared ranges are apart: the pages copy as one 2-D copy
             const cudaError_t e =
-                device_copy_2d(d_at, to_stride, s_at, from_stride, page, rem_pages, cudaMemcpyDefault);
+                device_copy_2d(d_at, to_stride, s_at, from_stride, page, rem_pages, cudaMemcpyDeviceToDevice);
             if (e != cudaSuccess) { error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e); return false; }
         }
     }
