@@ -16,6 +16,7 @@ a string value written as it is, any other as JSON. The template takes `reasonin
 """
 from __future__ import annotations
 
+import io
 import json
 import re
 from datetime import date, datetime
@@ -200,18 +201,21 @@ def _unattr(s: str) -> str:
 
 
 def parse_calls(body: str, tools: dict) -> list[tuple[str, dict]] | None:
-    """The calls of a tool message's body: [(name, arguments)], or None when it holds no whole invoke."""
+    """The calls of a tool message's body: [(name, arguments)], or None for a body without a call."""
     calls = []
     name, args = None, {}
     at = 0
     while tag := _CALL_TAG.search(body, at):
-        at = tag.end()
         invoke, param = tag.groups()
+        # After a value only another parameter or the invoke close can follow. Never skip
+        # stray text and present a truncated argument as a complete call.
+        if args and (invoke is not None or body[at:tag.start()].strip()):
+            return calls
+        at = tag.end()
         if invoke is not None:
             # A fresh invoke can replace an unfinished header until the first argument starts.
-            if not args:
-                name = _unattr(invoke)
-                props = frontend._tool_properties(tools.get(name))
+            name = _unattr(invoke)
+            props = frontend._tool_properties(tools.get(name))
         elif name is None:
             continue
         elif param is None:
@@ -225,7 +229,7 @@ def parse_calls(body: str, tools: dict) -> list[tuple[str, dict]] | None:
             key = _unattr(param)
             args[key] = frontend._decode_param(body[at:end], props.get(key))
             at = end + len(PARAM_END)
-    return calls or None
+    return calls if calls or args else None
 
 
 class GlimmerParser:
@@ -267,7 +271,7 @@ class GlimmerParser:
         self.key = ""
         self.schema = None
         self.text_value = False
-        self.raw = ""
+        self.raw = io.StringIO()
         self.block_called = False
         self.after_calls = False
         self.started = False
@@ -313,14 +317,14 @@ class GlimmerParser:
         self._calls_emitted += 1
         self.call = None
         self.sub = "between"
-        self.raw = ""
+        self.raw = io.StringIO()
         self.started = False
 
     def _drop_call(self) -> None:
         """The open call was cut off: its streamed arguments stay open and no "tool_call" follows."""
         if self.started:
             self._calls_emitted += 1
-        self.call, self.sub, self.raw, self.started = None, "between", "", False
+        self.call, self.sub, self.raw, self.started = None, "between", io.StringIO(), False
 
     def _end_message(self, out: list) -> bool:
         i, n = self._end()
@@ -440,20 +444,20 @@ class GlimmerParser:
                 keep = frontend.hold_back(self.buf, (PARAM_END,))
                 text, self.buf = self.buf[:len(self.buf) - keep], self.buf[len(self.buf) - keep:]
                 text = _unmark(text)
-                self.raw += text
+                self.raw.write(text)
                 if self.text_value:
                     self._args(out, json.dumps(text, ensure_ascii=False)[1:-1])
                 return False
             chunk = _unmark(self.buf[:end])
-            self.raw += chunk
-            self.args[self.key] = frontend._decode_param(self.raw, self.schema)
+            self.raw.write(chunk)
+            self.args[self.key] = frontend._decode_param(self.raw.getvalue(), self.schema)
             if self.text_value:
                 self._args(out, json.dumps(chunk, ensure_ascii=False)[1:-1] + '"')
             else:
                 self._args(out, _json(self.args[self.key]))
             self.buf = self.buf[end + len(PARAM_END):]
             self.sub = "invoke"
-            self.raw = ""
+            self.raw = io.StringIO()
             return True
 
         if self.after_calls:
@@ -461,6 +465,18 @@ class GlimmerParser:
                 return True
             return False
         s = self.buf.lstrip()
+        if self.sub == "discard":
+            # Stay inside the malformed block until its close or a message boundary.
+            if self._end_message(out):
+                return True
+            end = s.find(CALLS_END)
+            if end >= 0:
+                self.after_calls = True
+                self.buf = s[end + len(CALLS_END):]
+                return True
+            keep = frontend.hold_back(s, (CALLS_END,))
+            self.buf = s[-keep:] if keep else ""
+            return False
         if self.sub == "between":
             if s.startswith(CALLS_END) and self.block_called:
                 self.buf = s[len(CALLS_END):]
@@ -498,7 +514,7 @@ class GlimmerParser:
             self.schema = frontend._tool_properties(self.tools.get(self.call.name)).get(self.key)
             text, null = frontend._text_kinds(self.schema)
             self.text_value = text and not null
-            self.raw = ""
+            self.raw = io.StringIO()
             if not self.started:
                 out.append(Event("tool_start", call=self.call))
                 self._args(out, "{")
@@ -515,20 +531,9 @@ class GlimmerParser:
                 return True
             return False
         if self.call is not None and not self.first:
-            marks = [(i, tag) for tag in (_PARAM_START, INVOKE_END, CALLS_END, M_EOM, M_EOT, M_START)
-                     if (i := self.buf.find(tag)) >= 0]
-            if marks:
-                i, tag = min(marks, key=lambda mark: mark[0])
-                if tag in (M_EOM, M_EOT, M_START):
-                    if self._end_message(out):
-                        return True
-                elif i > 0:
-                    self.buf = self.buf[i:]
-                    return True
-            keep = frontend.hold_back(self.buf, (_PARAM_START, INVOKE_END, CALLS_END, M_EOM, M_EOT, M_START))
-            old = self.buf
-            self.buf = self.buf[len(self.buf) - keep:] if keep else ""
-            return self.buf != old
+            self._drop_call()
+            self.sub = "discard"
+            return True
         self._drop_call()
         if _INVOKE_HEAD.match(s) or _partial_tag(s, _INVOKE_START):
             self.buf, self.sub = s, "between"

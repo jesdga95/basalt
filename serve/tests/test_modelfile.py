@@ -112,6 +112,8 @@ class Derivation(Tmp):
                          ["--model", path, "--conversation-cache-disk-mib", "32768", "--conversation-cache-dir", conv])
         self.assertEqual(args("--conversation-cache-disk-mib", "5", "--conversation-cache-dir", "/x"),
                          ["--model", path, "--conversation-cache-disk-mib", "5", "--conversation-cache-dir", "/x"])
+        self.assertEqual(args("--conversation-cache-disk-mib", "²"),
+                         ["--model", path, "--conversation-cache-disk-mib", "²"])
 
     def test_tokenizer_is_read_from_the_sections_and_nothing_is_written(self):
         path = self.build()
@@ -304,7 +306,7 @@ class Cli(Tmp):
     def test_vision_without_sidecar_is_a_startup_error(self):
         path = self.build(vision=True)
         err = io.StringIO()
-        with mock.patch("serve.server.gpu_card_name", return_value="GeForce RTX 4090"), mock.patch("sys.stderr", err):
+        with mock.patch("serve.start_models.gpu_card_name", return_value="GeForce RTX 4090"), mock.patch("sys.stderr", err):
             e = self.run_main("--model", path, "--engine-bin", str(self.engine_bin), "--gpu", "0", "--vision", "1")
         self.assertEqual(getattr(e, "code", None), 2)
         self.assertIn("basalt-vision", err.getvalue())
@@ -318,12 +320,12 @@ class Cli(Tmp):
             return {"devices": [0], "cards": [{"smi": 0}], "notes": [], "warning": None}
         def name(index):                                 # nvidia-smi knows card 9 (an older card), not card 8
             return None if index == 8 else "GeForce RTX 3070"
-        with mock.patch("serve.server.model_plan", side_effect=plan), \
-                mock.patch("serve.server.gpu_card_name", side_effect=name):
+        with mock.patch("serve.start_models.model_plan", side_effect=plan), \
+                mock.patch("serve.start_models.gpu_card_name", side_effect=name):
             e = self.run_main(*base, "--vision", "9", "--lazy")   # a non-Blackwell card gets through the checks
         self.assertEqual(getattr(e, "code", None), 0)
-        with mock.patch("serve.server.model_plan", side_effect=plan), \
-                mock.patch("serve.server.gpu_card_name", side_effect=name), \
+        with mock.patch("serve.start_models.model_plan", side_effect=plan), \
+                mock.patch("serve.start_models.gpu_card_name", side_effect=name), \
                 mock.patch("sys.stderr", io.StringIO()) as err:
             e = self.run_main(*base, "--vision", "8")   # only a card that is not there fails at startup
         self.assertEqual(getattr(e, "code", None), 2)

@@ -1,5 +1,7 @@
 #include "sampler_parity.hpp"
 
+#include <random>
+
 namespace sampler_parity_test {
 
 void selftest_a(int& bad) {

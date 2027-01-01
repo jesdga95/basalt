@@ -6,7 +6,8 @@
 // due rule.
 #include "decode_gaps.hpp"
 
-#include <chrono>
+#include "basalt/platform/clock.hpp"
+
 #include <cstdio>
 #include <string>
 #include <vector>

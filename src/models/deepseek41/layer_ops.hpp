@@ -80,8 +80,11 @@ public:
     }
     /// The workspaces of attention_batch and compress_batch for chunks of up to `max_tokens`: a prompt's, opened and
     /// released with its other workspaces so the expert tier plans for them.
-    virtual bool open_batch(int max_tokens, std::string& err) { (void) max_tokens; (void) err; return true; }
+    virtual bool open_batch(int max_tokens, std::string& err, void* = nullptr) { (void) max_tokens; (void) err; return true; }
     virtual void close_batch() {}
+    virtual bool enable_batch_dual(std::string& err) { (void) err; return false; }
+    virtual void disable_batch_dual() {}
+    virtual void set_batch_slot(int slot) { (void) slot; }
     /// Pre-allocates the card's small pinned expert staging buffers before any card's ExpertTier pins host RAM.
     virtual bool ensure_staging(std::string& err) { (void) err; return true; }
     /// The expert tier (VRAM slots and the pinned RAM copy), opened on first use; null when this implementation has none.
@@ -148,7 +151,9 @@ public:
     virtual void* fixed_extra() const = 0;
     /// Enqueues what the routed experts read of `n_tokens` normed rows x [n_tokens][n_embd]: their copy in pinned host
     /// memory and the cards' input. stage_ids of the same rows runs after it on the stream or behind it through an event.
-    virtual void stage_rows(int n_tokens, const float* x, void* stream) = 0;
+    virtual bool stage_rows(int n_tokens, const float* x, void* stream, std::string& err) = 0;
+    /// Records the device input pointer staged for the current layer's routed experts (used on captured graph replay).
+    virtual void set_staged_act(const float* x) { (void) x; }
     /// Enqueues the copy of the router's expert ids [n_tokens][k] to pinned host memory: once they land, the host reads
     /// the rows too.
     virtual void stage_ids(int n_tokens, const int32_t* ids, void* stream) = 0;
@@ -176,6 +181,13 @@ public:
     virtual bool adapts_chunk(int layer, At at) const { (void) layer; (void) at; return false; }
     virtual void adapt_chunk(int layer, At at, const float* x, float* y, int64_t rows, void* stream) {
         (void) layer; (void) at; (void) x; (void) y; (void) rows; (void) stream;
+    }
+    /// Routed experts' down-projection LoRA step on a prompt chunk's expert rows (`h_num`: F16 or F32).
+    virtual void adapt_chunk_experts(int layer, const int32_t* experts, int n, int64_t rows, const int32_t* bounds,
+                                     const void* h, adapter::Num h_num, float* down, const float* const* down_scale,
+                                     void* stream) {
+        (void) layer; (void) experts; (void) n; (void) rows; (void) bounds;
+        (void) h; (void) h_num; (void) down; (void) down_scale; (void) stream;
     }
 };
 

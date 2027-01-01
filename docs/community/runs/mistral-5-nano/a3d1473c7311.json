@@ -1,0 +1,48 @@
+{
+  "submitter": "Suppressor72",
+  "date": "2026-12-26",
+  "commit": "ad2b9db880",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 450,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 14.5,
+      "sm_mhz": 2872,
+      "mem_mhz": 16551
+    },
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 450,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.8,
+      "sm_mhz": 2835,
+      "mem_mhz": 16551
+    }
+  ],
+  "ram_gib": 247,
+  "cpu": "AMD Ryzen Threadripper 3970X, 32 cores",
+  "ram_gbps": 78.9,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 26434.2,
+  "prefill_64k_tps": 25595.8,
+  "decode_tps": 1375.2,
+  "decode_conv_tps": 591.9,
+  "decode_struct_tps": 2266.2,
+  "decode_prose_tps": 597.5,
+  "accept_conv_pct": 45.6,
+  "accept_struct_pct": 94.8,
+  "accept_prose_pct": 48.1,
+  "draft_len_conv": 2.1,
+  "draft_len_struct": 14.0,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0,1 --gpu-mode tensor --max-context 59375 --kv int8",
+  "notes": "TRX40 board, Gen4 links (Zotac slot x8), 450W power limits, patched NVIDIA driver with P2P enabled"
+}

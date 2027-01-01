@@ -68,7 +68,8 @@ void PeerShare::Impl::stage_group(const Layer& L, const std::vector<std::pair<co
                 gg.blob[i] = dst_b;
             }
         }
-        mmq::point_group(gg, L.up_at, L.down_off, w_ptrs[b], s_stage);
+        mmq::point_group(gg, L.up_at, L.down_off, w_ptrs[b], s_stage, L.tail_off,
+                         L.tail_off ? (void*) (stage[b] + L.tail_at) : nullptr);
         note_err(cudaGetLastError());
     } else {
         for (size_t i = 0; i < blobs.size(); ++i)
@@ -98,12 +99,14 @@ void PeerShare::Impl::products(const Layer& L, const Launch& l, int sb, int b, b
     p.max_rows = l.max_rows;
     p.dst = gu;
     p.ld_dst = p.w_rows;
-    if (L.up_type >= 0 && L.up_type != L.gu_type) {   // gate rows, then up rows of their own type
+    const bool split_gu = (L.up_type >= 0 && L.up_type != L.gu_type) ||
+                          (zc && L.up_at != 0 && L.up_at != mmq::matrix_bytes(L.gu_type, d.n_ff, d.n_embd));
+    if (split_gu) {   // gate rows, then up rows of their own type or non-adjacent in-place offset
         p.w_rows = d.n_ff;
         ctx->run(p, ps);
         if (zc) p.w_ptrs = w_ptrs[sb] + mmq::kGatherGroupMax + l.q0;
         else p.w = (const uint8_t*) p.w + L.up_at;
-        p.type = L.up_type;
+        if (L.up_type >= 0) p.type = L.up_type;
         p.dst = gu + d.n_ff;
     }
     ctx->run(p, ps);
@@ -136,6 +139,10 @@ const PeerShare::Dims& PeerShare::dims() const { return m_->d; }
 bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::string& err) {
     if (d.bufs < 2 || d.bufs > kMaxBufs || d.stage_bufs < 1 || d.stage_bufs > kMaxStageBufs) {
         err = "peer share: 2 or 3 launch buffers, 1 to 32 staging buffers";
+        return false;
+    }
+    if (d.reduce_tokens < 0 || d.reduce_tokens > d.max_tokens || (d.reduce_primary && d.reduce_tokens > 0)) {
+        err = "peer share: invalid preallocated reduction size";
         return false;
     }
     auto m = std::make_unique<Impl>();
@@ -197,6 +204,11 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
             m->pair_dev = (int32_t*) pv[i++];
             m->w_dev = (float*) pv[i++];
             m->bounds_dev = (int32_t*) pv[i++];
+            if (d.reduce_tokens > 0) {
+                m->d_acc = (float*) pv[i++];
+                m->d_acc_bytes = (size_t) d.reduce_tokens * (size_t) d.n_embd * 4;
+                m->d_acc_fixed = true;
+            }
             m->ctx = std::make_unique<mmq::Context>();
             mmq::iota(m->ident, d.launch_rows, m->s_prod);
             ok = cudaStreamSynchronize(m->s_prod) == cudaSuccess;

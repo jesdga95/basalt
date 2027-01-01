@@ -1,13 +1,3 @@
-// tests/models/qwen4exp/kernels/kv_nvfp4_parity.cpp - parity for the NVFP4 KV cache mode (`--kv nvfp4`).
-//
-// The mode reuses the Q4_0 cache geometry: two 16-value groups per 18-byte block, an E4M3 scale byte each and one
-// E2M1 nibble per value, behind the same Hadamard rotation and page table. Covers:
-//   1. kv_append_q4_step with fp4: the pool and the host copy hold exactly the bytes nvfp4_oracle packs, for random
-//      values at every head and block, and a page streamed out (table -1) is written to the host copy only.
-//   2. kv_append_q4 (the prompt path, with the staging pool): the same bytes, equal to the step path's for the same
-//      values, and independent of the cell's position and of the batch width.
-//   3. kv_gather_q4_step with fp4: the unpacked FP16 rows equal the double-precision decode of the stored block
-//      bit for bit, and stay within the E2M1 quantization bound of the values that went in.
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
@@ -57,7 +47,6 @@ std::vector<T> down(const T* d, size_t n) {
     return h;
 }
 
-// the row a pool holds a cell in: [page][kv_head][page_size]
 long long row_of(const std::vector<int32_t>& table, long long pos, int h, int kv_heads, int page_size) {
     const long long page = table[pos / page_size];
     return (page * kv_heads + h) * page_size + (pos % page_size);
@@ -70,7 +59,6 @@ int main() {
     std::mt19937 rng(675);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
-    // the reference's E4M3 encode against a search of the codebook, where the scales come from
     {
         long bad = 0;
         std::vector<float> probes{0.0f, 1e-9f, 0.001953125f, 0.002f, 0.015625f, 1.0f, 6.0f, 41.0f, 74.6f, 448.0f, 500.0f};
@@ -110,9 +98,6 @@ int main() {
     float* d_vcur = dalloc<float>(row_floats);
     int32_t* d_step = dalloc<int32_t>(k::kStepCount);
 
-    // -------------------------------------------------------------
-    // Test 1: the step append, pool and host copy, bitwise
-    // -------------------------------------------------------------
     std::printf("[1/3] Verifying kv_append_q4_step (NVFP4) against the CPU block reference...\n");
     std::vector<int> positions(cells);
     for (int i = 0; i < cells; ++i) positions[i] = i;
@@ -123,14 +108,23 @@ int main() {
     k::KvHostPools host;
     host.k_q4 = d_hk4;
     host.v_q4 = d_hv4;
+    bool boundary_row = false;
     for (int n = 0; n < n_fill; ++n) {
         const int pos = positions[n];
         host_k[pos].resize(row_floats);
         host_v[pos].resize(row_floats);
-        // a few cells of tiny values, where the scale floor decides the group scale
         const float mag = (n % 9 == 0) ? 1e-3f : 1.0f;
         for (auto& x : host_k[pos]) x = nd(rng) * 2.0f * mag;
         for (auto& x : host_v[pos]) x = nd(rng) * 2.0f * mag;
+        if (!boundary_row && table[pos / P] >= 0) {
+            boundary_row = true;
+            std::fill_n(host_k[pos].begin(), 32, 0.0f);
+            host_k[pos][0] = 15.0f / 512.0f;
+            host_k[pos][16] = 6.0f;
+            host_k[pos][17] = 5.0f;
+            std::fill_n(host_k[pos].begin() + 32, 15, 1.5f);
+            host_k[pos][47] = 1.765625f;
+        }
         up(d_kcur, host_k[pos]);
         up(d_vcur, host_v[pos]);
         std::vector<int32_t> hs(k::kStepCount);
@@ -161,7 +155,6 @@ int main() {
                         const auto* got = reinterpret_cast<const k::block_q4_0*>(pool.data() + row * bytes_per_head) + b;
                         if (std::memcmp(&want, got, sizeof want) != 0) ++bad_pool;
                     } else {
-                        // a streamed-out page keeps its VRAM row untouched: the pool writes only the host copy
                         const auto* got = reinterpret_cast<const k::block_q4_0*>(pool.data() + hrow * bytes_per_head) + b;
                         if (std::memcmp(&want, got, sizeof want) == 0) ++bad_pool;
                     }
@@ -182,9 +175,6 @@ int main() {
         std::printf("  -> pool and host copy bitwise equal to the reference; streamed-out pages hit the host copy only\n");
     }
 
-    // -------------------------------------------------------------
-    // Test 2: the prompt batch, its staging pool, and the width/position independence of a block
-    // -------------------------------------------------------------
     std::printf("[2/3] Verifying kv_append_q4 (prompt batch, staging pool) against the step path...\n");
     const int T = 16, pos0 = 44, pos1 = 16;
     std::vector<float> Kb((size_t) T * row_floats), Vb((size_t) T * row_floats);
@@ -202,7 +192,6 @@ int main() {
     k::KvHostPools stage;
     stage.k_q4 = d_stage_k;
     stage.v_q4 = d_stage_v;
-    // a host copy each: the host row is written whatever the page's residency, so every cell compares
     uint8_t* d_hk4b = dalloc<uint8_t>(pool_bytes);
     uint8_t* d_hv4b = dalloc<uint8_t>(pool_bytes);
     uint8_t* d_hk4s = dalloc<uint8_t>(pool_bytes);
@@ -215,7 +204,6 @@ int main() {
     k::kv_append_q4(d_k4b, d_v4b, d_table, pos0, T, d_K, d_V, s, nullptr, &hostb, &stage, true);
     ck(cudaDeviceSynchronize(), "kv_append_q4");
 
-    // the same values, at another position, one cell per call
     uint8_t* d_k4s = dalloc<uint8_t>(pool_bytes);
     uint8_t* d_v4s = dalloc<uint8_t>(pool_bytes);
     for (int t = 0; t < T; ++t) {
@@ -249,8 +237,6 @@ int main() {
                 }
                 if (std::memcmp(&wk, h_stage_k.data() + rstage * bytes_per_head + b * sizeof wk, sizeof wk) != 0) ++bad_stage;
                 if (std::memcmp(&wv, h_stage_v.data() + rstage * bytes_per_head + b * sizeof wv, sizeof wv) != 0) ++bad_stage;
-                // one position and one batch width against another, through the host copies: the block depends on
-                // the values only
                 const long long hpb = identity_row(pos0 + t, h), hps = identity_row(pos1 + t, h);
                 if (std::memcmp(h_hk4b.data() + hpb * bytes_per_head + b * sizeof wk,
                                 h_hk4s.data() + hps * bytes_per_head + b * sizeof wk, sizeof wk) != 0 ||
@@ -268,9 +254,6 @@ int main() {
         std::printf("  -> batch == step path at another position == the reference; staging pool bitwise equal\n");
     }
 
-    // -------------------------------------------------------------
-    // Test 3: the gather's decode, exact against the double reference
-    // -------------------------------------------------------------
     std::printf("[3/3] Verifying kv_gather_q4_step (NVFP4) decoding...\n");
     const int max_ids = 96;
     int32_t* d_ids = dalloc<int32_t>(max_ids);
@@ -292,7 +275,8 @@ int main() {
     const auto h_v_scratch = down(d_v_scratch, (size_t) max_ids * row_floats);
     double max_decode_err = 0.0, max_quant_err = 0.0, max_value = 0.0;
     double quant_l2 = 0.0, value_l2 = 0.0;
-    long bad_decode = 0;
+    long bad_decode = 0, bad_quant = 0;
+    constexpr double max_subnormal_scale_error = 6.0 * (0.5 / 512.0);
     for (int i = 0; i < max_ids; ++i) {
         const int cell = ids[i];
         for (int is_v = 0; is_v < 2; ++is_v) {
@@ -308,11 +292,10 @@ int main() {
                     max_decode_err = std::max(max_decode_err, std::fabs(got - want));
                     if (got != want) ++bad_decode;
                     const double orig = (double) src[(size_t) h * D + d];
-                    const double step = (double) nvfp4::e4m3_value(d % k::QK4_0 < 16
-                                                                       ? (blocks[d / k::QK4_0].d & 0xffu)
-                                                                       : (blocks[d / k::QK4_0].d >> 8)) * 16384.0;
+                    const auto scales = blocks[d / k::QK4_0].d;
+                    const double scale = nvfp4::e4m3_value(d % k::QK4_0 < 16 ? scales & 0xffu : scales >> 8);
                     max_quant_err = std::max(max_quant_err, std::fabs(got - orig));
-                    if (std::fabs(got - orig) > step) ++bad_decode;   // E2M1's half-step is at most one scale
+                    if (std::fabs(got - orig) > std::max(scale, max_subnormal_scale_error)) ++bad_quant;
                     max_value = std::max(max_value, std::fabs(orig));
                     const double e = got - orig;
                     quant_l2 += e * e;
@@ -320,6 +303,10 @@ int main() {
                 }
             }
         }
+    }
+    if (bad_quant) {
+        std::fprintf(stderr, "FAIL: %ld gathered values exceed the NVFP4 quantization bound\n", bad_quant);
+        ++g_fail;
     }
     if (bad_decode) {
         std::fprintf(stderr, "FAIL: %ld gathered values differ from the block's decode (max %.3g)\n", bad_decode,
@@ -331,7 +318,6 @@ int main() {
     std::printf("  -> quantization: max abs %.4f of max |x| %.3f, relative L2 %.2f%%\n", max_quant_err, max_value,
                 100.0 * std::sqrt(quant_l2 / std::max(value_l2, 1e-30)));
 
-    // microbench: the append and the gather, us per call and GB/s over the bytes each moves
     {
         cudaEvent_t e0, e1;
         cudaEventCreate(&e0);

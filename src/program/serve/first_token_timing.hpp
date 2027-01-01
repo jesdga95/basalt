@@ -1,8 +1,9 @@
 // src/program/serve/first_token_timing.hpp - where one request pass's time to its first token goes, by phase.
 #pragma once
 
+#include "basalt/platform/clock.hpp"
+
 #include <array>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <string>

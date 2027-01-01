@@ -88,7 +88,7 @@ int vision(Context& context) {
         }
         if (pio.mode == basalt::kernels::PleIo::Direct) {
             // --ple-io direct's random reads (up to --ple-inflight at once) are for SSDs; a rotational disk can take
-            // longer than the stall watchdog's limit for one prompt chunk's rows.  Recommended, not forced.
+            // minutes for one prompt chunk's rows.  Recommended, not forced.
             std::string dev;
             if (basalt::platform::disk_rotational(o.model, dev) == 1)
                 basalt::log::warn("basalt generate", "the n-gram table (%s) is on a rotational disk (%s): "
@@ -225,15 +225,17 @@ int vision(Context& context) {
             return 1;
         }
         mp.release();
-        void* tmp = nullptr;
-        const size_t tmp_bytes = vis_enc.arena_bytes(vis_max_tokens);
-        if (cudaMalloc(&tmp, tmp_bytes) != cudaSuccess || !vis_enc.attach(tmp, tmp_bytes, vis_max_tokens, verr)) {
-            basalt::log::error("basalt generate", "the image encoder warm-up: %s", verr.empty() ? "out of device memory" : verr.c_str());
-            return 1;
-        }
         const basalt::vision::Image gray{2048, 2048, std::vector<uint8_t>((size_t) 2048 * 2048 * 3, 128)};
         const basalt::vision::Geometry geo = vision_geometry();
         const basalt::vision::Size sz = basalt::vision::fit_size(gray.w, gray.h, geo);
+        // room for the warm-up picture only: a larger one brings its own when it arrives
+        const int tmp_tokens = sz.w / (geo.patch * geo.merge) * (sz.h / (geo.patch * geo.merge));
+        void* tmp = nullptr;
+        const size_t tmp_bytes = vis_enc.arena_bytes(tmp_tokens);
+        if (cudaMalloc(&tmp, tmp_bytes) != cudaSuccess || !vis_enc.attach(tmp, tmp_bytes, tmp_tokens, verr)) {
+            basalt::log::error("basalt generate", "the image encoder warm-up: %s", verr.empty() ? "out of device memory" : verr.c_str());
+            return 1;
+        }
         std::vector<float> planar, patches, out;
         basalt::vision::normalize_planar(basalt::vision::to_canvas(gray, sz), planar);
         basalt::vision::patchify(planar, sz, geo, patches);
@@ -245,16 +247,17 @@ int vision(Context& context) {
             return 1;
         }
         const double weights = (double) vis_enc.weights_bytes() / 1048576.0;
+        const double largest = (double) vis_enc.arena_bytes(vis_max_tokens) / 1073741824.0;
         const char* memory = vis_enc.weights_pinned() ? "pinned" : "pageable";
         const double seconds = std::chrono::duration<double>(Clock::now() - t0).count();
         if (tp_on)
             basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image allocates "
                               "up to %.2f GiB of free VRAM on CUDA%d while it is read (%.1f s)",
-                              weights, memory, (double) tmp_bytes / 1073741824.0, context.tp->dev, seconds);
+                              weights, memory, largest, context.tp->dev, seconds);
         else
             basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image borrows up "
                               "to %.2f GiB of expert-cache slots while it is read (%.1f s)",
-                              weights, memory, (double) tmp_bytes / 1073741824.0, seconds);
+                              weights, memory, largest, seconds);
 
         // A TP request normally encodes on the second card. The independent CUDA0 tower borrows the primary tower's
         // immutable staged host image; it creates no CUDA objects until a request has passed pair admission.

@@ -9,9 +9,9 @@
 
 #include "basalt/artifact/gguf_split.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/platform/clock.hpp"
 #include "../model/meta_adapters.hpp"
 
-#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <string>

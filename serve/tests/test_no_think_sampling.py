@@ -114,6 +114,17 @@ class ConfigFile(unittest.TestCase):
             os.unlink(path)
         self.assertEqual(a.no_think_sampling, {"temperature": 0.7, "top_p": 0.8})
 
+    def test_one_object_member_cannot_set_two_defaults(self):
+        for value in ({"temperature": "0.7,top-p=0.8"}, {"temperature=0.7,top-p": 0.8}, {"temperature": True}):
+            with self.subTest(value=value):
+                path = config({"no-think-sampling": value})
+                errors = []
+                try:
+                    load_config_file(path, build_parser(), errors)
+                finally:
+                    os.unlink(path)
+                self.assertTrue(any("models[0].no-think-sampling" in e for e in errors))
+
     def test_a_bad_value_is_reported_by_name(self):
         path = config({"no-think-sampling": "top-p=2"})
         errors = []

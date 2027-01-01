@@ -2,6 +2,7 @@
 // sequence-parallel FP32 residual steps for TP=2 prefill (included only by prefill_tp2_ops.cu).
 #pragma once
 
+#include "basalt/throw.hpp"
 #include "models/mistral5/kernels/prefill_tp2_ops.hpp"
 
 namespace basalt::models::mistral5 {
@@ -376,7 +377,7 @@ void stream_step_pf(float* streams, const float* update, const float* update2, c
                     void* stream) {
     if (rows <= 0) return;
     if (width % (8 * 32) != 0 || width > 4096 || n_reads < 0 || n_reads > 2 || (write && !update))
-        throw std::runtime_error("mistral5 stream_step_pf: invalid arguments");
+        basalt::throw_runtime("mistral5 stream_step_pf: invalid arguments");
     const PfStepArgs a = make_pf_args(streams, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, update, update2,
                                       write, retain, max_forget, reads, n_reads, eps, rows, width);
     if (write) launch_pf_step<PfUpdateKind::F32>(a, (cudaStream_t) stream, "stream_step_pf");
@@ -390,7 +391,7 @@ void stream_step_fp8_halves_pf(float* streams, const uint8_t* lo_codes, const ui
     if (rows <= 0) return;
     if (width % (8 * 32) != 0 || width > 4096 || n_reads < 0 || n_reads > 2 || !write || !lo_codes || !lo_scales ||
         !hi_codes || !hi_scales)
-        throw std::runtime_error("mistral5 stream_step_fp8_halves_pf: invalid arguments");
+        basalt::throw_runtime("mistral5 stream_step_fp8_halves_pf: invalid arguments");
     const PfStepArgs a = make_pf_args(streams, lo_codes, lo_scales, hi_codes, hi_scales, nullptr, nullptr, nullptr,
                                       nullptr, write, retain, max_forget, reads, n_reads, eps, rows, width);
     launch_pf_step<PfUpdateKind::Fp8Halves>(a, (cudaStream_t) stream, "stream_step_fp8_halves_pf");
@@ -401,7 +402,7 @@ void stream_step_bf16_halves_pf(float* streams, const uint16_t* u_lo, const uint
                                 float eps, int rows, int width, void* stream) {
     if (rows <= 0) return;
     if (width % (8 * 32) != 0 || width > 4096 || n_reads < 0 || n_reads > 2 || !write || !u_lo || !u_hi)
-        throw std::runtime_error("mistral5 stream_step_bf16_halves_pf: invalid arguments");
+        basalt::throw_runtime("mistral5 stream_step_bf16_halves_pf: invalid arguments");
     const PfStepArgs a = make_pf_args(streams, nullptr, nullptr, nullptr, nullptr, u_lo, u_hi, nullptr, nullptr, write,
                                       retain, max_forget, reads, n_reads, eps, rows, width);
     launch_pf_step<PfUpdateKind::Bf16Halves>(a, (cudaStream_t) stream, "stream_step_bf16_halves_pf");
@@ -413,7 +414,7 @@ void stream_step_sp_pf(float* streams, const float* update, const float* update2
     if (rows <= 0) return;
     if (width % (8 * 32) != 0 || width > 4096 || n_reads < 0 || n_reads > 2 ||
         (write && (!update || !retain || !peer_codes || !peer_scales)))
-        throw std::runtime_error("mistral5 stream_step_sp_pf: invalid arguments");
+        basalt::throw_runtime("mistral5 stream_step_sp_pf: invalid arguments");
     const PfStepArgs a = make_pf_args(streams, peer_codes, peer_scales, nullptr, nullptr, nullptr, nullptr, update,
                                       update2, write, retain, max_forget, reads, n_reads, eps, rows, width);
     if (write) launch_pf_step<PfUpdateKind::F32Q8>(a, (cudaStream_t) stream, "stream_step_sp_pf");

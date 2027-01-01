@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
+#include "gdn_fold.hpp"
 #include "basalt/adapter/bank.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -8,6 +9,7 @@
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/gdn_window.hpp"
@@ -24,7 +26,6 @@
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstring>
 #include <string>
 
@@ -65,6 +66,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
     if (basalt::kernels::wait_abort_code() != 0) { err = "verify: a device wait timed out in an earlier window; restart the engine"; return false; }
+    if (fold_ != nullptr && !fold_stage(slots, lens, S, err)) return false;   // the outstanding window dies first
     const ModelGeometry& g = *g_;
     for (int s = 0; s < S; ++s)
         if (pos0[s] < 0 || pos0[s] + (lens != nullptr ? lens[s] : 1) > slots_[(size_t) slots[s]]->max_cells) {
@@ -286,9 +288,15 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         err = std::string("verify: batch launch: ") + cudaGetErrorString(le);
         return false;
     }
+    // the fold's ticket is published at the launch; any failure from here leaves its slots indeterminate
+    struct FoldEnd {
+        Verifier* v;
+        bool ok = false;
+        ~FoldEnd() { if (v != nullptr) v->fold_window_end(ok); }
+    } fold_end{fold_ != nullptr ? this : nullptr};
+    if (fold_ != nullptr) fold_launched(rows, S);
     (void) cudaStreamQuery(cs_);
-    volatile uint32_t* const seq = h_seq_;
-    volatile uint32_t* const flag = h_flag_;
+    std::atomic_ref<uint32_t> seq(*h_seq_);
     const int64_t steps = ar_on() ? 0 : le_ - lb_;   // the zero-doorbell graph rings no layer
     if (ple_defer_n_ > 0) {   // the GPU runs the window's head while the rows are gathered; the graph waits for the hand-off
         const size_t n = ple_defer_n_;
@@ -307,18 +315,18 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         auto last_flush = a;
         uint32_t spins = 0;
         progress_at("verify batch: waiting for the GPU to reach layer", l);
-        while (*seq < want) {
+        while (seq.load(std::memory_order_acquire) < want) {
             basalt::platform::cpu_relax();
             if ((++spins & 1023u) != 0) continue;
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
                 const cudaError_t q = cudaStreamQuery(cs_);
-                if (q != cudaErrorNotReady && *seq < want) {
-                    const bool drained = release_gpu_waits(5000);
+                if (q != cudaErrorNotReady && seq.load(std::memory_order_acquire) < want) {
+                    const cudaError_t release_status = release_gpu_waits(5000);
                     err = "verify batch: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
-                          released_note(drained) + peer_released();
+                          released_note(release_status) + peer_released();
                     return false;
                 }
             }
@@ -342,17 +350,17 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         basalt::platform::store_fence();
-        if (*(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
+        if (std::atomic_ref<uint32_t>(*h_flagA_).load(std::memory_order_acquire) < want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
             sink_.counts[2] = 0;
             sink_.start[0] = 0;
             sink_.start2[0] = 0;
             std::atomic_thread_fence(std::memory_order_seq_cst);
-            *(volatile uint32_t*) h_flagA_ = want;
+            raise_flag(h_flagA_, want);
             raise_flag(h_flagB_, want);
         }
-        *flag = want;
+        raise_flag(h_flag_, want);
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
@@ -371,6 +379,8 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         return false;
     }
     if (!ar_plan_intact(err)) return false;
+    if (fold_ != nullptr && !fold_window_check(err)) return false;   // check mode: a difference fails the window
+    fold_end.ok = true;
     if (prof_on_) collect_profile();
     ++windows;
     if (le_ >= g.n_layers) {
@@ -387,14 +397,15 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     return le_ >= g_->n_layers || next_ == nullptr || next_->run_slot_segs(rows, lens, S, tokens, pos, pool, next_user_, out, err);
 }
 
-bool Verifier::commit_slots(const int* n_keep, std::string& err) {
-    return commit_slots_begin(n_keep, err) && commit_slots_end(err);
+bool Verifier::commit_slots(const int* n_keep, std::string& err, const FoldKeep* keep) {
+    return commit_slots_begin(n_keep, err, keep) && commit_slots_end(err);
 }
 
-bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
+bool Verifier::commit_slots_begin(const int* n_keep, std::string& err, const FoldKeep* keep) {
     if (!commit_flush(err)) return false;
     const OnDevice on_device(device_);
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
+    if (fold_ != nullptr && !fold_keep(n_keep, keep, err)) return false;   // the window's ticket, before any table write
     commit_t0_ = Clock::now();
     const int64_t CB = 2 + max_t_;
     if (n_keep != nullptr) {
@@ -415,6 +426,7 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
     // the tables, indexer and PLE commits go out on the window's stream, so the drafts behind them wait only for these;
     // the GDN commit follows on the commit stream and runs beside the drafts (commit_slots_end joins it)
     const cudaError_t le = cudaGraphLaunch(commit_bm_[last_cap_], cs_);
+    if (fold_ != nullptr) fold_commit_launched(n_keep, le == cudaSuccess);
     if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
     if (cudaEventRecord(ev_commit_go_, cs_) != cudaSuccess || cudaStreamWaitEvent(cm_, ev_commit_go_, 0) != cudaSuccess) {
         err = std::string("verify: batch GDN commit fork: ") + cudaGetErrorString(cudaGetLastError());
@@ -446,6 +458,7 @@ bool Verifier::commit_slots_end(std::string& err) {
         commit_pending_ = false;
         if (cudaStreamWaitEvent(cs_, commit_done_, 0) != cudaSuccess) { err = "verify: batch commit join failed"; return false; }
         const cudaError_t se = cudaStreamSynchronize(cs_);
+        if (fold_ != nullptr) fold_commit_end(se == cudaSuccess);
         if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
     }
     if (tp_peer_ != nullptr && !tp_peer_->commit_slots_end(err)) return false;
@@ -497,7 +510,7 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync) {
         pen_any = pen_any || pen;
         rows[(size_t) t] = sp;
     }
-    if (exact && !exact_head_rows(S, err)) return false;
+    if (exact && !exact_head_rows(err)) return false;
     const bool any = basalt::models::qwen4exp::draw_slot_rows(head_logits_, (int) n_vocab_, rows, pen_any ? bh_d_ : nullptr,
                                                               pen_any ? bh_len_ : 0, m_out_, cs_);
     if (any && sync && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }

@@ -23,7 +23,7 @@ public:
     static constexpr int kBufs = 4;
     /// Copies from card `src_dev` to card `dst_dev` through `kBufs` pinned buffers of `piece_bytes`.
     bool init(int src_dev, int dst_dev, size_t piece_bytes, std::string& err);
-    bool ready() const { return dst_stream_ != nullptr; }
+    bool ready() const { return ready_; }
     /// Queues `bytes` from `src` (on the source card) to `dst` (on the destination card).
     bool copy(void* dst, const void* src, uint64_t bytes, std::string& err);
     /// Queues `rows` rows of `width` bytes, `src_pitch` apart from `src` (on the source card), to `dst` side by side.
@@ -33,9 +33,13 @@ public:
                  std::string& err);
     /// Waits until every queued copy has landed.
     bool wait(std::string& err);
+    /// Wait even after an earlier failure in a group of copies. Keep the first error.
+    /// An unconfirmed drain ends the engine before the stage returns its buffers.
+    void wait_and_update(bool& ok, std::string& err);
 
 private:
-    void release();
+    bool queue_error(cudaError_t ce, std::string& err);
+    bool release();
     int src_dev_ = -1, dst_dev_ = -1;
     size_t piece_ = 0;
     uint8_t* buf_[kBufs] = {};
@@ -43,6 +47,7 @@ private:
     bool live_[kBufs] = {};
     cudaStream_t src_stream_ = nullptr, dst_stream_ = nullptr;
     int next_ = 0;
+    bool ready_ = false;
 };
 
 }  // namespace basalt::core

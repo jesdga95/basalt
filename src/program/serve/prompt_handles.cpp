@@ -3,6 +3,8 @@
 #include "prompt_parts.hpp"
 #include "state.hpp"
 
+#include <sstream>
+
 namespace basalt::program::serve {
 
 const std::vector<int32_t>* Runtime::idle_ids(int b) const {

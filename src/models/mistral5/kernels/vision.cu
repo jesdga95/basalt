@@ -1,13 +1,12 @@
 // src/models/mistral5/kernels/vision.cu - the image encoder's glue between its cuBLAS products
 // (basalt/models/mistral5/kernels.hpp). A block per row where a row reduces, its sums in a fixed order.
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -16,7 +15,7 @@ constexpr int kThreads = 256;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("mistral5 ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("mistral5 %s: %s", what, cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ uint16_t to_bf16(float v) {

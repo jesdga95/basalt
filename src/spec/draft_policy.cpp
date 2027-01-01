@@ -3,6 +3,8 @@
 #include "basalt/spec/suffix_drafter.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 
 namespace basalt::spec {
 namespace {
@@ -26,6 +28,7 @@ constexpr double kBasePrior = 3.0;
 // Rounds after which a size's base is from another time (a cold start's, a past fixture's): the sizes measured since
 // stand in for it until it is measured again, so a size measured dear once is not ruled out for good
 constexpr long kStale = 64;
+constexpr int kScaleExponent = 64;    // the scale is brought back to about 1 once it is past 2^+-this
 constexpr double kTokAlpha = 0.05;    // EMA weight of a new MTP window outcome
 constexpr double kDecay = 0.97;       // lookup counts: older windows fade
 // Before a bucket has data: the longer the match, the likelier its continuation (llama.cpp's lookup decoding gates
@@ -97,25 +100,23 @@ double DraftPolicy::lookup_rate(int match, bool sampled) const {
     return (n.ok[b] + kPriorN * kPriorQ[b]) / (n.ok[b] + n.bad[b] + kPriorN);
 }
 
-bool DraftPolicy::recent(int t) const { return base_n_[t] > 0 && round_ - seen_[t] <= kStale; }
+// counted in timed rounds: a round without a time teaches nothing, so it ages nothing. Once a size is measured some size
+// is always recent, and no other base is read.
+bool DraftPolicy::recent(int t) const { return base_n_[t] > 0 && timed_rounds_ - seen_[t] <= kStale; }
 
 double DraftPolicy::base(int t) const {
     if (recent(t)) return base_[t];
-    // sizes measured lately (else any measured) stand in for t: interpolated, extrapolated by the cost of a row, or
-    // scaled by the prior shape
-    for (const bool lately : {true, false}) {
-        const double b = base_from(t, lately);
-        if (b > 0) return b;
-    }
-    return shape_[t];
+    // sizes measured lately stand in for t: interpolated, extrapolated by the cost of a row, or scaled by the prior shape
+    const double b = base_from(t);
+    return b > 0 ? b : shape_[t];
 }
 
-double DraftPolicy::base_from(int t, bool lately) const {
-    // the measured sizes next to t: between two, the line through them; above the largest, its line on from the two
+double DraftPolicy::base_from(int t) const {
+    // the recent sizes next to t: between two, the line through them; above the largest, its line on from the two
     // largest (the cost of a row on this machine); below the smallest, or with one, the prior shape scales it
     int lo = 0, hi = 0, below = 0;
     for (int u = 1; u <= kMaxT; ++u) {
-        if (u == t || base_n_[u] <= 0 || (lately && !recent(u))) continue;
+        if (u == t || !recent(u)) continue;
         if (u < t) { below = lo; lo = u; }
         else { hi = u; break; }
     }
@@ -139,7 +140,7 @@ double DraftPolicy::mtp_tokens(int t) const {
 
 DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, bool sampled, bool parts) const {
     const int t = std::clamp(t_mtp, 1, max_t_);
-    if (lookup_k <= 0 || (parts && held_)) {
+    if (lookup_k <= 0 || (!sampled && parts && held_)) {
         Pick p;
         p.t = t;
         return p;
@@ -147,10 +148,19 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, bool s
     return lookup_over(t, mtp_tokens(t) / cost_ms(t), lookup_k, match, sampled);
 }
 
-DraftPolicy::Pick DraftPolicy::choose_window(const float* chance, int n, int lookup_k, int match, bool sampled) const {
+DraftPolicy::Pick DraftPolicy::choose_window(const float* chance, int n, int lookup_k, int match, bool sampled, bool causal) const {
     Pick p;
-    p.t = window(chance, n);
+    p.t = window(chance, n, causal);
     if (lookup_k <= 0) return p;
+    if (causal) {
+        // Decide whether the lookup overrides neural drafts using only chance[0] (never later drafts).
+        const int t_cmp = (n >= 1 && max_t_ >= 2 &&
+                           neural_rate(2, 1.0 + chance_rate(chance[0])) > neural_rate(1, 1.0))
+                              ? 2
+                              : 1;
+        const Pick lk = lookup_over(t_cmp, drafter_tokens(chance, t_cmp) / cost_ms(t_cmp), lookup_k, match, sampled);
+        return lk.lookup ? lk : p;
+    }
     return lookup_over(p.t, drafter_tokens(chance, p.t) / cost_ms(p.t), lookup_k, match, sampled);
 }
 
@@ -197,13 +207,28 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
 // early-stop bound, but keep lookup comparisons and reported timing estimates unbiased.
 double DraftPolicy::neural_rate(int t, double expected) const {
     const double rate = expected / cost_ms(t);
-    return stabilize_width_ && t <= 4 && round_ >= 8 && seen_[t] == round_ ? rate * 1.015 : rate;
+    return stabilize_width_ && t <= 4 && round_ >= 8 && last_t_ == t ? rate * 1.015 : rate;
 }
 
-int DraftPolicy::window(const float* chance, int n) const {
+int DraftPolicy::window(const float* chance, int n, bool causal) const {
     const int most = std::clamp(n + 1, 1, max_t_);
     double e = 1.0, all = 1.0, best = neural_rate(1, 1.0);
     int best_t = 1;
+    if (causal) {
+        for (int t = 2; t <= most; ++t) {
+            all *= chance_rate(chance[t - 2]);
+            e += all;
+            const double r = neural_rate(t, e);
+            if (r > best) {
+                best = r;
+                best_t = t;
+            } else {
+                if (unmeasured(t) && all >= kProbeChance) best_t = t;
+                break;
+            }
+        }
+        return best_t;
+    }
     for (int t = 2; t <= most; ++t) {
         all *= chance_rate(chance[t - 2]);
         e += all;
@@ -216,6 +241,28 @@ int DraftPolicy::window(const float* chance, int n) const {
         double joint = 1.0;
         for (int i = 0; i < best_t; ++i) joint *= chance_rate(chance[i]);
         if (joint >= kProbeChance) ++best_t;
+    }
+    return best_t;
+}
+
+int DraftPolicy::window_with_tail(const float* chance, int n_neural, int n_total) const {
+    const int nn = std::clamp(n_neural, 0, std::max(0, n_total));
+    const int t_neural = window(chance, nn, /*causal=*/true);
+    const int most_neural = std::clamp(nn + 1, 1, max_t_);
+    if (t_neural < most_neural || n_total <= nn) return t_neural;
+    const int most = std::clamp(n_total + 1, 1, max_t_);
+    double e = 1.0, all = 1.0;
+    for (int t = 2; t <= most_neural; ++t) {
+        all *= chance_rate(chance[t - 2]);
+        e += all;
+    }
+    double best = neural_rate(most_neural, e);
+    int best_t = most_neural;
+    for (int t = most_neural + 1; t <= most; ++t) {
+        all *= chance_rate(chance[t - 2]);
+        e += all;
+        const double r = neural_rate(t, e);
+        if (r > best) { best = r; best_t = t; }
     }
     return best_t;
 }
@@ -263,7 +310,9 @@ void DraftPolicy::observe_cost(int t, double round_ms) {
     t = std::clamp(t, 1, kMaxT);
     ++round_;
     if (!timed_) round_ms = shape_[t];
+    last_t_ = round_ms > 0 ? t : 0;
     if (round_ms > 0) {
+        ++timed_rounds_;
         if (scale_ <= 0) scale_ = round_ms / shape_[t];          // the first round sets the scale
         if (!recent(t)) {                                        // new, or measured too long ago: start over from
             base_[t] = base(t);                                  // what the other sizes imply
@@ -273,7 +322,16 @@ void DraftPolicy::observe_cost(int t, double round_ms) {
         const double w = std::max(kCostAlpha, 1.0 / (base_n_[t] + 1.0));
         base_[t] = (1.0 - w) * base_[t] + w * round_ms / scale_;
         base_n_[t] += 1.0;
-        seen_[t] = round_;
+        seen_[t] = timed_rounds_;
+        // Uneven round times move the scale and the bases steadily apart while their products hold. A power of two goes
+        // from one to the other exactly, so no cost changes.
+        int e = 0;
+        std::frexp(scale_, &e);
+        if (std::abs(e) > kScaleExponent) {
+            scale_ = std::ldexp(scale_, -e);
+            for (int u = 1; u <= kMaxT; ++u)
+                if (recent(u)) base_[u] = std::ldexp(base_[u], e);
+        }
     }
 }
 

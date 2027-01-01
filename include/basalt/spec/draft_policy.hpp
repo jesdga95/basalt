@@ -63,14 +63,20 @@ public:
     void observe(bool lookup, int t, int accepted, int match, double round_ms, bool sampled = false);
 
     /// A drafter with stated chances: the window (1 + up to `n` drafts) with the most expected tokens per ms.
-    int window(const float* chance, int n) const;
+    /// When `causal` is true, decides draft by draft left to right so whether draft j is verified depends only on
+    /// chances 0..j and never on later drafts.
+    int window(const float* chance, int n, bool causal = false) const;
+    /// Causal neural-then-tail width selection: decides how many neural drafts to verify using only
+    /// `chance[0..n_neural-1]`, then considers appended lookup tail rows only if every neural draft is kept.
+    int window_with_tail(const float* chance, int n_neural, int n_total) const;
     /// Whether window(chance, n) can hold draft `j` (from 0) when only the chances of drafts 0..j are known: the later
     /// ones are taken at the best rate a stated chance can have. False means every window of those drafts leaves draft j
     /// out, so a drafter that makes its drafts in turn can stop before it.
     bool may_verify(const float* chance, int j, int n) const;
     /// The same drafter's window against a lookup proposal of `lookup_k` tokens behind a match of `match`: the lookup
     /// window when its expected tokens per ms beat the drafter's best by the margin.
-    Pick choose_window(const float* chance, int n, int lookup_k, int match, bool sampled = false) const;
+    /// When `causal` is true, compares the lookup against at most two rows (using only chance[0]).
+    Pick choose_window(const float* chance, int n, int lookup_k, int match, bool sampled = false, bool causal = false) const;
     /// After such a window: the chances of its t - 1 drafts, the drafts accepted, and the round's time.
     void observe_window(const float* chance, int t, int accepted, double round_ms);
     /// A window whose time is not its own (a batch's): only what its drafts' chances turned out to be worth.
@@ -89,6 +95,7 @@ public:
     double lookup_rate(int match, bool sampled = false) const;   // current q for a match length
     double chance_rate(float chance) const;   // current q for a draft stated at `chance`
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens
+    int max_t() const { return max_t_; }
 
 private:
     static constexpr int kChanceBins = 9;
@@ -97,9 +104,9 @@ private:
     double neural_rate(int t, double expected) const;  // rank near-tied neural widths with the last measured size
     double best_rate() const;              // the highest q any stated chance gets
     bool unmeasured(int t) const;          // a size measured too few times, or too long ago, to trust its cost
-    bool recent(int t) const;              // measured within the last rounds
+    bool recent(int t) const;              // measured within the last timed rounds
     double base(int t) const;              // a size's cost relative to the scale, measured or inferred
-    double base_from(int t, bool lately) const;   // t's base from the other (recent) sizes; < 0 without any
+    double base_from(int t) const;         // t's base from the other recent sizes; < 0 without any
     double mtp_tokens(int t) const;
     Pick lookup_over(int t, double rate, int lookup_k, int match, bool sampled) const;   // the lookup window, if it beats `rate` at t
     double drafter_tokens(const float* chance, int t) const;               // expected tokens of a drafter window of t
@@ -111,8 +118,10 @@ private:
     std::array<double, kMaxT + 1> shape_{};
     double scale_ = 0.0;                                   // round ms = scale x base(size)
     std::array<double, kMaxT + 1> base_{}, base_n_{};      // by window size; rounds behind it
-    std::array<long, kMaxT + 1> seen_{};                   // the round each size was last measured
+    std::array<long, kMaxT + 1> seen_{};                   // the timed round each size was last measured in
     long round_ = 0;
+    long timed_rounds_ = 0;
+    int last_t_ = 0;                                       // the last round's size, 0 when it had no time
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     bool held_ = false;                                    // the drafter's last window was accepted to its end
     struct LookupCount { std::array<double, kBuckets> ok{}, bad{}; };   // lookup drafts accepted / windows cut short, decayed

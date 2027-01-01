@@ -245,6 +245,9 @@ class Placement(Base):
     def test_anthropic_result_forms(self):
         b64 = anthropic_part(image(A))
         forms = {"error": {"type": "tool_result", "tool_use_id": "a", "is_error": True, "content": [b64]},
+                 "partial": {"type": "tool_result", "tool_use_id": "a", "is_error": True,
+                             "content": [anthropic_part(text("Before")), b64, anthropic_part(text("After"))]},
+                 "success": {"type": "tool_result", "tool_use_id": "a", "is_error": False, "content": [b64]},
                  "one block": {"type": "tool_result", "tool_use_id": "a", "content": b64}}
         for dialect in DIALECTS:
             for name, block in forms.items():
@@ -254,7 +257,14 @@ class Placement(Base):
                         {"role": "user", "content": [block]}]})
                     self.assertEqual(status, 200, raw)
                     self.assertEqual(vision.got, [PNG + b"A"])
-                    self.assertIn("[2]", self.view(dialect, engine.requests[-1][0]))
+                    prompt = self.view(dialect, engine.requests[-1][0])
+                    self.assertIn("[2]", prompt)
+                    if name == "error":
+                        self.assertInOrder(prompt, "[tool error]", "[2]")
+                    elif name == "partial":
+                        self.assertInOrder(prompt, "[tool error]", "Before", "[2]", "After")
+                    else:
+                        self.assertNotIn("[tool error]", prompt)
 
     def test_responses_output_given_as_one_image_object(self):
         for dialect in DIALECTS:

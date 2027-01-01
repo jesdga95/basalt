@@ -200,7 +200,7 @@ __device__ void dm_poll_tiers(const DmPlan* plan, const volatile uint32_t* peer_
     bool pd = plan->counts[2] == 0, cd = plan->counts[3] == 0;
     host_wait([&] {
         if (!pd && doorbell_load_relaxed(const_cast<const uint32_t*>(peer_done)) >= ring) { pd = true; S[2] = dm_clock(); }
-        if (!cd && *host_flag >= ring) { cd = true; S[4] = dm_clock(); }
+        if (!cd && doorbell_load_relaxed(host_flag) >= ring) { cd = true; S[4] = dm_clock(); }
         return cd;
     }, abort, 5u, 32u);
     while (!pd && doorbell_load_relaxed(const_cast<const uint32_t*>(peer_done)) < ring) __nanosleep(32);

@@ -6,13 +6,12 @@
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "../../../kernels/cuda/philox.cuh"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <climits>
-#include <stdexcept>
-#include <string>
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
 // any of its kernels (the engine loads kernels lazily).  The .cuh parts are this file's sections by role, included
@@ -126,7 +125,7 @@ void dspark_mix(const float* tap, int64_t tap_stride, int rows, const DsMixArgs&
 void dspark_block_inputs(const uint16_t* embedding, const int32_t* meta, const float* embed_norm, float eps, const float* mask,
                          int block, float* x, int32_t* pos3, int32_t* prev, float* state, const float* fr, int fr_cap, float* fr_out,
                          const uint16_t* w1, uint16_t* w1_row, void* stream) {
-    if (block < 3) throw std::runtime_error("inkling2 dspark block inputs: a block of at least three rows");
+    if (block < 3) basalt::throw_runtime("inkling2 dspark block inputs: a block of at least three rows");
     block_inputs_kernel<<<(unsigned) block, kThreads, 0, (cudaStream_t) stream>>>(embedding, meta, embed_norm, eps, mask, x, pos3, prev,
                                                                                     state, fr, fr_cap, fr_out, w1, w1_row);
     check("block inputs");
@@ -152,7 +151,7 @@ void dspark_screen_pack(const void* q8_0, int n_in, int64_t n_rows, void* screen
     else if (n_in == kDsRank)
         screen_pack_kernel<kDsRank><<<grid, 128, 0, s>>>(static_cast<const uint8_t*>(q8_0), n_rows, (uint4*) screen, sc);
     else
-        throw std::runtime_error("inkling2 dspark screen: rows of " + std::to_string(n_in) + " values");
+        basalt::throw_runtime("inkling2 dspark screen: rows of %lld values", (long long) n_in);
     check("screen pack");
 }
 
@@ -167,7 +166,7 @@ void dspark_screen_order(const float* by_token, int64_t n_vocab, float* by_row, 
 size_t dspark_head_scratch_bytes(int64_t n_vocab) { return px::scratch_bytes(n_vocab); }
 
 void dspark_head_base(const DsHead& h, const void* hq, int rows, float* approx, void* stream) {
-    if (rows < 1 || rows > kDsDrafts) throw std::runtime_error("inkling2 dspark head: 1 to 7 rows");
+    if (rows < 1 || rows > kDsDrafts) basalt::throw_runtime("inkling2 dspark head: 1 to 7 rows");
     launch_pdl(head_base_kernel, dim3((unsigned) px::tiles(h.n_vocab)), dim3(128), 0, (cudaStream_t) stream, (const uint4*) h.head_sc,
                (const uint32_t*) px::scales(const_cast<void*>(h.head_sc), h.n_vocab, kWidth), (const Q81*) hq, rows,
                dspark_screen_rows(h.n_vocab), approx);

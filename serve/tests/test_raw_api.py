@@ -105,6 +105,35 @@ class Completions(RawApi):
         self.assertEqual(body["usage"]["total_tokens"],
                          body["usage"]["prompt_tokens"] + body["usage"]["completion_tokens"])
 
+    def test_raw_limits_are_checked_against_the_room_after_capping(self):
+        from serve.prompt import CTX_SLACK
+        generate = self.engine.reply.generate
+
+        def settle(ids, max_new, *args, **kwargs):
+            ids, max_new = ids.resolve(max_new, self.engine.reply.max_context)
+            yield from generate(ids, max_new, *args, **kwargs)
+
+        self.engine.reply.generate = settle
+        self.svc.max_output_tokens = 3
+        prompt = "A" * (self.engine.reply.max_context - CTX_SLACK - 2)
+        for request in (self.completion, self.kobold):
+            self.svc.fit_max_tokens = False
+            self.assertEqual(request(prompt=prompt)[0], 400)
+            self.svc.fit_max_tokens = True
+            status, body = request(prompt=prompt)
+            self.assertEqual(status, 200, body)
+            self.assertEqual((body.get("choices") or body["results"])[0]["text"], SCRIPT[:2])
+
+    def test_model_ceiling_for_raw_text(self):
+        self.svc.max_output_tokens = 3
+        for args in ({}, {"max_tokens": 999999}):
+            request = {"prompt": "Tell me a story.", **args}
+            status, body = self.post("/v1/completions", request)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(json.loads(body)["choices"][0]["text"], SCRIPT[:3])
+            events = self.events("/v1/completions", {**request, "stream": True})
+            self.assertEqual("".join(c["choices"][0]["text"] for c in events[:-1]), SCRIPT[:3])
+
     def test_max_tokens_cuts_the_completion(self):
         status, body = self.completion(max_tokens=3)
         self.assertEqual(status, 200)
@@ -115,6 +144,18 @@ class Completions(RawApi):
     def test_echo_puts_the_prompt_in_front(self):
         status, body = self.completion(echo=True)
         self.assertEqual(body["choices"][0]["text"], "Tell me a story." + SCRIPT)
+
+    def test_echo_uses_the_repaired_prompt_and_suffix(self):
+        req = {"prompt": "a\ud83d🚀", "suffix": "\udfffz", "echo": True, "max_tokens": 3}
+        expected = "a�🚀" + SCRIPT[:3] + "�z"
+        with self.subTest(stream=False):
+            status, body = self.completion(**req)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["choices"][0]["text"], expected)
+        with self.subTest(stream=True):
+            events = self.events("/v1/completions", {**req, "stream": True})
+            self.assertEqual(events[-1], "[DONE]")
+            self.assertEqual("".join(c["choices"][0]["text"] for c in events[:-1]), expected)
 
     def test_the_prompt_may_be_a_list_of_one(self):
         status, body = self.completion(prompt=["Tell me a story."])
@@ -182,6 +223,34 @@ class Completions(RawApi):
         self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
         self.assertEqual("".join(c["choices"][0]["text"] for c in chunks), SCRIPT)
 
+    def test_the_stream_releases_sent_text_before_the_final_chunk(self):
+        import weakref
+
+        class Piece(str):
+            pass
+
+        run = self.svc.run_raw
+        sent, held = [], []
+
+        def watched(*args, **kwargs):
+            for kind, x in run(*args, **kwargs):
+                if kind == "piece":
+                    x = Piece(x)
+                    sent.append(weakref.ref(x))
+                elif kind == "done":
+                    # Priming can hold the first piece, and the consumer's loop variable the last one.
+                    held.append(sum(p() is not None for p in sent[1:-1]))
+                yield kind, x
+
+        self.svc.run_raw = watched
+        events = self.events("/v1/completions", {"prompt": "hello", "max_tokens": 256, "stream": True, "stop": STOP})
+        self.assertEqual("".join(c["choices"][0]["text"] for c in events[:-1]), BEFORE)
+        self.assertGreater(len(sent), 2)
+        self.assertEqual(held, [0])
+        self.assertEqual(events[-2]["choices"][0]["stop_reason"], STOP)
+        self.assertEqual(events[-2]["usage"]["completion_tokens"], len(BEFORE + STOP))
+        self.assertEqual(events[-1], "[DONE]")
+
     def test_the_stream_stops_at_a_stop_string(self):
         events = self.events("/v1/completions", {"prompt": "Tell me a story.", "max_tokens": 256, "stream": True,
                                                  "stop": STOP})
@@ -215,6 +284,10 @@ class KoboldGenerate(RawApi):
         self.assertEqual(prompt, "Tell me a story.")
         self.assertEqual((sampling["temperature"], sampling["repetition_penalty"], sampling["penalty_last_n"],
                           sampling["seed"]), (0.7, 1.1, 512, 7))
+
+    def test_kobold_obeys_model_ceiling(self):
+        self.svc.max_output_tokens = 3
+        self.assertEqual(self.kobold(max_length=20)[1]["results"][0]["text"], SCRIPT[:3])
 
     def test_a_repetition_range_of_zero_is_the_whole_window(self):
         status, _ = self.kobold(rep_pen=1.1, rep_pen_range=0)
@@ -312,6 +385,10 @@ class KoboldStream(RawApi):
         final = events[-1]
         self.assertEqual("".join(e["token"] for e in tokens), SCRIPT)
         self.assertEqual((final["text"], final["finish_reason"]), (SCRIPT, "stop"))
+
+    def test_kobold_stream_obeys_model_ceiling(self):
+        self.svc.max_output_tokens = 3
+        self.assertEqual("".join(e["token"] for e in self.stream(max_length=20)[:-1]), SCRIPT[:3])
 
     def test_the_stream_ends_with_length_at_max_length(self):
         events = self.stream(max_length=3)
@@ -570,6 +647,140 @@ class RawStreamPriming(RawApi):
                 getattr(h, method_name)(body)
                 self.assertTrue(closed.is_set(), "generator was not closed on BrokenPipeError")
                 self.assertEqual(seen_cancel, [True])
+
+    def test_streaming_raw_routes_close_on_completion_and_errors(self):
+        import io
+        import threading
+        from unittest import mock
+        from serve.prompt import PromptText, primed as real_primed
+
+        class _CloseSpy:
+            def __init__(self, inner, counts):
+                self._inner = inner
+                self._counts = counts
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return next(self._inner)
+
+            def close(self):
+                self._counts.append("close")
+                self._inner.close()
+
+        class _FailWriter(io.BytesIO):
+            def __init__(self, exc):
+                super().__init__()
+                self._exc = exc
+
+            def write(self, b):
+                if self._exc is not None and b.startswith(b"data: "):
+                    raise self._exc
+                return super().write(b)
+
+        endpoints = (
+            ("/v1/completions", {"prompt": "hello", "max_tokens": 10, "stream": True}, "_completions"),
+            ("/api/extra/generate/stream", {"prompt": "hello", "max_length": 10}, "_kobold_generate"),
+        )
+        cases = (
+            ("normal", None, False),
+            ("runtime_error", "runtime", False),
+            ("header_broken_pipe", "header", True),
+        )
+        for case, fail_mode, want_cancel in cases:
+            for path, body, method_name in endpoints:
+                with self.subTest(case=case, path=path):
+                    injected_exc = RuntimeError("write failed") if fail_mode == "runtime" else None
+                    closed = threading.Event()
+                    seen_cancel = []
+                    spy_counts = []
+                    kept_events = []
+                    kept_replays = []
+                    kept_raw = []
+                    kept_engine = []
+
+                    def slow_gen(ids, max_new, sampling, cancel, embeddings=None, session=None):
+                        try:
+                            if isinstance(ids, PromptText):
+                                ids.n = len(ids.ids())
+                            yield None
+                            for tid in self.tok.encode("abc"):
+                                yield tid
+                        finally:
+                            seen_cancel.append(cancel.is_set())
+                            closed.set()
+
+                    def tracked_engine_gen(*args, **kwargs):
+                        gen = slow_gen(*args, **kwargs)
+                        kept_engine.append(gen)
+                        return gen
+
+                    orig_run_raw = self.svc.run_raw
+
+                    def tracked_run_raw(*args, **kwargs):
+                        gen = orig_run_raw(*args, **kwargs)
+                        kept_raw.append(gen)
+                        return gen
+
+                    def spy_primed(events, prompt):
+                        kept_events.append(events)
+                        replay = real_primed(events, prompt)
+                        kept_replays.append(replay)
+                        return _CloseSpy(replay, spy_counts)
+
+                    self.engine.reply.generate = tracked_engine_gen
+                    h = object.__new__(self.httpd.RequestHandlerClass)
+                    h.svc = self.svc
+                    h.path = path
+                    h.headers = {}
+                    h.request_version = "HTTP/1.1"
+                    h.client_address = ("127.0.0.1", 0)
+                    h.wfile = _FailWriter(injected_exc)
+                    h.send_response = mock.Mock()
+                    h.send_header = mock.Mock()
+                    h.end_headers = mock.Mock(side_effect=BrokenPipeError("client gone") if fail_mode == "header" else None)
+                    h.live = None
+                    h._open_live = lambda rid, req: setattr(h, "live", mock.Mock(id=rid, state=""))
+                    h._take_turn = lambda *a, **k: None
+                    h._client_cancel = threading.Event
+                    h._session_id = lambda req: None
+                    h._pin_session = lambda: False
+
+                    try:
+                        with mock.patch.object(self.svc, "run_raw", tracked_run_raw), \
+                                mock.patch("serve.handler_raw.primed", spy_primed):
+                            if injected_exc is not None:
+                                with self.assertRaises(RuntimeError) as ctx:
+                                    getattr(h, method_name)(body)
+                                self.assertIs(ctx.exception, injected_exc)
+                            else:
+                                getattr(h, method_name)(body)
+                        was_closed = closed.is_set()
+                        replay_frame = kept_replays[0].gi_frame
+                        events_frame = kept_events[0].gi_frame
+                        raw_frame = kept_raw[0].gi_frame
+                        eng_frame = kept_engine[0].gi_frame
+                        busy = self.svc.status["busy"]
+                        got_fifo = self.svc.fifo.acquire(blocking=False)
+                        if got_fifo:
+                            self.svc.fifo.release()
+                    finally:
+                        for gen in kept_replays + kept_events + kept_raw + kept_engine:
+                            gen.close()
+
+                    self.assertTrue(was_closed, f"engine generator stayed open on {case}")
+                    self.assertIsNone(replay_frame, f"replay generator stayed open on {case}")
+                    self.assertIsNone(events_frame, f"events generator stayed open on {case}")
+                    self.assertIsNone(raw_frame, f"run_raw generator stayed open on {case}")
+                    self.assertIsNone(eng_frame, f"engine generator frame stayed live on {case}")
+                    self.assertEqual(seen_cancel, [want_cancel])
+                    self.assertFalse(busy)
+                    self.assertTrue(got_fifo)
+                    self.assertEqual(spy_counts, ["close"])
+                    if case == "normal":
+                        marker = b"data: [DONE]\n\n" if path == "/v1/completions" else b'"finish_reason": "length"'
+                        self.assertIn(marker, h.wfile.getvalue())
 
 
 if __name__ == "__main__":

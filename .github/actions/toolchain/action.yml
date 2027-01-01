@@ -12,6 +12,10 @@ inputs:
     description: Whether the job saves its ccache cache ('false' restores the shared cache for the key and saves nothing).
     required: false
     default: 'true'
+  ccache:
+    description: Whether the job compiles through ccache ('false' neither installs it nor restores a cache).
+    required: false
+    default: 'true'
 
 runs:
   using: composite
@@ -143,7 +147,7 @@ runs:
         arch: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
 
     - name: Install ccache without Git Bash unzip (Windows)
-      if: runner.os == 'Windows'
+      if: runner.os == 'Windows' && inputs.ccache == 'true'
       shell: pwsh
       run: |
         if (Get-Command ccache -CommandType Application -ErrorAction SilentlyContinue) { return }
@@ -176,6 +180,7 @@ runs:
         $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
     - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
+      if: inputs.ccache == 'true'
       with:
         install: ${{ runner.os == 'Windows' && 'no' || 'detect' }}
         # One key a job. The action saves under <key>-<timestamp> and restores the newest cache whose name starts with

@@ -39,6 +39,8 @@ OWN_TOKENS = (BOS, EOS, "<pad>", "<|turn>", END_TURN, "<|think|>", CHANNEL, CLOS
 MARK0 = 0xF2500                         # the marks of the dialect's own tokens while a message is rendered
 _NUMBER = re.compile(r"-?\d+(\.\d+)?([eE][+-]?\d+)?")
 _UNICODE_ESCAPE = re.compile(r"u[0-9a-fA-F]{0,4}")
+_STRING_BODY = re.compile(r'(?:[^"\\\x00-\x1f]+|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*')    # the inside of a JSON string
+_CUT_ESCAPE = re.compile(r"(?:\\(?:u[0-9a-fA-F]{0,3})?)?")    # nothing, or an escape still arriving
 _WORDS = {"true": True, "false": False, "null": None}
 
 
@@ -109,12 +111,19 @@ class _Value:
         self.open: list = []            # the arrays and objects not closed yet, outermost first
         self.key = ""                   # of the innermost object: the key its next value belongs to
         self.want = "value"             # value | item (or the container's end) | after (a comma or that end)
+        self.seen = 0                   # how far the arriving JSON string has been checked
 
     def _put(self, value) -> None:
         if isinstance(self.open[-1], list):
             self.open[-1].append(value)
         else:
             self.open[-1][self.key] = value
+
+    def _arriving(self, s: str) -> bool:
+        """Whether the JSON string at `s[self.at]` is good so far and not closed, reading only its new text; anything
+        else is left to the decoder."""
+        self.seen = _STRING_BODY.match(s, max(self.seen, self.at + 1)).end()
+        return _CUT_ESCAPE.fullmatch(s, self.seen) is not None
 
     def read(self, s: str):
         """(value, end) once `s`, which only grows between calls, holds it whole, else None; text that cannot be a
@@ -152,6 +161,8 @@ class _Value:
                 self.open.append(new)
                 self.at, self.want = self.at + 1, "item"
                 continue
+            if c == '"' and self._arriving(s):
+                return None
             r = _scalar(s, self.at)
             if r is None or not self.open:
                 return r

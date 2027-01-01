@@ -56,10 +56,10 @@ void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, 
     }
 }
 
-// Q6_K amortizes centering the unpacked codes across tokens. Keep its specialized one-token loop.
 static bool use_signed_dot(int type, int nt) {
-    static const bool vnni8 = cpu_avxvnni_int8_ok();
-    return vnni8 && (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_0 || (type == GGML_TYPE_Q6_K && nt > 1));
+    (void) nt;
+    static const bool ok = cpu_avxvnni_ok() && cpu_avxvnni_int8_ok();
+    return ok && (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q3_K);
 }
 
 void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,

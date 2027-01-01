@@ -40,7 +40,14 @@ RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const s
                const uint8_t** device = nullptr);
 void unpin_ram(void* base, const RamPin& pin);
 
-/// Owns an expert RAM span. Pinning may come from host VMM, otherwise pin_ram registers it after the read.
+/// Registers `base` for `bytes` within `remaining` of the driver's pin budget: a span the budget does not cover whole is
+/// registered slice by slice at `bounds`, and a span with no cut stays unregistered.
+RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds,
+                       bool mapped, const uint8_t** device = nullptr, uint64_t remaining = ~uint64_t(0));
+
+/// Owns an expert RAM span. Pinning may come from host VMM, otherwise pin_ram registers it after the read.  A refused
+/// host VMM mapping (vmm_capped) still leaves the driver's registration budget available for the landed copy, so the
+/// span stays registrable: what the budget does not cover is registered slice by slice and the rest stays pageable.
 /// Ordinary registrations must be removed before reset; allocation-backed pins live until reset.
 class RamAllocation {
 public:
@@ -64,9 +71,7 @@ public:
     uint64_t bytes() const { return bytes_; }
     uint64_t capacity() const { return capacity_; }
     bool allocation_pinned() const { return allocation_pinned_; }
-    bool needs_registration() const {
-        return data_ && !allocation_pinned_ && !(platform::kBoundHostRegistration && vmm_capped_);
-    }
+    bool needs_registration() const { return data_ && !allocation_pinned_; }
 private:
     friend struct RamAllocationFixture;
     uint8_t* data_ = nullptr;
@@ -79,24 +84,37 @@ private:
 };
 
 /// WDDM keeps host VMM mapped into a card up to a multiple of the VRAM that is free there, less a headroom.
-inline constexpr uint64_t kNvmlHeadroom = 512ull << 20, kNvmlPinRatio = 24;
+inline constexpr uint64_t kNvmlHeadroom = 512ull << 20, kNvmlPinRatio = 24,
+                          kCudaHeadroom = 256ull << 20, kSlotsHeadroom = 64ull << 20;
 
 /// The free VRAM of the cards a host VMM span is mapped into: the least of NVML's readings and of cudaMemGetInfo's.
 struct MappedVram {
     int slots_device = -1;   ///< the card that holds the caller's own expert slots
     uint64_t slots = 0;      ///< and their bytes, which NVML counts as used there
-    uint64_t nvml = ~uint64_t(0), cuda = ~uint64_t(0);
+    uint64_t nvml = ~uint64_t(0), cuda = ~uint64_t(0), cuda_other = ~uint64_t(0);
+    uint64_t beside_slots = ~uint64_t(0);   ///< NVML's reading of the card with the slots, as it stands
     bool has_nvml = true;    ///< every card has an NVML reading
 
     void add(int device, uint64_t cuda_free, bool nvml_ok, uint64_t nvml_free) {
         cuda = std::min(cuda, cuda_free);
+        if (slots == 0 || device != slots_device) cuda_other = std::min(cuda_other, cuda_free);
+        else if (nvml_ok) beside_slots = nvml_free;
         if (nvml_ok) nvml = std::min(nvml, nvml_free + (device == slots_device ? slots : 0));
         else has_nvml = false;
+    }
+    /// True while every mapped card still keeps the headroom needed for later staging allocations.
+    /// A card that already holds expert slots starts near the 256 MiB reserve, so it uses a lower floor, and NVML's reading:
+    /// CUDA's is what WDDM leaves this process, which other programs can bring to 0 before the first span. Non-slot cards
+    /// and NVML-less readings keep the full 256 MiB CUDA floor.
+    bool has_headroom() const {
+        // nvml stays at UINT64_MAX without readings. Keep every available reading even if another card has none.
+        if (nvml <= kNvmlHeadroom) return false;
+        if (!has_nvml) return cuda > kCudaHeadroom;
+        return cuda_other > kCudaHeadroom && beside_slots > kSlotsHeadroom;
     }
     /// The host VMM they allow, from NVML's reading or, where a card has none, from cudaMemGetInfo's.
     uint64_t pin_limit() const {
         if (has_nvml) return nvml > kNvmlHeadroom ? (nvml - kNvmlHeadroom) * kNvmlPinRatio : 0;
-        constexpr uint64_t kCudaHeadroom = 256ull << 20;
         return cuda > kCudaHeadroom ? (cuda - kCudaHeadroom) * 64ull : 0;
     }
 };
@@ -137,11 +155,29 @@ inline uint64_t pin_left(uint64_t budget, uint64_t limit, uint64_t pinned) {
 /// `devices`, when given, are the cards the mapping reaches (the model's cards), not every visible one.
 bool host_vmm_pin_budget(uint64_t& limit, std::string& why, bool all_devices = false,
                          const std::vector<int>* devices = nullptr);
+/// Remaining host VMM allocation budget in bytes for a single allocation with the same scope as
+/// `RamAllocation::allocate()`, bounded by both the adapter's non-local pin budget and mapped VRAM headroom.
+/// Returns false when host VMM is unavailable or unbounded.
+bool host_vmm_available_budget(uint64_t& limit, std::string& why, bool all_devices = true,
+                               const std::vector<int>* host_devices = nullptr, uint64_t card_slots = 0);
 /// Extra peer headroom for shared host VMM when each peer byte replaces one byte of a RAM tier of `bytes`.
 /// The peer takes whole multiples of `unit`. Zero when the reserve suffices or the budget is unknown.
 uint64_t host_vmm_peer_reserve(int device, uint64_t reserve, uint64_t bytes, uint64_t unit);
 /// Page-aligned cuts at whole-object boundaries; no object may span two registrations.
 std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t> starts, uint64_t end, uint64_t page, uint64_t target);
+/// How many leading slices of `bounds` a registration budget of `cap` bytes pays for: the cuts stay contiguous from 0,
+/// page aligned and inside `bytes`. A span whose request exceeds its budget registers these and keeps the rest pageable.
+inline size_t ram_pin_capped_slices(const std::vector<uint64_t>& bounds, uint64_t bytes, uint64_t page, uint64_t cap) {
+    uint64_t at = 0;
+    size_t n = 0;
+    for (size_t i = 0; i + 1 < bounds.size(); ++i) {
+        const uint64_t off = bounds[i], end = bounds[i + 1];
+        if (off != at || end <= off || end > bytes || !page || off % page || end % page || end > cap) break;
+        at = end;
+        ++n;
+    }
+    return n;
+}
 const uint8_t* ram_pin_alias(const std::vector<uint64_t>& starts, const std::vector<const uint8_t*>& devices, uint64_t off);
 
 /// Kernel memory the GPU driver keeps beside `pinned` bytes of page-locked host memory (its per-page tracking): a plan
@@ -206,6 +242,29 @@ inline uint64_t ram_tier_pack_bytes(uint64_t budget_bytes, uint64_t room_bytes, 
     const uint64_t fits = room_bytes - spare_bytes;
     if (fits <= max_spare_blob) return budget_bytes;   // the places alone fill the room
     return budget_bytes < fits ? budget_bytes : fits;
+}
+
+/// Margin held below a known host-VMM budget when sizing a single auto-derived complement arena,
+/// absorbing small concurrent driver usage fluctuations and granule rounding between planning and allocation.
+inline constexpr uint64_t kPinnedArenaVmmMargin = 64ull << 20;
+
+/// Bounds an auto-derived page-locked complement roof `room` by a known host VMM allowance `vmm_limit`
+/// (0 = unknown/unbounded), reserving `margin` and rounding down to `granularity` (0 = no rounding).
+/// If the tightened roof cannot cover `margin` plus one granularity unit, or cannot pack at least one
+/// eligible expert (`min_expert_bytes`) beside `spare_bytes` (with largest spare `max_spare_blob`), keeps
+/// `room` unchanged so the caller preserves its pageable RAM fallback instead of failing with zero experts.
+inline uint64_t pinned_arena_vmm_bound(uint64_t room, uint64_t vmm_limit, uint64_t granularity,
+                                       uint64_t min_expert_bytes = 0, uint64_t spare_bytes = 0,
+                                       uint64_t max_spare_blob = 0,
+                                       uint64_t margin = kPinnedArenaVmmMargin) {
+    if (vmm_limit == 0 || vmm_limit <= margin) return room;
+    uint64_t avail = vmm_limit - margin;
+    if (granularity > 0) avail -= avail % granularity;
+    if (avail == 0 || avail >= room) return room;
+    if (min_expert_bytes > 0 &&
+        ram_tier_pack_bytes(avail, avail, spare_bytes, max_spare_blob) < min_expert_bytes)
+        return room;
+    return avail;
 }
 
 /// What the experts a RAM tier leaves in the file read through the OS file cache, which must keep them for as long as

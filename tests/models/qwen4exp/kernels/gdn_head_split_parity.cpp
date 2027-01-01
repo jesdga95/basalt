@@ -399,7 +399,7 @@ std::vector<float> run_peer_item(const Card& k, int T, cudaStream_t s, bool& ok,
     pa.arrive = arr; pa.diag_m = h_diag;
     pa.mix = d_mix; pa.mseq_m = h_w + 48; pa.mdone_m = h_w + 52; pa.mxq_m = h_xq; pa.mxq = mxq;
     pa.mx_m = h_x; pa.mixl = d_m; pa.part_m = h_part; pa.stamps_m = h_st;
-    if (!dec_moe_peer_launch(pa, dec_moe_peer_blocks(false), s, false)) {
+    if (!dec_moe_peer_launch(pa, dec_moe_peer_blocks(), s)) {
         std::printf("    peer item: no launch\n");
         ok = false;
     }
