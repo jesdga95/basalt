@@ -418,6 +418,8 @@ private:
         const uint8_t* src;
         uint8_t* home_to;
         uint64_t bytes, home_bytes, off = 0, home_off = 0;
+        const uint8_t* scratch = nullptr;   ///< also available on the card until this lookup releases its bank
+        uint64_t scratch_tick = 0;
     };
     /// `in` on its way into the second card's `slot`, its pieces waiting for an idle bus; `out`, which held it, on its
     /// way to RAM place `place`: the slot's bytes out to `to` first, then `from` in.
@@ -434,6 +436,8 @@ private:
     /// the main card's and the second card's.
     void issue(int layer, int pieces);
     void issue_range(int layer_lo, int layer_hi, int pieces);
+    bool fail_cuda(const char* op, cudaError_t ce);
+    void swap_from_scratch(cudaEvent_t done);
     void issue_peer(int layer, int pieces);
     /// The copies queued for `layer` (or every layer) land: the experts take their places.
     void land(int layer);
@@ -694,7 +698,7 @@ private:
     cudaStream_t out_stream_ = nullptr;     ///< the homes they replace, out to RAM beside them
     cudaStream_t fetch_stream_ = nullptr;   ///< copies a layer waits for (high priority)
     cudaEvent_t fetch_ev_ = nullptr;
-    cudaEvent_t fetch_done_ev_[2] = {nullptr, nullptr}; ///< recorded on main after each scratch bank is consumed
+    cudaEvent_t fetch_done_ev_[2] = {nullptr, nullptr}; ///< behind the last reader of each scratch bank
     uint8_t* fetch_scratch_ = nullptr;      ///< non-evicting flat byte-packed scratch arena (1 or 2 banks, allocated in attach())
     uint64_t fetch_scratch_bank_bytes_ = 0; ///< usable byte capacity per bank (256-byte aligned)
     uint64_t fetch_scratch_max_blob_ = 0;   ///< largest aligned layer blob_bytes (for attach() sizing)
@@ -812,6 +816,9 @@ private:
     struct DirectPending { int layer = 0, expert = 0; int32_t vram_slot = -1; int stage_slot = 0; uint64_t bytes = 0; };
     static constexpr int kStageSlots = 16;
     bool direct_vram_ssd_ = false;
+    /// The slots beside the homes are filled from the file, not from the RAM tier (ExpertTierSpec::copies_from_file).
+    bool copies_from_file() const { return direct_vram_ssd_ || fill_reads_.is_open(); }
+    core::FileReads fill_reads_;   ///< open only for copies_from_file without direct_vram_ssd_
     std::vector<uint32_t> slot_prefix_;
     bool shared_base() const;
     uint64_t direct_capacity(uint64_t bytes) const;

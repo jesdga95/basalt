@@ -640,7 +640,10 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
         const int e = d.kv.at.n > 0 ? d.kv.at.row0[s + 1] : rows;
         if (e - b > max_seg) max_seg = e - b;
     }
-    const int rg = max_seg > kDecRows4 && keys > 4096 ? kDecRows8 : max_seg > 1 ? kDecRows4 : 1;
+    // A lone query has few blocks. Let the spare warps stage its FP16 tiles.
+    // Quantized single rows use the warp-local fragment path.
+    const bool solo = rows == 1 && d.kv_type == KvType::F16 && !d.tree;
+    const int rg = (max_seg > kDecRows4 || solo) && keys > 4096 ? kDecRows8 : max_seg > 1 ? kDecRows4 : 1;
     int ngrp = 0;
     for (int s = 0; s < nseg; ++s) {
         const int b = d.kv.at.n > 0 ? d.kv.at.row0[s] : 0;

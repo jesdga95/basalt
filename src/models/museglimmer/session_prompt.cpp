@@ -55,6 +55,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     mirrored_ = std::min<int64_t>(mirrored_, r.pos);
+    cells_valid_ = std::min(cells_valid_, r.pos);
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     if (ds_) ds_->rewind(r.pos);   // even an interrupted read supersedes the last offer
@@ -129,6 +130,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             ++windows;
         }
         t0 += n;
+        cells_valid_ = r.pos + t0;
         if (r.progress && (n > kRows || windows % 64 == 0 || t0 == r.n_tokens)) {
             if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
                 return {model::Status::Error,
@@ -501,6 +503,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     m_.encoder().release();   // the prompt path's buffers back, should a request read rows without images_done
     m_.pair_encoder().release();
     mirrored_ = std::min<int64_t>(mirrored_, pos);
+    cells_valid_ = std::min(cells_valid_, pos);
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in
     if (ds_) ds_->rewind(pos);   // discard the previous offer but keep live rows before the picture
@@ -521,6 +524,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
         hist_.insert(hist_.end(), (size_t) n, g_.image_token);
         t0 += n;
+        cells_valid_ = pos + t0;
     }
     head_rows_ = 0;   // no logits for these rows
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the picture failed"};

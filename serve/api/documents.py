@@ -1,8 +1,9 @@
 """Documents in message content: Anthropic `document` blocks, Chat Completions `file` parts and Responses `input_file`
 parts become the text and image items every API's content is made of. A PDF gives its text layer page by page; a page
-with little or no text gives its main embedded image (a scan, a slide's picture) to the vision encoder too, and what a form's
-fields are filled in with follows their page. Plain-text documents give their text. Reading the same bytes again is a cache
-hit, so a document resent on every turn of a conversation renders the same prompt and costs no second parse."""
+with little or no text gives its main embedded image (a scan, a slide's picture) to the vision encoder too, what a form's
+fields are filled in with follows their page, and text typed onto a page is in its text. Plain-text documents give their
+text. Reading the same bytes again is a cache hit, so a document resent on every turn of a conversation renders the same
+prompt and costs no second parse."""
 from __future__ import annotations
 
 import base64
@@ -23,6 +24,7 @@ from collections import OrderedDict
 from datetime import date, timedelta
 from xml.etree import ElementTree
 
+from serve.api.pdf_fonts import add_character_maps
 from serve.engine.image_source import _WS, IMAGE_MAX_BYTES, ImageRefused, ImageSources, load_image
 from serve.engine.vision import IMAGE_MAX_PIXELS
 
@@ -261,7 +263,9 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
     except ImportError:
         raise ValueError("this server cannot read PDF documents: pypdf is missing (`uv sync` in the Basalt folder)") \
             from None
+    from serve.api import pdf_notes
     logging.getLogger("pypdf").setLevel(logging.ERROR)     # damaged-but-readable files warn on every object
+    add_character_maps()
     t0 = time.monotonic()
     try:
         reader = PdfReader(io.BytesIO(data), strict=False)
@@ -276,31 +280,37 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
     if len(chosen) > MAX_PAGES:
         raise ValueError(f"document {name!r}: {len(chosen)} pages; at most {MAX_PAGES} are read per document "
                          "(name the ones to read with \"pages\")")
-    items, text, scans, chars, filled = [], [], 0, 0, 0
+    items, text, scans, chars, filled, noted = [], [], 0, 0, 0, 0
     for k in chosen:
         try:
             page = reader.pages[k]
             body = _clean(page.extract_text() or "")
+            notes = pdf_notes.added(page)
         except Exception as e:  # noqa: BLE001
             raise ValueError(f"document {name!r}: page {k + 1} could not be read: {e}") from None
         chars += len(body)
+        noted += len(notes)
         fields = _filled_fields(page)
         filled += len(fields)
         form = f"[page {k + 1}: filled form fields]\n" + "\n".join(fields) + "\n" if fields else ""
         image = None if len(body) >= SPARSE_TEXT else _scan_of(page, MIN_PICTURE_PIXELS if body else MIN_SCAN_PIXELS)
         if image is None:
+            body = pdf_notes.read_with(body, page, notes)[0] if notes else body
             text.append((f"[page {k + 1}]\n{body}\n" if body else f"[page {k + 1}: no text]\n") + form)
             continue
         scans += 1
+        if notes:
+            body, notes = pdf_notes.read_with(body, page, notes, pictured=True)
         text.append(f"[page {k + 1}, with its image]\n{body}\n" if body else f"[page {k + 1}: scanned, as an image]\n")
         items.append(_text_item("\n".join(text)))
         items.append({"type": "image_url", "image_url": image})
-        text = [form] if form else []
+        text = [pdf_notes.boxes(page, k + 1, notes)] if notes else []
+        text += [form] if form else []
     if text:
         items.append(_text_item("\n".join(text)))
     print(f"[server] document: {_quoted(name)} {n} pages" + (f", read {read}" if read else "") +
           f", {scans} as images, {chars} chars of text" + (f", {filled} filled form fields" if filled else "") +
-          f", {time.monotonic() - t0:.2f}s", flush=True)
+          (f", {noted} notes" if noted else "") + f", {time.monotonic() - t0:.2f}s", flush=True)
     return n, read, tuple(items)
 
 
@@ -601,16 +611,16 @@ def _read_office(data: bytes, name: str, kind: str) -> tuple[str, str]:
             if kind == "docx":
                 return _docx(part("word/document.xml")), ""
             if kind == "pptx":
-                slides = _targets(part, "ppt/presentation.xml", "ppt/_rels/presentation.xml.rels", "ppt/",
-                                  f"{_PR}Relationship", "sldIdLst")
+                slides = _targets(part("ppt/presentation.xml"), part("ppt/_rels/presentation.xml.rels"), "ppt/", "sldIdLst")
                 body = "\n\n".join(f"[slide {k}]\n" + _pptx(part(path))
                                     for k, (_, path) in enumerate(slides, 1))
                 return body, f'slides="{len(slides)}"'
-            sheets = _targets(part, "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/", f"{_PR}Relationship",
-                              "sheets")
+            workbook = part("xl/workbook.xml")
+            sheets = _targets(workbook, part("xl/_rels/workbook.xml.rels"), "xl/", "sheets")
+            dates = _dates(workbook, part("xl/styles.xml") if "xl/styles.xml" in names else None)
+            del workbook
             shared = [_text_of_node(si, f"{_S}t") for si in part("xl/sharedStrings.xml").iter(f"{_S}si")] \
                 if "xl/sharedStrings.xml" in names else []
-            dates = _dates(part("xl/workbook.xml"), part("xl/styles.xml") if "xl/styles.xml" in names else None)
             room, texts = [MAX_OFFICE_BYTES], []   # characters of cell text still allowed, over all sheets
             for title, path in sheets:
                 texts.append(f"[sheet {title}]\n" + _sheet(part(path), shared, dates, room))
@@ -654,12 +664,12 @@ def _resolve_ooxml_target(base: str, target: str) -> str:
     return norm
 
 
-def _targets(part, main: str, rels: str, base: str, rel_tag: str, list_tag: str) -> list[tuple[str, str]]:
+def _targets(main, rels, base: str, list_tag: str) -> list[tuple[str, str]]:
     """(name, part path) of the slides or sheets `main` lists, in its order, through its relationships."""
-    links = {r.get("Id"): r.get("Target", "") for r in part(rels).iter(rel_tag)
+    links = {r.get("Id"): r.get("Target", "") for r in rels.iter(f"{_PR}Relationship")
              if (r.get("TargetMode") or "").lower() != "external"}
     out = []
-    for node in next((n for n in part(main).iter() if n.tag.endswith("}" + list_tag)), ElementTree.Element("x")):
+    for node in next((n for n in main.iter() if n.tag.endswith("}" + list_tag)), ElementTree.Element("x")):
         target = links.get(node.get(f"{_R}id"), "")
         if target:
             resolved = _resolve_ooxml_target(base, target)
@@ -719,7 +729,8 @@ def _pptx(root) -> str:
 def _docx(root) -> str:
     """The body's paragraphs and tables in order, a content control's in its place."""
     around = (f"{_W}sdt", f"{_W}sdtContent", f"{_W}customXml")          # what may stand around blocks, rows and cells
-    unread = (f"{_MC}Fallback", f"{_W}del", f"{_W}moveFrom")            # a text box again for old readers, and what a change took away
+    # A text box again for old readers, what a change took away, and a pronunciation above a word (keep the ruby base).
+    unread = (f"{_MC}Fallback", f"{_W}del", f"{_W}moveFrom", f"{_W}rt")
 
     def inside(node, tag: str):
         """The children of `node` named `tag`, those in content controls included."""
