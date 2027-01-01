@@ -104,6 +104,11 @@ void unit_tests() {
               "a name cut by the end of the prompt is not the old name");
         check(last({110, 111, 112, 7, 8, 113, 100, 101, 102, 103, 7}, {8, 104, 105, 106, 100, 101, 102, 103, 9, 104, 105, 106, 110, 111, 112}) == 7,
               "no rename is learned past the end of the prompt");
+        SuffixDrafter alike(3, 64);   // 5 to 6, 7 8 to 10; the 5 that stays frees its place for 7 to 9
+        const std::vector<int32_t> names{11, 12, 13, 5, 14, 15, 16, 7, 8, 17, 18, 19, 5, 20, 21, 22, 7, 23, 24, 25, 7, 8, 26, 27, 28, 7, 29, 30, 31};
+        alike.sync(names.data(), names.size());
+        for (const int32_t t : {11, 12, 13, 6, 14, 15, 16, 10, 17, 18, 19, 5, 20, 21, 22, 9, 23, 24, 25}) { alike.append(t); alike.propose(1, &next); }
+        check(proposes(alike, {10, 26, 27, 28, 9, 29}), "of two old names that start alike, the longer one is proposed");
     }
     {   // Only the first field varies. The sequence 13, 51, 17 has no constant step.
         const std::string_view pieces[] = {"", "13", "51", "17", "99", "11", "a", "b", "c", "d", "e", "f", "g", ","};
