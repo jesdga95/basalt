@@ -15,10 +15,10 @@ namespace basalt::core {
 
 namespace {
 
-// A bounded loan comes back as far as the free memory reaches, and a later reclaim takes the rest: expected, so a part is
-// info and nothing is no line. Only a grow that fails is a warning.
+// A bounded loan comes back as far as the free memory reaches, and each later reclaim tries for the rest: expected, so a part
+// or nothing coming back is info. Only a grow that fails is a warning.
 void log_take_back(const char* area, const char* kind, int64_t gained, int64_t lent, uint64_t free_b, bool ok, const std::string& why) {
-    if (ok && (gained <= 0 || gained >= lent)) return;
+    if (ok && gained >= lent) return;
     (ok ? basalt::log::info : basalt::log::warn)(area, "VRAM expert tier takes back %.2f of its %.2f GiB %s (%lld MiB free)%s%s",
                                                  (double) gained / 1073741824.0, (double) lent / 1073741824.0, kind,
                                                  (long long) (free_b >> 20), ok ? "" : ": ", why.c_str());
