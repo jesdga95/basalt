@@ -527,14 +527,14 @@ void bench_exl3_mxfp8_prompt() {
                (double) (3 * mbytes + vbytes) + (double) stride);
     bench_line("exl3_act_gu_mxfp8", L, F,
                bench_us([&] {
-                   bk::exl3_act_gu_mxfp8(dx, dtok, (const void* const*) dblobs, dbounds, 1, L, vec_off, dg, du, rows,
-                                         nullptr);
+                   bk::exl3_act_gu_mxfp8(dx, dtok, (const void* const*) dblobs, dbounds, 1, L, vec_off, (uint8_t*) dg,
+                                         (uint8_t*) du, rows, nullptr);
                }, 10),
                (double) rows * L * 4.0 + (double) vbytes + 2.0 * (double) mx8::act_bytes(rows, L));
     bench_line("exl3_swiglu_out_mxfp8", L, F,
                bench_us([&] {
-                   bk::exl3_swiglu_out_mxfp8(dz, (const void* const*) dblobs, dbounds, 1, L, F, vec_off, limit, dh,
-                                             rows, nullptr);
+                   bk::exl3_swiglu_out_mxfp8(dz, (const void* const*) dblobs, dbounds, 1, L, F, vec_off, limit,
+                                             (uint8_t*) dh, rows, nullptr);
                }, 10),
                (double) rows * 2 * F * 4.0 + (double) vbytes + (double) mx8::act_bytes(rows, F));
     bench_line("exl3_down_out", L, F,
