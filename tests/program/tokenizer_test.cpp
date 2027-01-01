@@ -23,6 +23,14 @@ namespace basalt::program::tokenizer { void pretok_qwen35(const char* text, size
 
 using basalt::program::Tokenizer;
 
+namespace basalt::program {
+struct TokenizerMemoFixture {
+    static size_t entries(const Tokenizer& t) { return t.memo_used_; }
+    static size_t bytes(const Tokenizer& t) { return t.memo_keys_.size(); }
+    static size_t ids(const Tokenizer& t) { return t.memo_ids_.size(); }
+};
+}  // namespace basalt::program
+
 namespace {
 using PreTok = void (*)(const char*, size_t, std::vector<size_t>&);
 #ifdef BASALT_MODEL_DEEPSEEK41
@@ -192,6 +200,15 @@ void synthetic() {
     CHECK((ids == std::vector<int32_t>{'x', 261, 'y'}));
     std::string bad;
     CHECK(!t.load("{\"a\":1", "", "[]", bad));
+    CHECK(!t.load("{\"a\":-1}", "", "[1]", bad));
+    CHECK(!t.load("{\"a\":2147483648}", "", "[1]", bad));
+    CHECK(!t.load("{\"a\":9223372036854775808}", "", "[1]", bad));
+    CHECK(!t.load("{\"a\":18446744073709551615}", "", "[1]", bad));
+    CHECK(!t.load("{\"a\":0}", "", "[-1]", bad));
+    CHECK(!t.load("{\"a\":0}", "", "[128]", bad));
+    CHECK(!t.load("{\"a\":0}", "", "[259]", bad));
+    CHECK(!t.load("{\"a\":0}", "", "[9223372036854775808]", bad));
+    CHECK(!t.load("{\"a\":0}", "", "[18446744073709551615]", bad));
     // a merges.txt saved with CRLF line ends reads like the LF one
     Tokenizer crlf;
     crlf.set_pretokenize(kQwen35);
@@ -397,6 +414,11 @@ void sentencepiece() {
     t_ns.set_pretokenize(pretok_whole);
     t_ns.set_sentencepiece(true);
     CHECK(t_ns.load(v_ns, "a b", ty_ns, err));
+    for (int n : {255, 256, 255, 256}) {
+        CHECK(t_ns.encode(std::string(n, ' '), false, {}, {}, ids, err));
+        CHECK(ids == std::vector<int32_t>(n, 0x20));
+    }
+    CHECK(basalt::program::TokenizerMemoFixture::entries(t_ns) == 0);
     CHECK(t_ns.encode(" ", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{0x20}));
     CHECK(t_ns.encode("\xE2\x96\x81", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{0xE2, 0x96, 0x81}));
     CHECK(t_ns.encode(" \xE2\x96\x81" "ab", false, {}, {}, ids, err) &&
@@ -712,8 +734,12 @@ void json_scan_edges() {
         check_ok("\"" + p + "\\n\\t\\r\\b\\f\\\"\\\\\\/tail\"", p + "\n\t\r\b\f\"\\/tail");
         check_ok("\"" + p + "\\u0041\\u00e9\\u4E2D\\uD83D\\uDE00end\"", p + "A\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80" "end");
     }
-    // Lone high surrogate and adjacent escapes
+    // Lone high surrogate, valid surrogate pair, high surrogate followed by non-low surrogates, and adjacent escapes
     check_ok("\"\\uD83Dabc\"", "\xED\xA0\xBD" "abc");
+    check_ok("\"\\uD83D\\uDE00\"", "\xF0\x9F\x98\x80");
+    check_ok("\"\\uD83D\\u0041\"", "\xED\xA0\xBD" "A");
+    check_ok("\"\\uD83D\\uFFFF\"", "\xED\xA0\xBD\xEF\xBF\xBF");
+    check_ok("\"\\uD83D\\uD83D\\uDE00\"", "\xED\xA0\xBD\xF0\x9F\x98\x80");
     check_ok("\"\\\\\\\\\\\"\\\"\"", "\\\\\"\"");
     // Embedded NUL byte inside JSON string
     {
@@ -731,6 +757,20 @@ void json_scan_edges() {
     check_bad("\"bad\\u123G\"");
     check_bad("\"bad\\uD83D\\u12\"");
     check_bad("\"bad\\uD83D\\uZZZZ\"");
+
+    // integer(): INT64_MAX fits; 2^63, UINT64_MAX, and negative values fail
+    {
+        int64_t v = -1;
+        Scan s_zero{"0"};
+        CHECK(s_zero.integer(v) && v == 0 && s_zero.i == 1);
+        Scan s_max{"9223372036854775807"};
+        CHECK(s_max.integer(v) && v == INT64_MAX && s_max.i == 19);
+        for (std::string_view bad_num : {"9223372036854775808", "18446744073709551615", "99999999999999999999", "-1"}) {
+            Scan s_bad{bad_num};
+            v = 123;
+            CHECK(!s_bad.integer(v) && v == 123);
+        }
+    }
 }
 
 void memo_and_map_edges() {
@@ -757,6 +797,15 @@ void memo_and_map_edges() {
     // Impure vs pure collision: id 264 is impure ("a" + U+4E2D), id 265 is pure spell of same UTF-8 bytes
     toks.push_back("a\xE4\xB8\xAD"); tys.push_back(1);          // 264 (impure)
     toks.push_back(spell("a\xE4\xB8\xAD")); tys.push_back(1);   // 265 (pure: must win collision)
+    // Merges for 2, 4, ... 128 spaces so a long run has a known binary decomposition.
+    std::string merges = "a b\nc d\nab cd";
+    for (int width = 1; width < 128; width *= 2) {
+        const auto half = spell(std::string(width, ' '));
+        toks.push_back(half + half);
+        tys.push_back(1);
+        merges += "\n" + half + " " + half;
+    }
+    toks.push_back(spell(" a")); tys.push_back(1);             // 273
 
     std::string vocab = "{", types = "[";
     for (size_t i = 0; i < toks.size(); ++i) {
@@ -771,7 +820,6 @@ void memo_and_map_edges() {
     }
     vocab += '}';
     types += ']';
-    const std::string merges = "a b\nc d\nab cd";
 
     // Build with ignore_merges, verify pure wins collision and specials/impure are excluded from whole_.
     Tokenizer t;
@@ -808,6 +856,42 @@ void memo_and_map_edges() {
         CHECK(back == s);
     }
 
+    using Memo = basalt::program::TokenizerMemoFixture;
+    auto space_ids = [](int n) {
+        std::vector<int32_t> want;
+        for (int width = 128, id = 272; width >= 2; width /= 2, --id) {
+            want.insert(want.end(), n / width, id);
+            n %= width;
+        }
+        if (n) want.push_back(' ');
+        return want;
+    };
+    auto check_padding = [&] {
+        for (int n : {65, 128, 255, 257, 997, 4096, 4097}) {
+            CHECK(t.encode(std::string(n, ' '), true, {}, {}, ids, err));
+            CHECK(ids == space_ids(n));
+        }
+        for (char c : {'\t', '\n', '\0', 'x'}) {
+            std::string mixed(255, ' ');
+            mixed[127] = c;
+            CHECK(t.encode(mixed, true, {}, {}, ids, err));
+            const auto side = space_ids(127);
+            auto want = side;
+            want.push_back(c);
+            want.insert(want.end(), side.begin(), side.end());
+            CHECK(ids == want);
+        }
+    };
+    for (int n : {63, 64}) {
+        CHECK(t.encode(std::string(n, ' '), true, {}, {}, ids, err));
+        CHECK(ids == space_ids(n));
+    }
+    const size_t entries = Memo::entries(t), bytes = Memo::bytes(t);
+    for (int i = 0; i < 2; ++i) {
+        check_padding();
+        CHECK(Memo::entries(t) == entries + 6);
+        CHECK(Memo::bytes(t) == bytes);
+    }
     // Trigger memo_grow() past initial 4096 capacity with mix of <=8 and >8 keys, 1-token and multi-token values
     std::vector<std::string> many_pieces;
     std::vector<std::vector<int32_t>> expected_ids;
@@ -831,6 +915,34 @@ void memo_and_map_edges() {
     for (size_t i = 0; i < many_pieces.size(); ++i) {
         CHECK(t.encode(many_pieces[i], false, {}, {}, ids, err));
         CHECK(ids == expected_ids[i]);
+    }
+    const size_t grown = Memo::entries(t);
+    check_padding();
+    CHECK(Memo::entries(t) == grown);
+
+    // A following word takes the final space. Cutting before it leaves the complete run.
+    {
+        Tokenizer cased = t;
+        cased.set_pretokenize([](const char* p, size_t n, std::vector<size_t>& ends) {
+            basalt::program::tokenizer::pretok_cased(p, n, ends, {false, true});
+        });
+        const std::string text = std::string(128, ' ') + "a";
+        auto want = space_ids(127);
+        want.push_back(273);
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            CHECK(cased.encode(text, true, {}, {}, ids, err) && ids == want);
+            CHECK(cased.encode(text, true, {}, {128}, ids, err) && (ids == std::vector<int32_t>{272, 'a'}));
+        }
+        // Reload with just one merge. Two spaces per token put the runs either side of the id limit.
+        cased.set_ignore_merges(false);
+        CHECK(cased.load(vocab, spell(" ") + " " + spell(" "), types, err));
+        for (int n : {128, 129, 512, 512, 129, 128}) {
+            CHECK(cased.encode(std::string(n, ' '), true, {}, {}, ids, err));
+            std::vector<int32_t> pairs(n / 2, 266);
+            if (n % 2) pairs.push_back(' ');
+            CHECK(ids == pairs);
+            CHECK(Memo::entries(cased) == 1 && Memo::bytes(cased) == 0 && Memo::ids(cased) == 64);
+        }
     }
 
     // Copy and move semantics: copies/moves own independent tables with no dangling pointers into raw_

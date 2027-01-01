@@ -51,6 +51,7 @@ int main() {
     eq(offsetof(AVFrameSideData, size), ff::kSideDataSize, "AVFrameSideData.size");
     eq(AV_FRAME_DATA_DISPLAYMATRIX, ff::kDisplayMatrix, "AV_FRAME_DATA_DISPLAYMATRIX");
     eq(AV_PIX_FMT_YUV420P, ff::kPixFmtYuv420p, "AV_PIX_FMT_YUV420P");
+    eq(AV_PIX_FMT_YUV444P, ff::kPixFmtYuv444p, "AV_PIX_FMT_YUV444P");
     eq(AV_PIX_FMT_NV12, ff::kPixFmtNv12, "AV_PIX_FMT_NV12");
     eq(AV_PIX_FMT_YUV420P10LE, ff::kPixFmtYuv420p10, "AV_PIX_FMT_YUV420P10LE");
     eq(AV_HWDEVICE_TYPE_CUDA, ff::kHwDeviceCuda, "AV_HWDEVICE_TYPE_CUDA");
@@ -64,11 +65,11 @@ int main() {
     eq(offsetof(AVFrame, height), ff::kFrameHeight, "AVFrame.height");
     eq(offsetof(AVFrame, format), ff::kFrameFormat, "AVFrame.format");
     eq(offsetof(AVFrame, pts), ff::kFramePts, "AVFrame.pts");
-    eq(offsetof(AVPacket, pts), ff::kPacketPts, "AVPacket.pts");
     eq(offsetof(AVPacket, stream_index), ff::kPacketStreamIndex, "AVPacket.stream_index");
     eq(AVMEDIA_TYPE_VIDEO, ff::kMediaTypeVideo, "AVMEDIA_TYPE_VIDEO");
     eq(AV_PIX_FMT_RGB24, ff::kPixFmtRgb24, "AV_PIX_FMT_RGB24");
     eq(SWS_BILINEAR, ff::kSwsBilinear, "SWS_BILINEAR");
+    eq(SWS_AREA, ff::kSwsArea, "SWS_AREA");
     eq(SWS_FULL_CHR_H_INT, ff::kSwsFullChrHInt, "SWS_FULL_CHR_H_INT");
     eq(SWS_ACCURATE_RND, ff::kSwsAccurateRnd, "SWS_ACCURATE_RND");
     eq(AVERROR_EOF, ff::kErrorEof, "AVERROR_EOF");

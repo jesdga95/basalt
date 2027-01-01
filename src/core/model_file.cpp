@@ -374,6 +374,10 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
         err = path + ": truncated (" + std::to_string(actual) + " of " + std::to_string(h.file_bytes) + " bytes)";
         return false;
     }
+    if (actual > h.file_bytes) {
+        err = path + ": unexpected trailing bytes (" + std::to_string(actual) + " of " + std::to_string(h.file_bytes) + " bytes)";
+        return false;
+    }
     file_bytes_ = h.file_bytes;
     pack_bytes_ = h.file_bytes;
     part_paths_.push_back(path);
@@ -405,6 +409,10 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
                 return false;
             }
             if (have < pe.bytes) { err = pn + ": truncated"; return false; }
+            if (have > pe.bytes) {
+                err = pn + ": unexpected trailing bytes (" + std::to_string(have) + " of " + std::to_string(pe.bytes) + " bytes)";
+                return false;
+            }
             part_paths_.push_back(pp);
             part_files_.push_back(std::move(part));
             part_bytes.push_back(pe.bytes);

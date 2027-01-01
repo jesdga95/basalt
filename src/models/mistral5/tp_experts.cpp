@@ -159,6 +159,7 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
     for (int r = 0; r < 2; ++r) p.on_rank(r, worker, [&] { synced[r] = cudaStreamSynchronize(nullptr) == cudaSuccess; });
     if (!synced[0] || !synced[1]) return refuse(err, "the tables did not upload");
     p.server = std::thread([&p] { p.serve(); });
+    p.all_main_on_card = tp_all_main_on_card(p.owner, p.NM, p.NE);
     int64_t n[3] = {0, 0, 0};
     for (const uint8_t o : p.owner) ++n[o];
     basalt::log::info("basalt mistral5", "tensor-mode experts: %lld on GPU %d, %lld on GPU %d, %lld through rank 0's doorbell "
@@ -391,6 +392,7 @@ uint64_t TpExpertStore::generation() const { return impl_->gen; }
 bool TpExpertStore::sparse_down() const { return impl_->sparse_down_on; }
 size_t TpExpertStore::down_off() const { return impl_->down_off; }
 bool TpExpertStore::off_card() const { return impl_->server.joinable(); }
+bool TpExpertStore::all_on_card() const { return impl_->all_main_on_card; }
 bool TpExpertStore::frozen() const { return impl_->cfg.diag_tier_frozen; }
 uint64_t TpExpertStore::free_floor() const { return impl_->floor_bytes; }
 
