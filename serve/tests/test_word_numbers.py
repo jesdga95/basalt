@@ -1,7 +1,9 @@
 """The numbers and bullets of a Word file's lists, which the file has as rules and not as text."""
 from __future__ import annotations
 
+import io
 import unittest
+import zipfile
 from unittest import mock
 
 from serve.api import documents, word_numbers
@@ -16,7 +18,7 @@ def listed(num: int, level: int | None = 0) -> str:
     return f'<w:numPr>{at}<w:numId w:val="{num}"/></w:numPr>'
 
 
-def p(text: str = "", num: int | None = None, level: int = 0, style: str = "", more: str = "", mark: str = "") -> str:
+def p(text: str = "", num: int | None = None, level: int | None = 0, style: str = "", more: str = "", mark: str = "") -> str:
     """A paragraph in the list `num`, or in the one of its style."""
     settings = (f'<w:pStyle w:val="{style}"/>' if style else "") + (listed(num, level) if num is not None else "") + more
     words = text if text.startswith("<") else f"<w:r><w:t>{text}</w:t></w:r>" if text else ""
@@ -35,8 +37,8 @@ def numbering(*lists: str, nums: str = "") -> str:
     return f"<w:numbering {W} {MC}>{made}{used}{nums}</w:numbering>"
 
 
-def word(body: str, lists: str | None, styles: str | None = None) -> bytes:
-    beside = {"numbering": lists, "styles": f"<w:styles {W}>{styles}</w:styles>" if styles is not None else None}
+def word(body: str, lists: str | None, styles: str | None = None, notes: str | None = None) -> bytes:
+    beside = {"numbering": lists, "footnotes": notes, "styles": f"<w:styles {W}>{styles}</w:styles>" if styles is not None else None}
     beside = {name: part for name, part in beside.items() if part is not None}
     links = "".join(f'<Relationship Id="{name}" Type="{KIND}/{name}" Target="{name}.xml"/>' for name in beside)
     return office({"word/document.xml": f"<w:document {W} {MC}><w:body>{body}</w:body></w:document>",
@@ -133,13 +135,16 @@ class WordNumbers(unittest.TestCase):
                 ("no number at all", lvl(0, "", "none"), "x"), ("text without a number", lvl(0, "Annex", "none"), "Annex x"),
                 ("one that is hidden", lvl(0, "%1.").replace("</w:lvl>", "<w:rPr><w:vanish/></w:rPr></w:lvl>"), "x"),
                 ("a number of a deeper level", lvl(0, "%1.%2"), "x"), ("a level that is not there", lvl(1, "%2."), "x"),
+                ("nothing between", lvl(0, "%1", more='<w:suff w:val="nothing"/>'), "1x"),
+                ("nothing but the space it ends in", lvl(0, "%1. ", more='<w:suff w:val="nothing"/>'), "1. x"),
                 ("figures filled up", newer, "REQ-007 x"), ("a number without an end", lvl(0, "%1" + "." * 200), "x")):
             with self.subTest(name):
                 self.assertEqual(self.read(word(p("x", 1), numbering(levels))), want)
 
     def test_lists_that_come_from_styles(self):
         styles = (style("Normal", more=' w:default="1"') + style("H1", listed(1, 0)) + style("H2", listed(1, 1))
-                  + style("Based", base="H1") + style("Plain", listed(0, None), "H1") + style("Other", listed(1, 0)))
+                  + style("Based", base="H1") + style("Plain", listed(0, None), "H1") + style("Other", listed(1, 0))
+                  + style("Bare", listed(1, None)))
         unlinked = lvl(0, "%1") + lvl(1, "%1.%2")
         linked = lvl(0, "%1", more='<w:pStyle w:val="H1"/>') + lvl(1, "%1.%2", more='<w:pStyle w:val="H2"/>')
         a, c, d = p("A", style="H1"), p("C", style="H1"), p("D", style="H2")
@@ -151,6 +156,8 @@ class WordNumbers(unittest.TestCase):
                 ("a level is for its own style", a + p("B", style="Other") + c, linked, "1 A|B|2 C"),
                 ("or for the first style with it", a + p("B", style="Other") + c, unlinked, "1 A|B|2 C"),
                 ("the paragraph's own list goes first", p("A", 1, 1, style="Other"), linked, "1.1 A"),
+                ("which keeps the style's level", d + p("A", 1, None, style="H2"), linked, "1.1 D|1.2 A"),
+                ("a style without a level", a + p("B", style="Bare") + c, linked, "1 A|B|2 C"),
                 ("no style of that name", p("A", style="Gone"), linked, "A")):
             with self.subTest(name):
                 self.assertEqual(self.read(word(body, numbering(levels), styles)), want.replace("|", "\n"))
@@ -176,17 +183,30 @@ class WordNumbers(unittest.TestCase):
                  "1. | a\n2. | b"),
                 ("a cell that runs down", table(((count, down), (p("a"), "")), ((count, on), (p("b"), "")),
                                                 ((count, ""), (p("c"), ""))), "1. | a\n | b\n2. | c"),
-                ("a text box counts for itself", p("before", 1) + p(f"{box}<w:r><w:t>after</w:t></w:r>", 1) + p("last", 1),
+                ("text boxes count together", p("before", 1) + p(box) * 2 + p("after", 1),
+                 "1. before\n1. in the box\n\n2. in the box\n\n2. after"),
+                ("and not with the text", p("before", 1) + p(f"{box}<w:r><w:t>after</w:t></w:r>", 1) + p("last", 1),
                  "1. before\n1. in the box\n2. after\n3. last"),
                 ("and is read once", p(f"<w:r><w:t>words</w:t></w:r>{twice}", 1), "1. words\n1. in the box"),
                 ("an empty paragraph", p("a", 1) + count + p("b", 1), "1. a\n2.\n3. b"),
                 ("the end of a section", p("a", 1) + p("", 1, more="<w:sectPr/>") + p("b", 1), "1. a\n\n2. b"),
                 ("a content control", f"<w:sdt><w:sdtContent>{p('a', 1)}</w:sdtContent></w:sdt>{p('b', 1)}", "1. a\n2. b"),
                 ("taken away and put in by a change", p("a", 1) + gone + new, "1. a\n\n2. c"),
+                ("two that a change joined", p("a", 1) + p("b ", 1, mark="<w:del/>") + gone + p("c", 1) + p("d", 1),
+                 "1. a\n2. b\n\nc\n3. d"),
                 ("not what a change replaced", p("a", more=before), "a"),
                 ("after a page break", p("z") + p('<w:r><w:br w:type="page"/><w:t>a</w:t></w:r>', 1), "z\n\n1. a")):
             with self.subTest(name):
                 self.assertEqual(self.read(word(body, numbering(lvl(0, "%1.")))), want)
+
+    def test_lists_that_are_too_large_cost_no_note(self):
+        notes = f"<w:footnotes {W}><w:footnote w:id='2'>{p('Except May.')}</w:footnote></w:footnotes>"
+        data = word(p("<w:r><w:t>Paid</w:t><w:footnoteReference w:id='2'/></w:r>", 1), numbering(lvl(0, "%1.")), notes=notes)
+        self.assertEqual(self.read(data), "1. Paid [footnote 1: Except May.]")
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            size = sum(part.file_size for part in z.infolist() if part.filename.startswith("word/"))
+        with mock.patch.object(documents, "MAX_OFFICE_BYTES", size - 1):
+            self.assertEqual(self.read(data), "Paid [footnote 1: Except May.]")
 
     def test_text_is_read_when_its_lists_cannot_be(self):
         body = p("a", 1) + p("b", 5) + p("c", style="S")

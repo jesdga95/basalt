@@ -794,8 +794,6 @@ def _word(part, main: str, rels: str, base: str) -> str:
     for link in beside(rels):                                          # paths by the id of the relationship, and by its kind
         path = _resolve_ooxml_target(base, link.get("Target", ""))
         links[link.get("Id")] = kinds[link.get("Type", "").rpartition("/")[2]] = path
-    if "numbering" in kinds:
-        beside(kinds["numbering"], lambda lists: write_numbers(root, lists, beside(kinds.get("styles"))))
     before = {section for change in root.iter(f"{_W}sectPrChange") for section in change}            # a tracked change's
     settings, sections = beside(kinds.get("settings")), [s for s in root.iter(f"{_W}sectPr") if s not in before]
     for kind in ("comment", "footnote", "endnote"):                    # comments first: one may stand in a note
@@ -818,6 +816,8 @@ def _word(part, main: str, rels: str, base: str) -> str:
             said[kind][f"[{kind}: {text}]"] = None
     usual = {"numStart": "1", "numRestart": "continuous"}              # from 1 to the end of the file
     counted = not any(e.get(f"{_W}val") != usual[tag] for tag in usual for tree in (settings, *sections) for e in tree.iter(f"{_W}{tag}"))
+    if "numbering" in kinds:         # last: a part too large to read costs the numbers, not a note
+        beside(kinds["numbering"], lambda lists: write_numbers(root, lists, beside(kinds.get("styles"))))
     return "\n".join(filter(None, (*said["header"], _docx(root.find(f"{_W}body"), notes, counted), *said["footer"])))
 
 
