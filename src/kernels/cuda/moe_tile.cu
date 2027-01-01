@@ -417,6 +417,8 @@ void layout_down_by_pairs(const NativeExpertLayout& L, int n_expert, const TileP
     }
 }
 
+}  // namespace
+
 // rows_xh / tile_layout_ok / tile_row_bytes live in moe_tile_peer.cu (peer architectures too).
 
 void gate_up_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* xh, uint16_t* h, void* stream) {
