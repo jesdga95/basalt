@@ -283,7 +283,7 @@ class EngineSlots:
     BDONE_WAIT_S = 2.0   # a leaving consumer waits this long for its slot's BDONE (the request's draft counts)
 
     PASS_MIN = 2048   # a prompt read may give way until the reads that passed it, each at least this long, add up to its own
-    WAIT_MIN = 256    # what a request that passes a waiting one counts at least (_count_pass)
+    WAIT_MIN = 256    # what a request that passes a waiting one counts at least (_count_passed)
 
     def _ask_left(self, held: dict, size: int, adapter: str | None) -> None:
         """Ask the engine what it holds of a prompt (LEFT). It answers between two chunks of a read; until then the prompt
@@ -324,7 +324,7 @@ class EngineSlots:
         whole prompt while the engine has not answered (`asked`, its key in held_tokens). `after_epoch`: this read gave way.
         Requests under half its length pass it until those that came after it add up to its own length (to PASS_MIN when its
         read gave way); then it is next. Longer ones wait for it, so long reads do not take turns."""
-        entry = [plen, int(after_epoch is not None), asked, plen, 0]    # the last: the tokens that passed it (_count_pass)
+        entry = [plen, int(after_epoch is not None), asked, plen, 0]    # the last: the tokens that passed it (_count_passed)
 
         def due(e) -> bool:         # enough has passed it, and no read that gave way goes before it (slot_cv held)
             return e[4] >= self.PASS_MIN if e[1] else e[4] >= e[0] and not self._behind_read(e[0])
@@ -374,13 +374,13 @@ class EngineSlots:
                 del self.wait_lens[at:at + 1]
                 if acquired:
                     if not entry[1]:                    # (one that goes on was counted when it began)
-                        self._count_pass(entry[0], self.wait_lens[:at])
+                        self._count_passed(entry[0], self.wait_lens[:at])
                     self.admitting = getattr(self, "admitting", 0) + 1
                     self.ctl_epoch += 1
                     self.slot_cv.notify_all()
         return True
 
-    def _count_pass(self, tokens: int, before: list) -> None:
+    def _count_passed(self, tokens: int, before: list) -> None:
         """A request of `tokens` takes the control lines and passes those of `before` that are twice as long (slot_cv held). It
         counts for the one that would go first of them: counted for all, a few short ones would make every long one next."""
         passed = [e for e in before if tokens * 2 <= e[0]]
