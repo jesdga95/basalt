@@ -834,28 +834,16 @@ bool ExpertTier::lab_plan() {
     return on;
 }
 
-int ExpertTier::plan_care() {
-    static const int v = [] { const char* e = std::getenv("LAB_PLAN_CARE"); return e != nullptr ? std::atoi(e) : 0; }();
-    return v;
-}
-
 bool ExpertTier::waits_for_reads() const {
     // from 0.4 of a row's weight on hardly any expert is missing: one that is counts as a part of the processor's share. Below it the look ahead (LAB_GHOST), which
     // a planned window cannot do, is worth more than the launches ahead.
     constexpr float kRare = 0.4f;
     static const bool rare = [] { const char* v = std::getenv("LAB_WAIT"); return v != nullptr && std::atof(v) >= kRare && std::strchr(v, ',') == nullptr; }();
-    // LAB_PLAN_CARE=1: a window with careful rows (numbers, marks: some three experts of it are waited for) is planned as well: half of a chat's windows have one, and without the plan they took
-    // 48 ms instead of 27. 2: its careful rows' experts in RAM all count in time, none a layer late.
-    return !rare || (plan_care() == 0 && careful()) || (care_fast_ >= 0.0f && care_fast_ < kRare) || route_tail_skip_ <= 0;
+    return !rare || careful() || (care_fast_ >= 0.0f && care_fast_ < kRare) || route_tail_skip_ <= 0;
 }
 
 bool ExpertTier::see_learns() {
     static const bool on = [] { const char* v = std::getenv("LAB_SEE_LEARN"); return v != nullptr && std::atof(v) > 0; }();
-    return on;
-}
-
-bool ExpertTier::by_row() {
-    static const bool on = [] { const char* v = std::getenv("LAB_ROW_WAIT"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
 

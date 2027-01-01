@@ -465,7 +465,7 @@ bool Session::step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, cons
             const int was = card_;
             for (int c = 0; c < nc_; ++c) {
                 set_card(c);
-                if (lossy_) lossy_->set_row_waits(nullptr), lossy_->set_care(marks, wait, std::min(wait, 0.05f));
+                if (lossy_) lossy_->set_care(marks, wait, std::min(wait, 0.05f));
             }
             set_card(was);
         }
@@ -838,7 +838,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         DS_CUDA(cudaMemcpyAsync(d_drawn_, h_drawn_, sizeof(DrawnPack), cudaMemcpyHostToDevice, stream_));
     for (int c = card_lo; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
     static const bool look_for_nan = std::getenv("LAB_NAN") != nullptr;   // lab
-    if ((lossy_ && look_limit() > 0.0f) || look_for_nan) row_sure(logits_, T, (int) g_.n_vocab, h_sure_, st);   // lab
+    if (look_for_nan) row_sure(logits_, T, (int) g_.n_vocab, h_sure_, st);   // lab
     if (T > 1) {
         if (draw_kernel_) {
             kernels::sample_tokens(logits_, T, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);

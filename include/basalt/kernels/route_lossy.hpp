@@ -20,20 +20,12 @@ struct ResidentTabs {
     static constexpr int kMax = 4;
     const int32_t* t[kMax] = {};
     int n = 0;
-    float ram = 1.f;   ///< lab: the part of --route-prior an expert held in RAM (table value 1) gains; one on a card (0) gains all of it
     float wait = 0.f;  ///< lab: above 0, the tail is what carries less than this part of its token's weight, whatever its rank (1: all of it)
     float wait_ram = 0.f;   ///< lab: the same for an expert held in RAM (table value 1): below it the CPU does not compute it either
-    int ram_most = 0;         ///< lab: above 0, a layer's processor computes at most so many experts of a window for certain, the heaviest ones (the sum of the cubes of their parts of the rows' weights)
-    float ram_under = 0.f;    ///< lab: ... a further one is left out in the rows where it carries less than this part
-    float card_under = 0.f;   ///< lab: an expert on a card is left out where every row that chose it gives it less than this part of its weight (not in rows with care, nor while
-                              ///< the limit for missing ones is a low one: a reply's start)
-    float care_ram = 0.f;    ///< lab: `wait_ram` for the rows with care (live[2])
-    float wait_draft = 0.f; ///< lab: above 0, the drafts' rows (all but a window's first) wait for a missing expert only from this part on
-    /// lab: where not null, on the card: [0] the part a missing expert is waited for from (instead of `wait`), [1] the same for the window's rows
-    /// whose bit is set in [2] (LAB_LOOK, LAB_WAIT_START). Read by every launch, so that a replayed graph sees this window's values.
-    const int32_t* live = nullptr;   ///< [3]: 1: the quick rules for experts in RAM (ram_most) hold in this window, 0: `ram_calm` alone (LAB_AUTO)
+    /// lab: where not null, on the card: [0] the part a missing expert is waited for from (instead of `wait`), [1] the same for the window's rows whose bit is set in [2] (LAB_WAIT_START). Read by
+    /// every launch, so that a replayed graph sees this window's values. [3]: 1: `wait_ram` holds for experts in RAM, 0: `ram_calm` (LAB_AUTO)
+    const int32_t* live = nullptr;
     float heavy = 0.f;     ///< lab: LAB_SEE_LEARN: above 0, `wants` also tells which entries carry at least this part of their token's weight (kWantHeavy, kWantHeavyHere)
-    bool by_row = false;   ///< lab: LAB_ROW_WAIT: live[4 + r] (a float) times the limit for missing experts in row r of the window
     float ram_calm = -1.f;   ///< lab: LAB_AUTO: `wait_ram` of a window without the quick rules (below 0: there is no such choice)
     float quick_wait = 0.f;  ///< lab: LAB_AUTO: `wait` of the quick rules: what they would leave out is counted in every window (counts[7]), whichever hold
     /// lab: 0 on a card, 1 in RAM, 2 nowhere
@@ -50,12 +42,6 @@ struct ResidentTabs {
         bool in = false;
         for (int q = 0; q < n; ++q) in |= t[q][e] >= 0;
         return in;
-    }
-    ROUTE_LOSSY_HD float share(int32_t e) const {
-        if (ram == 1.f) return 1.f;
-        bool card = false;
-        for (int q = 0; q < n; ++q) card |= t[q][e] == 0;
-        return card ? 1.f : ram;
     }
 };
 

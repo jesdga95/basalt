@@ -169,9 +169,8 @@ struct DecodeRequest {
     /// Optional: if non-null and the session verified a draft tree, written with the accepted draft count (0..n_tokens-1),
     /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
     int* tree_accepted = nullptr;
-    /// lab: optional: the most drafts of this window that may count (-1: all). The session wants the row behind them again, with more care
-    /// (LAB_LOOK): the next window then starts with that row's token.
-    int* most_accepted = nullptr;
+    /// lab: the rows behind the first are a reply's drafts, not a prompt's tail, whose rows all count (LAB_WAIT_START).
+    bool drafted = false;
     /// Upper bound on reply tokens left including this window, or zero if unknown. A scheduling hint only.
     int64_t output_remaining = 0;
 };

@@ -18,75 +18,31 @@ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int3
                                                                            int32_t* __restrict__ wants) {
     __shared__ int32_t s_ids[kRouteTailSkipMax];
     __shared__ uint8_t s_tail[kRouteTailSkipMax];   // the entry's weight rank in its token is R or lower
-    __shared__ float s_part[kRouteTailSkipMax], s_worth[kRouteTailSkipMax];   // lab (ram_most): an expert in RAM: its part of the row's weight (2 in a row with care, -1: not in RAM), and its worth in the window
     const int tid = threadIdx.x;
-    s_part[tid] = -1.f;
     bool miss = false;
     if (tid < n) {
         const int32_t e = ids[tid];
         s_ids[tid] = e;
         int32_t tell = e >= 0 && e < n_expert && held.where(e) != 0 ? e : -1;
-        const bool draft = held.wait_draft > 0.f && tid >= k;
-        if (held.wait > 0.f || draft) {
+        if (held.wait > 0.f) {   // lab: by weight
             const int at = e >= 0 && e < n_expert ? held.where(e) : 0;
             const bool careful = held.live != nullptr && k > 0 && tid / k < 32 && (((uint32_t) held.live[2] >> (tid / k)) & 1u);
-            float usual = held.live != nullptr ? __int_as_float(held.live[careful ? 1 : 0]) : draft ? held.wait_draft : held.wait;
-            if (held.by_row && held.live != nullptr && k > 0) usual *= __int_as_float(held.live[4 + min(tid / k, 7)]);
-            const float from = at == 0 ? (careful || usual < 0.4f ? 0.f : held.card_under) : at == 1 ? (careful ? fmaxf(held.wait_ram, held.care_ram) : held.wait_ram) : usual;
+            const bool calm = held.ram_calm >= 0.f && held.live != nullptr && held.live[3] == 0;   // LAB_AUTO
+            const float from = at == 0 ? 0.f : at == 1 ? (calm ? held.ram_calm : held.wait_ram) : held.live != nullptr ? __int_as_float(held.live[careful ? 1 : 0]) : held.wait;
             float sum = 0.f;
             for (int j = tid - tid % k, m = j + k; j < m; ++j) sum += w[j];
             s_tail[tid] = w[tid] < from * sum;
             if (held.heavy > 0.f && e >= 0 && w[tid] >= held.heavy * sum) tell = tell < 0 ? kWantHeavyHere : tell | kWantHeavy;
             miss = from > 0.f;
-            s_part[tid] = at != 1 ? -1.f : careful ? 2.f : w[tid] / (sum + 1e-20f);
+            if (held.quick_wait > 0.f && counts != nullptr && e >= 0 && at == 2 && w[tid] / (sum + 1e-20f) < held.quick_wait)
+                atomicAdd(&counts[7], (unsigned long long) (w[tid] / (sum + 1e-20f) * 1e6f));
         } else {
             s_tail[tid] = route_weight_rank(w, tid, k) >= R;
             miss = e >= 0 && e < n_expert && !held.held(e);
         }
         if (wants != nullptr) wants[tid] = tell;
     }
-    const bool calm = held.ram_calm >= 0.f && held.live != nullptr && held.live[3] == 0;   // LAB_AUTO
-    if (calm && tid < n && s_part[tid] >= 0.f) {
-        const bool careful = tid / k < 32 && (((uint32_t) held.live[2] >> (tid / k)) & 1u);
-        float sum = 0.f;
-        for (int j = tid - tid % k, m = j + k; j < m; ++j) sum += w[j];
-        const float from = careful ? fmaxf(held.ram_calm, held.care_ram) : held.ram_calm;
-        s_tail[tid] = w[tid] < from * sum;
-        miss = from > 0.f;
-    }
-    if (held.quick_wait > 0.f && counts != nullptr && tid < n && ids[tid] >= 0) {
-        const int at = held.where(ids[tid]);
-        float sum = 0.f;
-        for (int j = tid - tid % k, m = j + k; j < m; ++j) sum += w[j];
-        const float part = w[tid] / (sum + 1e-20f);
-        if (at == 2 ? part < held.quick_wait : at == 1 && part < held.ram_under) atomicAdd(&counts[7], (unsigned long long) (part * 1e6f));
-    }
     __syncthreads();
-    if (held.ram_most > 0 && !calm) {
-        float worth = -1.f;   // one entry stands for its expert: the first of the window
-        if (tid < n && s_part[tid] >= 0.f) {
-            bool first = true;
-            for (int j = 0; j < tid && first; ++j) first = s_ids[j] != s_ids[tid];
-            if (first) {
-                worth = 0.f;
-                for (int j = tid; j < n; ++j)
-                    if (s_ids[j] == s_ids[tid]) worth += s_part[j] * s_part[j] * s_part[j];
-            }
-        }
-        s_worth[tid] = worth;
-        __syncthreads();
-        bool light = false;
-        if (tid < n && s_part[tid] >= 0.f && s_part[tid] < held.ram_under) {
-            int f = 0;
-            while (s_ids[f] != s_ids[tid]) ++f;
-            int before = 0;
-            for (int j = 0; j < n; ++j) before += s_worth[j] > s_worth[f] || (s_worth[j] == s_worth[f] && j < f);
-            light = before >= held.ram_most;
-        }
-        __syncthreads();
-        if (light) s_tail[tid] = 1, miss = true;
-        __syncthreads();
-    }
     const bool drop = tid < n && route_tail_drop(s_ids, s_tail, n, tid, miss);
     const int n_miss = __syncthreads_count(miss), n_drop = __syncthreads_count(drop);
     if (drop && counts != nullptr) {   // lab: the weight that goes, in millionths of a token's

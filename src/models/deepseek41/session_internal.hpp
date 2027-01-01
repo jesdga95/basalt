@@ -179,22 +179,12 @@ public:
     bool pairs() const override;
     void set_paired(bool on) override { paired_ = on; }
     bool grows_alone(int64_t positions) const override { return pairs() && (positions > op_[0]->backed_positions() || positions > op_[(size_t) head_]->backed_positions()); }
-    /// lab: LAB_LOOK=p: the lossy flags' second look. A row whose best token has less than the chance p is computed once more with its missing
-    /// experts awaited (those from LAB_LOOK_WAIT of its weight on; all without it), before its pick counts: the window's first row at
-    /// once, a later one as the next window's first row. The other rows wait from LAB_WAIT on.
-    static float look_limit();
-    void batch_care(const model::BatchView& v);   ///< the same for a window that several chats share, on the cards whose rules are on
-    void set_care(uint32_t rows, int64_t pos, int lo = 0, int hi = 2);   ///< bit r: the window's row r is computed with care; `pos`: the window's first position
+    /// lab: LAB_WAIT_START: how long the rows of the next window wait for missing experts, on the cards from `lo` to `hi`. Bit r: row r waits for all of them; `pos`: the window's first position.
+    void set_care(uint32_t rows, int64_t pos, int lo = 0, int hi = 2);
+    void batch_care(const model::BatchView& v);   ///< the same for a window that several chats share
     static const std::vector<std::pair<float, int>>& wait_start();
-    enum : uint8_t { kCareNone, kCare, kCareBehind, kCareEquals, kCareDigit };
-    static const std::vector<uint8_t>& care_ids();   ///< [token] LAB_CARE_IDS=file: the rows of a token of this list are computed with care, one of kCareBehind only behind such a one
-    uint32_t careful_tokens(const int32_t* tokens, int n, int64_t pos) const;
     int64_t reply_from_ = -1;     ///< where the reply began: the first window behind a prompt
-    void look_report(bool again);
-    int64_t careful_pos_ = -1;    ///< the next window's first row is that second look
-    float* h_sure_ = nullptr;     ///< [kMaxWindow] mapped: the last window's rows' chances
-    int64_t looks_[5] = {};       ///< windows, their rows, first rows computed again at once, as the next window's first row, rows with care by the drafter's doubt
-    DsparkDraft last_block_;      ///< the drafter's last guesses with their chances
+    float* h_sure_ = nullptr;     ///< [kMaxWindow] mapped: the last window's rows' chances (LAB_NAN)
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result prepare() override;

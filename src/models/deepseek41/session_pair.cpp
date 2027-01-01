@@ -4,7 +4,7 @@
 
 namespace basalt::models::deepseek41 {
 
-bool Session::halves_apart() const { return split_ && m_.adapters() == nullptr && drafter_ && drafter_card_ == head_ && feat_first_on_[0] < 0 && dump_dir_.empty() && m_.mirrored() < 0 && look_limit() <= 0.0f; }
+bool Session::halves_apart() const { return split_ && m_.adapters() == nullptr && drafter_ && drafter_card_ == head_ && feat_first_on_[0] < 0 && dump_dir_.empty() && m_.mirrored() < 0; }
 
 bool Session::pairs() const {
     static const bool on = [] { const char* v = std::getenv("LAB_PAIR"); return v != nullptr && std::atoi(v) > 1; }();
@@ -24,13 +24,12 @@ model::Result Session::lone_stage0(const model::DecodeRequest& r) {
     half_graphs();
     if (reply_from_ < 0 || r.pos < reply_from_) reply_from_ = r.pos;
     in_prompt_ = false;
-    careful_pos_ = -1;
     ToCard here(*this, 0);
     if (void* const last = m_.half_stream(); last != nullptr && last != stream_) (void) cudaStreamSynchronize((cudaStream_t) last);   // the other chat's half: its rows have crossed, this costs nothing
     m_.half_stream() = stream_;
     err_.clear();
     LossyWindow lossy(*this, 0, 1);
-    if (lossy_ && (!wait_start().empty() || !care_ids().empty())) set_care(care_ids().empty() ? 0u : careful_tokens(r.tokens, T, r.pos), r.pos, 0, 1);
+    if (lossy_ && !wait_start().empty()) set_care(0u, r.pos, 0, 1);
     kv_valid_ = std::min(kv_valid_, r.pos);
     if (flush_features(r.pos, err_) && step_impl(r.tokens, T, r.pos, false, nullptr, nullptr, Half::First)) return {};
     for (cudaStream_t s : {stream_, mix_st_, eng_st_, row_st_}) (void) cudaStreamSynchronize(s);
@@ -48,7 +47,7 @@ model::Result Session::lone_stage1(const model::DecodeRequest& r) {
     {
         LossyWindow lossy(*this, head_, head_ + 1);
         ToCard there(*this, head_);
-        if (lossy_ && (!wait_start().empty() || !care_ids().empty())) set_care(care_ids().empty() ? 0u : careful_tokens(r.tokens, T, r.pos), r.pos, head_, head_ + 1);
+        if (lossy_ && !wait_start().empty()) set_care(0u, r.pos, head_, head_ + 1);
         err_.clear();
         ok = step_impl(r.tokens, T, r.pos, true, T == 1 && r.next_token != nullptr ? r.next_token : r.row_tokens, r.logits, Half::Second);
     }

@@ -1,14 +1,10 @@
 // include/basalt/core/expert_tier_lab.inc - the lab switches' part of ExpertTier's public members (included inside the class, expert_tier.hpp).
     /// lab: LAB_LEARN=N: the experts the routing wanted and a lossy flag left out are read behind the decode, up to N at once, so that the next word finds them in RAM. Called after the layer's own reads; `wants` [n]: experts of `layer` or -1, the weightiest first; `ids` [k]: the experts of the layer's lookup, whose places stay. LAB_LEARN_BESIDE=N: the same beside the look ahead, N more at once, behind every read a layer waits for or will soon
     static int learn_beside();
-    /// lab: LAB_LOOK: from which part of its token's weight on a missing expert is waited for (as LAB_WAIT), from now on: `slow` for the window's rows whose bit is set in `rows`, `fast` for the others.
+    /// lab: LAB_WAIT_START: from which part of its token's weight on a missing expert is waited for (as LAB_WAIT), from now on: `slow` for the window's rows whose bit is set in `rows`, `fast` for the others.
     void set_care(uint32_t rows, float fast, float slow) { care_rows_ = rows, care_fast_ = fast, care_slow_ = slow; }
-    /// LAB_ROW_WAIT=1: the limit of each of the window's first 8 rows, times this (null: 1)
-    void set_row_waits(const float* f) { for (int i = 0; i < 8; ++i) row_waits_[i] = f != nullptr ? f[i] : 1.0f; }
-    static bool by_row(); static bool see_learns();   ///< lab: LAB_SEE_LEARN=rate: the learned maps (LAB_FORESEE) go on learning from what each window's tokens really chose
+    static bool see_learns();   ///< lab: LAB_SEE_LEARN=rate: the learned maps (LAB_FORESEE) go on learning from what each window's tokens really chose
     bool careful() const { return care_fast_ >= 0.0f && care_rows_ != 0; }   ///< does a row of this window wait longer?
-    static int plan_care();   ///< lab: LAB_PLAN_CARE
-    uint32_t in_time() const { return plan_care() == 2 && careful() ? care_rows_ : 0u; }   ///< lab: rows of a planned window none of whose experts comes a layer late
     bool learning() const { return !later_.empty() && (!looks_ahead() || learn_beside() > 0); }
     /// lab: LAB_EARLY=D: a layer's router input is also shown to the router of the layer D further on; the experts it names there and that only the file holds are read in the drive's idle time. `early` starts one such read into a RAM place, never one of `busy` (experts of `layer`); it counts as used now, or the next such read would take its place before the layer comes. False when it is at hand or on its way, or nothing is free.
     static int lab_early();

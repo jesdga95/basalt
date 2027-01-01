@@ -33,7 +33,7 @@ public:
     /// A window's choices [n_tokens][k], the heaviest first, whether they were computed or not (-1: not known). `reach`: how likely each row counts.
     void note_choices(int layer, const int32_t* ids, int n_tokens, int k, const float* reach);
 private:
-    uint32_t care_rows_ = 0; float care_fast_ = -1.0f, care_slow_ = -1.0f, row_waits_[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+    uint32_t care_rows_ = 0; float care_fast_ = -1.0f, care_slow_ = -1.0f;
     int64_t learned_ = 0, unlearned_ = 0, early_reads_ = 0, early_used_ = 0, early_met_ = 0, swapped_ = 0, not_kept_ = 0, not_worth_ = 0;   ///< lab: counts for the report
     Later* early_[kMaxK] = {}; int n_early_ = 0;   ///< [read of the last lookup] the early read it waits for (their entries are the last ones)
     std::vector<uint8_t> named_;             ///< [layer * n_expert + e] read early and not asked for yet

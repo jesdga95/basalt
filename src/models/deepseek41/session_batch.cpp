@@ -83,23 +83,23 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 }
 
 void Session::batch_care(const model::BatchView& v) {
-    if (wait_start().empty() && care_ids().empty() && look_limit() <= 0.0f) return;
+    if (wait_start().empty()) return;
     static const float usual = [] { const char* e = std::getenv("LAB_WAIT"); return e != nullptr ? (float) std::atof(e) : 1.0f; }();
-    static const float slow = [] { const char* e = std::getenv("LAB_LOOK_WAIT"); return e != nullptr ? std::max(1e-6f, (float) std::atof(e)) : wait_start().empty() ? usual : wait_start()[0].first; }();
+    const float slow = wait_start()[0].first;
     uint32_t rows = 0;
     for (int i = 0; i < v.n; ++i) {
         Session* s = static_cast<Session*>(v.ss[i]);
         const model::DecodeRequest& r = v.reqs[i];
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         if (s->reply_from_ < 0 || r.pos < s->reply_from_) s->reply_from_ = r.pos;
-        const bool begins = !wait_start().empty() && r.pos - s->reply_from_ < wait_start()[0].second;
-        const uint32_t care = begins || (r.most_accepted == nullptr && r.n_tokens > 1) ? (sg.rows >= 32 ? ~0u : (1u << sg.rows) - 1u) : care_ids().empty() ? 0u : s->careful_tokens(r.tokens, r.n_tokens, r.pos);
+        const bool begins = r.pos - s->reply_from_ < wait_start()[0].second;
+        const uint32_t care = begins || (!r.drafted && r.n_tokens > 1) ? (sg.rows >= 32 ? ~0u : (1u << sg.rows) - 1u) : 0u;
         if (sg.row0 < 32) rows |= care << sg.row0;
     }
     const int was = card_;
     for (int c = 0; c < nc_; ++c) {
         set_card(c);
-        if (lossy_) lossy_->set_row_waits(nullptr), lossy_->set_care(rows, usual, std::min(slow, usual));
+        if (lossy_) lossy_->set_care(rows, usual, std::min(slow, usual));
     }
     set_card(was);
 }

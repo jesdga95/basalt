@@ -45,8 +45,8 @@ bool ExpertTier::open_route(std::string& err) {
         return true;
     }
     const size_t n = (size_t) n_layers_ * n_expert_;
-    // lab: 12 words more: the thresholds and rows of set_care, the factors of set_row_waits, read on the card (a window's recorded graph would keep a kernel's own arguments for good)
-    if (cudaMalloc((void**) &held_dev_, (n + 12) * 4) != cudaSuccess || cudaHostAlloc((void**) &held_pin_, (n + 12) * 4, cudaHostAllocPortable) != cudaSuccess ||
+    // lab: 4 words more: the thresholds and rows of set_care and which rules hold, read on the card (a window's recorded graph would keep a kernel's own arguments for good)
+    if (cudaMalloc((void**) &held_dev_, (n + 4) * 4) != cudaSuccess || cudaHostAlloc((void**) &held_pin_, (n + 4) * 4, cudaHostAllocPortable) != cudaSuccess ||
         cudaMalloc((void**) &route_counts_, 8 * 8) != cudaSuccess || cudaMemset(route_counts_, 0, 8 * 8) != cudaSuccess ||
         cudaMalloc((void**) &zero_row_, (size_t) s_.n_embd * 4) != cudaSuccess || cudaMemset(zero_row_, 0, (size_t) s_.n_embd * 4) != cudaSuccess ||
         cudaMemset(held_dev_, 0xff, n * 4) != cudaSuccess || cudaEventCreateWithFlags(&held_ev_, cudaEventDisableTiming) != cudaSuccess) {
@@ -139,8 +139,7 @@ void ExpertTier::publish_held(cudaStream_t stream) {
         const size_t at = (size_t) n_layers_ * ne;
         std::memcpy(held_pin_ + at, &care_fast_, 4), std::memcpy(held_pin_ + at + 1, &care_slow_, 4), std::memcpy(held_pin_ + at + 2, &care_rows_, 4);
         held_pin_[at + 3] = quick_ ? 1 : 0;
-        std::memcpy(held_pin_ + at + 4, row_waits_, 32);
-        cudaMemcpyAsync(held_dev_ + at, held_pin_ + at, by_row() ? 48 : 16, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(held_dev_ + at, held_pin_ + at, 16, cudaMemcpyHostToDevice, stream);
     }
     cudaEventRecord(held_ev_, stream);
 }
@@ -148,8 +147,6 @@ void ExpertTier::publish_held(cudaStream_t stream) {
 kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
     kernels::ResidentTabs t;
     if (held_dev_ != nullptr) t.add(held_dev_ + (size_t) layer * n_expert_);
-    static const float ram = std::getenv("LAB_RAM_SHARE") != nullptr ? (float) std::atof(std::getenv("LAB_RAM_SHARE")) : 1.f;   // lab
-    t.ram = ram;
     // lab: LAB_WAIT=x[,x...]: a missing expert is waited for from this part of its token's weight on (one for all layers, or one
     // for each layer of the model); with --route-tail-skip on
     static const std::vector<float> wait = [] {
@@ -163,20 +160,11 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
     }();
     static const float wait_ram = std::getenv("LAB_WAIT_RAM") != nullptr ? (float) std::atof(std::getenv("LAB_WAIT_RAM")) : 0.f;   // lab: the same for experts in RAM
     t.wait_ram = wait_ram;
-    static const float care_ram = std::getenv("LAB_CARE_RAM") != nullptr ? (float) std::atof(std::getenv("LAB_CARE_RAM")) : 0.f;   // lab: ... in the rows with care (LAB_CARE_IDS), where otherwise all of RAM's count
-    t.care_ram = care_ram;
-    static const int ram_most = std::getenv("LAB_RAM_MOST") != nullptr ? std::atoi(std::getenv("LAB_RAM_MOST")) : 0;   // lab: with LAB_RAM_UNDER=part
-    static const float ram_under = std::getenv("LAB_RAM_UNDER") != nullptr ? (float) std::atof(std::getenv("LAB_RAM_UNDER")) : 0.f;
-    t.ram_most = ram_most, t.ram_under = ram_under;
-    static const float card_under = std::getenv("LAB_CARD_UNDER") != nullptr ? (float) std::atof(std::getenv("LAB_CARD_UNDER")) : 0.f;
-    t.card_under = card_under;
-    static const float wait_draft = std::getenv("LAB_WAIT_DRAFT") != nullptr ? (float) std::atof(std::getenv("LAB_WAIT_DRAFT")) : 0.f;   // lab: for the drafts' rows (1: they never wait)
-    t.wait_draft = wait_draft;
     if (!wait.empty()) t.wait = wait[std::min(wait.size() - 1, (size_t) (std::max(s_.profile_layer_lo, 0) + layer))];
     static const bool auto_on = std::getenv("LAB_AUTO") != nullptr;
     static const float ram_calm = std::getenv("LAB_AUTO_RAM") != nullptr ? (float) std::atof(std::getenv("LAB_AUTO_RAM")) : 0.12f;
     if (auto_on && !wait.empty()) t.ram_calm = ram_calm, t.quick_wait = t.wait;
-    if (care_fast_ >= 0.0f && held_dev_ != nullptr) t.wait = 1.0f, t.wait_draft = 0.0f, t.live = held_dev_ + (size_t) n_layers_ * n_expert_, t.by_row = by_row(), t.heavy = see_learns() ? 0.2f : 0.0f;
+    if (care_fast_ >= 0.0f && held_dev_ != nullptr) t.wait = 1.0f, t.live = held_dev_ + (size_t) n_layers_ * n_expert_, t.heavy = see_learns() ? 0.2f : 0.0f;
     return t;
 }
 
