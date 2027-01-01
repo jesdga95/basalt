@@ -250,6 +250,7 @@ void PrefillFfnImpl::detach() {
     }
     for (int i = 0; i < 2; ++i)
         if (h_done_[i]) cudaEventSynchronize(h_done_[i]);
+    for (int i = 0; i < 2; ++i) share_span_armed_[i] = false;
     for (const auto& o : pf_out_) pf_events_.push_back(o.first);
     pf_out_.clear();
     pf_ready_ = 0;
