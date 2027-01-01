@@ -195,10 +195,17 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
         }
         std::string err;
         check(text_table(p8, err) && p8.mx8, "the MXFP8 embedding selects the 8-bit text layout");
-        const uint64_t expected_layer = basalt::core::cuda_malloc_bytes(mx8_bytes(8704, 6656)) +
-                                        basalt::core::cuda_malloc_bytes(mx8_bytes(6656, 4096)) +
-                                        basalt::core::cuda_malloc_bytes(mx8_bytes(2 * 19968, 6656)) +
-                                        basalt::core::cuda_malloc_bytes(mx8_bytes(6656, 19968));
+        LayerSlab slab;
+        check(make_layer_slab(p8, 3, slab), "an MXFP8 layer packs four projections");
+        const auto aligned = [](uint64_t n) { return (n + 4095) & ~4095ull; };
+        const uint64_t o = aligned(mx8_bytes(8704, 6656));
+        const uint64_t gate = o + aligned(mx8_bytes(6656, 4096));
+        const uint64_t down = gate + aligned(mx8_bytes(2 * 19968, 6656));
+        const uint64_t bytes = down + aligned(mx8_bytes(6656, 19968));
+        check(slab.off_qgkv == 0 && slab.off_o == o && slab.off_gate == gate && slab.off_up == down &&
+                  slab.off_down == down && slab.slab_bytes == bytes, "stacked gate and up occupy one aligned slice");
+        const uint64_t expected_layer = basalt::core::cuda_malloc_bytes(bytes);
+        check(packed_layer_weight_bytes(p8)[3] == expected_layer, "the plan rounds the entire MXFP8 layer once");
         const basalt::model::SplitSpec s8 = split_spec_of(p8, 8192, KvType::I8, c, 0, 0, kSplitMargin);
         const uint64_t gcell = ((uint64_t) kv_cell_bytes(KvType::I8, 2, 128) + 15) & ~(uint64_t) 15;
         check(s8.layer[3] == expected_layer + 2 * gcell * 8192, "an 8-bit global layer: its four MXFP8 matrices and its cells");
