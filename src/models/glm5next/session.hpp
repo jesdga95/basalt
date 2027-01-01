@@ -45,8 +45,9 @@ public:
     /// A window of new tokens, greedy: the last row's logits and its argmax, or one pick per row when the engine asks
     /// for them - which is how it checks the rows of a drafted window.
     model::Result decode_window(const model::DecodeRequest& r) override;
-    /// One row of the last window's head logits, for `logprobs=K` and the ppl gate (decode_loop.hpp).
+    /// One row of the last window's head logits, for the ppl gate (decode_loop.hpp).
     model::Result copy_logits(int row, float* out) override;
+    model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
     /// A chunk of a prompt. A read longer than the free device memory carries is run as several windows, the caches
     /// holding everything the next one needs; `rows_after` and `more` therefore ask for nothing here.
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
@@ -117,7 +118,8 @@ private:
     int n_seq_ = 0;
     int n_vocab_ = 0;
     float* logits_ = nullptr;
-    int32_t* pick_ = nullptr;     ///< device: the token the sampler chain chose for the window's last row
+    float* lp_ = nullptr;   ///< device: row_logprobs' rows and scratch for kExpertRows, made with the session
+    int32_t* pick_ = nullptr;     ///< device: kExpertRows tokens, the sampler chain's picks or row_logprobs'
     float* d_bias_ = nullptr;     ///< device: the request's [n_vocab] bias, added by the sampler
     float* d_resample_bias_ = nullptr;  ///< device: optional per-row [n_vocab] bias override for resample_row
     uint32_t* d_mask_ = nullptr;  ///< device: a grammar's packed allow bitmask, for one row drawn again

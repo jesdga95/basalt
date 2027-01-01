@@ -23,6 +23,7 @@ struct Geometry {
     int idx_heads = 0, idx_dim = 0, idx_top_k = 0, idx_pool = 0;
     bool idx_select_tail = true;
     int64_t context_length = 0;
+    int adapter_rank = 0;            ///< highest rank an adapter has at a place; 0: the start has none
     std::vector<int> heads;          ///< per layer
     std::vector<bool> swa;           ///< per layer: a sliding-window layer
     std::vector<bool> indexed;       ///< per layer: owns an indexer (the sparse layers)
