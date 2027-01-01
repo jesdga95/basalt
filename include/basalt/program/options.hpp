@@ -179,6 +179,9 @@ struct CommonOptions {
     /// model file's `vision/mmproj` section in place; its weights stay in pinned host memory; each ENC command borrows
     /// expert-cache slots, encodes in them and refills them.
     bool vision_in_engine = false;
+    /// --serve --vision: RAM budget, in MiB, for the image embeddings the engine retains by handle for
+    /// media-cache requests (0 keeps none)
+    int64_t media_cache_mib = model::flag_default::media_cache_mib;
     /// --serve: how many conversation checkpoints to keep between requests (0 = every request reads its whole prompt
     /// again).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and the PLE history (~118 MB of host
     /// RAM); the KV cache itself is positional and stays where it is.
