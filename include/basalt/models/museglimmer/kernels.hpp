@@ -141,6 +141,7 @@ void attn_prep(const Prep& p, int rows, void* stream);
 /// split in chunks by the row's own key count (so a row's bits do not depend on the other rows), each chunk a block, the
 /// chunks merged by a second kernel. `max_keys` bounds every row's key count (the launch's grid; a captured window passes
 /// a bound that holds for every replay).
+constexpr int kDecChunks = 64;           ///< the chunks a decode row's keys split into at most, in any layer
 struct Attn {
     const float* q = nullptr;            ///< [rows][n_head][hd], prepared
     const int32_t* pos = nullptr;
@@ -150,6 +151,7 @@ struct Attn {
     KvType kv_type = KvType::F16;
     KvSegs kv;
     int64_t max_keys = 0;
+    int max_chunks = kDecChunks;         ///< attn_max_chunks of the whole layer: part of a row's arithmetic
     float* scratch = nullptr;            ///< attn_scratch_floats
     void* act = nullptr;                 ///< the gated output as the next product's bf16 rows (window_gemm.hpp)
     const int32_t* tree = nullptr;       ///< the rows' key tables [rows][kTreeSlots] (kTreeSlots), or null
@@ -193,6 +195,10 @@ struct StageHostKv {
 };
 void stage_host_kv(const StageHostKv& s, void* stream);
 size_t attn_scratch_floats(int rows, int n_head, int hd);
+/// The chunks a row of this (whole) layer's keys split into at most, on a planning card of `sms` multiprocessors
+/// (core::plan_sms): kDecChunks for a window layer, for a full one the count whose blocks take the fewest
+/// waves a chunk (kernels/slices.hpp).
+int attn_max_chunks(const LayerShape& sh, int sms);
 void attn_decode(const Attn& a, int rows, void* stream);
 // A two-card split: pass the second of two INT8 KV heads (128 codes and 2 scales), its queries and gates.
 constexpr int kPeerHeads = 16, kPeerWidth = kPeerHeads * kHeadDim;

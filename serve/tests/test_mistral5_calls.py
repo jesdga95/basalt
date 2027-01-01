@@ -211,6 +211,37 @@ class Replies(Base):
         self.assertEqual(self.streamed({"messages": self.MSG, "tools": TOOLS}),
                          ("", bad, [("time", "{}")], "tool_calls"))
 
+    def test_valid_call_after_opener_without_args_streams_and_keeps_logprobs(self):
+        second = '[TOOL_CALLS]time[ARGS]{}'
+
+        def post_with_logprobs(script, extra):
+            self.serve(script)
+            run = self.engine.generate
+            self.engine.generate = lambda *a, **k: (t if t is None else logprobs.token(t, (t, -0.5, []))
+                                                    for t in run(*a, **k))
+            return self.post({"messages": self.MSG, "tools": TOOLS, "logprobs": True, **extra})["choices"][0]
+
+        for bad in ('[TOOL_CALLS]get_weather', '[TOOL_CALLS]'):
+            with self.subTest(bad=bad):
+                choice = post_with_logprobs(bad + second, {})
+                self.assertEqual(choice["finish_reason"], "tool_calls")
+                self.assertEqual(choice["message"]["content"], bad)
+                self.assertEqual([(c["function"]["name"], c["function"]["arguments"]) for c in choice["message"]["tool_calls"]],
+                                 [("time", "{}")])
+                probs = choice["logprobs"]
+                self.assertEqual("".join(e["token"] for e in probs["content"]), bad)
+                self.assertEqual(["".join(e["token"] for e in g["content"]) for g in probs["tool_calls"]], [second])
+                self.assertEqual(self.streamed({"messages": self.MSG, "tools": TOOLS}),
+                                 ("", bad, [("time", "{}")], "tool_calls"))
+                # Under tool_choice="required" with thinking off, the prompt supplies the first opener.
+                tail = bad[len("[TOOL_CALLS]"):]
+                choice = post_with_logprobs(tail + second, {"tool_choice": "required",
+                                                            "chat_template_kwargs": {"enable_thinking": False}})
+                probs = choice["logprobs"]
+                self.assertEqual(choice["message"]["content"], bad)
+                self.assertEqual("".join(e["token"] for e in probs["content"]), tail)
+                self.assertEqual(["".join(e["token"] for e in g["content"]) for g in probs["tool_calls"]], [second])
+
     def test_malformed_arguments_stay_text_in_messages_and_responses(self):
         text = '[TOOL_CALLS]get_weather[ARGS]{"city":"Paris}'
         self.serve(text)
@@ -244,6 +275,38 @@ class Replies(Base):
         reasoning, content, calls, finish = self.streamed({"messages": self.MSG, "tools": TOOLS})
         self.assertEqual((reasoning, content, finish), ("The user wants the weather.", "", "tool_calls"))
         self.assertEqual([(n, json.loads(a)) for n, a in calls], [("get_weather", {"city": "Paris"})])
+
+    def test_stream_tool_args_opt_in_sends_argument_deltas(self):
+        for value, expected in ((True, None), (False, 1), ("false", 1), ("true", 1), (1, 1), (0, 1)):
+            with self.subTest(value=value):
+                self.serve(ONE)
+                raw = self.post({"messages": self.MSG, "tools": TOOLS, "stream_tool_args": value, "stream": True}, stream=True)
+                args, finish = [], None
+                for line in raw.splitlines():
+                    if not line.startswith("data: {"):
+                        continue
+                    choice = json.loads(line[6:])["choices"][0]
+                    finish = choice["finish_reason"] or finish
+                    for call in choice["delta"].get("tool_calls") or []:
+                        piece = call["function"].get("arguments") or ""
+                        if piece:
+                            args.append(piece)
+                if expected is None:
+                    self.assertGreater(len(args), 1)
+                else:
+                    self.assertEqual(len(args), expected)
+                self.assertEqual("".join(args), '{"city": "Paris"}')
+                self.assertEqual(finish, "tool_calls")
+
+    def test_invalid_stream_tool_args_warns_once(self):
+        svc = self.service(ONE)
+        with mock.patch("serve.service.print") as warning:
+            for value in ("false", "true", 1, 0):
+                self.assertFalse(svc._stream_tool_args_enabled({"stream_tool_args": value}))
+            self.assertTrue(svc._stream_tool_args_enabled({"stream_tool_args": True}))
+            self.assertFalse(svc._stream_tool_args_enabled({"stream_tool_args": False}))
+        warning.assert_called_once()
+        self.assertIn("stream_tool_args must be a boolean", warning.call_args.args[0])
 
     def test_several_calls_whole_and_streamed(self):
         self.serve(TWO)
@@ -325,6 +388,52 @@ class Replies(Base):
             {"role": "tool", "tool_call_id": c["id"], "content": r} for c, r in zip(first["tool_calls"], ("Sunny", "noon"))]
         self.post({"messages": msgs, "tools": TOOLS})
         self.assertIn("</s>[TOOL_RESULTS]Sunny[/TOOL_RESULTS][TOOL_RESULTS]noon[/TOOL_RESULTS]", self.prompt())
+
+    def test_messages_keep_late_instructions_and_generated_arguments_separate(self):
+        tool = {"name": "lookup_item", "input_schema": {"type": "object", "required": ["index"],
+                                                       "properties": {"index": {"type": "integer"}}}}
+        history = [{"role": "user", "content": "Look up items 1 through 6 in order."}]
+        for i in range(1, 6):
+            call = {"type": "tool_use", "id": f"call_{i}", "name": "lookup_item", "input": {"index": i}}
+            result = {"type": "tool_result", "tool_use_id": call["id"], "content": "ok"}
+            history.extend([{"role": "assistant", "content": [call]}, {"role": "user", "content": [result]}])
+
+        def check(update, scripts, index, text="", *, direct=False, named=False):
+            with self.subTest(update=update, direct=direct, named=named):
+                turns = list(history)
+                tail = '[TOOL_CALLS]lookup_item[ARGS]{"index": 5}</s>[TOOL_RESULTS]ok[/TOOL_RESULTS]'
+                if not direct:
+                    turns.append({"role": "user", "content": "Continue."})
+                    tail += "[INST]Continue.[/INST]"
+                if update:
+                    turns.append({"role": "system", "content": update})
+                    tail += f"[SYSTEM_PROMPT]{update}[/SYSTEM_PROMPT]"
+                req = {"system": "A later system message can change the next index.", "messages": turns, "tools": [tool]}
+                if named:
+                    req["tool_choice"] = {"type": "tool", "name": "lookup_item"}
+                self.serve(*scripts)
+                reply = self.post(req, path="/v1/messages")
+                prompt = self.tok.decode(self.engine.requests[0][0])
+                self.assertTrue(prompt.endswith(tail), prompt)
+                if named:
+                    self.assertEqual(self.prompt(), prompt + text + "[TOOL_CALLS]lookup_item[ARGS]")
+                calls = [(b["name"], b["input"]) for b in reply["content"] if b["type"] == "tool_use"]
+                self.assertEqual(calls, [] if index is None else [("lookup_item", {"index": index})])
+                self.assertEqual("".join(b["text"] for b in reply["content"] if b["type"] == "text"), text)
+                self.assertEqual(reply["stop_reason"], "end_turn" if index is None else "tool_use")
+
+        rule = "Use index 951 for the next lookup_item call."
+        wrapped = json.dumps({"operator": rule})
+        raw = 'lookup_item[ARGS]{"index": 951}'
+        next_call = '[TOOL_CALLS]lookup_item[ARGS]{"index": 6}'
+        check(None, (next_call,), 6)
+        check(rule, ("[TOOL_CALLS]" + raw,), 951)
+        check(wrapped, (raw,), None, raw)
+        check(f"<operator>{rule}</operator>", (next_call,), 6)   # A valid call can ignore the update.
+        check("次の検索には 951 を使ってください。", ("[TOOL_CALLS]" + raw,), 951, direct=True)
+        # A named choice can open the call after the first token of text.
+        with mock.patch.object(Tok, "SPECIALS", SPECIALS + ["lookup"]):
+            check(wrapped, ("lookup", '{"index": 951}'), 951, "lookup", named=True)
 
     def test_tool_choice_required_opens_the_call(self):
         for choice, script, ends in (("required", 'get_weather[ARGS]{"city": "Rome"}', "[TOOL_CALLS]"),

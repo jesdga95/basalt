@@ -83,7 +83,11 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     if (mx8) {
         mxa_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
         mxh_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) F));
-        h16_ = c.take<uint16_t>(C * F);
+        // The unfused SwiGLU writes its FP16 rows after attention and consumes them before the next tap.
+        // Keep mxh_ separate because it also holds running sums during staged attention.
+        Carve dead{c.base, qp_at};
+        Carve& hidden = !split && C * F * sizeof(uint16_t) <= attn_pool_bytes ? dead : c;
+        h16_ = hidden.take<uint16_t>(C * F);
         plan_ = c.take<int32_t>(4);
         plan_rows_ = 0;
     } else {
@@ -128,6 +132,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     } else {
         stq_ = StqPromptScratch{};
     }
+    stq_.async_dequant = split && has_stq;
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
     if (use_draft) {
         // A tap and the commit run at a layer's end, where the attention's rows (qp_, qg_, att_) are dead. A split's first

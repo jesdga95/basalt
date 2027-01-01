@@ -90,6 +90,9 @@ def parse_args(description):
                          "tensors' bytes and every other section is copied byte for byte")
     ap.add_argument("--dense-i8-scale", choices=("fp32", "fp16"), default="fp32",
                     help="with --dense-i8: the scales' type (default fp32); the codes are rounded against the stored scale")
+    ap.add_argument("--ple", type=Path, metavar="TABLE.gguf|DONOR.basalt",
+                    help="with --splice PACK and --out: copy the matching Qwen n-gram table verbatim; "
+                         "--dry-run checks the headers and prints both formats")
     ap.add_argument("--ple-q", choices=("iq4_nl", "q8_0"),
                     help="the PLE n-gram table's rows: iq4_nl (90 B/row, what the engine calls the model's own format "
                          "and 24 GiB smaller) or q8_0 (170 B/row, the default; the FP8 source is re-rounded either way); "
@@ -143,6 +146,11 @@ def parse_args(description):
     if a.max_part_gb <= 0:
         ap.error("--max-part-gb must be above 0")
     ModelWriter.section_limit = int(a.max_part_gb * 1e9)
+    if a.ple is not None:
+        allowed = {"splice", "ple", "out", "force", "dry_run", "max_part_gb"}
+        if not a.splice or not a.out or any(v != ap.get_default(k) for k, v in vars(a).items() if k not in allowed):
+            ap.error("--ple requires --splice PACK --out NEW [--dry-run] [--force] [--max-part-gb GB]")
+        return ap, a
     if a.no_checkpoint_mtp:
         if not a.checkpoint or a.sections_from or a.requant_dense_q6k or a.drafter or a.dflash2 or a.splice or a.into:
             ap.error("--no-checkpoint-mtp needs a standalone Qwen4 MoE --checkpoint")

@@ -3,7 +3,7 @@ checked against mistral_common 1.13.1), and the incremental parser of reasoning,
 import unittest
 
 from serve.models import Dialect, dialect_for
-from serve.models.mistral5 import Mistral5, Mistral5Parser, Mistral5Template
+from serve.models.mistral5 import ARGS, CALL, Mistral5, Mistral5Parser, Mistral5Template
 
 tool = {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}
 tc = lambda i, n, a: {"id": i, "type": "function", "function": {"name": n, "arguments": a}}
@@ -176,6 +176,27 @@ class ParserTests(unittest.TestCase):
                 self.assertEqual([c.name for c in calls], ["get_weather", "f"])
                 self.assertEqual(calls[0].arguments, {"city": "Paris"})
 
+    def test_stream_tool_args_opt_in_emits_argument_fragments(self):
+        from serve.models.mistral5 import ARGS, CALL
+
+        dialect = Mistral5()
+        raw = '[TOOL_CALLS]get_weather[ARGS]{"city":"Paris"}'
+        for marked in (False, True):
+            text = raw.replace(CALL, dialect.control_mark(CALL)).replace(ARGS, dialect.control_mark(ARGS)) if marked else raw
+            with self.subTest(marked=marked):
+                ev = parse(list(text), marked=marked, stream_tool_args=True)
+                self.assertEqual(len([e for e in ev if e.kind == "tool_start"]), 1)
+                args = [e.text for e in ev if e.kind == "tool_args"]
+                self.assertGreater(len(args), 1)
+                self.assertEqual("".join(args), '{"city":"Paris"}')
+                self.assertEqual([(e.call.name, e.call.arguments) for e in ev if e.kind == "tool_call"],
+                                 [("get_weather", {"city": "Paris"})])
+                buffered = parse([text], marked=marked)
+                self.assertEqual([e.kind for e in buffered if e.kind.startswith("tool_")],
+                                 ["tool_start", "tool_args", "tool_call"])
+                nonstream = parse([text], marked=marked, stream_tools=False, stream_tool_args=True)
+                self.assertEqual([e.kind for e in nonstream if e.kind.startswith("tool_")], ["tool_call"])
+
     def test_a_call_the_token_cap_cuts_is_dropped_not_text(self):
         head, call = "[THINK]t[/THINK]Looking.", '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
         content = lambda ev: "".join(e.text for e in ev if e.kind == "content")
@@ -197,8 +218,6 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(content(parse([head + call[:-3]])), 'Looking.[TOOL_CALLS]get_weather[ARGS]{"city": "Pari')
 
     def test_newlines_before_a_call_stay_invariant_across_chunk_splits(self):
-        from serve.models.mistral5 import ARGS, CALL
-
         dialect = Mistral5()
         call_mark, args_mark = dialect.control_mark(CALL), dialect.control_mark(ARGS)
         cases = (
@@ -219,6 +238,47 @@ class ParserTests(unittest.TestCase):
                     ev = parse(list(text), marked=marked)
                     self.assertEqual("".join(e.text for e in ev if e.kind == "content"), want)
                     self.assertEqual([(e.call.name, e.call.arguments) for e in ev if e.kind == "tool_call"], [("f", {})])
+
+    def test_a_call_header_without_args_does_not_swallow_the_next_call(self):
+        dialect = Mistral5()
+        call_mark, args_mark = dialect.control_mark(CALL), dialect.control_mark(ARGS)
+        mark = lambda s, m: s.replace(CALL, call_mark).replace(ARGS, args_mark) if m else s
+        cases = (
+            ('[TOOL_CALLS]oops[TOOL_CALLS]f[ARGS]{}', '[TOOL_CALLS]oops', [('f', {})]),
+            ('[TOOL_CALLS][TOOL_CALLS]f[ARGS]{}', '[TOOL_CALLS]', [('f', {})]),
+            ('[TOOL_CALLS] get_weather \n[TOOL_CALLS]f[ARGS]{"a": 1}', '[TOOL_CALLS] get_weather \n', [('f', {'a': 1})]),
+            ('[TOOL_CALLS]a[TOOL_CALLS]b[TOOL_CALLS]f[ARGS]{}', '[TOOL_CALLS]a[TOOL_CALLS]b', [('f', {})]),
+            ('Hello [TOOL_CALLS]oops[TOOL_CALLS]f[ARGS]{}', 'Hello [TOOL_CALLS]oops', [('f', {})]),
+        )
+        for marked in (False, True):
+            for stream in (True, False):
+                for raw, want_text, want_calls in cases:
+                    text = mark(raw, marked)
+                    for cut in range(len(text) + 1):
+                        with self.subTest(marked=marked, stream=stream, raw=raw, cut=cut):
+                            ev = parse([text[:cut], text[cut:]], marked=marked, stream_tools=stream)
+                            self.assertEqual("".join(e.text for e in ev if e.kind == "content"), want_text)
+                            self.assertEqual([(e.call.name, e.call.arguments) for e in ev if e.kind == "tool_call"], want_calls)
+                    with self.subTest(marked=marked, stream=stream, raw=raw, step=1):
+                        ev = parse(list(text), marked=marked, stream_tools=stream)
+                        self.assertEqual("".join(e.text for e in ev if e.kind == "content"), want_text)
+                        self.assertEqual([(e.call.name, e.call.arguments) for e in ev if e.kind == "tool_call"], want_calls)
+        # In marked mode, ordinary literal "[TOOL_CALLS]" text inside a name is not a control opener.
+        literal = call_mark + 'oops[TOOL_CALLS]f' + args_mark + '{}'
+        ev = parse(list(literal), marked=True)
+        self.assertEqual("".join(e.text for e in ev if e.kind == "content"), '[TOOL_CALLS]oops[TOOL_CALLS]f[ARGS]{}')
+        self.assertEqual([e for e in ev if e.kind == "tool_call"], [])
+        # At the token cap, a prior completed broken header stays text while a cut follow-up call is dropped.
+        for marked in (False, True):
+            cut_text = mark('[TOOL_CALLS]oops[TOOL_CALLS]get_weather[ARGS]{"city": "Par', marked)
+            whole_text = mark('[TOOL_CALLS]oops[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}', marked)
+            ev_cut = parse(list(cut_text), capped=True, marked=marked)
+            self.assertEqual("".join(e.text for e in ev_cut if e.kind == "content"), '[TOOL_CALLS]oops')
+            self.assertEqual([e for e in ev_cut if e.kind in ("tool_start", "tool_args", "tool_call")], [])
+            ev_whole = parse(list(whole_text), capped=True, marked=marked)
+            self.assertEqual("".join(e.text for e in ev_whole if e.kind == "content"), '[TOOL_CALLS]oops')
+            self.assertEqual([(e.call.name, e.call.arguments) for e in ev_whole if e.kind == "tool_call"],
+                             [('get_weather', {'city': 'Paris'})])
 
     def test_dialect_is_registered(self):
         self.assertIsInstance(dialect_for("mistral5"), Mistral5)

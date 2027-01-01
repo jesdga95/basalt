@@ -137,6 +137,18 @@ class Spec(unittest.TestCase):
         content = spec["paths"]["/v1/responses"]["post"]["responses"]["200"]["content"]
         self.assertIn("beside `response`", content["text/event-stream"]["schema"]["description"])
 
+    def test_sleep_wait_is_for_the_whole_server(self):
+        spec = openapi.spec()
+        body = spec["paths"]["/sleep"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+        schema = Draft202012Validator(spec["components"]["schemas"][body["$ref"].split("/")[-1]])
+        for req in ({}, {"model": "A"}, {"wait_s": 0}, {"wait_s": 0.25}, {"wait_s": 3600}):
+            schema.validate(req)
+        for req in ({"model": "A", "wait_s": 1}, {"wait_s": -1}, {"wait_s": 3601}, {"wait_s": True}, {"x": 1}):
+            self.assertFalse(schema.is_valid(req), req)
+        wake = spec["paths"]["/wake"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+        wake_schema = Draft202012Validator(spec["components"]["schemas"][wake["$ref"].split("/")[-1]])
+        self.assertFalse(wake_schema.is_valid({"wait_s": 1}))
+
     def test_the_schemas_hold_what_the_server_accepts(self):
         # #2613's review: a text part matches two of ContentPart's branches, a completion names its prompt, and a
         # chat tool names its function inside "function"
