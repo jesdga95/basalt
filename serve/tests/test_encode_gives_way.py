@@ -68,6 +68,17 @@ class GivesWay(unittest.TestCase):
         got, seen = self.beside(e, 100, lambda: e.encode_images(jobs, pixels=[e.ENC_PIXELS] * 4))
         self.assertEqual((got, seen), (["OK 5 1 1 9"] * 4, ["ENC /a /a.o", "EYIELD"]))
 
+    def test_pictures_weigh_the_tokens_of_their_size(self):
+        # four pages in a command each, ten icons, one of unknown size: what is left at each command
+        for pixels, left in (([8 << 20] * 4, [16384, 12288, 8192, 4096]), ([4096] * 10, [40]), ([0, 1 << 20], [3072])):
+            e, weights = self.engine(lambda command: ["ENC OK 5 1 1 9"] * (len(command.split()) // 2)), []
+            e.ENC_PIXELS = 8 << 20
+            e.info |= {"image_tokens_mp": 1024, "image_tokens_most": 4096}
+            e._shorter_waiting = lambda weight, room, weights=weights: weights.append(weight) or 0
+            e.encode_images([(f"/{k}", f"/{k}.o") for k in range(len(pixels))], pixels=pixels)
+            with self.subTest(pixels=pixels):
+                self.assertEqual(list(dict.fromkeys(weights)), left)
+
     def test_a_video_goes_on_from_its_next_group(self):
         def answer(command):
             return ["ENC YIELDED 3"] if command == "EYIELD" else ["ENC OK 9 1 1 9 0.5"] if "from=3" in command else None
