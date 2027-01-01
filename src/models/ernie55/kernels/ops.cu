@@ -227,6 +227,17 @@ void cast_f32_to_f16(const float* x, uint16_t* dst, int64_t total, void* stream)
     }
 }
 
+void cast_f16_to_f32(const uint16_t* x, float* dst, int64_t total, void* stream) {
+    if (total <= 0) return;
+    if ((total & 3) == 0 && (((uintptr_t) x & 7) == 0) && (((uintptr_t) dst & 15) == 0)) {
+        const int64_t n4 = total >> 2;
+        cast_f16_to_f32_vec4_kernel<<<(unsigned) ((n4 + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            (const uint2*) x, (float4*) dst, n4);
+    } else {
+        cast_f16_to_f32_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, dst, total);
+    }
+}
+
 void gather_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream) {
     if (rows <= 0 || n <= 0) return;
     if ((n & 7) == 0 && (((uintptr_t) x_f16 & 15) == 0) && (((uintptr_t) dst & 15) == 0)) {

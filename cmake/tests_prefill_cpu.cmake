@@ -484,6 +484,11 @@ if(BUILD_TESTING)
   target_link_libraries(iq_avx512_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME iq_avx512_test COMMAND iq_avx512_test)
   set_property(TEST iq_avx512_test APPEND PROPERTY LABELS avx512)
+  # i-quant experts as bit planes against the i-quant rows (bitwise), token-count independence and a double reference
+  add_executable(iq_planes_test tests/kernels/cpu/iq_planes_test.cpp)
+  target_link_libraries(iq_planes_test PRIVATE kernels_cpu platform)
+  basalt_cpu_test(NAME iq_planes_test COMMAND iq_planes_test)
+  set_tests_properties(iq_planes_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx512")
 
   # DirectFile has a Linux backend and a Windows backend, and this test covers those two; macOS is not a platform
   # the engine builds for.

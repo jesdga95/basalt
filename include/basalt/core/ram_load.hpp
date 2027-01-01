@@ -40,7 +40,14 @@ RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const s
                const uint8_t** device = nullptr);
 void unpin_ram(void* base, const RamPin& pin);
 
-/// Owns an expert RAM span. Pinning may come from host VMM, otherwise pin_ram registers it after the read.
+/// Registers `base` for `bytes` within `remaining` of the driver's pin budget: a span the budget does not cover whole is
+/// registered slice by slice at `bounds`, and a span with no cut stays unregistered.
+RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds,
+                       bool mapped, const uint8_t** device = nullptr, uint64_t remaining = ~uint64_t(0));
+
+/// Owns an expert RAM span. Pinning may come from host VMM, otherwise pin_ram registers it after the read.  A refused
+/// host VMM mapping (vmm_capped) still leaves the driver's registration budget available for the landed copy, so the
+/// span stays registrable: what the budget does not cover is registered slice by slice and the rest stays pageable.
 /// Ordinary registrations must be removed before reset; allocation-backed pins live until reset.
 class RamAllocation {
 public:
@@ -64,9 +71,7 @@ public:
     uint64_t bytes() const { return bytes_; }
     uint64_t capacity() const { return capacity_; }
     bool allocation_pinned() const { return allocation_pinned_; }
-    bool needs_registration() const {
-        return data_ && !allocation_pinned_ && !(platform::kBoundHostRegistration && vmm_capped_);
-    }
+    bool needs_registration() const { return data_ && !allocation_pinned_; }
 private:
     friend struct RamAllocationFixture;
     uint8_t* data_ = nullptr;
@@ -79,24 +84,37 @@ private:
 };
 
 /// WDDM keeps host VMM mapped into a card up to a multiple of the VRAM that is free there, less a headroom.
-inline constexpr uint64_t kNvmlHeadroom = 512ull << 20, kNvmlPinRatio = 24;
+inline constexpr uint64_t kNvmlHeadroom = 512ull << 20, kNvmlPinRatio = 24,
+                          kCudaHeadroom = 256ull << 20, kSlotsHeadroom = 64ull << 20;
 
 /// The free VRAM of the cards a host VMM span is mapped into: the least of NVML's readings and of cudaMemGetInfo's.
 struct MappedVram {
     int slots_device = -1;   ///< the card that holds the caller's own expert slots
     uint64_t slots = 0;      ///< and their bytes, which NVML counts as used there
-    uint64_t nvml = ~uint64_t(0), cuda = ~uint64_t(0);
+    uint64_t nvml = ~uint64_t(0), cuda = ~uint64_t(0), cuda_other = ~uint64_t(0);
+    uint64_t beside_slots = ~uint64_t(0);   ///< NVML's reading of the card with the slots, as it stands
     bool has_nvml = true;    ///< every card has an NVML reading
 
     void add(int device, uint64_t cuda_free, bool nvml_ok, uint64_t nvml_free) {
         cuda = std::min(cuda, cuda_free);
+        if (slots == 0 || device != slots_device) cuda_other = std::min(cuda_other, cuda_free);
+        else if (nvml_ok) beside_slots = nvml_free;
         if (nvml_ok) nvml = std::min(nvml, nvml_free + (device == slots_device ? slots : 0));
         else has_nvml = false;
+    }
+    /// True while every mapped card still keeps the headroom needed for later staging allocations.
+    /// A card that already holds expert slots starts near the 256 MiB reserve, so it uses a lower floor, and NVML's reading:
+    /// CUDA's is what WDDM leaves this process, which other programs can bring to 0 before the first span. Non-slot cards
+    /// and NVML-less readings keep the full 256 MiB CUDA floor.
+    bool has_headroom() const {
+        // nvml stays at UINT64_MAX without readings. Keep every available reading even if another card has none.
+        if (nvml <= kNvmlHeadroom) return false;
+        if (!has_nvml) return cuda > kCudaHeadroom;
+        return cuda_other > kCudaHeadroom && beside_slots > kSlotsHeadroom;
     }
     /// The host VMM they allow, from NVML's reading or, where a card has none, from cudaMemGetInfo's.
     uint64_t pin_limit() const {
         if (has_nvml) return nvml > kNvmlHeadroom ? (nvml - kNvmlHeadroom) * kNvmlPinRatio : 0;
-        constexpr uint64_t kCudaHeadroom = 256ull << 20;
         return cuda > kCudaHeadroom ? (cuda - kCudaHeadroom) * 64ull : 0;
     }
 };
@@ -147,6 +165,19 @@ bool host_vmm_available_budget(uint64_t& limit, std::string& why, bool all_devic
 uint64_t host_vmm_peer_reserve(int device, uint64_t reserve, uint64_t bytes, uint64_t unit);
 /// Page-aligned cuts at whole-object boundaries; no object may span two registrations.
 std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t> starts, uint64_t end, uint64_t page, uint64_t target);
+/// How many leading slices of `bounds` a registration budget of `cap` bytes pays for: the cuts stay contiguous from 0,
+/// page aligned and inside `bytes`. A span whose request exceeds its budget registers these and keeps the rest pageable.
+inline size_t ram_pin_capped_slices(const std::vector<uint64_t>& bounds, uint64_t bytes, uint64_t page, uint64_t cap) {
+    uint64_t at = 0;
+    size_t n = 0;
+    for (size_t i = 0; i + 1 < bounds.size(); ++i) {
+        const uint64_t off = bounds[i], end = bounds[i + 1];
+        if (off != at || end <= off || end > bytes || !page || off % page || end % page || end > cap) break;
+        at = end;
+        ++n;
+    }
+    return n;
+}
 const uint8_t* ram_pin_alias(const std::vector<uint64_t>& starts, const std::vector<const uint8_t*>& devices, uint64_t off);
 
 /// Kernel memory the GPU driver keeps beside `pinned` bytes of page-locked host memory (its per-page tracking): a plan

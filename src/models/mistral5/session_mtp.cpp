@@ -276,13 +276,17 @@ void Session::draft_chain(int n, int64_t keys) {
         mtp_concat(w.xa, j == 0 ? ds_.hin : w.hn, mt.enorm, mt.hnorm, eps, 1, E, ds_.cat, stream_);
         mx8(w, mt.eh, ds_.cat, 1, ds_.x);
         bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
-        // the routed experts read the block's input before its mixer: they run on the side stream beside the attention and
-        // the shared expert (as a window's blocks)
+        // When step 0 rings RAM experts, route on the main stream first so attention does not delay the doorbell.
         const bool ring = j == 0 && m_.experts()->draft_ram_step0();
+        const int32_t* ids = ring ? moe_route(w, mt.moe, w.xr, 1, true) : nullptr;
         cudaEventRecord(fork_ev_, stream_);
         cudaStreamWaitEvent(side_, fork_ev_, 0);
         std::swap(stream_, side_);
-        moe_start(w, mt.moe, w.xr, 1, ring);   // wait for RAM experts only on the first draft step
+        {
+            const bk::PdlScope pdl(true, true);
+            if (ring) decode_own(w, mt.moe, 1, ids);
+            else moe_start(w, mt.moe, w.xr, 1, false);
+        }
         std::swap(stream_, side_);
         cudaEventRecord(join_ev_, side_);
         bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);

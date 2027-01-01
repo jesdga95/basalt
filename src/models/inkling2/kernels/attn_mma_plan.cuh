@@ -5,10 +5,10 @@
 #include "attn_common.cuh"
 #include "attn_mma_split.cuh"
 
+#include "basalt/kernels/slices.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/throw.hpp"
-#include "slices.hpp"
 #include "window_plan.hpp"
 
 #include <cuda_runtime.h>
@@ -128,7 +128,7 @@ const MmaDevice& mma_device(int dev) {
             if (plan.resident > 0 && std::find(resident.begin(), resident.end(), plan.resident) == resident.end())
                 resident.push_back(plan.resident);
         std::sort(resident.begin(), resident.end());
-        d.slices = slice_count(d.sms, resident, kKvHeads, kWindowMmaSplits, kMaxSplits);
+        d.slices = basalt::kernels::slice_count(d.sms, resident, kKvHeads, kWindowMmaSplits, kMaxSplits);
         check_mma_probe(cudaMemcpyToSymbol(c_slices, &d.slices, sizeof(int)));
         std::string per;
         for (const int r : resident) per += (per.empty() ? "" : "/") + std::to_string(r);
