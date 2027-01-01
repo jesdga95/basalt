@@ -1,5 +1,6 @@
 // Once per model load, before decode graphs are captured.
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/residency.hpp"
 #include "models/mistral5/peer_projection.hpp"
 
 namespace basalt::models::mistral5::asym {
@@ -33,6 +34,23 @@ struct Probe {
     }
 };
 }  // namespace
+
+// Warm only the primary's GDP prefix in the mapped merge after sparse attention.
+Mx8 Stripe::next_gdp_prefix(const Mistral5Model& m, int rows, size_t bi) const {
+    if ((rows != 3 && rows != 4)) return {};
+    const auto& f = m.flags();
+    if (m.adapters() || !automatic_vram_placement(f.expert_cache, f.diag_tier_frozen, f.diag_tier_vram, f.diag_tier_ram))
+        return {};
+    const auto& blocks = m.blocks();
+    if (bi + 1 >= blocks.size() || blocks[bi + 1].b.kind != Kind::Gdp) return {};
+    Mx8 in = blocks[bi + 1].gdp.in;
+    if (!in.w || in.paired || in.K != asym::input || in.rows != 18432) return {};
+    // Keep local-only profiles as controls. Never read the helper suffix or a partial tile.
+    const int suffix = helper_rows(in.w, rows);
+    if (suffix <= 0 || suffix >= in.rows || suffix % 16) return {};
+    in.rows = std::min<int64_t>(in.rows - suffix, 2048);
+    return in;
+}
 
 void Stripe::prepare_vocab(const Mistral5Model& m) {
     if (!m.vproxy() || !m.vhead_scratch()) return;

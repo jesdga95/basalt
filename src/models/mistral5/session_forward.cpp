@@ -691,23 +691,6 @@ void Session::adapted_mlp(Work& w, const Mx8& up, const Mx8& down, int rows) {
     }
 }
 
-// Warm only the primary's GDP prefix in the mapped merge after sparse attention.
-static Mx8 next_gdp_prefix(const Mistral5Model& m, const asym::Stripe* stripe, int rows, size_t bi) {
-    if (!stripe || (rows != 3 && rows != 4)) return {};
-    const auto& f = m.flags();
-    if (m.adapters() || !automatic_vram_placement(f.expert_cache, f.diag_tier_frozen, f.diag_tier_vram, f.diag_tier_ram))
-        return {};
-    const auto& blocks = m.blocks();
-    if (bi + 1 >= blocks.size() || blocks[bi + 1].b.kind != Kind::Gdp) return {};
-    Mx8 in = blocks[bi + 1].gdp.in;
-    if (!in.w || in.paired || in.K != asym::input || in.rows != 18432) return {};
-    // Keep local-only profiles as controls. Never read the helper suffix or a partial tile.
-    const int suffix = stripe->helper_rows(in.w, rows);
-    if (suffix <= 0 || suffix >= in.rows || suffix % 16) return {};
-    in.rows = std::min<int64_t>(in.rows - suffix, 2048);
-    return in;
-}
-
 // The blocks and the head over `rows` rows (tokens and positions staged, the streams embedded): every row's final normed
 // state into the session's tap for a window or w.hn for a prompt, the head over the last `head` rows into the logits. A
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
@@ -796,8 +779,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                            !m_.adapters() && w.latn != w.lat && w.latn != w.xf && w.latn != w.upd &&
                            m_.experts()->off_card() && b.moe.lat_up.w && b.moe.lat_up.rows == E &&
                            b.moe.lat_up.K == g_.n_latent;
-        const Mx8 gdp_prefix = overlap && head == rows && !w.prompt && !adapted_
-                                   ? next_gdp_prefix(m_, stripe, rows, bi) : Mx8{};
+        const Mx8 gdp_prefix = stripe && overlap && head == rows && !w.prompt && !adapted_
+                                   ? stripe->next_gdp_prefix(m_, rows, bi) : Mx8{};
         const auto finish = [&] {
             moe_finish(w, b.moe, rows, true, w.routed, bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr, overlap, gdp_prefix);
         };

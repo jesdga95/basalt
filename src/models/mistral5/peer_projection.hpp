@@ -255,6 +255,7 @@ private:
     }
 
 public:
+    Mx8 next_gdp_prefix(const Mistral5Model& m, int rows, size_t bi) const;
     void tune_proxy(const Mistral5Model& m) {
         try { prepare_vocab(m); }
         catch (const NoSpace&) { for (int& n : send) n = 0; }
