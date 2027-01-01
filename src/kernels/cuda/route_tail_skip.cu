@@ -23,7 +23,6 @@ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int3
     if (tid < n) {
         const int32_t e = ids[tid];
         s_ids[tid] = e;
-        int32_t tell = e >= 0 && e < n_expert && held.where(e) != 0 ? e : -1;
         if (held.wait > 0.f) {   // lab: by weight
             const int at = e >= 0 && e < n_expert ? held.where(e) : 0;
             const bool careful = held.live != nullptr && k > 0 && tid / k < 32 && (((uint32_t) held.live[2] >> (tid / k)) & 1u);
@@ -32,7 +31,6 @@ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int3
             float sum = 0.f;
             for (int j = tid - tid % k, m = j + k; j < m; ++j) sum += w[j];
             s_tail[tid] = w[tid] < from * sum;
-            if (held.heavy > 0.f && e >= 0 && w[tid] >= held.heavy * sum) tell = tell < 0 ? kWantHeavyHere : tell | kWantHeavy;
             miss = from > 0.f;
             if (held.quick_wait > 0.f && counts != nullptr && e >= 0 && at == 2 && w[tid] / (sum + 1e-20f) < held.quick_wait)
                 atomicAdd(&counts[7], (unsigned long long) (w[tid] / (sum + 1e-20f) * 1e6f));
@@ -40,7 +38,7 @@ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int3
             s_tail[tid] = route_weight_rank(w, tid, k) >= R;
             miss = e >= 0 && e < n_expert && !held.held(e);
         }
-        if (wants != nullptr) wants[tid] = tell;
+        if (wants != nullptr) wants[tid] = e >= 0 && e < n_expert && held.where(e) != 0 ? e : -1;
     }
     __syncthreads();
     const bool drop = tid < n && route_tail_drop(s_ids, s_tail, n, tid, miss);

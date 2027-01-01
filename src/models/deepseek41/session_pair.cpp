@@ -73,18 +73,16 @@ void Session::take_sent(int il) {
     std::string err;
     core::ExpertTier* const tier = op_[(size_t) card_]->expert_tier(err);
     if (tier == nullptr) return;
-    static const int most = [] { const char* v = std::getenv("LAB_FORESEE_MOST"); return v != nullptr ? std::clamp(std::atoi(v), 1, 32) : 8; }();
-    int32_t pick[32];
-    int k = 0;
+    std::vector<int32_t> pick;
     const int lo = m_.tier_lo(card_);
     for (const Foresee::Name& n : got) {
         const int l = n.id / g_.n_expert - lo, e = n.id % g_.n_expert;
         if (tier->at_hand_or_coming(l, e)) tier->keep_for_now(l, e, true, 2);
-        else if (k < most) pick[k++] = n.id;
+        else if ((int) pick.size() < Foresee::kReads) pick.push_back(n.id);
     }
-    std::sort(pick, pick + k);
-    for (int i = 0; i < k; ++i) {
-        const int l = pick[i] / g_.n_expert - lo, e = pick[i] % g_.n_expert;
+    std::sort(pick.begin(), pick.end());
+    for (const int32_t id : pick) {
+        const int l = id / g_.n_expert - lo, e = id % g_.n_expert;
         seen_[2] += 1, seen_[3] += tier->early(l, e, nullptr, 0, 1);
         tier->keep_for_now(l, e, true, 2);
     }

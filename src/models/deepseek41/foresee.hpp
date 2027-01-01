@@ -14,13 +14,10 @@ namespace basalt::models::deepseek41 {
 class Foresee {
 public:
     static constexpr int kMost = 2048;   ///< names a window
+    static constexpr int kReads = 8;     ///< reads that the names of one answer begin at most
     struct Name {
         int32_t id;      ///< layer * n_expert + expert
         float score;
-    };
-    struct Lesson {
-        int32_t expert;   ///< counted from the map's first one
-        uint32_t rows;    ///< the rows that leaned on it
     };
 
     /// A map that is asked before a step begins, while the drafter runs: it reads the next token's row of the token table and what some layers read for the token before.
@@ -44,13 +41,6 @@ public:
     /// The names of the last ask once they have landed, best first: how many, or -1 while they have not; each answer is given once.
     int take(const Name*& names);
     void forget() { asked_ = false; }
-    /// The first `kept` rows of the last ask are part of the text now; `truth`: what they really leaned on (row << 20 | id, any layer). The map's last matrix moves a little towards it, for the experts it had
-    /// named and those it had missed (LAB_SEE_LEARN: the step, as a part of what would set the row right at once).
-    void learn(int kept, const std::vector<const std::vector<int32_t>*>& truth, float rate, void* stream);
-    long lessons() const { return lessons_; }
-    /// What the map has learned since: its last matrix as fp16 behind a short head, into `path` (LAB_SEE_SAVE names the folder; a file of numbers of experts, no text). `restore`: true when the file fits this map and was taken over.
-    bool save(const std::string& path) const;
-    bool restore(const std::string& path);
 
 private:
     int k_ = -1, rank_ = 0, n_embd_ = 0, n_ = 0, from_ = 0;   ///< n_: the experts it names, all of the layers from `from_ / n_expert` on
@@ -65,12 +55,6 @@ private:
         Name name[kMost];
     };
     Out* out_ = nullptr;   ///< mapped host memory
-    static constexpr int kLessons = 1024;
-    Lesson* lesson_ = nullptr;   ///< mapped host memory, read by the card behind the last window's end
-    std::vector<int16_t> place_;
-    int named_ = 0;              ///< the names of the last answer; 0: there was none
-    long lessons_ = 0;
-    uint64_t made_of_ = 0;       ///< a sum over the map's file: what was learned belongs to that map alone
     uint32_t seq_ = 0;
     bool asked_ = false;
 };
@@ -79,9 +63,9 @@ private:
 class SeeShared {
 public:
     static bool wanted() { return Foresee::paths() != nullptr; }
-    /// Opens every file of LAB_FORESEE on the card (`device_of(layer)`) that runs its layer, and with LAB_SEE_SAVE=folder what each had learned before.
+    /// Opens every file of LAB_FORESEE on the card (`device_of(layer)`) that runs its layer.
     bool open(const std::function<int(int)>& device_of, int n_embd, int n_expert, int n_layers, std::string& err);
-    ~SeeShared();   ///< with LAB_SEE_SAVE: writes down what the maps have learned
+    ~SeeShared();
     uint64_t bytes() const;
 
     std::vector<std::unique_ptr<Foresee>> maps;

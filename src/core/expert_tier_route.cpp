@@ -164,7 +164,7 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
     static const bool auto_on = std::getenv("LAB_AUTO") != nullptr;
     static const float ram_calm = std::getenv("LAB_AUTO_RAM") != nullptr ? (float) std::atof(std::getenv("LAB_AUTO_RAM")) : 0.12f;
     if (auto_on && !wait.empty()) t.ram_calm = ram_calm, t.quick_wait = t.wait;
-    if (care_fast_ >= 0.0f && held_dev_ != nullptr) t.wait = 1.0f, t.live = held_dev_ + (size_t) n_layers_ * n_expert_, t.heavy = see_learns() ? 0.2f : 0.0f;
+    if (care_fast_ >= 0.0f && held_dev_ != nullptr) t.wait = 1.0f, t.live = held_dev_ + (size_t) n_layers_ * n_expert_;
     return t;
 }
 

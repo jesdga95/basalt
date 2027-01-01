@@ -83,7 +83,7 @@ bool KernelOps::planned_window(int il, int T, const float* w, float* out, float*
     }
     if (tier_->learning()) take_wants(T), lab_quiet(il);
     lab.lap(lab::kIds, lap);
-    take_choices(il, T);
+    take_choices(T);
     int32_t uniq[core::ExpertTier::kMaxK];
     int nu = 0;
     int uidx[kLookupK], start[core::ExpertTier::kMaxK + 1] = {}, tok[kLookupK], row[kLookupK];
@@ -226,16 +226,10 @@ void KernelOps::lab_quiet(int il) const {
     if (!two_windows_ && il > 0) core::LabQueueReads::quiet(2, false);   // nothing stays behind of two windows in flight
 }
 
-void KernelOps::take_choices(int il, int T) {
+void KernelOps::take_choices(int T) {
     n_choice_ = 0;
     const int K = g_.n_used;
     if (core::ExpertTier::lab_rule() != 1 || n_want_ != T * K) return;
-    if (core::ExpertTier::see_learns()) {
-        ++heavy_layers_;
-        for (int t = 0; t < T; ++t)
-            for (int k = 0; k < K; ++k)
-                if (const int32_t e = h_ids_[t * K + k] >= 0 ? h_ids_[t * K + k] : want_[k * T + t]; want_heavy_[k * T + t] && e >= 0) heavy_.push_back(t << 20 | (il * g_.n_expert + e));
-    }
     for (int t = 0; t < T; ++t)
         for (int k = 0; k < K; ++k) choice_[t * K + k] = h_ids_[t * K + k] >= 0 ? h_ids_[t * K + k] : want_[k * T + t];
     n_choice_ = T * K;
@@ -249,9 +243,7 @@ void KernelOps::take_wants(int T) {
     if (w[0] == kIdPending) return;
     for (int t = 0; t < T; ++t)
         for (int r = 0; r < K; ++r) {
-            const int32_t e = w[t * K + r];
-            want_heavy_[r * T + t] = e == kernels::kWantHeavyHere || (e > 0 && (e & kernels::kWantHeavy) != 0);
-            want_[r * T + t] = e < 0 ? -1 : e & (kernels::kWantHeavy - 1);
+            want_[r * T + t] = w[t * K + r];
             w[t * K + r] = kIdPending;
         }
     n_want_ = T * K;

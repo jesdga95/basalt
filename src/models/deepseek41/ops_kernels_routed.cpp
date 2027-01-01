@@ -57,7 +57,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     await_ids(st, T * K);
     if (tier_ && tier_->learning()) take_wants(T), lab_quiet(il);
     lab.lap(lab::kIds, lap);
-    take_choices(il, T);
+    take_choices(T);
     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
     int32_t uniq[core::ExpertTier::kMaxK];
     int nu = 0;
@@ -494,7 +494,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         core::window_sync::host_sync(st);
     }
     lab.lap(lab::kIds, lap);
-    take_choices(il, 1);
+    take_choices(1);
     core::ExpertTier::Lookup lk;
     if (ghost_) gh_t0_ = std::chrono::steady_clock::now();
     if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;

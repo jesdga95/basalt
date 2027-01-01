@@ -333,7 +333,6 @@ private:
     int64_t before_pos_ = -1;
     bool before_out_ = false;                      ///< asked, not taken yet
     long before_n_[4] = {};                        ///< asked, names, not at hand, reads begun
-    void teach_maps(int64_t pos);   ///< lab: LAB_SEE_LEARN: at a window's start: what the last window's rows that stayed really chose
     long seen_[6] = {};     // windows asked, names, not at hand, reads begun, of them for the first card, answers that came after layer +4
     bool foresee(int il, int T, void* stream);
     bool wide_ = false;   // lab: the read at work may take every row through all layers

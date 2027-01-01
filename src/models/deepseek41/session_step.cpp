@@ -258,25 +258,6 @@ cudaGraphExec_t& Session::head_graph(int il, bool with_prev_tail, int T) {
     return head_g_[at + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)];
 }
 
-// lab: a window that did not follow this session's last one (a new prompt, another chat in between) teaches nothing.
-void Session::teach_maps(int64_t pos) {
-    SeeShared* const see = m_.see();
-    static const float rate = [] { const char* v = std::getenv("LAB_SEE_LEARN"); return v != nullptr ? (float) std::atof(v) : 0.0f; }();
-    if (see == nullptr) return;
-    const int64_t at = pos - 1 - see->pos;
-    if (rate > 0 && see->asked_by == this && at >= 0 && at < see->rows) {
-        std::vector<const std::vector<int32_t>*> truth;
-        for (int c = 0; c < nc_; ++c) truth.push_back(op_[(size_t) c]->heavy_choices(nc_ == 1 ? g_.n_layers : c == 0 ? xcut_ : g_.n_layers - xcut_));
-        if (std::none_of(truth.begin(), truth.end(), [](const auto* t) { return t == nullptr; }))
-            for (const auto& map : see->maps) {
-                const int c = m_.card_of(map->layer());
-                ToCard there(*this, c);
-                map->learn((int) at + 1, truth, rate, stream_on(c));
-            }
-    }
-    see->rows = 0;
-}
-
 // lab: asked while the drafter runs on the other card: the drive has its time and that of the step's first layers for what they will need.
 void Session::ask_before(int32_t token, int64_t pos) {
     SeeShared* const see = m_.see();
@@ -298,26 +279,23 @@ void Session::ask_before(int32_t token, int64_t pos) {
 
 void Session::take_before() {
     if (!before_out_) return;
-    static const int most = [] { const char* v = std::getenv("LAB_BEFORE_MOST"); return v != nullptr ? std::clamp(std::atoi(v), 1, 32) : 8; }();
-    static const float from = [] { const char* v = std::getenv("LAB_BEFORE_FROM"); return v != nullptr ? (float) std::atof(v) : -100.0f; }();
     const Foresee::Name* names = nullptr;
     const int n = m_.see()->before->take(names);
     if (n < 0) return;
     before_out_ = false, before_n_[1] += n;
     std::string err;
     core::ExpertTier* const tier[2] = {op_[0]->expert_tier(err), nc_ > 1 ? op_[1]->expert_tier(err) : nullptr};
-    int32_t pick[32];
-    int k = 0;
-    for (int i = 0; i < n && names[i].score >= from; ++i) {
+    std::vector<int32_t> pick;
+    for (int i = 0; i < n; ++i) {
         const int l = names[i].id / g_.n_expert, e = names[i].id % g_.n_expert, c = m_.card_of(l);
         if (tier[c] == nullptr) continue;
         if (tier[c]->at_hand_or_coming(l - m_.tier_lo(c), e)) tier[c]->keep_for_now(l - m_.tier_lo(c), e, true);
-        else if (k < most) pick[k++] = names[i].id;
+        else if ((int) pick.size() < Foresee::kReads) pick.push_back(names[i].id);
     }
-    before_n_[2] += k;
-    std::sort(pick, pick + k);
-    for (int i = 0; i < k; ++i) {
-        const int l = pick[i] / g_.n_expert, e = pick[i] % g_.n_expert, c = m_.card_of(l);
+    before_n_[2] += (long) pick.size();
+    std::sort(pick.begin(), pick.end());
+    for (const int32_t id : pick) {
+        const int l = id / g_.n_expert, e = id % g_.n_expert, c = m_.card_of(l);
         ToCard there(*this, c);
         before_n_[3] += tier[c]->early(l - m_.tier_lo(c), e, nullptr, 0, c != 0 ? 1 : 2);
         tier[c]->keep_for_now(l - m_.tier_lo(c), e, true);
@@ -326,7 +304,7 @@ void Session::take_before() {
         basalt::log::info("basalt deepseek41", "lab before the step: asked %ld times; %.1f names, %.2f of them not at hand, %.2f reads begun a time", before_n_[0], (double) before_n_[1] / before_n_[0], (double) before_n_[2] / before_n_[0], (double) before_n_[3] / before_n_[0]);
 }
 
-// lab: LAB_FORESEE: at layer k's experts the learned map is asked for the later layers' heavy ones; when its names are here, those that nobody holds are read, at most LAB_FORESEE_MOST (8) a window,
+// lab: LAB_FORESEE: at layer k's experts the learned map is asked for the later layers' heavy ones; when its names are here, those that nobody holds are read, at most 8 a window (Foresee::kReads),
 // the best scored ones, the nearest layer first. They come behind every read a layer waits for (LabQueueReads::Job::patient).
 bool Session::foresee(int il, int T, void* stream) {
     if (m_.see() == nullptr || !lossy_ || T > kMaxT) return true;
@@ -337,9 +315,6 @@ bool Session::foresee(int il, int T, void* stream) {
         if (il == r.layer && T <= SeeShared::kRows) DS_CUDA(cudaMemcpyAsync(r.at, normed_, (size_t) T * g_.n_embd * sizeof(float), cudaMemcpyDeviceToHost, (cudaStream_t) stream));
     std::string err;
     core::ExpertTier* tier[2] = {nullptr, nullptr};
-    static const int most = [] { const char* v = std::getenv("LAB_FORESEE_MOST"); return v != nullptr ? std::clamp(std::atoi(v), 1, 32) : 8; }();
-    // LAB_FORESEE_READ=x: from this score on a name is worth a read (the map names from LAB_FORESEE_FROM on).
-    static const float read_from = [] { const char* v = std::getenv("LAB_FORESEE_READ"); return v != nullptr ? (float) std::atof(v) : -100.0f; }();
     for (const auto& see : m_.see()->maps) {
         if (half_ != Half::Whole && m_.card_of(see->layer()) != card_) continue;
         if (il == see->layer()) {
@@ -352,9 +327,8 @@ bool Session::foresee(int il, int T, void* stream) {
         if (n < 0) continue;
         seen_[1] += n, seen_[5] += il > see->layer() + 4;
         if (tier[0] == nullptr) tier[0] = op_[0]->expert_tier(err), tier[1] = nc_ > 1 ? op_[1]->expert_tier(err) : nullptr;
-        int32_t pick[32];
-        int k = 0;
-        for (int i = 0; i < n && k < most; ++i) {
+        std::vector<int32_t> pick;
+        for (int i = 0; i < n && (int) pick.size() < Foresee::kReads; ++i) {
             const int l = names[i].id / g_.n_expert, e = names[i].id % g_.n_expert, c = m_.card_of(l);
             if (half_ == Half::First && c != card_) {
                 sent.push_back(names[i]);
@@ -365,14 +339,14 @@ bool Session::foresee(int il, int T, void* stream) {
                 tier[c]->keep_for_now(l - m_.tier_lo(c), e, c != card_);
                 continue;
             }
-            if (l > il + 1 && names[i].score >= read_from) pick[k++] = names[i].id;
+            if (l > il + 1) pick.push_back(names[i].id);
         }
-        seen_[2] += k;
-        std::sort(pick, pick + k);
-        for (int i = 0; i < k; ++i) {
-            const int l = pick[i] / g_.n_expert, c = m_.card_of(l);
+        seen_[2] += (long) pick.size();
+        std::sort(pick.begin(), pick.end());
+        for (const int32_t id : pick) {
+            const int l = id / g_.n_expert, c = m_.card_of(l);
             ToCard there(*this, c);
-            const bool begun = tier[c]->early(l - m_.tier_lo(c), pick[i] % g_.n_expert, nullptr, 0, c != 0 && card_ == 0 ? 1 : 2);   // 1: the second card's part of the window is still to come
+            const bool begun = tier[c]->early(l - m_.tier_lo(c), id % g_.n_expert, nullptr, 0, c != 0 && card_ == 0 ? 1 : 2);   // 1: the second card's part of the window is still to come
             seen_[3] += begun, seen_[4] += begun && c == 0;
         }
     }
@@ -381,8 +355,8 @@ bool Session::foresee(int il, int T, void* stream) {
         m_.see()->sent = std::move(sent);
     }
     if (il == g_.n_layers - 1 && seen_[0] > 0 && seen_[0] % 200 == 0)
-        basalt::log::info("basalt deepseek41", "lab foresee: %ld windows; a window %.1f names, %.2f of them not at hand, %.2f reads begun (%.2f for the first card), %.0f%% of the answers late, %.0f experts in a lesson", seen_[0],
-                          (double) seen_[1] / seen_[0], (double) seen_[2] / seen_[0], (double) seen_[3] / seen_[0], (double) seen_[4] / seen_[0], 100.0 * (double) seen_[5] / (double) seen_[0], (double) m_.see()->maps.front()->lessons() / (double) seen_[0]);
+        basalt::log::info("basalt deepseek41", "lab foresee: %ld windows; a window %.1f names, %.2f of them not at hand, %.2f reads begun (%.2f for the first card), %.0f%% of the answers late", seen_[0],
+                          (double) seen_[1] / seen_[0], (double) seen_[2] / seen_[0], (double) seen_[3] / seen_[0], (double) seen_[4] / seen_[0], 100.0 * (double) seen_[5] / (double) seen_[0]);
     return true;
 }
 
@@ -520,7 +494,6 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         if (see->before && (before_token_ != tokens[0] || before_pos_ != pos)) ask_before(tokens[0], pos);   // no drafter ran ahead of this step
         before_token_ = -1;
         take_before();
-        teach_maps(pos);
         for (const auto& map : see->maps) map->forget();
         see->asked_by = this, see->pos = pos, see->rows = T;
     }

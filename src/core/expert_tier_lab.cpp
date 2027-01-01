@@ -697,11 +697,6 @@ bool ExpertTier::waits_for_reads() const {
     return !rare || careful() || (care_fast_ >= 0.0f && care_fast_ < kRare) || route_tail_skip_ <= 0;
 }
 
-bool ExpertTier::see_learns() {
-    static const bool on = [] { const char* v = std::getenv("LAB_SEE_LEARN"); return v != nullptr && std::atof(v) > 0; }();
-    return on;
-}
-
 bool ExpertTier::spread(std::string& err) {
     if (homes_.file == 0 || !reads_.is_open() || direct_vram_ssd_ || !peers_.empty() || homes_.main > 0 || !base_cap_.empty() || !ram_class_caps_.empty()) return true;
     const auto t0 = std::chrono::steady_clock::now();
