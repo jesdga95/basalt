@@ -451,17 +451,18 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
                 return false;
         }
     }
-    jw.raise();  // release the next segment's join wait before promotion claims hold the host
-    if (cpu || reading) tier_->promote(tl, lk);
     // When direct P2P signaling orders the primary weighted sum and gap event behind the peer scatter, return before
     // spinning on the peer stream so the host queues the next layer's head graph while both cards finish this layer;
     // the next layer's prepare_for_copy_pump (or end_window) drains the peer stream before reusing staging or slots.
+    // Otherwise the peers finish here, before the join signal below releases the sum that reads their rows.
     const bool defer_peer_finish =
         p2p_join && shared_out != nullptr && il + 1 < g_.n_layers &&
         (split_on || tier_->peer_for(tl + 1) == (peers.empty() ? nullptr : peers[0].p));
     if (!defer_peer_finish)
         for (auto& u : peers)
             if ((!ed_active || u.has) && !u.p->finish(nullptr, err)) return false;
+    jw.raise();  // peer rows are complete; release the next segment's join wait before promotion claims hold the host
+    if (cpu || reading) tier_->promote(tl, lk);
     tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
     tier_->pump(-1, 2 + T);
     for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
@@ -896,17 +897,18 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
                 return false;
         }
     }
-    jw.raise();  // release the next segment's join wait before promotion claims hold the host
-    if (cpu || reading) tier_->promote(tl, lk);
     // When direct P2P signaling orders the primary weighted sum and gap event behind the peer scatter, return before
     // spinning on the peer stream so the host queues the next layer's head graph while both cards finish this layer;
     // the next layer's prepare_for_copy_pump (or end_window) drains the peer stream before reusing staging or slots.
+    // Otherwise the peers finish here, before the join signal below releases the sum that reads their rows.
     const bool defer_peer_finish =
         p2p_join && shared_out != nullptr && il + 1 < g_.n_layers &&
         (split_on || tier_->peer_for(tl + 1) == (peers.empty() ? nullptr : peers[0].p));
     if (!defer_peer_finish)
         for (auto& u : peers)
             if ((!ed_active || u.has) && !u.p->finish(nullptr, err)) return false;
+    jw.raise();  // peer rows are complete; release the next segment's join wait before promotion claims hold the host
+    if (cpu || reading) tier_->promote(tl, lk);
     tier_->mark_gap(st);
     tier_->pump(-1, 3);
     for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
