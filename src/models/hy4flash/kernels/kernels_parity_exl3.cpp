@@ -2,7 +2,7 @@
 // routed-expert MXFP8 prompt chain against a double-precision reference: the reference dequantizes the trellis with
 // the CPU inner-matrix decoder and applies the normalized 128-point Sylvester Hadamard blocks and fp16 suh/svh in
 // double. The dense prompt path (dequant to Q8 planes + prefill::q8::gemm) is compared against the reference and
-// against the decode-path product.
+// against the decode-path product. Prints microbench lines of the dense and EXL3 MXFP8 prompt kernels.
 #include "kernels_parity_common.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -387,6 +387,110 @@ void mxfp8_prompt_case() {
     cudaFree(dblob);
 }
 
+// Microbench: us a call and the achieved GB/s over the bytes the call reads and writes.
+template <class F>
+double bench_us(F&& f, int iters) {
+    for (int i = 0; i < 3; ++i) f();
+    cudaDeviceSynchronize();
+    cudaEvent_t t0, t1;
+    cudaEventCreate(&t0); cudaEventCreate(&t1);
+    cudaEventRecord(t0);
+    for (int i = 0; i < iters; ++i) f();
+    cudaEventRecord(t1);
+    cudaEventSynchronize(t1);
+    float ms = 0.f;
+    cudaEventElapsedTime(&ms, t0, t1);
+    cudaEventDestroy(t0); cudaEventDestroy(t1);
+    return (double) ms * 1e3 / iters;
+}
+void bench_line(const char* what, int64_t cols, int64_t rows, double us, double bytes) {
+    std::printf("bench: %-22s %dx%d: %.1f us (%.1f GB/s)\n", what, cols, rows, us, bytes / us / 1e3);
+}
+
+// Dense EXL3 kernels: dense_mul1_gemm (decode-path product) and dense_mul1_to_q8 (prompt Q8 dequant).
+void bench_exl3_dense() {
+    const int64_t n_in = 1536, rows = 1536;
+    const int k2 = 12, R = 48;
+    const DenseBlob b = make_dense_blob(n_in, rows, k2, 4203);
+    uint8_t* dblob = dev(b.bytes);
+    const std::vector<float> x = randn((size_t) R * (size_t) n_in);
+    float* dx = dev(x);
+    float* dy = devf((size_t) R * (size_t) rows);
+    const size_t sb = bk::dense_mul1_scratch_bytes(bk::kDenseMul1Rows, n_in, rows);
+    const size_t q8b = bk::dense_q8_scratch_bytes(rows, n_in);
+    void *dscr = nullptr, *dq8 = nullptr;
+    cudaMalloc(&dscr, sb);
+    cudaMalloc(&dq8, q8b);
+    const double blob_b = (double) bk::dense_exl3_blob_bytes(n_in, rows, k2);
+    bench_line("dense_mul1_gemm", n_in, rows,
+               bench_us([&] { bk::dense_mul1_gemm(dblob, dx, dy, (int) n_in, (int) rows, R, k2, dscr, sb, nullptr); }, 20),
+               blob_b + (double) R * (n_in + rows) * 4.0);
+    bench_line("dense_mul1_to_q8", n_in, rows,
+               bench_us([&] { bk::dense_mul1_to_q8(dblob, dq8, q8b, (int) n_in, (int) rows, k2, nullptr); }, 20),
+               blob_b + (double) q8b);
+    cudaFree(dblob); cudaFree(dx); cudaFree(dy); cudaFree(dscr); cudaFree(dq8);
+}
+
+// EXL3 MXFP8 prompt kernels at 1536x1536 k2=12, 1024 rows: exl3_expert_to_mxfp8, exl3_act_gu_mxfp8,
+// exl3_swiglu_out_mxfp8 and exl3_down_out.
+void bench_exl3_mxfp8_prompt() {
+    const int64_t L = 1536, F = 1536, rows = 1024;
+    const int k2 = 12;
+    const float limit = 10.0f;
+    const size_t mbytes = (size_t) L * L * k2 / 16;
+    const size_t vbytes = cpu::exl3_vec_bytes(L, F);
+    std::vector<uint8_t> blob(3 * mbytes + vbytes);
+    std::mt19937 gen(5201);
+    fill_trellis(gen, blob.data(), 3 * mbytes);
+    const std::vector<uint16_t> vec = randn_f16(gen, vbytes / 2);
+    std::memcpy(blob.data() + 3 * mbytes, vec.data(), vbytes);
+    const int64_t vec_off = (int64_t) (3 * mbytes);
+    uint8_t* dblob = dev(blob);
+    const size_t stride = bk::exl3_mxfp8_expert_bytes(L, F);
+    std::vector<int32_t> tok((size_t) rows), bounds = {0, rows};
+    for (int i = 0; i < rows; ++i) tok[(size_t) i] = i;
+    const int blocks = (int) mx8::max_blocks(rows, 1);
+    std::vector<int32_t> blkoff((size_t) blocks, 0);
+    blkoff[0] = 0;
+    blkoff[1] = (rows + 127) / 128;
+    int32_t *dtok = dev(tok), *dbounds = dev(bounds), *dblkoff = dev(blkoff);
+    std::vector<unsigned long long> bv = {(unsigned long long) (uintptr_t) dblob};
+    unsigned long long* dblobs = dev(bv);
+    const std::vector<float> x = randn((size_t) rows * L);
+    float* dx = dev(x);
+    uint8_t* dw = nullptr;
+    cudaMalloc(&dw, stride);
+    void *dg = nullptr, *du = nullptr, *dh = nullptr;
+    cudaMalloc(&dg, mx8::act_bytes(rows, L));
+    cudaMalloc(&du, mx8::act_bytes(rows, L));
+    cudaMalloc(&dh, mx8::act_bytes(rows, F));
+    float* dz = devf((size_t) rows * 2 * F);
+    bench_line("exl3_expert_to_mxfp8", L, F,
+               bench_us([&] {
+                   bk::exl3_expert_to_mxfp8((const void* const*) dblobs, 1, L, k2, dw, stride, nullptr);
+               }, 10),
+               (double) (3 * mbytes + vbytes) + (double) stride);
+    bench_line("exl3_act_gu_mxfp8", L, F,
+               bench_us([&] {
+                   bk::exl3_act_gu_mxfp8(dx, dtok, (const void* const*) dblobs, dbounds, 1, L, vec_off, dg, du, rows,
+                                         nullptr);
+               }, 10),
+               (double) rows * L * 4.0 + (double) vbytes + 2.0 * (double) mx8::act_bytes(rows, L));
+    bench_line("exl3_swiglu_out_mxfp8", L, F,
+               bench_us([&] {
+                   bk::exl3_swiglu_out_mxfp8(dz, (const void* const*) dblobs, dbounds, 1, L, F, vec_off, limit, dh,
+                                             rows, nullptr);
+               }, 10),
+               (double) rows * 2 * F * 4.0 + (double) vbytes + (double) mx8::act_bytes(rows, F));
+    bench_line("exl3_down_out", L, F,
+               bench_us([&] {
+                   bk::exl3_down_out(dz, (const void* const*) dblobs, dbounds, 1, L, vec_off, rows, nullptr);
+               }, 10),
+               2.0 * (double) rows * L * 4.0);
+    cudaFree(dblob); cudaFree(dtok); cudaFree(dbounds); cudaFree(dblkoff); cudaFree(dblobs);
+    cudaFree(dx); cudaFree(dw); cudaFree(dg); cudaFree(du); cudaFree(dh); cudaFree(dz);
+}
+
 }  // namespace
 
 void test_exl3_dense() {
@@ -421,8 +525,12 @@ void test_exl3_dense() {
     }
     // (4) prompt Q8 path vs the reference and the decode path, row invariance
     dense_prompt_case();
+    bench_exl3_dense();
 }
 
-void test_exl3_mxfp8_prompt() { mxfp8_prompt_case(); }
+void test_exl3_mxfp8_prompt() {
+    mxfp8_prompt_case();
+    bench_exl3_mxfp8_prompt();
+}
 
 }  // namespace hy4flash_kernels_parity_detail
