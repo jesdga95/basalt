@@ -302,6 +302,7 @@ int device_sms() {
 template <int kTok>
 void launch_idx_score_tc(dim3 g, cudaStream_t s, const float* iq, const float* iw, const int32_t* pos, int n_tokens,
                          const uint8_t* ik, int n_comp, int ratio, float w_scale, float* scores) {
+    require_block_scaled_indexer();
     constexpr size_t kSmem = tc_smem_bytes<kTok>();
     static_assert(kSmem <= 49152, "MXFP4 indexer smem fits in default 48 KB dynamic shared memory");
     idx_score_tc_kernel<kTok><<<g, kTok * 64, kSmem, s>>>(iq, iw, pos, n_tokens, ik, n_comp, ratio, w_scale, scores);
@@ -309,6 +310,7 @@ void launch_idx_score_tc(dim3 g, cudaStream_t s, const float* iq, const float* i
 
 void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const int32_t* pos, int n_tokens,
                    float w_scale, float* scores, cudaStream_t s) {
+    require_block_scaled_indexer();
     const int max_cand = std::min(a.n_comp, std::min(a.cand_blocks, kMaxCandBlocks) * a.block_size);
     const int n_tiles = (max_cand + kTcRows - 1) / kTcRows;
     const int target = std::max(kL2Blocks, (6 * device_sms()) / n_tokens);

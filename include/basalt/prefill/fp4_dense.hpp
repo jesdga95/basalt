@@ -25,6 +25,10 @@ namespace basalt::prefill::fp4_dense {
 /// Bytes of the activation planes (codes, then the scales of the tokens padded to whole 256-token tiles) of `rows`
 /// tokens of `cols` values (a multiple of 256).
 size_t act_bytes(int64_t rows, int64_t cols);
+/// The device memory the compute-capability-11.0 cuBLASLt route takes on first use: its matmul workspace, the
+/// swizzled activation scales and the two FP32 products it writes before the epilogue. Zero elsewhere, so a plan
+/// on another capability reserves nothing it will not use.
+size_t lt_scratch_bytes(int64_t T, int64_t widest);
 
 /// Rounds `rows` rows of x (`ld` floats apart) into the activation planes `act` (act_bytes) and the token scales
 /// gs[rows].

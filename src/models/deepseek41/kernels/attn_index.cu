@@ -251,6 +251,9 @@ void indexer_select(const IndexerArgs& a, const float* qr, const float* x, const
 
 void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int n_tokens, void* workspace, void* stream) {
     if (n_tokens < 1 || n_tokens > kMaxT || a.n_comp < 1) basalt::throw_invalid("indexer_rank: bad args");
+    // Every FP8 score path below is a tensor-core kernel: for one token the two-level kernel is launched right here,
+    // not through run_level2_tc(), so the guard cannot live only in front of the helpers.
+    if (a.format == CacheFormat::Fp8) require_block_scaled_indexer();
     cudaStream_t s = as_stream(stream);
     const IdxWs w = carve(workspace, a.n_comp);
     gemv_bf16(a.w_q, qr, n_tokens, 1280, kIdxHeads * kIdxDim, w.iq, stream);

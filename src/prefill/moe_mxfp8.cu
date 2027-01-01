@@ -1,5 +1,6 @@
 // src/prefill/moe_mxfp8.cu - see include/basalt/prefill/moe_mxfp8.hpp.
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/mxfp8_scale.cuh"
 
 #include <cuda_fp16.h>
@@ -75,6 +76,9 @@ __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((r
 template <int KS, bool BF4 = false>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+    mma_sm110<KS, BF4>(c, a, b0, b1, sfa, sfb);   // mxfp8_scale.cuh: asserts if asked for e2m1
+#else
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
     if constexpr (BF4) {
@@ -91,6 +95,7 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                        "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+#endif
 }
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
@@ -547,7 +552,8 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                         }
 #pragma unroll
                         for (int mt = 0; mt < LiveMT; ++mt)
-                            mma_mxfp8<KS, W4>(acc[mt][r], af[mt], b0, b1, sfa[mt], sfb[r]);
+                            if constexpr (basalt::prefill::fp4::kBlockScaledPromptProducts || !W4)
+                                mma_mxfp8<KS, W4>(acc[mt][r], af[mt], b0, b1, sfa[mt], sfb[r]);
                     }
                 };
                 step.template operator()<0>();
@@ -870,6 +876,10 @@ void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
 
 void run(const Product& p, void* stream) {
     if (p.blocks <= 0 || p.n <= 0) return;
+    if (p.w_mxfp4 && !basalt::prefill::fp4::kBlockScaledPromptProducts) {
+        basalt::log::error("basalt", "prefill mxfp8: MXFP4 (e2m1) weights need a block-scaled warp MMA, which this card does not have");
+        std::exit(1);
+    }
     if (p.down_sectors && (p.colmajor_w4 || !p.w_mxfp4 || p.swiglu || p.ids || p.relu2_act || p.swiglu_act ||
                            p.w_rows != 768 || p.w_cols != 4096)) {
         basalt::log::error("basalt", "prefill mxfp8: bad resident MXFP4 down product");
