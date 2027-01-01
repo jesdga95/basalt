@@ -777,7 +777,9 @@ int main() {
     }
     // An empty slot's start is copied from another slot. 0: the pool holds both, so the copy comes before the admission.
     // 1: it does not, so the room is made and the copy made again, instead of the prompt read. 2: no room yet, so the request waits.
-    for (int mode = 0; mode < 3; ++mode) {
+    // 3 to 5: making the room takes the start out of the slot, to RAM, to disk or away: it is read back from there, or the prompt is
+    // read, and one admission is enough.
+    for (int mode = 0; mode < 6; ++mode) {
         Harness h({1, 2, 3, 4}, 0, 1000);
         h.opts.prompt_cache = 4;
         h.rt.solo_slot = -1;
@@ -793,11 +795,34 @@ int main() {
         h.rt.admit_slot = 1;
         h.rt.admit_max_new = 4;
         h.rt.sess.pool_short = mode != 0;
+        struct Cleanup {
+            std::filesystem::path path;
+            ~Cleanup() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+        } cleanup{std::filesystem::temp_directory_path() /
+                  ("basalt-copy-start-disk-" + std::to_string(basalt::platform::process_id()))};
+        constexpr uint64_t budget = 8u << 20;
+        if (mode == 4) {
+            const auto utf8 = cleanup.path.u8string();
+            CHECK(h.rt.disk.open(std::string(utf8.begin(), utf8.end()), 1, budget, h.err_s));
+        }
         std::string order;
         h.req.on_admit = [&] {
             order += 'a';
             if (mode == 2) return Flow::next;
             h.rt.sess.pool_short = false;
+            if (mode >= 3) {
+                h.rt.bs[0].cached = false;
+                h.rt.bs[0].ids.clear();
+                h.rt.bs[0].checks.clear();
+                basalt::core::SavedConversation left;
+                left.live = ck;
+                left.checkpoints = {ck};
+                if (mode == 3) h.rt.conversations->put(std::move(left));
+                if (mode == 4) {
+                    CHECK(h.rt.disk.put(std::move(left), budget));
+                    h.rt.disk.flush();
+                }
+            }
             h.rt.admit_backed = h.req.n + 4;
             return Flow::proceed;
         };
@@ -810,8 +835,8 @@ int main() {
         CHECK(h.req.prepare_prompt() == Flow::proceed);
         CHECK(h.req.restore() == (mode == 2 ? Flow::next : Flow::proceed));
         CHECK(order == (mode == 0 ? "ca" : mode == 1 ? "cac" : "ca"));
-        if (mode != 2) CHECK(h.req.resume == 3);
-        CHECK(h.rt.bs[0].cached && !h.rt.bs[0].checks.empty());
+        if (mode != 2) CHECK(h.req.resume == (mode == 5 ? 0 : 3));
+        if (mode < 3) CHECK(h.rt.bs[0].cached && !h.rt.bs[0].checks.empty());
     }
     {   // Deferred empty second slot at 131072 context with +749-token growing respell: admit_room() must see and
         // back the full post-respell length.
