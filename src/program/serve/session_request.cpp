@@ -418,7 +418,7 @@ Flow SessionRequest::restore_image() {
     }
     if (r.ok()) r = rt_.restore_running_from(incoming->live.state_a, positions);
     if (r.ok()) r = rt_.session().set_history(incoming->live.ids.data(), positions);
-    rt_.conversations->limit_reuse(0);   // a restore replaced this session's former positional state
+    rt_.conversations->limit_reuse(0, &rt_.session());   // a restore replaced this session's former positional state
     if (!r.ok()) {
         if (wait)
             basalt::log::info("basalt serve", "KV pool: slot %d's request of %lld tokens waits for room to mount its %lld parked tokens (%s)",
@@ -453,6 +453,10 @@ Flow SessionRequest::restore_image() {
         }
     }
     return Flow::proceed;
+}
+
+void SessionRequest::lend_image() {
+    if (rt_.session().reuses_restored_cells()) rt_.conversations->lend(*incoming, &rt_.session());
 }
 
 void SessionRequest::retain_image() {

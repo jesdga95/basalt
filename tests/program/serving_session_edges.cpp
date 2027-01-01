@@ -269,6 +269,157 @@ void serving_session_edges() {
         fixture.finish();
         check(fixture.counts.full_reads == 1, "sharing checkpoints do not turn warm system roots into full rereads");
     }
+    for (const auto& [slots, prompt_cache] : {std::pair{1, 3}, std::pair{2, 2}}) {
+        // A live-slot restore in a pool with room for three states: root 512, the older turn 800, the last user turn
+        // 1400 and the new turn 1800.  The older turn leaves; user_at stays beside root and turn_at as a turn checkpoint.
+        Fixture fixture(true, 16 << 20, slots);
+        auto& rt = *fixture.runtime;
+        fixture.options.prompt_cache = prompt_cache;
+        fixture.options.prompt_cache_root = 256;
+        fixture.options.turn_token = 211;
+        fixture.options.reply_role_token = 3;
+        fixture.options.system_role_token = 1;
+        rt.check_pool = 3;
+        rt.check_bytes = sizeof(Session::Head);
+        std::vector<int32_t> first(810, 17);
+        first[0] = 5;
+        first[512] = 211;
+        first[513] = 2;
+        first[800] = 211;
+        first[801] = 3;
+        check(fixture.admit(0, fixture.hold(first)) == 0, "the first bounded-pool turn reads from the start");
+        fixture.finish();
+        check(rt.bs[0].checks.size() == 2 && rt.bs[0].checks[0].ids.size() == 512 &&
+                  rt.bs[0].checks[0].source == ConvCheckpoint::kRoot && rt.bs[0].checks[1].ids.size() == 800 &&
+                  rt.bs[0].checks[1].source == ConvCheckpoint::kTurnEnd,
+              "the first turn keeps only its root and turn end in a three-state pool");
+        std::vector<int32_t> second = rt.bs[0].ids;
+        const size_t live_size = second.size();
+        check(live_size < 1810, "the generated reply is shorter than the next prompt");
+        second.resize(1810, 17);
+        second[1400] = 211;
+        second[1401] = 2;
+        second[1800] = 211;
+        second[1801] = 3;
+        const int64_t reused = fixture.admit(0, fixture.hold(second));
+        check(reused == (int64_t) live_size, "the second turn restores the live slot's whole conversation");
+        fixture.finish();
+        const auto& kept = rt.bs[0].checks;
+        check(kept.size() == 3 && kept[0].ids.size() == 512 && kept[0].source == ConvCheckpoint::kRoot &&
+                  kept[1].ids.size() == 1400 && kept[1].source == ConvCheckpoint::kTurnEnd &&
+                  kept[2].ids.size() == 1800 && kept[2].source == ConvCheckpoint::kTurnEnd,
+              "a bounded pool keeps the user-turn checkpoint beside root and turn end");
+        std::vector<int32_t> edited = second;
+        edited[1700] = 23;
+        check(fixture.admit(0, fixture.hold(edited)) == 1400,
+              "editing inside the last user turn reuses the retained user-turn checkpoint");
+        fixture.finish();
+        check(fixture.counts.full_reads == 1, "the live-slot restore and user-turn edit add no full prompt read");
+    }
+    // Appending just the reply terminator before the next user turn must not split the read there.
+    // Reuse the last turn end if close; for a long reply preserve the live state before overwriting it.
+    for (const int reply_end : {810, 1100}) {
+        Fixture fixture(true, 0, 2);
+        auto& rt = *fixture.runtime;
+        fixture.options.prompt_cache = 2;
+        fixture.options.prompt_cache_root = 256;
+        fixture.options.turn_token = 211;
+        fixture.options.reply_role_token = 3;
+        rt.check_pool = 3;
+        fixture.sessions[0]->fold_turn_limit = 64;
+        std::vector<int32_t> first(reply_end, 17);
+        first[512] = first[800] = 211;
+        first[513] = 2;
+        first[801] = 3;
+        check(fixture.admit(0, fixture.hold(first)) == 0, "start an append-only chat");
+        fixture.finish();
+        auto second = rt.bs[0].ids;
+        const int64_t live = (int64_t) second.size();
+        second.insert(second.end(), {17, 17, 211, 2});
+        second.resize(1500, 17);
+        second.insert(second.end(), {211, 3, 17});
+        std::vector<int64_t> stops;
+        fixture.sessions[0]->on_read = [&] { stops.push_back(fixture.sessions[0]->state.position); };
+        check(fixture.admit(0, fixture.hold(second)) == live, "an append consumes the full live reply");
+        fixture.finish();
+        fixture.sessions[0]->on_read = {};
+        check(stops == std::vector<int64_t>{1500, 1502}, "no additional prefill for the reply terminator");
+        second[1400] = 23;
+        check(fixture.admit(0, fixture.hold(second)) == (reply_end == 810 ? 800 : live),
+              "the edit replays only from the nearby turn end or the saved live reply");
+        fixture.finish();
+        check(fixture.counts.full_reads == 1, "editing the append does not reread the chat");
+        second[700] = 29;
+        check(fixture.admit(0, fixture.hold(second)) == 512,
+              "editing an older turn still falls back to the preserved system root");
+        fixture.finish();
+        check(fixture.counts.full_reads == 1, "an older edit also avoids rereading the conversation");
+    }
+    // A short system prompt below the configured root threshold is not an editable conversation history.
+    {
+        Fixture fixture(true, 0, 1);
+        fixture.options.prompt_cache_root = 256;
+        fixture.options.turn_token = 211;
+        fixture.options.reply_role_token = 3;
+        fixture.options.system_role_token = 1;
+        std::vector<int32_t> first(803, 17);
+        first[0] = first[105] = first[800] = 211;
+        first[1] = 1;
+        first[106] = 2;
+        first[801] = 3;
+        std::vector<int64_t> stops;
+        fixture.sessions[0]->on_read = [&] { stops.push_back(fixture.sessions[0]->state.position); };
+        check(fixture.admit(0, fixture.hold(first)) == 0, "first user message starts from zero");
+        fixture.finish();
+        check(stops == std::vector<int64_t>{800, 802}, "do not split a first message at a short system prompt");
+    }
+    // A new turn and an edit to it must not strand the preceding editable turn when the chain fits.
+    {
+        Fixture fixture(true, 0, 2);
+        fixture.options.prompt_cache = 4;
+        fixture.options.prompt_cache_root = 256;
+        fixture.options.turn_token = 211;
+        fixture.options.reply_role_token = 3;
+        fixture.sessions[0]->fold_turn_limit = 64;
+        std::vector<int32_t> history(1503, 17);
+        history[512] = history[800] = history[1100] = history[1500] = 211;
+        history[513] = history[1101] = 2;
+        history[801] = history[1501] = 3;
+        check(fixture.admit(0, fixture.hold(history)) == 0, "read a conversation with a shared root");
+        fixture.finish();
+        auto next = fixture.runtime->bs[0].ids;
+        const int64_t live = (int64_t) next.size();
+        next.insert(next.end(), {17, 17, 211, 2});
+        next.resize(1800, 17);
+        next.insert(next.end(), {211, 3, 17});
+        check(fixture.admit(0, fixture.hold(next)) == live, "append from a live reply with an older user turn");
+        fixture.finish();
+        next[1700] = 23;
+        check(fixture.admit(0, fixture.hold(next)) == 1500, "edit the append from its nearby retained turn");
+        fixture.finish();
+        history[1400] = 29;
+        check(fixture.admit(0, fixture.hold(history)) == 1100, "editing the preceding turn still reuses its prefix");
+        fixture.finish();
+    }
+    // Start with history already present. The next request may be assigned a different slot.
+    for (const int slots : {1, 2}) {
+        Fixture fixture(true, 0, slots);
+        fixture.options.prompt_cache = 3;
+        fixture.options.prompt_cache_root = 2048;
+        fixture.options.turn_token = 211;
+        fixture.options.reply_role_token = 3;
+        std::vector<int32_t> history(532, 17);
+        history[105] = history[240] = history[518] = history[529] = 211;
+        history[106] = history[519] = 2;
+        history[241] = history[530] = 3;
+        auto prime = history;
+        prime.insert(prime.begin() + 521, 20);
+        check(fixture.admit(0, fixture.hold(prime)) == 0, "cold history starts from zero");
+        fixture.finish();
+        check(fixture.admit(slots - 1, fixture.hold(history)) == 518,
+              "the receiving slot resumes at the exact last user boundary, excluding the discarded suffix");
+        fixture.finish();
+    }
     const std::string dir = basalt::platform::temp_dir() + "/basalt-serving-state-" +
                             std::to_string(basalt::platform::process_id());
     const std::string spill_dir = dir + "-spill";

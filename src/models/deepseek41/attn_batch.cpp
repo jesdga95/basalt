@@ -5,6 +5,7 @@
 // with the positions, window bounds and top-k ids of the whole chunk held on the device. The window rows of a
 // sub-chunk are staged in a larger ring than the decode ring, which still receives the rows decode will read.
 #include "models/deepseek41/attn_batch.hpp"
+#include "models/deepseek41/prefill_plan.hpp"
 
 #include "basalt/adapter/apply.hpp"
 #include "basalt/core/on_device.hpp"
@@ -41,6 +42,7 @@ constexpr size_t kIndexBudget = 160u << 20;   // bytes of indexer workspace
 // Device bytes of the buffers that do not grow with the chunk, in the order init allocates them.
 struct Sizes {
     size_t xq, kvraw, qr, q, attn, oa, ident, stage, mws, cws, iws, fixed, ad_z;
+    size_t scratch() const { return q + attn + iws + oa + xq; }
 };
 Sizes sizes(CacheFormat f, int adapter_rank) {
     namespace mmq = basalt::prefill::mmq;
@@ -100,9 +102,19 @@ public:
         }
         const size_t C = (size_t) cap_, S = kSub;
         const Sizes z = sizes(c_.format, g_.adapter_rank);
-        bool ok = alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && alloc(&q_, z.q) &&
-                  alloc(&attn_, z.attn) && alloc(&oa_, z.oa) && alloc(&ident_, z.ident) && alloc(&stage_, z.stage) &&
-                  alloc(&mws_, z.mws) && alloc(&cws_, z.cws) && alloc(&iws_, z.iws) &&
+        // Only overwrite scratch. Position metadata and persistent selection tables
+        // keep their own allocations across layers. No borrowed pointer enters allocs_.
+        if (c_.loan) {
+            auto* base = static_cast<uint8_t*>(c_.loan);
+            q_ = reinterpret_cast<float*>(base);
+            attn_ = reinterpret_cast<float*>(base + z.q);
+            iws_ = base + z.q + z.attn;
+            oa_ = reinterpret_cast<float*>(base + z.q + z.attn + z.iws);
+            xq_ = base + z.q + z.attn + z.iws + z.oa;
+        }
+        bool ok = (xq_ || alloc(&xq_, z.xq)) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && (q_ || alloc(&q_, z.q)) &&
+                  (attn_ || alloc(&attn_, z.attn)) && (oa_ || alloc(&oa_, z.oa)) && alloc(&ident_, z.ident) && alloc(&stage_, z.stage) &&
+                  alloc(&mws_, z.mws) && alloc(&cws_, z.cws) && (iws_ || alloc(&iws_, z.iws)) &&
                   alloc(&d_pos_buf_, 5 * C * 4) && alloc(&ids_, C * kTopK * 4) && alloc(&idn_, C * 4) &&
                   alloc(&cand_, C * kMaxCandBlocks * 4) && alloc(&cand_n_, C * 4) &&
                   cudaHostAlloc((void**) &h_pos_, 5 * C * 4, cudaHostAllocPortable) == cudaSuccess &&
@@ -462,6 +474,8 @@ uint64_t attn_batch_fixed_bytes(CacheFormat format, int adapter_rank) {
     const Sizes z = sizes(format, adapter_rank);
     return z.xq + z.kvraw + z.qr + z.q + z.attn + z.oa + z.ident + z.stage + z.mws + z.cws + z.iws + 2 * z.fixed + z.ad_z;
 }
+
+uint64_t attn_batch_scratch_bytes(CacheFormat format, int rank) { return sizes(format, rank).scratch(); }
 
 uint64_t attn_batch_token_bytes() { return kTokenBytes; }
 

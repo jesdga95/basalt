@@ -337,6 +337,11 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         plan_t = tokens;
         fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
     }
+    // Only widen a read that would run as two home windows. Leave full read-ahead alone.
+    const bool widen = !beside && !split_ && !retained && fit.chunk == prefillp::kHomeChunk &&
+                       plan_t >= prefillp::kMaxChunk && prefillp::peer_windows(d, prefillp::kMaxChunk) &&
+                       prefillp::runtime_chunk_bytes(d, prefillp::kMaxChunk, plan_t) + margin <= free_b;
+    if (widen) fit.chunk = prefillp::kMaxChunk;
     if (!fit.chunk) {
         err = "deepseek41: " + fit.error;
         return false;
@@ -345,8 +350,11 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         std::string e;
         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
         void* sts[2] = {stream_on(0), stream_on(head_)};
-        prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
-        const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
+        const bool windows = widen && cap == prefillp::kMaxChunk;
+        prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e)
+                          : make_prefill(m_, *op_[0], stream_on(0), cap, e, windows);
+        const uint64_t after = windows ? margin :
+            prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
         bool fits = prefill_ != nullptr;
         for (int c = 0; fits && c < nc_; ++c) {
             uint64_t f = 0;
