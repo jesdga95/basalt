@@ -194,7 +194,14 @@ struct Dims {
     uint64_t attn_fixed_bytes = 0, attn_token_bytes = 0;   // the batched attention's workspaces
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
     bool native_experts = true;       // some layer's experts run the MMQ products; false: every layer's are STQ/EXL3
+    bool peer_group = false;
+    uint64_t attn_scratch = 0;
 };
+
+inline bool peer_windows(const Dims& d, int cap) {
+    return d.peer_group && cap == kMaxChunk &&
+           d.n_used == 6 && d.n_expert == 384 && d.n_embd == 5120 && d.n_ff_exp == 2304 && !d.stq_dq_bytes;
+}
 
 /// Device bytes that grow with the chunk: streams and scratch rows, router outputs, the expert inputs, the experts' rows
 /// with their row map, the chunk's q8 input buffer, and the attention's positions and selected rows.
@@ -246,6 +253,19 @@ struct Fit {
 inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
     const int64_t pairs = (int64_t) (chunk < tokens ? chunk : tokens) * d.n_used;
     return workspace_bytes(d, chunk) + (pairs >= kAheadPairs ? ahead_bytes(d) : 0);
+}
+
+// CPU and peer dispatch keep the original boundary even when prompt skip drops the first rows.
+inline int peer_split(int chunk, int rows) {
+    static_assert(kMaxChunk == 2 * kHomeChunk);
+    const int skipped = chunk - rows;
+    return chunk > kHomeChunk && skipped < kHomeChunk ? kHomeChunk - skipped : 0;
+}
+
+inline uint64_t runtime_chunk_bytes(const Dims& d, int cap, int tokens) {
+    if (!peer_windows(d, cap)) return chunk_bytes(d, cap, tokens);
+    // No read-ahead ring in this layout. Only scratch that dies before routing may be borrowed.
+    return workspace_bytes(d, cap) - d.attn_scratch;
 }
 
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.

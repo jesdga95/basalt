@@ -167,12 +167,34 @@ bool Session::weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vecto
     return true;
 }
 
-// SLEEP / WAKE: every weight stays on the card, so the session has nothing to lend: ok, no slots, SLEEP goes on to the
-// driver, and the off-card doorbell thread parks while asleep.
-model::Result Session::set_low_memory(bool low, int64_t&) {
-    if (TierExperts* ex = m_.experts(); ex && !low) ex->set_parked(false);
+// SLEEP / WAKE: a dense pack has no expert tier to lend; a pack with routed experts lends its VRAM expert copies on
+// SLEEP (keeping any card or file homes intact) and restores them on WAKE, while parking the off-card doorbell thread.
+model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
+    core::ExpertTier* t = m_.tier();
+    TierExperts* ex = m_.experts();
+    if (ex && !low) ex->set_parked(false);
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the session stream failed"};
-    if (TierExperts* ex = m_.experts(); ex && low) ex->set_parked(true);
+    if (!t) return {};
+    std::string err;
+    const auto sync_experts = [&]() {
+        if (ex && !ex->prompt_begin(stream_, err)) return false;
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            err = "gemma4: the session stream failed";
+            return false;
+        }
+        return true;
+    };
+    if (!sync_experts()) return {model::Status::Error, err};
+    if (low) {
+        t->lend_all();
+    } else {
+        if (!t->reclaim(err, /*restore=*/true)) return {model::Status::Error, err};
+        if (!t->grow(/*live_fit=*/true))
+            return {model::Status::Error, "gemma4: failed to restore the VRAM expert tier copies"};
+    }
+    if (!sync_experts()) return {model::Status::Error, err};
+    if (ex && low) ex->set_parked(true);
+    expert_slots = t->gpu_slots();
     return {};
 }
 

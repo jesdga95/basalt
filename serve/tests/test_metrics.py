@@ -380,6 +380,11 @@ class Http(unittest.TestCase):
         with urllib.request.urlopen(self.base + "/api/logs/stream?after=1", timeout=3) as r:
             self.assertEqual([x["id"] for x in self.log_event(r)["lines"]], [2])
 
+    def test_log_stream_carries_a_lone_surrogate(self):
+        self.svc.logs.add("srv", 'document "a\ud800.pdf" 3 pages é')
+        with urllib.request.urlopen(self.base + "/api/logs/stream", timeout=3) as r:
+            self.assertEqual([x["msg"] for x in self.log_event(r)["lines"]], ['document "a\ud800.pdf" 3 pages é'])
+
     def test_log_stream_empty_and_restart(self):
         with urllib.request.urlopen(self.base + "/api/logs/stream?after=5&instance=old", timeout=3) as r:
             data = self.log_event(r)

@@ -85,7 +85,7 @@ if(_qwen4exp_cuobjdump)
   # qwen4exp and the shared CUDA archives it links into basalt. The linked-binary test checks coverage.
   set(_qwen4exp_kernel_archives
     core kernels kernels_tile window_gemm fp8_tma mmq
-    prefill_i8 prefill_q8 prefill_fp4 prefill_mxfp8 vision_cuda
+    prefill_i8 prefill_q8 prefill_fp4 prefill_mxfp8 prefill_stq vision_cuda
     model_qwen4exp_kernels model_qwen4exp_peer model_qwen4exp_hc_fp8_mix model_qwen4exp_prefill model_qwen4exp_moe_fused)
   set(_qwen4exp_stack_inputs)
   foreach(_archive IN LISTS _qwen4exp_kernel_archives)
@@ -505,7 +505,7 @@ if(BUILD_TESTING)
   target_include_directories(inkling2_window_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME inkling2_window_plan_test COMMAND inkling2_window_plan_test)
   add_executable(inkling2_slices_test src/models/inkling2/kernels/slices_test.cpp)
-  target_include_directories(inkling2_slices_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_include_directories(inkling2_slices_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_cpu_test(NAME inkling2_slices_test COMMAND inkling2_slices_test)
   add_executable(inkling2_expert_map_test src/models/inkling2/expert_map_test.cpp)
   target_include_directories(inkling2_expert_map_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)

@@ -195,17 +195,37 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
         }
         std::string err;
         check(text_table(p8, err) && p8.mx8, "the MXFP8 embedding selects the 8-bit text layout");
-        const uint64_t expected_layer = basalt::core::cuda_malloc_bytes(mx8_bytes(8704, 6656)) +
-                                        basalt::core::cuda_malloc_bytes(mx8_bytes(6656, 4096)) +
-                                        basalt::core::cuda_malloc_bytes(mx8_bytes(2 * 19968, 6656)) +
-                                        basalt::core::cuda_malloc_bytes(mx8_bytes(6656, 19968));
+        LayerSlab slab;
+        check(make_layer_slab(p8, 3, slab), "an MXFP8 layer packs four projections");
+        const auto aligned = [](uint64_t n) { return (n + 4095) & ~4095ull; };
+        const uint64_t o = aligned(mx8_bytes(8704, 6656));
+        const uint64_t gate = o + aligned(mx8_bytes(6656, 4096));
+        const uint64_t down = gate + aligned(mx8_bytes(2 * 19968, 6656));
+        const uint64_t bytes = down + aligned(mx8_bytes(6656, 19968));
+        check(slab.off_qgkv == 0 && slab.off_o == o && slab.off_gate == gate && slab.off_up == down &&
+                  slab.off_down == down && slab.slab_bytes == bytes, "stacked gate and up occupy one aligned slice");
+        const uint64_t expected_layer = basalt::core::cuda_malloc_bytes(bytes);
+        check(packed_layer_weight_bytes(p8)[3] == expected_layer, "the plan rounds the entire MXFP8 layer once");
         const basalt::model::SplitSpec s8 = split_spec_of(p8, 8192, KvType::I8, c, 0, 0, kSplitMargin);
         const uint64_t gcell = ((uint64_t) kv_cell_bytes(KvType::I8, 2, 128) + 15) & ~(uint64_t) 15;
         check(s8.layer[3] == expected_layer + 2 * gcell * 8192, "an 8-bit global layer: its four MXFP8 matrices and its cells");
-        const uint64_t pp_nv = PromptPath::bytes(p8.geo, false, false), pp_mx = PromptPath::bytes(p8.geo, false, false, 0, true);
-        check(pp_mx >= pp_nv + (uint64_t) kChunk * 19968 * 2, "PromptPath::bytes counts an 8-bit pack's fp16 SwiGLU rows");
+        const auto mx_prompt = [](const Geometry& g, bool split) {
+            return PromptPath::bytes(g, false, false, 0, true, 0, split);
+        };
+        check(mx_prompt(p8.geo, true) - mx_prompt(p8.geo, false) == (uint64_t) kChunk * 19968 * sizeof(uint16_t),
+              "the MXFP8 SwiGLU rows borrow attention storage on one card");
+        // The three attention buffers hold 4096 + 8704 + 4096 floats per row, or twice as many FP16 values.
+        Geometry edge = p8.geo;
+        edge.n_ff = 33792;
+        check(mx_prompt(edge, true) - mx_prompt(edge, false) == (uint64_t) edge.chunk * edge.n_ff * sizeof(uint16_t),
+              "MXFP8 SwiGLU reuses the attention pool on an exact fit");
+        edge.n_ff += 256;
+        check(mx_prompt(edge, true) == mx_prompt(edge, false),
+              "MXFP8 SwiGLU keeps separate storage one width step past the pool");
         Geometry g_wide_ff = p8.geo;
         g_wide_ff.n_ff *= 2;
+        check(mx_prompt(g_wide_ff, true) == mx_prompt(g_wide_ff, false),
+              "SwiGLU rows too large for the attention storage keep a separate buffer");
         check(split_pipe_bytes(p8.geo, 4, false, true) == split_pipe_bytes(g_wide_ff, 4, false, true),
               "MXFP8 head_mx_q sizes for E rather than n_ff");
 

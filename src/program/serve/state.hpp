@@ -243,7 +243,7 @@ public:
     /// Whether some other slot can take slot `b`'s cells below `positions`.
     virtual bool checkpoint_copies(int, int64_t) const { return bs.size() > 1 && slots_copy_checkpoints(); }
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
-    virtual void enc_command(const std::string& cmd) = 0;
+    virtual bool enc_command(const std::string& cmd) = 0;   // false: a running slot's window failed
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;
     /// Seconds until the next conversation becomes parkable - one still inside the `kParkAfterBusy` grace - or <0

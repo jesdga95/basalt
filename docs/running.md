@@ -100,7 +100,7 @@ slot by the longest shared prefix, then the least recently used; a conversation 
 session and its parallel subagents (Claude Code's `x-claude-code-session-id`, OpenCode's `X-Session-Id` and `x-session-affinity`, which
 name the parent session), and each conversation keeps the slot its K/V is in. A request that continues none of the session's own slots
 takes an unowned one first (but see the rule for a much longer conversation above), then an empty idle slot before displacing one of its own conversations.
-A request without a session that takes an owned slot clears its previous session binding.
+A request without a session that takes an owned slot clears its previous session binding. Rather than replace a much longer unowned conversation, a sessionless request can reclaim a slot holding fewer than 1,024 tokens from an older session that is entirely idle.
 If a parallel agent shares only a short prefix with a long conversation, it can take a shorter slot from an older session that is entirely idle and has another slot left.
 When all slots are idle and owned, a new session may take an older session's slot if its shared start covers less than half of both its prompt and the matching conversation. The older slot may hold up to the length of the shared start more tokens than the matching conversation.
 With `--max-running` above 1, agents cycling through more conversations than slots may have to read most of a displaced conversation again.
@@ -477,6 +477,11 @@ The Qwen models read a picture's transparent pixels over white.
 
 `--vision-exe PATH` (config: `"vision-exe"` in a model entry) names the sidecar executable of a GPU-number or `cpu` mode; the
 default is `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary.
+
+Encoded pictures and videos are files in a `basalt-vision-*` folder in the temp directory. Between requests they take up to
+`vision-cache-mib` (1 GiB). A server removes its folder when it ends. If it is killed, or its window is closed, the folder
+stays, and the next start with vision removes it. A folder without a `.lock` file beside it, as older versions made them, is
+never removed: delete it while no server runs.
 
 `dynamic` borrows the cache's last slots per image and refills them afterwards, so the cache is identical after. On a
 layer split (`gpu-mode split`) it lends the main card's slots and the later cards keep their own caches; the picture's rows

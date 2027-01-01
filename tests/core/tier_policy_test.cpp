@@ -853,6 +853,16 @@ int main() {
         // Extreme shortage yields 0.
         CHECK(peer_share_tune_budget(100 * MiB, 200 * MiB, 600 * MiB, acc_keep, 0) == 0);
     }
+    // landed file reads: all to the card beside a running CPU batch, else about two thirds; a lone big one to the CPU
+    for (int nc = 0; nc <= 6; ++nc) {
+        const int idle[] = {0, 1, 1, 2, 3, 3, 4};
+        CHECK(ssd_gpu_want(nc, nc, false, false) == idle[nc]);
+        CHECK(ssd_gpu_want(nc, nc, true, false) == nc && ssd_gpu_want(nc, nc, true, true) == nc);
+        CHECK(ssd_gpu_want(nc, nc, false, true) == std::max(nc - 1, 0));
+        CHECK(ssd_gpu_want(nc, 0, false, false) == 0 && ssd_gpu_want(nc, 0, true, false) == 0);
+    }
+    CHECK(ssd_gpu_want(6, 2, false, false) == 2 && ssd_gpu_want(6, 3, true, false) == 3);   // never past the eligible
+    CHECK(ssd_gpu_want(4, 1, false, true) == 1);
     // explicit --resident-budget-gib warning fires only when available RAM room cuts the budget and leaves experts file-backed
     {
         constexpr uint64_t GiB = 1ull << 30;
