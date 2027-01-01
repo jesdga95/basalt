@@ -210,6 +210,7 @@ int cache_size(Context& context) {
         la.k = ss.k;
         la.max_cells = ss.qsa_states[ss.qsa_primary()].max_cells;
         la.serve = o.serve;
+        la.solo = solo_verify(o);
         la.one_card = stages.empty();
         la.slot0_is_solo = slot0_is_solo;
         la.mtp = *context.mtp_on;
@@ -246,7 +247,7 @@ int cache_size(Context& context) {
             }
         }
         context.window_arena_planned =
-            o.serve ? basalt::core::Verifier::arena_bytes(g, la.head, n_vocab, la.k, la.max_cells, rows) : 0;
+            o.serve ? basalt::core::Verifier::arena_bytes(g, la.head, n_vocab, la.k, la.max_cells, rows, la.solo) : 0;
         // the start's graphs of the batch windows' bucketed row counts: what is left beside every expert, never a slot of
         // the expert cache
         o.window_graph_bytes =

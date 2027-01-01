@@ -63,7 +63,7 @@ class DsparkDrafter;
 class Prefill;
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
-constexpr int kMaxSecondCards = 4;
+constexpr int kMaxSecondCards = 8;
 
 /// The drafter's weights ride with the card that runs it (context_policy.hpp's choose_drafter_card): its scratch takes
 /// this much beside them whatever the session count.
