@@ -106,6 +106,24 @@ int run_draft_policy_test() {
         check(p.choose(4, 5, 40).lookup, "a size measured long ago is probed again");
     }
     {
+        DraftPolicy p(16, 0.03, true, 1.0, true);
+        for (int i = 0; i < 8; ++i) p.observe_cost(2, 1.35);
+        const float near_tie = 0.34f;
+        const double cost_before = p.cost_ms(8), short_before = p.lookup_rate(4), sampled_before = p.lookup_rate(30, true);
+        for (int i = 0; i < 40; ++i) {
+            p.observe_lookup(8, 7, 30, false);
+            p.observe_lookup(8, 0, 0, false);
+        }
+        const double greedy = p.lookup_rate(30);
+        check(greedy > 0.99 && p.lookup_rate(30, true) == sampled_before && p.lookup_rate(4) == short_before,
+              "shared suffix successes train only their greedy bucket; series do not train short matches");
+        for (int i = 0; i < 40; ++i) p.observe_lookup(8, 0, 30, true);
+        check(p.lookup_rate(30, true) < 0.2 && p.lookup_rate(30) == greedy,
+              "shared sampled misses do not lower greedy acceptance");
+        check(p.cost_ms(8) == cost_before && p.window(&near_tie, 1) == 2 && p.chance_rate(near_tie) == near_tie,
+              "shared copies leave costs, last measured width and neural chances intact");
+    }
+    {
         DraftPolicy p(6);
         const float ch[5] = {0.999f, 0.999f, 0.999f, 0.999f, 0.999f};
         for (int i = 0; i < 20; ++i) {   // a cold start: size 6 measured dear beside size 1
@@ -366,6 +384,107 @@ int run_wide_copy_test() {
     };
     const auto copied = [&](WideCopy& w, int match, int t, int accepted) { w.observe(kNeural, kLookup, true, match, t, accepted); };
     const auto plain = [&](WideCopy& w) { w.observe(kNeural, kLookup, false, 0, kNeural, 1); };
+    {   // A copied span of code: a long exact match earns a trial; only its verified continuation earns the full width.
+        SuffixDrafter index(3, 64, 256);
+        for (int i = 0; i < 64; ++i) index.append(i);
+        for (int i = 0; i < 24; ++i) index.append(i);
+        WideCopy w;
+        DraftPolicy policy(16, 0.03, false, 0.0);
+        const float chance[] = {0.98f, 0.98f, 0.98f};
+        int32_t proposal[15];
+        for (int expected : {8, 16}) {
+            const int k = index.propose(15, proposal);
+            const int match = index.last_match();
+            const int width = w.borrowed_rows(4, 16, k + 1, match);
+            const auto pick = policy.choose_window(chance, 3, width - 1, match, true);
+            check(pick.lookup && pick.t == expected, "resident lookup grows through eight to sixteen rows against MTP");
+            w.observe(4, 16, true, match, width, width - 1, true);
+            policy.observe(true, width, width - 1, match, 0.0, true);
+            for (int j = 0; j < width; ++j) index.append((int32_t) index.size() - 64);
+        }
+        check(w.borrowed_rows(4, 16, 16, kShort) == 4 && w.borrowed_rows(4, 16, 3, kStrong) == 4,
+              "short matches and tails no wider than the neural window cannot borrow");
+        for (int t = 5; t < 16; ++t) {
+            check(w.borrowed_rows(4, 16, t, kStrong) == t && w.borrowed_rows(4, t, 16, 0) == t,
+                  "earned copies use the exact prefix within room and verifier limits");
+        }
+        w.observe(4, 16, true, kStrong, 16, 1, true);
+        check(w.borrowed_rows(4, 16, 16, kStrong) == 4 && w.borrowed_rows(4, 16, 16, 0) == 4,
+              "an early mismatch cools both borrowed sources");
+    }
+    {
+        WideCopy w;
+        for (int t : {4, 5, 6, 7}) {
+            check(w.borrowed_rows(4, 16, t, kStrong) == t && w.borrowed_rows(4, t, 16, 0) == t,
+                  "the first trial also fits partial prefixes");
+            w.observe(4, 16, true, kStrong, t, t - 1, true);
+        }
+        check(w.borrowed_rows(4, 16, 16, kStrong) == 8, "shorter successes cannot skip the eight-row trial");
+        check(w.borrowed_rows(4, 16, 16, 0) == 8, "a periodic copy tests eight rows before borrowing sixteen");
+        w.observe(4, 16, true, 0, 8, 6, true);
+        check(w.borrowed_rows(4, 16, 16, 0) == 16 && w.borrowed_rows(4, 8, 16, 0) == 8,
+              "a late series mismatch earns the next width only if already mapped");
+    }
+    {
+        WideCopy w;
+        for (int t : {4, 9, 12, 15, 16}) w.observe(4, 16, true, 0, t, t - 1, true);
+        for (int t : {6, 8}) w.observe(4, 16, false, 0, t, t - 1, true);
+        check(w.series_rate() == 0.75 && w.borrowed_rows(4, 16, 16, 0) == 8,
+              "neural, unearned and grammar-forced windows neither train nor promote series");
+        w.observe(4, 16, true, kSure, 8, 7, true);
+        check(w.series_rate() == 0.75 && w.borrowed_rows(4, 16, 16, 0) == 16,
+              "a suffix earns width without training periodic acceptance");
+        w.observe(4, 16, true, 0, 16, 2, true);
+        check(w.series_rate() == 5.0 / 7.0, "a broken series tests just the accepted prefix and first miss");
+        for (int i = 0; i < WideCopy::kCooldown; ++i) {
+            check(w.borrowed_rows(4, 16, 16, kSure) == 4 && w.borrowed_rows(4, 16, 16, 0) == 4,
+                  "even the longest suffix waits after a borrowed sixteen-row miss");
+            w.observe(4, 16, true, kSure, 4, 3, true);
+        }
+        check(w.borrowed_rows(4, 16, 16, 0) == 8, "recovery starts with a double-width trial");
+        w.observe(4, 16, true, 0, 8, 7, true);
+        check(w.series_rate() == 12.0 / 14.0 && w.borrowed_rows(4, 32, 32, kSure) == 16,
+              "a full trial adds seven hits and earns four times the neural width");
+        w.observe(4, 32, true, kSure, 16, 15, true);
+        check(w.borrowed_rows(4, 32, 32, kSure) == 16, "a larger mapping never grants an eightfold borrowed width");
+        w.observe(4, 16, true, kSure, 8, 0, true);
+        check(w.borrowed_rows(4, 16, 16, kSure) == 4, "a borrowed eight-row miss also blocks very long suffixes");
+        WideCopy solo;
+        copied(solo, 0, 16, 15);
+        check(solo.series_rate() == 0.75, "solo copies do not train borrowed series acceptance");
+    }
+    {
+        WideCopy w;
+        w.observe(4, 16, true, 0, 5, 4, true);
+        check(w.series_rate() == 7.0 / 8.0 && w.borrowed_rows(4, 16, 16, 0) == 8,
+              "a short series trains its tested drafts without earning sixteen rows");
+        w.observe(4, 16, true, kStrong, 8, 7, true);
+        w.observe(4, 16, true, 0, 13, 4, true);
+        check(w.series_rate() == 11.0 / 13.0 && w.borrowed_rows(4, 16, 16, kSure) == 4,
+              "a partial wide miss counts one rejection and cools both sources");
+        const auto recover = [&] {
+            for (int i = 0; i < WideCopy::kCooldown; ++i) w.observe(4, 16, false, 0, 4, 0, true);
+        };
+        recover();
+        check(w.borrowed_rows(4, 16, 16, kSure) == 8, "a partial miss requires a new double-width trial");
+        w.observe(4, 16, true, 0, 7, 6, true);
+        for (int i = 0; i < WideCopy::kSeriesMisses; ++i) {
+            check(w.borrowed_rows(4, 16, 6, 0) == 6, "a clean partial series resets the miss streak");
+            w.observe(4, 16, true, 0, 6, 1, true);
+            recover();
+        }
+        check(w.borrowed_rows(4, 16, 6, 0) == 4 && w.borrowed_rows(4, 16, 6, kStrong) == 6,
+              "repeated partial series misses disable series but leave suffixes eligible");
+    }
+    {
+        DraftPolicy p(16, 0.03, false, 0.0);
+        p.observe(true, 4, 2, 12, 0.0);   // q = (4 * 0.93 + 2) / 7: six rows win, four and eight lose
+        const float chance[] = {0.83f, 0.83f, 0.83f};
+        const auto solo = p.choose_window(chance, 3, 7, 12);
+        const auto fixed = p.choose(4, 7, 12);
+        check(solo.lookup && solo.t == 6 && fixed.lookup && fixed.t == 6,
+              "six lookup rows beat both neural rates even when four and eight would lose");
+    }
     for (const bool grammar : {false, true}) {   // sampled alone, sampled under a grammar
         WideCopy w;
         check(rows(w, kShort, false, grammar) == kNeural, "a request starts at the neural width");

@@ -61,6 +61,8 @@ public:
     Pick choose(int t_mtp, int lookup_k, int match, bool sampled = false, bool parts = false) const;
     /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft).
     void observe(bool lookup, int t, int accepted, int match, double round_ms, bool sampled = false);
+    /// A shared window: learn suffix acceptance without charging the batch's time to this width. Series have no match.
+    void observe_lookup(int t, int accepted, int match, bool sampled);
 
     /// A drafter with stated chances: the window (1 + up to `n` drafts) with the most expected tokens per ms.
     /// When `causal` is true, decides draft by draft left to right so whether draft j is verified depends only on
@@ -143,26 +145,32 @@ private:
 /// only costs time: a sampled or constrained reply leaves its source sooner than a greedy one, and the rows behind that
 /// point were run for nothing. So the width starts at the neural window, doubles while copies hold, and halves as soon as
 /// a wide one breaks off early, with a few rounds at the neural width behind it. The state is the request's own: the
-/// policies above outlive requests and are shared by the slots. A greedy, unconstrained request takes the full width at
-/// once (SuffixDrafter::lookup_rows) and neither asks nor trains this.
+/// policies above outlive requests and are shared by the slots. Greedy unconstrained requests use this only when
+/// borrowing idle rows from a shared engine.
 class WideCopy {
 public:
     static constexpr int kCooldown = 2;       // rounds at the neural width after a wide miss
-    static constexpr int kSeriesMisses = 3;   // wide series that broke off in a row before the request proposes no more
+    static constexpr int kSeriesMisses = 3;   // early series misses without a clean series before giving up
 
     /// The widest window for a copy behind a match of `match` tokens. `neural`: the drafter's widest window; `lookup`: the
     /// verifier's. At most `neural` means no wide window.
     int cap(int neural, int lookup, int match) const;
     /// The same for a periodic series, which has no match length: three observed periods stand behind it.
     int series_cap(int neural, int lookup) const;
+    /// Long suffixes and periodic series (match zero) may borrow any prefix up to twice `neural`, then four times
+    /// after a clean double-width trial. Returns `neural` if no extra row fits.
+    int borrowed_rows(int neural, int lookup, int room, int match) const;
+    /// This request's acceptance rate for borrowed periodic drafts, starting with three hits and one miss.
+    double series_rate() const { return series_ok_ / (series_ok_ + series_bad_); }
     /// After a round: its rows `t` and the drafts accepted. `copied`: its drafts were a copy; `match`: the copy's match
-    /// length, 0 for a series.
-    void observe(int neural, int lookup, bool copied, int match, int t, int accepted);
+    /// length, 0 for a series. When borrowing, only report an unmodified, verified proposal as copied.
+    void observe(int neural, int lookup, bool copied, int match, int t, int accepted, bool borrowing = false);
 
 private:
     int wide_cap_ = 0;        // the width reached so far (0: the neural one)
     int wide_cooldown_ = 0;   // rounds left at the neural width
     int series_misses_ = 0;
+    double series_ok_ = 3.0, series_bad_ = 1.0;
 };
 
 }  // namespace basalt::spec

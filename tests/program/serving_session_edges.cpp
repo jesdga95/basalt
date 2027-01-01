@@ -1,4 +1,5 @@
 #include "serving_session_fixture.hpp"
+#include "program/serve/slot_window.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
@@ -10,6 +11,97 @@
 #include <thread>
 
 using namespace serving_session_test;
+
+static void shared_launch_skip() {
+    Fixture fixture(false, 0, 2);
+    auto& rt = *fixture.runtime;
+    rt.bpolicy.emplace(8);
+    const auto quote = [&](int b) {
+        auto& sl = rt.bs[(size_t) b];
+        auto& session = *fixture.sessions[(size_t) b];
+        session.max_win = session.max_lookup = session.max_greedy_lookup = 4;
+        session.lookup_rows = 8;
+        rt.slot_sampling[(size_t) b].greedy = true;
+        sl.active = true;
+        sl.produced = 0;
+        sl.max_new = 32;
+        sl.ids.clear();
+        for (int j = 1; j <= 48; ++j) sl.ids.push_back(j);
+        for (int j = 1; j < 24; ++j) sl.ids.push_back(j);
+        sl.p = (int64_t) sl.ids.size();
+        sl.x = 24;
+        sl.sfx = std::make_unique<basalt::spec::SuffixDrafter>();
+        sl.sfx->append(sl.ids.data(), sl.ids.size());
+        sl.sfx->append(sl.x);
+        sl.n_dr = sl.n_dr_neural = 1;
+        sl.dr[0] = 99;
+        SlotWin w;
+        w.solo = false;
+        w.cost_planned = w.confident = w.from_sfx = true;
+        w.T = 4;
+        w.win.resize(4);
+        w.win[0] = sl.x;
+        check(sl.sfx->propose(3, w.win.data() + 1) == 3, "the quoted window has three exact drafts");
+        w.match = sl.sfx->last_match();
+        w.out = {25, 26, 27, 28};
+        w.round0 = Clock::now() - std::chrono::seconds(1);
+        return w;
+    };
+    const auto launches = [&](int b, SlotWin& w) {
+        return rt.slot_window_accept(b, w) && w.want > 0 && !w.sfx_skip;
+    };
+    auto warm = quote(0);
+    check(launches(0, warm), "a shared copy does not skip while draft cost is warming up");
+    for (int i = 0; i < 32; ++i) rt.dcost.observe(1 + i % 16, 1.0);
+    auto copy = quote(0);
+    auto sibling = quote(1);
+    sibling.out[1] = 90;
+    const double cost = rt.bpolicy->cost_ms(4), trust = rt.bpolicy->lookup_rate(copy.match);
+    check(rt.slot_window_accept(0, copy) && copy.kept == 4 && !copy.want && copy.sfx_skip == 28 &&
+          copy.sfx_skip_k == 3 && rt.bs[0].sbuf[0] == 29 && rt.bs[0].n_dr == 0 && rt.bs[0].n_dr_neural == 0,
+          "a verified ordinary-width copy replaces only its own neural launch at the new tail");
+    check(launches(1, sibling) && sibling.kept == 2 && rt.bs[1].x == 90,
+          "a sibling keeps its own correction and still requests neural drafts");
+    check(rt.slot_window_end(0, copy) && !rt.bs[0].n_dr && rt.bpolicy->cost_ms(4) == cost &&
+          rt.bpolicy->lookup_rate(copy.match) > trust, "an omitted pass teaches copy acceptance but not solo time");
+
+    auto w = quote(0);
+    w.cost_planned = false;
+    check(launches(0, w), "fallback rounds keep the neural launch");
+    w = quote(0);
+    w.from_grammar = true;
+    check(launches(0, w), "grammar-modified copies cannot replace a launch");
+    w = quote(0);
+    w.match = 0;
+    check(launches(0, w), "a series is not evidence for a shared launch skip");
+    w = quote(0);
+    w.from_sfx = false;
+    w.T = 1;
+    const double plain_cost = rt.bpolicy->cost_ms(1);
+    check(launches(0, w), "an anchor alone cannot authorize a skip");
+    w.want = 0;   // no draft row survived the shared round cap
+    check(rt.slot_window_end(0, w) && rt.bpolicy->cost_ms(1) == plain_cost,
+          "a shared anchor with no drafter pass does not teach solo latency");
+    w = quote(0);
+    w.out.back() = 90;
+    check(launches(0, w), "a divergent bonus pick ends the reliable continuation");
+    w = quote(0);
+    rt.bs[0].max_new = 7;
+    check(launches(0, w), "a short output tail cannot cover the next neural window");
+    w = quote(0);
+    fixture.sessions[0]->lookup_rows = 4;
+    check(launches(0, w), "a slot without mapped lookup headroom keeps its neural launch");
+    w = quote(0);
+    rt.slot_sampling[0].greedy = false;
+    rt.slot_sampling[0].temperature = 1.f;
+    rt.bpolicy->observe_lookup(4, 0, w.match, true);
+    check(launches(0, w), "sampled copies respect their own learned misses");
+    w = quote(0);
+    rt.lone_round = w.solo = true;
+    w.from_sfx = w.cost_planned = false;
+    check(rt.slot_window_accept(0, w) && !w.want && w.sfx_skip == 28,
+          "lone lookup still replaces a launch without a previous copied window");
+}
 
 namespace {
 
@@ -80,6 +172,7 @@ void restore_that_hangs(const std::string& dir, bool stop) {
 }  // namespace
 
 void serving_session_edges() {
+    shared_launch_skip();
     const std::vector<int32_t> prompt(8193, 17);
     const std::vector<int32_t> prefix(prompt.begin(), prompt.end() - 1);
     {

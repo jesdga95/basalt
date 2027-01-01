@@ -32,7 +32,7 @@ int SessionRuntime::init_before_input() {
     lookup_prompt_rows = wide_solo && !o.reproducible;
     lookup_full_series = session().full_series_only();
     policy.emplace(lookup, 0.03, timed, off_card, wide_solo);
-    bpolicy.emplace(lookup, 0.03, timed, off_card, wide_solo);
+    bpolicy.emplace(session().batch_lookup_window(std::nullopt), 0.03, timed, off_card, wide_solo);
     if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096, lookup_fill_cap());
     if (o.batch > 0) {
         bs.resize((size_t) o.batch);

@@ -39,6 +39,10 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         if (embeds) {
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true, -1, vhead);
+        } else if (m_.slots() > 1 && rows > max_window() && head == rows) {
+            // Borrow scratch, not graph storage: a wide verifier must not pin a new shape in each slot.
+            embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+            body(w_, rows, head, keys, true, -1, vhead);
         } else {
             const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead, adapted_);
             auto it = graphs_.find(key);

@@ -187,6 +187,12 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
             [&](int i) -> model::Result {
                 Session* s = static_cast<Session*>(peers[i]);
                 int k = n[i];
+                if (k == 0) {   // A verified copy needs its committed history, not a new neural chain or KV reservation.
+                    s->ds_.pending = 0;
+                    std::string err;
+                    if (!s->settle(pos[i], err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+                    return {};
+                }
                 if (model::Result dr = s->draft_ready(pos[i], k); !dr.ok()) return dr;
                 if (k == 0) return {};
                 m_.draft_ctx(nullptr, 0, anchors[i], stream_);

@@ -310,32 +310,28 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   the previous three identify a unique next numeric token, and three completed rows can identify a table's input
   columns in the last 4,096 prompt tokens (the mapping must be unique and agree with the start of any unfinished
   row). The model verifies every token and keeps only the matching prefix. Sampling and grammars keep the ordinary window.
+  With multiple slots, three drafts and all experts on the card, reliable copies can use up to 8 rows, then up
+  to 16 after a successful trial, within already mapped device KV. Shared rounds weigh neural drafts against
+  copied prefixes using measured costs. Every request keeps its next draw. A reliable matching continuation can
+  replace the next neural draft pass for that request. The model verifies every copy, keeps only the matching
+  prefix and backs off after an early miss.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
 
 ## Speed
 
-`basalt-bench`, `--kv int8`, `--seed 1`, the default `--max-context`, one request at a time, each row a cold engine (the mean of
-two runs). RTX 5090 at 400 W alone, and with an RTX 5060 Ti at 180 W as a peer (`--gpu 0,1 --gpu-mode peer`).
-Decode, tok/s (the fixtures are `conv`, `struct` and `prose`):
+`basalt-bench --kv int8 --seed 1`, default context, one request at a time, mean of two cold runs in tok/s.
+Decode uses `conv`, `struct`, `prose`; prompt reads use `-p 16384` and `-p 65536`. The 5090 runs at 400 W,
+the 5060 Ti at 180 W. The pair uses `--gpu 0,1 --gpu-mode peer`; the 5060 Ti alone uses `--gpu 1`.
 
-| Cards | Drafter | Conversation | Structured output | Prose |
-| --- | --- | ---: | ---: | ---: |
-| 5090 | off (`--spec 0`) | 269 | 269 | 271 |
-| 5090 | MTP (`--spec 4`, the default) | 401 | 1,770 | 372 |
-| 5090 + 5060 Ti | off (`--spec 0`) | 255 | 255 | 252 |
-| 5090 + 5060 Ti | MTP (`--spec 4`, the default) | 366 | 1,222 | 367 |
+| Cards | `--spec` | Conversation | Structured output | Prose | 16K prompt | 64K prompt |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5090 | 0 | 269 | 269 | 271 | | |
+| 5090 | 4 | 401 | 1,770 | 372 | 14,565 | 15,986 |
+| 5090 + 5060 Ti | 0 | 255 | 255 | 252 | | |
+| 5090 + 5060 Ti | 4 | 366 | 1,222 | 367 | 13,730 | 15,894 |
+| 5060 Ti | 0 | 87 | 86 | 87 | | |
+| 5060 Ti | 4 | 115 | 503 | 109 | 5,627 | |
 
-Prompt read, tok/s (the same tool and flags, the default drafter, `-p 16384` and `-p 65536`):
-
-| Cards | 16K tokens | 64K tokens |
-| --- | ---: | ---: |
-| 5090 | 14,565 | 15,986 |
-| 5090 + 5060 Ti | 13,730 | 15,894 |
-
-The 5090 alone is the faster choice on this PC, whose RAM holds every expert: the smaller second card slows decode and the 16K
-read. Drafted conversation rows move by about 5% between two runs.
-
-The 5060 Ti alone (`--gpu 1`, same flags) decodes 87 / 86 / 87 tok/s without the drafter and 115 / 503 / 109 with it, and reads a
-16K prompt at 5,627 tok/s.
+With all experts fitting in RAM, the 5090 alone decodes and reads 16K faster than the pair. Drafted conversation rates vary by about 5%.

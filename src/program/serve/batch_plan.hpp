@@ -22,6 +22,12 @@ namespace basalt::program::serve {
 /// offers every draft of it; the drafts read back are as many as the session made.
 int drafts_ahead(int T, int most);
 
+/// The even share rounded up, less the anchor. A copy replacing a neural pass gets the same ordinary
+/// budget as that pass; only the whole-round comparison may grant it additional rows.
+constexpr int draft_share(int cap, int slots) {
+    return std::max(0, (cap + slots - 1) / slots - 1);
+}
+
 /// The most rows each active slot's window may take in a batch of `cap` rows. joint[i][k] is the chance slot i's drafts
 /// 0..k are all kept. With no more slots than rows, one pass serves them all: each slot takes one row, then each further
 /// row goes to the slot whose next draft is likeliest kept (the earlier slot on a tie), and rows no draft wants go round
@@ -188,6 +194,7 @@ public:
     void observe_draft(double ms);
     bool ready() const { return ok_; }
     double predict(int rows) const { return std::max(1e-3, p_[0] + p_[1] * rows + p_[2] * uniq(rows)); }
+    double round_ms(int rows) const { return predict(rows) + draft_ms_; }
     /// Every slot's rows (one at least, `most` at most) from each slot's chances that its drafts 1.. are all accepted
     /// (joint[i][j], falling in j): the drafts taken in order of their chance while the expected tokens a ms grow.
     /// When `trim_rows` is given (window_rows_class), only executable widths that will not be silently trimmed are scored.

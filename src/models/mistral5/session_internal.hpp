@@ -223,6 +223,7 @@ public:
         m_.batch().alone = running == 1 ? this : nullptr;
         return {};
     }
+    int batch_lookup_window(std::optional<int64_t> pos) const override;
     int max_greedy_lookup_window() const override {
         // The verification work buffer already holds the wider window; only a greedy, unconstrained
         // lookup may use it in tensor mode below three drafts.

@@ -55,7 +55,8 @@ constexpr double kPlainSure = 1.5;
 }  // namespace
 
 DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share, bool stabilize_width)
-    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed), stabilize_width_(timed && stabilize_width) {
+    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed),
+      stabilize_width_(timed && stabilize_width) {
     const double w = std::clamp(off_card_share * 2.5, 0.0, 1.0);
     shape_[0] = 0.0;
     shape_[1] = 1.0;
@@ -180,7 +181,8 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
     const double q = lookup_rate(match, sampled);
     double e = 1.0, qi = 1.0, best = 0.0;
     int best_t = 0;
-    for (int k = 1; k <= std::min(lookup_k, max_t_ - 1); ++k) {
+    const int t_full = std::min(lookup_k, max_t_ - 1) + 1;
+    for (int k = 1; k < t_full; ++k) {
         qi *= q;
         e += qi;
         const double r = e / cost_ms(k + 1);
@@ -194,7 +196,6 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
     // a guessed cost can keep the policy from ever measuring a size: the first few times a confident lookup would
     // need a size not measured yet (or not for long), it is tried (verification keeps the output; only the one
     // round's speed is at stake)
-    const int t_full = std::min(lookup_k, max_t_ - 1) + 1;
     if (t_full > p.t && unmeasured(t_full) && q >= 0.85) {
         p.lookup = true;
         p.t = t_full;
@@ -335,16 +336,20 @@ void DraftPolicy::observe_cost(int t, double round_ms) {
     }
 }
 
+void DraftPolicy::observe_lookup(int t, int accepted, int match, bool sampled) {
+    if (!match) return;   // a series has no suffix match to train
+    LookupCount& n = lookups_[sampled ? 1 : 0];
+    const int b = bucket(match);
+    n.ok[b] = kDecay * n.ok[b] + accepted;
+    n.bad[b] = kDecay * n.bad[b] + (accepted < t - 1 ? 1.0 : 0.0);
+}
+
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms, bool sampled) {
     if (lookup && !match && t > kMaxT) return;   // a longer series says nothing about the cost at kMaxT
     t = std::clamp(t, 1, kMaxT);
     observe_cost(t, round_ms);
     if (lookup) {
-        if (!match) return;   // a series has no suffix match to train
-        LookupCount& n = lookups_[sampled ? 1 : 0];
-        const int b = bucket(match);
-        n.ok[b] = kDecay * n.ok[b] + accepted;
-        n.bad[b] = kDecay * n.bad[b] + (accepted < t - 1 ? 1.0 : 0.0);
+        observe_lookup(t, accepted, match, sampled);
     } else {
         const double got = accepted + 1.0;
         held_ = t > 1 && accepted == t - 1;
@@ -418,16 +423,35 @@ int WideCopy::series_cap(int neural, int lookup) const {
     return std::max(std::clamp(wide_cap_, neural, lookup), std::min(lookup, 2 * SuffixDrafter::LONG_ORDER));
 }
 
-void WideCopy::observe(int neural, int lookup, bool copied, int match, int t, int accepted) {
+int WideCopy::borrowed_rows(int neural, int lookup, int room, int match) const {
+    if (wide_cooldown_ > 0 || (match ? match < SuffixDrafter::LONG_ORDER : series_misses_ >= kSeriesMisses)) return neural;
+    const int earned = std::clamp(wide_cap_, 2 * neural, 4 * neural);
+    return std::clamp(std::min(lookup, room), neural, earned);
+}
+
+void WideCopy::observe(int neural, int lookup, bool copied, int match, int t, int accepted, bool borrowing) {
     if (lookup <= neural) return;
     const bool wide = t > neural;
+    if (borrowing) {
+        if (!wide) {
+            if (wide_cooldown_ > 0) --wide_cooldown_;
+            return;
+        }
+        if (!copied || borrowed_rows(neural, lookup, t, match) != t) return;
+        if (!match) {
+            series_ok_ += accepted;
+            if (accepted < t - 1) ++series_bad_;   // nothing after the first miss was tested
+        }
+    }
     // two accepted drafts at least: a window of two rows accepts t - 2 = 0 of them by failing
     const bool clean = copied && accepted >= 2 && (accepted >= t - 2 || accepted >= 0.75 * (t - 1));
     if (clean && match == 0) series_misses_ = 0;
-    // while cooling down only a wide copy (a long match let it through) or a long match ends the wait early
+    // Only solo copies can end the wait early on a long match.
     if (clean && (wide_cooldown_ == 0 || wide || match >= 2 * SuffixDrafter::LONG_ORDER)) {
-        const int reached = std::clamp(std::max(wide_cap_, t), neural, lookup);
-        wide_cap_ = std::min(lookup, 2 * reached);
+        // A shorter prefix can teach series acceptance, but cannot prove the double-width trial.
+        if (borrowing && t < 2 * neural) return;
+        const int next = borrowing ? 4 * neural : 2 * std::clamp(std::max(wide_cap_, t), neural, lookup);
+        wide_cap_ = std::min(lookup, next);
         wide_cooldown_ = 0;
         return;
     }

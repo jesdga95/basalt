@@ -258,14 +258,29 @@ bool Runtime::batch_round() {
             // the draft rows the windows' cost model prices best, taken in order of their chance
             const basalt::model::ModelSession& sess0 = slot_session(slots_in[0]);
             const int most = std::max(1, sess0.max_window());
+            const bool borrow = sess0.batch_lookup_window(std::nullopt) > sess0.max_lookup_window();
             std::vector<std::vector<double>> joint(slots_in.size());
             bool any_sampled = false;
             for (int i = 0; i < n_local; ++i) {
                 const int b = slots_in[(size_t) i];
-                const BSlot& sl = bs[(size_t) b];
+                BSlot& sl = bs[(size_t) b];
                 const auto& sp = slot_sampling[(size_t) b];
                 if (!(sp.greedy || sp.temperature <= 0.0f)) any_sampled = true;
                 const int own_lim = slot_session(b).window_limit(sl.p);
+                // A trusted continuation may have replaced the last neural launch. Give it a normal priced
+                // share even when this round has no spare rows or the ready set has changed.
+                if (borrow && !sl.n_dr && sl.sfx && sl.sfx->last_match() >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER) {
+                    if (sl.sbuf.size() < (size_t) (most - 1)) sl.sbuf.resize((size_t) (most - 1));
+                    const int k = sl.sfx->propose(most - 1, sl.sbuf.data());
+                    const int match = sl.sfx->last_match();
+                    const double q = bpolicy->lookup_rate(match, sampled_copies(b));
+                    if (sl.sfx->replaces_launch(match, k, most, q >= 0.90, sl.guard && sl.guard->on())) {
+                        double joint_copy = 1.0;
+                        const int take = std::min(k, draft_share(cap, n_local));
+                        for (int j = 0; j < take; ++j) joint[(size_t) i].push_back(joint_copy *= q);
+                        continue;
+                    }
+                }
                 const int lim = (int) std::min<int64_t>(
                     {(int64_t) sl.n_dr, (int64_t) most - 1, std::max<int64_t>(0, slot_context(b) - sl.p - 1),
                      own_lim > 0 ? (int64_t) std::max(0, own_lim - 1) : INT64_MAX});
@@ -692,6 +707,9 @@ bool Runtime::batch_round() {
                 rows[i] = wins[i].T;
             }
     }
+    // Compare complete alternatives only for one executable batch. A split group's costs are not the whole round's.
+    if (dcost_on && n_act > 1 && groups.size() == 1 && dcost.ready())
+        plan_shared_lookups(act, wins, rows, cap);
     last_round_rows = 0;
     for (const int r : rows) last_round_rows += r;
     if (bandits && n_act > 1 && ++gp_rounds_ % 256 == 0)
@@ -784,11 +802,12 @@ bool Runtime::batch_round() {
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
             // batch_confident_shares leaves each
             if (confident && wins[i].want > 0)
-                wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
-            else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
+                wins[i].want = n_act * (kSpecMin + 1) > cap ? draft_share(cap, n_act) : kSpecMax;
+            else wins[i].want = std::min({wins[i].want, per_slot_cap - 1, draft_share(spec_cap, n_act)});
             // (with no draft row next round the slot keeps this round's ask: its chain still advances its draft K/V)
             if (wins[i].want > 0 && full_windows && !dcost_on && next_most > 0) wins[i].want = next_most;
-            if (wins[i].want > 0) {
+            // A shared copy still joins its siblings' history update, but takes no neural draft row.
+            if (wins[i].want > 0 || (!wins[i].solo && wins[i].sfx_skip)) {
                 const BSlot& sl = bs[(size_t) act[i]];
                 // Decide from committed history before drawing neural drafts. A partial copy or
                 // a rejected grammar preview keeps the normal launch and verification path.
@@ -812,7 +831,7 @@ bool Runtime::batch_round() {
                 dpos.push_back(sl.p);
                 // the drafts its chain may make: the ask, or under the cost planner (which can give one slot its whole
                 // window) the most a window takes
-                dn.push_back(full_windows && dcost_on ? slot_session(act[i]).max_window() - 1 : wins[i].want);
+                dn.push_back(wins[i].want && full_windows && dcost_on ? slot_session(act[i]).max_window() - 1 : wins[i].want);
             }
         }
         const Clock::time_point kept0 = Clock::now();

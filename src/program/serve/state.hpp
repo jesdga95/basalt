@@ -584,7 +584,7 @@ public:
         int n_dr_neural = 0;
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
         std::vector<int32_t> sbuf;   // a copy proposal can be wider than the neural drafts
-        basalt::spec::WideCopy wide_copy;   // how wide the request's copies go while it samples or a grammar holds it
+        basalt::spec::WideCopy wide_copy;   // promotion and backoff belong to the request, not the batch
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
         int64_t solo_windows = 0;   ///< consecutive windows with no other active slot
@@ -652,6 +652,8 @@ public:
     /// Slot `b`'s copies count as sampled ones in the policy (SessionRequest::sampled_copies, for the batch windows).
     bool sampled_copies(int b) const;
     void slot_window_begin(int b, SlotWin& w, int limit);
+    void slot_window_bind(int b, SlotWin& w, int most);
+    void plan_shared_lookups(const std::vector<int>& slots, std::vector<SlotWin>& wins, std::vector<int>& rows, int cap);
     bool slot_window_finish(int b, SlotWin& w);
     bool slot_window_accept(int b, SlotWin& w);
     /// The window's tokens written to the client (a no-op for a slot reading its prompt, or once written): called ahead of the

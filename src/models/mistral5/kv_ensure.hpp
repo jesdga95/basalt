@@ -5,6 +5,19 @@
 
 namespace basalt::models::mistral5 {
 
+/// The normal reservation owns page crossings. Find the longest prefix covered by every mapped cache.
+template<class Growth>
+int mapped_lookup_rows(int neural, int verifier, int64_t pos, const Growth& growth) {
+    if (growth(pos + verifier) == 0) return verifier;
+    int low = neural, high = verifier;
+    while (low + 1 < high) {
+        const int mid = (low + high) / 2;
+        if (growth(pos + mid) == 0) low = mid;
+        else high = mid;
+    }
+    return low;
+}
+
 /// Combine two populated pools' kv_pool_fits_after results. A pool already fitting (-1) needs no release.
 constexpr int kv_pair_fits_after(int a, int b) {
     if (a == 0 || b == 0) return 0;

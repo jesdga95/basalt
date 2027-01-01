@@ -214,6 +214,7 @@ int run_batch_plan_test() {
     using basalt::program::serve::batch_fair_shares;
     using basalt::program::serve::batch_shares;
     using basalt::program::serve::drafts_ahead;
+    using basalt::program::serve::draft_share;
     using Joint = std::vector<std::vector<double>>;
     using Rows = std::vector<int>;
 
@@ -221,6 +222,9 @@ int run_batch_plan_test() {
           "drafts_ahead returns 0 when max_window <= 1 without clamp UB");
     check(drafts_ahead(1, 2) == 1 && drafts_ahead(1, 8) == 2 && drafts_ahead(5, 8) == 5 && drafts_ahead(10, 8) == 7,
           "drafts_ahead clamps to [max(T, 2), most - 1]");
+    check(draft_share(128, 64) == 1 && draft_share(128, 63) == 2 && draft_share(128, 32) == 3 &&
+              draft_share(64, 64) == 0 && draft_share(16, 24) == 0,
+          "a replacement cannot claim a full chain when only a shorter neural draft fits beside the anchors");
 
     check(batch_shares({{0.9, 0.8, 0.7}}, 8) == Rows{8}, "one slot: its drafts' rows, then the rest of the cap");
     check(batch_shares({{0.9, 0.8, 0.7}, {0.3, 0.1}}, 8) == Rows{5, 3},

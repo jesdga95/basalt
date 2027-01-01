@@ -410,6 +410,11 @@ public:
     virtual int max_window() const { return 1; }
     /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
     virtual int max_lookup_window() const { return max_window(); }
+    /// Verification rows available to a batch slot, not neural drafts. Without a position report the policy ceiling;
+    /// at a position only offer rows already backed by the session's caches. Exceeding max_lookup_window() lets
+    /// the batch planner compare entire neural prefixes, so proposals must be independent of sampled target draws
+    /// and verification must not depend on accepting sampled drafter proposals by p/q.
+    virtual int batch_lookup_window(std::optional<int64_t>) const { return max_lookup_window(); }
     /// Rows a greedy, unconstrained lookup may span beyond max_lookup_window(); sampled, constrained
     /// and script-filtered requests keep max_lookup_window().
     virtual int max_greedy_lookup_window() const { return max_lookup_window(); }
