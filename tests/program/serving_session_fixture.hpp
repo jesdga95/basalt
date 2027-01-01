@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 namespace serving_session_test {
 using namespace basalt::program::serve;
@@ -45,6 +46,13 @@ struct Session final : basalt::model::ModelSession {
     int max_seen_window = 0;
     int64_t step_tokens_ = basalt::model::kStepTokens;
     std::atomic<int> beside_calls{0};
+    std::atomic<int> beside_begin_calls{0};
+    std::atomic<int64_t> beside_begin_pos{-1};
+    std::atomic<bool> beside_begin_done{false};
+    std::atomic<bool> beside_settled_before_chunk{true};
+    std::thread::id beside_begin_tid{};
+    std::thread::id beside_worker_tid{};
+    std::function<Result(int64_t)> on_beside_begin;
     int64_t max_restore_positions = -1;
     std::function<void()> on_restore, on_read, on_save;
     std::function<int32_t(int64_t)> next_token;
@@ -74,6 +82,16 @@ struct Session final : basalt::model::ModelSession {
     int64_t prefill_between_min_rows() const override { return between_min_rows_; }
     int64_t prefill_burst_rows() const override { return burst_rows_; }
     int64_t beside_step_tokens() const override { return step_tokens_; }
+    Result beside_begin(int64_t pos) override {
+        beside_begin_tid = std::this_thread::get_id();
+        beside_begin_pos.store(pos, std::memory_order_release);
+        beside_begin_calls.fetch_add(1, std::memory_order_relaxed);
+        if (on_beside_begin) {
+            if (Result r = on_beside_begin(pos); !r.ok()) return r;
+        }
+        beside_begin_done.store(true, std::memory_order_release);
+        return {};
+    }
     int max_window() const override { return max_win; }
     int max_lookup_window() const override { return max_lookup; }
     int max_greedy_lookup_window() const override { return max_greedy_lookup; }
@@ -86,6 +104,10 @@ struct Session final : basalt::model::ModelSession {
         if (!can_resume(r.pos, stop)) return {Status::Error, "the read needs rows left short"};
         if (leaves_rows) whole_from = std::max<int64_t>(stop - kWindow, 0);
         if (r.beside) {
+            beside_worker_tid = std::this_thread::get_id();
+            if (!beside_begin_done.load(std::memory_order_acquire) ||
+                beside_begin_pos.load(std::memory_order_acquire) != r.pos)
+                beside_settled_before_chunk.store(false, std::memory_order_release);
             beside_calls.fetch_add(1, std::memory_order_relaxed);
             for (int l = 0; l < 8; l += 2) {
                 basalt::model::beside_take(basalt::model::beside_slice_cost(r.n_tokens, 2, 8, r.pos));
