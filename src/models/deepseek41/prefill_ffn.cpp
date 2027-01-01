@@ -104,7 +104,6 @@ basalt::prefill::iq::Geom PrefillFfnImpl::iq_geom(int il, const ExpertLayer& el,
 }
 
 #include "prefill_ffn_init.inc"
- (deepseek41: dense EXL3 (mul1) prompt path — AttnBatch and PrefillFfn shared experts via dense_mul1_to_q8 + prefill::q8)
 
 bool PrefillFfnImpl::rebind(LayerOps& ops, std::string& err) {
     detach();
