@@ -54,34 +54,6 @@ bool PrefillImpl::try_enable_dual(uint64_t after_bytes, uint64_t min_free_bytes)
     return true;
 }
 
-void PrefillImpl::init_reads(EngramReads& r, const EngramReads& other, int T, int64_t pos0, uint64_t hash) {
-    const EngramInfo& en = m_.pack().engram;
-    finish_reads(r);
-    r.pos0 = pos0;
-    r.T = T;
-    r.hash = hash;
-    r.set = other.set == 0 ? 1 : 0;
-    r.tickets.assign(en.layers.size(), {});
-    r.open.assign(en.layers.size(), 0);
-}
-
-void PrefillImpl::issue_layer_read(EngramReads& r, size_t k, const int32_t* tokens, int T, int64_t pos0,
-                                   const std::vector<int32_t>& hist) {
-    const EngramInfo& en = m_.pack().engram;
-    const int n_cols = en.hash.n_cols();
-    int32_t prev[8] = {0};
-    const int np = en.hash.n_gram - 1;
-    for (int j = 0; j < np; ++j) {
-        const int64_t q = pos0 - np + j;
-        prev[j] = q >= 0 ? hist[(size_t) q] : 0;
-    }
-    std::vector<int32_t> ids((size_t) T * n_cols);
-    engram_hash(en.hash, (int) k, tokens, T, pos0, pos0 == 0 ? nullptr : prev, ids.data());
-    std::vector<uint32_t> rows(ids.begin(), ids.end());
-    r.tickets[k] = m_.engram_reader().issue(rows.data(), rows.size(), raw(r, k));
-    r.open[k] = 1;
-}
-
 bool PrefillImpl::chunk_pair(const int32_t* tok0, int T0, int64_t pos0, const int32_t* tok1, int T1, int64_t pos1,
                              int off0, std::vector<int32_t>& hist, const int32_t* next, int next_T,
                              const std::function<void(int)>& live) {
