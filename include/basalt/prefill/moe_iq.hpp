@@ -1,4 +1,4 @@
-// include/basalt/prefill/moe_iq.hpp - INT8 tensor-core MoE prefill for IQ/Q2_K experts.
+// include/basalt/prefill/moe_iq.hpp - INT8 tensor-core MoE prefill for IQ/Q2_K/MXFP4 experts.
 #pragma once
 
 #include <cstddef>
@@ -24,7 +24,7 @@ struct Geom {
     float clamp = 0.0f;      // > 0 clamps gate <= clamp and up in [-clamp, clamp]; <= 0 unclamped
 };
 
-// True when (gu_type, d_type) are supported IQ/Q2_K formats, dimensions are multiples of 256,
+// True when gu_type is a supported IQ/Q2_K format and d_type is IQ/Q2_K/MXFP4, dimensions are multiples of 256,
 // n_expert fits within kMaxExperts, and the active device can run the INT8 tensor-core kernels.
 bool supported(int gu_type, int d_type, int n_embd, int n_ff, int n_expert = 1);
 
