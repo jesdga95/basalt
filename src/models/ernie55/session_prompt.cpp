@@ -162,10 +162,19 @@ bool ErnieSession::make_prompt_bufs(PromptBufs& b, int R, std::string& err, uint
     b.h_launch_bounds_cap = 4 * (size_t) g_.n_expert + 4 * ((size_t) R * K / kLaunchRows + 1) + 16;
     b.h_launch_bounds = pin_i(b.h_launch_bounds_cap);
     const bool all_stq = m_.all_stq_layers();
-    b.gu = alloc_f((size_t) (all_stq ? kStqChunkRows : kLaunchRows) * 2 * F);
+    const bool has_pair1 = m_.has_stq_pair1();
+    const bool all_pair1 = m_.all_stq_pair1();
+    const bool need_exl3_dq = m_.has_stq_layers() && !all_pair1;
+    const core::ExpertTier* tier_cur = m_.shared_tier(card_).tier.get();
+    const bool has_peer =
+        !split_ && (tier_cur ? (tier_cur->peer() != nullptr)
+                             : (m_.flags().gpus.cards.size() > 1 && !m_.flags().gpus.diag_same));
+    b.gu = (all_stq && !need_exl3_dq)
+               ? nullptr
+               : alloc_f((size_t) (all_stq ? kStqChunkRows : kLaunchRows) * 2 * F);
     b.h = all_stq ? nullptr : alloc_f((size_t) kLaunchRows * F);
-    const size_t stq_x_b = m_.has_stq_layers() ? (size_t) kStqChunkRows * (size_t) L * sizeof(uint16_t) : 0;
-    const size_t stq_h_b = m_.has_stq_layers() ? (size_t) kStqChunkRows * (size_t) F * sizeof(uint16_t) : 0;
+    const size_t stq_x_b = need_exl3_dq ? (size_t) kStqChunkRows * (size_t) L * sizeof(uint16_t) : 0;
+    const size_t stq_h_b = need_exl3_dq ? (size_t) kStqChunkRows * (size_t) F * sizeof(uint16_t) : 0;
     b.xq1 = alloc_bytes(std::max(mmq::q8_bytes(std::max(kLaunchRows, R), std::max(L, H)), stq_x_b));
     b.xq2 = alloc_bytes(std::max(mmq::q8_bytes(std::max(kLaunchRows, R), std::max(F, L)), stq_h_b));
     b.xq_lat = all_stq ? nullptr : alloc_bytes(mmq::q8_bytes(R, L));
@@ -200,18 +209,27 @@ bool ErnieSession::make_prompt_bufs(PromptBufs& b, int R, std::string& err, uint
             b.host_owned.push_back(p);
             return p;
         };
-        b.stq_x_f16 = (uint16_t*) alloc_bytes((size_t) R * (size_t) L * sizeof(uint16_t));
-        const size_t dq_gu_b = (size_t) 2 * (size_t) F * (size_t) L * sizeof(uint16_t);
-        const size_t dq_dn_b = (size_t) L * (size_t) F * sizeof(uint16_t);
-        for (int i = 0; i < 2; ++i) {
-            b.stq_dq_gu[i] = (uint16_t*) alloc_bytes(dq_gu_b);
-            b.stq_dq_dn[i] = (uint16_t*) alloc_bytes(dq_dn_b);
-            b.stq_stage_host[i] = (uint8_t*) pin_bytes(stride_);
+        for (int i = 0; i < 2; ++i) b.stq_stage_host[i] = (uint8_t*) pin_bytes(stride_);
+        if (need_exl3_dq || has_peer)
+            b.stq_x_f16 = (uint16_t*) alloc_bytes((size_t) R * (size_t) L * sizeof(uint16_t));
+        if (has_pair1) {
+            b.stq_pair1_cap_rows = 1024;
+            b.stq_pair1_max_group = prefill::stq::kMaxGroup;
+            b.stq_pair1_scr =
+                alloc_bytes(prefill::stq::scratch_bytes(b.stq_pair1_cap_rows, b.stq_pair1_max_group, L, F));
         }
-        b.stq_fused_scr = alloc_bytes(kernels::exl3_expert_scratch_bytes(kStqFusedRows, L, F));
-        const size_t fplan_b = (size_t) 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan);
-        b.stq_fused_plan = (StqFusedPlan*) alloc_bytes(fplan_b);
-        b.h_stq_fused_plan = (StqFusedPlan*) pin_bytes(fplan_b);
+        if (need_exl3_dq) {
+            const size_t dq_gu_b = (size_t) 2 * (size_t) F * (size_t) L * sizeof(uint16_t);
+            const size_t dq_dn_b = (size_t) L * (size_t) F * sizeof(uint16_t);
+            for (int i = 0; i < 2; ++i) {
+                b.stq_dq_gu[i] = (uint16_t*) alloc_bytes(dq_gu_b);
+                b.stq_dq_dn[i] = (uint16_t*) alloc_bytes(dq_dn_b);
+            }
+            b.stq_fused_scr = alloc_bytes(kernels::exl3_expert_scratch_bytes(kStqFusedRows, L, F));
+            const size_t fplan_b = (size_t) 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan);
+            b.stq_fused_plan = (StqFusedPlan*) alloc_bytes(fplan_b);
+            b.h_stq_fused_plan = (StqFusedPlan*) pin_bytes(fplan_b);
+        }
     }
 
     if (count_only) {
@@ -230,7 +248,7 @@ bool ErnieSession::make_prompt_bufs(PromptBufs& b, int R, std::string& err, uint
             cudaEventRecord(b.stage[i].copied, copy_stream_);
             cudaEventRecord(b.stage[i].done, stream_);
         }
-        if (ok && m_.has_stq_layers()) {
+        if (ok && need_exl3_dq) {
             if (cudaStreamCreateWithFlags(&b.stq_dq_stream, cudaStreamNonBlocking) != cudaSuccess) ok = false;
             for (int i = 0; ok && i < 2; ++i) {
                 if (cudaEventCreateWithFlags(&b.stq_dq_done[i], cudaEventDisableTiming) != cudaSuccess ||
@@ -371,6 +389,7 @@ void ErnieSession::open_stq_peers(int total) {
         dims.max_rows = (int64_t) cap_tok * g_.n_used;
         dims.max_blob_bytes = max_blob;
         dims.peer_reserve_bytes = tier->peer_reserve_bytes(c);
+        dims.pair1_only = m_.all_stq_pair1();
         auto sp = std::make_unique<StqPeerPrefill>();
         std::string pe;
         if (!sp->open(dims, pe)) {
