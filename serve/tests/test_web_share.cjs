@@ -8,12 +8,12 @@ const vm = require("node:vm");
 
 const web = f => path.join(__dirname, "../web", f);
 function canvas() {
-  const calls = [], state = {}, ctx = new Proxy(state, { get: (s, k) => k === "drawImage" ? (img, ...a) => calls.push({ img, a, smooth: s.imageSmoothingEnabled }) : k === "measureText" ? t => ({ width: 8 * t.length })
+  const calls = [], labels = [], state = { fillText: text => labels.push(text), createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }) }, ctx = new Proxy(state, { get: (s, k) => k === "drawImage" ? (img, ...a) => calls.push({ img, a, smooth: s.imageSmoothingEnabled }) : k === "measureText" ? t => ({ width: 8 * t.length })
     : k === "createLinearGradient" ? () => ({ addColorStop() {} }) : k in s ? s[k] : () => {} });
-  return { width: 0, height: 0, calls, getContext: () => ctx };
+  return { width: 0, height: 0, calls, labels, getContext: () => ctx };
 }
 const page = { document: { createElement: canvas }, Path2D: class {}, BTI18N: { onChange() {}, t: k => k } };
-vm.runInNewContext(fs.readFileSync(web("share.js"), "utf8") + "\nglobalThis.share = { POSES, drawSalty, drawSaltyFrame, shareWidth };", page);
+vm.runInNewContext(fs.readFileSync(web("share.js"), "utf8") + "\nglobalThis.share = { POSES, drawSalty, drawSaltyFrame, shareWidth, BTShare, lockTerrain };", page);
 const { POSES, drawSalty, drawSaltyFrame, shareWidth } = page.share, keys = Object.keys(POSES);
 
 // a row of 48 frames for each pose, then the grounds (a lossless WebP holds its size in bits 0 to 27); the order is the generator's
@@ -47,10 +47,10 @@ for (const [w, h] of [[1440, 900], [1280, 720], [901, 700], [760, 900], [390, 84
 
 // the GPUs on the card are the model's own; the whole list when the state does not say which they are
 const bar = { BTI18N: page.BTI18N };
-vm.runInNewContext(fs.readFileSync(web("topbar.js"), "utf8") + "\nglobalThis.names = gpuNames;", bar);
+vm.runInNewContext(fs.readFileSync(web("topbar.js"), "utf8") + "\nglobalThis.labels = { shortGpu, shortCpu, modelGpus, gpuNames, readOf, realRead, readRate, bestRead };", bar);
 const A = { index: 0, name: "NVIDIA GeForce RTX 5090", bus: "0000:01:00.0" }, B = { index: 1, name: "NVIDIA GeForce RTX 5060 Ti", bus: "0000:0A:00.0" };
 const both = "RTX 5090 + RTX 5060 Ti", noBus = [A, B].map(g => ({ ...g, bus: null }));
-const names = (ids, engine = {}, more = {}) => bar.names({ hardware_static: { gpus: [A, B] }, engine, models: [{ id: "other", basalt: { gpu_ids: [0] } }, { id: "m", basalt: { gpu_ids: ids } }], ...more }, "m");
+const names = (ids, engine = {}, more = {}) => bar.labels.gpuNames({ hardware_static: { gpus: [A, B] }, engine, models: [{ id: "other", basalt: { gpu_ids: [0] } }, { id: "m", basalt: { gpu_ids: ids } }], ...more }, "m");
 for (const [ids, want] of [[[0], "RTX 5090"], [[1], "RTX 5060 Ti"], [[0, 1], both], [[1, 0], both], [undefined, both], [[], both], [[0, 7], both]]) {
   assert.equal(names(ids), want, `gpu_ids ${ids}`);
   assert.equal(names(ids, { model: "other", gpus: "0000:01:00.0" }), want, "another model's engine says nothing of this one");
@@ -60,6 +60,78 @@ assert.equal(names([0], { model: "m", gpus: "0000:0a:00.0,0000:01:00.0" }), both
 assert.equal(names([0], { model: "m", gpus: "0000:05:00.0" }), both, "a GPU that is not on the list");
 assert.equal(names([1], { model: "m", gpus: "0000:01:00.0" }, { hardware_static: { gpus: noBus } }), "RTX 5060 Ti", "no addresses to compare");
 assert.equal(names([0], { model: "m", gpus: "0000:01:00.0" }, { replicas: [{ gpu: 0 }, { gpu: 1 }] }), both, "a pool runs on every replica's GPU");
+
+// Reused tokens do not count towards the 512-token minimum for best prefill.
+{
+  const labels = bar.labels;
+  const read = { id: "r1", prompt_tokens: 1024, reused: 512, prompt_ms: 250, time: 1 };
+  const short = { ...read, id: "r2", reused: 513, prompt_ms: 1 };
+  const known = { id: "r3", tok_s: 3000 };
+  assert.equal(labels.readOf(read), 512);
+  assert.equal(labels.realRead(short), false);
+  assert.equal(labels.readRate(read), 2048);
+  assert.deepEqual({ ...labels.bestRead({}, [short, read]) }, { id: "r1", tok_s: 2048, read_tokens: 512, time: 1, recent: true });
+  assert.equal(labels.bestRead({ prefill: known }, [short, read]), known);
+  const state = { hardware_static: { gpus: [A, B] }, models: [{ id: "m", basalt: { gpu_ids: [1] } }] };
+  assert.deepEqual(labels.modelGpus(state, "m"), [B]);
+  assert.equal(labels.shortCpu("Chip(TM) 8-Core Processor"), "Chip");
+  assert.equal(labels.shortGpu(A.name), "RTX 5090");
+  assert.equal(labels.gpuNames(state, "m"), "RTX 5060 Ti");
+}
+
+// Exercise the exported card, including a late PNG callback after closing the dialog.
+async function checkExport() {
+  const { BTShare, lockTerrain } = page.share;
+  const bg = Object.assign(canvas(), { clientWidth: 200, clientHeight: 90 });
+  lockTerrain(bg);
+  assert.deepEqual([bg.width, bg.height], [400, 180]);
+
+  const png = [], listeners = {}, made = [], written = [];
+  const download = { href: "#", setAttribute(k, v) { this[k] = v; }, removeAttribute(k) { this[k] = ""; } };
+  let nodes, focus = 0;
+  const button = { focus() { focus++; } };
+  Object.assign(page, {
+    innerWidth: 1280, innerHeight: 900, window: {}, navigator: {}, matchMedia: () => ({ matches: true }),
+    setTimeout() {}, clearTimeout() {}, fetch: async () => ({ text: async () => "<svg/>" }), btoa, Image: class { async decode() {} },
+    addEventListener(k, f) { listeners[k] = f; }, removeEventListener(k) { delete listeners[k]; },
+    URL: { createObjectURL(b) { made.push(b); return "blob:" + b; }, revokeObjectURL() {} },
+  });
+  page.BTI18N.apply = () => {};
+  Object.assign(page.document, {
+    body: { append() {} }, fonts: { load: async () => {} }, activeElement: button, contains: el => el === button,
+    addEventListener: page.addEventListener, removeEventListener: page.removeEventListener,
+    createElement(tag) {
+      if (tag === "canvas") return canvas();
+      nodes = { ".shr": { focus() {}, style: {} }, "#sh-dl": { ...download }, "#sh-copy": {}, "#sh-close": {}, "#sh-style": {}, "#sh-note": {},
+        "#sh-card": { ...canvas(), toBlob(cb, type) { assert.equal(type, "image/png"); png.push(cb); } } };
+      return { addEventListener() {}, remove() {}, querySelector: s => nodes[s] };
+    },
+  });
+  await BTShare.open({ model: "A / B", dec: 120, pre: 2048, gpu: "GPU", cpu: "CPU" });
+  const first = nodes["#sh-card"];
+  assert.deepEqual([first.width, first.height], [1200, 630]);
+  for (const s of ["A / B", "120", "2,048", "GPU", "CPU"]) assert.ok(first.labels.includes(s), s);
+  BTShare.close();
+  assert.equal(focus, 1);
+  assert.deepEqual(Object.keys(listeners), []);
+
+  await BTShare.open({ model: "Bench / M", bench });
+  const card = nodes["#sh-card"], dl = nodes["#sh-dl"];
+  assert.deepEqual(card.labels.filter(s => /^\d/.test(s)).slice(0, 4), ["1.0", "2.0", "3.0", "4"]);
+  png[1]("new"); png[0]("old");
+  assert.deepEqual(made, ["new"]);
+  assert.deepEqual([dl.download, dl.href], ["basalt-bench-m.png", "blob:new"]);
+  await nodes["#sh-copy"].onclick();
+  assert.equal(nodes["#sh-note"].textContent, "topbar.clipboardOff");
+  page.ClipboardItem = page.window.ClipboardItem = class { constructor(data) { this.image = data["image/png"]; } };
+  page.navigator.clipboard = { write: async items => written.push(items[0].image) };
+  await nodes["#sh-copy"].onclick();
+  assert.deepEqual(written, ["new"]);
+  assert.equal(nodes["#sh-note"].textContent, "");
+  listeners.keydown({ key: "Escape", stopPropagation() {} });
+  assert.equal(focus, 2);
+  assert.deepEqual(Object.keys(listeners), []);
+}
 
 // Control decode, PNG publication and timers independently of drawing.
 async function checkStyle() {
@@ -109,4 +181,4 @@ async function checkStyle() {
   ctx.card.close();
   assert.deepEqual(revoked, ["blob:plain", "blob:new"]);
 }
-checkStyle().catch(e => { console.error(e); process.exitCode = 1; });
+checkStyle().then(checkExport).catch(e => { console.error(e); process.exitCode = 1; });

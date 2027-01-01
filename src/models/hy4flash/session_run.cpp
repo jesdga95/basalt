@@ -1,5 +1,6 @@
 // src/models/hy4flash/session_run.cpp - Session row runs: the join body, run_rows and run_body, the layer ranges and stages, the hand-off, positions and the rope table.
 #include "models/hy4flash/session_internal.hpp"
+#include "basalt/platform/memory.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -69,6 +70,8 @@ bool Session::run_rows_impl(const int32_t* tokens, int R, int64_t pos0, int head
 bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows, std::string& err) {
     if (tier_) tier_->begin_token(bsegs_.empty() ? std::min(R, kMaxWindow) : R);
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the rows' first router
+    if (!bsegs_.empty()) stage_batch_adapters(R);
+    else adapted_ = m_.adapters() != nullptr && adapter_ >= 0;
     struct Drain {
         Session* s;
         ~Drain() { s->drain_prefetch(); }
@@ -137,6 +140,7 @@ bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows
             bk::hc_post(mlp2_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
         }
         std::swap(X_, Xn_);
+        adapt_stream(l, X_, R);
         if (!m_.diag_dump().empty()) dump("l_out-" + std::to_string(l), X_, (int64_t) R * 4 * E);
         if (prefill_live_ && *prefill_live_ && l + 1 < g_.n_layers)
             (*prefill_live_)(prefill_t0_ + (int) ((int64_t) prefill_n_ * (l + 1) / g_.n_layers));
@@ -209,6 +213,7 @@ bool Session::run_layers_range(const int32_t* tokens, int R, int64_t pos0, int l
             bk::hc_post(mlp2_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
         }
         std::swap(X_, Xn_);
+        adapt_stream(l, X_, R);
     }
     return true;
 }
@@ -217,6 +222,7 @@ bool Session::run_layers_range(const int32_t* tokens, int R, int64_t pos0, int l
 bool Session::run_body_stage0(const int32_t* tokens, int R, int64_t pos0, std::string& err) {
     if (tier_) tier_->begin_token(R);
     if (lossy_) lossy_->publish_held(stream_);
+    if (!bsegs_.empty()) stage_batch_adapters(R);
     const int E = g_.n_embd;
     for (int t = 0; t < R; ++t)
         if (!m_.embedding_row(tokens[t], h_e_ + (size_t) t * E)) {
@@ -316,6 +322,7 @@ bool Session::hand_off_in(int R, int64_t pos0, std::string& err) {
     const int64_t floats = (int64_t) R * 4 * g_.n_embd;
     if (tier_) tier_->begin_token(R);
     if (lossy_) lossy_->publish_held(stream_);
+    if (!bsegs_.empty()) stage_batch_adapters(R);
     if (graphs_) {
         *pos_h_ = (int32_t) pos0;
         cudaMemcpyAsync(pos_d_, pos_h_, 4, cudaMemcpyHostToDevice, stream_);
@@ -366,6 +373,7 @@ bool Session::hand_off(int R, int64_t pos0, std::string& err) {
     if (cudaStreamSynchronize(stream_) != cudaSuccess) { err = "the hand-off in failed"; return false; }
     if (tier_) tier_->begin_token(bsegs_.empty() ? std::min(R, kMaxWindow) : R);   // card 1's tier sees the chunk like card 0's
     if (lossy_) lossy_->publish_held(stream_);
+    if (!bsegs_.empty()) stage_batch_adapters(R);
     if (graphs_) {   // the window's first position, for its graphs' row spans (sliding-window layers)
         *pos_h_ = (int32_t) pos0;
         cudaMemcpyAsync(pos_d_, pos_h_, 4, cudaMemcpyHostToDevice, stream_);
@@ -378,6 +386,7 @@ bool Session::hand_off(int R, int64_t pos0, std::string& err) {
 bool Session::ensure_positions(int64_t positions, std::string& err) {
     ToCard on_exit(*this, card_);
     grow_failed_ = false;
+    grow_host_pressure_ = false;
     if (positions <= backed_) return true;
     if (positions > m_.context()) {
         err = "position " + std::to_string(positions - 1) + " is past the context of " + std::to_string(m_.context());
@@ -385,6 +394,21 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
     }
     if (backed_ == 0 && m_.dfly()) pk_[(size_t) m_.head_card()].set_unmapped(m_.drafter_bytes());
     const int cards = split_ ? 2 : 1;
+    if (m_.kv_host_vmm()) {
+        uint64_t host_need = 0;
+        for (int c = 0; c < cards; ++c) host_need += pk_[(size_t) c].host_growth(positions);
+        if (host_need > 0) {
+            bool known = false;
+            const uint64_t avail = platform::ram_budget(&known, true);
+            if (known && host_need > avail) {
+                grow_failed_ = true;
+                grow_host_pressure_ = true;
+                err = "--kv-resident host: not enough pinned RAM to back " + std::to_string(positions) + " positions (" +
+                      std::to_string(avail >> 20) + " MiB free, " + std::to_string(host_need >> 20) + " MiB needed)";
+                return false;
+            }
+        }
+    }
     {   // every card's pool backs it, or none is asked
         for (int c = 0; c < cards; ++c) {
             core::SharedKvPool& pool = m_.kv_pool(c);
@@ -398,6 +422,12 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
             }
         }
     }
+    auto rollback_cards = [&](int upto) {
+        for (int c0 = 0; c0 < upto; ++c0) {
+            ToCard rc(*this, c0);
+            pk_[(size_t) c0].trim(backed_, m_.kv_pool(c0));
+        }
+    };
     bool lent = false, lent_all = false;
     for (int attempt = 0; attempt < 4; ++attempt) {
         std::string e;
@@ -407,10 +437,26 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
             bool refused = false;
             ok = pk_[(size_t) c].back(positions, m_.kv_pool(c), stream_, refused, e, tier_ ? tier_->free_floor() : 256ull << 20);
             if (!ok && !pk_[(size_t) c].usable()) {   // a mapping that failed for another reason than the card's room
+                rollback_cards(c);
                 err = "the latent caches cannot be mapped: " + e;
                 return false;
             }
+            if (!ok && m_.kv_host_vmm() && pk_[(size_t) c].host_out_of_memory()) {
+                rollback_cards(c);
+                if (lent && !big_.rows) {
+                    for (int c0 = 0; c0 < cards; ++c0) {
+                        ToCard tc(*this, c0);
+                        std::string r;
+                        tier_->reclaim(r);
+                    }
+                }
+                grow_failed_ = true;
+                grow_host_pressure_ = true;
+                err = "the latent caches cannot grow to " + std::to_string(positions) + " positions (host RAM full): " + e;
+                return false;
+            }
             if (!ok && pk_[(size_t) c].growth(positions) > m_.kv_pool(c).pool.free()) {   // the pool is short: refused
+                rollback_cards(c);
                 grow_failed_ = true;
                 err = e;
                 return false;

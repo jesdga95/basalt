@@ -53,6 +53,7 @@ void carve_prompt(Carve& c, StqPromptScratch& s, int rows, int64_t max_e, int64_
     s.max_rows = rows;
     s.max_e = max_e;
     s.max_f = max_f;
+    s.async_dequant = false;
     const auto al256 = [](size_t n) { return (n + 255u) & ~(size_t) 255u; };
     const size_t hi_in_bytes = 2u * (size_t) rows * (size_t) max_e * sizeof(uint16_t);
     const size_t hi_down_off = al256(hi_in_bytes);

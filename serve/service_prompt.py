@@ -1,6 +1,7 @@
 """A request's prompt: rendering, thinking switches, encoding, images and video, fitting, and its progress lines."""
 from __future__ import annotations
 
+import contextlib
 import sys
 import time
 from dataclasses import dataclass
@@ -311,6 +312,10 @@ class ServicePrompt:
         if path:
             _unlink_quietly(Path(path))
 
+    def output_cap(self, requested: int) -> int:
+        """Apply the model ceiling after resolving defaults, before enforcing context overflow."""
+        return min(requested, self.max_output_tokens) if self.max_output_tokens else requested
+
     def _prepare_text(self, messages, tools, kwargs, max_new, force):
         """The text path: the engine tokenizes, so the server sends the rendered prompt as it is and settles the
         answer cap with the engine (clip: cut to the room the context leaves)."""
@@ -327,6 +332,7 @@ class ServicePrompt:
         unset = max_new is None or max_new <= 0
         if unset:
             max_new = ctx - CTX_SLACK
+        max_new = self.output_cap(max_new)
         prompt = PromptText(self.tok, text + tail, plain, tail, clip=unset or self.fit_max_tokens, cuts=cuts)
         prompt.max_new = max_new
         if self.fit_max_tokens and not unset:
@@ -459,11 +465,11 @@ class ServicePrompt:
             if ctx <= 0:
                 raise EngineStarting("the engine is starting (a minute or two); try again shortly")
         room = ctx - CTX_SLACK - len(ids)
-        if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
-            if room < 1:
-                raise room_error(len(ids), ctx)
-            max_new = room
-        elif max_new > room:
+        unset = max_new is None or max_new <= 0
+        if room < 1 and (unset or self.fit_max_tokens):
+            raise room_error(len(ids), ctx)
+        max_new = self.output_cap(room if unset else max_new)
+        if max_new > room:
             if not self.fit_max_tokens:
                 raise overflow_error(len(ids), max_new, ctx)
             log_shortening(max_new, room, len(ids), ctx)
@@ -642,7 +648,29 @@ class ServicePrompt:
                 return self._encode_items(media, images, videos, image_access)
         return self._encode_items(media, images, videos, image_access)
 
+    @contextlib.contextmanager
+    def _queued(self):
+        """A request that waits, for what must not unload the engine under it."""
+        with self.status_lock:
+            self.status["queued"] += 1
+        try:
+            yield
+        finally:
+            with self.status_lock:
+                self.status["queued"] -= 1
+
     def _encode_items(self, media, images, videos, image_access):
+        def encode() -> tuple[list, float]:
+            started = time.monotonic()
+            if not videos:
+                self.embeddings.path, results = self.vision.encode(datas)
+            else:
+                jobs = [(item["type"], data, None if item["type"] == "image" else
+                         {"max_tokens": self.video_max_tokens, **{k: item[k] for k in VIDEO_SAMPLING if k in item}})
+                        for item, data in zip(media, datas)]
+                self.embeddings.path, results = self.vision.encode_media(jobs)
+            return results, (time.monotonic() - started) * 1000
+
         # before the fifo: a slow source must not hold the turn
         with image_memo(self.vision):
             read = iter(self.vision.read(images, image_access)) if images else iter(())
@@ -662,19 +690,19 @@ class ServicePrompt:
                     raise ModelBusy("too many images are waiting to be encoded; try again shortly")
                 self.images_waiting += held
             try:
-                # encode under the fifo: the encoder and a running engine must not use the GPU together
-                with self.fifo:
-                    if getattr(self.vision, "in_engine", False) or self._vision_down():
-                        self.ensure_loaded()
-                    started = time.monotonic()
-                    if not videos:
-                        self.embeddings.path, results = self.vision.encode(datas)
-                    else:
-                        jobs = [(item["type"], data, None if item["type"] == "image" else
-                                 {"max_tokens": self.video_max_tokens, **{k: item[k] for k in VIDEO_SAMPLING if k in item}})
-                                for item, data in zip(media, datas)]
-                        self.embeddings.path, results = self.vision.encode_media(jobs)
-                    ms = (time.monotonic() - started) * 1000
+                # encode under the fifo: the encoder and a running engine must not use the GPU together. An engine with
+                # batch slots orders its own encoder with its requests, and new ones have to reach it meanwhile.
+                with contextlib.ExitStack() as waits:
+                    with self.fifo:
+                        if getattr(self.vision, "in_engine", False) or self._vision_down():
+                            self.ensure_loaded()
+                        beside = getattr(self.vision, "in_engine", False) and getattr(self.engine, "batch", 0)
+                        if beside:
+                            waits.enter_context(self._queued())
+                        else:
+                            results, ms = encode()
+                    if beside:
+                        results, ms = encode()
             finally:
                 with self.images_lock:
                     self.images_waiting -= held

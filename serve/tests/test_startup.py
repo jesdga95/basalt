@@ -49,8 +49,9 @@ class Up(unittest.TestCase):
         self.router = Router([], shared=shared, registry=self.registry)
         self.httpd = handler.serve(self.router, port=0)
         self.port = self.httpd.server_address[1]
-        self.addCleanup(self.httpd.shutdown)
+        # Cleanups run in reverse order. Stop the serving loop before closing its socket.
         self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
 
     def call(self, method, path, body=None, headers=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)

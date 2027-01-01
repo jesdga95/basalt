@@ -118,6 +118,16 @@ int main() {
     s = MtpDrafter::store_span(end, held, page, window, keep);
     check(first == held && s.ok && s.first == first / page, "the first needed cell is on the oldest retained page");
     check(!MtpDrafter::store_span(end, held + 1, page, window, keep).ok, "losing the first needed cell refuses the copy");
+    // If the window starts mid-page, copying that page still requires every cell from the start of the window.
+    for (int64_t offset = 1; offset < page; ++offset) {
+        const auto partial = MtpDrafter::store_span(end + offset, first + offset, page, window, keep + 1);
+        check(partial.ok && partial.first == first / page, "a partly held first page still covers the window");
+        check(!MtpDrafter::store_span(end + offset, first + offset + 1, page, window, keep + 1).ok,
+              "a missing first cell matters even when both starts share a page");
+        const auto oldest = MtpDrafter::held_from(held, end, end + offset, keep, keep + 4, page);
+        check(oldest == first + page && !MtpDrafter::store_span(end + offset, oldest, page, window, keep).ok,
+              "writing a partial last page evicts a whole first page");
+    }
     using basalt::core::split_bounce_first_row;
     check(split_bounce_first_row(0, page, 2 * group, group) == 0, "catch-up keeps every group");
     check(split_bounce_first_row(first, page, group, group) == group, "a group ending at the boundary is skipped");

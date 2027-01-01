@@ -165,10 +165,10 @@ Result ModelSession::encode_patches(const std::vector<float>& patches, int w, in
     return {Status::NotImplemented, "this model reads no video"};
 }
 
-Result ModelSession::encode_video(const std::string& path, double fps, int max_frames,
-                                  const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
+Result ModelSession::encode_video(const std::string& path, double fps, int max_frames, int from,
+                                  const std::function<VideoNext(const std::vector<float>& rows, int n)>& group, int& groups,
                                   ImageGrid& grid, std::vector<double>& times) {
-    (void) path; (void) fps; (void) max_frames; (void) group; (void) groups; (void) grid; (void) times;
+    (void) path; (void) fps; (void) max_frames; (void) from; (void) group; (void) groups; (void) grid; (void) times;
     return {Status::NotImplemented, "this model reads no video"};
 }
 

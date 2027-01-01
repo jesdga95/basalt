@@ -295,6 +295,15 @@ class GiveWayCancel(unittest.TestCase):
                 command, = [x for x in self.sent if x.startswith("BGEN ")]
                 self.assertEqual(" more=1" in command, bool(waiting or (incoming and not busy)))
 
+    def test_a_read_that_gave_way_does_not_hold_the_next_first_token(self):
+        for waiters, more in [([(8000, 1)], False), ([(8000, 1), (300, 0)], True), ([(300, 0)], True)]:
+            with self.subTest(waiters=waiters):
+                e = self.engine([True, False], 1, None)
+                e.waiting, e.wait_lens = len(waiters), waiters
+                list(e._generate_batched([1, 2], {"handle": 1, "gen": 1}, 2, 4, {}, threading.Event(), None, None, None))
+                command, = [x for x in self.sent if x.startswith("BGEN ")]
+                self.assertEqual(" more=1" in command, more)
+
     def test_a_given_way_read_that_is_cancelled_clears_its_yield(self):
         """The read gave way, the client left: `_yielded` is cleared, so the next admission is its own."""
         e = self.engine([True, False], 1, (1, 40))
@@ -632,6 +641,35 @@ class ParallelService(ParallelCase):
         yields = [x for x in self.log.read_text().splitlines() if x.startswith("YIELD ")]
         self.assertGreaterEqual(len(yields), 1)
         self.assertLessEqual(len(yields), max(1, len(long_q) // ProcessEngine.PASS_MIN), yields)
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_a_long_prompt_gets_its_turn_while_short_ones_keep_coming(self):
+        self.start(4, slot_cache=True, continuous=True, left=True, ready=131072)
+        stop, errors, done = threading.Event(), [], []
+
+        def go(name):
+            k = 0
+            while not stop.is_set():
+                k += 1
+                try:
+                    self.assertEqual(self.chat(f"{name} {k}", max_tokens=64)["choices"][0]["message"]["content"], "ok, done.")
+                except Exception as e:   # noqa: BLE001 - reported below
+                    errors.append(e)
+                    return
+                if name.startswith("long"):
+                    done.append(not stop.is_set())
+                    return
+        shorts = [threading.Thread(target=go, args=("word " * 180 + f"short {i}",)) for i in range(6)]
+        for t in shorts:
+            t.start()
+        time.sleep(0.3)
+        a = threading.Thread(target=go, args=("long " * 700,))
+        a.start()
+        a.join(30)
+        stop.set()
+        for t in shorts + [a]:
+            t.join(60)
+        self.assertEqual((errors, done), ([], [True]), "not answered before the others stopped")
         self.assertFalse(any(self.engine.slot_busy))
 
     def test_a_long_request_waiting_its_turn_does_not_block_the_free_slot(self):
