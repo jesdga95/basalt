@@ -19,7 +19,6 @@
 // its reply gives each group's time in seconds.
 #include <algorithm>
 #include <cerrno>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -35,6 +34,7 @@
 #include "basalt/vision/encoder_cuda.hpp"
 #endif
 #include "basalt/core/model_file.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/vision/encoder_cpu.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
 #include "basalt/vision/mmproj.hpp"
@@ -240,11 +240,13 @@ int main(int argc, char** argv) {
         const bool read_ok = static_cast<bool>(f);
         f.close();   // the caller removes the input once it has the reply
         Image img;
-        if (!read_ok || bytes.empty() || !decode_image(bytes.data(), bytes.size(), img, err)) {
+        std::vector<uint8_t> alpha;
+        if (!read_ok || bytes.empty() || !decode_image(bytes.data(), bytes.size(), img, err, kMaxImagePixels, &alpha)) {
             std::printf("ERR cannot read the image %s\n", img_path.c_str());
             std::fflush(stdout);
             continue;
         }
+        over_white(img, alpha);
         const Size sz = fit_size(img.w, img.h, geo);
         std::vector<float> planar, patches, out;
         normalize_planar(to_canvas(img, sz), planar);

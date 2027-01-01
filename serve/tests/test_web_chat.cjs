@@ -2,9 +2,10 @@
 (async () => {
 const assert = require("node:assert/strict");
 const fs = require("node:fs"), path = require("node:path");
-const { chatRender, chatSplit, chatFrames, chatSnapshotInput, chatSnapshot, chatMessages, chatTokens,
+const { chatEsc, chatRender, chatSplit, chatFrames, chatSnapshotInput, chatSnapshot, chatMessages, chatTokens,
   chatTools, chatToolDeltas, chatCalls, chatRun, chatLiveState, chatProposalText, chatCard, chatSearchText, chatToolArgs, chatClip, SALTY_PROMPT, SALTY_TOOLS, SALTY_MAX_ROUNDS, SALTY_LAST_ROUND } = require("../web/chat.js");
 
+assert.equal(chatEsc('A & B < C'), "A &amp; B &lt; C");
 const tight = s => s.replace(/>\s+</g, "><");
 const h = tight(chatRender("hi <img src=x onerror=1> `a<b`\n\n- one\n- two\n\n1. x\n\n```js\nif (a<b) { \"q\" }\n```"));
 assert.ok(!/<img/.test(h) && h.includes("&lt;img"));
@@ -49,14 +50,26 @@ const withTools = [{ role: "user", content: "speed?" },
   { role: "assistant", content: "", tool_calls: [call("c1", "live_state", {}), call("c2", "read_doc", { path: "running.md" })], stats: { tokens: 3 } },
   { role: "tool", tool_call_id: "c1", content: "state" }, { role: "tool", tool_call_id: "c2", content: "doc" },
   { role: "assistant", content: "It is fast." }, { role: "user", content: "and kv?" }];
-// off: no tools field, no system message, user and assistant text only
+// off: no tools field, no system message; captured reasoning is replayed as reasoning_content, UI fields stay out
 assert.equal(chatTools(false), undefined);
 const off = chatMessages(conv, false);
-assert.deepEqual(off, [{ role: "user", content: "hi" }, { role: "assistant", content: "yo" }, { role: "user", content: "q" }]);
+assert.deepEqual(off, [{ role: "user", content: "hi" }, { role: "assistant", content: "yo", reasoning_content: "r" }, { role: "user", content: "q" }]);
+assert.deepEqual(chatMessages([{ role: "user", content: "hi" }, { role: "assistant", content: "yo", reasoning: "" }], false),
+  [{ role: "user", content: "hi" }, { role: "assistant", content: "yo" }], "empty reasoning is omitted");
 const offTools = chatMessages(withTools, false);
 assert.deepEqual(offTools.map(m => m.role), ["user", "assistant", "user"], "tool turns are stripped when Salty is off");
 assert.ok(offTools.every(m => !m.tool_calls && !m.tool_call_id) && offTools[1].content === "It is fast.");
-// on: the tools, and exactly one system message, first
+// a stripped tool-only turn with reasoning must not turn into a dangling empty-content message
+assert.deepEqual(chatMessages([
+  { role: "user", content: "q" },
+  { role: "assistant", content: "", reasoning: "check state", tool_calls: [call("c1", "live_state", {})] },
+  { role: "tool", tool_call_id: "c1", content: "ok" },
+  { role: "assistant", content: "done", reasoning: "summarize" },
+], false), [
+  { role: "user", content: "q" },
+  { role: "assistant", content: "done", reasoning_content: "summarize" },
+]);
+// on: the tools, and exactly one system message, first; tool rounds keep their reasoning_content too
 assert.equal(chatTools(true), SALTY_TOOLS);
 const on = chatMessages(withTools, true);
 assert.equal(on.filter(m => m.role === "system").length, 1);
@@ -64,7 +77,15 @@ assert.deepEqual(on[0], { role: "system", content: SALTY_PROMPT });
 assert.deepEqual(on.slice(1).map(m => m.role), ["user", "assistant", "tool", "tool", "assistant", "user"]);
 assert.deepEqual(on[2].tool_calls.map(c => c.id), ["c1", "c2"]);
 assert.deepEqual(on[3], { role: "tool", tool_call_id: "c1", content: "state" });
-assert.ok(!("stats" in on[2]) && on[2].content === "");
+assert.ok(!("stats" in on[2]) && !("reasoning_content" in on[2]) && on[2].content === "");
+const onThink = chatMessages([
+  { role: "user", content: "speed?" },
+  { role: "assistant", content: "", reasoning: "inspect live state", tool_calls: [call("c1", "live_state", {})] },
+  { role: "tool", tool_call_id: "c1", content: "state" },
+  { role: "assistant", content: "It is fast.", reasoning: "report speed" },
+], true);
+assert.equal(onThink[2].reasoning_content, "inspect live state");
+assert.equal(onThink[4].reasoning_content, "report speed");
 // a round that lost a result is sent as text, never as an orphan
 const half = chatMessages(withTools.slice(0, 3).concat({ role: "user", content: "next" }), true);
 assert.deepEqual(half.map(m => m.role), ["system", "user", "user"]);
@@ -133,15 +154,16 @@ assert.equal(chatCalls([{ function: { name: "n", arguments: "" } }])[0].id, "cal
 const run = async (script, opts = {}) => {
   const msgs = [{ role: "user", content: "q" }], sent = [], ran = [], lasts = [];
   const out = await chatRun({ msgs, on: opts.on !== false, capText: "CAP", max: opts.max,
-    stream: async (m, messages, last) => { sent.push(messages); lasts.push(!!last); const r = script(sent.length - 1, m); if (r.throw) throw r.throw; m.content += r.text || ""; return r; },
+    stream: async (m, messages, last) => { sent.push(messages); lasts.push(!!last); const r = script(sent.length - 1, m); if (r.throw) throw r.throw; m.reasoning += r.reasoning || ""; m.content += r.text || ""; return r; },
     exec: async c => { ran.push(c.function.name); if (opts.abortIn) throw Object.assign(new Error("x"), { name: "AbortError" }); return opts.result || `result of ${c.function.name}`; } });
   return { out, msgs, sent, ran, lasts };
 };
-let lp = await run(i => i === 0 ? { finish: "tool_calls", calls: [call("c1", "live_state", {}), call("c2", "search_docs", { query: "peer" })] } : { finish: "stop", text: "done" });
+let lp = await run(i => i === 0 ? { finish: "tool_calls", reasoning: "check first", calls: [call("c1", "live_state", {}), call("c2", "search_docs", { query: "peer" })] } : { finish: "stop", text: "done" });
 assert.equal(lp.out, "done");
 assert.deepEqual(lp.msgs.map(m => m.role), ["user", "assistant", "tool", "tool", "assistant"]);
 assert.deepEqual(lp.msgs.slice(2, 4).map(m => [m.tool_call_id, m.content]), [["c1", "result of live_state"], ["c2", "result of search_docs"]]);
 assert.deepEqual(lp.sent[1].map(m => m.role), ["system", "user", "assistant", "tool", "tool"], "round two carries the call and its results");
+assert.equal(lp.sent[1][2].reasoning_content, "check first", "round two replays round one's reasoning_content");
 assert.equal(lp.msgs[4].content, "done");
 // the cap: six rounds of tools are run, the seventh request that asks for more stops
 lp = await run(i => ({ finish: "tool_calls", calls: [call(`c${i}`, "live_state", {})] }));
@@ -376,9 +398,8 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
             ".mdl": makeNode("span"),
             ".pk": makeNode("span"),
             ".cu": makeNode("span"),
-            ".buddy": makeNode("div"),
+            ".bub": makeNode("button"),
           };
-          n._sub[".buddy"]._sub = { ".bub": makeNode("div") };
         }
         return n;
       },
@@ -396,6 +417,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
       sessionStorage: sessionStorage || { getItem: k => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)) },
       BTI18N: makeI18n(),
       BTBar: { model: () => "qwen", snapshot: () => ({ engine: { max_context: 8192 } }), refresh() {}, copy: async () => true },
+      BTBuddy: { attach(el, parts) { this.parts = parts; }, update(v) { this.last = v; this.moods.push(v.mood); }, typed() {}, hidden: () => false, moods: [], last: null },   // Salty: what the chat tells him
       fetch: onFetch || (async () => ({ ok: true, status: 200, json: async () => ({ results: [] }) })),
     };
     if (btLock !== undefined) ctx.BTLock = btLock;
@@ -445,12 +467,22 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
       return { ...h, posts, opened, msg, saveIn: i => h.ctx.BTChat.apply(msg(i)) };
     };
     let h = boot(() => [200, { status: "saved", backup: "b.prev.json" }]), html = await settle(h);
+    assert.ok(h.ctx.BTChat.isOpen());
+    assert.equal(h.ctx.BTChat.card(), h.msg(2));
+    assert.deepEqual({ ...h.ctx.BTChat.change({ op: "remove" }) }, { remove: true });
+    let focused;
+    h.log._sub = { '[data-cf="2"]': { focus: opts => { focused = opts.preventScroll; } } };
+    h.ctx.BTChat.focus(h.msg(2));
+    assert.equal(focused, true, "focus returns to the proposal without scrolling the log");
     assert.match(html, /<div class="cm a wc"><div class="bb">.*Here\.<\/p>\s*<div class="cfg"[^>]*title="Model: q&lt;b&gt;".*data-cs="2".*<\/div><\/div><\/div><\/div>$/s, "in the bubble, under the words");
+    assert.deepEqual([h.ctx.BTBuddy.last.open, h.ctx.BTBuddy.last.empty, h.ctx.BTBuddy.last.talk, h.ctx.BTBuddy.last.mood], [true, false, false, "waiting"], "Salty waits with an open card, without a tip");
     h.click(["data-cs"], { cs: "2" }); await settle(h);
     assert.deepEqual([h.opened.length, h.opened[0] === h.msg(2), h.posts.length, h.msg(2).card.state], [1, true, 0, "open"], "Apply opens the editor and writes nothing");
     h.saveIn(2); h.saveIn(2);
     html = await settle(h);
     assert.deepEqual(h.posts, [["api/salty/save", { target: "models[0]", changes: { gpu: [0, 1], "gpu-mode": "peer", spec: null }, revision: "r1" }, "application/json"]], "two presses save once");
+    assert.equal(h.ctx.BTChat.card(), null, "a saved change no longer awaits approval");
+    assert.equal(h.ctx.BTBuddy.last.mood, "idle", "nothing to wait for once it is applied");
     assert.ok(html.includes("Restart the server to use it.<") && html.includes("</svg>Applied<") && !html.includes("data-cs"), html);
     assert.match(JSON.parse(h.ctx.sessionStorage.getItem("basalt.chat")).msgs[2].content, /^The user applied this change: .*after a restart.*b\.prev\.json/);
 
@@ -520,6 +552,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     h.ta.value = "hello";
     h.click(["data-send"]);
     await new Promise(r => setImmediate(r));
+    assert.equal(h.ctx.BTChat.auth().Authorization, "Bearer private-chat-key");
     assert.ok(seenAuth.some(([u, a]) => u.startsWith("api/docs/search") && a === "Bearer private-chat-key"), "probeDocs sends BTLock key");
     assert.ok(seenAuth.some(([u, a]) => u === "v1/chat/completions" && a === "Bearer private-chat-key"), "chat completion sends BTLock key");
   }
@@ -782,7 +815,8 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     assert.deepEqual(items, [["Alpha", "", false], ["Beta", ' aria-label="Beta, Asleep"', true]],
       "the loaded models, the asleep one marked by the sleep icon and named asleep; not parked or unloaded");
     assert.doesNotMatch(pk.innerHTML, />Asleep</, "no asleep text under the name");
-    assert.match(pk.innerHTML, /aria-checked="true" data-pm="Alpha"/);
+    assert.match(pk.innerHTML, /title="Alpha" aria-checked="true" data-pm="Alpha"/);
+    assert.match(pk.innerHTML, /title="Beta" aria-checked="false" data-pm="Beta"/);
     h.click([], { pm: "Beta" });
     assert.equal(stored(), "Beta", "the pick is kept with the chat");
     assert.doesNotMatch(pk.innerHTML, /role="menu"/, "a pick shuts the menu");
@@ -818,6 +852,8 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     assert.equal(stored(), "", "the pick gives way to the default");
     assert.match(pk.innerHTML, /<span>Alpha<\/span>/, "and the header follows");
   }
+
+  await require("./test_web_chat_extra.cjs")(bootChat);
 }
 
 console.log("ok");

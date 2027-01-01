@@ -3,9 +3,10 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cuda_runtime.h>
@@ -289,11 +290,14 @@ bool enable_pair_locked(int from, int to, bool* driver_can) {
     std::string reason;
     if (!verify_peer_link(from, to, reason)) {
         disable_pair_both_ways_locked(from, to);
-        basalt::log::warn(
-            "basalt",
-            "GPU %d <-> GPU %d: the direct link failed its data check (%s); this pair copies through host memory "
-            "(on Linux, the kernel option iommu=pt can fix the link)",
-            from, to, reason.c_str());
+        // iommu=pt acts on this kernel's own IOMMU; a guest without one has its cards translated by the host
+        const char* hint = platform::iommu_in_use()
+                               ? "the kernel option iommu=pt can fix the link"
+                               : "in a virtual machine, the host must map each card's memory for the other";
+        basalt::log::warn("basalt",
+                          "GPU %d <-> GPU %d: the direct link failed its data check (%s); this pair copies through "
+                          "host memory (%s)",
+                          from, to, reason.c_str(), hint);
         return false;
     }
 
@@ -332,6 +336,24 @@ int enable_peer_access(int n, int& tried) {
     return pairs;
 }
 
+namespace detail {
+void reject_peer_pair_for_test(int a, int b) {
+    if (a < 0 || b < 0 || a == b) return;
+    std::lock_guard<std::mutex> lk(g_p2p_mu);
+    auto disable_if_verified = [](int from, int to) {
+        const auto it = g_pair_state.find({from, to});
+        if (it != g_pair_state.end() && it->second == PairState::Verified) {
+            const OnDevice on_from(from);
+            (void) cudaDeviceDisablePeerAccess(to);
+            (void) cudaGetLastError();
+        }
+        g_pair_state[{from, to}] = PairState::Corrupt;
+    };
+    disable_if_verified(a, b);
+    disable_if_verified(b, a);
+}
+}  // namespace detail
+
 // A single timed burst can read a link that is still in a low-power state, or sharing DMA, far too low.  Such a disturbance
 // only ever slows a copy: nothing makes a correctly timed copy faster than the link carries.  So 1 GiB is copied as four
 // bursts of 256 MiB, timed one by one, and the fastest is the link's figure.  One round is not enough on a link that is
@@ -339,8 +361,8 @@ int enable_peer_access(int n, int& tried) {
 // and the low figure then sizes the whole session.  Rounds repeat while a round's
 // best moves by more than a tenth either way (rising: still stepping up; falling: a disturbed copy). A plateau counts
 // only after a second of rounds: a link resting at its low speed looks flat for the first rounds, and 16 rounds cap the cost.
-double probe_h2d_gbps(std::string* samples) {
-    constexpr size_t kBytes = 256ull << 20;
+double probe_h2d_gbps(std::string* samples, const std::function<void()>& quiet) {
+    constexpr size_t kBytes = kLinkProbeBytes;
     constexpr int kBursts = 4;
     constexpr int kMaxRounds = 16;
     void* h = nullptr;
@@ -361,7 +383,9 @@ double probe_h2d_gbps(std::string* samples) {
     double bw = -1.0;
     if (samples != nullptr) samples->clear();
     const auto probe_t0 = std::chrono::steady_clock::now();
+    bool last = false;
     for (int round = 0; round < kMaxRounds && ok; ++round) {
+        if (quiet && (last || round == kMaxRounds - 1)) quiet();
         if (round == 0) {
             // warmup: context up, copy engine primed
             if (cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice) == cudaSuccess) {
@@ -396,7 +420,11 @@ double probe_h2d_gbps(std::string* samples) {
         const double before = bw;
         bw = std::max(bw, round_best);
         const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - probe_t0).count();
-        if (before > 0.0 && round_best >= before * 0.90 && round_best <= before * 1.10 && elapsed_s >= 1.0) break;   // stable for a second of rounds: the link has stopped moving
+        if (last) break;
+        if (before > 0.0 && round_best >= before * 0.90 && round_best <= before * 1.10 && elapsed_s >= 1.0) {
+            if (!quiet) break;
+            last = true;
+        }
     }
     if (queued && !ok) (void) cudaStreamSynchronize(nullptr);
     for (int i = 0; i < n_ev; ++i) cudaEventDestroy(ev[i]);

@@ -214,7 +214,7 @@ class Ownership:
             d = path if "." not in parts[-1] else "/".join(parts[:-1])
             s0, m0 = self.direct.get(d, (False, set()))
             self.direct[d] = (s0 or shared, m0 | ms)
-        # the folders under src/models that CMake names, by their letters and digits (data/bench/glm5-next: glm5next)
+        # the folders under src/models that CMake names, by their letters and digits (a data folder delta-x: deltax)
         self.model_folders = {re.sub(r"[^a-z0-9]", "", d.split("/")[2].lower()): d
                               for d in self.under if d.startswith("src/models/") and d.count("/") == 2}
 

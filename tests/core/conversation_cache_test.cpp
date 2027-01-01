@@ -4,6 +4,30 @@ using namespace conversation_cache_test;
 
 int run_conversation_cache_test() {
     {
+        constexpr size_t block = ConversationBuffer::segment_bytes, tail = 8192;
+        std::vector<size_t> plan;
+        ConversationBuffer::append_prefault_sizes(plan, 0);
+        check(plan.empty(), "empty capture needs no segments");
+        ConversationBuffer::append_prefault_sizes(plan, block + tail);
+        check(plan == std::vector<size_t>{block, tail}, "one cell range plans a full segment and an exact tail");
+        ConversationBuffer::append_prefault_sizes(plan, 2 * block);
+        check(plan == std::vector<size_t>{block, tail, block, block}, "distinct ranges keep their own segment boundaries");
+
+        ConversationPrefault partial(std::vector<size_t>{block, tail});
+        check(partial.fill_one([](size_t) { return true; }), "worker completes one segment");
+        ConversationSegmentPool pool;
+        partial.close(&pool);
+        ConversationBuffer cells;
+        cells.resize_for_overwrite(block + tail, &pool);
+        check(pool.bytes() == 0 && cells.size() == block + tail, "capture takes the ready block and allocates the missing tail");
+        cells.visit(0, cells.size(), [](uint8_t* p, size_t n, size_t at) {
+            std::memset(p, at ? 2 : 1, n);
+            return true;
+        });
+        uint8_t pair[2]{};
+        check(cells.read(pair, block - 1, 2) && pair[0] == 1 && pair[1] == 2, "partial prefault keeps the cell range contiguous");
+    }
+    {
         constexpr size_t tail = 8192, cap = 4 * tail;
         ConversationCache cache(cap, 4);
         auto reservation = cache.prefault_counter();

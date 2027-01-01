@@ -10,6 +10,7 @@ constexpr int kCompactVocab = 262144;
 constexpr int kCompactThreads = 128;
 constexpr int kCompactGroups = 512;
 constexpr int kCompactCap = 1024;
+constexpr int kCompactMaxRows = 128;
 static_assert(kCompactGroups * kCompactThreads * 4 == kCompactVocab);
 static_assert(kCompactCap == kWideChunks);
 
@@ -282,7 +283,7 @@ compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __
         if (i < keep) scaled[i] = scaled[i] / prefix[keep - 1];
         __syncthreads();
         if (i == 0) {
-            const double u = (double) philox_uniform(p.seed, row_counter(p, t));
+            const double u = (double) philox_uniform(row_seed(p, t), row_counter(p, t));
             double v = 0.;
             result = max(0, keep - 1);
 #pragma unroll 8
@@ -328,7 +329,7 @@ compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __
         }
         __syncthreads();
         const double prefix = (w > 0 ? warp_incl[w - 1] : 0.) + (lane > 0 ? lane_excl : 0.);
-        const double thr = (double) philox_uniform(p.seed, row_counter(p, t)) * warp_incl[31];
+        const double thr = (double) philox_uniform(row_seed(p, t), row_counter(p, t)) * warp_incl[31];
         const bool hit = i < n && thr < prefix + term;
         const unsigned hits = __ballot_sync(kFullMask, hit);
         if (lane == 0 && hits) atomicMin(&pi, w * 32 + __ffs(hits) - 1);
@@ -346,11 +347,11 @@ bool try_sample_compact(const float* logits, int rows, int vocab, const SamplerP
     const bool floor = p.top_k <= 0 && p.top_p == 1.f && p.min_p > 0.f && p.min_p <= 1.f;
     const bool nucleus = p.top_k <= 0 && p.top_p > 0.f && p.top_p < 1.f && p.min_p >= 0.f &&
                          p.min_p <= 1.f && p.min_keep == 1 && !p.logit_bias;
-    if ((!bounded && !floor && !nucleus) || vocab != kCompactVocab || rows < 1 || rows > 32 ||
+    if ((!bounded && !floor && !nucleus) || vocab != kCompactVocab || rows < 1 || rows > kCompactMaxRows ||
         !logits || !out || !scratch || (uintptr_t) scratch % alignof(CompactRow) ||
         bytes < (size_t) rows * sizeof(CompactRow) || p.greedy ||
         !(p.temperature >= .25f && p.temperature <= 2.f) || p.think_temperature >= 0.f ||
-        p.penalty_last_n != 0 || p.row_offsets || p.row_seeds || p.row_counters ||
+        p.penalty_last_n != 0 || p.row_offsets ||
         p.allow_mask || p.top_ids || p.n_top || p.n_drawn || p.drafts || p.q_ids || p.q_p ||
         p.xtc_prob > 0.f || p.tfs_z > 0.f || (p.typical_p > 0.f && p.typical_p < 1.f) ||
         p.top_a > 0.f || p.dyna_low != p.dyna_high || p.smooth_factor > 0.f) return false;

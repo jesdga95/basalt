@@ -3,6 +3,7 @@
 #include "prompt_parts.hpp"
 
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/core/trace_recorder.hpp"
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/process.hpp"
@@ -336,6 +337,21 @@ void Runtime::shed_if_low() {
     }
     if (drop == shed_drop) return;
     shed_drop = drop;
+    // Reclaim clean file-mapped model pages before evicting parked conversations: returning those pages to the OS
+    // loses no cached state and can lift the guard back to Ok on its own.
+    {
+        const uint64_t pre_view = basalt::platform::available_memory();
+        basalt::platform::ram_guard_reclaim_now();
+        basalt::platform::ram_guard_refresh();
+        const uint64_t post_view = basalt::platform::available_memory();
+        if (post_view > pre_view && post_view - pre_view > (32ull << 20))
+            basalt::log::info("basalt serve", "RAM guard: reclaimed %llu MiB of mapped model view (%llu MiB free now)",
+                              (unsigned long long) ((post_view - pre_view) >> 20),
+                              (unsigned long long) (post_view >> 20));
+        if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok &&
+            !basalt::platform::ram_guard_commit_low())
+            return;
+    }
     if (conversations) {
         const size_t parked = conversations->size();
         const size_t freed = conversations->clear();
@@ -355,9 +371,16 @@ void Runtime::shed_if_low() {
                           pooled >> 20);
     const uint64_t before = basalt::platform::available_memory();
     basalt::platform::release_free_heap();
+    basalt::platform::ram_guard_refresh();
     const uint64_t after = basalt::platform::available_memory();
     basalt::log::info("basalt serve", "RAM guard: free heap returned to the OS, %lld MiB free now (%+lld MiB)",
                       (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
+}
+
+void Runtime::store_spilled() {
+    if (!conversations) return;
+    for (auto& sc : conversations->take_spilled())
+        if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
 }
 
 void Runtime::release_park_heap() {
@@ -457,7 +480,14 @@ bool Runtime::touch_check(int64_t to, ConvCheckpoint::Source source) {
 
 void Runtime::keep_check(ConvCheckpoint&& c) {
     c.used = ++check_clock;
+    const uint64_t saved_turn = c.source == ConvCheckpoint::kTurnEnd ? c.used : 0;
     checks.push_back(std::move(c));
+    // A batch admission's chain feeds a slot holding kSlotCheckpoints (root + two turn ends / user_at + turn_at);
+    // keep at least that many entries even when --prompt-cache is 2 so the rollback checkpoint survives into the slot.
+    const int64_t chain_cap =
+        o.prompt_cache >= 2 && admit_slot >= 0
+            ? std::max<int64_t>(o.prompt_cache, (int64_t) basalt::program::conv_cache::kSlotCheckpoints)
+            : o.prompt_cache;
     for (;;) {   // the strides have a count of their own: --prompt-cache counts the others
         size_t victim = chain_stride_victim(checks);
         if (victim == checks.size()) {
@@ -468,8 +498,15 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
                     stamps.push_back(checks[i].used);
                     at.push_back(i);
                 }
-            if ((int) at.size() <= o.prompt_cache) break;
-            victim = at[basalt::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache)];
+            if ((int) at.size() <= chain_cap) break;
+            const auto pos_of = [&](size_t raw) {
+                const auto it = std::find(at.begin(), at.end(), raw);
+                return it == at.end() ? at.size() : (size_t) (it - at.begin());
+            };
+            const size_t root = pos_of(checkpoint_root(checks));
+            const size_t anchor = pos_of(checkpoint_anchor(checks));
+            victim = at[basalt::program::conv_cache::eviction_victim(
+                stamps.data(), stamps.size(), chain_cap, root < at.size() ? root : 0, anchor)];
         }
         if (ckd_inflight(checks[victim].state_a.data())) {
             ckd_finish();   // a failed save drops its own checkpoint: look again
@@ -477,7 +514,7 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
         }
         checks.erase(checks.begin() + (std::ptrdiff_t) victim);
     }
-    trim_check_pool();
+    trim_check_pool(false, saved_turn);
 }
 
 bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvCheckpoint::Source source, const int32_t* ids,
@@ -493,11 +530,12 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
         return false;
     }
     c.state_a.resize(rs.bytes());
-    std::memcpy(c.state_a.data(), rs.head.data(), rs.head.size());
+    uint8_t* const to_host = c.state_a.edit();
+    std::memcpy(to_host, rs.head.data(), rs.head.size());
     // each card's part on its own device
-    const std::vector<basalt::core::SaveSegment> seg{{c.state_a.data() + rs.head.size(), rs.regions}};
+    const std::vector<basalt::core::SaveSegment> seg{{to_host + rs.head.size(), rs.regions}};
     // every caller drains the pending save first (ckd_finish), so nothing but this checkpoint's own part is in flight here
-    if (!ckd.save(seg, (cudaStream_t) rs.stream, c.state_a.data(), err)) return false;
+    if (!rs.regions.empty() && !ckd.save(seg, (cudaStream_t) rs.stream, c.state_a.data(), err)) return false;
     // a later card's part can fail while an earlier one is still on its way into these bytes, and the caller destroys
     // `c` (it is in no chain yet, so ckd_finish must not run here): let every part keyed to them land first
     const void* key = c.state_a.data();
@@ -515,7 +553,7 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
     if (!rs.peer_regions.empty()) {
         const basalt::core::OnDevice on(rs.peer_device);
         ckd_peer_dev = rs.peer_device;
-        const std::vector<basalt::core::SaveSegment> ps{{c.state_a.data() + rs.head.size() + rs.regions_bytes(), rs.peer_regions}};
+        const std::vector<basalt::core::SaveSegment> ps{{to_host + rs.head.size() + rs.regions_bytes(), rs.peer_regions}};
         if (!ckd_peer.save(ps, (cudaStream_t) rs.peer_stream, c.state_a.data(), err)) {
             std::string fe;
             settle(fe);
@@ -535,7 +573,7 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
         }
         const basalt::core::OnDevice on(later.device);
         ckd_further_dev[fi] = later.device;
-        const std::vector<basalt::core::SaveSegment> later_seg{{c.state_a.data() + skip, later.regions}};
+        const std::vector<basalt::core::SaveSegment> later_seg{{to_host + skip, later.regions}};
         if (!ckd_further[fi].save(later_seg, (cudaStream_t) later.stream, c.state_a.data(), err)) {
             std::string fe;
             settle(fe);
@@ -591,7 +629,7 @@ bool Runtime::slot_turn_checkpoint(int b) {
         for (ConvCheckpoint& k : sl.checks) k.anchor = false;
     const bool has_anchor = std::any_of(sl.checks.begin(), sl.checks.end(), [](const ConvCheckpoint& k) { return k.anchor; });
     const size_t strides = (size_t) std::count_if(sl.checks.begin(), sl.checks.end(), is_stride<ConvCheckpoint>);
-    const size_t most = basalt::program::conv_cache::kSlotCheckpoints + (has_media_prefix ? 1 : 0) +
+    const size_t most = basalt::program::conv_cache::slot_checkpoints(o.prompt_cache) + (has_media_prefix ? 1 : 0) +
                         (has_media_end ? 1 : 0) + (has_anchor ? 1 : 0) + strides;
     while (sl.checks.size() >= most) {
         const size_t oldest = slot_checkpoint_victim(sl.checks, media_prefix, media_end);
@@ -599,32 +637,25 @@ bool Runtime::slot_turn_checkpoint(int b) {
     }
     c.anchor = sl.pend_anchor;
     sl.checks.push_back(std::move(c));
-    trim_check_pool();
+    trim_check_pool(false, sl.checks.back().used);
     return true;
 }
 
-namespace {
-// A checkpoint's running-state bytes, every card's part.
-uint64_t state_bytes(const ConvCheckpoint& c) {
-    uint64_t n = c.state_a.size() + c.state_b.size() + c.state_c.size() + c.state_d.size() + c.state_e.size();
-    for (const ConvCheckpoint& p : c.stage_parts) n += state_bytes(p);
-    return n;
-}
-}  // namespace
-
-void Runtime::trim_check_pool(bool strides_only) {
+void Runtime::trim_check_pool(bool strides_only, uint64_t saved_turn) {
     if (checks_read) return;
     for (;;) {   // the pool every chain shares: the solo session's, the one a request in another slot set aside, every slot's
         std::vector<std::vector<ConvCheckpoint>*> chains{&checks};
         if (solo_out != nullptr) chains.push_back(&solo_out->checks);
         for (BSlot& s : bs) chains.push_back(&s.checks);
         std::vector<std::vector<uint64_t>> stamps(chains.size());
+        std::vector<size_t> roots;
         size_t held = 0;
         uint64_t held_bytes = 0;
         for (size_t i = 0; i < chains.size(); ++i) {
+            roots.push_back(checkpoint_root(*chains[i]));
             for (const ConvCheckpoint& k : *chains[i]) {
                 stamps[i].push_back(k.used);
-                held_bytes += state_bytes(k);
+                held_bytes += k.state_bytes();
             }
             held += chains[i]->size();
         }
@@ -632,7 +663,14 @@ void Runtime::trim_check_pool(bool strides_only) {
         if (held <= most && (check_bytes == 0 || held_bytes <= check_pool * check_bytes)) return;
         auto [chain, at] = pool_stride_victim(chains);
         if (chain == chains.size() && strides_only) return;
-        if (chain == chains.size()) std::tie(chain, at) = basalt::program::conv_cache::pool_victim(stamps);
+        if (chain == chains.size()) {
+            std::vector<bool> idle;
+            if (saved_turn) {
+                idle.resize(chains.size() - bs.size(), false);   // solo and set-aside chains
+                for (const BSlot& s : bs) idle.push_back(s.cached && !s.active && !s.partial);
+            }
+            std::tie(chain, at) = basalt::program::conv_cache::pool_victim(stamps, roots, idle, saved_turn);
+        }
         std::vector<ConvCheckpoint>& ch = *chains[chain];
         if (ckd_inflight(ch[at].state_a.data())) {
             ckd_finish();   // a failed save drops its own checkpoint: look again
@@ -658,8 +696,8 @@ int Runtime::execute() {
     basalt::core::trace::bind_lane(0);   // this thread's events are lane 0's, the recorder's "command" lane
     if (const double s = basalt::core::diagnostics().trace_ring_s; s > 0) {
         std::string rerr;
-        const std::string dir = basalt::core::diagnostics().trace_dir.empty() ? "basalt-traces"
-                                                                              : basalt::core::diagnostics().trace_dir;
+        const std::string dir = basalt::core::diagnostic_names().trace_dir.empty() ? "basalt-traces"
+                                                                              : basalt::core::diagnostic_names().trace_dir;
         if (!basalt::core::trace::Recorder::get().start(s, dir, rerr))
             basalt::log::warn("basalt serve", "--trace-ring ignored: %s", rerr.c_str());
     } else if (basalt::core::diagnostics().trace_gap_ms > 0) {
@@ -732,11 +770,11 @@ int Runtime::shutdown() {
     // the conversations this process holds go to the disk tier before it ends
     if (disk.enabled()) {
         const auto t0 = Clock::now();
-        const size_t written = spill_to_disk(true, SIZE_MAX);
+        const size_t submitted = spill_to_disk(true, SIZE_MAX);
         const auto st = disk.stats();
-        basalt::log::info("basalt serve", "conversation cache: %zu conversations written to disk at exit in %.0f ms; "
+        basalt::log::info("basalt serve", "conversation cache: submitted %zu to the disk tier at exit in %.0f ms; "
                           "on disk %zu (%.2f GiB); since the start written %zu (%.2f GiB, %.2f GiB with the shared "
-                          "files they reuse), read back %zu (%.2f GiB), evicted %zu, dropped %zu", written,
+                          "files they reuse), read back %zu (%.2f GiB), evicted %zu, dropped %zu", submitted,
                           std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), st.files,
                           (double) st.bytes / 1073741824.0, st.written, (double) st.written_bytes / 1073741824.0,
                           (double) st.whole_bytes / 1073741824.0, st.restored, (double) st.read_bytes / 1073741824.0,

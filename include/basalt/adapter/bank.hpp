@@ -39,6 +39,8 @@ public:
     int find(const std::string& name) const;
     uint64_t id(int adapter) const { return adapter < 0 ? 0 : adapters_[(size_t) adapter].id; }
     int by_id(uint64_t id) const;
+    bool decode_only(int adapter) const { return adapter >= 0 && adapters_[(size_t) adapter].decode_only; }
+    bool decode_only_by_id(uint64_t id) const { return decode_only(by_id(id)); }
 
     /// The table's column of `place` on `device`; its rows are `stride()` apart, one an adapter. Throws on a card without a table.
     const kernels::adapter::Factors* slots(int place, int device) const;

@@ -172,7 +172,8 @@ std::optional<int> validate_kv_streaming(const Options& o) {
 
 const char* kv_disk_error(const Options& o, bool split_mode) {
     if (o.kv_disk.empty()) return nullptr;
-    if (o.kv != "int8") return "--kv-disk requires --kv int8";
+    if (o.kv != "int8" && o.kv != "fp16")
+        return "--kv-disk requires --kv int8 or fp16";
     if (o.kv_ram_pool_mib > 0) return "--kv-disk keeps the streamed K/V on disk: it does not take --kv-ram-pool-mib";
     // The floor is the run's own window: the normalized width's resolves (whole top-k selections per query,
     // kv_stream.hpp) must fit resident at once. 8-row windows - main's widest - keep the old 20,480 cells.

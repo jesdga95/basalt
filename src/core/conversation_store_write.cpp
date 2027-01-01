@@ -3,18 +3,20 @@
 #include "conversation_store_format.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
+#include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <limits>
 #include <new>
+#include <optional>
 
 
 namespace basalt::core {
@@ -59,6 +61,18 @@ size_t stored_end(const std::vector<int32_t>& ids, const Checks& checks) {
     return deepest >= 2 && deepest < ids.size() && ids.size() - deepest <= (size_t) kLiveSlack ? deepest : 0;
 }
 
+// Whether `prefix_imgs` matches the subset of `all` whose start position is below `tokens` (allocation-free).
+bool imgs_match_prefix(const std::vector<ConversationImageKey>& prefix_imgs,
+                       const std::vector<ConversationImageKey>& all, int64_t tokens) noexcept {
+    size_t i = 0;
+    for (const auto& k : all) {
+        if (k.start >= tokens) continue;
+        if (i >= prefix_imgs.size() || !(prefix_imgs[i] == k)) return false;
+        ++i;
+    }
+    return i == prefix_imgs.size();
+}
+
 }  // namespace
 
 // The entry of a conversation of `bytes`, not indexed yet: what its indexing allocates, allocated.
@@ -77,21 +91,33 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::entry_of(const Conv
     return e;
 }
 
-// Indexes `e`.  With room for one more entry reserved, nothing here allocates.
-ConversationStore::Entry& ConversationStore::place_locked(std::unique_ptr<Entry> e) {
+void ConversationStore::stamp_entry_locked(Entry& e) {
+    e.mtime = basalt::platform::file_time_now();
     ++revision_;
-    e->used = ++clock_;
-    e->mtime = basalt::platform::file_time_now();
-    e->id = ++next_id_;
-    entries_.push_back(std::move(e));
-    return *entries_.back();
+    e.used = ++clock_;
+    e.id = ++next_id_;
+}
+
+// Under value eviction, a growing conversation inherits reuse hits from any stored shorter (or equal) prefix so its
+// newest turn does not start at 0 hits and lose to its own older snapshot.
+void ConversationStore::inherit_prefix_hits_locked(Entry& fresh) const noexcept {
+    if (!value_eviction_) return;
+    for (const auto& old_ptr : entries_) {
+        const Entry& old = *old_ptr;
+        if (&old == &fresh || !old.mine || old.adapter != fresh.adapter || old.hits <= fresh.hits) continue;
+        if (old.ids.size() > fresh.ids.size() || !std::equal(old.ids.begin(), old.ids.end(), fresh.ids.begin())) continue;
+        if (!imgs_match_prefix(old.imgs, fresh.imgs, (int64_t) old.ids.size())) continue;
+        fresh.hits = old.hits;
+    }
 }
 
 // A rewrite replaces only the same snapshot. Other checkpoint sets still serve older branches.
-void ConversationStore::drop_previous_locked(const Entry& fresh, bool keep_file) {
+void ConversationStore::drop_previous_locked(Entry& fresh, bool keep_file) {
+    inherit_prefix_hits_locked(fresh);
     for (size_t i = 0; i < entries_.size(); ++i) {
         const Entry& old = *entries_[i];
         if (&old != &fresh && old.mine && old.name == fresh.name) {
+            if (old.hits > fresh.hits) fresh.hits = old.hits;
             drop_locked(i, keep_file);
             return;
         }
@@ -103,8 +129,9 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     const Checks checks = refs_of(image.checkpoints);
     if (!storable(image.live.ids, image.live.imgs, checks)) return false;
     if (const size_t end = stored_end(image.live.ids, checks); end > 0) {
+        auto imgs = imgs_below(image.live.imgs, (int64_t) end);
         image.live.ids.resize(end);
-        image.live.imgs = imgs_below(image.live.imgs, (int64_t) end);
+        image.live.imgs = std::move(imgs);
         image.live.state_a = {};
         image.live.state_b = {};
         image.live.state_c = {};
@@ -113,6 +140,7 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     }
     const uint64_t bytes = image.bytes();
     if (!within_budget(bytes) || !within_queue(bytes, queue_cap)) return false;
+    DirLock dl(*this);   // before mu_: the eviction below runs under the directory's lock, without waiting on it
     std::unique_lock<std::mutex> lk(mu_);
     if (const uint64_t queued = queue_bytes_ + writing_bytes_; !conversation_queue_takes(queued, bytes, queue_cap)) {
         lk.unlock();
@@ -123,33 +151,60 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
                           (unsigned long long) (queue_cap >> 20));
         return false;
     }
-    // Refuse without draining the LRU when even the reclaimable files cannot fund the incoming image.
-    // Otherwise trim the LRU before queuing; a write or read in progress cannot be evicted.
-    if (const uint64_t counted = counted_bytes_locked(); counted > budget_ - bytes) {
-        if (projected_budget_locked(bytes, counted)) evict_locked(bytes);
-        const uint64_t have = counted_bytes_locked();
-        if (have > budget_ - bytes) {
-            ++refused_budget_;
-            const bool say = !over_said_.exchange(true);
-            lk.unlock();
-            if (say)
-                basalt::log::warn("basalt serve", "conversation cache: a conversation of %llu MiB is not written to "
-                                  "disk: the folder holds %llu MiB of %llu MiB and no eviction can make room "
-                                  "(--conversation-cache-disk-mib)", (unsigned long long) (bytes >> 20),
-                                  (unsigned long long) (have >> 20), (unsigned long long) (budget_ >> 20));
-            return false;
+    const auto refuse_budget = [&](uint64_t have) {
+        ++refused_budget_;
+        const bool say = !over_said_.exchange(true);
+        lk.unlock();
+        if (say)
+            basalt::log::warn("basalt serve", "conversation cache: a conversation of %llu MiB is not written to "
+                              "disk: the folder holds %llu MiB of %llu MiB and no eviction can make room "
+                              "(--conversation-cache-disk-mib)", (unsigned long long) (bytes >> 20),
+                              (unsigned long long) (have >> 20), (unsigned long long) (budget_ >> 20));
+        return false;
+    };
+    const uint64_t counted = counted_bytes_locked();
+    if (!projected_budget_locked(bytes, counted)) return refuse_budget(counted);
+    auto job = std::make_shared<Job>();
+    auto fresh = entry_of(image_source(image), 0);
+    fresh->hits = image.hits;
+    inherit_prefix_hits_locked(*fresh);
+    job->key = fresh->key;
+    job->name = fresh->name;
+    job->bytes = bytes;
+    fresh->job = job;
+    // Allocate both slots before trimming. The unnamed, zero-byte entry stays out of the refresh and eviction decisions.
+    std::string name;
+    name.swap(fresh->name);
+    Entry* entry = fresh.get();
+    queue_.push_back(job);
+    try {
+        entries_.push_back(std::move(fresh));
+    } catch (...) {
+        queue_.pop_back();
+        throw;
+    }
+    if (counted > budget_ - bytes) {
+        const auto discard = [&] {
+            std::erase_if(entries_, [entry](const auto& e) { return e.get() == entry; });
+            queue_.pop_back();
+        };
+        try {
+            evict_locked(bytes);
+        } catch (...) {
+            discard();
+            throw;
+        }
+        if (const uint64_t have = counted_bytes_locked(); have > budget_ - bytes) {
+            discard();
+            return refuse_budget(have);
         }
     }
-    auto job = std::make_shared<Job>();
+    entry->name.swap(name);
+    entry->bytes = bytes;
+    stamp_entry_locked(*entry);
+    // The writer keeps the prior snapshot until the replacement is written and indexed.
+    static_assert(std::is_nothrow_move_assignable_v<SavedConversation>);
     job->image = std::move(image);
-    auto fresh = entry_of(image_source(job->image), bytes);
-    Entry& e = place_locked(std::move(fresh));
-    drop_previous_locked(e, false);
-    job->key = e.key;
-    job->name = e.name;
-    job->bytes = bytes;
-    e.job = job;
-    queue_.push_back(job);
     queue_bytes_ += bytes;
     cv_.notify_all();
     return true;
@@ -256,6 +311,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
                 if (!published && !staged.empty()) basalt::platform::remove_file(staged);
             } catch (const std::bad_alloc&) {
             }
+            DirLock dl(st);   // before mu_: the clean-up below runs under the directory's lock
             std::lock_guard<std::mutex> lk(st.mu_);
             st.active_write_ = nullptr;
             if (!published) {
@@ -275,7 +331,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     std::string why;
     Header head{};
     std::vector<Section> table;
-    bool ok = write_now(job, img, wrote, whole, why, &staged);
+    bool ok = write_now(job, img, wrote, whole, why, &staged, false, progress);
     if (ok) {
         ReadFd rf(staged);
         std::vector<uint64_t> hashes;
@@ -292,9 +348,10 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         fresh->blocks = std::move(job.blocks);
         fresh->check_keys = std::move(job.check_keys);
     }
+    std::optional<DirLock> dl;   // before publish_mu_ / mu_: the rename below needs the directory's lock
+    if (ok) dl.emplace(*this);
     std::unique_lock<std::shared_mutex> publication(publish_mu_);
     std::lock_guard<std::mutex> lk(mu_);
-    DirLock dl(*this);
     stats_.written_bytes += wrote;
     if (ok && revision != revision_) {
         ok = false;
@@ -318,13 +375,18 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
             why = text;
         }
     }
-    if (ok && !basalt::platform::rename_replace(staged, dir_ + "/" + job.name)) {
+    if (ok && !dl->held()) {
+        ok = false;
+        why = "cannot lock the directory";
+    } else if (ok && !basalt::platform::rename_replace(staged, dir_ + "/" + job.name)) {
         ok = false;
         why = "cannot replace " + job.name;
     }
     if (ok) {
         fresh->refs = std::move(job.held);
-        Entry& e = place_locked(std::move(fresh));
+        inherit_prefix_hits_locked(*fresh);
+        Entry& e = *entries_.emplace_back(std::move(fresh));
+        stamp_entry_locked(e);
         const uint64_t entry_id = e.id;
         end.published = true;
         active_write_ = nullptr;
@@ -334,7 +396,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         stats_.whole_bytes += whole;
         try {   // indexed: an allocation that fails from here leaves the rest to a later write's eviction
             drop_previous_locked(e, true);
-            evict_locked();
+            evict_locked(0, entry_id);
         } catch (const std::bad_alloc&) {
         }
         ok = std::any_of(entries_.begin(), entries_.end(), [&](const auto& k) { return k->id == entry_id; });
@@ -378,7 +440,7 @@ void ConversationStore::writer() {
         uint64_t wrote = 0, whole = 0;
         bool ok = false;
         try {
-            ok = write_now(*job, image_source(job->image), wrote, whole, why, nullptr);
+            ok = write_now(*job, image_source(job->image), wrote, whole, why, nullptr, true, {});
         } catch (const std::bad_alloc&) {
             ok = false;
             oom = "conversation store: allocation failed";
@@ -388,6 +450,7 @@ void ConversationStore::writer() {
         writing_bytes_ = 0;
         active_write_ = nullptr;
         stats_.written_bytes += wrote;
+        uint64_t published_id = 0;
         Entry* mine = nullptr;
         for (auto& e : entries_) if (e->job == job) mine = e.get();
         if (mine == nullptr) {
@@ -425,6 +488,10 @@ void ConversationStore::writer() {
             } catch (const std::bad_alloc&) {
                 indexed = false;
             }
+            if (indexed) {
+                published_id = mine->id;
+                drop_previous_locked(*mine, true);   // the replacement landed: the previous copy goes now
+            }
             if (!indexed) {
                 for (size_t i = 0; i < entries_.size(); ++i)
                     if (entries_[i].get() == mine) { entries_.erase(entries_.begin() + (std::ptrdiff_t) i); break; }
@@ -433,9 +500,12 @@ void ConversationStore::writer() {
                 ++stats_.dropped;
             }
         }
+        lk.unlock();
+        DirLock dl(*this);   // before mu_ again: the clean-up below runs under the directory's lock
+        lk.lock();
         try {
             if (queue_.empty()) gc_locked(0);   // between bursts: the files the writes left behind
-            evict_locked();
+            evict_locked(0, published_id);
             unlink_unread_locked();
         } catch (const std::bad_alloc&) {}
         basalt::platform::unlock_file(writer_lock_);
@@ -448,11 +518,14 @@ void ConversationStore::writer() {
 }
 
 // Writes `job` from `src`; false with the reason when the volume is short of room or the write failed.
+// `background` (the writer thread) queues behind a slow legitimate writer instead of abandoning the job;
+// a write() on a request thread keeps the single bound.
 bool ConversationStore::write_now(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole,
-                                  std::string& why, std::string* staged) {
+                                  std::string& why, std::string* staged, bool background,
+                                  const std::function<void()>& progress) {
     const uint64_t free_bytes = basalt::platform::disk_free_bytes(dir_);
     if (free_bytes >= kSpaceFloor && job.bytes <= free_bytes - kSpaceFloor)
-        return write_job(job, src, wrote, whole, why, staged);
+        return write_job(job, src, wrote, whole, why, staged, background, progress);
     char text[512];
     std::snprintf(text, sizeof text, "%s has %.1f GiB free, not written (%.1f GiB image, %.0f GiB kept free)",
                   dir_.c_str(), (double) free_bytes / 1073741824.0, (double) job.bytes / 1073741824.0,
@@ -463,7 +536,8 @@ bool ConversationStore::write_now(Job& job, const ConversationSource& src, uint6
 
 // `staged`: the conversation file is left written under a temporary name, given there, for the caller to put in place.
 bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint64_t& wrote, uint64_t& whole,
-                                  std::string& error, std::string* staged) {
+                                  std::string& error, std::string* staged, bool background,
+                                  const std::function<void()>& progress) {
     for (const ConversationKvSource& kv : img.kv)   // the head section keeps held_from + 1, 0 when not known
         if (kv.held_from < -1 || kv.held_from == std::numeric_limits<int64_t>::max()) {
             error = "conversation store: a K/V layer's held cell is out of range";
@@ -496,16 +570,59 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     Aligned stage(kStage);
     if (!stage.p) { error = "no write buffer"; return false; }
     // One process writes at a time: from here until the index has the conversation (the caller then lets go), no other
-    // removes a file this one finds there.
+    // removes a file this one finds there.  Both locks are taken before mu_: a holder that does not let go costs
+    // this write, never a mutex held through the wait.  The writer thread parks behind a slow legitimate writer
+    // (re-checking the job is still wanted) instead of abandoning it at the bound; a request thread keeps it.
+    basalt::platform::FileLock taken;
+    if (!basalt::platform::lock_file_within(dir_ + "/" + kWriterName, kWriterLockWaitMs, taken, progress)) {
+        // Only real contention is worth waiting out again: a permanent error (the lock path is a directory, say)
+        // fails identically on every retry, so the writer fails the job at once and keeps the stored snapshot
+        // instead of spinning a core or parking behind it.
+        while (background && basalt::platform::lock_failed_on_contention()) {
+            std::unique_lock<std::mutex> lk(mu_);
+            const bool wanted = !stop_ && std::any_of(entries_.begin(), entries_.end(),
+                                                      [&](const auto& e) { return e->job.get() == &job; });
+            if (!wanted) break;
+            lk.unlock();
+            if (!basalt::platform::lock_file_within(dir_ + "/" + kWriterName, kWriterLockWaitMs, taken, progress)) {
+                if (basalt::platform::lock_failed_on_contention()) continue;
+                break;   // turned permanent while waiting: stop, the error below says why
+            }
+            break;
+        }
+        if (taken.handle == -1) {
+            error = "cannot lock the conversation store for writing: " +
+                    basalt::platform::os_error_text((uint32_t) basalt::platform::lock_errno()) + " (" +
+                    std::to_string(basalt::platform::lock_waited_ms()) + " ms waited)";
+            return false;
+        }
+    }
     {
-        basalt::platform::FileLock taken;
-        if (!basalt::platform::lock_file(dir_ + "/" + kWriterName, taken)) {
-            error = "cannot lock the conversation store for writing";
+        std::optional<DirLock> dl;   // refresh only, as before: the parts below run under the writer lock alone
+        int64_t backoff_ms = 100;
+        while (true) {
+            dl.emplace(*this);
+            if (dl->held() || !background) break;
+            std::unique_lock<std::mutex> lk(mu_);
+            const bool wanted = !stop_ && std::any_of(entries_.begin(), entries_.end(),
+                                                      [&](const auto& e) { return e->job.get() == &job; });
+            if (!wanted) break;
+            lk.unlock();
+            // read the failure's kind before the failed lock goes away; a permanent one ends the wait
+            if (!basalt::platform::lock_failed_on_contention()) break;
+            dl.reset();
+            std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+            backoff_ms = std::min<int64_t>(backoff_ms * 2, 1000);
+        }
+        if (!dl->held()) {
+            basalt::platform::unlock_file(taken);
+            error = "conversation store: cannot lock the directory: " +
+                    basalt::platform::os_error_text((uint32_t) basalt::platform::lock_errno()) + " (" +
+                    std::to_string(basalt::platform::lock_waited_ms()) + " ms waited)";
             return false;
         }
         std::lock_guard<std::mutex> lk(mu_);
-        writer_lock_ = taken;
-        DirLock dl(*this);
+        writer_lock_ = std::move(taken);
         refresh_locked();
     }
     // A part file (block or state): named by its prefix and bytes; written unless it is there already.
@@ -669,8 +786,9 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     if (staged) {
         *staged = tmp;
     } else {   // placed under the directory's lock: another process's removal sees it or does not run meanwhile
+        DirLock dl(*this);   // before mu_, and only when held
+        if (!dl.held()) { error = "conversation store: cannot lock the directory"; return false; }
         std::lock_guard<std::mutex> lk(mu_);
-        DirLock dl(*this);
         if (!place(tmp, path, error)) return false;
     }
     wrote += conv_bytes;

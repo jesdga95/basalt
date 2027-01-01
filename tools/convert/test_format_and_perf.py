@@ -17,7 +17,7 @@ import checkpoint as C  # noqa: E402
 import checkpoint_experts as CE  # noqa: E402
 import model_sections as S  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
-from gguf_writer import GGUFWriter  # noqa: E402
+from gguf_writer import GGUFWriter, dequantize_q2_0, quantize_q2_0  # noqa: E402
 from model_file import HEADER_BYTES, ModelFile, ModelWriter, append_section, undo_append  # noqa: E402
 
 
@@ -147,6 +147,79 @@ def _ref_q6_k(x: np.ndarray) -> bytes:
     return out.tobytes()
 
 
+def _ref_q5_k(x: np.ndarray) -> bytes:
+    """ggml's quantize_row_q5_K_ref, one value at a time in float32 (codes 0 where the stored scale is 0)."""
+    f, out = np.float32, bytearray()
+
+    def code(v):
+        return min(31, max(0, int(np.rint(v))))
+
+    def fit(g):
+        """(scale, -min) of one 32-value group."""
+        sq = f(0)
+        for v in g:
+            sq += v * v
+        w = [np.sqrt(sq / f(32)) + abs(v) for v in g]
+        low, high = min(f(0), g.min()), g.max()
+        if high == low:
+            return f(0), -low
+        sum_w = sum_x = f(0)
+        for wi, v in zip(w, g):
+            sum_w += wi
+            sum_x += wi * v
+
+        def error(codes, scale, m):
+            e = f(0)
+            for c, wi, v in zip(codes, w, g):
+                diff = scale * f(c) + m - v
+                e += wi * (diff * diff)
+            return e
+
+        inv = f(31) / (high - low)
+        scale = f(1) / inv
+        best = error([code(inv * (v - low)) for v in g], scale, low)
+        for step in range(16):
+            inv = (f(-0.5) + f(0.1) * f(step) + f(31)) / (high - low)
+            codes = [code(inv * (v - low)) for v in g]
+            sl = sl2 = sxl = f(0)
+            for c, wi, v in zip(codes, w, g):
+                sl += wi * f(c)
+                sl2 += wi * f(c) * f(c)
+                sxl += wi * f(c) * v
+            det = sum_w * sl2 - sl * sl
+            if det > 0:
+                s, m = (sum_w * sxl - sum_x * sl) / det, (sl2 * sum_x - sl * sxl) / det
+                if m > 0:
+                    s, m = sxl / sl2, f(0)
+                e = error(codes, s, m)
+                if e < best:
+                    best, scale, low = e, s, m
+        return scale, -low
+
+    for b in np.asarray(x, np.float32).reshape(-1, 256):
+        stored = []
+        for vals in zip(*(fit(g) for g in b.reshape(8, 32))):
+            top = max(f(0), *vals)
+            inv = f(63) / top if top > 0 else f(0)
+            stored.append((np.float16(top / f(63)), [min(63, int(np.rint(inv * v))) for v in vals]))
+        (d, ls), (dm, lm) = stored
+        scales, qh, ql = bytearray(12), bytearray(32), bytearray(128)
+        for j in range(8):
+            if j < 4:
+                scales[j], scales[j + 4] = ls[j], lm[j]
+            else:
+                scales[j + 4] = (ls[j] & 15) | ((lm[j] & 15) << 4)
+                scales[j - 4] |= (ls[j] >> 4) << 6
+                scales[j] |= (lm[j] >> 4) << 6
+            scale, m = f(d) * f(ls[j]), f(dm) * f(lm[j])
+            for i, v in enumerate(b[32 * j:32 * j + 32]):
+                q = code((v + m) / scale) if scale else 0
+                ql[32 * (j // 2) + i] |= (q & 15) << (4 * (j % 2))
+                qh[i] |= (q >> 4) << j
+        out += d.tobytes() + dm.tobytes() + scales + qh + ql
+    return bytes(out)
+
+
 def _ref_nvfp4_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
     rows, cols = codes.shape[0], codes.shape[1] * 2
     v = np.empty((rows, cols), np.uint8)
@@ -200,6 +273,159 @@ class GgufWriterUtf8Test(unittest.TestCase):
                 f.seek(g.data_start + g.tensors[0].offset)
                 got = np.frombuffer(f.read(arr.nbytes), dtype="<f4")
             np.testing.assert_array_equal(got, arr)
+
+
+def _ref_writer_quantize_q2_0(w: np.ndarray) -> bytes:
+    import struct
+    w = np.asarray(w, dtype=np.float32).reshape(-1)
+    if w.size % 64:
+        raise ValueError(f"Q2_0 needs a multiple of 64 elements, got {w.size}")
+    blocks = w.reshape(-1, 64)
+    out = bytearray()
+    for b in blocks:
+        amax = float(np.max(np.abs(b)))
+        d = amax
+        code = np.zeros(64, dtype=np.uint8) if d == 0 else \
+            np.clip(np.rint(b / d).astype(np.int32) + 1, 0, 3).astype(np.uint8)
+        packed = np.zeros(16, dtype=np.uint8)
+        for j in range(64):
+            packed[j // 4] |= np.uint8(code[j] << ((j % 4) * 2))
+        out += struct.pack("<e", d)
+        out += packed.tobytes()
+    return bytes(out)
+
+
+def _ref_writer_dequantize_q2_0(raw: bytes) -> np.ndarray:
+    import struct
+    nblocks = len(raw) // 18
+    out = np.empty(nblocks * 64, dtype=np.float32)
+    for i in range(nblocks):
+        d = struct.unpack_from("<e", raw, i * 18)[0]
+        qs = raw[i * 18 + 2: i * 18 + 18]
+        for j in range(64):
+            c = (qs[j // 4] >> ((j % 4) * 2)) & 0x03
+            out[i * 64 + j] = (c - 1) * d
+    return out
+
+
+class GgufWriterQ20AndKvTest(unittest.TestCase):
+    def test_quantize_q2_0_exact_matches_reference(self):
+        rng = np.random.default_rng(101)
+        blocks = [
+            np.zeros(64, dtype=np.float32),
+            np.full(64, np.float32(-0.0), dtype=np.float32),
+            np.array([0.0, -0.0] * 32, dtype=np.float32),
+            np.full(64, np.float32(1e-40), dtype=np.float32),
+            np.array([np.uint32(1).view(np.float32)] + [0.0] * 63, dtype=np.float32),
+            np.linspace(-2.0, 2.0, 64, dtype=np.float32),
+            np.array([1.0, -1.0, 0.5, -0.5] * 16, dtype=np.float32),
+            np.array([3.0, -3.0, 1.5, -1.5] * 16, dtype=np.float32),
+            np.array([np.float32(65504.0), np.float32(-65504.0), np.float32(32752.0), np.float32(-32752.0)] * 16,
+                     dtype=np.float32),
+            np.array([np.nextafter(np.float32(65520.0), np.float32(0.0))] + [np.float32(-1.0)] * 63, dtype=np.float32),
+            np.array([-np.nextafter(np.float32(65520.0), np.float32(0.0))] + [np.float32(1.0)] * 63, dtype=np.float32),
+            np.array([np.float32(2.0), np.nextafter(np.float32(1.0), np.float32(0.0)),
+                      np.float32(1.0), np.nextafter(np.float32(1.0), np.float32(2.0))] * 16, dtype=np.float32),
+            np.array([np.float32(2.0), np.nextafter(np.float32(-1.0), np.float32(0.0)),
+                      np.float32(-1.0), np.nextafter(np.float32(-1.0), np.float32(-2.0))] * 16, dtype=np.float32),
+        ]
+        x = np.concatenate([np.stack(blocks), rng.standard_normal((128, 64)).astype(np.float32)], axis=0)
+        self.assertEqual(quantize_q2_0(x), _ref_writer_quantize_q2_0(x))
+        self.assertEqual(quantize_q2_0(x[::3]), _ref_writer_quantize_q2_0(x[::3]))
+        self.assertEqual(quantize_q2_0(x[:4].astype(np.float64)), _ref_writer_quantize_q2_0(x[:4].astype(np.float64)))
+        ro = x[:8].copy()
+        ro.flags.writeable = False
+        self.assertEqual(quantize_q2_0(ro), _ref_writer_quantize_q2_0(ro))
+        self.assertEqual(quantize_q2_0(np.empty(0, dtype=np.float32)), b"")
+        with self.assertRaises(ValueError):
+            quantize_q2_0(np.zeros(63, dtype=np.float32))
+        for bad in (np.float32(65520.0), np.float32(-65520.0), np.float32(1e38)):
+            with self.subTest(bad=float(bad)), self.assertRaises(OverflowError):
+                quantize_q2_0(np.full(64, bad, dtype=np.float32))
+        nonfinite = np.stack([
+            np.array([np.inf, 1.0, -1.0, 0.0] * 16, dtype=np.float32),
+            np.array([-np.inf, 1.0, -1.0, 0.0] * 16, dtype=np.float32),
+            np.array([np.nan, 1.0, -1.0, 0.0] * 16, dtype=np.float32),
+        ])
+        with np.errstate(invalid="ignore"):
+            self.assertEqual(quantize_q2_0(nonfinite), _ref_writer_quantize_q2_0(nonfinite))
+
+    def test_dequantize_q2_0_exact_matches_reference(self):
+        import struct
+        # Exhaustively check every non-NaN fp16 bit pattern plus canonical +/-qNaN, across all byte codes 0..255.
+        fp16_vals = [b for b in range(65536) if (b & 0x7C00) != 0x7C00 or (b & 0x03FF) == 0]
+        fp16_vals.extend((0x7E00, 0xFE00))
+        chunks = []
+        for idx, bits in enumerate(fp16_vals):
+            qs = bytes((idx * 16 + k) & 0xFF for k in range(16))
+            chunks.append(struct.pack("<H", bits) + qs)
+        raw = b"".join(chunks)
+        got = dequantize_q2_0(raw)
+        want = _ref_writer_dequantize_q2_0(raw)
+        self.assertEqual(got.dtype, np.float32)
+        np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
+        self.assertEqual(dequantize_q2_0(b"").size, 0)
+        self.assertEqual(dequantize_q2_0(b"\x00" * 17).size, 0)
+        # Trailing bytes past a multiple of 18 are ignored.
+        np.testing.assert_array_equal(
+            dequantize_q2_0(raw[:19]).view(np.uint32),
+            _ref_writer_dequantize_q2_0(raw[:19]).view(np.uint32),
+        )
+        np.testing.assert_array_equal(
+            dequantize_q2_0(bytearray(raw[:36])).view(np.uint32),
+            want[:128].view(np.uint32),
+        )
+        np.testing.assert_array_equal(
+            dequantize_q2_0(memoryview(raw[:36])).view(np.uint32),
+            want[:128].view(np.uint32),
+        )
+
+    def test_kv_bytes_numeric_batch_and_fallbacks(self):
+        import struct
+        w = GGUFWriter()
+
+        def ref_kv(key: str, type_name: str, value) -> bytes:
+            from gguf_writer import _META_IDS
+            out = bytearray()
+            kb = key.encode("utf-8")
+            out += struct.pack("<Q", len(kb)) + kb
+            if type_name.startswith("array:"):
+                elem = type_name.split(":", 1)[1]
+                out += struct.pack("<I", _META_IDS["array"])
+                out += struct.pack("<I", _META_IDS[elem])
+                out += struct.pack("<Q", len(value))
+                for v in value:
+                    out += GGUFWriter._scalar(elem, v)
+                return bytes(out)
+            out += struct.pack("<I", _META_IDS[type_name])
+            out += GGUFWriter._scalar(type_name, value)
+            return bytes(out)
+
+        cases = [
+            ("k.u8", "array:u8", [0, 1, 255]),
+            ("k.u8.empty", "array:u8", []),
+            ("k.i8", "array:i8", [-128, 0, 127]),
+            ("k.u16", "array:u16", [0, 65535]),
+            ("k.i16", "array:i16", [-32768, 32767]),
+            ("k.u32", "array:u32", [0, 1, 0xFFFFFFFF]),
+            ("k.i32", "array:i32", [-2147483648, 0, 2147483647]),
+            ("k.u64", "array:u64", [0, 1 << 63, (1 << 64) - 1]),
+            ("k.i64", "array:i64", [-(1 << 63), 0, (1 << 63) - 1]),
+            ("k.f32", "array:f32", [0.0, -0.0, 1.5, float("inf"), float("-inf"), float("nan")]),
+            ("k.f64", "array:f64", [0.0, -0.0, 1.25, float("inf"), float("-inf"), float("nan")]),
+            ("k.tuple", "array:i32", (10, -20, 30)),
+            ("k.ndarray", "array:f32", np.array([1.0, -2.5, 3.25], dtype=np.float32)),
+            ("k.bool", "array:bool", [True, False, True]),
+            ("k.bool.empty", "array:bool", []),
+            ("k.str", "array:string", ["a", "héllo", "日本語", ""]),
+            ("k.str.empty", "array:string", []),
+            ("k.scalar", "u32", 42),
+        ]
+        for key, typ, val in cases:
+            with self.subTest(key=key):
+                self.assertEqual(w._kv_bytes(key, typ, val), ref_kv(key, typ, val))
+        with self.assertRaises(KeyError):
+            w._kv_bytes("k.nested", "array:array:i32", [[1, 2], [3]])
 
 
 class ModelFileAppendUndoTest(unittest.TestCase):
@@ -558,6 +784,21 @@ class BitExactPerfParityTest(unittest.TestCase):
         # Non-contiguous view
         self.assertEqual(S.q6_k(x[::3]), _ref_q6_k(x[::3]))
         self.assertEqual(S.q6_k(np.empty(0, dtype=np.float32)), b"")
+
+    def test_q5_k_matches_ggml_reference(self):
+        rng = np.random.default_rng(13)
+        x = (rng.standard_normal((9, 256)) * 0.02).astype(np.float32)
+        x[1], x[2], x[3] = 0, 1, -1
+        x[4], x[5] = np.abs(x[4]), -np.abs(x[5])
+        x[6, 32:64] *= np.float32(1e-4)        # a group whose stored scale is 0
+        x[7] = 0
+        x[7, 100] = -3
+        got = S.q5_k(x)
+        self.assertEqual(len(got), 9 * S.Q5K_BYTES)
+        self.assertEqual(got, _ref_q5_k(x))
+        self.assertEqual(S.q5_k(x, chunk=2), got)
+        self.assertEqual(S.q5_k(x[::2]), _ref_q5_k(x[::2]))
+        self.assertEqual(S.q5_k(np.empty(0, dtype=np.float32)), b"")
 
 
 if __name__ == "__main__":

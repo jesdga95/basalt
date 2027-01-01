@@ -9,6 +9,9 @@
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "kernel_test.hpp"
 
+#include <algorithm>
+#include <cstring>
+
 namespace basalt::models::mistral5::kernel_test {
 
 inline void test_residual(void (*expect)(bool, const char*)) {
@@ -75,6 +78,44 @@ inline void test_residual(void (*expect)(bool, const char*)) {
     stream_step(d_st + (size_t) 3 * kStreams * W, nullptr, nullptr, nullptr, nullptr, mf, &one, 1, eps, 1, W, nullptr);
     const auto o_one = host(d_o1, W);
     expect(std::equal(o_one.begin(), o_one.end(), a0.begin() + (size_t) 3 * W), "stream_step: a row alone is bitwise the call");
+    // Every contiguous window of the five-row reference must match the general kernel, including Q8_1.
+    // Compare whole buffers so writes to neighbouring rows or an unused output also fail.
+    const std::vector<float> empty(R * W);
+    const std::vector<uint8_t> empty_q(qb);
+    for (const float* second : {d_up2, static_cast<float*>(nullptr)}) {
+        cudaMemcpy(d_st, st.data(), st.size() * sizeof(float), cudaMemcpyHostToDevice);
+        stream_step(d_st, d_up, second, d_wl, d_rl, mf, rd, 2, eps, R, W, nullptr);
+        const auto state = host(d_st, st.size()), left = host(d_out, R * W), right = host(d_out2, R * W);
+        const auto q = host(d_q, qb);
+        for (int nr : {1, 2}) {
+            for (int rows = 1; rows <= 4; ++rows) {
+                for (int off = 0; off + rows <= R; ++off) {
+                    const size_t first = (size_t) off * W;
+                    cudaMemcpy(d_st, st.data(), st.size() * sizeof(float), cudaMemcpyHostToDevice);
+                    cudaMemset(d_out, 0, R * W * sizeof(float));
+                    cudaMemset(d_out2, 0, R * W * sizeof(float));
+                    cudaMemset(d_q, 0, qb);
+                    StreamRead pair[2] = {rd[0], rd[1]};
+                    pair[0].out = d_out + first;
+                    pair[1].out = d_out2 + first;
+                    pair[1].out_q = d_q + first / 32 * 36;
+                    stream_step(d_st + first * kStreams, d_up + first, second ? second + first : nullptr,
+                                d_wl, d_rl, mf, pair + (2 - nr), nr, eps, rows, W, nullptr);
+                    const auto matches = [&](const auto* buf, const auto& ref, auto expected) {
+                        const size_t stride = ref.size() / R;
+                        std::copy_n(ref.data() + off * stride, rows * stride, expected.data() + off * stride);
+                        const auto got = host(buf, expected.size());
+                        return !std::memcmp(got.data(), expected.data(), expected.size() * sizeof(*buf));
+                    };
+                    expect(matches(d_st, state, st) && matches(d_out, nr == 2 ? left : empty, empty) &&
+                               matches(d_out2, right, empty) && matches(d_q, q, empty_q),
+                           "stream_step: short-window state, reads, Q8_1 and guards match the general kernel");
+                    ck("short stream_step");
+                }
+            }
+        }
+    }
+    cudaMemcpy(d_st, st_got.data(), st_got.size() * sizeof(float), cudaMemcpyHostToDevice);
     const double us = time_us([&] { stream_step(d_st, d_up, d_up2, d_wl, d_rl, mf, rd, 2, eps, 4, W, nullptr); }, 200);
     const size_t bytes = (4 * W * (2 * kStreams + 4) + 2 * W + 4 * kStreams) * sizeof(float) + (4 * W / 32) * 36;
     std::printf("bench stream_step write + 2 reads + q8_1, 4 rows: %.2f us %.1f GB/s\n", us, bytes / (us * 1000));
@@ -133,6 +174,34 @@ inline void test_residual(void (*expect)(bool, const char*)) {
                            (nr == 1 || host(oa, cells) == host(ob, cells)),
                        "stream_step: both GDP formats match separate conversions of the normed row");
             }
+        }
+        // Fused router BF16 hi + lo read alongside a GDP read (two BF16 planes in one FP32 buffer).
+        {
+            uint16_t* bf_lo_ref = zeros<uint16_t>((size_t) RB * WB);
+            for (int rows : {17, RB}) {
+                const size_t cells = (size_t) rows * WB, bytes = mx::act_bytes(rows, WB);
+                StreamRead pr[2] = {rb[0], rb[1]};
+                pr[0].out = nullptr;
+                pr[0].out_q = nullptr;
+                pr[0].out_bf16 = reinterpret_cast<uint16_t*>(ob);
+                pr[0].out_bf16_lo = pr[0].out_bf16 + cells;
+                pr[1].out = nullptr;
+                pr[1].out_q = nullptr;
+                pr[1].out_bf16 = reinterpret_cast<uint16_t*>(ob2);
+                auto* planes = reinterpret_cast<uint8_t*>(pr[1].out_bf16 + cells);
+                pr[1].out_mx = planes;
+                basalt::kernels::f32_to_bf16_bulk(oa, bf, cells, nullptr);
+                cudaMemcpy(bf_lo_ref, bf, cells * sizeof(uint16_t), cudaMemcpyDeviceToDevice);
+                bf16_lo(oa, bf_lo_ref, (int64_t) cells, nullptr);
+                mx::quantize_tokens(oa2, rows, WB, WB, qa, nullptr);
+                cudaMemcpy(sc, sb.data(), cells * kStreams * sizeof(float), cudaMemcpyHostToDevice);
+                stream_step(sc, dub, du2, d_wl, d_rl, mf, pr, 2, eps, rows, WB, nullptr);
+                expect(host(bf, cells) == host(pr[0].out_bf16, cells) &&
+                           host(bf_lo_ref, cells) == host(pr[0].out_bf16_lo, cells) &&
+                           host(qa, bytes) == host(planes, bytes),
+                       "stream_step: fused BF16 hi+lo router read matches f32_to_bf16_bulk + bf16_lo bit for bit");
+            }
+            cudaFree(bf_lo_ref);
         }
         cudaFree(bf);
         for (void* p : {(void*) sa, (void*) sc, (void*) dub, (void*) du2, (void*) dnb, (void*) dnb2, (void*) oa, (void*) oa2, (void*) ob,

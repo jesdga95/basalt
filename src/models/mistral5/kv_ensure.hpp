@@ -28,9 +28,18 @@ struct KvEnsureState {
     bool needs_restore() const { return lent || shrunk; }
 };
 
-/// Free-memory floor for the current KV backing attempt.
-inline uint64_t kv_ensure_keep_free(uint64_t free_floor, uint64_t prompt_room, const KvEnsureState& st) {
-    return free_floor + (st.keep_prompt ? prompt_room : 0);
+/// Bytes of mapped extension slots the prompt path can shrink before allocating.
+inline uint64_t kv_ensure_shrinkable_ext(bool frozen, bool can_partial_lend, int64_t mapped_ext) {
+    return !frozen && !can_partial_lend && mapped_ext > 0 ? (uint64_t) mapped_ext : 0;
+}
+
+/// Prompt staging gives up temporary decode copies and shrinkable extension slots before allocating.
+/// Count that reclaimable space toward the soft prompt reserve, never toward the card's free-memory floor.
+inline uint64_t kv_ensure_keep_free(uint64_t free_floor, uint64_t prompt_room, const KvEnsureState& st,
+                                    uint64_t copies = 0, uint64_t ext_bytes = 0) {
+    if (!st.keep_prompt) return free_floor;
+    const uint64_t rem = prompt_room > copies ? prompt_room - copies : 0;
+    return free_floor + (rem > ext_bytes ? rem - ext_bytes : 0);
 }
 
 /// Next recovery step after KV backing failed for device room (not a full KV pool, and the KV pool is usable).

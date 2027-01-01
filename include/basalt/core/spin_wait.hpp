@@ -5,10 +5,10 @@
 // then yields the core on every check.
 #pragma once
 
-#include <chrono>
 #include <cstdint>
 #include <thread>
 
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 
 namespace basalt::core {

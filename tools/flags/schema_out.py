@@ -30,7 +30,8 @@ ADAPTER_FILE = {"type": "object", "required": ["file"], "additionalProperties": 
     "scale": {"type": "number", "description": "How strongly it applies, 1 by default; not 0."},
     "layers": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2,
                "description": "The first and the last layer it applies to; all by default."},
-    "mode": {"enum": list(adapters.MODES), "description": "What a control vector does: added to the residual stream, or projected out of it."}}}
+    "mode": {"enum": list(adapters.MODES), "description": "What a control vector does: added to the residual stream, or projected out of it."},
+    "decode-only": {"type": "boolean", "description": "Control vectors only: read prompts on the base model so caches stay shared, and apply the vector only during decode."}}}
 ADAPTER = {"anyOf": [{"type": "string"}, ADAPTER_FILE,
                      {"type": "array", "minItems": 1, "items": {"anyOf": [{"type": "string"}, ADAPTER_FILE]}}]}
 
@@ -82,7 +83,14 @@ def schema(table: dict) -> dict:
     parts = {"modelSettings": scopes["entry"], "engineFlags": flags}
     refs = [{"$ref": f"#/$defs/{name}"} for name in parts]
     adapter = {"adapter": described(ADAPTER, engine["adapter"], engine)}
+    scopes["model-entry"]["adapter-routes"] = {
+        "type": "array", "description": "First matching rule selects a named adapter for a chat on this model.",
+        "items": {"type": "object", "required": ["adapter", "match"], "additionalProperties": False,
+                  "properties": {"adapter": {"type": "string", "minLength": 1},
+                                 "marker": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,31}$", "not": {"const": "BASE"}},
+                                 "match": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}}}}
     own = {"alias": scopes["model-entry"]["alias"],
+           "auto-route": {"type": "boolean", "description": "Use the base model's chat routes, falling back to this adapter."},
            "base": {"type": "string", "description": "The alias of the model entry it adapts, whose engine it uses."}, **adapter,
            **{key: value for key, value in scopes["entry"].items() if key in adapters.OPTIONS}}
     return {

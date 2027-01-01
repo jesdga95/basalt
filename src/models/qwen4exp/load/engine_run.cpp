@@ -1,5 +1,6 @@
 // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
 #include <cuda_runtime.h>
+#include <future>
 
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -18,6 +19,7 @@
 #include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "dense_i8.hpp"
+#include "dense_stq.hpp"
 #include "pipe_batch_gate.hpp"
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
@@ -152,32 +154,51 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             }
             basalt::core::hc8_set_table(std::move(table));
         }
-        // the projections the pack holds as int8 copies (meta.dense_i8) are served from those, never from their
-        // GGUF blocks
+        // the projections the pack holds as int8 copies (meta.dense_i8) or dense STQ-Trellis copies (meta.dense_stq)
+        // are served from those, never from their GGUF blocks; a tensor holds one form, never both
         std::set<std::string> i8_names;
         if (const basalt::core::Json* di = model_file.meta().get("dense_i8"))
             if (const basalt::core::Json* t = di->get("tensors"))
                 for (const auto& kv : t->members) i8_names.insert(kv.first);
-        // the prompt path's readers follow the forms the pack holds: int8 rows (dense_i8) or native GGUF blocks for the
-        // dense projections; FP8 rows (hc_fp8), int8 rows or BF16 matrices for the hyper-connections
+        std::set<std::string> stq_names;
+        if (const basalt::core::Json* ds = model_file.meta().get("dense_stq"))
+            if (const basalt::core::Json* t = ds->get("tensors"))
+                for (const auto& kv : t->members) {
+                    if (i8_names.count(kv.first) != 0)
+                        return fatal_start_error(o.model + ": " + kv.first +
+                                                 " is in both meta.dense_i8 and meta.dense_stq; a projection holds one form");
+                    stq_names.insert(kv.first);
+                }
+        std::set<std::string> served_names = i8_names;
+        served_names.insert(stq_names.begin(), stq_names.end());
+        // the prompt path's readers follow the forms the pack holds: int8 rows (dense_i8), dense STQ-Trellis rows
+        // (dense_stq) or native GGUF blocks for the dense projections; FP8 rows (hc_fp8), int8 rows or BF16 matrices
+        // for the hyper-connections
         const auto holds = [&](const char* tail) {
-            for (const std::string& n : i8_names)
+            for (const std::string& n : served_names)
                 if (n.ends_with(tail)) return true;
             return false;
         };
         o.native_dense = !holds("attn_output.weight") && !holds("ssm_out.weight");
         o.hc_bf16 = !hc_fp8 && !holds("hc_attn_down.weight");
-        basalt::core::NativeDense::set_served_elsewhere(std::move(i8_names));
+        basalt::core::NativeDense::set_served_elsewhere(std::move(served_names));
     }
     const basalt::core::PackFiles pack_files = basalt::core::PackFiles::from(srcs);
     const basalt::core::ExpertFiles expert_files = basalt::core::ExpertFiles::from(srcs);
-    // the int8 projections by layer: each card holds its own layers' (the main load and each split stage place theirs)
+    // the int8 projections by layer: each card holds its own layers' (the main load and each split stage place theirs);
+    // the dense STQ-Trellis projections (meta.dense_stq) the same
     DenseI8 dense_i8;
+    DenseStq dense_stq;
     {
         std::set<std::string> index_names;
         for_each_index_name(pack_files.index, [&](const std::string& n) { index_names.insert(n); });
         std::string i8err;
         if (!dense_i8.open(model_file.meta().get("dense_i8"), index_names, i8err)) return fatal_start_error(o.model + ": " + i8err);
+        std::string stqerr;
+        if (!dense_stq.open(model_file.meta().get("dense_stq"), index_names, stqerr)) return fatal_start_error(o.model + ": " + stqerr);
+        o.dense_stq = !dense_stq.empty();
+        if (o.dense_stq)
+            dense_stq.prompt_bounds(0, INT64_MAX, true, o.dense_stq_max_in, o.dense_stq_max_out, o.dense_stq_max_ff);
     }
     // ---- two or more cards: what they do together is the user's gpu-mode (one card: nothing to choose, and no other card is
     // touched). Peer: the cards after the main one hold the expert tier and read prompt stages; split: they run the later
@@ -194,6 +215,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             return fatal_start_error("gpu-mode tensor runs Qwen4 with --serve");
         if (dense_i8.empty() || !basalt::core::hc_fp8_loaded())
             return fatal_start_error("gpu-mode tensor requires a pack with dense_i8 and hc_fp8 (e.g. Qwen4-35B-A3B-NVFP4)");
+        if (!dense_stq.empty())
+            return fatal_start_error("gpu-mode tensor does not support meta.dense_stq packs yet");
         tp.active = true;
         tp.dev = o.gpus.cards[1].device;
         // both halves run the main card's kernels: any two cards of the build's architecture
@@ -406,6 +429,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         auto is_exl3_fam = [](int t) {
             return basalt::kernels::cpu::exl3_supported(t) || basalt::kernels::cpu::stq_pair_supported(t);
         };
+        bool exl3_peer = false;   // an EXL3/STQ pack beside a peer: said once after the loop
+        bool exl3_mixed_peer = false;   // a mixed-rate EXL3/STQ pack beside a peer: its decode stays host-planned
         for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
             const auto& f = lay.fmt[(size_t) l];
             // the EXL3 / STQ-PAIR1 types are covered by exl3_expert_supported only: the other models' checks must not
@@ -448,13 +473,17 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                     }
                 }
             }
-            if ((o.peer_device >= 1 || split_mode || tensor_mode) && exl3) {   // peer, split, or tensor
+            if ((split_mode || tensor_mode) && exl3) {   // peer decode runs the v8 dispatch; split and tensor have no EXL3 path yet
                 char msg[224];
-                std::snprintf(msg, sizeof msg, "layer %lld's experts are %s/%s: EXL3/STQ experts run on one GPU only "
-                                               "(not with peer, split, or tensor)",
+                std::snprintf(msg, sizeof msg, "layer %lld's experts are %s/%s: EXL3/STQ experts do not run in a layer "
+                                               "split or tensor mode (use --gpu-mode peer instead)",
                               (long long) l, basalt::ggml_type_name((uint32_t) f.gu_type),
                               basalt::ggml_type_name((uint32_t) f.d_type));
                 return fatal_start_error(msg);
+            }
+            if (o.peer_device >= 1 && exl3) {
+                exl3_peer = true;
+                exl3_mixed_peer = exl3_mixed_peer || lay.has_per_expert((int) l);
             }
             if (split_mode && f.gu_type == 46) {   // peer mode covers decode; layer split still requires one GPU
                 char msg[224];
@@ -476,6 +505,17 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 return fatal_start_error(msg);
             }
         }
+        if (exl3_peer) {
+            if (exl3_mixed_peer)
+                basalt::log::info("basalt generate", "EXL3/STQ mixed-rate experts with a peer: the device-planned MoE tail "
+                                     "is off, so decode runs the host-planned tail and the peer computes its experts");
+            // a split's stages compute their layers on the tier cards, which have no prompt path for EXL3/STQ experts:
+            // the prompt stays whole on the main card
+            if (split_want) {
+                basalt::core::log_prompt_split_off("basalt generate", "EXL3/STQ experts have no prompt path on the tier cards");
+                split_want = false;
+            }
+        }
         // one line per run of layers with the same formats: the kernels each decode and prefill path uses
         for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size();) {
             const auto& f = lay.fmt[(size_t) l];
@@ -488,7 +528,12 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             // MXFP8 at 2048 x 512: the tensor-core tiles on the GPU in every window, the FP8 block-scaled products in
             // the prompt path
             const bool mx8 = f.gu_type == 46 && f.up_type == 46 && f.d_type == 46 && f.n_embd == 2048 && f.n_ff == 512;
-            const bool tail = basalt::kernels::dec_moe_layer_ok(f, o.peer_device >= 1 || split_mode);
+            const bool stq_pf = basalt::kernels::cpu::stq_pair_supported(f.gu_type) &&
+                                basalt::kernels::cpu::stq_pair_supported(f.up_type) &&
+                                basalt::kernels::cpu::stq_pair_supported(f.d_type) &&
+                                f.n_embd % 128 == 0 && f.n_ff % 128 == 0;
+            const bool xl_mixed = lay.has_per_expert((int) l) && (o.peer_device >= 1 || split_mode);
+            const bool tail = basalt::kernels::dec_moe_layer_ok(f, o.peer_device >= 1 || split_mode) && !xl_mixed;
             basalt::log::info("basalt generate", "experts %s%s%s/%s, layers %lld-%lld: decode %s, prefill %s, CPU tier dot",
                          basalt::ggml_type_name((uint32_t) f.gu_type), mixed ? "+" : "",
                          mixed ? basalt::ggml_type_name((uint32_t) f.up_type) : "",
@@ -496,6 +541,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                          mx8 ? (tail ? "device-planned tail + tensor-core tiles" : "tensor-core tiles")
                              : tail ? "device-planned tail + grouped kernels" : "grouped kernels",
                          mx8 ? "MXFP8 tensor cores"
+                             : stq_pf ? "fused FP16 block-MMA"
                              : basalt::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) && basalt::prefill::mmq::fits(f.up_type, 2 * f.n_ff) &&
                                        basalt::prefill::mmq::fits(f.d_type, f.n_embd)
                                    ? "MMQ" : "dequant GEMM");
@@ -512,9 +558,22 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     if (dense_pack) o.pcie_frac = 0.0;   // no experts to share over the link
     if (o.pcie_frac < 0.0) {
+        // The probe needs an idle H2D link. Read the block drafter into ordinary host
+        // memory beside it, before any device uploads or free-VRAM measurements.
+        std::future<bool> read;
+        if (!o.dmtp.empty() && o.spec >= 2 && !o.reproducible) {
+            read = std::async([&] {
+                auto data = std::make_shared<std::vector<uint8_t>>();
+                if (!basalt::core::read_range(srcs.dmtp, *data, err)) return false;
+                srcs.dmtp.held = std::move(data);
+                return true;
+            });
+        }
         const double base = 0.55;
         std::string how;
-        const double bw = link_gbps(o.reproducible, &how);
+        // Host reads also consume memory bandwidth. Keep the final sample uncontended.
+        const double bw = read.valid() ? link_gbps(false, &how, [&] { read.wait(); }) : link_gbps(o.reproducible, &how);
+        if (read.valid() && !read.get()) return fatal_start_error(err);
         main_link_gbps = bw;
         if (bw > 0.0) {
             o.pcie_frac = pcie_frac_for_gbps(bw, base);
@@ -561,6 +620,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     context.split = &split;
     context.tp = &tp;
     context.dense_i8 = &dense_i8;
+    context.dense_stq = &dense_stq;
     context.multi_gpu = &multi_gpu;
     context.pipe_batch_want = &pipe_batch_want;
     context.kPairMib0 = &kPairMib0;

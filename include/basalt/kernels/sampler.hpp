@@ -141,7 +141,7 @@ void sample_tokens_split(int split, const float* logits, int n_tokens, int n_voc
 // ..) and so bit for bit the one-row sample_tokens call of that row: `host_params` (copied to the stream; it must stay readable until the call returns) is one entry per row, row t
 // reads logits[t], history[t] (a row whose params carry penalty_last_n 0 ignores it) and writes out[t].  A greedy row (or
 // temperature <= 0) is left to the caller.  sample_rows_supported says (from the host copy of the params) whether the
-// launch can take these rows: no more than the split's rows, a list of 32 or fewer, no drawn drafts, the stream not
+// launch can take these rows: no more than the split's rows, a list of 64 or fewer, no drawn drafts, the stream not
 // capturing; when false the caller samples row by row.
 bool sample_rows_supported(const SamplerParams* host, int n_rows, int n_vocab, void* stream);
 void sample_rows_sorted(const float* logits, int n_rows, int n_vocab, const int* history, int history_len,
@@ -159,10 +159,16 @@ size_t sampler_wide_bytes(int n_vocab);
 bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream);
 
 // The draft head's tail in one launch (MTP_FUSE_TOP): sample_greedy_cluster's pick, its probability summed as
-// row_top_prob sums it (verify_kernels.hpp), then map_ids through `map` (nullptr: none).  Bitwise those three calls;
+// row_top_prob sums it (below), then map_ids through `map` (nullptr: none).  Bitwise those three calls;
 // false (nothing launched) where sample_greedy_cluster cannot run.  Device pointers; capturable.
 bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, const int32_t* map, int* out, float* probs,
                             void* stream);
+
+// The steps of sample_greedy_top_prob unfused, for a caller whose device cannot run the fused launch (the same
+// outputs, three launches): probs[t] = softmax(logits[t])[ids[t]] for n_rows rows of n_vocab, and
+// ids[t] = table[ids[t]] for n entries (a subset index back to a token id).  Device pointers; capturable.
+void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream);
+void map_ids(int32_t* ids, const int32_t* table, int n, void* stream);
 
 // The penalty-history rows of a verify window, on the host: row t of `out` (T rows of `h` slots) is the last `h`
 // tokens of `tail[0..n_tail)` followed by `window[0..t]`, most recent LAST, -1 in the unused front slots.

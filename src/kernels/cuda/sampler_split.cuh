@@ -85,6 +85,7 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
         prev_v = sel_logit[i];
         prev_i = sel_ids[i];
     }
+    __syncthreads();   // every warp must finish reading the last pick before warp 0 transforms the list
     if (warp != 0) return;
     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex, nullptr, query, nq, qprob);
 }

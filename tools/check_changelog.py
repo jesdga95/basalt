@@ -25,20 +25,22 @@ and the index row's Summary cell is the same text (a `|` written `\\|` there). T
 announcement posts, and the opening line of the GitHub Release body.
 
 --history (release.yml, with the repository's history and GitHub's API) also checks that `## Contributors` names as
-`@login` every author of a pull request merged between the previous release tag and this one (a commit subject
-ending in `(#N)`), the repository's owner included and bots aside, and that `## Upgrading` names every flag of the previous
+`@login` every author of a pull request merged between the previous release tag and this one, the owner included and bots aside. This
+includes rebased pull requests and ports credited with `(#N)`. `## Upgrading` names every flag of the previous
 tag's data/flags.toml that no program has any more (as `--name`, `-x`, or the config key `name` in backticks).
 
 --summary and --body point relative links at the files at the tag on GitHub. --dir reads the changelog from another
 folder, such as one taken from the release's tag.
 """
 import argparse
+import json
 import pathlib
 import posixpath
 import re
 import subprocess
 import sys
 import tomllib
+from collections.abc import Iterator
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CHANGELOG = ROOT / "docs" / "changelog"
@@ -84,14 +86,28 @@ def summary_of(version: str, entry: str) -> str:
     return text
 
 
+def fenced_lines(lines: list[str]) -> Iterator[tuple[str, bool]]:
+    """Yield each line and whether it belongs to a code block, including the fence lines."""
+    fence = None
+    for line in lines:
+        in_code = fence is not None
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if marker:
+            run, rest = marker.groups()
+            if fence is None:
+                if run[0] == "~" or "`" not in rest:
+                    fence = run
+            elif run.startswith(fence) and not rest.strip(" \t"):
+                fence = None
+        yield line, in_code or fence is not None
+
+
 def sections(entry: str) -> tuple[list[str], list[tuple[str, list[str]]]]:
     """The lines between the Summary line and the first `## ` heading, and each `## ` section as (name, lines).
     Lines inside a fenced code block are never headings."""
-    intro, out, fenced = [], [], False
-    for line in entry.split("\n")[3:]:
-        if line.startswith("```"):
-            fenced = not fenced
-        if not fenced and line.startswith("## "):
+    intro, out = [], []
+    for line, in_code in fenced_lines(entry.split("\n")[3:]):
+        if not in_code and line.startswith("## "):
             out.append((line[3:].strip(), []))
         else:
             (out[-1][1] if out else intro).append(line)
@@ -117,7 +133,7 @@ def structure_problems(version: str, entry: str) -> list[str]:
     if names[-2:] != ["Upgrading", "Contributors"]:
         out.append(f"{where}: `## Upgrading` and then `## Contributors` must be the last two sections")
     body = dict(found)
-    bullets = sum(1 for line in body["Highlights"] if line.startswith("- "))
+    bullets = sum(1 for line, in_code in fenced_lines(body["Highlights"]) if not in_code and line.startswith("- "))
     if not HIGHLIGHTS[0] <= bullets <= HIGHLIGHTS[1]:
         out.append(f"{where}: `## Highlights` has {bullets} bullets (it takes {HIGHLIGHTS[0]} to {HIGHLIGHTS[1]})")
     for name in ("Upgrading", "Contributors"):
@@ -207,7 +223,7 @@ def body(folder: pathlib.Path, tag: str, repo: str) -> str:
     """The GitHub Release body: the entry without its title, the summary as the opening line without its label,
     and relative links pointing at the files at the tag."""
     lines = [summary(folder, tag)] + (folder / f"{release_version(tag)}.md").read_text(encoding="utf-8").split("\n")[3:]
-    return "\n".join(absolute_links(line, tag, repo) for line in lines)
+    return "\n".join(line if in_code else absolute_links(line, tag, repo) for line, in_code in fenced_lines(lines))
 
 
 # --- history checks (release.yml only: they need the tags, the commits between them and GitHub's pull requests) ---
@@ -222,7 +238,7 @@ def previous_tag(tags: list[str], tag: str) -> str:
 
 
 def pr_numbers(subjects: list[str]) -> list[int]:
-    """The pull requests that landed as these commits: a subject ending in `(#N)`, as a squash merge writes it."""
+    """Numbers credited in subjects ending in `(#N)`, including squashes and manually adapted changes."""
     return sorted({int(m.group(1)) for s in subjects if (m := re.search(r"\(#(\d+)\)$", s.strip()))})
 
 
@@ -289,16 +305,67 @@ def pr_author(repo: str, number: int) -> tuple[str, str] | None:
     return login, kind
 
 
+def merged_authors(repo: str, commits: list[str]) -> dict[int, tuple[str, str]]:
+    """A rebase keeps the author's subjects, with no PR number. Ask GitHub about the commits in the tag
+    range in batches, counting a PR once, where its last commit landed."""
+    owner, separator, name = repo.partition("/")
+    if not owner or not separator or not name:
+        raise ChangelogError("--repo must be OWNER/NAME")
+    authors = {}
+    batch_size = 35
+    for start in range(0, len(commits), batch_size):
+        batch = commits[start:start + batch_size]
+        fields = "\n".join(f'c{i}: object(oid: "{oid}") {{ ...prs }}' for i, oid in enumerate(batch))
+        query = """query($owner: String!, $name: String!) {
+          repository(owner: $owner, name: $name) {
+        """ + fields + """
+          }
+        }
+        fragment prs on Commit {
+          associatedPullRequests(first: 100) {
+            pageInfo { hasNextPage }
+            nodes { number merged mergeCommit { oid } author { login __typename } }
+          }
+        }"""
+        r = subprocess.run(["gh", "api", "graphql", "-f", f"owner={owner}", "-f", f"name={name}", "-f", f"query={query}"],
+                           capture_output=True, text=True)
+        if r.returncode:
+            raise ChangelogError(f"gh api graphql for {repo} at {batch[0]}: {r.stderr.strip()}")
+        try:
+            response = json.loads(r.stdout)
+            if response.get("errors"):
+                raise ChangelogError(f"{repo}: GitHub reported errors looking up commits from {batch[0]}")
+            data = response["data"]["repository"]
+            for i, oid in enumerate(batch):
+                prs = data[f"c{i}"]["associatedPullRequests"]
+                if prs["pageInfo"]["hasNextPage"]:
+                    raise ChangelogError(f"{repo}: incomplete pull request list for {oid}")
+                for pr in prs["nodes"]:
+                    if not pr["merged"] or pr["mergeCommit"]["oid"] != oid:
+                        continue
+                    author = pr["author"]
+                    if author:
+                        authors[pr["number"]] = (author["login"], author["__typename"])
+        except (json.JSONDecodeError, KeyError, TypeError, AttributeError) as e:
+            raise ChangelogError(f"{repo}: incomplete GitHub response for commits from {batch[0]}") from e
+    return authors
+
+
 def release_history_problems(folder: pathlib.Path, tag: str, repo: str) -> list[str]:
     """history_problems for `tag`, from the git repository in the working directory and GitHub."""
     version = release_version(tag)
     previous = previous_tag(run("git", "tag", "--list", "v*").split(), tag)
-    subjects = run("git", "log", "--format=%s", f"{previous}..{tag}").splitlines()
-    authors = [a for n in pr_numbers(subjects) if (a := pr_author(repo, n))]
+    log = run("git", "log", "--format=%H %s", f"{previous}..{tag}")
+    commits = {oid: subject for oid, _, subject in (line.partition(" ") for line in log.splitlines())}
+    authors = merged_authors(repo, list(commits))
+    # A manually adapted patch may credit a PR that GitHub never marked as merged.
+    for n in pr_numbers(list(commits.values())):
+        if n not in authors and (author := pr_author(repo, n)):
+            authors[n] = author
     return history_problems(version, (folder / f"{version}.md").read_text(encoding="utf-8"),
                             run("git", "show", f"{previous}:data/flags.toml"),
                             run("git", "show", f"{tag}:data/flags.toml"),
-                            authors, previous)
+                            list(authors.values()), previous)
 
 
 def main() -> int:

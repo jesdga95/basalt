@@ -20,6 +20,8 @@ inline void require(bool ok, const std::string& why) {
 std::string shown(const std::string& name);
 
 inline uint64_t size_of(Num t) { return t == Num::F32 ? 4 : 2; }
+inline constexpr uint64_t kSlabAlign = 256;
+inline constexpr uint64_t slab_aligned(uint64_t n) { return (n + kSlabAlign - 1) & ~(kSlabAlign - 1); }
 
 /// One factor in the file: value (expert e, rank r, column j) is element e se + r sr + j sj of `count` at `offset`.
 struct Mat {

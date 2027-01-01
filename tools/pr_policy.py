@@ -108,18 +108,19 @@ def label_names(pr):
     return {l["name"] if isinstance(l, dict) else l for l in pr.get("labels", [])}
 
 
-def cap_decision(pr, open_prs, files, exempt):
+def cap_decision(pr, open_prs, files_for, exempt):
     """Returns the closing comment, or None to leave the PR open.
 
-    pr: the PR the event is about; open_prs: every open PR of the repository; files: the PR's changed files; exempt:
+    pr: the PR the event is about; open_prs: every open PR of the repository; files_for: changed files by PR number; exempt:
     whether its author is exempt (Roles.exempt)."""
     if pr.get("state") != "open" or exempt:
         return None
     author = pr["user"]["login"]
     others = [p for p in open_prs if p["user"]["login"] == author and p["number"] != pr["number"]]
-    if len(others) < MAX_OPEN or is_community(files):
+    if len(others) < MAX_OPEN or is_community(files_for(pr["number"])):
         return None
-    return CAP_MESSAGE.format(n=len(others), cap=MAX_OPEN)
+    count = sum(not is_community(files_for(p["number"])) for p in others)
+    return CAP_MESSAGE.format(n=count, cap=MAX_OPEN) if count >= MAX_OPEN else None
 
 
 def label_added_at(timeline, label):
@@ -179,8 +180,11 @@ def run_cap(repo, number, dry_run, api=gh_api, out=print):
         out(f"#{number}: exempt or not open, nothing to do")
         return None
     open_prs = api(f"repos/{repo}/pulls?state=open&per_page=100", paginate=True)
-    files = api(f"repos/{repo}/pulls/{number}/files?per_page=100", paginate=True)
-    message = cap_decision(pr, open_prs, files, exempt=False)
+
+    def files_for(n):
+        return api(f"repos/{repo}/pulls/{n}/files?per_page=100", paginate=True)
+
+    message = cap_decision(pr, open_prs, files_for, exempt=False)
     if message is None:
         out(f"#{number}: within the cap or exempt")
         return None

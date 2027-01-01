@@ -6,11 +6,12 @@
 
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
+#include "basalt/platform/clock.hpp"
 #include <algorithm>
-#include <chrono>
 #include <string>
 
 namespace basalt::prefill::detail {
@@ -95,13 +96,39 @@ struct DenseOut {
     void* Y;   ///< FP32, or BF16 with Epilogue::StoreBF16
     int64_t ldy = 0;
 };
+/// A row's dense STQ-Trellis form (meta.dense_stq) as the prompt kernel's matrix: false when the row has none.
+inline bool stq_mat_of(const core::WeightRef& r, basalt::kernels::StqDenseMat& m) {
+    if (!r.has_stq()) return false;
+    m.trellis = r.stq_trellis;
+    m.suh = r.stq_suh;
+    m.svh = r.stq_svh;
+    m.rows = r.ne1;
+    m.K = r.ne0;
+    m.rate_n = r.stq_rate_n;
+    m.window = r.stq_window;
+    return true;
+}
+// The rows one stq_prompt call covers (the prompt scratch is carved for this many); a longer chunk's product runs
+// in steps of it - the prompt kernels are row-invariant, so the split's bits are the one call's.
+constexpr int64_t kStqPromptChunk = 512;
+/// What a card's weight table holds in the dense STQ-Trellis form (stq_scan): whether any tensor is, and the
+/// widest input (max_in), output rows (max_out) and gate/up rows (max_ff, at least kStqPromptChunk's 512) among
+/// them - the prompt scratch's limits and the product rows' size.
+struct StqBounds {
+    bool any = false;
+    int64_t max_in = 0, max_out = 0, max_ff = 0;
+};
 /// The products of one FP16 X against dense projections of one input width, in the one form the pack holds them
 /// (`native`: ModelGeometry::native_dense, set at load from the pack's sections).  int8 copies (WeightRef::i8, the
 /// dense_i8 section): X rounded once and one launch (X null: the bound plane already holds it).  Native GGUF blocks
 /// (Q6_K, Q8_0): each weight dequantized to FP16 against X.  False (nothing run, err set) when a weight lacks that form.
+/// A group whose weights hold the dense STQ-Trellis form (meta.dense_stq; `stq_m` the run's state, null: none run
+/// in that form) goes through stq_prompt_gemm instead: its rows read from the BF16 image `bf` when given, else from
+/// X widened to FP32 (the FP16 rows), in chunks of kStqPromptChunk.
 bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t* X, int64_t T,
                 std::initializer_list<DenseOut> outs, std::string& err,
-                prefill::i8::Epilogue epi = prefill::i8::Epilogue::Store);
+                prefill::i8::Epilogue epi = prefill::i8::Epilogue::Store,
+                const Prefill::Impl* stq_m = nullptr, const uint16_t* bf = nullptr);
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ld = 0);
 extern double g_pinned_share;

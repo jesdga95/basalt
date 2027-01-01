@@ -61,7 +61,24 @@ struct TensorRef {
 struct ExpertLayer {
     bool present = false;
     int gu_type = 0, d_type = 0;
-    uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section
+    uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section; blob_bytes = max blob for v8
+    /// v8: per-expert types, relative offsets inside the layer, and exact blob sizes. Empty for uniform layers.
+    std::vector<int> expert_gu_type, expert_d_type;
+    std::vector<uint64_t> expert_off, expert_bytes;
+
+    bool has_per_expert() const { return !expert_bytes.empty(); }
+    int gu_type_of(int e) const { return has_per_expert() ? expert_gu_type[(size_t) e] : gu_type; }
+    int d_type_of(int e) const { return has_per_expert() ? expert_d_type[(size_t) e] : d_type; }
+    uint64_t blob_size(int e) const { return has_per_expert() ? expert_bytes[(size_t) e] : blob_bytes; }
+    uint64_t blob_offset(int e) const {
+        return offset + (has_per_expert() ? expert_off[(size_t) e] : (uint64_t) e * blob_bytes);
+    }
+    uint64_t total_bytes(int n_expert) const {
+        if (!has_per_expert()) return blob_bytes * (uint64_t) n_expert;
+        uint64_t s = 0;
+        for (uint64_t b : expert_bytes) s += b;
+        return s;
+    }
 };
 
 struct DsparkPack {
@@ -105,6 +122,10 @@ struct Pack {
         return find("blk." + std::to_string(layer) + "." + suffix);
     }
 };
+
+/// Parses `experts.layout` text (v6/v7 uniform MXFP4 or EXL3/STQ-PAIR1, and v8 per-expert EXL3/STQ-PAIR1) into `out`.
+bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t section_bytes,
+                          std::vector<ExpertLayer>& out, std::string& err);
 
 /// Opens an ERNIE-5.5 .basalt pack and fills `p`. False with `err` on mismatch or corruption.
 bool open_pack(const std::string& path, Pack& p, std::string& err);

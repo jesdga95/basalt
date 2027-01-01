@@ -10,12 +10,12 @@
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
     }
 
     const k::QsaShapes s = k::qsa_real_shapes();
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);   // 2051
+    const int64_t cap = k::qsa_selection_capacity(s);   // 2051
     const int64_t ring_blocks = k::kKvDiskDefaultRingBlocks;
     basalt::platform::make_dirs(dir);
 

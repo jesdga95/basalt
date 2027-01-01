@@ -79,7 +79,13 @@ Header header(const Reader& f) {
     return h;
 }
 
+void check_arch(const Places& places, const std::string& arch) {
+    require(places.archs.empty() || std::find(places.archs.begin(), places.archs.end(), arch) != places.archs.end(),
+            "made for another model (" + shown(arch) + ")");
+}
+
 std::vector<Step> vector_steps(const Header& h, const File& file, const Places& places) {
+    if (const std::string model = h.text("controlvector.model_hint"); !model.empty()) check_arch(places, model);
     const std::string hint = h.text("controlvector.mode_hint");
     const std::string mode = file.mode.empty() ? hint : file.mode;
     require(mode == "add" || mode == "project",
@@ -99,9 +105,12 @@ std::vector<Step> vector_steps(const Header& h, const File& file, const Places& 
         const auto at = residual.find(layer);
         require(at != residual.end(), shown(t.name) + ": the model takes no vector after this layer");
         const int width = places.list[(size_t) at->second].out;
-        require(t.dims.size() <= 2 && t.dims[0] == (uint64_t) width, shown(t.name) + ": made for another model (" + std::to_string(t.dims[0]) +
-                                                                         " wide; this model's is " + std::to_string(width) + ")");
-        const uint64_t several = t.dims.size() == 2 ? t.dims[1] : 1;
+        std::vector<uint64_t> dims = t.dims;
+        while (dims.size() > 1 && dims.back() == 1) dims.pop_back();   // a writer may pad a direction with unit dims
+        require(dims.size() <= 2, shown(t.name) + ": " + std::to_string(dims.size()) + " dims, a direction has 1 or 2");
+        require(dims[0] == (uint64_t) width, shown(t.name) + ": made for another model (" + std::to_string(dims[0]) + " wide; this model's is " +
+                                                 std::to_string(width) + ")");
+        const uint64_t several = dims.size() == 2 ? dims[1] : 1;
         require(several == 1 || (mode == "project" && several <= (uint64_t) kMaxRank),
                 shown(t.name) + ": " + std::to_string(several) + " directions, which take mode=project and are at most " + std::to_string(kMaxRank));
         Step s;
@@ -125,8 +134,7 @@ std::vector<Step> gguf_steps(const Reader& f, const File& file, const Places& pl
     require(file.mode.empty(), "mode is for control vectors, this is a LoRA");
     require(h.text("general.type") == "adapter" && h.text("adapter.type") == "lora",
             "neither a LoRA adapter nor a control vector");
-    require(places.archs.empty() || std::find(places.archs.begin(), places.archs.end(), arch) != places.archs.end(),
-            "made for another model (" + shown(arch) + ")");
+    check_arch(places, arch);
     // llama.cpp's rule: alpha over the tensor's own rank (a fused tensor's is the sum of its parts'), and no factor at all
     // when the file states no alpha
     double alpha = 0.0;

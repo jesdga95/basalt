@@ -8,6 +8,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
@@ -32,6 +33,12 @@ bool Verifier::WindowRecorder::head() {
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         bool head_q8 = false;
+        // the block drafter's tap of the last layer: the mix entering the final norm (the head's read, which writes it itself
+        // from FP8 matrices)
+        int tap = -1;
+        for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
+            if (v_.df_layers_[k] + 1 == g.n_layers) tap = (int) k;
+        const bool tap_read = tap >= 0 && fuse_head_gr && dec_hc && N == 2048 && hc_fp8_mix_has(hd->data);
         if (fuse_head_gr) {
             std::vector<FusedGrArgs> fa((size_t) std::max(T, 1));   // a window may be wider than one read's tile
             for (int t = 0; t < T; ++t) {
@@ -58,6 +65,7 @@ bool Verifier::WindowRecorder::head() {
                     h.xq = v_.xq_;
                     head_q8 = true;
                 }
+                if (tap_read) { h.tap_bf16 = v_.df_taps_ + tap * N; h.tap_ld = v_.df_ld_; }
                 hc_fused_read(h, cs);
             } else {
                 fused_gr_read_multi(fa.data(), T, v_.xn_, cs);
@@ -74,14 +82,8 @@ bool Verifier::WindowRecorder::head() {
                 }
             }
         }
-        // the block drafter's tap of the last layer: the mix entering the final norm (the head's read)
-        bool taps_last = false;
-        for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
-            if (v_.df_layers_[k] + 1 == g.n_layers) {
-                taps_last = true;
-                copy_2d_to_mapped(v_.df_taps_ + k * N, v_.df_ld_, v_.head_mixed_, N, T, cs);
-            }
-        if (taps_last && v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_)
+        if (tap >= 0 && !tap_read) copy_2d_f32_to_bf16(v_.df_taps_ + tap * N, v_.df_ld_, v_.head_mixed_, N, T, cs);
+        if (tap >= 0 && v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_)
             cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
         // the head merge at the sampler's keep level (rank 1 sends its picks, or all its logits)
         const bool tp_topk_on = T <= kQwenHeadKeepMaxT && v_.head_keep_d_ != nullptr;
@@ -143,11 +145,7 @@ bool Verifier::WindowRecorder::head() {
                                        T, v_.tp_r0_, (int) v_.n_vocab_, *v_.tp_sync_, cs);
                         tp_sampled_here = true;
                     } else {
-                        tp_wait_logits(*v_.tp_sync_, cs);
-                        if (v_.tp_r1_rows_ != nullptr)   // host link: bring rank 1's rows into the logits rows
-                            cudaMemcpy2DAsync(v_.head_logits_ + v_.tp_r0_, (size_t) v_.n_vocab_ * sizeof(float),
-                                              v_.tp_r1_rows_, (size_t) v_.tp_r1_ * sizeof(float),
-                                              (size_t) v_.tp_r1_ * sizeof(float), (size_t) T, cudaMemcpyDefault, cs);
+                        tp_wait_logits(*v_.tp_sync_, cs, v_.tp_r1_rows_, v_.head_logits_, T, v_.tp_r0_, v_.tp_r1_);
                     }
                 } else if (v_.head_->i8p() != nullptr && !v_.hs_two_ && v_.hs_rows_ <= 0) {
                     w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);   // the int8 rows round once, from the floats

@@ -21,12 +21,12 @@
 
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/cpu.hpp"
 
 #include <atomic>
 #include <cstdio>
 #include <memory>
-#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -49,6 +49,10 @@ struct ExpertJobMulti {
     const void* nact[MAXT] = {};
     /// optional per-job format override for v8 per-expert layers (falls back to batch format when null).
     const NativeFmt* fmt = nullptr;
+    /// optional bit planes of the expert (iq_planes.hpp), computed in place of the blob; `planes_fill`: written from the
+    /// blob while the rows are computed.
+    uint8_t* planes = nullptr;
+    bool planes_fill = false;
 };
 
 /// How worker threads are allocated across physical/logical CPU cores.  `All` uses every core and is the default; the
@@ -67,28 +71,40 @@ std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity = PoolAff
 
 /// The pool's worker count when the operator gave none: every physical core the affinity allows, except that a hybrid CPU
 /// (`Auto` or `P-cores`) takes its P-cores less the host thread and then (`Auto`) every E-core, and a cgroup CPU quota
-/// caps the workers and the host thread together.  A pure function of the machine's counts, so a model sizes its pool
-/// without the program layer.
-int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity);
+/// caps the workers and the host thread together.  `cpus`: the logical CPUs of all cores (0: not known); `Auto` leaves an
+/// eighth of them, at least two, free beside the host thread as long as half the E-cores stay (a CPU with SMT siblings has
+/// them free anyway).
+/// A pure function of the machine's counts, so a model sizes its pool without the program layer.
+int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity, int cpus);
 /// The smaller count the auto affinity's pool measures against auto_pool_workers on a hybrid CPU (ExpertPool's tuning):
 /// half the E-cores, under the same caps.  0 when the two are equal (not hybrid, or the caps bind both).
-int auto_pool_low_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota);
+int auto_pool_low_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, int cpus);
 /// A pool's start-up size: the threads it starts, and `low` (0: none), a smaller count it measures against them.
 struct PoolCount {
     int workers = 1;
     int low = 0;
 };
-/// The start-up worker count: `given` when positive (--pool-workers), else auto_pool_workers over this machine's topology
-/// and cgroup quota, with the auto affinity unless the operator gave p-cores or all.  With neither flag given, a hybrid
-/// CPU's pool measures the count with half the E-cores (`low`) against the one with all of them (ExpertPool's tuning).
-/// It holds whatever the quant and the cards, so no model decides it.
-PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affinity);
+/// Pure start-up sizing from CPU topology counts and cgroup quota.  With default affinity (`!affinity_given`):
+/// - hybrid CPUs compare all E-cores (capped so an eighth of logical CPUs, at least two, stay free) against half the
+///   E-cores (auto_pool_low_workers);
+/// - non-hybrid SMT CPUs (`p_threads > p_cores`) compare physical worker cores (`low`) against adding half the SMT
+///   siblings (leaving at least two logical processors beside the host thread for the OS and GPU driver, and clamped
+///   by `cpu_quota`), so ExpertPool's ABBA tuner keeps the SMT threads only when they beat physical cores by >2%.
+/// - single-class guests without visible SMT compare the full count to two thirds when at least 12 workers fit.
+PoolCount auto_pool_count(int worker_cores, int p_cores, int p_threads, int e_cores, bool hybrid, double cpu_quota,
+                          bool affinity_given, PoolAffinity affinity, int cpus = 0, bool guest_topology = false);
+/// The start-up worker count: `given` when positive (--pool-workers), else auto_pool_count over this machine's topology
+/// and cgroup quota.  It holds whatever the quant and the cards, so no model decides it.
+PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affinity, bool tune_guest = true);
 
 class ExpertPool {
 public:
+    static int part_row_gran_split(int part, int parts, int rows, int gran, int tail);
     /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Workers are never
-    /// pinned to single cores (on multi-L3 non-hybrid hosts they are balanced across multi-core L3 groups while the OS
-    /// places each worker within its group), and each owns one `ExpertScratch`, so nothing in the token path allocates.
+    /// pinned to single cores: on hybrid CPUs with `PCores`, each worker's processor mask is restricted to the
+    /// performance cores while the OS places workers inside them (`Auto` and `All` stay unpinned); on multi-L3
+    /// non-hybrid hosts they are balanced across multi-core L3 groups.  Each worker owns one `ExpertScratch`, so
+    /// nothing in the token path allocates.
     ///
     /// The host thread joins the drain: `run()` claims jobs itself instead of spinning on `done_`, so the pool uses
     /// every core.
@@ -131,8 +147,20 @@ public:
     /// finish_split_multi_native (false for n <= 0 or n > kMaxSplitMulti, where the gate is not held). `jobs` and their
     /// buffers stay untouched until finish returns. One driver holds the pool from start to finish; another driver's
     /// batch waits for finish.
-    bool start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
+    bool start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, const AfterDown* after = nullptr);
     void finish_split_multi_native();
+    /// True when no async split-multi batch is active, the pool has no worker threads (so the host must drain it),
+    /// or every task of the pending async batch has completed. It never blocks; only the driver whose start returned
+    /// true may ask, and it still calls finish_split_multi_native.
+    bool split_multi_done() const {
+        return !batch_held_.load(std::memory_order_acquire) || n_ <= 0 || pend_tasks_ <= 0 ||
+               done_.load(std::memory_order_acquire) >= (uint32_t) pend_tasks_;
+    }
+
+    /// Runs `fn(ctx, i)` for `i` in `[0, n_tasks)` across the pool's active workers and the calling thread.
+    /// Non-reentrant (holds the pool batch gate); `fn` must not throw or call back into the pool.
+    using ParallelFn = void (*)(void* ctx, int idx);
+    void parallel_for(int n_tasks, ParallelFn fn, void* ctx);
 
     /// Pins worker i to the logical processors of `groups[i % groups.size()]` (one L3 cache each, platform::cpu_l3_groups)
     /// and from then on cuts each native batch's rows into one contiguous range per group (group_rows): a worker takes the
@@ -221,6 +249,7 @@ public:
     static int tune_pick(int low, int high, double low_time, double high_time);
 
 private:
+    ExpertPool(int n_workers, int low_workers, PoolAffinity affinity);
     void worker(int id);
     void drain(int id, uint32_t epoch);
     void run_phase(int mode, int n_tasks);
@@ -252,6 +281,7 @@ private:
     void help_until_ready(int e, uint32_t epoch, const uint8_t* down, size_t down_bytes);
     /// Publish the batch whose description the caller has just written: reset `done`, then `head`, then the epoch.
     uint32_t begin_batch(int n);
+    void host_idle();
     /// The host's waits, bounded by `kStall`.
     void wait_parked(const char* what);
     void wait_done(int n);
@@ -311,7 +341,10 @@ private:
     bool idle_live_ = false;
     alignas(64) std::atomic<bool> idle_halt_{false};
     int njobs_ = 0;
-    std::atomic<int> mode_{0};   // 7 idle work, 8 native, 9 grouped native
+    std::atomic<int> mode_{0};   // 7 idle work, 8 native, 9 grouped native, 10 parallel_for
+    int par_base_ = 0;
+    ParallelFn par_fn_ = nullptr;
+    void* par_ctx_ = nullptr;
     ExpertJobMulti* mjobs_ = nullptr;
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][kNativeMaxFF];
@@ -369,6 +402,7 @@ private:
     // a started batch: its epoch, tasks (0: none), experts, gate/up share and start
     uint32_t pend_epoch_ = 0;
     int pend_tasks_ = 0, pend_n_ = 0;
+    const AfterDown* pend_after_ = nullptr;
     double pend_gu_share_ = 0;
     std::chrono::steady_clock::time_point pend_t0_{};
     std::unique_ptr<sectors::Plan[]> sector_plans_;

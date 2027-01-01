@@ -2,11 +2,11 @@
 // Each figure is the replay of one graph of 64 launches in a row on one stream, over 64.
 #include "basalt/kernels/adapter.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -87,7 +87,7 @@ int main() {
     for (int r : rows) std::printf("   %8d rows", r);
     std::printf("\n");
     for (const Shape& sh : shapes)
-        for (int rank : {1, 2, 8, 16, 64, 128}) {
+        for (int rank : {1, 2, 8, 16, 17, 64, 96, 128}) {
             if (sh.residual != (rank == 1)) continue;
             std::vector<ka::Factors> t(kSets * ka::kMaxDests);
             size_t at = 0;

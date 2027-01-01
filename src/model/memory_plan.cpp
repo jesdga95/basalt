@@ -20,11 +20,79 @@ void reclaim(CardRoom& r, uint64_t bytes) {
     r.reclaimed += add;
 }
 
+namespace {
+
+uint64_t add_capped(uint64_t cur, uint64_t add, uint64_t cap) {
+    if (cap > 0) return cur >= cap ? cur : cur + std::min<uint64_t>(add, cap - cur);
+    return cur > ~uint64_t{0} - add ? ~uint64_t{0} : cur + add;
+}
+
+}  // namespace
+
+void reclaim_host(MemoryAsk& ask, uint64_t bytes, uint64_t total) {
+    if (bytes == 0) return;
+    const uint64_t avail_before = ask.host_available;
+    const uint64_t avail_after = add_capped(avail_before, bytes, total);
+    const uint64_t added = avail_after - avail_before;
+    ask.host_available = avail_after;
+    ask.host_reclaimed += added;
+    if (ask.host_pinnable.has_value()) {
+        const uint64_t cma = avail_before > *ask.host_pinnable ? avail_before - *ask.host_pinnable : 0;
+        const uint64_t pin_cap = total > 0 ? (total > cma ? total - cma : 0) : 0;
+        *ask.host_pinnable = add_capped(*ask.host_pinnable, added, pin_cap);
+    }
+}
+
+void reclaim_host(MemoryAsk& ask, const platform::HostMemory& hm, uint64_t bytes, uint64_t total) {
+    platform::HostMemory probe = hm;
+    const uint64_t avail_before = probe.available;
+    reclaim_host(probe, bytes, total);
+    const uint64_t added = probe.available > avail_before ? probe.available - avail_before : 0;
+    platform::HostMemory applied = hm;
+    reclaim_host(applied, added, total);
+    ask.host_available = applied.available;
+    ask.host_pinnable = applied.pinnable;
+    ask.host_reclaimed += added;
+}
+
+void reclaim_host(platform::HostMemory& hm, uint64_t bytes, uint64_t total) {
+    if (bytes == 0) return;
+    if (hm.host_available > 0 || hm.host_pinnable > 0) {
+        const uint64_t cma = hm.host_available > hm.host_pinnable ? hm.host_available - hm.host_pinnable : 0;
+        const uint64_t pin_cap = total > 0 ? (total > cma ? total - cma : 0) : 0;
+        hm.host_available = add_capped(hm.host_available, bytes, total);
+        hm.host_pinnable = add_capped(hm.host_pinnable, bytes, pin_cap);
+    } else if (hm.available > 0 || hm.pinnable > 0) {
+        const uint64_t cma = hm.available > hm.pinnable ? hm.available - hm.pinnable : 0;
+        const uint64_t pin_cap = total > 0 ? (total > cma ? total - cma : 0) : 0;
+        hm.available = add_capped(hm.available, bytes, total);
+        hm.pinnable = add_capped(hm.pinnable, bytes, pin_cap);
+    }
+    if (hm.physical_available > 0) hm.physical_available = add_capped(hm.physical_available, bytes, total);
+    if (hm.commit_available != ~uint64_t{0}) hm.commit_available = add_capped(hm.commit_available, bytes, 0);
+    if (hm.cgroup_available != ~uint64_t{0}) {
+        const uint64_t cg_cap = hm.cgroup_limit == ~uint64_t{0} ? 0 : hm.cgroup_limit;
+        hm.cgroup_available = add_capped(hm.cgroup_available, bytes, cg_cap);
+    }
+    if (hm.ancestor_available != ~uint64_t{0}) {
+        const uint64_t anc_cap = hm.ancestor_limit == ~uint64_t{0} ? 0 : hm.ancestor_limit;
+        hm.ancestor_available = add_capped(hm.ancestor_available, bytes, anc_cap);
+    }
+    if (hm.host_available > 0 || hm.host_pinnable > 0) {
+        const uint64_t cap = std::min(hm.cgroup_available, hm.ancestor_available);
+        hm.available = std::min(hm.host_available, cap);
+        hm.pinnable = std::min(hm.host_pinnable, cap);
+    }
+}
+
 bool MemoryPlan::fits_full() const {
     // A peer can hold copies of experts on another card while others still run on the CPU.
     if (!why.empty() || host.experts > 0) return false;
     int64_t held = 0;
-    for (const CardMemory& c : cards) held += c.experts_full;
+    for (const CardMemory& c : cards) {
+        if (c.sessions > 0 && (cards.size() != 2 || c.experts_full != experts_total)) return false;
+        held += c.experts_full;
+    }
     return held >= experts_total;
 }
 
@@ -92,9 +160,12 @@ TierFit plan_tier(const TierAsk& a) {
     phys_hm.available = phys_hm.pinnable = std::min(phys_hm.host_available, a.cgroup_available);
     const uint64_t usable_phys = platform::ram_usable(phys_hm, a.ram_reserve, true);
     uint64_t tier_extra = 0;
+    const bool ram_given = a.resident_budget > 0;
     const auto ram_slots = [&] {
+        if (a.diag_tier_ram >= 0) return std::min(a.diag_tier_ram, a.n_expert);
         const uint64_t places = core::ram_tier_room(usable, plan_extra + tier_extra, true) / f.one_each_ram;
-        return (int) std::min<uint64_t>(places > 0 ? places - 1 : 0, (uint64_t) a.n_expert);
+        const int available = (int) std::min<uint64_t>(places > 0 ? places - 1 : 0, (uint64_t) a.n_expert);
+        return ram_given ? (int) core::policy::slots_beside(a.resident_budget, 0, f.one_each_ram, available) : available;
     };
     platform::HostMemory total_hm;
     total_hm.host_available = total_hm.host_pinnable = a.host_total;
@@ -103,9 +174,11 @@ TierFit plan_tier(const TierAsk& a) {
     total_hm.available = total_hm.pinnable = std::min(a.host_total, a.cgroup_limit);
     const uint64_t whole = core::ram_tier_room(total_hm, a.ram_reserve, true, a.host_buffers + plan_extra);
     const uint64_t cap_places = whole / f.one_each_ram;
-    const int ram_cap = (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
+    const int ram_cap = a.diag_tier_ram >= 0 ? a.diag_tier_ram
+                        : ram_given          ? -1
+                                             : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
     core::policy::Homes h = core::policy::plan_homes(a.n_expert, main_homes, a.peer_slots, ram_slots(), ram_cap);
-    if (h.file > 0) {   // experts read from the file: the OS file cache keeps its floor beside the reserve
+    if (h.file > 0 && a.diag_tier_ram < 0) {   // size beside the file cache before applying the resident cap
         core::FileCache cache;
         for (uint64_t b : a.blob) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) a.n_expert * b);
         tier_extra = core::file_cache_keep(usable, usable_phys, plan_extra, true, (uint64_t) (h.ram + h.file + 1) * f.one_each_ram, cache);
@@ -129,7 +202,7 @@ TierFit plan_tier(const TierAsk& a) {
     return f;
 }
 
-void plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& refusal, MemoryPlan& p, const TierPeers* peers) {
+TierFit plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& refusal, MemoryPlan& p, const TierPeers* peers) {
     const uint64_t before = c.weights + c.kv + c.workspace + c.runtime + c.vision;
     t.free = c.free > before ? c.free - before : 0;
     const size_t at = p.cards.size();
@@ -159,6 +232,7 @@ void plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& r
     const int64_t held = std::min<int64_t>(f.start + f.peer, t.n_expert);
     p.host.experts += std::max<int64_t>(0, (int64_t) t.n_expert - held) * n_layers;
     p.host.expert_bytes += (uint64_t) f.ram * f.one_each_ram;
+    return f;
 }
 
 int64_t largest_context(int64_t lo, int64_t hi, int64_t step, const std::function<bool(int64_t)>& ok) {
@@ -217,7 +291,7 @@ std::string plan_json(const MemoryPlan& p) {
            ",\"experts\":{\"total\":" + inum(p.experts_total) + ",\"bytes\":" + num(p.experts_total_bytes) + "},\"cards\":[" + cards +
            "],\"host\":{\"experts\":" + inum(h.experts) + ",\"expert_bytes\":" + num(h.expert_bytes) + ",\"ple_mode\":" +
            quote(h.ple_mode) + ",\"ple\":" + num(h.ple) + ",\"pinned\":" + num(h.pinned) + ",\"pageable\":" + num(h.pageable) + ",\"total\":" + num(h.total()) +
-           ",\"available\":" + num(h.available) + "}";
+           ",\"available\":" + num(h.available) + ",\"reclaimed\":" + num(h.reclaimed) + "}";
 }
 
 // the step the largest contexts are counted in
@@ -297,6 +371,7 @@ std::string memory_json(const ModelAdapter& adapter, MemoryAsk ask) {
         plan.cards[i].visible = ask.cards[i].visible;
         plan.cards[i].reclaimed = ask.cards[i].reclaimed;
     }
+    plan.host.reclaimed = ask.host_reclaimed;
     settle(plan);
     // each KV format's largest contexts, up to the longest the model takes
     std::string largest;

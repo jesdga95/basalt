@@ -1,8 +1,8 @@
 // src/models/deepseek41/engram_rows_test.cpp - Engram table rows as floats against the formats' definitions: MXFP4 (OCP
 // microscaling: E2M1 codes times 2^(e - 127) per 32 values; low nibble value j, high nibble j + 16) for every scale
-// exponent and code, Q5_K and Q6_K super-blocks bit-exact against ports of ggml's dequantize_row_q5_K and
-// dequantize_row_q6_K, MXFP8 blocks against their definition, and IQ4_NL rows equal to the block dequantizer they
-// always took. No GPU.
+// exponent and code, Q4_K, Q5_K and Q6_K super-blocks bit-exact against ports of ggml's dequantize_row_q4_K,
+// dequantize_row_q5_K and dequantize_row_q6_K, Q2_0 and MXFP8 blocks against their definitions, and IQ4_NL rows equal
+// to the block dequantizer they always took. No GPU.
 #include "models/deepseek41/engram_rows.hpp"
 
 #include <cmath>
@@ -26,6 +26,26 @@ void ref_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
     } else {
         d = (uint8_t) ((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4));
         m = (uint8_t) ((q[j + 4] >> 4) | ((q[j - 0] >> 6) << 4));
+    }
+}
+
+/// One ggml Q4_K super-block (144 bytes: `fp16 d`, `fp16 dmin`, `scales[12]`, `q[128]`) as 256 floats.
+/// Ported from dequantize_row_q4_K (ggml-quants.c, 3cf03257), as a reference for the rows.
+void ref_dequantize_row_q4_K(const uint8_t* x, float* y) {
+    const uint8_t* q = x + 16;
+    const float d = basalt::fp16_to_fp32(read_u16(x));
+    const float mn = basalt::fp16_to_fp32(read_u16(x + 2));
+    int is = 0;
+    for (int j = 0; j < 256; j += 64) {
+        uint8_t sc, m;
+        ref_scale_min_k4(is + 0, x + 4, sc, m);
+        const float d1 = d * (float) sc, m1 = mn * (float) m;
+        ref_scale_min_k4(is + 1, x + 4, sc, m);
+        const float d2 = d * (float) sc, m2 = mn * (float) m;
+        for (int l = 0; l < 32; ++l) *y++ = d1 * (float) (q[l] & 0x0F) - m1;
+        for (int l = 0; l < 32; ++l) *y++ = d2 * (float) (q[l] >> 4) - m2;
+        q += 32;
+        is += 2;
     }
 }
 
@@ -81,7 +101,7 @@ void ref_dequantize_row_q6_K(const uint8_t* x, float* y) {
 }  // namespace
 
 int main() {
-    int bad = 0;
+    int bad = 0, bad_q20 = 0, bad_q4k_lit = 0;
     const float e2m1[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
     std::mt19937 rng(3);
     // MXFP4: a row of 8 blocks per scale exponent 0..254 (255 is NaN), random codes covering all 16
@@ -179,6 +199,72 @@ int main() {
         bad5 += std::memcmp(got.data(), want.data(), (size_t) values * sizeof(float)) != 0;
     }
     std::printf("MXFP8 rows, 512 random rows: %s\n", bad5 ? "FAIL" : "exact");
+    // Q2_0: literal ground truth independent of dequantize_q2_0. Each 18-byte block is an fp16 scale `d` and 16 bytes
+    // of four 2-bit codes {0,1,2,3} -> {-1,0,+1,+2} * d, low bits first. Four blocks of d = 1.5, 0.5, 2, 1 and
+    // code bytes 0xe4 (codes 0,1,2,3), 0x1b (3,2,1,0), 0x00, 0xff decode to the four literal patterns below.
+    {
+        uint8_t row[4 * 18] = {};
+        const uint16_t ds[4] = {0x3e00, 0x3800, 0x4000, 0x3c00};   // fp16 1.5, 0.5, 2, 1
+        const uint8_t qs[4] = {0xe4, 0x1b, 0x00, 0xff};
+        const float pat[4][4] = {{-1.5f, 0.f, 1.5f, 3.f}, {1.f, 0.5f, 0.f, -0.5f},
+                                 {-2.f, -2.f, -2.f, -2.f}, {2.f, 2.f, 2.f, 2.f}};
+        float want[256], got[256];
+        for (int b = 0; b < 4; ++b) {
+            std::memcpy(row + b * 18, &ds[b], 2);
+            for (int j = 2; j < 18; ++j) row[b * 18 + j] = qs[b];
+            for (int j = 0; j < 64; ++j) want[b * 64 + j] = pat[b][j % 4];
+        }
+        engram_row_f32(kEngramQ2_0, 256, row, got);
+        const bool ok = std::memcmp(got, want, sizeof want) == 0;
+        std::printf("Q2_0 row, 4 literal 18-byte blocks: %s\n", ok ? "exact" : "FAIL");
+        bad_q20 += !ok;
+    }
+    // Q4_K: a literal super-block (d = 1, dmin = 0, scales[0] = 4, scales[1] = 5, scales[6] = 2, q[0] = 0x73,
+    // q[1] = 0x08, q[2] = 0xf0) gives y[0] = 4*3 = 12, y[1] = 4*8 = 32, y[2] = 4*0 = 0, y[32] = 5*7 = 35,
+    // y[33] = 5*0 = 0, y[34] = 5*15 = 75; a second block with d = 0.5, scales[0] = 2, scales[1] = 6, q[0] = 0x41
+    // gives y[256] = 1 and y[288] = 12, with everything else zero.
+    {
+        uint8_t row[2 * 144] = {};
+        const uint16_t d0 = 0x3c00;   // fp16 1
+        std::memcpy(row, &d0, 2);
+        row[4] = 4;
+        row[5] = 5;
+        row[10] = 2;
+        row[16] = 0x73;
+        row[17] = 0x08;
+        row[18] = 0xf0;
+        const uint16_t d1 = 0x3800;   // fp16 0.5
+        std::memcpy(row + 144, &d1, 2);
+        row[144 + 4] = 2;
+        row[144 + 5] = 6;
+        row[144 + 16] = 0x41;
+        std::vector<float> want(512, 0.f), got(512, 0.f);
+        want[0] = 12.f; want[1] = 32.f; want[2] = 0.f; want[32] = 35.f; want[33] = 0.f; want[34] = 75.f;
+        want[256] = 1.f; want[288] = 12.f;
+        engram_row_f32(kEngramQ4K, 512, row, got.data());
+        const bool ok = std::memcmp(got.data(), want.data(), want.size() * sizeof(float)) == 0;
+        std::printf("Q4_K rows, 2 literal super-blocks: %s\n", ok ? "exact" : "FAIL");
+        bad_q4k_lit += !ok;
+    }
+    // Q4_K: 512 random super-blocks (finite fp16 d and dmin) bit-exact against the ggml reference.
+    int bad_q4k = 0;
+    for (int trial = 0; trial < 512; ++trial) {
+        const int values = trial % 2 ? 512 : 256;
+        const int blocks = values / 256;
+        std::vector<uint8_t> row((size_t) blocks * 144);
+        for (auto& c : row) c = (uint8_t) rng();
+        for (int b = 0; b < blocks; ++b)
+            for (int w = 0; w < 2; ++w) {
+                const uint16_t h = (uint16_t) (rng() & 0x7bff);
+                std::memcpy(row.data() + (size_t) b * 144 + w * 2, &h, 2);
+            }
+        std::vector<float> want(values), got(values);
+        for (int b = 0; b < blocks; ++b)
+            ref_dequantize_row_q4_K(row.data() + (size_t) b * 144, want.data() + (size_t) b * 256);
+        engram_row_f32(kEngramQ4K, values, row.data(), got.data());
+        bad_q4k += std::memcmp(got.data(), want.data(), (size_t) values * sizeof(float)) != 0;
+    }
+    std::printf("Q4_K rows, 512 random super-blocks: %s\n", bad_q4k ? "FAIL" : "bit-exact with ggml");
     // IQ4_NL: the row is its eight blocks through dequantize_iq4_nl
     int bad2 = 0;
     std::vector<uint8_t> row(8 * 18);
@@ -199,7 +285,12 @@ int main() {
                        engram_row_bytes(kEngramMxfp8, 256) == 264 && engram_row_bytes(kEngramMxfp8, 512) == 528 &&
                        engram_row_bytes(kEngramMxfp8, 33) == 0 && engram_row_bytes(kEngramQ5K, 128) == 0 &&
                        engram_row_bytes(kEngramIq4Nl, 33) == 0 && engram_row_bytes(kEngramQ5K, 0) == 0 &&
+                       engram_row_bytes(kEngramQ2_0, 256) == 72 && engram_row_bytes(kEngramQ2_0, 512) == 144 &&
+                       engram_row_bytes(kEngramQ2_0, 63) == 0 && engram_row_bytes(kEngramQ2_0, 65) == 0 &&
+                       engram_row_bytes(kEngramQ2_0, 0) == 0 && engram_row_bytes(kEngramQ4K, 256) == 144 &&
+                       engram_row_bytes(kEngramQ4K, 512) == 288 && engram_row_bytes(kEngramQ4K, 128) == 0 &&
+                       engram_row_bytes(kEngramQ4K, 33) == 0 && engram_row_bytes(kEngramQ4K, 0) == 0 &&
                        engram_row_bytes(8, 256) == 0;
     std::printf("row sizes: %s\n", sizes ? "ok" : "FAIL");
-    return bad || bad2 || bad3 || bad4 || bad5 || bad_e4m3 || !sizes ? 1 : 0;
+    return bad || bad2 || bad3 || bad4 || bad5 || bad_e4m3 || bad_q20 || bad_q4k_lit || bad_q4k || !sizes ? 1 : 0;
 }

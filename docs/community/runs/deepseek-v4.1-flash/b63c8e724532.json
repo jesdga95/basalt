@@ -1,0 +1,48 @@
+{
+  "submitter": "puiul",
+  "date": "2026-12-25",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "DeepSeek-V4.1-Flash",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.2,
+      "sm_mhz": 2872,
+      "mem_mhz": 13801
+    },
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.3,
+      "sm_mhz": 2902,
+      "mem_mhz": 14801
+    }
+  ],
+  "ram_gib": 504,
+  "cpu": "AMD EPYC 7663, 48 cores",
+  "ram_gbps": 154.2,
+  "os": "Linux",
+  "quant": "IQ1_M",
+  "kv": "fp8+fp4",
+  "prefill_16k_tps": 3705.0,
+  "prefill_64k_tps": 5862.8,
+  "decode_tps": 230.2,
+  "decode_conv_tps": 124.7,
+  "decode_struct_tps": 326.0,
+  "decode_prose_tps": 120.4,
+  "accept_conv_pct": 70.6,
+  "accept_struct_pct": 97.1,
+  "accept_prose_pct": 58.9,
+  "draft_len_conv": 1.7,
+  "draft_len_struct": 5.3,
+  "draft_len_prose": 1.3,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 61709 --kv fp8",
+  "notes": "Pack on ZFS with 16K records (recordsize=16K)."
+}

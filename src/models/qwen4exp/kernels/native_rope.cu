@@ -24,13 +24,13 @@
 // SOFTWARE.
 #include "basalt/models/qwen4exp/kernels/native_rope.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
+#include "basalt/throw.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
-#include <stdexcept>
 
 namespace basalt::kernels {
 namespace {
@@ -103,13 +103,13 @@ void native_rope_apply(const float* x, float* out, int rows, int head_dim,
         rope_scaling_invalid(scaling) != nullptr ||
         reinterpret_cast<uintptr_t>(x) % 4 || reinterpret_cast<uintptr_t>(out) % 4 ||
         reinterpret_cast<uintptr_t>(positions) % 4) {
-        throw std::invalid_argument("native RoPE requires aligned F32 rows, width 128/256, rotation 64, valid base/scaling and explicit stream");
+        basalt::throw_invalid("native RoPE requires aligned F32 rows, width 128/256, rotation 64, valid base/scaling and explicit stream");
     }
     const size_t bytes = size_t(rows) * head_dim * sizeof(float);
     if ((x != out && overlaps(x, bytes, out, bytes)) ||
         overlaps(positions, size_t(rows) * sizeof(int), out, bytes) ||
         overlaps(positions, size_t(rows) * sizeof(int), x, bytes)) {
-        throw std::invalid_argument("native RoPE buffers partially overlap");
+        basalt::throw_invalid("native RoPE buffers partially overlap");
     }
     // Match pinned host-side float powf before device fast powf/trigonometry.
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / n_rot);
@@ -123,6 +123,6 @@ void native_rope_apply(const float* x, float* out, int rows, int head_dim,
         apply<false><<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(x, out, rows, head_dim, n_rot, theta_scale,
             k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) basalt::throw_runtime("%s", cudaGetErrorString(error));
 }
 }

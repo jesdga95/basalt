@@ -39,6 +39,8 @@ OWN_TOKENS = (BOS, EOS, "<pad>", "<|turn>", END_TURN, "<|think|>", CHANNEL, CLOS
 MARK0 = 0xF2500                         # the marks of the dialect's own tokens while a message is rendered
 _NUMBER = re.compile(r"-?\d+(\.\d+)?([eE][+-]?\d+)?")
 _UNICODE_ESCAPE = re.compile(r"u[0-9a-fA-F]{0,4}")
+_STRING_BODY = re.compile(r'(?:[^"\\\x00-\x1f]+|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*')    # the inside of a JSON string
+_CUT_ESCAPE = re.compile(r"(?:\\(?:u[0-9a-fA-F]{0,3})?)?")    # nothing, or an escape still arriving
 _WORDS = {"true": True, "false": False, "null": None}
 
 
@@ -100,59 +102,82 @@ def _key(s: str, i: int):
     return key, pos
 
 
-def _value(s: str, i: int):
-    """(value, end) of the value written at `s[i:]`, or None while the text may still grow into one. A bare value ends
-    before the `,`, `}` or `]` that follows it. Text that cannot be a value is a ValueError."""
-    i = _skip_ws(s, i)
-    if i >= len(s):
-        return None
+class _Value:
+    """One argument's value, read as its text arrives: `read` goes on where the last call stopped, so each item of a
+    long array or object is read once."""
+
+    def __init__(self):
+        self.at = 0
+        self.open: list = []            # the arrays and objects not closed yet, outermost first
+        self.key = ""                   # of the innermost object: the key its next value belongs to
+        self.want = "value"             # value | item (or the container's end) | after (a comma or that end)
+        self.seen = 0                   # how far the arriving JSON string has been checked
+
+    def _put(self, value) -> None:
+        if isinstance(self.open[-1], list):
+            self.open[-1].append(value)
+        else:
+            self.open[-1][self.key] = value
+
+    def _arriving(self, s: str) -> bool:
+        """Whether the JSON string at `s[self.at]` is good so far and not closed, reading only its new text; anything
+        else is left to the decoder."""
+        self.seen = _STRING_BODY.match(s, max(self.seen, self.at + 1)).end()
+        return _CUT_ESCAPE.fullmatch(s, self.seen) is not None
+
+    def read(self, s: str):
+        """(value, end) once `s`, which only grows between calls, holds it whole, else None; text that cannot be a
+        value is a ValueError."""
+        while True:
+            self.at = _skip_ws(s, self.at)
+            if self.at >= len(s):
+                return None
+            c = s[self.at]
+            if self.want != "value":
+                top = self.open[-1]
+                if c == ("]" if isinstance(top, list) else "}"):
+                    self.open.pop()
+                    self.at += 1
+                    if not self.open:
+                        return top, self.at
+                    self.want = "after"
+                    continue
+                if self.want == "after":
+                    if c != ",":
+                        raise ValueError("an array item is followed by neither , nor ]" if isinstance(top, list) else
+                                         "an object value is followed by neither , nor }")
+                    self.at, self.want = self.at + 1, "item"
+                    continue
+                if isinstance(top, dict):
+                    r = _key(s, self.at)
+                    if r is None:
+                        return None
+                    self.key, self.at, self.want = r[0], r[1] + 1, "value"
+                    continue
+            if c in "[{":
+                new = [] if c == "[" else {}
+                if self.open:
+                    self._put(new)
+                self.open.append(new)
+                self.at, self.want = self.at + 1, "item"
+                continue
+            if c == '"' and self._arriving(s):
+                return None
+            r = _scalar(s, self.at)
+            if r is None or not self.open:
+                return r
+            self._put(r[0])
+            self.at, self.want = r[1], "after"
+
+
+def _scalar(s: str, i: int):
+    """(value, end) of the string, number or word written at `s[i:]`, or None while the text may still grow into one.
+    A bare value ends before the `,`, `}` or `]` that follows it. Text that cannot be a value is a ValueError."""
     if s.startswith(QUOTE, i):
         j = s.find(QUOTE, i + len(QUOTE))
         return None if j < 0 else (s[i + len(QUOTE):j], j + len(QUOTE))
     if s[i] == '"':
         return _json_str(s, i)
-    if s[i] == "[":
-        pos, items = i + 1, []
-        while True:
-            pos = _skip_ws(s, pos)
-            if pos >= len(s):
-                return None
-            if s[pos] == "]":
-                return items, pos + 1
-            r = _value(s, pos)
-            if r is None:
-                return None
-            items.append(r[0])
-            pos = _skip_ws(s, r[1])
-            if pos >= len(s):
-                return None
-            if s[pos] == ",":
-                pos += 1
-            elif s[pos] != "]":
-                raise ValueError("an array item is followed by neither , nor ]")
-    if s[i] == "{":
-        pos, obj = i + 1, {}
-        while True:
-            pos = _skip_ws(s, pos)
-            if pos >= len(s):
-                return None
-            if s[pos] == "}":
-                return obj, pos + 1
-            r = _key(s, pos)
-            if r is None:
-                return None
-            key, pos = r
-            r = _value(s, pos + 1)
-            if r is None:
-                return None
-            obj[key], pos = r
-            pos = _skip_ws(s, pos)
-            if pos >= len(s):
-                return None
-            if s[pos] == ",":
-                pos += 1
-            elif s[pos] != "}":
-                raise ValueError("an object value is followed by neither , nor }")
     ends = [k for k in (s.find(c, i) for c in ",}]") if k >= 0]
     if not ends:
         return None
@@ -185,6 +210,7 @@ class Gemma4Parser:
         self.args: dict = {}
         self.first = True               # no argument written yet
         self.key = ""
+        self.value = _Value()
         self._str_chunks: list[str] = []
 
     # ------------------------------------------------------------------ helpers
@@ -199,15 +225,9 @@ class Gemma4Parser:
                    json.dumps(value, ensure_ascii=False, separators=(",", ":")))
         self.first = False
 
-    def _close(self, out: list) -> None:
-        """The call's arguments closed into valid JSON; no "tool_call" follows."""
-        if self.sub == "string":
-            self.args[self.key] = "".join(self._str_chunks)
-            self._str_chunks.clear()
-        if self.call is not None:
-            self._args(out, "}")
-            self.call = None
-        self.sub = "skip"
+    def _drop(self) -> None:
+        """The call made no sense: its streamed arguments stay open and no "tool_call" follows."""
+        self.call, self.sub = None, "skip"
 
     # ------------------------------------------------------------------ text outside a call
     @staticmethod
@@ -335,12 +355,13 @@ class Gemma4Parser:
             try:
                 r = _key(self.buf, 0)
             except ValueError:
-                self._close(out)
+                self._drop()
                 return True
             if r is None:
                 return False
             key, colon = r
             self.key, self.buf, self.sub = key, self.buf[colon + 1:], "value"
+            self.value = _Value()
             return True
         if sub == "value":
             self.buf = self.buf.lstrip()
@@ -355,9 +376,9 @@ class Gemma4Parser:
             if QUOTE.startswith(self.buf):
                 return False
             try:
-                r = _value(self.buf, 0)
+                r = self.value.read(self.buf)
             except ValueError:
-                self._close(out)
+                self._drop()
                 return True
             if r is None:
                 return False
@@ -393,7 +414,7 @@ class Gemma4Parser:
                 self.buf = self.buf[1:]
                 self._end(out)
             else:
-                self._close(out)
+                self._drop()
             return True
         if sub == "tail":               # the call's own end follows its closing brace
             if self.buf.startswith(CALL_END):
@@ -426,21 +447,11 @@ class Gemma4Parser:
                 return out
 
     def finish(self) -> list[Event]:
-        """End of generation: flush what is held. A call cut off mid-way is closed into valid JSON without a "tool_call"
-        (a string value keeps the text it has; a key or a nested value not yet whole is left out); text that was only
-        the start of a marker is text."""
+        """End of generation: flush what is held. A call cut off mid-way gets no "tool_call" and its arguments stay
+        open; text that was only the start of a marker is text."""
         out: list[Event] = []
         if self.state == "call":
-            if self.call is not None:
-                if self.sub == "string":
-                    if self.buf:
-                        self._str_chunks.append(self.buf)
-                    self.args[self.key] = "".join(self._str_chunks)
-                    self._str_chunks.clear()
-                    self._args(out, _encode_json_str(self.buf)[1:-1] + '"')
-                self._args(out, "}")
-                self.call = None
-            elif self.sub == "name" and self.buf.strip():
+            if self.call is None and self.sub == "name" and self.buf.strip():
                 out.append(Event("content", CALL + self.buf))
         elif self.buf:
             out.append(Event("reasoning" if self.state == "reasoning" else "content", self.buf))
@@ -517,8 +528,8 @@ class Gemma4(Dialect):
         return Gemma4Parser(thinking=thinking, tools=tools, stream_tools=stream_tools)
 
     def parser_for_prompt(self, prompt, tokenizer, thinking, tools, stream_tools=True, grammar=None):
-        if thinking and isinstance(grammar, dict) and grammar.get("kind") in ("json_schema", "json_object"):
-            # In a fresh turn the model may open a thought channel or answer directly. After a tool result the
+        if thinking:
+            # In a fresh turn the model may open a thought channel, answer or call directly. After a tool result the
             # template has already written HEAD, so even a JSON-looking first token is reasoning until CLOSE.
             if isinstance(prompt, PromptText):
                 prefilled = prompt.text.endswith(HEAD)
