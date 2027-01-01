@@ -132,7 +132,8 @@ doesn't tell you how well the LoRA transfers. Compare answers on held-out prompt
 
 A control vector changes the residual stream, on every one of them. One with several directions a layer takes `mode` `project`,
 and they must stand at right angles to each other. The start checks this within one file. Two files in one `adapter` list are not
-checked against each other: each takes out its own direction, and both are fully removed only when they are at right angles too.
+checked against each other. Their projections are added up, so directions that overlap are subtracted too much; the same direction
+twice at scale 1 is reversed, not removed.
 
 An edit published as `abliteration-edit.npz` or a `.safetensors` file of directions and strengths changes what a projection writes, not
 its weights. For Mistral 5 Nano, DeepSeek 4.1 and Hy4-flash / Hy4.1-flash, `python3 tools/edit_to_gguf.py EDIT PACK.basalt OUT.gguf` makes an adapter of it.
