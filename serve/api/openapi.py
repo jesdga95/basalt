@@ -169,6 +169,7 @@ def _schemas() -> dict:
             "messages": {"type": "array", "items": _ref("ChatMessage")},
             "stream": {"type": "boolean", "description": "the reply as server-sent events: one `chat.completion.chunk` per step, a final `usage` chunk under `stream_options`"},
             "stream_options": {"type": "object", "properties": {"include_usage": {"type": "boolean"}}},
+            "stream_tool_args": {"type": "boolean", "description": "Mistral 5: stream tool argument deltas while the call is generated; only JSON true enables streaming; the final call is still validated"},
             "temperature": {"type": "number"}, "top_p": {"type": "number"}, "top_k": {"type": "integer"},
             "min_p": {"type": "number"}, "seed": {"type": "integer"},
             "max_tokens": {"type": "integer"}, "max_completion_tokens": {"type": "integer"},
@@ -248,6 +249,7 @@ def _schemas() -> dict:
                                        {"type": "array", "items": _ref("ResponsesContentPart")}]},
             "stream": {"type": "boolean", "description": "the reply as server-sent events of typed `response.*` events; a reasoning item's thinking rides one channel: `reasoning_summary_text` when `reasoning.summary` asks for a summary, else `reasoning_text`"},
             "stream_options": {"type": "object"},
+            "stream_tool_args": {"type": "boolean", "description": "Mistral 5: stream tool argument deltas while the call is generated; only JSON true enables streaming; the final call is still validated"},
             "tools": response_tools,
             "tool_choice": {"description": "as on Chat Completions"},
             "reasoning": {"type": "object", "properties": {
@@ -297,6 +299,7 @@ def _schemas() -> dict:
                 "required": ["role"]},
             "max_tokens": {"type": "integer"},
             "stream": {"type": "boolean", "description": "server-sent events of Anthropic's `message_*` events"},
+            "stream_tool_args": {"type": "boolean", "description": "Mistral 5: stream tool argument deltas while the call is generated; only JSON true enables streaming; the final call is still validated"},
             "system": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "object"}}]},
             "tools": {"type": "array", "items": {"type": "object"}},
             "tool_choice": {"type": "object", "description": "`disable_parallel_tool_use: true` limits a reply to one tool call, as `parallel_tool_calls: false` does on Chat Completions; both hold only where the reply has a grammar (the `grammar` setting on, or `strict: true`)"},
@@ -340,6 +343,8 @@ def _schemas() -> dict:
             "basalt": {"type": "object", "properties": {
                 "gpus": {"type": "integer"}, "gpu_ids": {"type": "array", "items": {"type": "integer"}},
                 "kv": {"type": "string"}, "slots": {"type": "integer"}, "video": {"type": "boolean"}}},
+            "elastic_kv_ceiling": {"type": "integer", "minimum": 0,
+                                   "description": "live shared KV capacity in tokens when below one context, outside replica pools"},
             "context_length": {"type": "integer", "description": "omitted when the context is not yet known"},
             "meta": {"type": "object", "required": ["n_ctx"], "properties": {
                 "n_ctx": {"type": "integer", "description": "context length, or 0 if unknown"}}},
@@ -371,12 +376,20 @@ def _schemas() -> dict:
         "ControlRequest": {"type": "object", "properties": {
             "model": {"type": "string", "description": "the model the control names; one loaded: any name"}},
             "additionalProperties": True},
+        "SleepRequest": {"type": "object", "properties": {
+            "model": {"type": "string", "description": "sleep this model alone"},
+            "wait_s": {"type": "number", "minimum": 0, "maximum": 3600, "default": 0,
+                       "description": "seconds for running and queued requests to finish before sleeping all models"}},
+            "maxProperties": 1, "additionalProperties": False},
+        "WakeRequest": {"type": "object", "properties": {
+            "model": {"type": "string", "description": "wake this model alone"}}, "additionalProperties": False},
         "PauseRequest": {"type": "object", "properties": {
             "unload": {"type": "boolean",
                        "description": "unload loaded models too. Retry if busy while a request runs or waits"}},
             "additionalProperties": False},
         "Health": {"type": "object", "properties": {
             "status": {"type": "string"}, "model": {"type": "string"}, "max_context": {"type": "integer"},
+            "context_limited": {"type": "boolean", "description": "present and true when the shown model reports a reduced KV ceiling"},
             "images": {"type": "boolean"}, "api_key": {"type": "boolean"}, "loaded": {"type": "boolean"},
             "loading": {"type": "boolean"}, "percent": {"type": ["number", "null"]},
             "progress": {"type": ["number", "null"]}, "message": {"type": ["string", "null"]}}},
@@ -419,8 +432,11 @@ def _paths() -> dict:
                 "description": "NDJSON: the first line is the request object (SessionRequest); every line after "
                                "is one input chunk, {\"prompt\": text} or {\"prompt_tokens\": [ids]}, optionally "
                                "with \"sampling\" overrides or a \"max_tokens\" cap; each chunk continues the "
-                               "session's context. The body's end ends the session's input. Chunked or by "
-                               "Content-Length."},
+                               "session's context. An ids chunk may also carry \"multi_modal_data\": "
+                               "{\"image\": \"data:...\"} - one data-URI image; the caller's ids hold the vision "
+                               "wrapper with one pad. Dialects with a closing image marker (Qwen) require it "
+                               "immediately after the pad; the session expands the pad to the encoder's token count. "
+                               "The body's end ends the session's input. Chunked or by Content-Length."},
             "responses": {"200": {"description": "the session: text/event-stream events (\"chunk\"/\"text\", "
                                                   "\"chunk\"/\"done\", \"done\", keep-alives) by default, or one "
                                                   "JSON object under \"stream\": false",
@@ -489,8 +505,8 @@ def _paths() -> dict:
                                "responses": {"200": {"description": "the status"}, "401": _err()}}},
         "/v1/load": {"post": post("Control", "loadModel", "load a model ahead of a request", "ControlRequest")},
         "/v1/unload": {"post": post("Control", "unloadModel", "unload a model", "ControlRequest")},
-        "/sleep": {"post": post("Control", "sleep", "put the server or a model to sleep", "ControlRequest")},
-        "/wake": {"post": post("Control", "wake", "wake the server or a model", "ControlRequest")},
+        "/sleep": {"post": post("Control", "sleep", "put the server or a model to sleep", "SleepRequest")},
+        "/wake": {"post": post("Control", "wake", "wake the server or a model", "WakeRequest")},
         "/pause": {"post": post("Control", "pause", "pause the server: new requests are refused with 503 and "
                                                     "Retry-After until POST /wake", "PauseRequest",
                                 {"requestBody": {"required": False,

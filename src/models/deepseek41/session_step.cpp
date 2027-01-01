@@ -194,12 +194,15 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     }
     route_tokens(m_, il, normed_, wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
     const bool learns = lossy_ && lossy_->learning();   // lab
-    const bool chosen = learns && lossy_->route_tail_skip() > 0 && ra.prior == 0.0f && T * g_.n_used <= kernels::kRouteTailSkipMax;   // the wishes are the router's own ids
+    const bool by_weight = lossy_ && lossy_->route_tail_skip() > 0 && ra.held.wait > 0.0f;   // lab: LAB_WAIT
+    const bool chosen = learns && by_weight && ra.prior == 0.0f && T * g_.n_used <= kernels::kRouteByWeightMax;   // the wishes are the router's own ids
     if (learns && !chosen)
         kernels::route_wants(rlogits_, wf(il, "exp_probs_b.bias"), ra.held, T, g_.n_expert, g_.n_used, ops_->wants_out(), st);
-    if (lossy_ && lossy_->route_tail_skip() > 0)
+    if (by_weight)
+        kernels::route_by_weight(ids_, rw_, ra.held, T * g_.n_used, g_.n_used, g_.n_expert, lossy_->route_counts(), st, chosen ? ops_->wants_out() : nullptr);
+    else if (lossy_ && lossy_->route_tail_skip() > 0)
         kernels::route_tail_skip(ids_, rw_, ra.held, T * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
-                                 lossy_->route_counts(), st, chosen ? ops_->wants_out() : nullptr);
+                                 lossy_->route_counts(), st, lossy_->route_file_frac());
     dump("ffn_moe_logits", il, pos, rlogits_, (size_t) g_.n_expert * sizeof(float));
     dump("ffn_moe_topk", il, pos, ids_, (size_t) g_.n_used * sizeof(int32_t));
     dump("ffn_moe_weights_scaled", il, pos, rw_, (size_t) g_.n_used * sizeof(float));
@@ -361,7 +364,7 @@ bool Session::foresee(int il, int T, void* stream) {
 }
 
 bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T) {
-    return run_graph(head_graph(il, with_prev_tail, T), [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T); });
+    return run_graph(head_graph(il, with_prev_tail, T), ctxp::graph_use_node_priority(true, T, m_.tiers().reproducible), [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T); });
 }
 
 // lab: may layer il's head stand behind the sum of the layer before it, before the host joins the processor's share? Not where something else comes between
@@ -556,7 +559,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     int planned = 0;
     for (int c = card_lo; c < card_hi; ++c) {   // lab: LAB_PLAN
         ToCard there(*this, c);
-        const bool plan = core::ExpertTier::lab_plan() && graphs && T > 1 && T * g_.n_used <= CardPlan::kMax && lossy_ && lossy_->card_addrs(0) != nullptr && !lossy_->waits_for_reads();
+        const bool plan = core::ExpertTier::lab_plan() && graphs && T > 1 && T * g_.n_used <= CardPlan::kMax && lossy_ && lossy_->card_addrs(0) != nullptr && !lossy_->waits_for_reads() && adapter_ < 0;   // (an adapter's steps go by the host's plan)
         ops_->set_plan(plan ? ids_ : nullptr);
         ops_->set_two_windows(false);
         if (lossy_) lossy_->set_published(plan);

@@ -6,11 +6,13 @@
 
 One start of the engine with every adapter beside the plain model. At temperature 0, over the bench fixtures:
   alone   each prompt for the plain model and each adapter: how many of its replies are not the plain model's
-  mixed   the same prompts --slots at a time, the plain model and the adapters side by side: every reply must be the one alone
+  mixed   the same prompts --slots at a time, the plain model and the adapters side by side, then the adapters without the plain
+          model: every reply must be the one alone
   prompt  each reply is read back as a prompt, cut near its end, and the 20 likeliest next tokens are compared with those the decode
           windows had there (total variation). The plain model's own figure is the scale: the two paths round differently
-Exit 1 when a mixed reply differs, 2 when the engine fails. With experts in RAM, hold their places still, or the plain model's replies
-differ too: --diag-tier-frozen, or on Qwen4 --adapt-swaps 0 and an --expert-cache N that leaves the prompts their room.
+Exit 1 when a mixed reply differs, or an adapter's mean "prompt" figure is above 3 times the plain one plus 0.02 (not counted for
+decode-only=1); 2 when the engine fails. With experts in RAM, hold their places still, or the plain model's replies differ too:
+--diag-tier-frozen, or on Qwen4 --adapt-swaps 0 and an --expert-cache N that leaves the prompts their room.
 """
 from __future__ import annotations
 
@@ -65,21 +67,25 @@ def main() -> int:
     for name, spec in adapters:
         cmd += ["--adapter", f"{spec},name={name}"]
     names = ["", *(name for name, _ in adapters)]
+    # decode-only: its prompts are read without it, so its "prompt" figure is apart by design
+    decode_only = {n for n, spec in adapters if {"decode-only=1", "decode-only=true"} & set(spec.split(","))}
     prompts = {p: fixture_ids(a.fixtures, p) for p in PROMPTS}
     eng = Engine(cmd, a.log)
-    differ = 0
+    differ = far = 0
     try:
         alone = {(n, p): run_slots(eng, [(0, request(n, ids))], a.tokens)[0][0] for n in names for p, ids in prompts.items()}
         for n in names[1:]:
             print(f"alone   {n}: {sum(alone[n, p] != alone['', p] for p in PROMPTS)} of {len(PROMPTS)} replies are not the plain model's")
-        jobs = [(n, p) for p in PROMPTS for n in names]
-        for i in range(0, len(jobs), a.slots):
-            group = jobs[i:i + a.slots]
-            got = run_slots(eng, [(b, request(n, prompts[p])) for b, (n, p) in enumerate(group)], a.tokens)[0]
-            for b, (n, p) in enumerate(group):
-                same = got[b] == alone[n, p]
-                differ += not same
-                print(f"mixed   {n or '(plain)'} {p}: {'IDENTICAL' if same else 'DIFFERS'}")
+        # The server reads plain and adapted requests in separate windows: the adapters go round once more without the
+        # plain model, so that adapted requests meet in one window at any --slots above 1
+        for jobs in ([(n, p) for p in PROMPTS for n in names], [(n, p) for p in PROMPTS for n in names[1:]]):
+            for i in range(0, len(jobs), a.slots):
+                group = jobs[i:i + a.slots]
+                got = run_slots(eng, [(b, request(n, prompts[p])) for b, (n, p) in enumerate(group)], a.tokens)[0]
+                for b, (n, p) in enumerate(group):
+                    same = got[b] == alone[n, p]
+                    differ += not same
+                    print(f"mixed   {n or '(plain)'} {p}: {'IDENTICAL' if same else 'DIFFERS'}")
         for n in names:
             tv = []
             for ids in prompts.values():
@@ -87,13 +93,19 @@ def main() -> int:
                 for cut in (len(rows) * k // 10 for k in CUTS):
                     text = ",".join([ids, *(str(t) for t, _ in rows[:cut])])
                     tv.append(apart(rows[cut][1], likeliest(eng, n, text, 1)[0][1]))
-            print(f"prompt  {n or '(plain)'}: mean {sum(tv) / len(tv):.4f}, largest {max(tv):.4f} over {len(tv)} cuts")
+            mean = sum(tv) / len(tv)
+            if not n:
+                limit = 3 * mean + 0.02
+            bad = mean > limit and n not in decode_only
+            far += bad
+            print(f"prompt  {n or '(plain)'}: mean {mean:.4f}, largest {max(tv):.4f} over {len(tv)} cuts"
+                  f"{'  FAR FROM THE PLAIN MODEL' if bad else ''}")
     except RuntimeError as e:
         print(f"{e} (see {a.log})", file=sys.stderr)
         return 2
     finally:
         eng.stop()
-    return 1 if differ else 0
+    return 1 if differ or far else 0
 
 
 if __name__ == "__main__":

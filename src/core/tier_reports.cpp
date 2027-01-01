@@ -83,6 +83,10 @@ void ExpertTier::report(const char* tag) const {
         basalt::log::info(s_.area.c_str(), "TIER %s: the CPU pool's batches: %.0f MB in %.1f ms, %.1f GB/s", tag,
                           (double) pl->multi_bytes / 1e6, ms, (double) pl->multi_bytes / 1e6 / (ms > 0 ? ms : 1e-9));
     }
+    if (ready_ && ready_->uses() > 0)
+        basalt::log::info(s_.area.c_str(), "TIER %s: ready experts: %.1f%% of %lld CPU experts from bit planes, %.1f%% written", tag,
+                          100.0 * (double) ready_->hits() / (double) ready_->uses(), (long long) ready_->uses(),
+                          100.0 * (double) ready_->fills() / (double) ready_->uses());
     // The join may already have waited for CPU rows. This counts only time spent polling each peer stream.
     for (const auto& peer : peers_) {
         if (peer && peer->ms_wait > 0)
@@ -114,7 +118,7 @@ void ExpertTier::report(const char* tag) const {
             basalt::log::info(s_.area.c_str(), "TIER %s: %s", tag, line.c_str());
     else
         cudaGetLastError();
-    if (c[0] > 0)   // lab
+    if (c[0] > 0 && c[6] > 0)   // lab: LAB_WAIT (route_by_weight counts it, route_tail_skip does not)
         basalt::log::info(s_.area.c_str(), "TIER %s: lab: the entries left out carried %.2f%% of the routed weight", tag, 100.0 * (double) c[6] * 1e-6 / ((double) c[0] / s_.top_k));
     if (c[0] > 0 && c[7] > 0)   // lab: LAB_AUTO
         basalt::log::info(s_.area.c_str(), "TIER %s: lab: the quick rules would have left out %.2f%% of it", tag, 100.0 * (double) c[7] * 1e-6 / ((double) c[0] / s_.top_k));

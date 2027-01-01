@@ -38,7 +38,8 @@ class CodedErr(unittest.TestCase):
         self.assertEqual(split_err(NO_ROOM)[:2], ("context_no_room", {"prompt": 4090, "context": 4096}))
 
     def test_other_errors_are_whole_messages(self):
-        for text in ("ppl: text only", "sampling temperature: bad", "context_overflow: no fields", "context_overflow x=y: z"):
+        for text in ("ppl: text only", "sampling temperature: bad", "context_overflow: no fields", "context_overflow x=y: z",
+                     "context_overflow prompt=--1: bad", "context_overflow prompt=²: bad", "context_overflow =5: bad"):
             self.assertEqual(split_err(text), (None, {}, text))
 
     def test_a_coded_request_error_is_a_400_with_the_human_message(self):

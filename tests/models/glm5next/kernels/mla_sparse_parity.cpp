@@ -126,8 +126,10 @@ void run_case(const char* name, int n_tokens, int n_head, int n_sel, int n_cells
         }
         std::vector<float> one((size_t) n_head * 512);
         cudaMemcpy(one.data(), d_one, one.size() * 4, cudaMemcpyDeviceToHost);
-        for (size_t i = 0; i < one.size(); ++i)
-            alone = std::max(alone, std::fabs((double) one[i] - (double) gpu[(size_t) t * n_head * 512 + i]));
+        for (size_t i = 0; i < one.size(); ++i) {
+            const double d = std::fabs((double) one[i] - (double) gpu[(size_t) t * n_head * 512 + i]);
+            if (d > alone || std::isnan(d)) alone = d;   // std::max drops a NaN
+        }
     }
     std::printf("%-14s one token alone against its window row: max_abs %.2e\n", name, alone);
     check(alone < 1e-6, "a token attended alone matches its row in the window");

@@ -4,6 +4,8 @@
 format ([the stats page](running.md#the-stats-page)). This page lists the figures that size a shared server: how many requests run at
 once, how long they wait, whether the KV cache has room, and how much GPU memory that takes. Every per-model metric
 carries `model_name`; a pool of replicas of one model reports one series, its replicas' figures summed.
+For decode windows, the pool sums tokens, busy seconds and gap counts by cause across the replicas that have reported.
+It reports the largest gap across them and numbers each slot's last gap as in `/slots`.
 
 ## The metrics
 
@@ -33,7 +35,9 @@ KV cache:
 its context running out. A KV refusal ends a request with `error` and counts in `basalt_kv_refused_total`.
 
 GPU memory: `basalt_gpu_memory_used_bytes{gpu,name}` and `basalt_gpu_memory_total_bytes{gpu,name}` per card,
-sampled once a second.
+sampled once a second while at least one model on that card is loaded and awake. When the last model on a card
+unloads or sleeps, the sampler drops its readings and history. CPU, RAM and disk sampling continues even when
+no model is loaded.
 
 Expert RAM:
 

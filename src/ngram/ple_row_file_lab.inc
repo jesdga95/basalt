@@ -1,4 +1,4 @@
-// src/ngram/ple_row_file_lab.inc - lab: part of ple_reader.cpp's RowCache (included inside the struct): its rows as a file.
+// src/ngram/ple_row_file_lab.inc - lab: part of ple_reader_cache.hpp's RowCache (included inside the struct): its rows as a file.
     // lab: LAB_ROW_FILE=path: the rows at hand outlive the engine. The file holds a header, then each row's number and bytes, the oldest of a set first.
     // A file of another table is not used: some of its rows are compared with the table itself.
     struct Head {

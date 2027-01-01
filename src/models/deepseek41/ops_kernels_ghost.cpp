@@ -32,26 +32,32 @@ bool KernelOps::launch_share(int il, const kernels::NativeExpertLayout& L, const
     nhits = m;
     if (m == 0) return true;
     cudaGraphExec_t& exec = sc_->share_g[(size_t) il * (kMaxK + 1) + (size_t) m];
+    const auto gpu_share = [&] {
+        copy_words(d_plan_host_, ex_plan_, (int) (sizeof(ExpertPlan) / 4), stream);
+        ExpertPlan* dp = (ExpertPlan*) ex_plan_;
+        kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst, dp->tok, m, m, act,
+                                               ex_scr_, ex_rows_, stream);
+    };
+    if (!exec && sc_->graph_pause > 0) {
+        --sc_->graph_pause;
+        gpu_share();
+        return true;
+    }
     if (!exec) {
         cudaGraph_t g = nullptr;
         if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
             err = "deepseek41: cannot capture a layer's experts";
             return false;
         }
-        const auto body = [&] {
-            copy_words(d_plan_host_, ex_plan_, (int) (sizeof(ExpertPlan) / 4), stream);
-            ExpertPlan* dp = (ExpertPlan*) ex_plan_;
-            kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst, dp->tok, m, m, act,
-                                                   ex_scr_, ex_rows_, stream);
-        };
-        body();
+        gpu_share();
         const cudaError_t ce = cudaStreamEndCapture(st, &g);
         const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
         if (g) cudaGraphDestroy(g);
-        if (ce == cudaSuccess && ci == cudaErrorMemoryAllocation) {   // lab: a full card has no room for one more graph: the same kernels one by one
+        if (ce == cudaSuccess && ci == cudaErrorMemoryAllocation) {   // only retry a successfully captured body
             (void) cudaGetLastError();
             exec = nullptr;
-            body();
+            sc_->graph_pause = kGraphPause;
+            gpu_share();
             return true;
         }
         if (ci != cudaSuccess) {

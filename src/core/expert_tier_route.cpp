@@ -87,16 +87,15 @@ void ExpertTier::publish_held(cudaStream_t stream) {
     // slot was claimed has left it, and the card must not find the next one's bytes under its name.
     if (addr_dev_ != nullptr && lands_late()) land_arrived(-1);
     const size_t ne = (size_t) n_expert_;
-    static const bool ram_counts = std::getenv("LAB_HELD_RAM") != nullptr;
-    const bool flat = peers_.empty();
+    const bool flat = peers_.empty(), has_file = homes_.file > 0;
     if (flat) {   // lab: one card's tier: the whole table in one pass and one copy (30 KB)
         const size_t n = (size_t) n_layers_ * ne;
         const int32_t *const res = res_.data(), *const ram = ram_idx_.data();
         int32_t *const pin = held_pin_, *const pub = held_pub_.data();
-        const int32_t in_ram = ram_counts && reads_.is_open() ? 1 : -1;
+        const int32_t gone = has_file ? kernels::ResidentTabs::kInFile : -1;
         int32_t differs = 0;
         for (size_t i = 0; i < n; ++i) {
-            const int32_t v = res[i] >= 0 ? 0 : ram[i] >= 0 ? in_ram : -1;
+            const int32_t v = res[i] >= 0 ? 0 : ram[i] >= 0 ? -1 : gone;
             differs |= v ^ pub[i];
             pin[i] = pub[i] = v;
         }
@@ -117,10 +116,7 @@ void ExpertTier::publish_held(cudaStream_t stream) {
             int32_t* pin = held_pin_ + (size_t) layer * ne;
             int32_t* pub = held_pub_.data() + (size_t) layer * ne;
             for (int e = 0; e < n_expert_; ++e) {
-                // lab: LAB_HELD_RAM=1: with the file as the last tier an expert in RAM counts as held too, so the lossy flags only
-                // steer around experts that would have to be read from the drive
-                static const bool ram_too = std::getenv("LAB_HELD_RAM") != nullptr;
-                const int32_t v = held(layer, e) ? 0 : ram_too && reads_.is_open() && ram_idx_[(size_t) layer * ne + e] >= 0 ? 1 : -1;
+                const int32_t v = held(layer, e) ? 0 : (has_file && !pinned(layer, e)) ? kernels::ResidentTabs::kInFile : -1;
                 c |= v != pub[e];
                 pin[e] = pub[e] = v;
             }

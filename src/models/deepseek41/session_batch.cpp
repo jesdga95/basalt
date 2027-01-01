@@ -271,7 +271,9 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router on this card's stream
         ops_->end_late();
         ops_->set_two_windows(!allow_cross_stage);
-        const bool plan = core::ExpertTier::lab_plan() && R * g_.n_used <= CardPlan::kMax && lossy_ && lossy_->card_addrs(0) != nullptr && !lossy_->waits_for_reads();
+        bool adapted = false;   // an adapter's steps go by the host's plan
+        for (int i = 0; i < v.n; ++i) adapted = adapted || seg(i)->adapter_ >= 0;
+        const bool plan = core::ExpertTier::lab_plan() && R * g_.n_used <= CardPlan::kMax && lossy_ && lossy_->card_addrs(0) != nullptr && !lossy_->waits_for_reads() && !adapted;
         ops_->set_plan(plan ? ids_ : nullptr);
         if (lossy_) lossy_->set_published(plan);
     };
@@ -362,9 +364,15 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             ra.prior = lossy_->route_prior();
         }
         route_tokens(m_, il, normed_, wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
-        if (lossy_ && lossy_->route_tail_skip() > 0)
+        const bool learns = lossy_ && lossy_->learning(), by_weight = lossy_ && lossy_->route_tail_skip() > 0 && ra.held.wait > 0.0f;   // lab: as in a lone window (enqueue_head)
+        const bool chosen = learns && by_weight && ra.prior == 0.0f && R * g_.n_used <= kernels::kRouteByWeightMax;
+        if (learns && !chosen)
+            kernels::route_wants(rlogits_, wf(il, "exp_probs_b.bias"), ra.held, R, g_.n_expert, g_.n_used, ops_->wants_out(), st);
+        if (by_weight)
+            kernels::route_by_weight(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, g_.n_expert, lossy_->route_counts(), st, chosen ? ops_->wants_out() : nullptr);
+        else if (lossy_ && lossy_->route_tail_skip() > 0)
             kernels::route_tail_skip(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
-                                     lossy_->route_counts(), st, lossy_->learning() && ra.prior == 0.0f ? ops_->wants_out() : nullptr);   // lab: what the loader reads, as in a lone window
+                                     lossy_->route_counts(), st, lossy_->route_file_frac());
         DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
         ops_->stage_ids(R, ids_, st);
         if (const uint16_t* gate = m_.early_gate(il); gate != nullptr && ops_->early_out(il) != nullptr && core::ExpertTier::lab_warm() == 0) {   // lab

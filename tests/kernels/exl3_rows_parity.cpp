@@ -456,7 +456,7 @@ int main() {
     for (size_t i = 0; i < all_25.size(); ++i) all_25_rot.push_back(all_25[(i + 9) % all_25.size()]);
 
     const std::vector<CaseSpec> cases = {
-        // DS41 geometry small-grid rows (ng <= 3 -> < 512 band-pair blocks on both GU and Down, NWARP=4/8)
+        // DS41 geometry exercises a four-warp gate/up and a six-warp down projection.
         {"ds41 small-grid low g=3", 5120, 2304, {28, 36, 40}, {34, 38, 42}, {1, 6, 11}, 0, false, false, false},
         {"ds41 small-grid high g=3", 5120, 2304, {46, 56, 64}, {48, 54, 62}, {4, 5, 9}, 0, false, false, false},
         {"ds41 small-grid mixed W18", 5120, 2304, {46, 56, 64}, {48, 54, 62}, {4, 5, 9}, 0, false, false, true},

@@ -101,8 +101,9 @@ inline int64_t dflash2_listed_rows(int64_t n_base) { return (n_base + Dflash2Ctx
 /// else what is wrong.
 std::string draft_list_check(const std::vector<uint8_t>& bytes, int64_t n_vocab);
 
-/// Reads the draft vocabulary file `path` once and checks it (draft_list_check): `out` is a range over the bytes read,
-/// which every drafter then reads in place of the pack's section.  False with `err` otherwise.
+/// Reads the draft vocabulary file `path` once and checks it (draft_list_check): accepts raw little-endian int32 ids
+/// or a `.txt` list of whitespace-separated decimal ids (`#` comments, optional `n_vocab=N`).  `out` is a range over the
+/// bytes read, which every drafter then reads in place of the pack's section.  False with `err` otherwise.
 bool draft_list_read(const std::string& path, int64_t n_vocab, FileRange& out, std::string& err);
 
 }  // namespace basalt::core
