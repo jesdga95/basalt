@@ -33,6 +33,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/throw.hpp"
 #include "native_mmvq_wide.hpp"
+#include "iq_kernels_files.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -74,6 +75,18 @@ __global__ void native_quantize_q8_1_kernel(const float* __restrict__ x,
     const int8_t q = q8_1_quant(xi, d, amax);
     y[i / Q8K].qs[i % Q8K] = q;
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+}
+
+__launch_bounds__(QUANT_THREADS, 1)
+__global__ void native_quantize_q8_1_heads_kernel(const float* __restrict__ x, Q81Block* __restrict__ y,
+                                                 int n_in, int heads, int tokens, int head_stride, int tok_stride) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    if (i >= n_in * heads * tokens) return;   // whole warps only
+    const int th = i / n_in, c = i % n_in;
+    const float xi = x[(size_t) (th / heads) * tok_stride + (size_t) (th % heads) * head_stride + c];
+    q8_1_block_store(xi, y, i / 32, i % 32);
 }
 
 __launch_bounds__(QUANT_THREADS, 1)
@@ -676,6 +689,35 @@ void native_q8_0_mmvq_stream(const void* weights, const void* x_q8_1, float* y, 
 void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     small_mmvq<IQ4NLBlock, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+bool native_heads_mmvq(int type, const void* weights, const float* x, int head_stride, int tok_stride,
+                       int heads, int n_out, int n_in, int ncols, float* y, void* x_q8_1, void* stream) {
+    if (type != 7 && type != 14) return false;
+    validate_quant_shape(n_in, ncols);
+    if (heads <= 0 || n_out <= 0 || head_stride < n_in || tok_stride < (int64_t) (heads - 1) * head_stride + n_in ||
+        (int64_t) heads * ncols > 65535 || (int64_t) n_in * heads * ncols > std::numeric_limits<int>::max() ||
+        (type == 14 && n_in % 256))
+        basalt::throw_invalid("native_heads_mmvq: shape or strides");
+    validate_pointer(weights); validate_pointer(x); validate_pointer(y); validate_pointer(x_q8_1);
+    begin_launch(stream);
+    const auto s = static_cast<cudaStream_t>(stream);
+    const int th = heads * ncols;
+    const dim3 qgrid((unsigned) (((size_t) n_in * th + QUANT_THREADS - 1) / QUANT_THREADS));
+    launch_pdl(native_quantize_q8_1_heads_kernel, qgrid, dim3(QUANT_THREADS), 0, s,
+               x, static_cast<Q81Block*>(x_q8_1), n_in, heads, ncols, head_stride, tok_stride);
+    if (type == 7) {
+        iq_files::q5_1_heads(weights, x_q8_1, y, n_in, n_out, heads, ncols, stream);
+    } else {
+        const bool small = n_in / 256 < WARPS;
+        const dim3 grid((unsigned) (small ? (n_out + WARPS - 1) / WARPS : n_out), (unsigned) th);
+        const auto* w = static_cast<const Q6KBlock*>(weights);
+        const auto* q = static_cast<const Q81Block*>(x_q8_1);
+        if (small) launch_pdl(native_q6_k_heads_kernel<true>, grid, dim3(WARP, WARPS), 0, s, w, q, y, n_in, n_out, heads);
+        else launch_pdl(native_q6_k_heads_kernel<false>, grid, dim3(WARP, WARPS), 0, s, w, q, y, n_in, n_out, heads);
+    }
+    launch_check();
+    return true;
 }
 
 bool native_mmvq_supported(int ggml_type) noexcept {

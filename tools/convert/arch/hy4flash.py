@@ -42,7 +42,6 @@ class Hy4Flash(Arch):
     needs_hf_dir = True
     sampling_kv = {}
     engram_type = F8_E4M3_RAW     # the source table's type; the BF16 GGUF's is BF16 (hy4flash_bf16.py rounds it)
-    needs_nextn = True            # the Q4_K_M GGUF keeps llama.cpp's next-n block (the BF16 GGUF has none)
 
     def mtp_layers(self, kv):
         n = int(kv[P + "block_count"])
@@ -103,8 +102,10 @@ class Hy4Flash(Arch):
         if t is None:
             raise ConvertError(f"the model has no {ENGRAM_TENSOR} (the Engram table)")
         width = int(kv.get(P + "embedding_length_per_layer_input", 0))
-        if t.type_id != self.engram_type or len(t.shape) != 2 or int(t.shape[0]) != width:
-            raise ConvertError(f"{ENGRAM_TENSOR} is {t.type_name} {list(t.shape)}; expected rows of {width} values of type {self.engram_type}")
+        supported = (F8_E4M3_RAW, 6, 8) if self.engram_type == F8_E4M3_RAW else (self.engram_type,)
+        if (t.type_id not in supported or len(t.shape) != 2 or width <= 0 or int(t.shape[0]) != width
+                or (t.type_id in (6, 8) and width % 32 != 0)):
+            raise ConvertError(f"{ENGRAM_TENSOR} is {t.type_name} {list(t.shape)}; expected rows of {width} values of types {supported}")
         sizes = kv.get(P + "ple.head_vocab_sizes")
         offs = kv.get(P + "ple.head_offsets")
         if not sizes or not offs or len(sizes) != len(offs):
@@ -116,17 +117,21 @@ class Hy4Flash(Arch):
             raise ConvertError(f"{len(sizes)} Engram heads for {len(kv[P + 'ple.layers'])} layers of {n_head}")
         if [int(x) for x in kv[P + "ple.layers"]] != ENGRAM_LAYERS:
             raise ConvertError(f"the Engram layers are {kv[P + 'ple.layers']}, expected {ENGRAM_LAYERS}")
-        if self.needs_nextn and not self.mtp_layers(kv):
-            raise ConvertError("the GGUF has no next-n block")
 
     def meta_extra(self, kv, tensors, own):
         t = own[ENGRAM_TENSOR]
         width = int(t.shape[0])
+        # BF16 conversion writes E4M3; the quantized path preserves the source bytes.
+        type_id = t.type_id if t.type_id in (6, 8) else F8_E4M3_RAW
+        from gguf_reader import BLOCK_GEOMETRY, GGML_TYPES
+        type_name = GGML_TYPES[type_id]
+        block, size = BLOCK_GEOMETRY[type_name]
+        row_bytes = width // block * size
         return {
             "arch": self.name,
             "geometry": {k[len(P):]: v for k, v in kv.items() if k.startswith(P) and k[len(P):] not in NOT_GEOMETRY},
-            "engram": {"section": ENGRAM_SECTION, "tensor": ENGRAM_TENSOR, "type": "F8_E4M3_RAW", "type_id": F8_E4M3_RAW,
-                       "rows": int(t.shape[1]), "row_values": width, "row_bytes": width, "bytes": int(t.shape[1]) * width,
+            "engram": {"section": ENGRAM_SECTION, "tensor": ENGRAM_TENSOR, "type": type_name, "type_id": type_id,
+                       "rows": int(t.shape[1]), "row_values": width, "row_bytes": row_bytes, "bytes": int(t.shape[1]) * row_bytes,
                        **{k: kv[P + k] for k in ENGRAM_KEYS if P + k in kv},
                        "token_map": "gguf_kv:" + P + "engram.token_map"},
             "vision": None,

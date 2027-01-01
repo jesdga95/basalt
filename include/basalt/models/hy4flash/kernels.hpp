@@ -44,6 +44,14 @@ void q8_0_heads_gemv(const void* w, const float* x, int x_head_stride, int x_tok
 /// (modulo `ring` when it is set).
 void mla_prepare(const float* q, const float* q_abs, const float* kv_raw, const float* kv_norm, const MlaArgs& a, int pos0,
                  int n_tok, int ring, float* qcur, float* cache, void* stream);
+/// The attention inputs of n_tok rows at pos[t] (device memory). The same query and cache preparation as the positional overload; unlike mla_query, it takes no k_b product and therefore serves any dtype already in q_abs.
+void mla_prepare(const float* q, const float* q_abs, const float* kv_raw, const float* kv_norm, const MlaArgs& a, const int32_t* pos,
+                 int n_tok, int ring, float* qcur, float* cache, void* stream);
+void mla_prepare(const float* q, const float* q_abs, const float* kv_raw, const float* kv_norm, const MlaArgs& a, const int32_t* pos,
+                 int n_tok, int ring, float* qcur, uint16_t* cache, void* stream);
+void mla_prepare(const float* q, const float* q_abs, const float* kv_raw, const float* kv_norm, const MlaArgs& a, const int32_t* pos,
+                 int n_tok, int ring, float* qcur, uint8_t* cache, void* stream);
+
 /// The same with an fp16 cache (round to nearest even).
 void mla_prepare(const float* q, const float* q_abs, const float* kv_raw, const float* kv_norm, const MlaArgs& a, int pos0,
                  int n_tok, int ring, float* qcur, uint16_t* cache, void* stream);
@@ -249,6 +257,10 @@ struct EngramArgs {
 /// fp32 `out` [n_tok][n_cols][W] bit-for-bit identically to the host loop.
 void engram_norm_e4m3(const uint8_t* raw, const float* norm_w, const float* valid, int n_tok, int n_cols, int W,
                       float* out, void* stream);
+
+/// Original packed rows [n_tok][n_cols][row_bytes], type 43 (E4M3), 6 (Q5_0) or 8 (Q8_0); same normalization as above.
+void engram_norm(const uint8_t* raw, const float* norm_w, const float* valid, int n_tok, int n_cols, int W,
+                 int type, uint32_t row_bytes, float* out, void* stream);
 
 /// The Engram step on the four streams x[t][4][n] of n_tok rows, in place. kv: the fused projection [t][5][n] (four keys, one value)
 /// before its bias kv_b [5][n]; gate_w and hc_scale [4][n]; pre_gamma [n]. valid[t]: 0 leaves row t as it is.

@@ -33,6 +33,28 @@ The NVFP4 pack is on [Hugging Face](https://huggingface.co/jesdga/Hy4.1-flash-Ba
 hf download jesdga/Hy4.1-flash-Basalt Hy4.1-flash-NVFP4.basalt --local-dir models
 ```
 
+### Quantized GGUF inputs
+
+The converter preserves quantized GGUF tensor bytes and their individual codecs. A target-only GGUF does not need a
+next-n block. Engram rows support E4M3, Q5_0 and Q8_0, with packed byte strides independent of the row's value width.
+Embedding rows use the shared CPU decoder. The output head accepts BF16 (quantized to Q8_0 at load) or stored Q8_0.
+
+Routed gate and up may differ when the grouped kernels and CPU dot products support both codecs; the prompt path must
+also have MMQ tiles for the geometry. Separate mixed gate/up projections support IQ2_XXS, IQ2_S, IQ3_S, IQ4_XS, Q5_K and
+Q6_K. Unsupported formats and blob layouts are refused during model admission. Native experts within one layer must
+share its gate/up/down formats and blob size; per-expert native codec variation is not supported.
+
+Mixed gate/up layers do not use prompt CPU sharing or the prompt zero-copy optimization. Peer MMQ sharing is refused
+before loading such a model; use one GPU or layer split. Existing uniform-format and E4M3/Q8_0 fast paths remain in use.
+Q5_1 and Q6_K absorbed-attention heads use a shared batched decode product: one strided Q8_1
+quantization and one per-head product launch for the window, rather than two launches per token and head.
+The activation quantizer, codec dot products and reductions are unchanged, including padded token/head strides.
+The Q8_0 path and large-prefill MMQ path are unchanged. Other admitted codecs retain their native per-head products.
+
+Synthetic codec parity does not establish end-to-end quality for an arbitrary quantized checkpoint. MMQ and decode
+use different activation/scale precision: the mixed-format tests check MMQ against its quantized operands, including
+Q5_K tile scales/minima rounded to FP16; they do not assume bitwise prefill/decode equivalence.
+
 ### Community STQ packs
 
 STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each of the 41 × 512 routed experts individually —

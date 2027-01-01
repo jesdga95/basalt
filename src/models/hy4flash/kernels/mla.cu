@@ -305,6 +305,22 @@ __global__ void prepare_kernel(const float* __restrict__ q, const float* __restr
     cache_row(kv_raw, kv_norm, a, pos, ring, t, cache);
 }
 
+// prepare_kernel with positions pos[t] read from device memory (the captured decode window's replay positions).
+template <typename C>
+__global__ void prepare_pos_kernel(const float* __restrict__ q, const float* __restrict__ q_abs, const float* __restrict__ kv_raw,
+                                   const float* __restrict__ kv_norm, MlaArgs a, const int32_t* __restrict__ pos, int ring,
+                                   float* __restrict__ qcur, C* __restrict__ cache) {
+    const int h = blockIdx.x, t = blockIdx.y, W = a.rank + a.rope, posv = pos[t];
+    if (h < a.heads) {
+        const float* qa = q_abs + (size_t) t * a.heads * a.rank;
+        float* out = qcur + (size_t) t * a.heads * W;
+        for (int c = threadIdx.x; c < a.rank; c += blockDim.x) out[(size_t) h * W + c] = qa[(size_t) h * a.rank + c];
+        query_rope(q, a, posv, t, h, qcur);
+        return;
+    }
+    cache_row(kv_raw, kv_norm, a, posv, ring, t, cache);
+}
+
 // A window's query rows and cache rows in one launch: blocks below heads * tiles take a tile of the head's k_b product into
 // the query row's latent part (the first tile also its rope part), the last n_tok blocks the tokens' cache rows. Positions
 // are read from pos[t].
@@ -689,6 +705,15 @@ __global__ void head_major_ids_kernel(int32_t* ids, int32_t* bounds, int heads, 
 }
 
 template <typename C>
+void prepare_pos_impl(const float* q, const float* q_abs, const float* kv_raw, const float* kv_norm, const MlaArgs& a, const int32_t* pos,
+                      int n_tok, int ring, float* qcur, C* cache, void* stream) {
+    if (n_tok <= 0) return;
+    if (!pos) basalt::throw_invalid("mla_prepare: device position pointer");
+    prepare_pos_kernel<C><<<dim3(a.heads + 1, n_tok), kThreads, 0, (cudaStream_t) stream>>>(q, q_abs, kv_raw, kv_norm, a, pos, ring, qcur, cache);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+template <typename C>
 void prepare_impl(const float* q, const float* q_abs, const float* kv_raw, const float* kv_norm, const MlaArgs& a, int pos0,
                   int n_tok, int ring, float* qcur, C* cache, void* stream) {
     if (n_tok <= 0) return;
@@ -825,6 +850,18 @@ void mla_prepare(const float* q, const float* q_abs, const float* kv_raw, const 
 void mla_prepare(const float* q, const float* q_abs, const float* kv_raw, const float* kv_norm, const MlaArgs& a, int pos0,
                  int n_tok, int ring, float* qcur, uint16_t* cache, void* stream) {
     prepare_impl(q, q_abs, kv_raw, kv_norm, a, pos0, n_tok, ring, qcur, cache, stream);
+}
+void mla_prepare(const float* q, const float* q_abs, const float* kv_raw, const float* kv_norm, const MlaArgs& a, const int32_t* pos,
+                 int n_tok, int ring, float* qcur, float* cache, void* stream) {
+    prepare_pos_impl(q, q_abs, kv_raw, kv_norm, a, pos, n_tok, ring, qcur, cache, stream);
+}
+void mla_prepare(const float* q, const float* q_abs, const float* kv_raw, const float* kv_norm, const MlaArgs& a, const int32_t* pos,
+                 int n_tok, int ring, float* qcur, uint16_t* cache, void* stream) {
+    prepare_pos_impl(q, q_abs, kv_raw, kv_norm, a, pos, n_tok, ring, qcur, cache, stream);
+}
+void mla_prepare(const float* q, const float* q_abs, const float* kv_raw, const float* kv_norm, const MlaArgs& a, const int32_t* pos,
+                 int n_tok, int ring, float* qcur, uint8_t* cache, void* stream) {
+    prepare_pos_impl(q, q_abs, kv_raw, kv_norm, a, pos, n_tok, ring, qcur, cache, stream);
 }
 void mla_attend(const float* qcur, const float* cache, const RowSpans& r, int n_tok, const float* sinks, const MlaArgs& a, int ring,
                 int max_cells, void* work, float* o_lat, void* stream) {

@@ -2,6 +2,7 @@
 #include "models/hy4flash/session_internal.hpp"
 
 #include "basalt/core/device_take.hpp"
+#include "models/hy4flash/dense_heads.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -175,7 +176,11 @@ void Session::heads_product(const DevTensor* w, const float* x, int x_head_strid
         mmq_->run(p, stream_);
         return;
     }
-    q8_0_heads_gemv(w->ptr, x, x_head_stride, x_tok_stride, H, rows, k, R, y, stream_);
+    if (w->type == 8)
+        q8_0_heads_gemv(w->ptr, x, x_head_stride, x_tok_stride, H, rows, k, R, y, stream_);
+    else for (int t = 0; t < R; t += kMaxWindow)
+        dense::heads_mmvq(w->type, w->ptr, x + (size_t) t * x_tok_stride, x_head_stride, x_tok_stride,
+                          H, rows, k, std::min(kMaxWindow, R - t), y + (size_t) t * H * rows, q8_, stream_);
 }
 
 // Single pre-quantized MMQ product of `nb` rows (nb <= arows_) against weight `w`.

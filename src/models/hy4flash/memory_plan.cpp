@@ -10,6 +10,7 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/hy4flash/context_policy.hpp"
+#include "models/hy4flash/dense_rows.hpp"
 #include "models/hy4flash/dfly.hpp"
 #include "models/hy4flash/session_bufs.hpp"
 
@@ -66,10 +67,23 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // embedding in host memory, the Engram table in the file (or RAM)
     for (const auto& [name, t] : m.pack_.tensors) {
         if (name == "token_embd.weight") {
+            const uint64_t rb = dense::embedding_row_bytes(t.type, g.n_embd);
+            if (!rb || t.shape.size() != 2 || t.shape[0] != (uint64_t) g.n_embd ||
+                t.shape[1] < (uint64_t) g.n_vocab || t.bytes % rb || t.bytes / rb != t.shape[1]) {
+                p.reason = "hy4flash: token_embd.weight needs supported whole-block [n_embd][vocab] rows";
+                return;
+            }
             p.host.pinned += t.bytes;
             continue;
         }
         if (name == "per_layer_token_embd.weight") continue;
+        if (name == "output.weight") {
+            const uint64_t bytes = t.shape.size() == 2 ? dense::output_bytes(t.type, t.shape[0], t.shape[1], t.bytes) : 0;
+            if (!bytes || t.shape[0] != (uint64_t) g.n_embd || t.shape[1] != (uint64_t) g.n_vocab) {
+                p.reason = "hy4flash: output.weight needs BF16 or Q8_0 whole-block [n_embd][vocab] rows";
+                return;
+            }
+        }
         const uint64_t bytes = tensor_dev_bytes(name, t);
         const int type = name == "output.weight" ? 8 : bytes != t.bytes ? 30 : t.type;
         const uint64_t past = !t.shape.empty() && prefill::mmq::supported(type) ? prefill::mmq::read_past_bytes(type, (int64_t) t.shape[0]) : 0;

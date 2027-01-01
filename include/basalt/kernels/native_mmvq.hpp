@@ -196,6 +196,12 @@ inline constexpr int kMxEpiMaxCols = 16;
 void native_mxfp8_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void* q_out, int n_in, int n_out, int ncols,
                                   float cap, void* stream);
 
+/// Per-head Q5_1/Q6_K products, bitwise equal to quantize + single-column native_mmvq for each (token, head).
+/// x[t][h] begins at t*x_tok_stride + h*x_head_stride; y is [ncols][heads][n_out].
+/// Scratch holds native_q8_1_bytes(n_in) * heads * ncols bytes. Returns false without launching for other codecs.
+bool native_heads_mmvq(int ggml_type, const void* weights, const float* x, int x_head_stride, int x_tok_stride,
+                       int heads, int n_out, int n_in, int ncols, float* y, void* x_q8_1, void* stream);
+
 bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,

@@ -23,9 +23,12 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/hy4flash/context_policy.hpp"
+#include "models/hy4flash/dense_rows.hpp"
+#include "models/hy4flash/expert_support.hpp"
 #include "models/hy4flash/session_bufs.hpp"
 
 #include <cuda_runtime.h>
@@ -33,6 +36,8 @@
 #include <algorithm>
 #include <cstring>
 #include <iterator>
+#include <limits>
+#include <stdexcept>
 #include <numeric>
 #include <set>
 #include <string_view>
@@ -72,9 +77,10 @@ size_t Hy4Model::expert_stride() const {
     for (const ExpertLayer& el : pack_.experts) {
         blob = std::max<size_t>(blob, el.blob_bytes);
         if (!el.present) continue;
-        std::vector<int> types{el.gu_type, el.d_type};
+        std::vector<int> types{el.gu_type, el.up_type, el.d_type};
         for (size_t i = 0; i < el.expert_gu_type.size(); ++i) {   // v8: an expert's own types take part too
             types.push_back(el.expert_gu_type[i]);
+            types.push_back(el.expert_up_type[i]);
             types.push_back(el.expert_d_type[i]);
         }
         for (int t : types) {
@@ -171,23 +177,7 @@ const DevTensor* Hy4Model::tensor(const std::string& name) const {
 bool Hy4Model::embedding_row(int32_t token, float* out) const {
     const int n_embd = geo().n_embd;
     if (token < 0 || (int64_t) token >= geo().n_vocab || n_embd <= 0) return false;
-    const uint64_t n = (uint64_t) n_embd;
-    if (embd_type_ == kTypeBF16) {
-        const uint64_t row_bytes = n * 2;
-        if ((uint64_t) token >= embd_.size() / row_bytes) return false;
-        const uint16_t* row = reinterpret_cast<const uint16_t*>(embd_.data()) + (uint64_t) token * n;
-        for (uint64_t i = 0; i < n; ++i) {
-            const uint32_t u = (uint32_t) row[i] << 16;
-            std::memcpy(out + i, &u, 4);
-        }
-        return true;
-    }
-    if (embd_type_ != kTypeQ8_0) return false;
-    const uint64_t row_bytes = (n / 32) * 34;
-    if (row_bytes == 0 || (uint64_t) token >= embd_.size() / row_bytes) return false;
-    const uint8_t* row = embd_.data() + (uint64_t) token * row_bytes;
-    for (uint64_t b = 0; b < n / 32; ++b) dequantize_q8_0(row + b * 34, out + b * 32);
-    return true;
+    return dense::embedding_row(embd_type_, n_embd, token, embd_.data(), embd_.size(), out);
 }
 
 core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
@@ -211,10 +201,19 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
         tl.clamp = g.clamp_exp[(size_t) l];
         if (e.has_per_expert()) {   // v8: the expert's own type and place inside the layer (expert_tier.hpp)
             tl.expert_gu_type = e.expert_gu_type;
-            tl.expert_up_type = e.expert_gu_type;
+            tl.expert_up_type = e.expert_up_type;
             tl.expert_d_type = e.expert_d_type;
             tl.expert_offset = e.expert_off;
             tl.expert_bytes = e.expert_bytes;
+        } else if (e.up_type != e.gu_type) {
+            // The shared tier's uniform line has no up column; use its existing per-expert metadata.
+            tl.expert_gu_type.assign((size_t) g.n_expert, e.gu_type);
+            tl.expert_up_type.assign((size_t) g.n_expert, e.up_type);
+            tl.expert_d_type.assign((size_t) g.n_expert, e.d_type);
+            tl.expert_bytes.assign((size_t) g.n_expert, e.blob_bytes);
+            tl.expert_offset.resize((size_t) g.n_expert);
+            for (int ex = 0; ex < g.n_expert; ++ex)
+                tl.expert_offset[(size_t) ex] = (uint64_t) ex * e.blob_bytes;
         }
         s.layers.push_back(std::move(tl));
     }
@@ -321,7 +320,8 @@ private:
 }  // namespace
 
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
-    if (name == "output.weight" && t.shape.size() == 2) return t.shape[0] * t.shape[1] / 32 * 34;   // a broken pack: the tensor loop says so
+    if (name == "output.weight" && t.type == kTypeBF16 && t.shape.size() == 2)
+        return dense::output_bytes(t.type, t.shape[0], t.shape[1], t.bytes);
     if (name.size() > kRouterSuffix.size() && name.compare(name.size() - kRouterSuffix.size(), kRouterSuffix.size(), kRouterSuffix) == 0 &&
         t.type == kTypeF32)
         return t.bytes / 2;
@@ -495,22 +495,16 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     desc_.n_expert_shared = g.n_shared;
     desc_.context_length = g.context_length;
     // the grouped kernels take every layer's routed pair (and every per-expert pair in a v8 pack): refuse unsupported at load
-    auto check_pair = [&](int l, int gu_t, int d_t, uint64_t want_bytes, int expert_idx) -> bool {
-        const bool exl3 = is_exl3_type(gu_t);
-        if (!(exl3 ? kernels::exl3_expert_supported(gu_t, d_t, g.n_latent, g.n_ff_exp)
-                   : kernels::native_expert_supported(gu_t, d_t, g.n_latent, g.n_ff_exp))) {
+    auto check_pair = [&](int l, int gu_t, int up_t, int d_t, uint64_t want_bytes, int expert_idx) -> bool {
+        std::string reason;
+        const bool peer = req.gpus.mode == program::GpuMode::Peer && req.gpus.cards.size() > 1;
+        if (!expert_supported(gu_t, up_t, d_t, g.n_latent, g.n_ff_exp, want_bytes, peer, reason)) {
             err = "layer " + std::to_string(l) +
                   (expert_idx >= 0 ? (" expert " + std::to_string(expert_idx)) : "") +
-                  ": no grouped expert kernels for gate/up " +
-                  std::string(ggml_type_name((uint32_t) gu_t)) + " (" + std::to_string(gu_t) +
-                  "), down " + std::string(ggml_type_name((uint32_t) d_t)) + " (" + std::to_string(d_t) + ")";
-            return false;
-        }
-        const kernels::NativeExpertLayout L = kernels::native_expert_layout(gu_t, d_t, g.n_latent, g.n_ff_exp);
-        if (want_bytes > 0 && L.bytes != want_bytes) {
-            err = "layer " + std::to_string(l) +
-                  (expert_idx >= 0 ? (" expert " + std::to_string(expert_idx)) : "") +
-                  ": expert blob size " + std::to_string(want_bytes) + " does not match layout " + std::to_string(L.bytes);
+                  ": gate " + std::string(ggml_type_name((uint32_t) gu_t)) +
+                  ", up " + std::string(ggml_type_name((uint32_t) up_t)) +
+                  ", down " + std::string(ggml_type_name((uint32_t) d_t)) +
+                  ", latent " + std::to_string(g.n_latent) + ", ff " + std::to_string(g.n_ff_exp) + ": " + reason;
             return false;
         }
         return true;
@@ -534,7 +528,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
                 for (int ex = 0; ex < g.n_expert; ++ex) {
                     gu_types.insert(e.gu_type_of(ex));
                     d_types.insert(e.d_type_of(ex));
-                    if (!check_pair(l, e.gu_type_of(ex), e.d_type_of(ex), e.blob_size(ex), ex))
+                    if (!check_pair(l, e.gu_type_of(ex), e.up_type_of(ex), e.d_type_of(ex), e.blob_size(ex), ex))
                         return {model::Status::Error, "hy4flash: " + err};
                     if (is_exl3_type(e.gu_type_of(ex)) != fam0)
                         return {model::Status::Error, "hy4flash: layer " + std::to_string(l) +
@@ -542,7 +536,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
                     if (fam0 && kernels::cpu::stq_pair_supported(e.gu_type_of(ex)) != pair0)
                         return {model::Status::Error, "hy4flash: layer " + std::to_string(l) +
                                                  " mixes EXL3-mul1 and STQ-PAIR1 experts (one layer runs one codebook)"};
-                    if (!fam0 && (e.gu_type_of(ex) != e.gu_type || e.d_type_of(ex) != e.d_type))
+                    if (!fam0 && (e.gu_type_of(ex) != e.gu_type || e.up_type_of(ex) != e.up_type || e.d_type_of(ex) != e.d_type))
                         return {model::Status::Error, "hy4flash: layer " + std::to_string(l) + " expert " + std::to_string(ex) +
                                                  "'s types differ from the layer line, which the prompt path reads"};
                     if (!fam0 && e.blob_size(ex) != e.blob_bytes)
@@ -557,7 +551,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
                              d_types.size() > (size_t) kernels::cpu::kExl3MaxRateBuckets))
                     return {model::Status::Error, "hy4flash: layer " + std::to_string(l) +
                                                   " mixes more expert rates than the grouped kernel runs"};
-            } else if (!check_pair(l, e.gu_type, e.d_type, e.blob_bytes, -1)) {
+            } else if (!check_pair(l, e.gu_type, e.up_type, e.d_type, e.blob_bytes, -1)) {
                 return {model::Status::Error, "hy4flash: " + err};
             }
             has_exl3 = has_exl3 || layer_is_exl3(e);
@@ -592,12 +586,10 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     uint64_t dense = 0;
     for (const auto& [name, t] : pack_.tensors) {
         if (name == "token_embd.weight") {
-            const uint64_t row_bytes = t.type == kTypeBF16 ? (uint64_t) g.n_embd * 2
-                                     : t.type == kTypeQ8_0 ? ((uint64_t) g.n_embd / 32) * 34 : 0;
-            const uint64_t need_bytes = (uint64_t) g.n_vocab * row_bytes;
+            const uint64_t row_bytes = dense::embedding_row_bytes(t.type, g.n_embd);
             if (row_bytes == 0 || t.shape.size() != 2 || t.shape[0] != (uint64_t) g.n_embd ||
-                t.shape[1] < (uint64_t) g.n_vocab || t.bytes < need_bytes) {
-                return {model::Status::Error, "hy4flash: token_embd.weight is not Q8_0 or BF16 [n_embd][vocab]"};
+                t.shape[1] < (uint64_t) g.n_vocab || t.bytes % row_bytes || t.bytes / row_bytes != t.shape[1]) {
+                return {model::Status::Error, "hy4flash: token_embd.weight needs supported whole-block [n_embd][vocab] rows"};
             }
             embd_type_ = t.type;
             embd_.resize(t.bytes);
@@ -610,17 +602,36 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
             continue;
         }
         if (name == "per_layer_token_embd.weight") continue;
+        if (t.type != kTypeF32 && t.shape.size() >= 2) {
+            uint64_t rows = 1;
+            bool shape_ok = t.shape[0] > 0 && t.shape[0] <= (uint64_t) std::numeric_limits<int>::max();
+            for (size_t axis = 1; axis < t.shape.size(); ++axis) {
+                if (!t.shape[axis] || t.shape[axis] > (uint64_t) std::numeric_limits<int>::max() / rows) {
+                    shape_ok = false;
+                    break;
+                }
+                rows *= t.shape[axis];
+            }
+            try {
+                if (!shape_ok || !kernels::native_mmvq_supported(t.type) ||
+                    kernels::native_mmvq_weight_bytes(t.type, (int) t.shape[0], (int) rows) != t.bytes)
+                    return {model::Status::Error, "hy4flash: " + name + ": unsupported matrix codec or byte geometry"};
+            } catch (const std::invalid_argument&) {
+                return {model::Status::Error, "hy4flash: " + name + ": matrix rows do not fit the native codec"};
+            }
+        }
         DevTensor d;
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
-        // the output head: the pack's BF16 rows rounded to Q8_0 as they load, read by the target and the drafts alike
-        const bool head_q8 = name == "output.weight";
-        if (head_q8) {
-            if (t.type != kTypeBF16 || t.shape.size() != 2 || t.shape[0] % 32 != 0)
-                return {model::Status::Error, "hy4flash: output.weight is not BF16 rows of whole Q8_0 blocks"};
+        // The output head keeps stored Q8_0 unchanged; only BF16 rows are quantized at load.
+        const bool head_q8 = name == "output.weight" && t.type == kTypeBF16;
+        if (name == "output.weight") {
+            const uint64_t bytes = t.shape.size() == 2 ? dense::output_bytes(t.type, t.shape[0], t.shape[1], t.bytes) : 0;
+            if (!bytes || t.shape[0] != (uint64_t) g.n_embd || t.shape[1] != (uint64_t) g.n_vocab)
+                return {model::Status::Error, "hy4flash: output.weight needs BF16 or Q8_0 whole-block [n_embd][vocab] rows"};
             d.type = kTypeQ8_0;
-            d.bytes = t.shape[0] * t.shape[1] / 32 * 34;
+            d.bytes = bytes;
         }
         // The router's weights are BF16 in the checkpoint and F32 in the pack (low 16 bits are zero): load as BF16
         // (exact bit-for-bit logits, 123 MiB VRAM saved -> ~32 more expert slots on GPU 0, half router traffic).

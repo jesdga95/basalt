@@ -40,14 +40,15 @@ struct TensorRef {
 
 struct ExpertLayer {
     bool present = false;
-    int gu_type = 0, d_type = 0;
+    int gu_type = 0, d_type = 0, up_type = 0;
     uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section; blob_bytes = max blob for v8
     /// v8: per-expert types, relative offsets inside the layer, and exact blob sizes. Empty for uniform layers.
-    std::vector<int> expert_gu_type, expert_d_type;
+    std::vector<int> expert_gu_type, expert_d_type, expert_up_type;
     std::vector<uint64_t> expert_off, expert_bytes;
 
     bool has_per_expert() const { return !expert_bytes.empty(); }
     int gu_type_of(int e) const { return has_per_expert() ? expert_gu_type[(size_t) e] : gu_type; }
+    int up_type_of(int e) const { return has_per_expert() ? expert_up_type[(size_t) e] : up_type; }
     int d_type_of(int e) const { return has_per_expert() ? expert_d_type[(size_t) e] : d_type; }
     uint64_t blob_size(int e) const { return has_per_expert() ? expert_bytes[(size_t) e] : blob_bytes; }
     uint64_t blob_offset(int e) const {
@@ -67,10 +68,12 @@ inline bool is_exl3_type(int t) { return kernels::cpu::exl3_supported(t) || kern
 /// Whether layer `el`'s routed experts run on either of those families: one of the layer line's or of the per-expert
 /// types is in them. A v8 layer runs one family across all its experts (plan() enforces it).
 inline bool layer_is_exl3(const ExpertLayer& el) {
-    if (is_exl3_type(el.gu_type) || is_exl3_type(el.d_type)) return true;
+    if (is_exl3_type(el.gu_type) || is_exl3_type(el.up_type) || is_exl3_type(el.d_type)) return true;
     for (int t : el.expert_gu_type)
         if (is_exl3_type(t)) return true;
     for (int t : el.expert_d_type)
+        if (is_exl3_type(t)) return true;
+    for (int t : el.expert_up_type)
         if (is_exl3_type(t)) return true;
     return false;
 }
@@ -78,9 +81,10 @@ inline bool layer_is_exl3(const ExpertLayer& el) {
 /// The Engram hash constants and table.
 struct EngramInfo {
     bool present = false;
+    int type = 43;                ///< original ggml row codec: F8_E4M3, Q5_0 or Q8_0
     uint64_t file_offset = 0;      ///< absolute offset of row 0
     uint64_t rows = 0;
-    uint32_t row_bytes = 96;       ///< F8_E4M3 values, one byte each
+    uint32_t row_bytes = 96;       ///< packed bytes, independent of row_values
     int row_values = 96;
     std::vector<int> layers;
     int n_gram = 3, n_head = 8, pad_token_id = 0;

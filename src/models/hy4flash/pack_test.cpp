@@ -63,12 +63,12 @@ int main(int argc, char** argv) {
     } else {
         check(false, "v6: parses (" + err + ")");
     }
-    // v7 adds the up rows' type, which must equal gate's; a pack that differs is refused.
+    // v7 stores the up rows' type independently; runtime admission decides which pairs can run.
     check(parse_experts_layout("# experts v7\n4 8 8 0 1320960 8\n5 8 8 1320960 1320960 8\n", g, section, out, err) &&
               out[5].d_type == 8,
           "v7: gate and up agree");
-    check(!parse_experts_layout("# experts v7\n4 8 8 0 1320960 10\n5 8 8 1320960 1320960 8\n", g, section, out, err),
-          "v7: gate and up differing is refused");
+    check(parse_experts_layout("# experts v7\n4 8 8 0 1320960 10\n5 8 8 1320960 1320960 8\n", g, section, out, err) && out[4].up_type == 10,
+          "v7: independent up codec is preserved");
 
     // v8: per-expert lines `e <l> <expert> <gu> <d> <up> <bytes>`, the layer line's bytes the widest blob; the blobs
     // pack one after another from the layer's offset, in expert order.
@@ -105,7 +105,7 @@ int main(int argc, char** argv) {
               "5 194 194 0 1566720 194\ne 5 0 194 194 194 1566720\ne 5 1 194 194 194 1566720\ne 5 2 194 194 194 1566720\ne 5 3 194 194 194 1566720\n",
               g, section, out, err),
           "v8: a slot smaller than its widest expert is refused");
-    // duplicate and missing experts, an expert's gate and up differing, a short layer list, a run past the section
+    // Duplicate and missing experts, independent up codecs, a short layer list and section bounds.
     check(!parse_experts_layout(
               "# experts v8\n4 192 192 0 1345536 192\n"
               "e 4 0 192 192 192 1345536\ne 4 0 194 194 194 1345536\ne 4 1 192 192 192 1345536\ne 4 2 192 192 192 1345536\ne 4 3 192 192 192 1345536\n"
@@ -118,12 +118,12 @@ int main(int argc, char** argv) {
               "5 194 194 0 1566720 194\ne 5 0 194 194 194 1566720\ne 5 1 194 194 194 1566720\ne 5 2 194 194 194 1566720\ne 5 3 194 194 194 1566720\n",
               g, section, out, err),
           "v8: a missing expert is refused");
-    check(!parse_experts_layout(
+    check(parse_experts_layout(
               "# experts v8\n4 192 192 0 1345536 192\n"
               "e 4 0 192 192 194 1345536\ne 4 1 192 192 192 1345536\ne 4 2 192 192 192 1345536\ne 4 3 192 192 192 1345536\n"
               "5 194 194 0 1566720 194\ne 5 0 194 194 194 1566720\ne 5 1 194 194 194 1566720\ne 5 2 194 194 194 1566720\ne 5 3 194 194 194 1566720\n",
               g, section, out, err),
-          "v8: an expert whose gate and up differ is refused");
+          "v8: independent up codecs are preserved for runtime admission");
     check(!parse_experts_layout("# experts v8\n4 192 192 0 1345536 192\ne 4 0 192 192 192 1345536\n", g, section, out, err),
           "v8: a layer list shorter than the model's is refused");
     check(!parse_experts_layout(

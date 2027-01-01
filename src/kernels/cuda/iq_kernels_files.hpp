@@ -19,10 +19,18 @@ void grouped_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, 
                   const int32_t* n_groups, const int32_t* ent_dst, const void* hq, const NativeExpertLayout& L, float* out,
                   bool dep, bool old_kernels, bool v1);
 
+/// Q5_1 block-diagonal products from contiguous [token][head] Q8_1 rows.
+void q5_1_heads(const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int heads, int tokens, void* stream);
+
 void load_experts();
 void load_grouped_down();
 void load_mmvq();
+/// A mixed layer's gate rows by the gate type, up rows by the up type, as two format-correct grouped projections.
+void load_mixed_gu();
+bool grouped_gu_side(int type, dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                     const int32_t* n_groups, const int32_t* ent_tok, const void* x_q8_1, const NativeExpertLayout& L,
+                     bool up_side, float* gate, float* up);
 /// Every entry point that launches starts with this.
-inline void load_modules() { cuda_launch::load_together<load_experts, load_grouped_down, load_mmvq>(); }
+inline void load_modules() { cuda_launch::load_together<load_experts, load_grouped_down, load_mmvq, load_mixed_gu>(); }
 
 }  // namespace basalt::kernels::iq_files

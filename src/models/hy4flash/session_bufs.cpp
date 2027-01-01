@@ -21,7 +21,8 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
     for (int l = 0; l < g_.n_layers; ++l) attw = std::max(attw, mla_attend_work_bytes(g_.heads[(size_t) l], max_cells(l), kMaxWindow));
     sc.attw = alloc(attw, ok);
     if (ok) cudaMemset(sc.attw, 0, attw);
-    sc.q8 = alloc(std::max<size_t>(bk::native_q8_1_bytes(16384, kMaxWindow), 1 << 16), ok);
+    const size_t head_q8 = bk::native_q8_1_bytes(std::max(g_.kv_lora, g_.qk_dim)) * max_heads_ * kMaxWindow;
+    sc.q8 = alloc(std::max<size_t>(bk::native_q8_1_bytes(16384, kMaxWindow), head_q8), ok);
     const int rows = m_.batch_rows();
     sc.xq_n = alloc(bk::native_q8_1_bytes(g_.n_embd, rows), ok);
     sc.ex_xq = alloc(bk::native_q8_1_bytes(g_.n_latent, rows), ok);
@@ -285,7 +286,7 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     }
     b.rlog = f((int64_t) R * g_.n_expert); b.rw = f((int64_t) R * 16); b.ids = (int32_t*) f((int64_t) R * 16);
     b.xlat = f((int64_t) R * g_.n_latent); b.lat_out = f((int64_t) R * g_.n_latent); b.moe_out = b.xn; b.sh = b.cur;
-    const int64_t eraw_row = m_.pack().engram.present ? (int64_t) m_.pack().engram.n_cols() * m_.pack().engram.row_values : 0;
+    const int64_t eraw_row = m_.pack().engram.present ? (int64_t) m_.pack().engram.n_cols() * m_.pack().engram.row_bytes : 0;
     b.erows = f((int64_t) A * g_.n_embd); b.ekv = f((int64_t) A * 5 * E); b.evalid = f(A);
     b.eraw = eraw_row > 0 ? (uint8_t*) f(((int64_t) A * eraw_row + 3) / 4) : nullptr;
     b.pair_rows = f((int64_t) R * g_.n_used * g_.n_latent);

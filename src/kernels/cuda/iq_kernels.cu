@@ -225,14 +225,30 @@ void native_expert_act_rows(const cpu::NativeFmt& f, const float* x, int64_t row
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) noexcept {
     if (!cpu::native_scales_supported(gu_type, up_type, d_type)) return false;
     const int qg = gu_qk(gu_type), qd = d_qk(d_type);
-    bool mix = up_type < 0 || up_type == gu_type;
-    switch (gu_type * 100 + up_type) {
+    const int up_t = up_type < 0 ? gu_type : up_type;
+    const int qu = gu_qk(up_t);
+    if (qg <= 0 || qu <= 0 || qd <= 0 || n_embd <= 0 || n_ff <= 0) return false;
+    bool mix = up_t == gu_type;
+    if (!mix) {
+        switch (gu_type * 100 + up_t) {
 #define MIX_OK(TG, TU) case TG * 100 + TU: mix = true; break;
-        GU_MIX(MIX_OK)
+            GU_MIX(MIX_OK)
 #undef MIX_OK
-        default: break;
+            default: break;
+        }
+        // a format-correct separate grouped projection: gate rows by gu_type, up rows by up_type
+        const auto side_supported = [](int type) {
+            switch (type) {
+#define SIDE_SUPPORTED(T) case T: return true;
+                GU_SIDE_FMTS(SIDE_SUPPORTED)
+#undef SIDE_SUPPORTED
+                default: return false;
+            }
+        };
+        if (side_supported(gu_type) && side_supported(up_t)) mix = true;
     }
-    return mix && qg > 0 && qd > 0 && is_iq(gu_type) && is_iq(d_type) && n_embd % qg == 0 && n_ff % qd == 0 &&
+    return mix && qg > 0 && qu > 0 && qd > 0 && is_iq(gu_type) && is_iq(up_t) && is_iq(d_type) &&
+           n_embd % qg == 0 && n_embd % qu == 0 && n_ff % qd == 0 &&
            n_embd % 256 == 0 && (n_ff * n_embd) % 256 == 0;
 }
 
@@ -437,6 +453,15 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
 
 enum class Act { Plain, Clamp, Softcap, Gelu, Relu2 };
 
+inline bool gu_mix_pair(int tg, int tu) noexcept {
+    switch (tg * 100 + tu) {
+#define GU_MIX_PAIR(TG, TU) case TG * 100 + TU: return true;
+        GU_MIX(GU_MIX_PAIR)
+#undef GU_MIX_PAIR
+        default: return false;
+    }
+}
+
 // native_expert_grouped's body; ACT selects the activation at compile time, so the plain instantiation is the original
 // launch sequence.
 template<Act ACT>
@@ -513,19 +538,25 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         else
             launch_pdl(native_gu_relu2_halfwarp_kernel<false>, ghw, dim3(256), 0, s, grp_ptr, grp_start, n_groups,
                        ent_tok, X, L, hq, (uint32_t*) nullptr);
-    } else if (L.up_type != L.gu_type) {   // a mixed layer: the gu2 rows only
-        if (v1 || !g_gu2 || g_old_kernels || !gu2_usable(L)) {
-            basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d rows need the default kernels",
-                               L.gu_type, L.up_type);
-            std::exit(1);
-        }
-        const dim3 g2((unsigned) ((2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS), ggu.y);
-        switch (L.gu_type * 100 + L.up_type) {
+    } else if (L.up_type != L.gu_type) {   // a mixed layer: gate rows and up rows
+        // Use the fused paired rows when available, otherwise project each side with its own codec.
+        if (!v1 && g_gu2 && !g_old_kernels && gu2_usable(L) && gu_mix_pair(L.gu_type, L.up_type)) {
+            const dim3 g2((unsigned) ((2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS), ggu.y);
+            switch (L.gu_type * 100 + L.up_type) {
 #define GU_MIX_CASE(TG, TU) case TG * 100 + TU: \
-            native_gu2_kernel<TG, TU><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-            GU_MIX(GU_MIX_CASE)
+                native_gu2_kernel<TG, TU><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+                GU_MIX(GU_MIX_CASE)
 #undef GU_MIX_CASE
-            default: basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d", L.gu_type, L.up_type); std::exit(1);
+                default: basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d", L.gu_type, L.up_type); std::exit(1);
+            }
+        } else {
+            const dim3 gs((unsigned) ((L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
+            if (!iq_files::grouped_gu_side(L.gu_type, gs, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, false, gate, up) ||
+                !iq_files::grouped_gu_side(L.up_type, gs, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, true, gate, up)) {
+                basalt::log::error("basalt", "native_expert_grouped: mixed gate %d / up %d separate rows failed",
+                                   L.gu_type, L.up_type);
+                std::exit(1);
+            }
         }
     } else if (ACT != Act::Relu2 && sm90 && !v1 && !g_old_kernels && L.gu_type == 40 && cap_entries >= kStreamWide &&
                cap_groups <= kNvMaxGroups && L.n_embd == 2304 && L.n_ff % 16 == 0) {

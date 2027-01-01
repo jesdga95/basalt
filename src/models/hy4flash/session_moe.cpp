@@ -106,7 +106,7 @@ bool Session::ensure_tier(std::string& err) {
     warm_routes_ = !split_ && tier_->pool() && tier_->pool()->groups() > 0 &&
                    !tier_->all_on_main() && tier_->spill().experts == 0 &&
                    std::all_of(layers.begin(), layers.end(), [](const ExpertLayer& e) {
-                       return !e.present || (e.gu_type == kTypeNvfp4 && e.d_type == kTypeNvfp4);
+                       return !e.present || (e.gu_type == kTypeNvfp4 && e.up_type == kTypeNvfp4 && e.d_type == kTypeNvfp4);
                    });
     h_x_ = shared.h_x;
     h_rows_ = shared.h_rows;
@@ -122,10 +122,10 @@ bool Session::moe(int l, int R, std::string& err, bool fuse_tail) {
     const ExpertLayer& el = m_.pack().experts[(size_t) l];
     const bool exl3 = layer_is_exl3(el);
     kernels::NativeExpertLayout lay =
-        exl3 ? kernels::NativeExpertLayout{} : kernels::native_expert_layout(el.gu_type, el.d_type, L, g_.n_ff_exp);
+        exl3 ? kernels::NativeExpertLayout{} : kernels::native_expert_layout(el.gu_type, el.d_type, L, g_.n_ff_exp, 0.f, el.up_type);
     if (exl3) {   // the layer's own rates and shape, so the second card's arm() dispatches the same kernels
         lay.gu_type = el.gu_type;
-        lay.up_type = el.gu_type;
+        lay.up_type = el.up_type;
         lay.d_type = el.d_type;
         lay.n_embd = L;
         lay.n_ff = g_.n_ff_exp;
@@ -285,10 +285,10 @@ bool Session::layer_replayed(int l, int64_t pos0, int R, const bk::HcPlainArgs& 
     const ExpertLayer& el = m_.pack().experts[(size_t) l];
     const bool exl3 = layer_is_exl3(el);
     kernels::NativeExpertLayout lay =
-        exl3 ? kernels::NativeExpertLayout{} : kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_latent, g_.n_ff_exp);
+        exl3 ? kernels::NativeExpertLayout{} : kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_latent, g_.n_ff_exp, 0.f, el.up_type);
     if (exl3) {   // the layer's own rates and shape, so the second card's arm() dispatches the same kernels
         lay.gu_type = el.gu_type;
-        lay.up_type = el.gu_type;
+        lay.up_type = el.up_type;
         lay.d_type = el.d_type;
         lay.n_embd = g_.n_latent;
         lay.n_ff = g_.n_ff_exp;
@@ -372,10 +372,10 @@ bool Session::layer_batched(int l, int64_t pos0, int R, const bk::HcPlainArgs& h
     const ExpertLayer& el = m_.pack().experts[(size_t) l];
     const bool exl3 = layer_is_exl3(el);
     kernels::NativeExpertLayout lay =
-        exl3 ? kernels::NativeExpertLayout{} : kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_latent, g_.n_ff_exp);
+        exl3 ? kernels::NativeExpertLayout{} : kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_latent, g_.n_ff_exp, 0.f, el.up_type);
     if (exl3) {   // the layer's own rates and shape, so the second card's arm() dispatches the same kernels
         lay.gu_type = el.gu_type;
-        lay.up_type = el.gu_type;
+        lay.up_type = el.up_type;
         lay.d_type = el.d_type;
         lay.n_embd = g_.n_latent;
         lay.n_ff = g_.n_ff_exp;
@@ -434,7 +434,7 @@ bool Session::layer_fp4_prompt(int l, int R) const {
     const int tl = l - tier_lo_c_;
     if (tier_->share_for(tl)) return false;
     const ExpertLayer& el = m_.pack().experts[(size_t) l];
-    if (el.gu_type != kTypeNvfp4 || el.d_type != kTypeNvfp4) return false;
+    if (el.gu_type != kTypeNvfp4 || el.up_type != kTypeNvfp4 || el.d_type != kTypeNvfp4) return false;
     return fp4_bufs_fit(R);
 }
 
