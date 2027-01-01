@@ -466,7 +466,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const auto load_embd = [&] { return load_vocab("token_embd", reads, file, embd_, placement.map_embd_host); };
     if (!defer_embd && !load_embd()) return fail(err);
     // the head: dense EXL3 (output.weight type 224+k2, n_parts 1), dense STQ_PAIR1, NVFP4_PLANES, or an 8-bit pack's MXFP8
-    if (!(pack_.mx8 ? mx8_mat("output", Vr, E, head_reads, head_file, head_, err)
+    if (!(pack_.mx8 ? mx8_mat("output", Vr, E, head_reads, head_file, head_, err, false)
                     : proj_mat("output", Vr, E, head_reads, head_file, head_, stq_head_, err)))
         return fail(err);
     if (stq_head_.blob) stq_head_.part_end[0] = (int) stq_head_.rows;
