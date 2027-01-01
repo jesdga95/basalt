@@ -273,6 +273,9 @@ the other (the hot ones, half the drafter's layer on each), every expert stays i
 computes the ones neither card holds. Both cards read every token; the sums cross over P2P, or pinned host memory when CUDA
 reports no peer access (`--diag-tensor-link host|p2p` picks one). It runs one slot (`--max-running 1`), no batch windows,
 no `--vision` and no `--kv-pool`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`).
+For an unseeded sampled request the drafter draws its drafts from the draft-head distribution (top-4 screened
+candidates per shard) and the verifier accepts them by speculative sampling; seeded and greedy requests keep the
+top-1 draft path, so replay stays reproducible.
 `mistral5_tp2_parity <pack>` checks it against one card (it skips without two GPUs).
 
 On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory

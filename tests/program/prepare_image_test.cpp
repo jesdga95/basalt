@@ -968,11 +968,11 @@ int main() {
         ram.sess->lag = 1;
         basalt::core::SavedConversation saved;
         saved.live.ids = {1, 2, 3, 9};
-        saved.live.state_a = {1};
+        saved.live.state_a.assign(1, 1);
         basalt::core::ConversationCheckpoint cp;
         cp.source = basalt::core::ConversationCheckpoint::kPeriodic;
         cp.ids = {1, 2, 3};
-        cp.state_a = {1};
+        cp.state_a.assign(1, 1);
         saved.checkpoints.push_back(cp);
         CHECK(ram.rt->conversations->put(std::move(saved)));
         CHECK(ram.run_geni(file, ids) == Flow::next);

@@ -207,7 +207,7 @@ class ChatRoutes:
             pass
 
     def _responses_prepare(self, req):
-        responses_api.check_request(req)
+        responses_api.check_request(req, allow_unset_limit=bool(self.svc.max_output_tokens))
         session = self._session_id(req)
         messages = responses_api.input_messages(req, self.svc.dialect.late_system)
         items = req.get("input")

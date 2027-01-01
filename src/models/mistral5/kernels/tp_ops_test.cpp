@@ -664,6 +664,242 @@ void test_router_bf16() {
     }
 }
 
+// E4M3 encode/decode helpers for the screen test's synthetic MXFP8 head (round-to-nearest-even via lrintf).
+uint8_t e4m3_enc(float x) {
+    const int sign = std::signbit(x) ? 0x80 : 0;
+    const float ax = std::fabs(x);
+    if (ax == 0.f || !std::isfinite(ax)) return (uint8_t) sign;
+    int e = 0;
+    const float fr = std::frexp(ax, &e);   // ax = fr * 2^e, fr in [0.5, 1)
+    const int exp = e - 1;                 // ax = (2*fr) * 2^exp
+    if (exp < -6) {
+        const int m = (int) std::lrintf(ax * 512.0f);
+        if (m >= 8) return (uint8_t) (sign | 0x08);
+        return (uint8_t) (sign | m);
+    }
+    int ef = exp + 7;
+    int m = (int) std::lrintf((fr * 2.0f - 1.0f) * 8.0f);
+    if (m == 8) { m = 0; ++ef; }
+    if (ef > 15 || (ef == 15 && m == 7)) return (uint8_t) (sign | 0x7e);
+    return (uint8_t) (sign | (ef << 3) | m);
+}
+
+float e4m3_dec(uint8_t b) {
+    const float s = (b & 0x80) ? -1.f : 1.f;
+    const int e = (b >> 3) & 0xf, m = b & 7;
+    if (e == 15 && m == 7) return std::numeric_limits<float>::quiet_NaN();
+    if (e == 0) return s * (m / 8.0f) * std::ldexp(1.0f, -6);
+    return s * (1.0f + m / 8.0f) * std::ldexp(1.0f, e - 7);
+}
+
+// mx_screen_topk_partial: slot 0, lse_m and lse_sum bit-match mx_screen_top1_partial on the same screen; the
+// four slots are distinct rows in descending exact-logit order, each matching the host exact logit.
+void test_screen_topk() {
+    CK(cudaSetDevice(0));
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    constexpr int rows = 128, n_in = 3072;
+    Rng rng{12345};
+    const int rb = (n_in / 128) * 132;
+    std::vector<uint8_t> head((size_t) rows * rb);
+    std::vector<float> wf((size_t) rows * n_in);
+    for (auto& v : wf) v = rng.uni(-1.f, 1.f) * 0.02f;
+    for (int r = 0; r < rows; ++r)
+        for (int b = 0; b < n_in / 128; ++b) {
+            uint8_t* blk = &head[((size_t) r * (n_in / 128) + b) * 132];
+            for (int s = 0; s < 4; ++s) {
+                float mx = 0.f;
+                for (int i = 0; i < 32; ++i) mx = std::max(mx, std::fabs(wf[(size_t) r * n_in + b * 128 + s * 32 + i]));
+                int e = 0;
+                uint8_t sc = 0xff;
+                float scale = 0.f;
+                if (mx > 0.f) {
+                    std::frexp(mx, &e);
+                    sc = (uint8_t) (e + 127);
+                    scale = std::ldexp(1.0f, e);
+                }
+                blk[s] = sc;
+                for (int i = 0; i < 32; ++i)
+                    blk[4 + s * 32 + i] = e4m3_enc(scale > 0.f ? wf[(size_t) r * n_in + b * 128 + s * 32 + i] / scale : 0.f);
+            }
+        }
+    std::vector<float> x(n_in);
+    for (auto& v : x) v = rng.uni(-1.f, 1.f) * 0.5f;
+    DBuf<uint8_t> dhead(0, head.size()), dxq(0, (size_t) (n_in / 32) * 36), dscr(0, bk::mx_screen_bytes(n_in, rows));
+    DBuf<float> dx(0, n_in);
+    DBuf<uint8_t> dscr1(0, bk::mx_screen_scratch_bytes(rows) + 256), dscr2(0, bk::mx_screen_scratch_bytes(rows) + 256);
+    DBuf<bk::MxScreenPartial> p1(0, 1);
+    DBuf<bk::MxScreenTopkPartial> pk(0, 1);
+    dhead.up(head);
+    dx.up(x);
+    CK(cudaSetDevice(0));
+    bk::mx_screen_pack(dhead.p, n_in, rows, dscr.p, st);
+    bk::native_quantize_q8_1(dx.p, dxq.p, n_in, 1, st);
+    bk::mx_screen_top1_partial(dscr.p, dhead.p, dxq.p, n_in, rows, nullptr, dscr1.p, p1.p, st);
+    bk::mx_screen_topk_partial(dscr.p, dhead.p, dxq.p, n_in, rows, nullptr, dscr2.p, pk.p, st);
+    CK(cudaStreamSynchronize(st));
+    // Host exact logits from the quantized bytes on both sides.
+    std::vector<uint8_t> xq((size_t) (n_in / 32) * 36);
+    xq = dxq.down(xq.size());
+    std::vector<double> xd(n_in);
+    for (int b = 0; b < n_in / 32; ++b) {
+        uint16_t dbits;
+        std::memcpy(&dbits, &xq[b * 36], 2);
+        const uint16_t half = dbits;
+        const float scale = [&] {
+            const int sign = (half >> 15) & 1, exp = (half >> 10) & 0x1f, man = half & 0x3ff;
+            double v = man / 1024.0;
+            if (exp == 0) v = std::ldexp(v, -14);
+            else v = std::ldexp(1.0 + v, exp - 15);
+            return (float) (sign ? -v : v);
+        }();
+        for (int i = 0; i < 32; ++i) xd[b * 32 + i] = scale * (double) (int8_t) xq[b * 36 + 4 + i];
+    }
+    std::vector<double> lg(rows, 0.0);
+    for (int r = 0; r < rows; ++r)
+        for (int b = 0; b < n_in / 128; ++b) {
+            const uint8_t* blk = &head[((size_t) r * (n_in / 128) + b) * 132];
+            for (int s = 0; s < 4; ++s) {
+                const uint8_t sc = blk[s];
+                const double scale = sc == 0xff ? 0.0 : std::ldexp(1.0, (int) sc - 127);
+                for (int i = 0; i < 32; ++i)
+                    lg[r] += scale * (double) e4m3_dec(blk[4 + s * 32 + i]) * xd[b * 128 + s * 32 + i];
+            }
+        }
+    const bk::MxScreenPartial h1 = p1.down(1)[0];
+    const bk::MxScreenTopkPartial hk = pk.down(1)[0];
+    bool ok = hk.id[0] == h1.id && hk.lse_m == h1.lse_m && hk.lse_sum == h1.lse_sum && hk.ex[0] == h1.best_ex &&
+              std::isfinite(hk.ex[0]) && std::isfinite(hk.ex[1]) && std::isfinite(hk.ex[2]) && std::isfinite(hk.ex[3]);
+    for (int s = 0; s < 4; ++s) {
+        if (!std::isfinite(hk.ex[s])) continue;
+        ok &= std::fabs((double) hk.ex[s] - lg[hk.id[s]]) < 0.02;
+        if (s) ok &= hk.ex[s] <= hk.ex[s - 1] + 1e-6f;
+        for (int u = 0; u < s; ++u) ok &= hk.id[s] != hk.id[u];
+    }
+    // Mapped variant (production sharding): row r carries token rows-1-r; slot 0 must map like top-1's pick.
+    {
+        std::vector<int32_t> mp(rows);
+        for (int i = 0; i < rows; ++i) mp[i] = rows - 1 - i;
+        DBuf<int32_t> dmp(0, rows);
+        dmp.up(mp);
+        bk::mx_screen_top1_partial(dscr.p, dhead.p, dxq.p, n_in, rows, dmp.p, dscr1.p, p1.p, st);
+        bk::mx_screen_topk_partial(dscr.p, dhead.p, dxq.p, n_in, rows, dmp.p, dscr2.p, pk.p, st);
+        CK(cudaStreamSynchronize(st));
+        const bk::MxScreenPartial m1 = p1.down(1)[0];
+        const bk::MxScreenTopkPartial mk = pk.down(1)[0];
+        ok &= mk.id[0] == m1.id && mk.id[0] == rows - 1 - hk.id[0] && mk.ex[0] == h1.best_ex && mk.lse_sum == h1.lse_sum;
+    }
+    expect(ok, "mx_screen_topk_partial: slot0/lse bits vs top1 (id %d vs %d), ex vs host exact logits, order/distinct",
+           hk.id[0], h1.id);
+    cudaStreamDestroy(st);
+}
+
+// tp_draft_screen_reduce_topk: merged confidence, duplicate-token aggregation, rank-agreeing draw, empty and
+// single-candidate fallbacks (both links).
+void test_draft_screen_reduce_topk(bk::TpLink link) {
+    Ranks rk(link, 4096);
+    const float ninf = std::numeric_limits<float>::infinity() * -1.f;
+    auto fbits = [](int32_t v) { float f; std::memcpy(&f, &v, 4); return f; };
+    DBuf<float> part[2] = {DBuf<float>(rk.dev[0], 12), DBuf<float>(rk.dev[1], 12)};
+    DBuf<int32_t> oid[2] = {DBuf<int32_t>(rk.dev[0], 1), DBuf<int32_t>(rk.dev[1], 1)};
+    DBuf<float> opr[2] = {DBuf<float>(rk.dev[0], 1), DBuf<float>(rk.dev[1], 1)};
+    DBuf<int32_t> qid[2] = {DBuf<int32_t>(rk.dev[0], 4), DBuf<int32_t>(rk.dev[1], 4)};
+    DBuf<float> qp[2] = {DBuf<float>(rk.dev[0], 4), DBuf<float>(rk.dev[1], 4)};
+    DBuf<m5::TpDraftDrawParams> prm[2] = {DBuf<m5::TpDraftDrawParams>(rk.dev[0], 1), DBuf<m5::TpDraftDrawParams>(rk.dev[1], 1)};
+    const m5::TpDraftDrawParams P{12345, 1.0f, 0, 1000, 7};
+    prm[0].up(std::vector<m5::TpDraftDrawParams>{P});
+    prm[1].up(std::vector<m5::TpDraftDrawParams>{P});
+    auto run = [&] {
+        rk.run([&](int r, cudaStream_t st) {
+            m5::tp_draft_screen_reduce_topk(part[r].p, oid[r].p, r == 0 ? opr[r].p : nullptr, qid[r].p, qp[r].p, prm[r].p,
+                                        0, rk.sync[r], st);
+        });
+    };
+    // Merge case: duplicate token 20 across ranks; expected q by temper-then-aggregate at T=1.
+    const float pa[12] = {fbits(10), fbits(20), fbits(30), 0.f, 5, 3, 1, ninf, 5, 2, 0, 0};
+    const float pb[12] = {fbits(20), fbits(40), 0.f, 0.f, 4, 2, ninf, ninf, 4, 1.5f, 0, 0};
+    part[0].up(std::vector<float>(std::begin(pa), std::end(pa)));
+    part[1].up(std::vector<float>(std::begin(pb), std::end(pb)));
+    run();
+    const int32_t d0 = oid[0].down(1)[0], d1 = oid[1].down(1)[0];
+    const float conf = opr[0].down(1)[0];
+    const auto qids = qid[0].down(4);
+    const auto qps = qp[0].down(4);
+    const double w20 = std::exp(-2.0) + std::exp(-1.0), tot = 1 + w20 + std::exp(-4.0) + std::exp(-3.0);
+    const bool qok = qids[0] == 10 && qids[1] == 20 && qids[2] == 40 && qids[3] == 30 &&
+                     std::fabs(qps[0] - 1 / tot) < 5e-4 && std::fabs(qps[1] - w20 / tot) < 5e-4 &&
+                     std::fabs(qps[2] - std::exp(-3.0) / tot) < 5e-4 && std::fabs(qps[3] - std::exp(-4.0) / tot) < 5e-4;
+    const double s_exp = 2.0 + 1.5 * std::exp(-1.0);
+    expect(d0 == d1 && (d0 == 10 || d0 == 20 || d0 == 30 || d0 == 40) && qok &&
+               std::fabs(conf - 1.0 / s_exp) < 1e-5 && rk.healthy(),
+           "reduce_topk merge %s: drawn %d/%d in proposal, q row aggregated, conf %.6f vs %.6f", rk.name(), d0, d1,
+           conf, 1.0 / s_exp);
+    run();
+    expect(oid[0].down(1)[0] == d0 && oid[1].down(1)[0] == d0, "reduce_topk %s: deterministic replay draw", rk.name());
+    for (int i = 0; i < 6; ++i) run();   // 8 launches x 2 epochs: the 4-slot ring wraps twice
+    expect(oid[0].down(1)[0] == d0 && oid[1].down(1)[0] == d0 && rk.healthy(),
+           "reduce_topk %s: ring wrap keeps drawing the same token", rk.name());
+    // Empty case: no valid candidate on either rank.
+    const float pe[12] = {0, 0, 0, 0, ninf, ninf, ninf, ninf, ninf, 0, 0, 0};
+    part[0].up(std::vector<float>(std::begin(pe), std::end(pe)));
+    part[1].up(std::vector<float>(std::begin(pe), std::end(pe)));
+    run();
+    const auto qe = qid[0].down(4);
+    const auto qep = qp[0].down(4);
+    expect(oid[0].down(1)[0] == 0 && oid[1].down(1)[0] == 0 && opr[0].down(1)[0] == 1.0f && qe[0] == -1 &&
+               qep[0] == 0.f,
+           "reduce_topk empty %s: token 0, conf 1, zero q row", rk.name());
+    // Single candidate.
+    const float ps[12] = {fbits(7), 0.f, 0.f, 0.f, 0, ninf, ninf, ninf, 0, 1, 0, 0};
+    part[0].up(std::vector<float>(std::begin(ps), std::end(ps)));
+    run();
+    const auto qs = qid[0].down(4);
+    const auto qsp = qp[0].down(4);
+    expect(oid[0].down(1)[0] == 7 && oid[1].down(1)[0] == 7 && qs[0] == 7 && qsp[0] == 1.0f && qs[1] == -1,
+           "reduce_topk single %s: only candidate drawn with q=1", rk.name());
+    // Eight distinct candidates at T=0.7: exactly the top-4 by tempered mass are published (renormalized),
+    // and the draw comes from that published proposal. Then a captured graph with params updated to T=2
+    // between replays must publish the T=2 proposal.
+    const float da[12] = {fbits(1), fbits(2), fbits(3), fbits(4), 7, 6, 5, 4, 7, 3, 0, 0};
+    const float db[12] = {fbits(5), fbits(6), fbits(7), fbits(8), 6.5f, 5.5f, 4.5f, 3.5f, 6.5f, 2, 0, 0};
+    const std::pair<int, double> rows8[8] = {{1, 7}, {2, 6}, {3, 5}, {4, 4}, {5, 6.5}, {6, 5.5}, {7, 4.5}, {8, 3.5}};
+    auto expect_top4 = [&](double temp) {
+        std::vector<std::pair<int, double>> ms;
+        for (auto& pr : rows8) ms.push_back({pr.first, std::exp((pr.second - 7.0) / temp)});
+        std::sort(ms.begin(), ms.end(), [](auto& a, auto& b) { return a.second > b.second; });
+        double tot4 = 0;
+        for (int i = 0; i < 4; ++i) tot4 += ms[i].second;
+        const auto ids = qid[0].down(4);
+        const auto ps = qp[0].down(4);
+        bool ok = true;
+        for (int i = 0; i < 4; ++i) ok &= ids[i] == ms[i].first && std::fabs(ps[i] - ms[i].second / tot4) < 5e-4;
+        const int32_t d = oid[0].down(1)[0];
+        ok &= d == ids[0] || d == ids[1] || d == ids[2] || d == ids[3];
+        ok &= oid[1].down(1)[0] == d;
+        return ok;
+    };
+    part[0].up(std::vector<float>(std::begin(da), std::end(da)));
+    part[1].up(std::vector<float>(std::begin(db), std::end(db)));
+    const m5::TpDraftDrawParams P07{999, 0.7f, 0, 5000, 3};
+    prm[0].up(std::vector<m5::TpDraftDrawParams>{P07});
+    prm[1].up(std::vector<m5::TpDraftDrawParams>{P07});
+    run();
+    expect(expect_top4(0.7), "reduce_topk eight-distinct %s: top-4 by mass published at T=0.7, draw inside", rk.name());
+    {
+        Graphs gr(rk, [&](int r, cudaStream_t st) {
+            m5::tp_draft_screen_reduce_topk(part[r].p, oid[r].p, r == 0 ? opr[r].p : nullptr, qid[r].p, qp[r].p,
+                                            prm[r].p, 0, rk.sync[r], st);
+        });
+        gr.replay();
+        expect(expect_top4(0.7), "reduce_topk graph %s: captured replay publishes the T=0.7 proposal", rk.name());
+        const m5::TpDraftDrawParams P20{999, 2.0f, 0, 5000, 4};
+        prm[0].up(std::vector<m5::TpDraftDrawParams>{P20});
+        prm[1].up(std::vector<m5::TpDraftDrawParams>{P20});
+        gr.replay();
+        expect(expect_top4(2.0), "reduce_topk graph %s: updated params (T=2, seq 4) take effect on replay", rk.name());
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -702,6 +938,9 @@ int main(int argc, char** argv) {
     if (bench_ar) bench_d3(s0), bench_router_latent(s0);
     test_stream_bf16();
     test_router_bf16();
+    test_screen_topk();
+    if (p2p) test_draft_screen_reduce_topk(bk::TpLink::P2P);
+    test_draft_screen_reduce_topk(bk::TpLink::Host);
     const Draft draft = make_draft();
     std::vector<bk::TpLink> links;
     if (p2p) links.push_back(bk::TpLink::P2P);

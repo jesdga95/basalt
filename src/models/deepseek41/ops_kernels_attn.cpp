@@ -368,13 +368,15 @@ bool KernelOps::routed_experts(int il, const float* x, const int32_t* ids, const
     return routed_experts_staged(il, x, ids, w, out, stream, err);
 }
 
-bool KernelOps::routed_experts_staged(int il, const float* x, const int32_t*, const float* w, float* out, void* stream,
+bool KernelOps::routed_experts_staged(int il, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                            std::string& err) {
+    if (ids) staged_ids_ = ids;
     return routed_run(il, w, out, nullptr, stream, err, x);
 }
 
-bool KernelOps::routed_and_shared_staged(int il, const float* x, const int32_t*, const float* w, float* out, float* shared_out,
+bool KernelOps::routed_and_shared_staged(int il, const float* x, const int32_t* ids, const float* w, float* out, float* shared_out,
                               void* stream, std::string& err) {
+    if (ids) staged_ids_ = ids;
     return routed_run(il, w, out, shared_out, stream, err, x);
 }
 
