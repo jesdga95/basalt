@@ -38,7 +38,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 }
 
 // Both the recurrence and the indexer read the current window's row ranges and cache addresses on device.
-bool Session::batch_captured() const { return !segs_.empty() && !m_.experts()->peer(); }
+bool Session::batch_captured() const { return !m_.tp2() && !segs_.empty() && m_.experts() && !m_.experts()->peer(); }
 
 // On the leader: the experts' tables follow the last window's choices, the segments and their keys' bounds (the graph's
 // launches depend on them), every row's token and position to the card.
@@ -83,7 +83,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
             std::copy(v.w.positions.begin(), v.w.positions.end(), io + br.w.R);
             cudaMemcpyAsync(br.w.io, io, (size_t) 2 * br.w.R * 4, cudaMemcpyHostToDevice, st);
             const int L = g_.sdsa_layers() + 1;
-            const uint8_t** h = br.row_kv_h + (size_t) slot * L * kBatchCap;
+            uint8_t** h = br.row_kv_h + (size_t) slot * L * kBatchCap;
             for (const Seg& sg : segs_)
                 for (int r = sg.row0; r < sg.row0 + sg.rows; ++r)
                     for (int l = 0; l + 1 < L; ++l)

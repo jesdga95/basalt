@@ -229,7 +229,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
             }
             cudaMemcpyAsync(br.dr.io, br.dr.io_h, (size_t) (kMaxDrafts + 1) * S * 4, cudaMemcpyHostToDevice, st);
             const int L = g_.sdsa_layers() + 1;
-            const uint8_t** h = br.row_kv_h + (size_t) slot * L * kBatchCap;
+            uint8_t** h = br.row_kv_h + (size_t) slot * L * kBatchCap;
             for (const Seg& sg : segs_)
                 h[(size_t) (L - 1) * kBatchCap + sg.row0] =
                     (rank == 0 ? sg.s->mtp_cache_.kv : sg.s->r1_.mtp_cache.kv);
