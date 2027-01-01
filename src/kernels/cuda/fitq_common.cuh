@@ -210,10 +210,16 @@ struct FitqStep1Lane<true> {
 };
 
 // Per-lane precomputed indices for register-only warp-shuffle V=4 decoding (steps lane and lane+32).
+template <int CodeIdx, bool Enable = (CodeIdx >= 5)>
+struct FitqV4Lane {
+    __device__ __forceinline__ explicit FitqV4Lane(int) {}
+};
+
 template <int CodeIdx>
-struct FitqV4Lane : private FitqFine3Lane<FitqTraits<CodeIdx>::f_bits == 3>,
-                    private FitqStep1Lane<!(FitqTraits<CodeIdx>::kS_c == 8 && FitqTraits<CodeIdx>::L == 32 &&
-                                            FitqTraits<CodeIdx>::wc == 16)> {
+struct FitqV4Lane<CodeIdx, true>
+    : private FitqFine3Lane<FitqTraits<CodeIdx>::f_bits == 3>,
+      private FitqStep1Lane<!(FitqTraits<CodeIdx>::kS_c == 8 && FitqTraits<CodeIdx>::L == 32 &&
+                              FitqTraits<CodeIdx>::wc == 16)> {
     using T = FitqTraits<CodeIdx>;
     static constexpr bool kByteAlignedStep = (T::kS_c == 8 && T::L == 32 && T::wc == 16);
     using Fine3Base = FitqFine3Lane<T::f_bits == 3>;
@@ -411,52 +417,6 @@ __device__ __forceinline__ void decode_tile_s8_warp(const uint32_t* w, uint32_t*
     __syncwarp();
     for (int t = lane; t < T::n_steps; t += 32) decode_step_to_s8<CodeIdx>(s_words, t, sm256);
     __syncwarp();
-}
-
-// Runtime-code variant for dequant kernels (keeps code size small).
-__device__ __forceinline__ void decode_ring_u8_rt(int type, const uint32_t* w, uint8_t out256[256]) {
-    const FitqDevDesc& c = kDevCodes[type - cpu::kFitqTypeBase];
-    const int n_steps = 256 / c.V;
-    const int wc = (n_steps * c.kS_c + 31) / 32;
-    const int B = n_steps * c.kS_c;
-    const uint32_t l_mask = (c.L == 32) ? 0xFFFFFFFFu : ((1u << c.L) - 1u);
-    const uint32_t* pw = w + wc;
-    for (int t = 0; t < n_steps; ++t) {
-        int s0 = (t + 1) * c.kS_c - c.L;
-        if (s0 < 0) s0 += B;
-        const int wi = s0 >> 5, off = s0 & 31;
-        const uint32_t st = __funnelshift_l(w[(wi + 1 < wc) ? (wi + 1) : 0], w[wi], off) & l_mask;
-        const int ph = t & 3;
-        const uint32_t A = st * kK0[ph], Bw = st * kK1[ph];
-        uint32_t fw = 0u;
-        if (c.f_bits == 1) fw = (pw[t >> 3] >> (t & 7)) & 0x01010101u;
-        else if (c.f_bits == 2) fw = (pw[t >> 2] >> (2 * (t & 3))) & 0x03030303u;
-        else if (c.f_bits == 4) fw = (pw[t >> 1] >> (4 * (t & 1))) & 0x0F0F0F0Fu;
-        else if (c.f_bits == 3) {
-            const int g = t >> 3, s = t & 7;
-            const uint32_t u0 = pw[3 * g + 0], u1 = pw[3 * g + 1], u2 = pw[3 * g + 2];
-            if (s == 0) fw = u0 & 0x07070707u;
-            else if (s == 1) fw = (u0 >> 3) & 0x07070707u;
-            else if (s == 2) fw = u1 & 0x07070707u;
-            else if (s == 3) fw = (u1 >> 3) & 0x07070707u;
-            else if (s == 4) fw = u2 & 0x07070707u;
-            else if (s == 5) fw = (u2 >> 3) & 0x07070707u;
-            else if (s == 6) fw = ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
-            else fw = ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u);
-        }
-        const int nq = c.V / 4;
-        for (int qi = 0; qi < nq; ++qi) {
-            uint32_t cw = 0u;
-            if (c.mode_id == 1) cw = q2_dev((qi == 0) ? A : Bw);
-            else if (c.mode_id == 2) cw = q2_dev(A) + (Bw & 0x0F0F0F0Fu);
-            else if (c.mode_id == 3) cw = q2_dev(A) + q2_dev(Bw);
-            else if (c.mode_id == 16) cw = (qi == 0) ? (A & 0x0F0F0F0Fu) : ((A >> 4) & 0x0F0F0F0Fu);
-            else if (c.mode_id == 17) cw = ((A - ((A >> 1) & 0x55555555u)) >> (2 * qi)) & 0x03030303u;
-            else cw = (A >> (2 * qi)) & 0x03030303u;
-            *reinterpret_cast<uint32_t*>(out256 + t * c.V + 4 * qi) =
-                (c.f_bits > 0) ? ((uint32_t) c.sc * cw + (uint32_t) c.delta * fw) : cw;
-        }
-    }
 }
 
 __device__ __forceinline__ int group_of_entry(const int32_t* grp_start, int ng, int e) {

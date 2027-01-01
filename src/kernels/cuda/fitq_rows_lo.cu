@@ -14,7 +14,7 @@ using fitq_dev::KSplitRedSmem;
 using fitq_dev::WarpTileSmem;
 
 template <int CodeIdx>
-__global__ void __launch_bounds__(kRowsWarps * 32) fitq_expert_lo_kernel(FitqExpertRowsArgs a) {
+__global__ void __launch_bounds__(kRowsWarps * 32, 4) fitq_expert_lo_kernel(FitqExpertRowsArgs a) {
     __shared__ KSplitRedSmem red;
     if constexpr (CodeIdx < 5) {
         __shared__ WarpTileSmem smem[kRowsWarps];
@@ -25,7 +25,7 @@ __global__ void __launch_bounds__(kRowsWarps * 32) fitq_expert_lo_kernel(FitqExp
 }
 
 template <int CodeIdx, bool SplitK>
-__global__ void __launch_bounds__(kRowsWarps * 32) fitq_dense_lo_dec_kernel(FitqDenseRowsArgs a) {
+__global__ void __launch_bounds__(kRowsWarps * 32, 4) fitq_dense_lo_dec_kernel(FitqDenseRowsArgs a) {
     __shared__ KSplitRedSmem red;
     if constexpr (CodeIdx < 5) {
         __shared__ WarpTileSmem smem[kRowsWarps];
@@ -36,7 +36,7 @@ __global__ void __launch_bounds__(kRowsWarps * 32) fitq_dense_lo_dec_kernel(Fitq
 }
 
 template <int CodeIdx, int NT>
-__global__ void __launch_bounds__(kRowsWarps * 32) fitq_dense_lo_ws_kernel(FitqDenseRowsArgs a) {
+__global__ void __launch_bounds__(kRowsWarps * 32, 2) fitq_dense_lo_ws_kernel(FitqDenseRowsArgs a) {
     if constexpr (CodeIdx < 5) {
         __shared__ WarpTileSmem smem[kRowsWarps];
         fitq_dev::fitq_dense_ws_stage<CodeIdx, NT>(blockIdx.x, blockIdx.y, threadIdx.x, smem, a);

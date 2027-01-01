@@ -49,6 +49,62 @@ __device__ __forceinline__ void had128_stride_dev(float* v, int stride) {
     for (int i = 0; i < 128; ++i) v[i * stride] *= inv_sqrt128;
 }
 
+__device__ __forceinline__ void decode_ring_to_smem_rt(int type, const uint32_t* __restrict__ w,
+                                                       const float* __restrict__ s_row_tile, float unit,
+                                                       float* __restrict__ smem_tile, int stride) {
+    const fitq_dev::FitqDevDesc& c = fitq_dev::kDevCodes[type - cpu::kFitqTypeBase];
+    const int n_steps = 256 / c.V;
+    const int wc = (n_steps * c.kS_c + 31) / 32;
+    const int B = n_steps * c.kS_c;
+    const uint32_t l_mask = (c.L == 32) ? 0xFFFFFFFFu : ((1u << c.L) - 1u);
+    const uint32_t* pw = w + wc;
+    for (int t = 0; t < n_steps; ++t) {
+        int s0 = (t + 1) * c.kS_c - c.L;
+        if (s0 < 0) s0 += B;
+        const int wi = s0 >> 5, off = s0 & 31;
+        const uint32_t st =
+            __funnelshift_l(__ldg(w + ((wi + 1 < wc) ? (wi + 1) : 0)), __ldg(w + wi), off) & l_mask;
+        const int ph = t & 3;
+        const uint32_t A = st * fitq_dev::kK0[ph], Bw = st * fitq_dev::kK1[ph];
+        uint32_t fw = 0u;
+        if (c.f_bits == 1) fw = (__ldg(pw + (t >> 3)) >> (t & 7)) & 0x01010101u;
+        else if (c.f_bits == 2) fw = (__ldg(pw + (t >> 2)) >> (2 * (t & 3))) & 0x03030303u;
+        else if (c.f_bits == 4) fw = (__ldg(pw + (t >> 1)) >> (4 * (t & 1))) & 0x0F0F0F0Fu;
+        else if (c.f_bits == 3) {
+            const int g = t >> 3, s = t & 7;
+            const uint32_t u0 = __ldg(pw + 3 * g + 0);
+            const uint32_t u1 = __ldg(pw + 3 * g + 1);
+            const uint32_t u2 = __ldg(pw + 3 * g + 2);
+            if (s == 0) fw = u0 & 0x07070707u;
+            else if (s == 1) fw = (u0 >> 3) & 0x07070707u;
+            else if (s == 2) fw = u1 & 0x07070707u;
+            else if (s == 3) fw = (u1 >> 3) & 0x07070707u;
+            else if (s == 4) fw = u2 & 0x07070707u;
+            else if (s == 5) fw = (u2 >> 3) & 0x07070707u;
+            else if (s == 6) fw = ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
+            else fw = ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u);
+        }
+        const int nq = c.V / 4;
+        for (int qi = 0; qi < nq; ++qi) {
+            uint32_t cw = 0u;
+            if (c.mode_id == 1) cw = fitq_dev::q2_dev((qi == 0) ? A : Bw);
+            else if (c.mode_id == 2) cw = fitq_dev::q2_dev(A) + (Bw & 0x0F0F0F0Fu);
+            else if (c.mode_id == 3) cw = fitq_dev::q2_dev(A) + fitq_dev::q2_dev(Bw);
+            else if (c.mode_id == 16) cw = (qi == 0) ? (A & 0x0F0F0F0Fu) : ((A >> 4) & 0x0F0F0F0Fu);
+            else if (c.mode_id == 17) cw = ((A - ((A >> 1) & 0x55555555u)) >> (2 * qi)) & 0x03030303u;
+            else cw = (A >> (2 * qi)) & 0x03030303u;
+            const uint32_t qword = (c.f_bits > 0) ? ((uint32_t) c.sc * cw + (uint32_t) c.delta * fw) : cw;
+            const int idx0 = t * c.V + 4 * qi;
+            const int rr = idx0 >> 4;
+            const int cc0 = idx0 & 15;
+            const float sr = __ldg(s_row_tile + rr) * unit;
+            float* dst_row = smem_tile + rr * stride + cc0;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) dst_row[e] = ((float) ((qword >> (8 * e)) & 0xFFu) - c.centre) * sr;
+        }
+    }
+}
+
 // One CTA decodes and unrotates one 128x128 block: W = diag(s_out) H_128 diag(s_row * unit) Q H_128 diag(s_in).
 // Grid: (n_in / 128, n_out / 128, n_mats), 128 threads.
 __global__ void __launch_bounds__(128) fitq_dequant_f16_kernel(int type, FitqDqArgs args) {
@@ -60,24 +116,15 @@ __global__ void __launch_bounds__(128) fitq_dequant_f16_kernel(int type, FitqDqA
     const fitq_dev::FitqDevDesc& cd = fitq_dev::kDevCodes[type - cpu::kFitqTypeBase];
     const int kt_n = M.n_in / 16;
 
-    // 1. Decode all 8x8 = 64 tiles of size 16x16 into padded shared memory [128][129].
+    // 1. Decode all 8x8 = 64 tiles of size 16x16 directly into padded shared memory [128][129].
     if (tx < 64) {
         const int tr = tx >> 3;
         const int tc = tx & 7;
         const int band = (r0 >> 4) + tr;
         const int kt = (c0 >> 4) + tc;
-        uint32_t words[48];
         const uint32_t* src = M.w + ((size_t) band * (size_t) kt_n + (size_t) kt) * (size_t) cd.W;
-        for (int i = 0; i < cd.W; ++i) words[i] = src[i];
-        uint8_t q[256];
-        fitq_dev::decode_ring_u8_rt(type, words, q);
-        const float unit = *M.unit_ptr;
-        for (int rr = 0; rr < 16; ++rr) {
-            const int r = tr * 16 + rr;
-            const float sr = M.s_row[r0 + r] * unit;
-            float* dst_row = smem + r * kTileStride + tc * 16;
-            for (int cc = 0; cc < 16; ++cc) dst_row[cc] = ((float) q[rr * 16 + cc] - cd.centre) * sr;
-        }
+        decode_ring_to_smem_rt(type, src, M.s_row + r0 + tr * 16, *M.unit_ptr,
+                               smem + tr * 16 * kTileStride + tc * 16, kTileStride);
     }
     __syncthreads();
 

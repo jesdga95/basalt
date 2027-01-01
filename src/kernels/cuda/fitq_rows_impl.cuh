@@ -213,13 +213,9 @@ __device__ __forceinline__ void fitq_band_ws_warp(const uint32_t* w_band, const 
     const FitqV4Lane<CodeIdx> v4(lane);
 
     float acc[NT][4];
-    float b0[NT], b1[NT];
-    int vtok[NT];
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
         acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
-        b0[nt] = b1[nt] = 0.0f;
-        vtok[nt] = max(0, min(8, n_tok_total - nt * 8));
     }
     for (int blk = 0; blk < n_blocks; ++blk) {
         int32_t isum[NT][4];
@@ -232,8 +228,9 @@ __device__ __forceinline__ void fitq_band_ws_warp(const uint32_t* w_band, const 
             decode_a_pair<CodeIdx>(w_band + (size_t) kt0 * (size_t) T::W, lane, &v4, ws, af);
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
+                const int vt = max(0, min(8, n_tok_total - nt * 8));
                 uint32_t bx0 = 0u, bx1 = 0u;
-                if (gid < vtok[nt]) {
+                if (gid < vt) {
                     const int8_t* ar = a_base + (size_t) (t_base + nt * 8 + gid) * (size_t) act_stride_k + (size_t) kt0 * 16;
                     bx0 = *reinterpret_cast<const uint32_t*>(ar + tid * 4);
                     bx1 = *reinterpret_cast<const uint32_t*>(ar + 16 + tid * 4);
@@ -243,23 +240,29 @@ __device__ __forceinline__ void fitq_band_ws_warp(const uint32_t* w_band, const 
         }
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt) {
+            const int vt = max(0, min(8, n_tok_total - nt * 8));
             const int t0 = t_base + nt * 8;
-            const bool c0 = (tid * 2 + 0 < vtok[nt]);
-            const bool c1 = (tid * 2 + 1 < vtok[nt]);
+            const bool c0 = (tid * 2 + 0 < vt);
+            const bool c1 = (tid * 2 + 1 < vt);
             const float s0 = c0 ? sc_base[(size_t) (t0 + tid * 2 + 0) * (size_t) n_sc_blocks + blk] : 0.0f;
             const float s1 = c1 ? sc_base[(size_t) (t0 + tid * 2 + 1) * (size_t) n_sc_blocks + blk] : 0.0f;
-            acc[nt][0] = fmaf((float) isum[nt][0], s0, acc[nt][0]);
-            acc[nt][1] = fmaf((float) isum[nt][1], s1, acc[nt][1]);
-            acc[nt][2] = fmaf((float) isum[nt][2], s0, acc[nt][2]);
-            acc[nt][3] = fmaf((float) isum[nt][3], s1, acc[nt][3]);
-            if (c0) b0[nt] = fmaf(s0, (float) sa_base[(size_t) (t0 + tid * 2 + 0) * (size_t) n_sc_blocks + blk], b0[nt]);
-            if (c1) b1[nt] = fmaf(s1, (float) sa_base[(size_t) (t0 + tid * 2 + 1) * (size_t) n_sc_blocks + blk], b1[nt]);
+            const float sa0 = (c0 && T::c_eff != 0.0f)
+                                  ? (-T::c_eff * (float) sa_base[(size_t) (t0 + tid * 2 + 0) * (size_t) n_sc_blocks + blk])
+                                  : 0.0f;
+            const float sa1 = (c1 && T::c_eff != 0.0f)
+                                  ? (-T::c_eff * (float) sa_base[(size_t) (t0 + tid * 2 + 1) * (size_t) n_sc_blocks + blk])
+                                  : 0.0f;
+            acc[nt][0] = fmaf((float) isum[nt][0] + sa0, s0, acc[nt][0]);
+            acc[nt][1] = fmaf((float) isum[nt][1] + sa1, s1, acc[nt][1]);
+            acc[nt][2] = fmaf((float) isum[nt][2] + sa0, s0, acc[nt][2]);
+            acc[nt][3] = fmaf((float) isum[nt][3] + sa1, s1, acc[nt][3]);
         }
     }
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
-        if (vtok[nt] > 0)
-            write_band_epilogue(s_row_band, unit, T::c_eff, acc[nt], b0[nt], b1[nt], vtok[nt],
+        const int vt = max(0, min(8, n_tok_total - nt * 8));
+        if (vt > 0)
+            write_band_epilogue(s_row_band, unit, 0.0f, acc[nt], 0.0f, 0.0f, vt,
                                 t_base + nt * 8, gid, tid, y_base, ld_y, r_base);
     }
 }
