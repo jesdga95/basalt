@@ -1,0 +1,542 @@
+{
+  "label": "agnes_nvfp4",
+  "n": 72,
+  "passed": 37,
+  "pass_at_1": 0.5138888888888888,
+  "by_difficulty": {
+    "easy": {
+      "passed": 22,
+      "n": 24,
+      "rate": 0.9166666666666666
+    },
+    "hard": {
+      "passed": 5,
+      "n": 24,
+      "rate": 0.20833333333333334
+    },
+    "medium": {
+      "passed": 10,
+      "n": 24,
+      "rate": 0.4166666666666667
+    }
+  },
+  "by_platform": {
+    "atcoder": {
+      "passed": 18,
+      "n": 36,
+      "rate": 0.5
+    },
+    "leetcode": {
+      "passed": 19,
+      "n": 36,
+      "rate": 0.5277777777777778
+    }
+  },
+  "eval_wall_s": 10.74,
+  "detail": {
+    "abc387_a": {
+      "question_id": "abc387_a",
+      "passed": true,
+      "tests_total": 44,
+      "tests_passed": 44,
+      "error": null
+    },
+    "abc387_b": {
+      "question_id": "abc387_b",
+      "passed": false,
+      "tests_total": 2,
+      "tests_passed": 1,
+      "error": null
+    },
+    "abc388_a": {
+      "question_id": "abc388_a",
+      "passed": true,
+      "tests_total": 42,
+      "tests_passed": 42,
+      "error": null
+    },
+    "abc388_b": {
+      "question_id": "abc388_b",
+      "passed": true,
+      "tests_total": 42,
+      "tests_passed": 42,
+      "error": null
+    },
+    "abc389_a": {
+      "question_id": "abc389_a",
+      "passed": true,
+      "tests_total": 42,
+      "tests_passed": 42,
+      "error": null
+    },
+    "abc389_b": {
+      "question_id": "abc389_b",
+      "passed": true,
+      "tests_total": 42,
+      "tests_passed": 42,
+      "error": null
+    },
+    "abc390_a": {
+      "question_id": "abc390_a",
+      "passed": true,
+      "tests_total": 44,
+      "tests_passed": 44,
+      "error": null
+    },
+    "abc390_b": {
+      "question_id": "abc390_b",
+      "passed": true,
+      "tests_total": 43,
+      "tests_passed": 43,
+      "error": null
+    },
+    "abc391_a": {
+      "question_id": "abc391_a",
+      "passed": true,
+      "tests_total": 42,
+      "tests_passed": 42,
+      "error": null
+    },
+    "abc391_b": {
+      "question_id": "abc391_b",
+      "passed": true,
+      "tests_total": 42,
+      "tests_passed": 42,
+      "error": null
+    },
+    "abc392_a": {
+      "question_id": "abc392_a",
+      "passed": true,
+      "tests_total": 42,
+      "tests_passed": 42,
+      "error": null
+    },
+    "abc392_b": {
+      "question_id": "abc392_b",
+      "passed": true,
+      "tests_total": 43,
+      "tests_passed": 43,
+      "error": null
+    },
+    "3708": {
+      "question_id": "3708",
+      "passed": true,
+      "tests_total": 34,
+      "tests_passed": 34,
+      "error": null
+    },
+    "3747": {
+      "question_id": "3747",
+      "passed": true,
+      "tests_total": 33,
+      "tests_passed": 33,
+      "error": null
+    },
+    "3731": {
+      "question_id": "3731",
+      "passed": true,
+      "tests_total": 33,
+      "tests_passed": 33,
+      "error": null
+    },
+    "3704": {
+      "question_id": "3704",
+      "passed": true,
+      "tests_total": 34,
+      "tests_passed": 34,
+      "error": null
+    },
+    "3736": {
+      "question_id": "3736",
+      "passed": true,
+      "tests_total": 34,
+      "tests_passed": 34,
+      "error": null
+    },
+    "3753": {
+      "question_id": "3753",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "3723": {
+      "question_id": "3723",
+      "passed": true,
+      "tests_total": 33,
+      "tests_passed": 33,
+      "error": null
+    },
+    "3709": {
+      "question_id": "3709",
+      "passed": true,
+      "tests_total": 33,
+      "tests_passed": 33,
+      "error": null
+    },
+    "3768": {
+      "question_id": "3768",
+      "passed": true,
+      "tests_total": 33,
+      "tests_passed": 33,
+      "error": null
+    },
+    "3778": {
+      "question_id": "3778",
+      "passed": true,
+      "tests_total": 33,
+      "tests_passed": 33,
+      "error": null
+    },
+    "3705": {
+      "question_id": "3705",
+      "passed": true,
+      "tests_total": 34,
+      "tests_passed": 34,
+      "error": null
+    },
+    "3799": {
+      "question_id": "3799",
+      "passed": true,
+      "tests_total": 35,
+      "tests_passed": 35,
+      "error": null
+    },
+    "abc387_c": {
+      "question_id": "abc387_c",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "abc388_c": {
+      "question_id": "abc388_c",
+      "passed": true,
+      "tests_total": 43,
+      "tests_passed": 43,
+      "error": null
+    },
+    "abc388_d": {
+      "question_id": "abc388_d",
+      "passed": true,
+      "tests_total": 43,
+      "tests_passed": 43,
+      "error": null
+    },
+    "abc389_d": {
+      "question_id": "abc389_d",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "abc390_c": {
+      "question_id": "abc390_c",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "abc390_d": {
+      "question_id": "abc390_d",
+      "passed": false,
+      "tests_total": 4,
+      "tests_passed": 3,
+      "error": null
+    },
+    "arc191_a": {
+      "question_id": "arc191_a",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "abc391_d": {
+      "question_id": "abc391_d",
+      "passed": true,
+      "tests_total": 42,
+      "tests_passed": 42,
+      "error": null
+    },
+    "abc392_c": {
+      "question_id": "abc392_c",
+      "passed": true,
+      "tests_total": 42,
+      "tests_passed": 42,
+      "error": null
+    },
+    "abc392_d": {
+      "question_id": "abc392_d",
+      "passed": false,
+      "tests_total": 3,
+      "tests_passed": 2,
+      "error": null
+    },
+    "arc192_a": {
+      "question_id": "arc192_a",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "abc394_c": {
+      "question_id": "abc394_c",
+      "passed": true,
+      "tests_total": 43,
+      "tests_passed": 43,
+      "error": null
+    },
+    "3677": {
+      "question_id": "3677",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "3720": {
+      "question_id": "3720",
+      "passed": true,
+      "tests_total": 44,
+      "tests_passed": 44,
+      "error": null
+    },
+    "3714": {
+      "question_id": "3714",
+      "passed": false,
+      "tests_total": 4,
+      "tests_passed": 3,
+      "error": null
+    },
+    "3737": {
+      "question_id": "3737",
+      "passed": true,
+      "tests_total": 42,
+      "tests_passed": 42,
+      "error": null
+    },
+    "3721": {
+      "question_id": "3721",
+      "passed": true,
+      "tests_total": 43,
+      "tests_passed": 43,
+      "error": null
+    },
+    "3751": {
+      "question_id": "3751",
+      "passed": false,
+      "tests_total": 2,
+      "tests_passed": 1,
+      "error": null
+    },
+    "3743": {
+      "question_id": "3743",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "3754": {
+      "question_id": "3754",
+      "passed": true,
+      "tests_total": 42,
+      "tests_passed": 42,
+      "error": null
+    },
+    "3748": {
+      "question_id": "3748",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "3760": {
+      "question_id": "3760",
+      "passed": true,
+      "tests_total": 43,
+      "tests_passed": 43,
+      "error": null
+    },
+    "3763": {
+      "question_id": "3763",
+      "passed": false,
+      "tests_total": 2,
+      "tests_passed": 1,
+      "error": null
+    },
+    "3771": {
+      "question_id": "3771",
+      "passed": false,
+      "tests_total": 23,
+      "tests_passed": 22,
+      "error": null
+    },
+    "abc387_f": {
+      "question_id": "abc387_f",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "abc388_e": {
+      "question_id": "abc388_e",
+      "passed": false,
+      "tests_total": 5,
+      "tests_passed": 4,
+      "error": null
+    },
+    "abc388_f": {
+      "question_id": "abc388_f",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "abc388_g": {
+      "question_id": "abc388_g",
+      "passed": true,
+      "tests_total": 42,
+      "tests_passed": 42,
+      "error": null
+    },
+    "arc190_a": {
+      "question_id": "arc190_a",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "arc190_c": {
+      "question_id": "arc190_c",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "arc190_d": {
+      "question_id": "arc190_d",
+      "passed": true,
+      "tests_total": 43,
+      "tests_passed": 43,
+      "error": null
+    },
+    "abc389_e": {
+      "question_id": "abc389_e",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "abc389_f": {
+      "question_id": "abc389_f",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "abc389_g": {
+      "question_id": "abc389_g",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "abc390_e": {
+      "question_id": "abc390_e",
+      "passed": false,
+      "tests_total": 5,
+      "tests_passed": 4,
+      "error": null
+    },
+    "abc390_f": {
+      "question_id": "abc390_f",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "3674": {
+      "question_id": "3674",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "3687": {
+      "question_id": "3687",
+      "passed": false,
+      "tests_total": 4,
+      "tests_passed": 3,
+      "error": null
+    },
+    "3739": {
+      "question_id": "3739",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "3725": {
+      "question_id": "3725",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "3701": {
+      "question_id": "3701",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "3697": {
+      "question_id": "3697",
+      "passed": true,
+      "tests_total": 43,
+      "tests_passed": 43,
+      "error": null
+    },
+    "3696": {
+      "question_id": "3696",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "3762": {
+      "question_id": "3762",
+      "passed": false,
+      "tests_total": 2,
+      "tests_passed": 1,
+      "error": null
+    },
+    "3692": {
+      "question_id": "3692",
+      "passed": true,
+      "tests_total": 44,
+      "tests_passed": 44,
+      "error": null
+    },
+    "3733": {
+      "question_id": "3733",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    },
+    "3781": {
+      "question_id": "3781",
+      "passed": true,
+      "tests_total": 43,
+      "tests_passed": 43,
+      "error": null
+    },
+    "3783": {
+      "question_id": "3783",
+      "passed": false,
+      "tests_total": 1,
+      "tests_passed": 0,
+      "error": null
+    }
+  }
+}

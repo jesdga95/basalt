@@ -1,0 +1,1773 @@
+[
+  {
+    "idx": 0,
+    "task_id": "py_lru_ttl",
+    "domain": "python",
+    "title": "Thread-safe TTL LRU cache eviction & refresh bugs",
+    "model_id": "Agnes-3.1-Flash",
+    "passed_visible": true,
+    "passed": false,
+    "turns": 5,
+    "tool_calls": 5,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 1071,
+    "prompt_tokens": 9604,
+    "reasoning_chars": 1635,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 5.897,
+    "wall_s": 6.314,
+    "tps": 181.63,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 28,
+        "reasoning_chars": 52,
+        "n_tool_calls": 1,
+        "wall_s": 0.49,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 53,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.26,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 830,
+        "reasoning_chars": 1583,
+        "n_tool_calls": 1,
+        "wall_s": 4.2,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.2,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "stop",
+        "completion_tokens": 144,
+        "reasoning_chars": 0,
+        "n_tool_calls": 0,
+        "wall_s": 0.75,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 1,
+    "task_id": "py_dag_sched",
+    "domain": "python",
+    "title": "DAG task scheduler priority ordering, waves, and cycle detection",
+    "model_id": "Agnes-3.1-Flash",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 8,
+    "tool_calls": 8,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 3872,
+    "prompt_tokens": 22367,
+    "reasoning_chars": 6819,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 16.003,
+    "wall_s": 16.691,
+    "tps": 241.96,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 30,
+        "reasoning_chars": 69,
+        "n_tool_calls": 1,
+        "wall_s": 0.57,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 53,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.43,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 924,
+        "reasoning_chars": 473,
+        "n_tool_calls": 1,
+        "wall_s": 2.95,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1148,
+        "reasoning_chars": 1627,
+        "n_tool_calls": 1,
+        "wall_s": 4.48,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.23,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 987,
+        "reasoning_chars": 2827,
+        "n_tool_calls": 1,
+        "wall_s": 3.99,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.18,
+        "loop": false
+      },
+      {
+        "turn": 8,
+        "finish_reason": "stop",
+        "completion_tokens": 698,
+        "reasoning_chars": 1823,
+        "n_tool_calls": 0,
+        "wall_s": 3.17,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 2,
+    "task_id": "py_rate_limiter",
+    "domain": "python",
+    "title": "Hybrid rate limiter fractional refill & retry_after calculation",
+    "model_id": "Agnes-3.1-Flash",
+    "passed_visible": true,
+    "passed": false,
+    "turns": 5,
+    "tool_calls": 5,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 4022,
+    "prompt_tokens": 10003,
+    "reasoning_chars": 13158,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 21.883,
+    "wall_s": 22.351,
+    "tps": 183.79,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 22,
+        "reasoning_chars": 35,
+        "n_tool_calls": 1,
+        "wall_s": 0.25,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 55,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.2,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 3598,
+        "reasoning_chars": 13123,
+        "n_tool_calls": 1,
+        "wall_s": 19.88,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.2,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "stop",
+        "completion_tokens": 331,
+        "reasoning_chars": 0,
+        "n_tool_calls": 0,
+        "wall_s": 1.35,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 4,
+    "task_id": "py_ini_merge",
+    "domain": "python",
+    "title": "Layered INI config parser with ${section.key} interpolation",
+    "model_id": "Agnes-3.1-Flash",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 7,
+    "tool_calls": 7,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 3860,
+    "prompt_tokens": 14729,
+    "reasoning_chars": 12105,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 18.005,
+    "wall_s": 18.609,
+    "tps": 214.39,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 26,
+        "reasoning_chars": 52,
+        "n_tool_calls": 1,
+        "wall_s": 0.28,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 54,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.19,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 2661,
+        "reasoning_chars": 8269,
+        "n_tool_calls": 1,
+        "wall_s": 11.49,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 652,
+        "reasoning_chars": 2900,
+        "n_tool_calls": 1,
+        "wall_s": 3.88,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 119,
+        "reasoning_chars": 24,
+        "n_tool_calls": 1,
+        "wall_s": 0.39,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.16,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "stop",
+        "completion_tokens": 332,
+        "reasoning_chars": 860,
+        "n_tool_calls": 0,
+        "wall_s": 1.61,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 3,
+    "task_id": "py_csv_stream",
+    "domain": "python",
+    "title": "Streaming RFC-4180 CSV parser (quoted newlines, BOM, escapes)",
+    "model_id": "Agnes-3.1-Flash",
+    "passed_visible": false,
+    "passed": false,
+    "turns": 8,
+    "tool_calls": 9,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 7434,
+    "prompt_tokens": 19365,
+    "reasoning_chars": 21138,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 36.141,
+    "wall_s": 37.0,
+    "tps": 205.69,
+    "stop_reason": "max_turns",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 24,
+        "reasoning_chars": 41,
+        "n_tool_calls": 1,
+        "wall_s": 0.27,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 55,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.2,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 3300,
+        "reasoning_chars": 11264,
+        "n_tool_calls": 1,
+        "wall_s": 17.27,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.23,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1033,
+        "reasoning_chars": 3529,
+        "n_tool_calls": 1,
+        "wall_s": 6.35,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 2285,
+        "reasoning_chars": 6304,
+        "n_tool_calls": 1,
+        "wall_s": 10.12,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.24,
+        "loop": false
+      },
+      {
+        "turn": 8,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 705,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 1.46,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 5,
+    "task_id": "py_semver_range",
+    "domain": "python",
+    "title": "SemVer 2.0 prerelease precedence & caret/tilde constraint matching",
+    "model_id": "Agnes-3.1-Flash",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 8,
+    "tool_calls": 9,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 13978,
+    "prompt_tokens": 28044,
+    "reasoning_chars": 35727,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 56.679,
+    "wall_s": 57.34,
+    "tps": 246.62,
+    "stop_reason": "max_turns",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 23,
+        "reasoning_chars": 35,
+        "n_tool_calls": 1,
+        "wall_s": 0.28,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 55,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.2,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 7189,
+        "reasoning_chars": 18979,
+        "n_tool_calls": 1,
+        "wall_s": 32.38,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.26,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 309,
+        "reasoning_chars": 469,
+        "n_tool_calls": 1,
+        "wall_s": 1.2,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.17,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 6205,
+        "reasoning_chars": 16244,
+        "n_tool_calls": 1,
+        "wall_s": 21.51,
+        "loop": false
+      },
+      {
+        "turn": 8,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 165,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.68,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 7,
+    "task_id": "py_ledger_tx",
+    "domain": "python",
+    "title": "Double-entry accounting ledger with Decimal precision & idempotency",
+    "model_id": "Agnes-3.1-Flash",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 6,
+    "tool_calls": 6,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 3338,
+    "prompt_tokens": 14680,
+    "reasoning_chars": 8163,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 18.689,
+    "wall_s": 19.16,
+    "tps": 178.61,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 24,
+        "reasoning_chars": 41,
+        "n_tool_calls": 1,
+        "wall_s": 0.28,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 54,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.2,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1686,
+        "reasoning_chars": 3761,
+        "n_tool_calls": 1,
+        "wall_s": 8.71,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1350,
+        "reasoning_chars": 4361,
+        "n_tool_calls": 1,
+        "wall_s": 7.98,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.21,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "stop",
+        "completion_tokens": 208,
+        "reasoning_chars": 0,
+        "n_tool_calls": 0,
+        "wall_s": 1.31,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 6,
+    "task_id": "py_diff_patch",
+    "domain": "python",
+    "title": "Unified diff multi-hunk applier with context check & offset tracking",
+    "model_id": "Agnes-3.1-Flash",
+    "passed_visible": false,
+    "passed": false,
+    "turns": 8,
+    "tool_calls": 9,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 22738,
+    "prompt_tokens": 25757,
+    "reasoning_chars": 80799,
+    "length_hits": 0,
+    "loop_hits": 1,
+    "loop_any": true,
+    "model_wall_s": 84.65,
+    "wall_s": 85.306,
+    "tps": 268.61,
+    "stop_reason": "max_turns",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 21,
+        "reasoning_chars": 30,
+        "n_tool_calls": 1,
+        "wall_s": 0.24,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 55,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.19,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 5954,
+        "reasoning_chars": 20522,
+        "n_tool_calls": 1,
+        "wall_s": 31.37,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 15797,
+        "reasoning_chars": 59026,
+        "n_tool_calls": 1,
+        "wall_s": 49.02,
+        "loop": true
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 367,
+        "reasoning_chars": 1221,
+        "n_tool_calls": 1,
+        "wall_s": 2.41,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 201,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.62,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 327,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.71,
+        "loop": false
+      },
+      {
+        "turn": 8,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.08,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 8,
+    "task_id": "cpp_ringbuf",
+    "domain": "cpp20",
+    "title": "C++20 move-only RingBuffer wrap-around, destruction & resize bugs",
+    "model_id": "Agnes-3.1-Flash",
+    "passed_visible": false,
+    "passed": false,
+    "turns": 8,
+    "tool_calls": 9,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 7943,
+    "prompt_tokens": 31011,
+    "reasoning_chars": 12414,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 27.365,
+    "wall_s": 28.549,
+    "tps": 290.26,
+    "stop_reason": "max_turns",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 21,
+        "reasoning_chars": 29,
+        "n_tool_calls": 1,
+        "wall_s": 0.28,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 55,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.23,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 4688,
+        "reasoning_chars": 11261,
+        "n_tool_calls": 1,
+        "wall_s": 19.14,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.27,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1705,
+        "reasoning_chars": 585,
+        "n_tool_calls": 1,
+        "wall_s": 3.69,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.28,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 249,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.76,
+        "loop": false
+      },
+      {
+        "turn": 8,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1193,
+        "reasoning_chars": 539,
+        "n_tool_calls": 1,
+        "wall_s": 2.71,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 10,
+    "task_id": "cpp_json_num",
+    "domain": "cpp20",
+    "title": "C++20 strict RFC-8259 JSON parser (surrogates, numbers, nesting)",
+    "model_id": "Agnes-3.1-Flash",
+    "passed_visible": false,
+    "passed": false,
+    "turns": 8,
+    "tool_calls": 9,
+    "tool_errors": 1,
+    "malformed_calls": 0,
+    "completion_tokens": 4950,
+    "prompt_tokens": 41984,
+    "reasoning_chars": 1439,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 14.112,
+    "wall_s": 16.932,
+    "tps": 350.76,
+    "stop_reason": "max_turns",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 23,
+        "reasoning_chars": 39,
+        "n_tool_calls": 1,
+        "wall_s": 0.29,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 54,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.19,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 3476,
+        "reasoning_chars": 1400,
+        "n_tool_calls": 1,
+        "wall_s": 9.71,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.38,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 228,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.71,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 28,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.13,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1109,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 2.62,
+        "loop": false
+      },
+      {
+        "turn": 8,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.09,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 11,
+    "task_id": "cpp_interval_merge",
+    "domain": "cpp20",
+    "title": "C++20 half-open IntervalSet insert, subtract, contains, span",
+    "model_id": "Agnes-3.1-Flash",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 8,
+    "tool_calls": 9,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 2831,
+    "prompt_tokens": 22459,
+    "reasoning_chars": 1164,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 9.443,
+    "wall_s": 11.329,
+    "tps": 299.81,
+    "stop_reason": "max_turns",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 20,
+        "reasoning_chars": 20,
+        "n_tool_calls": 1,
+        "wall_s": 0.24,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 54,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.31,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1054,
+        "reasoning_chars": 1144,
+        "n_tool_calls": 1,
+        "wall_s": 4.46,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.23,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 887,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 2.16,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.11,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 768,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 1.82,
+        "loop": false
+      },
+      {
+        "turn": 8,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.11,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 9,
+    "task_id": "cpp_arena",
+    "domain": "cpp20",
+    "title": "C++20 aligned multi-chunk bump arena allocator",
+    "model_id": "Agnes-3.1-Flash",
+    "passed_visible": false,
+    "passed": false,
+    "turns": 8,
+    "tool_calls": 9,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 7911,
+    "prompt_tokens": 26026,
+    "reasoning_chars": 19488,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 40.934,
+    "wall_s": 41.824,
+    "tps": 193.26,
+    "stop_reason": "max_turns",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 23,
+        "reasoning_chars": 35,
+        "n_tool_calls": 1,
+        "wall_s": 0.27,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 60,
+        "reasoning_chars": 24,
+        "n_tool_calls": 2,
+        "wall_s": 0.21,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 4922,
+        "reasoning_chars": 16488,
+        "n_tool_calls": 1,
+        "wall_s": 29.56,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.24,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1003,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 2.37,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1734,
+        "reasoning_chars": 2941,
+        "n_tool_calls": 1,
+        "wall_s": 7.72,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.24,
+        "loop": false
+      },
+      {
+        "turn": 8,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 137,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.32,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 12,
+    "task_id": "cpp_utf8_slice",
+    "domain": "cpp20",
+    "title": "C++20 strict UTF-8 validation & byte-safe truncation",
+    "model_id": "Agnes-3.1-Flash",
+    "passed_visible": true,
+    "passed": false,
+    "turns": 7,
+    "tool_calls": 7,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 6095,
+    "prompt_tokens": 18683,
+    "reasoning_chars": 8959,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 21.252,
+    "wall_s": 22.27,
+    "tps": 286.8,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 23,
+        "reasoning_chars": 35,
+        "n_tool_calls": 1,
+        "wall_s": 0.23,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 56,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.37,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 907,
+        "reasoning_chars": 1030,
+        "n_tool_calls": 1,
+        "wall_s": 3.61,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 825,
+        "reasoning_chars": 691,
+        "n_tool_calls": 1,
+        "wall_s": 2.45,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 3972,
+        "reasoning_chars": 7203,
+        "n_tool_calls": 1,
+        "wall_s": 13.35,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.25,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "stop",
+        "completion_tokens": 296,
+        "reasoning_chars": 0,
+        "n_tool_calls": 0,
+        "wall_s": 1.0,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 13,
+    "task_id": "cpp_expr_eval",
+    "domain": "cpp20",
+    "title": "C++20 expression parser (precedence, right-assoc ^, unary -, errors)",
+    "model_id": "Agnes-3.1-Flash",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 7,
+    "tool_calls": 7,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 4689,
+    "prompt_tokens": 15745,
+    "reasoning_chars": 11432,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 24.571,
+    "wall_s": 26.124,
+    "tps": 190.83,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 24,
+        "reasoning_chars": 41,
+        "n_tool_calls": 1,
+        "wall_s": 0.35,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 54,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.37,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 2185,
+        "reasoning_chars": 4157,
+        "n_tool_calls": 1,
+        "wall_s": 10.43,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1130,
+        "reasoning_chars": 4134,
+        "n_tool_calls": 1,
+        "wall_s": 6.42,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 774,
+        "reasoning_chars": 1973,
+        "n_tool_calls": 1,
+        "wall_s": 4.15,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.34,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "stop",
+        "completion_tokens": 506,
+        "reasoning_chars": 1127,
+        "n_tool_calls": 0,
+        "wall_s": 2.52,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 14,
+    "task_id": "sql_cohort_retention",
+    "domain": "sql",
+    "title": "SQLite cohort retention & deduplicated net revenue query",
+    "model_id": "Agnes-3.1-Flash",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 7,
+    "tool_calls": 7,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 1583,
+    "prompt_tokens": 17924,
+    "reasoning_chars": 2189,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 6.405,
+    "wall_s": 7.059,
+    "tps": 247.15,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 23,
+        "reasoning_chars": 35,
+        "n_tool_calls": 1,
+        "wall_s": 0.35,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 54,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.15,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 976,
+        "reasoning_chars": 1829,
+        "n_tool_calls": 1,
+        "wall_s": 3.35,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.19,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 300,
+        "reasoning_chars": 284,
+        "n_tool_calls": 1,
+        "wall_s": 1.33,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.17,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "stop",
+        "completion_tokens": 198,
+        "reasoning_chars": 41,
+        "n_tool_calls": 0,
+        "wall_s": 0.87,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 16,
+    "task_id": "sql_inventory_tx",
+    "domain": "sql",
+    "title": "SQLite warehouse order fulfillment, multi-warehouse split & rollback",
+    "model_id": "Agnes-3.1-Flash",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 6,
+    "tool_calls": 6,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 1362,
+    "prompt_tokens": 14713,
+    "reasoning_chars": 1134,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 4.58,
+    "wall_s": 5.118,
+    "tps": 297.36,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 22,
+        "reasoning_chars": 36,
+        "n_tool_calls": 1,
+        "wall_s": 0.24,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 54,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.18,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 853,
+        "reasoning_chars": 289,
+        "n_tool_calls": 1,
+        "wall_s": 2.21,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 298,
+        "reasoning_chars": 776,
+        "n_tool_calls": 1,
+        "wall_s": 1.2,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.16,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "stop",
+        "completion_tokens": 119,
+        "reasoning_chars": 33,
+        "n_tool_calls": 0,
+        "wall_s": 0.59,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 15,
+    "task_id": "sql_hierarchy_cte",
+    "domain": "sql",
+    "title": "SQLite recursive CTE subtree rollup & cycle detection",
+    "model_id": "Agnes-3.1-Flash",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 7,
+    "tool_calls": 7,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 2352,
+    "prompt_tokens": 17109,
+    "reasoning_chars": 5820,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 13.759,
+    "wall_s": 14.468,
+    "tps": 170.94,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 23,
+        "reasoning_chars": 35,
+        "n_tool_calls": 1,
+        "wall_s": 0.36,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 55,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.19,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1980,
+        "reasoning_chars": 5687,
+        "n_tool_calls": 1,
+        "wall_s": 11.74,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.24,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 165,
+        "reasoning_chars": 98,
+        "n_tool_calls": 1,
+        "wall_s": 0.57,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.17,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "stop",
+        "completion_tokens": 97,
+        "reasoning_chars": 0,
+        "n_tool_calls": 0,
+        "wall_s": 0.49,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 18,
+    "task_id": "ops_makefile_deps",
+    "domain": "ops",
+    "title": "Incremental build planner with .PHONY, diamond deps & mtime propagation",
+    "model_id": "Agnes-3.1-Flash",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 5,
+    "tool_calls": 5,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 1811,
+    "prompt_tokens": 8682,
+    "reasoning_chars": 4950,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 9.247,
+    "wall_s": 9.772,
+    "tps": 195.85,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 21,
+        "reasoning_chars": 30,
+        "n_tool_calls": 1,
+        "wall_s": 0.24,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 55,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.19,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1616,
+        "reasoning_chars": 4920,
+        "n_tool_calls": 1,
+        "wall_s": 7.99,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.21,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "stop",
+        "completion_tokens": 103,
+        "reasoning_chars": 0,
+        "n_tool_calls": 0,
+        "wall_s": 0.62,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 17,
+    "task_id": "ops_log_correlator",
+    "domain": "ops",
+    "title": "Mixed JSONL + text log parser with multiline stacktraces & percentiles",
+    "model_id": "Agnes-3.1-Flash",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 6,
+    "tool_calls": 6,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 4417,
+    "prompt_tokens": 13902,
+    "reasoning_chars": 9199,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 20.679,
+    "wall_s": 21.173,
+    "tps": 213.59,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 28,
+        "reasoning_chars": 57,
+        "n_tool_calls": 1,
+        "wall_s": 0.3,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 55,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.19,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 779,
+        "reasoning_chars": 207,
+        "n_tool_calls": 1,
+        "wall_s": 2.51,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 2856,
+        "reasoning_chars": 7460,
+        "n_tool_calls": 1,
+        "wall_s": 14.51,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.25,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "stop",
+        "completion_tokens": 683,
+        "reasoning_chars": 1475,
+        "n_tool_calls": 0,
+        "wall_s": 2.92,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 19,
+    "task_id": "ops_secret_redactor",
+    "domain": "ops",
+    "title": "High-precision secret redactor (JWT, AWS, PEM, URL creds, JSON-safe)",
+    "model_id": "Agnes-3.1-Flash",
+    "passed_visible": true,
+    "passed": false,
+    "turns": 7,
+    "tool_calls": 7,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 4786,
+    "prompt_tokens": 18599,
+    "reasoning_chars": 10803,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 16.141,
+    "wall_s": 16.721,
+    "tps": 296.52,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 21,
+        "reasoning_chars": 30,
+        "n_tool_calls": 1,
+        "wall_s": 0.26,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 55,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.22,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 2374,
+        "reasoning_chars": 5505,
+        "n_tool_calls": 1,
+        "wall_s": 8.53,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.23,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 2235,
+        "reasoning_chars": 5268,
+        "n_tool_calls": 1,
+        "wall_s": 6.41,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.22,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "stop",
+        "completion_tokens": 69,
+        "reasoning_chars": 0,
+        "n_tool_calls": 0,
+        "wall_s": 0.28,
+        "loop": false
+      }
+    ]
+  }
+]

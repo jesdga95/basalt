@@ -1,0 +1,1629 @@
+[
+  {
+    "idx": 0,
+    "task_id": "py_lru_ttl",
+    "domain": "python",
+    "title": "Thread-safe TTL LRU cache eviction & refresh bugs",
+    "model_id": "Qwen4-35B-A3B",
+    "passed_visible": true,
+    "passed": false,
+    "turns": 5,
+    "tool_calls": 5,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 993,
+    "prompt_tokens": 9043,
+    "reasoning_chars": 254,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 3.851,
+    "wall_s": 4.369,
+    "tps": 257.88,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 40,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.53,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 28,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.33,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 645,
+        "reasoning_chars": 227,
+        "n_tool_calls": 1,
+        "wall_s": 1.69,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.23,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "stop",
+        "completion_tokens": 264,
+        "reasoning_chars": 27,
+        "n_tool_calls": 0,
+        "wall_s": 1.07,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 1,
+    "task_id": "py_dag_sched",
+    "domain": "python",
+    "title": "DAG task scheduler priority ordering, waves, and cycle detection",
+    "model_id": "Qwen4-35B-A3B",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 7,
+    "tool_calls": 7,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 1455,
+    "prompt_tokens": 18517,
+    "reasoning_chars": 648,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 5.816,
+    "wall_s": 6.457,
+    "tps": 250.19,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 40,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.39,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 28,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.33,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 875,
+        "reasoning_chars": 87,
+        "n_tool_calls": 1,
+        "wall_s": 2.42,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.26,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 120,
+        "reasoning_chars": 57,
+        "n_tool_calls": 1,
+        "wall_s": 0.58,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.13,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "stop",
+        "completion_tokens": 360,
+        "reasoning_chars": 504,
+        "n_tool_calls": 0,
+        "wall_s": 1.71,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 2,
+    "task_id": "py_rate_limiter",
+    "domain": "python",
+    "title": "Hybrid rate limiter fractional refill & retry_after calculation",
+    "model_id": "Qwen4-35B-A3B",
+    "passed_visible": true,
+    "passed": false,
+    "turns": 7,
+    "tool_calls": 7,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 2963,
+    "prompt_tokens": 16756,
+    "reasoning_chars": 5712,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 11.136,
+    "wall_s": 11.852,
+    "tps": 266.08,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 41,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.3,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 43,
+        "reasoning_chars": 67,
+        "n_tool_calls": 1,
+        "wall_s": 0.29,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1698,
+        "reasoning_chars": 3451,
+        "n_tool_calls": 1,
+        "wall_s": 5.85,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.25,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 496,
+        "reasoning_chars": 1236,
+        "n_tool_calls": 1,
+        "wall_s": 1.95,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.16,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "stop",
+        "completion_tokens": 653,
+        "reasoning_chars": 958,
+        "n_tool_calls": 0,
+        "wall_s": 2.33,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 4,
+    "task_id": "py_ini_merge",
+    "domain": "python",
+    "title": "Layered INI config parser with ${section.key} interpolation",
+    "model_id": "Qwen4-35B-A3B",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 5,
+    "tool_calls": 5,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 1771,
+    "prompt_tokens": 7772,
+    "reasoning_chars": 3427,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 6.807,
+    "wall_s": 7.347,
+    "tps": 260.17,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 51,
+        "reasoning_chars": 38,
+        "n_tool_calls": 2,
+        "wall_s": 0.31,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 28,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.22,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1100,
+        "reasoning_chars": 2206,
+        "n_tool_calls": 1,
+        "wall_s": 3.6,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 99,
+        "reasoning_chars": 377,
+        "n_tool_calls": 1,
+        "wall_s": 0.6,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "stop",
+        "completion_tokens": 493,
+        "reasoning_chars": 806,
+        "n_tool_calls": 0,
+        "wall_s": 2.08,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 5,
+    "task_id": "py_semver_range",
+    "domain": "python",
+    "title": "SemVer 2.0 prerelease precedence & caret/tilde constraint matching",
+    "model_id": "Qwen4-35B-A3B",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 8,
+    "tool_calls": 9,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 6306,
+    "prompt_tokens": 28168,
+    "reasoning_chars": 9523,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 20.515,
+    "wall_s": 21.242,
+    "tps": 307.39,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 50,
+        "reasoning_chars": 36,
+        "n_tool_calls": 2,
+        "wall_s": 0.33,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 29,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.26,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 3501,
+        "reasoning_chars": 5385,
+        "n_tool_calls": 1,
+        "wall_s": 10.81,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 459,
+        "reasoning_chars": 133,
+        "n_tool_calls": 2,
+        "wall_s": 1.45,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.21,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 997,
+        "reasoning_chars": 1881,
+        "n_tool_calls": 1,
+        "wall_s": 3.16,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.19,
+        "loop": false
+      },
+      {
+        "turn": 8,
+        "finish_reason": "stop",
+        "completion_tokens": 1238,
+        "reasoning_chars": 2088,
+        "n_tool_calls": 0,
+        "wall_s": 4.1,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 3,
+    "task_id": "py_csv_stream",
+    "domain": "python",
+    "title": "Streaming RFC-4180 CSV parser (quoted newlines, BOM, escapes)",
+    "model_id": "Qwen4-35B-A3B",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 8,
+    "tool_calls": 10,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 9822,
+    "prompt_tokens": 20748,
+    "reasoning_chars": 32199,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 43.765,
+    "wall_s": 44.644,
+    "tps": 224.43,
+    "stop_reason": "max_turns",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 41,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.29,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 29,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.21,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 5652,
+        "reasoning_chars": 19076,
+        "n_tool_calls": 1,
+        "wall_s": 23.17,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 592,
+        "reasoning_chars": 2348,
+        "n_tool_calls": 1,
+        "wall_s": 3.42,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 2751,
+        "reasoning_chars": 8435,
+        "n_tool_calls": 2,
+        "wall_s": 12.33,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.2,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 725,
+        "reasoning_chars": 2340,
+        "n_tool_calls": 1,
+        "wall_s": 3.97,
+        "loop": false
+      },
+      {
+        "turn": 8,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.18,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 7,
+    "task_id": "py_ledger_tx",
+    "domain": "python",
+    "title": "Double-entry accounting ledger with Decimal precision & idempotency",
+    "model_id": "Qwen4-35B-A3B",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 7,
+    "tool_calls": 7,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 2356,
+    "prompt_tokens": 20087,
+    "reasoning_chars": 1882,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 7.468,
+    "wall_s": 8.184,
+    "tps": 315.47,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 51,
+        "reasoning_chars": 43,
+        "n_tool_calls": 2,
+        "wall_s": 0.32,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 29,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.24,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1580,
+        "reasoning_chars": 1082,
+        "n_tool_calls": 1,
+        "wall_s": 4.14,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.25,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 317,
+        "reasoning_chars": 524,
+        "n_tool_calls": 1,
+        "wall_s": 1.18,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.18,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "stop",
+        "completion_tokens": 347,
+        "reasoning_chars": 233,
+        "n_tool_calls": 0,
+        "wall_s": 1.16,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 6,
+    "task_id": "py_diff_patch",
+    "domain": "python",
+    "title": "Unified diff multi-hunk applier with context check & offset tracking",
+    "model_id": "Qwen4-35B-A3B",
+    "passed_visible": true,
+    "passed": false,
+    "turns": 5,
+    "tool_calls": 5,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 6303,
+    "prompt_tokens": 7928,
+    "reasoning_chars": 19111,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 22.55,
+    "wall_s": 23.084,
+    "tps": 279.51,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 15,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.21,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 55,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.23,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 5820,
+        "reasoning_chars": 18764,
+        "n_tool_calls": 1,
+        "wall_s": 20.44,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.23,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "stop",
+        "completion_tokens": 397,
+        "reasoning_chars": 347,
+        "n_tool_calls": 0,
+        "wall_s": 1.44,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 8,
+    "task_id": "cpp_ringbuf",
+    "domain": "cpp20",
+    "title": "C++20 move-only RingBuffer wrap-around, destruction & resize bugs",
+    "model_id": "Qwen4-35B-A3B",
+    "passed_visible": true,
+    "passed": false,
+    "turns": 7,
+    "tool_calls": 7,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 4881,
+    "prompt_tokens": 26023,
+    "reasoning_chars": 9362,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 18.117,
+    "wall_s": 19.446,
+    "tps": 269.41,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 41,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.29,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 87,
+        "reasoning_chars": 299,
+        "n_tool_calls": 1,
+        "wall_s": 0.51,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 3777,
+        "reasoning_chars": 8129,
+        "n_tool_calls": 1,
+        "wall_s": 13.2,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.27,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 537,
+        "reasoning_chars": 916,
+        "n_tool_calls": 1,
+        "wall_s": 2.17,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.22,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "stop",
+        "completion_tokens": 407,
+        "reasoning_chars": 18,
+        "n_tool_calls": 0,
+        "wall_s": 1.47,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 9,
+    "task_id": "cpp_arena",
+    "domain": "cpp20",
+    "title": "C++20 aligned multi-chunk bump arena allocator",
+    "model_id": "Qwen4-35B-A3B",
+    "passed_visible": true,
+    "passed": false,
+    "turns": 8,
+    "tool_calls": 10,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 3432,
+    "prompt_tokens": 20059,
+    "reasoning_chars": 6519,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 14.47,
+    "wall_s": 16.077,
+    "tps": 237.18,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 40,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.31,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 29,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.21,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 2100,
+        "reasoning_chars": 5074,
+        "n_tool_calls": 1,
+        "wall_s": 7.94,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 632,
+        "reasoning_chars": 1141,
+        "n_tool_calls": 3,
+        "wall_s": 3.08,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.2,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 154,
+        "reasoning_chars": 43,
+        "n_tool_calls": 1,
+        "wall_s": 0.69,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.19,
+        "loop": false
+      },
+      {
+        "turn": 8,
+        "finish_reason": "stop",
+        "completion_tokens": 445,
+        "reasoning_chars": 261,
+        "n_tool_calls": 0,
+        "wall_s": 1.86,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 11,
+    "task_id": "cpp_interval_merge",
+    "domain": "cpp20",
+    "title": "C++20 half-open IntervalSet insert, subtract, contains, span",
+    "model_id": "Qwen4-35B-A3B",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 6,
+    "tool_calls": 6,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 2056,
+    "prompt_tokens": 13161,
+    "reasoning_chars": 911,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 6.993,
+    "wall_s": 8.272,
+    "tps": 294.02,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 41,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.3,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 62,
+        "reasoning_chars": 152,
+        "n_tool_calls": 1,
+        "wall_s": 0.4,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 957,
+        "reasoning_chars": 133,
+        "n_tool_calls": 1,
+        "wall_s": 2.84,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 683,
+        "reasoning_chars": 203,
+        "n_tool_calls": 1,
+        "wall_s": 1.98,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.23,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "stop",
+        "completion_tokens": 297,
+        "reasoning_chars": 423,
+        "n_tool_calls": 0,
+        "wall_s": 1.24,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 10,
+    "task_id": "cpp_json_num",
+    "domain": "cpp20",
+    "title": "C++20 strict RFC-8259 JSON parser (surrogates, numbers, nesting)",
+    "model_id": "Qwen4-35B-A3B",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 8,
+    "tool_calls": 11,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 4485,
+    "prompt_tokens": 30123,
+    "reasoning_chars": 2264,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 13.45,
+    "wall_s": 16.633,
+    "tps": 333.47,
+    "stop_reason": "max_turns",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 50,
+        "reasoning_chars": 36,
+        "n_tool_calls": 2,
+        "wall_s": 0.34,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 28,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.25,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 2553,
+        "reasoning_chars": 186,
+        "n_tool_calls": 1,
+        "wall_s": 6.28,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 717,
+        "reasoning_chars": 1100,
+        "n_tool_calls": 1,
+        "wall_s": 2.77,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 404,
+        "reasoning_chars": 735,
+        "n_tool_calls": 2,
+        "wall_s": 1.93,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.15,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 701,
+        "reasoning_chars": 207,
+        "n_tool_calls": 2,
+        "wall_s": 1.42,
+        "loop": false
+      },
+      {
+        "turn": 8,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.32,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 12,
+    "task_id": "cpp_utf8_slice",
+    "domain": "cpp20",
+    "title": "C++20 strict UTF-8 validation & byte-safe truncation",
+    "model_id": "Qwen4-35B-A3B",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 7,
+    "tool_calls": 7,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 2452,
+    "prompt_tokens": 15289,
+    "reasoning_chars": 1868,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 7.288,
+    "wall_s": 8.448,
+    "tps": 336.43,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 42,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.35,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 29,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.16,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1193,
+        "reasoning_chars": 215,
+        "n_tool_calls": 1,
+        "wall_s": 2.18,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.19,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 733,
+        "reasoning_chars": 1635,
+        "n_tool_calls": 1,
+        "wall_s": 2.57,
+        "loop": false
+      },
+      {
+        "turn": 6,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.2,
+        "loop": false
+      },
+      {
+        "turn": 7,
+        "finish_reason": "stop",
+        "completion_tokens": 423,
+        "reasoning_chars": 18,
+        "n_tool_calls": 0,
+        "wall_s": 1.63,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 13,
+    "task_id": "cpp_expr_eval",
+    "domain": "cpp20",
+    "title": "C++20 expression parser (precedence, right-assoc ^, unary -, errors)",
+    "model_id": "Qwen4-35B-A3B",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 5,
+    "tool_calls": 5,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 2457,
+    "prompt_tokens": 8758,
+    "reasoning_chars": 2232,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 8.389,
+    "wall_s": 9.57,
+    "tps": 292.9,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 41,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.28,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 28,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.21,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1744,
+        "reasoning_chars": 1321,
+        "n_tool_calls": 1,
+        "wall_s": 4.61,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 178,
+        "reasoning_chars": 589,
+        "n_tool_calls": 1,
+        "wall_s": 1.3,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "stop",
+        "completion_tokens": 466,
+        "reasoning_chars": 322,
+        "n_tool_calls": 0,
+        "wall_s": 1.99,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 14,
+    "task_id": "sql_cohort_retention",
+    "domain": "sql",
+    "title": "SQLite cohort retention & deduplicated net revenue query",
+    "model_id": "Qwen4-35B-A3B",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 5,
+    "tool_calls": 5,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 1636,
+    "prompt_tokens": 9748,
+    "reasoning_chars": 2297,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 5.448,
+    "wall_s": 5.95,
+    "tps": 300.3,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 40,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.28,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 29,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.22,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1247,
+        "reasoning_chars": 2281,
+        "n_tool_calls": 1,
+        "wall_s": 3.34,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.2,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "stop",
+        "completion_tokens": 304,
+        "reasoning_chars": 16,
+        "n_tool_calls": 0,
+        "wall_s": 1.41,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 15,
+    "task_id": "sql_hierarchy_cte",
+    "domain": "sql",
+    "title": "SQLite recursive CTE subtree rollup & cycle detection",
+    "model_id": "Qwen4-35B-A3B",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 5,
+    "tool_calls": 5,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 1733,
+    "prompt_tokens": 8152,
+    "reasoning_chars": 2994,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 7.145,
+    "wall_s": 7.614,
+    "tps": 242.53,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 41,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.26,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 29,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.22,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1057,
+        "reasoning_chars": 1761,
+        "n_tool_calls": 1,
+        "wall_s": 3.79,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 237,
+        "reasoning_chars": 751,
+        "n_tool_calls": 1,
+        "wall_s": 1.29,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "stop",
+        "completion_tokens": 369,
+        "reasoning_chars": 482,
+        "n_tool_calls": 0,
+        "wall_s": 1.6,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 16,
+    "task_id": "sql_inventory_tx",
+    "domain": "sql",
+    "title": "SQLite warehouse order fulfillment, multi-warehouse split & rollback",
+    "model_id": "Qwen4-35B-A3B",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 5,
+    "tool_calls": 5,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 1533,
+    "prompt_tokens": 10638,
+    "reasoning_chars": 2183,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 5.702,
+    "wall_s": 6.212,
+    "tps": 268.84,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 49,
+        "reasoning_chars": 36,
+        "n_tool_calls": 2,
+        "wall_s": 0.32,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 29,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.23,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1088,
+        "reasoning_chars": 1563,
+        "n_tool_calls": 1,
+        "wall_s": 3.56,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 147,
+        "reasoning_chars": 563,
+        "n_tool_calls": 1,
+        "wall_s": 0.85,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "stop",
+        "completion_tokens": 220,
+        "reasoning_chars": 21,
+        "n_tool_calls": 0,
+        "wall_s": 0.74,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 17,
+    "task_id": "ops_log_correlator",
+    "domain": "ops",
+    "title": "Mixed JSONL + text log parser with multiline stacktraces & percentiles",
+    "model_id": "Qwen4-35B-A3B",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 5,
+    "tool_calls": 5,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 1234,
+    "prompt_tokens": 8454,
+    "reasoning_chars": 639,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 4.184,
+    "wall_s": 4.688,
+    "tps": 294.95,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 52,
+        "reasoning_chars": 38,
+        "n_tool_calls": 2,
+        "wall_s": 0.27,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 28,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.31,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 776,
+        "reasoning_chars": 141,
+        "n_tool_calls": 1,
+        "wall_s": 2.05,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.25,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "stop",
+        "completion_tokens": 362,
+        "reasoning_chars": 460,
+        "n_tool_calls": 0,
+        "wall_s": 1.3,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 18,
+    "task_id": "ops_makefile_deps",
+    "domain": "ops",
+    "title": "Incremental build planner with .PHONY, diamond deps & mtime propagation",
+    "model_id": "Qwen4-35B-A3B",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 5,
+    "tool_calls": 5,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 2433,
+    "prompt_tokens": 7707,
+    "reasoning_chars": 5650,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 9.52,
+    "wall_s": 10.046,
+    "tps": 255.57,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 24,
+        "reasoning_chars": 36,
+        "n_tool_calls": 1,
+        "wall_s": 0.41,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 55,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.27,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 1906,
+        "reasoning_chars": 4965,
+        "n_tool_calls": 1,
+        "wall_s": 6.74,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 16,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.23,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "stop",
+        "completion_tokens": 432,
+        "reasoning_chars": 649,
+        "n_tool_calls": 0,
+        "wall_s": 1.87,
+        "loop": false
+      }
+    ]
+  },
+  {
+    "idx": 19,
+    "task_id": "ops_secret_redactor",
+    "domain": "ops",
+    "title": "High-precision secret redactor (JWT, AWS, PEM, URL creds, JSON-safe)",
+    "model_id": "Qwen4-35B-A3B",
+    "passed_visible": true,
+    "passed": true,
+    "turns": 5,
+    "tool_calls": 5,
+    "tool_errors": 0,
+    "malformed_calls": 0,
+    "completion_tokens": 3566,
+    "prompt_tokens": 8808,
+    "reasoning_chars": 7187,
+    "length_hits": 0,
+    "loop_hits": 0,
+    "loop_any": false,
+    "model_wall_s": 12.296,
+    "wall_s": 12.715,
+    "tps": 290.01,
+    "stop_reason": "finished:stop",
+    "api_error": null,
+    "turn_log": [
+      {
+        "turn": 1,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 41,
+        "reasoning_chars": 0,
+        "n_tool_calls": 2,
+        "wall_s": 0.28,
+        "loop": false
+      },
+      {
+        "turn": 2,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 29,
+        "reasoning_chars": 0,
+        "n_tool_calls": 1,
+        "wall_s": 0.2,
+        "loop": false
+      },
+      {
+        "turn": 3,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 2123,
+        "reasoning_chars": 3916,
+        "n_tool_calls": 1,
+        "wall_s": 6.85,
+        "loop": false
+      },
+      {
+        "turn": 4,
+        "finish_reason": "tool_calls",
+        "completion_tokens": 814,
+        "reasoning_chars": 2455,
+        "n_tool_calls": 1,
+        "wall_s": 3.23,
+        "loop": false
+      },
+      {
+        "turn": 5,
+        "finish_reason": "stop",
+        "completion_tokens": 559,
+        "reasoning_chars": 816,
+        "n_tool_calls": 0,
+        "wall_s": 1.73,
+        "loop": false
+      }
+    ]
+  }
+]
