@@ -6,6 +6,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import NamedTuple
 
+from serve.prompt import ContextOverflow
+
 
 class ImageInfo(NamedTuple):
     tokens: int
@@ -26,9 +28,12 @@ current = ContextVar("image_report", default=None)
 def reporting(count):
     data, infos = [], []
     token = current.set(Report(data, infos))
-    refused_source = None
+    refused_source, full = None, False
     try:
         yield
+    except ContextOverflow:                  # the pictures left over were not looked at
+        full = True
+        raise
     except ValueError:
         if not infos and len(data) < count:  # only the source being read failed
             refused_source = len(data)
@@ -37,7 +42,7 @@ def reporting(count):
         current.reset(token)
         for i in range(count):
             info = infos[i] if i < len(infos) else None
-            refused = i == refused_source or (i < len(infos) and info is None)
+            refused = i == refused_source or (i < len(infos) and info is None and not full)
             for line in image_debug_lines(i + 1, data[i] if i < len(data) else None, info, refused):
                 print(line, flush=True)
 
