@@ -24,7 +24,7 @@ def table(width, quant):
     return bytes(i % 251 for i in range(block * width // 32 * ROWS))
 
 
-def pack(path, width, quant, overrides=None):
+def pack(path, width, quant, overrides=None, *, meta_overrides=None):
     kv = {"general.architecture": "qwen4exp", "qwen4exp.embedding_length": 16 * width,
           "qwen4exp.embedding_length_per_layer_input": width, "qwen4exp.ple.layers": [1],
           "qwen4exp.ple.ngram_size": 3, "qwen4exp.ple.heads_per_ngram": 8, MULT: [7, 11, 13],
@@ -42,6 +42,7 @@ def pack(path, width, quant, overrides=None):
     writer.add_bytes("vision/mmproj", quant.encode())
     meta = {"name": path.stem, "version": 2, "format": "basalt", "gguf_kv": kv, "tensors": tensors,
             "sources": [], "conversions": {"compat_bf16": False, "tensors": []}}
+    meta.update(meta_overrides or {})
     writer.add_bytes("meta", json.dumps(meta).encode())
     writer.close()
     return path
@@ -120,6 +121,20 @@ class SplicePleTest(unittest.TestCase):
         self.refused(first, "--force", out=part)
         self.refused(first, "--force", out=ModelFile(str(self.base)).at("gguf")[0])
         self.check_swap(first, 160)
+
+    def test_base_conversion_records(self):
+        donor = pack(self.root / "donor.basalt", 128, "Q8_0")
+        for conversions in (None, [], {"tensors": None}, {"tensors": {}}, {"tensors": [None]},
+                            {"tensors": [{"name": TABLE}] * 2}):
+            with self.subTest(conversions=conversions):
+                pack(self.base, 128, "IQ4_NL", meta_overrides={"conversions": conversions})
+                for flags in (("--dry-run",), ()):
+                    with self.assertRaisesRegex(SystemExit, r"meta\.conversions"):
+                        self.splice(donor, *flags)
+                    self.assertFalse(self.out.exists())
+        pack(self.base, 128, "IQ4_NL", meta_overrides={"conversions": {}})
+        self.splice(donor, "--dry-run")
+        self.check_swap(donor, 128)
 
     def test_incompatible_table(self):
         for width, kv in [(160, {}), (128, {MULT: [7, 11, 17]}), (128, {"tokenizer.ggml.tokens": ["b", "a"]}),

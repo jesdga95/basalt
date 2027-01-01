@@ -255,6 +255,15 @@ def splice_ple(a) -> None:
     try:
         base = ModelFile(str(src))
         meta = pack_meta(base)
+        conversions = meta.setdefault("conversions", {})
+        if not isinstance(conversions, dict):
+            die(f"{src}: meta.conversions must be an object")
+        convs = conversions.setdefault("tensors", [])
+        if not isinstance(convs, list) or any(not isinstance(c, dict) for c in convs):
+            die(f"{src}: meta.conversions.tensors must be a list of objects")
+        rec = [i for i, c in enumerate(convs) if c.get("name") == TABLE]
+        if len(rec) > 1:
+            die(f"{src}: meta.conversions has {len(rec)} records of {TABLE}")
         if a.ple is not None:
             ple = read_donor(a.ple, base, meta, out)
             if a.dry_run:
@@ -268,10 +277,6 @@ def splice_ple(a) -> None:
         die(str(e))
     tens = meta["tensors"]
     t = tens[TABLE]
-    convs = meta.setdefault("conversions", {}).setdefault("tensors", [])
-    rec = [i for i, c in enumerate(convs) if c.get("name") == TABLE]
-    if len(rec) > 1:
-        die(f"{src}: meta.conversions has {len(rec)} records of {TABLE}")
     order = sorted(tens, key=lambda n: tens[n]["offset"])
     partial, w = S.stage_pack(out)
     job = Job(w)
