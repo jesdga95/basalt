@@ -858,6 +858,50 @@ void run_bench(const sk::StqPromptScratch& sc, cudaStream_t st) {
             std::printf("\n");
         }
     }
+
+    // Dense EXL3 mul1 prompt (k2 8 and 12) in the fp16->f32 and mxfp8 modes.
+    {
+        struct Mul1Case {
+            const char* name;
+            int64_t rows, K;
+            bool parts4;
+        };
+        const Mul1Case mcases[] = {
+            {"attn_qgkv 8704x6656", 8704, 6656, true},
+            {"attn_o    6656x4096", 6656, 4096, false},
+        };
+        const int mMs[] = {17, 300, 640};
+        const int mmi[] = {0, 2};
+        for (const Mul1Case& mc : mcases) {
+            for (int k2 : {8, 12}) {
+                HostMul1Mat m;
+                m.fill_random(mc.rows, mc.K, k2, (uint32_t) (9500 + k2),
+                              mc.parts4 ? std::vector<int>{4096, 4096, 256, 256} : std::vector<int>{});
+                m.upload();
+                std::printf("\nEXL3 mul1 k2=%d %s:\n", k2, mc.name);
+                for (int M : mMs) {
+                    std::printf("  M=%4d:", M);
+                    for (int mi : mmi) {
+                        sk::stq_set_prompt_mode(modes[mi]);
+                        for (int w = 0; w < 3; ++w) sk::stq_prompt_gemm(m.dev(), d_x, false, d_y, mc.rows, M, sc, st);
+                        need_cuda(cudaStreamSynchronize(st), "warm mul1");
+                        constexpr int kIter = 10;
+                        need_cuda(cudaEventRecord(e0, st), "mul1 r0");
+                        for (int it = 0; it < kIter; ++it)
+                            sk::stq_prompt_gemm(m.dev(), d_x, false, d_y, mc.rows, M, sc, st);
+                        need_cuda(cudaEventRecord(e1, st), "mul1 r1");
+                        need_cuda(cudaEventSynchronize(e1), "mul1 sync");
+                        float ms = 0.f;
+                        need_cuda(cudaEventElapsedTime(&ms, e0, e1), "mul1 elapsed");
+                        const double avg_ms = (double) ms / kIter;
+                        const double tflops = 2.0 * (double) M * (double) mc.rows * (double) mc.K / (avg_ms * 1e9);
+                        std::printf("  [%s %6.3f ms (%5.1f TF/s)]", mnames[mi], avg_ms, tflops);
+                    }
+                    std::printf("\n");
+                }
+            }
+        }
+    }
     sk::stq_set_prompt_mode(prev_mode);
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);

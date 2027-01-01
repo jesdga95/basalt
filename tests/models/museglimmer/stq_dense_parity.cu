@@ -990,6 +990,42 @@ void run_bench(const sk::StqDecodeScratch& sc, cudaStream_t st) {
         }
     }
 
+    // Dense EXL3 mul1 decode (k2 8 and 12): the codebook path of stq_dense_gemm (T <= 8 band-pair, T >= 9 ws).
+    {
+        struct Mul1Case {
+            const char* name;
+            int64_t rows, K;
+        };
+        const Mul1Case mcases[] = {
+            {"attn_o 6656x4096", 6656, 4096},
+            {"ffn_gate 19968x6656", 19968, 6656},
+        };
+        const int mTs[] = {1, 8, 9, 32};
+        for (const Mul1Case& mc : mcases) {
+            for (int k2 : {8, 12}) {
+                HostMul1Mat m;
+                m.fill_random(mc.rows, mc.K, k2, (uint32_t) (9300 + k2));
+                m.upload();
+                const double bytes = (double) (m.trellis.size() + (m.suh_all.size() + m.svh.size()) * 2);
+                std::printf("\nEXL3 mul1 k2=%d %s (%.1f MiB):\n", k2, mc.name, bytes / (1024.0 * 1024.0));
+                for (int T : mTs) {
+                    for (int w = 0; w < 5; ++w) sk::stq_dense_gemm(m.dev(), d_x16, true, d_y, mc.rows, T, sc, st);
+                    need_cuda(cudaStreamSynchronize(st), "warm mul1");
+                    constexpr int kIter = 40;
+                    need_cuda(cudaEventRecord(e0, st), "mul1 r0");
+                    for (int it = 0; it < kIter; ++it)
+                        sk::stq_dense_gemm(m.dev(), d_x16, true, d_y, mc.rows, T, sc, st);
+                    need_cuda(cudaEventRecord(e1, st), "mul1 r1");
+                    need_cuda(cudaEventSynchronize(e1), "mul1 sync");
+                    float ms = 0.f;
+                    need_cuda(cudaEventElapsedTime(&ms, e0, e1), "mul1 elapsed");
+                    const double us = (double) ms * 1e3 / kIter;
+                    std::printf("  EXL3%2d T=%2d: %7.1f us  (%5.1f GB/s)\n", k2, T, us, bytes / (us * 1e3));
+                }
+            }
+        }
+    }
+
     if (ws.partial) cudaFree(ws.partial);
     if (ws.tickets) cudaFree(ws.tickets);
     cudaFree(d_scale);
