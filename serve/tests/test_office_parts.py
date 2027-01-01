@@ -45,6 +45,13 @@ class OfficeParts(unittest.TestCase):
             text = self.read(write({"word/document.xml": f"<w:document {W}><w:body><w:p><w:r><w:t>{told}</w:t></w:r></w:p></w:body></w:document>"}))
             self.assertIn(told, html.escape(text, quote=False))
 
+    def test_cdata_keeps_a_quoted_namespace(self):
+        told = 'Example:\n<w:document xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main">'
+        xml = f"<w:document {W}><w:body><w:p><w:r><w:t><![CDATA[{told}]]></w:t></w:r></w:p></w:body></w:document>"
+        for write in (office, strict):
+            with self.subTest(format=write.__name__):
+                self.assertIn(told, self.read(write({"word/document.xml": xml})))
+
     def test_dates_that_are_written_out(self):
         def read(form: int, moment: str, settings: str = 'dateCompatibility="0"', write=strict) -> str:
             text = self.read(write({
