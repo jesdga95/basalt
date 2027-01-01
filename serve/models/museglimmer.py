@@ -240,6 +240,7 @@ class GlimmerParser:
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
         self.state = "header"
+        self._after_eom: str | None = None
         self.buf = ""
         self.stream_tools = stream_tools
         self.tools = {t.get("name"): t for t in tools or [] if isinstance(t, dict) and t.get("name")}
@@ -347,16 +348,22 @@ class GlimmerParser:
         b = self.buf
         if b.startswith(M_START):
             self.header_prefix = ROLE
+            self._after_eom = None
             self.buf = b[1:]
             return True
-        at = b.find(M_MESSAGE)
-        if at < 0:
-            # a header that cannot be one (an end, or too long): the text is the answer's
-            stray = min((i for i in (b.find(M_EOM), b.find(M_EOT)) if i >= 0), default=-1)
-            if stray >= 0 or len(b) > 512:
+        at = b.find(M_MESSAGE, 0, _BARE_HEADER_MAX + 1)
+        # A later message's header cannot name the text before an intervening boundary.
+        end = at if at >= 0 else len(b)
+        if end > _BARE_HEADER_MAX or any(b.find(mark, 0, end) >= 0 for mark in (M_EOM, M_EOT, M_START)):
+            if self._after_eom:
+                self.state = self._after_eom
+            else:
                 self.state, self.recipient = "content", "user"
-                return True
+            self._after_eom = None
+            return True
+        if at < 0:
             return False
+        self._after_eom = None
         head = _unmark(b[:at]).strip()
         m_explicit = _EXPLICIT_TO_HEADER.fullmatch(head)
         if head.startswith(ROLE):
@@ -395,6 +402,8 @@ class GlimmerParser:
         i, n = self._end()
         kind = self.state
         if i >= 0:
+            # Headerless text following a message end continues the same text channel.
+            self._after_eom = kind if self.buf.startswith(M_EOM, i) else None
             if i:
                 out.append(Event(kind, self.buf[:i].replace(M_MESSAGE, MESSAGE)))
             self.buf, self.state, self._prev_word = self.buf[i + n:], "header", False
@@ -574,7 +583,7 @@ class GlimmerParser:
             if text.startswith(M_START):
                 text = text[1:]
             if text.strip() and not text.strip().startswith(("to=", ROLE)):
-                out.append(Event("content", _unmark(text)))
+                out.append(Event(self._after_eom or "content", _unmark(text)))
         self.buf = ""
         return out
 

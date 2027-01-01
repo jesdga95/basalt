@@ -156,6 +156,26 @@ class Controls(unittest.TestCase):
 
 
 class Parse(unittest.TestCase):
+    def test_headerless_text_after_eom_stays_in_the_previous_channel(self):
+        plan = " to=self" + MESSAGE + "Plan." + EOM
+        answer = START + "assistant to=user" + MESSAGE + "Done." + EOT
+        for reply, want in (
+            (plan + "More." + EOM + answer, [("reasoning", "Plan.More."), ("content", "Done.")]),
+            (" to=user" + MESSAGE + "First." + EOM + "More." + answer, [("content", "First.More.Done.")]),
+            (plan + "More." + EOT, [("reasoning", "Plan.More.")]),
+            (plan + "More.", [("reasoning", "Plan.More.")]),
+            (plan + " to=user" + MESSAGE + "Done.", [("reasoning", "Plan."), ("content", "Done.")]),
+            (" to=user" + MESSAGE + "First." + EOM + "More." + EOT, [("content", "First.More.")]),
+        ):
+            text = written(reply)
+            for tools in (None, WEATHER):
+                for chunk in (None, 1, 3, 7):
+                    self.assertEqual(merged(parse(reply, chunk, tools)), want, (reply, bool(tools), chunk))
+                for cut in range(len(text) + 1):
+                    parser = GlimmerParser(True, tools)
+                    events = parser.feed(text[:cut]) + parser.feed(text[cut:]) + parser.finish()
+                    self.assertEqual(merged(events), want, (reply, bool(tools), cut))
+
     def test_reasoning_then_content(self):
         reply = " to=self" + MESSAGE + "Let me see." + EOM + START + "assistant to=user" + MESSAGE + "Four." + EOT
         for chunk in (None, 1, 2, 5, 11):
