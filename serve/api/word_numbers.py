@@ -64,6 +64,7 @@ _ENGLISH = ("ordinal", "cardinalText", "ordinalText")       # formats in the lan
 _SYMBOL_FONTS = ("Symbol", "Webdings", "Wingdings 2", "Wingdings 3")
 # The signs behind the letters of Wingdings, as far as lists use them. Word writes its letters from U+F000 on.
 _WINGDINGS = dict(zip("lnoqruv\xa7\xa8\xd8\xe0\xe8\xf0\xfb\xfc\xfd\xfe", "●■□❑❒◆❖▪□➢→➔⇨✗✓☒☑", strict=True))
+_TICKS = "✗✓☒☑"
 
 
 def _words(n: int) -> str:
@@ -210,15 +211,17 @@ class _Lists:
                 self._styles[node.get(f"{_W}styleId")] = node
                 if node.get(f"{_W}default", "0") not in ("0", "false", "off"):
                     self._default = node.get(f"{_W}styleId")
+        for known in (self._abstract, self._nums, self._styles):
+            known.pop(None, None)       # one without an id is for nobody
         usual = styles.find(f"{_W}docDefaults/{_W}rPrDefault/{_W}rPr") if styles is not None else None
         self._english = _value(usual, "lang", "en").lower().startswith("en")
         # A level that names no style is for the first one that names it.
         self._owners: dict[tuple, str] = {}
         for name, node in self._styles.items():
-            own = node.find(f"{_W}pPr/{_W}numPr")
-            num = self._nums.get(_whole(_value(own, "numId")))
-            if num is not None:
-                self._owners.setdefault((_value(num, "abstractNumId"), _whole(_value(own, "ilvl")) or 0), name)
+            if node.find(f"{_W}pPr/{_W}numPr") is not None:             # the list or the level can be that of its base
+                num, at, _ = self._from_style(name)
+                if num in self._nums:
+                    self._owners.setdefault((_value(self._nums[num], "abstractNumId"), at), name)
 
     def _shared(self, name: str | None) -> dict[int, _Level]:
         """The levels of the definition `name`, which many lists can be made from."""
@@ -244,11 +247,11 @@ class _Lists:
             for over in node.iter(f"{_W}lvlOverride") if node is not None else ():
                 at, level = _whole(over.get(f"{_W}ilvl")), over.find(f"{_W}lvl")
                 start = _whole(_value(over, "startOverride"))
-                if at in found:
-                    found = dict(found)
-                    if level is not None:
-                        was, begin = found[at], _whole(_value(level, "start"))
-                        found[at] = _level(level, at, was.start if begin is None else begin, was.restart, self._english)
+                if at in found or level is not None and at in range(9):
+                    found, begin = dict(found), _whole(_value(level, "start"))
+                    if level is not None:       # Word reads no lvlRestart here
+                        usual, restart = (found[at].start, found[at].restart) if at in found else (0, None)
+                        found[at] = _level(level, at, usual if begin is None else begin, restart, self._english)
                     if start is not None:
                         started.add(at)
                         found[at] = found[at]._replace(start=start)
@@ -353,6 +356,8 @@ def _covered(cell) -> bool:
 
 def write_numbers(root, numbering, styles=None) -> None:
     """Puts the numbers that Word shows into the text of a document, each in front of the first words of its paragraph."""
+    if numbering.find(f"{_W}num") is None:
+        return
     lists, found, room = _Lists(numbering, styles), [], _ROOM
     in_boxes, boxes = _Count(lists), next(root.iter(f"{_W}txbxContent"), None) is not None
 
@@ -373,6 +378,7 @@ def write_numbers(root, numbering, styles=None) -> None:
                 yield from numbered(child, in_boxes)
             elif child.tag not in _APART and not (child.tag == f"{_W}tc" and _covered(child)):
                 yield from numbered(child, count)
+                head = None if child.tag == f"{_W}tbl" else head
 
     for paragraph, label in numbered(root, _Count(lists)):
         found.append((paragraph, label))
@@ -380,9 +386,9 @@ def write_numbers(root, numbering, styles=None) -> None:
         if room < 0:
             return
     for paragraph, label in found:
-        # A number can be all that a paragraph shows, as in the first column of a table. A bullet alone says nothing.
+        # A number or a tick can be all that a paragraph shows, as in a column of a table. Another bullet alone says nothing.
         words = _first_words(paragraph)
-        if words is not None or any(c.isalnum() for c in label):
+        if words is not None or any(c.isalnum() or c in _TICKS for c in label):
             text = ElementTree.Element(f"{_W}t")
             text.text = label if words is not None else label.rstrip()
             parent, at = words or (paragraph, len(paragraph))
