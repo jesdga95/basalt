@@ -149,7 +149,6 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/iq_kernels.cu
                         src/kernels/cuda/iq_grouped_down.cu
                         src/kernels/cuda/iq_mmvq.cu
-                        src/kernels/cuda/engram_mxfp8.cu
                         src/kernels/cuda/gdn_window.cu
                         src/kernels/cuda/gdn_window_seg.cu
                         src/kernels/cuda/gdn_commit.cu
