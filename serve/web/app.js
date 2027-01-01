@@ -119,13 +119,21 @@ function drawHero(live, hist, reqs, best, slots, total) {
   // few tokens past its cache has no meaningful rate)
   const rp = reqs.find(realRead), lastPre = rp ? readRate(rp) : null;
   // any slot row in prefill counts as reading: run_state folds parallel requests into one state, and another
-  // slot decoding would mask the reader (the PP mean is engine-level and tracks whoever reads now)
-  const readingSlot = slots.some(x => x.is_processing && x.state === "prefill");
-  const preNow = (reading || readingSlot) && num(live.prefill_tok_s_mean) && live.prefill_tok_s_mean > 0;
-  if (preNow) { HERO_HOLD.pre = live.prefill_tok_s_mean; HERO_HOLD.preAt = nowMs; }
-  // the same hold covers the read→decoding handover: keep the last live read rate until this request's own figure lands
-  const livePre = preNow || (inflight && HERO_HOLD.pre != null && nowMs - HERO_HOLD.preAt < 3000);
-  const pre = preNow ? live.prefill_tok_s_mean : livePre ? HERO_HOLD.pre : lastPre;
+  // slot decoding would mask the reader (the PP mean is engine-level and tracks whoever reads now). A SUBSTANTIVE
+  // reader brings at least SUBSTANTIVE_READ new tokens: a session continuation that re-reads a few hundred tokens
+  // past its cache (~2.5k t/s bursts) must not displace the round's figure -- idle keeps the previous round's value
+  const SUBSTANTIVE_READ = 5000;
+  const preReading = reading || slots.some(x => x.is_processing && x.state === "prefill");
+  const bigReader = slots.some(x => x.is_processing && x.state === "prefill"
+    && (x.prompt_tokens || 0) - (x.reused || 0) >= SUBSTANTIVE_READ);
+  const preNow = preReading && num(live.prefill_tok_s_mean) && live.prefill_tok_s_mean > 0;
+  // the hold lasts until the next substantive read replaces it, so decoding and idle keep the round's own figure;
+  // with nothing held yet a small read still boots the number instead of leaving it blank
+  const preSig = preNow && (bigReader || HERO_HOLD.pre == null);
+  if (preSig) { HERO_HOLD.pre = live.prefill_tok_s_mean; HERO_HOLD.preAt = nowMs; }
+  // the 3 s bridge still covers a read→decoding handover frame while requests are in flight
+  const livePre = preSig || (inflight && HERO_HOLD.pre != null && nowMs - HERO_HOLD.preAt < 3000);
+  const pre = preSig ? live.prefill_tok_s_mean : HERO_HOLD.pre != null ? HERO_HOLD.pre : lastPre;
   html($("#pre-k"), `${esc(BTI18N.t('hero.prefill'))}${!livePre && lastPre != null ? `<span>${rp === reqs[0] ? esc(BTI18N.t('hero.prefillLastRequest')) : esc(BTI18N.t('hero.lastRead'))}</span>` : ""}`);
   fig($("#pre-v"), num(pre) ? fmt(pre) : null, "tok/s");
   $("#pre-v").classList.toggle("idle", !livePre);
