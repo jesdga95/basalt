@@ -56,9 +56,16 @@ uint64_t zoneinfo_cma_bytes_from_text(const std::string& zoneinfo, uint64_t page
     std::istringstream in(zoneinfo);
     for (std::string line; std::getline(in, line);) {
         std::istringstream fields(line);
-        std::string key, extra;
+        std::string key, tok, extra;
+        if (!(fields >> key >> tok) || key != "cma" || (fields >> extra)) continue;
         uint64_t pages = 0;
-        if (!(fields >> key >> pages) || key != "cma" || (fields >> extra)) continue;
+        bool ok = !tok.empty();
+        for (char c : tok) {
+            if (c < '0' || c > '9') { ok = false; break; }
+            const uint64_t d = (uint64_t) (c - '0');
+            pages = pages > (kMax - d) / 10 ? kMax : pages * 10 + d;
+        }
+        if (!ok) continue;
         if (pages > kMax / page_size) return kMax;
         const uint64_t bytes = pages * page_size;
         total += std::min(bytes, kMax - total);

@@ -129,7 +129,9 @@ int cgroup_reserve_cases() {
               zoneinfo_cma_bytes_from_text("Node 0, zone DMA32\n  cma 206848\n  nr_free_cma 999\nNode 0, zone Normal\n  cma 1458688\n",
                                            4096ull) == kho_4k_bytes &&
                   zoneinfo_cma_bytes_from_text("Node 0, zone Normal\n  cma 0\n", 4096ull) == 0 &&
-                  zoneinfo_cma_bytes_from_text("Node 0, zone Normal\n  cma 100\n", 0ull) == 0);
+                  zoneinfo_cma_bytes_from_text("Node 0, zone Normal\n  cma 100\n", 0ull) == 0 &&
+                  zoneinfo_cma_bytes_from_text("Node 0, zone Normal\n  cma -5\n  cma +10\n  cma 12x\n  cma 4\n",
+                                               4096ull) == 4ull * 4096ull);
         // Scale synthetic page counts by the host's page size so the file test passes on both 4 KiB and 64 KiB kernels.
         const std::string zi_one = (dir / "zoneinfo_one").string();
         std::ofstream(zi_one) << "Node 0, zone Normal\n        cma      1\n";
