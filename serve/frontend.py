@@ -287,11 +287,15 @@ def media_of(messages) -> list[dict]:
             for item in m["content"] if item.get("type") in ("image", "video")]
 
 
+class LateSystemMessage(dict):
+    """A system turn rendered as user for the template, never a user task for adapter routing."""
+
+
 def place_late_system(messages: list[dict], keep: bool) -> list[dict]:
     """System messages after the first keep their role where the model's template takes a system turn anywhere (`keep`,
     Dialect.late_system). Else, and for one that holds pictures, they become user messages in place: merging them into
     the first would change the prompt start and lose the cache."""
-    return [dict(m, role="user") if m.get("role") == "system" and i > 0 and not (keep and isinstance(m.get("content"), str))
+    return [LateSystemMessage(m, role="user") if m.get("role") == "system" and i > 0 and not (keep and isinstance(m.get("content"), str))
             else m for i, m in enumerate(messages)]
 
 
@@ -673,7 +677,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True,
             if not isinstance(block, dict):
                 raise ValueError("message content blocks must be objects")
             kind = block.get("type")
-            if kind in ("text", "input_text", None) or kind in IMAGE_PARTS or kind in VIDEO_PARTS or kind == "document":
+            if kind in ("text", "input_text", None) or kind in IMAGE_PARTS or kind in VIDEO_PARTS \
+                    or kind in ("document", "search_result"):
                 parts.append(block)
             elif kind == "thinking":
                 thought = block.get("thinking")

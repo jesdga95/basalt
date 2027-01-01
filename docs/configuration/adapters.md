@@ -20,6 +20,66 @@ Qwen3.8-Flash-Next, Qwen4-35B-A3B, Muse Glimmer 1.5, Mistral 5 Nano and DeepSeek
 A request picks one by its `model`: `Qwen4` is the model itself, `Qwen4-plain` the same engine with that adapter. Going from one
 name to another swaps nothing, and requests for all of them run at the same time.
 
+## Automatic selection for chat
+
+A model entry can route chat requests to one of its named adapters. Without `adapter-routes`, selection stays manual.
+
+```json
+{
+  "version": 2,
+  "models": [
+    {
+      "alias": "local", "model": "model.basalt",
+      "adapter-routes": [
+        {"adapter": "planner", "marker": "PLAN", "match": ["make a plan", "спланируй"]},
+        {"adapter": "coder", "marker": "CODE", "match": ["write code", "refactor*", "C++"]}
+      ]
+    },
+    {"alias": "planner", "base": "local", "adapter": "planner.gguf"},
+    {"alias": "coder", "base": "local", "adapter": "coder.gguf"}
+  ]
+}
+```
+
+For `/v1/messages`, `/v1/chat/completions` and `/v1/responses`, the first rule matching any of its terms wins.
+Matching uses the last nonempty user text in the submitted history. It ignores case, collapses whitespace
+and matches whole words or phrases. A final `*` allows a word ending. Quoted text and code in user messages
+can also match. System messages, assistant replies, tool results and Claude Code system-reminder tags are skipped.
+A new user instruction is evaluated independently, including a short follow-up. Unmatched requests use the base entry.
+
+The response keeps the base name and the request uses the base sampling and thinking defaults.
+The adapter supplies its own weights, just as when selected explicitly. The engine's usual adapter cache
+isolation applies, so changing the selection can require reading the prompt again.
+An explicit adapter alias keeps its own settings and bypasses selection by default.
+Set `"auto-route": true` on an adapter entry to use the routes of its parent while keeping the requested
+alias and its sampling and thinking defaults. For example, add this entry to the models above.
+
+```json
+{"alias": "assistant", "base": "local", "adapter": "assistant.gguf", "auto-route": true}
+```
+
+With `model=assistant`, a planning match uses the planner weights, a coding match uses the coder weights,
+and an unmatched task uses assistant.gguf. Only one entry supplies weights for a request.
+With markers configured, `[BASE]` selects the parent weights, including any always-on adapter on the parent.
+The public model name stays `assistant` in all cases. Disabling automatic selection keeps assistant.gguf.
+
+For a control run on the base, send the HTTP header `X-Basalt-Auto-Adapter: off`.
+A chat using a named adapter returns its URL-encoded name in `X-Basalt-Adapter`.
+Automatic matches also print the selected name in the server terminal.
+
+### Explicit routing markers
+
+A rule can declare a unique uppercase `marker` (letters, digits and underscores, starting with a letter,
+up to 32 characters). With the example above, a user message starting with `[PLAN] Write code for a parser`
+selects the planner even though the text matches the coder. When markers are configured, `[BASE]`
+selects the base entry and skips keyword matching. Follow a marker with whitespace.
+
+Basalt strips recognized leading markers from user turns before rendering and counting the prompt.
+The last user task in the submitted history selects the adapter, including when a tool result follows it.
+Later system messages are ignored for routing even when the chat template renders them as user turns.
+Adapter aliases without `auto-route` and requests with automatic selection disabled bypass marker processing.
+Markers are routing hints only. They grant no tools or permissions and do not start extra requests.
+
 ## An adapter entry
 
 - `alias`: the name requests ask for. Required.
@@ -27,7 +87,7 @@ name to another swaps nothing, and requests for all of them run at the same time
 - `adapter`: what it runs with. Required.
 - Its own sampling defaults and thinking settings: `temperature`, `top-p`, `top-k`, `min-p`, the penalties, `seed`,
   `reasoning-effort`, `reasoning-budget-tokens`, `reasoning-wrap-up`, `thinking-loop-tokens`, `thinking-max-codeblocks`, `answer-room`,
-  `fit-max-tokens`. It takes the top-level `engine`'s values for these, not the base entry's.
+  `max-output-tokens` and `fit-max-tokens`. It takes the top-level `engine`'s values for these, not the base entry's.
 
 Every other setting (`kv`, `gpu`, `max-running`, `vision`, ...) belongs to the engine. Set it in the base entry; in an adapter
 entry it stops the start.

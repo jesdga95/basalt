@@ -2,10 +2,12 @@
 #include "basalt/prefill/peer_share.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <vector>
 
 using basalt::prefill::kMmqMacsPerSmCycle;
+using basalt::prefill::resolve_link;
 using basalt::prefill::share_rates;
 using basalt::prefill::peer_plan;
 using basalt::prefill::peer_take;
@@ -32,6 +34,15 @@ int main() {
     // hand-computed pin: 3 * 4096 * 1024 = 12582912 MACs, rows = clock * 128 / macs
     CHECK(r.rows0 == 4069010.4166666665);
     CHECK(r.rows1 == 1525878.90625);
+    // Either card can be the only one with a calibration. Keep the other card's estimate
+    // and the main clock (used separately to price the work before routing).
+    const ShareRates main_cal = share_rates(r.link0, r.sm_hz0, r.link1, 1.5e11, 4096, 1024, 2e6, 0);
+    CHECK(main_cal.rows0 == 2e6 && main_cal.rows1 == r.rows1);
+    CHECK(main_cal.sm_hz0 == r.sm_hz0);
+    const ShareRates peer_cal = share_rates(r.link0, r.sm_hz0, r.link1, 1.5e11, 4096, 1024, 0, 3e6);
+    CHECK(peer_cal.rows0 == r.rows0 && peer_cal.rows1 == 3e6);
+    const ShareRates both = share_rates(r.link0, r.sm_hz0, r.link1, 1.5e11, 4096, 1024, 2e6, 3e6);
+    CHECK(both.rows0 == main_cal.rows0 && both.rows1 == peer_cal.rows1);
     // a zero rate prices zero rows and keeps the zeros the current body leaves
     const ShareRates zero = share_rates(0.0, 0.0, 0.0, 0.0, 4096, 1024);
     CHECK(zero.link0 == 0.0 && zero.link1 == 0.0 && zero.rows0 == 0.0 && zero.rows1 == 0.0 && zero.sm_hz0 == 0.0);
@@ -164,6 +175,30 @@ int main() {
         // On a 1 B/s main link the return lands at 8/1 = 8 s, after the 4 s on the peer link: 4/1 + 4/2 + 8 = 14.
         const SharePlan slow_main = peer_plan({1, 2, 128, 128}, {4}, 0, 0, 0, 80, 1, 2, 0, 16, 4, 8, 8, true);
         CHECK(slow_main.take == 1 && slow_main.best_seconds == 14);
+    }
+
+    // resolve_link: a driver-reported link wins; a missing one (integrated
+    // card) falls back to the measured copy rate, in either ordinal order.
+    CHECK(resolve_link(30e9, 63e9) == 30e9);
+    CHECK(resolve_link(0.0, 63e9) == 63e9);
+    CHECK(resolve_link(0.0, 0.0) == 0.0);
+    // Both directions of a pair get both links resolved, whichever card is
+    // integrated: reported[2] = driver rates, measured[2] = copy benches.
+    for (const auto& order : {std::array<double, 2>{30e9, 0.0}, std::array<double, 2>{0.0, 30e9}}) {
+        const std::array<double, 2> measured{63e9, 63e9};
+        double link[2];
+        for (int i = 0; i < 2; ++i) link[i] = resolve_link(order[i], measured[i]);
+        CHECK(link[0] > 0.0 && link[1] > 0.0);
+        for (int c = 0; c < 2; ++c) {
+            const ShareRates rr = share_rates(link[c], 4.0e11, link[1 - c], 1.5e11, 4096, 1024);
+            CHECK(rr.link0 > 0.0 && rr.link1 > 0.0);
+            // With both links resolved the planner can take rows; with one
+            // direction left at 0 it must take none.
+            const SharePlan p = peer_plan(rr, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row);
+            CHECK(p.take == peer_take(rr, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row));
+        }
+        ShareRates unresolved = share_rates(order[0], 4.0e11, order[1], 1.5e11, 4096, 1024);
+        CHECK(peer_take(unresolved, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row) == 0);
     }
 
     if (g_fail == 0) std::printf("share_rates_test: ok\n");
