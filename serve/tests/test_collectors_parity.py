@@ -369,6 +369,21 @@ class OpenAICollectTests(unittest.TestCase):
         self.assertEqual(_canonical(openai_collect([])), _canonical(expected))
         self.assertEqual(_canonical(openai_collect([None, None])), _canonical(expected))
 
+    def test_usage_only_trailing_chunk_is_collected(self):
+        items = [
+            ("event", Event("content", "hi")),
+            ("done", {"finish": "stop", "completion_tokens": 3, "reused": 1, "reasoning_tokens": 0}),
+        ]
+        chunks = openai_chunks(_ListService(items), {"stream": True}, [1, 2], True, [], 16, None,
+                               include_usage=True, live=_LiveId("chatcmpl-usage"))
+        out = openai_collect(chunks)
+        self.assertEqual(out["choices"][0]["message"]["content"], "hi")
+        self.assertEqual(out["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(out["usage"]["prompt_tokens"], 2)
+        self.assertEqual(out["usage"]["completion_tokens"], 3)
+        self.assertEqual(out["usage"]["total_tokens"], 5)
+        self.assertEqual(out["usage"]["prompt_tokens_details"]["cached_tokens"], 1)
+
     def test_large_tool_call_and_reasoning_stream(self):
         n = 40_000
         c0 = ToolCall("emit", {"payload": ""}, id="call_0")

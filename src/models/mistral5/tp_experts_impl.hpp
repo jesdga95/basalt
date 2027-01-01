@@ -70,6 +70,7 @@ struct TpExpertStore::Impl {
     Config cfg;
     int NL = 0, NM = 0, NE = 0, k = 0, width = 0, rows_cap = 0, pairs = 0;
     bool mtp = false;
+    bool all_main_on_card = false;
     int dev[2] = {0, 1};
     std::vector<int32_t> rank;          // [l * NE + r] -> the expert of hotness rank r (empty: natural order)
     std::vector<cpu::NativeFmt> fmt;    // [l]

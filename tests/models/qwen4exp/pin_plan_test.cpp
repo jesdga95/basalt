@@ -17,8 +17,37 @@ static void check(bool ok, const char* what) {
 
 static void check_prompt_chunks() {
     using basalt::models::qwen4exp::serve::PromptHead;
+    using basalt::models::qwen4exp::serve::alone_part_rows;
+    using basalt::models::qwen4exp::serve::prompt_chunk_floor;
     using basalt::models::qwen4exp::serve::can_overlap_ple;
     using basalt::program::GpuMode;
+    using basalt::models::qwen4exp::serve::beside_loan_limit;
+
+    for (int cap : {4096, 8192, 16384}) {
+        check(alone_part_rows(cap, true, 0, 83259, false, 2048) == cap, "a cold read can yield at a full chunk");
+        check(alone_part_rows(cap, true, 16406, 83259, false, 2048) == 65536, "a restored prefix keeps the wide grid");
+        check(alone_part_rows(cap, true, 0, 83259, true, 2048) == 65536, "media blocks keep the wide grid");
+        check(alone_part_rows(cap, false, 0, 83259, false, 2048) == 65536, "a discrete card keeps the wide grid");
+    }
+    for (int cap : {0, 1024, 2048, 4095, 6144, 12288, 32768, 65536})
+        check(alone_part_rows(cap, true, 0, 83259, false, 2048) == 65536, "other widths keep the wide grid");
+    check(alone_part_rows(4096, true, 0, 32816, false, 2048) == 65536, "a new last chunk would fall below the threshold");
+    check(alone_part_rows(4096, true, 0, 66599, false, 2048) == 65536, "the existing short last chunk keeps its path");
+    check(alone_part_rows(4096, true, 0, 32816, false, 1840) == 4096, "the active threshold admits equality");
+    check(alone_part_rows(4096, true, 0, 65536 + 32816, false, 2048) == 65536, "a full leading part keeps the tail");
+    check(alone_part_rows(4096, true, 0, 49921, false, 1024) == 65536, "a narrow expert tail keeps its kernel");
+    check(alone_part_rows(4096, true, 0, 66559, false, 1024) == 65536, "a fused tail one row short keeps the grid");
+    check(alone_part_rows(4096, true, 0, 66560, false, 1024) == 4096, "a full fused tail allows the shorter grid");
+    check(prompt_chunk_floor(1024, 64) == 1024, "an expert cutoff above the window limit takes precedence");
+    check(alone_part_rows(4096, true, 0, 8192, false, prompt_chunk_floor(2048, 4096)) == 65536,
+          "a new part must not be read as short windows");
+    check(prompt_chunk_floor(2048, INT64_MAX) > 16384, "a large window limit disables all narrow grids");
+    check(alone_part_rows(4096, true, 0, 0, false, 2048) == 65536, "an empty part has no cut");
+
+    check(beside_loan_limit(1216, true, 3000, 0) == 1216, "a backed loan beside decoding slots stops at the cap");
+    check(beside_loan_limit(1216, true, 3000, 2500) == 500, "the KV's share leaves the backed slots still live");
+    check(beside_loan_limit(1216, true, 3000, 4000) == 0, "no backed slot is left once the KV took them all");
+    check(beside_loan_limit(1216, false, 0, 4000) == 1216, "an unbacked loan is not cut to RAM copies nobody keeps");
     check(can_overlap_ple(GpuMode::One, 1000, 1000, 2100, 2100), "the pinned copy covers the loan and KV tail");
     check(!can_overlap_ple(GpuMode::One, 1000, 999, 2100, 2100), "a partially registered copy keeps one pass");
     check(!can_overlap_ple(GpuMode::One, 0, 0, 0, 0), "no RAM copy keeps one pass");
@@ -60,6 +89,12 @@ static void check_prompt_chunks() {
 int main() {
     check_prompt_chunks();
     constexpr uint64_t MiB = 1ull << 20, GiB = 1ull << 30;
+    check(host_expert_bound(45 * GiB, false, false, 0, false) == 45 * GiB, "the full arena keeps every expert");
+    check(host_expert_bound(45 * GiB, true, false, 0, false) == 0, "mapped experts alone take no arena");
+    check(host_expert_bound(45 * GiB, true, true, GiB, false) == GiB, "an explicit cap bounds the host copy");
+    check(host_expert_bound(45 * GiB, true, true, 0, true) == 0, "a skipped resident copy takes no RAM");
+    check(host_expert_bound(45 * GiB, true, true, 0, false) == 45 * GiB, "unbounded copies keep the full upper bound");
+    check(host_expert_bound(GiB, true, true, 2 * GiB, false) == GiB, "a larger budget holds at most the expert set");
 
     check(resident_arena_budget(13 * GiB, 9 * GiB, true) == 9 * GiB &&
               resident_copy_target(8 * GiB, 13 * GiB, 0, 9 * GiB, true) == 8 * GiB,
@@ -272,20 +307,42 @@ int main() {
         check(pinned_after_cache(explicit_budget).experts == 2 * GiB,
               "integrated GPU honors explicit resident budget when sizing pin plan");
 
-        // partial residency clamps automatic prompt loan to loan_slot_cap and avoids double-charging experts
+        // partial residency copies only the experts no slot holds: neither the prompt loan's nor the elastic KV's slots
         PinFacts partial = uma64;
         partial.cache_room = 8000 * (1688 * 1024ull);
         partial.kv_tail_bytes = 0;
+        partial.lent_backed = lent_slots_backed(true, true, false);
         const PinBytes pb = pinned_after_cache(partial);
-        const uint64_t expected_experts = (2240ull + 1637ull) * (1688 * 1024ull);
+        const uint64_t expected_experts = 2240ull * (1688 * 1024ull);
         check(pb.experts == expected_experts && pb.checkpoints == 632 * MiB &&
                   late_pin_charge(partial, pb, GiB, GiB) == 632 * MiB,
-              "integrated partial fit clamps automatic loan to cap and avoids probe double-charge");
+              "integrated partial fit copies only the experts outside the cache and avoids probe double-charge");
+        PinFacts partial_tail = partial;
+        partial_tail.kv_tail_bytes = 2900 * MiB;
+        check(pinned_after_cache(partial_tail).experts == expected_experts, "integrated partial fit: no copy of the KV's tail");
+        PinFacts partial_explicit = partial;
+        partial_explicit.lend_auto = false;
+        check(pinned_after_cache(partial_explicit).experts == expected_experts,
+              "integrated partial fit: no copy for an explicit prefill chunk's loan");
+        PinFacts partial_budget = partial_tail;
+        partial_budget.resident_budget = 8 * GiB;
+        partial_budget.lent_backed = lent_slots_backed(true, true, true);
+        check(pinned_after_cache(partial_budget).experts == 8 * GiB, "integrated partial fit: an explicit budget is kept whole");
 
-        partial.lend_auto = false;
-        const uint64_t expected_explicit = (2240ull + (uint64_t) lend_slots_most(8000, 100)) * (1688 * 1024ull);
-        check(pinned_after_cache(partial).experts == expected_explicit,
+        // the same placement on a discrete GPU: the loan, clamped to its cap, and the tail keep their copies
+        PinFacts partial_discrete = partial;
+        partial_discrete.integrated = false;
+        partial_discrete.lent_backed = lent_slots_backed(false, true, false);
+        check(pinned_after_cache(partial_discrete).experts == (2240ull + 1637ull) * (1688 * 1024ull),
+              "discrete partial fit clamps automatic loan to cap");
+        partial_discrete.lend_auto = false;
+        check(pinned_after_cache(partial_discrete).experts ==
+                  (2240ull + (uint64_t) lend_slots_most(8000, 100)) * (1688 * 1024ull),
               "explicit prefill chunk is not clamped by automatic loan cap");
+
+        check(!lent_slots_backed(true, true, false) && lent_slots_backed(true, false, false) &&
+                  lent_slots_backed(true, true, true) && lent_slots_backed(false, true, false),
+              "borrowed slots go unbacked only on one integrated GPU without a budget");
     }
 
     // unified 128 GiB with 96 GiB carve-out and 128 GiB without carve-out/commit limit

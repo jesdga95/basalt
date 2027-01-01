@@ -279,13 +279,11 @@ __device__ __forceinline__ void prompt_gemm_stage(const PromptGemmArgs& a, unsig
                         const uint32_t* t0 = wcur + i * n;
                         const uint32_t* t1 = t0 + W;
                         uint32_t w0[LW::NW], af[4];
-#pragma unroll
-                        for (int j = 0; j < LW::NW; ++j) w0[j] = t0[lw.idx[j]];
+                        lw.load(t0, w0);
                         Policy::frag(lw, w0, pp, af);
 #pragma unroll
                         for (int g = 0; g < 4; ++g) mma16816_f16(dh0[g], af, bv[g].x, bv[g].y);
-#pragma unroll
-                        for (int j = 0; j < LW::NW; ++j) w0[j] = t1[lw.idx[j]];
+                        lw.load(t1, w0);
                         Policy::frag(lw, w0, pp, af);
 #pragma unroll
                         for (int g = 0; g < 4; ++g) mma16816_f16(dh1[g], af, bv[g].x, bv[g].y);
@@ -336,13 +334,11 @@ __device__ __forceinline__ void prompt_gemm_stage(const PromptGemmArgs& a, unsig
                         const uint32_t* t0 = wcur + i * n;
                         const uint32_t* t1 = t0 + W;
                         uint32_t w0[LW::NW], af[4];
-#pragma unroll
-                        for (int j = 0; j < LW::NW; ++j) w0[j] = t0[lw.idx[j]];
+                        lw.load(t0, w0);
                         Policy::frag(lw, w0, pp, af);
 #pragma unroll
                         for (int g = 0; g < 4; ++g) mma16816(dh0[g], af, bv[g].x, bv[g].y);
-#pragma unroll
-                        for (int j = 0; j < LW::NW; ++j) w0[j] = t1[lw.idx[j]];
+                        lw.load(t1, w0);
                         Policy::frag(lw, w0, pp, af);
 #pragma unroll
                         for (int g = 0; g < 4; ++g) mma16816(dh1[g], af, bv[g].x, bv[g].y);

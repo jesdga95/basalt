@@ -679,7 +679,7 @@ void iq_files::load_experts() { cuda_launch::load_module<swiglu_q8_1_entries_pdl
 void native_expert_load() { iq_files::load_modules(); }
 
 const float* native_expert_hidden(const NativeExpertLayout& L, void* scratch, int64_t cap_entries, void* stream) {
-    if (exl3_family(L.gu_type) || L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.swiglu_limit > 0.0f || L.relu2_cap > 0.0f)
+    if (exl3_family(L.gu_type) || L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.relu2_cap > 0.0f)
         return nullptr;
     iq_files::load_modules();
     const long long n = (long long) cap_entries * L.n_ff;
@@ -687,7 +687,11 @@ const float* native_expert_hidden(const NativeExpertLayout& L, void* scratch, in
     const float* gate = (const float*) scratch;
     const float* up = (const float*) ((const uint8_t*) scratch + fa);
     float* h = (float*) ((uint8_t*) scratch + 2 * fa);
-    swiglu_entries_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gate, up, h, n);
+    if (L.swiglu_limit > 0.0f)
+        swiglu_clamp_entries_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            gate, up, h, n, L.swiglu_limit);
+    else
+        swiglu_entries_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gate, up, h, n);
     check("native_expert_hidden");
     return h;
 }

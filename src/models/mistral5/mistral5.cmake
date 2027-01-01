@@ -10,7 +10,7 @@ target_link_libraries(mistral5_kernels PUBLIC kernels ${_gpu_runtime_target})
 set_target_properties(mistral5_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # the indexer's block-scaled mma
 add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mistral5/places.cpp src/models/mistral5/pack.cpp src/models/mistral5/model.cpp
   src/models/mistral5/model_tp2.cpp
-  src/models/mistral5/model_tp2_weights.cpp src/models/mistral5/prompt.cpp src/models/mistral5/prompt_file_ring.cpp
+  src/models/mistral5/model_tp2_weights.cpp src/models/mistral5/prompt.cpp src/models/mistral5/prompt_issue.cpp src/models/mistral5/prompt_file_ring.cpp
   src/models/mistral5/prompt_files.cpp src/models/mistral5/prompt_gdp_tc.cpp
   src/models/mistral5/prompt_products.cpp src/models/mistral5/prompt_routed.cpp src/models/mistral5/prompt_scan_fork.cpp src/models/mistral5/prompt_tp2.cpp
   src/models/mistral5/prompt_tp2_lease.cpp
@@ -65,6 +65,16 @@ if(BUILD_TESTING)
   add_executable(mistral5_places_test tests/models/mistral5/places_test.cpp)   # the places an adapter may change (CPU)
   target_link_libraries(mistral5_places_test PRIVATE model_mistral5)
   basalt_cpu_test(NAME mistral5_places COMMAND mistral5_places_test)
+  add_executable(mistral5_host_kv_copy_test tests/models/mistral5/host_kv_copy_test.cpp)
+  target_include_directories(mistral5_host_kv_copy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+  target_link_libraries(mistral5_host_kv_copy_test PRIVATE model_mistral5 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME mistral5_host_kv_copy_test COMMAND mistral5_host_kv_copy_test)
+  set_tests_properties(mistral5_host_kv_copy_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+  add_executable(mistral5_save_reusing_cells_test tests/models/mistral5/save_reusing_cells_test.cpp)
+  target_include_directories(mistral5_save_reusing_cells_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+  target_link_libraries(mistral5_save_reusing_cells_test PRIVATE model_mistral5 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME mistral5_save_reusing_cells_test COMMAND mistral5_save_reusing_cells_test)
+  set_tests_properties(mistral5_save_reusing_cells_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   add_executable(mistral5_tp_limits_test src/models/mistral5/tp_limits_test.cpp)
   target_include_directories(mistral5_tp_limits_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_cpu_test(NAME mistral5_tp_limits_test COMMAND mistral5_tp_limits_test)

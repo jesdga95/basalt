@@ -179,6 +179,22 @@ class ParserTests(unittest.TestCase):
         },
     }]
 
+    def test_streamed_parameter_buffer_resets_between_values_and_invocations(self):
+        value = 'a🙂"\n</param' * 1024
+        text = (f'{CALL}<invoke name="calc"><parameter name="expr">{value}</parameter>'
+                '<parameter name="precision">2</parameter></invoke>'
+                f'<invoke name="calc"><parameter name="expr"></parameter></invoke>{CALL_END}')
+        want = [{"expr": value, "precision": 2}, {"expr": ""}]
+        for width in (1, 7, len(text)):
+            cuts = list(range(width, len(text), width))
+            _, _, calls, args = parse(text, False, cuts, self.TOOLS)
+            self.assertEqual([c.arguments for c in calls], want)
+            self.assertEqual([json.loads(a) for a in args], want)
+            _, _, calls, _ = parse(text, False, cuts, self.TOOLS, stream_tools=False)
+            self.assertEqual([c.arguments for c in calls], want)
+        _, _, calls, _ = parse(text[:len(value)], False, tools=self.TOOLS)
+        self.assertEqual(calls, [])
+
     def test_reasoning_and_content(self):
         r, c, calls, _ = parse(f"step 1\nstep 2{THINK_END}The answer is 42.", thinking=True)
         self.assertEqual(r, "step 1\nstep 2")

@@ -258,6 +258,7 @@ void run_case(const CaseSpec& cs, uint32_t seed) {
     a.sh.n_head = H, a.sh.n_kv = KV, a.sh.hd = HD, a.sh.rot = 0, a.sh.window = cs.window;
     a.kv_type = cs.kv_type;
     a.max_keys = max_keys;
+    a.max_chunks = mg::attn_max_chunks(a.sh, 84);   // 63 for a full layer, on any card
     a.scratch = dscr;
     a.act = dact;
     a.tree = d_tree;
@@ -284,7 +285,7 @@ void run_case(const CaseSpec& cs, uint32_t seed) {
     std::vector<uint16_t> got((size_t) rows * H * HD);
     ck(cudaMemcpy(got.data(), dact, got.size() * 2, cudaMemcpyDeviceToHost));
 
-    // Bitwise reference: run every single row alone with rows = 1 (RG = 1) into freshly poisoned buffers.
+    // Bitwise reference: run every row alone into freshly poisoned buffers.
     ck(cudaMemset(dscr, 0xFF, scr_bytes));
     ck(cudaMemset(dact, 0xFF, act_bytes));
     std::vector<uint16_t> solo((size_t) rows * H * HD);
@@ -402,6 +403,10 @@ void bench_decode(const char* label, mg::KvType kt, int window, int64_t ctx, int
     a.sh.n_head = H, a.sh.n_kv = KV, a.sh.hd = HD, a.sh.rot = window > 0 ? 64 : 0, a.sh.window = window;
     a.kv_type = kt;
     a.max_keys = window > 0 ? window : ctx;
+    int dev = 0, sms = 0;
+    ck(cudaGetDevice(&dev));
+    ck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    a.max_chunks = mg::attn_max_chunks(a.sh, sms);
     a.scratch = dscr, a.act = dact;
     a.kv.c[0] = {dk, dv, cap, cb, cb};
     for (int i = 0; i < 10; ++i) mg::attn_decode(a, rows, nullptr);
@@ -451,9 +456,9 @@ int main(int argc, char** argv) {
             char lbl[64];
             std::snprintf(lbl, sizeof lbl, "%s SWA 2K r=1 (RG=1)", kn);
             bench_decode(lbl, kt, 2048, 3000, 1);
-            std::snprintf(lbl, sizeof lbl, "%s GLB 16K r=1 (RG=1)", kn);
+            std::snprintf(lbl, sizeof lbl, "%s GLB 16K r=1", kn);
             bench_decode(lbl, kt, 0, 16384, 1);
-            std::snprintf(lbl, sizeof lbl, "%s GLB 64K r=1 (RG=1)", kn);
+            std::snprintf(lbl, sizeof lbl, "%s GLB 64K r=1", kn);
             bench_decode(lbl, kt, 0, 65536, 1);
             std::snprintf(lbl, sizeof lbl, "%s GLB 64K r=16 (RG=8)", kn);
             bench_decode(lbl, kt, 0, 65536, 16);
@@ -478,6 +483,13 @@ int main(int argc, char** argv) {
             c.name = nm.c_str();
             for (int r = 0; r < 16; ++r) c.pos.push_back(4980 + r);
             run_case(c, seed++);
+        }
+        {   // rows on both sides of 63 x 96 keys, where 63 chunks lengthen and 64 do not yet
+            CaseSpec c{"", kt, 0, 6100, 0, {16}, {}, false, 0, {}, true};
+            std::string nm = std::string("chain GLB 16r (63 x 96 keys, RG=8) ") + kn;
+            c.name = nm.c_str();
+            for (int r = 0; r < 16; ++r) c.pos.push_back(6040 + r);
+            run_case(c, 9000u);
         }
         {
             CaseSpec c{"", kt, 0, 600, 0, {3}, {}, false, 0, {}, true};
@@ -563,12 +575,12 @@ int main(int argc, char** argv) {
         }
         {
             CaseSpec c{"", kt, 0, 5000, 0, {1}, {4980}, false, 0, {}, true};
-            std::string nm = std::string("solo 1r GLB 5K (RG=1) ") + kn;
+            std::string nm = std::string("solo 1r GLB 5K ") + kn;
             c.name = nm.c_str();
             run_case(c, seed++);
         }
     }
-    // 4. Production 64K global tree tests (aligned and unaligned across I8, F16, and N4)
+    // 4. Production 64K global trees and a single plain row.
     if (!fast) {
         CaseSpec c{"tree GLB 64K aligned w0=65536 16r int8", mg::KvType::I8, 0, 65600, 0, {}, {}, true, 0, {}, false};
         fill_tree(c, 16, 65536);
@@ -582,7 +594,12 @@ int main(int argc, char** argv) {
         CaseSpec c4{"tree GLB 64K unaligned w0=65540 16r nvfp4", mg::KvType::N4, 0, 65600, 0, {}, {}, true, 0, {}, false};
         fill_tree(c4, 16, 65540);
         run_case(c4, seed++);
+        CaseSpec c5{"solo 1r GLB 64K fp16", mg::KvType::F16, 0, 65600, 0, {1}, {65535}, false, 0, {}, true};
+        run_case(c5, seed++);
     }
+    // The pair uses single-warp groups. Each row alone can share the tile copies across warps.
+    CaseSpec pair{"batch 2-seg 1r-each GLB fp16", mg::KvType::F16, 0, 4200, 0, {1, 1}, {10, 4096}, false, 0, {}, true};
+    run_case(pair, seed++);
 
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;

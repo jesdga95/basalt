@@ -7,6 +7,7 @@ elements: string values are written raw, non-string values as JSON (resolved via
 """
 from __future__ import annotations
 
+import io
 import json
 import re
 
@@ -228,7 +229,7 @@ class Ernie55Parser:
         self.call: ToolCall | None = None
         self.args: dict = {}
         self.first = True
-        self.key, self.schema, self.text_value, self.raw = "", None, False, ""
+        self.key, self.schema, self.text_value, self.raw = "", None, False, io.StringIO()
         self.block_called = False
 
     def _args(self, out: list, piece: str) -> None:
@@ -316,7 +317,7 @@ class Ernie55Parser:
                 self.schema = self.props.get(self.call.name, {}).get(self.key)
                 text, null = frontend._text_kinds(self.schema)
                 self.text_value = text and not null
-                self.raw = ""
+                self.raw = io.StringIO()
                 self._args(out, ("" if self.first else ",") + json.dumps(self.key, ensure_ascii=False) + ":")
                 self.first = False
                 if self.text_value:
@@ -336,8 +337,8 @@ class Ernie55Parser:
         end = self.buf.find(PARAM_END)
         if end >= 0:
             chunk = self.buf[:end]
-            self.raw += chunk
-            self.args[self.key] = frontend._decode_param(self.raw, self.schema)
+            self.raw.write(chunk)
+            self.args[self.key] = frontend._decode_param(self.raw.getvalue(), self.schema)
             if self.text_value:
                 self._args(out, json.dumps(chunk, ensure_ascii=False)[1:-1] + '"')
             else:
@@ -347,7 +348,7 @@ class Ernie55Parser:
 
         keep = frontend.hold_back(self.buf, (PARAM_END,))
         text, self.buf = self.buf[:len(self.buf) - keep], self.buf[len(self.buf) - keep:]
-        self.raw += text
+        self.raw.write(text)
         if self.text_value:
             self._args(out, json.dumps(text, ensure_ascii=False)[1:-1])
         return False
