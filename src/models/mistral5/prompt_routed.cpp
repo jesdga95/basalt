@@ -136,7 +136,7 @@ bool PromptPath::start_routed(std::string& err) {
     return false;
 }
 
-int PromptPath::stage_of(int off) const { return routed_ ? std::min(off, kRoutedStage) : off; }
+int PromptPath::stage_of(int off) const { return routed_ ? std::min(off, kRoutedStage) : group_ > 0 ? std::min(off, group_) : off; }
 
 // The experts off the card are read from RAM by the pool and by the link alike, so all of them must be there (none in the mapped file);
 // a layer the driver did not page-lock is one too (experts_routed). The split follows measured times and with it which experts the CPU
@@ -234,8 +234,8 @@ void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
 // Open buffers wide enough for the read serve it both ways, but for a staging opened for a routed read alone; a pass when it was asked for as
 // many chunks (it may hold fewer, for want of room), or inside an external loan, where every pass is one chunk. False: begin() opens anew.
 bool PromptPath::take_open(cudaStream_t st, int rows) {
-    const bool pass = !staging_ || (!small_ && (boundary_ >= 0 || pass_serves(rows, rows_, pass_cap(), asked_, ride_, rode_)));
-    const bool routed = staging_ && chunk_by_chunk(rows, rows_, pass_slots(), pass) && routed_pays(std::min(rows, rows_));
+    const bool pass = !staging_ || (!small_ && (boundary_ >= 0 || group_ > 0 || pass_serves(rows, rows_, pass_cap(), asked_, ride_, rode_)));
+    const bool routed = staging_ && group_ == 0 && chunk_by_chunk(rows, rows_, pass_slots(), pass) && routed_pays(std::min(rows, rows_));
     if (!routed && !pass) return false;
     // the layers of a routed read before wrote their own entries: a pass reads its tables again
     if (routed_ && !routed && !write_tables(st)) return false;

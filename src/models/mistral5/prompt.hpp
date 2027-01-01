@@ -182,6 +182,12 @@ public:
     /// until the model is unloaded. Where the system refuses it every read is a pass. False when the card no longer answers after it.
     bool start_routed(std::string& err);
     bool routed() const { return routed_; }
+    /// A card that cannot hold two whole layers of experts beside a chunk's buffers stages each layer in groups of `group_`
+    /// experts (by expert number): a group's pairs run while the next group is copied in, each writing its own rows of the
+    /// output, so the sums are those of a whole layer. Every pass is one chunk then. 0: whole layers.
+    int group() const { return group_; }
+    bool group_met() const { return group_met_; }
+    static constexpr int kStageGroup = 64;
     /// Pack paired-head SDSA indexer key and query panels into dead w_->go scratch (zero extra VRAM).
     bool prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
                             uint32_t*& k_panels, float*& q_panels, cudaStream_t st);
@@ -230,6 +236,18 @@ private:
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     PromptBuffers bufs_;
     int banks_ = 2;
+    int group_ = 0;                     // group(): experts a staging half holds, 0 for whole layers
+    bool group_met_ = false;            // a read of this start was staged in groups
+    int group_rows_ = kMaxChunk;        // the widest chunk whose buffers opened beside the groups
+    // Copies from RAM the driver did not page-lock do not fill the link. In groups they go through two page-locked
+    // halves the host's threads fill, one while the other is on the link. Opened once; null: copied from where they are.
+    uint8_t* locked_h_ = nullptr;
+    bool locked_asked_ = false;
+    bool choose_group(int pass_chunks, int most, uint64_t& room, std::string& err);
+    void open_locked();
+    bool through_locked(int q, std::string& err);
+    int32_t* group_ids_ = nullptr;      // [rows * n_used] the choices of the group in hand
+    int groups() const { return group_ > 0 ? (m_.geo().n_expert + group_ - 1) / group_ : 1; }
     int64_t boundary_ = -1;   // mapped expert arena before a prompt inside an external loan
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows

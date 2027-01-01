@@ -200,6 +200,25 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     const int NE = g.n_expert;
     if (!lat_ready) quantize_latent(lat, rows, st);
     if (staging_ && routed_) return experts_routed(l, lat, ids, rows, out, st);
+    if (staging_ && group_ > 0) {
+        const int G = groups(), last = g.n_moe * G - 1;
+        const bool colmajor = m_.tier() && m_.tier()->fmt(l).sparse_down;
+        for (int k = 0; k < G; ++k) {
+            const int q = l * G + k;
+            cudaStreamWaitEvent(st, copied_[q % banks_], 0);
+            ids_in_range(ids, (int64_t) rows * g.n_used, k * group_, (k + 1) * group_, group_ids_, st);
+            expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
+                            reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, group_ids_, rows,
+                            (int64_t) rows * g.n_used, out, st, colmajor, m_.tier() && m_.tier()->fmt(l).down_sectors);
+            cudaEventRecord(done_[q % banks_], st);
+            if (q < last) {
+                std::string err;
+                if (!issue(q + 1, rows, st, err)) throw std::runtime_error(err);
+            }
+        }
+        if (l == 0) pass_rows_ += rows;
+        return;
+    }
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
     const bool colmajor_dn = m_.tier() && m_.tier()->fmt(l).sparse_down;
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),

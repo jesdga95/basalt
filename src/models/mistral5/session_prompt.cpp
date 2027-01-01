@@ -189,9 +189,11 @@ int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGri
 
 // Keep the prompt path stable across placement changes. Chunks and windows round differently.
 int Session::chunk_from() const {
-    return prompt_chunk_from(
+    const int from = prompt_chunk_from(
         m_.tp2() && !m_.flags().reproducible && m_.tp_experts() && m_.tp_experts()->all_on_card(),
         m_.prompt_peer_windows(), kRows);
+    // staged in groups (PromptPath::group()) every chunk copies nearly all experts in by itself: windows read more rows in that time
+    return prompt_ && prompt_->group_met() ? std::max(from, kPromptChunkFromPeer) : from;
 }
 
 // The bytes the expert copies a lend closed need to open again, or that PromptPath::begin() lacks for its work
