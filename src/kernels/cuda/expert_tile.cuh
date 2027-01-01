@@ -93,10 +93,16 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
 // Branch free: the byte converts in both halves, its magnitude kept (bit 7 is E4M3's sign), and 0x7F's NaN becomes 0 in
 // the max with 0 (max takes the other operand of a NaN).
 __device__ __forceinline__ uint32_t ue4m3_f16x2(uint32_t x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     uint32_t d;
     asm("{ .reg .b32 r, z; .reg .b16 t; prmt.b32 r, %1, 0, 0x4400; cvt.u16.u32 t, r; cvt.rn.f16x2.e4m3x2 %0, t;"
         " and.b32 %0, %0, 0x7FFF7FFF; mov.b32 z, 0; max.f16x2 %0, %0, z; }" : "=r"(d) : "r"(x));
     return d;
+#else
+    (void) x;
+    __trap();
+    return 0u;
+#endif
 }
 // MXFP8's UE8M0 block scale (0xFF as 0, 0 as 2^-127)
 __device__ __forceinline__ float ue8m0_f32(uint32_t u) {
@@ -350,8 +356,8 @@ __device__ __forceinline__ void gate_up_item(const Plan& P, const NativeExpertLa
     if (threadIdx.x < 32) resolve_tile<C::TT>(P, tile, s_t);
     __syncthreads();
     const int gi = s_t[0];
-    if (gi < 0) return;
     const int e0 = s_t[1], n = s_t[2], i0 = rblk * C::ROWS / 2;
+    if (gi < 0 || n <= 0) return;
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
     for (int r = threadIdx.x; r < C::ROWS; r += C::NT) {
         const bool up = r >= C::ROWS / 2;
@@ -393,11 +399,16 @@ __device__ __forceinline__ void gate_up_item(const Plan& P, const NativeExpertLa
 template<int TY, int K, class C>
 __global__ void __launch_bounds__(C::NT, 2) gate_up_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X,
                                                            uint16_t* __restrict__ H, bool pdl) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    extern __shared__ __align__(128) uint8_t smem[];
-    const int nblk = 2 * (int) L.n_ff / C::ROWS;
-    const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
-    gate_up_item<TY, K, C>(P, L, X, H, smem, tile, rblk, pdl);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    if constexpr (__CUDA_ARCH__ >= 900 || TY == kMxfp8) {
+        extern __shared__ __align__(128) uint8_t smem[];
+        const int nblk = 2 * (int) L.n_ff / C::ROWS;
+        const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
+        gate_up_item<TY, K, C>(P, L, X, H, smem, tile, rblk, pdl);
+    } else {
+        (void) P; (void) L; (void) X; (void) H; (void) pdl;
+        __trap();
+    }
 #else
     (void) P; (void) L; (void) X; (void) H; (void) pdl;
     __trap();
@@ -437,8 +448,8 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
     if (tid < 32) resolve_tile<C::TT>(P, tile, s_t);   // the plan came before gate/up
     __syncthreads();
     const int gi = s_t[0];
-    if (gi < 0) return;
     const int e0 = s_t[1], n = s_t[2], n0 = rblk * C::ROWS;
+    if (gi < 0 || n <= 0) return;
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
     for (int r = tid; r < C::ROWS; r += C::NT) s_rowp[r] = blob + L.down_off + (size_t) (n0 + r) * C::ROWB;
     if (tid < C::TT) s_arow[tid] = e0 + tid;
@@ -519,11 +530,16 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
 template<int TY, int K, class C, class F>
 __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
                                                         float* out, F f, bool fin, bool pdl) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    extern __shared__ __align__(128) uint8_t smem[];
-    const int nblk = (int) L.n_embd / C::ROWS;
-    const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
-    down_item<TY, K, C, F>(P, L, H, out, f, fin, smem, tile, rblk, pdl);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    if constexpr (__CUDA_ARCH__ >= 900 || TY == kMxfp8) {
+        extern __shared__ __align__(128) uint8_t smem[];
+        const int nblk = (int) L.n_embd / C::ROWS;
+        const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
+        down_item<TY, K, C, F>(P, L, H, out, f, fin, smem, tile, rblk, pdl);
+    } else {
+        (void) P; (void) L; (void) H; (void) out; (void) f; (void) fin; (void) pdl;
+        __trap();
+    }
 #else
     (void) P; (void) L; (void) H; (void) out; (void) f; (void) fin; (void) pdl;
     __trap();

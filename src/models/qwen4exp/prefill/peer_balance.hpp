@@ -45,7 +45,8 @@ struct PeerRates {
 inline PeerRates analytical_peer_rates(double link0, double sm_hz0, double mem_bw0,
                                        double link1, double sm_hz1, double mem_bw1,
                                        bool fp4_pack, bool peer_no_fp4,
-                                       int64_t n_embd, int64_t n_ff, uint64_t blob_bytes) noexcept {
+                                       int64_t n_embd, int64_t n_ff, uint64_t blob_bytes,
+                                       bool mx8_peer = false) noexcept {
     PeerRates r;
     const double l0 = (std::isfinite(link0) && link0 > 0.0) ? link0 : 25.0e9;
     const double l1 = (std::isfinite(link1) && link1 > 0.0) ? link1 : 25.0e9;
@@ -56,6 +57,20 @@ inline PeerRates analytical_peer_rates(double link0, double sm_hz0, double mem_b
     const ShareRates sr = share_rates(l0, s0, l1, s1, n_embd, n_ff);
     r.link0 = sr.link0;
     r.link1 = sr.link1;
+    const double read0 = (double) blob_bytes / bw0;
+    const double read1 = (double) blob_bytes / bw1;
+    if (mx8_peer) {
+        // Main card runs MXFP8 block-scaled FP8 tensor cores (~2x MMQ, half NVFP4's 4x issue rate); peer card runs
+        // zero-copy MXFP8 BF16 m16n8k16 tiles (128 BF16 MACs/SM-cycle == kMmqMacsPerSmCycle -> 1.0x MMQ time).
+        r.main_mmq_b = sr.rows0 > 0.0 ? 0.50 / sr.rows0 : 0.0;
+        r.main_fp4_b = r.main_mmq_b;
+        r.peer_mmq_b = sr.rows1 > 0.0 ? 1.0 / sr.rows1 : 0.0;
+        r.main_mmq_a = read0 + 1.0e-6;
+        r.main_fp4_a = r.main_mmq_a;
+        r.peer_mmq_a = read1 + 2.0e-6;
+        r.peer_fixed = 100.0e-6;
+        return r;
+    }
     // Main card runs MMQ at kMmqMacsPerSmCycle and NVFP4 tensor cores at ~4x MMQ throughput.
     // A peer card without FP4 instructions pays software per-16 scale unpacking in NVFP4 MMQ.
     const double peer_mmq_scale = (fp4_pack && peer_no_fp4) ? 3.0 : 1.0;
@@ -64,8 +79,6 @@ inline PeerRates analytical_peer_rates(double link0, double sm_hz0, double mem_b
     r.peer_mmq_b = sr.rows1 > 0.0 ? peer_mmq_scale / sr.rows1 : 0.0;
     // Fixed per-expert overhead: both main and peer MMQ run the same grouped MMQ + SwiGLU + quantize pipeline, while
     // main NVFP4 runs fused tensor-core grouped GEMM directly from the blobs.
-    const double read0 = (double) blob_bytes / bw0;
-    const double read1 = (double) blob_bytes / bw1;
     r.main_mmq_a = read0 * 2.0 + 3.0e-6;
     r.main_fp4_a = read0 + 1.0e-6;
     r.peer_mmq_a = read1 * 2.0 + 3.0e-6;
@@ -104,7 +117,8 @@ inline PeerDecision balance_peer_layer(const PeerRates& r, bool main_is_fp4, boo
                                        int64_t n_main_exp, int64_t main_comp_rows, uint64_t ram_bytes,
                                        int64_t out_row_bytes, uint64_t act_bytes,
                                        std::vector<PeerCand>& cands,
-                                       double cpu_share = 0.0, int64_t out_cap_rows = 0) noexcept {
+                                       double cpu_share = 0.0, int64_t out_cap_rows = 0,
+                                       bool p2p_1hop = false) noexcept {
     PeerDecision out;
     if (!r.valid() || cands.empty() || cap_rows <= 0) return out;
     std::sort(cands.begin(), cands.end(), [](const PeerCand& a, const PeerCand& b) {
@@ -123,7 +137,8 @@ inline PeerDecision balance_peer_layer(const PeerRates& r, bool main_is_fp4, boo
 
     const double a_main = main_is_fp4 ? r.main_fp4_a : r.main_mmq_a;
     const double b_main = main_is_fp4 ? r.main_fp4_b : r.main_mmq_b;
-    const double t_peer_act = (double) act_bytes * (1.0 / r.link0 + 1.0 / r.link1);
+    const double t_peer_act = p2p_1hop ? (double) act_bytes / std::min(r.link0, r.link1)
+                                       : (double) act_bytes * (1.0 / r.link0 + 1.0 / r.link1);
     const double keep_ram = (std::isfinite(cpu_share) && cpu_share > 0.0 && cpu_share < 1.0) ? (1.0 - cpu_share) : 1.0;
 
     const double ret_bytes_red = out_cap_rows > 0 ? (double) out_cap_rows * (double) out_row_bytes : 0.0;

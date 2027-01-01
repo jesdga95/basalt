@@ -7,9 +7,14 @@
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/platform/clock.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/prefill/moe_mxfp8_peer.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/prefill/peer_share.hpp"
 
 #include <cuda_runtime.h>
@@ -37,16 +42,25 @@ constexpr int N = 4096, FF = 2048, K = 6, E = 48, T = 2048;
 constexpr ggml_type kGu = GGML_TYPE_Q2_K, kDown = GGML_TYPE_Q3_K;
 
 #include "peer_share_reference.inc"
+#include "peer_share_parity_mx8.inc"
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 2) {
         std::printf("peer_share_parity: needs two GPUs, skipped\n");
         return 77;
     }
     try {
+        if (argc > 1 && std::strcmp(argv[1], "--mx8-only") == 0) {
+            const int mf = run_mx8_peer_test(false);
+            if (mf < 0) return 77;
+            std::printf("peer_share_parity (--mx8-only): %s\n", mf ? "FAIL" : "ok");
+            return mf ? 1 : 0;
+        }
+        const int mx8_rc = run_mx8_peer_test(false);
+        const int mx8_fail = mx8_rc > 0 ? mx8_rc : 0;
         std::mt19937 rng(7);
         const Geo g;
         std::vector<std::vector<uint8_t>> blobs;
@@ -149,7 +163,7 @@ int main() {
         ck(cudaMalloc(&ddst, (size_t) T * K * N * 4), "dst");
         cudaStream_t st;
         ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream");
-        int fail = 0;
+        int fail = mx8_fail;
         double peer_ms = 0;
         struct Cut { int experts; int64_t rows; };
         std::vector<float> first;
@@ -737,6 +751,7 @@ int main() {
                         rej_red_rel > 1e-5)
                         ++fail;
                     run_prepared_regrow("fallback");
+                    if (const int mf = run_mx8_peer_test(true); mf > 0) ++fail;
                 }
             }
             // Preallocated fixed `Dims::reduce_tokens`: peer_bytes match, release_reduce keeps d_acc, raw+red parity.

@@ -190,6 +190,11 @@ expert split, the peer sums its weighted expert outputs before returning them, c
 experts between cards; paired 417-conversation quality-suite results are in
 [peer-side prompt reduction](qwen4-35b-a3b-peer-reduce.md).
 
+With MXFP8 packs (`--experts-mxfp8`), `balance_peer_layer` executes a prefix of each layer's peer-resident experts zero-copy
+in place on the peer GPU with BF16 activations (W8A16 `kMxfp8` tensor-core tiles) instead of streaming them to the main card
+(W8A8 MXFP8 tensor cores), with optional peer-side FP32 reduction; paired 417-conversation quality-suite results are in
+[MXFP8 peer prompt prefill](qwen4-35b-a3b-mxfp8-peer.md).
+
 ```sh
 basalt-bench --model Qwen4-35B-A3B-NVFP4.basalt --quality ref_qwen4_35b_assistant.safetensors --quality-max-context 36864 -o json -- --gpu 0,1 --gpu-mode peer --expert-cache 5120 --prefill 2048 --adapt-swaps 0 --peer-adapt-swaps 0
 ```
