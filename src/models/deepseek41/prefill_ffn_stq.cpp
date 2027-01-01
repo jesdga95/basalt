@@ -1,6 +1,8 @@
 // src/models/deepseek41/prefill_ffn_stq.cpp - PrefillFfnImpl routed_stq, the STQ/EXL3 routed path.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
 
+#include <cstdlib>
+
 namespace basalt::models::deepseek41 {
 
 bool PrefillFfnImpl::acquire_bank(size_t bank, std::string& err) {
@@ -219,13 +221,16 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                     other.erase(std::remove_if(other.begin(), other.end(),
                                                [&](const ActiveExp& a) { return taken[(size_t) a.e] != 0; }),
                                 other.end());
-                    basalt::log::info("basalt deepseek41",
-                                      "stq cpu share layer %d T=%d: take %d/%zu pinned (%zu pairs), main_rows %lld, "
-                                      "main_bytes %.1f MiB, blob %.2f MiB, cpu_est %.1f ms, budget %.1f ms",
-                                      il, T, take, plan.order.size(), cpu.pair.size(), (long long) plan.main_rows,
-                                      plan.main_bytes / 1048576.0, plan.blob / 1048576.0,
-                                      prefillp::stq_cpu_share_cost_s(rates, plan.work, take, row_bytes) * 1e3,
-                                      budget_s * 1e3);
+                    // Per-layer trace, quiet by default (diagnostics.md: BASALT_STQ_CPU_SHARE_LOG).
+                    static const bool share_log = std::getenv("BASALT_STQ_CPU_SHARE_LOG") != nullptr;
+                    if (share_log)
+                        basalt::log::info("basalt deepseek41",
+                                          "stq cpu share layer %d T=%d: take %d/%zu pinned (%zu pairs), main_rows %lld, "
+                                          "main_bytes %.1f MiB, blob %.2f MiB, cpu_est %.1f ms, budget %.1f ms",
+                                          il, T, take, plan.order.size(), cpu.pair.size(), (long long) plan.main_rows,
+                                          plan.main_bytes / 1048576.0, plan.blob / 1048576.0,
+                                          prefillp::stq_cpu_share_cost_s(rates, plan.work, take, row_bytes) * 1e3,
+                                          budget_s * 1e3);
                     const PromptHost* hp = &host;
                     cpu_on = true;
                     cpu_thread = std::thread([this, tl, x, n, hp, &cpu, &cpu_err] {
