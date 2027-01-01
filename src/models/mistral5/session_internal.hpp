@@ -107,6 +107,9 @@ struct Drafts {
     std::map<uint64_t, core::CapturedGraph> graphs;
     std::set<uint64_t> direct;
     int pending = 0;
+    // A deferred last step may run after another slot has used the common MTP workspace.
+    float* second_row = nullptr;
+    int64_t resume_keys = 0;
 };
 
 /// What every session's work shares (they run on one stream, one call at a time): a session window's scratch,
@@ -376,7 +379,7 @@ private:
     bool evict_graphs(int64_t keep_keys = -1);
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
-    bool settle(int64_t pos, std::string& err);
+    bool settle(int64_t pos, std::string& err, int32_t anchor = -1, bool* prepared = nullptr);
     void running_view(core::RunningState& st) const;
     /// The cells of `positions` positions backed (and the state with the first): false with `err`, `refused` when the
     /// pool or the card is short (nothing changed).
@@ -413,12 +416,12 @@ private:
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
               float* out, bool xq = false, int state = -1, int64_t prompt_end = 0);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                   bool keys_only, bool xq = false, int state = -1);
+                   bool history_only, bool xq = false, int state = -1, int64_t keys = 0);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void experts_beside(Work& w, int rows);
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const BlockWeights* next = nullptr,
-                    bool overlap = false);
+                    bool overlap = false, const Mx8& gdp_prefix = {});
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
@@ -437,13 +440,14 @@ private:
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err,
                         bool* compact = nullptr);
     // session_mtp.cpp
-    bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
+    bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err, int32_t anchor = -1, bool* prepared = nullptr);
     /// While a draft_batch settles its slots, a slot's history rows join the batch's one call (false: no room, run them now).
     bool history_queue(int64_t pos0, int rows, const int32_t* next, const float* h);
     bool history_flush(std::string& err);
-    void draft_chain(int n, int64_t keys);
+    void draft_chain(int n, int64_t keys, int start, bool pause, bool prepared = false);
+    model::Result draft_segment(int n, int64_t keys, int start, bool pause, bool prepared = false);
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
-    model::Result draft_ready(int64_t pos, int& n);
+    model::Result draft_ready(int64_t pos, int& n, int32_t anchor = -1, bool* prepared = nullptr);
     void draft_rows(int rows, int n, int64_t keys);
 
     // session_tp2.cpp: --gpu-mode tensor; the second card's own buffers, streams and state (the first card's are the

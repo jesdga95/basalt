@@ -478,7 +478,23 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     basalt::core::progress_beat();
     if (w.drafting) {
         const int max_n = std::min(s.max_window() - 1, (int) std::size(sl.dr));
-        const auto need = [&](const float* c, int j, int m) { return (j == 0 && sl.sfx) || w.confident || bpolicy->may_verify(c, j, m); };
+        const auto need = [&](const float* c, int j, int m) {
+            if ((j == 0 && sl.sfx) || w.confident) return true;
+            const auto& sp = slot_sampling[(size_t) b];
+            if (j == 1 && m == 3 && lone_round && w.solo && !fin && !w.from_grammar && !w.from_sfx &&
+                !w.cost_planned && !w.packed_rows && !w.sfx_skip && (!sl.guard || !sl.guard->on()) && s.max_window() == 4 &&
+                s.short_row_cost() > 0. && s.timed_windows() && !o.reproducible && !sp.greedy && sp.temperature > 0.f) {
+                // A fixed-price policy updates deterministically. On a private copy apply
+                // the same observation slot_window_end makes below. The sampled window
+                // stops at the first unprofitable prefix, before consulting later drafts.
+                auto upcoming = *bpolicy;
+                upcoming.observe_window(w.chance, T, a, 0.);
+                return upcoming.window(c, 2, true) >= 3;
+            }
+            // The generic predicate would see the policy BEFORE its observation.
+            // Keep the full chain whenever the next decision cannot be replayed.
+            return s.short_row_cost() > 0. || bpolicy->may_verify(c, j, m);
+        };
         const Clock::time_point draft0 = Clock::now();
         if (const basalt::model::Result r = s.draft_end(sl.dr, sl.dprob, max_n, sl.n_dr, need); !r.ok()) {
             emit_err("%s", r.message.c_str());

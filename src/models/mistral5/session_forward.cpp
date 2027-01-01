@@ -18,6 +18,7 @@
 #include "models/mistral5/residency.hpp"
 #include "models/mistral5/peer_projection.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <utility>
@@ -258,15 +259,17 @@ const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
     return state == kMtpState ? sg.s->mtp_cache_ : sg.s->caches_[(size_t) state];
 }
 
-// The keys, values and indexer keys of the rows' attention inputs `x` into the cache; the indexer's query codes and head
-// weights into w.qf and w.qw unless `keys_only`. In a batch window (`state` the layer's cache index) each segment's rows go
-// to its session's cache; the products run over every row.
+// Store KV and index keys for every row, each segment in its own session's cache. Only MTP history can omit
+// the attention Q projection. A window that skips index queries still needs full QKV and its adapter steps.
 void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                        bool keys_only, bool xq, int state) {
+                        bool history_only, bool xq, int state, int64_t keys) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, kv_rows = 2LL * g_.head_dim, kwr = s.idx_kw.rows;
-    const int H = keys_only ? 0 : g_.idx_heads;
-    const bool mx_slice = keys_only && !w.prompt && rows <= kRows && !s.qkv.paired &&
+    // Both verify and draft graphs carry the last row's key bucket. Through top_k, idx_scores and idx_topk
+    // return without reading queries. Zero heads leaves the index-key warp of idx_prepare active.
+    const bool full_prefix = keys > 0 && keys <= g_.top_k && !w.prompt && segs_.empty() && m_.experts()->peer();
+    const int H = history_only || full_prefix ? 0 : g_.idx_heads;
+    const bool mx_slice = history_only && !w.prompt && rows <= kRows && !s.qkv.paired &&
                           s.qkv.K % 128 == 0 && qd % 16 == 0 && s.qkv.rows == qd + kv_rows && kv_rows % 16 == 0;
     const int64_t ld = mx_slice ? kv_rows : s.qkv.rows;
     const int64_t k_off = mx_slice ? 0 : qd;
@@ -281,7 +284,7 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
         adapt(w, {{At::Q, w.proj}, {At::K, w.proj + qd}, {At::V, w.proj + qd + g_.head_dim}}, ld, x, rows, w.ad_z);
     }
     bf16(w, s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
-    if (!keys_only) {
+    if (H > 0) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
         mx8(w, s.idx_q, w.xln, rows, w.iq);
     }
@@ -308,7 +311,7 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
 // segment's rows read its session's cache (layer `state`) up to its own keys' bound.
 void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    int64_t keys, float* out, bool xq, int state, int64_t prompt_end) {
-    sdsa_keys(w, s, c, x, rows, pos, false, xq, state);
+    sdsa_keys(w, s, c, x, rows, pos, false, xq, state, keys);
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
@@ -554,7 +557,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 // `next`: the following block (null on the last block or drafter); while waiting on the host, pull the critical-path
 // weights before the next doorbell into L2 on single-card runs (or the next mixer matrix on peer runs).
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const BlockWeights* next,
-                         bool overlap) {
+                         bool overlap, const Mx8& gdp_prefix) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     bool combined = false;
     if (w.prompt_rows(rows)) prompt_->cpu_merge(w.ex_rows, stream_);   // the pool's rows of a routed read
@@ -584,7 +587,7 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
                 wb = mx8_bytes(overlap ? m.rows / 4 : m.rows, m.K);
             }
             combined = m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, wp, wb,
-                                            w.rw, mw.lat_norm, g_.rms_eps, w.latn);
+                                            w.rw, mw.lat_norm, g_.rms_eps, w.latn, gdp_prefix);
             // When moe_merge is elided on all-resident single-card main layers, keep latent_combine plain across the join.
             if (mw.layer < g_.n_moe && m_.experts()->all_on_card() && !m_.experts()->peer() && bk::pdl_state().on)
                 bk::pdl_state().plain = 1;
@@ -688,6 +691,23 @@ void Session::adapted_mlp(Work& w, const Mx8& up, const Mx8& down, int rows) {
     }
 }
 
+// Warm only the primary's GDP prefix in the mapped merge after sparse attention.
+static Mx8 next_gdp_prefix(const Mistral5Model& m, const asym::Stripe* stripe, int rows, size_t bi) {
+    if (!stripe || (rows != 3 && rows != 4)) return {};
+    const auto& f = m.flags();
+    if (m.adapters() || !automatic_vram_placement(f.expert_cache, f.diag_tier_frozen, f.diag_tier_vram, f.diag_tier_ram))
+        return {};
+    const auto& blocks = m.blocks();
+    if (bi + 1 >= blocks.size() || blocks[bi + 1].b.kind != Kind::Gdp) return {};
+    Mx8 in = blocks[bi + 1].gdp.in;
+    if (!in.w || in.paired || in.K != asym::input || in.rows != 18432) return {};
+    // Keep local-only profiles as controls. Never read the helper suffix or a partial tile.
+    const int suffix = stripe->helper_rows(in.w, rows);
+    if (suffix <= 0 || suffix >= in.rows || suffix % 16) return {};
+    in.rows = std::min<int64_t>(in.rows - suffix, 2048);
+    return in;
+}
+
 // The blocks and the head over `rows` rows (tokens and positions staged, the streams embedded): every row's final normed
 // state into the session's tap for a window or w.hn for a prompt, the head over the last `head` rows into the logits. A
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
@@ -776,8 +796,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                            !m_.adapters() && w.latn != w.lat && w.latn != w.xf && w.latn != w.upd &&
                            m_.experts()->off_card() && b.moe.lat_up.w && b.moe.lat_up.rows == E &&
                            b.moe.lat_up.K == g_.n_latent;
+        const Mx8 gdp_prefix = overlap && head == rows && !w.prompt && !adapted_
+                                   ? next_gdp_prefix(m_, stripe, rows, bi) : Mx8{};
         const auto finish = [&] {
-            moe_finish(w, b.moe, rows, true, w.routed, bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr, overlap);
+            moe_finish(w, b.moe, rows, true, w.routed, bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr, overlap, gdp_prefix);
         };
         layer_split_ = stripe && b.b.kind == Kind::Gdp && stripe->helper_rows(b.gdp.in.w, rows) > 0;
         if (layer_split_) mirror = stripe->mirror();
@@ -827,7 +849,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                         const auto& mw = b.moe;
                         if (!m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, mw.lat_up.w,
                                                (size_t) E * g_.n_latent * sizeof(uint16_t), w.rw,
-                                               mw.lat_norm, g_.rms_eps, w.latn))
+                                               mw.lat_norm, g_.rms_eps, w.latn, {}))
                             latent_combine(w.ex_rows, w.rw, rows, g_.n_used, g_.n_latent, mw.lat_norm,
                                            g_.rms_eps, w.latn, stream_);
                     }
@@ -890,6 +912,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         return;
     }
     bk::native_quantize_q8_1(x, w.xq, E, head, stream_);
+    if (stripe && !adapted_ && head == rows && stripe->share_vocab(head)) {
+        stripe->readout(m_, w.xq, logits_, head, vhead > 1 ? kVheadDepth : 0.f, stream_);
+        return;
+    }
     bk::mx_vhead(m_.vproxy(), m_.head().w, w.xq, logits_, E, (int) m_.head().rows, head, m_.vhead_scratch(), stream_,
                  nullptr, 0, vhead > 1 ? kVheadDepth : 0.0f);
 }
@@ -962,7 +988,12 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cu
         sampling_.n_drawn = 0;
     }
     if (compact) {
-        *compact = !wired && m_.slots() == 1 && m_.batch_rows() == 0 && !history_len_ &&
+        // A solo peer window owns its local logits and xa until the synchronous
+        // draw returns. A provisioned second slot need not force a full sort.
+        const bool local_peer = !m_.tp2() && m_.stripe && segs_.empty() && !batch_logits_ &&
+                                !m_.adapters() && rows > 0 && rows <= w_.R;
+        const bool solo = (m_.slots() == 1 && m_.batch_rows() == 0) || local_peer;
+        *compact = !wired && solo && !history_len_ &&
                    bk::try_sample_compact(logits_, rows, g_.n_vocab, sp, pick_, w_.xa,
                                           (size_t) w_.R * g_.n_embd * sizeof(float), st);
     }

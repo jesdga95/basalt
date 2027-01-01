@@ -14,6 +14,7 @@
 namespace basalt::models::mistral5 {
 
 class Mistral5Model;
+struct Mx8;
 
 /// The placement is the tier's: each layer's device table holds the card address of every expert on the card and 0 for
 /// the others. A decode window's grouped kernel computes the pairs whose expert has an address (moe_plan leaves the others
@@ -82,9 +83,10 @@ public:
     void merge_peer(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream);
     /// After the card's own pairs: the host's rows of layer l into `out` (row r * k + slot); then the event if l ends a group. While
     /// it waits on the host, `warm_bytes` at `warm` (the next weights the window reads) come into L2.
+    /// Only the fused mapped merge can use a bounded primary GDP prefix instead.
     /// Returns true if the merge also produced the normalized latent rows.
     bool merge(int l, int rows, float* out, cudaStream_t stream, const void* warm, size_t warm_bytes,
-               const float* weights, const float* norm, float eps, float* latent);
+               const float* weights, const float* norm, float eps, float* latent, const Mx8& gdp_prefix);
     /// Single-card fused merge and latent_combine (k = 10, width = 768) with L2 warming of critical-path ranges.
     void merge_combine(int l, int rows, const float* weights, const float* card_rows, const float* norm, float eps,
                        float* out, cudaStream_t stream, const WarmRanges& warm);

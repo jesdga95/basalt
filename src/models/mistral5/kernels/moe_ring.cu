@@ -8,6 +8,7 @@
 #include "basalt/throw.hpp"
 
 #include "peer_flags.cuh"
+#include "models/mistral5/slot_delta.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -183,6 +184,48 @@ __global__ void __launch_bounds__(32 * W) plan_q8_wide_kernel(const int32_t* ids
         tok[first + rank] = t / 10;
         if (tally) atomicAdd(&tally[id], 1u);
     }
+}
+
+// Short peer visits: two warps own all 40 IDs and six warps own all
+// 768 floats per row. Overlap the abort read on PCIe with route lookups.
+// No mapped payload is touched before every lane observes the common mask
+// and abort flag. The final barrier plus system release are unchanged.
+__global__ void __launch_bounds__(256) short_publish(const int32_t* ids, int rows, const unsigned long long* tab,
+                                                     const float4* x, int layer, float4* x_m, int32_t* ids_m,
+                                                     MoeBell* bell, uint32_t* seq) {
+    __shared__ unsigned mask[2], stopped;
+    const int t = threadIdx.x;
+    const int j = t - 64;
+    int e = -1;
+    float4 value[4];
+    if (t < 64) {
+        if (t < rows * 10) e = ids[t];
+        unsigned b = __ballot_sync(0xffffffffu, e >= 0 && !tab[e]);
+        if (!(t & 31)) mask[t / 32] = b;
+    } else {
+        if (t == 64) stopped = bk::doorbell_load_acquire(&bell->abort);
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+            if (r < rows) value[r] = x[r * 192 + j];
+    }
+    __syncthreads();
+    const unsigned long long bits = mask[0] | ((unsigned long long)mask[1] << 32);
+    if (!bits) return;
+    if (!t) {
+        unsigned ticket = *seq + 1;
+        if (!ticket) ticket = 1;
+        *seq = ticket;
+        if (!stopped) bk::doorbell_store_relaxed(&bell->ticket, ticket);
+    }
+    if (stopped) return;
+    if (t < rows * 10) ids_m[t] = e;
+    if (j >= 0) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+            if (r < rows && ((bits >> (10 * r)) & 1023ull)) x_m[r * 192 + j] = value[r];
+    }
+    __syncthreads();
+    if (!t) bk::doorbell_store_release(&bell->ring, 1u | (uint32_t)layer << 8 | (uint32_t)rows << 16);
 }
 
 __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* __restrict__ ids, int rows, int k,
@@ -377,7 +420,17 @@ moe_merge_combine_kernel(const int32_t* __restrict__ ids, const float* __restric
     }
 }
 
+__global__ void slot_delta_kernel(unsigned long long* table, const __grid_constant__ SlotDelta changes) {
+    const unsigned i = threadIdx.x;
+    if (i < changes.count) table[changes.index[i]] = changes.value[i];
+}
 }  // namespace
+
+cudaError_t update_slots(unsigned long long* table, const SlotDelta& changes, cudaStream_t stream) {
+    if (!changes.fits()) return cudaErrorInvalidValue;
+    slot_delta_kernel<<<1, SlotDelta::limit, 0, stream>>>(table, changes);
+    return cudaGetLastError();
+}
 
 void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, const float* lat, void* q8,
                  unsigned long long* ptr, int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok, void* stream,
@@ -402,6 +455,13 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
     if (rows <= 0) return;
     if (rows > kBatchCap || rows * k > 16 * kBatchCap || layer < 0 || layer > 0xff)
         basalt::throw_runtime("mistral5 moe_ring: rows, pairs or layer");
+    if (!peer_only && !peer_has && rows >= 2 && rows <= 4 && width == 768 && k == 10 && x && x_m && bell &&
+        !((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(x_m)) & 15u)) {
+        short_publish<<<1, 256, 0, (cudaStream_t) stream>>>(ids, rows, tab, reinterpret_cast<const float4*>(x),
+                                                            layer, reinterpret_cast<float4*>(x_m), ids_m, bell, seq);
+        check("short_publish");
+        return;
+    }
     moe_ring_kernel<<<1, kRingThreads, 0, (cudaStream_t) stream>>>(ids, rows, k, tab, x, width, layer, x_m, ids_m, bell, seq,
                                                                    peer_only ? 3u : 1u, peer_only ? nullptr : peer_has);
     check("moe_ring");

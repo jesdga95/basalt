@@ -16,6 +16,7 @@
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/peer_direct.hpp"
 #include "models/mistral5/residency.hpp"
+#include "models/mistral5/slot_delta.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -26,6 +27,7 @@
 
 namespace basalt::models::mistral5 {
 namespace cpu = kernels::cpu;
+cudaError_t update_slots(unsigned long long* table, const SlotDelta& changes, cudaStream_t stream);
 
 namespace {
 // Step-0 RAM fallback pays off when the drafter has most experts off-card and the card's attention and shared MLP hide
@@ -152,29 +154,35 @@ struct TierExperts::Impl {
     void run(int layer, int rows, bool peer_only) {
         const int n = rows * k;
         const size_t base = (size_t) layer * n_expert;
-        // the second card's pairs first: it computes them from the same rows while the pool does the RAM ones
-        // (with split homes a layer's experts are on both cards: each launches the pairs of the experts it holds)
         const auto& ps = tier->peers();
         bool peer_on = false;
-        std::fill(peer_ran.begin(), peer_ran.end(), (uint8_t) 0);
-        for (size_t c = 0; c < ps.size(); ++c) {
-            bool any = false;
-            for (int p = 0; p < n; ++p) {
-                const int e = ids_m[p];
-                kind[p] = e >= 0 && e < n_expert && on_peer[base + e] && peer_card[base + e] == (int8_t) c ? 2 : 0;
-                any = any || kind[p] == 2;
+        // A mapped peer only writes its own final pairs. If all host sources are resident, defer
+        // its submission just long enough for workers to start the independent RAM projection.
+        const bool overlap_submit = !peer_only && !direct_on && ps.size() == 1 && layer < learn_layers &&
+                                    rows >= 2 && rows <= 4 && !tier->visit_reads() && tier->fmt(layer).down_sectors;
+        auto submit = [&]() {
+            std::fill(peer_ran.begin(), peer_ran.end(), (uint8_t) 0);
+            for (size_t c = 0; c < ps.size(); ++c) {
+                bool any = false;
+                for (int p = 0; p < n; ++p) {
+                    const int e = ids_m[p];
+                    kind[p] = e >= 0 && e < n_expert && on_peer[base + e] && peer_card[base + e] == (int8_t) c ? 2 : 0;
+                    any = any || kind[p] == 2;
+                }
+                if (!any) continue;
+                std::string err;
+                const bool mapped_reply = !peer_only && layer < learn_layers && rows <= kSoloRows;
+                if (!ps[c]->launch_layout(layer, layout_of(layer), x_m, ids_m, rows, k, kind.data(), err, out_m,
+                                          rows <= kRows, mapped_reply)) {
+                    fail("the second card: " + err);
+                    return false;
+                }
+                peer_ran[c] = 1;
+                peer_on = true;
             }
-            if (!any) continue;
-            std::string err;
-            const bool mapped_reply = !peer_only && layer < learn_layers && rows <= kSoloRows;
-            if (!ps[c]->launch_layout(layer, layout_of(layer), x_m, ids_m, rows, k, kind.data(), err, out_m,
-                                      rows <= kRows, mapped_reply)) {
-                fail("the second card: " + err);
-                return;
-            }
-            peer_ran[c] = 1;
-            peer_on = true;
-        }
+            return true;
+        };
+        if (!overlap_submit && !submit()) return;
         std::fill(job_of.begin(), job_of.end(), -1);
         std::fill(quant.begin(), quant.end(), 0);
         int32_t missed[core::ExpertTier::kMaxK];
@@ -201,14 +209,19 @@ struct TierExperts::Impl {
             fail(err);
             return;
         }
+        // A single short RAM job usually finishes well before the mapped
+        // reply. Start that reply before host quantization in this case.
+        // On larger CPU batches retain the overlap with pool dispatch.
+        const bool sent_early = overlap_submit && nj == 1 && jobs[0].nt == 1;
+        if (sent_early && !submit()) return;
         const cpu::NativeFmt& f = tier->fmt(layer);
         for (int r = 0; r < rows; ++r)
             if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
-        if (tier->visit_reads()) {
-            finish_visit(layer, f, nj, missed, nm, reading);
-        } else if (nj > 0) {
+        // A mapped peer only writes its own slots. Host jobs still carry
+        // their original output pointers. Visits keep job_miss order.
+        if (!tier->visit_reads()) {
             // Heavy multi-row jobs first so worker straggler tails stay bounded on mixed-nt visits.
-            if (rows > 1 && rows <= kRows && ps.empty() && nj > 1) {
+            if (rows > 1 && rows <= kRows && (ps.empty() || overlap_submit) && nj > 1) {
                 for (int i = 1; i < nj; ++i) {
                     if (jobs[(size_t) i - 1].nt >= jobs[(size_t) i].nt) continue;
                     const cpu::ExpertJobMulti job = jobs[(size_t) i];
@@ -220,6 +233,20 @@ struct TierExperts::Impl {
                     jobs[(size_t) j] = job;
                 }
             }
+        }
+        if (overlap_submit) {
+            // The pool writes disjoint destination slots. Complete it before the peer join, including
+            // all launch failures. If start runs the batch inline there is no gate to finish.
+            auto* pool = tier->pool();
+            const bool started = nj > 0 && pool->start_split_multi_native(f, jobs.data(), nj);
+            struct Join {
+                cpu::ExpertPool* p;
+                ~Join() { if (p) p->finish_split_multi_native(); }
+            } join{started ? pool : nullptr};
+            if (!sent_early && !submit()) return;
+        } else if (tier->visit_reads()) {
+            finish_visit(layer, f, nj, missed, nm, reading);
+        } else if (nj > 0) {
             tier->pool()->start_split_multi_native(f, jobs.data(), nj);
             tier->pool()->finish_split_multi_native();
         }
@@ -281,6 +308,15 @@ struct TierExperts::Impl {
         if (incremental && res == seen_res && (!check_ram || ram == seen_ram) &&
             (!delta || peers[0]->residency() == seen_peer[0])) return true;
         bool changed = !tables;
+        SlotDelta edits;
+        const bool patch = delta && incremental && stream;
+        auto update = [&](size_t i, unsigned long long value) {
+            if (!incremental || h_tab[i] != value) {
+                if (patch) edits.put(i, value);
+                h_tab[i] = value;
+                changed = true;
+            }
+        };
         size_t next_on_card = residency.begin_refresh(incremental);
         tables = false;   // a failed rebuild or upload must force a full write on retry
         for (int l = 0; l < n_layers; ++l) {
@@ -302,17 +338,15 @@ struct TierExperts::Impl {
                     residency.fail();
                     return false;
                 }
-                changed = changed || h_tab[base + e] != t;
                 const int pc = !s.dev && s.peer ? tier->home_card(l, e) : -1;
                 if (pd) pd->set(l, e, pc, s.dev ? nullptr : s.peer);
                 peer_card[base + e] = (int8_t) pc;
-                h_tab[base + e] = t;
+                update(base + e, t);
                 const uint8_t on = t != 0 ? 1 : 0;
                 residency.update_entry(base + e, on, incremental, next_on_card);
                 on_peer[base + e] = !s.dev && s.peer;
                 const unsigned long long r = on_peer[base + e] ? 0 : 1;
-                changed = changed || h_tab[tab_n() + base + e] != r;
-                h_tab[tab_n() + base + e] = r;
+                update(tab_n() + base + e, r);
                 blob[base + e] = hb;
             }
         }
@@ -323,8 +357,11 @@ struct TierExperts::Impl {
         if (changed) {
             // With no peers the ring table stays all ones after the full upload.
             const size_t words = (incremental && tier->peers().empty() ? 1 : 2) * tab_n();
-            const cudaError_t ce = cudaMemcpyAsync(d_tab, h_tab, words * sizeof(unsigned long long),
-                                                    cudaMemcpyHostToDevice, stream);
+            // The refresh visits every slot once. Both planes have disjoint
+            // offsets. Overflow and all nonincremental transitions keep the copy.
+            const cudaError_t ce = patch && edits.fits()
+                ? update_slots(d_tab, edits, stream)
+                : cudaMemcpyAsync(d_tab, h_tab, words * sizeof(unsigned long long), cudaMemcpyHostToDevice, stream);
             if (ce != cudaSuccess) {
                 err = std::string("mistral5: expert tables: ") + cudaGetErrorString(ce);
                 residency.fail();
@@ -700,13 +737,20 @@ void TierExperts::merge_peer(int l, int rows, const int32_t* ids, float* out, cu
 size_t TierExperts::l2_warm_bytes() const { return impl_->l2_warm; }
 
 bool TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const void* warm,
-                        size_t warm_bytes, const float* weights, const float* norm, float eps, float* latent) {
+                        size_t warm_bytes, const float* weights, const float* norm, float eps, float* latent,
+                        const Mx8& gdp_prefix) {
     Impl& p = *impl_;
     const bool fused = !p.direct_on && !p.tier->peers().empty() && p.k == 10 && p.width == 768 && rows <= 4;
-    if (fused)
+    if (fused) {
+        if (gdp_prefix.w) {
+            warm = gdp_prefix.w;
+            warm_bytes = mx8_bytes(gdp_prefix.rows, gdp_prefix.K);
+        } else if (warm_bytes != (size_t) 768 * 3072 * 2) {
+            warm_bytes = 0;
+        }
         latent_merge_mapped(out, p.out_dev, choices(l, rows), tab(l), p.bell_dev, p.seq, weights, rows, norm, eps, latent,
-                            stream, warm, warm_bytes == (size_t) 768 * 3072 * 2 ? warm_bytes : 0);
-    else if (l >= p.learn_layers || !p.residency.all_on_card || !p.tier->peers().empty())
+                            stream, warm, warm_bytes);
+    } else if (l >= p.learn_layers || !p.residency.all_on_card || !p.tier->peers().empty())
         moe_merge(choices(l, rows), rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, warm, warm_bytes,
                   p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{});
     p.record_merge_event(l, stream);
