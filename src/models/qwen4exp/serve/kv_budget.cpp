@@ -1,5 +1,7 @@
 // src/models/qwen4exp/serve/kv_budget.cpp - elastic KV VRAM budget, cache floors, and ceiling queries.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "../load/split_budget.hpp"
+#include "admission.hpp"
 #include "engine.hpp"
 
 #include <optional>
