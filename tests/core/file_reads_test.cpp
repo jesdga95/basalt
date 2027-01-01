@@ -9,6 +9,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifndef BASALT_TEST_TMPDIR
@@ -123,6 +124,31 @@ int main() {
             CHECK(n == (fails ? -1 : 0) && reads.wait(err) == !fails);
             CHECK(seen[0] == !fails && seen[3] == !fails && (fails || (seen[1] == 1 && seen[2] == 1)));
         }
+
+        // without the wait: 0 while every blob is still out, its entries left marked, then what landed as above
+        const auto poll = [&](bool* marks, int k) { return reads.next_landed(states, index, marks, landed, k, /*wait=*/false); };
+        for (FileReads::ReadState& state : states) state = State::Pending;
+        bool out[] = {true, true, true, true};
+        CHECK(poll(out, 4) == 0);
+        CHECK(std::count(out, out + 4, true) == 4 && std::count(landed, landed + 4, true) == 0);
+        states[2] = State::Ready;
+        CHECK(poll(out, 4) == 2 && landed[0] && !landed[1] && !landed[2] && landed[3]);
+        CHECK(!out[0] && out[1] && out[2] && !out[3]);
+        CHECK(poll(out, 4) == 0 && out[1] && out[2]);
+        states[0] = State::Failed;
+        CHECK(poll(out, 4) == -1);
+        out[1] = out[2] = false;
+        CHECK(poll(out, 4) == 0);   // none left
+
+        // a read polled until it lands; index[0] is states[2]
+        std::vector<uint8_t> polled((2u << 20) + 1);
+        bool one = true;
+        int n;
+        reads.start({{77, polled.size(), polled.data(), &states[2]}});
+        while ((n = poll(&one, 1)) == 0) std::this_thread::yield();
+        CHECK(n == 1 && landed[0] && !one);
+        CHECK(std::memcmp(polled.data(), data.data() + 77, polled.size()) == 0);
+        CHECK(reads.wait(err));
     }
 
     // the same blobs read around the file cache, as a split stage or a peer tier sized by itself refills them (on

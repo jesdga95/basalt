@@ -7,6 +7,68 @@ namespace basalt::models::hy4flash {
 
 void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(*alloc_to_, bytes, ok); }
 
+bool Session::adapts(int l, At at) const {
+    if (!adapted_ || !m_.adapters()) return false;
+    const int place = place_of(l, at);
+    if (bsegs_.empty()) return adapter_ >= 0 && m_.adapters()->host(place, adapter_) != nullptr;
+    return m_.adapters()->touches(place);
+}
+
+void Session::stage_batch_adapters(int R) {
+    if (!m_.adapters() || bsegs_.empty()) return;
+    int32_t ad[kBatchRows];
+    std::fill_n(ad, kBatchRows, adapter::Bank::kBase);
+    for (const Seg& sg : bsegs_) std::fill_n(ad + sg.row0, sg.rows, sg.s->adapter_);
+    adapted_ = std::any_of(ad, ad + R, [](int32_t a) { return a >= 0; });
+    if (adapted_ && sc_->ad_rows) put_i32(sc_->ad_rows, ad, (size_t) R);
+}
+
+void Session::adapt(int l, std::initializer_list<std::pair<At, float*>> to, const float* x, int rows) {
+    if (!adapted_ || !m_.adapters() || rows <= 0) return;
+    const adapter::Bank& bank = *m_.adapters();
+    const int dev = m_.card_device(card_);
+    std::vector<adapter::Step> steps;
+    steps.reserve(to.size());
+    for (const auto& [at, y] : to) {
+        const int place = place_of(l, at);
+        steps.push_back({place, y, bank.places().list[(size_t) place].out});
+    }
+    if (!bsegs_.empty()) {
+        adapter::window(bank, dev, steps, x, adapter::Num::F32, adapter::Num::F32, rows, sc_->ad_rows, sc_->ad_z, stream_, 1);
+        return;
+    }
+    if (adapter_ < 0) return;
+    constexpr int kAdChunkRows = 512;
+    const int in = bank.places().list[(size_t) steps[0].place].in;
+    for (int t = 0; t < rows; t += kAdChunkRows) {
+        const int nc = std::min(kAdChunkRows, rows - t);
+        std::vector<adapter::Step> sub = steps;
+        for (adapter::Step& s : sub) s.y = static_cast<float*>(s.y) + (int64_t) t * s.ld;
+        adapter::chunk(bank, dev, adapter_, sub, x + (int64_t) t * in, adapter::Num::F32, adapter::Num::F32, nc, sc_->ad_z, stream_);
+    }
+}
+
+void Session::adapt_stream(int l, float* x, int rows) {
+    if (!adapts(l, At::Stream) || rows <= 0) return;
+    const adapter::Bank& bank = *m_.adapters();
+    const int dev = m_.card_device(card_);
+    const int place = place_of(l, At::Stream);
+    const int E = g_.n_embd, S = g_.hc_mult;
+    if (!bsegs_.empty()) {
+        const adapter::Step s{place, x, E};
+        adapter::window(bank, dev, {&s, 1}, x, adapter::Num::F32, adapter::Num::F32, rows * S, sc_->ad_rows, sc_->ad_z, stream_, S);
+        return;
+    }
+    if (adapter_ < 0) return;
+    constexpr int kAdChunkRows = 512;
+    for (int t = 0; t < rows; t += kAdChunkRows) {
+        const int nc = std::min(kAdChunkRows, rows - t);
+        float* const p = x + (int64_t) t * S * E;
+        const adapter::Step s{place, p, E};
+        adapter::chunk(bank, dev, adapter_, {&s, 1}, p, adapter::Num::F32, adapter::Num::F32, (int64_t) nc * S, sc_->ad_z, stream_);
+    }
+}
+
 // A prompt chunk's small inputs from the host: staged in mapped memory and copied by a kernel, so they do not wait on a copy
 // engine behind the expert ring's copies (one piece queued there holds every later copy). A window copies as before.
 void Session::put_i32(int32_t* dst, const int32_t* src, size_t n) {

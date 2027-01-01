@@ -27,6 +27,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/program/expert_spill.hpp"
+#include "basalt/vision/video.hpp"
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/places.hpp"
@@ -40,6 +41,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <limits>
 #include <map>
 #include <memory>
@@ -65,6 +67,13 @@ inline int64_t host_dma_prefix(int64_t min_pos) {
 }
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
+
+/// A video whose encode was stopped, for the call that goes on with it: its frames, or the read of them still under way.
+struct HeldVideo {
+    std::string path, err;
+    basalt::vision::Video v;
+    std::future<bool> reading;   // last: its end waits for the read, which writes the others
+};
 
 // The forward scratch every session of the model shares (one call at a time: each call syncs its stream before it
 // returns, and a batch window syncs every session's stream before it starts) for R rows, and the batch windows' graphs.
@@ -92,6 +101,7 @@ struct Shared {
     float* ad_z = nullptr;                                               // and their steps' scratch
     int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
     model::BatchShared batch;
+    std::unique_ptr<HeldVideo> video;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
     void *kv_k[2] = {}, *kv_v[2] = {};                                   // ping-pong decode staging for host-VMM global KV
@@ -148,16 +158,26 @@ public:
                                          bool pipe_on, bool pipe_broken) {
         return adapter < 0 && !adapted && cards == 2 && dev0 != dev1 && sessions > 1 && pipe_on && !pipe_broken;
     }
+    static constexpr int kBlockStep = 2;
+    // Keep an even block per slot, including the anchor, so a steady round takes one drafter pass.
+    bool short_blocks(int slots) const {
+        return slots >= kOneRowSlots && slots <= 24 && slots <= batch_rows() / kBlockStep &&
+               !m_.cut().split() && !m_.adapters() && !m_.pack().mx8 && !m_.pack().has_stq &&
+               !m_.kv_host_vmm() && m_.kv_type() == KvType::F16 && max_window() == kRows && g_.draft.block == kRows;
+    }
     int one_row_slots() const { return one_row_slots(batch_stage0_capable()); }
-    /// From one_row_slots() running slots a round takes one row a slot, no drafts.
     int round_rows(int slots) const override {
+        if (short_blocks(slots)) {
+            const int rows = batch_rows() / slots;
+            return slots * (rows - rows % kBlockStep);
+        }
         if (slots >= one_row_slots()) return slots;
         return batch_stage0_capable() ? 2 * batch_rows() : batch_rows();
     }
-    /// A batch window of one row a slot from one_row_slots() slots drafts nothing after it.
-    bool no_context(const model::BatchView& v) const { return v.n >= one_row_slots() && v.w.rows == v.n; }
-    /// Two to kFullWindowSlots running slots each draft and verify their whole window's share of the rows.
+    // An anchor-only first round must still seed the next short blocks.
+    bool no_context(const model::BatchView& v) const { return v.n >= one_row_slots() && v.w.rows == v.n && !short_blocks(v.n); }
     bool full_draft_windows(int slots) const override {
+        if (short_blocks(slots)) return true;
         const int lim = batch_stage0_capable() ? 2 * kFullWindowSlots : kFullWindowSlots;
         return slots >= 2 && slots <= lim;
     }
@@ -211,12 +231,18 @@ public:
     // caches) while a request's pictures are read; images_done gives it back
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
+    int image_tokens(int w, int h) const override {
+        const vision::ImageEncoder& enc = m_.encoder();
+        return enc.staged() ? vision::plan_image(w, h, enc.geometry().max_image_tokens).cells() : 0;
+    }
     model::Result encode_images(const std::vector<std::vector<uint8_t>>& files,
                                 const std::function<bool(size_t, model::ImageEncoding&&)>& done) override;
     bool batches_images() const override { return true; }
+    EncodeTurns encode_turns() const override;
+    void set_encode_turn(std::function<bool()> turn) override;
     void images_done() override;
-    model::Result encode_video(const std::string& path, double fps, int max_frames,
-                               const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
+    model::Result encode_video(const std::string& path, double fps, int max_frames, int from,
+                               const std::function<VideoNext(const std::vector<float>& rows, int n)>& group, int& groups,
                                model::ImageGrid& grid, std::vector<double>& times) override;
     bool reads_video() const override { return m_.encoder().staged(); }
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
@@ -285,6 +311,9 @@ public:
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
     int prefill_window_rows() const override { return m_.cut().split() ? 0 : prompt_grid(m_.flags().prompt_cache_every, g_.chunk); }
     int64_t prompt_checkpoint_rows() const override { return m_.cut().split() ? 0 : m_.flags().prompt_cache_every; }
+    int64_t text_turn_cut(int64_t pos) const override {
+        return prompt_turn_cut(pos, prompt_grid(m_.pack(), m_.cut(), m_.flags().prompt_cache_every));
+    }
     int prefill_beside_rows() const override { return 1; }
     bool prefill_pictures_as_text() const override { return !m_.cut().split(); }   // a split reads a picture as one block
     // an STQ chunk's layers compute long for their tokens while the windows wait on memory: small steps overlap the two
@@ -298,6 +327,7 @@ public:
     std::vector<CardKv> kv_unmapped_by_card() const override;
 
 private:
+    std::function<bool()> encode_turn_;   // set_encode_turn's, during an encode
     model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
     model::Result encode_large_image_pair(const std::vector<uint8_t>& first_file, const std::vector<uint8_t>& second_file,
                                           int first_patches, int second_patches,

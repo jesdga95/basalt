@@ -287,7 +287,8 @@ A model that goes to sleep writes its conversations first.
 
 The disk budget and the write queue have separate limits. `--conversation-cache-disk-queue-mib` (default 4096)
 caps the RAM held by all queued snapshots, including the one being written. A whole snapshot must fit in the
-queue and in free RAM above the guard. The writer releases that RAM after the write. For example, a million
+queue. The part it does not share with the session must also fit in free RAM above the guard. The writer releases that
+RAM after the write. For example, a million
 Qwen4-35B-A3B tokens with int8 KV take about 12 GiB. A queue of 16384 MiB can hold one such snapshot if enough
 RAM and disk space are available. The limit reserves no memory.
 
@@ -339,6 +340,12 @@ Send an empty JSON object (`{}`) to hold every loaded model (a model name sleeps
 same-origin/trusted-origin checks as `/load`. `/sleep` checkpoints the current model through the same Linux driver
 suspend path as idle sleep and stops its vision sidecar. `200 {"status": "asleep"}` confirms that both have released
 their VRAM. Its process, RAM and conversations remain. Repeated sleep/wake calls are idempotent.
+
+By default `/sleep` returns `409 busy` as soon as it finds work in progress. To let running and queued requests
+finish first, send `{"wait_s": 30}`. The server refuses new inference and load requests with `503` while it waits.
+If the wait expires, `/sleep` returns `409 busy` and drops that hold without a `/wake`. The limit (0 to 3600 seconds,
+fractions allowed) covers the wait for work to finish, excluding the checkpoint itself. Only `/sleep` of all models
+takes `wait_s`.
 
 A refused control keeps its status and code (`409 busy`, `501 unsupported`, `503 no ram` or `503 not loaded`) and adds a `reason`. `no ram` also returns `ram_free_mib` (free host RAM), `state_mib` (the GPU state to hold) and `keep_mib` (the RAM to keep free). `/wake` gives a reason only when the router is busy; `not loaded` has none.
 
@@ -478,6 +485,11 @@ The Qwen models read a picture's transparent pixels over white.
 `--vision-exe PATH` (config: `"vision-exe"` in a model entry) names the sidecar executable of a GPU-number or `cpu` mode; the
 default is `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary.
 
+Encoded pictures and videos are files in a `basalt-vision-*` folder in the temp directory. Between requests they take up to
+`vision-cache-mib` (1 GiB). A server removes its folder when it ends. If it is killed, or its window is closed, the folder
+stays, and the next start with vision removes it. A folder without a `.lock` file beside it, as older versions made them, is
+never removed: delete it while no server runs.
+
 `dynamic` borrows the cache's last slots per image and refills them afterwards, so the cache is identical after. On a
 layer split (`gpu-mode split`) it lends the main card's slots and the later cards keep their own caches; the picture's rows
 then go through the split prompt path. Hy4-flash reads images with `dynamic` only: its main-card expert slots go back for the request's pictures and fill again as after a
@@ -498,7 +510,7 @@ image, from the same [sources](configuration/image-sources.md):
 | Responses | `{"type": "input_video", "video_url": "..."}` |
 | Anthropic | `{"type": "video", "source": {"type": "base64", "media_type": "video/mp4", "data": "..."}}`, or a `url` source |
 
-Frames are sampled as the model's own processor samples them: 2 a second, 4 to 768, evenly spaced, each the frame on screen at its time. A part may set `fps` (up to 60)
+Frames are sampled as the model's own processor samples them: 2 a second, 4 to 768, evenly spaced, each the frame on screen at its time. A clip with fewer frames than that, as a slide show, is sampled by its pictures: each one that stays on screen fills a pair of samples while `max_frames` allows it (two that differ by no more than a clock's digits may share one). A part may set `fps` (up to 60)
 and `max_frames` (4 to 768). All frames are scaled to one size so the whole video fits `video-max-tokens` (default the model's own
 video budget, 12,288 image tokens for Qwen4-35B-A3B, else 8192), and each pair of frames is read as one picture with its time in the prompt.
 Muse Glimmer reads video as Meta's vLLM port does: 2 frames a second (at most 600), each frame scaled to at most 256 cells of

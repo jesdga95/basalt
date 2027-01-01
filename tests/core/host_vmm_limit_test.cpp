@@ -180,6 +180,21 @@ int run_host_vmm_limit_test() {
               "tightened roof whose post-spare pack budget cannot fit any eligible expert keeps original roof");
     }
 
+    // Partial pinning: a registration budget smaller than the span pays for the leading slices; the rest stays pageable.
+    {
+        const uint64_t b = 5 * gib(1);
+        const std::vector<uint64_t> bounds{0, gib(1), 2 * gib(1), 3 * gib(1), 4 * gib(1), 5 * gib(1)};
+        check(ram_pin_capped_slices(bounds, b, 4096, b) == 5, "a full budget registers every slice");
+        check(ram_pin_capped_slices(bounds, b, 4096, 3 * gib(1)) == 3, "a partial budget registers the slices it pays for");
+        check(ram_pin_capped_slices(bounds, b, 4096, 3 * gib(1) + 4096) == 3, "a slice straddling the cap is not registered");
+        check(ram_pin_capped_slices(bounds, b, 4096, 0) == 0, "no budget registers nothing");
+        check(ram_pin_capped_slices({0, 2 * gib(1), gib(1)}, b, 4096, b) == 1,
+              "cuts that are not contiguous stop the registration at the prefix they cover");
+        check(ram_pin_capped_slices({0, 4096, 2 * gib(1)}, gib(1), 4096, 2 * gib(1)) == 1, "a cut past the span is not registered");
+        check(ram_pin_capped_slices({}, b, 4096, b) == 0 && ram_pin_capped_slices({0, 4096}, b, 0, b) == 0,
+              "no cuts or no page size registers nothing");
+    }
+
     std::printf("host_vmm_limit_test: ok (%d checks)\n", checks);
     return 0;
 }

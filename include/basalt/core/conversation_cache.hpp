@@ -54,6 +54,8 @@ struct ConversationCheckpoint {
     std::vector<ConversationCheckpoint> stage_parts;
 
     size_t bytes() const;
+    /// Its running state's bytes alone, every card's part: what a copy of the checkpoint shares.
+    size_t state_bytes() const;
 };
 
 // A shared root alone is not a continuation of the outgoing turn.
@@ -125,6 +127,7 @@ struct SavedConversation {
     // Value-eviction bookkeeping (the RAM tier only): how many requests took it since it first parked, and the
     // monotonic nanoseconds it parked and was last taken (0: never stamped)
     uint64_t hits = 0, parked_at = 0, last_hit = 0;
+    uint64_t loan = 0;   ///< names the image to the sessions restored from it while it stays parked (0: never lent)
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
 
@@ -180,10 +183,12 @@ public:
     /// the idle slots' conversations among them (put_slot) and their bytes
     size_t slot_size() const { return slot_count_; }
     size_t slot_bytes() const { return slot_bytes_; }
-    /// First-tier reclaimable bytes: every parked conversation's, idle slots' included - a global accounting lets
-    /// the caller shed either kind.  Retained K/V is excluded (the RAM-shed contract),
+    /// What dropping every parked conversation, idle slots' included, takes off the budget.  Retained K/V is excluded,
     /// and so is what reserve_return keeps.
     size_t evictable_bytes() const { return bytes_ - kept_bytes(); }
+    /// The RAM it gives back: a running state counts once, and not at all while something else holds it too (a park
+    /// that reserve_return keeps, for one) or its block is one the checkpoint pool keeps.
+    size_t reclaimable_bytes() const;
     size_t evictions() const { return evictions_; }
     /// Called with each park destroyed for room, before its memory goes; one handed to the disk tier is not dropped.
     void on_drop(std::function<void(const SavedConversation&, ConversationDrop)> note) { drop_note_ = std::move(note); }
@@ -229,7 +234,16 @@ public:
     // Retain restored K/V (including later split stages) for this session without evicting parked conversations.
     void retain(std::vector<ConversationKv>&& kv, int64_t tokens,
                 std::vector<std::vector<ConversationKv>>&& stage_kv = {}, const void* owner = nullptr);
-    void limit_reuse(int64_t first_dirty);
+    // Also limits what `owner` still shares with the parked image it was restored from (lend).
+    void limit_reuse(int64_t first_dirty, const void* owner = nullptr);
+    /// `owner` was restored from `image`, which goes back to the cache for other requests: until limit_reuse says
+    /// otherwise, the session's cells and the image's K/V are the same bytes.
+    void lend(SavedConversation& image, const void* owner);
+    /// The outgoing conversation of `owner` replaces the image it was restored from: retain that image's K/V for the
+    /// capture instead of dropping it, so only the new cells are copied. False: nothing lent to `owner` is parked, or the
+    /// image may still serve another conversation.
+    bool reclaim_loan(const void* owner, const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                      const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter);
     // Buffers retained for another session are dropped, never passed to this session's capture.
     void drop_reuse_unless(const void* owner);
     ConversationKvReuse take_reuse(const void* owner = nullptr);
@@ -305,6 +319,9 @@ public:
     /// Whether the budgeted tier could take an image of `incoming` bytes beside `held` at all,
     /// eviction aside.
     bool holds(size_t incoming, size_t held = 0, size_t warm_credit = 0) const;
+
+    /// Whether make_room(incoming, held, warm_credit) can keep optional retained buffers without dropping them.
+    bool keeps_reuse(size_t incoming, size_t held = 0, size_t warm_credit = 0) const;
 
     // Reserve before allocating a snapshot. held (an image still alive after take()) counts against RAM too.
     // Every parked conversation counts toward the budget, idle slots' included: over it, the oldest leaves
@@ -421,6 +438,12 @@ private:
     ConversationSegmentPool segment_pool_;
     ConversationKvReuse reuse_;
     const void* reuse_owner_ = nullptr;
+    struct Loan {
+        uint64_t image = 0;            // SavedConversation::loan
+        int64_t unchanged_tokens = 0;  // the session has rewritten its cells from here on
+    };
+    std::map<const void*, Loan> loans_;   // by session
+    uint64_t last_loan_ = 0;
 };
 
 } // namespace basalt::core

@@ -77,7 +77,7 @@ class LargePictures(unittest.TestCase):
             "Cut": jpeg_xobject(small[:len(small) // 2]), "Photo": photo,
             "Mask": xobject((8, 8), "/FlateDecode", zlib.compress(b"\xff" * 64), "/DeviceGray"),
             "Masked": photo.replace(b"/Filter", b"/SMask 5 0 R /Filter"),
-            "Other": xobject((4000, 6000), "/FlateDecode", zlib.compress(bytes(72_000_000), 1))})
+            "Other": xobject((4000, 6000), "/FlateDecode /Decode [0 1 0 1 0 1]", zlib.compress(bytes(72_000_000), 1))})
         with mock.patch("pypdf.apply_configuration", wraps=pypdf.apply_configuration) as more:
             text, _ = read(pdf)
         self.assertIn("[page 1: scanned, as an image]\n[page 2: no text]\n\n[page 3: no text]\n\n[page 4: no text]\n", text)

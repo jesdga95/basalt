@@ -720,6 +720,77 @@ int main() {
         CHECK(st2.best(qb.data(), qb.size(), {}, 0).tokens == 0);
         remove_dir(dir7);
     }
+    {
+        // End-to-end load prefix-key verification with multiple images at block edges and interior positions,
+        // unsorted checkpoint lengths (including block boundary, live < block edge, and root), and non-zero adapter.
+        const std::string dir9 = dir + "-stream-prefix-keys";
+        remove_dir(dir9);
+        constexpr uint64_t kAdapter = 0x123456789abcdef1ull;
+        std::vector<int32_t> mids(14000);   // > 9000 + kLiveSlack (4096) so the live tail is stored too
+        for (size_t i = 0; i < mids.size(); ++i) mids[i] = (int32_t) (i * 17 + 13);
+        const std::vector<ConversationImageKey> mimgs = {
+            {0, 0x101ull}, {512, 0x202ull}, {4095, 0x303ull}, {4096, 0x404ull}, {4096, 0x505ull},
+            {5000, 0x606ull}, {8192, 0x707ull}, {12287, 0x808ull}, {13999, 0x909ull},
+        };
+        auto imgs_under = [&](size_t len) {
+            std::vector<ConversationImageKey> out;
+            for (const auto& k : mimgs)
+                if (k.start < (int64_t) len) out.push_back(k);
+            return out;
+        };
+        SavedConversation msrc = image(mids, {});
+        msrc.adapter = kAdapter;
+        msrc.live.imgs = mimgs;
+        // Intentionally unsorted checkpoint order covering root, block edge, just-below-block-edge, and tail.
+        for (const auto& [len, src_kind] : std::vector<std::pair<size_t, Src>>{
+                 {9000, Src::kTurnEnd}, {4095, Src::kPeriodic}, {1000, Src::kRoot},
+                 {4096, Src::kTurnEnd}, {8192, Src::kPeriodic}}) {
+            msrc.checkpoints.push_back(state(mids, len));
+            msrc.checkpoints.back().imgs = imgs_under(len);
+            msrc.checkpoints.back().source = src_kind;
+        }
+        std::string err;
+        {
+            ConversationStore st;
+            st.set_row_cells(4);
+            CHECK(st.open(dir9, id, 1ull << 30, err));
+            CHECK(st.put(SavedConversation(msrc), 1ull << 30));
+            st.flush();
+            CHECK(st.stats().written == 1);
+        }
+        {
+            ConversationStore st;
+            st.set_row_cells(4);
+            CHECK(st.open(dir9, id, 1ull << 30, err));
+            CHECK(st.stats().files == 1);
+            // Wrong adapter never matches.
+            std::vector<int32_t> p = mids;
+            p.push_back(-3);
+            CHECK(st.best(p.data(), p.size(), mimgs, 0).tokens == 0);
+            // Full live load (cut.live < 0, cut.root >= 0, all blocks + tail).
+            const auto m_live = st.best(p.data(), p.size(), mimgs, kAdapter);
+            CHECK(m_live.tokens == 14000);
+            SavedConversation g_live;
+            CHECK(st.load(m_live, g_live, err));
+            CHECK(g_live.adapter == kAdapter && g_live.live.imgs == mimgs && same_state(g_live.live, msrc.live));
+            CHECK(g_live.checkpoints.size() == 1 && g_live.checkpoints[0].ids.size() == 1000 &&
+                  g_live.checkpoints[0].imgs == imgs_under(1000));
+            // Cuts at 4095 (block 0 extends past P), 4096 (exact block edge), 8192 (block edge), 9000 (mid-tail),
+            // and 1000 (cut.root < 0, cut.live == root).
+            for (const auto& [cut_at, ck_idx] : std::vector<std::pair<int64_t, size_t>>{
+                     {4095, 1}, {4096, 3}, {8192, 4}, {9000, 0}, {1000, 2}}) {
+                std::vector<int32_t> pc(mids.begin(), mids.begin() + (size_t) cut_at);
+                pc.push_back(-3);
+                const auto mc = st.best(pc.data(), pc.size(), mimgs, kAdapter);
+                CHECK(mc.tokens == cut_at);
+                SavedConversation gc;
+                CHECK(st.load(mc, gc, err));
+                CHECK(gc.adapter == kAdapter && gc.live.ids.size() == (size_t) cut_at &&
+                      gc.live.imgs == imgs_under((size_t) cut_at) && same_state(gc.live, msrc.checkpoints[ck_idx]));
+            }
+        }
+        remove_dir(dir9);
+    }
     std::vector<basalt::platform::DirFile> left;
     if (basalt::platform::list_files(dir, left))
         for (const auto& f : left) basalt::platform::remove_file(dir + "/" + f.name);

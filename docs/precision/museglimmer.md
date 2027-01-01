@@ -54,6 +54,19 @@ Eight prompts: the first 101 tokens through the prompt path, then the next 601 r
 
 Rounding the attention's projections too moves the rows after the prompt three to four times as far.
 
+The prompt attention multiplies in fp16. A window layer accumulates in fp32 throughout. A global layer accumulates 32
+channels of a score, and one tile of values, in fp16 and adds these partial sums in fp32. Against an fp64 reference
+(`museglimmer_attn_parity`, rows 2,048 to 2,347 over every key) that moves the relative rms error of a global layer's
+output from 8.2e-05 to 1.0e-03. Its measured cost, on a community STQ pack of about 2.8 bpw (fp16 KV, the full [quality
+suite](quality-suite.md), 417 conversations, 322,164 assistant rows, paired with the fp32 accumulation at the same
+positions, conversation bootstrap):
+
+| accumulation in global layers | mean KLD | top-1 |
+| --- | ---: | ---: |
+| fp32 | 0.170307 | 87.111% |
+| fp16 partial sums | 0.170220 | 87.099% |
+| paired difference | -0.000087 +- 0.000051 | -0.012 +- 0.012 pp |
+
 ## KV cache
 
 `--kv fp16` (the default) keeps the keys and values in fp16; `int8` keeps signed 8-bit codes with an fp16 scale per 64
@@ -66,6 +79,15 @@ Eight prompts as above, against A16:
 | fp16 | 0.0083 | 94.3% |
 | int8 | 0.0098 | 94.5% |
 | fp8 | 0.0168 | 93.3% |
+
+## Decode attention chunks
+
+Decode splits a global layer's keys into at most 56 to 64 chunks and merges their fp32 sums. The count follows the
+multiprocessors of the card, of the main one in a split, so two models of card can round differently. Against a fixed 64, on a
+card that takes 63: the attention's error against an fp64 reference is the same at 131,072 and 180,000 int8 keys (relative rms
+0.0016 to 0.0017). Over the 322,164 rows of the quality suite, with an STQ pack at about 3 bpw and fp16 KV, mean KLD changes by
+-0.000008 +- 0.000005 and top-1 by -0.0040 +- 0.0036 points. The split differs for 1.5% of those rows, and about a third of all
+rows follow one of them.
 
 ## Quality suite
 
