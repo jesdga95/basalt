@@ -348,7 +348,7 @@ class Mistral5Parser:
                 self.buf, self.state = buf[think + len(THINK):], "reasoning"
                 return True
             if call >= 0:
-                self._emit(out, "content", buf[:call].rstrip("\n") if self.lead else buf[:call])
+                self._emit(out, "content", buf[:call])
                 self.buf, self.state = buf[call + len(self._opener):], "call"
                 return True
             keep = frontend.hold_back(buf, HOLD)
@@ -358,6 +358,11 @@ class Mistral5Parser:
         # a call: its name up to [ARGS], then the arguments up to the next call
         if not self.name_done:
             at = buf.find(self._separator)
+            nxt = buf.find(self._opener, 0, at if at >= 0 else None)
+            if nxt >= 0:
+                self._emit(out, "content", CALL + buf[:nxt])
+                self.buf = buf[nxt + len(self._opener):]
+                return True
             if at < 0:
                 return False
             self.call = ToolCall(_unmark(buf[:at].strip()), {})

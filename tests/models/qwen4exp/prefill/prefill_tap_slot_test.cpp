@@ -37,6 +37,20 @@ int main() {
     CHECK(!output_hc_bf16_scratch(&a, &a, nullptr));
     CHECK(!output_hc_bf16_scratch(nullptr, &a, &a));
     CHECK(output_hc_bf16_scratch(&a, &a, &a));
+    using basalt::prefill::detail::hc_l2_slice;
+    constexpr int64_t mib = 1024 * 1024;
+    CHECK(hc_l2_slice(16384, -1, 10240, 320, true) == 3072);
+    CHECK(hc_l2_slice(16384, 0, 8192, 256, false) == 3072);
+    // The two BF16 projections take 12.5 MiB. Even 256 rows exceed the remaining share of a 24 MiB L2.
+    CHECK(hc_l2_slice(16384, 24 * mib, 10240, 320, true) == 16384);
+    CHECK(hc_l2_slice(257, 24 * mib, 10240, 320, true) == 257);
+    CHECK(hc_l2_slice(32, 24 * mib, 10240, 320, true) == 32);
+    CHECK(hc_l2_slice(16384, 32 * mib, 10240, 320, true) == 256);
+    CHECK(hc_l2_slice(16384, 96 * mib, 10240, 320, true) == 1664);
+    CHECK(hc_l2_slice(16384, 192 * mib, 10240, 320, true) == 3072);
+    CHECK(hc_l2_slice(16384, 24 * mib, 8192, 256, true) == 256);
+    CHECK(hc_l2_slice(16384, 24 * mib, 8192, 256, false) == 640);
+    CHECK(hc_l2_slice(16384, 24 * mib, 10240, 320, false) == 384);
     // A3B, 4096 rows and eight routes. The first 256 lo16 rows overlap Dm slot 24456,
     // which can belong to the last token because the slots are grouped by expert.
     using basalt::prefill::detail::hc_read_step;

@@ -271,16 +271,20 @@ inline Place place_of_rank(const Homes& h, int copies, int r, double peer_share 
     return r < h.main + h.peer + h.ram ? Place::Ram : Place::File;
 }
 
-/// Distinct expert sizes found among both the start's main-card homes and its RAM experts of a per-expert layer
-/// (ordered by first appearance in RAM), following `place_of_rank(h, 0, r)` so peer-card homes are skipped.
+/// Distinct expert sizes found among both the start's GPU homes (main-card homes, plus peer-card homes when
+/// `include_peer` is set) and its RAM experts of a per-expert layer (ordered by first appearance in RAM),
+/// following `place_of_rank(h, copies, r)`.
 template <class SizeAtRank>
-inline std::vector<uint64_t> swap_sizes_of_ranks(const Homes& h, int n_expert, SizeAtRank size_at_rank) {
+inline std::vector<uint64_t> swap_sizes_of_ranks(const Homes& h, int n_expert, SizeAtRank size_at_rank,
+                                                 int copies = 0, bool include_peer = false) {
     std::vector<uint64_t> homes, both;
-    if (h.main <= 0 || h.ram <= 0) return both;
-    for (int r = 0; r < n_expert; ++r)
-        if (place_of_rank(h, 0, r) == Place::Main) homes.push_back(size_at_rank(r));
+    if ((h.main <= 0 && (!include_peer || h.peer <= 0)) || h.ram <= 0) return both;
     for (int r = 0; r < n_expert; ++r) {
-        if (place_of_rank(h, 0, r) != Place::Ram) continue;
+        const Place at = place_of_rank(h, copies, r);
+        if (at == Place::Main || (include_peer && at == Place::Peer)) homes.push_back(size_at_rank(r));
+    }
+    for (int r = 0; r < n_expert; ++r) {
+        if (place_of_rank(h, copies, r) != Place::Ram) continue;
         const uint64_t b = size_at_rank(r);
         if (std::find(homes.begin(), homes.end(), b) != homes.end() &&
             std::find(both.begin(), both.end(), b) == both.end())
@@ -429,6 +433,7 @@ constexpr float kBusShareMin = 0.15f;
 constexpr float kBusShareMax = 0.95f;
 constexpr float kBusShareStep = 0.005f;
 constexpr float kBusShareFastStep = 0.025f;
+constexpr float kBusShareSingle = 0.7975f;  // halfway between 0.795 and 0.80 so ramp-up and ramp-down float paths agree
 constexpr uint32_t kBusShareFastObs = 24;   // first N paired CPU+bus observations per regime
 constexpr int kBusSmallMaxTokens = 2;   // a window of at most this many tokens is the small regime
 constexpr int kBusRegimes = 2;
@@ -440,13 +445,16 @@ inline int bus_regime(int n_tokens) { return n_tokens <= kBusSmallMaxTokens ? 0 
 /// Like bus_count, at `share` instead of the even split: of `pinned + file` misses, `share` of them (rounded down)
 /// would go to the bus, keeping at least 1 probe fetch whenever `pinned > 0` and `m >= 2` so small-K single-token
 /// windows (e.g. K=6 at kBusShareMin=0.15) still observe fetch_ev_ and can recover from the floor; the CPU keeps every
-/// file-backed miss and the bus never takes more than `pinned`. At share == kBusShareInit this is exactly bus_count.
+/// file-backed miss and the bus never takes more than `pinned`. A lone miss (`m == 1`) cannot overlap PCIe copy with
+/// CPU compute, so it stays on the CPU until the learned share reaches `kBusShareSingle`. At share == kBusShareInit
+/// this is exactly bus_count.
 inline int adaptive_bus_count(int pinned, int file, float share) {
     const float s = std::clamp(share, kBusShareMin, kBusShareMax);
     const int m = pinned + file;
+    if (m == 1) return pinned > 0 && s >= kBusShareSingle ? 1 : 0;
     // A measured share above the even split means PCIe has proven faster than the CPU, so round to the nearest miss
-    // instead of flooring: a single pinned miss (m == 1) then goes over the bus instead of blocking the CPU. At or
-    // below the even split the floor keeps adaptive_bus_count(pinned, file, kBusShareInit) == bus_count(pinned, file).
+    // instead of flooring. At or below the even split the floor keeps adaptive_bus_count(pinned, file, kBusShareInit)
+    // equal to bus_count(pinned, file).
     int want_bus = s > 0.55f ? (int) ((float) m * s + 0.5f) : (int) ((float) m * s);
     if (want_bus == 0 && pinned > 0 && m >= 2) want_bus = 1;
     const int cpu = std::max(file, m - want_bus);
@@ -460,13 +468,31 @@ struct BusSplit {
 };
 
 /// The pool keeps the experts it warmed. Split the remaining cold reads, rounding to the nearest copy on a probe.
-/// If the admission rule prevents that split, an early bus finish does not say to increase the share.
+/// If the admission rule prevents that split, an early bus finish does not say to increase the share. A lone cold read
+/// (`n == 1`) follows the same `kBusShareSingle` threshold as `adaptive_bus_count`.
 inline BusSplit cold_bus_split(int copyable, int cpu_only, float share, bool probe) {
+    const float s = std::clamp(share, kBusShareMin, kBusShareMax);
     const int n = copyable + cpu_only;
-    const int want = (int) (n * share + (probe || share > 0.55f ? 0.5f : 0.0f));
+    if (n == 1) return {copyable > 0 && s >= kBusShareSingle ? 1 : 0, false};
+    const int want = (int) (n * s + (probe || s > 0.55f ? 0.5f : 0.0f));
     const bool observe = probe && want > 0 && want <= copyable && n >= 2;
     const int copies = observe && want == n ? n - 1 : std::min(copyable, want);
     return {copies, observe};
+}
+
+/// Threshold above which a lone single-row landed file read stays on the idle CPU pool rather than taking a scratch
+/// upload on the PCIe bus.
+constexpr uint64_t kSsdLoneBigBytes = 10ull << 20;
+
+/// How many of `n_elig` GPU-eligible landed file reads in a batch of `nc` landed reads to stage onto the GPU through
+/// non-evicting fetch scratch. While the CPU pool is already running a batch (`cpu_busy`), every eligible read goes to
+/// the GPU. When the CPU pool is idle: a lone single-row read larger than `kSsdLoneBigBytes` (`lone_big`) stays on the
+/// CPU; a multi-read batch splits roughly two-thirds to the GPU and one-third to the CPU so both run concurrently.
+inline int ssd_gpu_want(int nc, int n_elig, bool cpu_busy, bool lone_big) {
+    if (n_elig <= 0 || nc <= 0) return 0;
+    if (cpu_busy) return n_elig;
+    if (lone_big) return std::min(n_elig, nc - 1);
+    return nc >= 2 ? std::min(n_elig, (nc * 2 + 1) / 3) : n_elig;
 }
 
 /// One fetch observation (the CPU share joined, the bus not awaited): the share shrinks when the bus was still busy,
@@ -657,5 +683,37 @@ inline bool resident_budget_limited_by_ram(uint64_t resident_budget, uint64_t av
                                            int file_experts, bool diag_ram_given = false) {
     return resident_budget > 0 && !diag_ram_given && file_experts > 0 && avail_room < resident_budget;
 }
+
+/// Starvation-free round-robin gate for capped peer-move queues across layers.
+/// When `n_layers > cap`, the first layer deferred by `in_flight >= cap` is recorded in `cap_layer`;
+/// on `next_window()`, earlier layers yield until `layer >= gate` is reached and clears the gate.
+struct PeerMoveGate {
+    int gate = -1;
+    int cap_layer = -1;
+
+    void next_window() {
+        gate = cap_layer;
+        cap_layer = -1;
+    }
+
+    void reset() {
+        gate = -1;
+        cap_layer = -1;
+    }
+
+    bool allow(int layer, int n_layers, size_t in_flight, size_t cap, bool layer_busy) {
+        if (n_layers <= (int) cap) return true;
+        if (gate >= 0) {
+            if (layer < gate) return false;
+            gate = -1;
+        }
+        if (layer_busy) return false;
+        if (in_flight >= cap) {
+            if (cap_layer < 0) cap_layer = layer;
+            return false;
+        }
+        return true;
+    }
+};
 
 }  // namespace basalt::core::policy

@@ -57,7 +57,7 @@ inline std::mt19937_64 rng(7);
 
 inline void fill(CheckpointBytes& b, size_t n) {
     b.resize(n);
-    for (auto& x : b) x = (uint8_t) rng();
+    std::generate_n(b.edit(), n, [] { return (uint8_t) rng(); });
 }
 inline void fill(ConversationBuffer& b, size_t n) {
     b.resize(n);
@@ -382,6 +382,7 @@ void ram_tier_to_store(const std::string& dir, uint64_t id);
 void put_room_names_the_check(const std::string& dir, uint64_t id);
 void kv_left_in_files(const std::string& dir, uint64_t id);
 void kept_apart_by_adapter(const std::string& dir, uint64_t id);
+void value_eviction_keeps_reused_conversation(const std::string& dir, uint64_t id);
 void read_without_buffers(const std::string& dir, uint64_t id);
 void bad_block_after_its_reader_left(const std::string& dir, uint64_t id);
 void compressed_rows(const std::string& dir);

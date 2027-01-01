@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/adapter/adapter.hpp"
+#include "basalt/adapter/bank.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 
 namespace basalt::models::qwen4exp {
@@ -17,6 +18,12 @@ inline int adapter_place(int64_t layer, Proj p) { return (int) layer * (int) Pro
 inline constexpr int kVocabRows = 248320;
 inline int head_place(const core::ModelGeometry& g) { return adapter_place(g.n_layers, Proj{0}); }
 inline int embed_place(const core::ModelGeometry& g) { return head_place(g) + 1; }
+
+/// The projections whose work a peer card shares in a solo window, from its own weights and without an adapter's factors: the
+/// routed experts and the DeltaNet mixer's heads (Verifier::gs_init).
+inline bool on_peer(Proj p) { return p == Proj::ExpertDown || (p >= Proj::Qkv && p <= Proj::Out); }
+/// Whether an adapter of the bank changes one of those.
+bool touches_peer(const basalt::adapter::Bank& bank, int64_t layers);
 
 /// Every place of the model, at the index adapter_place gives it; the ones a layer does not have carry no name.
 basalt::adapter::Places adapter_places(const core::ModelGeometry& g);

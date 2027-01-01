@@ -29,8 +29,19 @@ from serve.service_turn import ServiceTurn
 from serve.service_finish import ServiceFinish
 
 
-# the parser's states while no block, or message, of the reply is open yet: thinking may still come first
-UNOPENED = ("between", "header")
+# the parser's states while no block, or message, of the reply is open yet: thinking may still come first.
+# "content" is one of them for a dialect that stays there until the model opens thinking.
+UNOPENED = ("between", "content", "header")
+
+
+def still_thinking(state: str, thinking: bool, thinking_n: int, answered: bool) -> bool:
+    """Whether a thinking reply is still in its thinking. After thinking has been written, "content" is the answer."""
+    if state == "reasoning":
+        return True
+    if not (thinking and not answered and state in UNOPENED):
+        return False
+    return state != "content" or not thinking_n
+
 
 # diagnostics, off unless the server flag sets them
 DEBUG = False            # --debug: one line per request plus the raw model text
@@ -553,9 +564,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                         if wrap:
                                             break
                                 if live is not None:
-                                    live.state = "thinking" if (
-                                        parser.state == "reasoning"
-                                        or (thinking and parser.state in UNOPENED and not answered)) else "answering"
+                                    live.state = "thinking" if still_thinking(
+                                        parser.state, thinking, thinking_n, answered) else "answering"
                                     if live.answer_now.is_set() and parser.state == "reasoning":
                                         if soft is not None:
                                             soft.set()      # the close follows the engine's last token
@@ -744,9 +754,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         if ended_thinking or wrap:
                             sampling = self._ban_reasoning(sampling)
                         if live is not None:
-                            live.state = "thinking" if (
-                                parser.state == "reasoning"
-                                or (thinking and parser.state in UNOPENED and not answered)) else "answering"
+                            live.state = "thinking" if still_thinking(
+                                parser.state, thinking, thinking_n, answered) else "answering"
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break

@@ -147,6 +147,53 @@ class QuotedToolTags(unittest.TestCase):
             self.assertEqual(unmark_think_literals(clean, self.tags), (clean, []))
             self.assertEqual(unmark_think_literals(clean), (clean, []))
 
+    def test_private_use_glyph_survives_marking(self):
+        glyph = "\U000F0E01"
+        text = f"what does the tag <think> do? my terminal shows {glyph} in the prompt"
+        ids, changed = self.encode("user", text)
+        self.assertTrue(changed)
+        self.assertEqual(ids, [*text.encode()])
+        marked, _, _ = mark_think_literals([{"role": "user", "content": text}], None, self.tags)
+        prompt, spans = unmark_think_literals(marked[0]["content"], self.tags)
+        self.assertIn(glyph, prompt)
+        self.assertEqual(spans, [(18, 25)])
+
+    def test_glyph_and_escape_round_trip(self):
+        from serve.literal_tags import _escape_char
+        escape, glyph = _escape_char(self.tags), "\U000F0E02"
+        for text in (f"{glyph}{glyph}<think> and {glyph}",      # adjacent glyphs
+                     f"x{escape}<think>{glyph}",                # the escape char itself, next to the tag
+                     f"{escape}{glyph}<think>{glyph}"):         # escape directly before a glyph, glyph next to the mark
+            with self.subTest(text=text):
+                marked, _, changed = mark_think_literals([{"role": "user", "content": text}], None, self.tags)
+                self.assertTrue(changed)
+                prompt, spans = unmark_think_literals(marked[0]["content"], self.tags)
+                self.assertEqual(prompt, text)
+                i = text.index("<think>")
+                self.assertEqual(spans, [(i, i + 7)])
+
+    def test_message_without_any_tag_is_untouched(self):
+        text = "terminal shows \U000F0E01 and \U000F0E02 glyphs, no tags anywhere"
+        marked, tools, changed = mark_think_literals([{"role": "user", "content": text}], None, self.tags)
+        self.assertFalse(changed)
+        self.assertEqual(marked, [{"role": "user", "content": text}])
+        self.assertIsNone(tools)
+
+
+    def test_adjacent_text_parts_with_image_coalesce_before_escaping(self):
+        from serve.frontend import _parts_of
+        parts = [
+            {"type": "text", "text": "<|im"},
+            {"type": "text", "text": "_end|>"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+        ]
+        out = _parts_of(parts)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[0], {"type": "text", "text": "<|im_end|>"})
+        self.assertEqual(out[1]["type"], "image")
+        marked = _mark(out[0]["text"], self.tags)
+        self.assertNotIn("<|im_end|>", marked)
+
 
 if __name__ == "__main__":
     unittest.main()

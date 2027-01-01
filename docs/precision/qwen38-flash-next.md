@@ -63,7 +63,7 @@ themselves have the same bits solo and batched ([greedy identity](quality.md#gre
 | Routed experts, fused int8 (native packs, chunks of 2,048 or more): IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q4_K or Q8_0 gate/up (uniform, plus IQ2_S+IQ2_XXS on v1), Q2_0, IQ4_NL or Q8_0 down (plus Q4_K down where 256 divides expert width) | weights decoded to their exact int8 values in the mma fragments, int8 activations, int32 dot products, fp32 scales and sums | the same int8 activation rounding as MMQ, summed in another order (rel RMS 3e-5 to 6e-5 against the earlier fused kernels) |
 | Routed experts, CPU pool (chunks under 2,048 tokens) | ggml dot products, the same as decode's RAM tier | the CPU rounding above |
 | Attention | int8 and fp16 KV: q and p in fp16, one fp16 mma, fp32 accumulate | output within 1.5e-3 of an FP64 reference |
-| GDN | chunked delta rule, 16 tokens per chunk; state and gates fp32; BF16 and TF32 tensor cores | output depends on where the 16-token grid falls (about 1e-3 relative) |
+| GDN | chunked delta rule, 16 tokens per chunk; state and gates fp32; BF16 tensor cores | output depends on where the 16-token grid falls (about 1e-3 relative) |
 
 Rounding moves with the chunking: the K/V rounding follows the chunk boundaries, and `--prefill auto` picks the chunk cap from the
 placement (16,384 tokens on one card that holds every expert in VRAM, up to 65,536 when experts stream from RAM;
@@ -351,3 +351,9 @@ Quality gate (100 chunks, 400 W + 180 W, int8 KV, both flags together) and prose
 
 The flags' speed comes from fewer misses, so it grows with the share
 of experts outside VRAM, and so does the error. The bare defaults are not measured.
+
+When off-GPU experts spill to disk (`--resident-budget-gib 16 --expert-cache 100 --adapt-swaps 0`, ~93% disk spill, 255
+teacher-forced `--serve score_top=256` rows against flag-off), `--route-tail-skip` shifts its per-token budget toward weak disk
+misses (`skip 9`: KLD `0.1951 -> 0.1832`, `p99 3.41 -> 2.47`, `max 9.93 -> 8.57`, `top-5 98.0% -> 99.6%`; `skip 8`: KLD
+`0.3207 -> 0.1333`, `p99 5.03 -> 2.07`, `max 8.55 -> 3.26`, `top-1 83.1% -> 89.4%`, beating rank-only `skip 9` on every quality
+metric).

@@ -71,6 +71,9 @@ template <class A>
 void lay_tp_draft_own(Drafts& d, A&& a) {
     d.lp = (float*) a((size_t) kMaxDrafts * bk::kLogprobStride * 4);
     d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);
+    d.q_ids = (int32_t*) a((size_t) kMaxDrafts * 4 * 4);
+    d.q_p = (float*) a((size_t) kMaxDrafts * 4 * 4);
+    d.draw_params = (TpDraftDrawParams*) a(sizeof(TpDraftDrawParams));
 }
 
 uint64_t tp_fixed_bytes(const Geometry& g, bool mtp, int rows) {
@@ -204,13 +207,14 @@ bool Session::init_tp2(std::string& err) {
     *keep_h_ = 0;
 
     if (mtp) {
-        if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4, cudaHostAllocPortable) != cudaSuccess) {
+        if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4 + 128, cudaHostAllocPortable) != cudaSuccess) {
             err = "cannot pin tensor-mode portable drafter staging";
             return false;
         }
         pinned_.push_back(h);
         ds_.io_h = (int32_t*) h;
         ds_.lp_h = (float*) h + 64;
+        draw_hp_ = reinterpret_cast<TpDraftDrawParams*>((char*) h + ((64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4 + 63) & ~(size_t) 63));
     }
 
     if (m_.tp_link() == bk::TpLink::Host) {
@@ -408,7 +412,10 @@ void Session::sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaC
 void Session::sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
                        const int32_t* pos, int64_t keys, float* out, bool xq) {
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
-    sdsa_keys_tp2(rank, w, s, c, x, rows, pos, false, xq);
+    // With keys <= top_k every key participates, so idx_scores/idx_topk return without reading the queries:
+    // skip the index-query norm/quantize/projection (the graph key carries the exact key count, so the two
+    // regimes capture separately). Index-key generation and cache writes stay in sdsa_keys_tp2 either way.
+    sdsa_keys_tp2(rank, w, s, c, x, rows, pos, keys <= g_.top_k, xq);
     const int64_t ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
@@ -697,7 +704,11 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                     embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
                     body_tp2(rank, w, rows, head, keys, true, -1, use_vhead);
                     if (div) div_rows_tp2(rank, w, rows, keys);
-                    return gr.end(st, er, core::CapturedGraph::Priority::Captured);
+                    // Rank 1's captured verify graph trails rank 0's at the expert join; instantiate it at
+                    // uniform (launch) priority instead. Prefill tails (head == 0) keep captured priorities.
+                    const auto prio = (rank == 1 && head > 0) ? core::CapturedGraph::Priority::Launch
+                                                               : core::CapturedGraph::Priority::Captured;
+                    return gr.end(st, er, prio);
                 } catch (const std::exception& e) { er = e.what(); return false; }
             };
             m_.tp_worker().run_pair([&] { cap0 = do_cap(0, gr0, e0); }, [&] { cap1 = do_cap(1, gr1, e1); });
