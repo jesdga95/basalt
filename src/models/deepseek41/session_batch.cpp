@@ -7,6 +7,7 @@ namespace basalt::models::deepseek41 {
 bool Session::batch_ready() const {
     std::string e;
     if (!dump_dir_.empty()) return false;
+    if (m_.cluster_requested()) return op_[0] && op_[0]->expert_tier(e) == nullptr && e.empty();
     for (int c = 0; c < nc_; ++c) {
         const core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
         if (!t || !op_[(size_t) c]->graph_capable()) return false;

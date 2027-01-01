@@ -50,7 +50,8 @@ bool read_expert_layout(const core::ModelFile& file, const char* section, int n_
         std::istringstream ls(line);
         long long l, gu, d, up = -1;
         unsigned long long off, by;
-        if (!(ls >> l >> gu >> d >> off >> by) || l < 0 || l >= n_layers || (version >= 7 && !(ls >> up))) {
+        if (!(ls >> l >> gu >> d >> off >> by) || l < 0 || l >= n_layers ||
+            gu < 0 || gu > INT32_MAX || d < 0 || d > INT32_MAX || (version >= 7 && !(ls >> up))) {
             err = std::string(section) + ": bad line '" + line + "'";
             return false;
         }
@@ -72,6 +73,10 @@ bool read_expert_layout(const core::ModelFile& file, const char* section, int n_
             return false;
         }
         if ((size_t) l >= out.size()) out.resize((size_t) l + 1);
+        if (out[(size_t) l].blob_bytes || by == 0) {
+            err = std::string(section) + ": duplicate layer or zero-size expert blob";
+            return false;
+        }
         out[(size_t) l] = {(int) gu, (int) d, off, by};
     }
     return true;

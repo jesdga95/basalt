@@ -20,6 +20,11 @@
 
 namespace basalt::models::deepseek41 {
 
+bool DsModel::open_prompt_host(std::string& err) const {
+    if (tiers_.vision && !vision_blas().open(err)) return false;
+    return prompt_host_.open(*this, 0, sessions(), tiers_.vision, err);
+}
+
 uint64_t staged_stride(const ExpertLayer& e) {
     // Keep every staged expert slot (and its down_off) 16-byte aligned as well as a multiple of both block sizes,
     // so 16-byte cp.async loads in gate_up never overlap concurrent down-weight H2D writes on mixed-format layers.
@@ -88,9 +93,9 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     };
     constexpr unsigned kPortable = cudaHostAllocPortable;
     ring_pieces = pieces;
-    bool ok = pin(ring, (size_t) pieces * slot, kPortable) &&
+    bool ok = m.cluster_wide_prefill() || (pin(ring, (size_t) pieces * slot, kPortable) &&
               pin(stage[0], stage_cap * slot, kPortable) &&
-              pin(stage[1], stage_cap * slot, kPortable);
+              pin(stage[1], stage_cap * slot, kPortable));
     // Each distinct input serves at least one pair. Quantize all inputs before overwriting them with outputs.
     auto cpu_buffers = [&](int rows) {
         if (pin(hrows, (size_t) rows * n * sizeof(float), kPortable)) {
@@ -106,14 +111,14 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
         cudaGetLastError();
         return false;
     };
-    if (ok) ok = (wide_cpu && cpu_buffers(prefillp::kCpuShareRows)) ||
+    if (ok && !m.cluster_wide_prefill()) ok = (wide_cpu && cpu_buffers(prefillp::kCpuShareRows)) ||
                  cpu_buffers(std::min(g.n_expert, prefillp::kShareRows));
-    if (!ok || !act) {
+    if (!m.cluster_wide_prefill() && (!ok || !act)) {
         cudaGetLastError();
         err = "deepseek41: out of host memory for the prompt path's buffers";
         return false;
     }
-    bytes_ = pinned_ + kernels::cpu::kNativeActBytes * (size_t) share_rows;
+    bytes_ = pinned_ + (act ? kernels::cpu::kNativeActBytes * (size_t)share_rows : 0);
     // pages written once now, so the free memory the tier reads already lacks them
     auto take = [&](auto& v, size_t count) {
         v.assign(count, 0);

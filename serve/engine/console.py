@@ -22,7 +22,7 @@ import re
 import threading
 import time
 
-LINES = ("XSLOT ", "XMAP ", "XGAP ")
+LINES = ("XSLOT ", "XMAP ", "XGAP ", "XCLUSTER ")
 HISTORY = 60            # seconds of tokens per window kept per slot
 RATE_SPAN_S = 2.0       # the lookup rates are over the lines of the last seconds
 STALE_S = 2.5           # no line for this long: no window runs (a prompt read, or idle), the rates are 0
@@ -127,6 +127,8 @@ class ConsoleLines:
         """Take an XSLOT, XMAP or XGAP line; False for any other line."""
         if not line.startswith(LINES):
             return False
+        if line.startswith("XCLUSTER "):
+            return True  # ProcessEngine routes this cached stream to its persistent cluster collector.
         now = self.clock()
         if line.startswith("XSLOT "):
             got = parse_xslot(line)

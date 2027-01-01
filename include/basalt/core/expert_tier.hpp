@@ -7,6 +7,7 @@
 #include <algorithm>
 
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/expert_batch.hpp"
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/expert_tier_spec.hpp"
 #include "basalt/core/model_file.hpp"
@@ -38,6 +39,7 @@
 #include <vector>
 
 namespace basalt::core {
+
 
 // The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
 // host writes it once the CPU pool's and any second card's rows landed - or on any way out of the block, so a stream
@@ -76,11 +78,7 @@ public:
     };
 
     /// The window rows that use one looked-up expert: row i of token tok[i] is `row[i]` of the output rows.
-    struct Use {
-        int nt = 0;
-        int tok[kMaxWindow] = {};
-        int row[kMaxWindow] = {};
-    };
+    using Use = ExpertUse<kMaxWindow>;
 
     /// Set to_bus for pinned misses, most rows first. The bus takes cpu_us / (cpu_us + bus_us) of the groups
     /// (all with all_bus) to overlap the pool. Each group_rows rows need a staging blob, up to groups_cap.
@@ -106,9 +104,8 @@ public:
         /// held before the tier stands for (0: the reserves are workspaces alone and the caches grow into the tier's slots).
         uint64_t caches = 0;
     };
-    /// The free device memory open() needs on the main card for its least placement: a copy for each of a token's routed
-    /// experts in every layer beside `reserve.copies` and the VRAM reserve (more room never opens fewer). What a KV floor held
-    /// before the tier opens leaves it (core::kv_floor_room).
+    /// The free device memory open() needs for the model's minimum copy slots beside `reserve.copies` and the VRAM reserve.
+    /// What a KV floor held before the tier opens leaves it (core::kv_floor_room).
     static uint64_t least_free(const ExpertTierSpec& spec, const Reserve& reserve);
     /// Sizes the tiers and queues their experts' reads in `reads` (the start's one pass places them). `h_rows`: the mapped
     /// rows a second card shares with the CPU pool.
@@ -261,6 +258,8 @@ public:
 
     /// The copies under way land: every expert is in its place. A prompt reads the places, so it comes first.
     void settle(bool drain_restore = true);
+    /// Joins CPU jobs, file reads and tier copies, reporting the first failure after draining every stream.
+    bool drain(std::string& err);
     /// Resident sources without stamping or promoting. All null for a file-only expert.
     struct Source {
         const uint8_t* dev = nullptr;

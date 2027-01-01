@@ -130,7 +130,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
     if (!prefillp::may_decode(r.pos, whole_from_)) return {model::Status::Error, kSkippedRows};
     if (r.row_tokens) {
-        if (r.n_tokens > kMaxWindow) return {model::Status::Error, "deepseek41: the decode window is too long"};
+        if (r.n_tokens > 8) return {model::Status::Error, "deepseek41: the decode window is too long"};
         std::string err;
         if (!prepare_draw(r, err)) return {model::Status::Error, err};
         if (!step(r.tokens, r.n_tokens, r.pos, true, r.row_tokens, r.logits, err)) return {model::Status::Error, err};

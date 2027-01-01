@@ -1,6 +1,8 @@
 // src/models/deepseek41/session_prompt.cpp - Session prompt prefill: chunks, images, embeddings, the prompt path open and close, and the feature taps.
 #include "models/deepseek41/session_internal.hpp"
 
+#include "basalt/core/expert_compute.hpp"
+
 namespace basalt::models::deepseek41 {
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
@@ -16,7 +18,20 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         reopen_plan_ = 0;
     }
     in_prompt_ = r.more;
-    if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
+    if (m_.cluster_wide_prefill() && (prefill_ || r.n_tokens >= 128)) {
+        std::string err;
+        if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
+        if (!prefill_) prefill_ = make_prefill(m_, *op_[0], stream_on(0), core::kExpertPrefillTokens, err);
+        if (!prefill_) return prompt_no_room(err);
+        if (!prefill_->run(r.tokens, r.n_tokens, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
+            return prompt_failed(err);
+        kv_valid_ = (int64_t)hist_.size();
+        if (prefill_->left_rows())
+            whole_from_ = std::max(whole_from_, prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow));
+        if (!r.more || m_.sessions() > 1) close_prompt_path(/*reset_prompt=*/!r.more);
+        return {};
+    }
+    if (!m_.cluster_requested() && r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
         std::string err;
         const int batched = r.n_tokens;
         // a read closed between chunks for the windows reopens for its remaining tokens, so a short
@@ -87,7 +102,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (prefill_ && !short_prompt_) close_prompt_path(/*reset_prompt=*/false);
     {
         std::string err;
-        if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
+        const bool can_skip = m_.cluster_requested() && m_.tiers().prompt_skip && !drafter_ && dump_dir_.empty() &&
+                              r.rows_after >= 0 && !r.between && !r.yield;
+        const int64_t prompt_end = can_skip ? r.pos + r.n_tokens + r.rows_after : -1;
+        if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err, prompt_end)) {
             in_prompt_ = false;
             return {model::Status::Error, err};
         }
@@ -156,9 +174,11 @@ model::Result Session::set_logit_bias(const float* bias) {
 model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
     std::string err;
     core::OnDevice here(m_.card_device(0));   // the encoder runs on the run's first card
-    core::ExpertTier* t0 = op_[(size_t) 0] ? op_[(size_t) 0]->expert_tier(err) : nullptr;
+    // Workers hold their own experts. The encoder uses the space reserved on the coordinator card.
+    const bool clustered = m_.cluster_requested();
+    core::ExpertTier* t0 = !clustered && op_[0] ? op_[0]->expert_tier(err) : nullptr;
     if (!image_) {   // this slot's image buffers, filled per request
-        image_ = t0 ? m_.prompt_host().take_image() : nullptr;
+        image_ = (clustered || t0) ? m_.prompt_host().take_image() : nullptr;
         if (!image_) return {model::Status::Error, err.empty() ? "deepseek41: no image buffers for this slot" : err};
     }
     vision::Image& img = image_->picture;
@@ -224,6 +244,7 @@ void Session::images_done() {
     vis_borrowed_ = false;
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
     vis_.reset();
+    if (m_.cluster_requested()) return;
     std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
@@ -240,6 +261,8 @@ void Session::images_done() {
 
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks& callbacks) {
+    if (m_.cluster_requested() && !m_.cluster_wide_prefill())
+        return {model::Status::Refused, "deepseek41: expert cluster image prefill requires batched prefill and --spec 0"};
     // No stop is given here: only an unsafe rewind is refused. whole_from_ stays across the picture, also when the read gives
     // way again before the text after it.
     if (!can_resume(pos, std::numeric_limits<int64_t>::max())) return {model::Status::Error, kSkippedRows};
@@ -250,16 +273,24 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (!in_prompt_ || pos == 0) forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
     reopen_plan_ = 0;
     in_prompt_ = true;   // keep prompt state across text -> image -> text so trailing text chunks do not forget mid-prompt
-    open_prompt_path(n_rows, /*text_prompt=*/false);
-    if (!ensure_positions(pos + n_rows, err)) return positions_failed(err);
-    if (!prefill_ && !make_prefill_fit(n_rows, err, 0, /*text_prompt=*/false)) {
-        err.clear();
-        short_prompt_ = false;
-        lend_tiers(prefill_lend_bytes(n_rows, 0, /*text_prompt=*/false));
-        if (!make_prefill_fit(n_rows, err, 0, /*text_prompt=*/false)) {
+    if (m_.cluster_wide_prefill()) {
+        close_prompt_path(/*reset_prompt=*/false);
+        if (!ensure_positions(pos + n_rows, err)) return positions_failed(err);
+        const int window = std::min(n_rows, (int)core::kExpertPrefillTokens);
+        prefill_ = make_prefill(m_, *op_[0], stream_on(0), window, err);
+        if (!prefill_) return prompt_no_room(err);
+    } else {
+        open_prompt_path(n_rows, /*text_prompt=*/false);
+        if (!ensure_positions(pos + n_rows, err)) return positions_failed(err);
+        if (!prefill_ && !make_prefill_fit(n_rows, err, 0, /*text_prompt=*/false)) {
             err.clear();
-            lend_tiers();
-            if (!make_prefill_fit(n_rows, err, 0, /*text_prompt=*/false)) return prompt_no_room(err);
+            short_prompt_ = false;
+            lend_tiers(prefill_lend_bytes(n_rows, 0, /*text_prompt=*/false));
+            if (!make_prefill_fit(n_rows, err, 0, /*text_prompt=*/false)) {
+                err.clear();
+                lend_tiers();
+                if (!make_prefill_fit(n_rows, err, 0, /*text_prompt=*/false)) return prompt_no_room(err);
+            }
         }
     }
     if (split_) prefill_->open_split_shares(n_rows, /*allow_skip=*/false);
@@ -564,6 +595,10 @@ void Session::release_short_prompt() {
 // A short read's workspaces stay for the next one: the tier planned for them.
 void Session::close_prompt_path(bool reset_prompt) {
     if (reset_prompt) in_prompt_ = false;
+    if (m_.cluster_wide_prefill()) {
+        prefill_.reset();
+        return;
+    }
     std::string e;
     core::ExpertTier* t = ops_->expert_tier(e);
     if (!t) return;

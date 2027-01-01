@@ -43,6 +43,8 @@ add_executable(basalt src/program/generate.cpp
                        src/program/cli/arguments.cpp
                        src/program/cli/serve.cpp
                        src/program/cli/startup.cpp
+                       src/program/cli/expert_plan.cpp
+                       src/program/cli/worker.cpp src/program/cli/worker_probe.cpp
                        src/program/cli/gpu.cpp)
 basalt_ship_to_bin(basalt)
 # the executable links cuBLAS, whose runtime DLL the hosted Windows runner lacks (only the development files are installed),
@@ -222,6 +224,8 @@ if(BUILD_TESTING)
   endif()
 endif()
 add_dependencies(basalt-bench basalt basalt-device)
+add_dependencies(expert_transport git_stamp)
+target_include_directories(expert_transport PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAKE_BINARY_DIR}/generated)
 add_dependencies(basalt_bench_objects git_stamp)
 add_dependencies(serve_shared git_stamp)   # the engine's INFO commit=
 target_include_directories(serve_shared PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAKE_BINARY_DIR}/generated)

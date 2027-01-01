@@ -22,7 +22,7 @@
             Card& cd = cd_[c];
             cd.ffn = make_prefill_ffn(m_, *op_[c], cap_, err, nc_ > 1 ? c : 0, peer_windows);
             if (!cd.ffn) return false;
-            if (!op_[c]->expert_tier(err)) return false;   // the FFN has it open by now
+            if (!m_.cluster_wide_prefill() && !op_[c]->expert_tier(err)) return false;   // the FFN has it open by now
             cd.batch_open = op_[c]->open_batch(cap_, err, cd.ffn->attention_loan());
             if (!cd.batch_open) return false;
             auto buf = [&](auto*& p, size_t count) {

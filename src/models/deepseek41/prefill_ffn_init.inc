@@ -4,6 +4,21 @@
 bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
     core::OnDevice here(device_);
     namespace mmq = basalt::prefill::mmq;
+    if (m_.cluster_wide_prefill()) {
+        const size_t inputs = (size_t)std::max(g_.n_embd, m_.pack().engram.hash.n_cols() * 256);
+        const size_t hidden = (size_t)g_.n_ff_exp * std::max(g_.n_shared, 1);
+        max_rows_ = kSharedRows;
+        const bool ok = dev(xq1_, mmq::q8_bytes(max_rows_, (int64_t)inputs)) &&
+                        dev(xq2_, mmq::q8_bytes(max_rows_, (int64_t)hidden)) &&
+                        dev(gu_, 2 * (size_t)max_rows_ * hidden * sizeof(float)) &&
+                        dev(ident_, (size_t)max_rows_ * sizeof(int32_t)) && dev(sbnd_, 8 * sizeof(int32_t));
+        if (!ok) {
+            err = "deepseek41: cannot allocate shared prefill expert scratch";
+            return false;
+        }
+        mmq::iota(ident_, max_rows_, nullptr);
+        return cudaDeviceSynchronize() == cudaSuccess;
+    }
     namespace iq = basalt::prefill::iq;
     all_stq_ = !m_.pack().experts.empty();
     const bool pair1_geom = (g_.n_embd % 128 == 0) && (g_.n_ff_exp % 128 == 0);

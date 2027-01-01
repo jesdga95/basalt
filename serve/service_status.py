@@ -259,7 +259,11 @@ class ServiceStatus:
             self._drop_stale_best()
             best = {k: dict(v) for k, v in self.best.items()}
         console = getattr(self.engine, "console", None)
+        cluster = getattr(self.engine, "cluster", None)
+        proc = getattr(self.engine, "proc", None)
+        cluster_view = cluster.snapshot(online=proc is not None and proc.poll() is None) if cluster else None
         return {**({"slots": rows if self.loaded() else []} if include_slots else {}),
+                "cluster": cluster_view,
                 "engine": engine, "live": live, "requests": hist[::-1][:REQUESTS_SHOWN], "best": best,
                 "experts_map": console.expert_map() if console is not None else None,
                 "gaps": console.gaps() if console is not None else None,

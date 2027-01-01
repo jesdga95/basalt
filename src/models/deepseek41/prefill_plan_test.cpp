@@ -324,6 +324,17 @@ int main() {
         CHECK(!resumes(8192, 8192, kStop - 1) && !resumes(8192, 8192, 8200));
         CHECK(!may_decode(8192, whole) && may_decode(kStop, whole) && may_decode(0, whole) && may_decode(8192, 0));
     }
+    {
+        std::vector<int> ratios(40, 2);
+        std::fill(ratios.begin() + 20, ratios.end(), 1);
+        CHECK(prompt_skip_layer(ratios, {1, 14}) == 20);
+        CHECK(prompt_skip_layer(ratios, {20}) == -1);
+        ratios[39] = 0;
+        CHECK(prompt_skip_layer(ratios, {1, 14}) == -1);
+        std::fill(ratios.begin() + 14, ratios.end(), 1);
+        CHECK(prompt_skip_layer(ratios, {}) == -1);
+    }
+
     Dims d;
     d.n_embd = 5120; d.n_used = 6; d.n_expert = 256; d.n_ff_exp = 2304; d.engram_cols = 8 * 256;
     d.expert_blob_bytes = 6ull << 20;

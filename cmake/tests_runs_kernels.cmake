@@ -229,6 +229,34 @@ foreach(_cand IN LISTS _iq_candidates)
   endif()
 endforeach()
 if(NOT _iq_python STREQUAL "")
+  if(BASALT_MODEL_GLM5NEXT)
+    # The native engine needs cuBLAS runtime DLLs that the hosted Windows CPU runner lacks.
+    if(NOT WIN32)
+    basalt_cpu_test(NAME expert_plan_cli
+      COMMAND ${_iq_python} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/expert_plan_test.py
+              --engine $<TARGET_FILE:basalt>)
+    set_tests_properties(expert_plan_cli PROPERTIES TIMEOUT 150)
+    basalt_cpu_test(NAME worker_control_cli
+      COMMAND ${_iq_python} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/worker_control_test.py
+              --engine $<TARGET_FILE:basalt>)
+    set_tests_properties(worker_control_cli PROPERTIES TIMEOUT 90)
+    endif()
+    basalt_gpu_test(NAME worker_compute_cli
+      COMMAND ${_iq_python} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/worker_compute_test.py
+              --engine $<TARGET_FILE:basalt> --capability ${BASALT_CUDA_CC})
+    set_tests_properties(worker_compute_cli PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
+    foreach(_coordinator IN ITEMS coordinator coordinator_progress coordinator_residency)
+      basalt_gpu_test(NAME glm5next_${_coordinator}
+        COMMAND ${_iq_python} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/${_coordinator}_test.py
+                --engine $<TARGET_FILE:basalt> --capability ${BASALT_CUDA_CC})
+      set_tests_properties(glm5next_${_coordinator} PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77)
+    endforeach()
+    set_tests_properties(glm5next_coordinator_progress PROPERTIES TIMEOUT 90)
+    basalt_gpu_test(NAME glm5next_peer_start
+      COMMAND ${_iq_python} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/glm_peer_start_test.py
+              --engine $<TARGET_FILE:basalt> --capability ${BASALT_CUDA_CC})
+    set_tests_properties(glm5next_peer_start PROPERTIES TIMEOUT 150 SKIP_RETURN_CODE 77)
+  endif()
   basalt_cpu_test(NAME iq_parity_fixtures
            COMMAND ${_iq_python} ${CMAKE_CURRENT_SOURCE_DIR}/tools/iq_fixture.py
                    --out ${CMAKE_CURRENT_BINARY_DIR}/iq_fixture)

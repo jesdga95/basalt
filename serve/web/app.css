@@ -544,6 +544,14 @@ table.mini td { padding: 4px 8px 4px 0; line-height: 16px; border-top: 1px solid
 #log > div:last-child:not(.warn):not(.err):not(.empty) span { color: var(--fg); }
 #log .empty { display: block; color: var(--fg-3); }
 
+.cluster-summary{display:flex;gap:.5rem;flex-wrap:wrap;padding:12px 0;color:var(--fg)}
+.cluster-summary>span{margin-left:auto}.cluster-node{border-top:1px solid var(--line);margin:12px 0;padding-top:10px}
+.cluster-node>h3{display:flex;gap:12px;flex-wrap:wrap;font-size:14px;margin:0 0 14px}
+.cluster-node>h3>span{margin-left:auto;font-size:12px;color:var(--fg-2)}
+.cluster-node.stale>h3>span,.cluster-node.offline>h3>span{color:var(--warn,#da9a4a)}
+.cluster-node .hw{height:auto}
+.cluster-work{display:flex;gap:18px;flex-wrap:wrap;padding:12px 0;font-size:12px;color:var(--fg-2)}
+
 /* ---------- the footer: the newest log line, totals ---------- */
 .tail { flex: none; position: relative; z-index: 20; display: flex; align-items: center; gap: 24px; height: var(--foot); padding: 0 var(--gut);
   background: rgba(9, 11, 13, .94); backdrop-filter: blur(10px); border-top: 1px solid var(--line-soft); font: 400 var(--fs-meta)/1 var(--font-mono); color: var(--fg-3); }

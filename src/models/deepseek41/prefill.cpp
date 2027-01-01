@@ -406,6 +406,9 @@ private:
         // Index into eng_order of the next layer not yet issued. Invariant: every eng_order[j] with j < cur_next_issue
         // is either open (SSD read queued) or already staged; issue_deferred_engram and stage_one advance it past both.
         size_t cur_next_issue = eng_order.size();
+        const bool measure_engram = m_.cluster_wide_prefill() && !en.layers.empty() && !embd;
+        const auto engram_before = measure_engram ? m_.engram_reader().snapshot() : ngram::ReaderStats{};
+        const auto submit_at = measure_engram ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         bool ahead_pending = !en.layers.empty() && !embd && next && next_T > 0;
         if (!en.layers.empty() && !embd) {
             const uint64_t cur_hash = prefill_detail::engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
@@ -424,6 +427,7 @@ private:
             }
         }
 
+        const double engram_submit_ms = measure_engram ? ms_since(submit_at, std::chrono::steady_clock::now()) : 0;
         // cur is free until the first layer. Upload each row once and expand it into x on the same stream.
         {
             core::OnDevice here(dev_[0]);
@@ -449,7 +453,7 @@ private:
             for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - (yl > 0 && (int) il >= yl ? cut : 0);
             // the FFNs take their card's layers in its order: card 0's entries are layer 0 up, card 1's the cut up
             const size_t n0 = std::min(layer_tokens.size(), nc_ > 1 ? (size_t) xcut_ : layer_tokens.size());
-            if (cd_[0].ffn && n0 > 0)
+            if (cd_[0].ffn && n0 > 0 && !m_.cluster_wide_prefill())
                 cd_[0].ffn->chunk_layers(std::vector<int>(layer_tokens.begin(), layer_tokens.begin() + (ptrdiff_t) n0));
             if (nc_ > 1 && cd_[1].ffn && layer_tokens.size() > (size_t) xcut_)
                 cd_[1].ffn->chunk_layers(std::vector<int>(layer_tokens.begin() + xcut_, layer_tokens.end()));
@@ -601,13 +605,15 @@ private:
                 if (!bias) bias = wf(il, "exp_probs_b.bias");
                 const float* nx = cd.normed + (size_t) r1 * n;
                 route_tokens(m_, il, nx, bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st, Tf >= 256 && n % 32 == 0);
-                if (cd.ffn) {
+                if (cd.ffn && !m_.cluster_wide_prefill()) {
                     if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err)) return fail(err);
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
                     if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
                 } else {
                     if (!op_[card]->routed_experts_batch(il, pos0 + r1, Tf, nx, cd.ids, cd.rw, K, cd.moe, (int) n, st, err)) return fail(err);
-                    if (!op_[card]->shared_expert_batch(il, pos0 + r1, Tf, nx, cd.sh, (int) n, st, err)) return fail(err);
+                    if (cd.ffn) {
+                        if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
+                    } else if (!op_[card]->shared_expert_batch(il, pos0 + r1, Tf, nx, cd.sh, (int) n, st, err)) return fail(err);
                 }
                 dump_rows("ffn_moe_out", il, pos0 + r1, Tf, cd.moe, n, card);
                 dump_rows("ffn_shexp", il, pos0 + r1, Tf, cd.sh, n, card);
@@ -648,6 +654,17 @@ private:
             timing.wait += elapsed_ms(cd_[(size_t) c].wait_ev[2 * i], cd_[(size_t) c].wait_ev[2 * i + 1]);
         }
         if (chunk_done && !chunk_done(T, pos0, err)) return fail(err);
+        if (measure_engram) {
+            const auto after = m_.engram_reader().snapshot();
+            basalt::log::info("basalt deepseek41",
+                "Engram chunk %lld %d: submit %.3f ms, collect %.3f ms, gpu wait %.3f ms, "
+                "rows %llu, hits %llu, reads %llu, bytes %llu",
+                (long long)pos0, T, engram_submit_ms, (after.wait_us - engram_before.wait_us) / 1000.0,
+                timing.wait, (unsigned long long)(after.requests - engram_before.requests),
+                (unsigned long long)(after.cache_hits - engram_before.cache_hits),
+                (unsigned long long)(after.reads - engram_before.reads),
+                (unsigned long long)(after.bytes - engram_before.bytes));
+        }
         {
             float attn_ms = 0, ffn_ms = 0, all_ms = 0;
             for (int il = 0; il < n_run; ++il) {

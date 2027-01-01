@@ -57,6 +57,11 @@ __global__ void k_put_words(const PutWords s, int* __restrict__ dst, int n) {
 
 }  // namespace
 
+cudaError_t prepare_expert_sum() {
+    cudaFuncAttributes attributes{};
+    return cudaFuncGetAttributes(&attributes, k_weighted_sum_block);
+}
+
 void weighted_sum_block(const RowPtrs& rows, const float* w, int n_tokens, int K, int n, float* out,
                         cudaStream_t stream) {
     k_weighted_sum_block<<<dim3((unsigned) ((n + 255) / 256), (unsigned) n_tokens), 256, 0, stream>>>(

@@ -75,6 +75,7 @@ import math
 import os
 import queue
 import shutil
+from .cluster_metrics import ClusterMetrics
 import signal
 import subprocess
 import threading
@@ -221,6 +222,9 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
             self._run = EngineRun(ended=True)
             self.batch = 0
         self.unloaded = lazy
+        if "cluster" not in self.__dict__:
+            self.cluster = ClusterMetrics()
+        self.cluster.begin()
         self.asleep = False              # its GPU state suspended by the driver (sleep/wake)
         self.parked = None               # the VRAM that state held on each card ({gpu: MiB}) from NVML at the sleep; None: unknown
         self.restore_s = 0.0             # the driver's part of the last wake
@@ -329,6 +333,8 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
                 self.info.update(info_facts(line))
                 kv_rooms.extend(info_kv_rooms(line))
                 kv_floors.extend(info_kv_floors(line))
+            if line.startswith("XCLUSTER "):
+                self.cluster.feed(line)
             if line.startswith("VIDEO "):                # whether the in-engine encoder reads video
                 self.video = line[6:].strip()
             if line.startswith("READY"):
@@ -393,7 +399,7 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
         with self.slot_cv:
             self.ended = False
             self._run.on_left = partial(self._note_left, self.gen + 1)
-            self.pump = self._run.start_reader(self._run.read_output, proc, self.slot_cv)
+            self.pump = self._run.start_reader(self._run.read_output, proc, self.slot_cv, self.cluster)
             self.gen += 1
         with self.wlock:                                # the console's figures from now on
             try:
@@ -421,7 +427,7 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
                 out.put(None)
 
     def _pump(self):
-        self._run.read_output(self.proc, self.slot_cv)
+        self._run.read_output(self.proc, self.slot_cv, getattr(self, "cluster", None))
 
     _NT_CRASH_CODES = {
         0x40000015: "STATUS_FATAL_APP_EXIT",
