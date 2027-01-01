@@ -1,16 +1,16 @@
 diff a/src/models/qwen4exp/qwen4exp.cmake b/src/models/qwen4exp/qwen4exp.cmake	(rejected hunks)
-@@ -82,7 +82,13 @@ set_target_properties(model_qwen4exp_peer_tiles PROPERTIES CUDA_ARCHITECTURES ${
+@@ -82,13 +82,7 @@ set_target_properties(model_qwen4exp_peer_tiles PROPERTIES CUDA_ARCHITECTURES ${
  target_include_directories(model_qwen4exp_peer_tiles PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
  target_link_libraries(model_qwen4exp_peer_tiles PUBLIC kernels kernels_cpu)
  # the 2048-wide hyper-connection read as NInfer's FP8 mix chain (FP8 block-scaled mma: the a-variant)
--add_library(model_qwen4exp_hc_fp8_mix STATIC src/models/qwen4exp/kernels/hc_fp8_mix.cu)
-+if(BASALT_CUDA_CC LESS 1200)
-+  # sm_110 main: the FP8 mix chain is Blackwell-only (block-scaled MMA + TMA); the stub
-+  # never registers, so dispatch falls back to the hc8 / BF16 paths.
-+  add_library(model_qwen4exp_hc_fp8_mix STATIC src/models/qwen4exp/kernels/hc_fp8_mix_stub.cu)
-+else()
-+  add_library(model_qwen4exp_hc_fp8_mix STATIC src/models/qwen4exp/kernels/hc_fp8_mix.cu)
-+endif()
+-if(BASALT_CUDA_CC LESS 120)
+-  # sm_110 main: the FP8 mix chain is Blackwell-only (block-scaled MMA + TMA); the stub
+-  # never registers, so dispatch falls back to the hc8 / BF16 paths.
+-  add_library(model_qwen4exp_hc_fp8_mix STATIC src/models/qwen4exp/kernels/hc_fp8_mix_stub.cu)
+-else()
+-  add_library(model_qwen4exp_hc_fp8_mix STATIC src/models/qwen4exp/kernels/hc_fp8_mix.cu)
+-endif()
++add_library(model_qwen4exp_hc_fp8_mix STATIC src/models/qwen4exp/kernels/hc_fp8_mix.cu)  # sm_110 uses the plain k16 MMA
  set_target_properties(model_qwen4exp_hc_fp8_mix PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
  target_include_directories(model_qwen4exp_hc_fp8_mix PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
  target_link_libraries(model_qwen4exp_hc_fp8_mix PUBLIC fp8_tma $<LINK_ONLY:kernels>)   # native_quantize_q8_1 (not its compile flags)
