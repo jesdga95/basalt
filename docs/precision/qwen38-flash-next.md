@@ -351,3 +351,9 @@ Quality gate (100 chunks, 400 W + 180 W, int8 KV, both flags together) and prose
 
 The flags' speed comes from fewer misses, so it grows with the share
 of experts outside VRAM, and so does the error. The bare defaults are not measured.
+
+When off-GPU experts spill to disk (`--resident-budget-gib 16 --expert-cache 100 --adapt-swaps 0`, ~93% disk spill, 255
+teacher-forced `--serve score_top=256` rows against flag-off), `--route-tail-skip` shifts its per-token budget toward weak disk
+misses (`skip 9`: KLD `0.1951 -> 0.1832`, `p99 3.41 -> 2.47`, `max 9.93 -> 8.57`, `top-5 98.0% -> 99.6%`; `skip 8`: KLD
+`0.3207 -> 0.1333`, `p99 5.03 -> 2.07`, `max 8.55 -> 3.26`, `top-1 83.1% -> 89.4%`, beating rank-only `skip 9` on every quality
+metric).

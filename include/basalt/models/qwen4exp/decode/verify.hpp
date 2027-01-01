@@ -108,11 +108,11 @@ public:
     /// `max_t` <= kVerifyMaxT (a batch window's rows; a solo window and a segment hold at most kVerifySegMaxT).  `head` may be null (the canonical head is then run per token).
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err, int max_seg = basalt::kernels::kSegMaxT,
-              int max_solo = basalt::kernels::kVerifySegMaxT, Dflash2Drafter* drafter = nullptr);
+              int max_solo = basalt::kernels::kVerifySegMaxT, Dflash2Drafter* drafter = nullptr, bool solo = false);
     /// Device bytes for one session with max_cells cells, max_t rows and k experts per token. Both startup cache
     /// sizing and --gpu-plan use this estimate from the model geometry, head format and flags.
     static uint64_t arena_bytes(const ModelGeometry& g, const NativeHead::Form* head, int64_t n_vocab, int64_t k,
-                                int64_t max_cells, int max_t);
+                                int64_t max_cells, int max_t, bool solo = false);
     /// The bytes of the device arena `init_slots` allocates for `slots` sessions (0: none) under windows of up to `max_t`
     /// rows with `k` routed experts a token, and with `fold` the GDN fold's (fold_rule).
     static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t, bool fold);
@@ -421,7 +421,7 @@ private:
     // the window's sizes that the arena's layout reads: the vocabulary, the selection width, the index blocks, the plan
     void size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t);
     // lays the arena out from `base` (null: counts only) for the head of form `head_form_`; its bytes
-    uint64_t carve(uint8_t* base, const ModelGeometry& g, int64_t k, int max_t);
+    uint64_t carve(uint8_t* base, const ModelGeometry& g, int64_t k, int max_t, bool solo);
     bool kv_loan_expected_ = false;   // the configured KV would take memory from the expert cache
     /// Plan a peer-only tail on the host while any expert has no copy on either card.
     bool peer_only_tail_ = false;
@@ -778,6 +778,7 @@ private:
     int64_t plan_i32_ = 0;                                        // int32 words in the plan block
     GpuPlanSink sink_;
     int route_tail_skip_ = 0;
+    float route_file_frac_ = 0.0f;
     float route_prior_ = 0.0f;
     uint32_t cur_layer_ = 0;
     static void publish_plan(void* ctx);

@@ -320,6 +320,9 @@ public:
     /// eviction aside.
     bool holds(size_t incoming, size_t held = 0, size_t warm_credit = 0) const;
 
+    /// Whether make_room(incoming, held, warm_credit) can keep optional retained buffers without dropping them.
+    bool keeps_reuse(size_t incoming, size_t held = 0, size_t warm_credit = 0) const;
+
     // Reserve before allocating a snapshot. held (an image still alive after take()) counts against RAM too.
     // Every parked conversation counts toward the budget, idle slots' included: over it, the oldest leaves
     // first across both kinds (the budgeted ones before the slots'), to the tier below when spilling.
