@@ -261,6 +261,22 @@ const reqRecord = (id, extra = {}) => ({
 });
 
 (async () => {
+  // A slow poll begun before reconnecting must not displace the newly selected request.
+  {
+    const old = deferred(), fresh = reqRecord("new");
+    let polls = 0;
+    const list = record => okJson({ requests: [record], capacity: 10, in_flight: 0 });
+    const m = bootMonitor({ fetchImpl: async url => url !== "api/monitor" ? okJson(fresh) : ++polls === 1 ? old.promise : list(fresh) });
+    m.view.start();
+    m.view.unlocked();
+    await flush();
+    assert.match(m.getEl("#d-body").innerHTML, /answer new/);
+    old.resolve(list(reqRecord("old"))); await flush();
+    assert.match(m.getEl("#rows").innerHTML, /data-id="new"/);
+    assert.doesNotMatch(m.getEl("#rows").innerHTML, /data-id="old"/);
+    m.view.stop();
+  }
+
   /* ---- 1. Bug 2: onKey guards inputs, textareas, selects, contenteditable, topbar, chat drawer, dialogs ---- */
   {
     const listData = { requests: [reqRecord("r1"), reqRecord("r2")], capacity: 50, in_flight: 0 };

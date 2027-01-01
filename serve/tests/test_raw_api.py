@@ -105,6 +105,35 @@ class Completions(RawApi):
         self.assertEqual(body["usage"]["total_tokens"],
                          body["usage"]["prompt_tokens"] + body["usage"]["completion_tokens"])
 
+    def test_raw_limits_are_checked_against_the_room_after_capping(self):
+        from serve.prompt import CTX_SLACK
+        generate = self.engine.reply.generate
+
+        def settle(ids, max_new, *args, **kwargs):
+            ids, max_new = ids.resolve(max_new, self.engine.reply.max_context)
+            yield from generate(ids, max_new, *args, **kwargs)
+
+        self.engine.reply.generate = settle
+        self.svc.max_output_tokens = 3
+        prompt = "A" * (self.engine.reply.max_context - CTX_SLACK - 2)
+        for request in (self.completion, self.kobold):
+            self.svc.fit_max_tokens = False
+            self.assertEqual(request(prompt=prompt)[0], 400)
+            self.svc.fit_max_tokens = True
+            status, body = request(prompt=prompt)
+            self.assertEqual(status, 200, body)
+            self.assertEqual((body.get("choices") or body["results"])[0]["text"], SCRIPT[:2])
+
+    def test_model_ceiling_for_raw_text(self):
+        self.svc.max_output_tokens = 3
+        for args in ({}, {"max_tokens": 999999}):
+            request = {"prompt": "Tell me a story.", **args}
+            status, body = self.post("/v1/completions", request)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(json.loads(body)["choices"][0]["text"], SCRIPT[:3])
+            events = self.events("/v1/completions", {**request, "stream": True})
+            self.assertEqual("".join(c["choices"][0]["text"] for c in events[:-1]), SCRIPT[:3])
+
     def test_max_tokens_cuts_the_completion(self):
         status, body = self.completion(max_tokens=3)
         self.assertEqual(status, 200)
@@ -194,6 +223,34 @@ class Completions(RawApi):
         self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
         self.assertEqual("".join(c["choices"][0]["text"] for c in chunks), SCRIPT)
 
+    def test_the_stream_releases_sent_text_before_the_final_chunk(self):
+        import weakref
+
+        class Piece(str):
+            pass
+
+        run = self.svc.run_raw
+        sent, held = [], []
+
+        def watched(*args, **kwargs):
+            for kind, x in run(*args, **kwargs):
+                if kind == "piece":
+                    x = Piece(x)
+                    sent.append(weakref.ref(x))
+                elif kind == "done":
+                    # Priming can hold the first piece, and the consumer's loop variable the last one.
+                    held.append(sum(p() is not None for p in sent[1:-1]))
+                yield kind, x
+
+        self.svc.run_raw = watched
+        events = self.events("/v1/completions", {"prompt": "hello", "max_tokens": 256, "stream": True, "stop": STOP})
+        self.assertEqual("".join(c["choices"][0]["text"] for c in events[:-1]), BEFORE)
+        self.assertGreater(len(sent), 2)
+        self.assertEqual(held, [0])
+        self.assertEqual(events[-2]["choices"][0]["stop_reason"], STOP)
+        self.assertEqual(events[-2]["usage"]["completion_tokens"], len(BEFORE + STOP))
+        self.assertEqual(events[-1], "[DONE]")
+
     def test_the_stream_stops_at_a_stop_string(self):
         events = self.events("/v1/completions", {"prompt": "Tell me a story.", "max_tokens": 256, "stream": True,
                                                  "stop": STOP})
@@ -227,6 +284,10 @@ class KoboldGenerate(RawApi):
         self.assertEqual(prompt, "Tell me a story.")
         self.assertEqual((sampling["temperature"], sampling["repetition_penalty"], sampling["penalty_last_n"],
                           sampling["seed"]), (0.7, 1.1, 512, 7))
+
+    def test_kobold_obeys_model_ceiling(self):
+        self.svc.max_output_tokens = 3
+        self.assertEqual(self.kobold(max_length=20)[1]["results"][0]["text"], SCRIPT[:3])
 
     def test_a_repetition_range_of_zero_is_the_whole_window(self):
         status, _ = self.kobold(rep_pen=1.1, rep_pen_range=0)
@@ -324,6 +385,10 @@ class KoboldStream(RawApi):
         final = events[-1]
         self.assertEqual("".join(e["token"] for e in tokens), SCRIPT)
         self.assertEqual((final["text"], final["finish_reason"]), (SCRIPT, "stop"))
+
+    def test_kobold_stream_obeys_model_ceiling(self):
+        self.svc.max_output_tokens = 3
+        self.assertEqual("".join(e["token"] for e in self.stream(max_length=20)[:-1]), SCRIPT[:3])
 
     def test_the_stream_ends_with_length_at_max_length(self):
         events = self.stream(max_length=3)

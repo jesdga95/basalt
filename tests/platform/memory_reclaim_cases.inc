@@ -101,6 +101,8 @@ int guard_reclaim_cases() {
     const double kept = resident();
     report("withdrawn, read again, reading within the lead", kept, !measured || kept > 0.9);
     start_ram_guard(0);
+    ram_guard_refresh();
+    report("refresh after floor reset reports ok", -1.0, ram_guard_level() == RamLevel::Ok);
 
 #if defined(_WIN32)
     UnmapViewOfFile((void*) base);
@@ -128,6 +130,64 @@ int reclaim_due_cases() {
     check("less than a chunk refilled: no", reclaim_due(after - step + 1, floor, lead, after, 10000), false);
     check("low and nothing refilling: no", reclaim_due(floor + lead - 1, floor, lead, floor + lead - 1, 10000), false);
     check("rose above the lead, fell back a chunk: yes", reclaim_due(floor + lead - 1, floor, lead, gib(9.0), 250), true);
+    check("watermark below refill step: no underflow", reclaim_due(step / 4, floor, lead, step / 2, 10000), false);
+    // Transient external pressure drops post-reclaim availability under one refill chunk: rising availability updates
+    // the high-water mark so future drops reclaim once a refill chunk is consumed and cooldown has elapsed.
+    uint64_t latched = step / 2;
+    latched = reclaim_after_update(0, latched);
+    check("unknown reading preserves watermark", latched == step / 2, true);
+    latched = reclaim_after_update(floor + lead + step, latched);
+    check("full recovery raises high-water mark above lead", latched == floor + lead + step, true);
+    check("dip after recovery still obeys cooldown", reclaim_due(floor + lead - 1, floor, lead, latched, 100), false);
+    check("dip after recovery reclaims once cooldown expires", reclaim_due(floor + lead - 1, floor, lead, latched, 250), true);
+    // Jitter at the edge of the lead band (alternating floor+lead and floor+lead-1 MiB every 100 ms) must not
+    // clear the watermark or trigger repeated view walks.
+    {
+        const uint64_t mib = 1ull << 20;
+        uint64_t edge_after = floor + lead - mib;
+        uint64_t since_ms = 0;
+        int due_count = 0;
+        for (int i = 0; i < 10; ++i) {
+            const uint64_t sample = (i % 2 == 0) ? (floor + lead) : (floor + lead - mib);
+            since_ms += 100;
+            edge_after = reclaim_after_update(sample, edge_after);
+            if (reclaim_due(sample, floor, lead, edge_after, since_ms)) {
+                ++due_count;
+                edge_after = sample;
+                since_ms = 0;
+            }
+        }
+        check("lead-edge 1 MiB jitter triggers zero reclaims", due_count == 0, true);
+    }
+    // Repeated full crossings above floor+lead+refill still respect the 250 ms cooldown between reclaims.
+    {
+        uint64_t cross_after = floor + lead - (1ull << 20);
+        uint64_t since_ms = 0;
+        int due_count = 0;
+        const uint64_t seq[] = {
+            floor + lead + step, floor + lead - 1,   // 100 ms, 200 ms: still in cooldown
+            floor + lead + step, floor + lead - 1,   // 300 ms, 400 ms: cooldown elapsed -> fires once
+            floor + lead + step, floor + lead - 1,   // 100 ms, 200 ms after reclaim: held by cooldown again
+        };
+        for (uint64_t sample : seq) {
+            since_ms += 100;
+            cross_after = reclaim_after_update(sample, cross_after);
+            if (reclaim_due(sample, floor, lead, cross_after, since_ms)) {
+                ++due_count;
+                cross_after = sample;
+                since_ms = 0;
+            }
+        }
+        check("repeated full crossings stay gated by cooldown", due_count == 1, true);
+    }
+    // Partial recovery inside the lead band raises the watermark so subsequent view refill triggers reclaim again.
+    uint64_t partial = step / 2;
+    partial = reclaim_after_update(floor + lead - step, partial);
+    check("partial recovery raises watermark inside lead band", partial == floor + lead - step, true);
+    check("steady after partial recovery does not churn", reclaim_due(partial, floor, lead, partial, 10000), false);
+    check("subsequent chunk drop after partial recovery reclaims", reclaim_due(partial - step, floor, lead, partial, 250), true);
+    // Immediate guard refresh stays safe when the guard is running or idle.
+    ram_guard_refresh();
     return fail;
 }
 // The watchdog's line: the budget flag is named only when the resident copy is big enough for it to shrink.

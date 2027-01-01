@@ -126,6 +126,77 @@ class SharingTheGpu(unittest.TestCase):
         self.svc.unload()
         self.assertEqual(self.chat()[0], 200)
 
+    def test_ram_reclaim_wait_settles_before_engine_start(self):
+        readings = iter([49500, 62000, 80000, 80000, 80000])
+        seen_at_start = []
+        last = [49500]
+
+        def fake_ram():
+            try:
+                last[0] = next(readings)
+            except StopIteration:
+                pass
+            return last[0]
+
+        self.svc.RAM_RECLAIM_POLL_S = 0.01
+        self.svc.RAM_RECLAIM_MAX_S = 1.0
+        self.svc.free_ram_mib = fake_ram
+        orig_restart = self.engine.restart
+        self.engine.restart = lambda *a, **kw: (seen_at_start.append(last[0]), orig_restart(*a, **kw))
+        self.svc.unload()
+        self.assertEqual(self.chat()[0], 200)
+        self.assertEqual(seen_at_start, [80000])
+
+    def test_ram_reclaim_wait_does_not_delay_steady_ram(self):
+        calls = []
+
+        def steady_ram():
+            calls.append(1)
+            return 80000
+
+        self.svc.RAM_RECLAIM_POLL_S = 0.01
+        self.svc.RAM_RECLAIM_MAX_S = 1.0
+        self.svc.free_ram_mib = steady_ram
+        self.svc.unload()
+        self.assertEqual(self.chat()[0], 200)
+        self.assertEqual(len(calls), 2)
+
+    def test_ram_reclaim_wait_aborts_when_stopping(self):
+        readings = iter([49500, 62000, 70000, 80000])
+        self.svc.RAM_RECLAIM_POLL_S = 0.05
+        self.svc.RAM_RECLAIM_MAX_S = 2.0
+
+        class FakeVision:
+            running = False
+            restarts = 0
+
+            def alive(self):
+                return self.running
+
+            def restart(self):
+                self.restarts += 1
+                self.running = True
+
+            def unload(self):
+                self.running = False
+
+        vision = FakeVision()
+        self.svc.vision = vision
+
+        def rising_ram():
+            v = next(readings, 80000)
+            if v == 62000:
+                self.svc.stop()
+            return v
+
+        self.svc.free_ram_mib = rising_ram
+        self.svc.unload()
+        from serve.engine.errors import EngineDied
+        with self.assertRaises(EngineDied):
+            self.svc._ensure_loaded()
+        self.assertEqual(vision.restarts, 0)
+        self.assertFalse(self.engine.alive())
+
     def test_before_load_runs_first(self):
         mark = Path(tempfile.mkdtemp()) / "ran"
         self.svc.before_load = [sys.executable, "-c", f"open({str(mark)!r}, 'w').close()"]
@@ -384,6 +455,33 @@ class RestartWindow(unittest.TestCase):
                 finally:
                     gate.touch()
                     eng.unload()
+
+    def test_no_gpu_after_restarts_backs_off_then_reenumerates(self):
+        from serve.engine.errors import EngineStartError
+
+        eng = ProcessEngine("basalt", [], lazy=True)
+        proc = mock.Mock(returncode=2)
+        proc.poll.return_value = 2
+        reason = "gpu 0: CUDA sees 0 of the 1 GPUs chosen (cudaGetDeviceCount: cudaErrorNoDevice)"
+
+        def missing():
+            eng.proc = proc
+            raise EngineStartError(reason, "engine.log")
+
+        with mock.patch.object(eng, "close"), mock.patch.object(eng, "_start", side_effect=missing) as start, \
+                mock.patch("serve.engine.process.time.sleep"), mock.patch("serve.engine.process.time.monotonic", return_value=1) as clock:
+            with self.assertRaisesRegex(EngineStartError, "cudaErrorNoDevice.*recreate the container"):
+                eng.restart(tries=2)
+            self.assertEqual(start.call_count, 2)
+            with self.assertRaisesRegex(EngineStartError, "Retry in"):
+                eng.restart()
+            self.assertEqual(start.call_count, 2)
+            self.assertFalse(eng.starting or eng.loading)
+            clock.return_value += eng.RESTART_RETRY_S
+            start.side_effect = None
+            eng.restart()
+            self.assertEqual(start.call_count, 3)
+            self.assertIsNone(eng._gpu_retry)
 
     def test_restart_retries_a_start_that_fails(self):
         """restart() retries a start that exits before READY (VRAM of a dead engine may not be free yet)."""

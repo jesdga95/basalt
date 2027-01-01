@@ -5,7 +5,7 @@ target_sources(model_museglimmer PRIVATE src/models/museglimmer/split.cpp src/mo
   src/models/museglimmer/split_blas.cpp src/models/museglimmer/split_heads.cpp)
 if(BUILD_TESTING)
   add_executable(museglimmer_split_test src/models/museglimmer/split_test.cpp
-    src/models/museglimmer/split_pipeline_test.cpp)
+    src/models/museglimmer/split_pipeline_test.cpp src/models/museglimmer/prompt_chunk_test.cpp)
   target_link_libraries(museglimmer_split_test PRIVATE model_museglimmer kernels_cpu)
   basalt_cpu_test(NAME museglimmer_split_test COMMAND museglimmer_split_test)
 endif()

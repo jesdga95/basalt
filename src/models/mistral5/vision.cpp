@@ -474,16 +474,17 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
         r = m.carve(base, n);
         // the workspace after the stream: cublasSetStream resets a handle to the default pool, which this model's start
         // shrinks (ModelAdapter::blas_own_workspaces)
-        cublasSetStream(blas, s);
-        cublasSetWorkspace(blas, r.ws, kCublasWorkspace);
+        ok = blas_ok(cublasSetStream(blas, s), "the encoder's stream", err) &&
+             blas_ok(cublasSetWorkspace(blas, r.ws, kCublasWorkspace), "the encoder's workspace", err);
     }
     const float one = 1.f, zero = 0.f;
     // Y[rows][out] (+)= X[rows][in] . Wt[out][in]^T; X, Wt of type `in_t`, Y of type `out_t`
     auto linear = [&](const void* X, const void* Wt, void* Y, int rows_, int in, int outn, cudaDataType in_t,
                       cudaDataType out_t, bool accumulate) {
-        return ok && blas_ok(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, outn, rows_, in, &one, Wt, in_t, in, X, in_t, in,
-                                          accumulate ? &one : &zero, Y, out_t, outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-                             "an encoder product", err);
+        ok = ok && blas_ok(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, outn, rows_, in, &one, Wt, in_t, in, X, in_t, in,
+                                        accumulate ? &one : &zero, Y, out_t, outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                           "an encoder product", err);
+        return ok;
     };
     uint8_t* stage_base = m.host + m.g_bytes;
     auto fetch = [&](int l) {   // DMA layer l from pinned RAM when pinned_all, else stream through pinned stage[l % 2]

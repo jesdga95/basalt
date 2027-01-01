@@ -338,6 +338,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.min_free_vram_mib = a.min_free_vram_mib or 0
     svc.reasoning_budget_tokens = a.reasoning_budget_tokens or 0
     svc.reasoning_wrap_up_mode = a.reasoning_wrap_up
+    svc.max_output_tokens = a.max_output_tokens
     svc.answer_room = a.answer_room
     svc.reasoning_effort = a.reasoning_effort
     svc.terse = a.terse
