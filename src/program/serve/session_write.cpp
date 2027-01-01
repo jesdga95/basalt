@@ -245,10 +245,9 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     const bool ram_on = conversations->enabled();
     if (!ram_on && !disk.enabled()) return park_untiered();
     const auto t0 = ram_on ? Clock::now() : Clock::time_point{};
-    bool reclaimed = false;
     if (ram_on) {
         const auto cover = conversations->covers_park(live, live_imgs, checks, adapter_cached);
-        if (!cover) reclaimed = conversations->reclaim_loan(&session(), live, live_imgs, checks, adapter_cached);
+        if (!cover) (void) conversations->reclaim_loan(&session(), live, live_imgs, checks, adapter_cached);
         const size_t dropped = cover
             ? conversations->refresh_park(*cover, live, live_imgs, checks, adapter_cached)
             : conversations->drop_superseded(live, live_imgs, checks, adapter_cached);
@@ -267,14 +266,19 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     const int64_t positions = (int64_t) live.size();
     size_t warm_credit = park_warm_credit(positions, active_slot());
     if (conversations->peek_reuse(&session())) {
-        // Restored buffers save D2H copies. Do not credit warm segments they will not consume.
-        shed_park_pool();
-        warm_credit = 0;
+        // Clamp retained prefix to the saved extent (a stopped read may rewind behind the restored end).
+        conversations->limit_reuse(positions, &session());
+        if (conversations->peek_reuse(&session())) {
+            // Restored buffers save D2H copies. Do not credit warm segments they will not consume.
+            shed_park_pool();
+            warm_credit = 0;
+        }
     }
+    const size_t fresh_cells = session().cells_capture_bytes(positions, nullptr);
     size_t cell_peak = session().cells_capture_bytes(positions, conversations->peek_reuse(&session()));
     if (cell_peak == SIZE_MAX) {
         conversations->limit_reuse(0);
-        cell_peak = session().cells_bytes(positions);
+        cell_peak = fresh_cells;
     }
     const size_t base = session().running_bytes() + cell_peak +
                         live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);
@@ -285,20 +289,30 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     const auto floor = basalt::core::ConversationFloor::combine(
         basalt::core::ConversationFloor::exact((uint64_t) o.conversation_cache_min_free_mib << 20),
         disk.enabled() ? disk_floor : basalt::core::ConversationFloor{});
-    // Dropping the superseded image gives its RAM to the new capture. If the capture needs that RAM, drop the retained buffers and copy everything.
-    if (reclaimed && !capture_admit(allocation, floor)) {
-        conversations->limit_reuse(0);
-        release_park_heap();
-        const size_t growth = cell_peak - std::min(cell_peak, session().cells_bytes(positions));
-        estimate -= growth;
-        allocation -= growth;
+    // Optional retained buffers (whether kept from a solo restore or reclaimed from a multi-slot loan) must not make
+    // a park fail admission or trigger extra evictions when a fresh copy fits. The retained buffer is already resident
+    // in RAM, so only the additional growth above it consumes new host RAM.
+    if (const auto* reuse = conversations->peek_reuse(&session())) {
+        const size_t new_ram = allocation - std::min(allocation, reuse->bytes());
+        if ((ram_on && !conversations->keeps_reuse(estimate, held, warm_credit)) || !capture_admit(new_ram, floor)) {
+            conversations->limit_reuse(0);
+            release_park_heap();
+            const size_t extra = cell_peak > fresh_cells ? cell_peak - fresh_cells : 0;
+            cell_peak = fresh_cells;
+            estimate -= extra;
+            allocation -= extra;
+        }
     }
+    const auto reuse_credit = [&]() -> size_t {
+        const auto* reuse = conversations->peek_reuse(&session());
+        return reuse ? reuse->bytes() : 0;
+    };
     // the strides go along only to the RAM tier, and only where it has room for them beside what it and the request hold:
     // not where --conversation-cache-park-mode stream writes the park from the session
     const auto more = park_checkpoint_bytes(aside.strides);
     if (more.image && ram_on && !(disk_wants && park_prefers_stream()) &&
         park_strides_fit(*conversations, estimate, more.image, held, !disk.enabled() && !warm_credit) &&
-        capture_admit(allocation + more.allocation, floor)) {
+        capture_admit(allocation + more.allocation - std::min(allocation, reuse_credit()), floor)) {
         estimate += more.image;
         allocation += more.allocation;
         aside.put_back();
@@ -319,7 +333,8 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     const bool tier_refuses = !conversations->holds(estimate, held, warm_credit);
     // RAM does not admit the whole image: what the disk tier takes is written from the session instead, before the
     // RAM tier makes room for an image that will not come
-    if (disk_wants && chosen_park_route(session().streams_cells(), tier_refuses, capture_admit(allocation, floor)) ==
+    if (disk_wants && chosen_park_route(session().streams_cells(), tier_refuses,
+                                        capture_admit(allocation - std::min(allocation, reuse_credit()), floor)) ==
                       basalt::program::serve::ParkRoute::Stream) {
         const auto t0 = Clock::now();
         std::string se;
@@ -381,7 +396,8 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     if (!to_disk && !ram_room) return true;
     // Try the RAM tier after dropping its optional reserve, then the disk tier's guard floor.
     auto capture_need = [&]() {
-        return allocation - std::min(allocation, warm_credit) + park_prefault_inflight_bytes();
+        const size_t credit = warm_credit + reuse_credit();
+        return allocation - std::min(allocation, credit) + park_prefault_inflight_bytes();
     };
     if (!capture_admit(capture_need(), to_disk ? guard : floor)) {
         shed_park_pool();

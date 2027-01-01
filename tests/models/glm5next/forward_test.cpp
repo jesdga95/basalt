@@ -11,6 +11,7 @@
 // Positions have to be fed in order: the DSA cache scores pools of `kpool` tokens, and a pool is only complete once
 // every one of its cells has been written. Asking for position 2 without having written 0 and 1 would ask the model to
 // attend cells that were never computed.
+#include "basalt/kernels/logprobs.hpp"
 #include "models/glm5next/forward.hpp"
 #include "models/glm5next/kernels/cell_expand.hpp"
 #include "models/glm5next/kernels/mla_sparse.hpp"
@@ -156,6 +157,18 @@ int main() {
     }
     check(all_finite(first), "the logits are finite");
     check(next >= 0 && next < vocab, "the greedy pick is a token id in the vocab");
+    // a pick's log probability, against the host's own of the same row
+    const auto host_lp = [](const std::vector<float>& row, int32_t pick) {
+        double top = -INFINITY, sum = 0.0;
+        for (float v : row) top = std::max(top, (double) v);
+        for (float v : row) sum += std::exp((double) v - top);
+        return (double) row[(size_t) pick] - top - std::log(sum);
+    };
+    {
+        std::vector<float> lp(basalt::kernels::kLogprobStride);
+        check(sess->row_logprobs(0, 1, &next, 2, lp.data()).ok() && std::fabs(lp[0] - host_lp(first, next)) < 1e-3,
+              "a one-row window gives its pick's log probability");
+    }
 
     // --- the drafter's block. The fixture carries a next-n block whose indexer is the model's own and whose experts
     // have a tier of their own, so the session offers a drafted window, and the block can say what follows a token the
@@ -569,6 +582,16 @@ int main() {
         dr.tokens = bad.data();
         dr.n_tokens = 1;
         check(!sess->decode_window(dr).ok(), "a token id outside the vocab is refused");
+        // penalties are not taken: the window is Refused, and the session still runs the same window without them
+        basalt::kernels::SamplerParams penalised;
+        penalised.greedy = true;
+        penalised.penalty_last_n = 64;
+        penalised.penalty_freq = 0.1f;
+        dr.tokens = one.data();
+        dr.sampling = &penalised;
+        check(sess->decode_window(dr).status == basalt::model::Status::Refused, "a window with a penalty is refused");
+        dr.sampling = nullptr;
+        check(sess->decode_window(dr).ok(), "the session runs the same window without the penalty");
     }
 
     // --- the same tokens as one window and one token at a time, in both formats: a causal model cannot tell the two
@@ -724,6 +747,19 @@ int main() {
             dr.next_token = &last_pick;
             check(wss[0]->decode_window(dr).ok(), "a decode window answers with a pick for each of its rows");
             check(rows.back() == last_pick, "a window's last row's pick is also its next token");
+            std::vector<float> lp(rows.size() * basalt::kernels::kLogprobStride), row((size_t) vocab);
+            bool same = wss[0]->row_logprobs(0, (int) rows.size(), rows.data(), 2, lp.data()).ok();
+            for (size_t t = 0; same && t < rows.size(); ++t)
+                same = wss[0]->copy_logits((int) t, row.data()).ok() &&
+                       std::fabs(lp[t * basalt::kernels::kLogprobStride] - host_lp(row, rows[t])) < 1e-3;
+            check(same, "every row of a window gives its pick's log probability");
+            // from a later row, and the likeliest id beside it: a greedy window's pick
+            int32_t first_id = -1;
+            same = rows.size() > 1 &&
+                   wss[0]->row_logprobs(1, (int) rows.size() - 1, rows.data() + 1, 1, lp.data()).ok() &&
+                   wss[0]->copy_logits(1, row.data()).ok() && std::fabs(lp[0] - host_lp(row, rows[1])) < 1e-3;
+            std::memcpy(&first_id, &lp[2], sizeof(first_id));
+            check(same && first_id == rows[1], "a read from a later row gives that row's values");
 
             std::vector<int32_t> steps;
             basalt::models::glm5next::GlmModel sm;

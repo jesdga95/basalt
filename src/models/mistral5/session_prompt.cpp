@@ -255,6 +255,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::string err;
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     cells_valid_ = std::min(cells_valid_, r.pos);
+    keep_restored(r.pos);
     if (m_.tp2()) {
         if (!prefill_tp2(r, err)) return {model::Status::Error, "mistral5: " + err};
         return {};
@@ -493,6 +494,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         if (model::Result b = ensured(need); !b.ok()) return b;
         std::string err;
         stale_ = true;
+        keep_restored(pos);
         if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
         hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
@@ -518,6 +520,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         m_.tp_worker().run_pair([&] { s0 = cudaStreamSynchronize(stream_) == cudaSuccess; },
                                 [&] { s1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
         if (!s0 || !s1) return {model::Status::Error, "mistral5: the picture failed"};
+        cells_valid_ = need;
         stale_ = false;
         return {};
     }
@@ -528,6 +531,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     std::string err;
     stale_ = true;
     cells_valid_ = std::min(cells_valid_, pos);
+    keep_restored(pos);
     if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     const int E = g_.n_embd;
