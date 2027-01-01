@@ -255,6 +255,20 @@ class File(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "target must be"):
                 e.propose(bad, {"spec": 3}, True)
 
+    def test_targets_match_a_full_served_pack_path(self):
+        from serve.config_edit import served_matches
+        path = self.dir / "paths.json"
+        path.write_text(json.dumps({"version": 2, "models": [{"model": "one/Same.basalt", "alias": "one"},
+                                                             {"model": "two/Same.basalt", "alias": "two"}]}) + "\n")
+        one, two = self.dir / "one/Same.basalt", self.dir / "two/Same.basalt"
+        e = self.editor(path=path, served=lambda: [("two-live", "Same.basalt", str(two)),
+                                                   ("one-live", "Same.basalt", str(one))])
+        self.assertEqual(e.propose("one-live", {"spec": 3}, True)["target"], "models[0]")
+        self.assertEqual(e.propose("two-live", {"spec": 3}, True)["target"], "models[1]")
+        self.assertTrue(served_matches(("one-live", "Same.basalt", str(one)), one))
+        self.assertFalse(served_matches(("one-live", "Same.basalt", str(one)), two))
+        self.assertTrue(served_matches(("bare", "Same.basalt"), two))  # no full path recorded: the name still guards
+
     def test_the_starts_own_checks(self):
         e = self.editor()
         for target, changes, why in (("big", {"gpu": [0, 1]}, "set gpu-mode"), ("engine", {"max-context": "lots"}, "integer"),

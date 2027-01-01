@@ -15,6 +15,7 @@
 <link rel="stylesheet" href="web/chat_bench.css">
 <link rel="stylesheet" href="web/buddy.css">
 <link rel="stylesheet" href="web/config.css">
+<link rel="stylesheet" href="web/models.css">
 <link rel="stylesheet" href="web/rtl.css">
 <script>
 // the language files: each dictionary loads when its language is picked (web/i18n.js)
@@ -47,6 +48,7 @@ window.BASALT_LOCALE_FILES = {
 <script defer src="web/console-experts.js"></script>
 <script defer src="web/app.js"></script>
 <script defer src="web/monitor.js"></script>
+<script defer src="web/models.js"></script>
 <script defer src="web/shell.js"></script>
 </head>
 <body>
@@ -100,6 +102,22 @@ window.BASALT_LOCALE_FILES = {
 
 </main>
 
+<main id="view-models" tabindex="-1" aria-label="Models" data-i18n-aria-label="models.title" hidden>
+  <section class="mcat">
+    <header class="mcat-top">
+      <div>
+        <h1 class="mcat-title" data-i18n="models.title">Models</h1>
+        <p class="mcat-sum" id="mcat-sum"></p>
+      </div>
+      <span class="grow"></span>
+      <button type="button" class="btn q sm" id="mcat-refresh" data-i18n="models.refresh">Refresh</button>
+    </header>
+    <div class="mcat-dir" id="mcat-dir"></div>
+    <div class="mcat-grid" id="mcat-grid" role="list"></div>
+    <div id="mcat-local"></div>
+  </section>
+</main>
+
 <main id="view-requests" tabindex="-1" aria-label="Requests" data-i18n-aria-label="topbar.requests" hidden>
   <div class="mon">
     <section class="mon-idx" aria-label="Requests" data-i18n-aria-label="static.monitor.requests">
@@ -138,6 +156,10 @@ window.BASALT_LOCALE_FILES = {
   <button type="button" class="ticker" id="ticker" title="Open the logs (L)" data-i18n-title="static.main.openLogsTitle"><span id="ticker-t"></span></button>
   <button type="button" class="tot" id="totals" title="Pricing and totals" data-i18n-title="static.main.pricingAndTotals"></button>
   <button type="button" class="heart" id="support" title="Support Basalt" data-i18n-title="static.main.supportBasalt" aria-label="Support Basalt" data-i18n-aria-label="static.main.supportBasalt"><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 14s-5.5-3.4-5.5-7.4A3 3 0 0 1 8 4.6a3 3 0 0 1 5.5 2c0 4-5.5 7.4-5.5 7.4z" fill="currentColor"/></svg></button>
+</footer>
+
+<footer class="tail" id="foot-models" hidden>
+  <span class="grow" id="mcat-foot" data-i18n="models.footHint">The server loads the packs its config names</span>
 </footer>
 
 <footer class="tail" id="foot-requests" hidden>

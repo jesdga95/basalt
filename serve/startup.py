@@ -37,6 +37,12 @@ class Shared:
         self.config_editor = None                     # the changes the console's Salty may propose to it (config_edit)
         self.config_text = None                       # the same file as text, for the console's config editor (config_text)
         self.build: dict | None = None                # the engine binary's {"version", "commit"} (--version); None: unknown
+        self.config_entries: list[dict] = []          # the --config file's "models", as written, for the models page
+        self.config_dir: str = ""                     # the --config file's directory: the models page resolves packs against it
+        self.pack_downloads = None                    # the models page's pack downloads (serve.pack_download.Manager)
+        self.pack_downloads_lock = threading.Lock()   # guards first use of pack_downloads across handler threads
+        self.model_dir = None                         # the folder the models page chose for packs (serve.model_catalog)
+        self.settings_file: str = ""                  # the models page's settings file (tests point it elsewhere)
 
 
 @dataclass
@@ -50,6 +56,7 @@ class Slot:
     max_context: int = 0
     adapted: list[str] = field(default_factory=list)    # the names of the adapter entries on this model
     views: list = field(default_factory=list)           # their services (serve/adapted.py), once this one is ready
+    pack_path: str = ""                                 # its pack's full startup path, when the start knows it
 
     @property
     def name(self) -> str:
@@ -59,9 +66,11 @@ class Slot:
 
 class Registry:
     def __init__(self, entries: list[tuple]):
-        """`entries`: (alias or None, model file name[, configured max_context[, names of its adapter entries]]) of each configured
-        model, in order."""
-        self.slots = [Slot(e[0] or None, e[1], max_context=int(e[2]) if len(e) > 2 else 0, adapted=list(e[3]) if len(e) > 3 else [])
+        """`entries`: (alias or None, model file name[, configured max_context[, names of its adapter entries[, the pack's
+        full startup path]]]) of each configured model, in order."""
+        self.slots = [Slot(e[0] or None, e[1], max_context=int(e[2]) if len(e) > 2 else 0,
+                           adapted=list(e[3]) if len(e) > 3 else [],
+                           pack_path=str(e[4]) if len(e) > 4 and e[4] else "")
                       for e in entries]
         self.by_id: dict[str, Slot] = {}
         for slot in self.slots:

@@ -83,8 +83,7 @@ for (const r of roleKeys) assert.ok(monitorSrc.includes(`roles.${r}`), `monitor.
 
 // Every key the code and pages reference must exist in the dictionary.
 const referenced = new Set();
-for (const f of ["console-kit.js", "console-panes.js", "console-experts.js", "app.js", "monitor.js", "shell.js", "topbar.js", "share.js", "bench.js"]) {
-  const src = fs.readFileSync(path.join(webDir, f), "utf8");
+for (const f of ["console-kit.js", "console-panes.js", "console-experts.js", "app.js", "monitor.js", "models.js", "shell.js", "topbar.js", "share.js", "bench.js"]) {  const src = fs.readFileSync(path.join(webDir, f), "utf8");
   for (const m of src.matchAll(/'([a-z][\w]*(?:\.[\w]+)+)'/g)) referenced.add(m[1]);
 }
 for (const f of ["index.html"]) {
@@ -540,7 +539,7 @@ for (const f of fs.readdirSync(webDir).filter(f => f.endsWith(".js") && f !== "m
   const src = fs.readFileSync(path.join(webDir, f), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
   assert.ok(!/location\.reload/.test(src), `${f} reloads the page`);
 }
-for (const f of ["app.js", "monitor.js", "topbar.js", "chat.js", "bench.js", "share.js", "lock.js", "shell.js"]) {
+for (const f of ["app.js", "monitor.js", "models.js", "topbar.js", "chat.js", "bench.js", "share.js", "lock.js", "shell.js"]) {
   assert.ok(/BTI18N\.onChange\(/.test(fs.readFileSync(path.join(webDir, f), "utf8")), `${f} does not subscribe to the language signal`);
 }
 // Model controls follow the named model, even if a different one is asleep or busy.
