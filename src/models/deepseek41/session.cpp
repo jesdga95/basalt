@@ -181,7 +181,7 @@ bool Session::init_card(int card, std::string& err) {
         }
     const size_t n = (size_t) g_.n_embd;
     const size_t adapted = m_.adapters() ? 2 : 1;
-    head_g_.assign(adapted * g_.n_layers * 2 * kMaxWindow * 4, nullptr);   // [adapted][lab: far][lossy][T - 1][layer][with previous tail]
+    head_g_.assign(adapted * g_.n_layers * 2 * kMaxWindow * 2, nullptr);   // [adapted][lossy][T - 1][layer][with previous tail]
     tail_g_.assign(adapted * g_.n_layers * kMaxWindow, nullptr);           // [adapted][T - 1][layer]
     constexpr int W = kMaxWindow;
     // the session's own rows that live with its conversation, in the card's region of it: the logits on the head card,

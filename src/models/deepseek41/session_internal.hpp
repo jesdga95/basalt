@@ -444,7 +444,6 @@ private:
     bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1);
     cudaGraphExec_t& head_graph(int il, bool with_prev_tail, int T);
     bool names_next(int il) const;   // lab
-    bool far_ = false;               // lab: LAB_FAR: the other card computes this window's shared experts
     bool head_follows(int il, int T);   // lab
     bool ghost_run(int il);   // lab
     LayerOps::Ghost ghost_[2];

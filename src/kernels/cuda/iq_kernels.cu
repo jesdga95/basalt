@@ -304,7 +304,6 @@ void native_grouped_set_v1(bool v1) { g_grouped_v1 = v1; }
 bool native_grouped_v1() { return g_grouped_v1; }
 int native_expert_phase() { return g_exp_phase; }
 int native_grouped_set_tokens(int tokens) { return std::exchange(t_tokens, tokens); }
-int native_grouped_set_spare(int sms) { return std::exchange(t_spare_sms, sms); }
 
 namespace {
 

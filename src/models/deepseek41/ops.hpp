@@ -42,11 +42,6 @@ void put_words(const void* src, void* dst, int n_words, void* stream);
 /// dst[0..n) = src[0..n) (n a multiple of 4, device rows to mapped host memory or back), as a kernel of one vector move
 /// per thread.
 void copy_rows(const float* src, float* dst, int n, void* stream);
-/// lab (LAB_FAR): the stream waits until the mapped word has reached the number *from + add (numbers only grow); and sets it to that number, behind all it wrote.
-void wait_number(const uint32_t* word, const uint32_t* from, int add, void* stream);
-void raise_number(uint32_t* word, const uint32_t* from, int add, void* stream);
-/// lab: counts[0] += the words of a and b that differ, counts[1] += n (mapped or device memory).
-void count_differing(const void* a, const void* b, int n, unsigned long long* counts, void* stream);
 /// lab: sets bit r of *mask (64 bit, mapped) where row r < 64 of x (n floats a row) holds a value that is not finite.
 void mark_broken_rows(const float* x, int n_rows, int n, unsigned long long* mask, void* stream);
 struct WindowRowPtrs;

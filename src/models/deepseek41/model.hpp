@@ -21,7 +21,6 @@
 #include "basalt/vision/mmproj.hpp"
 #include "basalt/adapter/bank.hpp"
 #include "models/deepseek41/foresee.hpp"
-#include "models/deepseek41/far_shared.hpp"
 #include "models/deepseek41/pack.hpp"
 #include "models/deepseek41/places.hpp"
 #include "models/deepseek41/prompt_host.hpp"
@@ -121,8 +120,6 @@ public:
     const DevTensor* tensor(int layer, const char* suffix) const { return tensor("blk." + std::to_string(layer) + "." + suffix); }
     /// lab (LAB_EARLY=D): the gate of layer il + D for the rows layer il's router reads (that layer's norm weights in place of
     /// il's own), BF16 on il's card; null without. `early_bias`: a layer's routing bias on the host.
-    /// lab: LAB_FAR=1: the shared experts' second copies on the other card of a split; null without.
-    FarShared* far() const { return far_.get(); }
     SeeShared* see() const { return see_.get(); }   ///< lab: LAB_FORESEE
     const uint16_t* early_gate(int il) const { return (size_t) il < early_gate_.size() ? (const uint16_t*) early_gate_[(size_t) il] : nullptr; }
     const std::vector<float>& early_bias(int layer) const { return early_bias_[(size_t) layer]; }
@@ -270,7 +267,6 @@ private:
     model::ModelDesc desc_;
     std::map<std::string, DevTensor> dev_;
     adapter::Bank bank_;
-    std::unique_ptr<FarShared> far_;           // lab
     std::unique_ptr<SeeShared> see_;           // lab
     std::vector<void*> early_gate_;            // lab
     std::vector<std::vector<float>> early_bias_;

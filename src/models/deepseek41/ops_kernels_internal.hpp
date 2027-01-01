@@ -338,16 +338,9 @@ public:
     void set_named() override { named_ = true; }
     void set_plan(const int32_t* ids) override;
     bool plan_loaded_ = false;
-    void set_far(FarShared* far) override { far_ = far; }
-    void far_send(int il, int T, const float* x, void* stream) override;
-    void set_behind(void* event) override { behind_ = static_cast<cudaEvent_t>(event); }
     void set_two_windows(bool on) override { two_windows_ = on; }
     const std::vector<int32_t>* heavy_choices(int layers) const override { return heavy_layers_ == layers ? &heavy_ : nullptr; }
     bool two_windows_ = false;
-    FarShared* far_ = nullptr;            // lab: LAB_FAR
-    cudaStream_t far_in_ = nullptr;       // the results that come in, beside the experts
-    cudaEvent_t far_ev_[2] = {};
-    cudaEvent_t behind_ = nullptr;
     const int32_t* plan_ids_ = nullptr;   // lab: LAB_PLAN
     bool planned_window(int il, int T, const float* w, float* out, float* shared_out, void* stream, std::string& err);
     /// lab: LAB_PLAN_LATE=1: in planned windows the experts that RAM holds join the next layer's sum. The processor then has a layer's time for them and the card waits for none of

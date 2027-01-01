@@ -20,7 +20,6 @@ class ExpertTier;
 
 namespace basalt::models::deepseek41 {
 
-class FarShared;
 
 class DsModel;
 
@@ -185,11 +184,6 @@ public:
     virtual void set_named() {}
     /// lab: LAB_PLAN: this window's choices (device, null: off). The card then computes its share by them without asking the host.
     virtual void set_plan(const int32_t* ids) { (void) ids; }
-    /// lab: LAB_FAR: this window's shared experts are computed by the other card (null: here). `far_send`: a layer's rows for it, on `stream` (capturable); a planned
-    /// window takes the result. `set_behind`: the next layer's sum also waits for this event.
-    virtual void set_far(FarShared* far) { (void) far; }
-    virtual void far_send(int layer, int n_tokens, const float* x, void* stream) { (void) layer, (void) n_tokens, (void) x, (void) stream; }
-    virtual void set_behind(void* event) { (void) event; }
     /// lab: LAB_PLAN_LATE: another window runs on the other card meanwhile: the processor's late work must not keep the pool from it.
     virtual void set_two_windows(bool on) { (void) on; }
     /// lab: LAB_SEE_LEARN: the last window's heavy choices in this card's layers, row << 20 | layer * n_expert + expert; null when a layer's are missing.

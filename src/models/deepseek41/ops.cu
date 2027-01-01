@@ -207,23 +207,6 @@ void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens
     k_wsum_window<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add);
 }
 
-__global__ void k_wait_number(const volatile uint32_t* word, const uint32_t* from, int add) {
-    const uint32_t want = *from + (uint32_t) add;
-    while ((int32_t) (*word - want) < 0) {
-        const long long t = clock64();
-        while (clock64() - t < 200) {}   // some 70 ns between two looks over the bus
-    }
-    __threadfence_system();
-}
-void wait_number(const uint32_t* word, const uint32_t* from, int add, void* stream) { k_wait_number<<<1, 1, 0, (cudaStream_t) stream>>>(word, from, add); }
-
-__global__ void k_raise_number(volatile uint32_t* word, const uint32_t* from, int add) {
-    __threadfence_system();
-    *word = *from + (uint32_t) add;
-    __threadfence_system();
-}
-void raise_number(uint32_t* word, const uint32_t* from, int add, void* stream) { k_raise_number<<<1, 1, 0, (cudaStream_t) stream>>>(word, from, add); }
-
 __global__ void k_mark_broken_rows(const float* x, int n, unsigned long long* mask) {
     bool bad = false;
     for (int i = threadIdx.x; i < n; i += blockDim.x) bad = bad || !isfinite(x[(size_t) blockIdx.x * n + i]);
@@ -251,16 +234,6 @@ __global__ void k_row_sizes(WindowRowPtrs rows, const float* w, int N, int n, co
 }
 void row_sizes(const WindowRowPtrs& rows, const float* w, int n_tokens, int k, int n, const float* out, float* host, void* stream) {
     k_row_sizes<<<n_tokens * k + n_tokens, 256, 0, (cudaStream_t) stream>>>(rows, w, n_tokens * k, n, out, host);
-}
-
-__global__ void k_count_differing(const uint32_t* a, const uint32_t* b, int n, unsigned long long* counts) {
-    unsigned long long d = 0;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) d += a[i] != b[i];
-    if (d) atomicAdd(&counts[0], d);
-    if (blockIdx.x == 0 && threadIdx.x == 0) atomicAdd(&counts[1], (unsigned long long) n);
-}
-void count_differing(const void* a, const void* b, int n, unsigned long long* counts, void* stream) {
-    k_count_differing<<<16, 256, 0, (cudaStream_t) stream>>>((const uint32_t*) a, (const uint32_t*) b, n, counts);
 }
 
 // one block, a thread an entry

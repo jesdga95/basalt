@@ -142,11 +142,6 @@ void KernelOps::nan_report(int64_t pos, int n_tokens) {
 
 // The routed experts of a window. The tier is asked once per distinct expert of the window; each card runs what it holds
 // over every row that routed to it, the CPU does the same for the rest.
-void KernelOps::far_send(int il, int T, const float* x, void* stream) {
-    kernels::native_quantize_q8_1(x, sh_q1_, kAttnEmbd, T, stream);   // as shared_impl
-    m_.far()->send(card_, il, T, sh_q1_, stream);
-}
-
 // CUDA loads a kernel at its first launch, and that may wait for the whole card: behind a word that the host has yet to raise it would wait for good. So the kernels that
 // planned_window launches behind its word run once here, with nothing to do.
 void KernelOps::set_plan(const int32_t* ids) {
@@ -158,14 +153,6 @@ void KernelOps::set_plan(const int32_t* ids) {
     make_card_plan(ids, {}, nullptr, 0, 1, static_cast<CardPlan*>(ex_plan_), s);
     weighted_sum_choices(ids, {}, ex_rows_, ex_rows_, ex_rows_, 1, 0, 0, ex_rows_, s, nullptr);
     weighted_sum_late(ids, {}, ex_rows_, ex_rows_, ex_rows_, nullptr, nullptr, ex_rows_, 1.f, 1, 0, 0, ex_rows_, s, nullptr);
-    if (std::getenv("LAB_FAR_CHECK") != nullptr) {
-        unsigned long long* c = nullptr;
-        cudaHostAlloc((void**) &c, 64, cudaHostAllocMapped);
-        count_differing(ex_rows_, ex_rows_, 1, c, s);
-    }
-    if (far_in_ == nullptr && (cudaStreamCreateWithFlags(&far_in_, cudaStreamNonBlocking) != cudaSuccess || cudaEventCreateWithFlags(&far_ev_[0], cudaEventDisableTiming) != cudaSuccess ||
-                               cudaEventCreateWithFlags(&far_ev_[1], cudaEventDisableTiming) != cudaSuccess))
-        far_in_ = nullptr;
     if (nan_on()) {
         unsigned long long* m = nullptr;
         cudaHostAlloc((void**) &m, 8, cudaHostAllocMapped);
@@ -194,17 +181,9 @@ bool KernelOps::planned_window(int il, int T, const float* w, float* out, float*
     if (il == 0) lab.window(T);
     auto lap = lab::Clock::C::now();
     const kernels::ResidentTabs held = tier_->held_tabs(tl);
-    const bool far = far_ != nullptr && far_in_ != nullptr;
-    if (far) {   // the shared expert's result comes from the other card while this one computes its experts
-        after(st, far_in_, far_ev_[0]);
-        far_->take(card_, il, T, shared_out, far_in_);
-        cudaEventRecord(far_ev_[1], far_in_);
-    }
     auto* const plan = static_cast<CardPlan*>(ex_plan_);
     make_card_plan(plan_ids_, held, tier_->card_addrs(tl), N, K, plan, stream);
-    const int spare = kernels::native_grouped_set_spare(far ? 1 : 0);   // the wait for the other card's result stands beside them
     kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], plan->ptr, plan->start, &plan->ng, plan->dst, plan->tok, N, N, ex_xq_, ex_scr_, ex_rows_, stream);
-    kernels::native_grouped_set_spare(spare);
     static const bool check = std::getenv("LAB_PLAN_CHECK") != nullptr;   // lab: the host makes the same plan and compares
     static cudaStream_t check_st[2] = {};
     static cudaEvent_t check_ev[2] = {};
@@ -218,8 +197,6 @@ bool KernelOps::planned_window(int il, int T, const float* w, float* out, float*
     jw.value = ++sc_->join_seq;
     jw.armed = true;
     kernels::wait_word(d_join_, jw.value, stream);
-    if (far) cudaStreamWaitEvent(st, far_ev_[1], 0);
-    if (behind_ != nullptr) cudaStreamWaitEvent(st, behind_, 0), behind_ = nullptr;
     const bool before = late_open_, later = plan_late() && il + 1 < g_.n_layers && m_.card_of(il + 1) == card_ && N <= kLateRows;   // the last layer's experts from RAM come in here; this layer's go to the next one
     if (before || later)
         weighted_sum_late(plan_ids_, held, ex_rows_, d_rows_, w, later ? sc_->d_pend[il & 1] : nullptr, before ? sc_->d_pend[(il - 1) & 1] : nullptr, sc_->d_late[(il - 1) & 1],
@@ -227,20 +204,6 @@ bool KernelOps::planned_window(int il, int T, const float* w, float* out, float*
     else
         weighted_sum_choices(plan_ids_, held, ex_rows_, d_rows_, w, T, K, n, out, stream, shared_out);
     if (nan_on() && nan_mask_ != nullptr) mark_broken_rows(ex_rows_, std::min(N, 64), n, nan_mask_ + il, stream), mark_broken_rows(out, T, n, nan_mask_ + g_.n_layers + il, stream);
-    if (static const bool far_check = std::getenv("LAB_FAR_CHECK") != nullptr; far && far_check) {   // lab: the same here, compared value by value (its first launches happen behind the word: only
-        static float* own[2] = {};                                                                   // where the kernels ran before)
-        static unsigned long long* counts[2] = {};
-        static long long times = 0;
-        if (own[card_] == nullptr) cudaMalloc((void**) &own[card_], (size_t) FarShared::kRows * n * 4), cudaHostAlloc((void**) &counts[card_], 64, cudaHostAllocMapped), counts[card_][0] = counts[card_][1] = 0;
-        const DevTensor *gt = m_.tensor(il, "ffn_gate_shexp.weight"), *up = m_.tensor(il, "ffn_up_shexp.weight"), *dn = m_.tensor(il, "ffn_down_shexp.weight");
-        const int nf = g_.n_ff_exp * std::max(g_.n_shared, 1);
-        kernels::native_mmvq(gt->type, gt->ptr, sh_q1_, sh_g_, n, nf, T, stream);
-        kernels::native_mmvq(up->type, up->ptr, sh_q1_, sh_u_, n, nf, T, stream);
-        kernels::swiglu_clamped_q8_1(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_q2_, (int64_t) nf * T, stream);
-        kernels::native_mmvq(dn->type, dn->ptr, sh_q2_, own[card_], nf, n, T, stream);
-        count_differing(own[card_], shared_out, T * n, counts[card_], stream);
-        if (++times % 8000 == 0) basalt::log::info("basalt deepseek41", "lab far: card %d: %llu values of the other card compared, %llu differ", card_, counts[card_][1], counts[card_][0]);
-    }
     settle();   // the last layer's books, now that the card has work
     tier_->pump(tl, 0);
     next_head(tl, true, st);

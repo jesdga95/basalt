@@ -209,11 +209,6 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
             total += out.size() * 2;
         }
     }
-    if (FarShared::wanted() && cards() == 2) {   // lab
-        far_ = std::make_unique<FarShared>();
-        if (!far_->open(*this, embd_fd_, err)) return false;
-        total += far_->bytes();
-    }
     if (SeeShared::wanted()) {   // lab
         see_ = std::make_unique<SeeShared>();
         if (!see_->open([this](int il) { return card_device(card_of(il)); }, (int) pack_.geo.n_embd, pack_.geo.n_expert, pack_.geo.n_layers, err)) return false;
