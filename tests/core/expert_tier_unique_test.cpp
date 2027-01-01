@@ -164,12 +164,24 @@ int main() {
         const int64_t lent_slots = tier.slots();
         const int lent_card = on_card();
         check_bytes();
+        // A second loan while the first is outstanding uses the remaining runway places.
+        size_t free_b_second = 0, total_b_second = 0;
+        CHECK(cudaMemGetInfo(&free_b_second, &total_b_second) == cudaSuccess);
+        const uint64_t need_second = free_b_second > tier.free_floor()
+                                         ? (uint64_t) free_b_second - tier.free_floor() + arena / 16
+                                         : arena / 16;
+        CHECK(tier.lend(need_second));
+        CHECK(tier.slots() < lent_slots);
+        CHECK(on_card() < lent_card);
+        const int64_t lent_slots2 = tier.slots();
+        const int lent_card2 = on_card();
+        check_bytes();
         // Simulate the caches keeping the freed room: reclaim leaves lent homes in their RAM places without failing.
         tier.set_free_floor((int64_t) (free_b >> 20) + 16);
         CHECK(tier.reclaim(err));
         CHECK(!tier.tier_failed());
-        CHECK(tier.slots() == lent_slots);
-        CHECK(on_card() == lent_card);
+        CHECK(tier.slots() == lent_slots2);
+        CHECK(on_card() == lent_card2);
         check_bytes();
         // Once the room is free again, reclaim restores every home and slot.
         tier.set_free_floor(-1);

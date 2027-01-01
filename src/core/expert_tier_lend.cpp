@@ -356,7 +356,7 @@ bool ExpertTier::lend_ext(uint64_t base_need, int main_layers, uint64_t slot_byt
 }
 
 bool ExpertTier::lend_unique(uint64_t miss) {
-    if (tier_failed_ || !unique_lent_.empty() || unique_swap_ <= 0 || homes_.main <= 0 || homes_.file <= 0) return false;
+    if (tier_failed_ || unique_swap_ <= 0 || homes_.main <= 0 || homes_.file <= 0) return false;
     if (miss == 0) return true;
     const int64_t seg = cache_.segment_bytes();
     if (seg <= 0 || phys_.empty()) return false;
@@ -509,8 +509,8 @@ bool ExpertTier::restore_unique_lent(std::string& err) {
 }
 
 bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int staged_layers) {
-    if (tier_failed_ || (!scratch && (lent_bytes_ || !unique_lent_.empty())) || ext_lent_bytes_ || !partial_lend() ||
-        lent_per_layer_ > 0 || !cache_.valid())
+    if (tier_failed_ || (!scratch && lent_bytes_) || ext_lent_bytes_ || !partial_lend() || lent_per_layer_ > 0 ||
+        !cache_.valid())
         return false;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
