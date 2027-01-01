@@ -29,6 +29,7 @@ static int mapped_heads(const DecRecArgs& a) {
 // launch(NJ) for a supported block width, NJ = n_embd / 256 as a constant
 template<class L> static void by_nj(int n_embd, L launch) {
     if (n_embd == 5120) launch(std::integral_constant<int, 20>{});
+    else if (n_embd == 4096) launch(std::integral_constant<int, 16>{});
     else if (n_embd == 3072) launch(std::integral_constant<int, 12>{});
     else if (n_embd == 2560) launch(std::integral_constant<int, 10>{});
     else launch(std::integral_constant<int, 8>{});
