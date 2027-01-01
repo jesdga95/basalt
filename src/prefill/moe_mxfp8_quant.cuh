@@ -97,4 +97,3 @@ struct GemmArgs {
     uint8_t* mx_scales;
     float relu2_cap;
 };
-
