@@ -9,8 +9,9 @@ land in stages. A working development build can still have open questions about 
 
 ## Before running the port
 
-Follow the [agent workflow](adding-a-model/agent-workflow.md) for resource checks, the optional
-cloud session question and a record of evidence across runs. Continue locally if cloud use is declined.
+Follow the [agent workflow](adding-a-model/agent-workflow.md) to check whether the model driving
+the session runs in the cloud or locally. Reserve resources for a local session and continue testing
+with the remaining capacity. Keep a record of evidence across runs.
 Use [troubleshooting](adding-a-model/troubleshooting.md) to isolate failures.
 
 Never infer full support from coherent text, skipped tests, matching partial scores or one timing.

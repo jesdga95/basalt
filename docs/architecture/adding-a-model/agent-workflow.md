@@ -8,20 +8,22 @@ open issues and PRs before proposing overlapping work. Preserve unrelated edits.
 
 ## Before heavy runs
 
-Inspect active GPU processes, inference services and other users' work. Check whether a local model
-serves this session. Record free and total VRAM per card, power limits, available host RAM and free
+Inspect active GPU processes, inference services and other users' work.
+Record free and total VRAM per card, power limits, available host RAM and free
 space on each relevant volume. Include checkpoint shards, conversion intermediates, final packs,
 reference rows and logs in the peak disk estimate. Check existing paths before writing.
 
-If the choice is still open, ask once before a heavy build, conversion or hardware run.
+If you don't already know where the model driving this workflow runs, ask once before a heavy
+build, conversion or hardware run.
 
-> Is a cloud model available for this coding session so we can dedicate local resources to the model
-> tests? We can also continue locally and work around active workloads.
+> Is a cloud model driving this workflow so we can dedicate all available local resources to
+> testing the new model?
 
-- If the user chooses cloud, confirm the session has moved before depending on freed resources.
-  Recheck usage. A cloud session alone does not stop a local server or authorize uploading data.
-- If the user declines, has no cloud option or has not replied, continue locally within available
-  resources. Work on source, fixtures and CPU tests while a GPU is occupied. Record contention and
+- If a cloud model drives the workflow, use all available local CPU, RAM and GPU capacity for
+  testing after accounting for other active workloads.
+- If a local model drives the workflow or the answer is unclear, reserve enough CPU, RAM and VRAM
+  to keep the session running. Continue with the remaining resources without requiring a switch.
+  Work on source, fixtures and CPU tests while a GPU is occupied. Record contention and
   defer measurements that require isolation. A smaller run establishes only what it exercised.
 - Preserve active services, files and power settings. Get explicit authorization before disrupting
   a workload, changing power limits or replacing existing artifacts. Do not terminate the service
