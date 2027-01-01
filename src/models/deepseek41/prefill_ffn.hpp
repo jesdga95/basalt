@@ -25,10 +25,12 @@ class StqPeerPrefill;
 /// blobs + q * stride + tail_off (device, 4-byte aligned), its rows [bounds[q], bounds[q + 1]) of the launch (device,
 /// n + 1 entries).
 struct ExpertTails {
+    const uint8_t* const* ptrs = nullptr;
     const uint8_t* blobs = nullptr;
     size_t stride = 0, tail_off = 0;
     const int32_t* bounds = nullptr;
     int n = 0;
+    bool scale_down = true;
 };
 
 /// h[r][k] = silu(min(gate, limit)) * clamp(up, -limit, limit) over gu[r][2 n_ff] (gate rows, then up rows). With
@@ -94,6 +96,30 @@ public:
     virtual void detach() = 0;
     /// Rebinds to another session's LayerOps without reallocating GPU workspaces.
     virtual bool rebind(LayerOps& ops, std::string& err) = 0;
+    /// Allocates the second-chunk buffers (and primes ahead_pool_) for dual-chunk layer-major prefill.
+    virtual bool enable_dual(std::string& err) { (void) err; return false; }
+    virtual void disable_dual() {}
+    virtual bool dual_enabled() const { return false; }
+    /// True when this FFN's geometry and placement can run dual-chunk read-ahead for a leading chunk of T0 tokens.
+    virtual bool can_dual_ahead(int T0) const { (void) T0; return false; }
+    /// Quantizes a dual chunk's normed FFN input into slot 0 or 1 so the caller's normed buffer can be reused.
+    virtual bool quantize_routed_input(int layer, int n_tokens, const float* x, int slot, void* stream,
+                                       std::string& err) {
+        (void) layer; (void) n_tokens; (void) x; (void) slot; (void) stream; (void) err; return false;
+    }
+    /// Starts async D2H of router ids for slot 0 (also starting ahead_ at tier_lo_) or slot 1.
+    virtual bool prepare_routed_slot(int layer, int n_tokens, const int32_t* ids, int slot, void* stream,
+                                     std::string& err) {
+        (void) layer; (void) n_tokens; (void) ids; (void) slot; (void) stream; (void) err; return false;
+    }
+    /// Runs routed experts for both dual chunks sharing one read-ahead H2D pass of the layer's experts.
+    virtual bool routed_dual(int layer, int T0, int T1, void* stream, std::string& err) {
+        (void) layer; (void) T0; (void) T1; (void) stream; (void) err; return false;
+    }
+    /// Weighted sum of slot 0 or 1's routed expert outputs into `out`.
+    virtual void finish_dual_slot(int slot, int n_tokens, const float* weights, float* out, void* stream) {
+        (void) slot; (void) n_tokens; (void) weights; (void) out; (void) stream;
+    }
 };
 
 /// FFN built over `ops`' expert tier (layer_ops.hpp). With gpu-mode split, `card` says which card's layers it runs: its

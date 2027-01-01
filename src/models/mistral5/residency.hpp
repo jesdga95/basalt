@@ -160,9 +160,10 @@ inline uint64_t draft_graph_key(int64_t keys, int steps, bool ram, bool off_card
 
 inline int64_t draft_graph_keys(uint64_t key) { return (int64_t) (key >> kDraftGraphSuffixBits); }
 
-inline void append_batch_graph_key(std::vector<uint64_t>& key, bool any_head, bool all_on_card) {
+inline void append_batch_graph_key(std::vector<uint64_t>& key, bool any_head, bool all_on_card, bool adapted = false) {
     key.push_back(any_head ? 1u : 0u);
     key.push_back(all_on_card ? 1u : 0u);
+    key.push_back(adapted ? 1u : 0u);
 }
 
 /// Whether VRAM expert placement is automatic (eligible to borrow the unbacked KV tail past kDefaultContext

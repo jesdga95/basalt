@@ -114,6 +114,9 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
   experts load, falling back to a read-only file mapping if anonymous allocation fails.
 - **Context:** `--max-context` from 1,024 up to 1,048,576, default 8,192. The 12 sparse layers keep a row of every position;
   the window layers' rings do not grow.
+- **Host-resident KV (`--kv-resident host`):** keeps the 12 sparse layers' pooled indexer keys and the 30 window rings in VRAM
+  while backing the sparse latent KV rows in pinned host NUMA VMM RAM (works on one card, `peer`, and `split`), freeing VRAM
+  for expert homes at deep contexts (numeric `N > 0` and `auto` are refused; falls back to VRAM if host NUMA VMM is unavailable).
 - **Cache precision** defaults to `--kv fp16`. Choose `--kv fp8` or the experimental `--kv int8` and `--kv nvfp4`
   to compress the sparse rows. The window rings and pooled keys stay in FP16. See the
   [layouts](../precision/hy4-flash.md#attention-caches) and [Hy4.1 quality results](../precision/hy41-flash.md#cache-precision).

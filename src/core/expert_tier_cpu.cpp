@@ -17,9 +17,10 @@
 
 namespace basalt::core {
 
-void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* rows, bool reading) {
+void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* rows, bool reading,
+                           const kernels::cpu::ExpertPool::AfterDown* after) {
     if (!fmt_at_.empty() && has_per_expert(layer)) {
-        cpu_start_grouped(layer, x, lk, nullptr, nullptr, nullptr, rows, reading);
+        cpu_start_grouped(layer, x, lk, nullptr, nullptr, nullptr, rows, reading, after);
         return;
     }
     const kernels::cpu::NativeFmt& f = fmt_[(size_t) layer];
@@ -38,7 +39,7 @@ void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* r
         return;
     }
     kernels::cpu::native_quant_act(f, x, act_);
-    cpu_batch_active_ = pool_->start_split_multi_native(f, cpu_jobs_, n);
+    cpu_batch_active_ = pool_->start_split_multi_native(f, cpu_jobs_, n, after);
 }
 
 void ExpertTier::start_cpu_window(int layer, const float* x, const Lookup& lk, const Use* use, float* rows, bool reading) {
@@ -56,15 +57,16 @@ void ExpertTier::start_cpu_window(int layer, const float* x, const Lookup& lk, c
 }
 
 void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
-                                float* rows, bool reading) {
+                                float* rows, bool reading, const kernels::cpu::ExpertPool::AfterDown* after) {
     if (!fmt_at_.empty() && has_per_expert(layer)) {
-        cpu_start_grouped(layer, x, lk, start, tok, row, rows, reading);
+        cpu_start_grouped(layer, x, lk, start, tok, row, rows, reading, after);
         return;
     }
     const kernels::cpu::NativeFmt& f = fmt_[(size_t) layer];
     const size_t n_embd = (size_t) s_.n_embd;
     bool quantized[kMaxRows] = {};
     int n = 0;
+    if (ready_) ready_->begin(layer);
     for (int i = 0; i < lk.k; ++i) {
         if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
         for (int j = start[i]; j < start[i + 1]; ++j) {
@@ -72,6 +74,7 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
                 if (n == kMaxJobs) break;
                 cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
                 cpu_jobs_[n].blob = lk.host[i];
+                if (ready_ && j == start[i]) ready_->use(layer, lk.experts[i], cpu_jobs_[n]);
                 ++n;
             }
             kernels::cpu::ExpertJobMulti& jb = cpu_jobs_[n - 1];
@@ -85,14 +88,14 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
             ++jb.nt;
         }
     }
-    cpu_batch_active_ = n > 0 && pool_->start_split_multi_native(f, cpu_jobs_, n);
+    cpu_batch_active_ = n > 0 && pool_->start_split_multi_native(f, cpu_jobs_, n, after);
 }
 
 // v8: a layer whose experts have types of their own.  Experts that share the same activation format and kernel family
 // (e.g. all PAIR1 bitrates on an STQ layer) run together in ONE asynchronous pool batch via per-job `ExpertJobMulti::fmt`,
 // eliminating synchronous host waits between bitrates so CPU work fully overlaps GPU execution.
 void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
-                                   float* rows, bool reading) {
+                                   float* rows, bool reading, const kernels::cpu::ExpertPool::AfterDown* after) {
     const size_t n_embd = (size_t) s_.n_embd;
     const size_t base = (size_t) layer * (size_t) n_expert_;
     bool done[kMaxK] = {};
@@ -144,7 +147,7 @@ void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, 
             }
         }
         if (start == nullptr && n > 0) kernels::cpu::native_quant_act(f, x, act_);
-        if (n > 0) cpu_batch_active_ = pool_->start_split_multi_native(f, cpu_jobs_, n);
+        if (n > 0) cpu_batch_active_ = pool_->start_split_multi_native(f, cpu_jobs_, n, after);
     }
 }
 
@@ -278,14 +281,15 @@ bool ExpertTier::finish_reads(std::string& err) {
 }
 
 bool ExpertTier::run_reading_cpu(int layer, const float* x, const Lookup& lk, const int* start, const int* tok,
-                                 const int* row, float* rows, std::string& err) {
+                                 const int* row, float* rows, std::string& err,
+                                 const kernels::cpu::ExpertPool::AfterDown* after) {
     bool left[kMaxK];
     std::copy(lk.reading, lk.reading + lk.k, left);
     Lookup sub = lk;
     int n;
     while ((n = next_landed(left, sub.reading, lk.k, err)) > 0) {
-        if (start) start_cpu_rows(layer, x, sub, start, tok, row, rows, /*reading=*/true);
-        else start_cpu(layer, x, sub, rows, /*reading=*/true);
+        if (start) start_cpu_rows(layer, x, sub, start, tok, row, rows, /*reading=*/true, after);
+        else start_cpu(layer, x, sub, rows, /*reading=*/true, after);
         finish_cpu();
     }
     return n == 0;

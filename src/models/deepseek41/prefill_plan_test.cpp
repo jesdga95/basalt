@@ -408,6 +408,51 @@ int main() {
     CHECK(plan_chunk(d, 24 * GiB, kMargin, 554).chunk == 1024);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2).chunk == kMaxChunk / 2);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2 + 1).chunk == kMaxChunk);
+    // dual-chunk eligibility geometry shared by tier lending and run_rows
+    {
+        Dims flash = d;
+        flash.n_expert = 384;
+        CHECK(dual_extra_bytes(flash, 0) == 0);
+        CHECK(dual_extra_bytes(flash, -16) == 0);
+        Dims stq = flash;
+        stq.stq_dq_bytes = 256ull << 20;
+        CHECK(dual_extra_bytes(stq, kMaxChunk) == 0);
+        Dims no_nat = flash;
+        no_nat.native_experts = false;
+        CHECK(dual_extra_bytes(no_nat, kMaxChunk) == 0);
+        const uint64_t d8 = dual_extra_bytes(flash, 8192);
+        const uint64_t d16 = dual_extra_bytes(flash, kMaxChunk);
+        CHECK(d8 > 0 && d8 < d16);
+        CHECK(d16 < workspace_bytes(flash, kMaxChunk));
+
+        std::vector<int> ratios(40, 4);
+        for (int il = 20; il < 40; ++il) ratios[(size_t) il] = 1;
+        const std::vector<int> eng{1, 14};
+        CHECK(prompt_skip_layer(true, 40, ratios, eng) == 20);
+        CHECK(prompt_skip_layer(false, 40, ratios, eng) == -1);
+        CHECK(prompt_skip_layer(true, 40, ratios, {1, 20}) == -1);
+        std::vector<int> r_bad = ratios;
+        r_bad[25] = 4;
+        CHECK(prompt_skip_layer(true, 40, r_bad, eng) == -1);
+        CHECK(prompt_skip_layer(true, 40, std::vector<int>(40, 1), eng) == -1);
+
+        const int yl = 20;
+        const int cap = kMaxChunk;   // 16384 * 6 >= kAheadPairs
+        const int64_t cut_margin = 20 * 127 + 128;   // far_below margin for (40-20) compressed layers at window 128
+        // At rows_after = 0 cut_rel = total - cut_margin, so cut_rel >= cap iff total >= cap + cut_margin.
+        const int64_t first_pair_min_tokens = cap + cut_margin;
+        CHECK(first_pair_min_tokens >= cap + kDualMinChunkTokens);
+        CHECK(dual_pair_shape_ok(flash, cap, cap, kDualMinChunkTokens, cap, yl));
+        CHECK(!dual_pair_shape_ok(flash, cap, cap, kDualMinChunkTokens - 1, cap, yl));
+        CHECK(!dual_pair_shape_ok(flash, cap, cap, kDualMinChunkTokens, cap - 1, yl));
+        CHECK(!dual_pair_shape_ok(flash, cap, cap - 1, kDualMinChunkTokens, cap, yl));
+        CHECK(!dual_pair_shape_ok(flash, 8192, 8192, 8192, 20000, yl));   // 8192*6 < kAheadPairs: no read-ahead budget
+        CHECK(!dual_pair_shape_ok(flash, cap, cap, 4096, cap, -1));
+        CHECK(!dual_pair_shape_ok(stq, cap, cap, 4096, cap, yl));
+        // Session's conservative cut_rel at rows_after = 0 uses first_pair_min_tokens
+        CHECK(first_pair_min_tokens - cut_margin >= cap);
+        CHECK(first_pair_min_tokens - 1 - cut_margin < cap);
+    }
     // the staged groups count from the pairs a chunk of this prompt holds
     CHECK(chunk_bytes(d, 1024, 554) == workspace_bytes(d, 1024));
     CHECK(chunk_bytes(d, 1024, 5000) == workspace_bytes(d, 1024));

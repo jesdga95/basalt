@@ -43,6 +43,11 @@ public:
     virtual void rebind(const AttnCaches& caches) = 0;
     /// Drains pending position copies and clears session cache pointers while idle.
     virtual void detach() = 0;
+    /// Allocates a second chunk slot (positions + top-k ids/counts) for dual-chunk layer-major prefill.
+    virtual bool enable_dual(std::string& err) { (void) err; return false; }
+    virtual void disable_dual() {}
+    /// Selects active chunk slot (0 or 1) for subsequent run() / compress_only() calls.
+    virtual void set_slot(int slot) { (void) slot; }
 };
 
 /// The workspaces of a batch of up to `max_tokens` tokens per call. They are a prompt's workspaces: opened and

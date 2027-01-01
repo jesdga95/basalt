@@ -13,6 +13,19 @@
 
 namespace basalt::core {
 
+namespace {
+
+// A bounded loan comes back as far as the free memory reaches, and each later reclaim tries for the rest: expected, so a part
+// or nothing coming back is info. Only a grow that fails is a warning.
+void log_take_back(const char* area, const char* kind, int64_t gained, int64_t lent, uint64_t free_b, bool ok, const std::string& why) {
+    if (ok && gained >= lent) return;
+    (ok ? basalt::log::info : basalt::log::warn)(area, "VRAM expert tier takes back %.2f of its %.2f GiB %s (%lld MiB free)%s%s",
+                                                 (double) gained / 1073741824.0, (double) lent / 1073741824.0, kind,
+                                                 (long long) (free_b >> 20), ok ? "" : ": ", why.c_str());
+}
+
+}  // namespace
+
 void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* save_end, int staged_layers) {
     const bool scratch = save_end != nullptr;
     if (scratch && !lent_bytes_) lent_copies_.assign((size_t) n_layers_ * n_expert_, nullptr);
@@ -589,10 +602,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
             ++backing_epoch_;
             const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);
             count_live();
-            if (!ok || !all)
-                basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB lent (%lld MiB free)%s%s",
-                                  (double) (cache_.mapped_bytes() - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
-                                  ok ? "" : ": ", e.c_str());
+            log_take_back(s_.area.c_str(), "lent", cache_.mapped_bytes() - mapped, lent, free_b, ok, e);
         }
         bool ext_tail_zeroed = false;
         if (ext_partial && cache_.mapped_bytes() >= cache_.full_mapped_bytes()) {
@@ -620,10 +630,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
                 }
                 ext_tail_zeroed = (p0 != nullptr);
             }
-            if (!ok || !all)
-                basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB ext lent (%lld MiB free)%s%s",
-                                  (double) (now_mapped - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
-                                  ok ? "" : ": ", e.c_str());
+            log_take_back(s_.area.c_str(), "ext lent", now_mapped - mapped, lent, free_b, ok, e);
         }
         if (restore_lent && fill_reads_.is_open()) seed_direct_ext();   // from recall_, then the profile: no RAM to restore from
         else if (restore_lent && !restore(true)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
@@ -670,7 +677,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
     open_fetch_scratch(/*after_reclaim=*/true);
     if (restore_lent && !restore(true)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
     if (n < want)
-        basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %lld of its %lld slots per layer (%lld MiB free)", (long long) n,
+        basalt::log::info(s_.area.c_str(), "VRAM expert tier takes back %lld of its %lld slots per layer (%lld MiB free)", (long long) n,
                           (long long) want, (long long) (free_b >> 20));
     return true;
 }
