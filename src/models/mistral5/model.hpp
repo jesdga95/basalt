@@ -57,7 +57,7 @@ struct Mx8 {
     int64_t rows = 0, K = 0;
     int type = kTypeMxfp8;
     bool paired = false;
-    std::vector<MatPart> parts;
+    std::vector<MatPart> parts = {};
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {
