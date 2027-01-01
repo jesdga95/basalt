@@ -207,7 +207,7 @@ bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t plan
         // and prompt room, and skip the runway that would otherwise push experts to the file.
         bool spills = true;
         platform::HostMemory hm_room;
-        if (platform::host_available_memory(hm_room)) {
+        if (s_.diag_tier_ram < 0 && s_.diag_tier_vram < 0 && platform::host_available_memory(hm_room)) {
             const uint64_t room = core::ram_tier_room(hm_room, p.ram_reserve, true, plan_extra);
             const int homed = std::min(n_expert_, orig_main + std::min(baseline_peer, n_expert_));
             spills = cold_ram_bytes(homed) > room;
