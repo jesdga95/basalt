@@ -270,7 +270,6 @@ class MediaFile(os.PathLike):
             return False
         if need == self.with_rows or any(i < 0 or i >= len(self.jobs) for i in need):
             return False
-        print(f"[server] media={len(self.jobs)} read again: {len(need - self.with_rows)} (their conversation is gone)", flush=True)
         pins = []
         if self.handles is not None:
             with self.vision.lock:
@@ -283,6 +282,7 @@ class MediaFile(os.PathLike):
             media = self._recover_rows()
             missing = [i for i, m in enumerate(media) if i in need and m.blob is None]
             jobs = [self.jobs[i] for i in missing]
+            stats = {"cached": 0, "encoded": 0}
             with image_memo(self.vision):
                 # The file remembers each picture's normalized key even after the shared lookup has forgotten it.
                 for i, (kind, data, _) in zip(missing, jobs):
@@ -290,7 +290,11 @@ class MediaFile(os.PathLike):
                         raw = hashlib.sha256(data).hexdigest()[:32]
                         key = media[i].key
                         note_image_keys(self.vision, data, raw, key if raw != key else None)
-                fresh = self.vision._gather(jobs, pins, set(range(len(jobs))))
+                fresh = self.vision._gather(jobs, pins, set(range(len(jobs))), stats=stats)
+            # Rows _recover_rows verified from this file are neither cached nor encoded; the rest split as _gather
+            # counted them, so a resend of cached features reads differently from an encoder rerun.
+            print(f"[server] media={len(self.jobs)} read again: {len(need - self.with_rows)} "
+                  f"cached={stats['cached']} encoded={stats['encoded']}", flush=True)
             for i, m in zip(missing, fresh, strict=True):
                 media[i] = m
             self._write(media, need)

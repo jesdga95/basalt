@@ -16,6 +16,7 @@ from serve.engine.vision import (
     VideoRows,
     Vision,
     _normalized_key,
+    _note_stats,
     _unlink_quietly,
 )
 
@@ -88,7 +89,8 @@ class EngineVision(Vision):
         """Shutdown: the work folder goes with the embeddings cached in it."""
         self._close_workdir()
 
-    def _encode_pinned(self, images: list[bytes], pins: list[str], need: set = frozenset()) -> list[Media]:
+    def _encode_pinned(self, images: list[bytes], pins: list[str], need: set = frozenset(),
+                       stats: dict | None = None) -> list[Media]:
         """Every image whose rows the request has to carry and that is not cached goes to the engine in one call, so it
         borrows its slots once for a few of them."""
         keys, datas = [], {}                              # each key is pinned where it is known; datas[k] hashes to k
@@ -146,7 +148,23 @@ class EngineVision(Vision):
                     todo.append(k)
                 else:
                     results[k] = self._carried(k, blob)
+            def tally() -> None:
+                # Named and already-cached rows are resends; a key the batch encoded once is work, its repeats
+                # are resends of that work.
+                seen_encoded: set[str] = set()
+                for i, k in enumerate(keys):
+                    if i in named or k in cached_keys:
+                        _note_stats(stats, True)
+                    elif k in todo_set:
+                        if k in seen_encoded:
+                            _note_stats(stats, True)
+                        else:
+                            seen_encoded.add(k)
+                            _note_stats(stats, False)
+
+            cached_keys, todo_set = set(results), set(todo)
             if not todo:
+                tally()
                 debug.record_batch(keys, named, results, parsed)
                 return answer()
             # per attempt, as on the sidecar path: the engine holds an image while it reads it
@@ -180,6 +198,7 @@ class EngineVision(Vision):
                     handle = next((w[6:] for w in line.split() if w.startswith("media=")), None)
                     if register and handle:
                         self._media_handles[k] = handle
+                tally()
                 if error is not None:                     # what was encoded stays in the cache
                     raise error
             finally:
