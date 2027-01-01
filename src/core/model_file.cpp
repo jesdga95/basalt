@@ -497,13 +497,14 @@ bool ModelFile::verify_sections(std::string& err) const {
             }
             platform::Sha256 h;
             bool read_ok = true;
-            for (uint64_t done = 0; read_ok && done < s.bytes;) {
+            for (uint64_t done = 0; read_ok && done < s.bytes && !failed.load(std::memory_order_relaxed);) {
                 const uint64_t take = std::min<uint64_t>(buf.size(), s.bytes - done);
                 read_ok = platform::pread_all(fd, buf.data(), take, s.offset + done);
                 if (read_ok) h.update(buf.data(), (size_t) take);
                 done += take;
             }
             platform::close_fd(fd);
+            if (failed.load(std::memory_order_relaxed)) return;
             if (!read_ok) {
                 fail(path_ + ": cannot read section '" + s.name + "' for its digest check");
                 return;
