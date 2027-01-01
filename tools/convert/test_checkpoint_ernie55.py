@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 
 import numpy as np
 
@@ -292,6 +293,25 @@ class TestCheckpointErnie55(unittest.TestCase):
         sc = np.repeat(np.ldexp(np.float32(1.0), scales.astype(np.int32) - 127), 32, axis=1)
         want = E.MXFP4_VALUES[nib] * sc
         np.testing.assert_array_equal(got, want)
+
+    def test_mxfp4_dequant_e8m0_nan_sentinel_maps_to_zero(self):
+        rows, cols = 2, 64
+        # Cover every E2M1 code (including 0x0 and 0x8 zeros) in both low and high nibbles.
+        codes = np.tile(np.arange(16, dtype=np.uint8) | (np.arange(15, -1, -1, dtype=np.uint8) << 4), (rows, 2))
+        scales = np.array([[0xFF, 127], [130, 0xFF]], dtype=np.uint8)
+        packed = X.mxfp4_rows(codes, scales)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            got = E.mxfp4_dequant(packed, cols)
+        self.assertEqual(caught, [])
+        self.assertTrue(np.all(np.isfinite(got)))
+        np.testing.assert_array_equal(got[0, :32], np.zeros(32, dtype=np.float32))
+        np.testing.assert_array_equal(got[1, 32:], np.zeros(32, dtype=np.float32))
+        nib = np.empty((rows, cols), dtype=np.uint8)
+        nib[:, 0::2] = codes & 0x0F
+        nib[:, 1::2] = codes >> 4
+        np.testing.assert_array_equal(got[0, 32:], E.MXFP4_VALUES[nib[0, 32:]])
+        np.testing.assert_array_equal(got[1, :32], E.MXFP4_VALUES[nib[1, :32]] * np.ldexp(np.float32(1.0), 3))
 
     @needs_regex
     def test_end_to_end_convert_and_verify(self):
