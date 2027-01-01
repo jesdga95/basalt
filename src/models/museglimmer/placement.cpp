@@ -85,12 +85,14 @@ bool make_layer_slab(const Pack& pack, int l, LayerSlab& out) {
 bool make_draft_slab(const Pack& pack, DraftSlab& out) {
     out.offsets.clear();
     out.slab_bytes = 0;
-    if (!pack.has_stq_drafter) return false;
     uint64_t off = 0;
     for (const auto& [name, t] : pack.tensors) {
         if (!name.starts_with("dflash.")) continue;
         int rate_n = 0;
-        if (!stq_pair_type(t.type, rate_n) || t.section != "stq" || t.bytes == 0) continue;
+        const bool stq = stq_pair_type(t.type, rate_n) && t.section == "stq";
+        const bool nv = t.type == kTypeNvfp4Planes && name.ends_with(".weight");
+        if ((!stq && !nv) || t.bytes == 0) continue;
+        if (t.bytes > UINT64_MAX - off - 4095) return false;
         out.offsets.emplace(name, off);
         off = align4k(off + t.bytes);
     }
@@ -141,8 +143,7 @@ uint64_t drafter_card_bytes(const Pack& pack) {
     if (packed) n += core::cuda_malloc_bytes(slab.slab_bytes);
     for (const auto& [name, t] : pack.tensors) {
         if (!name.starts_with("dflash.")) continue;
-        int rate_n = 0;
-        if (packed && stq_pair_type(t.type, rate_n)) continue;
+        if (packed && slab.offsets.contains(name)) continue;
         n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
     }
     return n;
