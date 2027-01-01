@@ -50,10 +50,11 @@ public:
     bool encode(std::string_view text, bool parse_special, const std::vector<Span>& plain,
                 const std::vector<size_t>& cuts, std::vector<int32_t>& out, std::string& err);
 
-    /// A plain token for this entire piece, when the tokenizer has an immutable whole-piece map.
-    int32_t whole_id(std::string_view bytes) const {
-        return ignore_merges_ && !bytes.empty() ? whole_.find(bytes, raw_) : -1;
-    }
+    /// Encode a short ordinary proposal from immutable byte BPE tables, even while another thread calls encode().
+    bool encode_proposal(std::string_view text, std::vector<int32_t>& out) const;
+
+    /// A plain token for this entire piece, without running merges or touching the encode cache.
+    int32_t whole_id(std::string_view bytes) const;
 
     /// The raw bytes one token stands for (empty for an id without a token).
     const std::string& token_bytes(int32_t id) const { return raw_[(size_t) id]; }
@@ -97,10 +98,11 @@ private:
         void emplace_unique(int32_t id, const std::vector<std::string>& raw);
         void erase_slot(size_t s, const std::vector<std::string>& raw);
     };
+    friend struct TokenizerMemoFixture;   // checks what survives across requests
     struct MemoEntry {
-        uint64_t key = 0;       // key_len <= 8: packed piece bytes; > 8: low 32 = memo_keys_ offset, high 32 = hash tag
+        uint64_t key = 0;       // inline bytes or a space count, otherwise low 32 = memo_keys_ offset, high 32 = hash tag
         int32_t id_or_off = 0;  // ids_len == 1: single token id; ids_len > 1: offset into memo_ids_
-        uint8_t key_len = 0;    // 0: empty slot
+        uint8_t key_len = 0;    // 0: empty, 1..64: byte count, 255: inline space count
         uint8_t ids_len = 0;
         uint16_t pad = 0;
     };

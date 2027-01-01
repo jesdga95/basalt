@@ -14,6 +14,17 @@ namespace basalt::prefill::q8 {
 /// Row stride (in elements) of coalesced activation scales [cols / 32][act_scale_ld(rows)].
 inline int64_t act_scale_ld(int64_t rows) { return (rows + 127) & ~int64_t(127); }
 
+#ifdef __CUDACC__
+// GEMM reads full vectors through the last token tile. The last real row's quantization group owns its padding.
+template <int Lanes>
+__device__ __forceinline__ void store_act_scale(float* plane, int64_t row, int64_t rows, int64_t ld, float d) {
+    const int lane = threadIdx.x % Lanes;
+    if (lane == 0) plane[row] = d;
+    if (row == rows - 1)
+        for (int64_t i = rows + lane; i < ld; i += Lanes) plane[i] = 0.f;
+}
+#endif
+
 /// Row stride (in elements) of coalesced weight scales [cols / 32][scale_plane_ld(rows)].
 inline int64_t scale_plane_ld(int64_t rows) { return (rows + 127) & ~int64_t(127); }
 
@@ -21,7 +32,7 @@ inline int64_t scale_plane_ld(int64_t rows) { return (rows + 127) & ~int64_t(127
 /// block scales [cols / 32][act_scale_ld(rows)] (16-byte aligned).
 size_t act_bytes(int64_t rows, int64_t cols);
 
-/// The fp32 block scales [cols / 32][act_scale_ld(rows)] inside `act`, for a producer that writes activations itself.
+/// The fp32 block scales [cols / 32][act_scale_ld(rows)] inside `act`, for producers that zero-pad each scale plane to its stride.
 float* act_scales(void* act, int64_t rows, int64_t cols);
 
 /// Bytes of transposed fp16 weight block scales [cols / 32][scale_plane_ld(rows)] for a [rows x cols] Q8_0 matrix.

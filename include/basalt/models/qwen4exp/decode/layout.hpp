@@ -20,6 +20,10 @@
 #include <cstdint>
 #include <string>
 
+namespace basalt::adapter {
+class Bank;
+}
+
 namespace basalt::core {
 
 /// The model's geometry, taken from the model definition and the artifact's own metadata.  Every field here
@@ -53,6 +57,10 @@ struct ModelGeometry {
     /// The forms the pack's weights are in (from its sections, not its metadata): the prompt path's readers follow them.
     bool native_dense = false;   ///< the dense projections are native GGUF blocks (no int8 copy)
     bool hc_bf16 = false;        ///< the hyper-connection matrices are BF16 (no int8 or FP8 copy)
+    bool dense_stq = false;      ///< the pack holds dense STQ-Trellis projections (meta.dense_stq)
+    int64_t dense_stq_max_in = 0;    ///< widest input width among meta.dense_stq projections
+    int64_t dense_stq_max_out = 0;   ///< widest output row count among meta.dense_stq projections
+    int64_t dense_stq_max_ff = 0;    ///< widest ffn_gate output width among meta.dense_stq projections
 
     // MoE, on every layer
     int64_t n_expert = 512;   ///< 0: a dense model
@@ -72,6 +80,11 @@ struct ModelGeometry {
     int64_t ple_layer = 1;
     int64_t ple_dim = 160;
     int64_t ple_eos = 248044;
+
+    /// The adapters served beside the weights (adapters.hpp), null: none, and nothing of them exists. `adapter_rank`: their
+    /// highest rank, at least 1 with any, by which the windows' and the prompt's buffers for them are sized.
+    const adapter::Bank* adapters = nullptr;
+    int adapter_rank = 0;
 
     int64_t hc_dim() const { return hc * n_embd; }
     /// `layer % qsa_interval == qsa_interval - 1` is full attention.  Derived, not a second list.

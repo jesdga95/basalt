@@ -56,6 +56,8 @@ constexpr int kQ80pKeepMax = 64;
 /// every row and the merge does nothing.  A side that waits past its limit for the other leaves the window marked
 /// (q80p_vhead_link_failed): its head is not to be used.
 size_t q80p_vhead_link_bytes();
+// Advance a drained link, reserving zero for warmup and bit 31 for failure.
+void q80p_vhead_begin(void* link);
 size_t q80p_vhead_input_bytes(int n_in, int ncols);
 size_t q80p_vhead_list_bytes(int ncols, int n_out);
 void q80p_vhead_post(const void* x_q8_1, int n_in, int ncols, const int* k, void* input, void* link, void* stream);

@@ -21,6 +21,9 @@ struct DraftGeometry {
     std::vector<int> targets;   ///< the target layers whose outputs it reads, in its fc's order
 };
 
+/// Rows of a prompt chunk (prompt.hpp) at most, and of one where the larger chunk's buffers would push KV off the card.
+constexpr int kChunk = 4096, kSmallChunk = 2048, kMinChunk = 1024;
+
 struct Geometry {
     int n_layers = 0, n_embd = 0, n_vocab = 0, n_ff = 0;
     int n_head = 0, n_kv = 0, hd = 0, window = 0;
@@ -29,6 +32,8 @@ struct Geometry {
     int64_t context_length = 0;
     std::vector<bool> swa;                        ///< per layer: a sliding-window layer (else global, no rotary positions)
     DraftGeometry draft;                          ///< the pack's drafter (draft.layers 0: none)
+    int chunk = kChunk;                           ///< a start's prompt chunk (kMinChunk to kChunk): its rings hold the window and one
+    int adapter_rank = 0;                         ///< the highest rank of a start's adapters (at least 1); 0: it has none
 
     /// Layer l's attention shape: a window layer rotates every pair, a global layer none.
     LayerShape shape(int l) const {
@@ -41,7 +46,7 @@ struct Geometry {
         s.window = w ? window : 0;
         return s;
     }
-    /// The vocabulary's rows as the NVFP4 embedding and head hold them (whole 128-row tiles).
+    /// The vocabulary's rows as the embedding and head hold them (whole 128-row tiles: an 8-bit pack pads alike).
     int64_t vocab_rows() const { return ((int64_t) n_vocab + 127) / 128 * 128; }
 };
 
@@ -61,6 +66,7 @@ struct StqMat {
     const uint8_t* blob = nullptr;
     int64_t rows = 0, K = 0;
     int rate_n = 0;
+    int window = 16;   ///< codeword width: 16 (any rate) or 18 (W18, rates 44..64)
     uint64_t bytes = 0;
     const uint8_t* trellis() const { return blob; }
     const uint16_t* suh() const { return (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128); }
@@ -72,6 +78,14 @@ struct Pack {
     Geometry geo;
     std::map<std::string, TensorRef> tensors;
     bool has_stq = false;            ///< at least one STQ_PAIR1 tensor in the `stq` section
+    bool has_stq_trunk = false;      ///< at least one STQ_PAIR1 tensor outside `dflash.*`
+    bool has_stq_drafter = false;    ///< at least one STQ_PAIR1 tensor under `dflash.*`
+    bool drafter_blas = true;        ///< whether any drafter prompt context projection (fc, k, v) needs NVFP4/cuBLAS
+    bool mx8 = false;                ///< an 8-bit pack: the text matrices are MXFP8 (text_table, from the embedding's type)
+
+    /// Whether the text trunk holds STQ_PAIR1 tensors (also true when a synthetic pack sets `has_stq` directly).
+    bool stq_trunk() const { return has_stq_trunk || (has_stq && !has_stq_drafter); }
+    bool stq_drafter() const { return has_stq_drafter; }
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);
@@ -79,16 +93,34 @@ struct Pack {
     }
 };
 
-/// Whether `type_id` is an STQ-PAIR1 dense type (192..212), and its rate n (0 otherwise).
+/// Whether `type_id` is an STQ-PAIR1 dense type — 192..212 (W16, n 24..64) or 217..227 (W18, n 44..64) — and its
+/// rate n (0 otherwise). The dense kernels' rates start at 24, so the W16 n16..22 ids (213..216) are not dense types.
 inline bool stq_pair_type(int type_id, int& n) {
-    if (type_id < 192 || type_id > 212) return false;
-    n = 24 + 2 * (type_id - 192);
-    return true;
+    if (type_id >= 192 && type_id <= 212) {
+        n = 24 + 2 * (type_id - 192);
+        return true;
+    }
+    if (type_id >= 217 && type_id <= 227) {
+        n = 44 + 2 * (type_id - 217);
+        return true;
+    }
+    return false;
 }
 /// Bytes of an STQ-PAIR1 blob: pair-major trellis plus suh[K] and svh[rows] fp16.
 inline uint64_t stq_pair_blob_bytes(int64_t rows, int64_t K, int n) {
     return (uint64_t) rows * (uint64_t) K * (uint64_t) n / 128 + 2 * ((uint64_t) K + (uint64_t) rows);
 }
+
+/// The numbers of the tensor types a pack stores.
+constexpr int kTypeF32 = 0, kTypeBF16 = 30, kTypeNvfp4Planes = 45, kTypeMxfp8 = 46;
+/// Bytes of an MXFP8 matrix [rows][K] (K a multiple of 128): per 128 values 4 UE8M0 scales, then 128 E4M3 codes.
+inline uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
+
+/// The text model's weight format from the tensor table (`p.geo` and `p.tensors` read): `p.mx8` when the embedding is
+/// MXFP8. An 8-bit pack must then hold every text matrix as MXFP8 of the geometry's shape (the gate and up projections
+/// stacked as ffn_gate_up) and none of an NVFP4 pack's tensor scales, input scales, separate gate or up, or STQ
+/// tensors: false with the first offender in `err`. Any other pack is left to the loader.
+bool text_table(Pack& p, std::string& err);
 
 /// Opens the pack and fills `p`. False with `err` when it is not a Muse Glimmer pack, is malformed or has a layout this
 /// engine does not run.

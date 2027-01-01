@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace basalt::platform {
 
@@ -27,6 +28,10 @@ using LockProgress = std::function<void(uint64_t done)>;
 /// Lock [p, p + bytes) into physical memory. Partial success is reported, not hidden. With `progress` the region is
 /// locked in chunks (a prefix stays locked when a later chunk is refused) and `progress` hears each one finish.
 LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress = nullptr);
+
+/// Locks [p, p + bytes) of a mapped view into RAM after asking the OS to read it in, and reports how far it got
+/// (see lock_resident). Used for a table that decode touches at random.
+LockResult lock_view(void* p, uint64_t bytes, const LockProgress& progress = nullptr);
 
 /// Undo lock_resident for the same region (best effort).
 void unlock_resident(void* p, uint64_t bytes);
@@ -147,12 +152,20 @@ void* alloc_region(uint64_t bytes, RegionBacking& got, std::string& note, const 
                    uint64_t shared_hash, void*& mapping_base, uint64_t& mapping_bytes);
 /// Releases what `alloc_region` returned through `mapping_base` and `mapping_bytes`. A null is fine.
 void free_region(void* mapping_base, uint64_t mapping_bytes);
+/// A shared arena can outlive a replacement of its source at the same path. Empty if unavailable.
+std::string arena_source_version(const std::string& path);
+/// The source version recorded after a complete fill, or zero for an unfinished or incompatible region.
+uint64_t shared_region_fill_id(const void* mapping_base, uint64_t shared_hash);
+void mark_shared_region_filled(void* mapping_base, uint64_t shared_hash, uint64_t fill_id);
+
+/// SettledVmm: a SingleVmm mapping whose allocations are all in, for a small buffer beside it.
+enum class PinMapping { Portable, SingleVmm, SettledVmm, Shared };
 
 /// The most host memory the GPU may map page-locked before its shared-memory segment is full, when the OS limits it
 /// beneath the driver's own refusal (`why` names where the figure comes from); false when it does not, and the driver's
 /// refusal is the limit.
 bool pin_budget(uint64_t& limit, std::string& why, const char* luid = nullptr,
-                uint32_t node_mask = 0, bool shared_mapping = false);
+                uint32_t node_mask = 0, PinMapping mapping = PinMapping::Portable);
 
 // Portable registrations consume each WDDM adapter's host-side non-local budget where it has one; an adapter with no
 // dedicated video memory has none, and there the driver's own refusal is the limit. Host VMM instead backs the
@@ -165,7 +178,14 @@ inline constexpr bool kBoundHostRegistration = false;
 inline constexpr bool kPreferHostVmm = false;
 #endif
 uint64_t system_page_size();
-inline uint64_t pin_reserve(uint64_t budget) { return budget / 20 > (1ull << 30) ? budget / 20 : (1ull << 30); }
+/// The part of a single host VMM mapping's reserve that covers delayed usage updates while the mapping grows.
+inline constexpr uint64_t kPinCushion = 512ull << 20;
+inline uint64_t pin_reserve(uint64_t budget, PinMapping mapping = PinMapping::Portable) {
+    // A single host VMM mapping consumes one adapter's allowance.
+    const bool single = mapping == PinMapping::SingleVmm || mapping == PinMapping::SettledVmm;
+    const uint64_t proportional = budget / (single ? 50 : 20);
+    return (proportional > (1ull << 30) ? proportional : (1ull << 30)) + (mapping == PinMapping::SingleVmm ? kPinCushion : 0);
+}
 
 /// The machine's physical RAM in bytes (0 when unknown).
 uint64_t total_physical_memory();
@@ -189,7 +209,15 @@ bool parse_cgroup_memory_stat(const std::string& text, uint64_t current, CgroupM
 /// Returns false when the required memory.stat counters were unavailable.
 bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64_t& bytes);
 
-/// the RAM this process can get.  `available`: MemAvailable, lowered to the room under the tightest cgroup limit;
+/// What the ZFS cache (ARC) gives back on demand, in bytes, from the text of its arcstats: the buffers its shrinker
+/// reports to the kernel as evictable, down to the cache's minimum size.  These pages belong to ZFS and not to the page
+/// cache, so MemAvailable leaves them out.  0 when a counter is missing.
+uint64_t arc_evictable_bytes(const std::string& arcstats);
+/// The same from a file, by default the system's own (platform::arcstats_path); 0 without ZFS.
+uint64_t arc_evictable_memory(const std::string& path = "");
+
+/// the RAM this process can get.  `available`: MemAvailable plus what the ZFS cache gives back (arc_evictable_bytes),
+/// lowered to the room under the tightest cgroup limit;
 /// `cgroup_limit`: that tightest limit itself (v2 memory.max of the group and its ancestors, or v1
 /// memory.limit_in_bytes), ~0 when there is none - what a container can never exceed.  `pinnable`: the part of
 /// `available` that page-locked memory may take: the CMA pageblocks (the larger of CmaTotal and CmaFree) are left out,
@@ -208,6 +236,26 @@ struct HostMemory {
     uint64_t cgroup_available = ~uint64_t{0};
     // Siblings share every ancestor above the visible leaf. Even a looser ancestor can bind after the full reserve.
     uint64_t ancestor_available = ~uint64_t{0}, ancestor_limit = ~uint64_t{0};
+    // Where the OS charges allocations to a commit limit (Windows, commit_limited_memory): the free physical RAM and the
+    // free commit charge. The host readings above are then the smaller of the two, because a new allocation takes both.
+    // 0 and ~0 where there is no such limit.
+    uint64_t physical_available = 0;
+    uint64_t commit_available = ~uint64_t{0};
+
+    /// Whether the commit charge, not the RAM, is what bounds a new allocation.
+    bool commit_short() const { return physical_available > commit_available; }
+
+    /// The same reading without the commit bound, for what judges the RAM and allocates nothing: the load watchdog, the
+    /// RAM guard, the file cache. The driver charges GPU memory to the commit charge, so a low commit charge says nothing
+    /// about the RAM. This reading itself where there is no commit limit.
+    HostMemory physical() const {
+        HostMemory m = *this;
+        if (physical_available == 0) return m;
+        m.available = m.pinnable = m.host_available = m.host_pinnable = physical_available;
+        m.physical_available = 0;
+        m.commit_available = ~uint64_t{0};
+        return m;
+    }
 
     uint64_t shared_room(bool pinned) const {
         const uint64_t host = host_available ? (pinned ? host_pinnable : host_available) : (pinned ? pinnable : available);
@@ -234,9 +282,13 @@ struct HostMemory {
 /// `<root>/memory/<path>` (memory.limit_in_bytes - memory.usage_in_bytes, clean inactive file cache counted as free),
 /// v2 reads `<root>/<path>` (memory.max, memory.current, memory.stat).  A group not visible here is read at the mount's
 /// root (a container's own namespace); groups without a readable limit add none; no cgroup file or line is MemAvailable
-/// alone.  False when MemAvailable is missing or a visible v2 limit or its memory.stat is malformed.
+/// alone.  A ZFS cache's evictable part counts as available when `meminfo` is the system's own.  False when MemAvailable
+/// is missing or a visible v2 limit or its memory.stat is malformed.
 bool host_available_memory(HostMemory& m, const std::string& meminfo = "", const std::string& self_cgroup = "",
                            const std::string& cgroup_root = "");
+/// The same with the ZFS cache's counters from `arcstats`; "" reads none beside a given `meminfo`.
+bool host_available_memory(HostMemory& m, const std::string& meminfo, const std::string& self_cgroup,
+                           const std::string& cgroup_root, const std::string& arcstats);
 
 /// The RAM this process can get without paging, in bytes (0 when unknown): host_available_memory of the system's own
 /// files, so a container's memory limit lowers it as it does the RAM tiers' plan; the OS reading where that fails.
@@ -244,6 +296,9 @@ uint64_t available_memory();
 /// The same reading for page-locked memory: HostMemory::pinnable, or the OS reading less the CMA pageblocks where that
 /// fails.
 uint64_t pinnable_memory();
+/// Page-locked host memory available right now, or nullopt when the OS gives no reading.
+/// Distinguishes a known zero (e.g. all free RAM in CMA pageblocks) from an unknown reading.
+std::optional<uint64_t> known_pinnable_memory();
 /// What the OS could still commit, as a note for a failed allocation's message: "; <free> of commit charge free out of
 /// <limit> (RAM plus page file), <ram> of RAM".  Windows charges GPU allocations and page-locked RAM to that limit, so
 /// the note tells a full commit charge from a lack of RAM.  Empty where allocations are not charged to a commit limit.
@@ -285,18 +340,20 @@ inline uint64_t ram_usable(const HostMemory& m, uint64_t reserve, bool pinned = 
     return host_room < cg_room ? host_room : cg_room;
 }
 
-/// Binding `(available, floor)` pair for the serving RAM guard and conversation admission.
+/// Binding `(available, floor)` pair for the serving RAM guard and conversation admission. `commit`: `available` is the
+/// free commit charge, not RAM.
 struct RamGuardReading {
     uint64_t available = 0;
     uint64_t floor = 0;
     bool cgroup = false;
+    bool commit = false;
 };
 
 /// Picks the tighter of the host reading against `host_floor` and any finite cgroup reading against `cg_floor`:
 /// prefers critical over low, then the larger deficit, then the smaller margin.
 inline RamGuardReading ram_guard_reading_for(const HostMemory& m, uint64_t host_floor, uint64_t cg_floor) {
     const uint64_t host = m.shared_room(false);
-    if (m.cgroup_available == ~uint64_t{0}) return {host, host_floor, false};
+    if (m.cgroup_available == ~uint64_t{0}) return {host, host_floor, false, m.commit_short()};
     const uint64_t cg = m.cgroup_available;
     const uint64_t host_def = host < host_floor ? host_floor - host : 0;
     const uint64_t cg_def = cg < cg_floor ? cg_floor - cg : 0;
@@ -341,8 +398,36 @@ inline constexpr uint64_t kPromptFileReadBytes = 3584ull << 20;
 /// `pinned`) less ram_reserve().  `known` is false when the OS gives no reading (nothing is refused then).
 uint64_t ram_budget(bool* known = nullptr, bool pinned = true);
 
-/// Polls available_memory() until `stop_memory_watchdog`.  Below `floor_bytes` it prints a `basalt error:` line and
-/// hard_exit(1)s, so a load that is exhausting RAM ends before the machine starts to swap.
+/// Commit charge left below which the OS is asked whether it still commits memory: a few of the buffers a load or a
+/// request allocates.
+inline constexpr uint64_t kCommitFloor = 64ull << 20;
+/// Whether the OS commits `bytes` more now: they are committed and given back at once, untouched. Windows makes a
+/// system-managed page file larger when a commit needs it. Always true where there is no commit limit.
+bool can_commit(uint64_t bytes);
+/// Whether the commit charge is used up: `free` is under kCommitFloor and the OS refuses that much more (`commits`, a
+/// parameter for tests). The free figure alone does not say so, since the page file may still grow.
+inline bool commit_exhausted(uint64_t free, bool (*commits)(uint64_t) = can_commit) {
+    return free < kCommitFloor && !commits(kCommitFloor);
+}
+/// The error for a used-up commit charge: "commit charge used up<doing><commit_headroom_note()>; make the page file larger".
+std::string commit_exhausted_message(const std::string& doing);
+
+/// The free RAM the load watchdog keeps under a --ram-reserve-mib of `reserve`: kRamHardFloor, or a smaller reserve
+/// itself, so a load is not held to more than was asked for. 0 (the guard off): no watchdog, as while serving.
+inline uint64_t load_ram_floor(uint64_t reserve) { return reserve < kRamHardFloor ? reserve : kRamHardFloor; }
+
+/// What ends a load at the reading `m`: too little RAM left (`floor`), or no commit charge. A low commit charge ends
+/// nothing by itself: the load's GPU memory is charged to it, and what is left may be all the load still needs.
+enum class LoadStop { None, Ram, Commit };
+inline LoadStop load_stop(const HostMemory& m, uint64_t floor, bool (*commits)(uint64_t) = can_commit) {
+    if (floor == 0) return LoadStop::None;
+    const uint64_t ram = m.physical().available;
+    if (ram > 0 && ram < floor) return LoadStop::Ram;
+    return commit_exhausted(m.commit_available, commits) ? LoadStop::Commit : LoadStop::None;
+}
+
+/// Polls the free memory until `stop_memory_watchdog`.  When load_stop says so it prints a `basalt error:` line and
+/// hard_exit(1)s, so a load that is exhausting RAM ends before the machine starts to swap.  A floor of 0 starts nothing.
 void start_memory_watchdog(uint64_t floor_bytes);
 /// Tells the watchdog the load builds a resident RAM copy of the experts (`resident`) and how big it is so far, so
 /// its error names the copy's cap instead of the resident mode.
@@ -350,20 +435,47 @@ void watch_resident_ram(bool resident, uint64_t copy_bytes);
 /// The line the watchdog prints when RAM runs out: `avail` bytes free, `resident` for the resident-copy mode with a
 /// copy of `copy_bytes`, `reserve` the free RAM to keep. A budget flag is named only when it could shrink the copy.
 std::string ram_exhausted_message(uint64_t avail, bool resident, uint64_t copy_bytes, uint64_t reserve);
+/// Snapshot of the load watchdog's RAM check decision, including the limiting cgroup's counters when a cgroup binds.
+struct RamLoadCheck {
+    uint64_t available = 0;
+    uint64_t host_available = 0;
+    uint64_t floor = 0;
+    std::string source;
+    std::string group;
+    bool leaf = false;
+    uint64_t cgroup_limit = 0;
+    uint64_t cgroup_current = 0;
+    uint64_t cgroup_file = 0;
+};
+/// Reads the current host/cgroup memory figures into `out` for a load watchdog floor of `floor_bytes`.
+bool ram_load_check_sample(uint64_t floor_bytes, RamLoadCheck& out, const std::string& meminfo = "",
+                           const std::string& self_cgroup = "", const std::string& cgroup_root = "",
+                           const std::string& arcstats = "");
+/// Formats the watchdog's `RAM load check: ...` info line, adding cgroup limit/current/file when a cgroup binds.
+std::string ram_load_check_message(const RamLoadCheck& check, uint64_t reserve_bytes);
 void stop_memory_watchdog();
 
 /// Whether an available-RAM reading of `avail` is below `floor` (a reading of 0, unknown, is not).
 inline bool ram_below_floor(uint64_t avail, uint64_t floor) { return avail > 0 && avail < floor; }
 
-/// Whether the guard gives the mapped view back now.  `avail` is the reading, `after` the reading right after the last
-/// give-back (0 = none yet) and `since_ms` the time since it.  Within `lead` of `floor`, the first give-back is due at
-/// once; later ones need the cooldown over and the reading down by `refill` since `after`, i.e. the view has been
-/// read in again.  A reading that stays low with nothing refilling therefore causes no repeated give-backs.
+/// Whether the guard gives the mapped view back now.  `avail` is the reading, `after` the high-water reading since
+/// the last give-back (0 = none yet) and `since_ms` the time since it.  Within `lead` of `floor`, the first give-back
+/// is due at once; later ones need the cooldown over and the reading down by `refill` since `after`, i.e. the view has
+/// been read in again.  A reading that stays low with nothing refilling therefore causes no repeated give-backs.
 inline bool reclaim_due(uint64_t avail, uint64_t floor, uint64_t lead, uint64_t after, uint64_t since_ms,
                         uint64_t refill = 256ull << 20, uint64_t cooldown_ms = 250) {
-    if (!ram_below_floor(avail, floor + lead)) return false;
+    const uint64_t band = floor > ~uint64_t{0} - lead ? ~uint64_t{0} : floor + lead;
+    if (!ram_below_floor(avail, band)) return false;
     if (after == 0) return true;
-    return since_ms >= cooldown_ms && avail + refill <= after;
+    return since_ms >= cooldown_ms && after >= refill && avail <= after - refill;
+}
+
+/// Updates the post-reclaim high-water mark `after` as available RAM rises. Before the first give-back (`after == 0`)
+/// it stays 0 so the first dip into the lead band reclaims immediately; afterwards it tracks the highest known reading
+/// (both inside and above the lead band) so a transient low reading cannot latch future reclaims off, while edge-of-band
+/// jitter still requires a full `refill` drop and `cooldown_ms` before reclaiming again.
+inline uint64_t reclaim_after_update(uint64_t avail, uint64_t after) {
+    return (after > 0 && avail > after) ? avail : after;
 }
 
 /// The guard's judgement of the RAM while serving. `Low`: below its floor, where the engine sheds what it can spare and
@@ -416,8 +528,9 @@ struct BelowFloorClock {
     }
 };
 
-/// A polling sample belongs to the running period in which it was started. Pause transitions are serialized by the
-/// judgement lock; polling takes an epoch without holding that lock during OS reads or view reclamation.
+/// A polling sample belongs to the running period in which it was started. Pause transitions and synchronous refreshes
+/// are serialized by the judgement lock; polling takes an epoch without holding that lock during OS reads or view
+/// reclamation.
 class RamGuardEpoch {
     std::atomic<uint64_t> epoch_{0};
 
@@ -429,6 +542,8 @@ public:
         const uint64_t epoch = sample();
         if (pause != paused(epoch)) epoch_.store(epoch + 1);
     }
+    /// Rejects any earlier polling sample while preserving the pause bit.
+    void invalidate() { epoch_.store(sample() + 2); }
 };
 
 /// The guard's level for an available-RAM reading `avail` (0 = unknown) against `floor`, the hard floor `hard` and
@@ -454,24 +569,48 @@ inline bool ram_admit_waits(RamLevel level, uint64_t waited_ms, uint64_t limit_m
 std::string ram_stop_message(uint64_t avail, uint64_t floor, uint64_t hard, const MemoryStalls& stalls,
                              uint64_t others, uint64_t own);
 
-/// While serving: polls available_memory() against `floor_bytes` (and, below it, memory_stalls()) and keeps the
+/// What the RAM guard with the floor `floor` judges at the reading `m`: the RAM against its floor, or, once the commit
+/// charge is used up, that charge against kCommitFloor (critical: the request's next allocation would end the engine).
+inline RamGuardReading guard_reading(const HostMemory& m, uint64_t floor, bool (*commits)(uint64_t) = can_commit) {
+    if (floor > 0 && commit_exhausted(m.commit_available, commits)) return {m.commit_available, kCommitFloor, false, true};
+    return ram_guard_reading(m.physical(), floor);
+}
+/// "RAM low (N MiB free < N MiB guard)", or the commit charge's words for a reading of it.
+std::string ram_low_text(uint64_t avail, uint64_t floor, bool commit);
+
+/// While serving: polls the free memory against `floor_bytes` (and, below it, memory_stalls()) and keeps the
 /// level for ram_guard_level. Nothing is shrunk or exited here; the serve loop acts on the level.
 void start_ram_guard(uint64_t floor_bytes);
-/// The level of the guard's last reading. Requesting `avail`, `stalls`, or `cgroup` returns fields from that sample.
+/// Whether the free commit charge is below the guard's floor. Parked conversations then leave RAM, which gives their
+/// charge back, but no request waits or stops for it.
+bool ram_guard_commit_low();
+/// The level of the guard's last reading. Requesting `avail`, `stalls`, `cgroup` or `commit` returns fields from that sample.
 /// A floor-only read returns the configured floor.
 RamLevel ram_guard_level(uint64_t* avail = nullptr, uint64_t* floor = nullptr, MemoryStalls* stalls = nullptr,
-                         bool* cgroup = nullptr);
-/// How many times the reading has gone below the floor since the guard started: the serve loop sheds once per drop.
+                         bool* cgroup = nullptr, bool* commit = nullptr);
+/// How many times the RAM or the commit charge has gone below the floor since the guard started: the serve loop sheds
+/// once per drop.
 uint64_t ram_guard_drops();
 /// Pauses the guard (`paused`): its readings are not judged, and the level stays the last one judged; for a sleeping
 /// engine, whose GPU state the driver holds in RAM until the wake. Unpausing judges a fresh reading before it returns.
 void ram_guard_pause(bool paused);
+/// Takes a fresh memory reading and updates the guard's published level immediately when running and unpaused.
+void ram_guard_refresh();
 /// A successful Windows reading is bounded by both free physical RAM and remaining commit.
 /// Zero means a failed query to the guard and the RAM planner. Encode exhaustion as one byte,
 /// below a single page, so the guard still sees the hard floor and the planner sees a known limit.
 inline uint64_t capped_commit_available(uint64_t avail_phys, uint64_t avail_commit) {
     const uint64_t available = avail_phys < avail_commit ? avail_phys : avail_commit;
     return available == 0 ? 1 : available;
+}
+
+/// The reading of an OS with a commit limit: `avail_phys` bytes of free RAM, `avail_commit` of free commit charge.
+inline HostMemory commit_limited_memory(uint64_t avail_phys, uint64_t avail_commit) {
+    HostMemory m;
+    m.available = m.pinnable = m.host_available = m.host_pinnable = capped_commit_available(avail_phys, avail_commit);
+    m.physical_available = avail_phys == 0 ? 1 : avail_phys;
+    m.commit_available = avail_commit;
+    return m;
 }
 
 /// Minimum allocation size backed directly by the OS on platforms whose CRT heap retains freed large blocks.
@@ -508,6 +647,17 @@ inline bool file_cache_keeps(uint64_t avail, uint64_t arena_bytes, uint64_t read
     return room >= read_bytes;
 }
 
+/// Whether every page of [p, p + bytes) of a mapped file view is in memory now.  Linux asks the page cache, and says yes
+/// for a file this process neither owns nor may write; Windows sees only this process's working set, so there a page the
+/// system still caches can count as absent.
+bool in_memory(const void* p, uint64_t bytes);
+struct ViewRange { const void* p; uint64_t bytes; };
+/// Returns with the pages of these ranges of mapped file views in memory: those that were not are faulted in side by
+/// side, with read-ahead, on threads that end with the call.  A range already in memory costs one query.
+void bring_in(const std::vector<ViewRange>& ranges);
+/// Writes a zero into every page of [p, p + bytes), so that each exists and is mapped into this process.  For memory whose
+/// every byte is written next.
+void map_fresh(void* p, uint64_t bytes);
 /// Whether `advise_willneed` asks the OS for anything: it does on both platforms.
 bool read_ahead_enabled();
 /// Asks the OS to start bringing [p, p + bytes) of a mapped file view into memory, without waiting for the access.

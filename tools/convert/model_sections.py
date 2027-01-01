@@ -29,8 +29,8 @@ import ggufq  # noqa: E402
 from arch import REGISTRY, for_architecture  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 from model_file import ModelWriter  # noqa: E402
-from quant_codecs import (IQ4_NL_TABLE, Q6K_BLOCK, Q6K_BYTES, _FP8_E4M3_TABLE, _IQ4_NL_LANES,  # noqa: F401
-                         _IQ4_NL_MID, _bf16_to_f32, fp8_e4m3_table, iq4_nl, q2_0, q6_k, q8_0)
+from quant_codecs import (IQ4_NL_TABLE, Q5K_BLOCK, Q5K_BYTES, Q6K_BLOCK, Q6K_BYTES, _FP8_E4M3_TABLE, _IQ4_NL_LANES,  # noqa: F401
+                         _IQ4_NL_MID, _bf16_to_f32, fp8_e4m3_table, iq4_nl, q2_0, q5_k, q6_k, q8_0)
 
 
 class ConvertError(Exception):
@@ -50,18 +50,39 @@ def stage_pack(out: pathlib.Path) -> tuple[pathlib.Path, ModelWriter]:
 
 
 def publish_pack(partial: pathlib.Path, out: pathlib.Path, force: bool) -> None:
-    """Publish a complete pack atomically and respect --force even when another writer finished first."""
+    """Publish a complete pack atomically and respect --force even when another writer finished first. Any failure but
+    a refused overwrite leaves the finished pack under its staging name."""
     try:
         if force:
             os.replace(partial, out)
         elif os.name == "nt":
             os.rename(partial, out)             # Windows refuses to replace an existing destination
         else:
-            os.link(partial, out)               # create the destination name only if it is still absent
-    except FileExistsError:
-        raise SystemExit(f"convert: {out} exists (use --force to overwrite)") from None
-    finally:
-        partial.unlink(missing_ok=True)
+            try:
+                os.link(partial, out)           # create the destination name only if it is still absent
+            except FileExistsError:
+                raise
+            except OSError:                     # no hard links here, which filesystems report with different errors
+                _claim_and_move(partial, out)
+    except OSError as e:
+        # a rename over an existing file can report "exists" too: only a name that is really taken is a refusal
+        if isinstance(e, FileExistsError) and not force and os.path.lexists(out):
+            partial.unlink(missing_ok=True)
+            raise SystemExit(f"convert: {out} exists (use --force to overwrite)") from None
+        raise SystemExit(f"convert: cannot publish {out}: {e}; the finished file is kept as {partial}") from e
+    partial.unlink(missing_ok=True)
+
+
+def _claim_and_move(partial: pathlib.Path, out: pathlib.Path) -> None:
+    """Claim the name with an exclusive create, then move the pack over the empty claim: two writers without --force
+    cannot both get the name, but a reader can see the empty file for a moment."""
+    open(out, "xb").close()
+    try:
+        os.replace(partial, out)
+    except BaseException:
+        if out.stat().st_size == 0:             # still the claim, not a pack that a writer with --force put there
+            out.unlink()
+        raise
 
 
 FLOAT = {"BF16", "F32", "F16"}
@@ -105,6 +126,31 @@ def check_split(files) -> None:
     if "general.architecture" not in meta0:
         raise ConvertError(f"{files[0].path.name} has no general.architecture; the first shard of a split model "
                            "carries the metadata")
+    # An architecture-owned tensor may be supplied as a separate companion.
+    # Validate the backbone in its own split frame before accepting the table.
+    body = files[:-1]
+    companion = files[-1]
+    last = companion.metadata
+    c = meta0.get("split.count")
+    if c == n - 1 and last.get("split.count") == n and last.get("split.no") == n - 1:
+        arch = for_architecture(meta0["general.architecture"])
+        owned = set(arch.own_sections)
+        names = [t.name for t in companion.tensors]
+        if (not names or not set(names) <= owned or len(set(names)) != len(names)
+                or last.get("general.architecture", meta0["general.architecture"]) != meta0["general.architecture"]
+                or any(t.name in owned for g in body for t in g.tensors)):
+            raise ConvertError(f"{companion.path.name} is not an architecture-owned table companion")
+        if (any(g.metadata.get("split.count") != c or g.metadata.get("split.no") != i
+                for i, g in enumerate(body))):
+            raise ConvertError("inconsistent backbone split.count / split.no")
+        check_split(body)
+        body_total = meta0.get("split.tensors.count")
+        if body_total is not None and body_total != sum(len(g.tensors) for g in body):
+            raise ConvertError("inconsistent backbone split.tensors.count")
+        total = last.get("split.tensors.count")
+        if total is not None and total != sum(len(g.tensors) for g in files):
+            raise ConvertError(f"{companion.path.name}: inconsistent companion split.tensors.count")
+        return
     total = meta0.get("split.tensors.count")
     for i, g in enumerate(files):
         md = g.metadata
@@ -155,13 +201,19 @@ class SourceModel:
                               "but is not interpreted by the converter", UserWarning, stacklevel=2)
                 warned_meta_prefixes.add(prefix)
         self.size_of = size_of or (lambda name, t: t.expected_bytes())
-        self._maps: dict[pathlib.Path, np.ndarray] = {}
+        self._handles: dict[pathlib.Path, object] = {}   # one raw read handle per shard, opened on first read
         self.where: dict[str, tuple] = {}
         self.short: set[str] = set()
         for p, g, size in zip(self.paths, self.files, self.sizes):
             for t in g.tensors:
                 if EXPERT_ANY_RE.match(t.name) and not EXPERT_RE.match(t.name):
                     raise ConvertError(f"{p.name}: unsupported expert tensor {t.name}")
+                # Some writers pad every GGUF shape to four axes. A pruned model can still have one expert:
+                # keep its axis on both the router matrix and the stacked expert weights.
+                if len(t.shape) == 4:
+                    rank = 3 if t.name.endswith("_exps.weight") else 2 if t.name.endswith(".ffn_gate_inp.weight") else 1
+                    while len(t.shape) > rank and t.shape[-1] == 1:
+                        t.shape.pop()
                 n = self.size_of(t.name, t)
                 if n is not None and g.data_start + t.offset + n > size and t.name in described:
                     self.short.add(t.name)
@@ -175,12 +227,32 @@ class SourceModel:
         return self.bytes_len(name, self.size_of(name, self.where[name][1]))
 
     def bytes_len(self, name: str, n: int) -> np.ndarray:
-        """The tensor's raw bytes, the first `n` of them (a row type larger than the GGUF's block geometry)."""
+        """The tensor's raw bytes, the first `n` of them (a row type larger than the GGUF's block geometry).
+        Reads the range into a fresh buffer through one cached raw handle per shard: a process-lifetime
+        memmap keeps the pages it faults charged to the process, while a read through a raw handle leaves
+        them in the file cache, which the OS counts as available. Call sites are single-threaded."""
         g, t, p = self.where[name]
-        if p not in self._maps:
-            self._maps[p] = np.memmap(p, dtype=np.uint8, mode="r")
-        a = g.data_start + t.offset
-        return self._maps[p][a:a + n]
+        h = self._handles.get(p)
+        if h is None:
+            h = self._handles[p] = open(p, "rb", buffering=0)
+        buf = bytearray(n)
+        mv = memoryview(buf)
+        h.seek(g.data_start + t.offset)
+        at = 0
+        while at < n:
+            r = h.readinto(mv[at:])
+            if not r:
+                raise ConvertError(f"{p.name}: ends at {at} of {n} bytes for {name}")
+            at += r
+        out = np.frombuffer(buf, dtype=np.uint8)
+        out.setflags(write=False)
+        return out
+
+    def close(self) -> None:
+        """Release the shard handles (idempotent)."""
+        for h in self._handles.values():
+            h.close()
+        self._handles.clear()
 
     def abs_range(self, name: str):
         """(shard path, absolute offset, size) of a tensor's bytes."""
@@ -739,106 +811,11 @@ GDN_QK_ROWS = 4096
 Q6K_LAYOUT = {"attn_qkv": "rows", "attn_gate": "rows", "ssm_out": "cols"}
 
 
-def gdn_block_source(v_heads: int = GDN_V_HEADS, k_heads: int = GDN_K_HEADS) -> np.ndarray:
-    j = np.arange(v_heads)
-    return (j % k_heads) * (v_heads // k_heads) + j // k_heads
+_DENSE_Q6K_EXPORTS = frozenset({"DenseQ6K", "_q6k_job", "gdn_block_source", "gdn_index", "q6k_target", "q8_0_values"})
 
 
-def gdn_index(n: int, first: int, v_heads: int = GDN_V_HEADS, k_heads: int = GDN_K_HEADS, head: int = GDN_HEAD) -> np.ndarray:
-    """Checkpoint index of each of the GGUF's n positions: identity below `first`, head-block reordered above."""
-    idx = np.arange(n)
-    blocks = (n - first) // head
-    idx[first:] = first + (gdn_block_source(v_heads, k_heads)[:blocks, None] * head + np.arange(head)).reshape(-1)
-    return idx
-
-
-def q6k_target(name: str, info: dict):
-    """The checkpoint tensor name for a Q8_0 dense tensor that can move to Q6_K, else None (rows must be whole blocks)."""
-    if info["type"] != "Q8_0" or info["shape"][0] % Q6K_BLOCK:
-        return None
-    for rx, hf in Q6K_TARGETS:
-        m = rx.fullmatch(name)
-        if m:
-            return f"model.language_model.layers.{m.group(1)}.{hf}.weight"
-    return None
-
-
-def q8_0_values(raw: np.ndarray) -> np.ndarray:
-    b = raw.reshape(-1, 34)
-    return b[:, :2].copy().view(np.float16).astype(np.float32) * b[:, 2:].view(np.int8).astype(np.float32)
-
-
-def _q6k_job(args):
-    """One row range: its Q6_K bytes, and the largest distance between the Q8_0 values and the BF16 source in Q8_0 steps."""
-    pack, off, ne0, row0, rows, st_path, st_off, layout = args
-    raw = np.fromfile(pack, dtype=np.uint8, count=rows * ne0 // 32 * 34, offset=off + row0 * ne0 // 32 * 34)
-    q8 = q8_0_values(raw).reshape(rows, ne0)
-    if not np.isfinite(q8).all():
-        raise ConvertError("a non-finite value in pack Q8_0 tensor")
-    if st_path is None:
-        return q6_k(q8), 0.0
-    if layout is None:
-        u = np.fromfile(st_path, dtype="<u2", count=rows * ne0, offset=st_off + 2 * row0 * ne0)
-    else:
-        kind, ne1 = layout
-        mm = np.memmap(st_path, dtype="<u2", mode="r", offset=st_off, shape=(ne1, ne0))
-        if kind == "rows":
-            u = mm[gdn_index(ne1, GDN_QK_ROWS if ne1 > GDN_V_HEADS * GDN_HEAD else 0)[row0:row0 + rows]]
-        else:
-            u = mm[row0:row0 + rows][:, gdn_index(ne0, 0)]
-    src = _bf16_to_f32(np.ascontiguousarray(u)).reshape(rows, ne0)
-    if not np.isfinite(src).all():
-        raise ConvertError("a non-finite value in BF16 source")
-    step = np.abs(src).reshape(-1, 32).max(axis=1) / 127.0
-    err = np.abs(q8 - src).reshape(-1, 32).max(axis=1)
-    worst = float((err / np.maximum(step, 2e-5)).max())
-    if not math.isfinite(worst):
-        raise ConvertError("a non-finite distance from pack Q8_0")
-    return q6_k(src), worst
-
-
-class DenseQ6K:
-    """Q6_K stand-ins for the Q8_0 dense projections of a pack, quantized from the checkpoint's BF16 tensors when
-    `checkpoint` (a directory of safetensors shards) is given, else from the pack's own Q8_0 values. Each BF16
-    tensor is checked against the pack's Q8_0 copy: a name or layout mismatch shows as a distance above one step."""
-
-    def __init__(self, tensors: dict, checkpoint=None):
-        hf = {}
-        if checkpoint:
-            for p in sorted(pathlib.Path(checkpoint).glob("model-0*.safetensors")):
-                head, base = read_safetensors_header(p)
-                for k, t in head.items():
-                    if k != "__metadata__":
-                        hf[k] = (str(p), base + t["data_offsets"][0], t["dtype"], t["shape"])
-        self.plan, self.layout = {}, {}
-        for n, info in tensors.items():
-            want = q6k_target(n, info)
-            if want is None:
-                continue
-            src = hf.get(want)
-            if checkpoint and (src is None or src[2] != "BF16" or list(reversed(info["shape"])) != src[3]):
-                raise ConvertError(f"{n}: no matching BF16 tensor {want} in {checkpoint}")
-            self.plan[n] = src
-            kind = Q6K_LAYOUT.get(n.split(".", 2)[2].rsplit(".weight", 1)[0])
-            if kind:
-                self.layout[n] = (kind, info["shape"][1])
-        self.worst = 0.0
-
-    @staticmethod
-    def nbytes(info: dict) -> int:
-        return info["shape"][0] // Q6K_BLOCK * Q6K_BYTES * info["shape"][1]
-
-    def jobs(self, name, info, pack, gguf_off):
-        ne0, ne1 = info["shape"]
-        step = max(1, Q6K_VALUES_PER_JOB // ne0)
-        src = self.plan[name]
-        for r in range(0, ne1, step):
-            yield (pack, gguf_off + info["offset"], ne0, r, min(step, ne1 - r),
-                   src[0] if src else None, src[1] if src else 0, self.layout.get(name))
-
-    def chunks(self, name, info, pack, gguf_off, pool):
-        for blob, worst in pool.imap(_q6k_job, self.jobs(name, info, pack, gguf_off), chunksize=1):
-            if not (worst <= 1.05):
-                raise ConvertError(f"{name}: the BF16 source is {worst:.2f} Q8_0 steps from the pack's copy")
-            self.worst = max(self.worst, worst)
-            yield blob
+def __getattr__(name: str):
+    if name in _DENSE_Q6K_EXPORTS:
+        import dense_q6k
+        return getattr(dense_q6k, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

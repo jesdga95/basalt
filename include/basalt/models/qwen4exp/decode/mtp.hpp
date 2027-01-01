@@ -105,6 +105,10 @@ public:
     void note_candidates(const int32_t* ids, int n);
     /// At most this many drafts per round (below max_t - 1): a window longer than the MTP's comes from elsewhere.
     void set_max_drafts(int k) { max_drafts_ = k; }
+    /// The auto-sized cache narrowed the verify window below the width this was loaded with: the drafter's row
+    /// buffers, and the drafts `draft` fills, follow the window's rows. Set before the first round (the start's
+    /// narrowing happens in load/cache_size.cpp, before the decode stage captures anything).
+    void narrow_rows(int rows) { if (rows >= 1 && rows < max_t_) max_t_ = rows; }
     /// With one draft a round, its forward also copies the draft row's pre-head hidden (the row that proposed T1)
     /// into the buffer `draft_hidden` reads; set before `prewarm`, so the copy is in the captured graphs.
     void set_capture_hidden(bool on) { capture_h_ = on; }
@@ -195,13 +199,9 @@ public:
     /// `lazy`: a store's ring is backed from its owner's pool as the sequence grows (`store_arena`, which the slot's session
     /// maps and gives back with its cells), instead of whole at load.
     void set_stores(int n, std::vector<int64_t> cells = {}, bool lazy = false) { n_stores_ = n; store_cells_ = std::move(cells); lazy_stores_ = lazy; }
-    /// store_floor_bytes of store `id` (a slot's, or main_store()) as load laid it out: 0 for a store it did not make.
-    uint64_t store_floor_bytes(int id, uint64_t gran, int64_t positions) const;
     /// The elastic working K/V without stores, sized from the flags before load (0 for a nonelastic ring).
     static uint64_t working_floor_bytes(const ModelGeometry& g, int64_t max_cells, int max_t, int64_t window, uint64_t gran,
                                         int64_t positions);
-    /// The corresponding bytes from the loaded state (0 without an elastic working K/V).
-    uint64_t working_floor_bytes(uint64_t gran, int64_t positions) const;
     KvArena* store_arena(int id) const { return id >= 0 && (size_t) id < store_arena_.size() ? store_arena_[(size_t) id] : nullptr; }
     int main_store() const { return n_stores_; }
     bool use_store(int id, std::string& err);

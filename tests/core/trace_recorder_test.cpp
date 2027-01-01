@@ -7,9 +7,9 @@
 // names, and stop().
 #include "basalt/core/trace_recorder.hpp"
 #include "basalt/core/trace.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/system.hpp"
 
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>

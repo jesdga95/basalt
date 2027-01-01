@@ -11,6 +11,7 @@
 #include "basalt/kernels/cpu/kq_avx2.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include "basalt/ggml/ggml.h"
 #include "basalt/platform/compiler.hpp"
@@ -19,13 +20,10 @@
 
 #include <algorithm>
 #include <cctype>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <random>
 #include <string>
 #include <vector>
 
@@ -93,6 +91,7 @@ int check_q8k_quant();
 int check_mxfp4(int gu, int seed);
 int check_gemma4(cudaStream_t s);
 int check_gateless(cudaStream_t s);
+int check_lead_peer(cudaStream_t s);
 int bench_gu(cudaStream_t s);
 int check_down_colmajor(cudaStream_t s);
 int bench_down_sparse(cudaStream_t s);

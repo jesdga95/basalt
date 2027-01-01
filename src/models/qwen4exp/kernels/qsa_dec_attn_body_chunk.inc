@@ -140,7 +140,8 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
     // this block's cell ids are requested before the width is known (ids past the width are read in bounds and
     // unused), then the query heads' registers (8 of the 256 dimensions per lane)
     const int cell = (t < CHUNK && c0 + t < a.cap) ? ids[c0 + t] : 0;
-    const int n_ids = __ldg(step + kStepWidth);
+    // A read-only-cache hint lets the compiler hoist this load across the grid dependency wait.
+    const int n_ids = step[kStepWidth];
     float qr[G][8];
 #pragma unroll
     for (int h = 0; h < G; ++h) {

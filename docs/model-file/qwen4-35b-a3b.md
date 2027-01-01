@@ -26,6 +26,10 @@ python3 tools/convert/convert.py --checkpoint Qwen4-35B-A3B --splice I8.basalt -
 python3 tools/convert/convert.py --one-copy --splice HEAD.basalt --out Qwen4-35B-A3B-NVFP4.basalt
 ```
 
+To omit the checkpoint’s embedded MTP drafter, add `--no-checkpoint-mtp` to the standalone conversion in step 2.
+The pack’s `meta.sources` omits a separate draft-only file such as `draft.safetensors` and keeps any model shard
+that also supplies target weights.
+
 Without `--expert-stats` the experts are rounded without calibration data (per 16 values the UE4M3 scale of least squared error);
 `--expert-device cpu` (the default) runs the same rule on the CPU workers, much slower with error feedback. The pack records the
 rule in `meta.checkpoint.experts.repack`.
@@ -135,5 +139,5 @@ speed without drafting; with DFlash 2 the checkpoint's is 3-8% slower from a sho
   accept (neither side adds a BOS).
 - The drafter is BASE's `dflash2`, with `mtp/draft_vocab`. `hc_fp8`, `dense_i8` and `head_i8` are the published pack's own
   roundings of its weights and are not copied. The published pack is `--one-copy`, so without `hc_fp8` its MTP layer cannot run:
-  it is left out with a note (by `--exl3`, or by `--sections-from` in the GGUF route), and the pack drafts with DFlash 2 only,
-  so a layer split runs without a drafter ([drafting](../models/qwen4-35b-a3b.md#drafting)).
+  it is left out with a note (by `--exl3`, or by `--sections-from` with `--gguf` or `--checkpoint`), and the pack
+  drafts with DFlash 2 only, so a layer split runs without a drafter ([drafting](../models/qwen4-35b-a3b.md#drafting)).

@@ -20,7 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
-from batch_identity import run_slots as batch_slots  # noqa: E402
+from batch_identity import fixture_ids, run_slots as batch_slots  # noqa: E402
 
 PROMPTS = ("conv", "struct", "prose")
 
@@ -31,11 +31,6 @@ def default_fixtures(model: str) -> Path:
     if "inkling" in low and (base / "inkling2" / "conv.ids").is_file():
         return base / "inkling2"
     return base
-
-
-def fixture_ids(fixtures: Path, name: str) -> str:
-    line = (fixtures / f"{name}.ids").read_text().splitlines()[0].strip()
-    return ",".join(t.strip() for t in line.split(",") if t.strip())
 
 
 class Engine:

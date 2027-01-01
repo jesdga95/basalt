@@ -6,6 +6,8 @@
 
 #include <cuda_runtime.h>
 
+#include "basalt/platform/clock.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +15,7 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -72,7 +75,7 @@ void test_peer_exchange() {
     cudaSetDevice(0);
     (void) cudaGetLastError();   // an access that was enabled before is not an error here
     for (const int width : {1024, 3072}) {
-        const int rows_list[] = {1, 3, 8, 16, 17, 33, 64};
+        const int rows_list[] = {1, 3, 8, 16, 17, 33, 64, 65, 100, 128};
         // main card (device 0)
         cudaSetDevice(0);
         cudaStream_t sm;
@@ -183,7 +186,7 @@ void test_peer_exchange() {
         std::snprintf(what, sizeof what, "peer exchange, width %d: the second card holds the choices that were sent", width);
         expect(bad_ids == 0, what);
         expect(*lost == 0, "peer exchange: no wait gave up");
-        std::printf("peer exchange, width %d: %d windows of 1..64 rows, %d layers each, %d bad rows, %d bad choice lists\n", width,
+        std::printf("peer exchange, width %d: %d windows of 1..128 rows, %d layers each, %d bad rows, %d bad choice lists\n", width,
                     windows, kLayers, bad_rows, bad_ids);
         cudaSetDevice(0);
         for (void* q : {(void*) done, (void*) sent, (void*) arrive, (void*) back, (void*) has, (void*) tab, (void*) host_rows,
@@ -199,7 +202,6 @@ void test_peer_exchange() {
     }
     cudaFreeHost(lost);
 }
-
 
 void enable_peer_access(int a, int b) {
     for (const auto& way : {std::pair<int, int>{a, b}, std::pair<int, int>{b, a}}) {
@@ -549,7 +551,6 @@ void stress_peer_return(int peer, int windows) {
     cudaFreeHost(lost);
 }
 
-
 // `bench [card]`: what a layer's return takes on the second card (device `peer`, the main card device 0), by rows of a window of ten
 // experts a row and by how many of its pairs the second card computed: the whole buffer through the copy engine (what the return
 // was) against the plan's rows by kernel, 32 in a row inside a graph as a chain runs them; `idle` is the kernel's launch with
@@ -634,6 +635,7 @@ void bench_return(int peer) {
     cudaSetDevice(0);
 }
 
+#include "dual_exchange_cases.inc"
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -655,6 +657,9 @@ int main(int argc, char** argv) {
         std::printf("peer exchange: needs two cards that reach each other (skipped)\n");
         return 77;
     }
+    int ok02 = 0, ok20 = 0;
+    if (n >= 3 && cudaDeviceCanAccessPeer(&ok02, 0, 2) == cudaSuccess && cudaDeviceCanAccessPeer(&ok20, 2, 0) == cudaSuccess)
+        ok02 = ok02 && ok20;
     try {
         if (bench) {
             bench_return(peer);
@@ -666,6 +671,12 @@ int main(int argc, char** argv) {
             return g_fail ? 1 : 0;
         }
         test_peer_exchange();
+        if (ok02) test_dual_exchange();
+        else std::printf("dual peer exchange: needs three cards that reach the first one (skipped)\n");
+        if (ok02) {
+            bench_exchange(1);
+            bench_exchange(2);
+        }
         test_peer_return();
         stress_peer_return(peer, 25);   // a short run; `stress [card] [windows]` is the long one
     } catch (const std::exception& e) {

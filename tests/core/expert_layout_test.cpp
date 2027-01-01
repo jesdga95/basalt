@@ -7,6 +7,7 @@
 //      the formats are refused; columns past the fifth are ignored before v7.
 //   3. v7's sixth column, the up rows' type: a mixed layer's offsets and sizes, a missing column and a mix that
 //      cannot share a layer refused.
+//   4. Tensor mode's halves: a copy leaves the process-wide layout whole, and halving that layout gives the same copy.
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -191,7 +192,7 @@ void per_expert() {
     bad_max.replace(bad_max.find(needle), needle.size(), repl);
     check(!load(bad_max, 2, 3, err), "v8 layer max_blob mismatch is refused");
 
-    // Qwen4-35B-A3B geometry (2048 x 512) v8 per-expert PAIR1 layout + Exl3ExpertDesc parity across all 21 rates
+    // Qwen4-35B-A3B geometry (2048 x 512) v8 per-expert PAIR1 layout + Exl3ExpertDesc parity across all 25 rates
     err.clear();
     const int t38 = c::kStqPairTypeBase + (38 - 24) / 2;
     const int t42 = c::kStqPairTypeBase + (42 - 24) / 2;
@@ -217,8 +218,8 @@ void per_expert() {
     bool desc_ok = true;
     for (int gn = c::kStqPairMinN; gn <= c::kStqPairMaxN; gn += 2) {
         const int dn = (gn + 2 <= c::kStqPairMaxN) ? gn + 2 : gn;
-        const int gt = c::kStqPairTypeBase + (gn - 24) / 2;
-        const int dt = c::kStqPairTypeBase + (dn - 24) / 2;
+        const int gt = c::stq_pair_type_from_n(gn);
+        const int dt = c::stq_pair_type_from_n(dn);
         const auto lay = basalt::kernels::exl3_expert_layout(gt, dt, 2048, 512);
         const auto desc = basalt::kernels::exl3_expert_desc_pair1(gt, dt, 2048, 512);
         desc_ok = desc_ok && desc.gu_n == gn && desc.d_n == dn && desc.up_off == lay.up_off &&
@@ -226,7 +227,33 @@ void per_expert() {
                   desc.vec_off == lay.bytes - c::exl3_vec_bytes(2048, 512) && desc.gu_mult != 0 &&
                   desc.d_mult != 0;
     }
-    check(desc_ok, "exl3_expert_desc_pair1 matches exl3_expert_layout across all 21 PAIR1 rates (2048x512)");
+    check(desc_ok, "exl3_expert_desc_pair1 matches exl3_expert_layout across all 25 PAIR1 rates (2048x512)");
+}
+
+// ---- 4. tensor mode's halves
+void halves() {
+    namespace c = basalt::kernels::cpu;
+    std::string err;
+    c::NativeFmt full, half;
+    check(c::native_fmt(40, 40, 2048, 512, full, err) && c::native_fmt(40, 40, 2048, 256, half, err), "NVFP4 formats" + err);
+    std::ostringstream text;
+    text << "# experts v7 (n_expert 3)\n";
+    for (int l = 0; l < 2; ++l) text << l << " 40 40 " << l * 3 * full.bytes << " " << full.bytes << " 40\n";
+    check(c::expert_layout_load_text(text.str(), 2, 3, err, 2048, 512), "an NVFP4 2048 x 512 layout loads: " + err);
+    const auto same = [](const ExpertLayout& L, const c::NativeFmt& f) {
+        return L.total == 6 * f.bytes && L.max_blob == f.bytes && L.offset[1] == 3 * f.bytes && L.bytes[0] == f.bytes &&
+               L.fmt[0].n_ff == f.n_ff && L.fmt[1].n_ff == f.n_ff;
+    };
+    ExpertLayout copy;
+    check(c::expert_layout_halved(c::expert_layout(), copy, err) && same(copy, half), "the copy holds the halves");
+    check(same(c::expert_layout(), full), "the process-wide layout stays whole");
+    {
+        const c::ExpertLayoutScope scope(copy);
+        check(same(c::expert_layout(), half), "a scope holds the halves");
+    }
+    check(same(c::expert_layout(), full), "the end of the scope restores the whole layout");
+    check(c::expert_layout_halve_ff(err) && same(c::expert_layout(), half), "halving the process-wide layout gives the same");
+    check(!c::expert_layout_halve_ff(err) && same(c::expert_layout(), half), "a second halving is refused and changes nothing");
 }
 }  // namespace
 
@@ -240,6 +267,7 @@ int main(int argc, char** argv) {
     refusals();
     mixed();
     per_expert();
+    halves();
     std::printf(g_fail ? "expert_layout_test: %d FAILED\n" : "expert_layout_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

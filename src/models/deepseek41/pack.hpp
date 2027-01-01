@@ -8,11 +8,13 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace basalt::models::deepseek41 {
 
 struct Geometry {
+    int adapter_rank = 0;   ///< the highest rank an adapter has at a place; 0: the start has none
     int n_layers = 0, n_embd = 0, n_vocab = 0;
     int n_head = 0, head_dim = 0, rope_dim = 0, q_lora = 0, window = 0;
     int o_groups = 0, o_lora = 0;
@@ -64,7 +66,8 @@ struct EngramInfo {
     std::string path;              ///< the part file that holds the table
     uint64_t file_offset = 0;      ///< offset of row 0 in `path`
     uint64_t rows = 0;
-    int type = 20;                 ///< ggml row type: IQ4_NL (20), Q5_K (13), Q6_K (14), MXFP4 (39) or MXFP8 (43)
+    int type = 20;                 ///< ggml row type: IQ4_NL (20), Q5_K (13), Q6_K (14), MXFP4 (39), MXFP8 (43),
+                                   ///< Q2_0 (42) or Q4_K (12)
     uint32_t row_bytes = 144;
     int row_values = 256;
     std::vector<int> layers;       ///< model layers with an Engram
@@ -90,6 +93,54 @@ struct Pack {
         return find("blk." + std::to_string(layer) + "." + suffix);
     }
 };
+
+/// True when `name` is a layer router weight (`*.ffn_gate_inp.weight`).
+inline bool is_router_weight(const std::string& name) {
+    constexpr std::string_view kSuf = "ffn_gate_inp.weight";
+    return name.size() > kSuf.size() && name.compare(name.size() - kSuf.size(), kSuf.size(), kSuf) == 0;
+}
+
+/// Checks whether every F32 element in `[off, off + bytes)` of `fd` has zero low 16 bits (exact BF16 representation).
+bool f32_range_is_bf16(int fd, uint64_t off, uint64_t bytes, bool& exact, std::string& err);
+
+/// Validates a non-EXL3 routed expert layer for the prompt MMQ path: both layer types and, when `has_per_expert()` is
+/// set, every individual expert's gate/up and down types must fit MMQ and match the layer's uniform MMQ dispatch types.
+template <typename FitsFn>
+inline bool validate_mmq_expert_layer(const ExpertLayer& e, int layer, int64_t n_ff_exp, int64_t n_embd,
+                                      FitsFn&& fits, std::string& err) {
+    const int64_t gu_rows = 2 * n_ff_exp;
+    if (!fits(e.gu_type, gu_rows) || !fits(e.d_type, n_embd)) {
+        err = "deepseek41: layer " + std::to_string(layer) +
+              ": the prompt MMQ path does not cover expert format (" + std::to_string(e.gu_type) + "/" +
+              std::to_string(e.d_type) + ")";
+        return false;
+    }
+    if (!e.has_per_expert()) return true;
+    const size_t n = e.expert_bytes.size();
+    if (e.expert_gu_type.size() != n || e.expert_d_type.size() != n) {
+        err = "deepseek41: layer " + std::to_string(layer) +
+              ": malformed per-expert format table for the prompt MMQ path";
+        return false;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const int gu = e.expert_gu_type[i];
+        const int dn = e.expert_d_type[i];
+        if (!fits(gu, gu_rows) || !fits(dn, n_embd)) {
+            err = "deepseek41: layer " + std::to_string(layer) + " expert " + std::to_string(i) +
+                  ": the prompt MMQ path does not cover expert format (" + std::to_string(gu) + "/" +
+                  std::to_string(dn) + ")";
+            return false;
+        }
+        if (gu != e.gu_type || dn != e.d_type) {
+            err = "deepseek41: layer " + std::to_string(layer) + " expert " + std::to_string(i) +
+                  ": mixed per-expert MMQ formats (" + std::to_string(gu) + "/" + std::to_string(dn) +
+                  " vs layer " + std::to_string(e.gu_type) + "/" + std::to_string(e.d_type) +
+                  ") are not supported on the prompt MMQ path";
+            return false;
+        }
+    }
+    return true;
+}
 
 /// Opens the pack and fills `p`. False with `err` when it is not a DeepSeek-V4.1 pack or is malformed.
 bool open_pack(const std::string& path, Pack& p, std::string& err);

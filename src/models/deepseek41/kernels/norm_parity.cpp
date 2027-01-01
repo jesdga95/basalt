@@ -71,6 +71,10 @@ int main() {
             hc_pre_rms_norm(s.p + (size_t) start * kHcMult * ND, pre.p + (size_t) start * kHcCoef, kHcCoef, w.p, T, ND, kEps,
                             c2.p, o2.p, nullptr);
             auto a = o1.down(), b = o2.down();
+            hc_pre_rms_norm(s.p + (size_t) start * kHcMult * ND, pre.p + (size_t) start * kHcCoef, kHcCoef, w.p, T, ND, kEps,
+                            nullptr, c2.p, nullptr);
+            const auto only = c2.down();
+            bitwise = bitwise && !std::memcmp(b.data(), only.data(), b.size() * sizeof(float));
             bitwise = bitwise && !std::memcmp(a.data(), got.data() + (size_t) start * ND, a.size() * 4);
             bitwise = bitwise && !std::memcmp(b.data(), nrm_h.data() + (size_t) start * ND, b.size() * 4);
         }

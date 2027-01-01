@@ -9,6 +9,20 @@ const shortGpu = s => String(s || "").replace(/^NVIDIA\s+/i, "").replace(/^GeFor
 const shortCpu = s => String(s || "").replace(/\((R|TM)\)/gi, "").replace(/\s+\d+-Core Processor$/i, "")
   .replace(/\s+CPU\s+@.*$/i, "").replace(/\s+Processor$/i, "").replace(/\s+/g, " ").trim();
 
+/* ---- the GPUs a model runs on, as rows of the hardware list; the whole list when the state does not say which. The engine names its
+   own by PCI address, a pool has one GPU for each replica, and a model's gpu_ids are nvidia-smi's numbers, as the list's are ---- */
+const busKey = bus => String(bus || "").split(/[:.]/).map(x => parseInt(x, 16)).join(":");
+function modelGpus(state, id) {
+  const S = state || {}, all = (S.hardware_static || {}).gpus || [], eng = S.engine || {}, shown = eng.model === id;
+  const pool = shown && S.replicas && S.replicas.length ? S.replicas : null;
+  const byBus = shown && !pool && !!eng.gpus && all.every(g => g.bus), key = g => byBus ? busKey(g.bus) : g.index;
+  const row = (S.models || []).find(m => m.id === id) || {};
+  const want = new Set(byBus ? String(eng.gpus).split(",").map(busKey) : pool ? pool.map(r => r.gpu) : (row.basalt || {}).gpu_ids || []);
+  const used = all.filter(g => want.has(key(g)));
+  return want.size && used.length === want.size ? used : all;
+}
+const gpuNames = (state, id) => modelGpus(state, id).map(g => shortGpu(g.name)).filter(Boolean).join(" + ");
+
 /* ---- prompt reads: a request that read at least MIN_READ new tokens has a read rate worth showing; the headline, the best and
    its fallback all use that rule ---- */
 const MIN_READ = 512;
@@ -76,10 +90,17 @@ const BTBar = (function () {
     eye: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="1.5"/><circle cx="8.5" cy="10" r="1.5"/><path d="m4 17 5-4 4 3 3-2.5 4 3.5"/></svg>`,   // the landing page's Images icon
     film: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="1.5"/><path d="m16 10.5 5-3v9l-5-3z"/></svg>`,   // and its Video icon
     globe: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M2 8h12"/><path d="M8 2c1.9 1.8 2.6 3.8 2.6 6S9.9 12.2 8 14c-1.9-1.8-2.6-3.8-2.6-6S6.1 3.8 8 2z"/></svg>`,
-    dots: `<svg width="16" height="4" viewBox="0 0 16 4" aria-hidden="true"><circle cx="2" cy="2" r="1.5" fill="currentColor"/><circle cx="8" cy="2" r="1.5" fill="currentColor"/><circle cx="14" cy="2" r="1.5" fill="currentColor"/></svg>`,
+    // the bar's own row of icons, one grid of 24 and one stroke
+    chat: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 11.6a8 8 0 0 1-8.2 7.9c-1.3 0-2.6-.3-3.7-.8L4 20l1.4-4.1a7.6 7.6 0 0 1-1.1-4.3 8 8 0 0 1 8.1-7.6 8 8 0 0 1 8.1 7.6z"/></svg>`,
+    share: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14.5V3.8M7.8 7.8 12 3.6l4.2 4.2M4.5 12.5v6a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-6"/></svg>`,
+    cog: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 5.3L10.5 2.9L13.5 2.9L13.7 5.3L15.6 6.1L17.3 4.5L19.5 6.7L17.9 8.4L18.7 10.3L21.1 10.5L21.1 13.5L18.7 13.7L17.9 15.6L19.5 17.3L17.3 19.5L15.6 17.9L13.7 18.7L13.5 21.1L10.5 21.1L10.3 18.7L8.4 17.9L6.7 19.5L4.5 17.3L6.1 15.6L5.3 13.7L2.9 13.5L2.9 10.5L5.3 10.3L6.1 8.4L4.5 6.7L6.7 4.5L8.4 6.1z"/><circle cx="12" cy="12" r="2.9"/></svg>`,
+    dots: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><g fill="currentColor" stroke="none"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></g></svg>`,
+    restart: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.6 13.4a7.8 7.8 0 1 1-1.9-6.7L20 9M20 4.2V9h-4.8"/></svg>`,
+    down: `<svg class="ic dn" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg>`,
   };
 
   let top = null, page = "console", M = null, locked = false, seen = false, lastName = "", last = "";
+  let restart = 0;       // since when the config file on disk waits for a restart; 0: it does not
   let open = null, copied = false, copiedModel = null, copiedBuild = false, copyTimer = 0, modelCopyTimer = 0, buildCopyTimer = 0;
   // a load or unload in flight: one post per click, the control says so until the models list shows it took (the model loading
   // or loaded, or no longer loaded); a failed post restores the controls and the bar says so
@@ -132,19 +153,25 @@ const BTBar = (function () {
     return m.id === ((M && M.engine) || {}).model && (live.state === "reading" || live.state === "generating" || live.queued > 0);
   }
 
-  // a model row's two icon buttons, each orange (on) while its state holds, its tooltip the action a click takes: power (loaded:
+  const startupFailed = () => (M && M.startup && M.startup.failed) || [];
+
+  // a model row's icon buttons, each orange (on) while its state holds, its tooltip the action a click takes: power (loaded:
   // Unload, which asks for its check first; else Load) and sleep (asleep: Wake up; else Sleep, off while not loaded). While the
-  // model serves, Unload and Sleep are off with the reason; while any load or control is in flight, every icon is off
+  // model serves, Unload and Sleep are off with the reason; while any load or control is in flight, every icon is off.
+  // A failed load can be tried again; a model the start-up checks refused can't, so its Load is off. An adapter entry has
+  // no power or sleep icon: it shares its base model's engine, so load, unload, sleep and wake act on the whole model.
   function rowView(m, v) {
-    const st = m.status.value, loaded = st === "loaded", asleep = loaded && !!m.asleep;
+    const st = m.status.value, loaded = st === "loaded", asleep = loaded && !!m.asleep, adapter = !!m.parent;
     const pend = pending && pending.id === m.id ? pending.path : null, held = !!v.busy, busy = loaded && rowBusy(m, v.live || {});
     const why = busy ? t("models.requestRunningOrQueued") : "";
     const word = (path, label) => pend === path ? ACT()[path][0] : label;
-    const power = loaded ? { act: "unrow", on: true, off: held || busy, title: why || word("v1/unload", t("topbar.unload")) }
-      : { act: "rload", on: false, off: held || !(st === "unloaded" || (st === "failed" && !m.status.error)),
+    const power = adapter ? null
+      : loaded ? { act: "unrow", on: true, off: held || busy, title: why || word("v1/unload", t("topbar.unload")) }
+      : { act: "rload", on: false, off: held || !(st === "unloaded" || (st === "failed" && !startupFailed().some(f => f.model === m.id))),
           title: st === "loading" ? t("ui.loading") : word("v1/load", t("ui.load")) };
     // a model parked in RAM wakes through a load, which swaps it in beside the others
-    const sleep = asleep ? { act: "rwake", on: true, off: held || busy, title: why || (pend === "v1/load" || pend === "wake" ? ACT().wake[0] : t("topbar.wakeModel")) }
+    const sleep = adapter ? null
+      : asleep ? { act: "rwake", on: true, off: held || busy, title: why || (pend === "v1/load" || pend === "wake" ? ACT().wake[0] : t("topbar.wakeModel")) }
       : { act: "rsleep", on: false, off: held || !loaded || busy, title: loaded ? why || word("sleep", t("topbar.sleepModel")) : t("topbar.sleepModel") };
     return { power, sleep };
   }
@@ -168,8 +195,8 @@ const BTBar = (function () {
     else if (none) { if (models.some(m => m.status.value === "failed")) { word = t("ui.loadFailed"); s = "offline"; } }
     // asleep while no loaded model is awake: with several loaded the shown one may sleep beside another that serves
     else if (live.state === "asleep" && !models.some(m => m.status.value === "loaded" && !m.asleep)) { word = t("ui.asleep"); s = "idle"; icon = "zzz"; }
-    else { word = t("topbar.ready"); s = "online"; icon = "ready"; }   // ready: the picker's outline turns green (the word stays as its label)
-    const refused = (M.startup && M.startup.failed) || [];
+    else { word = t("topbar.ready"); s = "online"; icon = "ready"; }   // ready: the outline turns green (the word stays as its label)
+    const refused = startupFailed();
     if (refused.length) tip = refused.map(f => `${f.model}: ${f.error}`).join("\n");
     // two or more loaded (a model parked in RAM is not): the bar counts them instead of naming one
     const n = models.filter(m => m.status.value === "loaded" && m.parked_mib == null).length;
@@ -177,7 +204,7 @@ const BTBar = (function () {
              count: ((live.slots || {}).active) || 0 };
   }
 
-  /* what the Bench panel and card show: the loaded model, the cards, the host and the engine build */
+  /* what the Bench panel and card show: the loaded model, its GPUs, the host and the engine build */
   // the build, as the tag copies it: v0.10.0 (2b6848c5cb); for the card: v0.10.0 · 2b6848c5cb (the commit when the binary names one)
   const buildText = b => `v${b.version}${b.commit ? ` (${b.commit})` : ""}`;
   const buildOf = b => b && b.version ? [`v${b.version}`, b.commit || ""].filter(Boolean).join(" \u00b7 ") : "";
@@ -186,17 +213,17 @@ const BTBar = (function () {
     if (!M || !M.live) return null;
     const best = M.best || {}, dec = best.decode, pre = bestRead(best, M.requests || []);
     if (!(dec && isNum(dec.tok_s)) && !(pre && isNum(pre.tok_s))) return null;
-    const r = rig();
-    return { model: (M.engine || {}).model || lastName, dec: dec && isNum(dec.tok_s) ? Math.round(dec.tok_s) : null,
-             pre: pre && isNum(pre.tok_s) ? Math.round(pre.tok_s) : null, gpu: r.gpu, cpu: r.cpu, build: r.build };
+    const r = rig(), model = (M.engine || {}).model || lastName;
+    return { model, dec: dec && isNum(dec.tok_s) ? Math.round(dec.tok_s) : null,
+             pre: pre && isNum(pre.tok_s) ? Math.round(pre.tok_s) : null, gpu: gpuNames(M, model), cpu: r.cpu, build: r.build };
   }
   // ready: a model loaded and awake to run against; busy: a request reading, generating or waiting
   function rig() {
     const st = (M && M.hardware_static) || {}, hw = (M && M.hardware) || {}, live = (M && M.live) || {};
-    const gpu = (st.gpus || []).map(g => shortGpu(g.name)).filter(Boolean).join(" + ");
     const ram = isNum(hw.ram_total) && hw.ram_total > 0 ? `${Math.round(hw.ram_total / 1024 ** 3)} GB RAM` : "";
     const cpu = [shortCpu(st.cpu_name), ram].filter(Boolean).join("  /  ");
     const m = M && (M.models || []).find(x => x.status.value === "loaded" && !x.asleep);
+    const gpu = gpuNames(M, m ? m.id : "");
     const busy = live.state === "reading" || live.state === "generating" || live.state === "loading" || live.queued > 0 || (((live.slots || {}).active) || 0) > 0;
     return { model: m ? m.id : "", ready: !!m && live.state !== "asleep", busy, gpu, cpu, build: buildOf(M && M.build) };
   }
@@ -220,18 +247,21 @@ const BTBar = (function () {
       // "Copied" lies over the facts line, which keeps its place, so the row does not move
       const done = cp ? `<span class="fx cp">${esc(t("topbar.copied"))}</span>` : "";
       const line = facts ? `<span class="fxw"><span class="fx${cp ? " gone" : ""}">${facts}</span>${done}</span>` : done;
-      const power = ib(m.id, r.power, ICO.power);
-      return `<div class="mi md" role="group" title="${esc([m.id, tip, more].filter(Boolean).join("\n"))}" aria-label="${esc(`${m.id}, ${tip}`)}">`
-        + `<button type="button" class="tx${cp ? " ok" : ""}" data-k="rcopy:${esc(m.id)}" data-act="rcopy" data-id="${esc(m.id)}" title="${esc(t("topbar.copyModelTitle"))}" aria-label="${esc(`${m.id}, ${t("topbar.copyModelTitle")}`)}">`
-        + `<span class="nm"><span>${esc(m.id)}</span><i class="ci">${cp ? ICO.check : ICO.copy}</i></span>${line}</button>${power}${ib(m.id, r.sleep, ICO.sleep)}</div>`;
+      const rowName = m.parent ? `${m.id} (adapter)` : m.id;
+      const tail = m.parent ? `<span class="ad${m.status.value === "loaded" ? " on" : ""}">adapter</span>` : `${r.power ? ib(m.id, r.power, ICO.power) : ""}${r.sleep ? ib(m.id, r.sleep, ICO.sleep) : ""}`;
+      const copyLabel = esc(`${m.id}, ${t("topbar.copyModelTitle")}`);
+      return `<div class="mi md${m.parent ? " sub" : ""}" role="group" title="${esc([rowName, tip, more].filter(Boolean).join("\n"))}" aria-label="${esc(`${rowName}, ${tip}`)}">`
+        + `<button type="button" class="tx${cp ? " ok" : ""}" data-k="rcopy:${esc(m.id)}" data-act="rcopy" data-id="${esc(m.id)}" title="${copyLabel}" aria-label="${copyLabel}">`
+        + `<span class="nm"><span>${esc(m.id)}</span><i class="ci">${cp ? ICO.check : ICO.copy}</i></span>${line}</button>${tail}</div>`;
     }).join("");
-    return pp(" mdl", rows, t("topbar.models"), "dialog");
+    return pp(" mdl r", rows, t("topbar.models"), "dialog");
   }
   function morePop(v) {
     const langs = Object.keys(BTI18N.names).map(c => `<button type="button" class="mi lng" role="menuitemradio" aria-checked="${c === BTI18N.lang}" data-k="l:${c}" data-lang="${c}">`
       + `<span class="tx">${esc(BTI18N.names[c])}</span>${c === BTI18N.lang ? ICO.check : ""}</button>`).join("");
     return pp(" r", `<div class="lab">${esc(t("topbar.address"))}</div><div class="fld"><span>${esc(location.host)}</span>`
       + `<button type="button" data-k="copy" data-act="copy" class="${copied ? "ok" : ""}" aria-label="${esc(t("topbar.copyAddress"))}" title="${esc(t("topbar.copyAddress"))}">${copied ? ICO.check : ICO.copy}</button></div>`
+      + `<div class="hr"></div><button type="button" class="mi lng" role="menuitemcheckbox" aria-checked="${!BTBuddy.hidden()}" data-k="buddy" data-act="buddy"><span class="tx">${esc(t("topbar.buddy"))}</span>${BTBuddy.hidden() ? "" : ICO.check}</button>`
       + `<div class="hr"></div><div class="lab">${ICO.globe}<span>${esc(t("topbar.language"))}</span></div><div style="height:6px"></div>${langs}`, t("topbar.menu"));
   }
   function sharePop(v) {
@@ -240,24 +270,28 @@ const BTBar = (function () {
       + `<button type="button" class="mi" data-k="s:bench" data-act="bench"><span class="tx">${esc(t("topbar.bench"))}</span></button>`, t("topbar.share"));
   }
   function markup() {
-    if (locked && !M) return `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></a>${verTag()}<span class="sep"></span><span class="locked">${esc(t("ui.locked"))}</span>`;
+    if (locked && !M) return `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></a>${verTag()}<span class="locked">${esc(t("ui.locked"))}</span>`;
     const v = view();
     if (v.name) lastName = v.name;
     const nm = v.name || (v.off ? lastName : "");
     const name = nm ? `<span class="mn${v.off ? " off" : ""}">${esc(nm)}</span>` : v.off ? "" : `<span class="mn off">${esc(t("topbar.selectModel"))}</span>`;
-    // asleep reads as an icon, ready as the picker's green outline (the word stays as the label); every other state keeps its word
-    const word = v.icon === "ready" ? `<span class="sr">${esc(v.word)}</span>`
-      : v.icon ? `<span class="stx ic" data-s="${v.s}" role="img" aria-label="${esc(v.word)}" title="${esc(v.word)}">${ICON[v.icon]}</span>`
-      : v.word ? `<span class="stx" data-s="${v.s}">${nm || !v.off ? "· " : ""}${esc(v.word)}</span>` : "";
-    const modelBtn = `<button type="button" class="t btn q mdl" data-s="${v.icon || ""}" data-k="model" data-dd="model" aria-haspopup="dialog" aria-expanded="${open === "model"}"${v.off || !v.models.length ? " disabled" : ""}${v.tip ? ` title="${esc(v.tip)}"` : ""}>${name}${word}</button>`;
+    // the status is the outline's colour; its word stands beside the name, except that asleep reads as an icon and ready only as
+    // the button's label, and a load's percentage has its word there
+    const word = v.icon === "zzz" ? `<span class="stx ic" role="img" aria-label="${esc(v.word)}" title="${esc(v.word)}">${ICON.zzz}</span>`
+      : v.word ? `<span class="${v.icon === "ready" ? "sr" : /%$/.test(v.word) ? "stx pct" : "stx"}">${esc(v.word)}</span>${/%$/.test(v.word) ? `<span class="sr">${esc(t("ui.loading"))}</span>` : ""}` : "";
+    const modelBtn = `<button type="button" class="t" data-s="${v.s || "idle"}" data-k="model" data-dd="model" aria-haspopup="dialog" aria-expanded="${open === "model"}"${v.off || !v.models.length ? " disabled" : ""} title="${esc(v.tip || nm)}">${name}${word}${v.off || !v.models.length ? "" : ICO.down}</button>`;
     const n = !v.off && v.count > 0 ? `<span class="cnt">${v.count}</span>` : "";
     const cur = p => p === page ? ' aria-current="page"' : "";
+    // one of the bar's icons: `attrs` say what a press does, a menu of its own (`pop`) hangs under it
+    const icon = (k, label, svg, attrs, cls = "") => `<button type="button" class="tb${cls}" data-k="${k}" ${attrs} title="${esc(label)}" aria-label="${esc(label)}">${svg}</button>`;
+    const menu = (k, label, svg, pop) => `<div class="dd"${open === k ? " data-open" : ""}>${icon(k, label, svg, `data-dd="${k}" aria-haspopup="menu" aria-expanded="${open === k}"`)}${open === k ? pop(v) : ""}</div>`;
+    const chatOpen = typeof BTChat !== "undefined" && !!BTChat && BTChat.isOpen();
     return `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></a>${verTag()}<span class="sep"></span>`
-      + `<div class="dd"${open === "model" ? " data-open" : ""}>${modelBtn}${open === "model" ? modelPop(v) : ""}</div><span class="grow"></span>`
-      + `<nav class="nav" aria-label="${esc(t("topbar.pages"))}"><a href="./" data-view="console"${cur("console")}>${esc(t("topbar.console"))}</a><a href="api-monitor" data-view="requests"${cur("requests")}>${esc(t("topbar.requests"))}${n}</a>`
-      + `<button type="button" class="chatnav" data-act="chat" aria-expanded="${typeof BTChat !== "undefined" && !!BTChat && BTChat.isOpen()}" aria-controls="chat">${esc(t("topbar.chat"))}</button></nav>`
-      + `<span class="sep"></span><div class="dd"${open === "share" ? " data-open" : ""}><button type="button" class="btn" data-k="share" data-dd="share" aria-haspopup="menu" aria-expanded="${open === "share"}">${esc(t("topbar.share"))}</button>${open === "share" ? sharePop(v) : ""}</div>`
-      + `<div class="dd"${open === "more" ? " data-open" : ""}><button type="button" class="t dots btn q" data-k="more" data-dd="more" aria-haspopup="menu" aria-expanded="${open === "more"}" aria-label="${esc(t("topbar.menu"))}">${ICO.dots}</button>${open === "more" ? morePop(v) : ""}</div>`;
+      + `<nav class="nav" aria-label="${esc(t("topbar.pages"))}"><a href="./" data-view="console"${cur("console")}>${esc(t("topbar.console"))}</a><a href="api-monitor" data-view="requests"${cur("requests")}>${esc(t("topbar.requests"))}${n}</a></nav>`
+      + `<span class="grow"></span><div class="dd model"${open === "model" ? " data-open" : ""}>${modelBtn}${open === "model" ? modelPop(v) : ""}</div><span class="sep"></span>`
+      + `<div class="tools">${icon("chat", t("topbar.chat"), ICO.chat, `data-act="chat" aria-expanded="${chatOpen}" aria-controls="chat"`)}${menu("share", t("topbar.share"), ICO.share, sharePop)}`
+      + (restart ? icon("restart", t("topbar.restart"), ICO.restart, 'data-act="config" aria-haspopup="dialog"', Date.now() - restart < 500 ? " rs in" : " rs") : "")
+      + `${icon("config", t("cfg.title"), ICO.cog, 'data-act="config" aria-haspopup="dialog"')}${menu("more", t("topbar.menu"), ICO.dots, morePop)}</div>`;
   }
 
   function render() {
@@ -306,7 +340,9 @@ const BTBar = (function () {
       const b = M && M.build;
       if (b && b.version) copyText(buildText(b)).then(ok => { if (!ok) return; copiedBuild = true; render(); clearTimeout(buildCopyTimer); buildCopyTimer = setTimeout(() => { copiedBuild = false; render(); }, 1500); });
     }
+    else if (a === "buddy") { BTBuddy.hide(!BTBuddy.hidden()); open = null; render(); }
     else if (a === "chat") { open = null; render(); BTChat.toggle(); }
+    else if (a === "config") { open = null; render(); BTConfig.open(); }
     else if (a === "best") { const d = shareData(); if (d) { open = null; render(); BTShare.open(d); } }
     else if (a === "bench") { open = null; render(); BTBench.open(rig); }
   }
@@ -332,6 +368,7 @@ const BTBar = (function () {
   // the state object, as streamed; null when the server is offline or locked
   function update(state, isLocked) {
     M = state; locked = !!isLocked; seen = true;
+    restart = M && M.config_restart ? restart || Date.now() : 0;
     if (M) settle(M.models || []);
     render();
   }

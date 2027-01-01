@@ -31,6 +31,8 @@
 // reference rounds to bf16 at every step; a draft only changes the speed (the target verifies every row).
 #pragma once
 
+#include "basalt/core/cell_copy.hpp"
+
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/elastic_array.hpp"
@@ -222,6 +224,8 @@ public:
     bool save_cells(std::vector<core::ConversationKv>& kv, int64_t positions, void* stream) const;
     /// Restores from kv[at..]; `at` moves past what it read. False when kv holds no drafter cells of that shape.
     bool restore_cells(const std::vector<core::ConversationKv>& kv, size_t& at, int64_t positions, void* stream);
+    bool cells_plan(const DsparkHook& from, int64_t positions, core::CellCopyPlan& plan, int device,
+                    cudaStream_t to_stream, cudaStream_t from_stream) const;
 
 private:
     friend class DsparkBatch;
@@ -313,6 +317,7 @@ public:
     model::Result draft(DsparkHook* const* hooks, const int32_t* anchors, const int64_t* pos, const int* n, int count,
                         void* stream);
     model::Result take(int slot, int pending, int32_t* ids, float* conf, int max_n, int& n);
+    void* pending_stream() const;
 
 private:
     void* dev(size_t bytes, bool& ok);

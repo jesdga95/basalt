@@ -23,8 +23,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <stdexcept>
 #include "basalt/log.hpp"
+#include "basalt/throw.hpp"
 
 namespace basalt::kernels {
 
@@ -107,7 +107,7 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
     const int hc_dim = (int) (s.hc * s.n_embd);
 
     if ((hc_dim & 1) != 0 || (hc_lr & 1) != 0)
-        throw std::invalid_argument("gr_read MMVF requires even hc*n_embd and hc_lr");
+        basalt::throw_invalid("gr_read MMVF requires even hc*n_embd and hc_lr");
     native_gr_rms_norm_weighted(R, w_norm, ws.xn, n_embd, hc, eps, stream);
     bf16_gemv_fp32_mmvf(ws.xn, w_down, ws.lo, hc_dim, hc_lr, stream);
     native_gr_down_silu(ws.lo, hc_lr, hc, stream);
@@ -130,6 +130,21 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
             std::exit(1);
         }
     }
+}
+
+namespace {
+__global__ void write_rows_kernel(float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj, int n, int hc) {
+    const size_t t = blockIdx.x, c = blockIdx.y;
+    const float w = 2.0f * (1.0f / (1.0f + expf(-(inj[t * hc + c] / (float) hc))));
+    float* r = R + (t * hc + c) * n;
+    for (int d = threadIdx.x; d < n; d += blockDim.x) r[d] = fmaf(bo[t * n + d], w, r[d]);
+}
+}  // namespace
+
+void gr_write_rows(float* R, const float* block_out, const float* inject, int rows, const GrShapes& s, void* stream) {
+    if (rows < 1) return;
+    write_rows_kernel<<<dim3((unsigned) rows, (unsigned) s.hc), 256, 0, (cudaStream_t) stream>>>(R, block_out, inject, (int) s.n_embd, (int) s.hc);
+    if (cudaPeekAtLastError() != cudaSuccess) basalt::throw_runtime("gr_write_rows: launch failed");
 }
 
 void gr_write(const float* R, const float* block_out, const float* inject, const GrShapes& s, float* R_out,

@@ -13,16 +13,10 @@
 namespace basalt::core::window_sync {
 
 /// a stream synchronize, timed as gpu_wait
-inline cudaError_t host_sync(cudaStream_t s) {
-    window_clock::Timer t(window_clock::Part::gpu_wait);
-    return cudaStreamSynchronize(s);
-}
+cudaError_t host_sync(cudaStream_t s);
 
 /// an event synchronize, timed as gpu_wait
-inline cudaError_t host_sync(cudaEvent_t e) {
-    window_clock::Timer t(window_clock::Part::gpu_wait);
-    return cudaEventSynchronize(e);
-}
+cudaError_t host_sync(cudaEvent_t e);
 
 /// a host loop spinning on mapped memory for the GPU: its whole span is gpu_wait
 class HostSpin {
@@ -36,9 +30,6 @@ private:
 };
 
 /// a graph replay, timed as launch
-inline cudaError_t timed_graph_launch(cudaGraphExec_t g, cudaStream_t s) {
-    window_clock::Timer t(window_clock::Part::launch);
-    return cudaGraphLaunch(g, s);
-}
+cudaError_t timed_graph_launch(cudaGraphExec_t g, cudaStream_t s);
 
 }  // namespace basalt::core::window_sync

@@ -69,9 +69,10 @@ int sources(Context& context) {
         if (!arena_src.ram_warning().empty())   // said before the load's numbers, which it explains
             basalt::log::warn("basalt generate", "%s", arena_src.ram_warning().c_str());
         basalt::log::info("basalt generate", "expert arena: %s", arena_src.note().c_str());
-        basalt::log::info("basalt generate", "loaded %.2f GiB at %.2f GiB/s",
-                     (double) basalt::kernels::cpu::expert_layout().total / (1024.0 * 1024 * 1024),
-                     arena_src.load_gib_per_second());
+        if (arena_src.load_gib_per_second() > 0)   // 0: another engine had filled the shared arena
+            basalt::log::info("basalt generate", "loaded %.2f GiB at %.2f GiB/s",
+                         (double) basalt::kernels::cpu::expert_layout().total / (1024.0 * 1024 * 1024),
+                         arena_src.load_gib_per_second());
         srcp = &arena_src;
     }
     // the pool is built once the start-up picks are known (below, with the resident RAM plan)

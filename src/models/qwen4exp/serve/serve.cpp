@@ -1,9 +1,11 @@
 // src/models/qwen4exp/serve/serve.cpp - Flash-Next's engine handed to the shared server: the slots' sessions, the model they
 // belong to, and the checks that run in place of serving.
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/model/batch_check.hpp"
+#include "basalt/model/session_check.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/loop_hooks.hpp"
@@ -41,7 +43,7 @@ private:
 }  // namespace
 
 int Engine::init_slots() {
-    rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
+    rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1) * (g.adapters != nullptr ? 2 : 1));
     if (tp.active) tp_rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
     sviews.assign(stages.size(), std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1)));
     // stage_evicted is sized in init_verify; kv_side() hands out pointers into it, so keep it here
@@ -213,16 +215,13 @@ void Engine::warm_batch_graphs() {
 }
 
 void Engine::warm_prompt_path(Session& s) {
-    if (solo() || turns || !stages.empty() || o.prefill_chunk <= 0 || kv_floor <= 0) return;
+    if (solo() || turns || !stages.empty() || o.prefill_chunk <= 0 || kv_floor <= 0 || o.kv_resident != 0) return;
     const auto t0 = Clock::now();
     const std::vector<float> usage = drive.d.usage;   // the warm prompts' routing must not seed the first request's adaptation
     // a pass of `n` tokens: only when its cells fit beside the cache as it is (no expert leaves the cache for them)
     const int64_t cells0 = basalt::core::session_kv_cells(slot_state(0));
-    int64_t read_n[2] = {0, 0};
-    int k = 0;
-    const auto pass = [&](int64_t n) {
+    const auto pass = [&](int64_t& n) {
         while (n > 1024 && slot_room_wanted(0, n) > 0) n -= 256;
-        read_n[k++ & 1] = n;
         if (slot_room_wanted(0, n) > 0) return false;
         std::vector<int32_t> ids((size_t) n);
         uint32_t x = 12345u;
@@ -246,14 +245,20 @@ void Engine::warm_prompt_path(Session& s) {
     // Keep explicit and ordinary auto chunks warm at their own shapes. Only cap oversized auto warmups before READY.
     constexpr int64_t kWarmChunk = 16384;
     const int64_t chunk = o.prefill_auto ? std::min<int64_t>(o.prefill_chunk, kWarmChunk) : o.prefill_chunk;
-    const int64_t n1 = std::min<int64_t>(chunk + 1, cap), n2 = std::min<int64_t>(chunk / 2 + 257, cap);
+    int64_t n1 = std::min<int64_t>(chunk + 1, cap), n2 = std::min<int64_t>(chunk / 2 + 257, cap);
+    // Exercise the small prefill just beyond the default verifier cutoff before
+    // READY. Neither large prompt loads all the kernels used by a short turn.
+    int64_t small = basalt::model::flag_default::short_read + 2;
+    const bool warmed_small = df_on && !mtp_on && !multi_gpu && ver.zero_doorbell() &&
+                              o.short_read < small - 1 && small < n1 && small < n2 && pass(small);
     const bool a = pass(n1);
     const bool b = pass(n2);
     drive.d.usage = usage;
     cudaDeviceSynchronize();
     (void) cudaGetLastError();
-    basalt::log::info("basalt serve", "prompt path warmed by two internal prompts of %lld and %lld tokens (%s) in %.1f s",
-                      (long long) read_n[0], (long long) read_n[1], a && b ? "both read" : "one or both skipped",
+    basalt::log::info("basalt serve", "prompt path warmup: %lld and %lld tokens (%s), short warmup %lld tokens in %.1f s",
+                      (long long) n1, (long long) n2, a && b ? "both read" : "one or both skipped",
+                      (long long) (warmed_small ? small : 0),
                       std::chrono::duration<double>(Clock::now() - t0).count());
 }
 
@@ -327,6 +332,7 @@ basalt::model::Result Session::prepare() {
         if (std::string e; !e_.hold_pool_floor(e)) return {basalt::model::Status::Error, e};
         e_.init_repro_kv_budget();
         e_.state_kv_ceiling();
+        e_.size_vision();
     }
     return {};
 }
@@ -344,7 +350,15 @@ int Engine::serve() {
     }
     if (o.diag_batch_check) {   // the diag drives batch windows over a post-window commit: it never wedges, and it
         warm_dflash2_commit();  // keeps its own memory layout - only the commit kernels' warm runs ahead of it
-        return batch_check(started);
+        const int result = batch_check(started);
+#ifdef BASALT_MTP_SLOT_CHECKS
+        if (result == 0 && ver.fold_on()) {
+            std::vector<Session*> fs;
+            for (const auto& s : started.sessions) fs.push_back(static_cast<Session*>(s.get()));
+            return fold_selftest(fs);
+        }
+#endif
+        return result;
     }
     warm_solo_graphs();
     warm_batch_graphs();
@@ -382,7 +396,28 @@ int Engine::batch_check(basalt::model::Started& started) {
         return 1;
     }
     std::printf("%s", bc.summary().c_str());
-    return bc.failed() ? 1 : 0;
+    if (bc.failed()) return 1;
+    basalt::model::SessionCopyCheck copy;
+    r = basalt::model::check_session_copy(ss.data(), (int) ss.size(), prompt, (int) std::max<int64_t>(o.max_new, 4), n_vocab,
+                                          {basalt::core::running_copy_out, basalt::core::running_copy_in}, copy);
+    std::printf("%s", copy.report.c_str());
+    if (!r.ok()) {
+        basalt::log::error("basalt batch", "%s", r.message.c_str());
+        return 1;
+    }
+    std::printf("%s", copy.summary().c_str());
+    // a prompt read beside decode windows: neither changes the other's bits
+    if (ss.size() < 3 || ss[0]->prefill_window_rows() <= 0 || ss[0]->prefill_beside_rows() > ss[0]->prefill_window_rows()) return 0;
+    basalt::model::BatchCheck mc;
+    r = basalt::model::check_mixed(ss.data(), (int) ss.size(), prompt, n_vocab, mc);
+    if (std::string ce; r.ok() && !commit_settle(ce)) r = {basalt::model::Status::Error, ce};
+    std::printf("%s", mc.report.c_str());
+    if (!r.ok()) {
+        basalt::log::error("basalt batch", "%s", r.message.c_str());
+        return 1;
+    }
+    std::printf("mixed-step check: %d windows compared, %d differ: %s\n", mc.compared, mc.differ, mc.differ ? "FAILED" : "PASSED");
+    return mc.differ ? 1 : 0;
 }
 
 }  // namespace basalt::models::qwen4exp::serve

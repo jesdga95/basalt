@@ -18,8 +18,9 @@
 // updating the slot as well when the block is resident so resident slots never go stale. Page-aligned prompt appends
 // under `kv_mode == 1` write the staging pool and resident slots, then publish the new pages to the host copy via
 // `kv_save_to_host` on the history copy stream (complete before `Prefill::run` returns or invokes chunk callbacks).
-// Any path that overwrites `host` without updating mapped resident slots (snapshot restore, slot copy, prompt-split
-// state copy) must reset the residency map before the next prompt read so `kv_stage_selected` D2D reads stay coherent.
+// Any path that overwrites `host` (or the disk blocks of kv_disk.hpp) without updating mapped resident slots (snapshot
+// restore, slot copy, prompt-split state copy) must reset the residency map before the next prompt read so the D2D
+// reads of `kv_stage_selected` and `kv_disk_select_blocks` stay coherent.
 //
 // A RING (the MTP drafter, which only ever reads its last `window` cells) uses the same host copy with a static
 // table `block -> block % n_slots` and no resolve: the ring is refilled from the host copy on a resume.
@@ -29,6 +30,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 
 #include <cstdint>
+#include <string>
 
 namespace basalt::kernels {
 
@@ -45,7 +47,7 @@ struct KvHostPools {
     uint8_t* v_q4 = nullptr;
     uint8_t* k_q80 = nullptr;     ///< k8v5 mode (kv_k8v5.hpp): block_q8_0_kv K + block_q5_1_kv V
     uint8_t* v_q51 = nullptr;
-    int64_t ring_blocks = 0;      ///< > 0 when host K/V arrays wrap as a circular ring (disk-backed INT8)
+    int64_t ring_blocks = 0;      ///< > 0 when host K/V arrays wrap as a circular ring (disk-backed INT8 or FP16)
     bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr || k_q80 != nullptr; }
 };
 
@@ -71,9 +73,19 @@ inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] o
 inline constexpr int64_t kKvStreamMinSlots = 1024;
 /// Bytes of the map's arrays besides the page table (which the state already has): 5 per-slot ints + ctl.
 inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots * 4 * 5 + kKvCtlInts * 4; }
+/// The blocks a window of `rows` queries can select at once: a query walks the whole selection budget -
+/// `idx_top_k + idx_block - 1` cells (qsa.hpp's qsa_selection_width) - which spans that budget's whole blocks plus
+/// the partial ones at its ends, `width / page_size + 2` = 514 blocks. One resolve must make all of
+/// `rows x this` resident: a block it cannot keeps page_table -1 and that query reads its attention without its
+/// KV (and --kv-disk's staging carries the same bound). This is `n_q x (cap / page_size + 2)` above, per shape.
+inline int64_t kv_stream_window_blocks(const QsaShapes& s, int64_t rows) {
+    const int64_t per_query = (s.idx_top_k + s.idx_block - 1) / s.page_size + 2;   // 514 for 2,048 cells in 4-cell blocks
+    return (rows > 1 ? rows : 1) * per_query;
+}
 
 /// Every block evicted: page table all -1, slots free, counters zero.
-void kv_stream_reset(const KvStreamMap& m, void* stream);
+/// Pass err to return a launch failure to the caller. Other callers treat a launch error as fatal.
+bool kv_stream_reset(const KvStreamMap& m, void* stream, std::string* err = nullptr);
 
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
@@ -129,6 +141,19 @@ struct KvStreamCounters {
 };
 /// Synchronous read of the counters (debug and the end-of-request summary).
 KvStreamCounters kv_stream_counters(const KvStreamMap& m);
+
+/// Warm-seeds a streamed layer's resident VRAM pool (`slots` + `m`) directly from the prompt path's identity-layout
+/// VRAM staging pool (`stage`) at the end of prefill, before decode starts. Ranks blocks selected by the trailing rows
+/// of `ids[n_rows][cap]` (width from `steps[q * kStepCount + kStepWidth]`) by recency-weighted frequency, guarantees
+/// the final prompt token's selections and recent appended blocks `[b_append_lo, total_blocks)`, skips `skip_block`
+/// when `>= 0` (used for a partially staged boundary block under sparse staging), refreshes already-resident hits
+/// without copying, and (when `stage_full` is true) backfills any remaining empty slots with sinks and recent blocks
+/// marked unreferenced (`slot_ref = 0`). Leaves decode counters untouched. `scratch` is device memory of at least
+/// `scratch_bytes >= total_blocks * sizeof(uint32_t)` bytes. Returns false on CUDA error.
+bool kv_stream_warm_seed(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& stage, int fmt,
+                         const int32_t* ids, const int32_t* steps, int64_t n_rows, int64_t cap, int64_t b_append_lo,
+                         int64_t total_blocks, int64_t skip_block, bool stage_full, const QsaShapes& s,
+                         uint32_t* scratch, uint64_t scratch_bytes, void* stream);
 
 /// Bytes of one block (page) of K and V together.
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt);

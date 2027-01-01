@@ -4,7 +4,6 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/kernels/elementwise.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include <algorithm>
 #include <string>
@@ -36,7 +35,7 @@ bool Verifier::WindowRecorder::run() {
     using namespace basalt::kernels;
     if (!inputs()) return false;
     fuse_head_gr = (v_.le_ == g.n_layers) && ((v_.head_ != nullptr && v_.head_->loaded()) || v_.tp_head_w_ != nullptr) &&
-                     !cvec().covers(g.n_layers - 1);
+                     !steered(g.n_layers - 1);
     if (!pre(0)) return false;
     for (size_t k = 0; k < steps.size(); ++k) {
         if (!post(k)) return false;

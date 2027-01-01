@@ -88,12 +88,14 @@ void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, flo
 void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream);
 /// Wait for sequence equality or a set abort word. A null abort word disables the abort check.
 void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, const uint32_t* d_abort, void* stream);
-/// Holds the stream until *word (mapped host memory the host writes) equals `value`, then fences so what the host wrote
-/// before the word is visible to the work queued after it.
+/// Holds the stream until *word (mapped host memory or peer-signaled device memory) equals `value`, with
+/// system-scope acquire ordering so writes issued before the word are visible to work queued after it.
 void wait_word(const uint32_t* word, uint32_t value, void* stream);
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
 /// outstanding at once (the split verify window keeps two).
-void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream);
+/// `abort` (wait_abort_device_word()): the wait gives up through that word (host_wait.cuh), for a caller that reads
+/// wait_abort_code() before it uses the rows; null: no end.
+void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream, unsigned long long* abort = nullptr);
 /// Sets *flag = value (a mapped host flag) behind everything queued on the stream, written out to the system first: the
 /// other end of a wait_flag_ge on another device.
 void signal_flag(uint32_t* flag, uint32_t value, void* stream);
@@ -106,12 +108,23 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream);
 /// be device memory or a mapped portable host pointer.  `cols` and `dst_ld` must be multiples of 4 and both pointers
 /// 16-byte aligned (float4 transfer).  Launched as a normal kernel node so it stays graph-safe.
 void copy_2d_to_mapped(float* dst, int64_t dst_ld, const float* src, int64_t cols, int64_t rows, void* stream);
+/// copy_2d_to_mapped's copy of bf16 rows. `cols` and `dst_ld` must be multiples of 8.
+inline void copy_2d_bf16(uint16_t* dst, int64_t dst_ld, const uint16_t* src, int64_t cols, int64_t rows, void* stream) {
+    copy_2d_to_mapped(reinterpret_cast<float*>(dst), dst_ld / 2, reinterpret_cast<const float*>(src), cols / 2, rows, stream);
+}
+/// Converts `rows` contiguous rows of `cols` FP32 values from `src` into strided BF16 `dst` (`dst + r * dst_ld`),
+/// round-to-nearest-even. `cols` and `dst_ld` must be multiples of 4, `src` 16-byte aligned and `dst` 8-byte aligned.
+void copy_2d_f32_to_bf16(uint16_t* dst, int64_t dst_ld, const float* src, int64_t cols, int64_t rows, void* stream);
 /// `rows` rows of `width` floats from mapped memory, except the rows listed in hit_rows[0, *count) (device),
 /// which are written +0.0 instead (a verify window's GPU-computed entries: the pool leaves zeros there).
 /// multi-GPU: dst[rows[r] * width ..] = src[r * width ..] for r < n (float4; dst may be mapped host memory).  With
 /// `count` (device), only r < *count: n is then the most there can be.
 void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream,
                       const int32_t* count = nullptr);
+/// When `*val_ptr != 0` (device word), flushes prior writes to system scope and writes `*val_ptr` to `*dst` with
+/// system-scope release ordering so another GPU's `wait_word(dst, ...)` observes every prior scatter without a host
+/// round-trip.  When `*val_ptr == 0`, leaves `*dst` untouched.
+void signal_word_if_nonzero(uint32_t* dst, const uint32_t* val_ptr, void* stream);
 /// dst row i = src row ids[i] (row_bytes each), for n rows.
 void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream);
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,

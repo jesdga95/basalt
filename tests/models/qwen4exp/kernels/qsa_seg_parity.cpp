@@ -168,7 +168,7 @@ struct Out {
 int main(int argc, char** argv) {
     const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
     const k::RopeScaling& sc = k::rope_scaling();
-    const int cap = (int) k::qsa_selection_width(k::kTopkMaxCells, S_);
+    const int cap = (int) k::qsa_selection_capacity(S_);
     const size_t sf = k::qsa_decode_attn_scratch_floats(cap, S_);
     const int CB = 2 + MAXROWS;
     std::mt19937 rng(23);

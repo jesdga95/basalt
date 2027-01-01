@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from contextlib import closing
 
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, logprobs_part
 from serve.frontend import Event
@@ -56,7 +57,7 @@ def finish_reason(finish: str) -> str:
 
 
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, session=None, live=None,
-                  include_usage: bool = False, pin_session: bool = False):
+                  include_usage: bool = False, pin_session: bool = False, on_taken=None):
     cid, created = live.id if live else "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
     model = svc.model
 
@@ -101,68 +102,71 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     calls = 0
     streamed = {}                                  # tool call id -> index, for calls sent piece by piece
     finished = set()                               # ... and the ones whose final tool_call came
-    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, session=session, live=live,
-                           pin_session=pin_session,
-                           stream_tools=bool(req.get("stream"))):
-        if reading and kind != "ping":
-            reading = False                        # the first answer: the read is over
-            c = progress_chunk(final=True)
-            if c is not None:
+    with closing(svc.run(ids, thinking, tools, max_new, req, cancel, force=force, session=session, live=live,
+                         pin_session=pin_session, on_taken=on_taken,
+                         stream_tools=bool(req.get("stream")))) as inference:
+        for kind, x in inference:
+            if reading and kind != "ping":
+                reading = False                        # the first answer: the read is over
+                c = progress_chunk(final=True)
+                if c is not None:
+                    yield c
+            if kind == "ping":
+                c = progress_chunk() if reading else None
+                # An empty data event resets client idle timers. Keep buffered tokens with their eventual delta.
+                if c is None and req.get("stream"):
+                    c = chunk({}, heartbeat=True)
                 yield c
-        if kind == "ping":
-            c = progress_chunk() if reading else None
-            # An empty data event resets client idle timers. Keep buffered tokens with their eventual delta.
-            if c is None and req.get("stream"):
-                c = chunk({}, heartbeat=True)
-            yield c
-        elif kind == "logprobs":
-            channel, entry, index = x
-            if channel == "content":
-                lps.append(entry)
-            elif channel == "reasoning":
-                lps_reasoning.append(entry)
+            elif kind == "logprobs":
+                channel, entry, index = x
+                if channel == "content":
+                    lps.append(entry)
+                elif channel == "reasoning":
+                    lps_reasoning.append(entry)
+                else:
+                    lps_tools.setdefault(index, []).append(entry)
+            elif kind == "event":
+                ev: Event = x
+                if ev.kind == "reasoning" and ev.text:
+                    yield chunk({"reasoning_content": ev.text})
+                elif ev.kind == "content" and ev.text:
+                    yield chunk({"content": ev.text})
+                elif ev.kind == "tool_start":
+                    streamed[ev.call.id] = calls
+                    calls += 1
+                    yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "id": ev.call.id, "type": "function",
+                                                 "function": {"name": ev.call.name, "arguments": ""}}]})
+                elif ev.kind == "tool_args":
+                    yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
+                elif ev.kind == "tool_call" and ev.call.id in streamed:
+                    finished.add(ev.call.id)
+                elif ev.kind == "tool_call":
+                    yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
+                                                 "function": {"name": ev.call.name,
+                                                              "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]})
+                    calls += 1
             else:
-                lps_tools.setdefault(index, []).append(entry)
-        elif kind == "event":
-            ev: Event = x
-            if ev.kind == "reasoning" and ev.text:
-                yield chunk({"reasoning_content": ev.text})
-            elif ev.kind == "content" and ev.text:
-                yield chunk({"content": ev.text})
-            elif ev.kind == "tool_start":
-                streamed[ev.call.id] = calls
-                calls += 1
-                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "id": ev.call.id, "type": "function",
-                                             "function": {"name": ev.call.name, "arguments": ""}}]})
-            elif ev.kind == "tool_args":
-                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
-            elif ev.kind == "tool_call" and ev.call.id in streamed:
-                finished.add(ev.call.id)
-            elif ev.kind == "tool_call":
-                yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
-                                             "function": {"name": ev.call.name,
-                                                          "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]})
-                calls += 1
-        else:
-            # a call whose final tool_call never came was cut off: not "tool_calls"
-            if lps or lps_reasoning or lps_tools:  # tokens whose text a stop string or the end held back
-                yield chunk({})
-            whole = calls and streamed.keys() <= finished
-            finish = "tool_calls" if whole and x["finish"] == "stop" else finish_reason(x["finish"])
-            usage = {"prompt_tokens": len(ids), "completion_tokens": x["completion_tokens"],
-                     "total_tokens": len(ids) + x["completion_tokens"],
-                     # prompt tokens served from the conversation cache
-                     "prompt_tokens_details": {"cached_tokens": min(x.get("reused") or 0, len(ids))},
-                     # the completion tokens spent thinking, as /v1/responses reports them
-                     "completion_tokens_details": {"reasoning_tokens": x.get("reasoning_tokens", 0)}}
-            last = chunk({}, finish)
-            last["usage"] = None if include_usage else usage
-            if x.get("timings"):
-                last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
-            yield last
-            if include_usage:                          # OpenAI's shape: the counts in a chunk of their own
-                yield {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                       "choices": [], "usage": usage}
+                # a call whose final tool_call never came was cut off: not "tool_calls"
+                if lps or lps_reasoning or lps_tools:  # tokens whose text a stop string or the end held back
+                    yield chunk({})
+                whole = calls and streamed.keys() <= finished
+                finish = "tool_calls" if whole and x["finish"] == "stop" else finish_reason(x["finish"])
+                usage = {"prompt_tokens": len(ids), "completion_tokens": x["completion_tokens"],
+                         "total_tokens": len(ids) + x["completion_tokens"],
+                         # prompt tokens served from the conversation cache
+                         "prompt_tokens_details": {"cached_tokens": min(x.get("reused") or 0, len(ids))},
+                         # the completion tokens spent thinking, as /v1/responses reports them
+                         "completion_tokens_details": {"reasoning_tokens": x.get("reasoning_tokens", 0)}}
+                if x.get("reasoning_wrap_up"):              # the server closed the thinking: the budget or a loop
+                    usage["completion_tokens_details"]["reasoning_wrap_up"] = x["reasoning_wrap_up"]
+                last = chunk({}, finish)
+                last["usage"] = None if include_usage else usage
+                if x.get("timings"):
+                    last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
+                yield last
+                if include_usage:                          # OpenAI's shape: the counts in a chunk of their own
+                    yield {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+                           "choices": [], "usage": usage}
 
 
 def _is_json(text: str) -> bool:
@@ -180,13 +184,19 @@ def openai_collect(chunks) -> dict:
     append_reasoning = reasoning.append
     by_index: dict = {}
     last = None
+    trailing_usage = None
     lps = None                                     # the tokens' logprobs, when the request asked
     lps_reasoning: list[dict] = []
     lps_tools: dict[int, list[dict]] = {}
     for c in chunks:
         if c is None:                              # a heartbeat
             continue
-        ch = c["choices"][0]
+        choices = c["choices"]
+        if not choices:                            # stream_options.include_usage's trailing chunk
+            if c.get("usage") is not None:
+                trailing_usage = c["usage"]
+            continue
+        ch = choices[0]
         if "logprobs" in ch:
             part = ch["logprobs"]
             if lps is None:
@@ -246,7 +256,8 @@ def openai_collect(chunks) -> dict:
                 "choices": [{"index": 0, "message": msg, "finish_reason": "stop",
                              **({"logprobs": logprobs_part(lps, lps_reasoning, lps_tools)} if lps is not None else {})}],
                 "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}
-    usage = last["usage"] if "usage" in last else {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    usage = trailing_usage if trailing_usage is not None else (
+        last["usage"] if "usage" in last else {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
     out = {"id": last["id"], "object": "chat.completion", "created": last["created"], "model": last["model"],
            "choices": [{"index": 0, "message": msg, "finish_reason": finish or "stop",
                         **({"logprobs": logprobs_part(lps, lps_reasoning, lps_tools)} if lps is not None else {})}],

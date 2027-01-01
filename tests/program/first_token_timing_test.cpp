@@ -3,7 +3,8 @@
 // phases sum to the total, the first token closes the clock once, and the log text names every phase. CPU only.
 #include "first_token_timing.hpp"
 
-#include <chrono>
+#include "basalt/platform/clock.hpp"
+
 #include <cmath>
 #include <cstdio>
 #include <string>

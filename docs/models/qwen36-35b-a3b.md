@@ -1,5 +1,8 @@
 # Qwen3.6-35B-A3B
 
+**Qwen3.6-35B-A3B is deprecated.** Default builds include its successor [Qwen4-35B-A3B](qwen4-35b-a3b.md).
+To run an existing Qwen3.6-35B-A3B pack, [build from source](../building.md#building-only-some-models) with `-DBASALT_MODELS=qwen35moe`.
+
 A mixture-of-experts model built on the Qwen3.5/3.6 hybrid stack (`qwen35moe`). Runs on one Blackwell GPU with the same command as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and quality: [precision](../precision/qwen36-35b-a3b.md).
 
 ## Pack
@@ -8,6 +11,8 @@ One `.basalt` file (21.1 GiB) converted from the official BF16 checkpoint ([Qwen
 
 - Download: [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) (`hf download jesdga/Qwen3.6-35B-A3B-Basalt Qwen3.6-35B-A3B-NVFP4.basalt --local-dir models`).
 - Build from a BF16 checkpoint: [model file](../model-file/qwen36-35b-a3b.md).
+
+For a `qwen35moe` checkpoint without a next-token head, the converter accepts a missing or zero `mtp_num_hidden_layers` when there are no `mtp.*` weights. The resulting pack has no MTP drafter.
 
 ## Architecture
 

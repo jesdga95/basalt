@@ -1,5 +1,6 @@
 // src/models/deepseek41/prefill_plan_test.cpp - the prompt chunk choice and the cache give-back rule (host only).
 #include "models/deepseek41/prefill_plan.hpp"
+#include "models/deepseek41/prefill_reads.hpp"
 
 #include <cstdio>
 
@@ -65,6 +66,10 @@ static void early_experts() {
             const int e = 2 * (n - i - 1);
             plan.slots[i] = {e, src + e, dst + i};
         }
+        CHECK(plan.staged(0, src));
+        CHECK(!plan.staged(0, src + 1));
+        CHECK(!plan.staged(0, nullptr));
+        CHECK(!plan.staged(1, src + 1));
         plan.match(used, std::min(count, kStageExperts));
         bool taken[n] = {};
         for (int i = 0; i < n; ++i) {
@@ -83,10 +88,172 @@ static void early_experts() {
             CHECK(!slot.ready(group + 2, i, src + i));  // reused stage
         }
     }
+    CHECK(EarlyExperts::window(384, kStageExperts) == (size_t) (2 * kStageExperts));
+    CHECK(EarlyExperts::window(384, 12) == (size_t) (12 + kStageExperts));
+    CHECK(EarlyExperts::window(20, kStageExperts) == 20u);
+    CHECK(EarlyExperts::window(10, -1) == 10u);
+}
+
+static void cpu_small() {
+    using Ids = std::vector<int>;
+    static const uint8_t blob[100] = {};
+    const auto ram = [](int e) { return blob + e; };
+    const auto rows = [](std::initializer_list<int> n) {
+        std::vector<std::vector<int32_t>> by;
+        for (int c : n) by.emplace_back((size_t) c);
+        return by;
+    };
+    const Ids used = {0, 1, 2, 3, 4, 5};
+    const auto by = rows({1, 1, 3, 9, 9, 9});
+    const auto take = [&](int pinned, int cap, int most, const EarlyExperts* early = nullptr) {
+        return cpu_small_experts(used, by, pinned, cap, most, early, ram);
+    };
+    // Two experts with 2 rows leave 4 of 6 on the bus. The third would bring 5 rows for 3.
+    CHECK(take(6, 100, 8) == Ids({0, 1}));
+    CHECK(take(7, 100, 8) == Ids({0, 1}));
+    CHECK(take(8, 100, 8) == Ids({0, 1, 2}));
+    CHECK(take(100, 4, 8) == Ids({0, 1}));
+    CHECK(take(100, 5, 8) == Ids({0, 1, 2}));
+    CHECK(take(100, 100, 9).size() == 6);
+    CHECK(take(100, 100, 0).empty());
+    // One already on its way to the card is left out, and the next smallest takes the room. A copy of another blob counts for nothing.
+    EarlyExperts early;
+    early.slots[5].expert = 0;
+    early.slots[5].src = blob;
+    CHECK(take(6, 100, 8, &early) == Ids({1, 2}));
+    early.slots[5].src = blob + 1;
+    CHECK(take(6, 100, 8, &early) == Ids({0, 1}));
+    // Its place in the list does not matter: the second card's experts ahead of it leave the list later.
+    Ids many;
+    for (int e = 0; e < 100; ++e) many.push_back(e);
+    std::vector<std::vector<int32_t>> one(100, std::vector<int32_t>(9));
+    one[80].resize(1);
+    one[90].resize(1);
+    early.slots[5].expert = 80;
+    early.slots[5].src = blob + 80;
+    CHECK(cpu_small_experts(many, one, 100, 100, 8, &early, ram) == Ids({90}));
+    // Both groups have a copy in flight. A third expert sharing the same source is still eligible,
+    // and the skipped copies must not use any of the two-row CPU budget.
+    EarlyExperts both;
+    both.slots[0] = {0, blob, nullptr};
+    both.slots[EarlyExperts::kSlots - 1] = {2, blob, nullptr};
+    const auto shared = [](int) { return blob; };
+    CHECK(cpu_small_experts({0, 1, 2, 3}, rows({1, 1, 1, 1}), 4, 2, 1, &both, shared) == Ids({1, 3}));
+    // An expert the RAM does not hold is never taken, and the fewest rows go first whatever the expert's number.
+    CHECK(cpu_small_experts({0, 1, 2}, rows({3, 2, 1}), 100, 100, 8, nullptr, [&](int e) { return e == 1 ? nullptr : ram(e); }) == Ids({2, 0}));
+}
+
+static void file_predictions() {
+    const auto rank = [](int r) { return 63 - r; };
+    auto predict = [&](int rows, size_t places, const std::vector<int>& recent) {
+        std::vector<int> reads;
+        prime_iq_experts(rows, places, recent, 64, rank, [&](int e) {
+            if (e % 2 == 0) return false;   // already resident
+            reads.push_back(e);
+            return true;
+        });
+        return reads;
+    };
+    CHECK(predict(kShortPrompt - 1, 32, {1}).empty());
+    CHECK(predict(kHomeChunk, 0, {1}).empty());
+    CHECK(predict(kShortPrompt, 32, {}).size() == 8);
+    CHECK(predict(kHomeChunk / 2, 32, {}).size() == 16);
+    CHECK(predict(kHomeChunk, 31, {}).size() == 31);
+    CHECK(predict(kHomeChunk, 2, {1, 2, 3, 5}) == std::vector<int>({1, 3}));
+    CHECK(predict(kHomeChunk, 5, {2, 9, 61, 62}) == std::vector<int>({9, 61, 63, 59, 57}));
+    // Count only complete row intervals. Stop before consulting the ranking if the padded stage fills.
+    constexpr int step = kHomeChunk / kStageExperts;
+    CHECK(predict(kShortPrompt + step - 1, 32, {}).size() == 8);
+    CHECK(predict(kShortPrompt + step, 32, {}).size() == 9);
+    constexpr uint64_t page = 4096, slot = page + 1;
+    const auto stage = file_stage(kStageExperts, slot, page);
+    CHECK(stage.stride == 3 * page && stage.places == 10);
+    std::vector<int> recent, issued;
+    for (int e = 0; e < kStageExperts; ++e) recent.push_back(e);
+    int lookups = 0;
+    prime_iq_experts(kHomeChunk, stage.places, recent, 64, [&](int r) { ++lookups; return rank(r); }, [&](int e) {
+        issued.push_back(e);
+        return true;
+    });
+    CHECK(lookups == 0);
+    CHECK(issued == std::vector<int>(recent.begin(), recent.begin() + stage.places));
+    CHECK(issued.size() * stage.stride <= kStageExperts * slot);
+    CHECK((issued.size() + 1) * stage.stride > kStageExperts * slot);
+    const auto full = predict(kHomeChunk, 32, {1, 3, 63});
+    CHECK(full.size() == 32);
+    for (int e = 1; e < 64; e += 2) CHECK(std::count(full.begin(), full.end(), e) == 1);
+    int attempts = 0;
+    prime_iq_experts(kHomeChunk, 31, {0, 7, 63}, 64, rank, [&](int) {
+        ++attempts;
+        return false;   // every expert is resident
+    });
+    CHECK(attempts == 64);
+}
+
+static void prediction_recovery() {
+    struct Reader {
+        using Blob = int;
+        bool attempted = false, pending = false, landed = false;
+        ~Reader() { CHECK(!pending); }
+        bool open(const std::string&, int fd, std::string& err) {
+            CHECK(!attempted);   // a failed open leaves resources owned by this instance
+            attempted = true;
+            if (fd >= 0) return true;
+            err = "open failed";
+            return false;
+        }
+        void start(const std::vector<Blob>& blobs) {
+            CHECK(!pending && !blobs.empty());
+            pending = true;
+            landed = !blobs.empty() && blobs.front() != 0;
+        }
+        bool wait(std::string& err) {
+            CHECK(pending);
+            pending = false;
+            if (!landed) err = "read failed";
+            return landed;
+        }
+    };
+    PromptFileReads<Reader> reads;
+    std::string err;
+    int fences = 0;
+    auto ready = [&](std::string&) { ++fences; return true; };
+    // Predictions can open a fresh reader before the first demand read.
+    {
+        PromptFileReads<Reader> fresh;
+        CHECK(fresh.prime(2, "", 1, {1}, [](std::string&) { return true; }, err));
+        CHECK(fresh.finish(2));
+    }
+    // No disk access required yet. A failed prediction setup must leave demand free to retry.
+    CHECK(reads.prime(3, "", -1, {1}, ready, err));
+    CHECK(err.empty() && fences == 0 && !reads.finish(3));
+    CHECK(!reads.open("", -1, err) && err == "open failed");
+    err.clear();
+    Reader* demand = reads.open("", 1, err);
+    CHECK(demand && err.empty());
+    if (!demand) return;
+    demand->start({1});
+    CHECK(demand->wait(err));
+    CHECK(reads.prime(3, "", 1, {}, ready, err) && fences == 0);
+    CHECK(reads.prime(3, "", 1, {0}, ready, err));
+    CHECK(!reads.finish(3) && err.empty() && !demand->pending);
+    CHECK(reads.prime(3, "", 1, {1}, ready, err));
+    CHECK(!reads.finish(4) && !demand->pending);
+    CHECK(reads.prime(3, "", 1, {0}, ready, err));
+    CHECK(reads.prime(4, "", 1, {1}, ready, err));   // discard an abandoned failed batch
+    CHECK(reads.finish(4) && !reads.finish(4) && fences == 4);
+    CHECK(reads.prime(3, "", 1, {1}, ready, err));
+    CHECK(!reads.finish() && !demand->pending);
+    auto failed_fence = [](std::string& e) { e = "copy failed"; return false; };
+    CHECK(!reads.prime(3, "", 1, {1}, failed_fence, err));
+    CHECK(err == "copy failed" && !demand->pending && !reads.finish(3));
 }
 
 int main() {
     early_experts();
+    cpu_small();
+    file_predictions();
+    prediction_recovery();
     constexpr uint64_t GiB = 1ull << 30;
     // Unaligned mixed-size experts must neither read outside the pack section nor
     // overwrite a neighbouring slot, even with both ends on different pages.
@@ -103,6 +270,36 @@ int main() {
                 }
             }
         }
+        for (const uint64_t slot : {page, page + 1, largest, 3792 * page}) {
+            const int pieces = file_pieces(slot, page);
+            const uint64_t need = file_stride(slot, page) * kFileBanks * kFileBatch;
+            CHECK(pieces <= kRingPieces && (uint64_t) pieces * slot >= need);
+            CHECK((uint64_t) (pieces - 1) * slot < need);
+        }
+        CHECK(file_pieces(0, page) == kRingPieces);
+        CHECK(file_pieces(UINT64_MAX, page) == kRingPieces);
+        // All-STQ packs use the banked file reader on one card and on a layer split; peer and non-STQ packs stay off it.
+        CHECK(stq_file_reader_allowed(1, false, true));
+        CHECK(stq_file_reader_allowed(2, false, true));
+        CHECK(!stq_file_reader_allowed(1, true, true));
+        CHECK(!stq_file_reader_allowed(1, false, false));
+        CHECK(!stq_file_reader_allowed(0, false, true));
+        // Single-card and peer-tier main cards (cards == 1) may use moe_iq on uniform non-STQ layers;
+        // split mode (cards > 1), invalid card counts, EXL3/STQ layers, and per-expert layers retain MMQ.
+        CHECK(iq_prefill_allowed(1, false, false));
+        CHECK(!iq_prefill_allowed(2, false, false));
+        CHECK(!iq_prefill_allowed(4, false, false));
+        CHECK(!iq_prefill_allowed(0, false, false));
+        CHECK(!iq_prefill_allowed(-1, false, false));
+        CHECK(!iq_prefill_allowed(1, true, false));
+        CHECK(!iq_prefill_allowed(1, false, true));
+        CHECK(!iq_prefill_allowed(2, true, false));
+        CHECK(!iq_prefill_allowed(2, false, true));
+        const uint64_t stq_slot = 11ull * (1ull << 20);
+        const int stq_pieces = file_pieces(stq_slot, page);
+        CHECK(stq_pieces < kRingPieces);
+        CHECK((uint64_t) stq_pieces * stq_slot >= file_stride(stq_slot, page) * kFileBanks * kFileBatch);
+        CHECK((uint64_t) (kRingPieces - stq_pieces) * stq_slot > 2 * GiB);
     }
     // a read's rows left short: nothing from one window before its stop on reads one, at the last layer either
     {
@@ -117,22 +314,77 @@ int main() {
         // saves and resumes: at the stop and past it, not inside the part
         CHECK(may_save(kStop, whole) && may_save(kStop + 7, whole) && may_save(whole, whole));
         CHECK(!may_save(whole - 1, whole) && !may_save(cut, whole) && !may_save(cut - 1, whole));
-        CHECK(may_resume(kStop, kStop, whole) && may_resume(whole, kStop, whole));
-        CHECK(!may_resume(whole - 1, kStop, whole) && !may_resume(cut, kStop, whole) && !may_resume(1, kStop, whole));
+        const auto resumes = [&](int64_t pos, int64_t held, int64_t stop) { return may_resume(pos, held, stop, whole, kWin); };
+        CHECK(resumes(kStop, kStop, kStop + 1) && resumes(whole, kStop, kStop));
+        CHECK(!resumes(whole - 1, kStop, kStop) && !resumes(cut, kStop, kStop) && !resumes(1, kStop, kStop));
         // forward through the part, and a new sequence, need nothing behind them
-        CHECK(may_resume(cut, cut, whole) && may_resume(0, kStop, whole));
+        CHECK(resumes(cut, cut, kStop) && resumes(0, kStop, 1));
+        // a read given up at 8192 goes on to its own stop or a later one; a sooner stop and a decode step need the rows left short
+        CHECK(resumes(8192, 8192, kStop) && resumes(8192, 8192, kStop + 5000));
+        CHECK(!resumes(8192, 8192, kStop - 1) && !resumes(8192, 8192, 8200));
+        CHECK(!may_decode(8192, whole) && may_decode(kStop, whole) && may_decode(0, whole) && may_decode(8192, 0));
     }
     Dims d;
     d.n_embd = 5120; d.n_used = 6; d.n_expert = 256; d.n_ff_exp = 2304; d.engram_cols = 8 * 256;
     d.expert_blob_bytes = 6ull << 20;
 
     CHECK(per_token_bytes(d) > 0 && fixed_bytes(d, 1024) > 0);
-    CHECK(workspace_bytes(d, 8192) - workspace_bytes(d, 4096) == per_token_bytes(d) * 4096);
+    CHECK(engram_scratch_rows(kMinChunk) == 5 * kMinChunk);
+    CHECK(engram_scratch_rows(kGridChunk) == 5120);
+    CHECK(engram_scratch_rows(kMaxChunk) == kMaxChunk);
+    CHECK(engram_stripe(kMinChunk) == kMinChunk);
+    CHECK(engram_stripe(kHomeChunk) == 1024);
+    CHECK(engram_stripe(kMaxChunk) == 3072);
+    CHECK(workspace_bytes(d, 8192) - workspace_bytes(d, 4096) ==
+          per_token_bytes(d) * 4096 - 1024ull * d.n_embd * sizeof(float));
     // a short chunk's launches hold its rows only; the long ones are capped
     CHECK(stage_rows(6, 256) == kShortChunk * 6 && stage_rows(6, 1024) == kShortChunk * 6);
     CHECK(stage_rows(6, 2048) == 2048 * 6 && stage_rows(6, 16384) == kStageRows);
     CHECK(fixed_bytes(d, 1024) < fixed_bytes(d, 4096));
 
+    {
+        Dims flash = d;
+        flash.n_expert = 384;
+        CHECK(!peer_windows(flash, kHomeChunk));
+        CHECK(runtime_chunk_bytes(flash, kMaxChunk, 128000) == chunk_bytes(flash, kMaxChunk, 128000));
+        flash.peer_group = true;
+        CHECK(!peer_windows(flash, kGridChunk));
+        CHECK(!peer_windows(flash, kHomeChunk));
+        flash.attn_scratch = 484ull << 20;
+        CHECK(peer_windows(flash, kMaxChunk));
+        Dims smaller = flash;
+        smaller.n_expert = 256;
+        CHECK(!peer_windows(smaller, kMaxChunk));
+        CHECK(peer_split(kHomeChunk, kHomeChunk) == 0);
+        CHECK(peer_split(kHomeChunk + 1, kHomeChunk + 1) == kHomeChunk);
+        CHECK(peer_split(kMaxChunk, kMaxChunk) == kHomeChunk);
+        CHECK(peer_split(kMaxChunk, kHomeChunk) == 0);
+        CHECK(peer_split(kMaxChunk, kHomeChunk + 1) == 1);
+        // At 25,600 tokens the last 9,216-row chunk keeps only 2,668 rows after prompt skip.
+        constexpr int stop = kMaxChunk + kHomeChunk + 1024;
+        const int kept = stop - (int) far_below(stop, 40, 20, 128);
+        CHECK(kept == 2668 && peer_split(stop - kMaxChunk, kept) == 1644);
+        // For every tail length compare the two original windows after removing the skipped prefix.
+        for (int chunk = 1; chunk <= kMaxChunk; ++chunk) {
+            const int rows = std::min(chunk, kept);
+            const int first = std::max(0, std::min(chunk, kHomeChunk) - (chunk - rows));
+            CHECK(peer_split(chunk, rows) == (first == rows ? 0 : first));
+        }
+        CHECK(runtime_chunk_bytes(flash, kMaxChunk, 128000) + flash.attn_scratch ==
+              workspace_bytes(flash, kMaxChunk));
+        flash.stq_dq_bytes = 1;
+        CHECK(!peer_windows(flash, kMaxChunk));
+        flash.stq_dq_bytes = 0;
+        CHECK(stage_rows(6, 8192, 384) == 12288);
+        CHECK(stage_rows(6, 4096, 384) == kStageRows);
+        CHECK(stage_rows(6, 16384, 384) == kStageRows);
+        CHECK(stage_rows(6, 8192, 256) == kStageRows);
+        CHECK(fixed_bytes(flash, 8192) + (100ull << 20) < fixed_bytes(flash, 4096));
+        CHECK(workspace_bytes(flash, 4096) < workspace_bytes(flash, 8192));
+        const auto budget = workspace_bytes(flash, 8192) + kMargin;
+        CHECK(plan_chunk(flash, budget, kMargin, 32000).chunk == 8192);
+        CHECK(plan_chunk(flash, budget - 1, kMargin, 32000).chunk == 4096);
+    }
     constexpr int kLong = 1 << 20;   // tokens of a prompt longer than any chunk
     // plenty of memory: the full chunk
     Fit f = plan_chunk(d, 24 * GiB, kMargin, kLong);
@@ -156,6 +408,56 @@ int main() {
     CHECK(plan_chunk(d, 24 * GiB, kMargin, 554).chunk == 1024);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2).chunk == kMaxChunk / 2);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2 + 1).chunk == kMaxChunk);
+    // dual-chunk eligibility geometry shared by tier lending and run_rows
+    {
+        Dims flash = d;
+        flash.n_expert = 384;
+        CHECK(dual_extra_bytes(flash, 0) == 0);
+        CHECK(dual_extra_bytes(flash, -16) == 0);
+        Dims stq = flash;
+        stq.stq_dq_bytes = 256ull << 20;
+        CHECK(dual_extra_bytes(stq, kMaxChunk) == 0);
+        Dims no_nat = flash;
+        no_nat.native_experts = false;
+        CHECK(dual_extra_bytes(no_nat, kMaxChunk) == 0);
+        const uint64_t d8 = dual_extra_bytes(flash, 8192);
+        const uint64_t d16 = dual_extra_bytes(flash, kMaxChunk);
+        CHECK(d8 > 0 && d8 < d16);
+        CHECK(d16 < workspace_bytes(flash, kMaxChunk));
+
+        std::vector<int> ratios(40, 4);
+        for (int il = 20; il < 40; ++il) ratios[(size_t) il] = 1;
+        const std::vector<int> eng{1, 14};
+        CHECK(prompt_skip_layer(true, 40, ratios, eng) == 20);
+        CHECK(prompt_skip_layer(false, 40, ratios, eng) == -1);
+        CHECK(prompt_skip_layer(true, 40, ratios, {1, 20}) == -1);
+        std::vector<int> r_bad = ratios;
+        r_bad[25] = 4;
+        CHECK(prompt_skip_layer(true, 40, r_bad, eng) == -1);
+        CHECK(prompt_skip_layer(true, 40, std::vector<int>(40, 1), eng) == -1);
+
+        const int yl = 20;
+        const int cap = kMaxChunk;   // 16384 * 6 >= kAheadPairs
+        const int64_t cut_margin = 20 * 127 + 128;   // far_below margin for (40-20) compressed layers at window 128
+        // At rows_after = 0 cut_rel = total - cut_margin, so cut_rel >= cap iff total >= cap + cut_margin.
+        const int64_t first_pair_min_tokens = cap + cut_margin;
+        CHECK(first_pair_min_tokens >= cap + kDualMinChunkTokens);
+        CHECK(dual_pair_shape_ok(flash, cap, cap, kDualMinChunkTokens, cap, yl));
+        CHECK(!dual_pair_shape_ok(flash, cap, cap, kDualMinChunkTokens - 1, cap, yl));
+        CHECK(!dual_pair_shape_ok(flash, cap, cap, kDualMinChunkTokens, cap - 1, yl));
+        CHECK(!dual_pair_shape_ok(flash, cap, cap - 1, kDualMinChunkTokens, cap, yl));
+        CHECK(!dual_pair_shape_ok(flash, 8192, 8192, 8192, 20000, yl));   // 8192*6 < kAheadPairs: no read-ahead budget
+        CHECK(!dual_pair_shape_ok(flash, cap, cap, 4096, cap, -1));
+        CHECK(!dual_pair_shape_ok(stq, cap, cap, 4096, cap, yl));
+        const uint64_t d16_after = chunk_bytes(flash, cap, 511000) - workspace_bytes(flash, cap) + kMargin;
+        CHECK(dual_enable_free_bytes(flash, cap, d16_after, kMargin) == d16 + ahead_bytes(flash) + kMargin);
+        CHECK(dual_enable_free_bytes(flash, cap, d16_after + (512ull << 20), kMargin) ==
+              d16 + d16_after + (512ull << 20));
+        CHECK(dual_enable_free_bytes(stq, cap, d16_after, kMargin) == 0);
+        // Session's conservative cut_rel at rows_after = 0 uses first_pair_min_tokens
+        CHECK(first_pair_min_tokens - cut_margin >= cap);
+        CHECK(first_pair_min_tokens - 1 - cut_margin < cap);
+    }
     // the staged groups count from the pairs a chunk of this prompt holds
     CHECK(chunk_bytes(d, 1024, 554) == workspace_bytes(d, 1024));
     CHECK(chunk_bytes(d, 1024, 5000) == workspace_bytes(d, 1024));
@@ -164,6 +466,34 @@ int main() {
     const int64_t pairs_chunk = (kAheadPairs + d.n_used - 1) / d.n_used;
     CHECK(chunk_bytes(d, (int) pairs_chunk, kLong) == workspace_bytes(d, (int) pairs_chunk) + ahead_bytes(d));
     CHECK(plan_chunk(d, workspace_bytes(d, 16384) + kMargin, kMargin, kLong).chunk < 16384);
+    // the reserve starts at exactly kAheadPairs: one prompt token below it, the larger chunk still fits
+    {
+        Dims e = d;
+        e.n_used = 8;
+        const uint64_t budget = workspace_bytes(e, 8192) + kMargin;
+        CHECK(plan_chunk(e, budget, kMargin, 6249).chunk == 8192);
+        CHECK(plan_chunk(e, budget, kMargin, 6250).chunk == 4096);
+    }
+    // An STQ/EXL3 pack never starts the MMQ read-ahead ring: ahead_bytes is 0 (for both tier_reserve and chunk_bytes),
+    // while MMQ packs keep their full read-ahead reserve.
+    {
+        Dims s = d;
+        s.stq_dq_bytes = 300ull << 20;
+        s.native_experts = false;
+        CHECK(ahead_bytes(d) == kAheadSlots * d.expert_blob_bytes * kStageExperts && ahead_bytes(d) > 0);
+        CHECK(ahead_bytes(s) == 0);
+        CHECK(chunk_bytes(s, 16384, kLong) == workspace_bytes(s, 16384));
+        CHECK(chunk_bytes(s, (int) pairs_chunk, kLong) == workspace_bytes(s, (int) pairs_chunk));
+        CHECK(plan_chunk(s, workspace_bytes(s, 16384) + kMargin, kMargin, kLong).chunk == 16384);
+        CHECK(per_token_bytes(s) == per_token_bytes(d) + 2 * (uint64_t) d.n_embd - (uint64_t) d.n_embd * 36 / 32);
+        // Mixed STQ + native packs skip the MMQ read-ahead ring too, while counting both kinds' staging buffers.
+        Dims both = s;
+        both.native_experts = true;
+        CHECK(ahead_bytes(both) == 0);
+        CHECK(chunk_bytes(both, 16384, kLong) == workspace_bytes(both, 16384));
+        CHECK(fixed_bytes(both, 1024) - fixed_bytes(s, 1024) == 2 * (kStageExperts - 1) * d.expert_blob_bytes);
+        CHECK(per_token_bytes(both) == per_token_bytes(s) + (uint64_t) d.n_embd * 36 / 32);
+    }
     // the batched attention is a prompt workspace: it counts in every chunk, so the room a tier leaves beside a short
     // read (the short chunk's workspaces and kShortMargin) holds it, and a chunk is never planned without it
     {
@@ -172,7 +502,7 @@ int main() {
         a.attn_token_bytes = 10272;
         CHECK(workspace_bytes(a, kShortChunk) ==
               workspace_bytes(d, kShortChunk) + a.attn_fixed_bytes + a.attn_token_bytes * kShortChunk);
-        CHECK(workspace_bytes(a, 8192) - workspace_bytes(a, 4096) == per_token_bytes(a) * 4096);
+        CHECK(workspace_bytes(a, 8192) - workspace_bytes(a, 4096) == per_token_bytes(a) * 4096 - 1024ull * a.n_embd * sizeof(float));
         CHECK(plan_chunk(a, workspace_bytes(a, kShortChunk) + kShortMargin, kShortMargin, kShortChunk).chunk == kShortChunk);
         CHECK(plan_chunk(a, workspace_bytes(d, kShortChunk) + kShortMargin, kShortMargin, kShortChunk).chunk < kShortChunk);
     }
@@ -338,6 +668,118 @@ int main() {
         CHECK(stq_peer_footprint(bad, kStqPeerMinChunkRows) == 0);
         CHECK(stq_peer_reserve_bytes(bad) == 0);
         CHECK(stq_peer_pick_config(bad, 1024ull << 20, true, true).chunk_rows == 0);
+    }
+
+    // Shared short-prompt workspace reuse and AttnBatch cacheability boundaries.
+    {
+        CHECK(short_prefill_reusable(true, kShortChunk, 256));
+        CHECK(short_prefill_reusable(true, kShortChunk, kShortChunk));
+        // Prompts in (kShortChunk, kShortPrompt] chunk at kShortChunk and reuse the standing kShortChunk workspace.
+        CHECK(short_prefill_reusable(true, kShortChunk, 1536));
+        CHECK(short_prefill_reusable(true, kShortChunk, kShortPrompt));
+        // A shrunk cached workspace reuses for smaller prompts and reallocates when a larger short chunk arrives.
+        CHECK(short_prefill_reusable(true, 512, 256));
+        CHECK(short_prefill_reusable(true, 512, 512));
+        CHECK(!short_prefill_reusable(true, 512, 1024));
+        CHECK(!short_prefill_reusable(true, 512, kShortPrompt));
+        // Long prompts and empty/zero states never reuse.
+        CHECK(!short_prefill_reusable(false, kShortChunk, 512));
+        CHECK(!short_prefill_reusable(true, 0, 256));
+        CHECK(!short_prefill_reusable(true, kShortChunk, 0));
+
+        CHECK(!attn_batch_cacheable(0));
+        CHECK(!attn_batch_cacheable(-1));
+        CHECK(attn_batch_cacheable(256));
+        CHECK(attn_batch_cacheable(kShortChunk));
+        CHECK(!attn_batch_cacheable(kShortChunk + 1));
+        CHECK(!attn_batch_cacheable(kMaxChunk));
+    }
+
+    // One split card can still have a peer. A single STQ layer rules out the whole mixed pack.
+    CHECK(adaptive_cpu_allowed(1, false, false, false, 0));
+    CHECK(adaptive_cpu_allowed(1, false, false, false, 2));
+    CHECK(!adaptive_cpu_allowed(1, true, false, false, 2));
+    CHECK(!adaptive_cpu_allowed(1, false, true, false, 2));
+    CHECK(!adaptive_cpu_allowed(2, false, false, false, 2));
+    CHECK(!adaptive_cpu_allowed(1, false, false, true, 2));
+    CHECK(!adaptive_cpu_allowed(1, false, false, false, 1));
+
+    // CPU+GPU prefill pricing
+    {
+        CpuPrefillRates r;
+        r.link0 = 56e9;
+        r.rows0 = 2.5e6;
+        r.batch_base_s = 60e-6;
+        r.batch_row_s = 12e-6;
+        r.quant_tok_s = 0.2e-6;
+        r.max_t = 8;
+
+        const double blob = 8.0e6;
+        const double row_b = 5120.0 * 4.0;
+
+        // 1. PCIe-bound routed chunk (T=1024, 159 RAM experts sorted ascending by row count): CPU takes a meaningful share.
+        std::vector<CpuExpertRows> ram_short(159);
+        for (int i = 0; i < 159; ++i) ram_short[(size_t) i] = {4 + i / 6, 4};
+        const int take_short = cpu_prefill_take(r, ram_short, /*main_rows=*/4000, /*main_bytes=*/0.0, blob,
+                                                row_b, row_b, /*max_cpu_rows=*/12288, false);
+        CHECK(take_short >= 30 && take_short <= 100);
+
+        // 2. Larger routed chunk (T=4096, more rows per expert): CPU takes fewer experts than T=1024.
+        std::vector<CpuExpertRows> ram_4k(159);
+        for (int i = 0; i < 159; ++i) ram_4k[(size_t) i] = {20 + i / 2, 20};
+        const int take_4k = cpu_prefill_take(r, ram_4k, /*main_rows=*/15000, /*main_bytes=*/0.0, blob,
+                                             row_b, row_b, /*max_cpu_rows=*/12288, false);
+        CHECK(take_4k >= 10 && take_4k < take_short);
+
+        // 3. Very slow CPU yields 0 (never stalls GPU).
+        CpuPrefillRates slow = r;
+        slow.batch_base_s = 50e-3;
+        CHECK(cpu_prefill_take(slow, ram_short, 4000, 0.0, blob, row_b, row_b, 12288) == 0);
+
+        // 4. Hard max_cpu_rows cap is strictly respected.
+        const int take_cap = cpu_prefill_take(r, ram_short, 4000, 0.0, blob, row_b, row_b, /*max_cpu_rows=*/30);
+        int64_t sum_cap = 0;
+        for (int i = 0; i < take_cap; ++i) sum_cap += ram_short[(size_t) i].pairs;
+        CHECK(sum_cap <= 30 && take_cap > 0);
+
+        // 5. keep_one_gpu prevents taking all experts when every used expert is in RAM.
+        std::vector<CpuExpertRows> all_ram(4, {1, 1});
+        CHECK(cpu_prefill_take(r, all_ram, 0, 0.0, blob, row_b, row_b, 12288, /*keep_one_gpu=*/true) <= 3);
+        std::vector<CpuExpertRows> single_ram(1, {1, 1});
+        CHECK(cpu_prefill_take(r, single_ram, 0, 0.0, blob, row_b, row_b, 12288, /*keep_one_gpu=*/true) == 0);
+
+        // 6. Serialized return H2D prevents offloading when GPU is compute-bound and return bytes exceed saved GPU compute.
+        CpuPrefillRates fast_gpu = r;
+        fast_gpu.rows0 = 1.0e7;
+        std::vector<CpuExpertRows> ram_heavy(10, {500, 400});
+        CHECK(cpu_prefill_take(fast_gpu, ram_heavy, /*main_rows=*/200000, /*main_bytes=*/0.0, blob,
+                               row_b, row_b * 16.0, 12288) == 0);
+
+        // With expensive input quantization the second expert fits only if it reuses the first token.
+        CpuPrefillRates shared = r;
+        shared.quant_tok_s = 85e-6;
+        shared.batch_base_s = 10e-6;
+        CHECK(cpu_prefill_take(shared, {{1, 1}, {1, 0}}, 1, 0, blob, row_b, row_b, 2) == 2);
+        CHECK(cpu_prefill_take(shared, {{1, 1}, {1, 1}}, 1, 0, blob, row_b, row_b, 2) == 1);
+
+        // 7. Compute-bound large chunk (PCIe bytes already hidden behind GPU compute): heavy experts return 0 even
+        // with small_rows enabled, while cold small-row RAM experts offload up to half of t_gpu and stop before heavy ones.
+        std::vector<CpuExpertRows> ram_8k(149, {120, 40});
+        CHECK(cpu_prefill_take(r, ram_8k, /*main_rows=*/28400, /*main_bytes=*/0.0, /*blob=*/3.5e6,
+                               row_b, row_b, 12288, false, /*small_rows=*/8) == 0);
+        std::vector<CpuExpertRows> ram_8k_mixed;
+        for (int i = 0; i < 20; ++i) ram_8k_mixed.push_back({3, 3});
+        for (int i = 0; i < 80; ++i) ram_8k_mixed.push_back({120, 40});
+        CHECK(cpu_prefill_take(r, ram_8k_mixed, /*main_rows=*/40000, /*main_bytes=*/0.0, blob,
+                               row_b, row_b, 12288, false, /*small_rows=*/0) == 0);
+        CHECK(cpu_prefill_take(r, ram_8k_mixed, /*main_rows=*/40000, /*main_bytes=*/0.0, blob,
+                               row_b, row_b, 12288, false, /*small_rows=*/8) == 20);
+        CHECK(cpu_prefill_take(slow, ram_8k_mixed, /*main_rows=*/40000, /*main_bytes=*/0.0, blob,
+                               row_b, row_b, 12288, false, /*small_rows=*/8) == 0);
+
+        // 8. Invalid rates return 0 cleanly.
+        CpuPrefillRates bad{};
+        CHECK(cpu_prefill_take(bad, ram_short, 4000, 0.0, blob, row_b, row_b, 12288) == 0);
     }
 
     if (g_fail) return 1;

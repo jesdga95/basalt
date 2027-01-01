@@ -61,10 +61,10 @@ int layer_plan(Context& context) {
         in.skip = &skip;
         in.g = &g;
         in.dense_i8 = context.dense_i8;
+        in.dense_stq = context.dense_stq;
         in.k = K;
-        // the cut counts each session at the elastic KV's base cells when that is on (approximate: the rest is the tail)
-        const int64_t kv_cells = elastic_kv_floor(context);
-        in.max_context = kv_cells > 0 ? kv_cells : o.max_context;
+        in.max_context = o.max_context;
+        in.kv_floor = elastic_kv_floor(context);
         in.room = [&, ns](size_t i) -> uint64_t {
             // main moved the cut's reserve constants into engine_local:: (7e8de8d27); the looped adapter's
             // late scratch rides on the same third argument, so both terms are added there.
@@ -129,4 +129,3 @@ int layer_plan(Context& context) {
 }
 
 }
-

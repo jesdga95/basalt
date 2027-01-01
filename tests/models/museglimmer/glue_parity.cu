@@ -73,17 +73,17 @@ __global__ void ref_ffn_end(mg::FfnEnd f, int width) {
         if (f.xn) f.xn[(size_t) r * width + i] = v;
     }
 }
-// the merge as thread 0 walking the chunks (kMaxChunks 64, chunk_len as attn_split.cuh)
+// the merge as thread 0 walking the chunks (kMaxChunks 64, chunk_len as attn_split.cuh; `most` the layer's most chunks)
 constexpr int kChunks = 64;
 __global__ void ref_merge(const float* scratch, const int32_t* pos, const float* gate, int64_t ld_gate, int n_head, int window,
-                          uint16_t* act) {
+                          int most, uint16_t* act) {
     __shared__ float wt[kChunks];
     __shared__ float inv_l;
     constexpr int hd = mg::kHeadDim;
     const int r = blockIdx.x / n_head, head = blockIdx.x % n_head;
     const int p = pos[r];
     const int64_t lo = window > 0 && p - window + 1 > 0 ? p - window + 1 : 0, n = p - lo + 1;
-    int64_t len = (n + kChunks - 1) / kChunks;
+    int64_t len = (n + most - 1) / most;
     len = len < 16 ? 16 : (len + 31) / 32 * 32;
     const int chunks = (int) ((n + len - 1) / len);
     // a chunk's output at [row][head][chunk][hd], its (max, sum) after every row's ([row][head][chunk][2])
@@ -220,9 +220,10 @@ void merge(int rows, int window, int pos0, mg::KvType kt, std::mt19937& g) {
     a.kv.c[0].k = dk, a.kv.c[0].v = dv, a.kv.c[0].cap = cap;
     if (kt != mg::KvType::F16) a.kv.c[0].cs = a.kv.c[0].vcs = cb;
     a.max_keys = window > 0 ? window : cap;
+    a.max_chunks = mg::attn_max_chunks(sh, 84);   // 63 for a full layer
     a.scratch = scr, a.act = ab;
     mg::attn_decode(a, rows, nullptr);
-    ref_merge<<<rows * H, 128>>>(scr, dp, dg, H * hd, H, window, aa);
+    ref_merge<<<rows * H, 128>>>(scr, dp, dg, H * hd, H, window, a.max_chunks, aa);
     char what[64];
     std::snprintf(what, sizeof what, "merge kv %d window %d pos %d", (int) kt, window, pos0);
     ok(what, rows, aa, ab, (size_t) rows * H * hd * 2);
@@ -264,6 +265,28 @@ void merge(int rows, int window, int pos0, mg::KvType kt, std::mt19937& g) {
     for (void* p : {(void*) dq, (void*) dg, (void*) dk, (void*) dv, (void*) dp, (void*) scr, (void*) aa, (void*) ab}) cudaFree(p);
 }
 
+__global__ void ref_softcap(const float* x, int ld, int n, float mult, float cap, float* y) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[blockIdx.y * n + i] = cap * tanhf(x[blockIdx.y * ld + i] * mult * (1.0f / cap));
+}
+
+void softcap(int rows, int n, int ld, int offset, std::mt19937& g) {
+    std::normal_distribution<float> dist(0.f, 32.f);
+    std::vector<float> x((size_t) rows * ld + offset);
+    for (auto& v : x) v = dist(g);
+    float *dx = up(x), *ref = up(x), *dst = up(x);
+    constexpr float mult = 0.673f, cap = 30.f;
+    ref_softcap<<<dim3((n + 255) / 256, rows), 256>>>(dx + offset, ld, n, mult, cap, ref);
+    mg::softcap_rows(dx + offset, ld, rows, n, mult, cap, dst + offset, nullptr);
+    ok("softcap", rows, ref, dst + offset, (size_t) rows * n * sizeof(float));
+    for (int t = 0; t < rows; ++t)
+        mg::softcap_rows(dx + offset + t * ld, ld, 1, n, mult, cap, dst + offset + t * n, nullptr);
+    ok("softcap single rows", rows, ref, dst + offset, (size_t) rows * n * sizeof(float));
+    cudaFree(dx);
+    cudaFree(ref);
+    cudaFree(dst);
+}
+
 }  // namespace
 
 int main() {
@@ -273,11 +296,15 @@ int main() {
         return 77;
     }
     std::mt19937 g(7);
-    for (int rows : {1, 2, 3, 5, 8, 16, 64, 2048}) glue(rows, g);
+    for (int rows : {1, 2, 3, 5, 8, 15, 16, 17, 64, 2048}) glue(rows, g);
     for (int rows : {1, 3, 4, 6, 16})
         for (int window : {2048, 0})
             for (int pos0 : {0, 40, 700, 2047, 5000})
                 for (mg::KvType kt : {mg::KvType::F16, mg::KvType::I8}) merge(rows, window, pos0, kt, g);
+    softcap(16, 202048, 202240, 0, g);
+    softcap(3, 777, 789, 0, g);
+    softcap(5, 1024, 1025, 0, g);
+    softcap(2, 1024, 1024, 1, g);
     merge(16, 2048, 8184, mg::KvType::I8, g);   // the path straddles the end of the ring
     if (cudaDeviceSynchronize() != cudaSuccess) {
         std::printf("FAIL: %s\n", cudaGetErrorString(cudaGetLastError()));

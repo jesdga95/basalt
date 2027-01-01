@@ -16,8 +16,8 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -75,6 +75,12 @@ bool Verifier::gs_decide(const WeightTable& wt, const ModelGeometry& g, int dev0
     }
     const int nk0 = gs_plan_bw(g, dev0, dev1);
     if (nk0 == 0) return false;
+    // the peer's mixer kernel holds kDmMixMaxT rows of a window: a wider solo window (a kept wide --spec) runs
+    // the mixer on CUDA0, as gs_init's own bound decides, so the split never arms and nothing of it is priced
+    if (max_t > (int) basalt::kernels::kDmMixMaxT) {
+        g_gs_off = true;
+        return false;
+    }
     constexpr double kMissMsPerGB = 0.263;   // decode CPU-tier misses per window per GB of displaced experts
     const int64_t HK = g.ssm_k_heads, N = g.n_embd, nk1 = HK - nk0;
     const int64_t C1 = g.ssm_conv_channels / HK * nk1, Z1 = g.ssm_value_dim / HK * nk1;
@@ -85,6 +91,12 @@ bool Verifier::gs_decide(const WeightTable& wt, const ModelGeometry& g, int dev0
         const LayerView v(wt, l);
         const WeightRef *q = v.get("attn_qkv.weight"), *z = v.get("attn_gate.weight"), *o = v.get("ssm_out.weight");
         if (!q || !z || !o) return false;
+        // a dense STQ-Trellis layer (meta.dense_stq) keeps the mixer whole on CUDA0: the split's packed head
+        // slices are native-weight layouts, and an STQ projection reads its whole matrix from its own block
+        if (q->has_stq() || z->has_stq() || o->has_stq()) {
+            g_gs_off = true;
+            return false;
+        }
         bm += (double) basalt::kernels::native_mmvq_weight_bytes(q->native_type, (int) N, (int) C1) +
               (double) basalt::kernels::native_mmvq_weight_bytes(z->native_type, (int) N, (int) Z1) +
               (double) basalt::kernels::native_mmvq_weight_bytes(o->native_type, (int) Z1, (int) N);
@@ -160,9 +172,11 @@ void Verifier::gs_init() {
     constexpr int kBlockCols = 256;
     const int nk0 = gs_plan(g, device_, dm_->pdev);
     if (nk0 == 0) return;
-    if (dm_rows_ > basalt::kernels::kDmMixMaxT) {   // the peer's mixer kernel holds kDmMixMaxT rows of a window
-        basalt::log::warn("basalt verify", "the GDN mixer stays whole on CUDA0: windows of up to %d rows pass the split's %d",
-                          dm_rows_, (int) basalt::kernels::kDmMixMaxT);
+    // the bound is the solo window, not the batch's total: a slot run submits segments of at most kSegMaxT rows,
+    // always under the peer kernel's bound; only a wide --spec on one sequence passes it
+    if (solo_max_t() > basalt::kernels::kDmMixMaxT) {
+        basalt::log::warn("basalt verify", "the GDN mixer stays whole on CUDA0: solo windows of up to %d rows pass the split's %d",
+                          solo_max_t(), (int) basalt::kernels::kDmMixMaxT);
         return;
     }
     const GdnHeadSlice sl{HK, HV, S, nk0, HK - nk0};

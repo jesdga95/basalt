@@ -13,9 +13,17 @@ class TotalsPaths(unittest.TestCase):
         self.assertEqual(totals_path_for_model(base, "DeepSeek V4.1 Flash"), str(Path("/m/basalt_config.totals.deepseekv4.1flash.json")))
         self.assertEqual(totals_path_for_model(base, "Inkling 2 Mini"), str(Path("/m/basalt_config.totals.inkling2mini.json")))
 
+    def test_a_name_without_ascii_letters_or_digits_keeps_its_own(self):
+        for name, slug in (("Квен Макс", "квенмакс"), ("千问", "千问"), ("千.问", "千问"), ("千问３", "千问３")):
+            self.assertEqual(totals_path_for_model("/m/c.totals.json", name), str(Path(f"/m/c.totals.{slug}.json")))
+
+    def test_a_name_with_both_keeps_the_ascii_ones_only(self):
+        self.assertEqual(totals_path_for_model("/m/c.totals.json", "千问 3.8"), str(Path("/m/c.totals.3.8.json")))
+
     def test_a_name_with_nothing_to_keep_fails(self):
-        with self.assertRaises(ValueError):
-            totals_path_for_model("/m/c.totals.json", " / ")
+        for name in (" / ", "..", "\U0001f642"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                totals_path_for_model("/m/c.totals.json", name)
 
     def test_totals_add_saved_ignores_oversized_saved_integers(self):
         live = {"since": 1000, "requests": 5, "written": 30}

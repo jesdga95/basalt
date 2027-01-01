@@ -52,6 +52,16 @@ class DateLine(unittest.TestCase):
         self.assertEqual(self.render(), HF.replace("2026-01-02", datetime.now().strftime("%Y-%m-%d")))
 
 
+class SessionDate(unittest.TestCase):
+    def test_only_glimmer_reports_a_session_date(self):
+        self.assertIsNone(Dialect().session_date())
+        with patch("serve.models.museglimmer.datetime") as clock:
+            clock.now.return_value = datetime(2026, 1, 2, 23, 59)
+            self.assertEqual(MuseGlimmer().session_date(), ("current_date", "2026-01-02"))
+            clock.now.return_value = datetime(2026, 1, 3, 0, 1)
+            self.assertEqual(MuseGlimmer().session_date(), ("current_date", "2026-01-03"))
+
+
 class JsonFormat(unittest.TestCase):
     SCHEMA = {"type": "object", "properties": {"z": {"type": "string", "description": "upper case, é <b>"}, "a": {"type": "integer"}},
               "required": ["z", "a"], "additionalProperties": False}

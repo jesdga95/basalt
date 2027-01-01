@@ -62,8 +62,8 @@ with or without it.
 
 | Part | Format |
 | --- | --- |
-| Feature projection (`dflash.fc.0` .. `dflash.fc.4`: the release's matrix over the five layers' outputs side by side, cut into its five column blocks, one per layer, codes and scales unchanged), attention (`attn_q`, `attn_k`, `attn_v`, `attn_output`) and MLP (`ffn_gate`, `ffn_up`, `ffn_down`) projections | NVFP4 (type 45, `NVFP4_PLANES`) as the model's, each with its FP32 `weight_scale_2` as `<name>.scale` |
-| Convolutions (`attn_conv` / `ffn_conv`: `.weight` the kernel projection, `.base` the base kernel), norms, selector (`selector.hidden.weight`, `selector.pred`, `selector.succ`) | BF16, as stored |
+| Feature projection (`dflash.fc.0` .. `dflash.fc.4`: the release's matrix over the five layers' outputs side by side, cut into its five column blocks, one per layer, codes and scales unchanged), attention (`attn_q`, `attn_k`, `attn_v`, `attn_output`) and MLP (`ffn_gate`, `ffn_up`, `ffn_down`) projections | NVFP4 (type 45, `NVFP4_PLANES`) as the model's, each with its FP32 `weight_scale_2` as `<name>.scale`; or opt-in `STQ_PAIR1` (types 192..212) |
+| Convolutions (`attn_conv` / `ffn_conv`: `.weight` the kernel projection, `.base` the base kernel), norms, selector (`selector.hidden.weight`, `selector.pred`, `selector.succ`) | BF16, as stored; `attn_conv.weight`, `ffn_conv.weight` and `selector.hidden.weight` also accept opt-in `STQ_PAIR1` (types 192..212) |
 
 ## Sections
 
@@ -94,11 +94,20 @@ that a flipped byte is refused.
 ## STQ packs
 
 A dense STQ-Trellis (`PAIR1`) pack replaces any or all of the 52 layers' five dense projections (`attn_qgkv`,
-`attn_output`, `ffn_gate`, `ffn_up`, `ffn_down`) with `STQ_PAIR1` blobs while keeping the token embedding, output head,
-norms, vision tower, and DFlash 2 drafter unchanged:
+`attn_output`, `ffn_gate`, `ffn_up`, `ffn_down`) and/or the DFlash 2 drafter's 51 dense GEMM projections
+(`dflash.fc.0..4`, per-layer `attn_q`/`attn_k`/`attn_v`/`attn_output`/`ffn_gate`/`ffn_up`/`ffn_down`,
+`attn_conv.weight`/`ffn_conv.weight`, and `dflash.selector.hidden.weight`) with `STQ_PAIR1` blobs while keeping the
+token embedding, output head, norms, vision tower, drafter norms, convolution bases, and candidate lookup tables
+(`dflash.selector.pred`, `dflash.selector.succ`) in their original formats:
 
+- **Trunk-format independence:** STQ drafter tensors are detected per tensor independently of the trunk format and work
+  with NVFP4, MXFP8, and STQ trunks alike (no new CLI flags). Within a drafter layer, `ffn_gate` and `ffn_up` must use
+  the same format (`STQ_PAIR1` or NVFP4). Existing packs with stock NVFP4/BF16 drafters incur zero extra VRAM or runtime
+  overhead.
 - **Section & types:** STQ projection tensors live in the `stq` section under the same tensor names (`<name>.weight`)
   with type IDs `192..212` corresponding to `rate_n = 24..64` (step 2, 1.50 to 4.00 bpw) and shape `[K, rows]`.
+  All `STQ_PAIR1` drafter matrices are packed into a single 4 KiB-aligned device slab, and pure-STQ drafters skip the
+  cuBLAS prompt scratch (`wb_` and `blas_ws_`).
 - **Metadata:** `meta.stq` records the STQ format metadata and per-projection layout (`stq.layout`); `attn_qgkv` keeps the
   same stacked `[q, gate, k, v]` row layout as the NVFP4 pack.
 - **Verification:** `tools/convert/verify_museglimmer_stq.py` checks section hashes, tensor shapes, `STQ_PAIR1` byte
@@ -109,3 +118,22 @@ norms, vision tower, and DFlash 2 drafter unchanged:
   (attention allocated `0.50 bpw` higher than MLP on average): `3.50bpw-Attn4.00` (`4.00` attn / `3.00–4.00` MLP,
   weighted avg `3.59 bpw`), `3.00bpw-Attn3.50` (`3.25–3.75` / `2.50–3.625`, avg `3.09 bpw`), `2.50bpw-Attn3.00`
   (`2.75–3.25` / `2.00–3.125`, avg `2.59 bpw`), and `2.00bpw-Attn2.50` (`2.25–2.75` / `1.625–2.625`, avg `2.09 bpw`).
+
+## 8-bit packs
+
+A pack built from a BF16 checkpoint holds the text model as MXFP8 (type 46: per 128 values four UE8M0 scale bytes, then
+128 E4M3 codes; shape `[K, rows]`) and `general.file_type` 46:
+
+- **Tensors:** `token_embd.weight` and `output.weight` (the vocabulary padded with zero rows to whole tiles of 128), and
+  per layer `attn_qgkv`, `attn_output`, `ffn_gate_up` (gate's rows, then up's) and `ffn_down`. The norms are the
+  checkpoint's BF16 bytes. There are no tensor scales, input scales or separate `ffn_gate` and `ffn_up`: a pack that
+  mixes the two formats is refused at open, by the tensor's name.
+- **Tower and drafter:** the `v.` tensors are those of the NVFP4 release given with `--vision-from` and the `dflash.`
+  tensors those of `--drafter`, byte for byte as in the NVFP4 pack. `meta.vision` records the release they came from
+  (its `config.json` hash and shard fingerprints).
+- **Metadata:** `meta.checkpoint` names the BF16 checkpoint and the rounding; the text tensors' provenance is
+  `mxfp8_own`.
+- **Verification:** `convert.py --verify PACK --checkpoint BF16_DIR --drafter DIR --vision-from NVFP4_DIR` repeats the
+  conversion and compares every text tensor with it, and compares the tower and the drafter with their releases byte for
+  byte. `tools/convert/test_checkpoint_museglimmer_mx8.py` converts and verifies a small synthetic checkpoint, checks
+  every code against the nearest E4M3 value and shows that a changed byte is refused.

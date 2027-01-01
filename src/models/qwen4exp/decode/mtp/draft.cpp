@@ -1,5 +1,6 @@
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
+#include "basalt/models/qwen4exp/decode/series.hpp"
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/platform/compiler.hpp"
 
@@ -250,6 +251,28 @@ bool MtpDrafter::stage_rows(const float* R_rows, int n, const float** staged, st
 bool MtpDrafter::draft_from(const float* R_rows, int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts,
                             std::string& err, float* probs, int* n_drafts) {
     if (dead_) { err = kDeadMsg; return false; }
+    // A series can verify more rows than the neural chain holds. Advance the kept prefix with the
+    // prompt path, then draft from the final chunk. Discarded rows never enter the MTP store.
+    if (T > max_t_) {
+        if (max_t_ <= 0 || T > basalt::kernels::kVerifySegMaxT || a < 0 || a >= T) {
+            err = "mtp: draft arguments out of range";
+            return false;
+        }
+        const int prefix = basalt::models::qwen4exp::series::prefix(a, max_t_);
+        if (prefix > 0) {
+            if (!prefill_cur(R_rows, tokens, prefix, p, err)) return false;
+            for (int i = 0; i < prefix; ++i) {
+                const int32_t id = tokens[i];
+                ctx_note(id);
+                if (id >= 0 && (size_t) id < tier2_.size() && tier2_[(size_t) id]) tier2_recent_ = 32;
+            }
+            R_rows += (size_t) prefix * g_->hc * g_->n_embd;
+            tokens += prefix;
+            p += prefix;
+            a -= prefix;
+        }
+        T = a + 1;
+    }
     if (R_rows != window_R_) {
         const OnDevice on_device(device_);
         if (cudaMemcpyAsync((void*) window_R_, R_rows, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),

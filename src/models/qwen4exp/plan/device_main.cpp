@@ -7,10 +7,25 @@
 #include "basalt/core/device.hpp"
 #include "basalt/models/qwen4exp/plan/plan.hpp"
 
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include "basalt/log.hpp"
+
+static bool parse_positive_u64(const char* s, uint64_t& out) {
+    if (s == nullptr || s[0] == '\0') return false;
+    for (const char* p = s; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long val = std::strtoull(s, &end, 10);
+    if (errno == ERANGE || end == s || *end != '\0' || val == 0) return false;
+    out = (uint64_t) val;
+    return true;
+}
 
 static std::string human(uint64_t b) {
     char buf[64];
@@ -24,13 +39,24 @@ int main(int argc, char** argv) {
     bool list_devices = false;
     bool link_rates = false;
     bool integrated_only = false;
+    uint64_t max_context = 20480;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--selftest") == 0) selftest = true;
         else if (std::strcmp(argv[i], "--list-devices") == 0) list_devices = true;
         else if (std::strcmp(argv[i], "--link-rates") == 0) link_rates = true;
         else if (std::strcmp(argv[i], "--integrated") == 0) integrated_only = true;
-        else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-            std::printf("usage: basalt-device [--selftest] [--list-devices] [--link-rates] [--integrated]\n"
+        else if (std::strcmp(argv[i], "--max-context") == 0) {
+            if (i + 1 >= argc) {
+                basalt::log::error("basalt", "--max-context needs a value");
+                return 2;
+            }
+            if (!parse_positive_u64(argv[++i], max_context)) {
+                basalt::log::error("basalt", "invalid --max-context: %s", argv[i]);
+                return 2;
+            }
+        } else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
+            std::printf("usage: basalt-device [--max-context N] [--selftest] [--list-devices] [--link-rates] [--integrated]\n"
+                        "  --max-context N context length for the memory plan (default 20480)\n"
                         "  --list-devices  every GPU the runtime enumerates, numbered as\n"
                         "                  CUDA_VISIBLE_DEVICES numbers them, and whether this binary can run it\n"
                         "  --link-rates    per GPU, \"pcie_h2d BUS_ID GB_PER_S\" (pinned host-to-device copy speed)\n"
@@ -90,7 +116,7 @@ int main(int argc, char** argv) {
 
         // The planner's view against the card's.  A plan that does not fit in what is actually FREE is the
         // failure this print exists to make visible at startup rather than at token 4000.
-        const auto plan = basalt::plan::make_plan(20480, basalt::plan::Geometry{}, basalt::plan::Costs{});
+        const auto plan = basalt::plan::make_plan(max_context, basalt::plan::Geometry{}, basalt::plan::Costs{});
         std::printf("\n%s", basalt::plan::to_string(plan).c_str());
         std::printf("  card free           %s\n", human(d.free_bytes).c_str());
         std::printf("  plan + KV vs free   %s\n",

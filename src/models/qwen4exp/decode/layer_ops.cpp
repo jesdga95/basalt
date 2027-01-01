@@ -28,7 +28,6 @@
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/models/qwen4exp/kernels/native_rope.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gdn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
@@ -92,8 +91,9 @@ const float* conv_kernel = (const float*) w_conv->data;    const float* ssm_norm
 //         produced, because which one is wanted is a property of the TENSOR and the pack mixes them by
 //         layer - producing only the "right" one is how the per-role assumption gets baked back in.
 st_begin(layer, 8, stream);
-    // the canonical activation images only when a canonical projection reads them.
-    if (!w_qkv->native_data || !w_gate->native_data) {
+    // the canonical activation images only when a canonical projection reads them (a dense STQ-Trellis projection
+    // reads the FP32 activation itself, in `gemv_quantized`).
+    if ((!w_qkv->native_data && !w_qkv->has_stq()) || (!w_gate->native_data && !w_gate->has_stq())) {
         quantize_q8_K(mixed, b.x_q8k, g.n_embd, stream);
         quantize_q8_0(mixed, b.x_q8_0, g.n_embd, stream);
     }
@@ -162,7 +162,7 @@ try {
 st_end(layer, 14, stream);
 // ---- 8. out = ssm_out @ y, whose activation is whatever THIS layer's `ssm_out` asks for
 st_begin(layer, 15, stream);
-    if (!w_out->native_data) {
+    if (!w_out->native_data && !w_out->has_stq()) {
         quantize_q8_K(b.y, b.y_q8k, g.ssm_value_dim, stream);
         quantize_q8_0(b.y, b.y_q8_0, g.ssm_value_dim, stream);
     }    if (!gemv_quantized(*w_out, p_out, f_out, b.y_q8_0, b.y_q8k, out, g.ssm_value_dim, g.n_embd,                        v.name("ssm_out.weight"), stream, err, b.y)) return false;    st_end(layer, 15, stream);    return true;}
@@ -221,6 +221,31 @@ SForm f_gate, f_up, f_down;    if (!sform_of(*w_sgate, f_gate, v.name("ffn_gate_
 // end of a 5120-byte tensor inside a 4.5 GiB arena, where nothing faults.  Refuse here rather than trust
 // the layout check to have run: this function is reachable without it.
 if (w_ginp->kind != WeightKind::Bf16InF32) {        err = v.name("ffn_gate_inp_shexp.weight") + " is engine form " +              std::to_string((int) w_ginp->kind) + " (" + std::to_string(w_ginp->bytes) +              " B); the scalar gate reads it as bf16, so it must be form 1 (" +              std::to_string((uint64_t) g.n_embd * 2) + " B)";        return false;    }
+// THE DENSE STQ-TRELLIS SHARED EXPERT: all three projections in that form (meta.dense_stq) run as ONE fused
+// MLP (stq_dense_mlp), then the scalar gate on the FP32 activation - the same arithmetic shared_expert's gate
+// step is.  A pack mixing forms here is refused: the fused MLP needs all three, and the canonical path below
+// cannot read an STQ projection's planes.
+if (w_sgate->has_stq() || w_sup->has_stq() || w_sdown->has_stq()) {
+    if (!w_sgate->has_stq() || !w_sup->has_stq() || !w_sdown->has_stq()) {
+        err = v.name("ffn_gate/up/down_shexp.weight") + ": the dense STQ shared expert needs all three projections in STQ form";
+        return false;
+    }
+    try {
+        StqDenseMat m_gate, m_up, m_down;
+        if (!stq_mat_of(*w_sgate, m_gate) || !stq_mat_of(*w_sup, m_up) || !stq_mat_of(*w_sdown, m_down)) {
+            err = v.name("ffn_gate/up/down_shexp.weight") + ": the dense STQ form is incomplete";
+            return false;
+        }
+        const StqDecodeScratch& sc = *reinterpret_cast<const StqDecodeScratch*>(w_sgate->stq_scratch);
+        stq_dense_mlp(m_gate, m_up, m_down, x, false, b.shared, g.n_embd, 1, sc, stream);
+        // the gate: one float of the shared expert's scratch - nothing else reads it on this path
+        shared_expert_apply_gate(x, (const uint16_t*) w_ginp->data, b.sh_scratch, b.shared, g.n_embd, 1, stream);
+    } catch (const std::exception& error) {
+        err = v.name("shared_expert") + ": " + error.what();
+        return false;
+    }
+    return true;
+}
 // THE SHARED EXPERT'S WEIGHTS ARE NOT ONE FAMILY: `ffn_gate_shexp` is Q2_0 on 21 layers and a K-quant on
 // the rest, `ffn_up_shexp` Q2_0 on 13, and `ffn_down_shexp` is LEGACY in every layer (IQ4_NL/Q4_0/Q5_0/
 // Q8_0/Q2_0, `n_in` 640 so Q8_K is impossible).  So BOTH quantized images of the activation are produced
@@ -270,6 +295,27 @@ static bool dense_ffn_token(const WeightTable& tables, const ModelGeometry& g, i
     const LayerView v(tables, layer);
     const WeightRef *wg = v.get("ffn_gate.weight"), *wu = v.get("ffn_up.weight"), *wd = v.get("ffn_down.weight");
     if (wg == nullptr || wu == nullptr || wd == nullptr) { err = v.name("ffn_gate/up/down.weight") + " is missing"; return false; }
+    // the dense STQ-Trellis feed-forward (meta.dense_stq): all three in that form run as ONE fused MLP
+    // (stq_dense_mlp); a pack mixing forms here is refused, as the shared expert's is
+    if (wg->has_stq() || wu->has_stq() || wd->has_stq()) {
+        if (!wg->has_stq() || !wu->has_stq() || !wd->has_stq()) {
+            err = v.name("ffn_gate/up/down.weight") + ": the dense STQ feed-forward needs all three projections in STQ form";
+            return false;
+        }
+        try {
+            StqDenseMat m_gate, m_up, m_down;
+            if (!stq_mat_of(*wg, m_gate) || !stq_mat_of(*wu, m_up) || !stq_mat_of(*wd, m_down)) {
+                err = v.name("ffn_gate/up/down.weight") + ": the dense STQ form is incomplete";
+                return false;
+            }
+            const StqDecodeScratch& sc = *reinterpret_cast<const StqDecodeScratch*>(wg->stq_scratch);
+            stq_dense_mlp(m_gate, m_up, m_down, x, false, out, g.n_embd, 1, sc, stream);
+        } catch (const std::exception& e) {
+            err = v.name("dense_ffn") + ": " + e.what();
+            return false;
+        }
+        return true;
+    }
     if (!wg->native_data || !wu->native_data || !wd->native_data) { err = v.name("ffn_gate.weight") + ": the dense feed-forward runs on the source-format weights, which are not loaded"; return false; }
     NativeSharedWeights nsw;
     nsw.gate_type = wg->native_type; nsw.gate_data = wg->native_data;

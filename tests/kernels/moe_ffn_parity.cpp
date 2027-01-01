@@ -28,7 +28,8 @@
 namespace moe = basalt::kernels::moe;
 
 namespace {
-constexpr int H = 2048, F = 512, E = 256, K = 8;
+int H = 2048, F = 512;   // the hidden size and the expert width (argv: H F)
+constexpr int E = 256, K = 8;
 std::mt19937 rng(11);
 int fails = 0;
 
@@ -109,7 +110,15 @@ float bf16_to_f(uint16_t b) { return u2f((uint32_t) b << 16); }
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 3) {
+        H = std::atoi(argv[1]);
+        F = std::atoi(argv[2]);
+    }
+    if ((argc != 1 && argc != 3) || !((H == 2048 && F == 512) || (H == 3072 && F == 1024))) {
+        std::fprintf(stderr, "usage: moe_ffn_parity [HIDDEN FF] (2048 512, the default, or 3072 1024)\n");
+        return 2;
+    }
     const size_t blob = moe::blob_bytes(H, F), tail_at = moe::tail_offset(H, F);
     const size_t mat_bytes = (size_t) F * (H / 64) * 36;                  // gate (and up, and down: the same size)
     std::printf("qwen35moe expert kernels: hidden %d, expert width %d, %d experts, %d used; blob %zu bytes\n", H, F, E, K, blob);
@@ -304,13 +313,13 @@ int main() {
         // rows t0 .. t0 + n of x_dev with the choices gi: y [n * K][H], h by pair [n * K][ff_cur] (unscrambled)
         auto run_for = [&](const moe::Experts& ex_cur, const unsigned long long* dtb_cur, const float* x_dev, int ff_cur,
                            int t0, int n, const std::vector<int32_t>& gi, std::vector<float>& y, std::vector<float>& hp,
-                           bool pdl = false, bool first_plain = false) {
+                           bool pdl = false, bool first_plain = false, int max_group = 0) {
             int32_t* dgi = up(gi);
             CK(cudaMemsetAsync(xh, 0, (size_t) n * H * 2, nullptr));
             CK(cudaMemsetAsync(th, 0, (size_t) n * K * ff_cur * 2, nullptr));
             CK(cudaMemsetAsync(ty, 0, (size_t) n * K * H * 4, nullptr));
             basalt::kernels::moe_plan(dgi, n, K, E, dtb_cur, tptr, tst, tng, tdst, ttok, nullptr);
-            const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, n * K};
+            const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, n * K, false, max_group};
             {
                 basalt::kernels::PdlScope ps(pdl, first_plain);
                 moe::gate_up_tile(ex_cur, tp, x_dev + (size_t) t0 * H, n, xh, th, nullptr);
@@ -392,7 +401,7 @@ int main() {
         fails += bad_t != 0;
         auto bench_tile = [&](int rows, int spread, const std::vector<int32_t>& gi, const float* x_dev) {
             int32_t* dgi = up(gi);
-            const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, rows * K};
+            const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, rows * K, false, rows};
             auto fn = [&] {
                 basalt::kernels::moe_plan(dgi, rows, K, E, dtb, tptr, tst, tng, tdst, ttok, nullptr);
                 moe::gate_up_tile(ex, tp, x_dev, rows, xh, th, nullptr);
@@ -445,6 +454,8 @@ int main() {
         CK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev));
         CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
         const bool is_compact = integrated != 0 && sms > 0 && sms <= 64;
+        // the gate/up rows_kernel launch is skipped only inside the FP32-row band: 8 pairs at both widths
+        const auto skips_rows = [&](int n) { return !is_compact && n * K <= 8; };
         // extended width invariance: row 5 alone vs windows of 2, 8, 31, 64, 128 and 160 rows
         std::printf("tile extended width invariance (2..160 rows, isolated RNG):\n");
         {
@@ -483,7 +494,7 @@ int main() {
                     basalt::kernels::pdl_count() = 0;
                     run_for(ex, dtb, dgx_ext, F, 0, n, gi, y_fp, h_fp, true, true);
                     const long c_fp = basalt::kernels::pdl_count();
-                    const long exp_pdl = (n == 1 && !is_compact) ? 2 : 3;
+                    const long exp_pdl = skips_rows(n) ? 2 : 3;
                     const long exp_fp = exp_pdl - 1;
                     const bool eq_pdl = c_pdl == exp_pdl && !std::memcmp(y_pdl.data(), y_plain.data(), y_plain.size() * 4) &&
                                         !std::memcmp(h_pdl.data(), h_plain.data(), h_plain.size() * 4);
@@ -499,6 +510,7 @@ int main() {
             fails += bad_pdl != 0;
         }
         // TP shard width F = 256: accuracy vs double ref, bitwise width invariance, and PDL parity (Down256 / DownWide256)
+        if (H == 2048 && F == 512) {
         std::printf("tile TP shard width F=256 (accuracy, width invariance, and PDL parity):\n");
         {
             constexpr int F256 = 256;
@@ -580,7 +592,7 @@ int main() {
                 basalt::kernels::pdl_count() = 0;
                 run_for(ex256, dtb256, dgx_ext, F256, 0, n, gi, y_fp, h_fp, true, true);
                 const long c_fp = basalt::kernels::pdl_count();
-                const long exp_pdl = (n == 1 && !is_compact) ? 2 : 3;
+                const long exp_pdl = skips_rows(n) ? 2 : 3;
                 const long exp_fp = exp_pdl - 1;
                 const bool eq_pdl = c_pdl == exp_pdl && !std::memcmp(y_pdl.data(), y_plain.data(), y_plain.size() * 4) &&
                                     !std::memcmp(h_pdl.data(), h_plain.data(), h_plain.size() * 4);
@@ -594,6 +606,61 @@ int main() {
             }
             fails += bad_256 != 0;
             cudaFree(dtb256); cudaFree(dexp256);
+        }
+        // direct tile indexing (max_group > 0) must be bitwise equal to general find_tile across single-tile,
+        // repeated-expert (cnt == TT), warp-chunk boundary (32 and 33 groups), mixed-TT fallback (max_group = 9),
+        // and empty-plan (*n_groups == 0) cases
+        std::printf("tile direct indexing (max_group) parity:\n");
+        {
+            int bad_one = 0;
+            for (const auto& [n, spread] : {std::pair<int, int>{1, E}, {2, E}, {3, E}, {4, E}, {8, E}, {8, K}, {9, K}}) {
+                const auto gi = choices_from(rng_ext, n, spread);
+                std::vector<float> y_gen, h_gen, y_one, h_one, y_pdl, h_pdl;
+                run_for(ex, dtb, dgx_ext, F, 0, n, gi, y_gen, h_gen, false, false, 0);
+                run_for(ex, dtb, dgx_ext, F, 0, n, gi, y_one, h_one, false, false, n);
+                run_for(ex, dtb, dgx_ext, F, 0, n, gi, y_pdl, h_pdl, true, false, n);
+                const bool eq = !std::memcmp(y_one.data(), y_gen.data(), y_gen.size() * 4) &&
+                                !std::memcmp(h_one.data(), h_gen.data(), h_gen.size() * 4) &&
+                                !std::memcmp(y_pdl.data(), y_gen.data(), y_gen.size() * 4) &&
+                                !std::memcmp(h_pdl.data(), h_gen.data(), h_gen.size() * 4);
+                std::printf("  %2d rows (spread %3d, max_group=%d): %s\n", n, spread, n, eq ? "bitwise equal" : "DIFFER");
+                bad_one += !eq;
+            }
+            // exact 32 and 33 distinct groups (warp-chunk boundary) across T=5 (40 pairs)
+            for (const int ng_want : {32, 33}) {
+                const int n = 5;
+                std::vector<int32_t> gi((size_t) n * K);
+                for (int p = 0; p < n * K; ++p) gi[(size_t) p] = p < ng_want ? p : (p % K);
+                std::vector<float> y_gen, h_gen, y_one, h_one;
+                run_for(ex, dtb, dgx_ext, F, 0, n, gi, y_gen, h_gen, false, false, 0);
+                run_for(ex, dtb, dgx_ext, F, 0, n, gi, y_one, h_one, false, false, n);
+                const bool eq = !std::memcmp(y_one.data(), y_gen.data(), y_gen.size() * 4) &&
+                                !std::memcmp(h_one.data(), h_gen.data(), h_gen.size() * 4);
+                std::printf("  %2d groups boundary (T=%d): %s\n", ng_want, n, eq ? "bitwise equal" : "DIFFER");
+                bad_one += !eq;
+            }
+            // empty plan (*n_groups == 0) must leave output untouched and terminate cleanly
+            for (const int n : {1, 8}) {
+                const int32_t zero = 0;
+                CK(cudaMemcpy(tng, &zero, sizeof(zero), cudaMemcpyHostToDevice));
+                CK(cudaMemset(th, 0x5a, (size_t) n * K * F * 2));
+                CK(cudaMemset(ty, 0x5a, (size_t) n * K * H * 4));
+                const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, n * K, false, n};
+                moe::gate_up_tile(ex, tp, dgx_ext, n, xh, th, nullptr);
+                moe::down_tile(ex, tp, th, ty, nullptr);
+                CK(cudaDeviceSynchronize());
+                const auto y_chk = down_(ty, (size_t) n * K * H);
+                bool clean = true;
+                for (float v : y_chk) {
+                    uint32_t bits;
+                    std::memcpy(&bits, &v, 4);
+                    if (bits != 0x5a5a5a5au) { clean = false; break; }
+                }
+                std::printf("  empty plan (T=%d, max_group=%d): %s\n", n, n, clean ? "untouched" : "CORRUPT");
+                bad_one += !clean;
+            }
+            fails += bad_one != 0;
+        }
         }
         cudaFree(dgx_ext);
         cudaFree(dtb); cudaFree(dgx); cudaFree(xh); cudaFree(th); cudaFree(ty); cudaFree(tptr); cudaFree(tst); cudaFree(tng);
@@ -617,12 +684,16 @@ int main() {
         std::printf("  %-10s %2d rows  %8.1f us   %s%7.1f GB/s of expert weights read\n", name, rows, us, bytes > 0 ? "" : "(not weight bound) ", bytes > 0 ? bytes / us * 1e-3 : 0.0);
     };
     for (int rows : {1, 8, 32}) {
+        std::vector<float> xb((size_t) rows * H);
+        for (int r = 0; r < rows; ++r)
+            std::memcpy(&xb[(size_t) r * H], &x[(size_t) (r % T) * H], (size_t) H * sizeof(float));
+        float* x2 = up(xb);
         float* l2; int32_t* i2; float* w2;
         CK(cudaMalloc(&l2, (size_t) rows * RR * 4)); CK(cudaMemset(l2, 0, (size_t) rows * RR * 4));
         CK(cudaMalloc(&i2, (size_t) rows * K * 4)); CK(cudaMalloc(&w2, (size_t) rows * K * 4));
-        bench("router", rows, [&] { moe::router(dx, dw, rows, H, RR, l2, RR, nullptr); }, 0);
+        bench("router", rows, [&] { moe::router(x2, dw, rows, H, RR, l2, RR, nullptr); }, 0);
         bench("top_k", rows, [&] { moe::top_k(l2, RR, rows, E, K, i2, w2, nullptr); }, 0);
-        cudaFree(l2); cudaFree(i2); cudaFree(w2);
+        cudaFree(x2); cudaFree(l2); cudaFree(i2); cudaFree(w2);
     }
     std::printf("%s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;

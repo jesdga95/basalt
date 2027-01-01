@@ -59,7 +59,7 @@ std::vector<uint8_t> make_weights(ggml_type t, int64_t rows, int64_t cols, int n
 }
 
 struct Result {
-    double rel_rms = 0, worst_row = 0, us = 0, tops = 0;
+    double rel_rms = 0, worst_row = 0, us = 0, tops = 0, max_abs = 0, max_rel = 0;
 };
 
 Result run_case(ggml_type t, int64_t w_rows, int64_t w_cols, const std::vector<int>& counts, std::mt19937& rng) {
@@ -119,7 +119,7 @@ Result run_case(ggml_type t, int64_t w_rows, int64_t w_cols, const std::vector<i
     const auto* tr = ggml_get_type_traits(t);
     const size_t row_bytes = ggml_row_size(t, w_cols);
     std::vector<float> wf((size_t) w_cols);
-    double num = 0, den = 0, worst = 0;
+    double num = 0, den = 0, worst = 0, max_abs = 0, max_rel = 0;
     std::vector<double> rn((size_t) rows, 0.0), rd((size_t) rows, 0.0);
     for (int e = 0; e < n; ++e) {
         for (int64_t o = 0; o < w_rows; ++o) {
@@ -129,6 +129,8 @@ Result run_case(ggml_type t, int64_t w_rows, int64_t w_cols, const std::vector<i
                 for (int64_t k = 0; k < w_cols; ++k) ref += (double) wf[(size_t) k] * x[(size_t) r * (size_t) w_cols + (size_t) k];
                 const double d = y[(size_t) r * (size_t) w_rows + (size_t) o] - ref;
                 num += d * d;
+                max_abs = std::max(max_abs, std::abs(d));
+                max_rel = std::max(max_rel, std::abs(d) / std::max(std::abs(ref), 1e-12));
                 den += ref * ref;
                 rn[(size_t) r] += d * d;
                 rd[(size_t) r] += ref * ref;
@@ -137,6 +139,8 @@ Result run_case(ggml_type t, int64_t w_rows, int64_t w_cols, const std::vector<i
     }
     for (int64_t r = 0; r < rows; ++r) worst = std::max(worst, std::sqrt(rn[(size_t) r] / std::max(rd[(size_t) r], 1e-30)));
     Result res;
+    res.max_abs = max_abs;
+    res.max_rel = max_rel;
     res.rel_rms = std::sqrt(num / den);
     res.worst_row = worst;
     res.us = 1e3 * ms / reps;
@@ -194,6 +198,15 @@ bool mmq_checks(ggml_type t, int64_t w_rows, int64_t w_cols, std::mt19937& rng) 
     };
     launch((const uint8_t*) dw.p, 2, {0, counts[0], rows}, all, 0);
     const std::vector<float> together = read();
+    // Expert blobs can begin at a two-byte offset inside a mixed-format arena.
+    Dev shifted(w.size() + 2);
+    auto* shifted_w = (uint8_t*) shifted.p + 2;
+    ck(cudaMemcpy(shifted_w, w.data(), w.size(), cudaMemcpyHostToDevice), "shifted weights");
+    launch(shifted_w, 2, {0, counts[0], rows}, all, 0);
+    if (read() != together) {
+        std::printf("type %d: two-byte-aligned weights changed MMQ output\n", (int) t);
+        return false;
+    }
     launch((const uint8_t*) dw.p, 1, {0, counts[0]}, std::vector<int32_t>(all.begin(), all.begin() + counts[0]), 0);
     launch((const uint8_t*) dw.p + per_exp, 1, {0, counts[1]}, std::vector<int32_t>(all.begin() + counts[0], all.end()), counts[0]);
     auto diff = [&](const std::vector<float>& y, const std::vector<int32_t>& order, int n) {
@@ -243,6 +256,38 @@ bool mmq_checks(ggml_type t, int64_t w_rows, int64_t w_cols, std::mt19937& rng) 
     return pass;
 }
 
+// Gathered, repeated rows at a nontrivial stride must pack just like a dense copy,
+// including the zero fill from the last partial column block up to the padded width.
+bool row_layout(std::mt19937& rng) {
+    const int ids[] = {3, 1, 3, 0, 2};
+    constexpr int rows = 5;
+    for (int width : {640, 2304, 5120}) {
+        const int stride = width + 12;
+        std::vector<float> x(4 * stride), packed(rows * width);
+        std::uniform_real_distribution<float> uniform(-5.0f, 5.0f);
+        for (float& v : x) v = uniform(rng);
+        for (int r = 0; r < rows; ++r)
+            std::copy_n(x.data() + ids[r] * stride, width, packed.data() + r * width);
+        Dev src(x.size() * 4), dense(packed.size() * 4), index(sizeof(ids));
+        ck(cudaMemcpy(src.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "strided input");
+        ck(cudaMemcpy(dense.p, packed.data(), packed.size() * 4, cudaMemcpyHostToDevice), "dense input");
+        ck(cudaMemcpy(index.p, ids, sizeof(ids), cudaMemcpyHostToDevice), "row order");
+        const size_t bytes = mmq::q8_bytes(rows, width);
+        Dev a(bytes), b(bytes);
+        for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_IQ1_S, GGML_TYPE_Q2_K}) {
+            ck(cudaMemset(a.p, 0, bytes), "clear strided");
+            ck(cudaMemset(b.p, 0, bytes), "clear dense");
+            mmq::quantize((const float*) src.p, (const int32_t*) index.p, a.p, t, width, stride, rows, nullptr);
+            mmq::quantize((const float*) dense.p, nullptr, b.p, t, width, width, rows, nullptr);
+            std::vector<uint8_t> lhs(bytes), rhs(bytes);
+            ck(cudaMemcpy(lhs.data(), a.p, bytes, cudaMemcpyDeviceToHost), "strided output");
+            ck(cudaMemcpy(rhs.data(), b.p, bytes, cudaMemcpyDeviceToHost), "dense output");
+            if (lhs != rhs) return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -250,6 +295,11 @@ int main() {
     if (cudaGetDeviceCount(&dev) != cudaSuccess || dev == 0) return 77;
     if (!mmq::built() || !mmq::supported(GGML_TYPE_IQ1_S) || !mmq::supported(GGML_TYPE_IQ1_M) || !mmq::supported(GGML_TYPE_IQ2_XXS)) {
         std::printf("MMQ does not cover IQ1_S / IQ1_M / IQ2_XXS in this build\n");
+        return 1;
+    }
+    std::mt19937 input_rng(113);
+    if (!row_layout(input_rng)) {
+        std::printf("strided MMQ quantization differs from dense rows\n");
         return 1;
     }
     std::mt19937 rng(7);
@@ -268,6 +318,7 @@ int main() {
                           Case{GGML_TYPE_IQ2_XS, 5120, 2304, "IQ2_XS down 2304 -> 5120"},
                           Case{GGML_TYPE_IQ2_S, 5120, 2304, "IQ2_S down 2304 -> 5120"}}) {
         const Result r = run_case(c.t, c.rows, c.cols, {200, 0, 57}, rng);
+        std::printf("  CPU reference max abs %.2e, max rel %.2e (denominator floor 1e-12)\n", r.max_abs, r.max_rel);
         const bool pass = r.rel_rms < 2e-2 && r.worst_row < 0.1;
         ok = ok && pass;
         std::printf("%s: rel RMS %.2e, worst row %.2e, %.0f us/product (257 rows), %.1f int8 TOP/s  %s\n", c.what, r.rel_rms,

@@ -8,10 +8,10 @@
 #pragma once
 
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/process.hpp"
 
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -33,10 +33,12 @@ inline int64_t progress_now_ms() {
         .count();
 }
 
-/// What the watchdog prints about a part of the engine when it fires (the expert pool, the verify window).
+/// What the watchdog prints about a part of the engine when it fires (the expert pool, the verify window, the n-gram
+/// row reads).
 using DiagFn = void (*)(std::FILE*);
 inline std::atomic<DiagFn>& diag_pool_fn() { static std::atomic<DiagFn> f{nullptr}; return f; }
 inline std::atomic<DiagFn>& diag_verify_fn() { static std::atomic<DiagFn> f{nullptr}; return f; }
+inline std::atomic<DiagFn>& diag_reads_fn() { static std::atomic<DiagFn> f{nullptr}; return f; }
 /// What a path that ends the engine runs first - it releases the GPU's spin waits on host flags (the verify
 /// window's), so no kernel stays resident while the process goes away (a resident kernel can leave the GPU unusable).
 inline std::atomic<DiagFn>& release_gpu_fn() { static std::atomic<DiagFn> f{nullptr}; return f; }
@@ -91,15 +93,23 @@ inline void progress_tick() { progress().ticks.fetch_add(1, std::memory_order_re
 
 /// The exit code of an engine a watchdog stopped (a stall), so the server's death note says so.
 constexpr int kStallExit = 70;
+/// Upper bound on cleanup hooks inside `end_engine` (and before `stall_report` on the watchdog thread) so a wedged
+/// driver call or lock during shutdown cannot stop the process from exiting.
+constexpr int kEndEngineDeadlineMs = 15000;
+constexpr int kStallHardDeadlineMs = 20000;
 
-/// Ends the engine on purpose: the recorder gets its one last look first (bounded by the callee, never waited for by
-/// another exit), the GPU's spin waits are released next, so no kernel outlives the process, and the exit is a return,
-/// not a fault.  A fault report of a process holding tens of GB of host and device memory is written
-/// from that process's own memory, so it stays - and keeps the device memory - until the report finishes or is dropped.
-[[noreturn]] inline void end_engine(int code) {
+/// Ends the engine on purpose: arms a pure-OS hard-exit deadline first so a blocked hook cannot hang the exit,
+/// then gives the recorder its one last look (bounded by the callee, never waited for by another exit) and releases
+/// the GPU's spin waits so no kernel outlives the process.  The exit is a return, not a fault: a fault report of a
+/// process holding tens of GB of host and device memory is written from that process's own memory, so it stays - and
+/// keeps the device memory - until the report finishes or is dropped.
+[[noreturn]] inline void end_engine(int code, int deadline_ms = kEndEngineDeadlineMs) {
+    basalt::platform::arm_hard_exit_deadline(code, deadline_ms);
     last_look(code == kStallExit ? "stall" : "error");
     release_gpu_waits(basalt::log::stream());
-    std::fflush(stdout);
+    // A stalled writer may hold stdout's lock indefinitely. The server discards the
+    // interrupted reply on a watchdog exit, so only flush the diagnostic stream then.
+    if (code != kStallExit) std::fflush(stdout);
     std::fflush(basalt::log::stream());
     basalt::platform::hard_exit(code);
 }

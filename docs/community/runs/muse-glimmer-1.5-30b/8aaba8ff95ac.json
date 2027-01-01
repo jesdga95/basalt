@@ -1,0 +1,36 @@
+{
+  "submitter": "HyacinthLo",
+  "date": "2026-12-30",
+  "commit": "01b95d0359",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "GB10",
+      "vram_gib": 122,
+      "power_w": 140,
+      "h2d_gbps": 59.3,
+      "sm_mhz": 2528
+    }
+  ],
+  "ram_gib": 122,
+  "cpu": "10x Cortex-A725 + 10x Cortex-X925, 20 cores",
+  "ram_gbps": 104.3,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 3420.3,
+  "prefill_64k_tps": 2947.1,
+  "decode_tps": 143.5,
+  "decode_conv_tps": 52.4,
+  "decode_struct_tps": 355.9,
+  "decode_prose_tps": 33.6,
+  "accept_conv_pct": 22.9,
+  "accept_struct_pct": 96.4,
+  "accept_prose_pct": 12.3,
+  "draft_len_conv": 14.9,
+  "draft_len_struct": 33.8,
+  "draft_len_prose": 15.0,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8"
+}

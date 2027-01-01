@@ -107,12 +107,12 @@ def stream(base, req, text, max_tokens, cancel_after=None, image=None, stop=None
         for raw in r:
             if stop is not None and stop.is_set():
                 req.cancelled = True
-                return
+                break
             line = raw.decode().rstrip("\n")
             if not line.startswith("data:"):
                 continue
             d = line[5:].strip()
-            if d == "[DONE]":
+            if req.kind == "openai" and d == "[DONE]":
                 break
             try:
                 j = json.loads(d)
@@ -127,6 +127,8 @@ def stream(base, req, text, max_tokens, cancel_after=None, image=None, stop=None
                 for c in j.get("choices", []):
                     piece = (c.get("delta") or {}).get("content") or (c.get("delta") or {}).get("reasoning_content")
             else:
+                if j.get("type") == "message_stop":
+                    break
                 if j.get("type") == "error":
                     req.err = str(j)[:200]
                 if j.get("type") == "content_block_delta":
@@ -139,7 +141,10 @@ def stream(base, req, text, max_tokens, cancel_after=None, image=None, stop=None
                 req.chunks.append(req.last)
                 if cancel_after and len(req.chunks) >= cancel_after:
                     req.cancelled = True
-                    return
+                    break
+        else:
+            if not req.err:
+                req.err = "stream ended before " + ("[DONE]" if req.kind == "openai" else "message_stop")
         req.tokens = usage if usage is not None else len(req.chunks)
     except Exception as e:  # noqa: BLE001
         req.err = f"{type(e).__name__}: {e}"
@@ -188,10 +193,6 @@ def run_topics(a, join_timeout=120):
     hung_threads = sum(1 for t in ths if t.is_alive())
     with lock:
         snap = list(reqs)
-    # the streams are cut at the deadline: count what they produced
-    for q in snap:
-        if q.cancelled and not q.tokens:
-            q.tokens = len(q.chunks)
     ser = series(snap, t0, t1, a.bin)
     print("bins of", a.bin, "s, total tok/s:", [round(x) for x in ser])
     skip = int(60 / a.bin)   # the first minute holds the admissions

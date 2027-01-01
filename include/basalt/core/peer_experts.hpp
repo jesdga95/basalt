@@ -16,6 +16,7 @@
 // holds into the peer's least-used slots (per layer, so a slot keeps its layer's blob size).
 #pragma once
 
+#include "basalt/kernels/adapter.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -60,6 +61,9 @@ public:
     /// `rows`: the pinned, portable, mapped host rows a share lands in; a share's activations are pinned, portable
     /// and mapped too. A null `rows`: the card writes into the `out` of each launch, never into an armed share's rows.
     bool open_plain(int device, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff, float* rows, std::string& err);
+    /// Whether the activations this card quantizes take the instructions of the main card's quantizer
+    /// (kernels::quantize_q8_1_rows' `lead_fm`), so a pair gives the same rows on either card. Set before the first share.
+    void set_lead_quantizer(bool on) { lead_fm_ = on; }
     /// The device bytes free for expert slots.
     uint64_t room() const;
     /// Slots of the given sizes; `admit` says which expert each holds and the loader writes it at `slot_ptr`.
@@ -67,17 +71,17 @@ public:
     void admit(int64_t layer, int64_t expert, int32_t slot) { res_[(size_t) (layer * n_expert_ + expert)] = slot; }
     uint8_t* slot_ptr(int32_t slot) { return cache_.device_slot(slot); }
     /// Queues, in this order, a copy of a slot's blob into `out` and of `in` into the slot (both pinned, portable host
-    /// memory); `read_wait` waits for those queued.
-    void exchange_slot(int32_t slot, uint8_t* out, const uint8_t* in, uint64_t bytes);
+    /// memory); `read_wait` waits for those queued. Each of these returns a refused submission's error.
+    cudaError_t exchange_slot(int32_t slot, uint8_t* out, const uint8_t* in, uint64_t bytes);
     /// One piece of an exchange, queued on the same stream: bytes [off, off + n) of the slot out to `out + off`, or of
     /// `in + off` into the slot.
-    void slot_out(int32_t slot, uint8_t* out, uint64_t off, uint64_t n);
-    void slot_in(int32_t slot, const uint8_t* in, uint64_t off, uint64_t n);
+    cudaError_t slot_out(int32_t slot, uint8_t* out, uint64_t off, uint64_t n);
+    cudaError_t slot_in(int32_t slot, const uint8_t* in, uint64_t off, uint64_t n);
     /// The copies queued from now on start after `ev` (an event of any card).
-    void copies_after(cudaEvent_t ev);
+    cudaError_t copies_after(cudaEvent_t ev);
     bool read_wait(std::string& err);
-    /// A mark behind the pieces queued so far; `read_until` waits until they landed.
-    int64_t mark_in();
+    /// A mark behind the pieces queued so far (-1 without marks); `read_until` waits until they landed.
+    cudaError_t mark_in(int64_t& mark);
     bool read_until(int64_t mark, std::string& err);
     /// open_plain: a share queued on the card before its plan is known, so it starts when the plan does, not a launch
     /// later.  `arm` queues a wait for a word in mapped memory and behind it the quantize of the pinned activations `x`
@@ -86,10 +90,19 @@ public:
     /// counts on the card.  `raise` writes the plan, entry t * k + j computing ids[t * k + j] of `layer` over row t
     /// where kind says so (kind null: nothing to do), then the word.  An armed share is raised before the card is
     /// waited for (finish, close).
+    /// Sets the target peer expert share used to size armed grouped-kernel grid width (0 keeps legacy `2 * T + 1`).
+    void set_group_share(double share) { group_share_ = share; }
+    /// open_plain: when peer access from this card to `dst_device` is available, scatter expert outputs directly into
+    /// `dst_rows` on `dst_device` instead of mapped host rows, and (when `dst_join` is non-null) write the nonzero
+    /// `signal_val` passed to `raise()` into `dst_join` once all rows for the share have landed.  Returns true if
+    /// direct P2P output was enabled; leaves the mapped host fallback active otherwise.
+    bool enable_p2p_output(int dst_device, float* dst_rows, uint32_t* dst_join = nullptr);
+    bool p2p_output() const { return p2p_rows_ != nullptr; }
+    bool p2p_signal() const { return p2p_rows_ != nullptr && p2p_join_ != nullptr; }
     bool arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
              std::string& err);
     bool preload_kernels(std::string& err);  // load launch() kernels on this device while no window runs
-    bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err);
+    bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err, uint32_t signal_val = 0);
     /// open_plain: `n` scratch slots of `bytes` each, for experts the card computes for one share without holding them.
     bool open_scratch(int n, uint64_t bytes, std::string& err);
     /// Scratch slots still free for the armed share (all of them again once the next one is armed).
@@ -143,7 +156,8 @@ public:
     /// A prompt-time stage on this card takes slots `first` and up for one prompt: their experts stop being resident,
     /// and `lent` gets each one's residency index and slot.  No swap may be in flight (apply_pending first).
     bool lend(int32_t first, std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err);
-    /// Queues the copies that put the lent slots' experts back, from the expert source, on the refill stream.
+    /// Puts the lent slots' experts back: those the source holds in RAM are queued on the refill stream, those only the
+    /// file holds are read by a loader and have landed when this returns.
     bool give_back(const std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err);
     /// Waits for `give_back`'s copies and makes the experts resident again; `lent` is cleared.
     bool give_back_wait(std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err);
@@ -168,8 +182,19 @@ public:
     bool launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind,
                 std::string& err, float* out = nullptr);
     /// `launch` for a model that states its own layout: the entries i with kind[i] == 2 of `layer`, whose blobs the layout describes.
+    /// For small windows with direct output, mapped_input lets the quantizer read x in place.
+    /// The caller holds the portable mapped input unchanged through finish.
     bool launch_layout(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids, int64_t n_tok,
-                       int64_t k, const int32_t* kind, std::string& err, float* out);
+                       int64_t k, const int32_t* kind, std::string& err, float* out, bool mapped_input = false);
+    /// What `launch` adds to its rows after the down product: the layer's column of the table on this card, and each token's adapter
+    /// (host; -1: none). Holds until the next call; needs open_adapters. For native formats with the plain SwiGLU.
+    struct RowAdapters {
+        const kernels::adapter::Factors* slots = nullptr;
+        int stride = 0;
+        const int32_t* tokens = nullptr;
+    };
+    void adapt(const RowAdapters& a) { adapters_ = a; }
+    bool open_adapters(std::string& err);
     /// Waits for the launched share and writes its rows into `out` (row i = entry i, n_embd floats).
     bool finish(float* out, std::string& err);
 
@@ -228,9 +253,10 @@ public:
     };
     /// Read on the tier's owning thread, outside the decode loop.
     SlotStats slot_stats() const;
-    double ms_wait = 0;                               ///< host time spent in finish() waiting for the peer
+    double ms_wait = 0;                               ///< cumulative host time in idle() waiting for this peer stream
 
 private:
+    bool map_activations(const float* x, std::string& err);
     int device_ = -1;
     int64_t n_layers_ = 0, n_expert_ = 0;
     ExpertCache cache_;
@@ -263,16 +289,24 @@ private:
     size_t d_scratch_bytes_ = 0;
     std::vector<int32_t> row_of_;                     ///< compact row -> original entry
     int64_t launched_rows_ = 0;
+    RowAdapters adapters_;
+    int32_t *h_ad_ = nullptr, *m_ad_ = nullptr;       ///< [kMetaMax] each compact row's expert, then its adapter (mapped)
+    bool add_adapters(const kernels::NativeExpertLayout& L, bool tile, void* plan, int64_t cap, const int32_t* ids, int64_t k, int rows,
+                      std::string& err, bool stq_v8 = false);
     bool launched_direct_ = false;
     int64_t n_embd_ = 0;                              ///< activation width of the launched shares
     int64_t n_ff_ = 0;                                ///< expert intermediate width of the launched shares
     float* rows_map_ = nullptr;                       ///< open_plain's rows as this card addresses them
+    float* p2p_rows_ = nullptr;                       ///< optional direct P2P destination rows on the primary card
+    uint32_t* p2p_join_ = nullptr;                    ///< optional direct P2P completion word on the primary card
+    int p2p_device_ = -1;
     void* meta_map_ = nullptr;                        ///< open_plain: the plan staging as this card addresses it
     const float* x_host_ = nullptr;                   ///< open_plain: the last activations armed, and as this card
     const float* x_map_ = nullptr;                    ///< addresses them
     uint32_t* go_ = nullptr;                          ///< open_plain: the word an armed share waits for (mapped)
     uint32_t* go_map_ = nullptr;                      ///< ... as this card addresses it
     uint32_t go_seq_ = 0;                             ///< the value the last share was armed with
+    bool lead_fm_ = false;                            ///< the main card quantizes the activations with native_quantize_q8_1
     bool armed_ = false;                              ///< a share waits for its plan
     bool armed_stq_ = false;                          ///< the armed share runs the STQ/EXL3 v8 float-activation path
     int64_t armed_layer_ = 0;                         ///< the layer passed to the last raise (for run_fetched)
@@ -280,6 +314,12 @@ private:
     int64_t armed_tok_ = 0, armed_k_ = 0;
     kernels::NativeExpertLayout armed_L_{};           ///< the armed share's kernels, which its fetched entries run too
     std::vector<int32_t> plan_experts_;               ///< [group] expert id for h_meta_
+    std::vector<int32_t> grp_of_;                     ///< plan() scratch: expert -> group, stamped per call
+    std::vector<int32_t> grp_stamp_;
+    std::vector<int32_t> grp_counts_;
+    int32_t grp_cur_ = 0;
+    std::vector<int32_t> slot_of_;                    ///< plan_fetched() scratch: expert -> scratch slot
+    std::vector<int32_t> slot_stamp_;
     std::vector<int32_t> fplan_experts_;              ///< [group] expert id for h_fplan_
     std::vector<std::vector<int>> stq_gu_types_;      ///< [layer][expert] per-expert STQ gate/up type (empty = uniform)
     std::vector<std::vector<int>> stq_d_types_;       ///< [layer][expert] per-expert STQ down type (empty = uniform)
@@ -291,7 +331,7 @@ private:
     bool ensure_stq_scratch(std::string& err);
     bool launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const void* meta_map, void* d_meta,
                        const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s, std::string& err,
-                       float* out_override = nullptr);
+                       float* out_override = nullptr, bool scatter = true);
     uint8_t* scratch_base_ = nullptr;                 ///< open_scratch: the scratch buffer, flat-packed in 256B-aligned bytes
     uint64_t scratch_bytes_ = 0;                      ///< the largest blob the buffer was opened for (the old stride)
     uint64_t scratch_total_bytes_ = 0;                ///< the whole buffer's bytes (stride * n)
@@ -314,6 +354,7 @@ private:
     /// The plan of a share in h_meta_ (and row_of_): its groups and entries, or false when an entry is not resident.
     bool plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind, int& groups, int& rows,
               std::string& err);
+    double group_share_ = 0.0;                        ///< target peer share from ExpertTier for armed grid_groups sizing
 };
 
 }  // namespace basalt::core

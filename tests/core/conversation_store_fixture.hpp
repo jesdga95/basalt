@@ -3,17 +3,16 @@
 
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <limits>
 #include <map>
 #include <memory>
@@ -34,6 +33,7 @@ struct ConversationStoreFixture {
         }
         return st.read_bufs_.size();
     }
+    static size_t read_buffers(const ConversationStore& st) { return st.read_bufs_.size(); }
     static std::unique_lock<std::timed_mutex> hold_writer(ConversationStore& st) {
         return std::unique_lock<std::timed_mutex>(st.write_mu_);
     }
@@ -57,7 +57,7 @@ inline std::mt19937_64 rng(7);
 
 inline void fill(CheckpointBytes& b, size_t n) {
     b.resize(n);
-    for (auto& x : b) x = (uint8_t) rng();
+    std::generate_n(b.edit(), n, [] { return (uint8_t) rng(); });
 }
 inline void fill(ConversationBuffer& b, size_t n) {
     b.resize(n);
@@ -318,7 +318,7 @@ inline ConversationSource source(const SavedConversation& s, int* budget = nullp
     r.geometry = s.geometry;
     r.layer_lo = s.layer_lo;
     r.layer_hi = s.layer_hi;
-    r.cvec = s.cvec;
+    r.adapter = s.adapter;
     r.ids = &s.live.ids;
     r.imgs = &s.live.imgs;
     for (const auto& c : s.checkpoints) r.checkpoints.push_back(&c);
@@ -362,6 +362,10 @@ void the_writers_are_told_apart(const std::string& dir, uint64_t id);
 void written_from_source(const std::string& dir, uint64_t id);
 void cleared_store(const std::string& dir, uint64_t id);
 void failed_write_keeps_stored(const std::string& dir, uint64_t id);
+void put_failure_keeps_stored(const std::string& dir, uint64_t id);
+void dir_lock_fail_closed(const std::string& dir, uint64_t id);
+void permanent_blockers_after_open(const std::string& dir, uint64_t id);
+void index_leaves_the_loads_buffers(const std::string& dir, uint64_t id);
 void index_before_name(const std::string& dir, uint64_t id);
 void failed_allocation_in_load(const std::string& dir, uint64_t id);
 void failed_allocation_in_writer(const std::string& dir, uint64_t id);
@@ -377,6 +381,8 @@ void write_within_a_write(const std::string& dir, uint64_t id);
 void ram_tier_to_store(const std::string& dir, uint64_t id);
 void put_room_names_the_check(const std::string& dir, uint64_t id);
 void kv_left_in_files(const std::string& dir, uint64_t id);
+void kept_apart_by_adapter(const std::string& dir, uint64_t id);
+void value_eviction_keeps_reused_conversation(const std::string& dir, uint64_t id);
 void read_without_buffers(const std::string& dir, uint64_t id);
 void bad_block_after_its_reader_left(const std::string& dir, uint64_t id);
 void compressed_rows(const std::string& dir);
