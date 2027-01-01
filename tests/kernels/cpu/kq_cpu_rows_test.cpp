@@ -590,7 +590,8 @@ void run_bench() {
                 std::printf("%-8s %4d %10.1f %10.1f %10.2f %7.2fx\n", ggml_type_name(type), nt, g_us[2], b_us[2], gbs,
                             g_us[2] / b_us[2]);
             }
-            if (cpu_avxvnni_int8_ok() && (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q6_K)) {
+            if (vnni && cpu_avxvnni_int8_ok() &&
+                (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q3_K)) {
                 std::vector<double> vi8_us;
                 for (int trial = 0; trial < 5; ++trial) {
                     auto t0 = std::chrono::steady_clock::now();
@@ -663,7 +664,7 @@ int main(int argc, char** argv) {
         std::printf("kq_cpu_rows_test: AVX2 not present, skipped\n");
         return 77;
     }
-    const bool vnni = cpu_avxvnni_ok(), vnni8 = cpu_avxvnni_int8_ok(), avx512 = cpu_avx512_ok();
+    const bool vnni = cpu_avxvnni_ok(), vnni8 = vnni && cpu_avxvnni_int8_ok(), avx512 = cpu_avx512_ok();
     std::printf("kq_cpu_rows_test: %s, AVX-VNNI %s, AVX-VNNI-INT8 %s, AVX-512 %s\n", cpu_name().c_str(),
                 vnni ? "yes" : "no", vnni8 ? "yes" : "no", avx512 ? "yes" : "no (its rows not checked)");
     std::printf("  direct functions: kq256_rows_base, kq256_gu_rows_base%s%s%s\n",
@@ -688,7 +689,7 @@ int main(int argc, char** argv) {
             failures += test_rows_type("vnni", kq256_rows_vnni, t, 37, 256, 10 + (uint32_t) t);
             failures += test_rows_type("vnni", kq256_rows_vnni, t, 29, 2304, 50 + (uint32_t) t);
         }
-        if (vnni8 && (t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q6_K)) {
+        if (vnni8 && (t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q6_K || t == GGML_TYPE_Q3_K)) {
             failures += test_rows_type("vnni_int8", kq256_rows_vnni_int8, t, 37, 256, 10 + (uint32_t) t);
             failures += test_rows_type("vnni_int8", kq256_rows_vnni_int8, t, 29, 2304, 50 + (uint32_t) t);
         }
@@ -726,7 +727,7 @@ int main(int argc, char** argv) {
     for (ggml_type t : types) {
         failures += test_kq256_gu("base", kq256_gu_rows_base, t, 25, 512, 300 + (uint32_t) t);
         if (vnni) failures += test_kq256_gu("vnni", kq256_gu_rows_vnni, t, 25, 512, 300 + (uint32_t) t);
-        if (vnni8 && (t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q6_K))
+        if (vnni8 && (t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q6_K || t == GGML_TYPE_Q3_K))
             failures += test_kq256_gu("vnni_int8", kq256_gu_rows_vnni_int8, t, 25, 512, 300 + (uint32_t) t);
         failures += test_kq256_gu("disp", kq256_gu_rows, t, 25, 512, 350 + (uint32_t) t);
     }

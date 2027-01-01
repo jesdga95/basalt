@@ -401,7 +401,8 @@ private:
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void experts_beside(Work& w, int rows);
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false);
-    void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
+    void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const BlockWeights* next = nullptr,
+                    bool overlap = false);
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
@@ -411,7 +412,7 @@ private:
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
                       const model::PrefillCallbacks& callbacks, int base,
                       const model::PrefillImageSpan* images = nullptr, int n_images = 0,
-                      const model::PrefillTextSpan* text = nullptr);
+                      const model::PrefillTextSpan* text = nullptr, int64_t kv_end = 0);
     bool prompt_end(std::string& err, bool defer_peer = false);
     bool can_resize() const;
     bool sync_experts(std::string& err);

@@ -64,15 +64,17 @@ struct FakeSession final : basalt::model::ModelSession {
     int video_groups = 0;
 
     bool reads_video() const override { return true; }
-    basalt::model::Result encode_video(const std::string&, double, int,
-                                      const std::function<bool(const std::vector<float>&, int)>& put, int& groups,
+    basalt::model::Result encode_video(const std::string&, double, int, int,
+                                      const std::function<VideoNext(const std::vector<float>&, int)>& put, int& groups,
                                       basalt::model::ImageGrid& grid, std::vector<double>& times) override {
         grid = {1, 1};
         for (int i = 0; i < 3; ++i) {
             auto& p = basalt::core::progress();
             CHECK(p.busy.load());
             const auto before = p.beats.load();
-            CHECK(put({1.0f}, 1));
+            CHECK(put({}, 0) == VideoNext::Go);
+            CHECK(p.beats.load() == before);   // asking while the file is read is no progress
+            CHECK(put({1.0f}, 1) == VideoNext::Go);
             CHECK(p.beats.load() > before);
             times.push_back(i);
             ++video_groups;

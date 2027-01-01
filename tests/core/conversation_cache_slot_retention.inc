@@ -1,4 +1,50 @@
 static void slot_retention_cases(const std::vector<int64_t>& a, const std::vector<int64_t>& b) {
+    for (const bool by_value : {false, true}) {   // an image is away and comes back: what was parked since stays, for it and for another park
+        const size_t one = kv_image({1, 2, 3}, 4096).bytes();
+        ConversationCache lent(4 * one, 8, by_value);
+        lent.put_slot(kv_image({1, 2, 3}, 4096), 8);
+        lent.put_slot(kv_image({9, 8, 7}, 4096), 8);
+        lent.note_hit(lent.best(b, {}, 0).index);   // worth more than what is parked next
+        const uint64_t since = after_the_parks();
+        auto away = lent.take(lent.best(a, {}, 0).index);
+        check(lent.put(kv_image({19, 1, 1}, 4096)), "a budgeted park before the room is held");
+        lent.reserve_return(since, away.bytes(), true);
+        check(lent.evictable_bytes() == one && lent.prefault_room() == one, "only the older park can leave, and one place is free");
+        lent.put_slot(kv_image({20, 1, 1}, 4096), 8);
+        check(lent.size() == 3 && lent.best(b, {}, 0).tokens == 3, "a park beside the image fits a free place");
+        lent.put_slot(kv_image({21, 1, 1}, 4096), 8);
+        check(lent.size() == 3 && lent.best(b, {}, 0).tokens == 0, "the next one takes the older park's place, not a newer one's");
+        check(!lent.can_fit_slot(1) && lent.evictable_bytes() == 0, "a further one has no place");
+        lent.end_return();
+        check(lent.put_back(std::move(away), 8) && lent.size() == 4 && lent.bytes() == 4 * one, "the image returns and evicts nothing");
+        check(lent.can_fit_slot(1), "the reservation ended");
+    }
+    {   // a budgeted park that finds no other room ends the protection: the budget holds, and by count no slot's park leaves for it
+        const size_t one = kv_image({1, 2, 3}, 4096).bytes();
+        ConversationCache full(3 * one, 8);
+        full.reserve_return(after_the_parks(), one, true);
+        full.put_slot(kv_image({20, 1, 1}, 4096), 8);
+        full.put_slot(kv_image({21, 1, 1}, 4096), 8);
+        check(full.size() == 2 && full.put(kv_image({9, 8, 7}, 10240)) && full.bytes() <= 3 * one, "the budget holds");
+        ConversationCache counted(1 << 20, 1);
+        for (int32_t i = 0; i < 5; ++i) counted.put_slot(image({30 + i, 1, 1}), 8);
+        counted.reserve_return(after_the_parks(), one, true);
+        check(counted.put(image({1, 2, 3})) && counted.put(image({9, 8, 7})), "two budgeted parks, with one kept");
+        check(counted.slot_size() == 5 && counted.size() == 6 && counted.best(b, {}, 0).tokens == 3, "the newer one took its place");
+    }
+    for (const bool place : {true, false}) {   // the same by count: a slot's image has its place held, another needs none
+        ConversationCache lent(1 << 20, 2);
+        lent.put_slot(image({1, 2, 3}), 2);
+        lent.put_slot(image({9, 8, 7}), 2);
+        const uint64_t since = after_the_parks();
+        auto away = lent.take(lent.best(a, {}, 0).index);
+        away.from_slot = place;
+        lent.reserve_return(since, away.bytes(), place);
+        lent.put_slot(image({20, 1, 1}), 2);
+        lent.end_return();
+        check(lent.best(b, {}, 0).tokens == (place ? 0 : 3), "the older park leaves only for a slot's image");
+        check(lent.put_back(std::move(away), 2) && lent.best(a, {}, 0).tokens == 3 && lent.size() == (place ? 2 : 3), "the image returns");
+    }
     {   // an idle slot's conversation: outside the byte budget, at most `keep` of them, the longest parked leaving
         ConversationCache off(0, 4);
         off.put_slot(image({1, 2, 3}), 2);
