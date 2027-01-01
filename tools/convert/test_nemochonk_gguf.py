@@ -156,6 +156,51 @@ class TestNemochonkGguf(unittest.TestCase):
         np.testing.assert_allclose(1.0 - NG.MAX_FORGET * _sigmoid(-rt_logit), hc_mix_diag, rtol=1e-6, atol=1e-6)
         np.testing.assert_allclose(_sigmoid(hd_logit), hc_head, rtol=1e-6, atol=1e-6)
 
+    def test_gguf_kv_preserves_sampling_or_falls_back_to_mistral5_defaults(self) -> None:
+        base_meta = {
+            "general.name": "Tiny NemoChonk",
+            "nemochonk.embedding_length": 8,
+            "nemochonk.vocab_size": 16,
+            "nemochonk.context_length": 1024,
+            "nemochonk.attention.layer_norm_rms_epsilon": 1e-5,
+            "nemochonk.attention.head_count": 4,
+            "nemochonk.attention.key_length": 8,
+            "nemochonk.attention.indexer.head_count": 2,
+            "nemochonk.attention.indexer.key_length": 4,
+            "nemochonk.attention.indexer.top_k": 8,
+            "nemochonk.attention.layer_norm_epsilon": 1e-6,
+            "nemochonk.ssm.group_count": 4,
+            "nemochonk.ssm.conv_kernel": 2,
+            "nemochonk.hyper_connection.count": 3,
+            "nemochonk.expert_count": 8,
+            "nemochonk.expert_used_count": 2,
+            "nemochonk.moe_latent_size": 4,
+            "nemochonk.expert_weights_scale": 3.16,
+        }
+        src_with = type("_Src", (), {"meta": {
+            **base_meta,
+            "general.sampling.temp": 0.7,
+            "general.sampling.top_p": 0.95,
+            "general.sampling.min_p": 0.01,
+            "general.sampling.top_k": 40,
+            "general.sampling.penalty_repeat": 1.05,
+            "general.sampling.penalty_last_n": 128,
+        }})()
+        kv_with = NG._gguf_kv(src_with, "M", 3, 16, 8)
+        self.assertEqual(kv_with["general.sampling.temp"], 0.7)
+        self.assertEqual(kv_with["general.sampling.top_p"], 0.95)
+        self.assertEqual(kv_with["general.sampling.min_p"], 0.01)
+        self.assertEqual(kv_with["general.sampling.top_k"], 40)
+        self.assertEqual(kv_with["general.sampling.penalty_repeat"], 1.05)
+        self.assertEqual(kv_with["general.sampling.penalty_last_n"], 128)
+
+        src_without = type("_Src", (), {"meta": dict(base_meta)})()
+        kv_without = NG._gguf_kv(src_without, "M", 3, 16, 8)
+        self.assertEqual(kv_without["general.sampling.temp"], 1.0)
+        self.assertEqual(kv_without["general.sampling.top_p"], 1.0)
+        self.assertEqual(kv_without["general.sampling.min_p"], 0.005)
+        self.assertNotIn("general.sampling.top_k", kv_without)
+
 
 if __name__ == "__main__":
     unittest.main()

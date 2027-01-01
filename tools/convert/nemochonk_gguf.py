@@ -189,7 +189,7 @@ def _gguf_kv(src: _SourceMap, pattern: str, gdp_n: int, n_ff: int, n_ff_exp: int
             raise S.ConvertError(f"missing GGUF metadata key {key}")
         return m[key]
 
-    return {
+    kv = {
         "general.architecture": ARCH,
         "general.name": m.get("general.name", "NemoChonk Nano 95B A7B Preview GSQ-RCO"),
         "mistral5.layer_pattern": pattern,
@@ -219,6 +219,25 @@ def _gguf_kv(src: _SourceMap, pattern: str, gdp_n: int, n_ff: int, n_ff_exp: int
         "mistral5.expert_weights_scale": float(req("nemochonk.expert_weights_scale")),
         "mistral5.activation_clamp": float(ACT_CLAMP),
     }
+    sampling_keys = (
+        ("general.sampling.temp", float),
+        ("general.sampling.top_p", float),
+        ("general.sampling.min_p", float),
+        ("general.sampling.top_k", int),
+        ("general.sampling.penalty_repeat", float),
+        ("general.sampling.penalty_last_n", int),
+    )
+    copied_sampling = False
+    for key, conv in sampling_keys:
+        if key in m and m[key] is not None:
+            kv[key] = conv(m[key])
+            copied_sampling = True
+    if not copied_sampling:
+        # Fallback to Mistral 5's release sampling defaults (checkpoint_mistral5.py) when the source GGUF omits them.
+        kv["general.sampling.temp"] = 1.0
+        kv["general.sampling.top_p"] = 1.0
+        kv["general.sampling.min_p"] = 0.005
+    return kv
 
 
 def _plan_gguf_tensors(src: _SourceMap, mixers: list[dict], gdp_heads: int, gdp_n: int,
