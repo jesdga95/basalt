@@ -273,21 +273,22 @@ class _Lists:
         """The list and the level of a paragraph with these `w:pPr`, None for one that Word does not number."""
         own = settings.find(f"{_W}numPr") if settings is not None else None
         num, at = _whole(_value(own, "numId")), _whole(_value(own, "ilvl"))
+        given, level, chain = self._from_style(_value(settings, "pStyle"))
+        at = level if at is None else at        # also for a list that the paragraph names itself
         if num is None:
-            num, level, chain = self._from_style(_value(settings, "pStyle"))
+            num = given
             if num is None:
                 return None
-            at = level if at is None else at
             shared, levels, _ = self.levels(num)
             if at in levels:            # through a style, a level numbers the paragraphs of its own style alone
                 owner = levels[at].style if levels[at].style in self._styles else self._owners.get((shared, at))
                 if owner is not None and owner not in chain:
                     return None
-        return (num, at or 0) if (at or 0) in self.levels(num)[1] else None
+        return (num, at) if at in self.levels(num)[1] else None
 
 
 class _Count:
-    """The numbers of one run of text. Word counts the body and each text box for itself."""
+    """The numbers of one run of text. Word counts the body for itself, and all text boxes together."""
 
     def __init__(self, lists: _Lists):
         self._lists, self._reached, self._started = lists, {}, set()
@@ -329,7 +330,7 @@ class _Count:
             text = shown.text if shown.form == "bullet" else re.sub("%([1-9])", number, shown.text)
         except KeyError:                # it asks for the number of a level that has none
             return ""
-        return text.rstrip() + shown.gap if text.strip() and len(text) <= _LONGEST else ""
+        return (text.rstrip() + " " if shown.gap else text) if text.strip() and len(text) <= _LONGEST else ""
 
 
 def _first_words(node) -> tuple | None:
@@ -353,18 +354,23 @@ def _covered(cell) -> bool:
 def write_numbers(root, numbering, styles=None) -> None:
     """Puts the numbers that Word shows into the text of a document, each in front of the first words of its paragraph."""
     lists, found, room = _Lists(numbering, styles), [], _ROOM
-    boxes = next(root.iter(f"{_W}txbxContent"), None) is not None
+    in_boxes, boxes = _Count(lists), next(root.iter(f"{_W}txbxContent"), None) is not None
 
     def numbered(node, count: _Count):
+        head = None                     # of paragraphs that a change joined: the number of the last one is in front of the first
         for child in node:
             if child.tag == f"{_W}p":
                 label = count.label(child)
                 if label:
-                    yield child, label
+                    yield child if head is None else head, label
+                if child.find(f"{_W}pPr/{_W}rPr/{_W}del") is None:
+                    head = None
+                elif head is None and _first_words(child) is not None:
+                    head = child
                 if boxes:
                     yield from numbered(child, count)
             elif child.tag == f"{_W}txbxContent":
-                yield from numbered(child, _Count(lists))
+                yield from numbered(child, in_boxes)
             elif child.tag not in _APART and not (child.tag == f"{_W}tc" and _covered(child)):
                 yield from numbered(child, count)
 
