@@ -748,7 +748,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                                                 (int64_t) experts_bytes, window_b);
     const int explicit_rows =
         generate::explicit_partial_window_rows(o.serve, n_cards == 1, o.batch, spec, r.expert_cache, n_experts);
-    if (k.dflash2 && generate::dflash_series(o, g, spec)) la.series_bytes = generate::series_bytes(la, k.dc);
+    if (k.dflash2 && generate::dflash_series(o, g, spec)) la.series_bytes = generate::series_bytes(la, k.dc.block);
     const int rows = la.series_bytes ? generate::kDflashSeriesRows : explicit_rows > 0 ? explicit_rows : auto_rows;
     r.window_rows = rows;
     const uint64_t graph_budget =
