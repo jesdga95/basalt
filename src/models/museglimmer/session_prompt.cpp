@@ -466,6 +466,8 @@ model::Result Session::encode_video(const std::string& path, double fps, int max
     const int most = std::min(max_frames, vg.video_max_frames);
     const double rate = vision::sample_rate(fps, vg);
     const int cell = vg.video_cell();
+    vo.fps = rate;
+    vo.max_frames = most;
     vo.sample = [&vg, rate, most](int64_t total, double src_fps) { return vision::sample_frames(total, src_fps, rate, most); };
     vo.canvas = [&vg, cell](int w, int h) {
         const vision::ImagePlan p = vision::plan_video(w, h, vg);

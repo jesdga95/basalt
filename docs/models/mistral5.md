@@ -162,10 +162,14 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   copy of the running state to host memory even if the document is never edited. The server also keeps the
   prefix IDs. After an edit beyond that point the unchanged prefix can be restored and the revised document
   reused for another question. With the option off, ordinary document checkpoints work as before.
-- **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
-  one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
+- **Context:** the cache is small: the DeltaProduct state does not grow, each sparse attention layer keeps one FP8 row
+  of 528 bytes and one indexer row of 132 bytes a position, and the MTP block keeps one BF16 row of 1,024 bytes and one
+  indexer row. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With one slot on one card or
+  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. When parking a
+  conversation previously restored into the same slot and retained buffers fit the cache budget and host RAM floor,
+  Mistral 5 reuses the restored cell buffers up to 16 tokens before the prior tail (covering the MTP row rewritten at
+  `pos - 1`) and copies only the tail delta, in both `--kv-resident host` and packed VRAM layouts. With one slot on one card or
   in tensor mode, or beside a peer, automatic expert copies can use the space for cells beyond 32768 positions a slot until
   a conversation needs it (a peer primary only when its card supports lazy VMM backing for the KV array). The
   engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.

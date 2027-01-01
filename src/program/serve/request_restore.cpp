@@ -148,6 +148,20 @@ void Request::respell_prompt() {
     n = grown;
 }
 
+int64_t Request::find_picture_gone() const {
+    int64_t at = -1;
+    if (runtime_.req_imgs.empty()) return at;
+    const auto look = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs) {
+        at = std::max(at, picture_left_out(ids32, runtime_.req_imgs, held, imgs, runtime_.o.turn_token));
+    };
+    look(runtime_.live, runtime_.live_imgs);
+    look(solo_book.live, solo_book.live_imgs);
+    for (const BSlot& slot : runtime_.bs)
+        if (slot.cached || slot.active) look(slot.ids, slot.imgs);
+    runtime_.conversations->each_live(want_adapter, look);
+    return at;
+}
+
 Flow Request::load_disk(const basalt::core::ConversationStore::Match& m, uint64_t, bool in_files,
                         basalt::core::SavedConversation& out, std::string& error, bool& ok) {
     ok = runtime_.disk.load(m, out, error, in_files ? &incoming_kv : nullptr);
@@ -246,7 +260,10 @@ Flow Request::restore() {
     own_slot = in_slot ? slot_b : runtime_.slot0_solo() ? 0 : -1;
     // every source checks its own adapter: a parked conversation may hold the wanted one when the live
     // conversation does not
-    if (runtime_.o.prompt_cache > 0) respell_prompt();
+    if (runtime_.o.prompt_cache > 0) {
+        respell_prompt();
+        picture_gone = find_picture_gone();
+    }
     // Compare against the post-respell prompt and media positions so a yielded read before the first image resumes.
     if (!partial_prompt.empty()) own_partial = partial_prompt == ids32 && partial_imgs == runtime_.req_imgs;
     resumed_partial = false;
@@ -405,6 +422,12 @@ Flow Request::restore() {
         std::string de;
         basalt::core::Admission why;
         bool admitted = runtime_.capture_admit_reclaiming(need, floor, "a disk read", &why);
+        if (!admitted && why.check != basalt::core::AdmitCheck::NoTelemetry && runtime_.conversations &&
+            (runtime_.conversations->retained_bytes() > 0 || runtime_.conversations->prefault_bytes() > 0)) {
+            runtime_.conversations->limit_reuse(0);
+            runtime_.shed_park_pool();
+            admitted = runtime_.capture_admit_reclaiming(need, floor, "a disk read", &why);
+        }
         const bool in_files = disk_kv_in_files(admitted);
         const int64_t wanted = on_disk.tokens;
         if (in_files) {   // only the running states come to RAM
@@ -484,7 +507,7 @@ Flow Request::restore() {
         runtime_.ckd_finish();
         match_slots();
     }
-    if (slot_source >= 0) {
+    while (slot_source >= 0) {
         const auto t0 = Clock::now();
         bool held = true;
         if (slot_ck != nullptr) {   // a window beside the park may have moved or dropped its chain's checkpoints
@@ -500,9 +523,9 @@ Flow Request::restore() {
         const bool copied_tail = held && slot_ck && slot_chain == &source.checks && !geni && ppl == nullptr && runtime_.req_imgs.empty() &&
                       idle_tail(source, slot_source, slot_tokens, ids32, runtime_.idle_copy_limit(), eligible);
         if (!held || !runtime_.copy_from_slot(slot_source, copied_tail ? nullptr : slot_ck, runtime_.err)) {
-            // the main session may be half written: read this prompt from the start
-            basalt::log::warn("basalt batch", "restoring slot %d failed (%s); reading the prompt",
-                         slot_source, runtime_.err.c_str());
+            // the main session may be half written: read this prompt from the start, unless the room below lets it be copied
+            const std::string why = std::move(runtime_.err);
+            const int failed = slot_source;
             runtime_.err.clear();
             runtime_.slot_held = SlotHeld{};
             runtime_.live.clear();
@@ -511,6 +534,28 @@ Flow Request::restore() {
             runtime_.checks.clear();
             resume = 0;
             from_live = false;
+            // The copy came before the admission, which may find it room: idle conversations leave VRAM (the source too, and
+            // is then read back from RAM), or the request waits. One more try then, from wherever the start is held now.
+            if (!room_admitted_) {
+                runtime_.slot_session(slot_b).kv_trim(0);
+                runtime_.park_keep = -1;
+                admit_reused_ = slot_tokens;
+                if (const Flow flow = admit_room(); flow != Flow::proceed) return flow;
+                room_admitted_ = true;
+                select_sources();
+                if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) {
+                    incoming_lent = runtime_.conversations->keep_after_restore(parked, runtime_.bs.size());
+                    runtime_.conversations->note_hit(parked.index);
+                    incoming.emplace(runtime_.conversations->take(parked.index));
+                    slot_source = -1;
+                    validate_incoming();
+                }
+                if (incoming || slot_source >= 0) {
+                    basalt::log::info("basalt batch", "copying slot %d failed (%s); room was made, trying again", failed, why.c_str());
+                    continue;
+                }
+            }
+            basalt::log::warn("basalt batch", "restoring slot %d failed (%s); reading the prompt", failed, why.c_str());
             // Re-verify admitted KV backing (and fail closed if the failed copy left an arena unusable).
             room_admitted_ = false;
         } else {
@@ -582,6 +627,7 @@ Flow Request::restore() {
                          slot_ck != nullptr && !copied_tail ? "its turn checkpoint" : "all it holds",
                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
         }
+        break;
     }
     runtime_.park_keep = -1;
     if (!room_admitted_) {

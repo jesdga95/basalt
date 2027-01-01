@@ -26,6 +26,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/hy4flash/context_policy.hpp"
+#include "models/hy4flash/places.hpp"
 #include "models/hy4flash/session_bufs.hpp"
 
 #include <cuda_runtime.h>
@@ -66,6 +67,11 @@ constexpr float kLayerSlotWeights[41] = {1.380f, 1.420f, 1.410f, 1.310f, 1.195f,
 }  // namespace
 
 Hy4Model::Hy4Model() = default;
+
+adapter::Places Hy4Model::places() const {
+    const int engram_in = pack_.engram.present ? pack_.engram.n_cols() * pack_.engram.row_values : 0;
+    return adapter_places(pack_.geo, pack_.engram.layers, engram_in);
+}
 
 size_t Hy4Model::expert_stride() const {
     size_t blob = 0, unit = 16;
@@ -577,6 +583,10 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     if (req.kv_host_vmm && !kv_host_vmm_)
         basalt::log::warn("basalt hy4flash", "--kv-resident host requested, but host NUMA VMM is unavailable; using VRAM KV cells");
     diag_rows_ = req.diag_rows;
+    if (!req.adapters.empty()) {
+        if (!bank_.read(places(), req.adapters, err)) return {model::Status::Error, "hy4flash: " + err};
+        pack_.geo.adapter_rank = std::max(1, bank_.max_rank());
+    }
     // gpu-mode split: the layer split cut before any tensor is placed, so every allocation below knows its card
     req_ = &req;
     if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() >= 2) {
@@ -658,6 +668,11 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     spec_ = req.spec;
     if (req.draft)
         if (model::Result r = dfly_plan(pack_, reads, file, card_device(head_card()), dfly_); !r.ok()) return r;
+    for (int c = 0; adapters() != nullptr && c < cards(); ++c) {
+        OnDevice here(card_device(c));
+        if (!bank_.upload(err) || !bank_.holds(0, g.n_layers, false, err))
+            return {model::Status::Error, "hy4flash: " + err};
+    }
     if (dfly_) {
         const DevTensor* out_w = tensor("output.weight");
         if (!out_w || !out_w->ptr) return {model::Status::Error, "hy4flash: pack has no output.weight tensor"};

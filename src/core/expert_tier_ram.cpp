@@ -562,6 +562,7 @@ void ExpertTier::publish_held(cudaStream_t stream) {
     if (held_dev_ == nullptr) return;
     cudaEventSynchronize(held_ev_);   // the last publish's copies have read the staging
     const size_t ne = (size_t) n_expert_;
+    const bool has_file = homes_.file > 0;
     for (int l = 0; l < n_layers_;) {
         // a run of layers that changed goes out in one copy
         const auto changed = [&](int layer) {
@@ -569,7 +570,7 @@ void ExpertTier::publish_held(cudaStream_t stream) {
             int32_t* pin = held_pin_ + (size_t) layer * ne;
             int32_t* pub = held_pub_.data() + (size_t) layer * ne;
             for (int e = 0; e < n_expert_; ++e) {
-                const int32_t v = held(layer, e) ? 0 : -1;
+                const int32_t v = held(layer, e) ? 0 : (has_file && !pinned(layer, e)) ? kernels::ResidentTabs::kInFile : -1;
                 c |= v != pub[e];
                 pin[e] = pub[e] = v;
             }
