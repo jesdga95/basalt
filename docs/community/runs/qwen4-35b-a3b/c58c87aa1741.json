@@ -1,0 +1,48 @@
+{
+  "submitter": "Renaninou",
+  "date": "2027-01-01",
+  "commit": "09a63c2896",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 23.6,
+      "sm_mhz": 2760,
+      "mem_mhz": 13801
+    },
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "4.0 x4",
+      "h2d_gbps": 7.2,
+      "sm_mhz": 2790,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 32,
+  "cpu": "Intel Core i7-14700K, 20 cores",
+  "ram_gbps": 99.4,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 6028.9,
+  "prefill_64k_tps": 6771.4,
+  "decode_tps": 487.7,
+  "decode_conv_tps": 297.2,
+  "decode_struct_tps": 651.8,
+  "decode_prose_tps": 248.6,
+  "accept_conv_pct": 59.5,
+  "accept_struct_pct": 92.7,
+  "accept_prose_pct": 49.8,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0,1 --gpu-mode tensor --max-context 66661 --kv int8",
+  "notes": "Uncensored fine-tune of Qwen4-35B-A3B (Heretic NVFP4 pack with a LoRA merged into the int8 rows), not the official pack; its stock DFlash 2 drafter. Stock clocks. Card 1 sits in a chipset x4 slot."
+}
