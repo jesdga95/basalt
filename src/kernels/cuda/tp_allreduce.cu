@@ -137,9 +137,10 @@ static size_t word_bytes(const TpSync& s) {
 const char* tp_link_name(TpLink link) { return link == TpLink::P2P ? "P2P" : "host memory"; }
 
 // The pair's buffers.  Both links: the abort and timeout words in mapped host memory, each rank's counters
-// (my_epoch, arrive_cnt, local_ready, head_epoch, head_arrive, rank 0's head scratch) in its own VRAM.  The mailboxes
-// and flags a rank's peer writes (my_sig, head_sig, my_recv_f32, my_recv_sl, rank 0's my_head_topk): with P2P in the rank's own
-// VRAM, the peer writing through peer access; with host memory in one mapped pinned region both cards address.
+// (my_epoch, line_epoch, arrive_cnt, local_ready, head_epoch, head_arrive, rank 0's head scratch) in its own VRAM.  The
+// mailboxes and flags a rank's peer writes (my_sig, head_sig, my_recv_f32, my_recv_sl, rank 0's my_head_topk): with P2P in
+// the rank's own VRAM, the peer writing through peer access; with host memory in one mapped pinned region both cards
+// address, which also holds my_lines.
 // dev0 == dev1 puts both ranks on one card (the parity test runs the P2P layout that way on a pair without peer access).
 bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_t sliced_elems, TpLink link,
                    std::string& err, bool sliced_f32, bool packed, bool words, bool lines) {

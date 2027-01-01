@@ -35,7 +35,7 @@
 // The two links must give the same bits (both are checked against the same reference).
 //
 // --bench-decode: just the two-card in-place decode graph benchmark.
-// --bench: per link of the pair, µs per decode all-reduce at T 1, 8, 9, 32 and 64 (graph replays), µs per prompt
+// --bench: per link of the pair, µs per decode all-reduce at T 1 to 9, 32 and 64 (graph replays), µs per prompt
 // exchange with and without the hosts' meeting, GB/s of the sliced and packed all-reduces
 // at 8,192 rows (each rank's bytes on the link) and of plain copies of the same bytes both ways at once (into the
 // peer's VRAM over P2P, out to and in from pinned host memory over host memory): the rate the link gives the sliced
@@ -476,7 +476,7 @@ double plain_copy_us(const Pair& p, size_t bytes) {
 }
 
 void bench_decode(Pair& p, Dev d[2]) {
-    for (int rows : {1, 8, 9, 32, 64}) {
+    for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 9, 32, 64}) {
         const int n = rows * N;
         for (int r = 0; r < 2; ++r) d[r].ensure(r, (size_t) n);
         cudaGraphExec_t ge[2] = {nullptr, nullptr};
