@@ -15,7 +15,9 @@
                 }
             }
         }
-        const size_t q8 = std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), 8), 1 << 16);
+        const int64_t q8_max_k = (int64_t) std::max<size_t>(cols, n);
+        const size_t q8 = std::max<size_t>({kernels::native_q8_1_bytes((int) q8_max_k, 8),
+                                            kernels::fitq_dense_scratch_bytes(q8_max_k, 256), 1 << 16});
         host_ = &m_.prompt_host();
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(dev_[c]);

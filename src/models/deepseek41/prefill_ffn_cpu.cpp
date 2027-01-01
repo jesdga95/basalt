@@ -202,7 +202,7 @@ void warm_cpu_prefill_rates(const DsModel& m, core::ExpertTier& tier, int device
     if (!tier.pool() || tier.pool()->active_workers() < 2) return;
     bool has_stq = false;
     for (const ExpertLayer& e : m.pack().experts) {
-        if (layer_is_exl3(e)) {
+        if (layer_is_trellis(e)) {
             has_stq = true;
             break;
         }

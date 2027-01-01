@@ -125,9 +125,14 @@ void Session::batch_take(const model::BatchView& v, int i) {
     cudaMemcpyAsync(logits_, src, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
     head_vstate_.record(lead->batch_head_approx_, h);
     if (head_vstate_.approx && head_q8_ && lead->rows_[(size_t) head_] && lead->rows_[(size_t) head_]->q8) {
-        const size_t qrow = kernels::native_q8_1_bytes((int) g_.n_embd, 1);
-        const auto* qsrc = (const uint8_t*) lead->rows_[(size_t) head_]->q8 + (size_t) row0_h * qrow;
-        cudaMemcpyAsync(head_q8_, qsrc, (size_t) h * qrow, cudaMemcpyDeviceToDevice, v.stream);
+        if (m_.vhead_plain8()) {
+            kernels::fitq_dense_act_slice(lead->rows_[(size_t) head_]->q8, v.w.rows, row0_h, h, (int) g_.n_embd,
+                                          head_q8_, v.stream);
+        } else {
+            const size_t qrow = kernels::native_q8_1_bytes((int) g_.n_embd, 1);
+            const auto* qsrc = (const uint8_t*) lead->rows_[(size_t) head_]->q8 + (size_t) row0_h * qrow;
+            cudaMemcpyAsync(head_q8_, qsrc, (size_t) h * qrow, cudaMemcpyDeviceToDevice, v.stream);
+        }
     }
     if (r.logits) cudaMemcpyAsync(r.logits, logits_, (size_t) (r.n_tokens > 1 ? h : 1) * V * 4, cudaMemcpyDeviceToHost, v.stream);
 }
@@ -381,6 +386,21 @@ bool Session::run_batch_head(const model::BatchView& v, int R, void* st) {
     for (int i = 0; i < ns; ++i) {
         const Session* s = static_cast<const Session*>(v.ss[i]);
         slots[i] = {v.head[i], v.head[i] > 0 && s->can_use_vhead(v.head[i], v.reqs[i].logits != nullptr)};
+    }
+    if (m_.vhead_plain8()) {
+        const bool use_vhead =
+            v.n <= kMaxRows &&
+            vhead_batch_eligible(true, m_.vhead_ws() != nullptr, q8_ != nullptr,
+                                 kernels::fitq_plain8_vhead_supported(head->fitq_hdr, n, g_.n_vocab, R), slots, ns);
+        if (use_vhead) {
+            kernels::fitq_plain8_vhead(head->fitq_hdr, head->ptr, normed_, blogits_, n, g_.n_vocab, R, q8_,
+                                       m_.vhead_ws(), st);
+            batch_head_approx_ = true;
+        } else {
+            kernels::fitq_plain8_vexact(head->fitq_hdr, head->ptr, normed_, blogits_, n, g_.n_vocab, R, q8_, st);
+            batch_head_approx_ = false;
+        }
+        return true;
     }
     const bool use_vhead =
         v.n <= kMaxRows &&

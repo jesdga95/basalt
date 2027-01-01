@@ -3,6 +3,7 @@
 #include "basalt/log.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/platform/clock.hpp"
 
@@ -785,7 +786,10 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
     // prompt path reads them the way it reads the rest, so no staging goes on that card.
     if (!s_.share_max_tokens) return true;
     // EXL3/STQ packs use their own prompt path instead of MMQ PeerShare; skip staging so the peer keeps all VRAM for slots.
-    auto is_exl3_or_stq = [](int t) { return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t); };
+    auto is_exl3_or_stq = [](int t) {
+        return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t) ||
+               kernels::cpu::fitq_supported(t);
+    };
     const auto& lay = kernels::cpu::expert_layout();
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];

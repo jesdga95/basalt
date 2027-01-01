@@ -149,10 +149,16 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
 bool Session::can_use_vhead(int ncols, bool want_logits) const {
     VheadEligibility e;
     e.want_logits = want_logits;
-    e.has_proxy = m_.vhead_proxy() != nullptr;
+    if (m_.vhead_plain8()) {
+        const DevTensor* head = m_.tensor("output.weight");
+        e.has_proxy = true;
+        e.shape_supported = head && kernels::fitq_plain8_vhead_supported(head->fitq_hdr, (int) g_.n_embd, g_.n_vocab, ncols);
+    } else {
+        e.has_proxy = m_.vhead_proxy() != nullptr;
+        e.shape_supported = kernels::q6k_vhead_supported((int) g_.n_embd, g_.n_vocab, ncols);
+    }
     e.has_ws = m_.vhead_ws() != nullptr;
     e.has_q8 = head_q8_ != nullptr;
-    e.shape_supported = kernels::q6k_vhead_supported((int) g_.n_embd, g_.n_vocab, ncols);
     e.draw_kernel = draw_kernel_;
     e.bias_on = draws_.bias_on();
     e.has_penalties = history_len_ > 0 && (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f ||
@@ -170,8 +176,13 @@ bool Session::ensure_exact_head(std::string& err) {
                 e = "deepseek41: cannot recompute exact head logits";
                 return false;
             }
-            kernels::native_mmvq(head->type, head->ptr, head_q8_, logits_, (int) g_.n_embd, g_.n_vocab, n_rows,
-                                 stream_);
+            if (m_.vhead_plain8()) {
+                kernels::fitq_plain8_vexact_from_act(head->fitq_hdr, head->ptr, head_q8_, logits_, (int) g_.n_embd,
+                                                     g_.n_vocab, n_rows, stream_);
+            } else {
+                kernels::native_mmvq(head->type, head->ptr, head_q8_, logits_, (int) g_.n_embd, g_.n_vocab, n_rows,
+                                     stream_);
+            }
             if (cudaPeekAtLastError() != cudaSuccess) {
                 e = std::string("deepseek41: exact head recompute failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;

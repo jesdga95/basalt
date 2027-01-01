@@ -1,5 +1,6 @@
 // src/models/deepseek41/prefill_ffn.cpp - PrefillFfnImpl setup, the routed and shared experts' main path and the dense matvec.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
+#include "basalt/kernels/fitq_kernels.hpp"
 
 #include <algorithm>
 #include <iterator>
@@ -56,7 +57,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
 }
 
 bool PrefillFfnImpl::iq_layer(const ExpertLayer& el) const {
-    return has_iq_ && prefillp::iq_prefill_allowed(m_.cards(), layer_is_exl3(el), el.has_per_expert()) &&
+    return has_iq_ && prefillp::iq_prefill_allowed(m_.cards(), layer_is_trellis(el), el.has_per_expert()) &&
            basalt::prefill::iq::supported(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp, g_.n_expert);
 }
 
@@ -169,7 +170,7 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
         !stage_ok(cudaEventRecord(ids_ev_out_, ids_st_), err)) return false;
     ids_staged_layer_ = il;
     ids_staged_tokens_ = T;
-    if (StqPeerPrefill* sp = (x && has_stq_ && T >= 64 && layer_is_exl3(m_.pack().experts[(size_t) il]))
+    if (StqPeerPrefill* sp = (x && has_stq_ && T >= 64 && layer_is_trellis(m_.pack().experts[(size_t) il]))
                                  ? stq_peer_for(il - tier_lo_)
                                  : nullptr) {
         if (x_f16_ && (need_exl3_dq_ || sp->fp16_x_only()))
@@ -230,14 +231,14 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         if (!tier_ && !terr.empty()) basalt::log::warn("basalt deepseek41", "prefill reads experts from the file (%s)", terr.c_str());
     }
     const bool ed = ops_ && ops_->adapts_chunk(il, At::ExpertDown);
-    if (!layer_is_exl3(el) && il == tier_lo_ && !ahead_primed_) {
+    if (!layer_is_trellis(el) && il == tier_lo_ && !ahead_primed_) {
         if (!stage_ok(stop_prefetch(), err)) return false;
         ahead_ = false;
         if (!ed && !peer_windows_ && !has_stq_ && tier_ && (int64_t) T * K >= prefillp::kAheadPairs &&
             !chunk_all_vram_iq(T))
             ahead_ = start_ahead();
     }
-    if (!ed && !layer_is_exl3(el) && !ahead_ && all_vram_iq(il, T)) {
+    if (!ed && !layer_is_trellis(el) && !ahead_ && all_vram_iq(il, T)) {
         ahead_primed_ = false;
         const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
         if (L.bytes != el.blob_bytes) {
@@ -280,7 +281,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     }
     const int buf = il & 1;
     if (!stage_ok(cudaEventSynchronize(h_done_[buf]), err)) return false;
-    if (layer_is_exl3(el)) {
+    if (layer_is_trellis(el)) {
         ahead_primed_ = false;
         if (m_.cards() > 1 && (run_layers_ <= 0 || il == tier_lo_ + run_layers_ - 1) && !wait_cpu_rows(err))
             return false;
@@ -558,7 +559,11 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
     }
     const int n = g_.n_embd, nf = g_.n_ff_exp * std::max(g_.n_shared, 1);
     namespace mmq = basalt::prefill::mmq;
-    if (!mmq::fits(gt->type, nf) || !mmq::fits(up->type, nf) || !mmq::fits(dn->type, n)) {
+    const bool gt_fq = kernels::cpu::fitq_dense_supported(gt->type);
+    const bool up_fq = kernels::cpu::fitq_dense_supported(up->type);
+    const bool dn_fq = kernels::cpu::fitq_dense_supported(dn->type);
+    if ((!gt_fq && !mmq::fits(gt->type, nf)) || (!up_fq && !mmq::fits(up->type, nf)) ||
+        (!dn_fq && !mmq::fits(dn->type, n))) {
         err = "deepseek41: the prompt MMQ path does not cover a shared expert format of this pack";
         return false;
     }
@@ -567,24 +572,40 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
     // the three dense products over sub-chunks of kSharedRows tokens
     for (int t0 = 0; t0 < T; t0 += kSharedRows) {
         const int nc = std::min(kSharedRows, T - t0);
+        const float* xt = x + (size_t) t0 * n;
+        float* yt = out + (size_t) t0 * n;
         const int32_t b[2] = {0, nc};
-        put_words(b, sbnd_, 2, stream);
-        mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, gt->type, n, n, nc, stream);
-        dense(gt, nf, n, xq1_, nc, sg, stream);
-        if (up->type != gt->type) mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, up->type, n, n, nc, stream);
-        dense(up, nf, n, xq1_, nc, su, stream);
+        if (!gt_fq || !up_fq || !dn_fq) put_words(b, sbnd_, 2, stream);
+        if (gt_fq) {
+            kernels::fitq_dense_gemm(gt->type, gt->fitq_hdr, gt->ptr, xt, sg, n, nf, nc, xq1_, stream);
+        } else {
+            mmq::quantize(xt, nullptr, xq1_, gt->type, n, n, nc, stream);
+            dense(gt, nf, n, xq1_, nc, sg, stream);
+        }
+        if (up_fq) {
+            kernels::fitq_dense_gemm(up->type, up->fitq_hdr, up->ptr, xt, su, n, nf, nc, xq1_, stream);
+        } else {
+            if (gt_fq || up->type != gt->type) mmq::quantize(xt, nullptr, xq1_, up->type, n, n, nc, stream);
+            dense(up, nf, n, xq1_, nc, su, stream);
+        }
         if (ops_) {
-            ops_->adapt_chunk(il, At::Gate, x + (size_t) t0 * n, sg, nc, stream);
-            ops_->adapt_chunk(il, At::Up, x + (size_t) t0 * n, su, nc, stream);
+            ops_->adapt_chunk(il, At::Gate, xt, sg, nc, stream);
+            ops_->adapt_chunk(il, At::Up, xt, su, nc, stream);
         }
-        mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
-        dense(dn, n, nf, xq2_, nc, out + (size_t) t0 * n, stream);
-        if (ops_ && ops_->adapts_chunk(il, At::Down)) {   // the hidden rows in FP32, behind gate and up (gu_ holds a launch's expert rows)
-            float* h = su + (size_t) kSharedRows * nf;
+        float* h = su + (size_t) kSharedRows * nf;
+        if (dn_fq) {
             kernels::swiglu_clamped(sg, su, g_.clamp_shexp[(size_t) il], h, nc, nf, nf, stream);
-            ops_->adapt_chunk(il, At::Down, h, out + (size_t) t0 * n, nc, stream);
+            kernels::fitq_dense_gemm(dn->type, dn->fitq_hdr, dn->ptr, h, yt, nf, n, nc, xq2_, stream);
+            if (ops_ && ops_->adapts_chunk(il, At::Down)) ops_->adapt_chunk(il, At::Down, h, yt, nc, stream);
+        } else {
+            mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
+            dense(dn, n, nf, xq2_, nc, yt, stream);
+            if (ops_ && ops_->adapts_chunk(il, At::Down)) {   // the hidden rows in FP32, behind gate and up (gu_ holds a launch's expert rows)
+                kernels::swiglu_clamped(sg, su, g_.clamp_shexp[(size_t) il], h, nc, nf, nf, stream);
+                ops_->adapt_chunk(il, At::Down, h, yt, nc, stream);
+            }
         }
-        if (ops_) ops_->adapt_chunk(il, At::DownAfter, out + (size_t) t0 * n, out + (size_t) t0 * n, nc, stream);
+        if (ops_) ops_->adapt_chunk(il, At::DownAfter, yt, yt, nc, stream);
     }
     return true;
 }

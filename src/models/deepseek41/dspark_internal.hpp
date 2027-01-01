@@ -16,6 +16,8 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/fitq_kernels.hpp"
+#include "basalt/kernels/fitq_vhead.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/log.hpp"
@@ -53,10 +55,14 @@ constexpr int kMetaInts = kMetaUpload + kT;          // and the argmax of each r
 struct W {
     void* p = nullptr;
     int type = 0;
+    kernels::cpu::FitqMatHeader fitq_hdr{};
 };
 
 struct Stage {
-    W wq_a, wq_b, wkv, wo_a, wo_b, sh_gate, sh_up, sh_down, gate_exps, up_exps, down_exps;
+    W wq_a, wq_b, wkv, wo_a, wo_b, sh_gate, sh_up, sh_down, gate_exps, up_exps, down_exps, fitq_exps;
+    bool sh_gu_same_sign_in = false;
+    bool is_fitq_exps = false;
+    kernels::NativeExpertLayout fitq_exp_layout{};
     float *q_norm = nullptr, *kv_norm = nullptr, *sinks = nullptr, *attn_norm = nullptr, *ffn_norm = nullptr;
     float *hc_attn_fn = nullptr, *hc_attn_scale = nullptr, *hc_attn_base = nullptr;
     float *hc_ffn_fn = nullptr, *hc_ffn_scale = nullptr, *hc_ffn_base = nullptr;
@@ -88,6 +94,7 @@ struct DsparkDrafter::Impl {
     Stage stage[kStages];
     W fc, head;
     bool head_on_main = false;     // true when head shares main's output.weight & vhead_proxy() on head_dev
+    bool head_plain8_packed = false;  // true when head.p is packed in-place as hi3+lo5 bit planes
     void* owned_vproxy = nullptr;  // 2-bit Q6_K proxy on drafter's own card when !head_on_main (freed in ~Impl)
     float *enc_norm = nullptr, *out_norm = nullptr, *conf_w = nullptr;
     uint16_t* h_w1 = nullptr;         // pinned mapped host BF16 markov_w1 (freed in ~Impl)
@@ -107,8 +114,8 @@ struct DsparkDrafter::Impl {
           *oa = nullptr, *mws = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr,
           *moe_d = nullptr, *logits = nullptr, *col = nullptr, *conf_hp = nullptr, *dconf = nullptr, *hcout = nullptr,
           *feat = nullptr, *mainx = nullptr, *mainxn = nullptr;
-    void *xq = nullptr, *xq2 = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr, *moe_hq = nullptr, *moe_gws = nullptr,
-         *markov_ws = nullptr, *sample_ws = nullptr, *vhead_ws = nullptr;
+    void *xq = nullptr, *xq2 = nullptr, *br_xq = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr, *moe_hq = nullptr,
+         *moe_gws = nullptr, *moe_fitq_scr = nullptr, *markov_ws = nullptr, *sample_ws = nullptr, *vhead_ws = nullptr;
     int32_t *ids = nullptr, *dmeta = nullptr, *dpos = nullptr, *dstart = nullptr, *dn = nullptr, *dlim = nullptr,
             *dsel = nullptr, *dlive = nullptr, *dtok = nullptr, *dpos1 = nullptr, *d_q_ids = nullptr;
     int32_t *dmeta_b = nullptr, *dpos_b = nullptr, *dsel_b = nullptr, *dlive_b = nullptr, *dtok_b = nullptr;

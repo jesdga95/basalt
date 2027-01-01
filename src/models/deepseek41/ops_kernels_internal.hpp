@@ -7,8 +7,10 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/adapter.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/fitq_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/kernels/dense_ops.hpp"
@@ -110,7 +112,7 @@ inline IndexMode index_mode(int il) { return il == 20 ? IndexMode::Level1 : il >
 struct CardScratch {
     int dev = 0;
     std::vector<void*> dev_allocs, host_allocs;
-    void *xq = nullptr, *xq2 = nullptr, *cws = nullptr;
+    void *xq = nullptr, *xq2 = nullptr, *cws = nullptr, *fitq_kv = nullptr;
     float *kvraw = nullptr, *qr = nullptr, *q = nullptr, *attn = nullptr, *oa = nullptr, *mws = nullptr;
     int32_t *ids = nullptr, *idn = nullptr, *cand = nullptr, *cand_n = nullptr, *wpos = nullptr;
     float *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr;
@@ -166,14 +168,17 @@ inline Staging expert_staging(const DsModel& m) {
     const int routed = rows * g.n_used;
     Staging st;
     for (const ExpertLayer& el : m.pack().experts) {
-        const bool ex = layer_is_exl3(el);
+        const bool ex = layer_is_trellis(el);
         st.exl3 = st.exl3 || ex;
         st.gguf = st.gguf || !ex;
         st.v8 = st.v8 || el.has_per_expert();
     }
     st.plan = (size_t) (st.v8 ? kMaxPlanBuckets : 1) * kPlanSlotBytes;
     st.scr = kernels::native_expert_scratch_bytes(routed, g.n_ff_exp);
-    if (st.exl3) st.scr = std::max(st.scr, kernels::exl3_expert_scratch_bytes(routed, g.n_embd, g.n_ff_exp));
+    if (st.exl3) {
+        st.scr = std::max(st.scr, kernels::exl3_expert_scratch_bytes(routed, g.n_embd, g.n_ff_exp));
+        st.scr = std::max(st.scr, kernels::fitq_expert_scratch_bytes(routed, g.n_embd, g.n_ff_exp));
+    }
     st.xq = st.gguf ? kernels::native_q8_1_bytes(g.n_embd, rows) : 0;
     st.rows = (((size_t) routed * g.n_embd * 4 + 255) & ~(size_t) 255) + 64;
     return st;

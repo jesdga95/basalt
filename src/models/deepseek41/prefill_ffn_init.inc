@@ -10,7 +10,7 @@ bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
     const bool exp_adapters = m_.adapters() && m_.adapters()->experts();
     for (size_t il = 0; il < m_.pack().experts.size(); ++il) {
         const ExpertLayer& e = m_.pack().experts[il];
-        if (layer_is_exl3(e)) {
+        if (layer_is_trellis(e)) {
             has_stq_ = true;
             if (exp_adapters) need_exl3_dq_ = true;
             auto check_ex = [&](int gt, int dt) {
@@ -50,11 +50,23 @@ bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
     const size_t E = (size_t) cap_ * K, R = (size_t) max_rows_, ff = (size_t) g_.n_ff_exp;
     const size_t bnd_cap = 2 * (size_t) g_.n_expert + 16;
     // the largest q8 buffer either product reads; xq_tok_ holds the chunk's quantized inputs once per layer.
-    // For legacy EXL3 (non-PAIR1) packs xq1_/xq2_ also double as the FP16 activation buffers for kStqChunkRows rows.
-    const size_t xq1_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_embd),
-                                              need_exl3_dq_ ? (size_t) kStqChunkRows * n * 2 : 0);
-    const size_t xq2_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
-                                              need_exl3_dq_ ? (size_t) kStqChunkRows * ff * 2 : 0);
+    // For legacy EXL3 (non-PAIR1) and FITQ 2.0 packs xq1_/xq2_ also double as FP16 activation buffers for kStqChunkRows rows.
+    bool has_fitq_shexp = false;
+    const int64_t sh_nf = (int64_t) g_.n_ff_exp * std::max(g_.n_shared, 1);
+    for (int il = 0; il < g_.n_layers && !has_fitq_shexp; ++il) {
+        for (const char* s : {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}) {
+            if (const DevTensor* t = m_.tensor(il, s); t && kernels::cpu::fitq_dense_supported(t->type)) {
+                has_fitq_shexp = true;
+                break;
+            }
+        }
+    }
+    const size_t xq1_bytes = std::max<size_t>({mmq::q8_bytes((int64_t) R, g_.n_embd),
+                                               need_exl3_dq_ ? (size_t) kStqChunkRows * n * 2 : 0,
+                                               has_fitq_shexp ? kernels::fitq_dense_scratch_bytes(g_.n_embd, kSharedRows) : 0});
+    const size_t xq2_bytes = std::max<size_t>({mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
+                                               need_exl3_dq_ ? (size_t) kStqChunkRows * ff * 2 : 0,
+                                               has_fitq_shexp ? kernels::fitq_dense_scratch_bytes(sh_nf, kSharedRows) : 0});
     const size_t xq_tok_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) cap_, g_.n_embd),
                                                  has_iq_ ? iq::act_bytes((int64_t) cap_, g_.n_embd) : 0);
     bool ok = dev(xq1_, xq1_bytes) && dev(xq2_, xq2_bytes) &&
@@ -100,16 +112,20 @@ bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
         }
         if (need_exl3_dq_) {
             stq_v8_plan_words_ = (12 * (size_t) g_.n_expert + 16) & ~size_t(1);   // 8-byte aligned per buf
-            // Largest batched row count whose exl3_expert_grouped_v8 scratch fits in `gu_` (zero extra VRAM).
+            // Largest batched row count whose grouped v8 scratch fits in `gu_` (zero extra VRAM).
             int64_t lo = 0, hi = std::min<int64_t>((int64_t) E, 65535);
             while (lo < hi) {
                 const int64_t mid = (lo + hi + 1) / 2;
-                if (kernels::exl3_expert_scratch_bytes(mid, g_.n_embd, g_.n_ff_exp) <= gu_bytes) lo = mid;
+                const size_t need = std::max(kernels::exl3_expert_scratch_bytes(mid, g_.n_embd, g_.n_ff_exp),
+                                             kernels::fitq_expert_scratch_bytes(mid, g_.n_embd, g_.n_ff_exp));
+                if (need <= gu_bytes) lo = mid;
                 else hi = mid - 1;
             }
             stq_v8_max_rows_ = lo;
+            const size_t fused_scr_bytes = std::max(kernels::exl3_expert_scratch_bytes(kStqFusedRows, g_.n_embd, g_.n_ff_exp),
+                                                    kernels::fitq_expert_scratch_bytes(kStqFusedRows, g_.n_embd, g_.n_ff_exp));
             ok = ok &&
-                 dev(stq_fused_scr_, kernels::exl3_expert_scratch_bytes(kStqFusedRows, g_.n_embd, g_.n_ff_exp)) &&
+                 dev(stq_fused_scr_, fused_scr_bytes) &&
                  dev(stq_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan)) &&
                  pin(h_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan)) &&
                  dev(stq_v8_plan_, 2 * stq_v8_plan_words_ * sizeof(uint32_t)) &&
@@ -160,7 +176,7 @@ bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
         if (std::find(v.begin(), v.end(), std::make_pair(t, rows)) == v.end()) v.emplace_back(t, rows);
     };
     for (const ExpertLayer& e : m_.pack().experts) {
-        if (layer_is_exl3(e)) continue;
+        if (layer_is_trellis(e)) continue;
         add(routed, e.gu_type, 2 * (int64_t) g_.n_ff_exp);
         add(routed, e.d_type, g_.n_embd);
         if (!iq_layer(e) || (m_.adapters() && m_.adapters()->experts())) {
@@ -186,7 +202,7 @@ bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
     if (has_stq_ && tier_ && tier_->peer()) {
         uint64_t max_blob = 0;
         for (const ExpertLayer& e : m_.pack().experts) {
-            if (!layer_is_exl3(e)) continue;
+            if (!layer_is_trellis(e)) continue;
             for (int i = 0; i < g_.n_expert; ++i) max_blob = std::max<uint64_t>(max_blob, e.blob_size(i));
         }
         stq_peers_.resize(tier_->peers().size());

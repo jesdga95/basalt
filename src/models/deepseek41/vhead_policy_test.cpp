@@ -291,6 +291,26 @@ int main() {
             t.free_bytes = 710 * kMiB;   // 512 + 198
             CHECK(vhead_proxy_fits(t));
         }
+        // In-place bit-plane vhead (0 extra weight VRAM): allowed on partial-resident auto-sized card
+        // when free_floor + scratch bytes fit.
+        {
+            VheadProxyBudget t = b;
+            t.in_place = true;
+            t.all_experts_on_gpu = false;
+            t.explicit_tier_cap = false;
+            t.headroom_bytes = 256 * kMiB;
+            t.proxy_bytes = 1 * kMiB;
+            t.free_floor = 0;
+            t.free_bytes = 1 * kMiB;
+            CHECK(vhead_proxy_fits(t));
+            t.free_bytes = 1 * kMiB - 1;
+            CHECK(!vhead_proxy_fits(t));
+            t.free_floor = 64 * kMiB;
+            t.free_bytes = 60 * kMiB;
+            CHECK(!vhead_proxy_fits(t));
+            t.free_bytes = 65 * kMiB;
+            CHECK(vhead_proxy_fits(t));
+        }
     }
 
     if (g_fail) return 1;

@@ -229,6 +229,67 @@ int main(int argc, char** argv) {
                    bench_us([&] { engram_dequant_mxfp8_f32(db_raw.p, kBenchRows * kCols, db_out.p, nullptr); }), bytes);
     }
 
+    // ---- FITQ 2.0 Engram GPU dequant parity: representative codes including fq6 (274) + invariance + microbench
+    {
+        constexpr int kRandRows = 256, kCols = 256;
+        uint32_t st = 0x2f17c9a3u;
+        auto next_u32 = [&]() -> uint32_t {
+            st = st * 1664525u + 1013904223u;
+            return st;
+        };
+        const int test_types[] = {260, 267, 269, 272, 274};  // fq0p5, fq2p5, fq3p5, fq5, fq6
+        for (int rt : test_types) {
+            const float unit = basalt::kernels::cpu::fitq_default_unit(rt);
+            const size_t rb = engram_row_bytes(rt, kCols);
+            std::vector<uint8_t> raw_h((size_t) kRandRows * rb);
+            for (int r = 0; r < kRandRows; ++r) {
+                uint8_t* row = raw_h.data() + (size_t) r * rb;
+                // Finite F16 scales (exp in 10..18)
+                const uint16_t hsc = (uint16_t) (((10 + (next_u32() % 9)) << 10) | (next_u32() & 0x3FFu) |
+                                                 ((next_u32() & 1u) << 15));
+                std::memcpy(row, &hsc, 2);
+                for (size_t off = 2; off < rb; off += 4) {
+                    const uint32_t w = next_u32();
+                    std::memcpy(row + off, &w, 4);
+                }
+            }
+            std::vector<float> ref_h((size_t) kRandRows * kCols);
+            for (int r = 0; r < kRandRows; ++r)
+                engram_row_f32(rt, kCols, raw_h.data() + (size_t) r * rb, ref_h.data() + (size_t) r * kCols, unit);
+            Dev<uint8_t> draw(raw_h);
+            Dev<float> dgpu((size_t) kRandRows * kCols);
+            engram_dequant_fitq_f32(rt, unit, draw.p, kRandRows, dgpu.p, nullptr);
+            const std::vector<float> got_h = dgpu.down();
+            const bool exact = !std::memcmp(got_h.data(), ref_h.data(), ref_h.size() * sizeof(float));
+            const Err er = compare(got_h, ref_h);
+            std::printf("engram_dequant_fitq_f32 (type %d, %d rows): %s (max abs %.2e max rel %.2e)\n",
+                        rt, kRandRows, exact ? "bitwise identical" : "DIFFERS", er.max_abs, er.max_rel);
+            v.expect(exact && er.max_abs == 0.0, "engram_dequant_fitq_f32 must be bit-exact with fitq_engram_row_f32");
+            if (rt == 274) {
+                bool inv = true;
+                for (int n_sub : {1, 3, 7, 16})
+                    for (int off : {0, 5, 19}) {
+                        Dev<float> dsub((size_t) n_sub * kCols);
+                        engram_dequant_fitq_f32(rt, unit, draw.p + (size_t) off * rb, n_sub, dsub.p, nullptr);
+                        const std::vector<float> sub = dsub.down();
+                        inv = inv && !std::memcmp(sub.data(), got_h.data() + (size_t) off * kCols, sub.size() * sizeof(float));
+                    }
+                std::printf("engram_dequant_fitq_f32 (fq6) batch/position invariance: %s\n",
+                            inv ? "bitwise identical" : "DIFFERS");
+                v.expect(inv, "engram_dequant_fitq_f32 depends on batch width or position");
+                constexpr int64_t kBenchRows = 16384LL * 24;
+                std::vector<uint8_t> b_raw((size_t) kBenchRows * rb);
+                for (size_t i = 0; i < b_raw.size(); ++i) b_raw[i] = raw_h[i % raw_h.size()];
+                Dev<uint8_t> db_raw(b_raw);
+                Dev<float> db_out((size_t) kBenchRows * kCols);
+                const double bytes = (double) kBenchRows * ((double) rb + (double) kCols * 4.0);
+                bench_line("engram_dequant_fitq_f32 fq6 (16K x 24 cols)",
+                           bench_us([&] { engram_dequant_fitq_f32(rt, unit, db_raw.p, kBenchRows, db_out.p, nullptr); }),
+                           bytes);
+            }
+        }
+    }
+
     // ---- fixtures
     if (!fixture.empty()) {
         std::vector<char> raw;

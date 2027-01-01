@@ -290,7 +290,20 @@ int main() {
                        engram_row_bytes(kEngramQ2_0, 0) == 0 && engram_row_bytes(kEngramQ4K, 256) == 144 &&
                        engram_row_bytes(kEngramQ4K, 512) == 288 && engram_row_bytes(kEngramQ4K, 128) == 0 &&
                        engram_row_bytes(kEngramQ4K, 33) == 0 && engram_row_bytes(kEngramQ4K, 0) == 0 &&
+                       engram_row_bytes(basalt::kernels::cpu::kFitqRowBase + 14, 256) == 194 &&
+                       engram_row_bytes(basalt::kernels::cpu::kFitqRowBase + 14, 128) == 0 &&
                        engram_row_bytes(8, 256) == 0;
+    std::vector<uint8_t> fq_row(194);
+    for (size_t i = 0; i < fq_row.size(); ++i) fq_row[i] = (uint8_t) rng();
+    const uint16_t fq_scale = 0x3800;   // 0.5f
+    std::memcpy(fq_row.data(), &fq_scale, 2);
+    std::vector<float> fq_got(256), fq_want(256);
+    const float fq_unit = 0.0354977548f;
+    engram_row_f32(basalt::kernels::cpu::kFitqRowBase + 14, 256, fq_row.data(), fq_got.data(), fq_unit);
+    basalt::kernels::cpu::fitq_engram_row_f32(basalt::kernels::cpu::kFitqRowBase + 14, fq_unit, fq_row.data(),
+                                              fq_want.data());
+    const int bad_fitq = std::memcmp(fq_got.data(), fq_want.data(), 256 * sizeof(float)) != 0;
+    std::printf("FITQ2 fq6 packedrow: %s\n", bad_fitq ? "FAIL" : "ok");
     std::printf("row sizes: %s\n", sizes ? "ok" : "FAIL");
-    return bad || bad2 || bad3 || bad4 || bad5 || bad_e4m3 || bad_q20 || bad_q4k_lit || bad_q4k || !sizes ? 1 : 0;
+    return bad || bad2 || bad3 || bad4 || bad5 || bad_e4m3 || bad_q20 || bad_q4k_lit || bad_q4k || bad_fitq || !sizes ? 1 : 0;
 }

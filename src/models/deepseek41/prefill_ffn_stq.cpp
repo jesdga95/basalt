@@ -1,5 +1,7 @@
 // src/models/deepseek41/prefill_ffn_stq.cpp - PrefillFfnImpl routed_stq, the STQ/EXL3 routed path.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
+#include "basalt/kernels/fitq_kernels.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -97,7 +99,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         ActiveExp ae;
         ae.e = e;
         ae.ne = (int64_t) by[(size_t) e].size();
-        ae.L = kernels::exl3_expert_layout(el.gu_type_of(e), el.d_type_of(e), n, ff);
+        const int gt_e = el.gu_type_of(e), dt_e = el.d_type_of(e);
+        ae.L = is_fitq_type(gt_e) ? kernels::fitq_expert_layout(gt_e, dt_e, n, ff)
+                                  : kernels::exl3_expert_layout(gt_e, dt_e, n, ff);
         ae.ebytes = el.blob_size(e);
         if (ae.L.bytes != ae.ebytes) {
             err = "deepseek41: layer " + std::to_string(il) + " expert " + std::to_string(e) +
@@ -417,7 +421,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     // Phase 1b: batch all VRAM-resident legacy EXL3 small experts (ne <= kStqFusedRows) into chunked
     // exl3_expert_grouped_v8 launches using `gu_` as zero-extra-VRAM scratch (strictly ordered on `st` before Phase 2).
     if (!res_small.empty()) {
-        const size_t vec_bytes = kernels::cpu::exl3_vec_bytes(n, ff);
+        const bool is_fitq_layer = layer_is_fitq(el);
+        const size_t vec_bytes = is_fitq_layer ? kernels::cpu::fitq_expert_tail_bytes(n, ff)
+                                               : kernels::cpu::exl3_vec_bytes(n, ff);
         uint32_t* const h_base = h_v8_plan_ + (size_t) buf * stq_v8_plan_words_;
         uint32_t* const d_base = stq_v8_plan_ + (size_t) buf * stq_v8_plan_words_;
         size_t plan_off = 0;
@@ -445,13 +451,14 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                 dn_off[(size_t) g] = (uint32_t) ae.L.down_off;
             }
             gstart[(size_t) ng] = row_cur;
-            constexpr int kMaxRateBuckets = kernels::cpu::kExl3MaxRateBuckets;
+            constexpr int kMaxRateBuckets = std::max(kernels::cpu::kExl3MaxRateBuckets, kernels::cpu::kFitqCodeCount);
             kernels::Exl3RateBucket gu_b[kMaxRateBuckets], d_b[kMaxRateBuckets];
+            kernels::FitqRateBucket fgu_b[kMaxRateBuckets], fd_b[kMaxRateBuckets];
             int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
             for (int g0 = 0; g0 < ng; ++g0) {
                 if (!gdone[(size_t) g0]) {
                     if (n_gu >= kMaxRateBuckets) {
-                        err = "deepseek41: too many distinct STQ gate/up rates in prefill batch";
+                        err = "deepseek41: too many distinct gate/up rates in prefill batch";
                         return false;
                     }
                     const int t = res_small[b0 + (size_t) g0].L.gu_type;
@@ -461,11 +468,12 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                             gdone[(size_t) g] = 1;
                             gu_idx[(size_t) gpos++] = g;
                         }
-                    gu_b[n_gu++] = {t, off, gpos - off, res_small[b0 + (size_t) g0].L.up_off};
+                    if (is_fitq_layer) fgu_b[n_gu++] = {t, off, gpos - off, res_small[b0 + (size_t) g0].L.up_off};
+                    else gu_b[n_gu++] = {t, off, gpos - off, res_small[b0 + (size_t) g0].L.up_off};
                 }
                 if (!ddone[(size_t) g0]) {
                     if (n_d >= kMaxRateBuckets) {
-                        err = "deepseek41: too many distinct STQ down rates in prefill batch";
+                        err = "deepseek41: too many distinct down rates in prefill batch";
                         return false;
                     }
                     const int t = res_small[b0 + (size_t) g0].L.d_type;
@@ -475,7 +483,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                             ddone[(size_t) g] = 1;
                             d_idx[(size_t) dpos++] = g;
                         }
-                    d_b[n_d++] = {t, off, dpos - off, 0};
+                    if (is_fitq_layer) fd_b[n_d++] = {t, off, dpos - off, 0};
+                    else d_b[n_d++] = {t, off, dpos - off, 0};
                 }
             }
             // Layout: [ptr(2*ng) | gstart(ng+1) | ng(1) | vec_off(ng) | dn_off(ng) | gu_idx(ng) | d_idx(ng)]
@@ -496,12 +505,21 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             std::memcpy(hp + off_gui, gu_idx.data(), (size_t) ng * sizeof(int32_t));
             std::memcpy(hp + off_di, d_idx.data(), (size_t) ng * sizeof(int32_t));
             cudaMemcpyAsync(dp, hp, total_words * sizeof(uint32_t), cudaMemcpyHostToDevice, st);
-            kernels::exl3_expert_grouped_v8(n, ff, (const unsigned long long*) dp,
-                                            (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
-                                            ident_ + batch_pos, tok_all_ + batch_pos, dp + off_vec, dp + off_dn,
-                                            (const int32_t*) (dp + off_gui), gu_b, n_gu,
-                                            (const int32_t*) (dp + off_di), d_b, n_d, batch_rows, x, gu_, rows_, st,
-                                            limit);
+            if (is_fitq_layer) {
+                kernels::fitq_expert_grouped_v8(n, ff, (const unsigned long long*) dp,
+                                                (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
+                                                ident_ + batch_pos, tok_all_ + batch_pos, dp + off_vec, dp + off_dn,
+                                                (const int32_t*) (dp + off_gui), fgu_b, n_gu,
+                                                (const int32_t*) (dp + off_di), fd_b, n_d, batch_rows, x, gu_, rows_, st,
+                                                limit);
+            } else {
+                kernels::exl3_expert_grouped_v8(n, ff, (const unsigned long long*) dp,
+                                                (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
+                                                ident_ + batch_pos, tok_all_ + batch_pos, dp + off_vec, dp + off_dn,
+                                                (const int32_t*) (dp + off_gui), gu_b, n_gu,
+                                                (const int32_t*) (dp + off_di), d_b, n_d, batch_rows, x, gu_, rows_, st,
+                                                limit);
+            }
             plan_off = (plan_off + total_words + 1) & ~size_t(1);
             b0 = b1;
         }
@@ -598,13 +616,18 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             hp.ng = 1;
             StqFusedPlan* dp = stq_fused_plan_ + pslot;
             cudaMemcpyAsync(dp, &hp, sizeof(StqFusedPlan), cudaMemcpyHostToDevice, st);
-            kernels::exl3_expert_grouped(L, &dp->ptr, dp->start, &dp->ng, ident_ + pos, tok_all_ + pos, 1, ne, x,
-                                         stq_fused_scr_, rows_, st, 1, limit);
-            if (ed) {
-                const float* h = kernels::exl3_expert_hidden(L, &dp->ptr, dp->start, &dp->ng, ne, stq_fused_scr_, st, limit);
-                const int32_t eid = e;
-                ops_->adapt_chunk_experts(il, &eid, 1, ne, nullptr, h, adapter::Num::F32,
-                                          rows_ + (size_t) pos * (size_t) n, nullptr, st);
+            if (is_fitq_type(L.gu_type)) {
+                kernels::fitq_expert_grouped(L, &dp->ptr, dp->start, &dp->ng, ident_ + pos, tok_all_ + pos, 1, ne, x,
+                                             stq_fused_scr_, rows_, st, 1, limit);
+            } else {
+                kernels::exl3_expert_grouped(L, &dp->ptr, dp->start, &dp->ng, ident_ + pos, tok_all_ + pos, 1, ne, x,
+                                             stq_fused_scr_, rows_, st, 1, limit);
+                if (ed) {
+                    const float* h = kernels::exl3_expert_hidden(L, &dp->ptr, dp->start, &dp->ng, ne, stq_fused_scr_, st, limit);
+                    const int32_t eid = e;
+                    ops_->adapt_chunk_experts(il, &eid, 1, ne, nullptr, h, adapter::Num::F32,
+                                              rows_ + (size_t) pos * (size_t) n, nullptr, st);
+                }
             }
             if (staged) cudaEventRecord(staged->done, st);
             continue;
@@ -612,8 +635,13 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         const int d = (int) (stq_dq_seq_++ & 1);
         if (staged) cudaStreamWaitEvent(dq_st_, staged->copied, 0);
         cudaStreamWaitEvent(dq_st_, dq_free_[d], 0);
-        kernels::exl3_dequant_gu_f16(L, blob_dev, dq_gu_[d], dq_st_);
-        kernels::exl3_dequant_down_f16(L, blob_dev, dq_dn_[d], dq_st_);
+        if (is_fitq_type(L.gu_type)) {
+            kernels::fitq_dequant_gu_f16(L, blob_dev, dq_gu_[d], dq_st_);
+            kernels::fitq_dequant_down_f16(L, blob_dev, dq_dn_[d], dq_st_);
+        } else {
+            kernels::exl3_dequant_gu_f16(L, blob_dev, dq_gu_[d], dq_st_);
+            kernels::exl3_dequant_down_f16(L, blob_dev, dq_dn_[d], dq_st_);
+        }
         cudaEventRecord(dq_done_[d], dq_st_);
         if (staged) cudaEventRecord(staged->done, dq_st_);
 

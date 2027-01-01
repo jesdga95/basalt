@@ -115,6 +115,10 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/kernels/cuda/exl3_pair_w5.cu
     src/kernels/cuda/exl3_pair_w6.cu
     src/kernels/cuda/exl3_pair_w8.cu
+    src/kernels/cuda/fitq_rows_lo.cu
+    src/kernels/cuda/fitq_rows_hi.cu
+    src/kernels/cuda/fitq_experts.cu
+    src/kernels/cuda/fitq_dequant.cu
     src/kernels/cuda/quantize_act.cu
     src/kernels/cuda/wait_abort.cu
     src/kernels/cuda/sampler.cu
@@ -167,6 +171,13 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/exl3_pair_w5.cu
                         src/kernels/cuda/exl3_pair_w6.cu
                         src/kernels/cuda/exl3_pair_w8.cu
+                        src/kernels/cuda/fitq_rows_lo.cu
+                        src/kernels/cuda/fitq_rows_hi.cu
+                        src/kernels/cuda/fitq_experts.cu
+                        src/kernels/cuda/fitq_dense.cu
+                        src/kernels/cuda/fitq_vhead.cu
+                        src/kernels/cuda/fitq_vhead_rescore.cu
+                        src/kernels/cuda/fitq_dequant.cu
                         src/kernels/cuda/tp_allreduce.cu
                         src/kernels/cuda/tp_allreduce_fp8.cu
                         src/kernels/cuda/tp_rows.cu

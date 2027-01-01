@@ -25,6 +25,10 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
+#include "basalt/kernels/fitq_kernels.hpp"
+#include "basalt/kernels/fitq_vhead.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/deepseek41/attn_batch.hpp"
 #include "models/deepseek41/context_policy.hpp"
@@ -141,6 +145,14 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
+        if (kernels::cpu::fitq_dense_supported(t.type)) {
+            if (t.bytes < sizeof(kernels::cpu::FitqMatHeader) ||
+                !platform::pread_all(embd_fd_, &d.fitq_hdr, sizeof(d.fitq_hdr), t.offset) ||
+                d.fitq_hdr.magic != kernels::cpu::kFitqMatMagic) {
+                err = "deepseek41: invalid FITQ2 header in " + name;
+                return false;
+            }
+        }
         // Keep BF16 routers natively in BF16 and narrow verified exact-BF16 F32 routers via Bf16High.
         const bool narrow_router = t.type == 0 && router_bf16_.count(name) != 0;
         if (narrow_router) {
@@ -168,6 +180,33 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
     }
     basalt::log::info("basalt deepseek41", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(),
                  (double) total / (1024.0 * 1024.0 * 1024.0));
+
+    // Check per-layer FITQ2 shared gate/up sign_in equality once at load time (enables fused pair + single A8 quant).
+    sh_gu_same_sign_in_.assign((size_t) pack_.geo.n_layers, 0);
+    for (int il = 0; il < pack_.geo.n_layers; ++il) {
+        const std::string pfx = "blk." + std::to_string(il) + ".";
+        const auto gi = pack_.tensors.find(pfx + "ffn_gate_shexp.weight");
+        const auto ui = pack_.tensors.find(pfx + "ffn_up_shexp.weight");
+        const DevTensor* gd = tensor(il, "ffn_gate_shexp.weight");
+        const DevTensor* ud = tensor(il, "ffn_up_shexp.weight");
+        if (gi == pack_.tensors.end() || ui == pack_.tensors.end() || !gd || !ud) continue;
+        if (!kernels::cpu::fitq_dense_supported(gd->type) || gd->type != ud->type) continue;
+        if (gd->fitq_hdr.rot_in != ud->fitq_hdr.rot_in || gd->fitq_hdr.n_in != ud->fitq_hdr.n_in ||
+            gd->fitq_hdr.n_out != ud->fitq_hdr.n_out) continue;
+        if (gd->fitq_hdr.rot_in <= 1) {
+            sh_gu_same_sign_in_[(size_t) il] = 1;
+            continue;
+        }
+        const size_t sb = kernels::cpu::fitq_sign_bytes((int) gd->fitq_hdr.n_in);
+        const size_t goff = kernels::cpu::fitq_dense_sign_in_off(gd->type, gd->fitq_hdr.n_in, gd->fitq_hdr.n_out);
+        const size_t uoff = kernels::cpu::fitq_dense_sign_in_off(ud->type, ud->fitq_hdr.n_in, ud->fitq_hdr.n_out);
+        std::vector<uint8_t> gb(sb), ub(sb);
+        if (goff + sb <= gi->second.bytes && uoff + sb <= ui->second.bytes &&
+            platform::pread_all(embd_fd_, gb.data(), sb, gi->second.offset + goff) &&
+            platform::pread_all(embd_fd_, ub.data(), sb, ui->second.offset + uoff) && gb == ub) {
+            sh_gu_same_sign_in_[(size_t) il] = 1;
+        }
+    }
 
     if (pack_.engram.present) {
         engram_ = std::make_unique<ngram::PleReader>();
@@ -299,7 +338,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         return type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M || type == GGML_TYPE_IQ2_XXS ||
                type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S;
     };
-    const bool all_stq = !pack_.experts.empty() && std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3);
+    const bool all_stq = !pack_.experts.empty() && std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_trellis);
     s.fetch_spill_hits = gpus_.cards.size() <= 1 && (all_stq || std::all_of(s.layers.begin(), s.layers.end(), [&](const auto& layer) {
         return layer.expert_gu_type.empty() && compact_iq(layer.gu_type) && compact_iq(layer.d_type);
     }));
@@ -329,7 +368,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     bool has_stq_layer = false;
     uint64_t max_stq_blob = 0;
     auto is_stq_type = [](int t) {
-        return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
+        return is_trellis_type(t);
     };
     for (const auto& tl : s.layers) {
         bool layer_stq = is_stq_type(tl.gu_type) || is_stq_type(tl.d_type);
@@ -416,7 +455,7 @@ prefillp::Dims DsModel::prompt_dims() const {
         if (basalt::kernels::cpu::stq_pair_supported(t)) {
             has_stq = true;
             if (!pair1_geom) need_exl3_dq = true;
-        } else if (basalt::kernels::cpu::exl3_supported(t)) {
+        } else if (basalt::kernels::cpu::exl3_supported(t) || basalt::kernels::cpu::fitq_supported(t)) {
             has_stq = true;
             need_exl3_dq = true;
         }
@@ -437,7 +476,7 @@ prefillp::Dims DsModel::prompt_dims() const {
         // scratch on short chunks (zero FP16 weight dequant buffers, zero cuBLAS workspace).
         d.stq_dq_bytes = (uint64_t) basalt::prefill::stq::scratch_bytes(512, 8, g.n_embd, g.n_ff_exp);
     }
-    d.native_experts = pack_.experts.empty() || !std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3);
+    d.native_experts = pack_.experts.empty() || !std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_trellis);
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_, g.adapter_rank);
     d.attn_token_bytes = attn_batch_token_bytes();
     return d;
@@ -508,8 +547,9 @@ const DevTensor* DsModel::tensor(const std::string& name) const {
 
 bool DsModel::embedding_row(int32_t token, float* out, std::string& err) const {
     const TensorRef* t = pack_.find("token_embd.weight");
-    if (!t || (t->type != 14 && t->type != 13 && t->type != 8 && t->type != 30) || t->shape.size() != 2) {
-        err = "token_embd.weight is missing or not Q5_K, Q6_K, Q8_0 or BF16";
+    if (!t || (t->type != 14 && t->type != 13 && t->type != 8 && t->type != 30 && t->type != kernels::cpu::kFitqInt8Row) ||
+        t->shape.size() != 2) {
+        err = "token_embd.weight is missing or not Q5_K, Q6_K, Q8_0, BF16 or FITQ2 int8row";
         return false;
     }
     const uint64_t n_embd = t->shape[0];
@@ -517,15 +557,21 @@ bool DsModel::embedding_row(int32_t token, float* out, std::string& err) const {
         err = "token id out of range";
         return false;
     }
+    const bool int8row = t->type == kernels::cpu::kFitqInt8Row;
     const bool q8 = t->type == 8, bf16 = t->type == 30;
     const uint64_t q5_block = 176;
-    const uint64_t row_bytes = bf16 ? n_embd * 2 : q8 ? n_embd / 32 * 34 : n_embd / 256 * (t->type == 13 ? q5_block : 210);
+    const uint64_t row_bytes = int8row ? (2u + n_embd) : bf16 ? n_embd * 2 : q8 ? n_embd / 32 * 34 : n_embd / 256 * (t->type == 13 ? q5_block : 210);
     std::vector<uint8_t> row(row_bytes);
     if (!platform::pread_all(embd_fd_, row.data(), row_bytes, t->offset + (uint64_t) token * row_bytes)) {
         err = "cannot read the embedding row";
         return false;
     }
-    if (bf16) {
+    if (int8row) {
+        uint16_t hbits = 0;
+        std::memcpy(&hbits, row.data(), 2);
+        const float sc = kernels::f32_from_f16(hbits);
+        for (uint64_t i = 0; i < n_embd; ++i) out[i] = sc * (float) ((int) row[2 + i] - 128);
+    } else if (bf16) {
         for (uint64_t i = 0; i < n_embd; ++i) {
             const uint32_t bits = (uint32_t) (row[2 * i] | (uint32_t) row[2 * i + 1] << 8) << 16;
             std::memcpy(out + i, &bits, 4);
@@ -603,9 +649,12 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     desc_.context_length = g.context_length;
     // the grouped kernels take every layer's routed pair (and every per-expert pair in a v8 pack): refuse unsupported at load
     auto check_pair = [&](int l, int gu_t, int d_t, uint64_t want_bytes, int expert_idx) -> bool {
+        const bool fitq = basalt::kernels::cpu::fitq_supported(gu_t) || basalt::kernels::cpu::fitq_supported(d_t);
         const bool exl3 = basalt::kernels::cpu::exl3_supported(gu_t) || basalt::kernels::cpu::stq_pair_supported(gu_t);
-        if (!(exl3 ? basalt::kernels::exl3_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp)
-                   : basalt::kernels::native_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp))) {
+        const bool ok_pair = fitq ? basalt::kernels::fitq_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp)
+                                  : (exl3 ? basalt::kernels::exl3_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp)
+                                          : basalt::kernels::native_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp));
+        if (!ok_pair) {
             err = "layer " + std::to_string(l) +
                   (expert_idx >= 0 ? (" expert " + std::to_string(expert_idx)) : "") +
                   ": no grouped expert kernels for gate/up " +
@@ -770,16 +819,20 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
     }
     if (cards() == 1 && !shared_tier_.empty() && shared_tier_[0].tier)
         warm_cpu_prefill_rates(*this, *shared_tier_[0].tier, card_device(0), tier_lo(0), tier_layers(0));
-    // Allocate and pack the optional 2-bit Q6_K verify-head proxy strictly after expert-tier attachment so zero
-    // expert slots are ever displaced and tight or partially GPU-resident cards pay 0 bytes.
+    // Allocate and pack the optional verify-head strictly after expert-tier attachment so zero
+    // expert slots are ever displaced. FITQ_PLAIN8 repacks in place (0 extra weight VRAM); Q6_K allocates a 2-bit proxy.
     const DevTensor* head = tensor("output.weight");
     const bool q6k_head = head && head->ptr && head->type == 14 &&
                           kernels::q6k_vhead_supported((int) pack_.geo.n_embd, pack_.geo.n_vocab, 1);
+    const bool plain8_head = head && head->ptr && head->type == kernels::cpu::kFitqPlain8 &&
+                             kernels::fitq_plain8_vhead_supported(head->fitq_hdr, (int) pack_.geo.n_embd,
+                                                                  pack_.geo.n_vocab, 1);
     const size_t pb = q6k_head ? kernels::q6k_vproxy_bytes((int) pack_.geo.n_embd, pack_.geo.n_vocab) : 0;
-    const size_t wsb = q6k_head ? kernels::q6k_vhead_scratch_bytes() : 0;
+    const size_t wsb = q6k_head ? kernels::q6k_vhead_scratch_bytes()
+                                : (plain8_head ? kernels::fitq_plain8_vhead_scratch_bytes() : 0);
     const bool explicit_cap = tiers_.expert_cache > 0 || diag_tier_vram_ >= 0;
-    const auto can_fit_vhead = [&](int card, uint64_t need_bytes) -> bool {
-        if (!q6k_head || card < 0 || card >= cards()) return false;
+    const auto can_fit_vhead = [&](int card, uint64_t need_bytes, bool in_place) -> bool {
+        if ((!q6k_head && !plain8_head) || card < 0 || card >= cards()) return false;
         core::OnDevice here(card_device(card));
         uint64_t free_b = 0, total_b = 0;
         std::string why;
@@ -792,6 +845,7 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
             kvp.reservoir.floor_bytes(), kvp.floor_one_conv, tr.caches, tr.copies, tr.modules);
         VheadProxyBudget b;
         b.has_q6k_head = true;
+        b.in_place = in_place;
         b.explicit_tier_cap = explicit_cap;
         b.all_experts_on_gpu = (t == nullptr) || (t->gpu_slots() >= total_exp);
         b.free_bytes = free_b;
@@ -801,10 +855,37 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         b.proxy_bytes = need_bytes;
         return vhead_proxy_fits(b);
     };
-    if (q6k_head) {
+    if (plain8_head) {
+        const size_t act_b = session_vhead_bytes((int) pack_.geo.n_embd);
+        const uint64_t need = (uint64_t) wsb + (uint64_t) sessions.size() * (uint64_t) act_b;
+        if (can_fit_vhead(head_card(), need, /*in_place=*/true)) {
+            core::OnDevice here(head->device);
+            if (cudaMalloc(&vhead_ws_, wsb) == cudaSuccess && cudaMemset(vhead_ws_, 0, wsb) == cudaSuccess) {
+                kernels::fitq_plain8_vpack(head->ptr, head->fitq_hdr, (int) pack_.geo.n_embd, pack_.geo.n_vocab,
+                                           nullptr);
+                if (cudaDeviceSynchronize() == cudaSuccess) {
+                    vhead_plain8_ = true;
+                    basalt::log::info("basalt deepseek41",
+                                      "fitq_plain8_vhead: in-place hi3+lo5 on GPU %d (0 MiB proxy)", head->device);
+                    for (auto& s : sessions)
+                        if (s) attach_session_vhead(*s);
+                } else {
+                    cudaFree(vhead_ws_);
+                    vhead_ws_ = nullptr;
+                    cudaGetLastError();
+                }
+            } else {
+                if (vhead_ws_) {
+                    cudaFree(vhead_ws_);
+                    vhead_ws_ = nullptr;
+                }
+                cudaGetLastError();
+            }
+        }
+    } else if (q6k_head) {
         const size_t q8b = session_vhead_bytes((int) pack_.geo.n_embd);
         const uint64_t need = (uint64_t) pb + (uint64_t) wsb + (uint64_t) sessions.size() * (uint64_t) q8b;
-        if (can_fit_vhead(head_card(), need)) {
+        if (can_fit_vhead(head_card(), need, /*in_place=*/false)) {
             core::OnDevice here(head->device);
             if (cudaMalloc(&vhead_proxy_, pb) == cudaSuccess && cudaMalloc(&vhead_ws_, wsb) == cudaSuccess &&
                 cudaMemset(vhead_ws_, 0, wsb) == cudaSuccess) {
@@ -835,7 +916,9 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         }
     }
     if (std::shared_ptr<DsparkDrafter> d = shared_drafter_.lock()) {
-        const bool allow_owned = drafter_card_ != head_card() && can_fit_vhead(drafter_card_, (uint64_t) pb + (uint64_t) wsb);
+        const bool allow_owned =
+            drafter_card_ != head_card() &&
+            can_fit_vhead(drafter_card_, (uint64_t) pb + (uint64_t) wsb, plain8_head);
         d->attach_vhead_proxy(allow_owned);
     }
     return {};

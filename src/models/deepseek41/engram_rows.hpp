@@ -4,6 +4,7 @@
 #pragma once
 
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +24,8 @@ struct EngramBlock {
 
 /// Keep in sync with ENGRAM_BLOCKS in tools/convert/arch/deepseek41.py.
 inline EngramBlock engram_block(int type) {
+    if (kernels::cpu::fitq_row_supported(type))
+        return {256, kernels::cpu::fitq_engram_row_bytes(type)};
     switch (type) {
         case kEngramQ4K: return {256, 144};
         case kEngramQ5K: return {256, 176};
@@ -50,7 +53,14 @@ inline void dequantize_mxfp8_scaled(const uint8_t* block, float* out) {
 }
 
 /// `n` values (whole blocks of `type`) of a row of `type` as floats.
-inline void engram_row_f32(int type, int n, const uint8_t* row, float* out) {
+inline void engram_row_f32(int type, int n, const uint8_t* row, float* out, float fitq_unit = 0.0f) {
+    if (kernels::cpu::fitq_row_supported(type)) {
+        if (n == 256) {
+            const float u = fitq_unit > 0.0f ? fitq_unit : kernels::cpu::fitq_default_unit(type);
+            kernels::cpu::fitq_engram_row_f32(type, u, row, out);
+        }
+        return;
+    }
     const EngramBlock b = engram_block(type);
     if (b.values == 0) return;
     for (int i = 0; i < n / b.values; ++i) {

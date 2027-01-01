@@ -2,6 +2,7 @@
 #include "basalt/core/ram_classes.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "expert_tier_internal.hpp"
@@ -100,7 +101,10 @@ void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, 
     const size_t base = (size_t) layer * (size_t) n_expert_;
     bool done[kMaxK] = {};
     cpu_batch_active_ = false;
-    auto is_exl3_fam = [](int t) { return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t); };
+    auto is_exl3_fam = [](int t) {
+        return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t) ||
+               kernels::cpu::fitq_supported(t);
+    };
     for (int i0 = 0; i0 < lk.k; ++i0) {
         if (done[i0] || lk.dev[i0] || lk.peer[i0] || lk.dropped[i0] || lk.reading[i0] != reading) continue;
         // Only if a layer genuinely mixes incompatible activation formats (e.g. GGUF + STQ) do we finish the previous batch.

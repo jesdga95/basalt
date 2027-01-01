@@ -21,7 +21,8 @@ std::string gguf_problem(const GgufFile& g) {
                              "blk.0.attn_output_b.weight", "blk.0.ffn_gate_shexp.weight"}) {
         const TensorInfo* t = g.find(name);
         if (!t) return std::string("no tensor ") + name;
-        if (!kernels::native_mmvq_supported((int) t->type)) return std::string(name) + " has a type no decode kernel reads";
+        if (!kernels::native_mmvq_supported((int) t->type) && !kernels::cpu::fitq_dense_supported((int) t->type))
+            return std::string(name) + " has a type no decode kernel reads";
     }
     return {};
 }
@@ -179,6 +180,28 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         const TensorInfo* t = find(n);
         if (!t) return false;
         w.type = (int) t->type;
+        if (kernels::cpu::fitq_dense_supported((int) t->type)) {
+            const uint64_t payload = g->file_size() - g->data_start();
+            if (t->offset > payload || sizeof(kernels::cpu::FitqMatHeader) > payload - t->offset) {
+                err = "dspark: " + n + " truncated FITQ2 header";
+                return false;
+            }
+            std::memcpy(&w.fitq_hdr, g->tensor_data(*t), sizeof(kernels::cpu::FitqMatHeader));
+            const auto& h = w.fitq_hdr;
+            if (h.magic != kernels::cpu::kFitqMatMagic || (h.rot_in != 1 && h.rot_in != 128) ||
+                (h.rot_out != 1 && h.rot_out != 128) || t->shape.size() != 2 || t->shape[0] != h.n_in ||
+                t->shape[1] != h.n_out) {
+                err = "dspark: " + n + " invalid FITQ2 header";
+                return false;
+            }
+            const size_t bytes =
+                kernels::cpu::fitq_dense_blob_bytes((int) t->type, h.n_in, h.n_out, h.rot_in, h.rot_out);
+            if (bytes == 0 || bytes > payload - t->offset) {
+                err = "dspark: " + n + " out-of-bounds FITQ2 blob";
+                return false;
+            }
+            return upload_t(*t, bytes, &w.p);
+        }
         return upload_t(*t, bytes_of(*t), &w.p, t->type == kMxfp4 ? kMxfp4Pad : 0);
     };
     auto ft = [&](const std::string& n, float*& p, size_t expect) {
@@ -213,6 +236,9 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         for (size_t i = 0; i < k.size(); ++i) queue(t->offset + (uint64_t) k[i] * row, row, (uint8_t*) p + i * row);
         return true;
     };
+    bool any_fitq_exps = false;
+    bool any_fitq_dense = false;
+    const MetaValue* dt_mv = g->get("dflash.fitq.expert_down_type");
     for (int l = 0; l < kStages; ++l) {
         Stage& s = stage[l];
         const std::string b = "blk." + std::to_string(l) + ".";
@@ -221,9 +247,65 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         bool ok = wt(b + "attn_q_a.weight", s.wq_a) && wt(b + "attn_q_b.weight", s.wq_b) &&
                   wt(b + "attn_kv.weight", s.wkv) && wt(b + "attn_output_a.weight", s.wo_a) &&
                   wt(b + "attn_output_b.weight", s.wo_b) && wt(b + "ffn_gate_shexp.weight", s.sh_gate) &&
-                  wt(b + "ffn_up_shexp.weight", s.sh_up) && wt(b + "ffn_down_shexp.weight", s.sh_down) &&
-                  experts_of(b + "ffn_gate_exps.weight", s.gate_exps, kp) && experts_of(b + "ffn_up_exps.weight", s.up_exps, kp) &&
-                  experts_of(b + "ffn_down_exps.weight", s.down_exps, kp);
+                  wt(b + "ffn_up_shexp.weight", s.sh_up) && wt(b + "ffn_down_shexp.weight", s.sh_down);
+        any_fitq_dense = any_fitq_dense || kernels::cpu::fitq_dense_supported(s.wq_a.type) ||
+                         kernels::cpu::fitq_dense_supported(s.wq_b.type) ||
+                         kernels::cpu::fitq_dense_supported(s.wkv.type) ||
+                         kernels::cpu::fitq_dense_supported(s.wo_a.type) ||
+                         kernels::cpu::fitq_dense_supported(s.wo_b.type) ||
+                         kernels::cpu::fitq_dense_supported(s.sh_gate.type) ||
+                         kernels::cpu::fitq_dense_supported(s.sh_up.type) ||
+                         kernels::cpu::fitq_dense_supported(s.sh_down.type);
+        if (ok && kernels::cpu::fitq_dense_supported(s.sh_gate.type) && s.sh_gate.type == s.sh_up.type &&
+            s.sh_gate.fitq_hdr.rot_in == s.sh_up.fitq_hdr.rot_in &&
+            s.sh_gate.fitq_hdr.n_in == s.sh_up.fitq_hdr.n_in &&
+            s.sh_gate.fitq_hdr.n_out == s.sh_up.fitq_hdr.n_out) {
+            if (s.sh_gate.fitq_hdr.rot_in <= 1) {
+                s.sh_gu_same_sign_in = true;
+            } else {
+                const TensorInfo* gt = find(b + "ffn_gate_shexp.weight");
+                const TensorInfo* ut = find(b + "ffn_up_shexp.weight");
+                if (gt && ut) {
+                    const size_t sb = kernels::cpu::fitq_sign_bytes((int) s.sh_gate.fitq_hdr.n_in);
+                    const size_t goff = kernels::cpu::fitq_dense_sign_in_off(
+                        s.sh_gate.type, s.sh_gate.fitq_hdr.n_in, s.sh_gate.fitq_hdr.n_out);
+                    const size_t uoff = kernels::cpu::fitq_dense_sign_in_off(
+                        s.sh_up.type, s.sh_up.fitq_hdr.n_in, s.sh_up.fitq_hdr.n_out);
+                    s.sh_gu_same_sign_in =
+                        std::memcmp(static_cast<const uint8_t*>(g->tensor_data(*gt)) + goff,
+                                    static_cast<const uint8_t*>(g->tensor_data(*ut)) + uoff, sb) == 0;
+                }
+            }
+        }
+        const TensorInfo* fexp = g->find(b + "ffn_fitq_exps.weight");
+        if (ok && fexp) {
+            const int gu_type = (int) fexp->type;
+            const int d_type = dt_mv ? (int) dt_mv->u : gu_type;
+            if (!kernels::fitq_expert_supported(gu_type, d_type, kN, kFF)) {
+                err = "dspark: unsupported FITQ2 expert type at stage " + std::to_string(l);
+                return false;
+            }
+            s.fitq_exp_layout = kernels::fitq_expert_layout(gu_type, d_type, kN, kFF);
+            const size_t one = s.fitq_exp_layout.bytes;
+            const uint64_t payload = g->file_size() - g->data_start();
+            if (fexp->shape.size() != 2 || fexp->shape[0] != one || fexp->shape[1] != (uint64_t) kExperts ||
+                (one & 15u) != 0u || fexp->offset > payload || (uint64_t) kExperts * one > payload - fexp->offset) {
+                err = "dspark: invalid FITQ2 expert tensor at stage " + std::to_string(l);
+                return false;
+            }
+            s.is_fitq_exps = true;
+            s.fitq_exps.type = gu_type;
+            any_fitq_exps = true;
+            ok = !kp.empty() && alloc(&s.fitq_exps.p, one * kp.size());
+            if (ok) {
+                for (size_t i = 0; i < kp.size(); ++i)
+                    queue(fexp->offset + (uint64_t) kp[i] * one, one, (uint8_t*) s.fitq_exps.p + i * one);
+            }
+        } else if (ok) {
+            ok = experts_of(b + "ffn_gate_exps.weight", s.gate_exps, kp) &&
+                 experts_of(b + "ffn_up_exps.weight", s.up_exps, kp) &&
+                 experts_of(b + "ffn_down_exps.weight", s.down_exps, kp);
+        }
         ok = ok && ft(b + "attn_q_a_norm.weight", s.q_norm, 1280) && ft(b + "attn_kv_a_norm.weight", s.kv_norm, 512) &&
              ft(b + "attn_sinks.weight", s.sinks, 64) && ft(b + "attn_norm.weight", s.attn_norm, kN) &&
              ft(b + "ffn_norm.weight", s.ffn_norm, kN) && ft(b + "hc_attn_fn.weight", s.hc_attn_fn, 20480 * 24) &&
@@ -235,8 +317,8 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
             if (err.empty()) err = "dspark: cannot upload stage " + std::to_string(l);
             return false;
         }
-        if (s.gate_exps.type != kMxfp4 || s.up_exps.type != kMxfp4 || s.down_exps.type != kMxfp4) {
-            err = "dspark: the routed experts are not MXFP4";
+        if (!s.is_fitq_exps && (s.gate_exps.type != kMxfp4 || s.up_exps.type != kMxfp4 || s.down_exps.type != kMxfp4)) {
+            err = "dspark: the routed experts are not MXFP4 or FITQ2";
             return false;
         }
         if (!buf(s.ring, (size_t) kWindowSlots * kLatent)) {
@@ -249,6 +331,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         if (err.empty()) err = "dspark: cannot upload the heads";
         return false;
     }
+    any_fitq_dense = any_fitq_dense || kernels::cpu::fitq_dense_supported(fc.type);
     const TensorInfo *t1 = find("markov_w1.weight"), *t2 = find("markov_w2.weight");
     if (!t1 || !t2) return false;
     if (t1->type != 30 || t2->type != 30 || t1->shape[0] != kMarkovR) {
@@ -289,6 +372,8 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
     }
     const int head_dev = main.card_device(main.head_card());
     head.type = h->type;
+    head.fitq_hdr = h->fitq_hdr;
+    any_fitq_dense = any_fitq_dense || kernels::cpu::fitq_dense_supported(head.type);
     if (device == head_dev) {
         head.p = h->ptr;
         head_on_main = true;
@@ -342,12 +427,25 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
               buf(mainxn, kInjectRows * (size_t) kN);
     const size_t xq_bytes = std::max<size_t>({kernels::native_q8_1_bytes((int) ff, kInjectRows),
                                                kernels::native_q8_1_bytes(kN, std::max(cap_rows, 8)),
-                                               attn_out_scratch_bytes(cap_rows), 1 << 16});
-    ok = ok && alloc(&xq, xq_bytes) && alloc(&xq2, std::max<size_t>(q_path_scratch_bytes(cap_rows), 1 << 16)) &&
-         alloc(&sh_q1, kernels::native_q8_1_bytes(kN, cap_rows)) &&
-         alloc(&sh_q2, kernels::native_q8_1_bytes(kFF, cap_rows)) &&
+                                               attn_out_scratch_bytes(cap_rows),
+                                               any_fitq_dense ? kernels::fitq_dense_scratch_bytes((int64_t) ff, kInjectRows) : size_t(0),
+                                               any_fitq_dense ? kernels::fitq_dense_scratch_bytes((int64_t) kAttnGroups * kAttnGroupIn, cap_rows) : size_t(0),
+                                               any_fitq_dense ? kernels::fitq_dense_scratch_bytes((int64_t) kN, cap_rows) : size_t(0),
+                                               1 << 16});
+    const size_t xq2_bytes = std::max<size_t>({q_path_scratch_bytes(cap_rows),
+                                                any_fitq_dense ? kernels::fitq_dense_scratch_bytes(kAttnQRank, cap_rows) : size_t(0),
+                                                size_t(1 << 16)});
+    const size_t sh_q1_bytes = std::max<size_t>(kernels::native_q8_1_bytes(kN, cap_rows),
+                                                any_fitq_dense ? kernels::fitq_dense_scratch_bytes(kN, cap_rows) : size_t(0));
+    const size_t sh_q2_bytes = std::max<size_t>(kernels::native_q8_1_bytes(kFF, cap_rows),
+                                                any_fitq_dense ? kernels::fitq_dense_scratch_bytes(kFF, cap_rows) : size_t(0));
+    ok = ok && alloc(&xq, xq_bytes) && alloc(&xq2, xq2_bytes) &&
+         (!any_fitq_dense || alloc(&br_xq, kernels::fitq_dense_scratch_bytes(kN, (int) Rows))) &&
+         alloc(&sh_q1, sh_q1_bytes) &&
+         alloc(&sh_q2, sh_q2_bytes) &&
          alloc(&moe_hq, kernels::native_q8_1_bytes(cap_rows * kUsed * kFF, 1)) &&
          alloc(&moe_gws, dspark_moe_group_workspace_bytes()) &&
+         (!any_fitq_exps || alloc(&moe_fitq_scr, kernels::fitq_expert_scratch_bytes((int64_t) cap_rows * kUsed, kN, kFF))) &&
          alloc(&markov_ws, dspark_markov_workspace_bytes()) &&
          alloc(&sample_ws, (size_t) batch_cap * dspark_sample_workspace_bytes()) &&
          buf(d_draw_meta, (size_t) batch_cap) && buf(d_q_ids, (size_t) cap_rows * kDsparkQMax) &&
@@ -452,12 +550,23 @@ void DsparkDrafter::Impl::bind(int w) {
 // (device): stage l's row of position p goes to rows[l] at slot p % slots.
 void DsparkDrafter::Impl::project(const float* f, const int32_t* pos, int n, uint16_t* const* rows, int slots, cudaStream_t s) {
     const size_t ff = (size_t) kN * target_layers.size();
-    kernels::native_quantize_q8_1(f, xq, (int) ff, n, s);
-    kernels::native_mmvq(fc.type, fc.p, xq, mainx, (int) ff, kN, n, s);
+    if (kernels::cpu::fitq_dense_supported(fc.type)) {
+        kernels::fitq_dense_gemm(fc.type, fc.fitq_hdr, fc.p, f, mainx, (int) ff, kN, n, xq, s);
+    } else {
+        kernels::native_quantize_q8_1(f, xq, (int) ff, n, s);
+        kernels::native_mmvq(fc.type, fc.p, xq, mainx, (int) ff, kN, n, s);
+    }
     rms_norm_rows(mainx, enc_norm, n, kN, kEps, mainxn, s);
-    kernels::native_quantize_q8_1(mainxn, xq, kN, n, s);
+    bool any_non_fitq = false;
+    for (int l = 0; l < kStages; ++l) any_non_fitq = any_non_fitq || !kernels::cpu::fitq_dense_supported(stage[l].wkv.type);
+    if (any_non_fitq) kernels::native_quantize_q8_1(mainxn, xq, kN, n, s);
     for (int l = 0; l < kStages; ++l) {
-        kernels::native_mmvq(stage[l].wkv.type, stage[l].wkv.p, xq, kvraw, kN, kLatent, n, s);
+        if (kernels::cpu::fitq_dense_supported(stage[l].wkv.type)) {
+            kernels::fitq_dense_gemm(stage[l].wkv.type, stage[l].wkv.fitq_hdr, stage[l].wkv.p, mainxn, kvraw, kN,
+                                     kLatent, n, br_xq, s);
+        } else {
+            kernels::native_mmvq(stage[l].wkv.type, stage[l].wkv.p, xq, kvraw, kN, kLatent, n, s);
+        }
         dspark_kv_rope(kvraw, stage[l].kv_norm, pos, n, kEps, freq, nullptr, rows[l], slots, s);
     }
 }

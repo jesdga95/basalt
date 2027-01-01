@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 
 #include <atomic>
@@ -15,6 +16,12 @@ struct ExpertPool::Exl3PoolBuf {
     Exl3Act d_act[MAXT];
     std::atomic<uint8_t> g_state[MAXT];   // 0 = idle, 1 = prepping, 2 = ready
     std::atomic<uint8_t> u_state[MAXT];
+};
+
+struct ExpertPool::FitqPoolBuf {
+    FitqAct x_act[MAXT];
+    FitqAct d_act[MAXT];
+    std::atomic<uint8_t> x_state[MAXT];   // 0 = idle, 1 = prepping, 2 = ready
 };
 
 struct alignas(64) ExpertPool::FusedBlocks {

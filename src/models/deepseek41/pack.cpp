@@ -358,6 +358,10 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         const uint64_t row_bytes_u = rb_j->u64();
         const uint64_t row_values_u = rv_j->u64();
         e.type = (int) num_or(ej->get("type_id"), 20);
+        if (kernels::cpu::fitq_row_supported(e.type)) {
+            const double u = num_or(ej->get("fitq_unit"), 0.0);
+            e.fitq_unit = u > 0.0 ? (float) u : kernels::cpu::fitq_default_unit(e.type);
+        }
         if (row_values_u != 256) {   // every consumer dequantizes one row into 256 floats
             err = path + ": the Engram rows hold " + std::to_string(row_values_u) + " values; rows of 256 values are read";
             return false;
@@ -366,7 +370,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         const size_t want = engram_row_bytes(e.type, e.row_values);   // the whole row: blocks of 32, 64 or 256 values
         if (want == 0 || row_bytes_u != want) {
             err = path + ": the Engram rows are type " + std::to_string(e.type) + " of " + std::to_string(row_bytes_u) +
-                  " bytes; IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8, Q2_0 and Q4_K rows are read";
+                  " bytes; IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8, Q2_0, Q4_K and FITQ2 packedrow rows are read";
             return false;
         }
         e.row_bytes = (uint32_t) row_bytes_u;

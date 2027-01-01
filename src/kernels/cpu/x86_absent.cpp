@@ -5,6 +5,7 @@
 // ever reached: the "supported" and "fits" questions answer false, and a kernel that is called anyway stops the engine
 // by name rather than computing something. This keeps the dispatch files the x86 build's text.
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
 #include "basalt/kernels/cpu/iq1_avx2.hpp"
@@ -164,6 +165,19 @@ void stq_rows_avx512(int, const uint8_t*, int, const Exl3Act* const*, int, float
     absent("stq_rows_avx512");
 }
 }  // namespace exl3_detail
+
+namespace fitq_detail {
+void prep_blocks_avx2(const float*, const uint32_t*, int, int, FitqAct&) { absent("fitq prep_blocks_avx2"); }
+void rows_avx2(int, const uint8_t*, const float*, float, int, const FitqAct* const*, int, float* const*, int, int) {
+    absent("fitq rows_avx2");
+}
+void finish_avx2(float*, const uint32_t*, int, int) { absent("fitq finish_avx2"); }
+void prep_blocks_avx512(const float*, const uint32_t*, int, int, FitqAct&) { absent("fitq prep_blocks_avx512"); }
+void rows_avx512(int, const uint8_t*, const float*, float, int, const FitqAct* const*, int, float* const*, int, int) {
+    absent("fitq rows_avx512");
+}
+void finish_avx512(float*, const uint32_t*, int, int) { absent("fitq finish_avx512"); }
+}  // namespace fitq_detail
 
 void q2_0_gguf_rows_multi(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) {
     absent("q2_0_gguf_rows_multi");

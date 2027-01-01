@@ -6,6 +6,7 @@
 #include "basalt/core/window_clock.hpp"
 #include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
@@ -494,9 +495,10 @@ void ExpertPool::drain(int id, uint32_t epoch) {
             const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
             if ((int) i < n * pg) {
                 const int e = (int) i / pg, part = (int) i % pg;
-                // a fused_stq_ batch: part 2k is the gate rows of the k-th cut, part 2k + 1 its up rows
-                const int k = fused_stq_ ? part / 2 : part, cuts = fused_stq_ ? pg / 2 : pg;
-                const int which = fused_stq_ ? part % 2 : -1;
+                // a fused_stq_ / fused_fitq_ batch: part 2k is the gate rows of the k-th cut, part 2k + 1 its up rows
+                const bool split_gu = fused_stq_ || fused_fitq_;
+                const int k = split_gu ? part / 2 : part, cuts = split_gu ? pg / 2 : pg;
+                const int which = split_gu ? part % 2 : -1;
                 const int r0 = part_row_gran(k, cuts, (int) nfmt_->n_ff, fused_gu_gran_);
                 const int r1 = part_row_gran(k + 1, cuts, (int) nfmt_->n_ff, fused_gu_gran_);
                 native_gu_range(e, r0, r1, which);
@@ -662,19 +664,22 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     bool any_exl3 = exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type) ||
                     exl3_supported(f.d_type) || stq_pair_supported(f.d_type);
     bool any_stq = stq_pair_supported(f.gu_type) || stq_pair_supported(f.d_type);
-    for (int e = 0; (!any_exl3 || !any_stq) && e < nb; ++e)
+    bool any_fitq = fitq_supported(f.gu_type) || fitq_supported(f.d_type);
+    for (int e = 0; (!any_exl3 || !any_stq || !any_fitq) && e < nb; ++e)
         if (jobs[e].fmt) {
             any_exl3 = any_exl3 || exl3_supported(jobs[e].fmt->gu_type) || stq_pair_supported(jobs[e].fmt->gu_type) ||
                        exl3_supported(jobs[e].fmt->d_type) || stq_pair_supported(jobs[e].fmt->d_type);
             any_stq = any_stq || stq_pair_supported(jobs[e].fmt->gu_type) || stq_pair_supported(jobs[e].fmt->d_type);
+            any_fitq = any_fitq || fitq_supported(jobs[e].fmt->gu_type) || fitq_supported(jobs[e].fmt->d_type);
         }
+    const bool any_trellis = any_exl3 || any_fitq;
     const int threads = active_.load(std::memory_order_relaxed) + 1;
     // ALU-bound STQ/EXL3 on hybrid P+E cores benefits from finer work-stealing slices so P-cores absorb more
     // chunks and E-core stragglers do not stall the per-layer barrier.
     // Q5_K and Q6_K also benefit from shorter tails on hybrid CPUs when both projections use the AVX2 K-quant kernel.
     const auto fine_kq = [](int type) { return type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K; };
     const bool hybrid_kq = topo_.is_hybrid && cpu_avx2_ok() && !cpu_avx512_ok() && fine_kq(f.gu_type) && fine_kq(f.d_type);
-    const int tpt = (any_exl3 && topo_.is_hybrid) || hybrid_kq ? 16 : (cpu_avx512_ok() ? kTasksPerThread : (any_exl3 ? 12 : kTasksPerThreadAvx2));
+    const int tpt = (any_trellis && topo_.is_hybrid) || hybrid_kq ? 16 : (cpu_avx512_ok() ? kTasksPerThread : (any_trellis ? 12 : kTasksPerThreadAvx2));
     // One batch for the whole layer: an expert's down rows start once its own gate/up rows are done and quantized,
     // so there is no barrier between the three steps and the cores' speed differences cost one tail, not two.
     // The share of tasks follows the share of bytes of the two projections.
@@ -695,8 +700,8 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
         fused_d_gran_ = (f.n_embd % 128 == 0) ? 128 : 64;
         fused_d_parts_ = (std::max)(1, (int) f.n_embd / fused_d_gran_);
     }
-    if (any_exl3) {
-        fused_gu_gran_ = (any_stq && f.n_ff % 32 == 0) ? 32 : 16;
+    if (any_trellis) {
+        fused_gu_gran_ = ((any_stq || any_fitq) && f.n_ff % 32 == 0) ? 32 : 16;
         fused_d_gran_ = kExl3Had;
         const int gu_blks = (std::max)(1, (int) f.n_ff / fused_gu_gran_);
         const int d_blks = (std::max)(1, (int) f.n_embd / fused_d_gran_);
@@ -723,6 +728,18 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
             }
         }
     }
+    if (any_fitq) {
+        if ((int) fitq_buf_.size() < nb) {
+            fitq_buf_.reserve((size_t) nb);
+            while (fitq_buf_.size() < (size_t) nb)
+                fitq_buf_.emplace_back(std::make_unique_for_overwrite<FitqPoolBuf>());
+        }
+        for (int e = 0; e < nb; ++e) {
+            const int nt = (std::min)(jobs[e].nt, MAXT);
+            for (int t = 0; t < nt; ++t)
+                fitq_buf_[(size_t) e]->x_state[t].store(0, std::memory_order_relaxed);
+        }
+    }
     for (int e = 0; e < nb; ++e) {
         fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);
         fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);
@@ -730,17 +747,28 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     // the split_by_groups lists cut rows their own way and keep the whole-expert quantize
     fused_stq_ = nb > 0 && n_groups_ == 0 && f.n_ff % kExl3Had == 0 && f.n_ff <= kNativeMaxFF &&
                  f.n_embd % kExl3Had == 0 && f.n_embd <= kExl3MaxN;
-    for (int e = 0; fused_stq_ && e < nb; ++e) {
+    fused_fitq_ = nb > 0 && n_groups_ == 0 && f.n_ff % kFitqHad == 0 && f.n_ff <= kNativeMaxFF &&
+                  f.n_embd % kFitqHad == 0 && f.n_embd <= kFitqMaxN;
+    for (int e = 0; (fused_stq_ || fused_fitq_) && e < nb; ++e) {
         const NativeFmt& jf = jobs[e].fmt ? *jobs[e].fmt : f;
-        fused_stq_ = stq_pair_supported(jf.gu_type) && stq_pair_supported(jf.d_type) && jf.n_ff == f.n_ff &&
+        fused_stq_ = fused_stq_ && stq_pair_supported(jf.gu_type) && stq_pair_supported(jf.d_type) && jf.n_ff == f.n_ff &&
                      jf.n_embd == f.n_embd;
+        fused_fitq_ = fused_fitq_ && fitq_supported(jf.gu_type) && fitq_supported(jf.d_type) && jf.n_ff == f.n_ff &&
+                      jf.n_embd == f.n_embd && !jf.gelu;
     }
-    if (fused_stq_) {
+    if (fused_stq_ || fused_fitq_) {
         // gate and up apart doubles the gate/up tasks; the down rows in parts of about kStqDownRows rows, cut at 32
-        // (two pair-major bands), so part_row_gran gives the last fused_tail_ parts a single cut
+        // (two pair-major bands). For larger FITQ 2.0 batches (nb >= 4), align down parts to whole 128-row Hadamard
+        // blocks and scale part count with tpt to limit cross-group atomic contention on out_left.
         fused_gu_parts_ *= 2;
-        fused_d_gran_ = 32;
-        fused_d_parts_ = (int) f.n_embd / kStqDownRows;
+        if (fused_fitq_ && nb >= 4) {
+            fused_d_gran_ = kFitqHad;
+            const int d_blks = (int) f.n_embd / kFitqHad;
+            fused_d_parts_ = (std::min)(d_blks, (std::max)(1, (int) std::lround(tpt * threads * (1.0 - gu_share) / nb)));
+        } else {
+            fused_d_gran_ = 32;
+            fused_d_parts_ = (int) f.n_embd / kStqDownRows;
+        }
         for (int e = 0; e < nb; ++e) {
             FusedBlocks& fb = fused_blocks_[(size_t) e];
             fb.blocks_left.store((int) f.n_ff / kExl3Had, std::memory_order_relaxed);

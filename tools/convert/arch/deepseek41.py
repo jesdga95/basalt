@@ -19,8 +19,9 @@ IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8, Q2_0, Q4_K = 20, 13, 14, 39, 43, 42, 12
 # stores it (one E8M0 scale, then 32 E4M3 codes), which is not what the type's GGUF block geometry says
 # (one byte per value).
 ENGRAM_BLOCKS = {IQ4_NL: (32, 18), Q5_K: (256, 176), Q6_K: (256, 210), MXFP4: (32, 17), MXFP8: (32, 33),
-                 Q2_0: (64, 18), Q4_K: (256, 144)}
-ENGRAM_TYPES = "IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8, Q2_0 or Q4_K"
+                 Q2_0: (64, 18), Q4_K: (256, 144),
+                 **{260 + i: (256, 2 + 4 * w) for i, w in enumerate((4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 40, 44, 48))}}
+ENGRAM_TYPES = "IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8, Q2_0, Q4_K or FITQ packedrow (260..274)"
 
 # The LICENSE file of the official model repository, with LF line endings.
 MIT = """MIT License
