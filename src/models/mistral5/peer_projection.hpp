@@ -49,6 +49,7 @@ class Stripe {
     int kept = 0, send[cap]{};
     void* aux = nullptr;
     void prepare_vocab(const Mistral5Model& m);
+    void release_vocab() noexcept;
     uint8_t* slab = nullptr;
     void* hidden = nullptr;
     float* odd = nullptr;
@@ -62,9 +63,6 @@ public:
         if (helper >= 0) {
             core::OnDevice on(helper);
             if (compute) cudaStreamSynchronize(compute);
-            if (aux) cudaFree(aux);
-            if (vocab) cudaFree(vocab);
-
             if (slab) cudaFree(slab);
             if (hidden) cudaFree(hidden);
             if (buf) cudaFree(buf);
@@ -73,12 +71,10 @@ public:
             if (compute) cudaStreamDestroy(compute);
             if (computed) cudaEventDestroy(computed);
         }
-        if (transit) cudaFreeHost(transit);
+        release_vocab();
         if (odd) cudaFree(odd);
         if (hx) cudaFreeHost(hx);
         if (hy) cudaFreeHost(hy);
-        if (collect) cudaStreamDestroy(collect);
-        if (collected) cudaEventDestroy(collected);
         if (edge) cudaStreamDestroy(edge);
         if (started) cudaEventDestroy(started);
         if (finished) cudaEventDestroy(finished);
@@ -259,6 +255,8 @@ public:
     void tune_proxy(const Mistral5Model& m) {
         try { prepare_vocab(m); }
         catch (const NoSpace&) { for (int& n : send) n = 0; }
+        for (int n : send) if (n > 0) return;
+        release_vocab();
     }
     bool share_vocab(int cols) const { return cols > 0 && cols <= cap && send[cols - 1] > 0; }
     void readout(const Mistral5Model& m, const void* q, float* out, int cols, float depth, cudaStream_t stream, bool probe = false) {

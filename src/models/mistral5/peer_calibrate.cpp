@@ -3,6 +3,8 @@
 #include "models/mistral5/residency.hpp"
 #include "models/mistral5/peer_projection.hpp"
 
+#include <utility>
+
 namespace basalt::models::mistral5::asym {
 // Time on the primary timeline, including the hand-off and the read back from mapped memory.
 // These buffers are private to attach. No request, KV, expert placement or graph is used for calibration.
@@ -50,6 +52,24 @@ Mx8 Stripe::next_gdp_prefix(const Mistral5Model& m, int rows, size_t bi) const {
     if (suffix <= 0 || suffix >= in.rows || suffix % 16) return {};
     in.rows = std::min<int64_t>(in.rows - suffix, 2048);
     return in;
+}
+
+// The projection buffers stay live even when no vocabulary split wins.
+void Stripe::release_vocab() noexcept {
+    if (!vocab) return;
+    {
+        core::OnDevice on(helper);
+        if (aux) cudaFree(std::exchange(aux, nullptr));
+        cudaFree(std::exchange(vocab, nullptr));
+    }
+    if (collect) {
+        cudaStreamSynchronize(collect);
+        cudaStreamDestroy(std::exchange(collect, nullptr));
+    }
+    if (collected) cudaEventDestroy(std::exchange(collected, nullptr));
+    if (transit) cudaFreeHost(std::exchange(transit, nullptr));
+    scores = nullptr;
+    kept = 0;
 }
 
 void Stripe::prepare_vocab(const Mistral5Model& m) {
