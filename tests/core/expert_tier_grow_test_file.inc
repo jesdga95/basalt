@@ -33,14 +33,20 @@
         CHECK(open_events == without + 1);
         fail_event = 0;
 #endif
-        // The fill also reads a mirror given as a spill path. One that differs from the pack is refused and the homes stay.
+        // The fill also reads a mirror given as a spill path. One that differs from the pack stops the start.
         const std::string mirror = path + ".mirror";
         spec.spill_paths = {mirror};
-        for (const uint8_t change : {0, 1}) {
-            std::vector<uint8_t> bytes = data;
-            for (uint8_t& b : bytes) b ^= change;
+        std::vector<uint8_t> bytes = data;
+        const auto write_mirror = [&] {
             std::ofstream(mirror, std::ios::binary | std::ios::trunc).write((const char*) bytes.data(), (std::streamsize) bytes.size());
-            run(true, kTotalTarget, change ? kBaseTarget : kTotalTarget);
+        };
+        write_mirror();
+        run(true, kTotalTarget, kTotalTarget);
+        for (uint8_t& b : bytes) b ^= 1;
+        write_mirror();
+        {
+            core::ExpertTier tier(spec);
+            CHECK(!open_with_ext(tier, 0, /*keep_homes=*/true));
         }
         platform::remove_file(mirror);
     }

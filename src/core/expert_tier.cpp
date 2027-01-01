@@ -669,9 +669,13 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
     if (s_.copies_from_file && homes_.file > 0 && homes_.main > 0 && peers_.empty() && !p.unified && !direct_vram_ssd_ &&
         (cap_per_layer_ < 0 || homes_.main < cap_per_layer_)) {
         std::string why = "cannot pin the staging";
-        if (!open_direct_staging(p.max_blob) || !fill_reads_.open(s_.path, s_.fd, s_.spill_paths, s_.range.offset, s_.range.bytes,
-                                                                 s_.experts_sha256.data(), why)) {
+        const bool staged = open_direct_staging(p.max_blob);
+        if (!staged || !fill_reads_.open(s_.path, s_.fd, s_.spill_paths, s_.range.offset, s_.range.bytes, s_.experts_sha256.data(), why)) {
             close_direct_staging();
+            if (staged && !s_.spill_paths.empty()) {   // a sidecar that does not match stops the start, as below
+                err = why;
+                return false;
+            }
             basalt::log::warn(s_.area.c_str(), "the slots beside the homes are not filled from the file: %s", why.c_str());
         }
     }
@@ -696,9 +700,8 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
             visited_.assign((size_t) n_layers_ * n_expert_, 0);
             from_file_.assign((size_t) n_layers_ * n_expert_, 0);
         }
-    } else if (!s_.spill_paths.empty() && !fill_reads_.is_open()) {
-        basalt::log::info(s_.area.c_str(), "--expert-spill-path unused: %s",
-                          homes_.file > 0 ? "the file's experts are read through its mapping" : "every expert fits in VRAM/RAM");
+    } else if (!s_.spill_paths.empty() && homes_.file == 0) {
+        basalt::log::info(s_.area.c_str(), "--expert-spill-path unused: every expert fits in VRAM/RAM");
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
     if (!s_.shared_pool) {
