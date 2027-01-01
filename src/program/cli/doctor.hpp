@@ -46,6 +46,11 @@ struct MachineReport {
 constexpr unsigned long long kRamWarnMib = 8192;
 Finding check_ram(unsigned long long total_mib, unsigned long long available_mib);
 
+/// A warning when free commit charge (on OSes that charge allocations and GPU memory to a commit limit) is below
+/// `kCommitWarnMib` or below 1.25x `vram_mib`; no problem either way.
+constexpr unsigned long long kCommitWarnMib = 16384;
+Finding check_commit(unsigned long long available_mib, unsigned long long vram_mib);
+
 /// The WSL2 advisory: its guest kernel limits CUDA page-locked host memory far below the guest's RAM. An empty
 /// `Finding` (no line) on any other host.
 Finding check_wsl(const std::string& os_name);

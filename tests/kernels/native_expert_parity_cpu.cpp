@@ -1,5 +1,7 @@
 #include "native_expert_parity.hpp"
 
+#include <random>
+
 namespace native_expert_parity_test {
 
 

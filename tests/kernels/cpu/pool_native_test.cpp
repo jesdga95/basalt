@@ -7,7 +7,8 @@
 // quantization, the down rows).  The check runs the formats of the i-quant and NVFP4 packs on random blobs, 1 to 130
 // experts (more than the pool's buffers too), 1 to 8 tokens per expert, at several active worker counts, with a
 // pause longer than the workers' spin in the middle, and fails on the first differing word or untouched output.
-// `--bench` prints the time and rate of one layer of 15 experts.
+// The trellis packs (EXL3, STQ PAIR1, and layers that mix them) have a check of their own in pool_native_trellis.inc.
+// `--bench` prints the time and rate of one layer of 15 experts, and of PAIR1 layers of 1 to 6 experts.
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -17,16 +18,21 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/platform/clock.hpp"
+#include "../../platform/guard_pages.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace cpu = basalt::kernels::cpu;
@@ -133,6 +139,8 @@ void serial_expert(const Format& fm, const uint8_t* blob, int nt, float* const* 
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+
+#include "pool_native_trellis.inc"
 
 }  // namespace
 
@@ -268,6 +276,7 @@ int main(int argc, char** argv) {
         }
     }
     std::printf("pool_native_test: %d runs over %zu formats, %d mismatches\n", checked, formats.size(), bad);
+    bad += trellis_pool_check(W);
 
     // Bounds checks in native_fmt and expert_layout_load_text, Q2_0 null-act fallback, and Q2_0 swiglu_limit parity.
     {
@@ -798,6 +807,32 @@ int main(int argc, char** argv) {
                 std::printf("  gu %2d down %2d: %2d experts x %d tokens, %d workers + host: median %.1f us (%.1f GB/s)\n", fm.gu, fm.d, n, nt,
                             pool.workers(), med, (double) n * (double) fm.f.bytes / (med * 1e3));
             }
+        }
+        trellis_pool_bench(pool);
+    }
+    // part_row_gran balance check: homogeneous split must cover [0..rows] in gran multiples without collapsing into part 0
+    // With ten parts and eight tail workers the old split assigned 1536 rows to each of the first two parts.
+    struct SplitCase { int parts, tail, limit; };
+    const SplitCase cases[] = {{16, 0, 512}, {16, 1, 512}, {16, 2, 512}, {16, 4, 512},
+                               {10, 8, 640}, {10, 10, 640}, {31, 8, 256}, {32, 8, 128}};
+    for (const auto& [parts, tail, limit] : cases) {
+        const int rows = 4096, gran = 128;
+        int prev = cpu::ExpertPool::part_row_gran_split(0, parts, rows, gran, tail);
+        if (prev != 0) ++bad;
+        int max_span = 0;
+        for (int p = 1; p <= parts; ++p) {
+            const int cur = cpu::ExpertPool::part_row_gran_split(p, parts, rows, gran, tail);
+            if (cur <= prev || (cur % gran) != 0) {
+                std::printf("  FAIL part_row_gran tail=%d p=%d prev=%d cur=%d\n", tail, p, prev, cur);
+                ++bad;
+            }
+            max_span = std::max(max_span, cur - prev);
+            prev = cur;
+        }
+        if (prev != rows || max_span > limit) {
+            std::printf("  FAIL part_row_gran parts=%d tail=%d end=%d max_span=%d (want end=%d, max_span<=%d)\n",
+                        parts, tail, prev, max_span, rows, limit);
+            ++bad;
         }
     }
     return bad == 0 ? 0 : 1;

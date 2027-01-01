@@ -46,7 +46,8 @@ struct StreamRead {
     float* out = nullptr;
     void* out_q = nullptr;
     void* out_mx = nullptr;   ///< prompt read into MXFP8 planes in place of out and out_q
-    uint16_t* out_bf16 = nullptr;   ///< with out_mx on the last read, also round the same float to BF16 for GDP
+    uint16_t* out_bf16 = nullptr;   ///< round the normed float to BF16 (with out_mx for GDP, or out_bf16_lo for router split)
+    uint16_t* out_bf16_lo = nullptr;   ///< with out_bf16 (no out_mx): also store bf16(y - f32(out_bf16))
 };
 /// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
@@ -159,6 +160,24 @@ void peer_return(const PeerChain& c, const float* out, float* rows, const int32_
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
               float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only = false,
               const uint8_t* peer_has = nullptr);
+/// Up to three device byte ranges pulled into L2 while waiting for off-card experts.
+struct WarmRanges {
+    static constexpr int kMax = 3;
+    const void* ptr[kMax] = {};
+    size_t bytes[kMax] = {};
+    int count = 0;
+
+    void add(const void* p, size_t n, size_t& budget) {
+        if (!p || !n || count >= kMax || !budget) return;
+        const size_t take = (n < budget ? n : budget) & ~size_t(127);
+        if (!take) return;
+        ptr[count] = p;
+        bytes[count] = take;
+        ++count;
+        budget -= take;
+    }
+};
+
 /// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`; with
 /// `link` (link.has non-null) a pair the peer card computes takes its row from link.rows instead (the peer's flag has been
 /// waited for by peer_wait, which the caller launches first). With
@@ -166,10 +185,18 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm = nullptr,
                size_t warm_bytes = 0, const PeerLink& link = PeerLink{});
+/// Single-card fused merge and latent_combine (k = 10, width = 768): waits on the bell only for rows with an off-card
+/// pick, reads off-card slots directly from mapped `host_rows`, writes the normed weighted sum into `out`, and pulls
+/// `warm` ranges into L2 while any row waits on the host.
+void moe_merge_combine(const int32_t* ids, const float* weights, int rows, const unsigned long long* tab,
+                       const float* host_rows, const float* card_rows, const float* norm, float eps, float* out,
+                       MoeBell* bell, const uint32_t* seq, void* stream, const WarmRanges& warm = WarmRanges{},
+                       int sm_count = 0);
 /// Fused on-card expert plan (k=10, 512 experts, rows <= 32) and latent q8_1 quantization (width 768), bit-identical
-/// to native_quantize_q8_1 followed by moe_plan.
+/// to native_quantize_q8_1 followed by moe_plan. `tally` [512] as moe_plan's: each expert on the card adds its pairs.
 void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, const float* lat, void* q8,
-                 unsigned long long* ptr, int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok, void* stream);
+                 unsigned long long* ptr, int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok, void* stream,
+                 uint32_t* tally = nullptr);
 
 // ---- the gated DeltaProduct ---------------------------------------------------------------------------------------------
 
@@ -231,7 +258,7 @@ void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_
 /// A batch window's segment: its rows (row0 .. row0 + rows of the window) and its session's DeltaProduct buffers (layer 0's;
 /// GdpOff adds a layer's offset, the same for every session).
 struct GdpSeg {
-    const float* conv_state = nullptr;   // the convolution histories
+    float* conv_state = nullptr;         // the convolution histories (a one-row segment's advanced in place)
     float *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;   // the window's records
     const float* state = nullptr;        // the kept states
     float* state_win = nullptr;          // the window's final states
@@ -241,10 +268,14 @@ struct GdpOff {
     int64_t conv_state = 0, rec = 0, ab = 0, state = 0;
 };
 /// gdp_conv_prep of a batch window's `rows` rows (proj and ab_in the window's rows), each segment's on its session's
-/// history into its records (the prepared decays and betas into rec_ab): each row the bits of its own window's.
+/// history into its records (the prepared decays and betas into rec_ab): each row the bits of its own window's. A segment of
+/// one row also leaves its history as gdp_conv_commit of that row would (nothing to settle later). When `seg_of` is
+/// non-null it maps each window row directly to its segment index.
 void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows, const GdpShape& s, const float* ab_in,
                         int64_t ld_ab, const float* a_log, const float* dt_bias, const GdpSeg* segs, int nseg, const GdpOff& off,
-                        void* stream);
+                        void* stream, const uint8_t* seg_of = nullptr);
+/// Copy `rows` contiguous rows of `width` floats from `src` to `dsts[r]`.
+void copy_rows_to_ptrs(const float* src, float* const* dsts, int rows, int width, void* stream);
 /// gdp_scan of each segment's records from its kept state into its window's state, its rows' outputs into out at row0.
 void gdp_scan_segs(int64_t ld_ab, const GdpShape& s, float* out, const GdpSeg* segs, int nseg, const GdpOff& off, void* stream);
 enum class GdpCodes { Q8_1, MXFP8 };
@@ -290,6 +321,12 @@ void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, in
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
                  const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c, float* qf, float* qw,
                  void* stream);
+/// Store contiguous K/V pairs and prepare the indexer in a batch. Each row has its own cache bases and
+/// uses the model's common format and strides. The tables are device inputs refreshed before each window.
+void sdsa_store_batch(const float* kv, int64_t ld, const float* q, const float* kw, int64_t ld_kw,
+                      const float* k_norm, const float* k_bias, float eps, const int32_t* pos, int rows, int heads,
+                      float head_scale, const SdsaCache& layout, uint8_t* const* row_kv, uint8_t* const* row_idx,
+                      float* qf, float* qw, void* stream);
 /// Bytes of key panels for `count` cached indexer rows (128-key tiles, 4224 uint32_t words per tile).
 constexpr size_t idx_panel_key_bytes(int count) {
     return count > 0 ? (size_t) ((count + 127) / 128) * 4224u * sizeof(uint32_t) : 0u;
@@ -340,6 +377,21 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
 /// Bytes of scratch for idx_topk with at most `rows` rows and `max_keys` keys: the candidates, counts and
 /// histograms of the long rows split over blocks.
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys);
+/// Host descriptors in window order, covering consecutive rows. Each bucket bounds its own device positions.
+struct IdxSeg {
+    const SdsaCache* cache;
+    int row0, rows;
+    int64_t keys;
+};
+/// Score and select a window into sel [rows][top_k]. Scores hold score_cap floats (enough for any one segment);
+/// scratch is sized by idx_topk_scratch_bytes for the whole window and context. Both are reused between tiles.
+void idx_select_segs(const float* qf, const float* qw, const int32_t* pos, const IdxSeg* segs, int count, int heads,
+                     int top_k, float* scores, int64_t score_cap, int32_t* sel, void* scratch, void* stream);
+/// Verification: device segment ranges and per-row index caches, one common stride and key bucket. The staged
+/// positions give each row's exact length. Scores hold at least one row of max_keys floats.
+void idx_select_batch(const float* qf, const float* qw, const int32_t* pos, int rows, const GdpSeg* segs, int count,
+                      const uint8_t* const* row_idx, int64_t stride, int heads, int top_k, int64_t max_keys,
+                      float* scores, int64_t score_cap, int32_t* sel, void* scratch, void* stream);
 /// Bytes of attention scratch for `rows` rows attending to at most top_k of at most `max_keys` keys.
 size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 /// Each row's attention over its keys (sel's top_k when pos[r] + 1 > top_k, else 0..pos[r]): q [rows][heads][256] at
@@ -461,6 +513,25 @@ void rms_norm_bf16_halves_kshard(const uint16_t* lo, const uint16_t* hi, const f
 void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* out_prob,
                             const basalt::kernels::TpSync& sync, void* stream);
 
+/// Device-side drawn-draft parameters for `tp_draft_screen_reduce_topk`, rewritten per drafter launch
+/// (stream-ordered H2D before replay; graph-safe indirection).
+struct TpDraftDrawParams {
+    uint64_t seed = 0;
+    float temperature = 1.0f;
+    uint32_t pad = 0;
+    uint64_t counter0 = 0;    ///< absolute token index chain step 0 produces (step j: counter0 + j)
+    uint64_t launch_seq = 0;  ///< per-launch sequence: Philox counter = (launch_seq << 32) | token index
+};
+
+/// Drawn-draft variant over `MxScreenTopkPartial` (48 bytes per rank): same exchange and `(out_id, out_prob)`
+/// (`out_prob` = top-1 confidence, as `tp_draft_screen_reduce`), then rank 0 tempers the merged candidates,
+/// aggregates duplicate token ids, draws the draft (`kPhiloxDraft`), writes its `q_ids`/`q_p` row (4 slots,
+/// −1/0 padding), and publishes the drawn id to rank 1 through a second two-sided epoch handshake before
+/// either rank consumes it — both ranks write the same `out_id`. Graph-capture & PDL safe.
+void tp_draft_screen_reduce_topk(const void* local_partial, int32_t* out_id, float* out_prob, int32_t* q_ids,
+                                 float* q_p, const TpDraftDrawParams* params, int step,
+                                 const basalt::kernels::TpSync& sync, void* stream);
+
 /// SM-balanced TP=2 DeltaProduct prompt recurrence (bit-identical to `gdp_scan_prompt`, finer value-row blocking for
 /// sharded head counts).
 void gdp_scan_prompt_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
@@ -495,6 +566,18 @@ void gdp_gate_norm_mxfp8(const float* x, const float* gate, int64_t ld, const fl
 /// recurrence (~3e-3 relative state error vs FP64) using caller-owned device scratch (`scratch`, `scratch_bytes`) in
 /// strips with zero internal allocations. Falls back to `gdp_scan_prompt_tp2` if `rows < 64`, `n != 3`, or `scratch`
 /// is null / too small.
+/// Scratch bytes for `gdp_scan_tc_prompt` holding `chunks` chunk-16 records across `s.heads`.
+size_t gdp_scan_tc_prompt_strip_bytes(const GdpShape& s, int chunks);
+/// True when `gdp_scan_tc_prompt` accepts the given strided FP32-`conv`, direct-`ab` (`gdp_gram` bypassed),
+/// FP32-state call on the active device.
+bool gdp_scan_tc_prompt_usable(const float* conv, int64_t ld, const float* ab, int64_t ld_ab, const float* state,
+                               const float* state_out, int rows, const GdpShape& s, const float* out,
+                               const void* scratch, size_t scratch_bytes);
+/// Chunk-16 BF16 tensor-core WY DeltaProduct prompt scan reading strided FP32 `conv` and direct `ab` (no `gdp_gram`
+/// needed). Returns true if launched, false (no launch) if `gdp_scan_tc_prompt_usable` fails.
+bool gdp_scan_tc_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_ab, const float* state,
+                        float* state_out, int rows, const GdpShape& s, float* out, void* stream, void* scratch,
+                        size_t scratch_bytes);
 void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
                      int rows, const GdpShape& s, float* out, void* stream, void* scratch = nullptr,
                      size_t scratch_bytes = 0);

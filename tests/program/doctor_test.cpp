@@ -71,7 +71,7 @@ int main() {
         check(!no_path.problem && !no_path.warn && !has(no_path.text, " from "), "video loaded without a path: passes");
         const Finding off = check_video("", "", "no FFmpeg libraries found (tried libavformat.so.62)");
         check(!off.problem && off.warn && off.id == "video" && has(off.text, "video input is off") &&
-              has(off.text, "libavformat.so.62") && has(off.text, "FFmpeg 6, 7, 8 or 9") &&
+              has(off.text, "libavformat.so.62") && has(off.text, "shared FFmpeg 6, 7, 8 or 9 build") &&
               has(off.text, "docs/platforms.md#ffmpeg-for-video"), "video off: a warning with the reason and the fix");
         const Finding blank = check_video("", "", "");
         check(!blank.problem && blank.warn && has(blank.text, "did not load"), "video off with no reason: still a warning");
@@ -81,6 +81,18 @@ int main() {
         check(!f.problem && f.warn && has(f.text, "64 GiB total") && has(f.text, "4 GiB available"), "low available RAM: a warning");
         check(!check_ram(65536, 40000).warn, "plenty of RAM: no warning");
         check(!check_ram(65536, 0).warn && has(check_ram(65536, 0).text, "unknown"), "RAM unreadable: no warning, says unknown");
+    }
+    {
+        const Finding low = check_commit(10240, 16384);
+        check(!low.problem && low.warn && low.id == "commit" && has(low.text, "10 GiB free") &&
+                  has(low.text, "page file"),
+              "low commit charge: a warning naming the page file");
+        const Finding tight_for_vram = check_commit(24576, 32768);
+        check(!tight_for_vram.problem && tight_for_vram.warn && tight_for_vram.id == "commit",
+              "commit charge below 1.25x VRAM: a warning");
+        const Finding ok = check_commit(65536, 32768);
+        check(!ok.problem && !ok.warn && ok.id == "commit" && has(ok.text, "64 GiB free"),
+              "plenty of commit charge: no warning");
     }
     {
         MachineReport r;

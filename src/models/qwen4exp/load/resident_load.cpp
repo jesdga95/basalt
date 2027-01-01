@@ -36,7 +36,8 @@ int resident_load(Context& context) {
     // ---- the resident RAM mode (--resident-experts / --resident-cpu-experts): copy as many experts outside the GPU
     // cache into RAM as fit.  Decode, prompts and adaptive swaps can read the rest from the file.  Built here,
     // after the prompt path's lend plan is known: the slots it may lend (the cache's last ones) have their experts
-    // streamed during a prompt and copied back after it, so those are kept in RAM too as far as RAM allows.  The
+    // streamed during a prompt and copied back after it, so those are kept in RAM too as far as RAM allows (not on an
+    // integrated GPU: lent_backed).  The
     // bytes are the file's bytes and the placement is the same, so the answers are the plain mmap mode's; the
     // share-of-pinned figure above (which sizes the prompt path) is left as the mmap mode's for the same reason.
     const bool tp_all_vram = context.tp != nullptr && context.tp->active && cache_fill_bytes >= expert_total_bytes;
@@ -74,6 +75,7 @@ int resident_load(Context& context) {
         // host buffer the engine takes later is allocated or held by now, so the copy takes what is above that, less
         // the driver's tracking of its own pages.
         src.set_file_cache(*context.file_cache);
+        uint64_t arena_room = 0;   // the room below an explicit budget that holds the whole copy (0: the budget stands)
         {
             const uint64_t gpu_held = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
             const uint64_t complement = expert_total_bytes - gpu_held;
@@ -95,6 +97,8 @@ int resident_load(Context& context) {
             if (have_hm && o.resident_budget > 0 && copy < std::min(o.resident_budget, complement))
                 basalt::log::warn("basalt generate", "--resident-budget-gib %.2f: limiting the RAM copy target to %.1f GiB "
                                   "to leave the RAM floor free", (double) o.resident_budget / kGiB, (double) copy / kGiB);
+            else if (have_hm && resident_arena_budget(o.resident_budget, room_avail, o.resident_pin) < o.resident_budget)
+                arena_room = room_avail;
             if (avail > 0) {
                 // Only the final tier report knows which experts stay on the SSD.
                 // where the commit charge bounds the reading, "free" is the free commit charge, not RAM
@@ -150,10 +154,16 @@ int resident_load(Context& context) {
             // incoming expert, so the reserve validity is unproven there; stay quota-free.
             if (uniform_capacity) victim_quota_ptr = &victim_quota;
         }
-        bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
-                                                     resident_headroom, o.resident_budget, &rank,
+        bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only,
+                                                     o.lent_backed ? lend_from : -1, resident_headroom, o.resident_budget, &rank,
                                                      false, o.gpus.mode != basalt::program::GpuMode::One,
                                                      victim_quota_ptr, prompt_lend_from, prompt_lend_hi);
+        // Only the prompt slots kept beside the copy show whether the arena needed more than that room.
+        if (resident_ok && arena_room > 0 && lend_from >= 0 &&
+            src.resident_lent_slots() + src.quota_reserved_slots() < xcache.slots() - lend_from)
+            basalt::log::warn("basalt generate", "--resident-budget-gib %.2f: limiting the pinned arena to %.2f GiB "
+                              "to leave the RAM floor free; the RAM copy target fits",
+                              (double) o.resident_budget / 1073741824.0, (double) arena_room / 1073741824.0);
         std::string whole_err;
         if (!resident_ok && o.resident_soft) {
             whole_err = err;
@@ -166,7 +176,9 @@ int resident_load(Context& context) {
             else
                 err = whole_err + "; " + err;
         }
-        if (o.serve && o.resident_budget == 0) basalt::platform::start_memory_watchdog(basalt::platform::load_ram_floor(ram_res));
+        if (o.serve && resident_ok) basalt::platform::watch_resident_ram(true, src.resident_bytes());
+        if (o.serve && (o.resident_budget == 0 || o.resident_pin))
+            basalt::platform::start_memory_watchdog(basalt::platform::load_ram_floor(ram_res));
         if (resident_ok && o.prefill_auto_fit && lend_from >= 0) {
             // A lent slot whose expert the complement holds is refilled from RAM; the others are read from the file.
             // Allow the backed slots plus a fixed amount of file reading per prompt.  Those reads are evictable page

@@ -97,9 +97,12 @@ MISTRAL5_PATTERNS = [
     r"|\s+",
 ]
 PRE_PATTERNS = {"joyai-llm": JOYAI_PATTERNS, "ernie55": ERNIE55_PATTERNS, "mistral5": MISTRAL5_PATTERNS, "tekken": MISTRAL5_PATTERNS, "hy_v4": JOYAI_PATTERNS,
-                "inkling2": INKLING2_PATTERNS, "gpt-4o": INKLING2_PATTERNS, "glm4": GLM4_PATTERNS, "glm5": GLM4_PATTERNS, "museglimmer": INKLING2_PATTERNS}
+                "inkling2": INKLING2_PATTERNS, "gpt-4o": INKLING2_PATTERNS, "glm4": GLM4_PATTERNS, "glm5": GLM4_PATTERNS, "museglimmer": INKLING2_PATTERNS,
+                # GGUF packs of DeepSeek name the joyai-llm split `deepseek-v3` or `deepseek3`
+                "deepseek-v3": JOYAI_PATTERNS, "deepseek3": JOYAI_PATTERNS}
 PRE_SOURCES = {"joyai-llm": "JOYAI_LLM", "mistral5": "TEKKEN", "tekken": "TEKKEN", "hy_v4": "HY_V4", "inkling2": "GPT4O",
-               "gpt-4o": "GPT4O", "glm4": "CHATGLM4", "glm5": "CHATGLM4", "museglimmer": "GPT4O"}
+               "gpt-4o": "GPT4O", "glm4": "CHATGLM4", "glm5": "CHATGLM4", "museglimmer": "GPT4O",
+               "deepseek-v3": "DEEPSEEK3_LLM", "deepseek3": "DEEPSEEK3_LLM"}
 # pre-tokenizers whose checkpoint sets Hugging Face BPE's ignore_merges: a piece that is a vocabulary entry is that token
 # (llama.cpp sets ignore_merges for the same pre-types)
 IGNORE_MERGES = {"inkling2", "gpt-4o", "glm4", "glm5", "qwen4", "mistral5", "tekken", "museglimmer"}   # qwen4: the qwen35 split, tiktoken-encoded
@@ -109,6 +112,7 @@ IGNORE_MERGES = {"inkling2", "gpt-4o", "glm4", "glm5", "qwen4", "mistral5", "tek
 SENTENCEPIECE = {"gemma4"}
 PRE_PATTERNS["gemma4"] = [r"(?s).+"]
 TYPE_BYTE = 6
+QWEN_PRES = {"qwen2", "qwen35", "qwen4"}   # the names that take QWEN35_PATTERN
 
 
 def _one_character(spelled: str) -> bool:
@@ -141,6 +145,9 @@ class Tokenizer:
             if parts[0] not in self.ids or parts[1] not in self.ids:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
             self.ranks[(parts[0], parts[1])] = i
+        if pre not in PRE_PATTERNS and pre not in QWEN_PRES:
+            print("tokenizer: unknown tokenizer.ggml.pre %r, splitting text as Qwen3.5 does; token ids may differ "
+                  "from the model's" % pre, file=sys.stderr)
         self._res = [regex.compile(p) for p in PRE_PATTERNS.get(pre, [QWEN35_PATTERN])]
         self.ignore_merges = pre in IGNORE_MERGES
         self.sentencepiece = pre in SENTENCEPIECE
@@ -258,15 +265,17 @@ class Tokenizer:
     # string and its token list (at most four byte tokens per character).
     PIECE_CACHE_CHARS = 128
 
+    # The scans here and in _encode_matching pass concurrent=False: regex otherwise gives the GIL up and takes it back
+    # around every match, and a match is one short word, so threads that encode at the same time mostly wait for it.
     def _split(self, text: str) -> list[str]:
         if len(self._res) == 1:
-            return self._res[0].findall(text)
+            return self._res[0].findall(text, concurrent=False)
         pieces = [text]
         for rx in self._res:
             nxt = []
             for p in pieces:
                 pos = 0
-                for m in rx.finditer(p):
+                for m in rx.finditer(p, concurrent=False):
                     if m.start() > pos:
                         nxt.append(p[pos:m.start()])
                     if m.end() > m.start():
@@ -344,7 +353,7 @@ class Tokenizer:
         j = 0
         out: list[int] = []
         pos = 0
-        for m in pat.finditer(text):
+        for m in pat.finditer(text, concurrent=False):
             start = m.start()
             if n_spans:
                 while j < n_spans and spans[j][1] <= start:

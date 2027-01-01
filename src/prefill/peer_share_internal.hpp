@@ -2,8 +2,8 @@
 #pragma once
 
 #include "basalt/prefill/peer_share.hpp"
+#include "peer_share_policy.hpp"
 
-#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
@@ -24,25 +24,8 @@ namespace peer_share_detail {
 // The main card quantizes a layer's activations this many rows at a time into its own memory and its copy engine moves
 // them to the peer or host: a kernel writing to mapped host memory would hold the main card's SMs for the whole transfer.
 constexpr int64_t kQuantRows = 2048;
-// Free device memory left untouched on the second card above peer_reserve_bytes when allocating d_acc.
-constexpr uint64_t kReduceHeadroom = 32ull << 20;
-// Free device memory left untouched on the second card above peer_reserve_bytes when expanding optional staging
-// (covers lazy MMQ stream-k fixup pool allocations and CUDA allocator slab rounding).
-constexpr uint64_t kExtraStageHeadroom = 48ull << 20;
 // Cap on total RAM experts pre-staged across dynamic staging buffers (enough to hide pre-route attention).
 constexpr int kMaxDynamicStageExperts = 36;
-
-inline size_t reduce_keep_bytes(const PeerShare::Dims& d) {
-    return d.peer_reserve_bytes + (size_t) kReduceHeadroom;
-}
-
-inline size_t extra_stage_keep_bytes(const PeerShare::Dims& d) {
-    return d.peer_reserve_bytes + (size_t) kExtraStageHeadroom;
-}
-
-inline size_t malloc_bytes_or_zero(size_t b) {
-    return b > 0 ? (size_t) core::cuda_malloc_bytes(b) : 0;
-}
 
 inline int64_t max_launches(const PeerShare::Dims& d) {
     // a launch closes at its rows, at its experts, or splits an expert: at most one launch more per expert
@@ -56,15 +39,6 @@ inline size_t launch_scratch_bytes(const PeerShare::Dims& d, int64_t rows) {
            (size_t) core::cuda_malloc_bytes((size_t) rows * (size_t) d.n_embd * 4) +
            (size_t) core::cuda_malloc_bytes((size_t) rows * (size_t) d.n_ff * 2 * 4) +
            (size_t) core::cuda_malloc_bytes(mmq::q8_bytes(rows, d.n_ff));
-}
-
-inline int64_t target_launch_rows(const PeerShare::Dims& d, int n_tokens) {
-    if (!d.reduce_primary || n_tokens <= 0) return d.launch_rows;
-    const int64_t avg_tok_k = std::max<int64_t>(1, d.max_rows / std::max(d.max_tokens, 1));
-    const int64_t est_grp_rows = (int64_t) n_tokens * avg_tok_k * d.launch_experts / std::max(d.n_expert, 1);
-    if (est_grp_rows <= 1024) return std::min<int64_t>(d.launch_rows, 1024);
-    if (est_grp_rows <= 2048) return std::min<int64_t>(d.launch_rows, 2048);
-    return d.launch_rows;
 }
 
 inline int ram_per_buf(const PeerShare::Dims& d) {
@@ -96,6 +70,7 @@ inline void layout(const PeerShare::Dims& d, Peer&& peer, Host&& host) {
     peer((size_t) d.max_rows * 4);                                   // pair
     peer((size_t) d.max_rows * 4);                                   // w_dev
     peer((size_t) G * (size_t) (d.launch_experts + 1) * 4);          // bounds
+    if (d.reduce_tokens > 0) peer((size_t) d.reduce_tokens * (size_t) d.n_embd * 4);   // d_acc (fixed)
     for (int s = 0; s < 2; ++s) {
         host((size_t) d.max_rows * 4);                               // tok
         host((size_t) d.max_rows * 4);                               // pair
@@ -130,8 +105,9 @@ struct PeerShare::Impl {
     bool h_lazy = false;
     bool out_lazy[kMaxBufs] = {};
     float* w_dev = nullptr;
-    float* d_acc = nullptr;                 // on-demand peer-side [n_tokens, n_embd] accumulator (freed by release_reduce)
+    float* d_acc = nullptr;                 // peer-side [n_tokens, n_embd] accumulator (fixed when d_acc_fixed, else on-demand)
     size_t d_acc_bytes = 0;
+    bool d_acc_fixed = false;
     int32_t *ident = nullptr, *tok_dev = nullptr, *pair_dev = nullptr, *bounds_dev = nullptr;
     std::unique_ptr<mmq::Context> ctx;
     // pinned, portable; the activations and rows mapped too

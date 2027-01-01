@@ -23,13 +23,12 @@
 // SOFTWARE.
 
 #include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
+#include "basalt/throw.hpp"
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::kernels {
 namespace {
@@ -75,7 +74,7 @@ __global__ void gate(const float* attn, const float* __restrict__ q_full, float*
 }
 std::size_t elements(int cols, int rows) {
     if (cols <= 0 || rows <= 0 || std::uint64_t(cols) * rows > std::uint64_t(std::numeric_limits<int>::max()))
-        throw std::invalid_argument("native QSA requires positive bounded dimensions");
+        basalt::throw_invalid("native QSA requires positive bounded dimensions");
     return std::size_t(cols) * rows;
 }
 bool valid(const void* ptr, std::size_t bytes) {
@@ -91,12 +90,12 @@ void buffers(const float* input, std::size_t in_bytes, const float* weight, std:
     if (!stream || !valid(input, in_bytes) || !valid(weight, weight_bytes) || !valid(output, in_bytes) ||
         overlap(input, in_bytes, weight, weight_bytes) || overlap(output, in_bytes, weight, weight_bytes) ||
         (input != output && overlap(input, in_bytes, output, in_bytes)))
-        throw std::invalid_argument("native QSA requires a stream, aligned spans, and disjoint buffers or exact input/output alias");
+        basalt::throw_invalid("native QSA requires a stream, aligned spans, and disjoint buffers or exact input/output alias");
 }
 void check_launch() {
     const auto result = cudaGetLastError();
     if (result != cudaSuccess)
-        throw std::runtime_error(std::string("native QSA launch: ") + cudaGetErrorString(result));
+        basalt::throw_runtime("native QSA launch: %s", cudaGetErrorString(result));
 }
 } // namespace
 
@@ -105,7 +104,7 @@ void native_qsa_rms_norm_weighted(const float* input, const float* gamma, float*
                                   int n_cols, int n_rows, float epsilon, void* stream) {
     const auto count = elements(n_cols, n_rows);
     if (!std::isfinite(epsilon) || epsilon < 0.0f)
-        throw std::invalid_argument("native QSA requires finite nonnegative epsilon");
+        basalt::throw_invalid("native QSA requires finite nonnegative epsilon");
     buffers(input, count * 4, gamma, std::size_t(n_cols) * 4, output, stream);
     if (n_cols < 1024)
         norm<256><<<unsigned(n_rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols, epsilon);

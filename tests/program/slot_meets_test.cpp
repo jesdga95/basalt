@@ -43,7 +43,7 @@ struct TestRuntime final : Runtime {
     int64_t slot_context(int) const override { return 4096; }
     bool copy_to_slot(int, const std::vector<int32_t>&, std::string&) override { return false; }
     bool slot0_solo() const override { return false; }
-    void enc_command(const std::string&) override {}
+    bool enc_command(const std::string&) override { return true; }
     size_t spill_to_disk(bool, size_t) override { return 0; }
     bool park_idle_engine(std::string&) override { return false; }
     int64_t disk_min_tokens() const override { return 0; }
@@ -147,6 +147,45 @@ void test_slot_meets_stride() {
     CHECK(m[0].match == 4 && !m[0].turn);
 }
 
+// The user-turn checkpoint competes as a turn end, not a stride: with room for only three states, the older
+// non-anchor turn leaves before it in both the solo chain and a one-slot batch admission. A five-state batch pool
+// hides a kPeriodic mislabel because the stride survives beside the three turn states.
+void test_user_turn_retention() {
+    using Ck = ConvCheckpoint;
+    const auto kept = [](int64_t prompt_cache, int admit_slot) {
+        basalt::program::CommonOptions opts{};
+        opts.prompt_cache = prompt_cache;
+        opts.batch = 1;
+        basalt::core::ModelFile model_file{};
+        std::string err_s{};
+        int64_t nv = 0;
+        std::optional<basalt::program::grammar::PackVocab> pv{};
+        TestRuntime rt(opts, model_file, err_s, nv, pv);
+        rt.bs.resize(1);
+        rt.admit_slot = admit_slot;
+        rt.check_pool = 3;
+        rt.check_bytes = 100;
+        const auto add = [&](int n, Ck::Source source) {
+            Ck c;
+            c.source = source;
+            c.ids.assign((size_t) n, 1);
+            c.state_a.assign(100, 1);
+            rt.keep_check(std::move(c));
+        };
+        constexpr int64_t root = 256, old_turn = 750, user_at = 1400, turn_at = 1800;
+        add((int) root, Ck::kRoot);
+        add((int) old_turn, Ck::kTurnEnd);
+        add((int) user_at, checkpoint_source(user_at, root, turn_at, user_at, -1, -1, -1));
+        add((int) turn_at, checkpoint_source(turn_at, root, turn_at, user_at, -1, -1, -1));
+        std::vector<size_t> out;
+        for (const Ck& c : rt.checks) out.push_back(c.ids.size());
+        return out;
+    };
+    const std::vector<size_t> want{256, 1400, 1800};
+    CHECK(kept(3, -1) == want);
+    CHECK(kept(2, 0) == want);
+}
+
 // The strides are what the pool gives up, a park sets aside and a yield moves, and nothing goes while a write reads the chains.
 void test_stride_room() {
     basalt::program::CommonOptions opts{};
@@ -223,6 +262,42 @@ void test_trim_waits_for_read() {
     rt.checks_read = false;
     rt.trim_check_pool();
     CHECK(rt.checks.size() == 2);
+}
+
+// A reply sent back in other tokens, then a later one cut short: the slot still meets the prompt at its turn checkpoint,
+// where the restore respells it.  A conversation that only shares the start does not.
+void test_slot_meets_respelled_checkpoint() {
+    basalt::program::CommonOptions opts{};
+    basalt::core::ModelFile model_file{};
+    std::string err_s{};
+    int64_t nv = 0;
+    std::optional<basalt::program::grammar::PackVocab> pv{};
+    TestRuntime rt(opts, model_file, err_s, nv, pv);
+    std::string err;
+    CHECK(rt.text_tokenizer.load("{\"a\":1,\"b\":2,\"ab\":3,\"\\n\":5,\"c\":6,\"d\":7,\"sys\":10,\"hi\":11}", "",
+                                 "[1,1,1,1,1,1,1,1,1,1,1,1]", err));
+    rt.bs.resize(2);
+    rt.bs[0].cached = true;
+    rt.bs[0].ids = {10, 11, 1, 2, 5, 11, 6, 6};
+    rt.bs[0].checks = {make_cp(ConvCheckpoint::kRoot, {10}), make_cp(ConvCheckpoint::kTurnEnd, {10, 11, 1, 2, 5, 11})};
+    rt.bs[1].cached = true;
+    rt.bs[1].ids = {10, 11, 7, 5, 11, 6};
+    rt.bs[1].checks = {make_cp(ConvCheckpoint::kRoot, {10}), make_cp(ConvCheckpoint::kTurnEnd, {10, 11, 7, 5, 11})};
+
+    const std::vector<int32_t> prompt{10, 11, 3, 5, 11, 6, 7, 5, 11};   // "ab" in one token, the last reply shorter
+    auto m = rt.slot_meets(prompt, /*media=*/false, 0);
+    CHECK(m[0].match == 6 && m[0].held == 8 && m[0].turn);
+    CHECK(m[1].match == 1 && m[1].held == 6 && !m[1].turn);
+
+    // the checkpoint spells the prompt in as many tokens as it has: its last token is still read
+    m = rt.slot_meets({10, 11, 3, 5, 11, 7}, /*media=*/false, 0);
+    CHECK(m[0].match == 5 && m[0].turn);
+
+    m = rt.slot_meets(prompt, /*media=*/true, 0);
+    CHECK(m[0].match == 1 && !m[0].turn);
+    rt.bs[0].checks[1].imgs = {{2, 77}};
+    m = rt.slot_meets(prompt, /*media=*/false, 0);
+    CHECK(m[0].match == 1 && !m[0].turn);
 }
 
 void test_slot_meets_media_prefix() {
@@ -355,6 +430,8 @@ void test_slot_meets_adapter() {
 int main() {
     test_slot_meets_turn();
     test_slot_meets_stride();
+    test_slot_meets_respelled_checkpoint();
+    test_user_turn_retention();
     test_stride_room();
     test_trim_waits_for_read();
     test_slot_meets_media_prefix();

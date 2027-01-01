@@ -360,6 +360,35 @@ class Parse(unittest.TestCase):
                 self.assertEqual(result, ("", expected, [], []))
         self.assertEqual(parse(broken, False, tools=None)[1], broken)
 
+    def test_damaged_leading_dsml_headers_do_not_publish_arguments(self):
+        for head in ('<｜DSML｜<parameter name="', '<｜DSML｜ name="run">\n<｜DSML｜ parameter name="'):
+            broken = head + 'path" string="true">private</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n'
+            for suffix, expected in (("", ""), (CALLS_END + "After.", "After.")):
+                text = "Thinking</think>\n\n" + broken + suffix
+                for cuts in ([], list(range(1, len(text)))):
+                    self.assertEqual(parse(text, True, cuts), ("Thinking", expected, [], []))
+            self.assertEqual(parse(broken, False, tools=None)[1], broken)
+            for text in ("Example: " + broken, "```\n" + broken + "```", head[:-1], head + "not a tag",
+                         head + "x" * 600 + 'path" string="true">example'):
+                for cuts in ([], list(range(1, len(text)))):
+                    self.assertEqual(parse(text, False, cuts)[1], text)
+
+    def test_damaged_answer_after_empty_thinking(self):
+        broken = '<｜DSML｜<parameter name="path" string="true">private</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n'
+        for suffix, answer in (("", ""), (CALLS_END + "After.", "After.")):
+            self.all_splits("</think>\n\n" + broken + suffix, True, ("", answer, []))
+        self.all_splits("</think>Example: " + broken, True, ("", "Example: " + broken, []))
+
+    def test_damaged_dsml_with_only_a_word_and_three_closers(self):
+        word = "<｜DSML｜ they_code"
+        tail = word + "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n" + CALLS_END
+        for reason in ("", "draft"):
+            self.all_splits(reason + "</think>\n\n" + tail + "After.", True, (reason, "After.", []))
+        self.all_splits("</think>plain answer\n\n", True, ("", "plain answer\n\n", []))
+        for literal in (word, tail[:-1], "Example: " + tail, "<｜DSML｜ calls — example>"):
+            self.all_splits(literal, False, ("", literal, []))
+        self.assertEqual(parse(tail, False, tools=None)[1], tail)
+
     def test_malformed_invoke_does_not_stall_or_drop_tail(self):
         # malformed parameter tag inside invoke recovers cleanly and preserves trailing text
         bad_param = CALLS + '<｜DSML｜ invoke name="f">\n<｜DSML｜ parameter name="x">1</｜DSML｜ parameter>\nHello after.'

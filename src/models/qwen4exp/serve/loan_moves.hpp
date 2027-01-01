@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -46,6 +47,25 @@ struct LoanReturnState {
     bool reserves(size_t expert) const { return !protected_experts.empty() && protected_experts[expert]; }
     void begin(std::vector<LentEntry> lent, size_t n_experts);
     void clear();
+    void begin_window(const std::vector<float>& usage) { before_ = usage; }
+    void end_window(const std::vector<float>& usage);
+
+    // The worker claims a fixed prefix, including the batch in flight. Only the serving
+    // thread reorders the rest. Drop the lock before issuing any GPU work.
+    template <class Fill>
+    bool copy_batch(const std::vector<const uint8_t*>& blobs, Fill fill) {
+        size_t first, last;
+        {
+            std::lock_guard lock(order_mu_);
+            first = claimed_;
+            claimed_ = last = loan_return_batch_end(first, entries.size());
+        }
+        for (size_t i = first; i < last; ++i) {
+            const auto& [expert, slot] = entries[i];
+            if (!fill(expert, slot, blobs[(size_t) expert])) return false;
+        }
+        return true;
+    }
 
     // Events owns the fences. It joins before reuse on errors and reports only the completed prefix.
     template <class Events, class Upload>
@@ -77,6 +97,11 @@ struct LoanReturnState {
         clear();
         return restored;
     }
+
+private:
+    std::mutex order_mu_;
+    size_t claimed_ = 0;
+    std::vector<float> before_;
 };
 
 /// The latched loan-return failure a full wait re-reports: engaged only when the caller waits (`wait`) on a
@@ -106,5 +131,11 @@ int64_t plan_routed_trades(const float* use, const int32_t* slot, const uint8_t*
 /// slots: `need` bytes must fit in the card's free memory with `reserve` bytes left free after it.  Then no expert
 /// leaves the cache for the read, and the decoding slots compute every expert where they did before it.
 bool own_buffers_fit(uint64_t free_bytes, uint64_t reserve_bytes, uint64_t need_bytes);
+
+/// Leave room above the reserve for other slots' KV growth or a multi-chunk read's layer-grouped staging.
+/// A single chunk in the only slot needs neither.
+inline uint64_t own_headroom(int64_t slots, int64_t tokens, int64_t chunk) {
+    return slots <= 1 && tokens <= chunk ? 128ull << 20 : 1ull << 30;
+}
 
 }  // namespace basalt::models::qwen4exp::serve

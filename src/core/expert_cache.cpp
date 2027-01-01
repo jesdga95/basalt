@@ -2,9 +2,12 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/log.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/process.hpp"
 
 #include <cuda_runtime.h>
 #include "basalt/core/vmm.hpp"
@@ -271,6 +274,7 @@ int64_t ExpertCache::mapped_bytes() const {
 }
 
 int64_t ExpertCache::slots_within(int64_t bytes) const {
+    if (!segs_.empty() && !off_.empty()) return sized_slots_within(off_, bytes);
     if (bytes >= full_bytes()) return slots_;
     if (bytes <= 0) return 0;
     if (off_.empty()) return blob_ > 0 ? bytes / blob_ : 0;
@@ -405,7 +409,14 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         }
     }
 
-    if (seg_req_ > 0 || tail_req_ > 0) {   // physical segments behind one address range (zeroed below)
+    if (shared_requested_ && !seg_req_ && !tail_req_) {
+        base_ = vmm::alloc_host(want, shared_bytes_, false);
+        if (!base_) {
+            shared_bytes_ = 0;
+            err = "ExpertCache: shared slot allocation failed";
+            return false;
+        }
+    } else if (seg_req_ > 0 || tail_req_ > 0) {   // physical segments behind one address range (zeroed below)
         if (!open_segmented(want, err)) return false;
     } else if (cudaMalloc((void**) &base_, (size_t) want) != cudaSuccess) {
         base_ = nullptr;
@@ -478,11 +489,20 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
 }
 
 void ExpertCache::close() {
+    if (bounce_ != nullptr) {
+        (void) cudaStreamSynchronize((cudaStream_t) 0);
+        (void) cudaFreeHost(bounce_);
+    }
+    bounce_ = nullptr;
+    bounce_used_ = 0;
+    bounce_failed_ = false;
     off_.clear();
     if (!segs_.empty()) {
         release_segmented();
     } else if (base_ != nullptr) {
-        cudaFree(base_);
+        if (shared()) vmm::free_host(base_, shared_bytes_);
+        else cudaFree(base_);
+        shared_bytes_ = 0;
         base_ = nullptr;
     }
     residency_.clear();
@@ -596,6 +616,28 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
     return true;
 }
 
+// An integrated GPU reads pageable memory through this process's page tables. A page that is not mapped, or mapped but not marked as
+// accessed, costs a fault that the driver serves one at a time, and a read by the CPU does not mark every page of a large folio. So
+// the CPU copies the blob and the GPU only sees page-locked memory.
+bool ExpertCache::bounce(const uint8_t*& host_blob, size_t n, std::string& err) {
+    if (!any_integrated_device()) return true;
+    cudaPointerAttributes a{};
+    if (cudaPointerGetAttributes(&a, host_blob) != cudaSuccess) (void) cudaGetLastError();
+    else if (a.type == cudaMemoryTypeHost) return true;   // page-locked already
+    if (bounce_ == nullptr && !bounce_failed_ &&
+        cudaHostAlloc((void**) &bounce_, (size_t) blob_ * kBounce, cudaHostAllocPortable) != cudaSuccess) {
+        (void) cudaGetLastError();
+        bounce_ = nullptr;
+        bounce_failed_ = true;   // asked once, not for every blob
+    }
+    if (bounce_ == nullptr) return true;   // no page-locked memory left: the direct copy
+    if (bounce_used_ == kBounce && !sync_queued(err)) return false;
+    uint8_t* at = bounce_ + (size_t) blob_ * (size_t) bounce_used_++;
+    std::memcpy(at, host_blob, n);
+    host_blob = at;
+    return true;
+}
+
 bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
     const size_t n = (size_t) (bytes > 0 && bytes <= blob_ ? bytes : blob_);
     uint8_t* dst = device_slot(slot);
@@ -604,6 +646,7 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
                              : "ExpertCache::fill_slot_queued: the host blob is null";
         return false;
     }
+    if (!bounce(host_blob, n, err)) return false;
     const cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, (cudaStream_t) 0);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(e);
@@ -613,34 +656,84 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
     return true;
 }
 
+[[noreturn]] static void end_failed_refill(const char* why, cudaError_t stream_error, cudaError_t device_error) {
+    // Arm the deadline before logging, and leave without unwinding if an exit hook throws.
+    platform::arm_hard_exit_deadline(1, kEndEngineDeadlineMs);
+    try {
+        log::error("basalt", "expert cache refill failed (%s) and queued copies could not be drained (stream: %s, device: %s)",
+                   why, cudaGetErrorString(stream_error), cudaGetErrorString(device_error));
+    } catch (...) {
+        // Logging is best effort during retirement.
+    }
+    try {
+        end_engine(1);
+    } catch (...) {
+        platform::hard_exit(1);
+    }
+}
+
 bool ExpertCache::refill_queued(ExpertSource& src, const std::vector<std::pair<int32_t, int32_t>>& fills,
-                                std::string& err) {
+                               std::string& err) {
+    // An interrupted refill must not keep writing into slots that still belong to the borrower.
+    bool accepted = false;
+    const auto drain = [&](const char* why) noexcept {
+        if (!accepted) return;
+        const cudaError_t stream_error = cudaStreamSynchronize(nullptr);
+        if (stream_error != cudaSuccess) {
+            const cudaError_t device_error = cudaDeviceSynchronize();
+            if (device_error != cudaSuccess) end_failed_refill(why, stream_error, device_error);
+        }
+        bounce_used_ = 0;
+        if (stream_error == cudaSuccess) progress_beat();
+    };
     constexpr uint64_t kBatch = 256ull << 20;   // a batch is copied before the next pages come in and can push it out
     const auto& lay = kernels::cpu::expert_layout();
-    for (size_t from = 0, to = 0; from < fills.size(); from = to) {
-        std::vector<platform::ViewRange> blobs, mapped;
-        for (uint64_t bytes = 0; to < fills.size() && bytes < kBatch; ++to) {
-            const int64_t layer = fills[to].first / n_expert_, expert = fills[to].first % n_expert_;
-            blobs.push_back({src.blob(layer, expert), lay.blob_size(layer, expert)});
-            if (blobs.back().p == nullptr) { err = "an expert has no host copy"; return false; }
-            if (src.resident_blob(layer, expert) == nullptr) mapped.push_back(blobs.back());
-            bytes += blobs.back().bytes;
+    try {
+        for (size_t from = 0, to = 0; from < fills.size(); from = to) {
+            std::vector<platform::ViewRange> blobs, mapped;
+            for (uint64_t bytes = 0; to < fills.size() && bytes < kBatch; ++to) {
+                const int64_t layer = fills[to].first / n_expert_, expert = fills[to].first % n_expert_;
+                blobs.push_back({src.blob(layer, expert), lay.blob_size(layer, expert)});
+                if (blobs.back().p == nullptr) {
+                    err = "an expert has no host copy";
+                    drain(err.c_str());
+                    return false;
+                }
+                if (src.resident_blob(layer, expert) == nullptr) mapped.push_back(blobs.back());
+                bytes += blobs.back().bytes;
+            }
+            platform::bring_in(mapped);
+            progress_beat();
+            for (size_t k = from; k < to; ++k) {
+                const platform::ViewRange& b = blobs[k - from];
+                if (!fill_slot_queued(fills[k].second, (const uint8_t*) b.p, err, (int64_t) b.bytes)) {
+                    drain(err.c_str());
+                    return false;
+                }
+                accepted = true;
+            }
+            progress_beat();
         }
-        platform::bring_in(mapped);
-        for (size_t k = from; k < to; ++k) {
-            const platform::ViewRange& b = blobs[k - from];
-            if (!fill_slot_queued(fills[k].second, (const uint8_t*) b.p, err, (int64_t) b.bytes)) return false;
-        }
+    } catch (...) {
+        drain("host exception while preparing or submitting copies");
+        throw;
     }
     return true;
 }
 
-bool ExpertCache::sync_queued(std::string& err) {
+bool ExpertCache::sync_queued(std::string& err, bool drain_on_failure) {
     const cudaError_t e = cudaStreamSynchronize((cudaStream_t) 0);
     if (e != cudaSuccess) {
+        if (drain_on_failure) {
+            const cudaError_t device_error = cudaDeviceSynchronize();
+            if (device_error != cudaSuccess) end_failed_refill("completion wait", e, device_error);
+            bounce_used_ = 0;
+        }
         err = std::string("ExpertCache::sync_queued: ") + cudaGetErrorString(e);
         return false;
     }
+    bounce_used_ = 0;
+    progress_beat();   // the queued blobs have landed: a long refill is not a stall
     return true;
 }
 

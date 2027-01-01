@@ -3,6 +3,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include "basalt/core/pinned.hpp"
 #include "basalt/core/loader.hpp"
@@ -18,7 +19,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -176,9 +176,16 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
         return false;
     }
     uint64_t arena_hash = 0, fill_id = 0;
+    const auto source_version = [&]() {
+        const auto& file = files_in.experts.file;
+        if (!file) return basalt::platform::arena_source_version(path);
+        std::string version;
+        if (!basalt::platform::file_identity(file->fd(), version)) return std::string{};
+        return version;
+    };
     std::string version;
     if (!shared_arena_file.empty()) {
-        version = basalt::platform::arena_source_version(path);
+        version = source_version();
         if (version.empty()) {
             err = "ArenaExpertSource: cannot identify the shared arena source on this platform";
             return false;
@@ -210,14 +217,14 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
     double arena_s = 0.0;
     if (!filled) {
         // read through the file cache, which a warm restart serves from
-        const int fd = basalt::platform::open_fd_utf8(path);
-        if (fd < 0) {
+        auto file = files_in.experts.file ? files_in.experts.file : basalt::platform::OpenedFile::open(path);
+        if (!file) {
             delete a;
             err = "ArenaExpertSource: cannot open " + path;
             return false;
         }
         LoadPlan arena_plan;
-        const int arena_file = arena_plan.file_fd(fd);
+        const int arena_file = arena_plan.file(path, file);
         for (size_t l = 0; l < (size_t) n_layers; ++l) {
             LoadItem it;
             it.file = arena_file;
@@ -231,7 +238,6 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
         std::string read_err;
         const bool read_ok = arena_loader.run(arena_plan, read_err);
         arena_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - arena_t0).count();
-        basalt::platform::close_fd(fd);
         if (!read_ok) {
             delete a;
             err = "ArenaExpertSource: the expert load was refused: " + read_err;
@@ -239,7 +245,7 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
         }
     }
     if (!shared_arena_file.empty()) {
-        if (basalt::platform::arena_source_version(path) != version) {
+        if (source_version() != version) {
             delete a;
             err = "ArenaExpertSource: shared arena source changed while opening";
             return false;

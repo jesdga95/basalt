@@ -1,21 +1,21 @@
 // src/kernels/cuda/expert_plan.cu - moe_plan and moe_sort (basalt/kernels/expert_plan.hpp).
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_plan.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_runtime.h>
 
 #include <atomic>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::kernels {
 namespace {
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("%s: %s", what, cudaGetErrorString(e));
 }
 
 // One block of NT threads (256, or 512 for more experts), a thread an expert: the (row, slot) pairs counted by expert (the
@@ -214,22 +214,10 @@ sort_scatter_kernel(const int32_t* __restrict__ ids, int pairs, int k, int n_exp
 
 void moe_plan_warm(int n_expert) {
     if (n_expert <= 256 || n_expert > 512) return;
-    // The shared-memory limit belongs to the card the kernel runs on: each card sets its own, once (setting it again
-    // is harmless, so two threads racing on one card need no lock).
-    int dev = -1;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        cudaGetLastError();
-        dev = -1;
-    }
-    static std::atomic<uint64_t> set_on{0};
-    const uint64_t bit = dev >= 0 && dev < 64 ? uint64_t(1) << dev : 0;
-    if (bit != 0 && (set_on.load(std::memory_order_acquire) & bit)) return;
     const size_t max_smem = (size_t) 512 * (2 * sizeof(unsigned long long) + (2 + 512 / 32) * sizeof(int32_t)) +
                             (size_t) kPlanMaxPairs * sizeof(int32_t);
-    if (cudaFuncSetAttribute(moe_plan_kernel<512>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) max_smem) !=
-        cudaSuccess)
-        throw std::runtime_error("moe_plan: the 512-expert plan's shared memory");
-    if (bit != 0) set_on.fetch_or(bit, std::memory_order_release);
+    if (cuda_launch::ensure_dynamic_smem<moe_plan_kernel<512>>(max_smem) != cudaSuccess)
+        basalt::throw_runtime("moe_plan: the 512-expert plan's shared memory");
 }
 
 void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* blobs, unsigned long long* ptr,
@@ -237,8 +225,8 @@ void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned 
               unsigned long long* rec_blobs, int32_t* rec_n) {
     const int n = rows * k;
     if (n <= 0) return;
-    if (n > kPlanMaxPairs) throw std::runtime_error("moe_plan: more pairs than kPlanMaxPairs");
-    if (n_expert > 512) throw std::runtime_error("moe_plan: more than 512 experts");
+    if (n > kPlanMaxPairs) basalt::throw_runtime("moe_plan: more pairs than kPlanMaxPairs");
+    if (n_expert > 512) basalt::throw_runtime("moe_plan: more than 512 experts");
     const auto smem = [&](int nt) {
         return (size_t) n_expert * (2 * sizeof(unsigned long long) + (2 + nt / 32) * sizeof(int32_t)) + (size_t) n * sizeof(int32_t);
     };
@@ -259,7 +247,7 @@ void moe_sort(const int32_t* ids, int rows, int k, int n_expert, void* scratch, 
               int32_t* exp, void* stream) {
     const int pairs = rows * k;
     if (pairs <= 0) return;
-    if (n_expert > kMaxExpert) throw std::runtime_error("moe_sort: more than 512 experts");
+    if (n_expert > kMaxExpert) basalt::throw_runtime("moe_sort: more than 512 experts");
     cudaStream_t s = (cudaStream_t) stream;
     int32_t* counts = static_cast<int32_t*>(scratch);
     const int nb = sort_blocks(pairs);

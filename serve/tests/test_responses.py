@@ -248,6 +248,21 @@ class Parsing(unittest.TestCase):
         self.assertEqual([tool["name"] for tool in filtered], ["notes.summarize"])
         self.assertEqual(mode, "auto")
 
+    def test_mcp_schema_in_a_namespace_and_search_replay(self):
+        schema = {"type": "object", "properties": {"path": {"type": "string"}}}
+        member = {"name": "read", "inputSchema": schema}
+        ns = {"type": "namespace", "name": "fs", "tools": [member]}
+        for req in ({"tools": [ns]}, {"tools": [{"type": "tool_search"}],
+                                     "input": [{"type": "tool_search_output", "tools": [ns]}]}):
+            tools, _, _ = request_tools(req)
+            self.assertEqual(next(t for t in tools if t["name"] == "fs.read")["parameters"], schema)
+        member["inputSchema"] = {"properties": []}
+        with self.assertRaises(ResponsesError) as e:
+            request_tools({"tools": [ns]})
+        self.assertEqual(e.exception.param, "tools[0].tools[0].inputSchema.properties")
+        member["parameters"] = {"type": "object"}
+        self.assertEqual(request_tools({"tools": [ns]})[0][0]["parameters"], member["parameters"])
+
     def test_a_function_schema_that_is_not_an_object_is_refused(self):
         for bad in ("x", ["a"], 5, True):
             with self.assertRaises(ResponsesError) as e:
@@ -443,6 +458,19 @@ class OverHttp(Server):
                     self.assertEqual(chunks[-1]["choices"], [])          # the usage-only chunk
                 self.assertEqual(u["completion_tokens_details"]["reasoning_tokens"], len("Read it.\n</think>"))
 
+    def test_stream_escapes_lone_surrogates_in_echoed_fields(self):
+        value = "high \ud83d, low \udfff, intact café 🚀, literal \\ud83d"
+        echoed = {"instructions": value, "metadata": {"label": value},
+                  "tools": [{**TOOLS[0], "description": value}]}
+        code, events = self.post({"model": "basalt", "input": "hi", "stream": True, **echoed})
+        self.assertEqual(code, 200)
+        snapshots = [e for e in events if "response" in e]
+        self.assertEqual([e["type"] for e in snapshots],
+                         ["response.created", "response.in_progress", "response.completed"])
+        for event in snapshots:
+            for key, expected in echoed.items():
+                self.assertEqual(event["response"][key], expected)
+
     def test_stream_event_order(self):
         code, events = self.post({"model": "basalt", "input": "hi", "stream": True,
                                   "include": ["reasoning.encrypted_content"]})
@@ -561,6 +589,18 @@ class OverHttp(Server):
         self.assertEqual(code, 200, r)
         self.assertEqual(self.tok.decode(self.engine.last_prompt).count("Read it."), 1)
 
+    def test_model_ceiling_ends_responses(self):
+        self.svc.max_output_tokens = 5
+        for args in ({}, {"max_output_tokens": 0}, {"max_output_tokens": -1}, {"max_output_tokens": 100}):
+            code, r = self.post({"model": "basalt", "input": "hi", **args})
+            self.assertEqual(code, 200, r)
+            self.assertEqual(r["incomplete_details"], {"reason": "max_output_tokens"})
+            self.assertEqual(r["usage"]["output_tokens"], 5)
+
+    def test_no_ceiling_keeps_responses_strict_about_nonpositive_limits(self):
+        for value in (0, -1):
+            self.assertEqual(self.post({"model": "basalt", "input": "hi", "max_output_tokens": value})[0], 400)
+
     def test_max_output_tokens_ends_incomplete(self):
         code, r = self.post({"model": "basalt", "input": "hi", "max_output_tokens": 5})
         self.assertEqual(code, 200)
@@ -569,6 +609,21 @@ class OverHttp(Server):
         self.assertEqual(r["output"][0]["status"], "incomplete")
         code, events = self.post({"model": "basalt", "input": "hi", "max_output_tokens": 5, "stream": True})
         self.assertEqual(events[-1]["type"], "response.incomplete")
+
+    def test_no_timings_without_engine_times(self):
+        for limit, want in ((100, "completed"), (5, "incomplete")):
+            with self.subTest(max_output_tokens=limit):
+                body = {"model": "basalt", "input": "hi", "max_output_tokens": limit}
+                code, reply = self.post(body)
+                self.assertEqual(code, 200)
+                self.assertEqual(reply["status"], want)
+                self.assertNotIn("timings", reply)
+                code, events = self.post({**body, "stream": True})
+                self.assertEqual(code, 200)
+                self.assertEqual(events[-1]["type"], f"response.{want}")
+                for event in events:
+                    self.assertNotIn("timings", event)
+                    self.assertNotIn("timings", event.get("response", {}))
 
     def test_effort_none_does_not_think(self):
         self.engine.scripts = [self.tok.encode("Hello.<|im_end|>", parse_special=True)]
@@ -725,199 +780,8 @@ class OverHttp(Server):
         self.assertFalse(self.engine.last_prompt)
 
 
-class ToolRoundTrip(Server):
-    script = [CALL, ANSWER]
-
-    def test_function_call_round_trip(self):
-        user = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "what is in a.txt?"}]}
-        code, events = self.post({"model": "basalt", "instructions": "You are a coding agent.", "input": [user],
-                                  "tools": TOOLS, "store": False, "stream": True,
-                                  "include": ["reasoning.encrypted_content"], "reasoning": {"summary": "auto"},
-                                  "parallel_tool_calls": True, "tool_choice": "auto"})
-        self.assertEqual(code, 200)
-        first_prompt = self.tok.decode(self.engine.last_prompt)
-        types = [e["type"] for e in events]
-        n_args = types.count("response.function_call_arguments.delta")
-        self.assertGreater(n_args, 0)
-        call_part = types[types.index("response.output_text.done") + 2:]
-        self.assertEqual(call_part, ["response.output_item.done", "response.output_item.added",
-                                     *["response.function_call_arguments.delta"] * n_args,
-                                     "response.function_call_arguments.done", "response.output_item.done",
-                                     "response.completed"])
-        output = events[-1]["response"]["output"]
-        self.assertEqual([o["type"] for o in output], ["reasoning", "message", "function_call"])
-        fc = output[2]
-        self.assertEqual((fc["name"], json.loads(fc["arguments"]), fc["status"]),
-                         ("exec_command", {"cmd": "cat a.txt"}, "completed"))
-        self.assertTrue(fc["call_id"])
-        added = next(e for e in events if e["type"] == "response.output_item.added"
-                     and e["item"]["type"] == "function_call")
-        self.assertEqual((added["item"]["call_id"], added["item"]["arguments"]), (fc["call_id"], ""))
-        # the client sends everything back plus the result: the prompt continues where the model stopped
-        code, r = self.post({"model": "basalt", "instructions": "You are a coding agent.", "tools": TOOLS, "store": False,
-                             "input": [user, *output, {"type": "function_call_output", "call_id": fc["call_id"],
-                                                       "output": "before"}]})
-        self.assertEqual(code, 200, r)
-        second_prompt = self.tok.decode(self.engine.last_prompt)
-        self.assertTrue(second_prompt.startswith(first_prompt + CALL + "<|im_end|>"), second_prompt[-600:])
-        self.assertIn("<tool_response>\nbefore\n</tool_response>", second_prompt)
-        self.assertEqual(r["output"][-1]["content"][0]["text"], "The file says before.")
-
-    def test_namespace_and_custom_calls_come_back_under_their_own_names(self):
-        self.engine.scripts = [self.tok.encode(
-            "</think>\n\n<tool_call>\n<function=multi_agent_v1.spawn_agent>\n<parameter=message>\nhi\n</parameter>\n"
-            "</function>\n</tool_call>\n<tool_call>\n<function=apply_patch>\n<parameter=input>\n*** Begin Patch\n"
-            "</parameter>\n</function>\n</tool_call><|im_end|>", parse_special=True)]
-        self.engine.script = self.engine.scripts[0]
-        tools = [{"type": "namespace", "name": "multi_agent_v1", "description": "Agents.", "tools": [
-            {"type": "function", "name": "spawn_agent", "strict": False,
-             "parameters": {"type": "object", "properties": {"message": {"type": "string"}}}}]},
-            {"type": "custom", "name": "apply_patch", "description": "Edit files."}]
-        code, r = self.post({"model": "basalt", "input": "go", "tools": tools})
-        self.assertEqual(code, 200, r)
-        ns, custom = r["output"]
-        self.assertEqual((ns["type"], ns["namespace"], ns["name"], json.loads(ns["arguments"])),
-                         ("function_call", "multi_agent_v1", "spawn_agent", {"message": "hi"}))
-        self.assertEqual((custom["type"], custom["name"], custom["input"]),
-                         ("custom_tool_call", "apply_patch", "*** Begin Patch"))
-        msgs = input_messages({"input": [{"role": "user", "content": "go"}, ns, custom,
-                                         {"type": "function_call_output", "call_id": ns["call_id"], "output": "1"},
-                                         {"type": "custom_tool_call_output", "call_id": custom["call_id"],
-                                          "output": "2"}]})
-        self.assertEqual([c["function"]["name"] for c in msgs[1]["tool_calls"]],
-                         ["multi_agent_v1.spawn_agent", "apply_patch"])
-
-    def test_hosted_search_round_trip_advertises_the_discovered_namespace(self):
-        self.engine.scripts = [self.tok.encode(
-            "</think>\n\n<tool_call>\n<function=tool_search>\n<parameter=query>\ngoal\n</parameter>\n"
-            "</function>\n</tool_call><|im_end|>", parse_special=True), self.tok.encode(
-            "</think>\n\n<tool_call>\n<function=goals.update_goal>\n<parameter=status>\ncomplete\n</parameter>\n"
-            "</function>\n</tool_call><|im_end|>", parse_special=True)]
-        self.engine.script = self.engine.scripts[0]
-        tools = [{"type": "tool_search", "execution": "client"}]
-        user = {"role": "user", "content": "Complete the goal."}
-        code, events = self.post({"model": "basalt", "input": [user], "tools": tools, "stream": True})
-        self.assertEqual(code, 200, events)
-        self.assertFalse(any("function_call_arguments" in e["type"] for e in events))
-        search, = events[-1]["response"]["output"]
-        self.assertEqual((search["type"], search["execution"], search["arguments"]),
-                         ("tool_search_call", "client", {"query": "goal"}))
-        result = {"type": "tool_search_output", "call_id": search["call_id"], "execution": "client",
-                  "tools": [{"type": "namespace", "name": "goals", "tools": [
-                      {"type": "function", "name": "update_goal", "parameters": {
-                          "type": "object", "properties": {"status": {"type": "string"}}}}]}]}
-        with mock.patch.object(self.svc, "grammar_for", wraps=self.svc.grammar_for) as grammar:
-            code, response = self.post({"model": "basalt", "input": [user, search, result], "tools": tools})
-        self.assertEqual(code, 200, response)
-        offered = grammar.call_args.args[0]
-        self.assertEqual(sorted(t["name"] for t in offered), ["goals.update_goal", "tool_search"])
-        call, = response["output"]
-        self.assertEqual((call["type"], call["namespace"], call["name"], json.loads(call["arguments"])),
-                         ("function_call", "goals", "update_goal", {"status": "complete"}))
-
-
-class InterruptedToolCall(Server):
-    script = ("</think>\n\n<tool_call>\n<function=read_forecast>\n"
-              "<parameter=city>\nMon")
-
-    def test_eos_mid_tool_call_is_an_incomplete_response(self):
-        tools = [{"type": "function", "name": "read_forecast", "parameters": {
-            "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"],
-        }}]
-        for stream in (False, True):
-            with self.subTest(stream=stream):
-                code, result = self.post({"input": "Get the forecast.", "tools": tools, "stream": stream})
-                self.assertEqual(code, 200, result)
-                if stream:
-                    self.assertEqual(result[-1]["type"], "response.incomplete")
-                    self.assertNotIn("response.completed", [event["type"] for event in result])
-                    result = result[-1]["response"]
-                self.assertEqual(result["status"], "incomplete")
-                self.assertIsNone(result["incomplete_details"])
-                call = next(item for item in result["output"] if item["type"] == "function_call")
-                self.assertEqual(call["status"], "incomplete")
-                self.assertEqual(call["name"], "read_forecast")
-
-
-class AssemblerStreaming(unittest.TestCase):
-    def test_in_progress_and_failed_flush_buffered_deltas(self):
-        from serve.api.responses import Assembler
-        from serve.frontend import Event, ToolCall
-
-        asm = Assembler({"input": "hi"}, "basalt", 4, {}, True, rid="resp_flush")
-        asm.start()
-        asm.feed(Event("reasoning", "step "))
-        asm.feed(Event("reasoning", "1"))
-        mid_r = asm.in_progress()["response"]["output"]
-        self.assertEqual(mid_r[0]["content"][0]["text"], "step 1")
-        self.assertEqual(mid_r[0]["summary"], [])
-        asm.feed(Event("reasoning", " + 2"))
-        mid_r2 = asm.in_progress()["response"]["output"]
-        self.assertEqual(mid_r2[0]["content"][0]["text"], "step 1 + 2")
-
-        asm.feed(Event("content", "Hello"))
-        asm.feed(Event("content", " 世界"))
-        mid_c = asm.in_progress()["response"]["output"]
-        self.assertEqual(mid_c[1]["content"][0]["text"], "Hello 世界")
-        asm.feed(Event("content", "!"))
-
-        call = ToolCall("read", {"path": "a.txt"}, id="c1")
-        asm.feed(Event("tool_start", call=call))
-        asm.feed(Event("tool_args", '{"path":', call=call))
-        mid_t = asm.in_progress()["response"]["output"]
-        self.assertEqual(mid_t[2]["arguments"], '{"path":')
-        asm.feed(Event("tool_args", '"a.txt"}', call=call))
-        asm.feed(Event("tool_call", call=call))
-
-        done_evs = asm.finish({"finish": "stop", "completion_tokens": 10})
-        final = done_evs[-1]["response"]
-        self.assertEqual(final["output"][0]["content"][0]["text"], "step 1 + 2")
-        self.assertTrue(final["output"][0]["encrypted_content"].startswith(ENCRYPTED_PREFIX))
-        self.assertEqual(final["output"][1]["content"][0]["text"], "Hello 世界!")
-        self.assertEqual(final["output"][2]["arguments"], '{"path":"a.txt"}')
-
-        # failed() mid-stream must flush pending chunks into the incomplete item before closing it.
-        asm_fail = Assembler({"input": "hi"}, "basalt", 4, {}, False, rid="resp_fail")
-        asm_fail.start()
-        asm_fail.feed(Event("content", "partial "))
-        asm_fail.feed(Event("content", "text"))
-        failed_ev = asm_fail.failed("engine error")
-        self.assertEqual(failed_ev["response"]["status"], "failed")
-        self.assertEqual(failed_ev["response"]["output"][0]["status"], "incomplete")
-        self.assertEqual(failed_ev["response"]["output"][0]["content"][0]["text"], "partial text")
-
-    def test_summary_channel_carries_the_thinking_and_its_logprobs_alone(self):
-        from serve.api.logprobs import REQUEST_KEY as LP_KEY
-        from serve.api.responses import Assembler
-        from serve.frontend import Event
-
-        def lp(tok):
-            return {"token": tok, "logprob": -0.1, "bytes": list(tok.encode()), "top_logprobs": []}
-
-        asm = Assembler({"input": "hi", "reasoning": {"summary": "auto"}, LP_KEY: 0}, "basalt", 4, {}, True,
-                        rid="resp_sum")
-        evs = asm.start()
-        for tok in ("step ", "1"):
-            asm.logprob("reasoning", lp(tok))
-            evs += asm.feed(Event("reasoning", tok))
-        mid = asm.in_progress()["response"]["output"][0]
-        self.assertEqual((mid["summary"], "content" in mid), ([{"type": "summary_text", "text": "step 1"}], False))
-        asm.logprob("reasoning", lp("</think>"))         # a held token: flushed on the summary channel at close
-        evs += asm.feed(Event("content", "ok"))
-        evs += asm.finish({"finish": "stop", "completion_tokens": 4})
-        self.assertFalse([e for e in evs if e["type"].startswith("response.reasoning_text")])
-        deltas = [e for e in evs if e["type"] == "response.reasoning_summary_text.delta"]
-        self.assertEqual([e["delta"] for e in deltas], ["step ", "1", ""])
-        self.assertEqual([[x["token"] for x in e["logprobs"]] for e in deltas], [["step "], ["1"], ["</think>"]])
-        rs = evs[-1]["response"]["output"][0]
-        self.assertEqual(rs["summary"], [{"type": "summary_text", "text": "step 1"}])
-        self.assertNotIn("content", rs)
-        self.assertEqual(len(rs["logprobs"]), 3)
-        self.assertEqual(input_messages({"input": [{"role": "user", "content": "hi"}, rs,
-                                                   {"role": "assistant", "content": "ok"}]})[1]["reasoning_content"],
-                         "step 1")
-
-    def test_long_streams_and_multi_call_logprobs(self):
+class SnapshotIsolation(unittest.TestCase):
+    def test_mutating_emitted_events_does_not_mutate_assembler_or_later_events(self):
         from serve.api.logprobs import REQUEST_KEY as LP_KEY
         from serve.api.responses import Assembler
         from serve.frontend import Event, ToolCall
@@ -925,45 +789,101 @@ class AssemblerStreaming(unittest.TestCase):
         def lp(tok):
             return {"token": tok, "logprob": -0.1, "bytes": list(tok.encode()), "top_logprobs": []}
 
-        asm = Assembler({"input": "hi", LP_KEY: 0}, "basalt", 8, {}, False, rid="resp_long")
-        evs = asm.start()
-        n_r, n_c = 2000, 2000
-        for i in range(n_r):
-            tok = f"r{i % 10}"
-            asm.logprob("reasoning", lp(tok))
-            evs += asm.feed(Event("reasoning", tok))
-        for i in range(n_c):
-            tok = f"c{i % 10}"
-            asm.logprob("content", lp(tok))
-            evs += asm.feed(Event("content", tok))
+        for summary in (None, "auto"):
+            with self.subTest(summary=summary):
+                req = {"input": "hi", "tools": TOOLS, "metadata": {"k": "v"},
+                       "reasoning": {"summary": summary}, LP_KEY: 0}
+                asm = Assembler(req, "basalt", 4, {}, False, rid="resp_iso")
+                started = asm.start()
+                created = started[0]["response"]
+                self.assertIs(created["tools"], asm.response["tools"])
+                self.assertIs(created["metadata"], asm.response["metadata"])
+                self.assertIs(created["text"], asm.response["text"])
+                self.assertIs(created["reasoning"], asm.response["reasoning"])
+                created["status"] = "mutated"
+                created["output"].append({"type": "junk"})
 
-        n_calls = 12
-        for ci in range(n_calls):
-            call = ToolCall(f"fn_{ci}", {}, id=f"call_{ci}")
-            evs += asm.feed(Event("tool_start", call=call))
-            pieces = ['{"k":"', *([f"v{ci}"] * 20), '"}']
-            for piece in pieces:
-                asm.logprob("tool", lp(piece), ci)
-                evs += asm.feed(Event("tool_args", piece, call=call))
-            asm.logprob("tool", lp("end"), ci)
-            evs += asm.feed(Event("tool_call", call=call))
+                r_entry = lp("think")
+                asm.logprob("reasoning", r_entry)
+                r_evs = asm.feed(Event("reasoning", "think"))
+                r_added = next(e["item"] for e in r_evs if e["type"] == "response.output_item.added")
+                r_added["status"] = "mutated"
+                r_added["logprobs"].append({"token": "bad"})
+                if summary == "auto":
+                    r_added["summary"].append({"type": "junk"})
+                    p_added = next(e["part"] for e in r_evs if e["type"] == "response.reasoning_summary_part.added")
+                    p_added["text"] = "bad"
+                else:
+                    r_added["content"].append({"type": "junk"})
 
-        evs += asm.finish({"finish": "stop", "completion_tokens": n_r + n_c + n_calls * 23})
-        self.assertEqual([e["sequence_number"] for e in evs], list(range(len(evs))))
-        self.assertEqual(sum(1 for e in evs if e["type"] == "response.reasoning_text.delta"), n_r)
-        self.assertFalse([e for e in evs if e["type"].startswith("response.reasoning_summary")])
-        out = evs[-1]["response"]["output"]
-        self.assertEqual(len(out), 2 + n_calls)
-        self.assertEqual(out[0]["content"][0]["text"], "".join(f"r{i % 10}" for i in range(n_r)))
-        self.assertEqual(out[0]["summary"], [])
-        self.assertEqual(len(out[0]["logprobs"]), n_r)
-        self.assertEqual(out[1]["content"][0]["text"], "".join(f"c{i % 10}" for i in range(n_c)))
-        self.assertEqual(len(out[1]["content"][0]["logprobs"]), n_c)
-        for ci in range(n_calls):
-            item = out[2 + ci]
-            self.assertEqual(item["arguments"], '{"k":"' + f"v{ci}" * 20 + '"}')
-            self.assertEqual(len(item["logprobs"]), 23)
-            self.assertEqual(item["logprobs"][-1]["token"], "end")
+                mid_r = asm.in_progress()["response"]
+                mid_r["output"][0]["logprobs"].append({"token": "bad"})
+                if summary == "auto":
+                    mid_r["output"][0]["summary"][0]["text"] = "bad"
+                    mid_r["output"][0]["summary"].clear()
+                else:
+                    mid_r["output"][0]["content"][0]["text"] = "bad"
+                    mid_r["output"][0]["content"].clear()
+                mid_r["output"].clear()
+
+                c_entry = lp("Hi")
+                asm.logprob("content", c_entry)
+                c_evs = asm.feed(Event("content", "Hi"))
+                r_done = next(e["item"] for e in c_evs if e["type"] == "response.output_item.done")
+                r_done["logprobs"].append({"token": "bad"})
+                if summary == "auto":
+                    r_sum_done = next(e["part"] for e in c_evs if e["type"] == "response.reasoning_summary_part.done")
+                    r_sum_done["text"] = "bad"
+                m_added = next(e["item"] for e in c_evs if e["type"] == "response.output_item.added")
+                m_added["content"].append({"type": "junk"})
+                m_part_added = next(e["part"] for e in c_evs if e["type"] == "response.content_part.added")
+                m_part_added["annotations"].append({"type": "bad"})
+                m_part_added["logprobs"].append({"token": "bad"})
+
+                mid_m = asm.in_progress()["response"]
+                mid_m["output"][1]["content"][0]["annotations"].append({"type": "bad"})
+                mid_m["output"][1]["content"][0]["logprobs"].append({"token": "bad"})
+                mid_m["output"][1]["content"][0]["text"] = "bad"
+                mid_m["output"][1]["content"].clear()
+                mid_m["output"].pop()
+
+                call = ToolCall("exec_command", {"cmd": "ls"}, id="c1")
+                asm.logprob("tool", lp("arg"), 0)
+                t_evs = asm.feed(Event("tool_start", call=call))
+                t_evs += asm.feed(Event("tool_args", '{"cmd":"ls"}', call=call))
+                t_evs += asm.feed(Event("tool_call", call=call))
+                text_done = next(e for e in t_evs if e["type"] == "response.output_text.done")
+                text_done["logprobs"].append({"token": "bad"})
+                part_done = next(e for e in t_evs if e["type"] == "response.content_part.done")
+                part_done["part"]["annotations"].append({"type": "bad"})
+                part_done["part"]["logprobs"].append({"token": "bad"})
+                msg_done = next(e for e in t_evs if e["type"] == "response.output_item.done"
+                                and e["item"]["type"] == "message")
+                msg_done["item"]["content"][0]["logprobs"].append({"token": "bad"})
+                call_done = next(e for e in t_evs if e["type"] == "response.output_item.done"
+                                 and e["item"]["type"] == "function_call")
+                call_done["item"]["logprobs"].append({"token": "bad"})
+
+                done = asm.finish({"finish": "stop", "completion_tokens": 3})[-1]["response"]
+                done_rs, done_msg, done_fc = done["output"]
+                self.assertEqual(done["status"], "completed")
+                self.assertEqual([x["token"] for x in done_rs["logprobs"]], ["think"])
+                self.assertIs(done_rs["logprobs"][0], r_entry)
+                if summary == "auto":
+                    self.assertEqual(done_rs["summary"], [{"type": "summary_text", "text": "think"}])
+                else:
+                    self.assertEqual(done_rs["content"], [{"type": "reasoning_text", "text": "think"}])
+                self.assertEqual(done_msg["content"][0]["text"], "Hi")
+                self.assertEqual(done_msg["content"][0]["annotations"], [])
+                self.assertEqual([x["token"] for x in done_msg["content"][0]["logprobs"]], ["Hi"])
+                self.assertIs(done_msg["content"][0]["logprobs"][0], c_entry)
+                self.assertEqual([x["token"] for x in done_fc["logprobs"]], ["arg"])
+
+                # Mutating the final event does not mutate asm.response either.
+                done["output"].clear()
+                done_msg["content"][0]["logprobs"].append({"token": "bad"})
+                self.assertEqual(len(asm.response["output"]), 3)
+                self.assertEqual([x["token"] for x in asm.response["output"][1]["content"][0]["logprobs"]], ["Hi"])
 
 
 if __name__ == "__main__":

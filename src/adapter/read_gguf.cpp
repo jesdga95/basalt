@@ -79,7 +79,13 @@ Header header(const Reader& f) {
     return h;
 }
 
+void check_arch(const Places& places, const std::string& arch) {
+    require(places.archs.empty() || std::find(places.archs.begin(), places.archs.end(), arch) != places.archs.end(),
+            "made for another model (" + shown(arch) + ")");
+}
+
 std::vector<Step> vector_steps(const Header& h, const File& file, const Places& places) {
+    if (const std::string model = h.text("controlvector.model_hint"); !model.empty()) check_arch(places, model);
     const std::string hint = h.text("controlvector.mode_hint");
     const std::string mode = file.mode.empty() ? hint : file.mode;
     require(mode == "add" || mode == "project",
@@ -128,8 +134,7 @@ std::vector<Step> gguf_steps(const Reader& f, const File& file, const Places& pl
     require(file.mode.empty(), "mode is for control vectors, this is a LoRA");
     require(h.text("general.type") == "adapter" && h.text("adapter.type") == "lora",
             "neither a LoRA adapter nor a control vector");
-    require(places.archs.empty() || std::find(places.archs.begin(), places.archs.end(), arch) != places.archs.end(),
-            "made for another model (" + shown(arch) + ")");
+    check_arch(places, arch);
     // llama.cpp's rule: alpha over the tensor's own rank (a fused tensor's is the sum of its parts'), and no factor at all
     // when the file states no alpha
     double alpha = 0.0;

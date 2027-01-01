@@ -39,6 +39,20 @@ class SourceModelReadTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_only_four_axis_padding_is_removed_and_expert_axes_survive(self):
+        w = GGUFWriter()
+        w.add("general.architecture", "qwen4exp")
+        shapes = [[1, 1, 1, 1], [8, 1, 1, 1], [2, 1, 3, 1], [2, 1, 1, 4], [8, 1], [4, 2, 1]]
+        for i, shape in enumerate(shapes):
+            w.add_f32(str(i), np.zeros(shape, dtype=np.float32))
+        w.add_f32("blk.0.ffn_gate_inp.weight", np.ones((8, 1, 1, 1), dtype=np.float32))
+        for role in ("gate", "up", "down"):
+            w.add_f32(f"blk.0.ffn_{role}_exps.weight", np.ones((8, 2, 1, 1), dtype=np.float32))
+        m = S.SourceModel([w.write(Path(self.tmp.name) / "padded.gguf")])
+        self.assertEqual([m.where[str(i)][1].shape for i in range(len(shapes))],
+                         [[1], [8], [2, 1, 3], [2, 1, 1, 4], [8, 1], [4, 2, 1]])
+        self.assertEqual(S.Experts(m).n_expert, 1)
+
     def test_reads_match_the_shard_bytes(self):
         m = S.SourceModel([self.s1, self.s2])
         self.assertEqual(m.bytes("blk.0.attn_norm.weight").view(np.float32).tobytes(), self.a.tobytes())

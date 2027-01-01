@@ -211,7 +211,7 @@ int run_case(const CaseSpec& cs, uint32_t seed, cudaStream_t s) {
                 ok_v8 ? "BIT-EXACT ok" : "DIFFER FAIL");
 
     bool ok_dev = true;
-    if (cs.check_v8_dev) {
+    if (cs.check_v8_dev && k::exl3_expert_v8_dev_supported(cs.h, cs.ff)) {
         std::vector<k::Exl3ExpertDesc> h_descs((size_t) ng);
         for (int g = 0; g < ng; ++g)
             h_descs[(size_t) g] = k::exl3_expert_desc_pair1(gu_t[(size_t) g], d_t[(size_t) g], cs.h, cs.ff);
@@ -416,9 +416,12 @@ int main() {
         {"mixed fused FULL 5120x2304", 5120, 2304,
          {36, 38, 44, 46, 48, 52, 54, 56, 60, 64}, {34, 40, 48, 52, 54, 56, 60, 64, 44, 46},
          {2, 6, 1, 5, 8, 3, 7, 4, 9, 6}, false, false, false},
-        // Small-grid rows fallback (< 512 blocks on both GU and Down) at 5120x2304 (exercises rows_v8<4> and <8>)
-        {"rows-fallback 5120x2304 NWARP=4/8", 5120, 2304, {34, 38}, {36, 42},
+        // Small-grid boundary (288/320 blocks: band-pair on <=36-SM cards, rows fallback on high-SM cards) at 5120x2304 (NWARP=4/6)
+        {"rows/bp boundary 5120x2304 NWARP=4/6", 5120, 2304, {34, 38}, {36, 42},
          {3, 7}, false, false, false},
+        // Single-group rows fallback (144/160 blocks < 192 floor on every GPU) at 5120x2304 (exercises rows_v8<4> and <6>)
+        {"rows-fallback 1grp 5120x2304 NWARP=4/6", 5120, 2304, {38}, {50},
+         {4}, false, false, false},
         // LOW_RATE at 2560x640 (nb = 20 -> NWARP=4, nb = 5 -> NWARP=5)
         {"low-rate 2560x640 NWARP=4/5", 2560, 640, all_low, all_low_rot,
          {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 2, 6, 4, 8, 1, 5, 3, 7, 2, 6, 4, 8, 1, 5}, false, true, false},
@@ -429,6 +432,10 @@ int main() {
         {"all-W18 band-pair 5120x2304", 5120, 2304, all_18, all_18_rot,
          {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 4, 6, 2, 5, 8}, false, true, 2},
         {"mixed W16/W18 band-pair 5120x2304", 5120, 2304, all_25, all_25_rot,
+         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 4, 6, 2, 5, 8, 3, 7, 2, 9, 4, 6, 1, 5, 8}, false, true, 1},
+        {"all-W18 band-pair 2560x640", 2560, 640, all_18, all_18_rot,
+         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 4, 6, 2, 5, 8}, false, true, 2},
+        {"mixed W16/W18 band-pair 2560x640", 2560, 640, all_25, all_25_rot,
          {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 4, 6, 2, 5, 8, 3, 7, 2, 9, 4, 6, 1, 5, 8}, false, true, 1},
     };
 

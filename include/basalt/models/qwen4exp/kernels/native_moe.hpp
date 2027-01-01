@@ -11,6 +11,8 @@ namespace basalt::kernels {
 void native_moe_combine(const float* parts, const float* weights, const float* shared,
                         float* output, int64_t n_embd, int64_t k, void* stream);
 /// n_tok rows (parts [n,k,N], weights [n,k], shared/output [n,N]) in one launch, each as the single call.
+/// When `sh_gate` is non-null (and `shared` is non-null), applies sigmoid(sh_gate[t]) via IEEE mul.rn.f32 before adding.
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
-                              int64_t n_embd, int64_t k, int n_tok, void* stream);
+                              int64_t n_embd, int64_t k, int n_tok, void* stream,
+                              const float* sh_gate = nullptr);
 }

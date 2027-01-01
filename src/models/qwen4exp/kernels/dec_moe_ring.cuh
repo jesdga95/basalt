@@ -25,7 +25,7 @@ __device__ __forceinline__ bool dm_arrive(unsigned int* arrive, unsigned int tar
         last = atomicAdd(arrive, 1u) + 1u == target;
         if (last) {
             // Acquire all earlier arrivals before reusing the counters they observed.
-            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_device);
+            fence_acquire_device();
             for (int g = 0; g < ng; ++g) done[g] = 0u;
             __threadfence();
         }
@@ -228,7 +228,7 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const uint8_t* 
         // Acquire the length and list only after observing their publication.
         s_n = 0;
         if (dm_ld(go) < next && dm_ld(a.arrive + kDmWarmRing) >= next) {
-            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_device);
+            fence_acquire_device();
             s_n = a.arrive[kDmWarmN];
         }
     }
@@ -248,7 +248,8 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const uint8_t* 
 }
 
 // The mixer item's projections: rows [0, rows) of w (rb bytes each) against the item's nt q8_1 rows (xs blocks
-// apart), one warp a row; token t's sum to out[t * ld + r].
+// apart), one warp a row; token t's sum to out[t * ld + r].  Inlined for qkv and for z: as a function that both call, the
+// kernel takes a quarter less time to compile and the two products 28 % longer.
 template<int TY>
 __device__ __forceinline__ void dm_mix_rows_t(const uint8_t* w, size_t rb, int rows, int n_in, const block_q8_1* x, int xs,
                                               int nt, float* out, int ld, int gw, int nw, int lane) {

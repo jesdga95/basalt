@@ -2,6 +2,7 @@
 // layers' to the second), the embedding to mapped host memory, then the context sized from what the weights leave.
 #include "models/inkling2/model_internal.hpp"
 #include "basalt/models/vram_reserve.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -45,7 +46,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -159,7 +159,7 @@ InklingModel::~InklingModel() {
     if (loan_addr_) cudaFreeHost(loan_addr_);
     release_expert_ranges();
     for (unsigned long long h : staging_) core::vmm::release(h);
-    if (spill_host_) cudaFreeHost(spill_host_);
+    if (spill_host_) (void) free_spill_host(spill_host_, spill_host_pinned_);
     if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }

@@ -10,6 +10,7 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
@@ -28,14 +29,9 @@ const char* image_failure_reason() {
     return (reason && reason[0] != '\0') ? reason : "unreadable image";
 }
 
-}  // namespace
-
-bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err, int64_t max_pixels, std::vector<uint8_t>* alpha) {
+bool image_header(const uint8_t* data, size_t len, int64_t max_pixels, int& w, int& h, int& c, std::string& err) {
     if (data == nullptr || len == 0) { err = "empty image"; return false; }
     const int n = (int) std::min<size_t>(len, 0x7fffffff);
-    int w = 0, h = 0, c = 0;
-    // The header first: a file that claims more pixels than the guard allows is refused before the decode allocates
-    // anything.  stb's own size checks still apply afterwards.
     if (!stbi_info_from_memory(data, n, &w, &h, &c) || w <= 0 || h <= 0) {
         err = image_failure_reason();
         return false;
@@ -46,9 +42,55 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
         err = "the image is " + std::to_string(w) + "x" + std::to_string(h) + " pixels; the limit is " + limit;
         return false;
     }
+    return true;
+}
+
+// The turn of a JPEG that begins with an EXIF block of one tag, its Orientation, as serve/engine/vision.py writes it.
+Turn orientation(const uint8_t* data, size_t len) {
+    static constexpr uint8_t kBlock[] = {0xff, 0xd8, 0xff, 0xe1, 0, 34, 'E', 'x', 'i', 'f', 0, 0, 'M', 'M', 0, 42, 0, 0, 0, 8,
+                                         0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0};
+    const int o = len > sizeof kBlock && std::memcmp(data, kBlock, sizeof kBlock) == 0 ? data[sizeof kBlock] : 1;
+    return {o >= 5 && o <= 8, o == 2 || o == 3 || o == 7 || o == 8, o == 3 || o == 4 || o == 6 || o == 7};
+}
+
+}  // namespace
+
+Image upright(Image c, const Turn& t) {
+    if (!t.transpose && !t.flip_x && !t.flip_y) return c;
+    Image u;
+    u.w = t.transpose ? c.h : c.w;
+    u.h = t.transpose ? c.w : c.h;
+    u.rgb.resize(c.rgb.size());
+    const ptrdiff_t across = t.flip_x ? -3 : 3, along = (ptrdiff_t) c.w * (t.flip_y ? -3 : 3);
+    const uint8_t* first = &c.rgb[((size_t) (t.flip_y ? c.h - 1 : 0) * c.w + (t.flip_x ? c.w - 1 : 0)) * 3];
+    const ptrdiff_t right = t.transpose ? along : across, down = t.transpose ? across : along;
+    // A row of a picture that lies on its side is a column of the stored one, each pixel in another cache line: in small squares.
+    const int side = t.transpose ? 64 : std::max(u.w, u.h);
+    for (int y0 = 0; y0 < u.h; y0 += side)
+        for (int x0 = 0; x0 < u.w; x0 += side)
+            for (int y = y0; y < std::min(y0 + side, u.h); ++y)
+                for (int x = x0; x < std::min(x0 + side, u.w); ++x)
+                    std::memcpy(&u.rgb[((size_t) y * u.w + x) * 3], first + y * down + x * right, 3);
+    return u;
+}
+
+bool image_dimensions(const uint8_t* data, size_t len, Size& out, std::string& err, int64_t max_pixels) {
+    int w = 0, h = 0, c = 0;
+    if (!image_header(data, len, max_pixels, w, h, c, err)) return false;
+    out = orientation(data, len).transpose ? Size{h, w} : Size{w, h};
+    return true;
+}
+
+bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err, int64_t max_pixels, std::vector<uint8_t>* alpha) {
+    const int n = (int) std::min<size_t>(len, 0x7fffffff);
+    int w = 0, h = 0, c = 0;
+    // The header first: a file that claims more pixels than the guard allows is refused before the decode allocates
+    // anything.  stb's own size checks still apply afterwards.
+    if (!image_header(data, len, max_pixels, w, h, c, err)) return false;
     if (alpha) alpha->clear();
     const bool keep = alpha && (c == 2 || c == 4);   // grey or colour with an alpha channel (or a transparent colour)
-    uint8_t* px = stbi_load_from_memory(data, n, &w, &h, &c, keep ? 4 : 3);
+    std::unique_ptr<uint8_t, decltype(&stbi_image_free)> px(
+        stbi_load_from_memory(data, n, &w, &h, &c, keep ? 4 : 3), &stbi_image_free);
     if (!px) {
         err = image_failure_reason();
         return false;
@@ -59,16 +101,18 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
         const size_t np = (size_t) w * h;
         out.rgb.resize(np * 3);
         alpha->resize(np);
+        const uint8_t* p = px.get();
         for (size_t i = 0; i < np; ++i) {
-            out.rgb[i * 3] = px[i * 4];
-            out.rgb[i * 3 + 1] = px[i * 4 + 1];
-            out.rgb[i * 3 + 2] = px[i * 4 + 2];
-            (*alpha)[i] = px[i * 4 + 3];
+            out.rgb[i * 3] = p[i * 4];
+            out.rgb[i * 3 + 1] = p[i * 4 + 1];
+            out.rgb[i * 3 + 2] = p[i * 4 + 2];
+            (*alpha)[i] = p[i * 4 + 3];
         }
     } else {
-        out.rgb.assign(px, px + (size_t) w * h * 3);
+        out.rgb.assign(px.get(), px.get() + (size_t) w * h * 3);
+        px.reset();
+        out = upright(std::move(out), orientation(data, len));
     }
-    stbi_image_free(px);
     return true;
 }
 

@@ -34,11 +34,13 @@ __device__ __forceinline__ int group_of(const int32_t* __restrict__ grp_start, i
 // An activation as the tensor cores read it: per 128-value block a power-of-two scale s (the block's largest
 // magnitude to [2^13, 2^14)), and v s = hi + lo as two fp16 values, so hi + lo carries about 22 bits of v.  Each
 // 16-value tile is stored in mma B-fragment order: position 4 t + j holds input 2 t + {0, 1, 8, 9}[j].
+}  // namespace
 struct ActRef {
     __half* hi;
     __half* lo;
     float* inv;   // 1 / s per block
 };
+namespace {
 
 __device__ __forceinline__ int frag_pos(int i) {   // the stored position of input i of a block
     const int r = i & 15, t = (r & 7) >> 1, j = (r & 1) + ((r >> 3) << 1);
@@ -115,7 +117,8 @@ __device__ __forceinline__ void exl3_mid_item(const unsigned long long* __restri
                                               float swiglu_limit, const Exl3ExpertDesc* __restrict__ descs,
                                               const int32_t* __restrict__ ent_expert_ids,
                                               const int32_t* __restrict__ ent_dst, int e, int g, int b, unsigned tx,
-                                              float* sm, float* smax, bool active) {
+                                              float* sm, float* smax, bool active, float gate_softcap = 0.f,
+                                              float up_softcap = 0.f) {
     const int half = (int) (tx >> 7), t128 = (int) (tx & 127u), i = b * kHad + t128;
     float* smh = sm + half * 128;
     bool ok = active;
@@ -133,7 +136,7 @@ __device__ __forceinline__ void exl3_mid_item(const unsigned long long* __restri
     if (ok) {
         gv = fwht128(gu[(size_t) e * n_ff + i], smh, t128) * __half2float(vec[n_embd + i]);
         uv = fwht128(gu[((size_t) cap + e) * n_ff + i], smh, t128) * __half2float(vec[2 * n_embd + n_ff + i]);
-        if (swiglu_limit > 0.f) {
+        if (gate_softcap <= 0.f && swiglu_limit > 0.f) {
             gv = fminf(gv, swiglu_limit);
             uv = fmaxf(fminf(uv, swiglu_limit), -swiglu_limit);
         }
@@ -141,7 +144,14 @@ __device__ __forceinline__ void exl3_mid_item(const unsigned long long* __restri
         gv = fwht128(0.f, smh, t128);
         uv = fwht128(0.f, smh, t128);
     }
-    const float h = (gv / (1.f + expf(-gv))) * uv;
+    float h;
+    if (gate_softcap > 0.f) {
+        const float sg = __fmul_rn(gate_softcap * tanhf(gv / gate_softcap), 1.f / (1.f + expf(-gv)));
+        const float su = up_softcap > 0.f ? up_softcap * tanhf(uv / up_softcap) : uv;
+        h = __fmul_rn(sg, su);
+    } else {
+        h = (gv / (1.f + expf(-gv))) * uv;
+    }
     const float hv = fwht128(ok ? h * __half2float(vec[2 * (n_embd + n_ff) + i]) : 0.f, smh, t128);
     split128(hv, smax, ha, (size_t) e, n_ff, b, tx, half, ok);
 }

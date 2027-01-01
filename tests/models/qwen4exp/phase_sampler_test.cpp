@@ -1,7 +1,9 @@
 // tests/models/qwen4exp/phase_sampler_test.cpp - the per-phase sampler's state machine (host only, no GPU).
 #include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
+#include "basalt/models/qwen4exp/decode/slot_draws.hpp"
 
 #include <cstdio>
+#include <vector>
 
 using basalt::models::qwen4exp::PhaseSampler;
 
@@ -60,6 +62,33 @@ int main() {
     p.reset(0.8f, 7, tag, 3);   // both spellings known: either closes the block
     const int32_t id_only[] = {7};
     check(p.observe(id_only, 1), "the single-token spelling closes it too");
+
+    // a batch window's slots: one request's thinking temperature stays its own
+    using basalt::kernels::SamplerParams;
+    using basalt::models::qwen4exp::set_slot_params;
+    SamplerParams greedy, thinking;
+    greedy.greedy = true;
+    greedy.temperature = 0.0f;
+    thinking.temperature = 0.4f;
+    thinking.think_temperature = 1.0f;
+    thinking.think_close_id = 7;
+    const auto is_greedy = [](const SamplerParams& p_) { return p_.greedy || p_.temperature <= 0.0f; };
+    for (int g = 0; g < 2; ++g) {   // the greedy slot set first, then last
+        std::vector<SamplerParams> slots(2);
+        for (int i = 0; i < 2; ++i) set_slot_params(slots, i, i == g ? greedy : thinking);
+        check(is_greedy(slots[(size_t) g]), "a greedy slot stays greedy beside one that thinks");
+        check(slots[(size_t) (1 - g)].temperature == 1.0f, "the thinking slot draws at its thinking temperature");
+        thinking.think_temperature = -1.0f;   // the closing tag ended the pass; the next one carries none
+        set_slot_params(slots, 1 - g, thinking);
+        check(slots[(size_t) (1 - g)].temperature == 0.4f, "after the block the slot draws at its answer temperature");
+        thinking.think_temperature = 0.0f;
+        set_slot_params(slots, 1 - g, thinking);
+        check(slots[(size_t) (1 - g)].greedy, "a thinking temperature of 0 is greedy");
+        thinking.think_temperature = 1.0f;
+        set_slot_params(slots, 2, thinking);
+        set_slot_params(slots, -1, thinking);
+        check(is_greedy(slots[(size_t) g]), "a slot outside the window changes nothing");
+    }
 
     if (failures) {
         std::printf("phase_sampler_test: %d failure(s)\n", failures);

@@ -1,15 +1,18 @@
 // src/models/mistral5/experts_learn_test.cpp - TierExperts learn/refill/drain ordering (CPU only):
 // pins per-group merge fencing under file-backed refills, final async-read completion before draining promotions,
-// and that a failed last-layer read (or earlier read / merge fence failure) latches the error without draining
-// queued promotions.
+// that a failed last-layer read (or earlier read / merge fence failure) latches the error without draining
+// queued promotions, and the order a visit's jobs are computed in while their experts are read.
 #include "models/mistral5/experts_learn.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace {
+using basalt::models::mistral5::compute_as_landed;
 using basalt::models::mistral5::learn_and_issue_ordered;
 using basalt::models::mistral5::learn_layers_ordered;
 
@@ -17,6 +20,48 @@ int g_fail = 0;
 void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
     if (!ok) ++g_fail;
+}
+
+void test_staged_copy_ranges() {
+    // Staging starts at layer 6, inside [4, 8). The prefix can use event 1.
+    // The staged writes, including layers 6 and 7, must wait for event 2.
+    using Transfer = std::array<int, 3>;   // first layer, exclusive end, merge event
+    std::vector<Transfer> transfers;
+    int first_staged = 10;
+    const bool ok = learn_and_issue_ordered(
+        10, 4,
+        [&](std::string&) {
+            first_staged = 6;
+            return true;
+        },
+        [&](int l, int group) {
+            const auto range = basalt::models::mistral5::copy_range(l, group, 10, 4, first_staged);
+            if (range.end > l) transfers.push_back({l, range.end, range.event});
+        },
+        [](const std::string&) { check(false, "staging succeeds"); });
+    check(ok && transfers == std::vector<Transfer>{{0, 4, 0}, {4, 6, 1}, {6, 10, 2}},
+          "a staged suffix splits a merge group and waits for the partial final group");
+
+    // Include an incomplete final group and both sentinel values used when no eviction is staged.
+    bool once = true, fenced = true;
+    for (const int layers : {1, 27, 28}) {
+        for (const int per_event : {1, 4}) {
+            for (int first = 0; first <= layers + 1; ++first) {
+                int next = 0;
+                for (int l = 0; l < layers; ++l) {
+                    const auto range = basalt::models::mistral5::copy_range(l, l / per_event, layers, per_event, first);
+                    if (range.end == l) continue;
+                    once &= l == next && range.end > l && range.end <= layers;
+                    for (int i = l; i < range.end; ++i)
+                        fenced &= range.event == (i < first ? i : layers - 1) / per_event;
+                    next = range.end;
+                }
+                once &= next == layers;
+            }
+        }
+    }
+    check(once, "staged and ordinary transfers cover each layer exactly once");
+    check(fenced, "only the staged suffix waits for the final merge outside its group");
 }
 
 struct Trace {
@@ -271,9 +316,55 @@ void test_prompt_begin_no_merge_fence_and_last_read_failure() {
           "prompt_begin path skips merge fences and surfaces failed last-layer read");
 }
 
+// 7. A visit's jobs while some of their experts are read: `lands` has the experts that land at each wait, ~e for one whose
+// read fails. Those in RAM are computed before the first wait, and each late expert's jobs together, once, when it has landed.
+void test_visit_jobs(const std::vector<std::vector<int>>& lands, const std::vector<std::vector<int>>& want, const char* what) {
+    struct Job {
+        int id = 0;
+        const int* blob = nullptr;
+    };
+    const std::vector<int> needs = {3, 1, 0, 2, 1, 4, 3, 5};   // the expert of each job: two jobs for 1 and for 3
+    constexpr int kExperts = 6;
+    std::vector<Job> jobs;
+    for (int i = 0; i < (int) needs.size(); ++i) jobs.push_back({i, nullptr});
+    std::vector<int> job_miss = needs;
+    const int places[kExperts] = {};
+    bool reading[kExperts] = {}, landed[kExperts];
+    for (const auto& batch : lands)
+        for (const int e : batch) reading[e < 0 ? ~e : e] = true;
+    std::vector<std::vector<int>> ran;   // per run of the pool: the jobs, in order of their number
+    size_t waits = 0;
+    bool there = true;
+    const bool ok = compute_as_landed(
+        jobs.data(), job_miss.data(), (int) jobs.size(), reading, landed, kExperts,
+        [&](int e) {
+            there = there && !reading[e];
+            return places + e;
+        },
+        [&](Job* first, int n) {
+            ran.emplace_back();
+            for (int i = 0; i < n; ++i) {
+                there = there && first[i].blob == places + needs[(size_t) first[i].id];
+                ran.back().push_back(first[i].id);
+            }
+            std::sort(ran.back().begin(), ran.back().end());
+        },
+        [&] {
+            std::fill(landed, landed + kExperts, false);
+            if (waits == lands.size()) return 0;
+            const std::vector<int>& batch = lands[waits++];
+            if (batch[0] < 0) return -1;
+            for (const int e : batch) reading[e] = false, landed[e] = true;
+            return (int) batch.size();
+        });
+    check(ok == (lands.empty() || lands.back()[0] >= 0) && waits == lands.size(), what);
+    check(ran == want && there, "each job runs once, from its expert's place, when the expert is there");
+}
+
 }  // namespace
 
 int main() {
+    test_staged_copy_ranges();
     test_overlapped_happy_path(/*layers_per_event=*/1);
     test_overlapped_happy_path(/*layers_per_event=*/4);
     test_failed_last_layer_read_blocks_drain();
@@ -281,6 +372,10 @@ int main() {
     test_failed_merge_fence_blocks_drain();
     test_no_refill_skips_fences_and_await();
     test_prompt_begin_no_merge_fence_and_last_read_failure();
+    test_visit_jobs({{4}, {1, 5}, {2}}, {{0, 2, 6}, {5}, {1, 4, 7}, {3}}, "late experts are computed as they land");
+    test_visit_jobs({{0, 1, 2, 3, 4, 5}}, {{0, 1, 2, 3, 4, 5, 6, 7}}, "with no expert in RAM the first run waits");
+    test_visit_jobs({}, {{0, 1, 2, 3, 4, 5, 6, 7}}, "with every expert in RAM one run computes them all");
+    test_visit_jobs({{4}, {~2}}, {{0, 1, 2, 4, 6, 7}, {5}}, "a failed read is reported and its expert not computed");
     std::printf("mistral5_experts_learn_test: %s\n", g_fail ? "FAILED" : "ok");
     return g_fail ? 1 : 0;
 }

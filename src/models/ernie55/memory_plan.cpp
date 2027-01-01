@@ -57,7 +57,7 @@ void ErnieModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) 
     p.longest = g.context_length;
     const int n_moe = m.tier_n(0);
     p.experts_total = (int64_t) n_moe * g.n_expert;
-    for (int l = m.tier_lo(0); l < m.tier_lo(0) + n_moe; ++l) p.experts_total_bytes += (uint64_t) g.n_expert * m.pack_.experts[(size_t) l].blob_bytes;
+    for (int l = m.tier_lo(0); l < m.tier_lo(0) + n_moe; ++l) p.experts_total_bytes += m.pack_.experts[(size_t) l].total_bytes(g.n_expert);
     p.host.available = ask.host_available;
     model::CardMemory c;
     c.device = ask.cards[0].device;
@@ -125,8 +125,10 @@ void ErnieModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) 
     t.caches = r.caches;
     t.vram_floor = c.reserve;
     t.cap = req.expert_cache > 0 ? req.expert_cache / n_moe : -1;
+    const uint64_t phys = platform::total_physical_memory();
     platform::HostMemory hm;
     if (platform::host_available_memory(hm)) {
+        model::reclaim_host(hm, ask.host_reclaimed, phys);
         t.host_available = hm.shared_room(true);
         t.host_physical = hm.physical().shared_room(true);
         t.cgroup_available = hm.cgroup_available;
@@ -134,7 +136,6 @@ void ErnieModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) 
     } else {
         t.host_available = ask.host_available;
     }
-    const uint64_t phys = platform::total_physical_memory();
     t.host_total = hm.capacity(phys).shared_room(true);
     t.ram_reserve = platform::ram_reserve();
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first

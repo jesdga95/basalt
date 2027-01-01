@@ -134,9 +134,10 @@ Check a real pack with `model_registry_test PACK`, which prints the model and qu
   `plan` instead when a cache or tier sizes itself from the memory they leave. `core/ram_load` allocates and pins the RAM tier:
   `plan` allocates it and reads populate its pages. Host file ranges that share a `LoadItem::ready` callback run it once
   on the worker that finishes their last piece. The expert tier uses one group per layer so registration can overlap the
-  remaining reads. A tier with a shared registration budget or under CMA pressure waits for the whole pass. Other consumers
-  can pin in `attach` or in `LoadPlan::after_reads` before copies from RAM. Sizing must leave room for the mapping on the
-  card (`pin_mapping_bytes`). A peer's prompt stages take the shared `core::PromptStage` and its start lines
+  remaining reads. A tier with a shared registration budget or under CMA pressure waits for the whole pass. Under host VMM a
+  tier on one card is backed, and so pinned, by a thread beside the pass: each read waits for its layer (`LoadItem::span`).
+  Other consumers can pin in `attach` or in `LoadPlan::after_reads` before copies from RAM. Sizing must leave room for the
+  mapping on the card (`pin_mapping_bytes`). A peer's prompt stages take the shared `core::PromptStage` and its start lines
   (`basalt/core/prompt_stage.hpp`).
 - Conversations: `save_cells` and `restore_cells` give the RAM and disk tiers what they need.
 - Several GPUs: `ModelAdapter::gpu_modes()` states the most cards each `gpu-mode` takes (0: not run; the shared code refuses it

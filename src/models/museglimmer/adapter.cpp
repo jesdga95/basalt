@@ -55,6 +55,7 @@ public:
         f.call_join_end = "<|message|>";
         f.call_start = "<atem";   // a tag that breaks off here (<atem<|message|>, <ateminvoke) never reaches the trigger
         f.call_note = " constrain=";
+        f.think_to = "self";
         return f;
     }
     // The reply's messages: " to=self<|message|>" the thinking, " to=user<|message|>" the answer, to=NAME a call.
@@ -82,8 +83,8 @@ public:
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
         // A cut inside a chunk's first window can switch those rows from prompt to decode arithmetic.
-        if (o.prompt_cache_every % kChunk != 0) {
-            basalt::log::error("basalt museglimmer", "--prompt-cache-every must be a multiple of %d tokens", kChunk);
+        if (o.prompt_cache_every % kCheckpointGrid != 0) {
+            basalt::log::error("basalt museglimmer", "--prompt-cache-every must be a multiple of %d tokens", kCheckpointGrid);
             return 2;
         }
         if (o.kv_resident > 0) {

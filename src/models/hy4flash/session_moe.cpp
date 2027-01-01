@@ -32,21 +32,32 @@ bool Session::ffn(int l, int R, std::string& err, bool fuse_tail) {
                 gemm_n(wg, gate, g_.n_ff, n);
                 gemm_n(wu, up, g_.n_ff, n);
             }
+            adapt(l, {{At::MlpGate, gate}, {At::MlpUp, up}}, xn_, n);
             namespace mmq = basalt::prefill::mmq;
             if (!win(n) && q8_ok(wdn, g_.n_ff, E, n)) {
                 namespace q8 = basalt::prefill::q8;
                 swiglu_q8_planes(gate, up, n, g_.n_ff, mmq_xq_, stream_);
                 q8::gemm(static_cast<const int8_t*>(wdn->ptr), q8_sc_get(wdn, g_.n_ff, E),
                          E, g_.n_ff, mmq_xq_, n, mlp_, E, q8::Epilogue::Store, stream_);
+                if (adapts(l, At::MlpDown)) {
+                    bk::swiglu_scaled(gate, up, nullptr, nullptr, h_, n, g_.n_ff, g_.n_ff, stream_);
+                    adapt(l, {{At::MlpDown, mlp_}}, h_, n);
+                }
             } else if (n > kMaxWindow && !wdn->q8_planes && mmq::built() && mmq::fits(wdn->type, E) && g_.n_ff % 4 == 0 && g_.n_ff <= 16384) {
                 if (loaded_.insert({(int) wdn->type + 100 * card_, E}).second) mmq::load(wdn->type, E);
                 mmq::swiglu_clamped_quantize(gate, up, mmq_xq_, wdn->type, n, g_.n_ff, 0.0f, stream_, nullptr,
                                              /*exact_exp=*/true);
                 gemm_mmq_q8(wdn, mmq_xq_, mlp_, g_.n_ff, E, n);
+                if (adapts(l, At::MlpDown)) {
+                    bk::swiglu_scaled(gate, up, nullptr, nullptr, h_, n, g_.n_ff, g_.n_ff, stream_);
+                    adapt(l, {{At::MlpDown, mlp_}}, h_, n);
+                }
             } else {
                 bk::swiglu_scaled(gate, up, nullptr, nullptr, h_, n, g_.n_ff, g_.n_ff, stream_);
                 gemm(wdn, h_, mlp_, g_.n_ff, E, n);
+                adapt(l, {{At::MlpDown, mlp_}}, h_, n);
             }
+            adapt(l, {{At::DownAfter, mlp_}}, mlp_, n);
         }
         xn_ = xn0;
         mlp_ = ml0;
@@ -102,6 +113,12 @@ bool Session::ensure_tier(std::string& err) {
         shared.tier = std::move(t);
     }
     tier_ = shared.tier;
+    const auto& layers = m_.pack().experts;
+    warm_routes_ = !split_ && tier_->pool() && tier_->pool()->groups() > 0 &&
+                   !tier_->all_on_main() && tier_->spill().experts == 0 &&
+                   std::all_of(layers.begin(), layers.end(), [](const ExpertLayer& e) {
+                       return !e.present || (e.gu_type == kTypeNvfp4 && e.d_type == kTypeNvfp4);
+                   });
     h_x_ = shared.h_x;
     h_rows_ = shared.h_rows;
     return true;
@@ -150,9 +167,37 @@ bool Session::moe(int l, int R, std::string& err, bool fuse_tail) {
     }
     if (diag(l)) dump("moe_lat-" + std::to_string(l), lat_out_, (int64_t) R * L);
     if (diag(l)) dump("xlat-" + std::to_string(l), xlat_, (int64_t) R * L);
-    if (fuse_tail) gemm(T(l, "ffn_routed_up.weight"), lat_out_, moe_out_, g_.n_latent, g_.n_embd, R);
-    else moe_tail(l, R);
+    if (fuse_tail) {
+        gemm(T(l, "ffn_routed_up.weight"), lat_out_, moe_out_, g_.n_latent, g_.n_embd, R);
+        adapt(l, {{At::LatUp, moe_out_}}, lat_out_, R);
+        adapt(l, {{At::LatUpAfter, moe_out_}}, moe_out_, R);
+    } else {
+        moe_tail(l, R);
+    }
     return true;
+}
+
+void Session::moe_router(int l, int R, int32_t* ids, float* weights, bool lossy) {
+    const int E = g_.n_embd, K = g_.n_used;
+    bk::RouterArgs ra;
+    ra.n_expert = g_.n_expert;
+    ra.n_embd = E;
+    ra.k = K;
+    ra.weight_scale = g_.expert_scale;
+    ra.gate = bk::RouterGate::Sigmoid;
+    if (lossy) {   // a decode window with the lossy routing flags: the experts the GPUs hold
+        ra.held = lossy_->held_tabs(l - tier_lo_c_);
+        ra.prior = lossy_->route_prior();
+    }
+    const DevTensor* gate = T(l, "ffn_gate_inp.weight");
+    if (gate->type == 30)
+        bk::router_bf16(xn_, (const uint16_t*) gate->ptr, F(l, "exp_probs_b.bias"), R, ra, rlog_, ids, weights, stream_);
+    else
+        bk::router(xn_, (const float*) gate->ptr, F(l, "exp_probs_b.bias"), R, ra, rlog_, ids, weights, stream_);
+    if (lossy && lossy_->route_tail_skip() > 0)   // each group of rows the tier places together
+        for (int g0 = 0; g0 < R; g0 += kMaxWindow)
+            bk::route_tail_skip(ids + (size_t) g0 * K, weights + (size_t) g0 * K, ra.held, std::min(kMaxWindow, R - g0) * K, K,
+                                lossy_->route_tail_skip(), g_.n_expert, lossy_->route_counts(), stream_, lossy_->route_file_frac());
 }
 
 // The router, routed_down and, for a window, its first group to the host; the shared expert behind them, which runs while
@@ -160,26 +205,7 @@ bool Session::moe(int l, int R, std::string& err, bool fuse_tail) {
 void Session::moe_head(int l, int R, bool prompt) {
     namespace mmq = basalt::prefill::mmq;
     const int E = g_.n_embd, K = g_.n_used, L = g_.n_latent;
-    bk::RouterArgs ra;
-    ra.n_expert = g_.n_expert;
-    ra.n_embd = E;
-    ra.k = K;
-    ra.weight_scale = g_.expert_scale;
-    ra.gate = bk::RouterGate::Sigmoid;
-    const bool lossy = lossy_ && !prompt;
-    if (lossy) {   // a decode window with the lossy routing flags: the experts the GPUs hold
-        ra.held = lossy_->held_tabs(l - tier_lo_c_);
-        ra.prior = lossy_->route_prior();
-    }
-    const DevTensor* gate = T(l, "ffn_gate_inp.weight");
-    if (gate->type == 30)
-        bk::router_bf16(xn_, (const uint16_t*) gate->ptr, F(l, "exp_probs_b.bias"), R, ra, rlog_, ids_, rw_, stream_);
-    else
-        bk::router(xn_, (const float*) gate->ptr, F(l, "exp_probs_b.bias"), R, ra, rlog_, ids_, rw_, stream_);
-    if (lossy && lossy_->route_tail_skip() > 0)   // each group of rows the tier places together
-        for (int g0 = 0; g0 < R; g0 += kMaxWindow)
-            bk::route_tail_skip(ids_ + (size_t) g0 * K, rw_ + (size_t) g0 * K, ra.held, std::min(kMaxWindow, R - g0) * K, K,
-                                lossy_->route_tail_skip(), g_.n_expert, lossy_->route_counts(), stream_);
+    moe_router(l, R, ids_, rw_, lossy_ && !prompt);
     const bool fp4_head_skip = prompt && fp4_all_main(l, R);
     if (prompt && hid_pin_ && !fp4_head_skip) {   // overlap router ids D2H on high-priority ids_st_ with routed_down + quantize(xlat_) + shared expert
         cudaEventRecord(ids_ev_, stream_);
@@ -207,6 +233,7 @@ void Session::moe_head(int l, int R, bool prompt) {
             };
             q8::gemm_segmented(segs, 3, E, mmq_xq_, nb, q8::Epilogue::Store, stream_);
         }
+        adapt(l, {{At::LatDown, xlat_}}, xn_, R);
     } else if (prompt && xq_xn_ && !wrd->q8_planes && !wsg->q8_planes && !wsu->q8_planes &&
                wrd->type == wsg->type && wrd->type == wsu->type &&
                mmq::fits(wrd->type, L) && mmq::fits(wsg->type, g_.n_ff_exp)) {
@@ -219,9 +246,11 @@ void Session::moe_head(int l, int R, bool prompt) {
             gemm_mmq_q8(wsg, xq_xn_, sg + (size_t) r0 * g_.n_ff_exp, E, g_.n_ff_exp, nb);
             gemm_mmq_q8(wsu, xq_xn_, su + (size_t) r0 * g_.n_ff_exp, E, g_.n_ff_exp, nb);
         }
+        adapt(l, {{At::LatDown, xlat_}}, xn_, R);
     } else {
         quant_n(R);
         gemm_n(wrd, xlat_, L, R);
+        adapt(l, {{At::LatDown, xlat_}}, xn_, R);
         if (!prompt) publish(0, bsegs_.empty() ? std::min(kMaxWindow, R) : R);   // a batch window's rows in one group
         if (win(R) && q8p_pair(wsg, wsu)) {
             q8p_mmvq_pair(wsg, wsu, xq_n_, sg, g_.n_ff_exp, su, g_.n_ff_exp, E, R);
@@ -230,6 +259,7 @@ void Session::moe_head(int l, int R, bool prompt) {
             gemm_n(wsu, su, g_.n_ff_exp, R);
         }
     }
+    adapt(l, {{At::MlpGate, sg}, {At::MlpUp, su}}, xn_, R);
     if (prompt && xq_lat_ && !fp4_head_skip && !layer_is_exl3(m_.pack().experts[(size_t) l])) {
         const ExpertLayer& el = m_.pack().experts[(size_t) l];
         mmq::quantize(xlat_, nullptr, xq_lat_, el.gu_type, L, L, R, stream_);
@@ -246,6 +276,10 @@ void Session::moe_head(int l, int R, bool prompt) {
             q8::gemm(static_cast<const int8_t*>(wsdn->ptr), sc_dn, E, g_.n_ff_exp, mmq_xq_, nb,
                      sh_ + (size_t) r0 * E, E, q8::Epilogue::Store, stream_);
         }
+        if (adapts(l, At::MlpDown)) {
+            bk::swiglu_scaled(sg, su, nullptr, nullptr, h_, R, g_.n_ff_exp, g_.n_ff_exp, stream_);
+            adapt(l, {{At::MlpDown, sh_}}, h_, R);
+        }
     } else if (prompt && !wsdn->q8_planes && mmq::fits(wsdn->type, E) && g_.n_ff_exp % 4 == 0 && g_.n_ff_exp <= 16384) {
         if (loaded_.insert({(int) wsdn->type + 100 * card_, E}).second) mmq::load(wsdn->type, E);
         for (int r0 = 0; r0 < R; r0 += arows_) {
@@ -254,14 +288,22 @@ void Session::moe_head(int l, int R, bool prompt) {
                                          wsdn->type, nb, g_.n_ff_exp, 0.0f, stream_, nullptr, /*exact_exp=*/true);
             gemm_mmq_q8(wsdn, mmq_xq_, sh_ + (size_t) r0 * E, g_.n_ff_exp, E, nb);
         }
+        if (adapts(l, At::MlpDown)) {
+            bk::swiglu_scaled(sg, su, nullptr, nullptr, h_, R, g_.n_ff_exp, g_.n_ff_exp, stream_);
+            adapt(l, {{At::MlpDown, sh_}}, h_, R);
+        }
     } else {
         bk::swiglu_scaled(sg, su, nullptr, nullptr, h_, R, g_.n_ff_exp, g_.n_ff_exp, stream_);
         gemm(wsdn, h_, sh_, g_.n_ff_exp, E, R);
+        adapt(l, {{At::MlpDown, sh_}}, h_, R);
     }
+    adapt(l, {{At::DownAfter, sh_}}, sh_, R);
 }
 
 void Session::moe_tail(int l, int R) {
     gemm(T(l, "ffn_routed_up.weight"), lat_out_, moe_out_, g_.n_latent, g_.n_embd, R);
+    adapt(l, {{At::LatUp, moe_out_}}, lat_out_, R);
+    adapt(l, {{At::LatUpAfter, moe_out_}}, moe_out_, R);
     add_vectors(moe_out_, sh_, mlp_, R * g_.n_embd, stream_);
 }
 
@@ -288,6 +330,17 @@ bool Session::layer_replayed(int l, int64_t pos0, int R, const bk::HcPlainArgs& 
         return false;
     }
     float *xa = X_, *xb = Xn_;
+    const auto head = [&] {
+        moe_head(l, R, false);
+        const int k = l + 1;
+        if (!warm_routes_ || k >= g_.n_layers) return;
+        // Predict with the shared expert while the routed experts are still being placed.
+        // The real sum still needs xb, sh_ (also cur_), coef_ and rw_. The attention buffers are free.
+        add_norm_hc_post(sh_, nullptr, F(l, "post_ffw_norm.weight"), g_.rms_eps, xb, coef_, bk::kHcCoef, R, E, xa, stream_);
+        bk::hc_mixes_plain(xa, F(k, "hc_ffn_fn.weight"), F(k, "hc_ffn_scale.weight"), F(k, "hc_ffn_base.weight"), R, 8, hc, hcws_, attn_raw_, stream_);
+        bk::hc_pre_rms_norm(xa, attn_raw_, bk::kHcCoef, F(k, "ffn_norm.weight"), R, E, g_.rms_eps, attn_, xn_, stream_);
+        moe_router(k, R, d_ids_ + hint_offset(tl + 1), attn_raw_, false);
+    };
     if (g_.swa[(size_t) l]) {   // a sliding-window layer's attention is one graph: its row spans come from pos_d_ on the card
         const uint32_t seq0 = sc_->seq_want;
         if (!replay(l, R, 0, [&] {
@@ -298,7 +351,7 @@ bool Session::layer_replayed(int l, int64_t pos0, int R, const bk::HcPlainArgs& 
                 add_norm_hc_post(attn_raw_, nullptr, F(l, "post_attention_norm.weight"), g_.rms_eps, xa, coef_, bk::kHcCoef, R, E, xb, stream_);
                 bk::hc_mixes_plain(xb, F(l, "hc_ffn_fn.weight"), F(l, "hc_ffn_scale.weight"), F(l, "hc_ffn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
                 bk::hc_pre_rms_norm(xb, coef_, bk::kHcCoef, F(l, "ffn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
-                moe_head(l, R, false);
+                head();
             }, err))
             return false;
         sc_->seq_want = seq0 + 1;
@@ -318,10 +371,14 @@ bool Session::layer_replayed(int l, int64_t pos0, int R, const bk::HcPlainArgs& 
             add_norm_hc_post(attn_raw_, nullptr, F(l, "post_attention_norm.weight"), g_.rms_eps, xa, coef_, bk::kHcCoef, R, E, xb, stream_);
             bk::hc_mixes_plain(xb, F(l, "hc_ffn_fn.weight"), F(l, "hc_ffn_scale.weight"), F(l, "hc_ffn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
             bk::hc_pre_rms_norm(xb, coef_, bk::kHcCoef, F(l, "ffn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
-            moe_head(l, R, false);
+            head();
         }, err))
         return false;
     sc_->seq_want = seq0 + 1;   // the doorbell in the graph rings once a replay
+    }
+    if (warm_routes_ && l + 1 < g_.n_layers && cudaEventRecord(hint_event(tl + 1), stream_) != cudaSuccess) {
+        err = "the reader could not record the next expert hint";
+        return false;
     }
     std::swap(X_, Xn_);
     if (!moe_group(l, tl, lay, 0, R, err)) return false;

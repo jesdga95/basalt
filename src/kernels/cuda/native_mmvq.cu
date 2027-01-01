@@ -31,18 +31,18 @@
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 #include "native_mmvq_wide.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
-#include <stdexcept>
 #include <type_traits>
-#include <string>
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
 // any of its kernels (the engine loads kernels lazily).  The .cuh parts are this file's sections by role, included
@@ -55,18 +55,48 @@
 #include "native_mmvq_small.cuh"
 #include "native_mmvq_multi.cuh"
 #include "native_mmvq_staged.cuh"
-#include "native_mmvq_iq4xs_mma.cuh"
 #include "native_mmvq_q80_mma.cuh"
 
 namespace basalt::kernels {
+namespace {
 
-void native_mmvq_set_multi_exact(bool exact) { g_multi_exact = exact; }
-bool native_mmvq_multi_exact() { return g_multi_exact; }
+__launch_bounds__(QUANT_THREADS, 1)
+__global__ void native_quantize_q8_1_kernel(const float* __restrict__ x,
+                                           Q81Block* __restrict__ y, int n_in) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
+    const float xi = x[i];
+    const float amax = warp_max(fabsf(xi));
+    const float sum = warp_sum(xi);
+    const float d = q8_1_finite(amax / 127.0f);   // q8_1_finite.hpp - the same bits for every finite block
+    const int8_t q = q8_1_quant(xi, d, amax);
+    y[i / Q8K].qs[i % Q8K] = q;
+    if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+}
 
-void native_mmvq_set_mma(bool on) { g_mmvq_mma = on; g_mmvq_mma_min_t = 1; }   // tests: every column count
-bool native_mmvq_mma() { return g_mmvq_mma; }
-bool native_mmvq_mma_available() { return mmvq_mma_sms() > 0; }
-long native_mmvq_mma_launches() { return g_mmvq_mma_launches.load(std::memory_order_relaxed); }
+__launch_bounds__(QUANT_THREADS, 1)
+__global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gate,
+                                                   const float* __restrict__ up,
+                                                   Q81Block* __restrict__ y, int n_in) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
+    const float gi = gate[i];
+    const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), up[i]);
+    const float amax = warp_max(fabsf(xi));
+    const float sum = warp_sum(xi);
+    const float d = q8_1_finite(amax / 127.0f);   // q8_1_finite.hpp - the same bits for every finite block
+    const int8_t q = q8_1_quant(xi, d, amax);
+    y[i / Q8K].qs[i % Q8K] = q;
+    if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+}
+
+}  // namespace
+
+void mmvq_files::load_mmvq() { cuda_launch::load_module<native_quantize_q8_1_kernel>(); }
 
 std::size_t native_q8_1_bytes(int n_in, int ncols) {
     validate_quant_shape(n_in, ncols);
@@ -77,7 +107,7 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     validate_quant_shape(n_in, ncols);
     validate_pointer(x);
     validate_pointer(x_q8_1);
-    validate_stream(stream);
+    begin_launch(stream);
     // Columns are contiguous and n_in is a multiple of 32, so ncols columns quantize as one vector of
     // ncols * n_in elements: every 32-element block stays inside one column.
     const int n_total = n_in * ncols;
@@ -93,7 +123,7 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
     validate_pointer(gate);
     validate_pointer(up);
     validate_pointer(x_q8_1);
-    validate_stream(stream);
+    begin_launch(stream);
     const int n_total = n_in * ncols;
     const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
     launch_pdl(native_swiglu_quantize_q8_1_kernel, dim3(blocks), dim3(QUANT_THREADS), 0, static_cast<cudaStream_t>(stream),
@@ -104,13 +134,13 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, QK);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     if (ncols > 1) {
-        launch_multi<Q5KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        mmvq_files::launch_kquant_columns(13, weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
         return;
     }
@@ -131,12 +161,12 @@ void native_q5_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream) {
     // Validate all outputs before enqueueing the first operation.
     validate_shape(n_in, ncols, QK);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
     validate_pointer(weights);
     validate_pointer(x);
     validate_pointer(scratch_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
     native_q5_k_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
@@ -144,11 +174,11 @@ void native_q5_k_f32(const void* weights, const float* x, void* scratch_q8_1,
 void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 64);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     if (ncols > 1) {
         launch_multi<Q20Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -170,12 +200,12 @@ void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_q2_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 64);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
     validate_pointer(weights);
     validate_pointer(x);
     validate_pointer(scratch_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
     native_q2_0_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
@@ -183,11 +213,11 @@ void native_q2_0_f32(const void* weights, const float* x, void* scratch_q8_1,
 void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 256);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     if (ncols > 1) {
         launch_multi<Q3KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -209,19 +239,12 @@ void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 256);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     if (ncols > 1) {
-        if (g_multi_exact && g_mmvq_mma && ncols >= g_mmvq_mma_min_t + (n_in > n_out ? 1 : 0)) {
-            if (const int sms = mmvq_mma_sms()) {
-                launch_iq4_xs_mma(weights, x_q8_1, y, n_in, n_out, ncols, sms, static_cast<cudaStream_t>(stream));
-                launch_check();
-                return;
-            }
-        }
         launch_multi<IQ4XSTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
         return;
@@ -242,13 +265,13 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 256);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     if (ncols > 1) {
-        launch_multi<Q4KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        mmvq_files::launch_kquant_columns(12, weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
         return;
     }
@@ -268,13 +291,13 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 256);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     if (ncols > 1) {
-        launch_multi<Q6KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        mmvq_files::launch_kquant_columns(14, weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
         return;
     }
@@ -294,12 +317,12 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_q6_k_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in, int n_out,
                            void* stream) {
     validate_shape(n_in, 1, 256);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
     validate_pointer(weights);
     validate_pointer(rows);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     const auto* w = static_cast<const Q6KBlock*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
@@ -327,7 +350,7 @@ void native_shexp_q6k(const float* x, void* x_q8_1, const void* w_gate, const vo
     validate_pointer(w_up);
     validate_pointer(w_down);
     validate_pointer(w_gate_inp);
-    validate_stream(stream);
+    begin_launch(stream);
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, WARPS);
     const auto* wg = static_cast<const Q6KBlock*>(w_gate);
@@ -372,12 +395,12 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_q8_0_mmvq_heads(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int n_heads,
                             void* stream) {
     validate_shape(n_in, 1, 32);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-    if (n_heads <= 0 || n_heads > 65535) throw std::invalid_argument("native MMVQ heads take 1..65535 matrices");
+    if (n_out <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
+    if (n_heads <= 0 || n_heads > 65535) basalt::throw_invalid("native MMVQ heads take 1..65535 matrices");
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     const auto* w = static_cast<const Q80Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
@@ -394,10 +417,10 @@ void native_q8_0_mmvq_heads(const void* weights, const void* x_q8_1, float* y, i
 }
 
 void native_q8_0_mmvq_segments(const void* weights, const Q80Segments& seg, int n_in, int ncols, void* stream) {
-    if (seg.n < 1 || seg.n > 3) throw std::invalid_argument("native_q8_0_mmvq_segments takes 1 to 3 segments");
+    if (seg.n < 1 || seg.n > 3) basalt::throw_invalid("native_q8_0_mmvq_segments takes 1 to 3 segments");
     validate_shape(n_in, ncols, 32);
     validate_pointer(weights);
-    validate_stream(stream);
+    begin_launch(stream);
     const auto* w = static_cast<const Q80Block*>(weights);
     const auto s = static_cast<cudaStream_t>(stream);
     const std::size_t row_bytes = std::size_t(n_in / 32) * sizeof(Q80Block);
@@ -413,12 +436,12 @@ void native_q8_0_mmvq_segments(const void* weights, const Q80Segments& seg, int 
     for (int i = 0; i < seg.n; ++i) {
         validate_pointer(seg.x[i]);
         validate_pointer(seg.y[i]);
-        if (seg.n_out[i] <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+        if (seg.n_out[i] <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
         const bool m = ncols >= 4 && mmvq_mma_sms() != 0 && ncols >= (seg.n_out[i] >= 65536 ? 4 : 7);
         if (i == 0) mma = m;
         else if (m != mma) return separate();
     }
-    if (n_in / 32 < BPI || (ncols > 1 && !g_multi_exact)) return separate();
+    if (n_in / 32 < BPI) return separate();
     const int rows_a_block = mma ? 16 : 1;
     SegArgs a{};
     int end = 0;
@@ -459,11 +482,11 @@ namespace basalt::kernels {
 void native_q8_planes_mmvq(const void* planes, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
                            void* stream, float softcap) {
     validate_planes_shape(n_in, ncols, 32);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
     validate_pointer(planes);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     const auto* codes = static_cast<const int8_t*>(planes);
     const Q8Planes w{codes, reinterpret_cast<const half*>(codes + std::size_t(n_out) * n_in), nullptr};
     const int row0 = 0;
@@ -474,10 +497,10 @@ void native_q8_planes_mmvq(const void* planes, const void* x_q8_1, float* y, int
 
 void native_q8_planes_mmvq_segments(const void* planes, int total_rows, const Q80Segments& seg, int n_in, int ncols,
                                     void* stream) {
-    if (seg.n < 1 || seg.n > 3) throw std::invalid_argument("native_q8_planes_mmvq_segments takes 1 to 3 segments");
+    if (seg.n < 1 || seg.n > 3) basalt::throw_invalid("native_q8_planes_mmvq_segments takes 1 to 3 segments");
     validate_planes_shape(n_in, ncols, 32);
     validate_pointer(planes);
-    validate_stream(stream);
+    begin_launch(stream);
     const auto* codes = static_cast<const int8_t*>(planes);
     const Q8Planes w1{codes, reinterpret_cast<const half*>(codes + std::size_t(total_rows) * n_in), nullptr};
     const Q8Planes w[3] = {w1, w1, w1};
@@ -485,7 +508,7 @@ void native_q8_planes_mmvq_segments(const void* planes, int total_rows, const Q8
     for (int i = 0; i < seg.n; ++i) {
         validate_pointer(seg.x[i]);
         validate_pointer(seg.y[i]);
-        if (seg.n_out[i] <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+        if (seg.n_out[i] <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
         xs[i] = static_cast<const Q81Block*>(seg.x[i]);
     }
     launch_q8p_chain(w, seg.row0, seg.n_out, xs, seg.y, seg.n, n_in, ncols, static_cast<cudaStream_t>(stream), 0.0f);
@@ -493,10 +516,10 @@ void native_q8_planes_mmvq_segments(const void* planes, int total_rows, const Q8
 }
 
 void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream) {
-    if (n < 1 || n > 3) throw std::invalid_argument("native_i8row_mmvq_multi takes 1 to 3 matrices");
+    if (n < 1 || n > 3) basalt::throw_invalid("native_i8row_mmvq_multi takes 1 to 3 matrices");
     validate_planes_shape(n_in, ncols, 32);
     validate_pointer(x_q8_1);
-    validate_stream(stream);
+    begin_launch(stream);
     if (ncols > 3) {   // the tensor-core tiles: the same chain
         native_i8row_mmvq_tiles_multi(mats, n, x_q8_1, n_in, ncols, stream);
         return;
@@ -511,8 +534,8 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
         const int k = i < n ? i : n - 1;
         validate_pointer(mats[k].w);
         validate_pointer(mats[k].y);
-        if (mats[k].n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-        if (((uintptr_t) mats[k].w & 15) != 0) throw std::invalid_argument("native MMVQ: int8 rows must be 16-byte aligned");
+        if (mats[k].n_out <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
+        if (((uintptr_t) mats[k].w & 15) != 0) basalt::throw_invalid("native MMVQ: int8 rows must be 16-byte aligned");
         if (i < n) end += (mats[k].n_out + 3) / 4;
         m.w[i] = static_cast<const int8_t*>(mats[k].w);
         m.s[i] = reinterpret_cast<const float*>(m.w[i] + std::size_t(mats[k].n_out) * n_in);
@@ -537,11 +560,11 @@ bool native_i8row_swiglu_down_supported(int n_in, int ncols, const void* weights
 void native_i8row_swiglu_down(const float* gate, const float* up, const void* weights, float* y, int n_in, int n_out,
                               int ncols, void* stream) {
     if (!native_i8row_swiglu_down_supported(n_in, ncols, weights) || n_out <= 0)
-        throw std::invalid_argument("native_i8row_swiglu_down: 1 to 3 columns of a multiple of 512 up to 8192, aligned rows");
+        basalt::throw_invalid("native_i8row_swiglu_down: 1 to 3 columns of a multiple of 512 up to 8192, aligned rows");
     validate_pointer(gate);
     validate_pointer(up);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     I8Mats m{};
     const int end = (n_out + 3) / 4;
     for (int i = 0; i < 3; ++i) {
@@ -563,11 +586,11 @@ void native_i8row_swiglu_down(const float* gate, const float* up, const void* we
 
 void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     validate_planes_shape(n_in, ncols, 32);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     const auto* codes = static_cast<const int8_t*>(weights);
     if (ncols <= 3 && n_in % 512 == 0 && ((uintptr_t) weights & 15) == 0) {
         const I8RowMat m{weights, y, n_out};
@@ -587,10 +610,10 @@ void native_i8row_mmvq_tiles(const void* weights, const void* x_q8_1, float* y, 
 }
 
 void native_i8row_mmvq_tiles_multi(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream) {
-    if (n < 1 || n > 3) throw std::invalid_argument("native_i8row_mmvq_tiles_multi takes 1 to 3 matrices");
+    if (n < 1 || n > 3) basalt::throw_invalid("native_i8row_mmvq_tiles_multi takes 1 to 3 matrices");
     validate_planes_shape(n_in, ncols, 32);
     validate_pointer(x_q8_1);
-    validate_stream(stream);
+    begin_launch(stream);
     Q8Planes w[3] = {};
     int row0[3] = {}, n_out[3] = {};
     const Q81Block* xs[3] = {};
@@ -598,8 +621,8 @@ void native_i8row_mmvq_tiles_multi(const I8RowMat* mats, int n, const void* x_q8
     for (int i = 0; i < n; ++i) {
         validate_pointer(mats[i].w);
         validate_pointer(mats[i].y);
-        if (mats[i].n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-        if (((uintptr_t) mats[i].w & 15) != 0) throw std::invalid_argument("native MMVQ: int8 rows must be 16-byte aligned");
+        if (mats[i].n_out <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
+        if (((uintptr_t) mats[i].w & 15) != 0) basalt::throw_invalid("native MMVQ: int8 rows must be 16-byte aligned");
         const auto* codes = static_cast<const int8_t*>(mats[i].w);
         w[i] = {codes, nullptr, reinterpret_cast<const float*>(codes + std::size_t(mats[i].n_out) * n_in)};
         row0[i] = 0;
@@ -613,10 +636,10 @@ void native_i8row_mmvq_tiles_multi(const I8RowMat* mats, int n, const void* x_q8
 
 void native_i8row_mmvq_segments(const void* weights, int total_rows, const Q80Segments& seg, int n_in, int ncols,
                                 void* stream) {
-    if (seg.n < 1 || seg.n > 3) throw std::invalid_argument("native_i8row_mmvq_segments takes 1 to 3 segments");
+    if (seg.n < 1 || seg.n > 3) basalt::throw_invalid("native_i8row_mmvq_segments takes 1 to 3 segments");
     validate_planes_shape(n_in, ncols, 32);
     validate_pointer(weights);
-    validate_stream(stream);
+    begin_launch(stream);
     const auto* codes = static_cast<const int8_t*>(weights);
     const Q8Planes w1{codes, nullptr, reinterpret_cast<const float*>(codes + std::size_t(total_rows) * n_in)};
     const Q8Planes w[3] = {w1, w1, w1};
@@ -624,7 +647,7 @@ void native_i8row_mmvq_segments(const void* weights, int total_rows, const Q80Se
     for (int i = 0; i < seg.n; ++i) {
         validate_pointer(seg.x[i]);
         validate_pointer(seg.y[i]);
-        if (seg.n_out[i] <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+        if (seg.n_out[i] <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
         xs[i] = static_cast<const Q81Block*>(seg.x[i]);
     }
     launch_q8p_chain(w, seg.row0, seg.n_out, xs, seg.y, seg.n, n_in, ncols, static_cast<cudaStream_t>(stream), 0.0f);
@@ -633,11 +656,11 @@ void native_i8row_mmvq_segments(const void* weights, int total_rows, const Q80Se
 
 void native_q8_0_mmvq_stream(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, void* stream) {
     validate_shape(n_in, 1, 32);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
-    validate_stream(stream);
+    begin_launch(stream);
     const auto* w = static_cast<const Q80Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
@@ -666,7 +689,7 @@ bool native_mmvq_supported(int ggml_type) noexcept {
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     if (ggml_type == kNativeI8Row) {
         validate_planes_shape(n_in, 1, 32);
-        if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+        if (n_out <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
         return std::size_t(n_in) * std::size_t(n_out) + 4 * std::size_t(n_out);
     }
     int block_elems, block_bytes;
@@ -686,13 +709,13 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     case 46: block_elems = 128; block_bytes = 132; break;
     case 16: case 17: case 18: case 21: case 22: case 29:
         block_elems = 256; block_bytes = (int) iq_row_bytes(ggml_type, 256); break;
-    default: throw std::invalid_argument("unsupported native MMVQ GGML type");
+    default: basalt::throw_invalid("unsupported native MMVQ GGML type");
     }
     validate_shape(n_in, 1, block_elems);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0) basalt::throw_invalid("native MMVQ requires n_out > 0");
     const std::size_t row_bytes = std::size_t(n_in / block_elems) * block_bytes;
     if (row_bytes > std::numeric_limits<std::size_t>::max() / std::size_t(n_out)) {
-        throw std::length_error("native MMVQ weight byte count overflows size_t");
+        basalt::throw_invalid("native MMVQ weight byte count overflows size_t");
     }
     return row_bytes * std::size_t(n_out);
 }
@@ -707,7 +730,8 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     const bool tiled = ncols > MAX_NCOLS && ggml_type != 7 && ggml_type != 16 && ggml_type != 17 && ggml_type != 18 &&
                        ggml_type != 21 && ggml_type != 22 && ggml_type != 29;
     if (tiled) {
-        if (g_multi_exact && n_out > 0 && n_in > 0 &&
+        mmvq_files::load_modules();
+        if (n_out > 0 && n_in > 0 &&
             weights && (reinterpret_cast<std::uintptr_t>(weights) % 4 == 0) &&
             x_q8_1 && (reinterpret_cast<std::uintptr_t>(x_q8_1) % 4 == 0) &&
             y && (reinterpret_cast<std::uintptr_t>(y) % 4 == 0) &&
@@ -717,7 +741,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
         }
         const size_t xrow = native_q8_1_bytes(n_in, 1);
         int c0 = 0;
-        if (ggml_type == 14 && g_multi_exact && n_in % 256 == 0 && n_out > 0) {   // Q6_K: the whole tiles in one launch
+        if (ggml_type == 14 && n_in % 256 == 0 && n_out > 0) {   // Q6_K: the whole tiles in one launch
             const int tiles = ncols / MAX_NCOLS;
             const auto* w = static_cast<const Q6KBlock*>(weights);
             const auto* x = static_cast<const Q81Block*>(x_q8_1);
@@ -747,7 +771,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 42: native_q2_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 16: case 17: case 18: case 21: case 22: case 29:
         iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    default: throw std::invalid_argument("unsupported native MMVQ GGML type");
+    default: basalt::throw_invalid("unsupported native MMVQ GGML type");
     }
 }
 

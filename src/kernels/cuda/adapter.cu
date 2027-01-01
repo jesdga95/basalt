@@ -2,16 +2,15 @@
 #include "adapter.cuh"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <algorithm>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::kernels::adapter {
 
 void launched(const char* what) {
     if (const cudaError_t e = cudaPeekAtLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("%s: %s", what, cudaGetErrorString(e));
 }
 
 namespace {
@@ -66,7 +65,7 @@ __device__ __forceinline__ int dest_of(const Args& p, int column) {
     return m;
 }
 
-template <class X, class Y>
+template <class X>
 __device__ __forceinline__ void step_stage(const Args& p, int bx, int row, int tid) {
     const int m = dest_of(p, bx);
     const Dest& d = p.d[m];
@@ -86,7 +85,7 @@ __device__ __forceinline__ void step_stage(const Args& p, int bx, int row, int t
                 shrink_row_4pair<SamePos>(tid >> 5, tid & 31, f, p.in, (const X*) p.x + row * p.x_ld, z, part);
             }
         }
-        expand_vec4_direct<1, true, kThreads>(tid, f, d.out, lo, hi, (Y*) d.y + row * d.ld, 0, 1u, z, 0);
+        expand_vec4_direct<1, true, kThreads>(tid, f, d.out, lo, hi, (float*) d.y + row * d.ld, 0, 1u, z, 0);
     });
 }
 
@@ -153,7 +152,7 @@ __device__ __forceinline__ void y_vec4_stage(const Args& p, int bx, int by, int 
     });
 }
 
-template <int R, class Y>
+template <int R>
 __device__ __forceinline__ void y_decode_stage(const Args& p, int bx, int by, int tid) {
     const int row = by * R, n = p.rows - row < R ? p.rows - row : R, m = dest_of(p, bx);
     const Dest& d = p.d[m];
@@ -161,13 +160,12 @@ __device__ __forceinline__ void y_decode_stage(const Args& p, int bx, int by, in
     const float* z = p.z + ((int64_t) m * p.rows + row) * p.z_ld;
     by_adapter<R>(p, d, row, n, [&](const Factors& f, unsigned mask) {
         if (R == 1 || mask == kFullMask<R>)
-            expand_col1_direct<R, true, kDecodeTile>(tid, f, d.out, lo, hi, (Y*) d.y + row * d.ld, d.ld, mask, z, p.z_ld);
+            expand_col1_direct<R, true, kDecodeTile>(tid, f, d.out, lo, hi, (float*) d.y + row * d.ld, d.ld, mask, z, p.z_ld);
         else
-            expand_col1_direct<R, false, kDecodeTile>(tid, f, d.out, lo, hi, (Y*) d.y + row * d.ld, d.ld, mask, z, p.z_ld);
+            expand_col1_direct<R, false, kDecodeTile>(tid, f, d.out, lo, hi, (float*) d.y + row * d.ld, d.ld, mask, z, p.z_ld);
     });
 }
 
-template <class Y>
 __device__ __forceinline__ void y_head32_stage(const Args& p, int bx, int by, int tid) {
     constexpr int R = 32;
     const int row = by * R, n = p.rows - row < R ? p.rows - row : R, m = dest_of(p, bx);
@@ -177,17 +175,17 @@ __device__ __forceinline__ void y_head32_stage(const Args& p, int bx, int by, in
     __shared__ __align__(16) float sz[kZTile][R];
     by_adapter<R>(p, d, row, n, [&](const Factors& f, unsigned mask) {
         if (mask == kFullMask<R>)
-            expand_head_smem_col1<R, true, kWideRow32Tile>(tid, f, d.out, lo, hi, (Y*) d.y + row * d.ld, d.ld, mask, z, p.z_ld, sz);
+            expand_head_smem_col1<R, true, kWideRow32Tile>(tid, f, d.out, lo, hi, (float*) d.y + row * d.ld, d.ld, mask, z, p.z_ld, sz);
         else
-            expand_head_smem_col1<R, false, kWideRow32Tile>(tid, f, d.out, lo, hi, (Y*) d.y + row * d.ld, d.ld, mask, z, p.z_ld, sz);
+            expand_head_smem_col1<R, false, kWideRow32Tile>(tid, f, d.out, lo, hi, (float*) d.y + row * d.ld, d.ld, mask, z, p.z_ld, sz);
     });
 }
 
 /// The whole step of one row in one launch: 4 warp-pairs compute ranks in parallel, then vectorized expand writes y.
-template <class X, class Y>
+template <class X>
 __global__ void step_kernel(const __grid_constant__ Args p) {
     pdl_wait();
-    step_stage<X, Y>(p, (int) blockIdx.x, (int) blockIdx.y, (int) threadIdx.x);
+    step_stage<X>(p, (int) blockIdx.x, (int) blockIdx.y, (int) threadIdx.x);
 }
 
 /// Two-warp (64-thread) single-row decode z kernel using exact 256-lane reduction order.
@@ -219,144 +217,146 @@ __global__ void __launch_bounds__(kThreads, 2) y_vec4_kernel(const __grid_consta
 }
 
 /// One-warp direct-z C == 1 y_kernel for narrow decode.
-template <int R, class Y>
+template <int R>
 __global__ void __launch_bounds__(kDecodeTile, 16) y_decode_kernel(const __grid_constant__ Args p) {
     pdl_wait();
-    y_decode_stage<R, Y>(p, (int) blockIdx.x, (int) blockIdx.y, (int) threadIdx.x);
+    y_decode_stage<R>(p, (int) blockIdx.x, (int) blockIdx.y, (int) threadIdx.x);
 }
 
 /// Single-pass 32-row wide-head y_kernel staging z in shared memory.
-template <class Y>
 __global__ void __launch_bounds__(kWideRow32Tile, 2) y_head32_kernel(const __grid_constant__ Args p) {
     pdl_wait();
-    y_head32_stage<Y>(p, (int) blockIdx.x, (int) blockIdx.y, (int) threadIdx.x);
+    y_head32_stage(p, (int) blockIdx.x, (int) blockIdx.y, (int) threadIdx.x);
 }
 
 int padded(int rank) { return (rank + kRanks - 1) / kRanks * kRanks; }
 
+template <int R, int G, class X>
+void z_256_launch(const Args& p, cudaStream_t s) {
+    const int groups = (p.z_ld + G - 1) / G;
+    const dim3 grid((unsigned) (p.n * groups), (unsigned) ((p.rows + R - 1) / R));
+    launch_pdl(z_256_kernel<R, G, X>, grid, kThreads, 0, s, p);
+}
+
 template <class X>
-void z_launch(const Args& p, int max_rank, cudaStream_t s) {
-    const auto go256 = [&](auto r_tag, auto g_tag) {
-        constexpr int RR = decltype(r_tag)::value, GG = decltype(g_tag)::value;
-        const int groups = (p.z_ld + GG - 1) / GG;
-        const dim3 grid((unsigned) (p.n * groups), (unsigned) ((p.rows + RR - 1) / RR));
-        launch_pdl(z_256_kernel<RR, GG, X>, grid, kThreads, 0, s, p);
-    };
-    if (p.chunk) {
-        if (max_rank >= 8 && p.in >= kPairK && (!std::is_same_v<X, float> || p.in < 4096)) {
-            constexpr int R = 8, G = 8;
-            const int groups = (p.z_ld + G - 1) / G;
-            const dim3 grid((unsigned) (p.n * groups), (unsigned) ((p.rows + R - 1) / R));
-            launch_pdl(z_chunk_smem_kernel<X>, grid, kThreads, 0, s, p);
-        } else if (max_rank >= 16 && std::is_same_v<X, float>) {
-            go256(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{});
-        } else if (max_rank >= 8) {
-            go256(std::integral_constant<int, 16>{}, std::integral_constant<int, 8>{});
-        } else {
-            go256(std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{});
-        }
+void z_chunk_launch(const Args& p, int max_rank, cudaStream_t s) {
+    if (max_rank >= 8 && p.in >= kPairK && (!std::is_same_v<X, float> || p.in < 4096)) {
+        constexpr int R = 8, G = 8;
+        const int groups = (p.z_ld + G - 1) / G;
+        const dim3 grid((unsigned) (p.n * groups), (unsigned) ((p.rows + R - 1) / R));
+        launch_pdl(z_chunk_smem_kernel<X>, grid, kThreads, 0, s, p);
         return;
     }
+    if constexpr (std::is_same_v<X, float>) {
+        if (max_rank >= 16) return z_256_launch<8, 16, X>(p, s);
+    }
+    if (max_rank >= 8) z_256_launch<16, 8, X>(p, s);
+    else z_256_launch<16, 4, X>(p, s);
+}
+
+template <class X>
+void z_window_launch(const Args& p, cudaStream_t s) {
     if (p.rows == 1) {
         const dim3 grid((unsigned) (p.n * p.z_ld), 1u);
         launch_pdl(z_pair_kernel<1, 1, X>, grid, 64, 0, s, p);
         return;
     }
     const int nr = p.n * p.z_ld;
-    if (p.rows <= 8) {
-        if (nr >= 192) go256(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
-        else if (nr >= 64) go256(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
-        else go256(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{});
-    } else {
-        const int work8 = nr * ((p.rows + 7) / 8);
-        if (work8 >= 768) go256(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{});
-        else if (nr >= 48) go256(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
-        else if (nr >= 16) go256(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
-        else go256(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{});
-    }
+    const bool narrow = p.rows <= 8;
+    if (!narrow && nr * ((p.rows + 7) / 8) >= 768) z_256_launch<8, 8, X>(p, s);
+    else if (nr >= (narrow ? 192 : 48)) z_256_launch<4, 4, X>(p, s);
+    else if (nr >= (narrow ? 64 : 16)) z_256_launch<4, 2, X>(p, s);
+    else z_256_launch<4, 1, X>(p, s);
+}
+
+Args laid_out(const Args& p, int tile) {
+    Args q = p;
+    for (int i = 0; i < q.n; ++i) q.first[i + 1] = q.first[i] + (q.d[i].out + tile - 1) / tile;
+    return q;
+}
+
+template <int R, class Y>
+void y_vec4_launch(const Args& p, cudaStream_t s) {
+    const Args q = laid_out(p, kTile);
+    const dim3 grid((unsigned) q.first[q.n], (unsigned) ((q.rows + R - 1) / R));
+    launch_pdl(y_vec4_kernel<R, kTile, Y>, grid, kThreads, 0, s, q);
 }
 
 template <class Y>
-void y_launch(const Args& p, bool wide, int max_rank, int total_out, cudaStream_t s) {
-    Args q = p;
-    auto set_first = [&](int tile) {
-        for (int i = 0; i < q.n; ++i) q.first[i + 1] = q.first[i] + (q.d[i].out + tile - 1) / tile;
-    };
-    if (q.chunk) {
-        set_first(kTile);
-        if (max_rank <= 8) {
-            const dim3 grid((unsigned) q.first[q.n], (unsigned) ((q.rows + 7) / 8));
-            launch_pdl(y_vec4_kernel<8, kTile, Y>, grid, kThreads, 0, s, q);
-        } else {
-            const dim3 grid((unsigned) q.first[q.n], (unsigned) ((q.rows + kChunkRows - 1) / kChunkRows));
-            launch_pdl(y_vec4_kernel<kChunkRows, kTile, Y>, grid, kThreads, 0, s, q);
-        }
+void y_chunk_launch(const Args& p, int max_rank, cudaStream_t s) {
+    if (max_rank <= 8) y_vec4_launch<8, Y>(p, s);
+    else y_vec4_launch<kChunkRows, Y>(p, s);
+}
+
+void y_window_launch(const Args& p, bool wide, int max_rank, int total_out, cudaStream_t s) {
+    if (wide && p.rows > 16 && max_rank >= 32) {
+        const Args q = laid_out(p, kWideRow32Tile);
+        const dim3 grid((unsigned) q.first[q.n], (unsigned) ((q.rows + 31) / 32));
+        launch_pdl(y_head32_kernel, grid, kWideRow32Tile, 0, s, q);
     } else if (wide) {
-        if (q.rows > 16 && max_rank >= 32) {
-            set_first(kWideRow32Tile);
-            const dim3 grid((unsigned) q.first[q.n], (unsigned) ((q.rows + 31) / 32));
-            launch_pdl(y_head32_kernel<Y>, grid, kWideRow32Tile, 0, s, q);
-        } else {
-            set_first(kTile);
-            const int R = q.rows == 1 ? 1 : (q.rows <= 4 ? 4 : (q.rows <= 12 || max_rank <= 64 ? 8 : kChunkRows));
-            const dim3 grid((unsigned) q.first[q.n], (unsigned) ((q.rows + R - 1) / R));
-            if (R == 1) launch_pdl(y_vec4_kernel<1, kTile, Y>, grid, kThreads, 0, s, q);
-            else if (R == 4) launch_pdl(y_vec4_kernel<4, kTile, Y>, grid, kThreads, 0, s, q);
-            else if (R == 8) launch_pdl(y_vec4_kernel<8, kTile, Y>, grid, kThreads, 0, s, q);
-            else launch_pdl(y_vec4_kernel<kChunkRows, kTile, Y>, grid, kThreads, 0, s, q);
-        }
+        if (p.rows == 1) y_vec4_launch<1, float>(p, s);
+        else if (p.rows <= 4) y_vec4_launch<4, float>(p, s);
+        else if (p.rows <= 12 || max_rank <= 64) y_vec4_launch<8, float>(p, s);
+        else y_vec4_launch<kChunkRows, float>(p, s);
     } else {
-        set_first(kDecodeTile);
+        const Args q = laid_out(p, kDecodeTile);
         const int R = q.rows == 1 ? 1 : (q.rows <= 8 || total_out <= 2048 ? 4 : 8);
         const dim3 grid((unsigned) q.first[q.n], (unsigned) ((q.rows + R - 1) / R));
-        if (R == 1) launch_pdl(y_decode_kernel<1, Y>, grid, kDecodeTile, 0, s, q);
-        else if (R == 4) launch_pdl(y_decode_kernel<4, Y>, grid, kDecodeTile, 0, s, q);
-        else launch_pdl(y_decode_kernel<8, Y>, grid, kDecodeTile, 0, s, q);
+        if (R == 1) launch_pdl(y_decode_kernel<1>, grid, kDecodeTile, 0, s, q);
+        else if (R == 4) launch_pdl(y_decode_kernel<4>, grid, kDecodeTile, 0, s, q);
+        else launch_pdl(y_decode_kernel<8>, grid, kDecodeTile, 0, s, q);
     }
 }
 
 template <class X>
-void step_launch(const Args& p, Num y_num, cudaStream_t s) {
+void step_launch(const Args& p, cudaStream_t s) {
     const dim3 grid((unsigned) p.first[p.n], (unsigned) p.rows);
-    if (y_num == Num::F32) launch_pdl(step_kernel<X, float>, grid, kThreads, 0, s, p);
-    else if constexpr (std::is_same_v<X, int32_t>) throw std::invalid_argument("adapter: an embedding's rows are FP32");
-    else launch_pdl(step_kernel<X, __nv_bfloat16>, grid, kThreads, 0, s, p);
+    launch_pdl(step_kernel<X>, grid, kThreads, 0, s, p);
 }
 
-/// `run` with a value of the rows' type.
-template <class Run>
-void typed(Num t, const Run& run) {
-    if (t == Num::F32) run(float{});
-    else if (t == Num::F16) run(__half{});
-    else run(__nv_bfloat16{});
-}
-
-/// Launches rows 0 .. p.rows - 1 (at most 65535, a grid's height). The step takes one launch or two; its bits are the same.
-void step(Args& p, Num x_num, Num y_num, const Scratch& scratch, void* stream) {
-    const auto s = (cudaStream_t) stream;
+/// Launches rows 0 .. p.rows - 1 (at most 65535, a grid's height) of a decode window. The step takes one launch or two; its
+/// bits are the same. A window's rows are FP32 or BF16 and its destinations FP32; a prompt chunk's may be FP16 or BF16 too.
+void step_window(Args& p, Num x_num, Num y_num, const Scratch& scratch, cudaStream_t s) {
+    if (x_num == Num::F16 || y_num != Num::F32) basalt::throw_invalid("adapter: unsupported rows of a window");
     const bool in_place = p.d[0].y == p.x;
-    if (p.n < 1 || p.n > kMaxDests || y_num == Num::F16) throw std::invalid_argument("adapter: unsupported launch");
-    if (in_place && p.n != 1) throw std::invalid_argument("adapter: a step on its own input stands alone");
     bool wide = false;
     int total_out = 0;
     for (int i = 0; i < p.n; ++i) {
         wide |= p.d[i].out >= kWide;
         total_out += p.d[i].out;
     }
-    const bool one = !p.chunk && !wide && scratch.max_rank <= kOneLaunch;
-    const auto lay = [&](int tile) {
-        for (int i = 0; i < p.n; ++i) p.first[i + 1] = p.first[i] + (p.d[i].out + tile - 1) / tile;
-    };
-    if (one) {
-        lay(in_place ? p.d[0].out : kTile);
-        typed(x_num, [&](auto x) { step_launch<decltype(x)>(p, y_num, s); });
-    } else {
-        p.z = scratch.z;
-        p.z_ld = padded(scratch.max_rank);
-        if (p.z_ld > 0) typed(x_num, [&](auto x) { z_launch<decltype(x)>(p, scratch.max_rank, s); });
-        if (y_num == Num::F32) y_launch<float>(p, wide, scratch.max_rank, total_out, s);
-        else y_launch<__nv_bfloat16>(p, wide, scratch.max_rank, total_out, s);
+    if (!wide && scratch.max_rank <= kOneLaunch) {
+        p = laid_out(p, in_place ? p.d[0].out : kTile);
+        if (x_num == Num::F32) step_launch<float>(p, s);
+        else step_launch<__nv_bfloat16>(p, s);
+        return;
     }
+    p.z = scratch.z;
+    p.z_ld = padded(scratch.max_rank);
+    if (p.z_ld > 0) {
+        if (x_num == Num::F32) z_window_launch<float>(p, s);
+        else z_window_launch<__nv_bfloat16>(p, s);
+    }
+    y_window_launch(p, wide, scratch.max_rank, total_out, s);
+}
+
+void step_chunk(Args& p, Num x_num, Num y_num, const Scratch& scratch, cudaStream_t s) {
+    p.z = scratch.z;
+    p.z_ld = padded(scratch.max_rank);
+    if (p.z_ld > 0) {
+        if (x_num == Num::F32) z_chunk_launch<float>(p, scratch.max_rank, s);
+        else if (x_num == Num::F16) z_chunk_launch<__half>(p, scratch.max_rank, s);
+        else z_chunk_launch<__nv_bfloat16>(p, scratch.max_rank, s);
+    }
+    if (y_num == Num::F32) y_chunk_launch<float>(p, scratch.max_rank, s);
+    else y_chunk_launch<__nv_bfloat16>(p, scratch.max_rank, s);
+}
+
+void step(Args& p, Num x_num, Num y_num, const Scratch& scratch, void* stream) {
+    if (p.n < 1 || p.n > kMaxDests || y_num == Num::F16) basalt::throw_invalid("adapter: unsupported launch");
+    if (p.d[0].y == p.x && p.n != 1) basalt::throw_invalid("adapter: a step on its own input stands alone");
+    if (p.chunk) step_chunk(p, x_num, y_num, scratch, (cudaStream_t) stream);
+    else step_window(p, x_num, y_num, scratch, (cudaStream_t) stream);
     launched("adapter step");
 }
 
@@ -383,7 +383,7 @@ size_t scratch_floats(int n, int64_t rows, int max_rank) {
 
 void window(const void* x, Num x_num, int64_t x_ld, int in, const Dest* dests, int n, Num y_num, int rows, const RowMap& map,
             const Scratch& scratch, void* stream) {
-    if (rows > kSlab) throw std::invalid_argument("adapter: a window of that many rows");
+    if (rows > kSlab) basalt::throw_invalid("adapter: a window of that many rows");
     if (rows < 1) return;
     Args p = args(x, x_ld, in, dests, n, rows, &map);
     step(p, x_num, y_num, scratch, stream);
@@ -400,10 +400,10 @@ void chunk(const void* x, Num x_num, int64_t x_ld, int in, const Dest* dests, in
 
 void embed_window(const int32_t* ids, int in, const Dest& dest, int rows, const RowMap& map, void* stream) {
     if (rows < 1) return;
-    if (rows > kSlab) throw std::invalid_argument("adapter: a window of that many rows");
+    if (rows > kSlab) basalt::throw_invalid("adapter: a window of that many rows");
     Args p = args(ids, 0, in, &dest, 1, rows, &map);
     p.first[1] = (dest.out + kTile - 1) / kTile;
-    step_launch<int32_t>(p, Num::F32, (cudaStream_t) stream);
+    step_launch<int32_t>(p, (cudaStream_t) stream);
     launched("adapter embedding");
 }
 
@@ -412,7 +412,7 @@ void embed_chunk(const int32_t* ids, int in, const Dest& dest, int64_t rows, voi
         Args p = args(ids + r, 0, in, &dest, 1, (int) std::min<int64_t>(rows - r, kSlab), nullptr);
         p.d[0].y = (float*) dest.y + r * dest.ld;
         p.first[1] = (dest.out + kTile - 1) / kTile;
-        step_launch<int32_t>(p, Num::F32, (cudaStream_t) stream);
+        step_launch<int32_t>(p, (cudaStream_t) stream);
         launched("adapter embedding");
     }
 }

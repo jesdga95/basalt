@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 import queue
+import re
 import threading
 import time
 
@@ -82,6 +83,11 @@ class EngineSolo:
                     yield token
                 return
             except EngineError as e:
+                if not started and str(e) == "bad embeddings file":
+                    version = self.info.get("engine")
+                    if re.fullmatch(r"0\.(?:[0-9]|10)\.[0-9]+", str(version)):
+                        raise EngineError(f"{e}: engine {version} rejected the named media file (SVI1, added in 0.11.0). "
+                                          "Use the engine binary and server from the same release.") from e
                 if not str(e).startswith(MEDIA_NEEDED):
                     raise
                 if cancel.is_set():
@@ -109,10 +115,9 @@ class EngineSolo:
             return
         self._start_read()
         if text is not None:
-            body = text.text
             clip = " clip=1" if text.clip else ""
             payload = (f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
-                       f"{len(body.encode('utf-8'))}{text.header_words()}\n{body}")
+                       f"{text.nbytes}{text.header_words()}\n{text.text}")
         else:
             head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
                 f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"

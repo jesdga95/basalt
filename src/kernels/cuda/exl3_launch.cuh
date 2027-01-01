@@ -1,18 +1,20 @@
-// src/kernels/cuda/exl3_launch.cuh - the launch helpers of exl3_kernels.cu: the rate tables, the rows and pair rows
-// launches, the multi-rate PAIR1 launch and the dequantizer launch.
+// src/kernels/cuda/exl3_launch.cuh - the launch helpers of exl3_kernels.cu: the rate tables, the rows launches, the
+// choice among exl3_pair.cuh's PAIR1 launches and the dequantizer launch.
 #pragma once
 
-#include "exl3_band_pair.cuh"
 #include "exl3_mul1_band_pair.cuh"
 #include "exl3_dequant.cuh"
+#include "exl3_pair.cuh"
 #include "exl3_rows.cuh"
 
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -21,10 +23,6 @@ namespace {
 
 #define EXL3_RATES(X) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(10) X(12) X(14) X(16)
 #define EXL3_ROWS_FALLBACK_RATES(X) X(2) X(3) X(4) X(5) X(10) X(12) X(14) X(16)
-#define STQ_PAIR_RATES(X) X(16) X(18) X(20) X(22) X(24) X(26) X(28) X(30) X(32) X(34) X(36) X(38) X(40) X(42) \
-                          X(44) X(46) X(48) X(50) X(52) X(54) X(56) X(58) X(60) X(62) X(64)
-#define STQ_PAIR_W18_RATES(X) X(44) X(46) X(48) X(50) X(52) X(54) X(56) X(58) X(60) X(62) X(64)
-
 // a band's warps: five where the input's 128-value blocks split evenly over them, six for a 768-wide input (nb == 6), else eight
 template<int NWARP>
 void launch_rows_w(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
@@ -52,25 +50,6 @@ void launch_rows_w(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
     }
 }
 
-template<int NWARP>
-void launch_pair_rows_w(int n, int window, dim3 grid, cudaStream_t s, const RowsArgs& a) {
-    if (window == cpu::kStqPairW18Window) {
-        switch (n) {
-#define X(N) case N: launch_pdl(exl3_rows_kernel<0, N, NWARP, 18>, grid, dim3(32 * NWARP), 0, s, a); break;
-            STQ_PAIR_W18_RATES(X)
-#undef X
-            default: basalt::log::error("basalt", "exl3_expert_grouped: PAIR1 W18 rate %d", n); std::exit(1);
-        }
-        return;
-    }
-    switch (n) {
-#define X(N) case N: launch_pdl(exl3_rows_kernel<0, N, NWARP, 16>, grid, dim3(32 * NWARP), 0, s, a); break;
-        STQ_PAIR_RATES(X)
-#undef X
-        default: basalt::log::error("basalt", "exl3_expert_grouped: PAIR1 rate %d", n); std::exit(1);
-    }
-}
-
 void launch_rows(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
     const int nb = a.n_in / kHad;
     if (nb % 5 == 0) launch_rows_w<5>(k2, grid, s, a);
@@ -79,42 +58,57 @@ void launch_rows(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
     else launch_rows_w<8>(k2, grid, s, a);
 }
 
-void launch_pair_rows(int n, int window, dim3 grid, cudaStream_t s, const RowsArgs& a) {
-    const int nb = a.n_in / kHad;
-    if (nb % 4 == 0) launch_pair_rows_w<4>(n, window, grid, s, a);
-    else if (nb % 5 == 0) launch_pair_rows_w<5>(n, window, grid, s, a);
-    else launch_pair_rows_w<8>(n, window, grid, s, a);
+int pair_v8_warps(int n_in) {
+    const int nb = n_in / kHad;
+    return nb % 4 == 0 ? 4 : nb % 5 == 0 ? 5 : nb % 6 == 0 ? 6 : 8;
 }
-
-template<int NWARP>
-void launch_pair_v8_w(const dim3& grid, cudaStream_t s, const PairV8Args& a, bool use_band_pair, bool low_rate, int wspec) {
-    if (use_band_pair) {
-        if (low_rate) launch_pdl(exl3_pair_bands_v8_kernel<NWARP, true, 16>, grid, dim3(32 * NWARP), 0, s, a);
-        else if (wspec == 18) launch_pdl(exl3_pair_bands_v8_kernel<NWARP, false, 18>, grid, dim3(32 * NWARP), 0, s, a);
-        else if (wspec == 16) launch_pdl(exl3_pair_bands_v8_kernel<NWARP, false, 16>, grid, dim3(32 * NWARP), 0, s, a);
-        else launch_pdl(exl3_pair_bands_v8_kernel<NWARP, false, 0>, grid, dim3(32 * NWARP), 0, s, a);
-    } else {
-        launch_pdl(exl3_pair_rows_v8_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a);
+// launch_pair with the warps the input width takes
+template<class... Rest>
+void launch_pair_warps(const PairV8Args& a, Rest... rest) {
+    switch (pair_v8_warps(a.n_in)) {
+        case 4: launch_pair<4>(a, rest...); break;
+        case 5: launch_pair<5>(a, rest...); break;
+        case 6: launch_pair<6>(a, rest...); break;
+        default: launch_pair<8>(a, rest...); break;
     }
 }
 
-int pair_v8_warps(int n_in) {
-    const int nb = n_in / kHad;
-    return nb % 4 == 0 ? 4 : nb % 5 == 0 ? 5 : 8;
+// every entry point starts with this (exl3_pair.cuh's files are modules of their own)
+void load_modules() { cuda_launch::load_together<load_pair<4>, load_pair<5>, load_pair<6>, load_pair<8>, load_pair_rates>(); }
+
+// Minimum band-pair grid size for full-GPU occupancy: 512 blocks on high-SM cards, scaled to 8 blocks/SM
+// (floor 192) on smaller peer GPUs so 2-3 expert batches still take the cp.async band-pair path.
+inline long long pair_v8_bp_min_blocks() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 512;
+    static std::atomic<int> sm_cache[64] = {};
+    int sm = sm_cache[dev].load(std::memory_order_relaxed);
+    if (sm == 0) {
+        if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sm <= 0) return 512;
+        sm_cache[dev].store(sm, std::memory_order_relaxed);
+    }
+    const long long scaled = (long long) sm * 8;
+    return scaled < 512 ? (scaled < 192 ? 192 : scaled) : 512;
 }
 
 void dispatch_pair_v8(const PairV8Args& a, bool low_rate, int wspec, bool force_band_pair, cudaStream_t s) {
-    // Use the band-pair cp.async kernel whenever the band-pair grid stays populated (>= 512 blocks), or when the
+    // Use the band-pair cp.async kernel whenever the band-pair grid stays populated (>= bp_min blocks), or when the
     // caller's combined mixed-window batch already fills that grid (a small per-window subset must not silently drop
     // to the rows kernel). The rows kernel remains the fallback for genuinely small batches / non-32-multiple shapes.
     const int gy = a.total_groups > 65535 ? 65535 : a.total_groups;
+    const long long bp_min = pair_v8_bp_min_blocks();
     const bool use_band_pair =
-        (a.n_out % 32 == 0) && gy > 0 && (force_band_pair || ((long long) a.n_mat * (a.n_out / 32) * gy >= 512));
+        (a.n_out % 32 == 0) && gy > 0 && (force_band_pair || ((long long) a.n_mat * (a.n_out / 32) * gy >= bp_min));
+    if (use_band_pair && !low_rate && wspec == 0) {
+        for (int i = 0; i < a.n_buckets; ++i) {
+            if (a.buckets[i].window == cpu::kStqPairW18Window) {
+                basalt::log::error("basalt", "dispatch_pair_v8: W18 bucket reached WSPEC=0 band-pair kernel");
+                std::exit(1);
+            }
+        }
+    }
     const dim3 grid((unsigned) (a.n_mat * (a.n_out / (use_band_pair ? 32 : 16))), (unsigned) gy);
-    const int warps = pair_v8_warps(a.n_in);
-    if (warps == 4) launch_pair_v8_w<4>(grid, s, a, use_band_pair, low_rate, wspec);
-    else if (warps == 5) launch_pair_v8_w<5>(grid, s, a, use_band_pair, low_rate, wspec);
-    else launch_pair_v8_w<8>(grid, s, a, use_band_pair, low_rate, wspec);
+    launch_pair_warps(a, grid, use_band_pair, low_rate, wspec, s);
 }
 
 bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* grp_idx,
@@ -167,7 +161,8 @@ bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_st
 
     const int gy_tot = total > 65535 ? 65535 : total;
     const bool bp_geom = n_out % 32 == 0;
-    const bool bp_total = bp_geom && ((long long) n_mat * (n_out / 32) * gy_tot >= 512);
+    const long long bp_min = pair_v8_bp_min_blocks();
+    const bool bp_total = bp_geom && ((long long) n_mat * (n_out / 32) * gy_tot >= bp_min);
     if (!bp_total) {
         // One v8 rows kernel over all buckets (it handles W16/W18 buckets together); no band-pair grid to populate.
         PairV8Args a = init_args();
@@ -179,9 +174,9 @@ bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_st
         return true;
     }
 
-    // At eight warps, carrying both extractors spills registers on CUDA 13.0.
+    // Carrying both W16 and W18 extractors in WSPEC=0 spills 88 bytes/thread on SM120 / CUDA 13.5 even at 4 warps.
     // Keep W16 and W18 in separate launches without changing the occupancy target.
-    const bool split_windows = h18_c && (low_c || h16_c) && pair_v8_warps(n_in) == 8;
+    const bool split_windows = h18_c && (low_c || h16_c);
     auto launch_subset = [&](int which, bool low_rate, int wspec) {
         PairV8Args a = init_args();
         int pos = 0, nb = 0;
@@ -222,17 +217,8 @@ bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_st
         } else {
             launch_subset(2, false, 16);
         }
-    } else if (low_c == 0 && h16_c == 0) {
-        launch_subset(4, false, 18);  // pure W18: single-window specialized kernel
     } else {
-        // Mixed W16/W18 windows: keep them together in the mixed kernel (full occupancy, one launch), except a
-        // large low-rate subset which takes the LOW_RATE kernel ahead of the mixed high-rate kernel.
-        if (split_low) {
-            launch_subset(1, true, 16);
-            launch_subset(2 | 4, false, 0);
-        } else {
-            launch_subset(1 | 2 | 4, false, 0);
-        }
+        launch_subset(4, false, 18);  // pure W18: single-window specialized kernel (mixed W18 is handled by split_windows)
     }
     return true;
 }
@@ -252,36 +238,19 @@ void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
     }
     a.nm = nm;
     if (base <= 0) return;
+    load_modules();
     if (cpu::stq_pair_supported(type)) {   // PAIR1: the same launch, the pair codebook and the pair-major tile order
         const int n = cpu::stq_pair_n(type);
-        if (cpu::stq_pair_window(type) == cpu::kStqPairW18Window) {
-            switch (n) {
-#define X(N)                                                                                        \
-    case N:                                                                                         \
-        exl3_dequant_kernel<0, N, 18><<<(unsigned) base, kDqT, 0, s>>>(a);                           \
-        break;
-                STQ_PAIR_W18_RATES(X)
-#undef X
-                default: basalt::log::error("basalt", "exl3 dequantizer: PAIR1 W18 type %d", type); std::exit(1);
-            }
-        } else {
-            switch (n) {
-#define X(N)                                                                                        \
-    case N:                                                                                         \
-        exl3_dequant_kernel<0, N><<<(unsigned) base, kDqT, 0, s>>>(a);                               \
-        break;
-                STQ_PAIR_RATES(X)
-#undef X
-                default: basalt::log::error("basalt", "exl3 dequantizer: PAIR1 type %d", type); std::exit(1);
-            }
-        }
+        const PairRow r = kPairRows[(n - cpu::kStqPairMinN) / 2];
+        const DqPair p{n, (1u << cpu::stq_pair_window(type)) - 1u, r.mult, r.mask0, pair_mask1_rot3(r)};
+        exl3_dequant_pair_kernel<<<(unsigned) base, kDqT, 0, s>>>(a, p);
         check("exl3 dequantizer");
         return;
     }
     switch (cpu::exl3_k2(type)) {
 #define X(K2)                                                                                 \
     case K2:                                                                                  \
-        exl3_dequant_kernel<K2, 0><<<(unsigned) base, kDqT, 0, s>>>(a);                        \
+        exl3_dequant_kernel<K2><<<(unsigned) base, kDqT, 0, s>>>(a);                           \
         break;
         EXL3_RATES(X)
 #undef X

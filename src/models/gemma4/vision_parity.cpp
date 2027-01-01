@@ -8,11 +8,11 @@
 // N encodes after a first one (the picture's bytes to the card and the rows back included). --cells: the soft-token budget
 // (default 280, the model's). Exit status 1 when an encode fails.
 #include "basalt/core/model_file.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 #include "basalt/vision/mmproj.hpp"
 #include "models/gemma4/vision.hpp"
 
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>

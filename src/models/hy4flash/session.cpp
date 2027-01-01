@@ -30,6 +30,7 @@ Session::~Session() {
         if (stream_) cudaStreamSynchronize(stream_);
         if (ra_st_) cudaStreamSynchronize(ra_st_);
         ring_close();
+        release_kv_stage();
         if (big_.rows) big_.release();
         if (tier_ && tier_->pool()) tier_->pool()->warm_stop();
         release_slot_state();
@@ -51,7 +52,7 @@ Session::~Session() {
         if (copy_) cudaStreamDestroy(copy_);
         if (ids_st_) cudaStreamDestroy(ids_st_);
         if (ra_st_) cudaStreamDestroy(ra_st_);
-        if (blas_) cublasDestroy(blas_);
+        if (stq_lt_) cublasLtDestroy(stq_lt_);
         if (stream_) cudaStreamDestroy(stream_);
         sc_.reset();
     }
@@ -158,9 +159,9 @@ bool Session::init_card(int card, std::string& err) {
         for (Stage& b : stq_stage_)
             if (cudaEventCreateWithFlags(&b.copied, cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&b.done, cudaEventDisableTiming) != cudaSuccess) ok = false;
-    if (ok && m_.has_stq_layers() && cublasCreate(&blas_) != CUBLAS_STATUS_SUCCESS) {
-        blas_ = nullptr;
-        err = "cannot create the cuBLAS handle";
+    if (ok && m_.has_stq_layers() && !m_.all_stq_pair1() && cublasLtCreate(&stq_lt_) != CUBLAS_STATUS_SUCCESS) {
+        stq_lt_ = nullptr;
+        err = "cannot create the cuBLASLt handle";
         return false;
     }
     // the forward scratch: the first session of a card allocates it, the rest share it
@@ -187,8 +188,8 @@ bool Session::init_card(int card, std::string& err) {
     core::PooledKv& pk = pk_[(size_t) card];
     for (int l = 0; ok && l < g_.n_layers; ++l) {
         if (m_.card_of(l) != card || g_.swa[(size_t) l]) continue;
-        cache_[(size_t) l] = (uint8_t*) pk.add((uint64_t) sparse_row_bytes(), ctx, err);
-        ipool_[(size_t) l] = (uint16_t*) pk.add(pool_cell(), ctx, err);
+        cache_[(size_t) l] = (uint8_t*) pk.add((uint64_t) sparse_row_bytes(), ctx, err, m_.kv_host_vmm());
+        ipool_[(size_t) l] = (uint16_t*) pk.add(pool_cell(), ctx, err, false);
         if (!cache_[(size_t) l] || !ipool_[(size_t) l]) return false;
     }
     {
@@ -228,6 +229,32 @@ model::Result Session::prepare() {
     for (int c = 0; c < ncards; ++c) {
         set_card(c);
         if (!ensure_tier_staging(e)) { set_card(0); return {model::Status::Error, "hy4flash: " + e}; }
+    }
+    if (ncards > 1) {
+        std::vector<int> open_cards;
+        std::vector<std::shared_ptr<core::ExpertTier>> built;
+        std::vector<core::ExpertTier::SplitStage> stages;
+        for (int c = 0; c < ncards; ++c) {
+            if (m_.shared_tier(c).tier) continue;
+            open_cards.push_back(c);
+            built.push_back(std::make_shared<core::ExpertTier>(m_.tier_spec(c)));
+            stages.push_back({built.back().get(), tier_reserve(), m_.shared_tier(c).h_rows, m_.card_device(c)});
+        }
+        if (!stages.empty()) {
+            core::LoadPlan* reads = m_.planning();
+            if (reads == nullptr) {
+                set_card(0);
+                return {model::Status::Error, "hy4flash: the expert tier opens only while the model starts"};
+            }
+            core::PeerExperts::set_capacity((int64_t) m_.batch_rows() * g_.n_used);
+            if (!core::ExpertTier::open_split(stages, *reads, e)) {
+                set_card(0);
+                return {model::Status::Error, "hy4flash: " + e};
+            }
+            for (size_t i = 0; i < open_cards.size(); ++i) m_.shared_tier(open_cards[i]).tier = std::move(built[i]);
+            if (auto* pool = m_.shared_tier(open_cards[0]).tier->pool(); pool && pool->groups() == 0)
+                pool->split_by_groups(platform::cpu_l3_groups(/*respect_affinity=*/true));
+        }
     }
     for (int c = 0; c < ncards; ++c) {
         set_card(c);
@@ -344,7 +371,7 @@ void Session::store_card(CardState& a) {
     a.stream = stream_; a.copy = copy_; a.ids_st = ids_st_; a.ra_st = ra_st_;
     a.ev = ev_; a.eng_ev = eng_ev_; a.ra_ev = ra_ev_; a.ids_ev = ids_ev_; a.ids_done = ids_done_;
     a.h_done[0] = h_done_[0]; a.h_done[1] = h_done_[1];
-    a.blas = blas_; a.stq_stage_seq = stq_stage_seq_; a.stq_dq_seq = stq_dq_seq_;
+    a.stq_lt = stq_lt_; a.stq_stage_seq = stq_stage_seq_; a.stq_dq_seq = stq_dq_seq_;
     a.ra_mark = ra_mark_; a.rope_dev = rope_dev_;
     a.fin = fin_; a.logits = logits_; a.lp = lp_; a.pick = pick_; a.pick_h = pick_h_;
     a.h_x = h_x_; a.h_rows = h_rows_; a.d_x = d_x_; a.d_rows = d_rows_;
@@ -367,7 +394,7 @@ void Session::load_card(CardState& b) {
     stream_ = b.stream; copy_ = b.copy; ids_st_ = b.ids_st; ra_st_ = b.ra_st;
     ev_ = b.ev; eng_ev_ = b.eng_ev; ra_ev_ = b.ra_ev; ids_ev_ = b.ids_ev; ids_done_ = b.ids_done;
     h_done_[0] = b.h_done[0]; h_done_[1] = b.h_done[1];
-    blas_ = b.blas; stq_stage_seq_ = b.stq_stage_seq; stq_dq_seq_ = b.stq_dq_seq;
+    stq_lt_ = b.stq_lt; stq_stage_seq_ = b.stq_stage_seq; stq_dq_seq_ = b.stq_dq_seq;
     ra_mark_ = b.ra_mark; rope_dev_ = b.rope_dev;
     fin_ = b.fin; logits_ = b.logits; lp_ = b.lp; pick_ = b.pick; pick_h_ = b.pick_h;
     h_x_ = b.h_x; h_rows_ = b.h_rows; d_x_ = b.d_x; d_rows_ = b.d_rows;
@@ -439,9 +466,11 @@ core::KvFloorShape Hy4Model::kv_floor_shape(int card) const {
     s.label = cards() > 1 ? "CUDA" + std::to_string(card_device(card)) : std::string();
     s.plan.slots = sessions();
     s.plan.context = ctx;
+    const bool host_vmm = kv_host_vmm_;
     s.plan.conv = [=](int64_t p) {
         const uint64_t q = (uint64_t) std::min(p, ctx);
-        return core::kv_pages(fixed, gran) + (uint64_t) sparse * (core::kv_pages(q * row, gran) + core::kv_pages(q * key, gran));
+        const uint64_t latent = host_vmm ? 0 : core::kv_pages(q * row, gran);
+        return core::kv_pages(fixed, gran) + (uint64_t) sparse * (latent + core::kv_pages(q * key, gran));
     };
     s.after = core::ExpertTier::least_free(tier_spec(card), expert_tier_reserve());   // the tier's staging is pinned host memory
     return s;
