@@ -64,17 +64,19 @@ tp_allreduce_f32_1blk_kernel(const float* in_local, float* out,
     }
 }
 
-// The same sum over host memory, for 1..8 rows of 2,048 (TpSync::my_lines).  PCIe keeps a read request behind the
-// writes posted before it, so a card that sends its whole partial first reads the peer's only once the link is drained.
-// Here each thread sends step k, asks for the peer's step k and waits for step k - kAhead before it sends the next: few
-// writes are ever queued and both directions of the link run at once.  No fence and no signal: a word holds two FP32,
-// its top bit lent to the turn's tag; the 32 lent bits of a warp travel in a word of their own, with the turn.  The sum
-// is tp_allreduce_f32_1blk_kernel's, bit for bit.  A thread stores only sums of values it loaded itself, so `out` may be
-// `in_local` without a signal between the blocks.
+// The same sum, bit for bit, for 1..8 rows of 2,048 over host memory (TpSync::my_lines).  PCIe keeps a read request
+// behind the writes posted before it, so a card that sends its whole partial first reads the peer's only once the link is
+// drained.  Here a thread sends a step, asks for the peer's same step and waits for it before it sends the next one: few
+// writes are ever queued, and both directions of the link run at once.  No fence and no signal: a word holds two FP32 and
+// lends its top bit to the turn's tag; the 32 lent bits of a warp travel in a word of their own, with the turn.
+// A thread stores only sums of values it loaded itself, so `out` may be `in_local` without a signal between the blocks.
+// A block that misses a word stores nothing.  The others may have stored their part: the wait that gave up marks the pair
+// as failed and the host drops the window, as after a flag that never came.
 __global__ void __launch_bounds__(512)
 tp_allreduce_f32_lines_kernel(const float* in_local, float* out, const uint64_t* my_ring, uint64_t* peer_ring, int n_words,
                               int rank, uint64_t* epoch, const uint32_t* abort_flag, uint32_t* timeout_flag) {
-    constexpr int kSteps = 4, kStride = 2048, kAhead = 1;   // four blocks of 512 threads
+    // a step is a word for each thread of four blocks of 512; it goes out once the peer's step kAhead before it is in
+    constexpr int kSteps = 4, kStride = 2048, kAhead = 1;
     constexpr uint64_t kTop = 1ull << 63;
     __shared__ uint64_t s_ep;
     __shared__ uint32_t s_lent[kSteps * 16];
