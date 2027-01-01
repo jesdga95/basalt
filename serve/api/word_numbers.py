@@ -7,6 +7,8 @@ import re
 import typing
 from xml.etree import ElementTree
 
+from serve.api.word_math import M as _M
+
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 # No words of the paragraph: its settings, a text box again for old readers, what a change took away, a pronunciation.
@@ -339,11 +341,11 @@ class _Count:
 def _first_words(node) -> tuple | None:
     """(element, index) of the first words of a paragraph, which may come after a text box anchored in front of them."""
     for at, child in enumerate(node):
-        if child.tag in (f"{_W}tab", f"{_W}noBreakHyphen") or child.tag == f"{_W}t" and child.text:
+        if child.tag in (f"{_W}tab", f"{_W}noBreakHyphen") or child.tag in (f"{_W}t", f"{_M}t") and child.text:
             return node, at
         found = _first_words(child) if child.tag not in _APART else None
         if found is not None:
-            return found
+            return (node, at) if child.tag in (f"{_M}oMathPara", f"{_M}oMath") else found     # in front of an equation, not in it
     return None
 
 
