@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import multiprocessing
 import os
 import re
 import sys
@@ -484,7 +483,7 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
     job = Job(w)
     hist = [None]
     ok = False
-    pool = None if dry else multiprocessing.Pool(a.workers)
+    pool = None if dry else S.worker_pool(a.workers)
     try:
         with tempfile.TemporaryDirectory() as tmp:
             print("planning sections:" if dry else "writing sections:", flush=True)
@@ -566,7 +565,7 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
         raise SystemExit(f"convert: {e}")
     finally:
         if pool is not None:
-            pool.terminate()
+            pool.shutdown(wait=False, cancel_futures=True)
         if not ok and not dry:
             try:
                 w.f.close()
@@ -647,7 +646,7 @@ def verify(pack: str, first_gguf, workers: int = 16, hf_dir=None) -> bool:
     if m.section("experts")[1] != plan.expert_bytes:
         bad("the experts section has the wrong size")
     dense = plan.dense()
-    with multiprocessing.Pool(workers) as pool:
+    with S.worker_pool(workers) as pool:
         if compare(view("dense"), 0, dense.chunks(), "dense", bad) != m.section("dense")[1]:
             bad("the dense section has the wrong size")
         if m.read("dense.index") != dense.index_text():
