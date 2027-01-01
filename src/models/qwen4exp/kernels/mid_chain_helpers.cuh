@@ -124,6 +124,3 @@ __device__ __forceinline__ void stamp_at(const MP& p, int b, int pt) {
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     p.stamps[((size_t) p.lay * kMidStampCtas + b) * kMidStampPts + pt] = t;
 }
-
-// TM: the window's rows
-template <int TM, int FQ, int FZ, int FO, bool ST>
