@@ -168,9 +168,9 @@ vision-external.doc = {binary = "serve", default = "off", text = "The server tak
 vision-gpu.flag = {value = "N", type = "int", default = -1, models = ["mistral5", "museglimmer", "hy4flash"]}
 vision-gpu.help = "with --vision: the card (as --gpu numbers them) of the in-engine image\nencoder (default: the main card)"
 vision-gpu.doc = {binary = "CLI, serve", type = "GPU number", default = "the main card", text = "Mistral 5 Nano, Muse Glimmer and Hy4-flash: the card the in-engine image encoder runs on (`--vision`); on another card its weights, streams and region stay resident there, and encodes run on a worker beside the decode slots."}
-drafter-gpu.flag = {value = "N", type = "int", default = -1, models = ["museglimmer"]}
+drafter-gpu.flag = {value = "N", type = "int", default = -1, models = ["museglimmer", "hy4flash"]}
 drafter-gpu.help = "the card (as --gpu numbers them) of the drafter on another card (default:\nthe main card)"
-drafter-gpu.doc = {binary = "CLI, serve", default = "the main card", text = "Muse Glimmer: the card its DFlash 2 drafter and its rings run on; the tap projection and selector stay with the model."}
+drafter-gpu.doc = {binary = "CLI, serve", default = "the main card", text = "Muse Glimmer and Hy4-flash: the card the drafter runs on. Muse Glimmer keeps its DFlash 2 tap projection and selector on the model; Hy4-flash copies the target head to the drafter's card and stages the target cache rows through pinned host memory."}
 no-prompt-skip.flag = {models = ["deepseek41"]}
 no-prompt-skip.help = "a model that stops far prompt rows short runs them through every layer: slower\nreads, the same math from the last prompt token on, another batch shape's rounding"
 no-prompt-skip.doc = {type = "switch", default = "off", text = "DeepSeek only. Run every row through every layer, the last one up to its attention. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"}

@@ -49,6 +49,9 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     m.tier_n_ = {g.n_layers - g.n_dense, g.n_layers - g.n_dense};
     const auto row = kv_row_format(ask.kv);
     m.kv_row_ = row;
+    const core::Json* dmeta = m.pack_.file.meta().get("dfly2");
+    const bool has_dfly = dmeta && dmeta->is_object();
+    const bool drafter_off = req.draft && has_dfly && req.drafter_gpu >= 0 && req.drafter_gpu != ask.cards[0].device;
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     p.kv = ask.kv;
     p.context = want;
@@ -76,9 +79,24 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         const uint64_t past = !t.shape.empty() && prefill::mmq::supported(type) ? prefill::mmq::read_past_bytes(type, (int64_t) t.shape[0]) : 0;
         c.weights += core::cuda_malloc_bytes(bytes + past);
     }
-    if (req.draft) {
+    uint64_t drafter_weights = 0, drafter_workspace = 0, drafter_pinned = 0;
+    if (req.draft && has_dfly) {
         uint64_t dfly = 0;
-        if (dfly_weight_bytes(m.pack_, dfly, err)) c.weights += dfly;
+        std::string derr;
+        if (drafter_off) {
+            DflyRunnerSizes sizes;
+            if (!dfly_weight_bytes(m.pack_, dfly, derr) ||
+                !dfly_runner_sizes(m.pack_, g.idx_top_k + g.idx_pool, row, sizes, derr)) {
+                p.why = "hy4flash: " + derr;
+                return;
+            }
+            const uint64_t sessions = (uint64_t) std::max(req.sessions, 1);
+            drafter_weights = dfly + dfly_head_q8_bytes(m.pack_);
+            drafter_workspace = sizes.device * sessions;
+            drafter_pinned = sizes.pinned * sessions;
+        } else if (dfly_weight_bytes(m.pack_, dfly, derr)) {
+            c.weights += dfly;
+        }
     }
     if (!req.adapters.empty()) {
         adapter::Cost ad_cost;
@@ -92,6 +110,8 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     std::vector<model::CardRoom> tier_rooms = ask.cards;
     uint64_t peer_vision = 0;
     int peer_vision_at = -1;
+    uint64_t peer_drafter_weights = 0, peer_drafter_workspace = 0;
+    int peer_drafter_at = -1;
     if (req.vision && p.why.empty()) {
         const bool off = req.vision_device >= 0 && req.vision_device != ask.cards[0].device;
         if (!off) {
@@ -120,6 +140,27 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             }
         }
     }
+    if (drafter_off && p.why.empty()) {
+        const uint64_t need = drafter_weights + drafter_workspace;
+        int at = -1;
+        for (size_t i = 1; i < ask.cards.size(); ++i)
+            if (ask.cards[i].device == req.drafter_gpu) at = (int) i;
+        if (at >= 0) {   // a peer card: the drafter's bytes come out of the room its expert slots are dealt from
+            if (need > ask.cards[(size_t) at].free) {
+                p.why = "--drafter-gpu " + std::to_string(req.drafter_gpu) + " needs " + std::to_string(need >> 20) +
+                        " MiB, " + std::to_string(ask.cards[(size_t) at].free >> 20) + " MiB are free on GPU " +
+                        std::to_string(req.drafter_gpu);
+            } else {
+                tier_rooms[(size_t) at].free -= need;
+                peer_drafter_weights = drafter_weights;
+                peer_drafter_workspace = drafter_workspace;
+                peer_drafter_at = at;
+            }
+        } else {
+            model::plan_offload(p, ask, "drafter", req.drafter_gpu, drafter_weights, drafter_workspace);
+        }
+        if (p.why.empty()) p.host.pinned += drafter_pinned;
+    }
     if (m.pack_.engram.present) {
         p.host.ple_mode = req.ple_io.empty() ? "direct" : req.ple_io;
         if (req.ple_io == "ram") p.host.ple = m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes;
@@ -130,11 +171,13 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     int sparse = 0;
     for (int l = 0; l < g.n_layers; ++l) sparse += !g.swa[(size_t) l];
     const ctxp::Plan cp = ctxp::plan_context(want, g.context_length, free_w, sparse, row, kv_host_vmm);
-    if (c.weights > c.free) {
-        p.why = "hy4flash: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
-                std::to_string(c.free >> 20) + " MiB are free";
-    } else if (!cp.error.empty()) {
-        p.why = "hy4flash: " + cp.error;
+    if (p.why.empty()) {
+        if (c.weights > c.free) {
+            p.why = "hy4flash: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
+                    std::to_string(c.free >> 20) + " MiB are free";
+        } else if (!cp.error.empty()) {
+            p.why = "hy4flash: " + cp.error;
+        }
     }
     m.ctx_ = want;
     // the caches are elastic: a session backs its first positions at start, the rest from the tier's copies as it grows
@@ -190,6 +233,11 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (peer_vision_at >= 0 && peer_vision_at < (int) p.cards.size()) {   // its expert room already excludes these bytes
         p.cards[(size_t) peer_vision_at].free = ask.cards[(size_t) peer_vision_at].free;
         p.cards[(size_t) peer_vision_at].vision += peer_vision;
+    }
+    if (peer_drafter_at >= 0 && peer_drafter_at < (int) p.cards.size()) {   // its expert room already excludes these bytes
+        p.cards[(size_t) peer_drafter_at].free = ask.cards[(size_t) peer_drafter_at].free;
+        p.cards[(size_t) peer_drafter_at].weights += peer_drafter_weights;
+        p.cards[(size_t) peer_drafter_at].workspace += peer_drafter_workspace;
     }
 }
 

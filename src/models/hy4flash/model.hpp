@@ -164,6 +164,10 @@ public:
     int diag_rows() const { return diag_rows_; }
     /// DFLY HOOK: the drafter's weights (null: none in the pack, or no drafting) and the verify window --spec asked for.
     const DflyWeights* dfly() const { return dfly_.get(); }
+    /// The CUDA device the drafter runs on (the head card unless --drafter-gpu named another; -1 without a drafter).
+    int drafter_device() const { return dfly_ ? dfly_->device() : -1; }
+    /// True when the drafter's weights and scratch live on another card (--drafter-gpu).
+    bool drafter_offloaded() const { return dfly_ && dfly_->device() != card_device(head_card()); }
     int spec() const { return spec_; }
     const std::string& diag_dump() const { return diag_dump_; }
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests.

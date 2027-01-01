@@ -187,6 +187,13 @@ to Q8_0. The KV expansion stays BF16. The drafter then takes 0.56 GiB of GPU mem
 made decoding about 7% faster with no measurable loss in acceptance.
 The target checks every draft, so the drafter's rounding affects speed only. Packs converted earlier need no rebuild.
 
+`--drafter-gpu N` (one card or `gpu-mode peer`) moves the DFly2.1 drafter to card N: its Q8_0/Q4_0 projections, a
+copy of the shared target Q8_0 head and each slot's runner scratch live there, and the plan counts them on that card (or a
+peer card's expert room). The target head's copy is 376 MiB for the 120,832-token vocabulary. The tap and target caches
+stay on the head card, and each block crosses the tap row, gathered target cache rows and draft state through pinned host
+staging ordered by an event, with no peer-access assumption. Drafts are the head-card run's. `gpu-mode split` refuses
+the flag on another card, and `--spec 0` loads no drafter so the flag has no effect.
+
 ## Speed
 
 `basalt-bench -t conv,struct,prose --seed 1` with FP16 KV, DFly2.1 on and `--suffix-draft 0`, on an RTX 5090 alone or with an

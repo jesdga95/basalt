@@ -232,6 +232,12 @@ Model-specific peer behaviour worth knowing when extending:
   by the main card's SM count on both cards. Because its handoff makes drafting cost different, the offloaded drafter's batch
   rounds use the measured round policy (`measured_rounds()`): from four concurrent slots the batch `SpecPolicy` compares
   drafting and one-row rounds for each slot class and turns drafting off where plain rounds give more tokens a millisecond.
+- **Hy4-flash** `--drafter-gpu N` (one card or peer, no split): the DFly2/DFly2.1 drafter's weights, a copy of the target
+  Q8_0 head, its stream and per-session runner scratch live on card N. The tap stays on the head card; each block gathers
+  the selected target cache rows there and crosses the tap row, gathered rows and block state in pinned host staging
+  ordered by a head-stream event, with no peer-access assumption. The rounds are the head-card run's bitwise, and the
+  offload card's plan counts the weights, head copy and per-session scratch. `gpu-mode split` refuses the flag on another
+  card.
 - **Mistral 5** peer and `--vision-gpu N`: the in-engine encoder on card N keeps its weights, stream, cuBLAS handle and
   picture region resident there and runs on a worker, so the main-card decode slots keep running during an encode (the
   host-staged main-card path borrows tier slots and pins its weights in system memory). Its attention is a fused BF16 flash

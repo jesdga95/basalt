@@ -191,6 +191,13 @@ target scores them. DFly can read FP16, FP8, INT8 and NVFP4 sparse rows. The sta
 basalt hy4flash: drafter: 5 layers reading target layers 25..41, 0.66 GiB on the GPU (Q8_0 and Q4_0 projections)
 ```
 
+`--drafter-gpu N` (one card or `gpu-mode peer`) moves the drafter to card N: its projections, a copy of the target's
+Q8_0 head and each slot's block scratch live there, and the plan counts them on that card (or takes them from a peer card's
+expert room). The tap and target caches stay on the head card; each block gathers the selected cache rows there and crosses
+the tap row, the gathered rows and the draft state in pinned host staging, ordered by an event, so the cards need no peer
+access. The drafts are the head-card run's. `gpu-mode split` refuses the flag on another card, and `--spec 0` loads no
+drafter so the flag has no effect.
+
 ## Parallel slots
 
 Slots come from the KV pool: one request runs at a time unless `--max-running N` (the server's `max-running`) asks for up to 64
