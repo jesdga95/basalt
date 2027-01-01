@@ -2,8 +2,10 @@
 #include "basalt/core/sidecar.hpp"
 
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <limits>
 #include <unordered_set>
@@ -25,6 +27,49 @@ bool mul_u64_checked(uint64_t a, uint64_t b, uint64_t& out) {
     return true;
 }
 
+// A sidecar read without the file cache where the platform allows it: once a file has cached reads, NTFS completes its
+// unbuffered ones one at a time (DirectFile::open), and those are the reads the sidecar is for.
+class SidecarFile {
+public:
+    explicit SidecarFile(const std::string& path) : path_(path), direct_(platform::open_unbuffered(path)) {}
+    ~SidecarFile() {
+        if (direct_ >= 0) platform::close_fd(direct_);
+        if (cached_ >= 0) platform::close_fd(cached_);
+    }
+    SidecarFile(const SidecarFile&) = delete;
+    SidecarFile& operator=(const SidecarFile&) = delete;
+
+    bool read(void* dst, uint64_t n, uint64_t off) {
+        if (direct_ >= 0 && read_direct(dst, n, off)) return true;
+        if (cached_ < 0) cached_ = platform::open_fd_utf8(path_);
+        return cached_ >= 0 && platform::pread_all(cached_, dst, n, off);
+    }
+
+private:
+    // Whole blocks into an aligned buffer, as an unbuffered descriptor wants them.
+    bool read_direct(void* dst, uint64_t n, uint64_t off) {
+        const uint64_t lead = off % kSidecarAlign;
+        const uint64_t span = (lead + n + kSidecarAlign - 1) / kSidecarAlign * kSidecarAlign;
+        auto* const buf = (uint8_t*) platform::alloc_aligned((size_t) span, kSidecarAlign);
+        if (buf == nullptr) return false;
+        uint64_t got = 0;
+        while (got < lead + n) {
+            const int64_t r = platform::pread(direct_, buf + got, (size_t) (span - got), off - lead + got);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            got += (uint64_t) r;
+        }
+        const bool ok = got >= lead + n;
+        if (ok) std::memcpy(dst, buf + lead, (size_t) n);
+        platform::free_aligned(buf);
+        return ok;
+    }
+
+    std::string path_;
+    int direct_;
+    int cached_ = -1;
+};
+
 // A run of sidecar bytes and where the same bytes sit in the pack.
 struct Span {
     uint64_t pack_offset;
@@ -41,14 +86,9 @@ bool spot_check(const std::string& sidecar_path, const std::string& pack_path, c
     if (total == 0) return true;
     const uint64_t pages = (total + kPage - 1) / kPage;
     const uint64_t n = std::min<uint64_t>((uint64_t) kSpotPages, pages);
-    const int side_fd = platform::open_fd_utf8(sidecar_path);
-    if (side_fd < 0) {
-        err = "cannot open sidecar: " + sidecar_path;
-        return false;
-    }
+    SidecarFile sidecar(sidecar_path);
     const int pack_fd = platform::open_fd_utf8(pack_path);
     if (pack_fd < 0) {
-        platform::close_fd(side_fd);
         err = "cannot open model pack to check sidecar " + sidecar_path + ": " + pack_path;
         return false;
     }
@@ -60,7 +100,7 @@ bool spot_check(const std::string& sidecar_path, const std::string& pack_path, c
         while (at >= spans[k].bytes) at -= spans[k++].bytes;
         const Span& s = spans[k];
         const uint64_t len = std::min(kPage, s.bytes - at);
-        if (!platform::pread_all(side_fd, a.data(), len, s.sidecar_offset + at) ||
+        if (!sidecar.read(a.data(), len, s.sidecar_offset + at) ||
             !platform::pread_all(pack_fd, b.data(), len, s.pack_offset + at)) {
             err = "cannot read sidecar " + sidecar_path + " or model pack " + pack_path + " for the spot check";
             ok = false;
@@ -71,7 +111,6 @@ bool spot_check(const std::string& sidecar_path, const std::string& pack_path, c
         }
     }
     platform::close_fd(pack_fd);
-    platform::close_fd(side_fd);
     return ok;
 }
 
@@ -107,14 +146,7 @@ bool ple_layout(const std::string& path, uint64_t expected_n_rows, uint64_t expe
 
     if (fsz >= sizeof(PleSidecarHeader)) {
         PleSidecarHeader h{};
-        const int fd = platform::open_fd_utf8(path);
-        if (fd < 0) {
-            err = "cannot open PLE sidecar: " + path;
-            return false;
-        }
-        const bool ok_read = platform::pread_all(fd, &h, sizeof h, 0);
-        platform::close_fd(fd);
-        if (!ok_read) {
+        if (!SidecarFile(path).read(&h, sizeof h, 0)) {
             err = "cannot read PLE sidecar header: " + path;
             return false;
         }
@@ -175,61 +207,46 @@ bool expert_layout(const std::string& path, uint64_t primary_file_bytes, uint64_
     }
 
     if (fsz >= sizeof(ExpertSidecarHeader)) {
-        const int fd = platform::open_fd_utf8(path);
-        if (fd < 0) {
-            err = "cannot open expert spill sidecar: " + path;
-            return false;
-        }
+        SidecarFile file(path);
         ExpertSidecarHeader h{};
-        const bool ok_head = platform::pread_all(fd, &h, sizeof h, 0);
-        if (!ok_head) {
-            platform::close_fd(fd);
+        if (!file.read(&h, sizeof h, 0)) {
             err = "cannot read expert spill sidecar header: " + path;
             return false;
         }
         if (std::memcmp(h.magic, kExpertSidecarMagic, sizeof kExpertSidecarMagic) == 0) {
             if (h.version != kSidecarVersion) {
-                platform::close_fd(fd);
                 err = "unsupported expert spill sidecar version in " + path;
                 return false;
             }
             if (h.n_extents == 0 || h.n_extents > kMaxSidecarExtents) {
-                platform::close_fd(fd);
                 err = "invalid extent count in expert spill sidecar: " + path;
                 return false;
             }
             if (h.data_offset < kSidecarAlign || (h.data_offset % kSidecarAlign) != 0 || h.data_offset > fsz) {
-                platform::close_fd(fd);
                 err = "expert spill sidecar data_offset is invalid or unaligned: " + path;
                 return false;
             }
             const uint64_t table_bytes = (uint64_t) h.n_extents * sizeof(ExpertSidecarExtent);
             if (sizeof(ExpertSidecarHeader) + table_bytes > h.data_offset) {
-                platform::close_fd(fd);
                 err = "expert spill sidecar extent table overflows data_offset: " + path;
                 return false;
             }
             if (section_bytes > 0 && h.source_bytes != section_bytes) {
-                platform::close_fd(fd);
                 err = "expert spill sidecar section size mismatch in " + path + " (got " +
                       std::to_string(h.source_bytes) + ", expected " + std::to_string(section_bytes) + ")";
                 return false;
             }
             if (is_nonzero_digest(expected_section_sha256) && is_nonzero_digest(h.section_sha256) &&
                 std::memcmp(h.section_sha256, expected_section_sha256, 32) != 0) {
-                platform::close_fd(fd);
                 err = "expert spill sidecar SHA-256 does not match the model pack: " + path;
                 return false;
             }
             if ((section_offset % kSidecarAlign) != 0) {
-                platform::close_fd(fd);
                 err = "primary experts section offset is not 4096-byte aligned";
                 return false;
             }
             std::vector<ExpertSidecarExtent> raw_extents(h.n_extents);
-            const bool ok_tbl = platform::pread_all(fd, raw_extents.data(), table_bytes, sizeof(ExpertSidecarHeader));
-            platform::close_fd(fd);
-            if (!ok_tbl) {
+            if (!file.read(raw_extents.data(), table_bytes, sizeof(ExpertSidecarHeader))) {
                 err = "cannot read expert spill sidecar extent table: " + path;
                 return false;
             }
@@ -267,7 +284,6 @@ bool expert_layout(const std::string& path, uint64_t primary_file_bytes, uint64_
             }
             return true;
         }
-        platform::close_fd(fd);
     }
 
     // Headerless fallback: exact full-pack mirror or exact experts-section mirror.
