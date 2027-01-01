@@ -62,6 +62,18 @@ void unit_tests() {
         d.append(taken, 4);
         check(k == 3 && d.propose(3, now) == 3 && std::equal(now, now + 3, ahead) && now[0] == 110 && d.last_match() == match && match == 7,
               "the copy keeps its place and its length across a rename, and looking ahead agrees");
+        const auto agrees = [](SuffixDrafter& d, std::initializer_list<int32_t> taken) {
+            int32_t ahead[3] = {}, now[3] = {};
+            int match = 0;
+            const int k = d.propose_after(taken.begin(), taken.size(), 3, ahead, &match);
+            d.append(taken.begin(), taken.size());
+            return k > 0 && d.propose(3, now) == k && std::equal(now, now + k, ahead) && d.last_match() == match;
+        };
+        const std::initializer_list<int32_t> renamed{100, 101, 102, 103, 9, 104, 105, 106, 107, 9, 108, 109, 110, 111, 112};
+        auto refused = after(renamed), refused_and_on = after(renamed);
+        check(agrees(refused, {7}) && agrees(refused_and_on, {7, 8, 113}), "looking ahead agrees where the reply keeps the old name");
+        auto learned = after({100, 101, 102, 103});
+        check(agrees(learned, {9, 104, 105, 106}), "looking ahead agrees where the rename is learned on the way");
         auto inside = after({100, 101, 102, 103, 9, 9, 9, 104, 105, 106, 107, 9});
         check(proposes(inside, {9, 9, 108}), "a proposal can start inside a longer new name");
         auto kept = after({100, 101, 102, 103, 9, 104, 105, 106, 107, 7, 8, 108, 109, 110});

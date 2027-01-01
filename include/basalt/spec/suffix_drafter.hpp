@@ -151,10 +151,14 @@ private:
     };
     Renames renames_;
     /// The token the cursor expects; enters the rename that stands there. `at` reads the history, `end` is its size.
-    template <class At> int32_t expect(Cursor& c, const At& at, size_t end) const;
-    template <class At> bool follow(Cursor& c, int32_t token, const At& at, size_t end) const;   // false: `token` is not the one expected
-    template <class At> int read(Cursor c, const At& at, size_t end, int max_k, int32_t* out) const;
-    void learn_rename();   // after a break: has the reply come back to its source?
+    template <class At> static int32_t expect(Cursor& c, const Renames& r, const At& at, size_t end);
+    /// False: `token` is not the one expected.
+    template <class At> static bool follow(Cursor& c, const Renames& r, int32_t token, const At& at, size_t end);
+    template <class At> static int read(Cursor c, const Renames& r, const At& at, size_t end, int max_k, int32_t* out);
+    /// One more token of the history, the one at `end`: append() on the drafter's own state, propose_after() on a copy.
+    template <class At> static void advance(Cursor& c, Renames& r, const At& at, size_t end);
+    /// After a break: has the reply come back to its source?
+    template <class At> static void learn_rename(Cursor& c, Renames& r, const At& at, size_t end);
 };
 
 }  // namespace basalt::spec
