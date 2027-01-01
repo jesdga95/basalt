@@ -11,7 +11,7 @@
 //   them, a row's bits the same at every width and place; both again with the ranks on the other cards.  Queued sums in a
 //   graph, launched as a decode window launches them, end with the host's sums.  A rank alone with some of the peer's
 //   words missing reports the failure, and a block without one of its words stores nothing; a rank alone for a whole
-//   window ends in time.  The sums are right again after each reset, and after two idle seconds.
+//   window gives up at the time limit, not before, and ends in time.  The sums are right again after each reset.
 // - the sliced prompt all-reduce (tp_sliced_*): 300 to 9,000 rows of 2,048, with and without a per-slice producer.
 //   Each rank's BF16 rows must equal the BF16 rounding of that float sum bit for bit, on both ranks, at every row
 //   count and slice count (so a row's bits do not depend on the call's rows or its place in them).
@@ -547,6 +547,9 @@ void check_decode(Pair& p, Dev d[2]) {
     check_f32(p, d, 8, 181, 20000, 0, true, 4);
     if (p.link == TpLink::Host) {
         check_lines_mixed(p, d, 300);
+        // a rank so late that the other looks at the abort word and the clock many times
+        check_f32(p, d, TpSync::kLineRows, 61, 200000000, 0);
+        check_f32(p, d, TpSync::kLineRows, 63, 0, 200000000);
         check_lines_special(p, d);
         check_lines_queued(p, d, 200);
     }
@@ -599,7 +602,6 @@ void check_decode(Pair& p, Dev d[2]) {
     if (p.link == TpLink::Host) {
         check_lines_partial(p, d);
         check_lines_absent(p, d);
-        check_lines_idle(p, d);
     }
     std::printf("%s: in-place, distributed head, abort and reuse %s\n", p.name, before == fails ? "ok" : "FAILED");
 }

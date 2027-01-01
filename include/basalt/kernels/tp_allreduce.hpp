@@ -4,8 +4,8 @@
 // Direct peer writes (PUSH) into a 4-slot ring buffer and system-scope release/acquire monotonic epoch flags, so
 // captured CUDA graphs replay without host updates.  The mailboxes and flags sit in the peer's VRAM (TpLink::P2P,
 // UVA + cudaDeviceEnablePeerAccess) or in one mapped pinned host region both cards address (TpLink::Host, for a pair
-// without P2P).  The decode sums of a few rows over host memory have a kernel of their own, without flags
-// (TpSync::my_lines); the other kernels are the same on both links, only the addresses differ.
+// without P2P).  In a host-memory pair opened with `lines`, the decode sums of a few rows have a kernel of their own,
+// without flags (TpSync::my_lines); the other kernels are the same on both links, only the addresses differ.
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -49,9 +49,9 @@ struct TpSync {
     // Host memory with `lines`: the decode all-reduce of 1..kLineRows rows of kLineWidth values as words that carry
     // their own arrival tag, so a card reads the peer's partial while its own is still on the link.  Each row count has
     // a ring of kSlots slots of its own: every word of a slot is written again each turn, so the tag of the turn before
-    // never passes for this one's.  A slot is never written while this rank reads it: the peer writes a slot's next turn
-    // only after three more sums of this row count, and each of those waits for words this rank sends once it is done
-    // with the slot.
+    // never passes for this one's.  Unless a sum failed, a slot is never written while this rank reads it: the peer
+    // writes a slot's next turn only after three more sums of this row count, and each of those waits for words this
+    // rank sends once it is done with the slot.
     static constexpr int kLineRows = 8;
     static constexpr int kLineWidth = 2048;
     static constexpr int kLineWords = kLineWidth / 2 + kLineWidth / 64;   ///< a row: two FP32 a word, then the lent bits
