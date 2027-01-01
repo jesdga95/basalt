@@ -433,11 +433,19 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             self._json(503, {"error": {"type": "server_error", "message": str(e)}}, {"Retry-After": str(RETRY_AFTER_S)})
 
         def _json(self, code, obj, headers=None):
+            raw = body = None
+            if not self.sse_open:
+                try:
+                    raw = json.dumps(obj, ensure_ascii=False, allow_nan=False)
+                except (TypeError, ValueError):
+                    if getattr(self, "svc", None) is not None:
+                        self.svc.monitor.json(code, obj)
+                    raise
+                body = raw.encode("utf-8", errors="backslashreplace")
             if getattr(self, "svc", None) is not None:
-                self.svc.monitor.json(code, obj)
+                self.svc.monitor.json(code, obj, encoded=raw)
             if self.sse_open:
                 return self._stream_error(obj)
-            body = json_bytes(obj)
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self._cors()
