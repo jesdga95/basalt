@@ -862,39 +862,59 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cu
         cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice,
                         st);
     }
-    // Drawn MTP drafts (TP=2): authenticate this window against the chain record by token prefix. Every row
-    // whose draft matches the window token is verified by rejection sampling against its published proposal;
-    // a mismatch (lookup substitution, clipped/replaced window, other request) stops the prefix there.
+    // Proposal pointers never persist in sampling_ (a masked redraw reuses it by value).
+    sp.n_drawn = 0;
+    sp.drafts = nullptr;
+    sp.q_ids = nullptr;
+    sp.q_p = nullptr;
+    sp.q_n = 0;
+    sampling_ = sp;
+    has_sampling_ = true;
+    bk::SamplerParams call_sp = sampling_;
+    // Drawn MTP drafts (TP=2): authenticate this window against the chain record by token prefix.
     bool wired = false;
     if (drawn_active_ && rec_valid_ && rec_drawn_ && t0 == 0 && rows >= 2 && r.tokens && rec_pos_ == r.pos &&
-        rec_anchor_ == r.tokens[0] && ds_.q_ids && ds_.q_p && !sp.logit_bias && !sp.allow_mask) {
+        rec_anchor_ == r.tokens[0] && ds_.q_ids && ds_.q_p && !call_sp.logit_bias && !call_sp.allow_mask) {
         int ok = 0;
         while (ok < rec_drafts_ && ok < rows - 1 && r.tokens[1 + ok] == ds_.io_h[kMaxDrafts + 1 + ok]) ++ok;
         if (ok > 0) {
-            sp.drafts = ds_.io + kMaxDrafts + 1;
-            sp.q_ids = ds_.q_ids;
-            sp.q_p = ds_.q_p;
-            sp.q_n = 4;
-            sp.n_drawn = ok;
+            call_sp.drafts = ds_.io + kMaxDrafts + 1;
+            call_sp.q_ids = ds_.q_ids;
+            call_sp.q_p = ds_.q_p;
+            call_sp.q_n = 4;
+            call_sp.n_drawn = ok;
             wired = true;
         }
     }
     rec_valid_ = false;   // single-use record: consumed by this draw() whether wired or not
-    sampling_ = sp;
-    if (wired) {   // proposal pointers never persist in sampling_ (a masked redraw reuses it by value)
-        sampling_.drafts = nullptr;
-        sampling_.q_ids = nullptr;
-        sampling_.q_p = nullptr;
-        sampling_.q_n = 0;
-        sampling_.n_drawn = 0;
+    // Drawn MTP drafts (single-GPU): match the recorded stochastic draft prefix.
+    int drawn_n = 0;
+    const bool have_drawn = !m_.tp2() && !wired && ds_.drawn_active && r.tokens != nullptr &&
+                            ds_.drawn_pos == r.pos && ds_.drawn_anchor == r.tokens[0];
+    const int avail_drawn = ds_.drawn_n;
+    if (t0 == 0) {
+        ds_.drawn_active = false;
+        ds_.drawn_n = 0;
+    }
+    if (r.drawn_drafts && t0 == 0 && rows > 1 && !call_sp.greedy && call_sp.temperature > 0.0f && call_sp.draw_drafts &&
+        have_drawn) {
+        const int lim = std::min(rows - 1, avail_drawn);
+        while (drawn_n < lim && ds_.drawn_ids[drawn_n] == r.tokens[1 + drawn_n]) ++drawn_n;
+    }
+    if (drawn_n > 0) {
+        call_sp.drafts = ds_.io + kMaxDrafts + 1;
+        call_sp.q_ids = ds_.q_ids;
+        call_sp.q_p = ds_.q_p;
+        call_sp.q_n = bk::kMxScreenQMax;
+        call_sp.n_drawn = drawn_n;
     }
     if (compact) {
         *compact = !wired && m_.slots() == 1 && m_.batch_rows() == 0 && !history_len_ &&
-                   bk::try_sample_compact(logits_, rows, g_.n_vocab, sp, pick_, w_.xa,
+                   bk::try_sample_compact(logits_, rows, g_.n_vocab, call_sp, pick_, w_.xa,
                                           (size_t) w_.R * g_.n_embd * sizeof(float), st);
     }
     if (!compact || !*compact)
-        bk::sample_tokens(active_logits(), rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
+        bk::sample_tokens(active_logits(), rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, call_sp, pick_, st);
     if (const cudaError_t ce = cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st);
         ce != cudaSuccess) {
         err = std::string("pick copy: ") + cudaGetErrorString(ce);
