@@ -95,7 +95,7 @@ public:
         if (h_c_) cudaFreeHost(h_c_);
     }
 
-    bool init(std::string& err) {
+    bool init(std::string& err, bool peer_windows = false) {
         const size_t n = (size_t) g_.n_embd, C = (size_t) cap_;
         const size_t cols = (size_t) m_.pack().engram.hash.n_cols() * 256;
         dump_dir_ = m_.diag_dump();
@@ -114,10 +114,10 @@ public:
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(dev_[c]);
             Card& cd = cd_[c];
-            cd.ffn = make_prefill_ffn(m_, *op_[c], cap_, err, nc_ > 1 ? c : 0);
+            cd.ffn = make_prefill_ffn(m_, *op_[c], cap_, err, nc_ > 1 ? c : 0, peer_windows);
             if (!cd.ffn) return false;
             if (!op_[c]->expert_tier(err)) return false;   // the FFN has it open by now
-            cd.batch_open = op_[c]->open_batch(cap_, err);
+            cd.batch_open = op_[c]->open_batch(cap_, err, cd.ffn->attention_loan());
             if (!cd.batch_open) return false;
             auto buf = [&](auto*& p, size_t count) {
                 void* v = nullptr;
@@ -264,7 +264,7 @@ public:
                 detach();
                 return false;
             }
-            cd_[c].batch_open = op_[c]->open_batch(cap_, err);
+            cd_[c].batch_open = op_[c]->open_batch(cap_, err, cd_[c].ffn->attention_loan());
             if (!cd_[c].batch_open) {
                 detach();
                 return false;
@@ -824,11 +824,12 @@ private:
 
 }  // namespace
 
-std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk, std::string& err) {
+std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk,
+                                      std::string& err, bool peer_windows) {
     LayerOps* op[2] = { &ops, &ops };
     void* st[2] = { stream, stream };
     auto p = std::make_unique<PrefillImpl>(model, op, st, max_chunk);
-    if (!p->init(err)) return nullptr;
+    if (!p->init(err, peer_windows)) return nullptr;
     return p;
 }
 

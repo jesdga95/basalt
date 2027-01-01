@@ -15,6 +15,7 @@ class DsModel;
 
 /// The per-layer caches the decode path and the batch path share (owned by the decode ops).
 struct AttnCaches {
+    void* loan = nullptr;   ///< non-owning FFN output slab sized by compact_rows
     CacheFormat format = CacheFormat::Fp8;       ///< the rows' format (--kv)
     std::vector<uint8_t*>* ring = nullptr;       ///< window rows [kWindowSlots][win_row_bytes] per layer
     std::vector<uint8_t*>* comp_kv = nullptr;    ///< compressed rows of the kv-source layers
@@ -51,6 +52,7 @@ public:
 std::unique_ptr<AttnBatch> make_attn_batch(const DsModel& model, const AttnCaches& caches, int max_tokens, int max_positions,
                                            std::string& err);
 uint64_t attn_batch_fixed_bytes(CacheFormat format, int adapter_rank);
+uint64_t attn_batch_scratch_bytes(CacheFormat format, int rank);
 uint64_t attn_batch_token_bytes();
 
 }  // namespace basalt::models::deepseek41

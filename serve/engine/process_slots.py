@@ -528,6 +528,8 @@ class EngineSlots:
         displacing an idle conversation of our own. A parallel agent can reclaim a shorter spare conversation
         from an older, entirely idle session first. With all slots idle and owned, a new session can take an older
         conversation of comparable size instead of replacing a newer one for a short shared start.
+        A sessionless request can reclaim an older, entirely idle session's slot holding under `SHARED_HEAD_MIN` tokens
+        rather than evicting a much larger unowned conversation.
         None when none is free.
         With `pin_session` (per-request `x-session-conversations: 1`), the session stays on its own slot: waits if
         that slot is busy and reuses it on a new conversation rather than taking an unowned slot.
@@ -616,7 +618,17 @@ class EngineSlots:
                     or hinted:
                 return top
         if unowned:
-            return place(unowned, mine)
+            top = place(unowned, mine)
+            if (session is None and self.slot_held[top] >= SHARED_HEAD_MIN
+                    and top != prefer and top not in turns and not is_cancelled(top)):
+                head = meet[top]
+                protected = {self.slot_owner.get(b) for b in self.slot_order
+                             if self.slot_busy[b] or self.slot_used[b] >= self.slot_used[top]}
+                tiny = (b for b in free if b in self.slot_owner and self.slot_owner[b] not in protected
+                        and self.slot_held[b] < SHARED_HEAD_MIN
+                        and (self.slot_held[b] + head) * 8 < self.slot_held[top] - head)
+                return min(tiny, key=lambda b: (self.slot_held[b], self.slot_used[b]), default=top)
+            return top
         if mine:
             # An idle slot holding no tokens has no conversation to protect.
             empty = [b for b in free if self.slot_held[b] == 0]
@@ -693,8 +705,6 @@ class EngineSlots:
         keeps every slot it took: its agents' conversations may run in several at once."""
         self.slot_thread[slot] = threading.get_ident()
         if session is None:
-            # A sessionless request can replace an owned conversation when every
-            # unowned slot is busy. Its work no longer belongs to the old session.
             self.slot_owner.pop(slot, None)
             return
         self.slot_owner[slot] = session

@@ -1,10 +1,10 @@
 // src/models/inkling2/kernels/slices_test.cpp - the slice count a card's decode attention uses (slices.hpp): whole waves of
 // the eight key/value heads' blocks at the plans' residencies, the larger count on a tie, within its bounds.
-#include "models/inkling2/kernels/slices.hpp"
+#include "basalt/kernels/slices.hpp"
 
 #include <cstdio>
 
-using namespace basalt::models::inkling2;
+using basalt::kernels::slice_count;
 
 namespace {
 int failures = 0;
@@ -33,6 +33,12 @@ int main() {
     std::printf("slice counts: 70 SMs %d, 84 SMs %d, 170 SMs %d, 188 SMs %d\n", c70, slice_count(84, two_three, 8, 32, 64),
                 slice_count(170, two_three, 8, 32, 64), slice_count(188, two_three, 8, 32, 64));
     expect(slice_count(84, {}, 8, 32, 64) == 64, "no plan: the cap");
+    // Muse Glimmer's full layers: four blocks a chunk, one a multiprocessor, 56 to 64 chunks
+    expect(slice_count(36, {1}, 4, 56, 64) == 63, "36 SMs, four blocks: 63 (7 whole waves)");
+    expect(slice_count(60, {1}, 4, 56, 64) == 60, "60 SMs, four blocks: 60 (4 whole waves)");
+    expect(slice_count(70, {1}, 4, 56, 64) == 64, "70 SMs, four blocks: 64");
+    expect(slice_count(84, {1}, 4, 56, 64) == 63, "84 SMs, four blocks: 63 (3 whole waves)");
+    expect(slice_count(170, {1}, 4, 56, 64) == 64, "170 SMs, four blocks: 64");
     if (failures) return 1;
     std::printf("inkling2_slices_test: ok\n");
     return 0;

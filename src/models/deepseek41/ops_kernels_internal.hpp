@@ -128,6 +128,7 @@ struct CardScratch {
     uint32_t peer_join_seq = 0;                      // the value d_peer_join was last armed with
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
     std::vector<cudaGraphExec_t> share_g;            // [layer * (kMaxK + 1) + experts on the card]
+    int graph_pause = 0;   // kGraphPause
     ~CardScratch() {
         core::OnDevice here(dev);
         for (cudaGraphExec_t e : share_g)
@@ -233,7 +234,7 @@ public:
     }
     bool attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
                          void* stream, std::string& err) override;
-    bool open_batch(int max_tokens, std::string& err) override;
+    bool open_batch(int max_tokens, std::string& err, void* loan = nullptr) override;
     void close_batch() override;
     bool batch_open(std::string& err) const;
 

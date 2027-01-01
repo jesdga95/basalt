@@ -34,6 +34,13 @@ int main() {
         }
     }
 
+    // Each block holds 32 signed bytes, a half scale and a half sum. The two projections reuse scratch.
+    constexpr size_t row = 2048 / 32 * 36;
+    check(draft_q8_bytes(2048, 4096, 4, 1) == 4 * row, "one token's hidden streams outgrow its attention row");
+    check(draft_q8_bytes(2048, 4096, 4, 3) == 8 * row, "the third token starts a new hidden chunk");
+    check(draft_q8_bytes(2048, 4096, 4, 4) == 8 * row, "four attention rows exactly fill the hidden chunk");
+    check(draft_q8_bytes(2048, 4096, 4, 5) == 10 * row, "the next attention row grows the shared allocation");
+
     const std::filesystem::path dir = std::filesystem::temp_directory_path() / "basalt_mtp_plan_bytes_test";
     std::filesystem::create_directories(dir);
     const basalt::core::ModelGeometry g{};

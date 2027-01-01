@@ -60,6 +60,7 @@ struct TilePlan {
     const int32_t* tok = nullptr;
     int pairs = 0;
     bool packed_xh = false;   ///< NVFP4 xh already holds the rounded input at xh_pos
+    int max_group = 0;        ///< upper bound on entries per group (0: unknown; <= tile width skips tile search)
 };
 void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream);
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream);

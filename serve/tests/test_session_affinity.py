@@ -261,6 +261,47 @@ class SessionAffinity(test_parallel.PickSlot):
         self.hold(e, [[9, 8, 7], [], []])
         self.assertEqual(self.pick(e, [1, 2, 3], session="s1"), 1)
 
+    def test_sessionless_miss_reclaims_an_older_idle_tiny_owned_slot(self):
+        e = self.engine(2)
+        e.slot_owner, e.slot_held, e.slot_used = {0: "old", 1: "old"}, [167, 167], [1.0, 2.0]
+        for tick, (size, meet, held, want, owners) in enumerate((
+            (34638, [0, 0], 34938, 0, {1: "old"}),
+            (36695, [34938, 0], 36795, 0, {1: "old"}),
+            (187299, [0, 0], 187324, 1, {}),
+            (187383, [0, 187324], 187394, 1, {}),
+            (36669, [34938, 0], 36795, 0, {}),
+        ), start=3):
+            slot = e.pick_slot(meet, size)
+            self.assertEqual(slot, want)
+            e.claim_slot(slot, None)
+            e.slot_held[slot], e.slot_used[slot] = held, float(tick)
+            self.assertEqual(e.slot_owner, owners)
+
+        e.claim_slot(1, "old")
+        e.slot_held, e.slot_used = [1337, 167], [2.0, 1.0]
+        self.assertEqual(e.pick_slot([0, 0], 100000), 1)
+        self.assertEqual(e.slot_owner, {1: "old"})
+        for held in ([1336, 167], [500, 0], [187394, 1024]):
+            e.slot_held = list(held)
+            self.assertEqual(e.pick_slot([0, 0], 100000), 0)
+        e.slot_held = [187394, 167]
+        self.assertEqual(e.pick_slot([2400, 0], 100000), 1)
+        self.assertEqual(e.pick_slot([0, 0], 100000, "s3"), 0)
+        self.assertEqual(e.pick_slot([0, 0], 100000, prefer=0), 0)
+        self.assertEqual(e.pick_slot([0, 0], 100000, turns={0}), 0)
+        e.slot_held = [10000, 167]
+        self.assertEqual(e.pick_slot([2400, 0], 100000), 0)
+        e.slot_held, e.slot_cancelled = [187394, 167], [True, False]
+        self.assertEqual(e.pick_slot([0, 0], 100000), 0)
+
+        e3 = self.engine(3)
+        e3.slot_owner, e3.slot_held, e3.slot_used = {1: "old", 2: "old"}, [187394, 167, 50000], [2.0, 1.0, 1.5]
+        self.assertEqual(e3.pick_slot([0, 0, 0], 100000), 1)
+        e3.slot_busy[2] = True
+        self.assertEqual(e3.pick_slot([0, 0, 0], 100000), 0)
+        e3.slot_busy[2], e3.slot_used[2] = False, 2.0
+        self.assertEqual(e3.pick_slot([0, 0, 0], 100000), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,7 @@ namespace basalt::vision {
 struct VideoOptions {
     double fps = 2.0;                  ///< frames sampled per second of the source
     int min_frames = 4, max_frames = 768;
+    int from = 0;                      ///< the first two-frame group to encode: a request that goes on with its video
     int max_tokens = 8192;             ///< merged tokens over all groups (a volume of max_tokens * 2048 pixels)
     int min_volume = 4096;             ///< the smallest frames x height x width volume
     int group_tokens = 4096;           ///< the most merged tokens one group may have (the encoder's sized picture)
@@ -60,13 +61,6 @@ std::vector<double> group_times(const std::vector<int64_t>& indices, double src_
 /// itself.
 void patchify_video(const std::vector<uint8_t>& frames, int n, Size canvas, const Geometry& g, std::vector<float>& out);
 
-/// How a stored frame is turned to be upright, to the nearest quarter turn, mirrored or not: its pixel at (x, y) upright is
-/// the stored one at (x, y), or at (y, x) with `transpose`, counted from the right edge with `flip_x` and from the bottom
-/// with `flip_y`.
-struct Turn {
-    bool transpose = false, flip_x = false, flip_y = false;
-};
-
 /// The turn a display matrix asks for: nine numbers that place the stored pixel (x, y) at (m[0] x + m[3] y, m[1] x + m[4] y).
 Turn turn_of(const int32_t m[9]);
 
@@ -95,7 +89,7 @@ Image video_frame_to_canvas(const Image& frame, Size canvas);
 /// -1 when this process has no FFmpeg or the file has no video stream it can read. For a caller that makes room first.
 int64_t video_nvdec_bytes(const std::string& path);
 
-/// An encoder process's video request, `ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]` (a path with a
+/// An encoder process's video request, `ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N] [from=N]` (a path with a
 /// space is quoted, with \\ and \" escapes): the paths, and the options over `o`'s. False with `err` for a malformed line
 /// or a value out of range.
 bool parse_encv(const std::string& line, std::string& video, std::string& output, VideoOptions& o, std::string& err);
