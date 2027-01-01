@@ -202,8 +202,8 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
                 blob_bytes_at(layer, po) != need_bytes)
                 continue;
         }
-        if (vram_by_use()) {
-            const uint16_t lv = looks_[base + po];
+        if (by_heat()) {
+            const auto lv = (uint16_t) heat(base + po);
             if (slot < 0 || core::policy::yields_before(lv, st, best_looks, best_stamp)) {
                 best_looks = lv;
                 best_stamp = st;
@@ -236,17 +236,17 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     const size_t base = (size_t) layer * n_expert_;
     // Fill dead startup peer slots (best_looks == 0) at normal admit_margin, but on compact peer tiers require
     // +1 extra look margin before evicting an already-warm peer home over a slower peer PCIe link.
-    const int peer_margin = s_.admit_margin + (exact_peer && best_looks > 0 ? 1 : 0);
-    if (s_.admit_margin > 0 && vram_by_use() && (int) looks_[base + e] < (int) best_looks + peer_margin)
+    const int peer_margin = heat_margin() + (exact_peer && best_looks > 0 ? heat_unit() : 0);
+    if (s_.admit_margin > 0 && by_heat() && heat(base + e) < (int) best_looks + peer_margin)
         return false;
     uint64_t on_main = ~0ull;
     const int32_t main_slot = oldest_slot(layer, /*homes_too=*/true, on_main, need);
     const bool has_main = main_slot >= 0 && on_main != tick_;
     if (has_main && owner_[(size_t) main_slot] < 0) return false;   // fill a free main slot before evicting a peer home
     const int32_t main_owner = has_main ? owner_[(size_t) main_slot] : -1;
-    const uint16_t main_looks = (main_owner >= 0 && vram_by_use()) ? looks_[base + main_owner] : 0;
+    const int main_looks = (main_owner >= 0 && by_heat()) ? heat(base + main_owner) : 0;
     const bool main_can_admit =
-        has_main && !(s_.admit_margin > 0 && vram_by_use() && (int) looks_[base + e] < (int) main_looks + s_.admit_margin);
+        has_main && !(s_.admit_margin > 0 && by_heat() && heat(base + e) < main_looks + heat_margin());
     if (!exact_peer || main_can_admit) {
         // Keep hot experts on the faster main card (L1) unless bandwidth- and load-aware policy prefers the peer.
         // On compact peer tiers, when main cannot admit (main's victims are all too warm), still allow L2 overflow
@@ -299,13 +299,13 @@ void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
         if (e < 0 || e >= n_expert_) continue;
         const int32_t ms = res_[base + e];
         if (ms < 0 || busy_[(size_t) ms] || !pinned(layer, e)) continue;
-        const uint16_t lv = vram_by_use() ? looks_[base + e] : 1;
+        const uint16_t lv = by_heat() ? (uint16_t) heat(base + e) : (uint16_t) 1;
         if (hot_m < 0 || lv > hot_looks) { hot_m = e; hot_looks = lv; }
     }
     uint64_t oldest = ~0ull;
     uint16_t best_looks = 0;
     const int32_t slot = hot_m >= 0 ? oldest_peer_slot(layer, oldest, best_looks) : -1;
-    if (slot < 0 || (vram_by_use() && best_looks > hot_looks)) return;
+    if (slot < 0 || (by_heat() && best_looks > hot_looks)) return;
     const int32_t out_e = peer_owner_[(size_t) slot];
     const int32_t place = take_place(layer, slot_stride);
     const int rank = (int) (slot - (int64_t) layer * homes_.peer);
@@ -321,7 +321,7 @@ void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
 
 void ExpertTier::upgrade_peer_to_main(int layer, const int32_t*, int) {
     if (s_.diag_tier_frozen || peers_.empty() || homes_.peer == 0 || homes_.main == 0 || homes_.file != 0 ||
-        lead_on_ || !cuda_pinned(layer) || !vram_by_use())
+        lead_on_ || !cuda_pinned(layer) || !by_heat())
         return;
     const bool exact_peer = exact_places(layer) || (peer_compact_ && has_per_expert(layer));
     if (!exact_peer || !home_swaps_) return;
@@ -341,7 +341,7 @@ void ExpertTier::upgrade_peer_to_main(int layer, const int32_t*, int) {
     if (lp <= lm * 1.15) return;   // peer is not meaningfully overloaded on this layer
     const size_t base = (size_t) layer * n_expert_;
     const int64_t lo = (int64_t) layer * homes_.peer;
-    const int min_margin = std::max(s_.admit_margin, 2) + 4;   // strong hysteresis (+6 looks) to upgrade only mega-hot experts
+    const int min_margin = (std::max(s_.admit_margin, 2) + 4) * heat_unit();   // strong hysteresis (+6 looks) to upgrade only mega-hot experts
     // Scan idle peer slots (stamp_ != tick_) so the evicted slot is guaranteed untouched by this tick's peer compute.
     int best_e = -1;
     int32_t best_slot = -1;
@@ -350,7 +350,7 @@ void ExpertTier::upgrade_peer_to_main(int layer, const int32_t*, int) {
         const int e = peer_owner_[(size_t) s];
         if (e < 0 || e >= n_expert_ || stamp_[base + e] == tick_ || res_[base + e] >= 0 || ram_in_flight(layer, e))
             continue;
-        const int lv_e = (int) looks_[base + e];
+        const int lv_e = heat(base + e);
         if (lv_e < min_margin) continue;
         const int rank = (int) (s - lo);
         const int card = peer_card_of(layer, rank);
@@ -363,7 +363,7 @@ void ExpertTier::upgrade_peer_to_main(int layer, const int32_t*, int) {
         const int32_t ms = oldest_slot(layer, /*homes_too=*/true, on_main, sz);
         if (ms < 0 || on_main == tick_) continue;
         const int32_t mo = owner_[(size_t) ms];
-        const int lv_m = mo >= 0 ? (int) looks_[base + mo] : 0;
+        const int lv_m = mo >= 0 ? heat(base + mo) : 0;
         const int gain = lv_e - lv_m;
         if (gain >= min_margin && gain > best_gain) {
             best_gain = gain;
@@ -376,13 +376,13 @@ void ExpertTier::upgrade_peer_to_main(int layer, const int32_t*, int) {
     // Pick the warmest eligible RAM expert of the exact same byte size (not used this tick, not on main, not in flight)
     // to take the peer slot while `best_e` stages through RAM into the faster main card on its very next lookup.
     int rep_e = -1;
-    uint16_t rep_looks = 0;
+    int rep_looks = 0;
     uint64_t rep_stamp = 0;
     for (int r = 0; r < n_expert_; ++r) {
         if (!pinned(layer, r) || res_[base + r] >= 0 || stamp_[base + r] == tick_ || ram_in_flight(layer, r)) continue;
         const uint64_t r_bytes = blob_bytes_at(layer, r);
         if (exact_peer && r_bytes != out_bytes) continue;
-        const uint16_t rl = looks_[base + r];
+        const int rl = heat(base + r);
         const uint64_t rs = stamp_[base + r];
         if (rep_e < 0 || rl > rep_looks || (rl == rep_looks && rs > rep_stamp)) {
             rep_e = r;

@@ -215,6 +215,9 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
     if (req.kv_floor != 0) return fail("--kv-pool N|full is not supported with mistral5");
+    // the cards' expert stores route alone and each must pick what the other does: the routing stays exact
+    if (req.route.has_good_lossy())
+        basalt::log::info("basalt mistral5", "route-tail-skip-share / route-substitution-gap are off in tensor mode");
     if ((g.gdp.heads % 2) != 0 || (g.n_head % 2) != 0 || (g.n_ff % 256) != 0 || (g.n_vocab % 256) != 0 ||
         (g.gdp.out_cols() % 256) != 0 || ((g.n_head * g.head_dim) % 256) != 0 || (g.n_latent % 4) != 0)
         return fail("pack geometry is not divisible for gpu-mode tensor");

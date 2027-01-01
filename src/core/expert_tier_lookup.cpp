@@ -183,6 +183,8 @@ void ExpertTier::begin_token(int n_tokens) {
     const int half_life = core::policy::look_half_life(s_.victim_half_life, homes_, frozen());
     if (!looks_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) half_life))
         for (uint16_t& u : looks_) u >>= 1;
+    if (!w_score_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) s_.victim_half_life))
+        for (uint32_t& w : w_score_) w >>= 1;
     token_ += (uint64_t) n_tokens;
     claims_ = 0;
     claim_cap_ = s_.claims_per_row > 0 ? s_.claims_per_row * std::max(n_tokens, 1) : (int) kMaxPending;
@@ -198,6 +200,7 @@ void ExpertTier::forget_use() {
     std::fill(ema_peer_.begin(), ema_peer_.end(), 0.0f);
     std::fill(ema_obs_.begin(), ema_obs_.end(), 0u);
     peer_gate_.reset();
+    std::fill(w_score_.begin(), w_score_.end(), 0u);
 }
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
@@ -218,7 +221,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         lk.experts[i] = e;
         lk.again[i] = false;
         lk.fetched[i] = false;
-        lk.dropped[i] = e == -1 && route_tail_skip_ > 0;
+        lk.dropped[i] = e == -1 && (route_tail_skip_ > 0 || route_good_lossy());
         if (lk.dropped[i]) {
             lk.dev[i] = lk.peer[i] = lk.host[i] = nullptr;
             continue;

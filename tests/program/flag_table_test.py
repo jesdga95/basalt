@@ -76,6 +76,26 @@ CASES = [
     ("ernie55", ["--max-running", "2"], 2, "unknown argument: --max-running"),
     ("-", ["--list-flags"], 2, "unknown argument: --list-flags"),                     # read before the flags, alone
     ("-", ["--max-new"], 2, "--max-new needs a value"),
+    # the lossy routing flags of mistral5: a number in (0, 1), each warned of
+    ("mistral5", ["--route-tail-skip-share", "0.05"], None, "route.tail_skip_share=0.0500000007"),
+    ("mistral5", ["--route-tail-skip-share", "0.05"], None, "route.substitution_gap=0"),   # one flag leaves the other off
+    ("mistral5", ["--route-substitution-gap", "0.1"], None, "route.substitution_gap=0.100000001"),
+    ("mistral5", ["--route-substitution-gap", "0.1"], None, "route.tail_skip_share=0"),
+    ("mistral5", ["--route-tail-skip-share", "0.05", "--route-substitution-gap", "0.1"], None,
+     'lossy.1="--route-substitution-gap" "--route-substitution-gap 0.1 swaps missed experts for held ones"'),
+    ("mistral5", ["--route-tail-skip-share", "0.05"], None,
+     'lossy.0="--route-tail-skip-share" "--route-tail-skip-share 0.05 drops light missed experts"'),
+    ("mistral5", ["--route-tail-skip-share"], 2, "--route-tail-skip-share: SHARE must be a number in (0, 1)"),
+    ("mistral5", ["--route-tail-skip-share", "x"], 2, "--route-tail-skip-share: SHARE must be a number in (0, 1)"),
+    ("mistral5", ["--route-tail-skip-share", "0"], 2, "--route-tail-skip-share: SHARE must be a number in (0, 1)"),
+    ("mistral5", ["--route-tail-skip-share", "1"], 2, "--route-tail-skip-share: SHARE must be a number in (0, 1)"),
+    ("mistral5", ["--route-substitution-gap", "nan"], 2, "--route-substitution-gap: GAP must be a number in (0, 1)"),
+    ("mistral5", ["--route-substitution-gap", "-0.1"], 2, "--route-substitution-gap: GAP must be a number in (0, 1)"),
+    ("deepseek41", ["--route-tail-skip-share", "0.05"], 2, "unknown argument: --route-tail-skip-share"),
+    ("hy4flash", ["--route-substitution-gap", "0.1"], 2, "unknown argument: --route-substitution-gap"),
+    ("qwen4exp", ["--route-tail-skip-share", "0.05"], 2, "unknown argument: --route-tail-skip-share"),
+    ("ernie55", ["--route-substitution-gap", "0.1"], 2, "unknown argument: --route-substitution-gap"),
+    ("-", ["--route-tail-skip-share", "0.05"], 2, "unknown argument: --route-tail-skip-share"),
 ]
 
 

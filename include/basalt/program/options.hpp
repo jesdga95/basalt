@@ -60,7 +60,8 @@ struct CommonOptions {
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
     /// --rope-scaling, --rope-scale, --yarn-* ...: taken by the models that extend their context (basalt/model/rope_flags.hpp)
     basalt::model::RopeFlags rope;
-    /// --route-tail-skip, --route-prior: taken by the mixture-of-experts models (basalt/model/route_flags.hpp)
+    /// --route-tail-skip, --route-prior, --route-tail-skip-share, --route-substitution-gap: taken by the mixture-of-experts
+    /// models (basalt/model/route_flags.hpp)
     basalt::model::RouteFlags route;
     /// --kv-resident N|host: K/V streaming (N cells in VRAM, rest in page-locked RAM; 0: all in VRAM) or host NUMA VMM
     /// backing for the models that take it

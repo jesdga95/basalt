@@ -319,6 +319,13 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
 
+## Lossy flags
+
+Off by default. `--route-tail-skip-share` and `--route-substitution-gap` change output, and each is named in one start
+warning. What they do on MoE models: [quality](../precision/quality.md#lossy-routing-flags); recommended pairs, cost and
+speed here: [precision](../precision/mistral5.md#lossy-routing-flags). Without them, output still depends on where
+experts sit and how they move.
+
 ## Speed
 
 `basalt-bench`, `--kv int8`, `--seed 1`, the default `--max-context`, one request at a time, each row a cold engine (the mean of

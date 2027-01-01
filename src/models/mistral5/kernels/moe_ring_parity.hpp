@@ -7,6 +7,8 @@
 #include "kernel_test.hpp"
 
 #include <atomic>
+#include <cmath>
+#include <limits>
 
 namespace basalt::models::mistral5::kernel_test {
 
@@ -251,6 +253,39 @@ inline bool test_moe_ring() {
                           wr, 70);
         ok &= cudaDeviceSynchronize() == cudaSuccess;
         cudaFree(d_all_off);
+        // Dropped slots (id -1) must yield 0 contribution even when card_rows holds Inf/NaN garbage.
+        auto h_poison_card = h_card;
+        auto h_drop_w = h_w;
+        std::vector<int32_t> drop_ids(4 * K, 0);
+        for (int i = 0; i < 4 * K; ++i) {
+            if ((i % K) == 3 || (i % K) == 7) {
+                drop_ids[(size_t) i] = -1;
+                h_drop_w[(size_t) i] = 0.0f;
+                for (int col = 0; col < W; ++col)
+                    h_poison_card[(size_t) i * W + col] = (col & 1) ? std::numeric_limits<float>::infinity()
+                                                                    : std::numeric_limits<float>::quiet_NaN();
+            } else if ((i % K) == 2) {
+                drop_ids[(size_t) i] = 1;
+            }
+        }
+        auto* d_poison = dev(h_poison_card);
+        auto* d_dw = dev(h_drop_w);
+        auto* d_di = dev(drop_ids);
+        std::atomic_ref<uint32_t>(ch->bell.abort).store(0, std::memory_order_release);
+        std::atomic_ref<uint32_t>(ch->bell.done).store(7, std::memory_order_release);
+        cudaMemcpy(d_card_work, d_poison, (size_t) 4 * K * W * sizeof(float), cudaMemcpyDeviceToDevice);
+        moe_merge(d_di, 4, K, d_tab, cd->host_rows, d_card_work, W, &cd->bell, d_seq, nullptr);
+        latent_combine(d_card_work, d_dw, 4, K, W, d_norm, eps, d_ref, nullptr);
+        moe_merge_combine(d_di, d_dw, 4, d_tab, cd->host_rows, d_poison, d_norm, eps, d_got, &cd->bell, d_seq, nullptr,
+                          wr, 70);
+        ok &= cudaDeviceSynchronize() == cudaSuccess;
+        const auto d_ref_h = host(d_ref, 4 * W);
+        const auto d_got_h = host(d_got, 4 * W);
+        ok &= std::memcmp(d_ref_h.data(), d_got_h.data(), d_ref_h.size() * sizeof(float)) == 0;
+        for (float v : d_got_h) ok &= std::isfinite(v);
+        cudaFree(d_poison);
+        cudaFree(d_dw);
+        cudaFree(d_di);
         cudaFree(d_warm2), cudaFree(d_warm1), cudaFree(d_warm0);
         cudaFree(d_seq), cudaFree(d_tab), cudaFree(d_got), cudaFree(d_ref);
         cudaFree(d_norm), cudaFree(d_w), cudaFree(d_card_work), cudaFree(d_card_src);
