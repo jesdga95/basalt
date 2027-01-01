@@ -193,6 +193,12 @@ def _remove_leftovers() -> None:
             pass
 
 
+def _note_stats(stats, cached: bool) -> None:
+    """One gathered row served from the feature cache (`cached`) or sent to the encoder, in the caller's tally."""
+    if stats is not None:
+        stats["cached" if cached else "encoded"] += 1
+
+
 def _normalized_key(raw_keys, raw, remembered=None):
     """Touch the shared entry under the vision lock. The waiting request can outlive that entry."""
     key = raw_keys.pop(raw, None)
@@ -489,13 +495,14 @@ class Vision:
         finally:
             self._unpin(pins)
 
-    def _gather(self, jobs: list, pins: list[str], need: set | None = None) -> list[Media]:
+    def _gather(self, jobs: list, pins: list[str], need: set | None = None, stats: dict | None = None) -> list[Media]:
         """The request's pictures and videos; without bytes those the engine has read before, unless `need` has their
-        place."""
+        place. `stats`, when given, counts each row served from the feature cache against each sent to the encoder."""
         places = [i for i, (kind, _, _) in enumerate(jobs) if kind == "image"]
         images = dict(zip(places, self._encode_pinned([jobs[i][1] for i in places], pins,
-                                                      {k for k, i in enumerate(places) if need and i in need})))
-        return [images[i] if kind == "image" else self._encode_video(data, opts or {}, pins, bool(need) and i in need)
+                                                      {k for k, i in enumerate(places) if need and i in need}, stats=stats)))
+        return [images[i] if kind == "image" else self._encode_video(data, opts or {}, pins, bool(need) and i in need,
+                                                                      stats=stats)
                 for i, (kind, data, opts) in enumerate(jobs)]
 
     def _unpin(self, pins: list[str]) -> None:
@@ -560,7 +567,8 @@ class Vision:
             return MediaManifest(combined, blobs, invalidate)
         return combined
 
-    def _encode_video(self, data: bytes, opts: dict, pins: list[str], needed: bool = False) -> Media:
+    def _encode_video(self, data: bytes, opts: dict, pins: list[str], needed: bool = False,
+                      stats: dict | None = None) -> Media:
         """One video through ENCV, cached by its bytes and the sampling asked for."""
         words = " ".join(f"{k}={opts[k]!r}" if isinstance(opts[k], float) else f"{k}={opts[k]}" for k in sorted(opts))
         # Hash separately to avoid copying the entire clip on each follow-up turn.
@@ -569,11 +577,13 @@ class Vision:
         key = "v-" + digest.hexdigest()[:32]
         with self.lock:
             if (named := self._named(key, needed)) is not None:
+                _note_stats(stats, True)
                 return named
             self._pin(key, pins)
             self._encoded_by_now({key})
             blob = self._read_verified(key)
             if blob is not None and key in self.videos:
+                _note_stats(stats, True)
                 return self._carried(key, blob)
             tag = uuid.uuid4().hex[:8]                                 # per attempt, as for an image
             directory = self._ensure_workdir()
@@ -592,6 +602,7 @@ class Vision:
                 _unlink_quietly(part)                                  # a failed resume may have written earlier groups
             self.videos[key] = rows
             blob, _ = self._remember(key, out, rows.groups * rows.rows)
+            _note_stats(stats, False)
             return self._carried(key, blob)
 
     def _refusal(self):
@@ -634,30 +645,33 @@ class Vision:
         if key in self.cache:
             self.cache[key] = self.cache.pop(key)
 
-    def _encode_pinned(self, images: list[bytes], pins: list[str], need: set = frozenset()) -> list[Media]:
+    def _encode_pinned(self, images: list[bytes], pins: list[str], need: set = frozenset(),
+                       stats: dict | None = None) -> list[Media]:
         media: list[Media] = []
         refusal, rows = self._refusal(), {}
         try:
             for i, data in enumerate(images):
                 if refusal and (error := refusal(rows, images)):
                     raise error
-                media.append(self._encode_one(data, pins, i in need))
+                media.append(self._encode_one(data, pins, i in need, stats=stats))
                 rows[i] = media[i].rows
             return media
         except ValueError:
             debug.note(None)
             raise
 
-    def _encode_one(self, data: bytes, pins: list[str], needed: bool = False) -> Media:
+    def _encode_one(self, data: bytes, pins: list[str], needed: bool = False, stats: dict | None = None) -> Media:
         rkey, remembered = image_keys(self, data)
         with self.lock:
             nkey = _normalized_key(getattr(self, "raw_keys", {}), rkey, remembered)
             if (named := self._named(nkey or rkey, needed)) is not None:
+                _note_stats(stats, True)
                 return debug.hit(named)
             if nkey is not None:
                 blob = self._read_verified(nkey)
                 if blob is not None:
                     self._pin(nkey, pins)
+                    _note_stats(stats, True)
                     return debug.hit(self._carried(nkey, blob))
         if nkey is not None:
             data = self.normalize(data)
@@ -668,6 +682,7 @@ class Vision:
             self._pin(key, pins)
             blob = self._read_verified(key)
             if blob is not None:
+                _note_stats(stats, True)
                 return debug.hit(self._carried(key, blob))
             # the image and the encoder's answer are written under names of this attempt: the encoder holds the image
             # while it reads it, so a second attempt at the same image must not write under that open handle
@@ -687,6 +702,7 @@ class Vision:
             info = debug.encoded(line)
             blob, _ = self._remember(key, out, info.tokens, info.fit)
             debug.note(info)
+            _note_stats(stats, False)
             return self._carried(key, blob)
 
     def _enc(self, img: Path, out: Path) -> str:
