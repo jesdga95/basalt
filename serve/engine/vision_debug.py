@@ -81,7 +81,7 @@ def record_batch(keys, named, results, parsed):
                 note(None)
 
 
-def _image_size(data: bytes) -> tuple[int, int] | None:
+def image_size(data: bytes) -> tuple[int, int] | None:
     try:
         import io
         from PIL import Image
@@ -93,7 +93,7 @@ def _image_size(data: bytes) -> tuple[int, int] | None:
 
 def image_debug_lines(n: int, data: bytes | None, info: ImageInfo | None, refused: bool = False) -> list[str]:
     """One image's --debug line (and low-detail warning when the canvas keeps under half its pixels)."""
-    size = _image_size(data) if data is not None else None
+    size = image_size(data) if data is not None else None
     canvas = info.fit if info else None
     shown = f"{canvas[0]}x{canvas[1]}" if canvas else "?"
     tokens = str(info.tokens) if info is not None else "?"
