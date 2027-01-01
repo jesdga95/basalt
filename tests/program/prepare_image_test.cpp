@@ -174,6 +174,22 @@ struct FakeSession final : basalt::model::ModelSession {
         grid = {1, 1};
         return {};
     }
+
+    int video_groups = 0;
+    std::vector<int> video_from;   // each encode_video call's first group
+    bool reads_video() const override { return video_groups > 0; }
+    basalt::model::Result encode_video(const std::string&, double, int, int from,
+                                       const std::function<VideoNext(const std::vector<float>&, int)>& group, int& groups,
+                                       basalt::model::ImageGrid& grid, std::vector<double>& times) override {
+        video_from.push_back(from);
+        for (int g = from; g < video_groups; ++g)
+            if (group(std::vector<float>(kEmbd, (float) g), 1) != VideoNext::Go && g + 1 < video_groups)
+                return {basalt::model::Status::Error, "stopped"};
+        groups = video_groups;
+        grid = {1, 1};
+        times.assign((size_t) groups, 0.0);
+        return {};
+    }
 };
 
 struct FakeModel final : basalt::model::LoadedModel {
@@ -280,6 +296,8 @@ std::string put_block(SessionRuntime& rt, int n_rows, float val, uint64_t hash) 
 #include "prepare_image_groups.inc"
 
 }  // namespace
+
+#include "prepare_image_yield.inc"
 
 int main() {
     const std::filesystem::path dir =
@@ -927,6 +945,8 @@ int main() {
         catch (const ImageError&) { threw = true; }
         CHECK(threw && h.sess->image_begins == 4 && h.sess->image_dones == 4 && h.sess->image_encodes == 2);
     }
+
+    test_encode_yields(dir);
 
     // prefill_embeddings receives the remaining prompt length (image + trailing text), so models size chunk buffers once (#5520).
     {
