@@ -30,107 +30,9 @@ gpus: peer; RTX 5090 (nvidia-smi 0) main, share 0.80; RTX 5060 Ti (nvidia-smi 1)
 The start prints this line before the load and each card's part after it. The direct engine's `--gpu-plan` checks the model's modes,
 prints the choice and shares as one JSON object, and exits. The `basalt serve` subcommand starts the Python server.
 
-### What fits: the plan's memory section
+### [What fits: the plan's memory section](gpus/memory.md#what-fits-the-plans-memory-section)
 
-`--gpu-plan` also dry-runs the start's memory on the chosen cards: it opens a context on each card to read its free memory, reads
-the pack's header, metadata and small sections (`dense.index`, `experts.layout`, the tokenizer), and lays out what the start
-would place there with the same sizes the start uses. No weight is read, so the plan works on a pack that holds only those
-ranges. Pass the flags you would start with (`--max-context`, `--kv`, `--gpu`, `--gpu-mode`, `--ple-io`, `--vram-reserve-mib`,
-`--expert-cache`); the plan answers for them, and for every `--kv` value gives the largest context that starts and the largest that
-keeps all routed experts on the cards with the whole context in use.
-
-To plan the dynamic image reader, add the bare engine switch `--vision`. The server launcher spells it `--vision dynamic`.
-
-```
-basalt --model pack.basalt --serve --kv int8 --max-context 262144 --gpu 1 --gpu-plan
-```
-
-The memory section of that answer on a 16 GB card, two of its five `largest_context` entries kept (bytes throughout):
-
-```json
-"memory": {
-  "kv": "int8", "context": 262144, "verdict": "ram", "why": "",
-  "experts": {"total": 10240, "bytes": 18119557120},
-  "cards": [{
-    "device": 0, "visible": 1, "role": "main", "free": 16516710400, "total": 16660430848,
-    "reserve": 570425344, "weights": 2732589056,
-    "kv": {"bytes": 123153408, "per_token": 12100, "full": 3245534208},
-    "workspace": 235979936, "runtime": 494385984, "vision": 0,
-    "experts": {"count": 6984, "full": 5219, "bytes": 12359780352, "share": 0.682},
-    "used": 15945888736
-  }],
-  "host": {"experts": 5021, "expert_bytes": 18119557120, "ple_mode": "direct", "ple": 0,
-           "pinned": 1264386048, "total": 19383943168, "available": 122246189056},
-  "largest_context": {"fp16": {"starts": 537600, "fits": 0}, "int8": {"starts": 977920, "fits": 0}}
-}
-```
-
-| Field | Meaning |
-| --- | --- |
-| `kv`, `context` | The `--kv` value and context planned: the flags', or the model's defaults. |
-| `verdict` | `fits`: it starts with all routed experts on the cards, and they stay there with the whole context in use. The amounts listed under `host`, including an in-RAM n-gram table, can still take RAM. `ram`: it starts, with routed experts in RAM (at start, or once the context's KV has taken their room). `no`: the start refuses. |
-| `why` | For `no`, what is short, in the start's own words. |
-| `experts` | The model's routed experts and their bytes (0 for a dense model). |
-| `cards[]` | Each card in the start's order: `device` (the start's CUDA number, 0 the main card), `visible` (its place in the plan's `cards` list), `role` (`main`, `peer` for a card that holds experts beside it, `split` for a card that runs later layers). |
-| `free`, `total` | The card's memory as read before the start, `free` with `reclaimed`. |
-| `reclaimed` | What `--plan-reclaim-mib` counted free on the card on top of the driver's figure (0 without it). |
-| `reserve` | What the start keeps free on it: the VRAM reserve, and for a KV pool the spare it leaves beside it. |
-| `weights` | Dense weights and the copies the start makes of them: int8 and FP8 forms, the head, the drafter, the decode windows' copies. |
-| `kv.bytes`, `kv.per_token`, `kv.full` | The KV and recurrent state the start backs, what one more position adds, and the whole context's. A KV pool backs nothing at start and grows as a conversation does; an elastic KV backs its first cells and takes the rest from the expert cache's last slots. With `--kv-pool full` or a count of tokens (and `--max-running` slots) the start holds the floor up front, so `kv.bytes` is that floor on each card, laid out as the start lays it out: `full` is every slot at the whole context (`kv.full` for one slot), a count is whole conversations of the context and the rest in one. The experts, the verdict and `largest_context` are counted after it, and a floor the card cannot hold is verdict `no` with the start's own refusal and the count of tokens that does fit. |
-| `workspace` | The prompt and decode-window buffers held beside the caches. With Muse Glimmer and `--kv-resident host`, each of the two alternating decode buffers on a single GPU holds one window per slot. If they do not fit, one buffer holds one window and excess segments read host memory directly. |
-| `runtime` | What the start allocates after it sizes the expert cache: graphs, the CUDA runtime's own memory, the mapping of page-locked RAM, what the first requests add. |
-| `vision` | The image encoder on the card. |
-| `experts.count`, `experts.full`, `experts.share` | Routed experts on the card at start, once the whole context is in use, and the share of all of them. |
-| `used` | The card's memory the start takes: `weights`, `kv.bytes`, `workspace`, `runtime`, `vision` and the experts. |
-| `host.experts` | Routed experts no card holds once the whole context is in use. The CPU can read these from RAM or the mapped file. |
-| `host.expert_bytes` | RAM for expert weights at startup. For `qwen4exp` this is an upper bound. A plain file mapping takes no copy. A resident copy is capped by `--resident-budget-gib` or, without a cap, by the expert set. A single integrated GPU that holds every expert skips the automatic copy. Without mapping, all experts must fit in RAM. |
-| `host.ple_mode`, `host.ple` | For a model with an n-gram table: `--ple-io` (`direct` reads rows from the drive, `ram` holds the table in RAM) and the RAM it takes. |
-| `host.pinned`, `host.total`, `host.available`, `host.reclaimed` | Other page-locked buffers (the token embedding, codebooks, the checkpoint pool), the sum, the RAM available before the start (with `reclaimed`), and what `--plan-reclaim-mib host:MIB` counted free (0 without it). |
-| `largest_context` | For each `--kv` value the model takes: the largest context (in steps of 1024) that starts, and the largest that is `fits`. 0: none. |
-
-A model whose start sizes its memory as it allocates, without a dry run, answers `"memory": null` with `"memory_reason"` beside it.
-The dry run covers:
-
-- Qwen4 and Flash-Next (`qwen4exp`): one card; peer with any number of peers, the experts the main card's cache leaves out and copies
-  of its coldest dealt over the peers by their free memory, as the start deals them; split over any number of cards, at the cut the
-  start picks, each card's layers, weights, KV and expert cache of its own layers. On one card or in peer mode, the plan
-  sizes the main card's expert cache in profile order, using each expert's padded size from `experts.layout`.
-  With `--expert-cache N`, the plan stops at N or the end of the ranking, whichever comes first. If those
-  experts exceed the estimated room, the verdict is `no`. The plan sizes peer slots in the order the peers load them,
-  starting with the ranked experts left off the main card, then any copies from its coldest slots.
-  The full-context check counts the packed experts that fit beside the KV cache, even when fewer
-  slots of the largest size would fit.
-- Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`): one card, and split over any number of cards at the start's cut, each card's layers,
-  weights and cells.
-- Gemma 4: one card. On paged drivers, when the runtime budget is below physical free memory, the dry run stays conservative because it still subtracts the full reserve from the capped reading.
-- Muse Glimmer 1.5: one card, and split over any number of cards at the start's cut (the main card filled first), each card's
-  layers, weights and cells.
-- Mistral 5 Nano: one card, and peer with up to five cards (experts; with two or more peers each holds a share of every layer);
-  split is refused. A decode or batch window's pairs for the second cards go from card to card, with no host step, when there are
-  at most two second cards and each can reach the main card in both directions; otherwise they go through the host. Prompt chunks
-  and the drafter always use the host.
-- Inkling 2: one card (the experts that leave for RAM, as the start picks them); peer, those experts dealt to the second card;
-  split at the start's cut, each card with every expert of its layers.
-- DeepSeek V4.1 Flash, Hy4-flash and ERNIE 5.5 Flash: one card, and peer with any number of peers. The expert tier's placement as
-  the start sizes it: the homes each card holds through a prompt at the whole context, the copies beside a short prompt at start,
-  the second cards' blocks of layers, and what the RAM tier and the file hold.
-
-The other modes and models answer `null` with the reason, Qwen3.8-27B's peer mode (prompt layers on the second card) among them.
-The plan of a split is the start's cut: a card's `kv` is the cells the cut makes room for, which the start backs as conversations
-use them.
-
-#### A start that replaces a running server
-
-A server already running on the cards holds VRAM and host RAM that its own restart frees. To plan the start that replaces it, pass that
-memory per card (by `--gpu` number) and optionally `host:MIB` for host RAM with `--plan-reclaim-mib`, in MiB; the plan counts it as free
-everywhere it reads free VRAM or RAM (capped at physical totals and cgroup limits) and reports it as `reclaimed`. The card memory a server's
-processes hold is in `nvidia-smi --query-compute-apps=pid,gpu_uuid,used_memory`.
-
-```
-basalt --model pack.basalt --serve --kv int8 --gpu 0,1 --gpu-mode peer --plan-reclaim-mib 0:21504,1:3100,host:32768 --gpu-plan
-```
-
-A card the plan does not use is left out; the flag is refused without `--gpu-plan`.
+#### [A start that replaces a running server](gpus/memory.md#a-start-that-replaces-a-running-server)
 
 ## Modes
 
@@ -273,77 +175,9 @@ What a peer does and does not change:
   same as any reordering of the experts' sum. `--diag-main-card-bits` makes Flash-Next's other cards compute the main card's bits,
   and the prompt stages are then bitwise ([diagnostics](diagnostics.md)).
 
-## Split mode
+## [Split mode](gpus/split-and-tensor.md#split-mode)
 
-Each card runs a block of layers, one after another, with the window handed to the next card once. The cut is made at start by the
-shares, before any weight is placed; every card holds only the dense weights of its own layers, and its leftover VRAM goes to that
-model's experts or caches.
-
-- **Flash-Next:** the experts no card holds are read from one pinned RAM copy that all stages share, and each card's adaptive swaps stay
-  within its own layers.
-- **Flash-Next and Qwen4-35B-A3B:** with a layer split on two cards and two or more chats decoding, the engine runs two chains of windows. One
-  chat's window can run beside the other chain's. A single chat runs as before. The pipeline is on by rule, with no flag. It
-  starts only when every expert of both cards fits in VRAM with its reserve. If they do not fit, the start log says
-  `pipe batch: off: experts would leave VRAM`, and the split runs as before. A new chat's prompt read drains the pipeline first.
-  With `--vision cpu`, text batches can use the pipeline. It pauses while any slot holds pictures.
-  With the in-engine image encoder or in reproducible mode the second chain is not built.
-  The batch line reports it: `pipelined N (chain A a, chain B b)` counts the windows run
-  through the pipeline, and `drains D (K for upkeep)` counts the drains, K of them from upkeep, which runs every 256 jobs.
-  Measured on Qwen4-35B-A3B only, on two 16 GB cards: the batch identity check gave identical tokens at 2 and 4 slots. When the KV needs room for an expert slot, the second chain gives its VRAM back, and the pipeline stays off until a restart (the log line `pipe batch: off: chain B gave its VRAM to the KV` reports it).
-- **Hy4-flash:** two cards divide the layers (dense weights, KV caches, and one expert tier per card) over one shared CPU expert pool,
-  including with several slots. On two equal-sized, equal-speed smaller cards (such as two 16 GB Blackwell cards), splitting raises
-  per-layer expert VRAM residency and can beat `peer` on decode; on strongly asymmetric pairs (such as a 32 GB main card with a 16 GB
-  second card) or where one card already holds most experts, `peer` (or one card) stays faster because the slower card paces the
-  split ([Hy4-flash](../models/hy4-flash.md#cards)).
-- **Qwen3.8-27B:** the output is the main card's alone to the bit ([27B](../models/qwen38-27b.md#cards)).
-- **Inkling 2 Mini:** a split holds every expert of its layers on its card; it is slower than one card at the contexts where
-  one card holds or copies back its experts ([Inkling](../models/inkling2.md#two-cards)).
-- A split costs a fixed part of a window per crossing: use it for a model or context that does not fit one card (or for Hy4-flash on
-  two symmetric 16 GB cards), and a peer where one card is much larger or faster.
-
-## Tensor mode
-
-Qwen4-35B-A3B with `--gpu 0,1 --gpu-mode tensor` splits every layer between two cards: half the attention heads, half of every
-expert's rows on each, summed across the cards after each half layer. Every expert stays in VRAM, so two
-16 GB cards hold the whole NVFP4 pack, and a decode window reads half the bytes on each card.
-
-- **Needs:** two sm_120 cards, `basalt serve` or `basalt-bench` (a one-shot `basalt` run is refused), and a pack with
-  `dense_i8` and `hc_fp8` rows (the published NVFP4 pack).
-- **Two different cards:** both hold the same halves, so the card with less free VRAM bounds what fits, and every step
-  waits for the slower card at each sum. The start line names both cards and, for two different ones, the card with less
-  memory bandwidth: `gpu-mode tensor: GPU 0 (RTX 5090) and GPU 1 (RTX 5060 Ti) link over host memory, paced by GPU 1
-  (RTX 5060 Ti)`. Either card may be listed first; the first card plans the window products' splits for both.
-- **Link:** with CUDA peer access both ways (`nvidia-smi topo -p2p r` shows `OK`) each card writes its sums straight into
-  the other's memory; without it (most consumer boards) they go through pinned host memory. The start line says which
-  (`link over P2P` or `link over host memory`). `--diag-tensor-link host|p2p` picks one. In every mode the start copies test
-  data over each pair's direct link first; a pair that returns wrong data is named in a warning and uses host memory.
-- **Room:** both cards must hold their half of every expert. With several slots the start estimates both cards before
-  it reads the weights, takes the largest count estimated to fit and says which card was short. Reserving the memory can
-  lower that count again. One slot is tried as it is: when its experts do not fit, the start is refused. Lower
-  `vram-reserve-mib` or `max-context` then. The prompt buffers are sized after the load from the memory left, so a start whose halves all fit can still
-  stop there; a shorter `max-context` leaves them more room.
-- **Drafting:** DFlash 2 and `--drafter mtp` draft on the first card, whole, from the first card's rows; greedy output is the
-  same with drafting on or off. `--drafter dmtp` is refused.
-- **Prompts:** each card reads every prompt token through its half of the weights. After each half layer each card packs
-  its partial's rows (12-bit codes, a BF16 scale per 32 values), sends them to the other and sums both, in row slices that
-  overlap the next work: 25/16 bytes an element each way. The copy engines move them on either link, so the link
-  does not hold the cards' SMs.
-- **A failed sum:** a sum that waits more than 1 s for the other card fails its window or prompt read (its requests
-  get an error), and the link is reset before the next one. The engine ends only when a card does not finish its work
-  within 5 s of the failure or reports a CUDA error.
-- **Rounding:** each card's half of a product stays FP32 until the sum, which adds card 0's partial first and rounds to
-  BF16 once, as one card rounds the whole product. The output is not bitwise one card's: the partials split each
-  product's sum in a different order ([precision](../precision/qwen4-35b-a3b-tensor.md)).
-
-Mistral 5 Nano with `--gpu 0,1 --gpu-mode tensor` splits every layer the same way (half the heads and rows on each card,
-the head in 128-row stripes), but each routed expert lives whole on one card or the other, with every expert in pinned RAM
-and the CPU computing the ones neither card holds ([Mistral 5](../models/mistral5.md#two-cards)).
-
-- **Needs:** two sm_120 cards, one slot (`max-running 1`), no `vision`, no `kv-pool`; with the drafter, the subset draft
-  vocabulary.
-- **Link:** as above: P2P with peer access both ways, else pinned host memory; `--diag-tensor-link host|p2p` picks one.
-- **Room:** each card holds its half of the dense weights, its KV cells and window buffers; the experts fill what is left
-  above `vram-reserve-mib` on each card. `--gpu-plan` prints each card's part ([precision](../precision/mistral5.md#tensor-mode)).
+## [Tensor mode](gpus/split-and-tensor.md#tensor-mode)
 
 ## Two 16 GB cards
 
