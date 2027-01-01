@@ -46,7 +46,7 @@ struct ExpertTierSpec {
     int fd = -1;                ///< a descriptor of it
     FileRange range;            ///< the experts section
     std::vector<std::string> spill_paths;   ///< --expert-spill-path: secondary expert-spill sidecars
-    std::array<uint8_t, 32> experts_sha256{};   ///< optional SHA-256 of the primary experts section
+    std::array<uint8_t, 32> experts_sha256{};   ///< the pack's SHA-256 of the experts section, zero when it has none
     /// The cards the load received: in gpu-mode peer the cards after the main one are the second cards, each holding a
     /// block of layers, dealt by model::PeerHooks.
     model::GpuCards gpus;

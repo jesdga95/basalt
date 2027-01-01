@@ -33,6 +33,16 @@
         CHECK(open_events == without + 1);
         fail_event = 0;
 #endif
+        // The fill also reads a mirror given as a spill path. One that differs from the pack is refused and the homes stay.
+        const std::string mirror = path + ".mirror";
+        spec.spill_paths = {mirror};
+        for (const uint8_t change : {0, 1}) {
+            std::vector<uint8_t> bytes = data;
+            for (uint8_t& b : bytes) b ^= change;
+            std::ofstream(mirror, std::ios::binary | std::ios::trunc).write((const char*) bytes.data(), (std::streamsize) bytes.size());
+            run(true, kTotalTarget, change ? kBaseTarget : kTotalTarget);
+        }
+        platform::remove_file(mirror);
     }
 
     // 2d. The same slots after a prompt borrowed a part of them, and after reads that fail.
