@@ -12,7 +12,7 @@ Changes between two parsed --config snapshots fall in three kinds:
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from serve.adapted import SETTINGS as ADAPTED_SETTINGS
@@ -187,6 +187,16 @@ def diff_live(old: LiveSettings, new: LiveSettings) -> tuple[dict[str, Any], dic
         if (diff := {k: v for k, v in nvals.items() if old.adapted.get(alias, {}).get(k) != v})
     }
     return changed, adapted_changed
+
+
+def merge_live(cur: LiveSettings, changed: dict[str, Any], adapted_changed: dict[str, dict[str, Any]]) -> LiveSettings:
+    """Return a copy of `cur` with only the applied Kind-1 `changed` and `adapted_changed` fields updated."""
+    updates = {k: dict(v) if k == "sampling_defaults" else v for k, v in changed.items()}
+    adapted = {alias: {k: dict(v) if k == "sampling_defaults" else v for k, v in vals.items()}
+               for alias, vals in cur.adapted.items()}
+    for alias, diff in adapted_changed.items():
+        adapted[alias] = {**adapted.get(alias, {}), **{k: dict(v) if k == "sampling_defaults" else v for k, v in diff.items()}}
+    return replace(cur, **updates, adapted=adapted)
 
 
 def live_field_labels(changed: dict[str, Any], adapted_changed: dict[str, dict[str, Any]]) -> list[str]:

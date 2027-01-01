@@ -15,7 +15,7 @@ from serve.config_check import raising_parser
 from serve.config_diff import (
     ConfigSnapshot, ModelSnapshot, ReplicaSpec, apply_live_to_service, apply_replica_spec, build_replica_spec,
     classify_changes, close_vision_safe, engine_fingerprint, live_field_labels, live_settings, make_vision,
-    norm_path, server_restart_dict,
+    merge_live, norm_path, server_restart_dict,
 )
 from serve.engine.errors import EngineDied, EngineStartError, EngineStuck, GpuBusy
 from serve.engine.vision import flag_refused
@@ -367,19 +367,27 @@ class ConfigReloader:
         deferred_live: dict[str, tuple[dict, dict]] = {}
         for name, (cand_m, changed_live, changed_adapted) in diff.live_models.items():
             svc = self._services[name]
+            imm_live, imm_adapted = changed_live, changed_adapted
             if "sampling_defaults" in changed_live or any("sampling_defaults" in d for d in changed_adapted.values()):
                 cur_more = bool(getattr(svc, "more_samplers", False))
                 cand_more = bool(cand_m.replicas[0].more_samplers) if cand_m.replicas else cur_more
                 if cand_more != cur_more:
+                    def_live = {"sampling_defaults": changed_live["sampling_defaults"]} if "sampling_defaults" in changed_live else {}
+                    def_adapted = {a: {"sampling_defaults": d["sampling_defaults"]}
+                                   for a, d in changed_adapted.items() if "sampling_defaults" in d}
                     if name in diff.engine_models:
-                        deferred_live[name] = (changed_live, changed_adapted)
-                    continue
-            if "sampling_defaults" in changed_live and unfiltered_penalty(changed_live["sampling_defaults"]):
+                        deferred_live[name] = (def_live, def_adapted)
+                    imm_live = {k: v for k, v in changed_live.items() if k != "sampling_defaults"}
+                    imm_adapted = {a: rest for a, d in changed_adapted.items()
+                                   if (rest := {k: v for k, v in d.items() if k != "sampling_defaults"})}
+            if not imm_live and not imm_adapted:
+                continue
+            if "sampling_defaults" in imm_live and unfiltered_penalty(imm_live["sampling_defaults"]):
                 print(tagged("warning", f"{name} repetition penalty without a tail filter can degrade "
                              "sampled text. Try --top-p 0.95 or --top-k 40."), flush=True)
-            apply_live_to_service(self.router, svc, changed_live, changed_adapted)
-            cur_by_name[name].live = cand_m.live
-            print(tagged("config", f"applied live changes for {name} ({', '.join(live_field_labels(changed_live, changed_adapted))})"),
+            apply_live_to_service(self.router, svc, imm_live, imm_adapted)
+            cur_by_name[name].live = merge_live(cur_by_name[name].live, imm_live, imm_adapted)
+            print(tagged("config", f"applied live changes for {name} ({', '.join(live_field_labels(imm_live, imm_adapted))})"),
                   flush=True)
 
         with self._lock:
@@ -417,7 +425,7 @@ class ConfigReloader:
                             m.engine_fingerprint = cand_m.engine_fingerprint
                             m.replicas = cand_m.replicas
                             if deferred is not None:
-                                m.live = cand_m.live
+                                m.live = merge_live(m.live, deferred[0], deferred[1])
                             break
                 self._sync_views(self._last_applied_raw)
             elif outcome == "failed":
@@ -649,6 +657,9 @@ class ConfigReloader:
             err_text = str(exc)
             print(tagged("error", f"config reload for {name} failed ({err_text}); rolled back to previous settings"),
                   flush=True)
+            restore = {k: getattr(old_live, k) for k in deferred[0]} if deferred is not None else {}
+            restore_adapted = ({alias: {k: old_live.adapted[alias][k] for k in diff if k in old_live.adapted.get(alias, {})}
+                                for alias, diff in deferred[1].items()} if deferred is not None else {})
             with self._lock:
                 self._error = f"{name}: {err_text}"
                 self._failed_hash = digest
@@ -657,7 +668,7 @@ class ConfigReloader:
                         m.replicas = old_specs
                         m.engine_fingerprint = old_fp
                         if deferred is not None:
-                            m.live = old_live
+                            m.live = merge_live(m.live, restore, restore_adapted)
                         break
             with self.router.cv:
                 self.router.errors[id(svc)] = f"config reload failed: {err_text}"
@@ -677,9 +688,6 @@ class ConfigReloader:
                             close_vision_safe(nv)
                         apply_replica_spec(r, ospec, new_vision=ov)
             if deferred is not None:
-                restore = {k: getattr(old_live, k) for k in deferred[0]}
-                restore_adapted = {alias: {k: old_live.adapted[alias][k] for k in diff if k in old_live.adapted.get(alias, {})}
-                                   for alias, diff in deferred[1].items()}
                 apply_live_to_service(self.router, svc, restore, restore_adapted)
             return True
 

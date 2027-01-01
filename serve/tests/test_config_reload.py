@@ -911,19 +911,21 @@ class TestKind2IdleAndRollback(unittest.TestCase):
             self.assertTrue(any("name=steered" in w for w in eng.spawn[1]))
             self.assertEqual(h.services[0].sampling_defaults["temperature"], 0.5)
             self.assertIn("models", h.reloader.pending_config()["restart_fields"])
-            # Renaming (even alongside more-samplers + tfs) keeps the engine untouched and does not leak tfs live.
+            # Renaming alongside more-samplers + tfs keeps the engine untouched, applies independent live edits, and doesn't leak tfs.
             h.write({"version": 2, "server": {"more-samplers": "on", "tfs": 0.9},
-                     "models": [{**base, "temperature": 0.5}, {**steered, "alias": "other"}]})
+                     "models": [{**base, "temperature": 0.5, "idle-unload": 120}, {**steered, "alias": "other"}]})
             h.tick()
-            self.assertEqual(eng.unloads, 0)
-            self.assertEqual(eng.restarts, [])
+            self.assertEqual((eng.unloads, eng.restarts), (0, []))
+            self.assertEqual(h.services[0].idle_unload_s, 120)
             self.assertNotIn("tfs", h.services[0].sampling_defaults)
+            self.assertNotIn("tfs", h.reloader._current.models[0].live.sampling_defaults)
             self.assertIn("models", h.reloader.pending_config()["restart_fields"])
-            # Reverting back to the original adapter set clears restart_required with zero restarts.
+            # Reverting clears restart_required and reverts idle-unload (proving live snapshot stayed in sync) with zero restarts.
             h.write({"version": 2, "models": [{**base, "temperature": 0.5}, steered]})
             h.tick()
-            self.assertEqual(eng.unloads, 0)
+            self.assertEqual((eng.unloads, h.services[0].idle_unload_s), (0, 0))
             self.assertIsNone(h.reloader.pending_config())
+            h.services[0].stop()
 
 
 class TestKind3AndReporting(unittest.TestCase):
