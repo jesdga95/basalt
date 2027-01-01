@@ -36,14 +36,16 @@ async function page({ still = false, luck } = {}) {
     return { rect, style: { setProperty(k, v) { this[k] = v; }, getPropertyValue(k) { return this[k] || ""; }, removeProperty(k) { delete this[k]; } }, dataset: {}, hidden: false, width: 0, height: 0,
       offsetWidth: rect[2], offsetHeight: rect[3], classList: { contains: c => classes.has(c), add: c => classes.add(c), remove: c => classes.delete(c), toggle: (c, f) => (f ? classes.add(c) : classes.delete(c)) },
       getBoundingClientRect() { const [x, y, w, h] = this.rect; return { left: x, top: y, width: w, height: h, right: x + w, bottom: y + h }; },
-      addEventListener(type, f) { on[type] = f; }, fire: (type, e) => on[type]?.(e), setAttribute() {}, append() {}, contains: () => false,
+      addEventListener(type, f) { on[type] = f; }, fire: (type, e) => on[type]?.(e), setAttribute() {}, append(el) { this.last = el; }, remove() { this.removed = true; }, contains: () => false,
       setPointerCapture() {}, getContext: () => ({ drawImage() { drawn++; }, clearRect() {}, fillRect() {}, measureText: s => ({ width: 7 * s.length }) }) };
   };
   const him = node(), hit = node(), all = [0, 0, 420, 640], root = node(all), log = Object.assign(node([0, 44, 420, 500]), { scrollHeight: 500, clientHeight: 500, scrollTop: 0 });
-  const box = node([16, 560, 312, 40]), bub = node([0, 0, 230, 74]), document = { documentElement: { dir: "" }, hidden: false, listeners: {}, addEventListener(type, f) { this.listeners[type] = f; }, removeEventListener() {},
-    createElement: () => Object.assign(node(all), { children: [him, node(), hit] }) };
+  let made = 0;
+  const layer = Object.assign(node(all), { children: [him, node(), hit] });
+  const box = node([16, 560, 312, 40]), bub = node([0, 0, 230, 74]), document = { documentElement: { dir: "" }, hidden: false, listeners: {}, addEventListener(type, f) { this.listeners[type] = f; }, removeEventListener(type, f) { if (this.listeners[type] === f) delete this.listeners[type]; },
+    createElement: () => { if (!made++) return layer; const item = node(); return Object.assign(node(all), { firstChild: item, contains: t => t === item }); } };
   const math = Object.create(Math, luck === undefined ? {} : { random: { value: () => luck } });
-  const ctx = { document, console, BUDDY_ART, Math: math, devicePixelRatio: 1, performance: { now: () => now }, localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  const ctx = { document, console, BUDDY_ART, BTI18N: { t: k => k }, Math: math, devicePixelRatio: 1, performance: { now: () => now }, localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     matchMedia: () => ({ matches: still, addEventListener() {} }), Image: class { decode() { return Promise.resolve(); } },
     ResizeObserver: class { constructor(f) { this.f = f; } observe() { watchers.push(this.f); } },
     setTimeout: (f, ms) => { timers.set(++id, { f, at: now + ms }); return id; }, clearTimeout: i => timers.delete(i), requestAnimationFrame: f => { timers.set(++id, { f, at: now + 16 }); return id; } };
@@ -60,7 +62,7 @@ async function page({ still = false, luck } = {}) {
   ctx.BTBuddy.attach(root, { log, box, send: node(), bub, tip() {}, changed() {} });
   watchers.forEach(f => f());
   const tell = v => ctx.BTBuddy.update({ open: true, empty: true, talk: true, mood: "idle", ...v });
-  return { ctx, tell, run, him, hit, box, bub, log, document, watchers, timers, count: () => drawn, reset: () => { drawn = 0; }, speaks: () => bub.classList.contains("on") };
+  return { ctx, tell, run, him, hit, box, bub, log, layer, document, watchers, timers, count: () => drawn, reset: () => { drawn = 0; }, speaks: () => bub.classList.contains("on") };
 }
 
 (async () => {
@@ -137,6 +139,37 @@ async function page({ still = false, luck } = {}) {
   p.ctx.BTBuddy.hide(true);
   p.ctx.BTBuddy.typed({ value: "one\ntwo!", selectionStart: 8 });
   await quiet("typing while hidden");
+
+  // his menu stays open on non-Escape keys so Tab, Enter and Space reach the menuitem; Escape and clicks shut it
+  p = await page(); p.tell({}); await p.run(50);
+  const openMenu = () => {
+    let prevented = 0;
+    p.hit.fire("contextmenu", { preventDefault() { prevented++; } });
+    assert.equal(prevented, 1, "contextmenu prevented");
+    assert.ok(p.layer.last && !p.layer.last.removed, "menu opened");
+    return p.layer.last;
+  };
+  const key = k => {
+    let prevented = 0, stopped = 0;
+    p.document.listeners.keydown({ type: "keydown", key: k, preventDefault() { prevented++; }, stopPropagation() { stopped++; } });
+    return { prevented, stopped };
+  };
+  let m = openMenu();
+  for (const k of ["Tab", "Enter", " "]) {
+    assert.deepEqual(key(k), { prevented: 0, stopped: 0 }, `${k} passes through`);
+    assert.ok(!m.removed && p.document.listeners.keydown && p.document.listeners.pointerdown, `${k} leaves menu open`);
+  }
+  p.document.listeners.pointerdown({ type: "pointerdown", target: m.firstChild });
+  assert.ok(!m.removed, "pointerdown inside menu leaves it open");
+  assert.deepEqual(key("Escape"), { prevented: 1, stopped: 1 }, "Escape closes menu before drawer");
+  assert.ok(m.removed && !p.document.listeners.keydown && !p.document.listeners.pointerdown, "Escape cleans up listeners");
+  m = openMenu();
+  p.document.listeners.pointerdown({ type: "pointerdown", target: {} });
+  assert.ok(m.removed && !p.document.listeners.keydown && !p.document.listeners.pointerdown, "outside pointerdown closes menu");
+  m = openMenu();
+  assert.equal(m.firstChild.textContent, "chat.buddyHide");
+  m.firstChild.onclick();
+  assert.ok(m.removed && p.ctx.BTBuddy.hidden() && !p.document.listeners.keydown && !p.document.listeners.pointerdown, "menuitem hides buddy");
 
   // reduced motion: one still picture for each state
   p = await page({ still: true });

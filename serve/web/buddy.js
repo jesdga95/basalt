@@ -459,6 +459,7 @@ const BTBuddy = typeof document === "undefined" ? null : (function () {
   }
   function closeMenu(e) {
     if (!menu || e && e.type === "pointerdown" && menu.contains(e.target)) return;
+    if (e && e.type === "keydown" && e.key !== "Escape") return;
     if (e && e.key === "Escape") { e.stopPropagation(); e.preventDefault(); }                 // his menu shuts first, then the drawer
     menu.remove(); menu = null;
     document.removeEventListener("pointerdown", closeMenu, true); document.removeEventListener("keydown", closeMenu, true);
