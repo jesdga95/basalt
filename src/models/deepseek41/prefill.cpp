@@ -256,6 +256,9 @@ private:
         const size_t nr = (size_t) T * (size_t) n_cols;
         const size_t piece = (size_t) (prefillp::kEngramRows / 2) * (size_t) n_cols;   // rows one host piece holds
         float* const base = host_->engram_rows;
+        // The worker owns the posted layer's ticket and clears its open flag as it takes it over: while a job is
+        // outstanding the submitting thread never reads cur.open[k] (cur_ssd_busy skips stage_k_, stage_ahead
+        // returns on outstanding) and every other cur field this job touches is read-only.
         cur.open[k] = 0;
         const auto io0 = std::chrono::steady_clock::now();
         if (!m_.engram_reader().collect(cur.tickets[k], err)) return false;
@@ -481,10 +484,14 @@ private:
         // Picture rows (`embd != nullptr`) skip Engram completely, so none are staged or timed.
         std::vector<uint8_t> staged(en.layers.size(), 0);
         // ready() also drives a non-blocking I/O reap when no thread owns DirectFile, so polling it here helps
-        // drain in-flight Engram reads before queuing the next layer instead of competing with it.
+        // drain in-flight Engram reads before queuing the next layer instead of competing with it. A posted staging
+        // job owns its layer's ticket (stage_engram_work collects it and clears cur.open[stage_k_]): its read already
+        // landed, stage_ahead checked ready() before posting, and the collect is local work rather than SSD wait, so
+        // that layer cannot be SSD busy and its open flag is left to the worker.
         auto cur_ssd_busy = [&]() {
+            const bool staging = stage_.outstanding();
             for (size_t i = 0; i < cur.open.size(); ++i)
-                if (cur.open[i] && !m_.engram_reader().ready(cur.tickets[i])) return true;
+                if (cur.open[i] && !(staging && i == stage_k_) && !m_.engram_reader().ready(cur.tickets[i])) return true;
             return false;
         };
         const auto issue_deferred_engram = [&]() {
