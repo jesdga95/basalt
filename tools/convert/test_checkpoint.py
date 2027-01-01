@@ -216,10 +216,9 @@ class CheckpointDenseTest(unittest.TestCase):
         self.assertEqual(dn.bytes("blk.0.indexer.k_proj.weight").tobytes(), bf16(qk[512:]).tobytes())
 
     def test_quantized_streams(self):
-        import multiprocessing
         dn = C.CheckpointDense(C.Checkpoint(self.d), q6k=True, require_complete=False)
         L, v = self.L, self.v
-        with multiprocessing.Pool(2) as pool:
+        with S.worker_pool(2) as pool:
             z = b"".join(dn.chunks("blk.0.attn_gate.weight", pool))
             o = b"".join(dn.chunks("blk.0.ssm_out.weight", pool))
             dw = b"".join(dn.chunks("blk.0.ffn_down_shexp.weight", pool))
@@ -293,21 +292,19 @@ class QuantizedSourceTest(unittest.TestCase):
         return v * np.repeat(S.fp8_e4m3_table()[scales] * np.float32(scale2), 16, axis=1)
 
     def test_mxfp8_decodes_and_rounds_once(self):
-        import multiprocessing
         dn = C.CheckpointDense(C.Checkpoint(self.d), q6k=True, require_complete=False)
         L = self.L
         # a BF16 target: E4M3 codes times a power of two are exactly BF16, so the bytes must be exact
         self.assertEqual(dn.bytes("blk.0.ssm_alpha.weight").tobytes(),
                          bf16(self.decode_mx(L + "linear_attn.in_proj_a")[S.gdn_block_source()]).tobytes())
-        with multiprocessing.Pool(2) as pool:
+        with S.worker_pool(2) as pool:
             got = b"".join(dn.chunks("blk.0.attn_gate.weight", pool))
         want = self.decode_mx(L + "linear_attn.in_proj_z")[S.gdn_index(48 * S.GDN_HEAD, 0)]
         self.assertEqual(got, S.q6_k(want.reshape(-1)))
 
     def test_nvfp4_decodes_and_rounds_once(self):
-        import multiprocessing
         dn = C.CheckpointDense(C.Checkpoint(self.d), q6k=True, require_complete=False)
-        with multiprocessing.Pool(2) as pool:
+        with S.worker_pool(2) as pool:
             got = b"".join(dn.chunks("blk.0.ssm_out.weight", pool))
         want = np.ascontiguousarray(self.decode_nv(self.L + "linear_attn.out_proj")[:, S.gdn_index(48 * S.GDN_HEAD, 0)])
         self.assertEqual(got, S.q6_k(want.reshape(-1)))
@@ -343,12 +340,11 @@ class Fp8ScaleDialectsTest(unittest.TestCase):
         return S.fp8_e4m3_table()[codes] * (sc.reshape(rows, 1) if per_channel else sc[0])
 
     def check(self, scale_dt, per_channel):
-        import multiprocessing
         with tempfile.TemporaryDirectory() as tmp:
             self.d = Path(tmp)
             v = self.build(scale_dt, per_channel)
             dn = C.CheckpointDense(C.Checkpoint(self.d), q6k=True, require_complete=False)
-            with multiprocessing.Pool(2) as pool:
+            with S.worker_pool(2) as pool:
                 got = b"".join(dn.chunks("blk.0.attn_gate.weight", pool))
             self.assertEqual(got, S.q6_k(v[S.gdn_index(48 * S.GDN_HEAD, 0)].reshape(-1)))
             self.assertIn(scale_dt, dn.sources["blk.0.attn_gate.weight"])
