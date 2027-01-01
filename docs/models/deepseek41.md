@@ -112,6 +112,11 @@ slots beside them adapt. The engine logs which at the start; no flag.
 - **Context:** `--max-context` from 1,024 up to the pack's 1,048,576, default 8,192. Caches grow with position (a short chat maps
   a few MiB, a 1M context about 0.97 GiB) into the memory the tier leaves free. A value past the maximum, or whose caches need more
   than half the free memory, is refused; a quarter or more gives a warning.
+- **CPU copies:** on one card with every expert in RAM, a CPU with AVX-512 VNNI and without VBMI keeps a second, lossless copy of
+  the experts it computes most as bit planes, which it reads faster than IQ1_S, IQ2_XXS, IQ2_XS or IQ2_S blocks. The copies take
+  three quarters of the RAM left above `--ram-reserve-mib` once the tier is planned, at most a quarter of each layer's experts (`ready
+  experts: ... a layer as bit planes` at the start), and are written while the CPU computes the expert. The output is the same, bit
+  for bit. The final TIER report gives the share of CPU experts computed from them.
 - **VRAM:** the tier is sized once, at the start, and its size does not change while serving: a prompt borrows slots inside that
   total and gives the same number back. `--expert-cache` is a count per all layers (divided by the layer count): honoured exactly,
   or the start is refused with one line (what fits, the free VRAM, the reserve); `auto` takes what fits. `--vram-reserve-mib` or
@@ -239,16 +244,11 @@ with BF16, Q8_0, Q6_K or Q5_K `token_embd.weight` and BF16 or Q6_K `output.weigh
 python3 tools/convert/dspine2_attach.py --drafter DeepSeek-V4.1-Flash-1214-DSpine2-b8 --into PACK.basalt --undo-dir DIR --keep-experts 64
 ```
 
-Its three stages read layers 37 to 39 and the layer 20 rows selected by layers 32 and 36. Each draft picks from 1,024 tokens
-conditioned on the previous draft, without the two-hop token spine. Windows hold up to 8 tokens. Blocks propose at least 5 drafts
-at 0.8 of the request's temperature. Verification uses the same rule as DSpark. Use `--drafter dspark` to switch back.
-
-Allow 1.3 GB of pinned RAM for the BF16 token table and 4.5 GiB of VRAM for 64 MXFP4 experts per stage, 7.8 GiB for 128,
-or 2.9 GiB for 64 with `--expert-type q2_0`. `--keep-experts` fixes the count at conversion, not `--draft-experts` at runtime.
-On 16 GB cards try `--keep-experts 48 --expert-type q2_0 --tail-type iq4_nl` (2.45 GiB). One run on two 16 GB cards, tok/s
-with 48 vs 64: `struct` 80.1 / 78.8, `conv` 37.0 / 36.3, `prose` 35.4 / 35.4.
-It needs `--kv fp8` and the main card. `--gpu-mode split` falls back to DSpark.
-A Q6_K head needs `shortlist.weight`, written by `--into` but not `--out`.
+The drafter reads layers 37 to 39 and the layer 20 rows selected by layers 32 and 36. It omits the two-hop token spine.
+DSpine2 runs on the main card with `--kv fp8`. `--drafter dspark` or `--gpu-mode split`
+uses DSpark instead. A Q6_K head needs `shortlist.weight` (`--into`, not `--out`). Allow 1.3 GB pinned RAM for the BF16
+embedding table. `--keep-experts` sets the count at conversion, not `--draft-experts`. MXFP4 takes 4.5 GiB of VRAM for 64
+experts per stage or 7.8 GiB for 128. Try `--expert-type q2_0` (2.9 GiB for 64) or add `--keep-experts 48 --tail-type iq4_nl` (2.45 GiB).
 
 ### What it costs
 

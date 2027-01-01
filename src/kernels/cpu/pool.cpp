@@ -1,4 +1,5 @@
 // src/kernels/cpu/pool.cpp - the CPU expert pool.  Read pool.hpp first; it explains the protocol.
+#include "basalt/kernels/cpu/iq_planes.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/core/progress.hpp"
@@ -508,7 +509,13 @@ void ExpertPool::drain(int id, uint32_t epoch) {
                 // the wait would leave the memory bus idle, so it first pulls this part's down rows into the cache
                 const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
                 if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
-                    if (!jf.sparse_down)
+                    const ExpertJobMulti& mj = mjobs_[e];
+                    if (mj.planes && !mj.planes_fill)
+                        {
+                        const IqPlanesLayout g = iq_planes_layout(jf);
+                        prefetch_until_ready(e, mj.planes + g.down_off + (size_t) r0 * g.down_row, (size_t) (r1 - r0) * g.down_row);
+                    }
+                    else if (!jf.sparse_down)
                         prefetch_until_ready(e, mjobs_[e].blob + jf.down_off + (size_t) r0 * jf.d_row,
                                              (size_t) (r1 - r0) * jf.d_row);
                     if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) wait_ready(e);

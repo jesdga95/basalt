@@ -419,11 +419,22 @@ class Router(RouterQueue, RouterStatus):
                     close()
         self.stop_telemetry()
 
-    def sleep_control(self, wake: bool = False) -> str:
-        """An external owner takes or returns the GPU between turns, for every loaded model at once; no swap or request
-        may overlap."""
+    def sleep_control(self, wake: bool = False, wait_s: float = 0) -> str:
+        """An external owner takes or returns the GPU between turns, for every loaded model at once. On sleep,
+        wait_s gives already admitted turns time to finish while new arrivals are refused."""
         with self.cv:
-            if self.stopping or self.swap or self._unloading or self.running or self.queue:
+            if not wake and wait_s and (self.running or self.queue or self.swap) and not (
+                    self.stopping or self._sleep_control or self._unloading):
+                # _sleep_control bars arrivals. Leave _unloading clear so queued turns can still swap models.
+                # After the wait we hold the lock through the busy check and the handoff to the checkpoint.
+                self._sleep_control = True
+                try:
+                    self.cv.wait_for(lambda: self.stopping or not (
+                        self.swap or self.running or self.queue or self._unloading), wait_s)
+                finally:
+                    self._sleep_control = False
+                    self.cv.notify_all()
+            if self.stopping or self.swap or self._unloading or self.running or self.queue or self._sleep_control:
                 return Outcome("busy", "another model is swapping, unloading or serving a request")
             generation = self._pause_generation
             if (self.multi or self.pools) and not self.slept and not self.active:
