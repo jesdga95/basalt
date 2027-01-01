@@ -266,6 +266,19 @@ int main() {
         d.trim(0, &res);
         check(res.owned_pages() == 0, "a trim releases them");
     }
+    {   // the copy of a shared page the page source has no page for: the page stays shared, and the copy works once one comes
+        basalt::core::KvReservoir res;
+        ElasticArray src, dst;
+        check(res.open(gran, scarce) && src.open(gran, err, 1, true) && dst.open(gran, err, 1, true),
+              "open a reservoir that runs out and two arrays");
+        left = 1;
+        check(src.ensure(gran, 0, err, nullptr, &res) && dst.share_prefix_from(src, gran, err) == gran, "share the only page");
+        check(!dst.privatize_from(0, 0, err, nullptr, &res) && dst.out_of_memory() && dst.usable(),
+              "a copy past the pages the card gives is out of memory");
+        check(dst.shared_bytes() == gran, "its page stays shared");
+        left = 1;
+        check(dst.privatize_from(0, 0, err, nullptr, &res) && dst.shared_bytes() == 0, "the copy works once a page comes");
+    }
     if (int dev = 0; cudaGetDevice(&dev) == cudaSuccess && !basalt::core::device_is_integrated(dev)) {
         // a grow past what the card has is out of memory wherever the driver says so (making the pages, or giving access to
         // them): nothing stays mapped, and the array still grows
@@ -290,11 +303,18 @@ int main() {
         check(src.ensure(gran, 0, err) && dst.share_prefix_from(src, gran, err) == gran, "share one granule");
         for (uint64_t step = all; step >= gran; step = step / 2 / gran * gran)
             while (fill.backed() + step <= all && fill.ensure(fill.backed() + step, 0, err)) {}
-        check(fill.out_of_memory() && fill.usable() && fill.backed() > 0, "fill the card");
-        check(!dst.privatize_from(0, 0, err) && dst.out_of_memory() && dst.usable(), "a copy on a full card is out of memory");
-        check(dst.shared_bytes() == gran, "the page stays shared");
-        fill.trim(0);
-        check(dst.privatize_from(0, 0, err) && dst.shared_bytes() == 0, "the copy works once the card has the page");
+        // a driver that pages device memory can back more than the card has, and then has a page for the copy too
+        const bool pages = basalt::platform::gpu_memory_pages();
+        check(fill.usable() && fill.backed() > 0 && (fill.out_of_memory() || (pages && fill.backed() == all)), "fill the card");
+        if (dst.privatize_from(0, 0, err)) {
+            check(pages, "a copy on a full card is refused where the driver does not page");
+            check(dst.shared_bytes() == 0, "a copied page is no longer shared");
+        } else {
+            check(dst.out_of_memory() && dst.usable(), "a copy on a full card is out of memory");
+            check(dst.shared_bytes() == gran, "the page stays shared");
+            fill.trim(0);
+            check(dst.privatize_from(0, 0, err) && dst.shared_bytes() == 0, "the copy works once the card has the page");
+        }
     }
     {   // a session's back that maps its first cache and fails on its second gives the first one's pages back, so nothing
         // stays pinned that a trim could not reach; pages_growth counts from nothing, growth from what is backed
