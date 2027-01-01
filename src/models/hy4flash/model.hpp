@@ -157,6 +157,8 @@ public:
     KvRow cache_format() const { return kv_row_; }
     /// --kv-resident host: back the sparse layers' latent KV rows with host NUMA VMM (pooled indexer keys and SWA rings stay in VRAM).
     bool kv_host_vmm() const { return kv_host_vmm_; }
+    /// --exl3-mxfp8-prompt: run card-resident uniform-rate EXL3 experts' prompt rows on the block-MXFP8 path.
+    bool exl3_mxfp8_prompt() const { return exl3_mxfp8_prompt_; }
     /// Host-VMM bytes of the sparse layers' latent KV rows at `ctx_` (card < 0: all cards; else layers on `card`).
     uint64_t kv_host_bytes_for(int card = -1) const;
     /// --kv f32 (diagnostic): every latent row as fp32, the reference's own precision.
@@ -221,6 +223,7 @@ private:
     const model::LoadRequest* req_ = nullptr; ///< what split_spec reads while plan runs
     KvRow kv_row_ = KvRow::Fp16;
     bool kv_host_vmm_ = false;                ///< --kv-resident host: latent KV rows in host NUMA VMM
+    bool exl3_mxfp8_prompt_ = false;          ///< --exl3-mxfp8-prompt: the EXL3 routed-expert MXFP8 prompt path (opt-in)
     bool stq_pack_ = false;                   ///< plan(): some layer's routed experts are EXL3 or STQ-PAIR1
     int diag_rows_ = 0;
     mutable ImageEncoder vis_;   // [vision]

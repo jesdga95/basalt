@@ -220,6 +220,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 | `prefill-cpu-share` | entry or engine | 0 to 1 | 0.6 | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run. |
 | `short-read` | entry or engine | tokens | 64 (`0` = off) | Flash-Next only. A fresh part of at most N tokens is read through decode windows. |
 | `no-prompt-skip` | entry or engine | switch | off | DeepSeek only. Run every row through every layer, the last one up to its attention. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip) |
+| `exl3-mxfp8-prompt` | entry or engine | switch | off | Hy4-flash only. **Changes output.** Card-resident EXL3 routed experts of uniform-rate layers run their prompt rows on a block-MXFP8 path instead of the fp16 dequant ring: faster at 8192 prompt rows (+23%), slightly slower at 32768 (-1.1%) and 131072 (-1.3%), decode unchanged. Mean KLD cost +0.01343 +/- 0.00391 (95 % CI +0.00576..+0.02110), top-1 -0.02 +/- 0.15 pp, PPL ratio 1.0008. Off: the fp16 dequant ring, lossless. [precision](../precision/hy41-flash.md#dense-exl3-projections-and-the-exl3-routed-expert-prompt-path) |
 
 ## Drafting
 

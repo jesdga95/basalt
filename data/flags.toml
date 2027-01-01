@@ -168,6 +168,9 @@ vision-external.doc = {binary = "serve", default = "off", text = "The server tak
 no-prompt-skip.flag = {models = ["deepseek41"]}
 no-prompt-skip.help = "a model that stops far prompt rows short runs them through every layer: slower\nreads, the same math from the last prompt token on, another batch shape's rounding"
 no-prompt-skip.doc = {type = "switch", default = "off", text = "DeepSeek only. Run every row through every layer, the last one up to its attention. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"}
+exl3-mxfp8-prompt.flag = {models = ["hy4flash"]}
+exl3-mxfp8-prompt.help = "Hy4-flash only: card-resident EXL3 routed experts of uniform-rate layers run their prompt rows on\na block-MXFP8 path: faster at 8K, slightly slower at 32K and 128K, and output changes\n(default: the fp16 dequant ring, lossless)"
+exl3-mxfp8-prompt.doc = {type = "switch", default = "off", text = "Hy4-flash only. **Changes output.** Card-resident EXL3 routed experts of uniform-rate layers run their prompt rows on a block-MXFP8 path instead of the fp16 dequant ring: faster at 8192 prompt rows (+23%), slightly slower at 32768 (-1.1%) and 131072 (-1.3%), decode unchanged. Mean KLD cost +0.01343 +/- 0.00391 (95 % CI +0.00576..+0.02110), top-1 -0.02 +/- 0.15 pp, PPL ratio 1.0008. Off: the fp16 dequant ring, lossless. [precision](../precision/hy41-flash.md#dense-exl3-projections-and-the-exl3-routed-expert-prompt-path)"}
 prompt-cache.flag = {value = "N", type = "int", min = 0, default = 6}
 prompt-cache.help = "--serve: keep N conversation checkpoints between requests (default {default}, ~118 MB\nof RAM each; 0 = read every prompt from the start)"
 prompt-cache.doc = {type = "integer", default = "6", text = "Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start."}

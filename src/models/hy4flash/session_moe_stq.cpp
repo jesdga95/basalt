@@ -186,7 +186,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
         const bool uniform_exl3 = el.gu_type >= kernels::cpu::kExl3TypeBase + 2 &&
                                   el.gu_type <= kernels::cpu::kExl3TypeBase + 16 && el.d_type == el.gu_type &&
                                   !kernels::cpu::stq_pair_supported(el.gu_type);
-        const bool mx_ok = uniform_exl3 && stq_mx_w_ && stq_mx_z_ && stq_mx_blobs_[0] && stq_mx_gact_ &&
+        const bool mx_ok = m_.exl3_mxfp8_prompt() && uniform_exl3 && stq_mx_w_ && stq_mx_z_ && stq_mx_blobs_[0] && stq_mx_gact_ &&
                            stq_mx_uact_ && stq_mx_hact_ && h_stq_mx_blobs_[0];
         for (const ActiveExp& ae : other) {
             if (mx_ok && ae.src.dev && ae.ne > kStqFusedRows) {

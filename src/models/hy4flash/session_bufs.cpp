@@ -155,10 +155,10 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
                 ok = cudaEventCreateWithFlags(&sc.stq_dq_done[i], cudaEventDisableTiming) == cudaSuccess &&
                      cudaEventCreateWithFlags(&sc.stq_dq_free[i], cudaEventDisableTiming) == cudaSuccess;
         }
-        // the EXL3 routed-expert MXFP8 prompt batch: dequantized block_mxfp8 weights (kStqMxBatch experts), the guard
-        // product rows [kStqMxRows][2F] fp32, the gate/up/down activation planes of those rows, and the small device
-        // tables (blob pointers, batch-local bounds, 128-row block offsets) with their pinned host twins
-        {
+        // the EXL3 routed-expert MXFP8 prompt batch (--exl3-mxfp8-prompt): dequantized block_mxfp8 weights (kStqMxBatch
+        // experts), the guard product rows [kStqMxRows][2F] fp32, the gate/up/down activation planes of those rows, and
+        // the small device tables (blob pointers, batch-local bounds, 128-row block offsets) with their pinned host twins
+        if (m_.exl3_mxfp8_prompt()) {
             const size_t eb = bk::exl3_mxfp8_expert_bytes(L, F);
             sc.stq_mx_w = alloc(eb ? (size_t) bk::kStqMxBatch * eb : 0, ok);
             sc.stq_mx_z = (float*) alloc((size_t) bk::kStqMxRows * 2 * (size_t) F * 4, ok);
@@ -180,7 +180,6 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
             else ok = false;
             for (size_t s = 0; ok && s < slots; ++s)
                 ok = cudaEventCreateWithFlags(&sc.stq_mx_done[s], cudaEventDisableTiming) == cudaSuccess;
-        }
         }
     }
     alloc_to_ = &bufs_;

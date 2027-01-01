@@ -56,6 +56,7 @@ struct CommonOptions {
         return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
     }
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
+    bool exl3_mxfp8_prompt = false;  ///< --exl3-mxfp8-prompt: HY4-flash EXL3 routed-expert MXFP8 prompt path (opt-in, changes output)
     std::vector<basalt::adapter::Named> adapters;   ///< --adapter, by name: taken by the models that have places for them
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
     /// --rope-scaling, --rope-scale, --yarn-* ...: taken by the models that extend their context (basalt/model/rope_flags.hpp)
