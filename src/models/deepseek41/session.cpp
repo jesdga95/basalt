@@ -5,35 +5,11 @@
 namespace basalt::models::deepseek41 {
 
 Session::~Session() {
-    if (lead_ != nullptr) {   // lab: LAB_PIPE: a twin has borrowed all but these
-        for (auto& reads : eread_)
-            for (ngram::PleReader::Ticket& t : reads) finish_read(t);
-        cudaSetDevice(cs_[0].dev);
-        for (const auto* graphs : {&head_g_, &tail_g_, &pipe_head_g_, &pipe_tail_g_})
-            for (cudaGraphExec_t e : *graphs)
-                if (e) cudaGraphExecDestroy(e);
-        for (float* h : erow_h_) cudaFreeHost(h);
-        if (h_emb_) cudaFreeHost(h_emb_);
-        for (auto& op : op_) (void) op.release();
-        return;
-    }
-    if (pipe_) {
-        pipe_settle();
-        pipe_->quit = true;
-        pipe_->given.fetch_add(1, std::memory_order_release);
-        pipe_->given.notify_all();
-        pipe_->thread.join();
-        for (Pipe::Rows& r : pipe_->rows_soon) {
-            std::string e;
-            for (const ngram::PleReader::Ticket& t : r.out) (void) m_.engram_reader().collect(t, e);
-        }
-        pipe_.reset();
-    }
     if (m_.half_stream() == stream_on(0)) m_.half_stream() = nullptr;
-    for (const auto* graphs : {&pipe_head_g_, &pipe_tail_g_})
+    for (const auto* graphs : {&half_head_g_, &half_tail_g_})
         for (size_t i = 0; i < graphs->size(); ++i)
             if (cudaGraphExec_t e = (*graphs)[i]) {
-                const core::OnDevice there(cs_[(size_t) m_.card_of((int) (graphs == &pipe_head_g_ ? i / 2 : i) % g_.n_layers)].dev);
+                const core::OnDevice there(cs_[(size_t) m_.card_of((int) (graphs == &half_head_g_ ? i / 2 : i) % g_.n_layers)].dev);
                 cudaGraphExecDestroy(e);
             }
     for (int c = 0; c < nc_; ++c) {

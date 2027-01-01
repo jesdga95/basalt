@@ -174,24 +174,11 @@ public:
         }
     };
     model::Result decode_window(const model::DecodeRequest& r) override;
-    // session_pipe.cpp - lab: LAB_PIPE=1: a lone chat on both cards at once. While the second card runs its layers for a window, the first runs its own for the token the drafter expects next, and for
-    // those behind it that it is sure of (LAB_PIPE_SURE, LAB_PIPE_ROWS); if the first of them is what the model says, half of the next window is done.
-    int piped_rows() const override { return paired_ || !pipe_wanted() ? 0 : pipe_ && pipe_->live && pipe_->n > 0 ? pipe_->n : 1; }
-    int own_window(const float* chance, int n) const override {   ///< a chat in a slot of the server: the rows whose first half is under way
-        (void) chance;
-        const int k = piped_rows();
-        return k > 0 ? std::min(k, n + 1) : 0;
-    }
-    bool pipe_wanted() const;
-    bool halves_apart() const;   ///< the two cards' layers can run apart
-    // LAB_PAIR=2 (chats at once): while the second card runs its layers for one chat's window, the first runs its own for another chat's: no guess is needed (batch_round.cpp)
+    // session_pair.cpp - lab: the two cards' layers of a window can run apart (halves_apart). LAB_PAIR=2 (chats at once): while the second card runs its layers for one chat's window, the first runs its own for another chat's: no guess is needed (batch_round.cpp)
+    bool halves_apart() const;
     bool pairs() const override;
     void set_paired(bool on) override { paired_ = on; }
     bool grows_alone(int64_t positions) const override { return pairs() && (positions > op_[0]->backed_positions() || positions > op_[(size_t) head_]->backed_positions()); }
-    model::Result pipe_window(const model::DecodeRequest& r);
-    void settle() {   ///< every way into a session but its windows and drafts: no half may be running
-        if (m_.piper() != nullptr) static_cast<Session*>(m_.piper())->pipe_settle();
-    }
     /// lab: LAB_LOOK=p: the lossy flags' second look. A row whose best token has less than the chance p is computed once more with its missing
     /// experts awaited (those from LAB_LOOK_WAIT of its weight on; all without it), before its pick counts: the window's first row at
     /// once, a later one as the next window's first row. The other rows wait from LAB_WAIT on.
@@ -208,7 +195,6 @@ public:
     float* h_sure_ = nullptr;     ///< [kMaxWindow] mapped: the last window's rows' chances
     int64_t looks_[5] = {};       ///< windows, their rows, first rows computed again at once, as the next window's first row, rows with care by the drafter's doubt
     DsparkDraft last_block_;      ///< the drafter's last guesses with their chances
-    bool chain_held_ = false;     ///< LAB_PIPE: the drafts held are the rest of that block
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result prepare() override;
@@ -325,7 +311,7 @@ protected:
         static const bool on = [] { const char* v = std::getenv("LAB_TWO_WINDOWS"); return v != nullptr && v[0] == '1'; }();
         return on;
     }
-    bool lone_stages() const override { return pairs(); }   // session_pipe.cpp
+    bool lone_stages() const override { return pairs(); }   // session_pair.cpp
     model::Result lone_stage0(const model::DecodeRequest& r) override;
     model::Result lone_stage1(const model::DecodeRequest& r) override;
     cudaStream_t batch_stream_stage0() const override { return stream_on(0); }
@@ -366,51 +352,15 @@ private:
     bool foresee(int il, int T, void* stream);
     bool wide_ = false;   // lab: the read at work may take every row through all layers
     bool ensure_positions(int64_t positions, std::string& err);
-    // session_pipe.cpp
+    // session_pair.cpp
     enum class Half { Whole, First, Second };   ///< the layers of both cards, of the first alone (the rows go into a hand-off slot), of the second alone (from there to the picks)
-    struct Pipe {
-        std::unique_ptr<Session> twin;   ///< stands for this conversation on the first card, on the pipe's thread
-        std::thread thread;
-        std::atomic<uint32_t> given{0}, ended{0};   ///< jobs
-        std::atomic<bool> stop{false};   ///< the job at work is not wanted any more
-        bool quit = false, ok = false, live = false, same = false;   ///< ok: the last job went through; live: the last window ran as two halves; same: the twin's history is this session's
-        int32_t token[kMaxWindow] = {};   ///< the last job's rows (n of them; 0: there is none) from `pos` on; `ahead`: the window before it was still to be judged
-        int n = 0;
-        int64_t pos = -1;
-        bool ahead = false, no_ahead = false;   ///< no_ahead: the card had no room for what taking rows back needs: windows of one row
-        bool holds(const int32_t* t, int rows, int64_t at) const { return n >= rows && pos == at && std::equal(t, t + rows, token); }
-        long windows = 0, rows = 0, right = 0, wrong = 0, none = 0;   ///< windows and their rows; whose first half was there, was another's, was not begun
-        double first = 0, wait = 0, second = 0, between = 0;   ///< ms: the first card's halves, waited for one, the second card's halves, between two windows
-        double draft = 0, room = 0;                            ///< of `between`: from the drafter's start to its drafts; waited for a half because the caches had to grow
-        double hit[4] = {}, miss[4] = {};                      ///< the same windows by whether their first half was there: number, waited (both ways), the second half, between
-        bool was_right = false;
-        struct Rows {
-            std::vector<uint8_t> raw;
-            std::vector<ngram::PleReader::Ticket> out;
-        } rows_soon[4];   ///< the word table's rows of the drafter's guesses, on their way into the reader's own store
-        int rows_at = 0;
-        long chains = 0;               ///< windows whose guess came without the drafter
-        std::chrono::steady_clock::time_point last{}, drafts{};
-    };
-    std::unique_ptr<Pipe> pipe_;
-    Session* lead_ = nullptr;   ///< the twin's: the session it works for
     Half half_ = Half::Whole;   ///< what step_impl is at
     bool paired_ = false;       ///< lab: LAB_PAIR: its windows are two halves beside another chat's
-    bool unwanted() const { return lead_ != nullptr && lead_->pipe_->stop.load(std::memory_order_relaxed); }   ///< the twin's: another token than the one guessed
     /// A half of one row goes the way of a window of several (its kernels are the faster ones); its graphs are its own.
     bool one_row_half(int T) const { return T == 1 && half_ != Half::Whole; }
-    std::vector<cudaGraphExec_t> pipe_head_g_, pipe_tail_g_;   ///< [lossy][layer][with previous tail], [layer]: of one card, the one whose half this session runs
+    std::vector<cudaGraphExec_t> half_head_g_, half_tail_g_;   ///< [lossy][layer][with previous tail], [layer]: of one card, the one whose half this session runs
     void half_graphs();   ///< places for the graphs of halves of one row
-    bool pipe_open(std::string& err);
-    void pipe_loop();
-    void pipe_start(const int32_t* tokens, int n, int64_t pos, const int32_t* before = nullptr, int n_before = 0, bool ahead = false);
-    int pipe_along(int64_t pos, int32_t token) const;   ///< the text has gone along with the drafter's last block up to `token` at `pos`: how many of its tokens that is; -1: it has not
-    void pipe_wait();
-    void pipe_stop();
-    void pipe_settle();
-    bool first_half(const int32_t* tokens, int n, int64_t pos, bool ahead);
     void take_sent(int il);
-    void rows_soon(const DsparkDraft& d);   ///< asks for the word table's rows of a new block's tokens: the windows they are for come later
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error);
     // The caches' positions or the prompt workspaces found no room: refused, as kv_back refuses a short pool.
     model::Result prompt_no_room(const std::string& err) { return prompt_failed(err, model::Status::Refused); }
@@ -433,7 +383,7 @@ private:
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }   // on the head card
     bool can_use_vhead(int ncols, bool want_logits) const;
     bool ensure_exact_head(std::string& err);
-    bool prepare_draw(const model::DecodeRequest& r, std::string& err, bool piped = false);   ///< `piped` (lab: LAB_PIPE): the last row has a guess behind it as well, the one whose first half is under way
+    bool prepare_draw(const model::DecodeRequest& r, std::string& err);
     bool fail(const std::string& s);
     const float* wf(int layer, const char* suffix);
     void dump(const char* name, int layer, int64_t pos, const void* dev, size_t bytes);
@@ -502,7 +452,7 @@ private:
     int32_t ghost_token_ = 0;
     int ghost_T_ = 1;
     bool run_tail(int il, int64_t pos, int T = 1) {
-        return run_graph(one_row_half(T) ? pipe_tail_g_[(size_t) il] : tail_g_[((adapter_ >= 0 ? kMaxWindow : 0) + (size_t) graph_row(T)) * g_.n_layers + il], [&]() { return enqueue_tail(il, pos, stream_, T); });
+        return run_graph(one_row_half(T) ? half_tail_g_[(size_t) il] : tail_g_[((adapter_ >= 0 ? kMaxWindow : 0) + (size_t) graph_row(T)) * g_.n_layers + il], [&]() { return enqueue_tail(il, pos, stream_, T); });
     }
     bool step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                             const std::function<bool()>& stop, std::string& err);

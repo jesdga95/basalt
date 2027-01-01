@@ -262,7 +262,7 @@ bool Session::names_next(int il) const {
 }
 
 cudaGraphExec_t& Session::head_graph(int il, bool with_prev_tail, int T) {
-    if (one_row_half(T)) return pipe_head_g_[((lossy_ ? (size_t) g_.n_layers : 0) + (size_t) il) * 2 + (with_prev_tail ? 1 : 0)];
+    if (one_row_half(T)) return half_head_g_[((lossy_ ? (size_t) g_.n_layers : 0) + (size_t) il) * 2 + (with_prev_tail ? 1 : 0)];
     const size_t set = (size_t) g_.n_layers * 2 * kMaxWindow, at = (lossy_ ? set : 0) + (far_ ? 2 * set : 0) + (adapter_ >= 0 ? 4 * set : 0);   // (far: lab)
     return head_g_[at + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)];
 }
@@ -341,7 +341,7 @@ bool Session::foresee(int il, int T, void* stream) {
     if (m_.see() == nullptr || !lossy_ || T > kMaxT) return true;
     if (half_ == Half::Whole) take_before();
     else if (half_ == Half::Second) take_sent(il);
-    std::vector<Foresee::Name> sent;   // LAB_PIPE: for the other card, whose store is the other thread's
+    std::vector<Foresee::Name> sent;   // LAB_PAIR: for the other card, whose store is the other thread's
     for (const SeeShared::Rows& r : m_.see()->kept)
         if (il == r.layer && T <= SeeShared::kRows) DS_CUDA(cudaMemcpyAsync(r.at, normed_, (size_t) T * g_.n_embd * sizeof(float), cudaMemcpyDeviceToHost, (cudaStream_t) stream));
     std::string err;
@@ -534,7 +534,7 @@ void Session::sync_rewind(int64_t pos) {
 // `T` rows at pos..; with T > 1 every row's pick lands in next[T] and the rows stay until a later call drops those past it.
 bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, Half half) {
     const size_t n = (size_t) g_.n_embd;
-    half_ = half;   // lab: LAB_PIPE: one card's layers alone
+    half_ = half;   // lab: LAB_PAIR: one card's layers alone
     const int card_lo = half == Half::Second ? head_ : 0, card_hi = half == Half::First ? 1 : nc_;
     auto& lab = lab::Clock::get();
     const auto lab_in = lab::Clock::C::now();
@@ -659,7 +659,6 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     }
     const int il_end = half == Half::First ? xcut_ : g_.n_layers;
     for (int il = half == Half::Second ? xcut_ : 0; il < il_end; ++il) {
-        if (half == Half::First && !went && unwanted()) return false;   // another token than the one guessed
         const int card_run = m_.card_of(il);   // the card current runs this layer
         if (split_ && il == xcut_ && half == Half::Whole) {   // the window crosses to the head card: its last tail, the rows, the taps
             if (tail_pending) {
@@ -794,7 +793,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                 int32_t token;
                 bool* went;
             } next_layer{this, il + 1, T, pos, token, &went};
-            if (head_follows(il + 1, T) && !(half == Half::First && unwanted()))
+            if (head_follows(il + 1, T))
                 ops_->set_next_head([](void* c) { auto* h = static_cast<Next*>(c); return *h->went = h->self->run_head(h->il, h->pos, h->token, true, h->T); }, &next_layer);
             if (names_next(il)) ops_->set_named();
             if (far_ && names_next(il)) {   // lab: the next layer's names, beside this layer's experts

@@ -65,7 +65,6 @@ static bool lab_gives_more(int device) {
 static int lab_own_chunk(int tokens, bool split) { return std::clamp((tokens + 63) / 64 * 64, prefillp::least_chunk(), prefillp::max_chunk(split)); }
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
-    settle();   // lab: LAB_PIPE
     if (!can_resume(r.pos, r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0))) return {model::Status::Error, kSkippedRows};
     sync_rewind(r.pos);
     settle_tier();
@@ -205,7 +204,6 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 // lab: LAB_ROWS_SOON=1: the word table's rows of a text are asked for when its request arrives, not when the pass begins: 48 small reads a token, half a second for 3,000 tokens. The
 // reader keeps them (its cache of rows), where the pass finds them.
 void Session::prefill_soon(const int32_t* ids, int64_t from, int64_t to) {
-    settle();   // lab: LAB_PIPE
     static const bool on = [] { const char* v = std::getenv("LAB_ROWS_SOON"); return v != nullptr && v[0] == '1'; }();
     const EngramInfo& en = m_.pack().engram;
     const int n = (int) std::min<int64_t>(to - from, 8192), cols = en.hash.n_cols(), np = en.hash.n_gram - 1;
@@ -247,7 +245,6 @@ void Session::say_state(const char* how) {
 // lab: the prompt parts of several conversations in one pass (Prefill::run_parts), on this session's workspaces. Each keeps its caches, history and drafter rows, and what the experts
 // compute for a row does not depend on the rows beside it.
 model::Result Session::prefill_group(model::ModelSession* const* ss, const model::PrefillRequest* rq, int n) {
-    settle();   // lab: LAB_PIPE
     std::vector<Session*> s((size_t) n);
     int total = 0;
     std::string err;
@@ -315,7 +312,6 @@ model::Result Session::prefill_group(model::ModelSession* const* ss, const model
 }
 
 model::Result Session::prepare() {
-    settle();   // lab: LAB_PIPE
     std::string e;
     // Allocate small pinned staging (CardScratch, h_x, h_rows) for every card before any card's ExpertTier pins host RAM.
     for (int c = 0; c < nc_; ++c)
@@ -352,7 +348,6 @@ size_t Session::running_bytes() const {
 }
 
 void Session::end_prompt() {
-    settle();   // lab: LAB_PIPE
     in_prompt_ = false;
     reply_from_ = -1;   // lab
     reopen_plan_ = 0;
@@ -376,7 +371,6 @@ model::Result Session::set_logit_bias(const float* bias) {
 }
 
 model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
-    settle();   // lab: LAB_PIPE
     std::string err;
     core::OnDevice here(m_.card_device(0));   // the encoder runs on the run's first card
     core::ExpertTier* t0 = op_[(size_t) 0] ? op_[(size_t) 0]->expert_tier(err) : nullptr;
@@ -463,7 +457,6 @@ void Session::images_done() {
 
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks& callbacks) {
-    settle();   // lab: LAB_PIPE
     // No stop is given here: only an unsafe rewind is refused. whole_from_ stays across the picture, also when the read gives
     // way again before the text after it.
     if (!can_resume(pos, std::numeric_limits<int64_t>::max())) return {model::Status::Error, kSkippedRows};
@@ -637,19 +630,6 @@ void Session::lend_tiers(uint64_t need_bytes, uint64_t less_second) {
 }
 
 bool Session::ensure_positions(int64_t positions, std::string& err) {
-    if (pipe_ && pipe_->live) {   // lab: every window asks; the first card's caches are the other thread's while it runs
-        if (positions <= op_[0]->backed_positions() && positions <= op_[(size_t) head_]->backed_positions()) return true;
-        const auto t0 = std::chrono::steady_clock::now();
-        pipe_wait();
-        {   // some tokens more at once: the next ones need not wait
-            std::string e;
-            const int64_t more = std::min<int64_t>((positions / 256 + 1) * 256, m_.context());
-            bool ok = true;
-            for (int c = 0; ok && c < nc_; ++c) ok = op_[(size_t) c]->ensure_positions(more, e);
-            if (ok) positions = more;
-        }
-        pipe_->room += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    }
     for (int c = 0; c < nc_; ++c)
         if (!op_[(size_t) c]->ensure_positions(positions, err)) return false;
     return true;

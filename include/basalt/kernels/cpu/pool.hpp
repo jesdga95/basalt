@@ -168,7 +168,7 @@ public:
     /// workers, until the next batch. warm_clear empties the list, warm_expert adds each group's rows of an expert's blob
     /// (its gate and up rows, then its down rows: the way a batch reads them), warm_start runs the list (again after a
     /// batch: on from where it stopped), warm_stop ends the work. One thread drives them, the one that runs the batches.
-    /// lab: two threads that both run batches (LAB_PIPE) have a list each (`list` 0 or 1): while the other one's batch is at work, a list is neither emptied nor run, and that layer goes without.
+    /// lab: two threads that both run batches (LAB_PAIR) have a list each (`list` 0 or 1): while the other one's batch is at work, a list is neither emptied nor run, and that layer goes without.
     void warm_clear(int list = 0, bool mine = false);   ///< `mine`: the batch at work is this driver's own (it holds the gate)
     void warm_expert(const NativeFmt& f, const uint8_t* blob, int list = 0);
     void warm_start(int list = 0);

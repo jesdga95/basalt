@@ -96,7 +96,7 @@ public:
     int64_t pos = -1;
     int rows = 0;
     std::mutex sent_mu;
-    std::vector<Foresee::Name> sent;   ///< LAB_PIPE, LAB_PAIR: names of the first card's map for the second card's layers, whose store is the other thread's
+    std::vector<Foresee::Name> sent;   ///< LAB_PAIR: names of the first card's map for the second card's layers, whose store is the other thread's
 
 private:
     std::vector<int> device_;

@@ -38,7 +38,6 @@ void SessionRequest::decode_stats_begin() {
 }
 
 int SessionRequest::draft_window() {
-    if (const int k = rt_.session().piped_rows(); k > 0) return (int) std::max<int64_t>(1, std::min<int64_t>(std::min(k, n_draft_ + 1), most_rows()));   // lab
     if (n_draft_ > 0 && conf_[0] > 1.5f)
         return (int) std::max<int64_t>(1, std::min<int64_t>(n_draft_ + 1, most_rows()));
     const bool sampled_req = !(req_sp.greedy || req_temperature <= 0.0f);

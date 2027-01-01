@@ -171,7 +171,6 @@ public:
     /// about to make prompt workspaces has the holder give its set back first.
     void*& short_prompt_holder() const { return short_holder_; }
     void*& half_stream() const { return half_stream_; }   ///< lab: LAB_PAIR: the first card's stream of the last chat whose half ran there
-    void*& piper() const { return piper_; }   ///< lab: LAB_PIPE: the session whose first half of a token may be running on a thread of its own
     /// Reusable short-prompt Prefill and AttnBatch workspaces shared across sessions (rebound per slot with zero GPU allocs).
     std::shared_ptr<Prefill>& shared_prefill() const { return shared_prefill_; }
     std::shared_ptr<AttnBatch>& shared_attn_batch(int card) const { return shared_attn_batch_[(size_t) card]; }
@@ -298,7 +297,6 @@ private:
     mutable std::array<std::shared_ptr<void>, 2> decode_iws_;
     mutable std::array<std::shared_ptr<void>, 2> ops_scratch_, window_rows_;
     mutable void* short_holder_ = nullptr;
-    mutable void* piper_ = nullptr;
     mutable void* half_stream_ = nullptr;
     mutable std::shared_ptr<Prefill> shared_prefill_;
     mutable std::array<std::shared_ptr<AttnBatch>, 2> shared_attn_batch_;
