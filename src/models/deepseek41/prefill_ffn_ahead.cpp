@@ -657,9 +657,13 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
         auto settle_one = [&](prefill::PeerShare* sh) {
             if (!sh) return;
             if (!sh->join(st, jerr)) {
-                if (joined) { joined = false; err = jerr; }
+                const bool first = joined;
+                if (first) { joined = false; err = jerr; }
                 // a failed join may leave its GPU wait uninstalled: sync the completion event before buffers are reused
-                if (void* ev = sh->done_event()) cudaEventSynchronize((cudaEvent_t) ev);
+                if (void* ev = sh->done_event()) {
+                    if (cudaEventSynchronize((cudaEvent_t) ev) != cudaSuccess && first)
+                        err = "deepseek41: synchronizing a failed prompt share join failed";
+                }
             }
         };
         if (tier_ && tier_->peer_split().on()) {

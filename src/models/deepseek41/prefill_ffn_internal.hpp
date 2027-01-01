@@ -174,11 +174,19 @@ private:
         ~Share() {
             join();
             if (peer) {
-                std::string jerr;
                 bool joined = true;
-                for (auto* sh : peer_shares) joined = sh->join(peer_stream, jerr) && joined;
-                if (peer_shares.empty() && peer_share) joined = peer_share->join(peer_stream, jerr) && joined;
-                if (!joined) basalt::log::error("basalt deepseek41", "prompt share cleanup join failed: %s", jerr.c_str());
+                auto settle = [&](prefill::PeerShare* sh) {
+                    if (!sh) return;
+                    std::string jerr;
+                    if (!sh->join(peer_stream, jerr)) {
+                        joined = false;
+                        basalt::log::error("basalt deepseek41", "prompt share cleanup join failed: %s", jerr.c_str());
+                    }
+                };
+                for (auto* sh : peer_shares) settle(sh);
+                if (peer_shares.empty()) settle(peer_share);
+                // a join that failed may have left its wait uninstalled: establish completion before buffers are reused
+                if (!joined && peer_stream) (void) cudaStreamSynchronize((cudaStream_t) peer_stream);
                 peer = false;
             }
         }
