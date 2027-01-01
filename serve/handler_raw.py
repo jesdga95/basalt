@@ -217,58 +217,39 @@ class RawRoutes:
         cancel = self._client_cancel()
         stream = bool(req.get("stream"))
 
-        def pieces():
+        def chunk(text, done=None):
+            choice = {"index": 0, "text": text, "finish_reason": None}
+            out = {"id": self.live.id, "object": "text_completion.chunk" if stream else "text_completion",
+                   "created": int(time.time()), "model": self.svc.model, "choices": [choice]}
+            if done is not None:
+                choice.update(finish_reason=finish_reason(done["finish"]), stop_reason=done.get("stop_sequence"))
+                out["usage"] = {"prompt_tokens": done["prompt_tokens"], "completion_tokens": done["completion_tokens"],
+                                "total_tokens": done["prompt_tokens"] + done["completion_tokens"]}
+            return out
+
+        raw_gen = self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
+                                   live=self.live, pin_session=self._pin_session())
+        if not stream:
             text = []
-            with closing(self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
-                                          live=self.live, pin_session=self._pin_session())) as inference:
-                for kind, x in inference:
+            with closing(raw_gen):
+                for kind, x in raw_gen:
                     if kind == "piece":
                         text.append(x)
-                        yield x, None
-                    elif kind == "ping":
-                        yield None, None
                     elif kind == "done":
-                        yield None, (x, "".join(text))
-
-        def chunk(text_piece, finish=None):
-            return {"id": self.live.id, "object": "text_completion.chunk", "created": int(time.time()),
-                    "model": self.svc.model,
-                    "choices": [{"index": 0, "text": text_piece or "", "finish_reason": finish}]}
-
-        if not stream:
-            text, tail = [], None
-            for piece, done in pieces():
-                if piece:
-                    text.append(piece)
-                elif done is not None:
-                    tail = done
-            d, full = tail
-            stop_hit = d.get("stop_sequence")
-            body_text = prompt_text.body + full + prompt_text.tail if echo else full
-            out = {"id": self.live.id, "object": "text_completion", "created": int(time.time()),
-                   "model": self.svc.model,
-                   "choices": [{"index": 0, "text": body_text, "finish_reason": finish_reason(d["finish"]),
-                                "stop_reason": stop_hit}],
-                   "usage": {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
-                             "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}}
-            return self._json(200, out)
-        raw_gen = pieces()
+                        done = x
+            full = "".join(text)
+            return self._json(200, chunk(prompt_text.body + full + prompt_text.tail if echo else full, done))
         stream_gen = primed(raw_gen, prompt_text)
         head = prompt_text.body if echo else ""        # with echo the prompt leads the stream and the suffix closes it
         tail = prompt_text.tail if echo else ""
         try:
             self._sse()
-            for piece, done in stream_gen:
-                if piece:
-                    self.wfile.write(b"data: " + json.dumps(chunk(head + piece)).encode() + b"\n\n")
+            for kind, x in stream_gen:
+                if kind == "piece":
+                    self.wfile.write(b"data: " + json.dumps(chunk(head + x)).encode() + b"\n\n")
                     head = ""
-                elif done is not None:
-                    d, full = done
-                    last = chunk(head + tail, finish=finish_reason(d["finish"]))
-                    last["choices"][0]["stop_reason"] = d.get("stop_sequence")
-                    last["usage"] = {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
-                                     "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}
-                    self.wfile.write(b"data: " + json.dumps(last).encode() + b"\n\n")
+                elif kind == "done":
+                    self.wfile.write(b"data: " + json.dumps(chunk(head + tail, x)).encode() + b"\n\n")
                     self.wfile.write(b"data: [DONE]\n\n")
                 else:
                     self.wfile.write(b": keep-alive\n\n")
@@ -494,6 +475,7 @@ class RawRoutes:
     def _count_tokens(self, req):
         """Anthropic's token count: include visual rows without generating a reply."""
         messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked, self.svc.dialect.late_system)
+        self._route_chat(messages)
         tools, _, force = self.svc.chat_tools(req.get("tool_choice"), tools, req.get("tools"))
         stop_strings(req)                                 # same 400 as the request itself
         kw.update(self.svc.dialect.format_kwargs(anthropic_format(req)))   # a schema the prompt states is counted

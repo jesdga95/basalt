@@ -8,7 +8,7 @@ For each image, OUT/NAME.* : pixels.npy (the processor's patch rows [n][1176]), 
 normed rows [n / 4][text width] with float32 activations) and rows_mx8.npy (the same with the inputs of the MXFP8 products
 rounded to MXFP8 per 32 values, E8M0 scale 2^ceil(log2(amax / 448)), as the engine and ModelOpt's serving recipe run them).
 A video is a uint8 array [frames][h][w][3] read at FPS frames a second, every frame kept (no sampling): its groups' rows one
-after the other. Needs torch, torchvision >= 0.27 (the processor's LANCZOS), Pillow and transformers with muse_glimmer.
+after the other. Needs torch, torchvision >= 0.27 (the processor's LANCZOS), Pillow and transformers >= 5.24.
 """
 from __future__ import annotations
 
@@ -81,6 +81,10 @@ class Tower:
         vc._attn_implementation = "sdpa"
         self.cfg = cfg
         st = Store(release)
+        if getattr(vc, "use_ij_pos_encoding", False) and not hasattr(type(vc), "use_ij_pos_encoding"):
+            # a transformers that does not know the setting reads the position table as Muse Glimmer 1.0 does, with the two swapped
+            look = mg.get_vision_interpolation_indices_and_weights
+            mg.get_vision_interpolation_indices_and_weights = lambda grid, **kw: look(grid[:, [0, 2, 1]], **kw)
         self.vision = mg.MuseGlimmerVisionModel(vc).float().eval()
         sd = {}
         P = "model.vision_tower."

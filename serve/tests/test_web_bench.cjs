@@ -62,7 +62,7 @@ assert.equal(benchTimings({}, 1000), null);
 const vm = require("node:vm");
 (async () => {
   const benchSrc = fs.readFileSync(path.join(__dirname, "../web/bench.js"), "utf8");
-  async function runBenchAuth({ btLock, sessionStorage, window, urls = [] }) {
+  function bootBench({ btLock, sessionStorage, window, urls = [] } = {}) {
     const authHeaders = [];
     const hostChildren = [];
     const makeNode = (tag = "div") => {
@@ -120,11 +120,36 @@ const vm = require("node:vm");
     if (btLock !== undefined) ctx.BTLock = btLock;
     if (window !== undefined) ctx.window = window;
     vm.runInNewContext(benchSrc + "\nglobalThis.BTBench = BTBench;", ctx);
+    return { ctx, hostChildren, authHeaders };
+  }
+  async function runBenchAuth(options) {
+    const { ctx, hostChildren, authHeaders } = bootBench(options);
     ctx.BTBench.open(() => ({ ready: true, busy: false, model: "m", gpu: "g", cpu: "c", build: "b" }), true);
     const host = hostChildren.at(-1);
-    host.querySelector("#bn-run").onclick();
-    for (let i = 0; i < 40; i++) await Promise.resolve();
+    await host.querySelector("#bn-run").onclick();
     return authHeaders;
+  }
+
+  // A busy rig holds the run. Closing mid-run cancels the first fixture.
+  {
+    const { ctx, hostChildren } = bootBench();
+    const started = [];
+    let busy = true;
+    ctx.fetch = (url, opts) => new Promise((resolve, reject) => {
+      started.push(opts.signal);
+      opts.signal.addEventListener("abort", () => reject(new Error("cancelled")));
+    });
+    ctx.BTBench.open(() => ({ ready: true, busy, model: "m" }), true);
+    const panel = hostChildren.at(-1);
+    await panel.querySelector("#bn-run").onclick();
+    assert.match(panel.innerHTML, /bench.waitIdle/);
+    assert.equal(started.length, 0);
+    busy = false;
+    const run = panel.querySelector("#bn-run").onclick();
+    ctx.BTBench.close();
+    assert.equal(started.length, 1);
+    assert.ok(started[0].aborted, "closing the dialog cancels the active fixture");
+    await run;
   }
 
   const throwingStorage = {
