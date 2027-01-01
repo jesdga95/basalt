@@ -5,6 +5,7 @@
 
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_store.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
 
@@ -14,8 +15,10 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <iomanip>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -58,6 +61,27 @@ struct FakeSession final : basalt::model::ModelSession {
     int restore_calls = 0;
     int64_t last_restored_pos = 0;
     std::vector<int32_t> emitted;
+    int video_groups = 0;
+
+    bool reads_video() const override { return true; }
+    basalt::model::Result encode_video(const std::string&, double, int, int,
+                                      const std::function<VideoNext(const std::vector<float>&, int)>& put, int& groups,
+                                      basalt::model::ImageGrid& grid, std::vector<double>& times) override {
+        grid = {1, 1};
+        for (int i = 0; i < 3; ++i) {
+            auto& p = basalt::core::progress();
+            CHECK(p.busy.load());
+            const auto before = p.beats.load();
+            CHECK(put({}, 0) == VideoNext::Go);
+            CHECK(p.beats.load() == before);   // asking while the file is read is no progress
+            CHECK(put({1.0f}, 1) == VideoNext::Go);
+            CHECK(p.beats.load() > before);
+            times.push_back(i);
+            ++video_groups;
+        }
+        groups = video_groups;
+        return {};
+    }
 
     uint64_t acc_ = 0x9e3779b97f4a7c15ull;
     std::map<int64_t, uint64_t> acc_at_{{0, acc_}};
@@ -275,6 +299,7 @@ struct EngineCfg {
     int64_t queue_mib = 256;
     ParkMode mode = ParkMode::Auto;
     bool can_stream = true;
+    bool park_before_exit = false;
     size_t head_dim = 32;
     size_t run_bytes = 4096;
 };
@@ -402,6 +427,14 @@ RunOutcome run_restart_case(const std::string& dir, const EngineCfg& base,
             CHECK(first.rt->spill_to_disk(/*at_exit=*/false, 1) == 1);
             first.rt->disk.flush();
         } else {
+            if (cfg.park_before_exit) {
+                first.rt->conversations.emplace(16u << 20, 4);
+                first.rt->conversations->set_spill(true);
+                first.rt->bs.resize(1);
+                (void) first.rt->park_idle_slot(-1);
+                CHECK(first.rt->live.empty() && first.rt->conversations->size() == 1);
+                CHECK(first.rt->disk.stats().written == 0);
+            }
             first.quit();
         }
         r.save_cells = first.sess->save_cells_calls;
@@ -452,7 +485,8 @@ RunOutcome run_restart_case(const std::string& dir, const EngineCfg& base,
     return r;
 }
 
-void test_idle_park(const std::string& dir, bool pool, bool integrated, ParkMode mode, int disk_mib, bool streamed) {
+void test_idle_park(const std::string& dir, bool pool, bool integrated, ParkMode mode, int disk_mib, bool streamed,
+                    size_t slots = 1) {
     remove_dir(dir);
     {
         EngineCfg cfg;
@@ -464,7 +498,7 @@ void test_idle_park(const std::string& dir, bool pool, bool integrated, ParkMode
         e.rt->conversations.emplace(16u << 20, 4);
         e.rt->conversations->set_spill(e.rt->disk.enabled());
         e.run_gen(32, make_tokens(1024, 11));
-        e.rt->bs.resize(1);
+        e.rt->bs.resize(slots);
         if (pool) CHECK(e.rt->pool_park(-1, false, nullptr));
         else (void) e.rt->park_idle_slot(-1);  // returns cells freed, zero for FakeSession
         CHECK(e.rt->live.empty());
@@ -474,6 +508,33 @@ void test_idle_park(const std::string& dir, bool pool, bool integrated, ParkMode
             e.rt->disk.flush();
             CHECK(e.rt->disk.stats().streamed == 1);
         }
+    }
+    remove_dir(dir);
+}
+
+void test_idle_image_short_ram(const std::string& dir, bool pool, int queue_mib) {
+    remove_dir(dir);
+    {
+        EngineCfg cfg;
+        cfg.cache_dir = dir;
+        cfg.mode = ParkMode::Image;
+        cfg.queue_mib = queue_mib;
+        EngineInstance e(cfg);
+        e.rt->conversations.emplace(1u << 20, 4);
+        e.rt->conversations->set_spill(true);
+        e.run_gen(32, make_tokens(1024, 11));
+        const auto live = e.rt->live;
+        e.rt->bs.resize(1);
+        const bool queues_image = pool && queue_mib > 0;
+        if (pool) CHECK(e.rt->pool_park(-1, true) == queues_image);
+        else (void) e.rt->park_idle_slot(-1);
+        e.rt->disk.flush();
+        CHECK(e.sess->cells_source_calls == 0);
+        CHECK(e.sess->save_cells_calls == (queues_image ? 1 : 0));
+        CHECK(e.rt->disk.stats().written == (queues_image ? 1u : 0u));
+        CHECK(e.rt->disk.stats().streamed == 0);
+        if (queues_image) CHECK(e.rt->live.empty());
+        else CHECK(e.rt->live_ok && e.rt->live == live);
     }
     remove_dir(dir);
 }
@@ -548,6 +609,19 @@ void test_pre_capture_queue_cap_spill_and_restart(const std::string& base_dir) {
     CHECK(between0.bcs == ctrl.bcs);
     CHECK(between0.reopened_tokens == 1023 && between0.follow_reply == ctrl.follow_reply);
 
+    // The session has released its cells. Only the RAM park can supply the restart.
+    for (int cap : {0, 1, 256}) {
+        EngineCfg cfg = base;
+        cfg.queue_mib = cap;
+        cfg.park_before_exit = true;
+        const auto parked = run_restart_case(base_dir + "-park" + std::to_string(cap), cfg, prompt1024, extra128);
+        CHECK(parked.save_cells == 1 && parked.cells_source == 0);
+        CHECK(parked.streamed == (cap == 256 ? 0u : 1u));
+        CHECK(parked.written == 1 && parked.bcs == ctrl.bcs);
+        CHECK(parked.reopened_tokens == 1023 && parked.restore_calls == 1 && parked.restored_pos == 1023);
+        CHECK(parked.follow_reply == ctrl.follow_reply);
+    }
+
     // Forced image with queue 0: skips the save without streaming or capturing.
     EngineCfg image0_cfg = base;
     image0_cfg.queue_mib = 0;
@@ -557,6 +631,15 @@ void test_pre_capture_queue_cap_spill_and_restart(const std::string& base_dir) {
     CHECK(image0.written == 0 && image0.streamed == 0 && image0.bcs.empty());
     CHECK(image0.reopened_tokens == 0 && image0.restore_calls == 0);
     CHECK(image0.follow_reply == cold.follow_reply);
+
+    // An existing park still respects forced image mode and the disk budget.
+    EngineCfg small_disk = auto0_cfg;
+    small_disk.disk_mib = 1;
+    for (auto cfg : {image0_cfg, small_disk}) {
+        cfg.park_before_exit = true;
+        const auto skipped = run_restart_case(base_dir + "-park-refused", cfg, prompt1024, extra128);
+        CHECK(skipped.written == 0 && skipped.bcs.empty() && skipped.restore_calls == 0);
+    }
 
     // Non-streaming model in auto with queue 0: skips the save cleanly.
     EngineCfg nostream_cfg = auto0_cfg;
@@ -571,12 +654,13 @@ void test_post_capture_vector_capacity_fallback_and_restart(const std::string& b
     const auto extra128 = make_tokens(128, 409);
 
     // Tune pre-capture snapshot at 1,056 live tokens + 1 turn checkpoint (1,023 tokens) to 128 bytes under 1 MiB:
-    //   snapshot = run_bytes + cells_bytes(1056) + 1056*4 + (1023*4 + run_bytes) = 1,048,448 <= 1,048,576 (1 MiB)
-    // SavedConversation::bytes() then adds 12 ConversationKv + 1 ConversationCheckpoint vector capacities (> 2 KiB),
+    //   snapshot = run_bytes + cells_bytes(1056) + 1056*4 + (entry + 1023*4 + run_bytes) = 1,048,448 <= 1,048,576 (1 MiB)
+    // SavedConversation::bytes() then adds 12 ConversationKv vector capacities (> 2 KiB),
     // pushing image.bytes() past 1 MiB after capture().
     EngineCfg base;
     base.head_dim = 16;          // 12 * 16 * 4 = 768 B/tok -> cells_bytes(1056) = 811,008 B
-    base.run_bytes = 114562;     // 2 * 114,562 + 811,008 + 4,224 + 4,092 = 1,048,448 B (128 B below 1 MiB)
+    constexpr size_t entry = sizeof(basalt::core::ConversationCheckpoint);
+    base.run_bytes = 114562 - entry / 2;   // 2 * run_bytes + entry + 811,008 + 4,224 + 4,092 = 1,048,448 B (128 B below 1 MiB)
 
     EngineCfg ctrl_cfg = base;
     ctrl_cfg.queue_mib = 256;
@@ -603,15 +687,49 @@ void test_post_capture_vector_capacity_fallback_and_restart(const std::string& b
     CHECK(auto1.reopened_tokens == 1023 && auto1.restore_calls == 1 && auto1.restored_pos == 1023);
     CHECK(auto1.follow_reply == ctrl.follow_reply);
 
-    // Forced image mode at the same post-capture overflow edge never falls back to streaming; disk.put refuses it.
+    // Forced image mode at the same edge never streams. The store keeps the conversation up to its checkpoint, and
+    // without the live state past it the image fits the queue.
     EngineCfg image1_cfg = base;
     image1_cfg.queue_mib = 1;
     image1_cfg.mode = ParkMode::Image;
     const RunOutcome image1 = run_restart_case(base_dir + "-cap-image1", image1_cfg, prompt1024, extra128);
     CHECK(image1.save_cells == 1 && image1.cells_source == 0);
-    CHECK(image1.written == 0 && image1.streamed == 0 && image1.bcs.empty());
-    CHECK(image1.reopened_tokens == 0 && image1.restore_calls == 0);
-    CHECK(image1.follow_reply == cold.follow_reply);
+    CHECK(image1.written == 1 && image1.streamed == 0 && image1.bcs == ctrl.bcs);
+    CHECK(image1.reopened_tokens == 1023 && image1.restore_calls == 1);
+    CHECK(image1.follow_reply == ctrl.follow_reply);
+}
+
+void test_refused_park_keeps_superseded_prefix(bool oversized) {
+    EngineCfg cfg;
+    cfg.disk_mib = 0;
+    cfg.run_bytes = 4097;
+    EngineInstance e(cfg);
+    e.rt->o.conversation_cache_min_tokens = 0;
+    // The snapshot either exceeds the cache budget or fits it but cannot meet the host floor.
+    if (!oversized) e.rt->o.conversation_cache_min_free_mib = 1LL << 30;
+    e.rt->conversations.emplace(oversized ? 4096 : 65536, 4);
+    e.rt->bs.resize(1);
+
+    basalt::core::SavedConversation prefix;
+    prefix.live.ids = {1, 2, 3, 4};
+    prefix.checkpoints.push_back(prefix.live);
+    e.rt->conversations->put_slot(std::move(prefix), 4);
+
+    basalt::core::SavedConversation other;
+    other.live.ids = {9, 8, 7};
+    e.rt->conversations->put_slot(std::move(other), 4);
+
+    basalt::core::ConversationCheckpoint cp;
+    cp.ids = {1, 2, 3, 4};
+    e.rt->live = {1, 2, 3, 4, 5};
+    e.rt->live_ok = true;
+    e.rt->checks = {cp};
+
+    CHECK(!e.rt->park_idle_slot(-1));
+    CHECK(e.rt->conversations->superseded() == 0);
+    CHECK(e.rt->conversations->best(std::vector<int32_t>{1, 2, 3, 4, 5}, {}, 0).tokens == 4);
+    CHECK(e.rt->conversations->best(std::vector<int32_t>{9, 8, 7, 6}, {}, 0).tokens == 3);
+    CHECK(e.rt->live.size() == 5);
 }
 
 }  // namespace
@@ -622,8 +740,23 @@ int main() {
     const auto utf8_path = path.u8string();
     const std::string base_dir(utf8_path.begin(), utf8_path.end());
 
+    // Model-owned video encoders report progress through the group writer.
+    {
+        EngineInstance e(EngineCfg{});
+        const auto output = base_dir + ".part";
+        std::ostringstream cmd;
+        cmd << "ENCV input.vid " << std::quoted(output);
+        e.rt->in_lines.push_back(cmd.str());
+        CHECK(e.rt->dispatch() == Flow::next);
+        CHECK(e.sess->video_groups == 3);
+        CHECK(!basalt::core::progress().busy.load());
+        CHECK(basalt::platform::remove_file(output));
+        e.quit();
+    }
     test_pre_capture_queue_cap_spill_and_restart(base_dir);
     test_post_capture_vector_capacity_fallback_and_restart(base_dir);
+    test_refused_park_keeps_superseded_prefix(true);
+    test_refused_park_keeps_superseded_prefix(false);
     for (bool pool : {false, true}) {
         const auto dir = base_dir + "-idle";
         test_idle_park(dir, pool, true, ParkMode::Auto, 128, true);
@@ -631,7 +764,10 @@ int main() {
         test_idle_park(dir, pool, true, ParkMode::Image, 128, false);
         test_idle_park(dir, pool, true, ParkMode::Stream, 0, false);
         test_idle_park(dir, pool, true, ParkMode::Auto, 1, false);  // refused before writing
+        test_idle_park(dir, pool, false, ParkMode::Auto, 0, false, /*slots=*/0);  // an engine without batch slots
+        test_idle_image_short_ram(dir, pool, 0);
     }
+    test_idle_image_short_ram(base_dir + "-idle", true, 256);
 
     if (g_fail) {
         std::printf("session_spill_test: FAIL (%d failures)\n", g_fail);

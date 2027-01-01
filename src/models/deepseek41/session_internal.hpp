@@ -4,6 +4,7 @@
 // collapse, router, routed and shared experts, expansion. Prefill runs the same path token by token.
 #pragma once
 
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
@@ -216,6 +217,9 @@ public:
     model::Result kv_back(int64_t positions) override;
     // session_state.cpp
     void kv_trim(int64_t positions) override;
+    bool can_resume(int64_t pos, int64_t stop) const override {
+        return prefillp::may_resume(pos, (int64_t) hist_.size(), stop, whole_from_, kWindow);
+    }
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     uint64_t kv_room_wanted(int64_t) override;
@@ -274,15 +278,16 @@ private:
     std::chrono::steady_clock::time_point profile_saved_at_ = std::chrono::steady_clock::now();
     int64_t saved_lookups_ = 0;
     // session_prompt.cpp
-    bool make_prefill_fit(int tokens, std::string& err);
-    uint64_t prefill_lend_bytes(int tokens) const;
+    bool make_prefill_fit(int tokens, std::string& err, int64_t rows_after = 0, bool text_prompt = true);
+    uint64_t prefill_lend_bytes(int tokens, int64_t rows_after = 0, bool text_prompt = true) const;
+    bool dual_prompt_ok(int tokens, int cap, int64_t rows_after, bool text_prompt) const;
     void lend_tiers(uint64_t need_bytes = 0);
     bool ensure_positions(int64_t positions, std::string& err);
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error);
     // The caches' positions or the prompt workspaces found no room: refused, as kv_back refuses a short pool.
     model::Result prompt_no_room(const std::string& err) { return prompt_failed(err, model::Status::Refused); }
     model::Result positions_failed(const std::string& err);
-    bool open_prompt_path(int n_tokens);
+    bool open_prompt_path(int n_tokens, bool text_prompt = true);
     void settle_tier();
     void forget_tier_use();
     void detach_short_prompt();
@@ -319,7 +324,7 @@ private:
 
     // Captures `body` once into a graph and launches it; later calls launch the instance.
     template <class F>
-    bool run_graph(cudaGraphExec_t& exec, F&& body) {
+    bool run_graph(cudaGraphExec_t& exec, bool use_node_priority, F&& body) {
         if (!exec && graph_pause_ > 0) {
             --graph_pause_;
             return body();
@@ -332,9 +337,11 @@ private:
             const cudaError_t ce = cudaStreamEndCapture(stream_, &g);
             if (!ok || ce != cudaSuccess) {
                 if (g) cudaGraphDestroy(g);
-                return ok ? fail(std::string("graph capture: ") + cudaGetErrorString(ce)) : false;
+                return ok ? fail(std::string("graph capture: ") + core::cuda_error_text(ce)) : false;
             }
-            const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
+            const unsigned long long flags =
+                use_node_priority ? (unsigned long long) cudaGraphInstantiateFlagUseNodePriority : 0ULL;
+            const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, flags);
             cudaGraphDestroy(g);
             if (ci == cudaErrorMemoryAllocation) {   // the card is full: the same kernels, launched one by one
                 (void) cudaGetLastError();
@@ -343,18 +350,19 @@ private:
                 basalt::log::warn("basalt deepseek41", "no device memory for a window's graph: its kernels are launched one by one");
                 return body();
             }
-            if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
+            if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + core::cuda_error_text(ci));
         }
         DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
         return true;
     }
-    static constexpr int kGraphPause = 4096;   ///< launches without a graph before a full card is asked for one again
     int graph_pause_ = 0;
 
     int graph_row(int T) const { return T - 1; }
     bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1);
     bool run_tail(int il, int64_t pos, int T = 1) {
-        return run_graph(tail_g_[((adapter_ >= 0 ? kMaxWindow : 0) + (size_t) graph_row(T)) * g_.n_layers + il], [&]() { return enqueue_tail(il, pos, stream_, T); });
+        return run_graph(tail_g_[((adapter_ >= 0 ? kMaxWindow : 0) + (size_t) graph_row(T)) * g_.n_layers + il],
+                         ctxp::graph_use_node_priority(false, T, m_.tiers().reproducible),
+                         [&]() { return enqueue_tail(il, pos, stream_, T); });
     }
     bool step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                             const std::function<bool()>& stop, std::string& err);
@@ -466,7 +474,7 @@ private:
     int64_t whole_from_ = 0;   ///< the first position to save at or go back to, after a read that left rows short (prefillp::whole_from)
     int64_t kv_valid_ = 0;     ///< upper bound on valid KV cells in VRAM (zeroed by kv_trim(0) so stale checkpoints cannot mount past it)
     std::vector<std::pair<Session*, int64_t>> batch_cells_;
-    static constexpr const char* kSkippedRows = "deepseek41: that position's rows were left short by a prompt read: state is saved or resumed only at a read's stop";
+    static constexpr const char* kSkippedRows = "deepseek41: a prompt read skipped window rows that this position needs";
     float *x_ = nullptr, *x2_ = nullptr, *cur_ = nullptr, *normed_ = nullptr, *attn_out_ = nullptr, *moe_out_ = nullptr,
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},
           *hc_ws_ = nullptr, *rlogits_ = nullptr, *rw_ = nullptr, *logits_ = nullptr;

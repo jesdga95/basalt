@@ -15,6 +15,7 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/prefill/moe_stq.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
 
 #include <cublasLt.h>
@@ -70,10 +71,26 @@ int64_t v8_max_rows_for(int64_t cr, int64_t n, int64_t ff) {
 uint64_t footprint(const StqPeerPrefill::Dims& d, int64_t chunk_rows) {
     const int64_t cr = std::max<int64_t>(1, std::min<int64_t>(chunk_rows, std::max<int64_t>(d.max_rows, 1)));
     const int64_t n = d.n_embd, ff = d.n_ff;
-    uint64_t b = (uint64_t) d.max_tokens * (uint64_t) n * 4 + (uint64_t) d.max_rows * 4 + (uint64_t) cr * 4;
-    b += (uint64_t) cr * ((uint64_t) n * 2 + (uint64_t) ff * 2 + 2 * (uint64_t) ff * 4 + 2 * (uint64_t) n * 4);
-    b += 2 * (uint64_t) d.max_blob_bytes + 6 * (uint64_t) n * (uint64_t) ff * 2;   // d_blob_[2], dq_gu_[2], dq_dn_[2]
-    b += (uint64_t) basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, n, ff) + kFusedPlanBytes + kV8PlanBytes;
+    uint64_t b = 0;
+    b += (uint64_t) d.max_tokens * (uint64_t) n * 4;                                  // d_x_
+    b += (uint64_t) d.max_rows * 4;                                                   // d_tok_
+    b += 2 * (uint64_t) d.max_blob_bytes;                                             // d_blob_[2]
+    b += 2 * (uint64_t) cr * (uint64_t) n * 4;                                        // d_out_[2]
+    if (d.pair1_only && (n % 128) == 0 && (ff % 128) == 0) {
+        const int64_t cap = std::min<int64_t>(cr, 1024);
+        b += (uint64_t) d.max_tokens * (uint64_t) n * 2;                              // d_x_f16_
+        b += (uint64_t) basalt::prefill::stq::scratch_bytes(cap, 32, n, ff);          // d_pair1_scr_
+        return b;
+    }
+    b += (uint64_t) cr * 4;                                                           // d_ident_
+    b += (uint64_t) cr * (uint64_t) n * 2;                                            // d_xq1_
+    b += (uint64_t) cr * (uint64_t) ff * 2;                                           // d_xq2_
+    b += (uint64_t) cr * 2 * (uint64_t) ff * 4;                                       // d_gu_
+    b += 2 * 2 * (uint64_t) ff * (uint64_t) n * 2;                                    // dq_gu_[2]
+    b += 2 * (uint64_t) n * (uint64_t) ff * 2;                                        // dq_dn_[2]
+    b += (uint64_t) basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, n, ff);    // d_fused_scr_
+    b += kFusedPlanBytes;                                                             // d_fused_plan_
+    b += kV8PlanBytes;                                                                // d_v8_plan_
     if (d.reduce_on_peer)
         b += (uint64_t) d.max_tokens * ((uint64_t) n + (uint64_t) d.n_used) * 4 + (uint64_t) d.max_rows * 4;
     return b;
@@ -89,6 +106,8 @@ struct StqPeerPrefill::Impl {
     bool acc_used_ = false;
     int64_t chunk_rows_ = 0;
     int64_t v8_max_rows_ = 0;
+    int64_t stq_cap_rows_ = 0;
+    int stq_max_group_ = 0;
     int main_device = 0, peer_device = 0;
     StqPeerTuner tuner_{true};
 
@@ -97,6 +116,8 @@ struct StqPeerPrefill::Impl {
     cublasLtHandle_t lt_ = nullptr;
 
     float* d_x_ = nullptr;
+    uint16_t* d_x_f16_ = nullptr;
+    void* d_pair1_scr_ = nullptr;
     int32_t *d_tok_ = nullptr, *d_ident_ = nullptr;
     uint16_t *d_xq1_ = nullptr, *d_xq2_ = nullptr;
     float *d_gu_ = nullptr, *d_out_[2] = {nullptr, nullptr};
@@ -231,42 +252,47 @@ struct StqPeerPrefill::Impl {
         }
         chunk_rows_ = std::min<int64_t>(picked, d.max_rows);
         v8_max_rows_ = v8_max_rows_for(chunk_rows_, d.n_embd, d.n_ff);
+        init_pair1_cap();
 
         has_p2p_ = StqPeerPrefill::direct_link(main_device, peer_device);
         reduce_on_peer_ = d.reduce_on_peer && has_p2p_;
 
         OnDevice od(peer_device);
         const int64_t n = d.n_embd, ff = d.n_ff, cr = chunk_rows_;
+        const bool pair1_only = d.pair1_only && (n % 128) == 0 && (ff % 128) == 0;
         bool ok = dv(d_x_, (size_t) d.max_tokens * (size_t) n * 4) &&
-                  dv(d_tok_, (size_t) d.max_rows * 4) && dv(d_ident_, (size_t) cr * 4) &&
-                  dv(d_xq1_, (size_t) cr * (size_t) n * 2) && dv(d_xq2_, (size_t) cr * (size_t) ff * 2) &&
-                  dv(d_gu_, (size_t) cr * 2 * (size_t) ff * 4) &&
+                  dv(d_tok_, (size_t) d.max_rows * 4) &&
                   (d.max_blob_bytes == 0 || (dv(d_blob_[0], d.max_blob_bytes) && dv(d_blob_[1], d.max_blob_bytes))) &&
-                  dv(dq_gu_[0], 2 * (size_t) ff * (size_t) n * 2) && dv(dq_gu_[1], 2 * (size_t) ff * (size_t) n * 2) &&
-                  dv(dq_dn_[0], (size_t) n * (size_t) ff * 2) && dv(dq_dn_[1], (size_t) n * (size_t) ff * 2) &&
                   dv(d_out_[0], (size_t) cr * (size_t) n * 4) && dv(d_out_[1], (size_t) cr * (size_t) n * 4) &&
-                  dv(d_fused_scr_, basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, n, ff)) &&
-                  dv(d_fused_plan_, kFusedPlanBytes) && dv(d_v8_plan_, kV8PlanBytes) &&
                   pv(h_tok_[0], (size_t) d.max_rows * 4) && pv(h_tok_[1], (size_t) d.max_rows * 4);
-        for (size_t r = 0; ok && r < kFusedPlanRings; ++r)
-            ok = pv(h_fused_plan_[r], kFusedPlanCap * sizeof(FusedPlan)) &&
-                 pv(h_v8_plan_[r], kMaxV8Words * sizeof(uint32_t));
-        if (ok && reduce_on_peer_) {
-            ok = dv(d_acc_, (size_t) d.max_tokens * (size_t) n * 4) &&
-                 dv(d_rw_, (size_t) d.max_tokens * (size_t) d.n_used * 4) &&
-                 dv(d_pair_, (size_t) d.max_rows * 4) &&
-                 pv(h_pair_[0], (size_t) d.max_rows * 4) &&
-                 pv(h_pair_[1], (size_t) d.max_rows * 4);
+        if (ok && pair1_only) {
+            ok = open_pair1_bufs(n, ff, cr);
+        } else if (ok) {
+            ok = dv(d_ident_, (size_t) cr * 4) && dv(d_xq1_, (size_t) cr * (size_t) n * 2) &&
+                 dv(d_xq2_, (size_t) cr * (size_t) ff * 2) && dv(d_gu_, (size_t) cr * 2 * (size_t) ff * 4) &&
+                 dv(dq_gu_[0], 2 * (size_t) ff * (size_t) n * 2) && dv(dq_gu_[1], 2 * (size_t) ff * (size_t) n * 2) &&
+                 dv(dq_dn_[0], (size_t) n * (size_t) ff * 2) && dv(dq_dn_[1], (size_t) n * (size_t) ff * 2) &&
+                 dv(d_fused_scr_, basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, n, ff)) &&
+                 dv(d_fused_plan_, kFusedPlanBytes) && dv(d_v8_plan_, kV8PlanBytes);
+            for (size_t r = 0; ok && r < kFusedPlanRings; ++r)
+                ok = pv(h_fused_plan_[r], kFusedPlanCap * sizeof(FusedPlan)) && pv(h_v8_plan_[r], kMaxV8Words * sizeof(uint32_t));
+            if (ok) {
+                std::vector<int32_t> ident((size_t) cr);
+                for (int64_t i = 0; i < cr; ++i) ident[(size_t) i] = (int32_t) i;
+                ok = cudaMemcpy(d_ident_, ident.data(), (size_t) cr * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+            }
+            if (ok && reduce_on_peer_) {
+                ok = dv(d_acc_, (size_t) d.max_tokens * (size_t) n * 4) &&
+                     dv(d_rw_, (size_t) d.max_tokens * (size_t) d.n_used * 4) &&
+                     dv(d_pair_, (size_t) d.max_rows * 4) &&
+                     pv(h_pair_[0], (size_t) d.max_rows * 4) &&
+                     pv(h_pair_[1], (size_t) d.max_rows * 4);
+            }
         }
         if (ok && !has_p2p_) {
             ok = pv(h_x_bounce_, (size_t) d.max_tokens * (size_t) n * 4) &&
                  pv(h_out_bounce_[0], (size_t) cr * (size_t) n * 4) &&
                  pv(h_out_bounce_[1], (size_t) cr * (size_t) n * 4);
-        }
-        if (ok) {
-            std::vector<int32_t> ident((size_t) cr);
-            for (int64_t i = 0; i < cr; ++i) ident[(size_t) i] = (int32_t) i;
-            ok = cudaMemcpy(d_ident_, ident.data(), (size_t) cr * 4, cudaMemcpyHostToDevice) == cudaSuccess;
         }
         if (ok) {
             ok = cudaStreamCreateWithFlags(&copy_st_, cudaStreamNonBlocking) == cudaSuccess &&
@@ -391,12 +417,24 @@ struct StqPeerPrefill::Impl {
         if (lt_) { cublasLtDestroy(lt_); lt_ = nullptr; }
         for (void* p : dev_) cudaFree(p);
         for (void* p : pin_) cudaFreeHost(p);
-        dev_.clear(); pin_.clear();
-        d_x_ = d_gu_ = d_acc_ = d_rw_ = d_out_[0] = d_out_[1] = nullptr;
-        d_tok_ = d_ident_ = d_pair_ = h_tok_[0] = h_tok_[1] = h_pair_[0] = h_pair_[1] = nullptr;
-        d_xq1_ = d_xq2_ = dq_gu_[0] = dq_gu_[1] = dq_dn_[0] = dq_dn_[1] = nullptr;
-        h_x_bounce_ = h_out_bounce_[0] = h_out_bounce_[1] = d_blob_[0] = d_blob_[1] = nullptr;
-        d_fused_scr_ = nullptr; d_fused_plan_ = nullptr; d_v8_plan_ = nullptr;
+        dev_.clear();
+        pin_.clear();
+        d_x_ = nullptr;
+        d_x_f16_ = nullptr;
+        d_pair1_scr_ = nullptr;
+        d_tok_ = d_ident_ = d_pair_ = nullptr;
+        d_xq1_ = d_xq2_ = nullptr;
+        d_gu_ = nullptr;
+        d_acc_ = d_rw_ = nullptr;
+        d_out_[0] = d_out_[1] = nullptr;
+        d_blob_[0] = d_blob_[1] = nullptr;
+        dq_gu_[0] = dq_gu_[1] = nullptr;
+        dq_dn_[0] = dq_dn_[1] = nullptr;
+        d_fused_scr_ = nullptr;
+        d_fused_plan_ = nullptr;
+        d_v8_plan_ = nullptr;
+        h_tok_[0] = h_tok_[1] = h_pair_[0] = h_pair_[1] = nullptr;
+        h_x_bounce_ = h_out_bounce_[0] = h_out_bounce_[1] = nullptr;
         for (FusedPlan*& hp : h_fused_plan_) hp = nullptr;
         for (uint32_t*& hp : h_v8_plan_) hp = nullptr;
         acc_used_ = false;
@@ -489,6 +527,8 @@ struct StqPeerPrefill::Impl {
         }
         return true;
     }
+
+#include "models/hy4flash/stq_peer_pair1.inc"
 
     // Batches a contiguous run [b0, b1) of peer-resident small experts (on_peer && n <= kFusedRows) into a single
     // exl3_expert_grouped_v8 launch + single contiguous return copy, matching main GPU Phase 1.
@@ -664,8 +704,7 @@ struct StqPeerPrefill::Impl {
         if (!ck(cudaStreamWaitEvent(dq_st_, dq_free_ev_[dq], 0), "wait dq_free")) return false;
         if (blob_slot >= 0 && !ck(cudaStreamWaitEvent(dq_st_, blob_ready_ev_[blob_slot], 0), "dq wait blob"))
             return false;
-        basalt::kernels::exl3_dequant_gu_f16(e.L, blob_dev, dq_gu_[dq], dq_st_);
-        basalt::kernels::exl3_dequant_down_f16(e.L, blob_dev, dq_dn_[dq], dq_st_);
+        basalt::kernels::exl3_dequant_expert_f16(e.L, blob_dev, dq_gu_[dq], dq_dn_[dq], dq_st_);
         if (!ck(cudaEventRecord(dq_ready_ev_[dq], dq_st_), "record dq_ready")) return false;
         if (blob_slot >= 0 && !ck(cudaEventRecord(blob_free_ev_[blob_slot], dq_st_), "record blob_free"))
             return false;
@@ -701,12 +740,13 @@ struct StqPeerPrefill::Impl {
         const int n = d.n_embd;
         const int tslot = job.tok_slot;
         const void* const x_src = job.use_f16_x ? (const void*) job.x_f16_main : (const void*) job.x_main;
+        void* const x_dst = (job.use_f16_x && d_x_f16_ != nullptr) ? (void*) d_x_f16_ : (void*) d_x_;
         const size_t x_bytes = (size_t) job.n_tokens * (size_t) n * (job.use_f16_x ? sizeof(uint16_t) : sizeof(float));
         if (has_p2p_) {
             if (!ck(cudaStreamWaitEvent(copy_st_, x_ready_ev_, 0), "wait x_ready")) return;
             if (d.tune && !ck(cudaEventRecord(peer_t0_ev_[tslot], copy_st_), "record peer_t0")) return;
             if (!ck(cudaStreamWaitEvent(copy_st_, x_free_ev_, 0), "wait x_free")) return;
-            if (!ck(cudaMemcpyPeerAsync(d_x_, peer_device, x_src, main_device, x_bytes, copy_st_), "copy x to peer"))
+            if (!ck(cudaMemcpyPeerAsync(x_dst, peer_device, x_src, main_device, x_bytes, copy_st_), "copy x to peer"))
                 return;
             if (reduce_on_peer_) {
                 if (!ck(cudaMemcpyPeerAsync(d_rw_, peer_device, job.rw_main, main_device,
@@ -727,7 +767,7 @@ struct StqPeerPrefill::Impl {
             }
             if (!ck(cudaStreamWaitEvent(copy_st_, x_host_ready_ev_, 0), "copy wait x_host_ready")) return;
             if (!ck(cudaStreamWaitEvent(copy_st_, x_free_ev_, 0), "wait x_free")) return;
-            if (!ck(cudaMemcpyAsync(d_x_, h_x_bounce_, x_bytes, cudaMemcpyHostToDevice, copy_st_), "x H2D peer"))
+            if (!ck(cudaMemcpyAsync(x_dst, h_x_bounce_, x_bytes, cudaMemcpyHostToDevice, copy_st_), "x H2D peer"))
                 return;
             if (!ck(cudaEventRecord(x_host_free_ev_, copy_st_), "record x_host_free")) return;
         }
@@ -749,9 +789,17 @@ struct StqPeerPrefill::Impl {
                 return;
         }
         if (!ck(cudaStreamWaitEvent(comp_st_, x_on_peer_ev_, 0), "comp wait x_on_peer")) return;
+        if (job.use_f16_x && d_x_f16_ != nullptr) {
+            f16_to_f32(d_x_f16_, d_x_, (int64_t) job.n_tokens * (int64_t) n, comp_st_);
+        }
+        const auto is_pair1 = [&](const StqPeerPrefill::Expert& e) {
+            return (!job.use_f16_x || d_x_f16_ != nullptr) && stq_cap_rows_ > 0 &&
+                   basalt::kernels::cpu::stq_pair_supported(e.L.gu_type) &&
+                   basalt::kernels::cpu::stq_pair_supported(e.L.d_type);
+        };
         bool any_fused = false;
         for (const StqPeerPrefill::Expert& e : job.experts)
-            if (e.n <= kFusedRows) {
+            if (!is_pair1(e) && e.n <= kFusedRows) {
                 any_fused = true;
                 break;
             }
@@ -764,6 +812,10 @@ struct StqPeerPrefill::Impl {
         int64_t tok_off = 0;
         for (size_t idx = 0; idx < job.experts.size();) {
             const StqPeerPrefill::Expert& e = job.experts[idx];
+            if (is_pair1(e)) {
+                if (!queue_pair1_step(job, idx, tok_off)) return;
+                continue;
+            }
             if (e.on_peer && e.n <= kFusedRows && v8_max_rows_ >= kFusedRows) {
                 // Collect a maximal contiguous batch of peer-resident small experts for a single grouped v8 launch.
                 size_t b1 = idx;
@@ -930,10 +982,15 @@ bool StqPeerPrefill::run(const float* x_main, int n_tokens, float swiglu_limit,
         off += e.n;
     }
     bool any_fused = false;
-    for (const Expert& e : experts) {
-        if (e.n <= kFusedRows) {
-            any_fused = true;
-            break;
+    if (m->d_x_f16_ == nullptr) {
+        for (const Expert& e : experts) {
+            const bool p1 = m->stq_cap_rows_ > 0 &&
+                            basalt::kernels::cpu::stq_pair_supported(e.L.gu_type) &&
+                            basalt::kernels::cpu::stq_pair_supported(e.L.d_type);
+            if (e.n <= kFusedRows || p1) {
+                any_fused = true;
+                break;
+            }
         }
     }
     m->job_.x_main = x_main;

@@ -189,6 +189,13 @@ struct CpuExperts::Impl {
     // raised bell is taken, its visit computed (its rows quantized first if their publication is not the one taken), then
     // `done` set for the card's merge. It spins while visits come, naps once none has come for kSpin, and wake() ends a nap.
     void serve() {
+        // Stay off the main device: switching away from it can block behind a launch waiting for our merge.
+        if (peer) {
+            if (const cudaError_t ce = cudaSetDevice(peer->device()); ce != cudaSuccess) {
+                peer_failed(std::string("selecting it: ") + cudaGetErrorString(ce));
+                return;
+            }
+        }
         std::atomic_ref<uint32_t> ring(bell->ring), ticket(bell->ticket), fin(bell->done), raised(bell->rows),
             shape(bell->rows_shape), acked(bell->rows_ack), ring_rows(bell->ring_rows);
         auto busy = std::chrono::steady_clock::now();

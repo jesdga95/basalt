@@ -3,10 +3,10 @@
 // over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
 // tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, the routed experts' MXFP4
 // codes widened to E4M3 against MXFP8 rows on the same tensor cores (W4A8), grouped by expert and read in place: the
-// card's from the tier, the others copied from the RAM tier into one or two staging buffers. The squared ReLU of the MLPs
-// and the routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. The path's
-// buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
-// when the conversation decodes again (end).
+// card's from the tier, the others copied from the RAM tier, or read ahead from the pack file, into one or two staging
+// buffers. The squared ReLU of the MLPs and the routed experts runs in the up product's epilogue, which writes the down
+// product's MXFP8 rows. The path's buffers and the staging are borrowed from the tier's copies while prompts are read
+// (ExpertTier::lend) and given back when the conversation decodes again (end).
 #pragma once
 
 #include "models/mistral5/model.hpp"
@@ -24,6 +24,7 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "models/mistral5/prompt_file_ring.hpp"
 #include "models/mistral5/routed_split.hpp"
 
 namespace basalt::kernels {
@@ -86,8 +87,9 @@ public:
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Already begun with buffers that wide, it only picks between a routed read
     /// and a pass; after decode windows (windows_ran()) it opens again. A group of pictures asks for pass_chunks streams of that width.
+    /// When full context does not fit in the host-KV stage loan, kv_end sizes a prompt-end fallback loan.
     /// On a memory shortage, restore the tier and set windows for the rest of this read.
-    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0);
+    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0, int64_t kv_end = 0);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
     /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by
@@ -213,7 +215,7 @@ private:
                  bool accumulate, cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
-    bool issue(int l, int rows, std::string& err);
+    bool issue(int l, int rows, cudaStream_t st, std::string& err);
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     cudaError_t alloc_all();
     bool alloc_scan_fork(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
@@ -249,6 +251,7 @@ private:
     cudaEvent_t kv_src_ready_ = nullptr, kv_copied_ = nullptr;
     uint8_t* kv_stage_ = nullptr;
     size_t kv_stage_cap_ = 0;
+    bool kv_stage_loan_ = false;   // the tier owns this slice until end() gives back the loan
     int64_t kv_pass_end_ = 0, kv_chunk_end_ = 0, kv_pass_staged_ = 0;
     int kv_pass_layer_ = -1;
     bool kv_copy_pending_ = false;
@@ -260,6 +263,8 @@ private:
         int card = -1, bk = -1;   // its second card (ExpertTier::peers) and slot in the bounce
         bool ready = false;       // already staged for the next use of this layer
         bool batch = false;       // `host` is page-locked memory: copied in with the layer's others in one batched call
+        bool file = false;        // only the pack file holds it, `at` this offset (`host` is its mapping): read ahead through file_ring_
+        uint64_t at = 0;
     };
     // A second card's homes have no RAM place: each crosses to page-locked memory on that card's own link, then to the
     // staging on the main card's, as the RAM tier's do (no peer access between the cards; cudaMemcpyPeer through the
@@ -273,6 +278,17 @@ private:
     bool open_bounce(std::string& err);
     uint8_t* bounce_slot(int b, int j) const { return bounce_.host + ((size_t) b * bounce_.n + j) * m_.stage_slot(); }
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
+    // ---- the experts only the pack file holds (prompt_files.cpp); nothing of it is allocated without any
+    struct FileCopies;
+    void open_files();
+    void close_files();
+    void read_files(int l);
+    bool copy_files(int l, cudaStream_t st, std::string& err);
+    PromptFileRing file_ring_;
+    void* file_pin_ = nullptr;                       // the ring's page-locked banks
+    std::vector<cudaEvent_t> file_done_;             // [bank] its copies to the staging landed
+    bool file_asked_ = false;                        // open_files() ran
+    bool file_on_ = false;                           // the open staging has such experts and the ring to read them through
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
     static constexpr int kMaxPass = 64;
     static constexpr int kPassChunks = 3;   // the chunks of a pass at most: a stop waits for the pass in hand
@@ -354,6 +370,9 @@ private:
     cudaEvent_t pass_ev_[2] = {nullptr, nullptr};   // around a pass's layers,
     bool pass_timed_ = false;                       // whether the first is recorded,
     int pass_rows_ = 0, timed_rows_ = 0;            // its rows so far, and all of them once the second is
+    double pass_copy_ms_ = 0;                       // the link's time an expert in a pass (copy_ms_ is a routed read's), from page-locked memory,
+    cudaEvent_t pass_link_ev_[2] = {nullptr, nullptr};   // around the copies of one of its layers,
+    int pass_link_timed_ = 0, pass_staged_ = 0;     // so many of them, and those of the last pass that was timed
     RoutedChoices choices_;
     int judged_rows_ = -1;                          // routed_pays()'s last answer
     bool judged_ = false;

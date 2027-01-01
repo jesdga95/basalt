@@ -179,6 +179,7 @@ public:
         bool tune = true;                 // online main-vs-peer balancing (false under --reproducible)
         bool reduce_on_peer = false;      // accumulate weighted outputs locally into [R, n_embd] on peer
         int n_used = 16;                  // top-k experts per token (for d_rw_ size when reduce_on_peer)
+        bool pair1_only = false;          // pure STQ-PAIR1 pack: skip FP16 weight dequant ring, allocate full PAIR1 scratch + FP16 x buffer
     };
 
     struct Expert {

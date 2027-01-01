@@ -25,6 +25,7 @@
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
+#include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
@@ -95,7 +96,7 @@ public:
         if (h_c_) cudaFreeHost(h_c_);
     }
 
-    bool init(std::string& err) {
+    bool init(std::string& err, bool peer_windows = false) {
         const size_t n = (size_t) g_.n_embd, C = (size_t) cap_;
         const size_t cols = (size_t) m_.pack().engram.hash.n_cols() * 256;
         dump_dir_ = m_.diag_dump();
@@ -114,10 +115,10 @@ public:
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(dev_[c]);
             Card& cd = cd_[c];
-            cd.ffn = make_prefill_ffn(m_, *op_[c], cap_, err, nc_ > 1 ? c : 0);
+            cd.ffn = make_prefill_ffn(m_, *op_[c], cap_, err, nc_ > 1 ? c : 0, peer_windows);
             if (!cd.ffn) return false;
             if (!op_[c]->expert_tier(err)) return false;   // the FFN has it open by now
-            cd.batch_open = op_[c]->open_batch(cap_, err);
+            cd.batch_open = op_[c]->open_batch(cap_, err, cd.ffn->attention_loan());
             if (!cd.batch_open) return false;
             auto buf = [&](auto*& p, size_t count) {
                 void* v = nullptr;
@@ -222,168 +223,9 @@ public:
         ahead_ = EngramReads{};
     }
 
-    void open_split_shares(int total_tokens, bool allow_skip = true) override {
-        if (nc_ < 2 || dev_[0] == dev_[1] || total_tokens < kMinSplitShareTokens) return;
-        if (split_share_[0] || split_share_[1] || split_stq_[0] || split_stq_[1]) {
-            if (!split_share_skip_ || allow_skip) return;
-            close_split_shares();
-        }
-        const size_t slot = m_.prompt_host().slot;
-        if (slot == 0) return;
-        bool all_exl3 = !m_.pack().experts.empty();
-        bool any_exl3 = false;
-        uint64_t max_stq_blob[2] = {0, 0};
-        for (size_t il = 0; il < m_.pack().experts.size(); ++il) {
-            const ExpertLayer& e = m_.pack().experts[il];
-            bool exl3 = kernels::cpu::exl3_supported(e.gu_type) || kernels::cpu::stq_pair_supported(e.gu_type);
-            if (!exl3)
-                for (int t : e.expert_gu_type)
-                    if (kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t)) { exl3 = true; break; }
-            if (exl3) {
-                any_exl3 = true;
-                const int c = m_.card_of((int) il);
-                for (int i = 0; i < g_.n_expert; ++i)
-                    max_stq_blob[(size_t) c] = std::max<uint64_t>(max_stq_blob[(size_t) c], e.blob_size(i));
-            } else {
-                all_exl3 = false;
-            }
-        }
-        const double macs = 3.0 * (double) g_.n_embd * (double) g_.n_ff_exp;
-        const core::DeviceRates r[2] = {core::device_rates(dev_[0]), core::device_rates(dev_[1])};
-        prefill::ShareRates rates[2]{};
-        for (int c = 0; c < 2; ++c) {
-            const core::DeviceRates &rm = r[c], &rp = r[1 - c];
-            rates[c].link0 = rm.link_bytes;
-            rates[c].link1 = rp.link_bytes;
-            rates[c].rows0 = rm.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
-            rates[c].rows1 = rp.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
-            rates[c].sm_hz0 = rm.sm_hz;
-        }
-        uint64_t floor_c[2] = {0, 0};
-        for (int c = 0; c < 2; ++c) {
-            std::string te;
-            if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr) floor_c[c] = t->free_floor();
-        }
-        if (any_exl3) {
-            const int max_t = std::min(cap_, total_tokens);
-            for (int c = 0; c < 2; ++c) {
-                if (max_stq_blob[c] == 0) continue;
-                std::string te;
-                if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr; t && t->peer()) continue;
-                const int p = 1 - c;
-                StqPeerPrefill::Dims d;
-                d.main_device = dev_[c];
-                d.peer_device = dev_[p];
-                d.n_embd = g_.n_embd;
-                d.n_ff = g_.n_ff_exp;
-                d.max_tokens = max_t;
-                d.max_rows = (int64_t) max_t * g_.n_used;
-                d.max_blob_bytes = (size_t) max_stq_blob[c];
-                d.peer_reserve_bytes = std::max(kSplitShareHeadroom, floor_c[p]);
-                d.enable_reduce = true;
-                d.allow_fp16_x = true;
-                auto sp = std::make_unique<StqPeerPrefill>();
-                std::string ignore;
-                if (!sp->open(d, ignore)) continue;
-                split_stq_[c] = std::move(sp);
-                if (cd_[c].ffn) cd_[c].ffn->set_split_stq(split_stq_[c].get(), rates[c]);
-            }
-            if (split_stq_[0] || split_stq_[1])
-                basalt::log::info("basalt deepseek41",
-                                  "split prompt StqPeerPrefill: card 0->1 %s%s, card 1->0 %s%s (up to %d tokens)",
-                                  split_stq_[0] ? "active" : "off",
-                                  (split_stq_[0] && split_stq_[0]->has_reduce()) ? "+reduce" : "",
-                                  split_stq_[1] ? "active" : "off",
-                                  (split_stq_[1] && split_stq_[1]->has_reduce()) ? "+reduce" : "", max_t);
-        }
-        if (all_exl3) return;
-        const int max_t = std::min(cap_, total_tokens);
-        const int yl = allow_skip ? skip_layer() : -1;
-        const int64_t past_yl = yl > 0 ? (int64_t) (g_.n_layers - yl) * (kWindow - 1) + kWindow : (int64_t) cap_;
-        int max_t_c[2] = {max_t, max_t};
-        uint64_t ahead_need[2] = {0, 0};
-        for (int c = 0; c < 2; ++c) {
-            if (yl > 0 && m_.tier_lo(c) >= yl)
-                max_t_c[c] = std::min<int>(max_t, (int) std::min<int64_t>(cap_, past_yl));
-            if ((int64_t) max_t_c[c] * (int64_t) g_.n_used >= prefillp::kAheadPairs)
-                ahead_need[c] = prefillp::ahead_bytes(m_.prompt_dims());
-        }
-        const auto make_dims = [&](int lexp, int lrows, int bufs, int stage_bufs) {
-            prefill::PeerShare::Dims d;
-            d.n_embd = g_.n_embd;
-            d.n_ff = g_.n_ff_exp;
-            d.launch_experts = lexp;
-            d.launch_rows = lrows;
-            d.stage_bufs = stage_bufs;
-            d.bufs = bufs;
-            d.group_bytes = slot * (size_t) d.launch_experts;
-            d.act_bytes = basalt::prefill::mmq::q8_bytes(cap_, g_.n_embd);
-            d.max_tokens = cap_;
-            d.max_rows = (int64_t) cap_ * g_.n_used;
-            d.n_expert = g_.n_expert;
-            return d;
-        };
-        const auto try_open = [&](int c, int lexp, int lrows, int bufs) -> bool {
-            const int p = 1 - c;
-            const uint64_t base_peer_keep = ahead_need[p] + std::max(kSplitShareHeadroom, floor_c[p]);
-            const uint64_t need_main = basalt::prefill::mmq::q8_bytes(2048, g_.n_embd) + ahead_need[c] +
-                                       std::max(kSplitShareHeadroom, floor_c[c]);
-            uint64_t free_p = 0, free_m = 0, tot = 0;
-            std::string why;
-            if (!core::device_memory(dev_[p], free_p, tot, why) || !core::device_memory(dev_[c], free_m, tot, why) ||
-                free_m < need_main)
-                return false;
-            const int min_sb = std::min(bufs, 2);
-            const prefill::PeerShare::Dims d0 = make_dims(lexp, lrows, bufs, 0), d1 = make_dims(lexp, lrows, bufs, 1);
-            const uint64_t per_sb = prefill::PeerShare::peer_bytes(d1) - prefill::PeerShare::peer_bytes(d0);
-            const uint64_t acc_keep = (uint64_t) max_t_c[c] * (uint64_t) g_.n_embd * 4 + (32ull << 20);
-            const uint64_t fixed_p = prefill::PeerShare::peer_bytes(d0) + base_peer_keep;
-            int sb = min_sb;
-            if (per_sb > 0 && free_p > fixed_p + acc_keep + (uint64_t) min_sb * per_sb) {
-                const DevTensor* qb = m_.tensor(m_.tier_lo(c), "attn_q_b.weight");
-                const double pre_cyc = (qb && qb->type == GGML_TYPE_MXFP8) ? prefillp::kPreRouteCyclesMxfp8 : prefillp::kPreRouteCycles;
-                const double lead_s = rates[c].sm_hz0 > 0 ? (double) max_t_c[c] * pre_cyc / rates[c].sm_hz0 : 0.0;
-                const int lead_g = (d1.group_bytes > 0 && rates[c].link1 > 0)
-                                       ? (int) std::ceil(lead_s * rates[c].link1 / (double) d1.group_bytes) + 2 : min_sb;
-                const int max_sb = std::max(min_sb, std::min(prefill::PeerShare::kMaxStageBufs, (g_.n_expert + lexp - 1) / lexp));
-                const int room_g = (int) std::min<uint64_t>((free_p - fixed_p - acc_keep) / per_sb, (uint64_t) max_sb);
-                sb = std::clamp(std::min(lead_g, room_g), min_sb, max_sb);
-            }
-            const prefill::PeerShare::Dims d = make_dims(lexp, lrows, bufs, sb);
-            if (free_p < prefill::PeerShare::peer_bytes(d) + base_peer_keep) return false;
-            auto sh = std::make_unique<prefill::PeerShare>();
-            std::string ignore;
-            if (!sh->open(dev_[c], dev_[p], d, ignore)) return false;
-            split_share_[c] = std::move(sh);
-            if (cd_[c].ffn) cd_[c].ffn->set_split_share(split_share_[c].get(), rates[c]);
-            return true;
-        };
-        for (int c = 0; c < 2; ++c) {
-            std::string te;
-            if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr; t && t->peer_share()) continue;
-            if (!try_open(c, 6, 2048, 3)) (void) try_open(c, 6, 1024, 2);
-        }
-        split_share_skip_ = allow_skip;
-        if (split_share_[0] || split_share_[1])
-            basalt::log::info("basalt deepseek41", "split prompt PeerShare: card 0->1 %s, card 1->0 %s (up to %d tokens)",
-                              split_share_[0] ? "active" : "off", split_share_[1] ? "active" : "off", cap_);
-    }
-
-    void close_split_shares() override {
-        if (!split_share_[0] && !split_share_[1] && !split_stq_[0] && !split_stq_[1]) return;
-        sync_streams();
-        for (int c = 0; c < nc_; ++c) {
-            if (cd_[c].ffn) {
-                cd_[c].ffn->set_split_share(nullptr, {});
-                cd_[c].ffn->set_split_stq(nullptr, {});
-            }
-        }
-        split_share_[0].reset();
-        split_share_[1].reset();
-        split_stq_[0].reset();
-        split_stq_[1].reset();
-        split_share_skip_ = false;
-    }
+    void open_split_shares(int total_tokens, bool allow_skip = true) override;
+    void close_split_shares() override;
+    bool try_enable_dual(uint64_t after_bytes, uint64_t min_free_bytes) override;
 
     int capacity() const override { return cap_; }
 
@@ -395,11 +237,17 @@ public:
         chunk_done = {};
         cut_ = 0;
         left_rows_ = false;
+        dual_ready_ = false;
         err_.clear();
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(dev_[c]);
             if (cd_[c].stage_st) cudaStreamSynchronize(cd_[c].stage_st);
-            if (cd_[c].ffn) cd_[c].ffn->detach();
+            cd_[c].release_dual();
+            if (cd_[c].ffn) {
+                cd_[c].ffn->disable_dual();
+                cd_[c].ffn->detach();
+            }
+            if (op_[c]) op_[c]->disable_batch_dual();
             if (cd_[c].batch_open && op_[c]) op_[c]->close_batch();
             cd_[c].batch_open = false;
             op_[c] = nullptr;
@@ -420,7 +268,7 @@ public:
                 detach();
                 return false;
             }
-            cd_[c].batch_open = op_[c]->open_batch(cap_, err);
+            cd_[c].batch_open = op_[c]->open_batch(cap_, err, cd_[c].ffn->attention_loan());
             if (!cd_[c].batch_open) {
                 detach();
                 return false;
@@ -432,18 +280,10 @@ public:
 
     bool left_rows() const override { return left_rows_; }
 
-    // The first ratio-1 layer when it is the last to own compressed rows and no Engram sits past it, else -1.
+    // The prompt-skip cut layer when enabled and its shape allows it, else -1.
     int skip_layer() const {
-        if (!m_.tiers().prompt_skip) return -1;
-        int yl = -1;
-        for (int il = 0; il < g_.n_layers && yl < 0; ++il)
-            if (g_.compress_ratio[(size_t) il] == 1) yl = il;
-        if (yl <= 0) return -1;
-        for (int il = yl; il < g_.n_layers; ++il)
-            if (g_.compress_ratio[(size_t) il] != 1) return -1;
-        for (int l : m_.pack().engram.layers)
-            if (l >= yl) return -1;
-        return yl;
+        return prefillp::prompt_skip_layer(m_.tiers().prompt_skip, g_.n_layers, g_.compress_ratio,
+                                           m_.pack().engram.layers);
     }
 
     bool run_rows(const int32_t* tokens, const float* embd, int n, int64_t pos0, std::vector<int32_t>& hist,
@@ -458,16 +298,35 @@ public:
             err = "positions must be consecutive from 0 (the session keeps one sequence)";
             return false;
         }
-        for (int off = 0; off < n; off += cap_) {
+        static_assert(prefillp::kDualMinChunkTokens >= kDsparkWindow, "paired tail must hold the draft feature window");
+        const int yl = skip_layer();
+        const prefillp::Dims pd = m_.prompt_dims();
+        for (int off = 0; off < n;) {
             const int T = std::min(cap_, n - off);
             err_.clear();
-            const int rem = n - off - T;
+            // Pair two consecutive chunks layer-major across 0..yl-1 when chunk 0 stops at layer yl, halving cold-expert H2D.
+            const int rem0 = n - off - T;
+            const int T1 = rem0 > 0 ? std::min(cap_, rem0) : 0;
+            const bool pair_ok = dual_ready_ && nc_ == 1 && tokens && !embd && dump_dir_.empty() &&
+                                 prefillp::dual_pair_shape_ok(pd, cap_, T, T1, cut_ - (pos0 + off), yl) &&
+                                 cd_[0].ffn && cd_[0].ffn->can_dual_ahead(T);
+            int step = T;
             const int32_t* next_ptr = nullptr;
             int next_T = 0;
-            if (tokens) {
-                if (rem > 0) {
+            if (pair_ok) {
+                step = T + T1;
+                const int rem1 = n - off - step;
+                if (rem1 > 0) {
+                    next_ptr = tokens + off + step;
+                    next_T = std::min(cap_, rem1);
+                } else if (next_tokens && next_n > 0) {
+                    next_ptr = next_tokens;
+                    next_T = std::min(cap_, next_n);
+                }
+            } else if (tokens) {
+                if (rem0 > 0) {
                     next_ptr = tokens + off + T;
-                    next_T = std::min(cap_, rem);
+                    next_T = std::min(cap_, rem0);
                 } else if (next_tokens && next_n > 0) {
                     next_ptr = next_tokens;
                     next_T = std::min(cap_, next_n);
@@ -479,13 +338,19 @@ public:
                 PrefillImpl* owner;
                 ~DrainOnFailure() { if (owner) owner->sync_streams(); }
             } drain{this};
-            if (!chunk(tokens ? tokens + off : nullptr, embd ? embd + (size_t) off * g_.n_embd : nullptr, T, pos0 + off,
-                       off, hist, next_ptr, next_T, callbacks.live)) {
+            const bool ok = pair_ok
+                                ? chunk_pair(tokens + off, T, pos0 + off, tokens + off + T, T1, pos0 + off + T, off,
+                                             hist, next_ptr, next_T, callbacks.live)
+                                : chunk(tokens ? tokens + off : nullptr,
+                                        embd ? embd + (size_t) off * g_.n_embd : nullptr, T, pos0 + off, off, hist,
+                                        next_ptr, next_T, callbacks.live);
+            if (!ok) {
                 err = err_.empty() ? "deepseek41: prefill failed" : err_;
                 return false;
             }
             drain.owner = nullptr;
-            if (callbacks.progress) callbacks.progress(off + T);
+            off += step;
+            if (callbacks.progress) callbacks.progress(off);
             if (callbacks.stop && callbacks.stop()) {
                 finish_reads(ahead_);
                 ahead_ = EngramReads{};
@@ -503,30 +368,44 @@ private:
         return host_->engram_raw[r.set].data() + layer * host_->engram_layer;
     }
 
-    // Reads into the set `other` does not hold.
-    void issue_reads(EngramReads& r, const EngramReads& other, const int32_t* tokens, int T, int64_t pos0,
-                     const std::vector<int32_t>& hist) {
+    // Prepares `r` to read into the set `other` does not hold, without queuing SSD reads yet.
+    void init_reads(EngramReads& r, const EngramReads& other, int T, int64_t pos0, uint64_t hash) {
         const EngramInfo& en = m_.pack().engram;
-        const int n_cols = en.hash.n_cols();
         finish_reads(r);
         r.pos0 = pos0;
         r.T = T;
-        r.hash = prefill_detail::engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
+        r.hash = hash;
         r.set = other.set == 0 ? 1 : 0;
         r.tickets.assign(en.layers.size(), {});
-        r.open.assign(en.layers.size(), 1);
+        r.open.assign(en.layers.size(), 0);
+    }
+
+    // Queues one Engram layer's SSD reads into `r` (caller ensures `hist` covers `[0, pos0)`).
+    void issue_layer_read(EngramReads& r, size_t k, const int32_t* tokens, int T, int64_t pos0,
+                          const std::vector<int32_t>& hist) {
+        const EngramInfo& en = m_.pack().engram;
+        const int n_cols = en.hash.n_cols();
         int32_t prev[8] = {0};
         const int np = en.hash.n_gram - 1;
         for (int j = 0; j < np; ++j) {
             const int64_t q = pos0 - np + j;
             prev[j] = q >= 0 ? hist[(size_t) q] : 0;
         }
-        for (size_t k = 0; k < en.layers.size(); ++k) {
-            std::vector<int32_t> ids((size_t) T * n_cols);
-            engram_hash(en.hash, (int) k, tokens, T, pos0, pos0 == 0 ? nullptr : prev, ids.data());
-            std::vector<uint32_t> rows(ids.begin(), ids.end());
-            r.tickets[k] = m_.engram_reader().issue(rows.data(), rows.size(), raw(r, k));
-        }
+        std::vector<int32_t> ids((size_t) T * n_cols);
+        engram_hash(en.hash, (int) k, tokens, T, pos0, pos0 == 0 ? nullptr : prev, ids.data());
+        std::vector<uint32_t> rows(ids.begin(), ids.end());
+        r.tickets[k] = m_.engram_reader().issue(rows.data(), rows.size(), raw(r, k));
+        r.open[k] = 1;
+    }
+
+    // Reads every Engram layer into the set `other` does not hold, in layer order so earlier layers finish first.
+    void issue_reads(EngramReads& r, const EngramReads& other, const int32_t* tokens, int T, int64_t pos0,
+                     const std::vector<int32_t>& hist) {
+        const EngramInfo& en = m_.pack().engram;
+        const uint64_t h = prefill_detail::engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
+        init_reads(r, other, T, pos0, h);
+        const std::vector<size_t> order = prefillp::engram_layer_order(en.layers, g_.n_layers, false);
+        for (size_t k : order) issue_layer_read(r, k, tokens, T, pos0, hist);
     }
 
     void finish_reads(EngramReads& r) {
@@ -537,7 +416,8 @@ private:
     }
 
     // Fills `card`'s rows_all with one Engram layer's rows ahead of that layer, on the card's staging stream, so the
-    // H2D and the dequant land under the layers that run before it. A raw format the card expands (`iq_dequant_f32`)
+    // H2D and the dequant land under the layers that run before it. A raw format the card expands (`iq_dequant_f32` or
+    // `engram_dequant_mxfp8_f32` for MXFP8)
     // crosses as its own bytes and is dequantized there; any other expands on the CPU into two pinned pieces, a piece's
     // slot refilled only once its own copy is done. The layer's stream waits on stage_ready where it reads the rows;
     // the work waits on stage_free, the previous user of rows_all.
@@ -553,12 +433,19 @@ private:
         t.io += ms_since(io0, std::chrono::steady_clock::now());
         const size_t raw_bytes = nr * en.row_bytes;
         DS_CUDA(cudaStreamWaitEvent(cd.stage_st, cd.stage_free, 0));
-        if (nr > 0 && en.row_values == 256 && en.row_bytes == kernels::iq_row_bytes(en.type, 256) &&
-            kernels::embed_type_supported(en.type) && raw_bytes <= cd.stage_raw_bytes) {
-            DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
-            kernels::iq_dequant_f32(en.type, cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
-            DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
-            return true;
+        if (nr > 0 && en.row_values == 256 && raw_bytes <= cd.stage_raw_bytes) {
+            if (en.type == kEngramMxfp8 && en.row_bytes == engram_row_bytes(kEngramMxfp8, 256)) {
+                DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+                engram_dequant_mxfp8_f32(cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
+                DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
+                return true;
+            }
+            if (en.row_bytes == kernels::iq_row_bytes(en.type, 256) && kernels::embed_type_supported(en.type)) {
+                DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+                kernels::iq_dequant_f32(en.type, cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
+                DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
+                return true;
+            }
         }
         for (size_t p0 = 0, q = 0; p0 < nr; p0 += piece, ++q) {
             const size_t np = std::min(piece, nr - p0);
@@ -676,6 +563,47 @@ private:
             }
         } rollback{hist, hist_before, false};
 
+        // rows before `cut` stop at layer yl's compressor; with every row before it the chunk ends there
+        const int yl = skip_layer();
+        const int cut = yl > 0 && cut_ > pos0 ? (int) std::min<int64_t>(cut_ - pos0, T) : 0;
+        const int n_run = cut == T ? yl + 1 : g_.n_layers;
+        // Nothing reads what leaves the last layer here (the prompt's last token runs as a decode step): once its
+        // attention has written the cache, the chunk is done. A dump still gets all of it.
+        const int n_ffn = cut == T ? yl : g_.n_layers - (dump_dir_.empty() ? 1 : 0);
+
+        // Engram rows for every Engram layer: reuse lookahead if it matches, else issue only the first Engram layer
+        // before embedding lookup so its SSD reads overlap embeddings and layer 0 without mutex or I/O contention from
+        // later layers or the next chunk. Later Engram layers and `ahead_` are queued after GPU work is in flight.
+        const EngramInfo& en = m_.pack().engram;
+        const int n_cols = en.hash.n_cols();
+        const std::vector<size_t> eng_order = prefillp::engram_layer_order(en.layers, n_run, embd != nullptr);
+        EngramReads cur;
+        struct Close {
+            PrefillImpl* s;
+            EngramReads* r;
+            ~Close() { s->finish_reads(*r); }
+        } close_reads{this, &cur};
+        // Index into eng_order of the next layer not yet issued. Invariant: every eng_order[j] with j < cur_next_issue
+        // is either open (SSD read queued) or already staged; issue_deferred_engram and stage_one advance it past both.
+        size_t cur_next_issue = eng_order.size();
+        bool ahead_pending = !en.layers.empty() && !embd && next && next_T > 0;
+        if (!en.layers.empty() && !embd) {
+            const uint64_t cur_hash = prefill_detail::engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
+            if (ahead_.pos0 == pos0 && ahead_.T == T && ahead_.hash == cur_hash) {
+                cur = std::move(ahead_);
+                ahead_ = EngramReads{};
+            } else {
+                finish_reads(ahead_);
+                ahead_ = EngramReads{};
+                init_reads(cur, ahead_, T, pos0, cur_hash);
+                cur_next_issue = 0;
+                if (!eng_order.empty()) {
+                    issue_layer_read(cur, eng_order[0], tokens, T, pos0, hist);
+                    cur_next_issue = 1;
+                }
+            }
+        }
+
         // cur is free until the first layer. Upload each row once and expand it into x on the same stream.
         {
             core::OnDevice here(dev_[0]);
@@ -696,35 +624,6 @@ private:
         }
         hist.insert(hist.end(), tokens, tokens + T);
 
-        // Engram rows for every Engram layer: this chunk's were requested a chunk ago, so their SSD reads overlapped it
-        const EngramInfo& en = m_.pack().engram;
-        const int n_cols = en.hash.n_cols();
-        EngramReads cur;
-        struct Close {
-            PrefillImpl* s;
-            EngramReads* r;
-            ~Close() { s->finish_reads(*r); }
-        } close_reads{this, &cur};
-        if (!en.layers.empty() && !embd) {
-            const uint64_t cur_hash = prefill_detail::engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
-            if (ahead_.pos0 == pos0 && ahead_.T == T && ahead_.hash == cur_hash) {
-                cur = std::move(ahead_);
-                ahead_ = EngramReads{};
-            } else {
-                finish_reads(ahead_);
-                ahead_ = EngramReads{};
-                issue_reads(cur, ahead_, tokens, T, pos0, hist);
-            }
-            if (next && next_T > 0) issue_reads(ahead_, cur, next, next_T, pos0 + T, hist);
-        }
-
-        // rows before `cut` stop at layer yl's compressor; with every row before it the chunk ends there
-        const int yl = skip_layer();
-        const int cut = yl > 0 && cut_ > pos0 ? (int) std::min<int64_t>(cut_ - pos0, T) : 0;
-        const int n_run = cut == T ? yl + 1 : g_.n_layers;
-        // Nothing reads what leaves the last layer here (the prompt's last token runs as a decode step): once its
-        // attention has written the cache, the chunk is done. A dump still gets all of it.
-        const int n_ffn = cut == T ? yl : g_.n_layers - (dump_dir_.empty() ? 1 : 0);
         {
             std::vector<int> layer_tokens((size_t) n_ffn);
             for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - (yl > 0 && (int) il >= yl ? cut : 0);
@@ -739,14 +638,34 @@ private:
         EngramTiming timing;   // the chunk's Engram staging: SSD wait, CPU dequant, and the GPU's wait at its layer
         // The Engram layers this run reaches, in layer order (the meta need not list them so), and the next one staged.
         // Picture rows (`embd != nullptr`) skip Engram completely, so none are staged or timed.
-        const std::vector<size_t> eng_order = prefillp::engram_layer_order(en.layers, n_run, embd != nullptr);
         std::vector<uint8_t> staged(en.layers.size(), 0);
+        // ready() also drives a non-blocking I/O reap when no thread owns DirectFile, so polling it here helps
+        // drain in-flight Engram reads before queuing the next layer instead of competing with it.
+        auto cur_ssd_busy = [&]() {
+            for (size_t i = 0; i < cur.open.size(); ++i)
+                if (cur.open[i] && !m_.engram_reader().ready(cur.tickets[i])) return true;
+            return false;
+        };
+        const auto issue_deferred_engram = [&]() {
+            if (cur_next_issue < eng_order.size() && !cur_ssd_busy()) {
+                issue_layer_read(cur, eng_order[cur_next_issue++], tokens, T, pos0, hist);
+            } else if (ahead_pending && cur_next_issue >= eng_order.size() && !cur_ssd_busy()) {
+                issue_reads(ahead_, cur, next, next_T, pos0 + T, hist);
+                ahead_pending = false;
+            }
+        };
         const auto next_unstaged = [&]() {
             for (size_t i : eng_order)
                 if (!staged[i]) return i;
             return en.layers.size();
         };
         const auto stage_one = [&](size_t k) -> bool {
+            if (k < cur.open.size() && !cur.open[k]) {
+                issue_layer_read(cur, k, tokens, T, pos0, hist);
+                while (cur_next_issue < eng_order.size() &&
+                       (staged[eng_order[cur_next_issue]] || cur.open[eng_order[cur_next_issue]]))
+                    ++cur_next_issue;
+            }
             if (!stage_engram(k, m_.card_of(en.layers[k]), T, en, n_cols, cur, timing)) return false;
             staged[k] = 1;
             return true;
@@ -758,7 +677,7 @@ private:
             const size_t nk = next_unstaged();
             if (nk >= en.layers.size() || en.layers[nk] == il) return true;
             const int c = m_.card_of(en.layers[nk]);
-            if (held[c] || !m_.engram_reader().ready(cur.tickets[nk])) return true;
+            if (held[c] || !cur.open[nk] || !m_.engram_reader().ready(cur.tickets[nk])) return true;
             if (!stage_one(nk)) return false;
             held[c] = true;
             return true;
@@ -883,6 +802,12 @@ private:
                 ticks_[(size_t) il] = {&live, off + (int) ((int64_t) T * (il + 1) / n_run)};
                 DS_CUDA(cudaLaunchHostFunc(st, &prefill_detail::tick, &ticks_[(size_t) il]));
             }
+            if (!embd) issue_deferred_engram();
+        }
+        if (ahead_pending) {
+            finish_reads(cur);
+            issue_reads(ahead_, cur, next, next_T, pos0 + T, hist);
+            ahead_pending = false;
         }
         for (int c = 0; c < nc_; ++c) {
             core::progress_at("deepseek41 prefill: waiting for CUDA device", dev_[c], pos0);
@@ -937,10 +862,12 @@ private:
     }
 
     // First layer: the collapse input is the stream 0 of each token.
-    void hc_pre_first(const Card& cd, int T, size_t n, cudaStream_t st) {
-        cudaMemcpy2DAsync(cd.cur, n * sizeof(float), cd.x, 4 * n * sizeof(float), n * sizeof(float), (size_t) T,
-                          cudaMemcpyDeviceToDevice, st);
+    void hc_pre_first(const Card& cd, int T, size_t n, cudaStream_t st, const float* x_src = nullptr) {
+        cudaMemcpy2DAsync(cd.cur, n * sizeof(float), x_src ? x_src : cd.x, 4 * n * sizeof(float), n * sizeof(float),
+                          (size_t) T, cudaMemcpyDeviceToDevice, st);
     }
+    bool chunk_pair(const int32_t* tok0, int T0, int64_t pos0, const int32_t* tok1, int T1, int64_t pos1, int off0,
+                    std::vector<int32_t>& hist, const int32_t* next, int next_T, const std::function<void(int)>& live);
 
     DsModel& m_;
     const Geometry& g_;
@@ -962,15 +889,20 @@ private:
     float* h_c_ = nullptr;
     std::string err_;
     std::string dump_dir_;
+    bool dual_ready_ = false;
 };
+
+#include "prefill_split_shares.hpp"
+#include "prefill_dual.hpp"
 
 }  // namespace
 
-std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk, std::string& err) {
+std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk,
+                                      std::string& err, bool peer_windows) {
     LayerOps* op[2] = { &ops, &ops };
     void* st[2] = { stream, stream };
     auto p = std::make_unique<PrefillImpl>(model, op, st, max_chunk);
-    if (!p->init(err)) return nullptr;
+    if (!p->init(err, peer_windows)) return nullptr;
     return p;
 }
 

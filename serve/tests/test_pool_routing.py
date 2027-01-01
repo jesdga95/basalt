@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock
 
 from serve.adapted import AdaptedService
-from serve.engine.errors import EngineDied
+from serve.engine.errors import EngineDied, GpuBusy
 from serve.router import Router
 from serve.service import Service
 from serve.tests.test_router import Base, SwapEngine
@@ -23,6 +23,12 @@ class PoolRouting(Base):
         primary.gpu_indices, replica.gpu_indices = [0], [1]
         replica.share_model_state(primary)
         return Router(list(self.svcs.values()), pools={primary: [primary, replica]})
+
+    def test_one_replica_does_not_set_the_pool_elastic_ceiling(self):
+        self.assertEqual(self.chat("A")[0], 200)
+        self.engines["A"].info["elastic_kv_ceiling"] = 100
+        self.assertNotIn("elastic_kv_ceiling", self.get("/v1/models/A")[1])
+        self.assertNotIn("context_limited", self.get("/health")[1])
 
     def test_cache_clear_reaches_the_replica_still_loaded_after_idle_unload(self):
         primary = self.svcs["A"]
@@ -63,6 +69,50 @@ class PoolRouting(Base):
         rows = json.loads(raw)["models"]
         self.assertEqual(rows[0], {"model": "A", "status": "error", "error": "late"})
         self.assertEqual(rows[1]["status"], "ok")
+
+    def test_external_wake_keeps_idle_replica_unloaded(self):
+        idle, held = self.router.pools[self.svcs["A"]]
+        self.router.current = idle
+        for replica in (idle, held):
+            replica.engine.restart()
+            replica.engine.can_sleep = lambda: True
+        idle.last_request_at = time.time() - 120
+        self.assertEqual(self.router.unload(idle, idle_for=60), "unloaded")
+        idle.engine.restart = Mock(side_effect=GpuBusy("the idle replica's GPU is occupied"))
+        held.engine.sleep = lambda **_: setattr(held.engine, "asleep", True)
+        held.engine.discard = held.engine.unload
+        held.engine.wake = Mock(side_effect=lambda **_: setattr(held.engine, "asleep", False))
+
+        status, raw = self.post("/sleep", {})
+        self.assertEqual((status, json.loads(raw)), (200, {"status": "asleep"}))
+        self.assertTrue(held.external_sleep)
+        self.assertFalse(idle.external_sleep)
+        for _ in range(2):
+            status, raw = self.post("/wake", {})
+            self.assertEqual((status, json.loads(raw)), (200, {"status": "awake"}))
+        held.engine.wake.assert_called_once()
+
+        self.assertEqual(self.post("/sleep", {})[0], 200)
+        held.engine.unload()                            # the externally held engine can need a reload
+        self.assertTrue(held.external_sleep)
+        status, raw = self.post("/wake", {})
+        self.assertEqual((status, json.loads(raw)), (200, {"status": "awake"}))
+        self.assertTrue(held.loaded())
+        self.assertFalse(held.external_sleep)
+        self.assertIsNone(self.router.external_sleep)
+        self.assertFalse(idle.loaded())
+        idle.engine.restart.assert_not_called()
+
+    def test_external_wake_reports_a_fully_idle_unloaded_pool(self):
+        primary = self.svcs["A"]
+        self.router.current = primary
+        for replica in self.router.pools[primary]:
+            replica.engine.restart()
+            replica.last_request_at = time.time() - 120
+            self.assertEqual(self.router.unload(replica, idle_for=60), "unloaded")
+        status, raw = self.post("/wake", {})
+        self.assertEqual((status, json.loads(raw)), (503, {"status": "not loaded"}))
+        self.assertTrue(all(not r.loaded() for r in self.router.pools[primary]))
 
     def test_pool_monitor_includes_both_replicas_slots(self):
         primary = self.svcs["A"]

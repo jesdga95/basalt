@@ -225,7 +225,8 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
             bool ok = L.state_in.copy(L.st.gdn + gdn_off, st.gdn + gdn_off, gdn_bytes, err);
             for (const Region& r : cell_regions(m, st, L.st, ai0, 0, pos))
                 ok = ok && L.state_in.copy_rows(r.stage, r.main, r.width, r.rows, r.pitch, err);
-            if (!ok || !L.state_in.wait(err)) return false;
+            L.state_in.wait_and_update(ok, err);
+            if (!ok) return false;
         }
     }
     {

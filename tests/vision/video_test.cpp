@@ -8,6 +8,7 @@
 //
 // The reference numbers below come from transformers 5.22.2 with its pyav loader; the clip is tests/data/video/
 // synth.mp4 (96x64, 25 frames at 10 fps).
+#include "basalt/core/progress.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/vision/video.hpp"
@@ -96,10 +97,11 @@ void rules() {
 
 // The request line of an encoder process: a path with a space comes quoted, one without as it is.
 void request_line() {
-    struct Line { const char *line, *video, *output; double fps; int max_frames; };
+    struct Line { const char *line, *video, *output; double fps; int max_frames, from = 0; };
     const Line good[] = {
         {"ENCV a.vid a.part", "a.vid", "a.part", 2.0, 768},
         {"ENCV a.vid a.part fps=4 max_frames=16", "a.vid", "a.part", 4.0, 16},
+        {"ENCV a.vid a.part fps=4 max_frames=16 from=5", "a.vid", "a.part", 4.0, 16, 5},
         {"ENCV C:\\tmp\\a.vid C:\\tmp\\a.part", "C:\\tmp\\a.vid", "C:\\tmp\\a.part", 2.0, 768},
         {"ENCV \"/tmp/a b/c.vid\" \"/tmp/a b/c.part\" fps=4", "/tmp/a b/c.vid", "/tmp/a b/c.part", 4.0, 768},
         {"ENCV \"C:\\\\a b\\\\c.vid\" a.part", "C:\\a b\\c.vid", "a.part", 2.0, 768},
@@ -109,7 +111,7 @@ void request_line() {
         std::string video, output, err;
         VideoOptions o;
         const bool ok = parse_encv(g.line, video, output, o, err);
-        check(ok && video == g.video && output == g.output && o.fps == g.fps && o.max_frames == g.max_frames,
+        check(ok && video == g.video && output == g.output && o.fps == g.fps && o.max_frames == g.max_frames && o.from == g.from,
               std::string("reads ") + g.line + (err.empty() ? "" : ": " + err));
     }
     for (const char* line : {"ENCV", "ENCV a.vid", "ENCV \"a b.vid\"", "ENCV \"a b.vid a.part", "ENCV \"a.vid\"b a.part",
@@ -232,6 +234,63 @@ void upright(const std::string& clip) {
     fs::remove(turned, ec);
 }
 
+// A clip with fewer frames than samples, as a slide show or a page's recording: a picture that stays gives a pair of samples
+// of its own, at its own time, and ones that change faster are sampled twice a second. slides.mp4, and slides.webm that
+// counts no frames, are six flat pictures on screen from 0, 2, 3, 10, 11 and 20 s to 26 s. page.webm is two that stay from
+// 0 and 2 s, twenty of a tenth of a second each from 3 s, and two that stay from 5 and 20 s. still.webm is two pictures from
+// 0 and 7 s to 12 s, each written again every second. hold.mp4 is five pictures a fifth of a second apart, of which the last
+// stays 0.6 s, and one from 1.4 to 26 s. clock.mp4 is two pictures from 0 and 3 s to 6 s, with a small square on them that
+// changes every 0.6 s. colours.mp4 (4:4:4) is three pictures of one brightness, each bluer than the last, from 0, 3 and 6 s to
+// 9 s, written again every second. rest.webm changes four times a second for 3 s, and then its thirteenth picture stands
+// until 12 s: its container says so, its stream names no length.
+void still_pictures(const std::string& dir) {
+    struct Shown { double at; int picture; };
+    // sample k's time, and its picture by its luma (limited range: grey (y - 16) * 255 / 219), 20 + `step` a picture
+    const auto shown = [](const Video& v, size_t k, int step) {
+        const size_t px = (size_t) v.canvas.w * v.canvas.h * 3;
+        double sum = 0;
+        for (size_t j = 0; j < px; ++j) sum += v.frames[k * px + j];
+        return Shown{(double) v.indices[k] / v.fps, (int) std::lround((sum / (double) px * 219.0 / 255.0 - 4.0) / step)};
+    };
+    const std::vector<Shown> slides = {{0, 0}, {0, 0}, {2, 1}, {2, 1}, {3, 2}, {3, 2}, {10, 3}, {10, 3}, {11, 4}, {11, 4}, {20, 5}, {20, 5}};
+    const std::vector<Shown> page = {{0, 0}, {0, 0}, {2, 1}, {2, 1}, {3, 2}, {3.5, 7}, {4, 12}, {4.5, 17}, {5, 22}, {5, 22}, {20, 23}, {20, 23}};
+    const std::vector<Shown> still = {{0, 0}, {0, 0}, {7, 1}, {7, 1}, {11, 1}, {11, 1}};
+    const std::vector<Shown> hold = {{0, 0}, {0.5, 2}, {1, 4}, {1, 4}, {1.4, 5}, {1.4, 5}};
+    const std::vector<Shown> clock = {{0, 0}, {0.6, 0}, {1.2, 0}, {1.8, 0}, {2.4, 0}, {2.9, 0}, {3, 1}, {3.6, 1}, {4.2, 1}, {4.8, 1}, {5.4, 1}, {5.4, 1}};
+    const std::vector<Shown> colours = {{0, 4}, {0, 4}, {3, 5}, {3, 5}, {6, 6}, {6, 6}, {8, 6}, {8, 6}};
+    struct Case { const char* name; int step; const std::vector<Shown>& want; };
+    Video v;
+    std::string err;
+    for (const Case& c : {Case{"slides.mp4", 30, slides}, Case{"slides.webm", 30, slides}, Case{"page.webm", 9, page},
+                          Case{"still.webm", 120, still}, Case{"hold.mp4", 30, hold}, Case{"clock.mp4", 120, clock}, Case{"colours.mp4", 19, colours}}) {
+        for (const bool own : {false, true}) {   // the rule here, and beside a model's own that takes an even count
+            VideoOptions o;
+            if (own) o.sample = [](int64_t total, double) { return std::vector<int64_t>{0, total / 3, total * 2 / 3, total - 1}; };
+            const std::string what = std::string(c.name) + (own ? ", a model's own rule" : "");
+            const bool decoded = read_video(dir + c.name, o, v, err);
+            check(decoded && v.indices.size() == c.want.size(), what + ": " + std::to_string(c.want.size()) + " samples" + (err.empty() ? "" : ": " + err));
+            if (!decoded) continue;
+            bool each = true;
+            std::string got;
+            for (size_t k = 0; k < v.indices.size(); ++k) {
+                const Shown s = shown(v, k, c.step);
+                each &= k < c.want.size() && s.picture == c.want[k].picture && std::fabs(s.at - c.want[k].at) < 0.01;
+                got += (k ? ", " : "") + std::to_string(s.picture) + " at " + std::to_string(s.at).substr(0, 4);
+            }
+            check(each, what + ": every picture at its time (" + got + ")");
+        }
+        VideoOptions few;
+        few.max_frames = 4;
+        check(read_video(dir + c.name, few, v, err) && v.indices.size() == 4, std::string(c.name) + ": no more samples than were asked for");
+    }
+    const bool decoded = read_video(dir + "rest.webm", VideoOptions{}, v, err);
+    check(decoded && v.indices.size() == 8, "rest.webm: two samples after its last frame" + (err.empty() ? "" : ": " + err));
+    if (decoded && !v.indices.empty()) {
+        const Shown last = shown(v, v.indices.size() - 1, 12);
+        check(last.picture > 12 && last.at > 3.5, "rest.webm: the last picture is shown");
+    }
+}
+
 void fixture(const std::string& clip) {
     std::string why;
     if (ffmpeg(why) == nullptr) {
@@ -240,10 +299,16 @@ void fixture(const std::string& clip) {
     }
     Video v;
     std::string err;
+    const auto before = basalt::core::progress().beats.load();
     check(read_video(clip, VideoOptions{}, v, err), "the clip decodes" + (err.empty() ? "" : ": " + err));
+    check(basalt::core::progress().beats.load() >= before + 25, "the watchdog sees each source frame before encoding");
     check(v.total == 25 && v.fps == 10.0, "25 frames at 10 fps");
     check(join(v.indices) == "0,6,12,18,24" && v.canvas.w == 96 && v.canvas.h == 64 && v.groups() == 3,
           "5 frames sampled onto a 96x64 canvas, 3 groups");
+    Video every;
+    VideoOptions quick;
+    quick.fps = 60;
+    check(read_video(clip, quick, every, err) && every.indices.size() == 25, "more samples than frames were asked for: each frame once");
     // what the reference decoded (PyAV, rgb24): every channel's sum over the five frames; one step per pixel at most
     const long long want[3] = {1572831, 1479227, 1484999};
     long long got[3] = {0, 0, 0};
@@ -259,6 +324,7 @@ void fixture(const std::string& clip) {
     uploads(clip);
     own_canvas(clip);
     upright(clip);
+    still_pictures(clip.substr(0, clip.find_last_of("/\\") + 1));
     // Two 3 s browser recordings beside it: no frame count and no frame rate, and in the second no length either. Their
     // frames are counted and the rate is what their times say.
     for (const char* name : {"recording.webm", "recording_slices.webm"}) {
@@ -274,6 +340,28 @@ void fixture(const std::string& clip) {
         two.max_seconds = 2;
         const bool refused = !read_video(rec, two, bad, err);
         check(refused && err.find("the limit is 2 s") != std::string::npos, std::string(name) + " is refused past the length limit: " + err);
+    }
+    // One that starts evenly, 30 frames a second, and has fewer later: FFmpeg takes the start's rate for all of it. This one
+    // has 72 frames in 7.5 s.
+    const std::string dir = clip.substr(0, clip.find_last_of("/\\") + 1);
+    const bool even = read_video(dir + "recording_even.webm", VideoOptions{}, v, err);
+    check(even && v.total == 72 && v.groups() == 8 && group_times(v.indices, v.fps).back() > 7,
+          "a recording that starts evenly is sampled to its end" + (err.empty() ? "" : ": " + err));
+    VideoOptions short_limit;
+    short_limit.max_seconds = 5;
+    const bool too_long = !read_video(dir + "recording_even.webm", short_limit, bad, err);
+    check(too_long && err.find("the limit is 5 s") != std::string::npos, "and refused past the length limit: " + err);
+    err.clear();
+    // The last piece of one: its first nine frames build on a key frame that is not there, the other ten take 0.9 s.
+    const bool tail = read_video(dir + "recording_tail.webm", VideoOptions{}, v, err);
+    check(tail && v.total == 10 && std::abs(v.fps - 10) < 0.1, "a recording has the rate of the frames that decode" + (err.empty() ? "" : ": " + err));
+    // One of a tab can change its size a moment after it starts. These do after 0.05 s, from 96x64 to 96x56 and from 160x96 to
+    // 160x64, and have one frame a second from then on. FFmpeg gives the first size for the one and the later for the other,
+    // which is H.264. The first sample is the second frame.
+    for (const auto& [name, height] : {std::pair("tab.webm", 56), std::pair("tab_h264.webm", 64)}) {
+        const bool tab = read_video(dir + name, VideoOptions{}, v, err);
+        check(tab && v.src_h == height && v.indices.size() > 3,
+              std::string(name) + ", whose size changes after its first frame, decodes" + (err.empty() ? "" : ": " + err));
     }
     // A 4 s clip whose frames are not evenly spaced, as a recorder that writes a frame only when its picture changes
     // makes them: a still picture for 3 s (frames at 0, 1 and 2 s), then ten frames in the last second. Frame f is one

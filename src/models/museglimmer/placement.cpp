@@ -1,4 +1,4 @@
-// src/models/museglimmer/placement.cpp - per-layer slab packing (NVFP4/STQ) and single-card embedding placement decisions.
+// src/models/museglimmer/placement.cpp - per-layer slab packing and single-card embedding placement decisions.
 #include "models/museglimmer/model.hpp"
 
 #include "models/museglimmer/drafter.hpp"
@@ -28,13 +28,17 @@ int parse_blk_layer(const std::string& name) {
 bool is_layer_proj_weight(const std::string& name) {
     return name.ends_with(".attn_qgkv.weight") || name.ends_with(".attn_output.weight") ||
            name.ends_with(".ffn_gate.weight") || name.ends_with(".ffn_up.weight") ||
-           name.ends_with(".ffn_down.weight");
+           name.ends_with(".ffn_gate_up.weight") || name.ends_with(".ffn_down.weight");
 }
 
 bool layer_proj_slab_bytes(const Pack& pack, const std::string& name, int64_t rows, int64_t K, uint64_t& bytes) {
     namespace nvfp4p = basalt::kernels::nvfp4p;
     const TensorRef* t = pack.find(name);
     if (!t || t->bytes == 0) return false;
+    if (pack.mx8) {
+        bytes = mx8_bytes(rows, K);
+        return t->type == kTypeMxfp8 && t->bytes == bytes;
+    }
     if (t->type == kTypeNvfp4Planes) {
         const uint64_t need = (uint64_t) nvfp4p::bytes(rows, K);
         if (t->bytes != need) return false;
@@ -62,16 +66,18 @@ uint64_t conv_host_bytes(const Geometry& g, int64_t context, KvType kv) {
 }  // namespace
 
 bool make_layer_slab(const Pack& pack, int l, LayerSlab& out) {
-    if (pack.mx8) return false;
     const Geometry& g = pack.geo;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
     const std::string b = "blk." + std::to_string(l) + ".";
     uint64_t b_qgkv = 0, b_o = 0, b_gate = 0, b_up = 0, b_down = 0;
     if (!layer_proj_slab_bytes(pack, b + "attn_qgkv.weight", 2 * qd + 2 * kd, E, b_qgkv) ||
         !layer_proj_slab_bytes(pack, b + "attn_output.weight", E, qd, b_o) ||
-        !layer_proj_slab_bytes(pack, b + "ffn_gate.weight", g.n_ff, E, b_gate) ||
-        !layer_proj_slab_bytes(pack, b + "ffn_up.weight", g.n_ff, E, b_up) ||
         !layer_proj_slab_bytes(pack, b + "ffn_down.weight", E, g.n_ff, b_down))
+        return false;
+    if (pack.mx8) {
+        if (!layer_proj_slab_bytes(pack, b + "ffn_gate_up.weight", 2 * (int64_t) g.n_ff, E, b_gate)) return false;
+    } else if (!layer_proj_slab_bytes(pack, b + "ffn_gate.weight", g.n_ff, E, b_gate) ||
+               !layer_proj_slab_bytes(pack, b + "ffn_up.weight", g.n_ff, E, b_up))
         return false;
     out.off_qgkv   = 0;
     out.off_o      = align4k(out.off_qgkv + b_qgkv);
@@ -80,6 +86,24 @@ bool make_layer_slab(const Pack& pack, int l, LayerSlab& out) {
     out.off_down   = align4k(out.off_up + b_up);
     out.slab_bytes = align4k(out.off_down + b_down);
     return true;
+}
+
+bool make_draft_slab(const Pack& pack, DraftSlab& out) {
+    out.offsets.clear();
+    out.slab_bytes = 0;
+    uint64_t off = 0;
+    for (const auto& [name, t] : pack.tensors) {
+        if (!name.starts_with("dflash.")) continue;
+        int rate_n = 0;
+        const bool stq = stq_pair_type(t.type, rate_n) && t.section == "stq";
+        const bool nv = t.type == kTypeNvfp4Planes && name.ends_with(".weight");
+        if ((!stq && !nv) || t.bytes == 0) continue;
+        if (t.bytes > UINT64_MAX - off - 4095) return false;
+        out.offsets.emplace(name, off);
+        off = align4k(off + t.bytes);
+    }
+    out.slab_bytes = off;
+    return !out.offsets.empty();
 }
 
 bool mlp_formats_mixed(const Pack& pack) {
@@ -110,12 +134,25 @@ std::vector<uint64_t> packed_layer_weight_bytes(const Pack& pack) {
         if (l < 0 || l >= g.n_layers) continue;
         if (name.ends_with(".ffn_up.input_scale")) continue;   // prompt path reads gate's for both
         int rate_n = 0;
-        if (packed[(size_t) l] && (t.type == kTypeNvfp4Planes || stq_pair_type(t.type, rate_n)) &&
+        if (packed[(size_t) l] && (t.type == kTypeNvfp4Planes || t.type == kTypeMxfp8 || stq_pair_type(t.type, rate_n)) &&
             is_layer_proj_weight(name))
             continue;
         per_layer[(size_t) l] += core::cuda_malloc_bytes(t.type == kTypeBF16 ? t.bytes * 2 : t.bytes);
     }
     return per_layer;
+}
+
+uint64_t drafter_card_bytes(const Pack& pack) {
+    uint64_t n = 0;
+    DraftSlab slab;
+    const bool packed = make_draft_slab(pack, slab);
+    if (packed) n += core::cuda_malloc_bytes(slab.slab_bytes);
+    for (const auto& [name, t] : pack.tensors) {
+        if (!name.starts_with("dflash.")) continue;
+        if (packed && slab.offsets.contains(name)) continue;
+        n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
+    }
+    return n;
 }
 
 uint64_t packed_card_weight_bytes(const Pack& pack, const model::LoadRequest& req, int64_t want) {
@@ -197,7 +234,7 @@ bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv) {
     const size_t min_b = host_vmm_alias_bytes(g, context, kv);
     const size_t min_floats = (min_b + sizeof(float) - 1) / sizeof(float);
     const size_t stage_bytes =
-        std::max({(size_t) kChunk * (size_t) g.n_embd, ((size_t) context * kd + 1) / 2, min_floats}) * sizeof(float);
+        std::max({(size_t) g.chunk * (size_t) g.n_embd, ((size_t) context * kd + 1) / 2, min_floats}) * sizeof(float);
     const size_t cell_b = (size_t) kv_cell_bytes(kv, g.n_kv, g.hd);
     const size_t stride = (((size_t) context * cell_b) + 255) & ~(size_t) 255;
     return stride + (size_t) context * cell_b <= stage_bytes;
@@ -225,7 +262,8 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
             const uint64_t free_b0 = vram_known && free_vram > packed_w ? free_vram - packed_w : 0;
             const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows,
                                                             core::vmm::supported() ? core::vmm::granularity() : 0, 0, -1, true, kv_host_vmm);
-            const uint64_t need2 = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, 2) + res_b + conv_b;
+            const uint64_t need2 = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.stq_trunk(), pack.mx8, rows, kv_host_vmm, 2,
+                                                false, false, pack.stq_drafter(), pack.drafter_blas) + res_b + conv_b;
             alloc_slots = staging_fits(need2, free_b0, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 ? 0 : 1);
         }
     }
@@ -237,7 +275,8 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
     return decide_single_card_placement(
         pack,
         packed_w,
-        shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, alloc_slots),
+        shared_bytes(g, want, kv, (int) n_sess, drafter, pack.stq_trunk(), pack.mx8, rows, kv_host_vmm, alloc_slots, false, false,
+                     pack.stq_drafter(), pack.drafter_blas),
         res_b,
         conv_b,
         free_vram,
@@ -253,11 +292,29 @@ static uint64_t auto_attach_margin(int slots) { return slots > 1 ? kAutoUncounte
 // embedding and spill layers.
 SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t free_vram,
                                         bool vram_known, std::optional<uint64_t> host_pinnable, uint64_t adapter_bytes) {
-    const uint64_t past = kSessionGraphs + auto_attach_margin(req.sessions) + 80 * kMiB;
+    const uint64_t past = kSessionGraphs + auto_attach_margin(req.sessions) + kAutoTableSlack;
     model::LoadRequest device = req;
     device.kv_host_vmm = device.kv_host_vmm_auto = false;
     return plan_single_card_placement(pack, device, want, kv, free_vram > past ? free_vram - past : 0, vram_known, host_pinnable,
                                       adapter_bytes);
+}
+
+int auto_chunk(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t gran, int rows, uint64_t spare,
+               uint64_t free_b) {
+    Pack p = pack;
+    const bool drafter = req.draft && p.geo.draft.layers > 0;
+    const int n = std::max(req.sessions, 1);
+    const auto fits = [&](int chunk) {
+        p.geo.chunk = chunk;
+        return device_kv_fits(kv_floor_shape(p, kv, want, n, drafter, rows, gran), req.kv_floor,
+                              shared_bytes(p.geo, want, kv, n, drafter, p.stq_trunk(), p.mx8, rows, false, 0,
+                                           false, false, p.stq_drafter(), p.drafter_blas),
+                              spare + vision_room(p, req.vision, drafter), kSessionOwn + conv_bytes(p.geo, want, kv, drafter, rows), free_b);
+    };
+    // Just below the two larger chunks' thresholds, avoid the extra staging cost of host KV.
+    for (int chunk : {kChunk, kSmallChunk, kMinChunk})
+        if (fits(chunk)) return chunk;
+    return kChunk;
 }
 
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows,

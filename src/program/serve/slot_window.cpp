@@ -74,8 +74,9 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const int own = s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
     const bool sampled_req = !(sp.greedy || sp.temperature <= 0.0f);
-    const int policy_w = sampled_req ? bpolicy->window_with_tail(sl.dprob, sl.n_dr_neural, sl.n_dr)
-                                     : bpolicy->window(sl.dprob, sl.n_dr);
+    const int policy_w = w.packed_rows ? w.packed_rows
+                         : sampled_req ? bpolicy->window_with_tail(sl.dprob, sl.n_dr_neural, sl.n_dr)
+                                       : bpolicy->window(sl.dprob, sl.n_dr);
     w.T = std::max(1, std::min(is_tree || w.cost_planned ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : policy_w, most));
     w.from_sfx = false;
     w.from_grammar = false;
@@ -86,7 +87,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         const int64_t available = std::min<int64_t>(room, sl.max_new - sl.produced);
         const bool greedy = sp.greedy || sp.temperature <= 0.0f;
         const bool constrained = sl.guard && sl.guard->on();
-        const int widest = s.max_lookup_window();
+        const int widest =
+            greedy && !constrained && !sl.script_guard.on ? s.max_greedy_lookup_window() : s.max_lookup_window();
         // sampled or constrained: as wide as this request's own copies have earned, as in the solo loop
         int copy_cap = 0, series_cap = 0;
         if ((!greedy || constrained) && widest > most && available > most) {
@@ -649,6 +651,7 @@ void Runtime::end_slot(int b, const char* fin) {
         if (!sl.cached) drop_slot(b);
     }
     sl.idle_busy = busy_now();
+    sl.idle_decode_busy = decode_busy_s;
     sl.idle_wall = Clock::now();
     if (sl.guard != nullptr) log_grammar_counts(*sl.guard, sl.grammar_resamples);
     sl.guard.reset();

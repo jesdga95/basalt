@@ -8,6 +8,7 @@ import struct
 import threading
 import uuid
 from collections import OrderedDict
+from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
@@ -81,25 +82,35 @@ def read_cached_raw(obj, source: str, allowed, load_fn) -> tuple[bytes, str | No
     return raw, rkey
 
 
-def rkey_of(obj, data: bytes) -> str:
-    """SHA-256 prefix for `data`, reusing a per-request memo when already computed by read()."""
+@contextmanager
+def image_memo(obj):
+    """Keep a request's image keys from read to encode, including time waiting for the encoder."""
     local = getattr(obj, "_hash_local", None)
-    memo = getattr(local, "memo", None) if local is not None else None
+    if local is None:
+        yield
+        return
+    previous = getattr(local, "memo", None)
+    local.memo = {}
+    try:
+        yield
+    finally:
+        local.memo = previous
+
+
+def image_keys(obj, data: bytes) -> tuple[str, str | None]:
+    """Hash of these bytes and, when read skipped conversion, the key of the normalized image."""
+    memo = getattr(getattr(obj, "_hash_local", None), "memo", None)
     if memo is not None:
         hit = memo.get(id(data))
         if hit is not None and hit[0] is data:
             return hit[1]
-    return hashlib.sha256(data).hexdigest()[:32]
+    return hashlib.sha256(data).hexdigest()[:32], None
 
 
-def note_rkey(obj, data: bytes, rkey: str) -> None:
-    local = getattr(obj, "_hash_local", None)
-    if local is None:
-        local = threading.local()
-        obj._hash_local = local
-    memo = getattr(local, "memo", None)
+def note_image_keys(obj, data: bytes, raw: str, normalized: str | None) -> None:
+    memo = getattr(getattr(obj, "_hash_local", None), "memo", None)
     if memo is not None:
-        memo[id(data)] = (data, rkey)
+        memo[id(data)] = (data, (raw, normalized))
 
 
 def enc_path(path, *, label: str = "encoder") -> str:
@@ -259,31 +270,30 @@ class MediaFile(os.PathLike):
             return False
         print(f"[server] media={len(self.jobs)} read again: {len(need - self.with_rows)} (their conversation is gone)", flush=True)
         pins = []
-        raw_keys = getattr(self.vision, "raw_keys", {})
-        with self.vision.lock:            # an image whose bytes are still as they came has to be normalized: its key says so,
-            if self.handles is not None:
+        if self.handles is not None:
+            with self.vision.lock:
                 current = self.vision._media_handles
                 for i in need:
                     key = self.media[i].key
                     if key in self.handles and current.get(key) == self.handles[key]:
                         current.pop(key)
-            for (kind, data, _), m in zip(self.jobs, self.media):       # and the bounded map may have dropped it since
-                if kind == "image" and (raw := hashlib.sha256(data).hexdigest()[:32]) != m.key:
-                    raw_keys.pop(raw, None)
-                    raw_keys[raw] = m.key
         try:
             media = self._recover_rows()
             missing = [i for i, m in enumerate(media) if i in need and m.blob is None]
             jobs = [self.jobs[i] for i in missing]
-            fresh = self.vision._gather(jobs, pins, set(range(len(jobs))))
+            with image_memo(self.vision):
+                # The file remembers each picture's normalized key even after the shared lookup has forgotten it.
+                for i, (kind, data, _) in zip(missing, jobs):
+                    if kind == "image":
+                        raw = hashlib.sha256(data).hexdigest()[:32]
+                        key = media[i].key
+                        note_image_keys(self.vision, data, raw, key if raw != key else None)
+                fresh = self.vision._gather(jobs, pins, set(range(len(jobs))))
             for i, m in zip(missing, fresh, strict=True):
                 media[i] = m
             self._write(media, need)
         finally:
             self.vision._unpin(pins)
-            # Keep all of this request's keys through the gather, even for a large retry.
-            with self.vision.lock:
-                trim_raw_keys(raw_keys)
         return True
 
 

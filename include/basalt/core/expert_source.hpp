@@ -555,8 +555,8 @@ private:
     std::unordered_map<uint64_t, uint64_t> spare_cap_;        // offset -> true slot capacity while taken or landed
     std::atomic<int64_t> file_reads_{0};
     std::atomic<int64_t> reads_{0};
-    int fd_ = -1;
-    std::string path_;   ///< the mapped file, which the bulk reads open unbuffered
+    std::shared_ptr<const platform::OpenedFile> file_;
+    std::string path_;   ///< the mapped file's path for diagnostics
 };
 
 // ================================ THE RESIDENT ARENA ================================

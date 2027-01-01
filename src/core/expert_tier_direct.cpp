@@ -32,6 +32,8 @@ bool ExpertTier::open_direct_base(std::vector<int64_t>& sizes, bool segmented, s
     overflow_slots_ = 0;
     logical_owner_.clear();
     logical_res_.clear();
+    prompt_hits_.clear();
+    prompt_until_.clear();
     slot_prefix_.clear();
     if (shared_base() && !segmented && !base_cap_.empty() && vmm::host_granularity()) {
         auto padded = sizes;
@@ -194,10 +196,11 @@ bool ExpertTier::open_extension(const std::vector<int64_t>& sizes, std::string& 
 void ExpertTier::seed_direct_ext() {
     std::vector<int32_t> kept;
     kept.swap(kept_direct_);
-    if (!direct_vram_ssd_ || ext_per_layer_ <= 0 || !reads_.is_open() || stage_buf_ == nullptr) return;
+    core::FileReads& reads = direct_vram_ssd_ ? reads_ : fill_reads_;
+    if (ext_per_layer_ <= 0 || !reads.is_open() || stage_buf_ == nullptr) return;
     drain_direct_pending();
     std::string rerr;
-    if (!reads_.wait(rerr)) {
+    if (!reads.wait(rerr)) {
         basalt::log::warn(s_.area.c_str(), "VRAM direct file tier seed skipped: %s", rerr.c_str());
         return;
     }
@@ -295,8 +298,8 @@ void ExpertTier::seed_direct_ext() {
             spans[k] = {const_cast<uint8_t*>(slot_ptr(it.slot)), stage_dev_ + k * stage_stride_, it.bytes};
         }
         if (!batch.empty()) {
-            reads_.start(batch);
-            if (!reads_.wait(rerr)) {
+            reads.start(batch);
+            if (!reads.wait(rerr)) {
                 basalt::log::warn(s_.area.c_str(), "VRAM direct file tier seed read failed: %s", rerr.c_str());
                 break;
             }
@@ -412,6 +415,8 @@ int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const in
     direct_pending_.clear();
     int started = 0;
     const size_t base = (size_t) layer * (size_t) n_expert_;
+    const uint8_t* hits = retained && !prompt_until_.empty() && token_ <= prompt_until_[layer]
+        ? prompt_hits_.data() + base : nullptr;
     for (int idx = 0; idx < n_ord; ++idx) {
         const int i = order[idx];
         const int e = lk.experts[i];
@@ -454,7 +459,7 @@ int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const in
             continue;
         }
         uint64_t best = ~0ull;
-        const int32_t vslot = oldest_slot(layer, /*homes_too=*/true, best, bytes);
+        const int32_t vslot = oldest_slot(layer, /*homes_too=*/true, best, bytes, 0, nullptr, hits);
         const bool no_slot = vslot < 0 || best == tick_;
         if (no_slot && !gpu[i]) continue;
         const int ss = stage_head_;
@@ -481,7 +486,7 @@ int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const in
         // ring after await_reads(), without evicting a hotter expert or faulting the mapped pack.
         const int margin = retained ? s_.prompt_admit_margin : s_.admit_margin;
         if (no_slot || (s_.admit_uses > 0 && !lk.again[i]) ||
-            (old_e >= 0 && margin > 0 && !looks_.empty() && looks_[base + e] < looks_[base + old_e] + margin)) {
+            (old_e >= 0 && margin > 0 && vram_by_use() && looks_[base + e] < looks_[base + old_e] + margin)) {
             if (gpu[i]) {
                 lk.dev[i] = stage_dev_ + (size_t) ss * stage_stride_ + skip;
                 lk.host[i] = nullptr;
@@ -579,7 +584,7 @@ bool ExpertTier::await_direct_ssd(cudaStream_t main, std::string& err) {
 std::vector<uint8_t*> ExpertTier::retain_prompt(int layer, const std::vector<int>& rows, uint8_t* ring, size_t bytes, int max_group) {
     std::vector<uint8_t*> dst(rows.size(), nullptr);
     if (!cache_.shared() || s_.prompt_admit_margin < 0 || per_layer_ != cap_per_layer_ || ext_per_layer_ || !live_.empty() ||
-        s_.admit_uses || looks_.empty() || layer < 0 || layer >= n_layers_ || (int) rows.size() != n_expert_ ||
+        s_.admit_uses || !vram_by_use() || layer < 0 || layer >= n_layers_ || (int) rows.size() != n_expert_ ||
         !direct_pending_.empty() || reads_.busy() || tier_failed_ || !retained_.empty()) return dst;
     if (logical_res_.empty()) {
         if (max_group <= 0 || max_group > kMaxK || !stage_stride_) return dst;
@@ -600,6 +605,11 @@ std::vector<uint8_t*> ExpertTier::retain_prompt(int layer, const std::vector<int
         logical_res_ = res_;
     }
     const size_t base = (size_t) layer * n_expert_;
+    if (prompt_hits_.empty()) {
+        prompt_hits_.resize(res_.size());
+        prompt_until_.resize(n_layers_);
+    }
+    prompt_until_[layer] = policy::mark_prompt_hits(rows, s_.top_k, token_, prompt_hits_.data() + base);
     std::vector<int> candidates;
     for (int e = 0; e < n_expert_; ++e)
         if (rows[e] > 1 && res_[base + e] < 0) candidates.push_back(e);

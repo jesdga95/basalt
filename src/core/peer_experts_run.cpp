@@ -146,7 +146,7 @@ bool PeerExperts::plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t
 
 bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const void* meta_map, void* d_meta,
                                 const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s,
-                                std::string& err, float* out_override) {
+                                std::string& err, float* out_override, bool scatter) {
     if (groups <= 0 || rows <= 0) return true;
     if (armed_L_.gelu) {
         err = "peer experts: STQ/EXL3 peer dispatch does not support GELU";
@@ -231,6 +231,7 @@ bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const 
                                             dm.vec_off, dm.dn_off, dm.gu_idx, gu_b, n_gu, dm.d_idx, d_b, n_d,
                                             rows, d_x_, d_scratch_, d_out_, s, armed_L_.swiglu_limit,
                                             armed_L_.gate_softcap, armed_L_.up_softcap);
+    if (!scatter) return true;
     if (out_override != nullptr) {
         try {
             basalt::kernels::scatter_rows_f32(d_out_, out_override, dm.out_row, rows, n_embd_, s);
@@ -319,6 +320,15 @@ bool PeerExperts::preload_kernels(std::string& err) {
     return ck(cudaStreamSynchronize(s), "peer kernel preload", err);
 }
 
+bool PeerExperts::map_activations(const float* x, std::string& err) {
+    if (x == x_host_) return true;
+    void* device = nullptr;
+    if (!ck(cudaHostGetDevicePointer(&device, const_cast<float*>(x), 0), "mapped activations", err)) return false;
+    x_map_ = static_cast<const float*>(device);
+    x_host_ = x;
+    return true;
+}
+
 bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
                       std::string& err) {
     if (armed_ && !raise(0, nullptr, nullptr, err)) return false;
@@ -330,10 +340,7 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     if (cap <= 0 || cap > g_cap) { err = "peer experts: window too large"; return false; }
     On on(device_);
     const cudaStream_t s = stream_;
-    if (x != x_host_) {
-        if (!ck(cudaHostGetDevicePointer((void**) &x_map_, const_cast<float*>(x), 0), "mapped activations", err)) return false;
-        x_host_ = x;
-    }
+    if (!map_activations(x, err)) return false;
     const bool stq = is_exl3_family(L.gu_type) || (L.gu_type <= 0 && has_stq_layers_);
     if (stq) {
         if (L.gelu) {
@@ -436,8 +443,7 @@ bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, 
             return false;
         return true;
     }
-    std::atomic_thread_fence(std::memory_order_release);   // the plan before the word
-    *(volatile uint32_t*) go_ = go_seq_;
+    std::atomic_ref<uint32_t>(*go_).store(go_seq_, std::memory_order_release);
     return ok;
 }
 
@@ -624,7 +630,7 @@ bool PeerExperts::open_adapters(std::string& err) {
 
 // `finish` ends every share before the next is launched, so the mapped rows below are free to write
 bool PeerExperts::add_adapters(const kernels::NativeExpertLayout& L, bool tile, void* plan, int64_t cap, const int32_t* ids, int64_t k, int rows,
-                               std::string& err) {
+                               std::string& err, bool stq_v8) {
     if (adapters_.tokens == nullptr) return true;
     if (m_ad_ == nullptr || rows > kMetaMax) { err = "peer experts: no room for the rows' adapters"; return false; }
     for (int r = 0; r < rows; ++r) {
@@ -635,19 +641,25 @@ bool PeerExperts::add_adapters(const kernels::NativeExpertLayout& L, bool tile, 
     std::atomic_thread_fence(std::memory_order_seq_cst);
     basalt::kernels::PdlScope plain(false);
     using kernels::adapter::Num;
-    const void* h = tile ? d_scratch_ : kernels::native_expert_hidden(L, d_scratch_, rows, stream_);
-    if (h == nullptr) { err = "peer experts: an adapter on experts of this format"; return false; }
     const Meta dm(plan, cap);
+    const void* h = tile ? d_scratch_
+                         : stq_v8 ? kernels::exl3_expert_hidden_v8(n_embd_, n_ff_, dm.ptr, dm.start, dm.count,
+                                                                   dm.vec_off, rows, d_scratch_, stream_,
+                                                                   L.swiglu_limit, L.gate_softcap, L.up_softcap)
+                                  : kernels::native_expert_hidden(L, d_scratch_, rows, stream_);
+    if (h == nullptr) { err = "peer experts: an adapter on experts of this format"; return false; }
     kernels::adapter::WindowExperts p;
     p.start = dm.start; p.groups = dm.count; p.dst = dm.dst; p.ids = m_ad_;
     p.pairs = rows; p.used = 1; p.experts = (int) n_expert_;
+    const int ff = stq_v8 ? (int) n_ff_ : (int) L.n_ff;
+    const int embd = stq_v8 ? (int) n_embd_ : (int) L.n_embd;
     kernels::adapter::window_experts(adapters_.slots, {m_ad_ + kMetaMax, 1, adapters_.stride}, p, h,
-                                     !tile ? Num::F32 : L.gu_type == 46 ? Num::BF16 : Num::F16, tile, (int) L.n_ff, d_out_, (int) L.n_embd, stream_);
+                                     !tile ? Num::F32 : L.gu_type == 46 ? Num::BF16 : Num::F16, tile, ff, d_out_, embd, stream_);
     return true;
 }
 
 bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids,
-                                int64_t n_tok, int64_t k, const int32_t* kind, std::string& err, float* out) {
+                                int64_t n_tok, int64_t k, const int32_t* kind, std::string& err, float* out, bool mapped_input) {
     const bool direct = out != nullptr;
     launched_direct_ = false;
     launched_rows_ = 0;
@@ -657,15 +669,26 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
     launched_rows_ = rows;
     On on(device_);
     const cudaStream_t s = stream_;
-    // direct: x is the verifier's pinned (portable) doorbell row block - copied from where it is
+    // With direct output the caller also holds the pinned input until finish.
     if (!direct) std::memcpy(h_x_, x, (size_t) (n_tok * n_embd_) * sizeof(float));
     if (is_exl3_family(L.gu_type) || (L.gu_type <= 0 && is_stq_layer(layer))) {
         armed_L_ = L;
         if (!ensure_stq_scratch(err)) return false;
         if (!ck(cudaMemcpyAsync(d_x_, direct ? x : h_x_, (size_t) (n_tok * n_embd_) * sizeof(float), cudaMemcpyHostToDevice, s), "input", err))
             return false;
-        if (!launch_stq_v8(layer, n_tok * k, h_meta_, nullptr, d_meta_, plan_experts_, groups, rows, s, err, direct ? out : nullptr))
+        const bool ad = adapters_.tokens != nullptr;
+        if (!launch_stq_v8(layer, n_tok * k, h_meta_, nullptr, d_meta_, plan_experts_, groups, rows, s, err,
+                           (!ad && direct) ? out : nullptr, !ad))
             return false;
+        if (ad) {
+            if (!add_adapters(L, false, d_meta_, n_tok * k, ids, k, rows, err, true)) return false;
+            if (direct) {
+                const Meta dm(d_meta_, n_tok * k);
+                try {
+                    basalt::kernels::scatter_rows_f32(d_out_, out, dm.out_row, rows, n_embd_, s);
+                } catch (const std::exception& e) { err = std::string("peer experts: scatter: ") + e.what(); return false; }
+            }
+        }
         if (direct) {
             launched_direct_ = true;
             return true;
@@ -674,16 +697,25 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
                   "results", err);
     }
     const Meta dm(d_meta_, n_tok * k);
-    if (!ck(cudaMemcpyAsync(d_x_, direct ? x : h_x_, (size_t) (n_tok * n_embd_) * sizeof(float), cudaMemcpyHostToDevice, s), "input", err) ||
-        !ck(cudaMemcpyAsync(d_meta_, h_meta_, dm.base_words * sizeof(uint32_t), cudaMemcpyHostToDevice, s), "plan", err))
-        return false;
-    if (tile_layer(L)) {
+    const bool tile = tile_layer(L);
+    if (mapped_input && direct && meta_map_ && !tile) {
+        // As in arm, read the mapped rows and stage the plan in the quantizer's launch.
+        if (!map_activations(x, err)) return false;
+        std::atomic_thread_fence(std::memory_order_release);
+        basalt::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, dm.base_words, s, lead_fm_);
+    } else {
+        const size_t bytes = (size_t) (n_tok * n_embd_) * sizeof(float);
+        if (!ck(cudaMemcpyAsync(d_x_, direct ? x : h_x_, bytes, cudaMemcpyHostToDevice, s), "input", err) ||
+            !ck(cudaMemcpyAsync(d_meta_, h_meta_, dm.base_words * sizeof(uint32_t), cudaMemcpyHostToDevice, s), "plan", err))
+            return false;
+        if (!tile) basalt::kernels::quantize_q8_1_rows(d_x_, n_tok, n_embd_, d_q8_, s, lead_fm_);
+    }
+    if (tile) {
         basalt::kernels::PdlScope peer_plain(false);
         basalt::kernels::moe::rows_xh(L, d_x_, (int) n_tok, (uint16_t*) d_q8_, nullptr, nullptr, 0, s);
         tile_experts(L, (int) n_expert_, dm, rows, d_q8_, d_scratch_, d_out_, s);
         if (!add_adapters(L, true, d_meta_, n_tok * k, ids, k, rows, err)) return false;
     } else {
-        basalt::kernels::quantize_q8_1_rows(d_x_, n_tok, n_embd_, d_q8_, s, lead_fm_);
         const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);
         basalt::kernels::native_expert_grouped(L, dm.ptr, dm.start, dm.count, dm.dst, dm.tok, groups, rows, d_q8_,
                                                d_scratch_, d_out_, s);

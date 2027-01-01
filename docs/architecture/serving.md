@@ -33,6 +33,10 @@ Each launch gets an `EngineRun` with its own pipes, write lock, reply queues and
 Readers and outstanding solo requests stay attached to that run through shutdown. If a pipe
 is still blocked when shutdown stops waiting, the last reader closes the streams when it exits.
 
+A request waiting for a free batch slot keeps its place while sending a heartbeat every ten seconds.
+It holds neither the slot lock nor the control channel during a heartbeat. Client cancellation wakes the
+waiter without waiting for another request to finish.
+
 When `SessionRequest` reports a fatal model read, KV admission or checkpoint error directly,
 `ERR engine_exit: <message>` tells the server to retire the run before waking the caller and
 any batch slots. The server does not replay the failed request. The next request waits for
@@ -79,7 +83,8 @@ Adapters implementing `copies_cells()` share prefixes directly across slots with
 Parallel restores return borrowed RAM images, including deepest-checkpoint and live matches. The return uses the usual
 global byte budget and slot accounting; an existing image replaces the loan only if it covers every restorable boundary.
 Returning a loan preserves displaced branches sharing only a shallow root. New captures still remove superseded turns.
-Borrowed buffers never become a receiver's retained capture buffers. A sole slot keeps its existing
+A borrowed image can stay in the cache while its receiver runs. When the receiver's conversation is parked and replaces that
+image, the park can take over its K/V buffers (see Restored conversation buffers). A sole slot keeps its existing
 exchange policy. Disk readers retain their existing ownership and lifetime, and incompatible running-state layouts are
 discarded before use.
 
@@ -115,12 +120,10 @@ at least `prefill_between_min_rows` or a window of rows left), and like a fresh 
 
 ## Restored conversation buffers
 
-When a single slot switches to a different text conversation with the disk tier off, it can transfer its
-checkpoint buffers to the outgoing RAM image. The save finishes first. The image takes the buffers only
-after capture succeeds and returns them if the RAM cache refuses it. The cache charges the same bytes as
-for a copy. The free RAM check adds the new checkpoint entries to the capture cost and excludes the buffers
-already in RAM.
-A request resuming part of the live chain keeps that chain in the session.
+A parked image and the slot's checkpoints hold the same running states: a park and a restore share those bytes instead
+of copying them, with any number of slots. A pending save finishes before the park. Code that writes to a shared state
+gets its own copy first. The RAM budget counts a shared state once for each parked checkpoint or live state that holds
+it. The free RAM check adds only the checkpoint entries and their token ids to the capture cost.
 
 Qwen4's outgoing conversation capture can retain host K/V buffers physically restored into the same session.
 Capture reuses complete pages and index rows before the first rewritten token and copies the moving tail and draft.
@@ -130,6 +133,15 @@ When a required RAM-only park would already release retained K/V, its optional s
 use the room left after that release. The checkpoints cannot cause a release or displace another park.
 Other capture paths save fresh buffers. Disk snapshots keep the same format. After a successful restore, the loaded
 image becomes reusable with the restored token extent as its initial unchanged prefix.
+With more than one slot an image restored from RAM returns to the cache for other requests. The cache records which image
+each session was restored from and the first token the session has rewritten since. When another request displaces that
+conversation from its slot, the park reuses the image's buffers up to that token instead of dropping them. The park copies
+the whole conversation in these cases:
+
+- The image has left the cache or its deepest checkpoint has rotated out of the outgoing chain.
+- The session's cells were overwritten.
+- The RAM budget or the free RAM needs the image's bytes for the new capture.
+- The slot was idle when it was parked.
 
 ### Pictures and videos a conversation has read
 
@@ -139,9 +151,10 @@ for the rows in the conversation's picture keys, so a picture the engine has rea
 alone: the server neither encodes, reads nor writes its rows, and the engine allocates none. A turn then costs its new
 pictures, however many the history holds.
 
-If the engine rejects a named media file with `bad embeddings file`, check the engine version in `/props`
-(`build_info`). Releases before 0.11.0 cannot read the `SVI1` header. Install the matching release binaries
-or rebuild the engine when updating the Python server.
+If the engine rejects a named media file with `bad embeddings file`, or the model sees portrait photos on their side,
+check the engine version in `/props` (`build_info`). Releases before 0.11.0 cannot read the `SVI1` header, and an engine
+older than the server may not turn a photo by its EXIF tag. Install the matching release binaries or rebuild the engine
+when updating the Python server.
 
 The engine looks for the longest start of the prompt it holds before anything moves. When a picture past it came without its
 rows (the conversation was dropped, or the history changed ahead of it), it answers `ERR media rows needed <place,...>`,
@@ -149,6 +162,19 @@ and the server sends the request again with those rows, from its cache or encode
 
 When the same picture appears several times in a batch, `--debug` reports the encoding time once.
 Later uses of those rows show `cache=hit ms=0.0` and keep the picture's token count and canvas size.
+
+With batch slots a model says when other conversations may go on while a request's pictures are encoded (`encode_turns`):
+
+| `encode_turns` | Their windows run | Used by |
+| --- | --- | --- |
+| `None`, the default | once all the pictures are encoded | |
+| `BetweenImages` | before each picture; a video is one piece | Qwen4-35B-A3B on one card |
+| `InsideImage` | every few layers of the encoder, in a video too | Muse Glimmer on one card |
+
+Unless it is `None` (`INFO encode_yields=1`), an encode also gives way as a long prompt read does. The server weighs it in
+tokens, and sends `EYIELD` when a request under half of that waits. The engine ends the encode with the pictures or video
+groups under way and answers `ENC YIELDED <n>`; the server admits the other request and then sends the rest. A video's
+frames stay in RAM until its encode goes on.
 
 ### Image embedding handles
 
