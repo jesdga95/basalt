@@ -146,6 +146,7 @@ const BTBench = (typeof document === "undefined") ? null : (function () {
       for (const id of BENCH_ORDER) {
         me.rows[id] = { state: "running", t0: performance.now() }; draw();
         const r = await post(id, rig.model, Date.now(), me.ctl);
+        if (run !== me || !me.active) return;       // cancelled or closed
         me.rows[id] = { state: "done", r };
         results[id] = r;
       }
