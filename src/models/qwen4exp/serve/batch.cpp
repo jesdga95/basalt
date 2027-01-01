@@ -24,10 +24,14 @@ uint64_t Engine::row_hash(int c, int t) {
 // --adapt-every windows).  Its steps are taken once their copies are done; the copies out of the RAM tier (which may read the
 // experts file) are queued from a worker thread beside the windows, so no window waits for one.
 bool Engine::round_begin(int running, std::string& e) {
-    // A multi-slot server completes the return here, before the adaptive round ranks: ranking around the
-    // loan-protected experts would pick different victims than the synchronous refill's restored residency.
-    if ((loan_return_.residency_pending || (o.batch > 1 && (loan_return_.state.active() || !loan_return_.failed.empty()))) &&
-        !finish_loan_return(true, e)) return false;
+    // A multi-slot server completes the return here before adaptive ranking, unless every returning expert
+    // is mirrored on the peer GPU (landed batches publish non-blockingly and adaptation pauses until done).
+    const bool wait_loan = loan_return_.residency_pending ||
+                           (o.batch > 1 && (!loan_return_.failed.empty() ||
+                                            (loan_return_.state.active() && !loan_return_.peer_backed)));
+    if (wait_loan && !finish_loan_return(true, e)) return false;
+    if (!wait_loan && loan_return_.state.active() && loan_return_.peer_backed && !finish_loan_return(false, e))
+        return false;
     if (pipe_since_upkeep_ > 0) {   // round_begin runs only on the serial path, so a count here is exactly one drain
         ++bt_drain;
         if (pipe_since_upkeep_ >= Engine::kPipeUpkeepJobs) ++bt_drain_upkeep;
@@ -89,7 +93,7 @@ bool Engine::round_begin(int running, std::string& e) {
     Host::mark(-1);
     apply_pending(o.reproducible);   // --reproducible: swaps take their next phase at each round
     Host::mark(Host::kApplyPending);
-    bool any_loan_out = false;
+    bool any_loan_out = loan_return_.state.active() && loan_return_.peer_backed;
     for (const PfPart& p : pf_parts) any_loan_out = any_loan_out || !p.lent.empty();
     if (batch_adapt && !any_loan_out) {
         const Clock::time_point ta = Clock::now();
@@ -320,8 +324,8 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
             drive.d.row_adapter = row_adapter.data();
         }
     }
-    // A multi-slot server waits for the whole publication, never routing around a missing expert.
-    if (!finish_loan_return(o.batch > 1 || !ver.loan_cpu_misses(R), e)) return false;
+    // A multi-slot server waits for the whole publication unless every returning expert is mirrored on the peer GPU.
+    if (!finish_loan_return((o.batch > 1 && !loan_return_.peer_backed) || !ver.loan_cpu_misses(R), e)) return false;
     w.n = n;
     w.R = R;
     w.w0 = Clock::now();

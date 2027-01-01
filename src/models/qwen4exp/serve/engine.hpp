@@ -217,6 +217,7 @@ private:
         cudaStream_t stream = nullptr;
         cudaEvent_t tail = nullptr;   // drain fence for an incompletely submitted batch
         bool residency_pending = false;   // reload from the host table before the next consumer
+        bool peer_backed = false;         // every returning expert is mirrored on the peer GPU
         std::string failed;   // a copy failure, kept observable: multi-slot barriers keep failing on it
         std::thread worker;
 
@@ -225,6 +226,7 @@ private:
     struct LoanEvents;
     bool loan_return_ready_ = false;
     bool loan_part_complete_ = false;   // the batched read and its side consumers drained
+    bool peer_stable() const { return peer.valid() && !peer.asleep() && !peer.has_pending() && !peer_landing; }
     bool begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist);
     void copy_loan_batches(const std::vector<const uint8_t*>& blobs);
     bool finish_loan_return(bool wait, std::string& e);

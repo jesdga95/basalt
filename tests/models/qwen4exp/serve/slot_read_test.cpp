@@ -150,38 +150,47 @@ bool check_read_cells() {
 bool check_keep_between_loan() {
     using basalt::models::qwen4exp::serve::keep_between_loan;
     // Single-card non-reproducible between-rounds read with a RAM-backed live loan keeps it across decode turns.
-    if (!keep_between_loan(false, false, 32, false, false, false, false, false, false, true, 1, true, false, true))
+    if (!keep_between_loan(false, false, 32, false, false, false, false, false, false, true, 1, true, false, true, false))
+        return false;
+    // Peer mode keeps the loan only when every lent expert is both in RAM and mirrored on a stable peer.
+    if (!keep_between_loan(false, false, 32, false, false, true, false, false, false, true, 1, true, false, true, true))
         return false;
     // Any guard condition disqualifies keeping the loan across rounds.
-    if (keep_between_loan(true, false, 32, false, false, false, false, false, false, true, 1, true, false, true))
+    if (keep_between_loan(true, false, 32, false, false, false, false, false, false, true, 1, true, false, true, false))
         return false;
-    if (keep_between_loan(false, true, 32, false, false, false, false, false, false, true, 1, true, false, true))
+    if (keep_between_loan(false, true, 32, false, false, false, false, false, false, true, 1, true, false, true, false))
         return false;
-    if (keep_between_loan(false, false, 0, false, false, false, false, false, false, true, 1, true, false, true))
+    if (keep_between_loan(false, false, 0, false, false, false, false, false, false, true, 1, true, false, true, false))
         return false;
-    if (keep_between_loan(false, false, 32, true, false, false, false, false, false, true, 1, true, false, true))
+    if (keep_between_loan(false, false, 32, true, false, false, false, false, false, true, 1, true, false, true, false))
         return false;
-    if (keep_between_loan(false, false, 32, false, true, false, false, false, false, true, 1, true, false, true))
+    if (keep_between_loan(false, false, 32, false, true, false, false, false, false, true, 1, true, false, true, false))
         return false;
-    if (keep_between_loan(false, false, 32, false, false, true, false, false, false, true, 1, true, false, true))
+    if (keep_between_loan(false, false, 32, false, false, true, false, false, false, true, 1, true, false, true, false))
         return false;
-    if (keep_between_loan(false, false, 32, false, false, false, true, false, false, true, 1, true, false, true))
+    if (keep_between_loan(false, false, 32, false, false, true, false, false, false, true, 1, true, false, false, true))
         return false;
-    if (keep_between_loan(false, false, 32, false, false, false, false, true, false, true, 1, true, false, true))
+    if (keep_between_loan(false, false, 32, false, false, false, false, false, false, true, 1, true, false, false, true))
         return false;
-    if (keep_between_loan(false, false, 32, false, false, false, false, false, true, true, 1, true, false, true))
+    if (keep_between_loan(false, false, 32, false, false, true, true, false, false, true, 1, true, false, true, true))
         return false;
-    if (keep_between_loan(false, false, 32, false, false, false, false, false, false, false, 1, true, false, true))
+    if (keep_between_loan(false, false, 32, false, false, false, true, false, false, true, 1, true, false, true, false))
         return false;
-    if (keep_between_loan(false, false, 32, false, false, false, false, false, false, true, 0, true, false, true))
+    if (keep_between_loan(false, false, 32, false, false, false, false, true, false, true, 1, true, false, true, false))
         return false;
-    if (keep_between_loan(false, false, 32, false, false, false, false, false, false, true, 2, true, false, true))
+    if (keep_between_loan(false, false, 32, false, false, false, false, false, true, true, 1, true, false, true, false))
         return false;
-    if (keep_between_loan(false, false, 32, false, false, false, false, false, false, true, 1, false, false, true))
+    if (keep_between_loan(false, false, 32, false, false, false, false, false, false, false, 1, true, false, true, false))
         return false;
-    if (keep_between_loan(false, false, 32, false, false, false, false, false, false, true, 1, true, true, true))
+    if (keep_between_loan(false, false, 32, false, false, false, false, false, false, true, 0, true, false, true, false))
         return false;
-    if (keep_between_loan(false, false, 32, false, false, false, false, false, false, true, 1, true, false, false))
+    if (keep_between_loan(false, false, 32, false, false, false, false, false, false, true, 2, true, false, true, false))
+        return false;
+    if (keep_between_loan(false, false, 32, false, false, false, false, false, false, true, 1, false, false, true, false))
+        return false;
+    if (keep_between_loan(false, false, 32, false, false, false, false, false, false, true, 1, true, true, true, false))
+        return false;
+    if (keep_between_loan(false, false, 32, false, false, false, false, false, false, true, 1, true, false, false, false))
         return false;
     return true;
 }
