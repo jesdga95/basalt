@@ -578,6 +578,21 @@ __global__ void k_f32_to_f16_scalar_kernel(const float* __restrict__ x, uint16_t
     dst[i] = __half_as_ushort(__float2half_rn(x[i]));
 }
 
+__global__ void k_f16_to_f32_vec4_kernel(const uint2* __restrict__ x, float4* __restrict__ dst, int64_t n4) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const uint2 v = x[i];
+    const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+    const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+    dst[i] = make_float4(a.x, a.y, b.x, b.y);
+}
+
+__global__ void k_f16_to_f32_scalar_kernel(const uint16_t* __restrict__ x, float* __restrict__ dst, int64_t total) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    dst[i] = __half2float(__ushort_as_half(x[i]));
+}
+
 // a launch's rows gathered from the chunk's fp16 latent rows: eight values a thread on the fast path (a uint4 load
 // and store each), one a thread otherwise
 __global__ void k_gather_f16_to_f16_vec8_exact_kernel(const uint4* __restrict__ x, const int32_t* __restrict__ tok,
@@ -643,6 +658,17 @@ void f32_to_f16(const float* x, uint16_t* dst, int64_t total, void* stream) {
             (const float4*) x, (uint2*) dst, n4);
     } else {
         k_f32_to_f16_scalar_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, dst, total);
+    }
+}
+
+void f16_to_f32(const uint16_t* x, float* dst, int64_t total, void* stream) {
+    if (total <= 0) return;
+    if ((total & 3) == 0 && (((uintptr_t) x & 7) == 0) && (((uintptr_t) dst & 15) == 0)) {
+        const int64_t n4 = total >> 2;
+        k_f16_to_f32_vec4_kernel<<<(unsigned) ((n4 + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            (const uint2*) x, (float4*) dst, n4);
+    } else {
+        k_f16_to_f32_scalar_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, dst, total);
     }
 }
 

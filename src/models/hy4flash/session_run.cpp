@@ -1,5 +1,6 @@
 // src/models/hy4flash/session_run.cpp - Session row runs: the join body, run_rows and run_body, the layer ranges and stages, the hand-off, positions and the rope table.
 #include "models/hy4flash/session_internal.hpp"
+#include "basalt/platform/memory.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -378,6 +379,7 @@ bool Session::hand_off(int R, int64_t pos0, std::string& err) {
 bool Session::ensure_positions(int64_t positions, std::string& err) {
     ToCard on_exit(*this, card_);
     grow_failed_ = false;
+    grow_host_pressure_ = false;
     if (positions <= backed_) return true;
     if (positions > m_.context()) {
         err = "position " + std::to_string(positions - 1) + " is past the context of " + std::to_string(m_.context());
@@ -385,6 +387,21 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
     }
     if (backed_ == 0 && m_.dfly()) pk_[(size_t) m_.head_card()].set_unmapped(m_.drafter_bytes());
     const int cards = split_ ? 2 : 1;
+    if (m_.kv_host_vmm()) {
+        uint64_t host_need = 0;
+        for (int c = 0; c < cards; ++c) host_need += pk_[(size_t) c].host_growth(positions);
+        if (host_need > 0) {
+            bool known = false;
+            const uint64_t avail = platform::ram_budget(&known, true);
+            if (known && host_need > avail) {
+                grow_failed_ = true;
+                grow_host_pressure_ = true;
+                err = "--kv-resident host: not enough pinned RAM to back " + std::to_string(positions) + " positions (" +
+                      std::to_string(avail >> 20) + " MiB free, " + std::to_string(host_need >> 20) + " MiB needed)";
+                return false;
+            }
+        }
+    }
     {   // every card's pool backs it, or none is asked
         for (int c = 0; c < cards; ++c) {
             core::SharedKvPool& pool = m_.kv_pool(c);
@@ -398,6 +415,12 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
             }
         }
     }
+    auto rollback_cards = [&](int upto) {
+        for (int c0 = 0; c0 < upto; ++c0) {
+            ToCard rc(*this, c0);
+            pk_[(size_t) c0].trim(backed_, m_.kv_pool(c0));
+        }
+    };
     bool lent = false, lent_all = false;
     for (int attempt = 0; attempt < 4; ++attempt) {
         std::string e;
@@ -407,10 +430,26 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
             bool refused = false;
             ok = pk_[(size_t) c].back(positions, m_.kv_pool(c), stream_, refused, e, tier_ ? tier_->free_floor() : 256ull << 20);
             if (!ok && !pk_[(size_t) c].usable()) {   // a mapping that failed for another reason than the card's room
+                rollback_cards(c);
                 err = "the latent caches cannot be mapped: " + e;
                 return false;
             }
+            if (!ok && m_.kv_host_vmm() && pk_[(size_t) c].host_out_of_memory()) {
+                rollback_cards(c);
+                if (lent && !big_.rows) {
+                    for (int c0 = 0; c0 < cards; ++c0) {
+                        ToCard tc(*this, c0);
+                        std::string r;
+                        tier_->reclaim(r);
+                    }
+                }
+                grow_failed_ = true;
+                grow_host_pressure_ = true;
+                err = "the latent caches cannot grow to " + std::to_string(positions) + " positions (host RAM full): " + e;
+                return false;
+            }
             if (!ok && pk_[(size_t) c].growth(positions) > m_.kv_pool(c).pool.free()) {   // the pool is short: refused
+                rollback_cards(c);
                 grow_failed_ = true;
                 err = e;
                 return false;
