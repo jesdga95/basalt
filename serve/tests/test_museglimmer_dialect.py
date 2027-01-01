@@ -39,6 +39,32 @@ def parse_written(text, chunk=None, tools=None, thinking=True, stream_tools=True
     return events + p.finish()
 
 
+class LongValueAccumulation(unittest.TestCase):
+    TOOLS = [{"name": "f", "parameters": {"type": "object", "properties": {
+        "s": {"type": "string"}, "o": {"type": "object"}}}}]
+
+    def test_values_and_argument_bytes_survive_chunking(self):
+        body = 'é 漢 🙂\r\nline\rend "q" \\ </atem:paramX> <|eot|> ' * 3
+        value = body + EOM                      # a framing token is spelled out
+        head = written(" to=f" + MESSAGE) + CALLS + '<atem:invoke name="f"><atem:parameter name="s">'
+        reply = (head + body + MARK[EOM] + '</atem:parameter>'
+                 '<atem:parameter name="o">{"k": "🙂é", "n": [1, 2]}</atem:parameter></atem:invoke>'
+                 '<atem:invoke name="f"><atem:parameter name="s"></atem:parameter></atem:invoke>'
+                 '<atem:invoke name="f"><atem:parameter name="s">ok</atem:parameter></atem:invoke>'
+                 + CALLS_END + written(EOT))
+        expected = [{"s": value, "o": {"k": "🙂é", "n": [1, 2]}}, {"s": ""}, {"s": "ok"}]
+        wire = "".join(json.dumps(a, ensure_ascii=False, separators=(",", ":")) for a in expected)
+        for chunk in (None, *range(1, len(reply) + 1)):
+            events = parse_written(reply, chunk, self.TOOLS)
+            self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], expected, chunk)
+            self.assertEqual("".join(e.text for e in events if e.kind == "tool_args").encode(),
+                             wire.encode(), chunk)
+        for chunk in (None, 1, 3, 7):
+            events = parse_written(head + "abc </atem:para", chunk, self.TOOLS)
+            self.assertFalse([e for e in events if e.kind == "tool_call"], chunk)
+            self.assertEqual("".join(e.text for e in events if e.kind == "tool_args"), '{"s":"abc ', chunk)
+
+
 class Template(unittest.TestCase):
     def render(self, messages, tools=None, **kwargs):
         d = MuseGlimmer()

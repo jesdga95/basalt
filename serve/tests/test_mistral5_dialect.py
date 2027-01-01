@@ -176,6 +176,27 @@ class ParserTests(unittest.TestCase):
                 self.assertEqual([c.name for c in calls], ["get_weather", "f"])
                 self.assertEqual(calls[0].arguments, {"city": "Paris"})
 
+    def test_stream_tool_args_opt_in_emits_argument_fragments(self):
+        from serve.models.mistral5 import ARGS, CALL
+
+        dialect = Mistral5()
+        raw = '[TOOL_CALLS]get_weather[ARGS]{"city":"Paris"}'
+        for marked in (False, True):
+            text = raw.replace(CALL, dialect.control_mark(CALL)).replace(ARGS, dialect.control_mark(ARGS)) if marked else raw
+            with self.subTest(marked=marked):
+                ev = parse(list(text), marked=marked, stream_tool_args=True)
+                self.assertEqual(len([e for e in ev if e.kind == "tool_start"]), 1)
+                args = [e.text for e in ev if e.kind == "tool_args"]
+                self.assertGreater(len(args), 1)
+                self.assertEqual("".join(args), '{"city":"Paris"}')
+                self.assertEqual([(e.call.name, e.call.arguments) for e in ev if e.kind == "tool_call"],
+                                 [("get_weather", {"city": "Paris"})])
+                buffered = parse([text], marked=marked)
+                self.assertEqual([e.kind for e in buffered if e.kind.startswith("tool_")],
+                                 ["tool_start", "tool_args", "tool_call"])
+                nonstream = parse([text], marked=marked, stream_tools=False, stream_tool_args=True)
+                self.assertEqual([e.kind for e in nonstream if e.kind.startswith("tool_")], ["tool_call"])
+
     def test_a_call_the_token_cap_cuts_is_dropped_not_text(self):
         head, call = "[THINK]t[/THINK]Looking.", '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
         content = lambda ev: "".join(e.text for e in ev if e.kind == "content")
