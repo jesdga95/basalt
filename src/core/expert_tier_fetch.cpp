@@ -86,7 +86,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
 
 int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too, bool whole,
                           bool later, uint64_t recent_span) {
-    if (tier_failed_ || ram_in_flight(layer, e)) return -1;
+    if (tier_failed_ || ram_in_flight(layer, e) || unique_leased(layer, e)) return -1;
     const bool need_stage = !cuda_pinned(layer);
     if (claims_ >= claim_cap_ || free_events_.empty() || (need_stage && free_stage_.empty())) {
         ++dropped_;

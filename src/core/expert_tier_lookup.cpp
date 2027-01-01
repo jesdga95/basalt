@@ -308,7 +308,7 @@ ExpertTier::Source ExpertTier::locate(int layer, int e) const {
 
 bool ExpertTier::retain_staged(int layer, int e, const uint8_t* staged, const std::vector<int32_t>& offsets, cudaStream_t stream) {
     const size_t base = (size_t) layer * n_expert_;
-    if (frozen() || homes_.main || tier_failed_ || !pinned(layer, e) || res_[base + e] >= 0) return true;
+    if (frozen() || homes_.main || tier_failed_ || unique_leased(layer, e) || !pinned(layer, e) || res_[base + e] >= 0) return true;
     const uint64_t bytes = blob_bytes_at(layer, e);
     const int64_t lo = base_lo_[(size_t) layer];
     for (int64_t s = lo + live_n(layer); s-- > lo;) {

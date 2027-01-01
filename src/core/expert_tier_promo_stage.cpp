@@ -159,6 +159,7 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
 }
 
 void ExpertTier::promote_pinned(int layer, const Lookup& lk, int i) {
+    if (unique_leased(layer, lk.experts[i])) return;   // a loaned home stays in its RAM place until restore
     const bool pin_ok = cuda_pinned(layer);
     // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
     if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) return;
