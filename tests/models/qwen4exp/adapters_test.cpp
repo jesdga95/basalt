@@ -75,6 +75,12 @@ int main(int argc, char** argv) {
     const int S = (int) g.ssm_state_size, HK = (int) g.ssm_k_heads, R = (int) (g.ssm_v_heads / g.ssm_k_heads);
     check(z.source(0) == 0 && z.source(S) == R * S && z.source(HK * S) == S && z.source((HK + 1) * S + 5) == (R + 1) * S + 5,
           "a key head's value heads stand together in a PEFT file and apart in the pack");
+    bool peer = true;
+    for (int k = 0; k < (int) Proj::kCount; ++k) {
+        const Proj q = (Proj) k;
+        peer = peer && on_peer(q) == (q == Proj::Qkv || q == Proj::Z || q == Proj::Alpha || q == Proj::Beta || q == Proj::Out || q == Proj::ExpertDown);
+    }
+    check(peer && !on_peer(Proj::Stream), "a peer card's share: the DeltaNet mixer and the routed experts, not a control vector's streams");
     const uint64_t base = basalt::core::Verifier::arena_bytes(g, nullptr, 1000, 10, 4096, 16);
     g.adapter_rank = 16;
     check(basalt::core::Verifier::arena_bytes(g, nullptr, 1000, 10, 4096, 16) > base, "only an adapter adds to the windows' memory");

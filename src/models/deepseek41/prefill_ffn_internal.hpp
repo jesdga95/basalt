@@ -32,6 +32,7 @@
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 #include "models/deepseek41/prefill_reads.hpp"
+#include "basalt/prefill/moe_stq.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
 #include "basalt/core/expert_tier.hpp"
 
@@ -97,15 +98,22 @@ inline basalt::prefill::mmq::ClampedTails clamped_tails_of(const ExpertLayer& el
     return t;
 }
 
-inline ExpertTails tails_of(const ExpertLayer& el, const uint8_t* blobs, const int32_t* bounds, int n) {
+inline ExpertTails tails_of(const ExpertLayer& el, const void* const* w_ptrs, const uint8_t* blobs,
+                            const int32_t* bounds, int n, bool scale_down = true) {
     ExpertTails t;
     if (el.gu_type != kNvfp4) return t;
+    t.ptrs = reinterpret_cast<const uint8_t* const*>(w_ptrs);
     t.blobs = blobs;
     t.stride = staged_stride(el);
     t.tail_off = el.blob_bytes - kernels::cpu::kNvfp4Tail;
     t.bounds = bounds;
     t.n = n;
+    t.scale_down = scale_down;
     return t;
+}
+
+inline ExpertTails tails_of(const ExpertLayer& el, const uint8_t* blobs, const int32_t* bounds, int n) {
+    return tails_of(el, nullptr, blobs, bounds, n, true);
 }
 
 }  // namespace prefill_ffn_detail
@@ -117,7 +125,10 @@ public:
         : m_(m), g_(m.geo()), ops_(&ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
     // prefill_ffn.cpp
     ~PrefillFfnImpl() override;
-    bool init(std::string& err);
+    void* attention_loan() const override {
+        return peer_windows_ ? rows_ : nullptr;
+    }
+    bool init(std::string& err, bool peer_windows);
     bool prime_files(int il, int rows, std::string& err) override;
     void chunk_layers(const std::vector<int>& tokens) override;
     bool prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) override;
@@ -129,6 +140,16 @@ public:
     bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) override;
     void detach() override;
     bool rebind(LayerOps& ops, std::string& err) override;
+    bool enable_dual(std::string& err) override;
+    void disable_dual() override;
+    bool dual_enabled() const override { return dual_ready_; }
+    bool can_dual_ahead(int T0) const override;
+    bool quantize_routed_input(int layer, int n_tokens, const float* x, int slot, void* stream,
+                               std::string& err) override;
+    bool prepare_routed_slot(int layer, int n_tokens, const int32_t* ids, int slot, void* stream,
+                             std::string& err) override;
+    bool routed_dual(int layer, int T0, int T1, void* stream, std::string& err) override;
+    void finish_dual_slot(int slot, int n_tokens, const float* weights, float* out, void* stream) override;
 private:
     friend struct PromptShared;   // adapter_parity.cpp
     // prefill_ffn_stq.cpp
@@ -138,6 +159,7 @@ private:
     struct Share {
         CpuRows cpu;
         bool cpu_err = false;
+        bool prefix_rows = false;
         int64_t cpu_at = 0;                      // the CPU rows' first row in the layer's rows
         bool peer = false;                       // the second card took a share
         const float* peer_acc = nullptr;         // non-null when PeerShare reduced into [T, n_embd] on main
@@ -285,13 +307,14 @@ private:
     int cap_;
     const int device_;    // the card this runs on (the main device with one card)
     const int tier_lo_;   // the global layer its tier's layer 0 covers: a tier call's index is il - tier_lo_
+    bool peer_windows_ = false;
     int64_t max_rows_ = 0;               // (token, slot) rows one launch handles
     size_t slot_ = 0;
     std::vector<void*> dev_, pinned_;
     void *xq1_ = nullptr, *xq2_ = nullptr, *xq_tok_ = nullptr;
     uint16_t* x_f16_ = nullptr;
     int32_t *ident_ = nullptr, *sbnd_ = nullptr;
-    float *gu_ = nullptr, *rows_ = nullptr;
+    float *gu_ = nullptr, *rows_ = nullptr, *h_ad_ = nullptr;
     size_t gu_bytes_ = 0;
     bool has_iq_ = false;
     void* iq_scr_ = nullptr;
@@ -303,8 +326,24 @@ private:
     cudaEvent_t cpu_hrows_done_ev_ = nullptr;
     bool cpu_hrows_pending_ = false;
     cudaEvent_t h_done_[2] = {nullptr, nullptr};
+    // Dual-chunk layer-major second-slot buffers (prefill_ffn_dual.cpp)
+    void release_dual();
+    bool dual_ready_ = false;
+    std::vector<void*> dual_dev_, dual_pinned_;
+    void* xq_tok1_ = nullptr;
+    float* rows1_ = nullptr;
+    int32_t *map1_ = nullptr, *tok_all1_ = nullptr, *bnd_all1_ = nullptr;
+    int32_t *h_ids1_ = nullptr, *h_tok1_[2] = {nullptr, nullptr}, *h_map1_[2] = {nullptr, nullptr},
+            *h_bnd1_[2] = {nullptr, nullptr};
+    cudaEvent_t ids1_ev_in_ = nullptr, ids1_ev_out_ = nullptr;
+    cudaEvent_t h_done1_[2] = {nullptr, nullptr};
+    int ids1_staged_layer_ = -1, ids1_staged_tokens_ = 0;
     basalt::prefill::mmq::Context ctx_;
     bool has_stq_ = false, all_stq_ = false;
+    bool has_pair1_ = false, need_exl3_dq_ = false;
+    void* stq_scr_ = nullptr;
+    int64_t stq_cap_rows_ = 0;
+    int stq_max_group_ = 0;
     cublasHandle_t blas_ = nullptr;
     cudaStream_t dq_st_ = nullptr;
     uint16_t *dq_gu_[2] = {nullptr, nullptr}, *dq_dn_[2] = {nullptr, nullptr};

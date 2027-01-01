@@ -36,7 +36,7 @@ python3 tools/resplit.py PACK.basalt --in-place --max-part-gb 480       # cut on
   shortens the file; run the command again to continue after an interruption.
 - **Tools.** `verify_pack.py`, `tools/model_file.py` and the server read a pack of parts through part 1 and count it once, with its
   size the parts together. Tools that add a section to a pack (`--into`) or take a pack as input (`--sections-from`, `--splice`)
-  read one file: join the parts first with `resplit.py`.
+  read one file: join the parts first with `resplit.py`. The [PLE splice](#replace-a-qwen-n-gram-table) accepts part 1 directly.
 - **Verification memory.** The standard verifier checks tensor bytes in bounded reads. It takes an optional memory
   budget with `python3 tools/convert/verify_pack.py PACK.basalt --gguf SOURCE.gguf --max-ram 4G`. The budget limits
   worker buffers (at least `64M`), with interpreter and metadata overhead additional. On Windows the option also
@@ -71,6 +71,21 @@ Built from DeepSeek's release: [DeepSeek packs](model-file/deepseek.md#deepseek-
 NVFP4, QAD and FP4-Local: [Flash-Next packs](model-file/qwen38-flash-next.md).
 
 EXL3 (converted from an ExLlamaV3 checkpoint): [Flash-Next EXL3 pack](model-file/qwen38-flash-next.md#flash-next-exl3-pack).
+
+## Replace a Qwen n-gram table
+
+For Flash-Next and Qwen4 MoE, take `per_layer_token_embd.weight` from a GGUF or another pack of the same trained model.
+The experts can use different formats. Check the old and new table types and byte difference with `--dry-run`:
+
+```sh
+python3 tools/convert/convert.py --splice BASE.basalt --ple TABLE.gguf --out NEW.basalt --dry-run
+python3 tools/convert/convert.py --splice BASE.basalt --ple DONOR.basalt --out NEW.basalt
+```
+
+Either donor works with either command. Use part 1 for a split pack. The header check compares shapes and available
+lookup and vocabulary metadata. Matching headers alone cannot identify a fine-tune. The write copies the stored rows
+without rounding, updates offsets and checksums and keeps every other tensor byte for byte. Allow space for a full
+new pack. For a safetensors source, use [`--ple-q`](model-file/qwen4-35b-a3b.md) instead.
 
 ## Qwen3.8-27B pack
 

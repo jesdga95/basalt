@@ -138,7 +138,6 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.dq_ids = st.arena.take<int32_t>((size_t) kWindow * kDraftQ);
         st.dq_p = st.arena.take<float>((size_t) kWindow * kDraftQ);
         st.dtree = st.arena.take<kernels::DraftTree>(1);
-        st.dtree_out = st.arena.take<kernels::TreeVerifyOut>(1);
         st.win_tok = st.arena.take<int32_t>(kWindow);
         if (!st.win_tok) {
             err = m.o.arch + ": the block drafter's buffers do not fit the session's arena";

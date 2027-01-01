@@ -112,6 +112,11 @@ slots beside them adapt. The engine logs which at the start; no flag.
 - **Context:** `--max-context` from 1,024 up to the pack's 1,048,576, default 8,192. Caches grow with position (a short chat maps
   a few MiB, a 1M context about 0.97 GiB) into the memory the tier leaves free. A value past the maximum, or whose caches need more
   than half the free memory, is refused; a quarter or more gives a warning.
+- **CPU copies:** on one card with every expert in RAM, a CPU with AVX-512 VNNI and without VBMI keeps a second, lossless copy of
+  the experts it computes most as bit planes, which it reads faster than IQ1_S, IQ2_XXS, IQ2_XS or IQ2_S blocks. The copies take
+  three quarters of the RAM left above `--ram-reserve-mib` once the tier is planned, at most a quarter of each layer's experts (`ready
+  experts: ... a layer as bit planes` at the start), and are written while the CPU computes the expert. The output is the same, bit
+  for bit. The final TIER report gives the share of CPU experts computed from them.
 - **VRAM:** the tier is sized once, at the start, and its size does not change while serving: a prompt borrows slots inside that
   total and gives the same number back. `--expert-cache` is a count per all layers (divided by the layer count): honoured exactly,
   or the start is refused with one line (what fits, the free VRAM, the reserve); `auto` takes what fits. `--vram-reserve-mib` or
@@ -130,14 +135,14 @@ slots beside them adapt. The engine logs which at the start; no flag.
 ## Cards
 
 `gpu` names the cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)); `"gpu": "0,1", "gpu-mode": "peer"`, or `"gpu":
-"all"`. The model runs `peer` on up to five cards (the main card and four peers) and `split` on two; `tensor` is refused with the
+"all"`. The model runs `peer` on up to nine cards (the main card and eight peers) and `split` on two; `tensor` is refused with the
 modes it runs.
 
 - **Peer:** each card after the main one holds the second-card experts of one contiguous block of layers, the blocks sized to each
   card's free memory (or by `gpu-share`) so that every layer keeps the same number of peer slots. A peer that would hold nothing is
   refused. The peer computes its experts in every decode window and its share of each prompt chunk. An sm_89 peer is taken in a
   `-DPEER_ADA=ON` build, and an sm_86 or sm_80 peer in a `-DPEER_AMPERE=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for strongly asymmetric pairs (such as a large main card with a smaller/slower peer) or
-  three to five cards.
+  three to nine cards.
 - **Split:** a two-card layer split: the first card runs embeddings, vision, and layers `0..cut-1`, the second runs layers `cut..39`
   with the output head and sampling; each card runs its own expert tier over one shared CPU expert pool, and the DSpark drafter is
   placed dynamically on whichever card balances memory better (streaming target features asynchronously across the cut). The cut is
@@ -183,6 +188,10 @@ modes it runs.
   engine reads missing experts in launch order. Unused predictions cost a file read but no GPU copy.
 - `--no-prompt-skip` runs every row through every layer, the last one up to its attention (nothing reads its experts' output in a prompt). Without it, rows further than 2,668 positions from the read's end stop
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
+- On one card with prompt-skip on and native non-STQ experts, two consecutive prompt chunks whose leading chunk stops whole at the prompt-skip layer
+  (each at least 128 tokens, at the read-ahead threshold, with headroom for `dual_extra_bytes` and the read-ahead pool) run layers below that skip layer
+  two chunks at a time: attention and routing run per layer in causal order, then one read-ahead pass stages each expert group for both chunks. The
+  tier lends the extra second-chunk workspace for the prompt and gets it back at prompt end; without headroom, or on image reads, chunks stay single.
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. After a long read gives way and its
   request goes away, a shorter prompt may need to read part or all of the held tokens again. `pp=N/Mc` in
   the `done` line shows how many tokens were kept.

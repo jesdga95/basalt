@@ -3,6 +3,7 @@
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "expert_tier_internal.hpp"
 
 #include <algorithm>
@@ -16,9 +17,10 @@
 
 namespace basalt::core {
 
-void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* rows, bool reading) {
+void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* rows, bool reading,
+                           const kernels::cpu::ExpertPool::AfterDown* after) {
     if (!fmt_at_.empty() && has_per_expert(layer)) {
-        cpu_start_grouped(layer, x, lk, nullptr, nullptr, nullptr, rows, reading);
+        cpu_start_grouped(layer, x, lk, nullptr, nullptr, nullptr, rows, reading, after);
         return;
     }
     const kernels::cpu::NativeFmt& f = fmt_[(size_t) layer];
@@ -37,7 +39,7 @@ void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* r
         return;
     }
     kernels::cpu::native_quant_act(f, x, act_);
-    cpu_batch_active_ = pool_->start_split_multi_native(f, cpu_jobs_, n);
+    cpu_batch_active_ = pool_->start_split_multi_native(f, cpu_jobs_, n, after);
 }
 
 void ExpertTier::start_cpu_window(int layer, const float* x, const Lookup& lk, const Use* use, float* rows, bool reading) {
@@ -55,15 +57,16 @@ void ExpertTier::start_cpu_window(int layer, const float* x, const Lookup& lk, c
 }
 
 void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
-                                float* rows, bool reading) {
+                                float* rows, bool reading, const kernels::cpu::ExpertPool::AfterDown* after) {
     if (!fmt_at_.empty() && has_per_expert(layer)) {
-        cpu_start_grouped(layer, x, lk, start, tok, row, rows, reading);
+        cpu_start_grouped(layer, x, lk, start, tok, row, rows, reading, after);
         return;
     }
     const kernels::cpu::NativeFmt& f = fmt_[(size_t) layer];
     const size_t n_embd = (size_t) s_.n_embd;
     bool quantized[kMaxRows] = {};
     int n = 0;
+    if (ready_) ready_->begin(layer);
     for (int i = 0; i < lk.k; ++i) {
         if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
         for (int j = start[i]; j < start[i + 1]; ++j) {
@@ -71,6 +74,7 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
                 if (n == kMaxJobs) break;
                 cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
                 cpu_jobs_[n].blob = lk.host[i];
+                if (ready_ && j == start[i]) ready_->use(layer, lk.experts[i], cpu_jobs_[n]);
                 ++n;
             }
             kernels::cpu::ExpertJobMulti& jb = cpu_jobs_[n - 1];
@@ -84,14 +88,14 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
             ++jb.nt;
         }
     }
-    cpu_batch_active_ = n > 0 && pool_->start_split_multi_native(f, cpu_jobs_, n);
+    cpu_batch_active_ = n > 0 && pool_->start_split_multi_native(f, cpu_jobs_, n, after);
 }
 
 // v8: a layer whose experts have types of their own.  Experts that share the same activation format and kernel family
 // (e.g. all PAIR1 bitrates on an STQ layer) run together in ONE asynchronous pool batch via per-job `ExpertJobMulti::fmt`,
 // eliminating synchronous host waits between bitrates so CPU work fully overlaps GPU execution.
 void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
-                                   float* rows, bool reading) {
+                                   float* rows, bool reading, const kernels::cpu::ExpertPool::AfterDown* after) {
     const size_t n_embd = (size_t) s_.n_embd;
     const size_t base = (size_t) layer * (size_t) n_expert_;
     bool done[kMaxK] = {};
@@ -143,7 +147,7 @@ void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, 
             }
         }
         if (start == nullptr && n > 0) kernels::cpu::native_quant_act(f, x, act_);
-        if (n > 0) cpu_batch_active_ = pool_->start_split_multi_native(f, cpu_jobs_, n);
+        if (n > 0) cpu_batch_active_ = pool_->start_split_multi_native(f, cpu_jobs_, n, after);
     }
 }
 
@@ -277,17 +281,152 @@ bool ExpertTier::finish_reads(std::string& err) {
 }
 
 bool ExpertTier::run_reading_cpu(int layer, const float* x, const Lookup& lk, const int* start, const int* tok,
-                                 const int* row, float* rows, std::string& err) {
+                                 const int* row, float* rows, std::string& err,
+                                 const kernels::cpu::ExpertPool::AfterDown* after) {
     bool left[kMaxK];
     std::copy(lk.reading, lk.reading + lk.k, left);
     Lookup sub = lk;
     int n;
     while ((n = next_landed(left, sub.reading, lk.k, err)) > 0) {
-        if (start) start_cpu_rows(layer, x, sub, start, tok, row, rows, /*reading=*/true);
-        else start_cpu(layer, x, sub, rows, /*reading=*/true);
+        if (start) start_cpu_rows(layer, x, sub, start, tok, row, rows, /*reading=*/true, after);
+        else start_cpu(layer, x, sub, rows, /*reading=*/true, after);
         finish_cpu();
     }
     return n == 0;
+}
+
+bool ExpertTier::can_stage_ssd_reads(int layer) const {
+    return !s_.diag_tier_frozen && s_.fetch_spill_hits && peers_.empty() && !direct_vram_ssd_ && !visit_reads_ &&
+           fetch_scratch_ != nullptr && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0 && cuda_pinned(layer);
+}
+
+bool ExpertTier::finish_reading_hybrid(int layer, const float* x, Lookup& lk, const int* start, const int* tok, const int* row,
+                                       float* rows, cudaStream_t main, const SsdGpuDispatch& dispatch_gpu, std::string& err) {
+    const bool can_stage = can_stage_ssd_reads(layer);
+    const auto rows_of = [&](int i) { return start ? start[i + 1] - start[i] : 1; };
+    const auto bytes_of = [&](int i) { return blob_bytes_at(layer, lk.experts[i]); };
+    const auto eligible = [&](int i) { return can_stage && lk.host[i] != nullptr && pinned(layer, lk.experts[i]); };
+    const auto cuda_ok = [&](const char* op, cudaError_t ce) {
+        if (ce == cudaSuccess) return true;
+        err = s_.name + ": staging a landed file read (" + op + "): " + cudaGetErrorString(ce);
+        return false;
+    };
+
+    // The landed experts the CPU takes wait in `queued` while the pool runs a batch, the caller's share first. A batch
+    // holds at most kMaxSplitMulti jobs: the pool runs a larger one whole in start, which would hold up the staging.
+    Lookup sub = lk;
+    int queued[kMaxK], head = 0, tail = 0;
+    const auto progress_cpu = [&](bool drain) {
+        for (;;) {
+            if (cpu_batch_active_) {
+                if (!drain && !pool_->split_multi_done()) return;
+                finish_cpu();
+            }
+            if (head == tail) return;
+            std::fill(sub.reading, sub.reading + sub.k, false);
+            const int first = head;
+            for (int jobs = 0; head < tail; ++head) {
+                jobs += (rows_of(queued[head]) + kernels::cpu::MAXT - 1) / kernels::cpu::MAXT;
+                if (head > first && jobs > kernels::cpu::ExpertPool::kMaxSplitMulti) break;
+                sub.reading[queued[head]] = true;
+            }
+            if (start) start_cpu_rows(layer, x, sub, start, tok, row, rows, /*reading=*/true);
+            else start_cpu(layer, x, sub, rows, /*reading=*/true);
+        }
+    };
+
+    // The staged blobs of the whole drain share the bank the layer's own fetch did not take (or, with one bank, follow it
+    // behind its release), each at its own offset, so an upload never overwrites a blob a queued kernel still reads.
+    const int bank = fetch_scratch_bank_;
+    uint64_t scratch_off = 0;
+    bool waited_scratch = false;
+    const auto stage = [&](int i, uint64_t bytes, uint64_t aligned) {
+        if (!waited_scratch && fetch_scratch_released_[bank]) {
+            if (!cuda_ok("bank wait", cudaStreamWaitEvent(fetch_stream_, fetch_done_ev_[bank], 0))) return false;
+            fetch_scratch_released_[bank] = false;
+            waited_scratch = true;
+        }
+        uint8_t* dst = fetch_scratch_ + (size_t) bank * (size_t) fetch_scratch_bank_bytes_ + (size_t) scratch_off;
+        if (!cuda_ok("upload", cudaMemcpyAsync(dst, lk.host[i], bytes, cudaMemcpyHostToDevice, fetch_stream_))) return false;
+        promote_pinned(layer, lk, i);   // counts toward a slot like a CPU use, while `lk` still has the host source
+        scratch_off += aligned;
+        lk.dev[i] = dst;
+        lk.host[i] = nullptr;
+        lk.fetched[i] = true;
+        --cpu_;
+        ++fetched_;
+        return true;
+    };
+
+    bool left[kMaxK], landed[kMaxK];
+    std::copy(lk.reading, lk.reading + lk.k, left);
+    bool ok = true, unread = false;
+    while (ok && std::find(left, left + lk.k, true) != left + lk.k) {
+        progress_cpu(/*drain=*/false);
+        // with the pool busy its end matters as much as the next read's, so neither is waited for alone
+        const int n = reads_.next_landed(read_states_, read_index_, left, landed, lk.k, /*wait=*/!cpu_batch_active_);
+        if (n < 0) {   // finish_reads reports it
+            unread = true;
+            break;
+        }
+        if (n == 0) {
+            platform::cpu_relax();
+            continue;
+        }
+        int cand[kMaxK], nc = 0;
+        for (int i = 0; i < lk.k; ++i)
+            if (landed[i] && !lk.dev[i] && !lk.peer[i] && !lk.dropped[i]) cand[nc++] = i;
+        if (nc == 0) continue;
+        // One upload serves all of an expert's rows, and its time follows the blob's size where the CPU's hardly does:
+        // the experts of the most rows, then the smallest, go first.
+        if (nc > 1)
+            std::stable_sort(cand, cand + nc, [&](int a, int b) {
+                const int na = rows_of(a), nb = rows_of(b);
+                return na != nb ? na > nb : bytes_of(a) < bytes_of(b);
+            });
+        progress_cpu(/*drain=*/false);   // the pool may have gone idle since
+        const int n_elig = (int) std::count_if(cand, cand + nc, eligible);
+        const bool lone_big = nc == 1 && rows_of(cand[0]) == 1 && bytes_of(cand[0]) > core::policy::kSsdLoneBigBytes;
+        const int want_gpu = core::policy::ssd_gpu_want(nc, n_elig, cpu_batch_active_, lone_big);
+        int gpu_idx[kMaxK], n_gpu = 0;
+        for (int c = 0; ok && c < nc; ++c) {
+            const int i = cand[c];
+            const uint64_t bytes = bytes_of(i), aligned = (bytes + 255ull) & ~uint64_t(255u);
+            if (n_gpu < want_gpu && eligible(i) && scratch_off + aligned <= fetch_scratch_bank_bytes_) {
+                ok = stage(i, bytes, aligned);
+                if (ok) gpu_idx[n_gpu++] = i;
+            } else {
+                queued[tail++] = i;
+            }
+        }
+        if (ok && n_gpu > 0) {
+            ok = cuda_ok("upload event", cudaEventRecord(fetch_ev_, fetch_stream_));
+            (void) cudaStreamQuery(fetch_stream_);   // submit the uploads now
+            // background promotions stay behind the uploads this layer waits for
+            ok = ok && cuda_ok("promotion fence", cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0)) &&
+                 dispatch_gpu(gpu_idx, n_gpu, fetch_ev_, err);
+            (void) cudaStreamQuery(main);
+        }
+        if (ok) progress_cpu(/*drain=*/false);   // the CPU's part of this batch starts beside the uploads
+    }
+
+    // Every way out waits for the reads: they write into RAM places, and a failed one gives its place up.
+    std::string late;
+    const bool reads_ok = finish_reads(ok ? err : late);
+    ok = ok && reads_ok && !unread;
+    if (ok) progress_cpu(/*drain=*/true);
+    if (scratch_off > 0) {
+        const cudaError_t ce = cudaEventRecord(fetch_done_ev_[bank], main);
+        fetch_scratch_released_[bank] = ce == cudaSuccess;
+        if (ok) ok = cuda_ok("bank release", ce);
+        if (fetch_scratch_banks_ > 1) fetch_scratch_bank_ ^= 1;
+    }
+    if (ok) return true;
+    finish_cpu();
+    // nothing may still read the RAM places, the bank or the caller's rows once the layer has failed
+    for (cudaStream_t st : {fetch_stream_, main})
+        if (cudaStreamSynchronize(st) != cudaSuccess) tier_failed_ = true;
+    return false;
 }
 
 }  // namespace basalt::core

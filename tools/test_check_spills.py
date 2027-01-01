@@ -6,6 +6,7 @@ import importlib.util
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("check_spills", ROOT / "tools" / "check_spills.py")
@@ -134,6 +135,30 @@ class RatchetTest(unittest.TestCase):
     def test_new_spilling_kernel_fails(self):
         self.assertEqual(cs.offenders({"new": 8}, {}), [("new", 8, 0)])
         self.assertEqual(cs.offenders({"new": 0}, {}), [])
+
+
+class CollectTest(unittest.TestCase):
+    def collect(self, files):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            for name in files:
+                obj = root / name
+                obj.parent.mkdir(parents=True, exist_ok=True)
+                obj.touch()
+            with mock.patch.object(cs, "scan_object", return_value=({"kernel": 0}, {"sm_120"})) as scan:
+                cs.collect(root, "cuobjdump")
+            return sorted(call.args[1].name for call in scan.call_args_list)
+
+    def test_cuda_objects_skip_host_and_test_objects(self):
+        files = ["CMakeFiles/engine.dir/src/kernel.cu.obj", "CMakeFiles/engine.dir/src/host.cpp.obj",
+                 "CMakeFiles/check.dir/tests/check.cu.obj", "CMakeFiles/compiler_id.obj"]
+        self.assertEqual(self.collect(files), ["kernel.cu.obj"])
+
+    def test_both_cuda_suffixes(self):
+        self.assertEqual(self.collect(["a.cu.o", "b.cu.obj", "host.obj"]), ["a.cu.o", "b.cu.obj"])
+
+    def test_plain_obj_fallback(self):
+        self.assertEqual(self.collect(["kernel.obj"]), ["kernel.obj"])
 
 
 class FailClosedTest(unittest.TestCase):

@@ -32,7 +32,7 @@ struct StqDecodeScratch {
 
 /// Carved device scratch for dense STQ prompt calls of up to C rows (kChunk).
 struct StqPromptScratch {
-    static constexpr int kStripRows = 2048;   ///< FFN gate/up strip width (multiple of 128, L2-friendly)
+    static constexpr int kStripRows = 3328;   ///< most rows of an FFN gate/up strip (multiple of 128)
     uint16_t* hi_in = nullptr;     ///< [2][C][max(E, qd)] fp16 (also base of MXFP8 aliased pool)
     float* inv_in = nullptr;       ///< [2][C][max(E, qd) / 128] fp32
     uint16_t* hi_down = nullptr;   ///< [C][F] fp16 (SwiGLU transformed down activations)
@@ -45,6 +45,7 @@ struct StqPromptScratch {
     size_t mlp_pool_bytes = 0;     ///< contiguous bytes available at hi_in during MLP (gate+up+down) calls
     uint8_t* spare = nullptr;      ///< memory dead during single-matrix attention calls, for wider weight strips
     size_t spare_bytes = 0;
+    bool async_dequant = false;    ///< overlap weight-strip dequant with MXFP8 GEMM (two-card split prompt path)
 };
 
 /// Prompt precision mode for dense STQ-Trellis projections (decode T = 1..64 is always FP16).
