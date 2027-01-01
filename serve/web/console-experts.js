@@ -121,6 +121,15 @@ function drawExpertMap(map) {
    number; between frames each cell sparks at its own measured rate (scaled down so the whole map sparks ~90 times a
    second at most), and the busiest cells send out a hex ripple. Only drawn while there is heat, paused in a hidden tab;
    prefers-reduced-motion keeps the heat and drops the sparks and ripples, one still frame a second. ---- */
+/* frozen-fit desktop mode: layout stays one fixed design; the window only scales it (see app.css html.frozen). */
+const FIT_W = 1600, FIT_H = 900;
+function fitScale() {
+  const on = innerWidth >= 1200 && innerHeight >= 780;
+  document.documentElement.classList.toggle("frozen", on);
+  document.documentElement.style.zoom = on ? Math.min(innerWidth / FIT_W, innerHeight / FIT_H) : "";
+}
+addEventListener("resize", fitScale); fitScale();
+
 const XA = { sweep: null, cv: null, W: 0, H: 0, xs: null, ys: null, R: 0, sx: 0, rate: null, base: 0, scale: 1, heat: null, spark: null, rip: [], raf: 0, last: 0, spr: 0 };
 function actGeom(cv, W, H, xs, ys, R, sx) {
   const dpr = Math.min(2, devicePixelRatio || 1);

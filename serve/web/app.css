@@ -694,3 +694,11 @@ a.tot { color: inherit; text-decoration: none; }
 .support-alt { padding: 16px 24px 0; font: 400 13px/1.5 var(--font-sans); color: var(--fg-3); }
 .support-alt a { color: var(--fg-2); text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; }
 .support-alt a:hover { color: var(--accent); text-decoration-color: var(--accent-line); }
+
+/* ---------- frozen-fit desktop mode (2027-01-01): the layout is one fixed 1600x900 design; resizing the window
+   only scales the picture, it never re-flows. Enabled by app.js fit() at >=1200x780; below that the normal
+   responsive breakpoints take over. The split sits at mid-height: hero half, panel half. ---------- */
+html.frozen { --vw: 16px; --vh: 9px; }
+html.frozen body { width: 1600px; height: 900px; margin: 0 auto; overflow: hidden; }
+html.frozen .hero { flex: none; height: 50%; grid-template-rows: auto auto auto; align-content: center; }
+html.frozen .panel { height: auto; min-height: 0; }
