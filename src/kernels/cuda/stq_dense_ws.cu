@@ -74,12 +74,13 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
     const int b0 = warp * nb / kDecodeWarps, b1 = (warp + 1) * nb / kDecodeWarps;
     const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) kt_n * (size_t) n;
 
+    const uint64_t pol = ptx::evict_first_policy();
     auto issue_half = [&](int stage, int hidx) {
         const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
         uint4* dst4 = (uint4*) sm.wsmem[warp][stage];
-        if (lane < n) cp_async_cg_16(dst4 + lane, src4 + lane);
+        if (lane < n) cp_async_cg_16(dst4 + lane, src4 + lane, pol);
         if constexpr (!Policy::kStatic || Policy::kN > 32) {
-            if (lane + 32 < n) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
+            if (lane + 32 < n) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32, pol);
         }
         cp_async_commit();
     };
@@ -238,12 +239,13 @@ __device__ __forceinline__ void ws32_pair_stage(const DenseRowsArgs& a, unsigned
     const int b0 = slice * nb / kDecodeWarps, b1 = (slice + 1) * nb / kDecodeWarps;
     const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) kt_n * (size_t) n;
 
+    const uint64_t pol = ptx::evict_first_policy();
     auto issue_weights = [&](int stage, int hidx) {
         const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
         uint4* dst4 = (uint4*) sm.k.wsmem[warp][stage];
-        if (lane < n) cp_async_cg_16(dst4 + lane, src4 + lane);
+        if (lane < n) cp_async_cg_16(dst4 + lane, src4 + lane, pol);
         if constexpr (!Policy::kStatic || Policy::kN > 32) {
-            if (lane + 32 < n) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
+            if (lane + 32 < n) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32, pol);
         }
     };
     if (b0 < b1) {
@@ -388,12 +390,15 @@ __device__ __forceinline__ void ws8_stage(const DenseRowsArgs& a, unsigned bx, i
     const int b0 = slice * nb / kDecodeWarps, b1 = (slice + 1) * nb / kDecodeWarps;
     const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) kt_n * (size_t) n;
 
+    // With mixed rates no register is left to keep the policy in: it is made at each use.
+    const uint64_t kept = Policy::kStatic ? ptx::evict_first_policy() : 0;
     auto issue_half = [&](int stage, int hidx) {
+        const uint64_t pol = Policy::kStatic ? kept : ptx::evict_first_policy();
         const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
         uint4* dst4 = (uint4*) sm.k.wsmem[slice][stage];
-        if (lane < n) cp_async_cg_16(dst4 + lane, src4 + lane);
+        if (lane < n) cp_async_cg_16(dst4 + lane, src4 + lane, pol);
         if constexpr (!Policy::kStatic || Policy::kN > 32) {
-            if (lane + 32 < n) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
+            if (lane + 32 < n) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32, pol);
         }
         cp_async_commit();
     };

@@ -674,6 +674,21 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
                 continue;
             } else if (src.dev) {
                 if (!stage_ok(cudaMemcpyAsync(dst, src.dev, L.bytes, cudaMemcpyDeviceToDevice, copy_), err)) return false;
+            } else if (src.peer) {
+                // A peer-resident expert reaches here only on the adapted path, which runs no peer
+                // share: stage its blob like a local expert's (the file sequence was planned without
+                // it, so it must not fall through to take_file). The main card holds every expert's
+                // routed factors, so the adapted lump runs here as for a local expert. The source
+                // sits on the peer card, so it is copied peer-to-device like the STQ prefill: a
+                // plain device-to-device copy is only defined within one device (or a P2P-enabled
+                // pair) and fails on other topologies.
+                auto* peer = tier_ ? tier_->peer_for(tl) : nullptr;
+                if (!peer) {
+                    err = "deepseek41: peer-resident expert has no peer card to stage it from";
+                    return false;
+                }
+                if (!stage_ok(cudaMemcpyPeerAsync(dst, device_, src.peer, peer->device(), L.bytes, copy_), err))
+                    return false;
             } else if (src.pinned) {
                 if (!slots || !slots[q].ready(group, e, src.pinned)) {
                     const size_t bytes = zero_copy ? L.down_off : L.bytes;
