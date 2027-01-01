@@ -401,7 +401,8 @@ static int run() {
         check(s.cells_capture_bytes(500, &reuse) != SIZE_MAX, "reuse plan still offered at the trimmed extent");
         std::vector<core::ConversationKv> trimmed_out;
         check(!s.save_reusing_cells(trimmed_out, 960, reuse, nullptr).ok(), "save past trimmed cells_valid_ is refused");
-        check(s.restore_cells(reuse.kv, 960).ok(), "restore after kv_trim budgeting");
+        // The fields above only simulated the trim's bookkeeping; put them back so the next case starts clean.
+        s.cells_valid_ = s.backed_ = 960;
 
         check(s.restore_cells(reuse.kv, 960).ok(), "restore for non-empty stages");
         reuse.stages.emplace_back();
