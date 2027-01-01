@@ -385,11 +385,6 @@ struct SimpleParams {
 
 constexpr int sBT = 128, sBR = 64, sKT = 64;   // token tile, loaded rows per branch, K per stage
 
-__device__ __forceinline__ float a_scale_at(const uint8_t* scales, int K, int token, int group) {
-    const int64_t tile = (int64_t) (token / 256) * (K / 256) + group / 16;
-    return ue4m3_to_float(scales[tile * 4096 + (token % 256) * 16 + (group % 16)]);
-}
-
 template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false>
 __global__ void __launch_bounds__(128) simple_kernel(const SimpleParams p) {
     constexpr int branches = SWIGLU ? 2 : 1;
