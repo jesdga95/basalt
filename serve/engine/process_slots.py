@@ -283,6 +283,7 @@ class EngineSlots:
     BDONE_WAIT_S = 2.0   # a leaving consumer waits this long for its slot's BDONE (the request's draft counts)
 
     PASS_MIN = 2048   # a prompt read may give way until the reads that passed it, each at least this long, add up to its own
+    WAIT_MIN = 256    # what a request that passes a waiting one counts at least (_count_pass)
 
     def _ask_left(self, held: dict, size: int, adapter: str | None) -> None:
         """Ask the engine what it holds of a prompt (LEFT). It answers between two chunks of a read; until then the prompt
@@ -321,11 +322,15 @@ class EngineSlots:
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, asked=None):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `plen`: the tokens left to read, the
         whole prompt while the engine has not answered (`asked`, its key in held_tokens). `after_epoch`: this read gave way.
-        Requests under half its length pass it; longer ones wait for it, so long reads do not take turns."""
-        entry = [plen, int(after_epoch is not None), asked, plen]
+        Requests under half its length pass it until those that came after it add up to its own length (to PASS_MIN when its
+        read gave way); then it is next. Longer ones wait for it, so long reads do not take turns."""
+        entry = [plen, int(after_epoch is not None), asked, plen, 0]    # the last: the tokens that passed it (_count_pass)
 
-        def shorter() -> bool:      # a much shorter request waits (slot_cv held)
-            return any(e is not entry and e[0] * 2 <= entry[0] for e in self.wait_lens)
+        def due(e) -> bool:         # enough has passed it, and no read that gave way goes before it (slot_cv held)
+            return e[4] >= self.PASS_MIN if e[1] else e[4] >= e[0] and not self._behind_read(e[0])
+
+        def shorter() -> bool:      # a much shorter request waits, or one that is next (slot_cv held)
+            return any(e is not entry and (e[0] * 2 <= entry[0] or due(e)) for e in self.wait_lens)
 
         def gave_way() -> bool:     # a read this request may not pass waits (slot_cv held)
             return not entry[1] and self._behind_read(entry[0])
@@ -348,7 +353,7 @@ class EngineSlots:
                 if turn and self.ctl.acquire(timeout=0.5):
                     # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
                     with self.slot_cv:
-                        behind = shorter() or gave_way()
+                        behind = not due(entry) and (shorter() or gave_way())
                     if self.alive() and not getattr(self, "starting", False) and not behind:
                         acquired = True
                         break
@@ -365,13 +370,24 @@ class EngineSlots:
         finally:
             with self.slot_cv:
                 self.waiting = max(0, self.waiting - 1)
-                if entry in self.wait_lens:
-                    self.wait_lens.remove(entry)
+                at = next((i for i, e in enumerate(self.wait_lens) if e is entry), len(self.wait_lens))
+                del self.wait_lens[at:at + 1]
                 if acquired:
+                    if not entry[1]:                    # (one that goes on was counted when it began)
+                        self._count_pass(entry[0], self.wait_lens[:at])
                     self.admitting = getattr(self, "admitting", 0) + 1
                     self.ctl_epoch += 1
                     self.slot_cv.notify_all()
         return True
+
+    def _count_pass(self, tokens: int, before: list) -> None:
+        """A request of `tokens` takes the control lines and passes those of `before` that are twice as long (slot_cv held). It
+        counts for the one that would go first of them: counted for all, a few short ones would make every long one next."""
+        passed = [e for e in before if tokens * 2 <= e[0]]
+        if passed:
+            least = min(e[0] for e in passed)
+            line = [e for e in passed if e[0] < least * 2]
+            next((e for e in line if e[1]), line[0])[4] += max(tokens, self.WAIT_MIN)
 
     def _release_control(self):
         with self.slot_cv:
