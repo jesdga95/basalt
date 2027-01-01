@@ -221,10 +221,10 @@ def _normalize_search_entry(entry, namespace=None, ns_description="", deferred_b
     if not isinstance(name, str) or not name:
         return
     flat = f"{namespace}.{name}" if namespace else name
+    if deferred_by_name and flat in deferred_by_name:
+        yield deferred_by_name[flat]
+        return
     if kind == "custom":
-        if deferred_by_name and flat in deferred_by_name:
-            yield deferred_by_name[flat]
-            return
         desc = entry.get("description")
         description = desc if isinstance(desc, str) else ""
         if ns_description:
@@ -239,10 +239,6 @@ def _normalize_search_entry(entry, namespace=None, ns_description="", deferred_b
         params = {"type": "object", "properties": {"input": {"type": "string", "description": "the raw input"}},
                   "required": ["input"]}
         yield {"name": flat, "description": description, "parameters": params}
-        return
-    has_params = "parameters" in entry or "inputSchema" in entry
-    if not has_params and deferred_by_name and flat in deferred_by_name:
-        yield deferred_by_name[flat]
         return
     desc = entry.get("description")
     description = desc if isinstance(desc, str) else ""
