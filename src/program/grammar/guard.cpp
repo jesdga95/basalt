@@ -61,10 +61,13 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
         std::string header;
         for (bool open = false; at < n_prompt && !state_.addressed; ++at) {
             const int32_t token = (int32_t) prompt[at];
-            if (token == pv_.header_end)
-                state_.addressed = open ? trim(header).starts_with(role_) && says(recipient(header, role_)) : says(bare_recipient(header));
+            if (token == pv_.header_end) {
+                if (!open || trim(header).starts_with(role_))
+                    note_recipient(state_, open ? recipient(header, role_) : bare_recipient(header));
+            }
             if (is_framing(token)) {
                 open = token == header_open_;
+                if (!open && token != pv_.header_end) state_.draft = Draft::none;
                 header.clear();
             } else if (token >= 0 && (size_t) token < pv_.vocab->size()) {
                 header += pv_.vocab->bytes(token);
@@ -151,6 +154,18 @@ bool Guard::guard_call_tokens(const State& s) const {
                            !pv_.framing.empty() && s.st.active());
 }
 
+// A thought can recap a recipient header. Only a request tool can interrupt it without a message boundary.
+const std::string* Guard::note_recipient(State& s, std::string_view to) const {
+    const auto tool = std::find(call_names_.begin(), call_names_.end(), to);
+    if (s.draft != Draft::none && tool == call_names_.end()) {
+        s.draft = Draft::text;
+        return nullptr;
+    }
+    if (says(to)) s.addressed = true;
+    if (!to.empty()) s.draft = to == tool_form().think_to ? Draft::text : Draft::none;
+    return tool == call_names_.end() ? nullptr : &*tool;
+}
+
 Guard::Hold Guard::hold_call(State& s, int32_t token, const std::string& b) const {
     const ToolForm& form = tool_form();
     const bool framing = is_framing(token);
@@ -159,11 +174,8 @@ Guard::Hold Guard::hold_call(State& s, int32_t token, const std::string& b) cons
         if (unnamed(s)) return Hold::refused;
         if (std::string_view(s.said).ends_with(form.call_start)) return Hold::refused;   // the tag broke off
         const std::string_view to = s.header ? recipient(s.said, role_) : bare_recipient(s.said);
-        if (says(to)) s.addressed = true;
-        if (!to.empty()) s.draft = to == form.think_to ? Draft::text : Draft::none;
-        else if (s.draft != Draft::none) s.draft = Draft::text;   // a bare header end stays in the same message
-        const auto tool = std::find(call_names_.begin(), call_names_.end(), to);
-        return tool != call_names_.end() && s.st.start(form.call_head + *tool + form.call_join_end) ? Hold::started : Hold::pass;
+        const auto* tool = note_recipient(s, to);
+        return tool && s.st.start(form.call_head + *tool + form.call_join_end) ? Hold::started : Hold::pass;
     }
     if (s.header && (framing || begin_header(s.begun, b) == std::string::npos)) return Hold::refused;   // only its own end ends a header
     if (framing) return Hold::pass;
@@ -197,8 +209,8 @@ void Guard::note_said(State& s, int32_t token, const std::string& b) const {
     if (s.st.active() || is_framing(token)) {
         s.said.clear();
         s.opens = !s.st.active() && token == pv_.header_end;
-        if (!s.opens) s.draft = Draft::none;
         s.header = !s.st.active() && token == header_open_;
+        if (!s.opens && !s.header) s.draft = Draft::none;
         s.begun = 0;
         return;
     }

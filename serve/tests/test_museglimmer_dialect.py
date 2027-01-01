@@ -329,11 +329,24 @@ class Parse(unittest.TestCase):
                         (opener, sep, chunk),
                     )
 
+    def test_recap_stays_in_thought_until_message_end(self):
+        for prefix in ("\n\nassistant", "<assistant", "Think.", "Ask the assistant",
+                       START + "user" + MESSAGE + "Turn." + START + "assistant"):
+            body = prefix + " to=user" + MESSAGE + "Recap. to=commentary" + MESSAGE + "Still thinking."
+            for tools in (None, WEATHER):
+                for chunk in (None, *range(1, len(body) + 1)):
+                    reply = " to=self" + MESSAGE + body
+                    self.assertEqual(merged(parse(reply + EOT, chunk, tools)), [("reasoning", body)])
+                    for start in ("", START + "assistant"):
+                        answer = EOM + start + " to=user" + MESSAGE + "Done." + EOT
+                        self.assertEqual(merged(parse(reply + answer, chunk, tools)),
+                                         [("reasoning", body), ("content", "Done.")])
+
     def test_bare_header_switches_text_and_reasoning_recipients(self):
         reply = (" to=self" + MESSAGE + "Think."
-                 + " to=commentary" + MESSAGE + "Working."
+                 + EOM + " to=commentary" + MESSAGE + "Working."
                  + "to=self" + MESSAGE + "More."
-                 + " to=user" + MESSAGE + "Done." + EOT)
+                 + EOM + " to=user" + MESSAGE + "Done." + EOT)
         for chunk in (None, 1, 3, 7):
             self.assertEqual(
                 merged(parse(reply, chunk)),
@@ -374,9 +387,9 @@ class Parse(unittest.TestCase):
         reply = (" to=commentary" + MESSAGE + "Checking."
                  + " to=get_weather constrain=json" + MESSAGE + call
                  + " to=self constrain=json" + MESSAGE + "Think."
-                 + " to=commentary constrain=json" + MESSAGE + "Almost."
+                 + EOM + " to=commentary constrain=json" + MESSAGE + "Almost."
                  + " to=self constrain=json" + MESSAGE + "Again."
-                 + " to=user constrain=json" + MESSAGE + "Done." + EOT)
+                 + EOM + " to=user constrain=json" + MESSAGE + "Done." + EOT)
         for chunk in (None, 1, 3, 7):
             self.assertEqual(
                 [x for x in merged(parse(reply, chunk, WEATHER)) if x[0] != "args"],
@@ -477,25 +490,25 @@ class Parse(unittest.TestCase):
     def test_bare_header_length_limit_matches_full_and_streaming(self):
         from serve.models.museglimmer import _BARE_HEADER_MAX
 
-        prefix = "to=user constrain="
+        prefix = "to=self constrain="
         exact_n = _BARE_HEADER_MAX - len(prefix) - len(MESSAGE)
         # Exact limit (with and without leading space): recognized identically whole and chunked.
         for lead in ("", " "):
-            reply = " to=self" + MESSAGE + "plan." + lead + prefix + "a" * exact_n + MESSAGE + "answer" + EOT
+            reply = " to=user" + MESSAGE + "plan." + lead + prefix + "a" * exact_n + MESSAGE + "answer" + EOT
             for chunk in (None, 1, 3, 7):
                 self.assertEqual(
                     merged(parse(reply, chunk, WEATHER)),
-                    [("reasoning", "plan."), ("content", "answer")],
+                    [("content", "plan."), ("reasoning", "answer")],
                     (lead, chunk),
                 )
-        # One character past limit (with and without leading space): stays reasoning identically whole and chunked.
+        # One character past limit stays in the original message.
         for lead in ("", " "):
             over = lead + prefix + "a" * (exact_n + 1) + MESSAGE + "answer"
-            reply = " to=self" + MESSAGE + "plan." + over + EOT
+            reply = " to=user" + MESSAGE + "plan." + over + EOT
             for chunk in (None, 1, 3, 7):
                 self.assertEqual(
                     merged(parse(reply, chunk, WEATHER)),
-                    [("reasoning", "plan." + over)],
+                    [("content", "plan." + over)],
                     (lead, chunk),
                 )
         # Review counterexample: 500-char constrain value exceeds the 512-char core cap in both modes.

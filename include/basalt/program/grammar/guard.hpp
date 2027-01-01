@@ -176,6 +176,7 @@ private:
     bool guard_call_tokens(const State& s) const;
     // A form with call_start: what a token does before the grammar's own trigger sees it, and the text it leaves behind.
     Hold hold_call(State& s, int32_t token, const std::string& b) const;
+    const std::string* note_recipient(State& s, std::string_view to) const;
     void note_said(State& s, int32_t token, const std::string& b) const;
     void forbid_held(size_t n_words, const uint32_t*& bits);
     // In a header that names nobody so far: it may not end here.
