@@ -17,19 +17,19 @@ static uint64_t aligned_matrix(uint64_t bytes) { return (bytes + 255) & ~uint64_
 
 static bool native_matrix(const std::string& name, int type) {
     if (name.starts_with("dflash.")) return type == 12;
-    if (name == "token_embd") return type == 12 || type == 21;
-    if (name == "output") return type == 12 || type == 14;
-    if (name.ends_with(".attn_gate")) return type == 18 || type == 21;
-    if (name.ends_with(".attn_v")) return type == 12 || type == 13;
-    if (name.ends_with(".ffn_down")) return type == 12 || type == 21;
+    if (name == "token_embd") return type == 10 || type == 11 || type == 12 || type == 18 || type == 21;
+    if (name == "output") return type == 12 || type == 13 || type == 14 || type == 21;
+    if (name.ends_with(".attn_gate")) return native_iq(type);
+    if (name.ends_with(".attn_v")) return type == 12 || type == 13 || type == 14 || type == 18 || type == 22 || type == 23;
+    if (name.ends_with(".ffn_down")) return type == 10 || type == 12 || native_iq(type);
     if (name.ends_with(".ffn_gate") || name.ends_with(".ffn_up")) return type == 12 || native_iq(type);
-    return type == 12 || type == 13 || type == 21;  // attention Q, K and output
+    return type == 12 || type == 13 || native_iq(type);  // attention Q, K and output
 }
 
 uint64_t native_bytes(const Pack& pack, bool draft) {
     uint64_t size = 0;
     for (const auto& [name, t] : pack.tensors)
-        if ((draft || !name.starts_with("dflash.")) && (native_iq(t.type) || (t.type >= 12 && t.type <= 14)))
+        if ((draft || !name.starts_with("dflash.")) && (native_iq(t.type) || (t.type >= 10 && t.type <= 14)))
             size += aligned_matrix(t.bytes);
     return size;
 }
@@ -107,13 +107,15 @@ void native_product(const Mat& m, const void* bf16, float* y, int64_t ld, int ro
     }
     // The generalized aligned entry covers every 16-column MMA type (its own gate decides); K-quants keep the
     // native MMVQ adapter when the output is contiguous, IQ types fall back to 8-column iq_mmvq tiles.
+    // Q2_K (10) has no native_mmvq kernel, so it goes through iq_mmvq like the IQ types.
+    const bool via_iq = native_iq(m.type) || m.type == 10;
     if (bk::iq_mmvq_aligned(m.type, m.w, b.q8, y, K, N, rows, ld, st)) return;
-    if (!native_iq(m.type) && N == ld) return bk::native_mmvq(m.type, m.w, b.q8, y, K, N, rows, st);
+    if (!via_iq && N == ld) return bk::native_mmvq(m.type, m.w, b.q8, y, K, N, rows, st);
     float* dst = N == ld ? y : b.tmp;
     for (int i = 0; i < rows; i += 8) {
         const auto* q = static_cast<const uint8_t*>(b.q8) + i * (K / 32) * 36;
         const int n = std::min(rows - i, 8);
-        if (native_iq(m.type)) bk::iq_mmvq(m.type, m.w, q, dst + i * N, K, N, n, st);
+        if (via_iq) bk::iq_mmvq(m.type, m.w, q, dst + i * N, K, N, n, st);
         else bk::native_mmvq(m.type, m.w, q, dst + i * N, K, N, n, st);
     }
     if (dst != y && cudaMemcpy2DAsync(y, ld * sizeof(float), dst, N * sizeof(float), N * sizeof(float), rows,
