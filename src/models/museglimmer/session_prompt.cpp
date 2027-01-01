@@ -83,17 +83,18 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const bool stop = r.stop && r.stop();
         if (stop && !staged) break;
         const int64_t at = r.pos + t0;
-        const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / grid + 1) * grid - at);
+        const int step = std::min(grid, prompt_chunk(g_));
+        const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / step + 1) * step - at);
         pics.clear();
         for (int i = 0; i < r.n_images; ++i) {
             const model::PrefillImageSpan& s = r.images[i];
             const int64_t a = std::max(s.pos, at), b = std::min(s.pos + s.n_rows, at + n);
             if (a < b) pics.push_back({(int) (a - at), (int) (b - a), s.rows + (size_t) (a - s.pos) * g_.n_embd});
         }
-        if ((at + n - 1) % grid >= kRows || !pics.empty()) {   // the prompt path
+        if ((at + n - 1) % step >= kRows || !pics.empty()) {   // the prompt path
             const int left = r.n_tokens - t0 - n;
             const bool drafted = ds_ && draft_reaches(*ds_, at, n, end);
-            const int next = pipeline && (!drafted || taps_wait) && !stop && left > kRows ? std::min(grid, left) : 0;
+            const int next = pipeline && (!drafted || taps_wait) && !stop && left > kRows ? std::min(step, left) : 0;
             const bool next_drafted = next && ds_ && draft_reaches(*ds_, at + n, next, end);
             const bool kv_only = at + n < end;
             try {
