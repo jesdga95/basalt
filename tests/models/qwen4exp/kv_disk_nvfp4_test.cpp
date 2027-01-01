@@ -105,7 +105,7 @@ int main() {
 
     // ---- 5. File offset and ring-slot index math ------------------------------------------------------------
     for (int layer = 0; layer < 10; ++layer)
-        for (int64_t b : {0ll, 1ll, 15ll, 16ll, 4095ll, blocks - 1}) {
+        for (int64_t b : {int64_t{0}, int64_t{1}, int64_t{15}, int64_t{16}, int64_t{4095}, blocks - 1}) {
             const uint64_t off = kv_disk_file_offset(layer, blocks, b);
             expect_eq(off, ((uint64_t) layer * (uint64_t) blocks + (uint64_t) b) * page, "file offset");
             expect((off % basalt::platform::DirectFile::alignment()) == 0, "every block offset is sector aligned");
@@ -114,7 +114,7 @@ int main() {
         }
     expect(kv_disk_file_offset(1, blocks, 0) == kv_disk_file_offset(0, blocks, blocks), "layers are contiguous");
     // Ring slots wrap at the ring capacity and map every block to a slot inside the ring.
-    for (int64_t b : {0ll, 1ll, ring - 1, ring, 4096ll, blocks - 1}) {
+    for (int64_t b : {int64_t{0}, int64_t{1}, ring - 1, ring, int64_t{4096}, blocks - 1}) {
         const int64_t slot = kv_disk_ring_slot(b, ring);
         expect(slot >= 0 && slot < ring, "ring slot inside the ring");
         expect_eq((uint64_t) slot, (uint64_t) (b % ring), "ring slot = block % ring");
