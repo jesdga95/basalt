@@ -387,6 +387,18 @@ static int run() {
         reuse.unchanged_tokens = 961;
         run_reuse_case(s, "unchanged > captured falls back", 960, 0, reuse, check);
 
+        // A kv_trim clamps the live range below the requested positions: capture budgeting must refuse the
+        // reuse plan (SIZE_MAX, so park_current falls back to a fresh capture) instead of planning a reuse
+        // that save_reusing_cells() then refuses.
+        check(s.restore_cells(reuse.kv, 960).ok(), "restore for kv_trim budgeting");
+        reuse.captured_tokens = reuse.unchanged_tokens = 960;
+        s.kv_trim(500);
+        check(s.cells_capture_bytes(960, &reuse) == SIZE_MAX, "reuse plan refused past trimmed cells_valid_");
+        check(s.cells_capture_bytes(500, &reuse) != SIZE_MAX, "reuse plan still offered at the trimmed extent");
+        std::vector<core::ConversationKv> trimmed_out;
+        check(!s.save_reusing_cells(trimmed_out, 960, reuse, nullptr).ok(), "save past trimmed cells_valid_ is refused");
+        check(s.restore_cells(reuse.kv, 960).ok(), "restore after kv_trim budgeting");
+
         check(s.restore_cells(reuse.kv, 960).ok(), "restore for non-empty stages");
         reuse.stages.emplace_back();
         run_reuse_case(s, "non-empty stages falls back", 960, 0, reuse, check);

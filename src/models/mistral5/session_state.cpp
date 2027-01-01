@@ -529,7 +529,11 @@ bool Session::disk_identity_extra(std::string& out) const {
 }
 
 int64_t Session::reusable_prefix(int64_t positions, const core::ConversationKvReuse& reuse) const {
-    if (stale_ || positions <= 0 || positions > m_.context() || restored_tokens_ <= 0 ||
+    // A plan for positions the live range no longer holds (trimmed, partially restored, unbacked) would be
+    // admitted by cells_capture_bytes() and then refused by save_reusing_cells(); refuse it here instead, so
+    // admission falls back to a fresh capture.
+    if (stale_ || positions <= 0 || positions > m_.context() || positions > cells_valid_ || positions > backed_ ||
+        (positions > 0 && !pk_.usable()) || restored_tokens_ <= 0 ||
         reuse.unchanged_tokens <= 0 || reuse.unchanged_tokens > reuse.captured_tokens ||
         reuse.captured_tokens > m_.context() || !reuse.stages.empty() || reuse.kv.empty() ||
         restored_image_ != reinterpret_cast<uintptr_t>(reuse.kv.data()))
