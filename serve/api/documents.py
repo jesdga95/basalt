@@ -12,8 +12,6 @@ import contextlib
 import hashlib
 import io
 import logging
-import math
-import operator
 import posixpath
 import re
 import threading
@@ -21,9 +19,9 @@ import time
 import urllib.parse
 import zipfile
 from collections import OrderedDict
-from datetime import date, datetime, timedelta
 from xml.etree import ElementTree
 
+from serve.api._office_sheets import _dates, _sheet
 from serve.api.pdf_fonts import add_character_maps
 from serve.api.pdf_png import stored_png
 from serve.engine.image_source import _WS, IMAGE_MAX_BYTES, ImageRefused, ImageSources, load_image
@@ -655,7 +653,7 @@ def _read_office(data: bytes, name: str, kind: str, main: str) -> tuple[str, str
             folder, _, file = main.rpartition("/")
             base, rels = f"{folder}/", f"{folder}/_rels/{file}.rels"   # where the targets start, and their list
             if kind == "docx":
-                return _docx(part(main)), ""
+                return _word(part, main, rels, base), ""
             if kind == "pptx":
                 slides = _targets(part(main), part(rels), base, "sldIdLst")
                 body = "\n\n".join(f"[slide {k}]\n" + _pptx(part(path))
@@ -671,7 +669,7 @@ def _read_office(data: bytes, name: str, kind: str, main: str) -> tuple[str, str
             shared = [_text_of_node(si, f"{_S}t") for si in part(strings).iter(f"{_S}si")] if strings in names else []
             room, texts = [MAX_OFFICE_BYTES], []   # characters of cell text still allowed, over all sheets
             for title, path in sheets:
-                texts.append(f"[sheet {title}]\n" + _sheet(part(path), shared, dates, room))
+                texts.append(f"[sheet {title}]\n" + _sheet(part(path), shared, dates, room, MAX_OFFICE_BYTES, _text_of_node))
             return "\n\n".join(texts), f'sheets="{len(sheets)}"'
     except ValueError:
         raise
@@ -691,14 +689,14 @@ def _xml(z: zipfile.ZipFile, path: str, state: list[int] | None = None):
     if info.file_size > remaining:
         raise ValueError(f"an Office file is larger than {MAX_OFFICE_BYTES >> 20} MiB unpacked")
     cap = min(MAX_PART_BYTES, remaining)
+    if state is not None:
+        state[0] += info.file_size             # before it is unpacked: a damaged part costs as much as a good one
     with z.open(info) as f:
         raw = f.read(cap + 1)
     if len(raw) > MAX_PART_BYTES:
         raise ValueError(f"an Office part is larger than {MAX_PART_BYTES >> 20} MiB unpacked")
     if len(raw) > remaining:
         raise ValueError(f"an Office file is larger than {MAX_OFFICE_BYTES >> 20} MiB unpacked")
-    if state is not None:
-        state[0] += len(raw)
     if b"http://purl.oclc.org/ooxml/" in raw:
         raw = _STRICT_TAG.sub(lambda m: _STRICT.sub(rb"\1http://schemas.openxmlformats.org/\2/2006/", m[1]) if m[1] else m[0], raw)
     return ElementTree.fromstring(raw)
@@ -776,11 +774,57 @@ def _pptx(root) -> str:
     return "\n".join(line for line in lines() if line.strip())
 
 
-def _docx(root) -> str:
-    """The body's paragraphs and tables in order, a content control's in its place."""
+def _word(part, main: str, rels: str, base: str) -> str:
+    """A Word file's text: what the headers of its pages say, the body with its notes and comments, and what the footers say.
+    `part` reads a part by its path: `main` is the body, `rels` its links, whose targets start at `base`."""
+    def beside(path: str | None, read=lambda tree: tree):
+        """What `read` makes of a part that the text can do without."""
+        try:
+            return read(part(path))
+        except Exception:  # noqa: BLE001  missing, damaged or past a limit
+            return read(ElementTree.Element("x"))
+
+    def on(tree, tag: str) -> bool:
+        """Whether the settings or a section switch `tag` on."""
+        switch = tree.find(f"{_W}{tag}")
+        return switch is not None and switch.get(f"{_W}val") not in ("0", "false", "off")
+
+    root, links, kinds, notes = part(main), {}, {}, {}
+    for link in beside(rels):                                          # paths by the id of the relationship, and by its kind
+        path = _resolve_ooxml_target(base, link.get("Target", ""))
+        links[link.get("Id")] = kinds[link.get("Type", "").rpartition("/")[2]] = path
+    before = {section for change in root.iter(f"{_W}sectPrChange") for section in change}            # a tracked change's
+    settings, sections = beside(kinds.get("settings")), [s for s in root.iter(f"{_W}sectPr") if s not in before]
+    for kind in ("comment", "footnote", "endnote"):                    # comments first: one may stand in a note
+        notes |= beside(kinds.get(f"{kind}s"), lambda tree, kind=kind: {
+            (kind, n.get(f"{_W}id")): (n.get(f"{_W}author"), _docx(n, notes).replace("\n", " ")) for n in tree})
+    said, refs, shown = {"header": {}, "footer": {}}, {}, {}           # each text once: the sections of a file repeat them
+    # The headers of first and of even pages stay in the file when its pages no longer show them.
+    seen = {"default": True, "even": on(settings, "evenAndOddHeaders")}
+    for section in sections:
+        seen["first"] = on(section, "titlePg")
+        for ref in section:                                            # what it does not name is as in the section before
+            kind, pages = ref.tag.removeprefix(_W).removesuffix("Reference"), ref.get(f"{_W}type", "default")
+            if kind in said and pages in seen:
+                refs[kind, pages] = links.get(ref.get(f"{_R}id"))
+        shown |= dict.fromkeys((kind, path) for (kind, pages), path in refs.items() if seen[pages])
+    for kind, path in shown:
+        text = beside(path, lambda tree: _docx(tree, {}))
+        if not re.fullmatch(r"[\W_]*(\d[\W_]*){0,3}", text):          # more than the number of a page
+            text = "; ".join(line.strip() for line in text.split("\n") if line.strip())
+            said[kind][f"[{kind}: {text}]"] = None
+    usual = {"numStart": "1", "numRestart": "continuous"}              # from 1 to the end of the file
+    counted = not any(e.get(f"{_W}val") != usual[tag] for tag in usual for tree in (settings, *sections) for e in tree.iter(f"{_W}{tag}"))
+    return "\n".join(filter(None, (*said["header"], _docx(root.find(f"{_W}body"), notes, counted), *said["footer"])))
+
+
+def _docx(root, notes: dict, counted: bool = True) -> str:
+    """The paragraphs and tables of `root` in order, a content control's in its place, and each of `notes` where its mark stands,
+    with the number of the mark if they are `counted`."""
     around = (f"{_W}sdt", f"{_W}sdtContent", f"{_W}customXml")          # what may stand around blocks, rows and cells
     # A text box again for old readers, what a change took away, and a pronunciation above a word (keep the ruby base).
     unread = (f"{_MC}Fallback", f"{_W}del", f"{_W}moveFrom", f"{_W}rt")
+    marks = {f"{_W}{kind}Reference": 0 for kind in ("footnote", "endnote", "comment")}      # and how many came so far
 
     def inside(node, tag: str):
         """The children of `node` named `tag`, those in content controls included."""
@@ -790,16 +834,27 @@ def _docx(root) -> str:
             elif child.tag in around:
                 yield from inside(child, tag)
 
+    def note(mark) -> str:
+        """What a mark in the text leads to."""
+        kind = mark.tag.removeprefix(_W).removesuffix("Reference")
+        author, text = notes.pop((kind, mark.get(f"{_W}id")), (None, ""))
+        typed = mark.get(f"{_W}customMarkFollows") in ("1", "true", "on")      # a sign, as an asterisk, in place of a number
+        marks[mark.tag] += not typed
+        number = f" {marks[mark.tag]}" if counted and not typed and kind != "comment" else ""
+        return f" [{kind}{f' by {author}' if author else number}: {text}]" if text else ""
+
     def words(node, out: list[str]) -> None:
         for child in node:
             if child.tag == f"{_W}t":
                 out.append(child.text or "")
-            elif child.tag == f"{_W}tab":
+            elif child.tag in (f"{_W}tab", f"{_W}ptab"):
                 out.append("\t")
             elif child.tag == f"{_W}noBreakHyphen":
                 out.append("-")
             elif child.tag in (f"{_W}br", f"{_W}cr"):
                 out.append("\n")
+            elif child.tag in marks:
+                out.append(note(child))
             elif child.tag == f"{_W}p":              # a text box's, anchored in the paragraph: lines of their own
                 if out and not out[-1].endswith("\n"):
                     out.append("\n")
@@ -823,142 +878,7 @@ def _docx(root) -> str:
                 found += lines(child, in_cell)
         return found
 
-    body = root.find(f"{_W}body")
-    return _clean("\n".join(lines(body) if body is not None else []))
-
-
-def _column(ref: str | None) -> int:
-    """The column a cell reference names, counted from 0 ("C7" is 2); -1 when it names none a sheet has."""
-    m = re.match(r"([A-Z]{1,3})[0-9]", ref or "")
-    n = 0
-    for letter in m.group(1) if m else "":
-        n = n * 26 + ord(letter) - 64
-    return n - 1 if n <= 16384 else -1
-
-
-# The number formats a workbook names by an id alone: d shows a date, t a time, e a time that runs past 24 hours, and a dot parts
-# of a second. The ids from 27 on are East Asian; those marked dt show a date in one language and a time in another.
-_NAMED_FORMATS = {str(i): shows for shows, ids in (
-    ("d", (14, 15, 16, 17, 27, 28, 29, 30, 31, 36, 50, 51, 54, 57, 58)), ("t", (18, 19, 20, 21, 32, 33, 45)), ("t.", (47,)),
-    ("e", (46,)), ("dt", (22, 34, 35, 52, 53, 55, 56))) for i in ids}
-
-
-_TESTS = {"=": operator.eq, "<>": operator.ne, "<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
-
-
-def _shows(code: str) -> list[tuple]:
-    """What a number format's code shows numbers as: for each of its sections a test, the test's limit and letters of _NAMED_FORMATS,
-    "" for a number. The first section whose test a number passes shows it. [] where all stay numbers."""
-    def letters(section: str) -> str:
-        parts = "." * bool(re.search(r"s\]?\.0", section))
-        if re.search(r"\[(h+|m+|s+)\]", section):
-            return "e" + parts
-        section = re.sub(r"\[[^][]*\]", "", section)                   # a colour, a condition, a currency, a language
-        clock = bool(re.search(r"[hs]|am/pm", section))                # an m beside a clock's letters is a minute
-        return "d" * bool(re.search(r"[yd]|mmm|aaa" if clock else r"[ydm]|aaa", section)) + "t" * clock + parts
-
-    code = re.sub(r'"[^"]*"|[\\_*].', "", code).lower()                # without literal text
-    sections = [s for s in code.split(";")[:3] if "@" not in s]        # without the one for text
-    own = [re.search(r"\[(<=|>=|<>|[<>=])(-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)\]", s) for s in sections]
-    last = len(sections) - 1                                           # it takes what the others leave: they are for > 0 and < 0
-    usual = [(">=" if last == 1 and not own[1] else ">", 0), ("<", 0)][:last] + [(">=", "-inf")]
-    tests = [test.groups() if test else default for test, default in zip(own, usual)]
-    found = [(_TESTS[sign], float(limit), letters(s)) for (sign, limit), s in zip(tests, sections)]
-    return found if any(shows for *_, shows in found) else []
-
-
-def _days(moment: str, start: datetime, leap_1900: bool) -> float:
-    """The number a sheet that counts its days from `start` has for a moment its cell writes out: 2026-12-31T14:30:00, its date or its
-    time alone, or PT36H0M0S for a time past 24 hours. `leap_1900`: the sheet has a 29 February 1900, so the days of that year before
-    it count one less."""
-    length = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?", moment)
-    if length:
-        hours, minutes, seconds = (float(n or 0) for n in length.groups())
-        at = datetime(1899, 12, 30) + timedelta(hours=hours, minutes=minutes, seconds=seconds)      # from this day in every sheet
-    else:
-        dated = moment[4:5] == "-"                                     # a minus further on is a time's offset: 14:30:00-05:00
-        at = datetime.fromisoformat(moment if dated else f"{start.date()}T{moment}").replace(tzinfo=None)
-        if leap_1900 and dated and datetime(1900, 1, 1) <= at < datetime(1900, 3, 1):
-            at -= timedelta(1)
-    return (at - start) / timedelta(days=1)
-
-
-def _dates(workbook, styles):
-    """A function of a cell's style and number: a date as 2026-12-31, a time as 14:30, both as 2026-12-31 14:30, any other number
-    as it is. A sheet stores all of them as a number, a date as days, and only the cell's style tells which it is. `written` says
-    that the cell has the moment itself."""
-    formats, shown = {k: [(operator.ge, -math.inf, shows)] for k, shows in _NAMED_FORMATS.items()}, {}
-    if styles is not None:
-        formats.update((f.get("numFmtId"), _shows(f.get("formatCode") or "")) for f in styles.iter(f"{_S}numFmt"))
-        cells = styles.find(f"{_S}cellXfs")
-        shown = {str(k): formats.get(xf.get("numFmtId")) for k, xf in enumerate(cells if cells is not None else ())}
-    settings = workbook.find(f"{_S}workbookPr")
-    settings = settings.attrib if settings is not None else {}
-    from_1904, start = settings.get("date1904") in ("1", "true"), datetime(1899, 12, 30)
-    if from_1904:
-        start = datetime(1904, 1, 1)
-    leap_1900 = settings.get("dateCompatibility") not in ("0", "false")
-
-    def write(style: str, number: str, written: bool = False) -> str:
-        sections = shown.get(style)
-        if not sections:
-            return number
-        try:
-            value = _days(number, start, leap_1900) if written else float(number)
-            shows = next((shows for test, limit, shows in sections if test(value, limit)), "")
-            if not shows:
-                return number
-            unit = 1000 if "." in shows else 1
-            seconds, rest = divmod(round(value * 86400 * unit), unit)
-        except (ValueError, OverflowError):                            # no number after all
-            return number
-        days, seconds = divmod(seconds, 86400)
-        if days < 0:
-            return number
-        hours, minutes = seconds // 3600 + (24 * days if "e" in shows else 0), seconds // 60 % 60
-        clock = f"{hours:02}:{minutes:02}" + (f":{seconds % 60:02}" if seconds % 60 or rest else "")
-        clock += f".{rest:03}".rstrip("0") if rest else ""
-        days += 1462 if from_1904 else 0
-        if "d" not in shows or (days == 0 and "t" in shows):
-            return clock
-        if not 0 < days <= 2958465:                                    # from 1900 to 9999
-            return number
-        day = date(1899, 12, 31) + timedelta(days - (days > 59))       # a sheet counts a 29 February 1900
-        return f"{day} {clock}" if "t" in shows and (seconds or rest) else str(day)
-    return write
-
-
-def _sheet(root, shared: list[str], dates, room: list[int]) -> str:
-    """A sheet's rows as text, each value in its column: a sheet stores no blank cell, so a value is put where its cell
-    says, with empty places before it and none after the row's last one. `dates` writes the numbers that are
-    dates or times. `room[0]` is the characters of cell text still allowed in the whole file: a cell that names a shared
-    string is as long as the string, so the size of the file does not bound it."""
-    rows = []
-    for row in root.iter(f"{_S}row"):
-        cells, at = [], -1
-        for c in row.iter(f"{_S}c"):
-            at = max(at + 1, _column(c.get("r")))
-            kind, v = c.get("t"), c.find(f"{_S}v")
-            if kind == "s" and v is not None and (v.text or "").isdigit() and int(v.text) < len(shared):
-                cell = shared[int(v.text)]
-            elif kind == "inlineStr":
-                cell = _text_of_node(c, f"{_S}t")
-            elif kind == "b" and v is not None:
-                cell = "TRUE" if v.text == "1" else "FALSE"
-            else:
-                cell = (v.text or "") if v is not None else ""
-                if kind in (None, "n", "d"):
-                    cell = dates(c.get("s", "0"), cell, kind == "d")
-            if not cell:
-                continue
-            blank = at - len(cells)
-            room[0] -= len(cell) + 3 * (blank + 1)
-            if room[0] < 0:
-                raise ValueError(f"the text of an Office file is larger than {MAX_OFFICE_BYTES >> 20} MiB")
-            cells += [""] * blank + [cell]
-        if cells:
-            rows.append(" | ".join(cells))
-    return "\n".join(rows)
+    return _clean("\n".join(lines(root) if root is not None else []))
 
 
 # ------------------------------------------------------------------------------------------------ text
