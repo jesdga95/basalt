@@ -43,7 +43,8 @@ pages 40-55 of a long manual without parsing it.
   its own, with its box in thousandths of the image (`{"bbox_2d": [left, top, right, bottom], "text_content": "Marta"}`). Hidden ones
   are left out. On a page with over 65,536 bytes of text, or with Hebrew or Arabic, all of them follow the text.
 - A Word (`.docx`) file is its paragraphs and tables (cells split by ` | `, the rows of a table in a cell by `; `), with the text of
-  content controls and text boxes in place and tracked changes as accepted. A word with a pronunciation above it is read without
+  content controls and text boxes in place and tracked changes as accepted. The numbers and bullets that Word shows in front of
+  paragraphs (`3.2`, `(a)`, `Article 5`) are part of the text. A word with a pronunciation above it is read without
   the pronunciation. Footnotes, endnotes and comments stand where their marks do (`[footnote 2: ...]`, `[comment by NAME: ...]`). The
   headers of its pages come first and the footers last, each text once (`[header: ...]`, `[footer: ...]`).
 - A PowerPoint (`.pptx`) file is its slides' text and tables in presentation order (`[slide K]`, `slides="N"`), an Excel (`.xlsx`) file
