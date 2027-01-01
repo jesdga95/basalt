@@ -8,6 +8,7 @@ M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 _ACCENTS = {"\u0300": "grave", "\u0301": "acute", "\u0302": "hat", "\u0303": "tilde", "\u0304": "bar", "\u0305": "overline",
             "\u0306": "breve", "\u0307": "dot", "\u0308": "ddot", "\u030c": "check", "\u20d6": "overleftarrow", "\u20d7": "vec"}
 _GONE = tuple("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}" + way for way in ("del", "moveFrom"))
+_OFF = ("0", "false", "off")
 _BRACES = {"{": "\\{", "}": "\\}"}                                 # bare ones only group
 
 
@@ -32,8 +33,9 @@ def written(node, read: Callable) -> str | None:
     kind = node.tag.removeprefix(M)
 
     def part(name: str) -> str:
-        found = node.find(M + name)
-        return read(found) if found is not None else ""
+        found, hide = node.find(M + name), node.find(f"{M}{kind}Pr/{M}{name}Hide")
+        hidden = hide is not None and hide.get(f"{M}val", "1") not in _OFF
+        return read(found) if found is not None and not hidden else ""
 
     def sign(default: str, name: str = "chr") -> str:
         return _setting(node, name, default)[:1]           # one sign: a long separator would repeat between all parts
@@ -42,7 +44,7 @@ def written(node, read: Callable) -> str | None:
         return [read(child) for child in node.iterfind(M + name)]
 
     control = node.find(f"{M}{kind}Pr/{M}ctrlPr")
-    if control is not None and any(change.tag in _GONE for change in control):
+    if control is not None and any(change.tag in _GONE for change in control.iter()):
         return None                                        # a tracked change took this form away: only what is left is read
     match kind:
         case "oMathPara":                                          # each of its equations has a line of its own
@@ -78,6 +80,6 @@ def written(node, read: Callable) -> str | None:
             return ("\\overline" if _setting(node, "pos", "bot") == "top" else "\\underline") + f"{{{part('e')}}}"
         case "groupChr":
             return ("\\overset" if _setting(node, "pos", "bot") == "top" else "\\underset") + f"{{{sign('⏟')}}}{{{part('e')}}}"
-        case "phant" if _setting(node, "show", "1") in ("0", "false", "off"):
+        case "phant" if _setting(node, "show", "1") in _OFF:
             return ""                                              # it only takes up room on the page
     return None

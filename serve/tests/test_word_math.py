@@ -68,6 +68,16 @@ class WordEquations(unittest.TestCase):
             with self.subTest(shown):
                 self.assertEqual(self.read(f"<w:p><m:oMath>{equation}</m:oMath></w:p>"), shown)
 
+    def test_what_the_file_hides_is_not_read(self):
+        for shown, name, settings, parts in (
+                ("\\sqrt{x}", "rad", '<m:degHide m:val="1"/>', {"deg": "3"}),
+                ("\\sqrt{x}", "rad", "<m:degHide/>", {"deg": "3"}),
+                ("\\sqrt[3]{x}", "rad", '<m:degHide m:val="0"/>', {"deg": "3"}),
+                ("∫_{i} x", "nary", '<m:supHide m:val="on"/>', {"sub": "i", "sup": "n"}),
+                ("∫^{n} x", "nary", '<m:subHide m:val="true"/>', {"sub": "i", "sup": "n"})):
+            with self.subTest(settings):
+                self.assertEqual(self.read(f"<w:p><m:oMath>{form(name, settings, **parts, e='x')}</m:oMath></w:p>"), shown)
+
     def test_a_tracked_change_in_an_equation_counts_as_accepted(self):
         change = f"<w:del>{r('2')}</w:del><w:ins>{r('3')}</w:ins>"
         self.assertEqual(self.read(f"<w:p><m:oMath>{form('sSup', e='x', sup=change)}</m:oMath></w:p>"), "x^{3}")
@@ -77,6 +87,8 @@ class WordEquations(unittest.TestCase):
         empty = f'<w:del w:id="2" w:author="a">{r("1")}</w:del>'
         equation = f"<m:f><m:fPr>{gone}</m:fPr><m:num>{empty}</m:num><m:den>{empty}</m:den></m:f>{r('x')}"
         self.assertEqual(self.read(f"<w:p><m:oMath>{equation}</m:oMath></w:p>"), "x")
+        again = equation.replace("<w:del ", '<w:ins w:id="3" w:author="a"><w:del ', 1).replace("</w:del>", "</w:del></w:ins>", 1)
+        self.assertEqual(self.read(f"<w:p><m:oMath>{again}</m:oMath></w:p>"), "x")       # inserted, then deleted
 
     def test_a_bracket_or_separator_is_one_sign(self):
         equation = form("d", '<m:sepChr m:val="abc"/>', e=["x", "y"])
