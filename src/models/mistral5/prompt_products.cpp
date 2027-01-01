@@ -43,6 +43,7 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
 }
 
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st, void* planes) {
+    if (tile_) return tiled_mx8(m, x, rows, y, st);
     if (!planes) planes = y == w_->upd ? out_act_ : act_;
     if (x) mx::quantize_tokens(x, rows, m.K, m.K, planes, st);
     mx8_planes(m, planes, rows, y, st);
@@ -198,6 +199,10 @@ void PromptPath::quantize_latent(const float* lat, int rows, cudaStream_t st) {
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert;
+    if (tile_) {
+        bk::quantize_q8_1_rows(lat, rows, g.n_latent, groups_[current_].latent, st);
+        return tiled_products(l, ids, rows, out, st);
+    }
     if (!lat_ready) quantize_latent(lat, rows, st);
     if (staging_ && routed_) return experts_routed(l, lat, ids, rows, out, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);

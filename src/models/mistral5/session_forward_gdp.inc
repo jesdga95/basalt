@@ -160,7 +160,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     const int stride = rows > kRows ? kSoloRows : kRows;
     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * stride * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
-    if (w.prompt_rows(rows)) {
+    if (w.prompt_rows(rows) && !prompt_->tiled()) {
         prompt_->gdp_input(b.gdp, reinterpret_cast<const uint16_t*>(w.xa), rows, w.proj, ab, lab, stream_);
     } else {
         mx8(w, b.gdp.in, xq ? nullptr : w.xa, rows, w.proj);
@@ -198,6 +198,13 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         }
     }
     const bool chunk = w.prompt_rows(rows);
+    if (chunk && prompt_->tiled()) {
+        // The sparse indexer is idle in a DeltaProduct block. Its prompt buffer
+        // has at least one float per gate output, enough for the Q8_1 rows.
+        gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, nullptr, w.qf, GdpCodes::Q8_1, stream_);
+        prompt_->tiled_projection(b.gdp.out, w.qf, rows, w.upd, stream_);
+        return;
+    }
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, touched(w, At::Out) ? w.go : nullptr,
                   chunk ? prompt_->input_planes() : w.xq, chunk ? GdpCodes::MXFP8 : GdpCodes::Q8_1, stream_);
     if (join_pending_) {

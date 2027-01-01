@@ -178,13 +178,13 @@ bool PromptPath::issue(int l, int rows, cudaStream_t st, std::string& err) {
 }
 
 void PromptPath::start(cudaStream_t st) {
-    first_pending_ = staging_ && m_.geo().n_moe > 0 && !routed_;
+    first_pending_ = staging_ && m_.geo().n_moe > 0 && !routed_ && !tile_;
     pass_rows_ = 0;
-    if (!first_pending_) return;
+    if (!first_pending_ && !tile_) return;
     cudaEventRecord(done_[0], st);   // the previous pass has finished reading both buffers
     cudaEventRecord(done_[1], st);
     timed_rows_ = 0;
-    pass_timed_ = pass_ev_[1] && cudaEventRecord(pass_ev_[0], st) == cudaSuccess;
+    pass_timed_ = !tile_ && pass_ev_[1] && cudaEventRecord(pass_ev_[0], st) == cudaSuccess;
 }
 
 // The one-matrix plan of a chunk's `rows` rows (bounds {0, rows} and its GEMM blocks), written when the rows change.

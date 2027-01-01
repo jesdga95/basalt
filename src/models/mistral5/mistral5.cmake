@@ -11,7 +11,7 @@ set_target_properties(mistral5_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CU
 add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mistral5/places.cpp src/models/mistral5/pack.cpp src/models/mistral5/model.cpp
   src/models/mistral5/model_tp2.cpp
   src/models/mistral5/model_tp2_weights.cpp src/models/mistral5/prompt.cpp src/models/mistral5/prompt_issue.cpp src/models/mistral5/prompt_file_ring.cpp
-  src/models/mistral5/prompt_files.cpp src/models/mistral5/prompt_gdp_tc.cpp
+  src/models/mistral5/prompt_files.cpp src/models/mistral5/prompt_gdp_tc.cpp src/models/mistral5/prompt_tiles.cpp
   src/models/mistral5/prompt_products.cpp src/models/mistral5/prompt_routed.cpp src/models/mistral5/prompt_scan_fork.cpp src/models/mistral5/prompt_tp2.cpp
   src/models/mistral5/prompt_tp2_lease.cpp
   src/models/mistral5/experts.cpp src/models/mistral5/tp_experts.cpp src/models/mistral5/peer_direct.cpp src/models/mistral5/session.cpp src/models/mistral5/session_decode.cpp
@@ -26,6 +26,10 @@ target_link_libraries(model_mistral5 PUBLIC adapter_bank model tokenizer spec en
   kernels_cpu prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
 
 if(BUILD_TESTING)
+  add_executable(mistral5_prompt_tiles_test tests/models/mistral5/prompt_tiles_test.cpp)
+  target_link_libraries(mistral5_prompt_tiles_test PRIVATE core)
+  target_include_directories(mistral5_prompt_tiles_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  basalt_cpu_test(NAME mistral5_prompt_tiles_test COMMAND mistral5_prompt_tiles_test)
   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp
     src/models/mistral5/kernels/bench_mma_peak.cu)
   set_target_properties(mistral5_kernels_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
