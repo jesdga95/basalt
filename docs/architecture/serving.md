@@ -83,7 +83,8 @@ Adapters implementing `copies_cells()` share prefixes directly across slots with
 Parallel restores return borrowed RAM images, including deepest-checkpoint and live matches. The return uses the usual
 global byte budget and slot accounting; an existing image replaces the loan only if it covers every restorable boundary.
 Returning a loan preserves displaced branches sharing only a shallow root. New captures still remove superseded turns.
-Borrowed buffers never become a receiver's retained capture buffers. A sole slot keeps its existing
+A borrowed image can stay in the cache while its receiver runs. When the receiver's conversation is parked and replaces that
+image, the park can take over its K/V buffers (see Restored conversation buffers). A sole slot keeps its existing
 exchange policy. Disk readers retain their existing ownership and lifetime, and incompatible running-state layouts are
 discarded before use.
 
@@ -134,6 +135,15 @@ When a required RAM-only park would already release retained K/V, its optional s
 use the room left after that release. The checkpoints cannot cause a release or displace another park.
 Other capture paths save fresh buffers. Disk snapshots keep the same format. After a successful restore, the loaded
 image becomes reusable with the restored token extent as its initial unchanged prefix.
+With more than one slot an image restored from RAM returns to the cache for other requests. The cache records which image
+each session was restored from and the first token the session has rewritten since. When another request displaces that
+conversation from its slot, the park reuses the image's buffers up to that token instead of dropping them. The park copies
+the whole conversation in these cases:
+
+- The image has left the cache or its deepest checkpoint has rotated out of the outgoing chain.
+- The session's cells were overwritten.
+- The RAM budget or the free RAM needs the image's bytes for the new capture.
+- The slot was idle when it was parked.
 
 ### Pictures and videos a conversation has read
 

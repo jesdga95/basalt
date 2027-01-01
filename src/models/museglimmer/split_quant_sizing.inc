@@ -214,6 +214,14 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
         };
         check(mx_prompt(p8.geo, true) - mx_prompt(p8.geo, false) == (uint64_t) kChunk * 19968 * sizeof(uint16_t),
               "the MXFP8 SwiGLU rows borrow attention storage on one card");
+        // The three attention buffers hold 4096 + 8704 + 4096 floats per row, or twice as many FP16 values.
+        Geometry edge = p8.geo;
+        edge.n_ff = 33792;
+        check(mx_prompt(edge, true) - mx_prompt(edge, false) == (uint64_t) edge.chunk * edge.n_ff * sizeof(uint16_t),
+              "MXFP8 SwiGLU reuses the attention pool on an exact fit");
+        edge.n_ff += 256;
+        check(mx_prompt(edge, true) == mx_prompt(edge, false),
+              "MXFP8 SwiGLU keeps separate storage one width step past the pool");
         Geometry g_wide_ff = p8.geo;
         g_wide_ff.n_ff *= 2;
         check(mx_prompt(g_wide_ff, true) == mx_prompt(g_wide_ff, false),

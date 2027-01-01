@@ -45,28 +45,44 @@ bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
         gr += c;
         ex.push_back(x);
     }
-    // a group's blobs out of the peer's slots into the MMQ layout of a group buffer (peer_down_at)
+    // Native layers whose MMQ kernels never read past a matrix's last row read peer blobs in place via point_group,
+    // copying only the 16-byte scale tails into the stage buffer. Other layers gather into the group buffer as before.
     const size_t gub = mmq_gub, gb = mmq_gb, ub = mmq_ub, db = mmq_db, down_at = peer_down_at(mmq_plan());
     const bool native = lay.native;
     const size_t up_off = f.up_off, down_off = f.down_off, tail = f.tail, bytes = f.bytes;
-    L.gu_stride = gub;
-    L.down_off = down_at;
-    L.d_stride = db;
-    L.stage = [=](const std::vector<std::pair<const uint8_t*, bool>>& blobs, uint8_t* grp, void* stream) {
-        uint8_t* grp_d = grp + down_at;
-        for (size_t q = 0; q < blobs.size(); ++q) {
-            const uint8_t* bd = blobs[q].first;
-            if (native)
-                mmq::gather_native(bd, bd + up_off, gb, bd + down_off, db, grp + q * gub, grp_d + q * db, stream,
-                                   tail ? bd + bytes - tail : nullptr, grp_scales(grp_d) + 4 * q, ub);
-            else
-                mmq::gather_q2(bd, grp + q * gub, grp_d + q * db, stream);
-        }
-        cudaMemsetAsync(grp + blobs.size() * gub, 0, MMQ_TAIL, (cudaStream_t) stream);
-        cudaMemsetAsync(grp_d + blobs.size() * db, 0, MMQ_TAIL, (cudaStream_t) stream);
-    };
-    L.act = [native, tail, down_at, form = experts.scale_form()](const float* gu, float* h, const PeerShare::Launch& lv, void* stream) {
-        const float* sc = native && tail ? grp_scales((uint8_t*) lv.stage + down_at) + 4 * lv.q0 : nullptr;
+    const bool peer_in_place = native && MMQ_GROUP <= mmq::kGatherGroupMax &&
+                               mmq::read_past_bytes(mmq_gt, N) == 0 &&
+                               mmq::read_past_bytes(mmq_ut, N) == 0 &&
+                               mmq::read_past_bytes(mmq_dt, FF) == 0;
+    if (peer_in_place) {
+        L.zero_copy = true;
+        L.up_at = up_off;
+        L.down_off = down_off;
+        L.tail_off = tail ? bytes - tail : 0;
+        L.tail_at = 0;
+    } else {
+        L.gu_stride = gub;
+        L.down_off = down_at;
+        L.d_stride = db;
+        L.stage = [=](const std::vector<std::pair<const uint8_t*, bool>>& blobs, uint8_t* grp, void* stream) {
+            uint8_t* grp_d = grp + down_at;
+            for (size_t q = 0; q < blobs.size(); ++q) {
+                const uint8_t* bd = blobs[q].first;
+                if (native)
+                    mmq::gather_native(bd, bd + up_off, gb, bd + down_off, db, grp + q * gub, grp_d + q * db, stream,
+                                       tail ? bd + bytes - tail : nullptr, grp_scales(grp_d) + 4 * q, ub);
+                else
+                    mmq::gather_q2(bd, grp + q * gub, grp_d + q * db, stream);
+            }
+            cudaMemsetAsync(grp + blobs.size() * gub, 0, MMQ_TAIL, (cudaStream_t) stream);
+            cudaMemsetAsync(grp_d + blobs.size() * db, 0, MMQ_TAIL, (cudaStream_t) stream);
+        };
+    }
+    L.act = [native, tail, down_at, peer_in_place, form = experts.scale_form()](
+                const float* gu, float* h, const PeerShare::Launch& lv, void* stream) {
+        const float* sc = !native || !tail ? nullptr
+                          : peer_in_place  ? reinterpret_cast<const float*>(lv.stage) + 4 * lv.q0
+                                           : grp_scales((uint8_t*) lv.stage + down_at) + 4 * lv.q0;
         mmq::swiglu(gu, h, lv.rows, FF, !native, stream, sc, lv.bounds, lv.n, form);
     };
     float* const peer_dst = m.Dm + (size_t) rows_local * N;

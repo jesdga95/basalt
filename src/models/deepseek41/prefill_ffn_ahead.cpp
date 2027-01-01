@@ -162,8 +162,13 @@ int PrefillFfnImpl::peer_count(int layer, const std::vector<int64_t>& ram_rows, 
     const double pre_cycles = use_lead ? ((qb && qb->type == GGML_TYPE_MXFP8) ? prefillp::kPreRouteCyclesMxfp8
                                                                                : prefillp::kPreRouteCycles)
                                        : 0.0;
-    if (tier_ && tier_->share_for(layer))
-        return tier_->peer_take(layer, ram_rows, main_rows, main_bytes, peer_rows, tokens, pre_cycles);
+    if (tier_ && tier_->share_for(layer)) {
+        const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + layer)];
+        return tier_->peer_take(layer, ram_rows, main_rows, main_bytes, peer_rows, tokens, pre_cycles,
+                                iq_layer(el) ? prefill::iq::macs_per_sm_cycle(el.gu_type, el.d_type)
+                                             : prefill::kMmqMacsPerSmCycle,
+                                /*add_return=*/true);
+    }
     if (!split_share_) return 0;
     const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + layer)];
     const double lead = split_rates_.sm_hz0 > 0 ? (double) tokens * pre_cycles / split_rates_.sm_hz0 : 0.0;
@@ -317,8 +322,10 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     }
     if (cpu.pair.empty() && peer.empty()) return true;
     used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return stays[(size_t) e] != 0; }), used.end());
-    int64_t at = 0;
-    for (int e : used) at += (int64_t) by[(size_t) e].size();
+    int64_t at = s.cpu_at;
+    if (!s.prefix_rows) {
+        for (int e : used) at += (int64_t) by[(size_t) e].size();
+    }
     if (!peer.empty()) {
         if (!start_peer(il, T, x, w, by, peer, at, at, map_h, s.peer_acc, stream, err, input_ready_event)) return false;
         s.peer = true;
@@ -326,6 +333,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         s.peer_share = active_share(tl);
         s.peer_stream = stream;
     }
+    if (s.prefix_rows && s.peer_acc) at = s.cpu_at + T;
     s.cpu_at = at;
     for (size_t i = 0; i < cpu.pair.size(); ++i) map_h[(size_t) cpu.pair[i]] = (int32_t) (at + (int64_t) i);
     if (cpu.pair.empty()) return true;

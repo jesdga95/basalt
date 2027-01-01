@@ -172,10 +172,40 @@ void ConversationCache::retain(std::vector<ConversationKv>&& kv, int64_t tokens,
     else freed_ += candidate.bytes();
 }
 
-void ConversationCache::limit_reuse(int64_t first_dirty) {
+void ConversationCache::limit_reuse(int64_t first_dirty, const void* owner) {
+    if (const auto loan = loans_.find(owner); loan != loans_.end()) {
+        loan->second.unchanged_tokens = std::min(loan->second.unchanged_tokens, first_dirty);
+        if (loan->second.unchanged_tokens <= 0) loans_.erase(loan);
+    }
     reuse_.unchanged_tokens = std::min(reuse_.unchanged_tokens, first_dirty);
     for (auto& s : reuse_.stages) s.unchanged_tokens = std::min(s.unchanged_tokens, first_dirty);
     if (reuse_.unchanged_tokens <= 0) drop_reuse();
+}
+
+void ConversationCache::lend(SavedConversation& image, const void* owner) {
+    if (image.kv.empty() || !image.stage_images.empty()) return;
+    if (image.loan == 0) image.loan = ++last_loan_;
+    loans_[owner] = {image.loan, (int64_t) image.live.ids.size()};
+}
+
+bool ConversationCache::reclaim_loan(const void* owner, const std::vector<int32_t>& ids,
+                                     const std::vector<ConversationImageKey>& images,
+                                     const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter) {
+    const auto found = loans_.find(owner);
+    if (found == loans_.end()) return false;
+    const Loan loan = found->second;
+    loans_.erase(found);
+    const auto at = std::find_if(entries_.begin(), entries_.end(), [&](const auto& e) { return e.loan == loan.image; });
+    // Admission can still refuse the outgoing park. Take only an image drop_superseded would discard anyway.
+    if (at == entries_.end() || !supersedes(*at, ids, images, checkpoints, adapter)) return false;
+    SavedConversation image = take((size_t) (at - entries_.begin()));
+    auto kv = std::move(image.kv);
+    image.kv.clear();
+    freed_ += image.bytes();   // all but the K/V, which retain() keeps or counts
+    retain(std::move(kv), (int64_t) image.live.ids.size(), {}, owner);
+    limit_reuse(loan.unchanged_tokens);
+    ++superseded_;
+    return true;
 }
 
 void ConversationCache::drop_reuse_unless(const void* owner) {
@@ -362,6 +392,7 @@ size_t ConversationCache::clear() {
     slot_count_ = 0;
     drop_reuse();
     reuse_owner_ = nullptr;
+    loans_.clear();
     return freed;
 }
 

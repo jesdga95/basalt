@@ -345,6 +345,36 @@ int main() {
     {
         Dims flash = d;
         flash.n_expert = 384;
+        CHECK(!peer_windows(flash, kHomeChunk));
+        CHECK(runtime_chunk_bytes(flash, kMaxChunk, 128000) == chunk_bytes(flash, kMaxChunk, 128000));
+        flash.peer_group = true;
+        CHECK(!peer_windows(flash, kGridChunk));
+        CHECK(!peer_windows(flash, kHomeChunk));
+        flash.attn_scratch = 484ull << 20;
+        CHECK(peer_windows(flash, kMaxChunk));
+        Dims smaller = flash;
+        smaller.n_expert = 256;
+        CHECK(!peer_windows(smaller, kMaxChunk));
+        CHECK(peer_split(kHomeChunk, kHomeChunk) == 0);
+        CHECK(peer_split(kHomeChunk + 1, kHomeChunk + 1) == kHomeChunk);
+        CHECK(peer_split(kMaxChunk, kMaxChunk) == kHomeChunk);
+        CHECK(peer_split(kMaxChunk, kHomeChunk) == 0);
+        CHECK(peer_split(kMaxChunk, kHomeChunk + 1) == 1);
+        // At 25,600 tokens the last 9,216-row chunk keeps only 2,668 rows after prompt skip.
+        constexpr int stop = kMaxChunk + kHomeChunk + 1024;
+        const int kept = stop - (int) far_below(stop, 40, 20, 128);
+        CHECK(kept == 2668 && peer_split(stop - kMaxChunk, kept) == 1644);
+        // For every tail length compare the two original windows after removing the skipped prefix.
+        for (int chunk = 1; chunk <= kMaxChunk; ++chunk) {
+            const int rows = std::min(chunk, kept);
+            const int first = std::max(0, std::min(chunk, kHomeChunk) - (chunk - rows));
+            CHECK(peer_split(chunk, rows) == (first == rows ? 0 : first));
+        }
+        CHECK(runtime_chunk_bytes(flash, kMaxChunk, 128000) + flash.attn_scratch ==
+              workspace_bytes(flash, kMaxChunk));
+        flash.stq_dq_bytes = 1;
+        CHECK(!peer_windows(flash, kMaxChunk));
+        flash.stq_dq_bytes = 0;
         CHECK(stage_rows(6, 8192, 384) == 12288);
         CHECK(stage_rows(6, 4096, 384) == kStageRows);
         CHECK(stage_rows(6, 16384, 384) == kStageRows);
@@ -386,6 +416,14 @@ int main() {
     const int64_t pairs_chunk = (kAheadPairs + d.n_used - 1) / d.n_used;
     CHECK(chunk_bytes(d, (int) pairs_chunk, kLong) == workspace_bytes(d, (int) pairs_chunk) + ahead_bytes(d));
     CHECK(plan_chunk(d, workspace_bytes(d, 16384) + kMargin, kMargin, kLong).chunk < 16384);
+    // the reserve starts at exactly kAheadPairs: one prompt token below it, the larger chunk still fits
+    {
+        Dims e = d;
+        e.n_used = 8;
+        const uint64_t budget = workspace_bytes(e, 8192) + kMargin;
+        CHECK(plan_chunk(e, budget, kMargin, 6249).chunk == 8192);
+        CHECK(plan_chunk(e, budget, kMargin, 6250).chunk == 4096);
+    }
     // An STQ/EXL3 pack never starts the MMQ read-ahead ring: ahead_bytes is 0 (for both tier_reserve and chunk_bytes),
     // while MMQ packs keep their full read-ahead reserve.
     {

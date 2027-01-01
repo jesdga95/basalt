@@ -525,9 +525,27 @@ def body_reading(shared):
                 self.close_connection = True
                 raise BadBody(408, "the request body stopped arriving") from e
 
+        def _awaits_continue(self) -> bool:
+            """Whether the client keeps its body back until it is asked for it (Expect: 100-continue: curl above 1 MiB, .NET
+            Framework). A body that has begun to arrive needs no asking, and .NET, once asked, waits on every later request."""
+            if (self.headers.get("Expect") or "").strip().lower() != "100-continue" or self.request_version < "HTTP/1.1":
+                return False
+            timeout = self.connection.gettimeout()
+            self.connection.settimeout(0)
+            try:
+                return not self.rfile.peek(1)
+            finally:
+                self.connection.settimeout(timeout)
+
+        def _send_continue(self) -> None:
+            """Ask such a client for its body. Unasked it waits, a second in curl's case, and then sends it anyway."""
+            if self._awaits_continue():
+                self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+
         def _read_chunked(self, limit: int, keep: bool = True) -> bytes:
             """Decode a chunked body: at most `limit` bytes (413 beyond it; the size is checked before a chunk is
             read, so a huge announced chunk is never allocated), 400 for a malformed one. keep=False drops it."""
+            self._send_continue()
             parts, total = [], 0
             while True:
                 line = self._readline(1025)
@@ -578,6 +596,7 @@ def body_reading(shared):
             if length > limit:
                 self.close_connection = True
                 raise BadBody(413, f"the request body is larger than {_size_text(limit)}")
+            self._send_continue()
             body = self._read(length)
             if len(body) != length:
                 raise BadBody(400, "the request body ended before Content-Length bytes arrived")
@@ -598,6 +617,7 @@ def body_reading(shared):
             def pieces():
                 nonlocal seen
                 if self._chunked():
+                    self._send_continue()
                     while True:
                         line = self._readline(1025)
                         if not line.endswith(b"\n"):
@@ -639,6 +659,7 @@ def body_reading(shared):
                     if length > limit:
                         self.close_connection = True
                         raise BadBody(413, f"the request body is larger than {_size_text(limit)}")
+                    self._send_continue()
                     left = length
                     while left > 0:
                         piece = self._read(min(left, 1 << 20), available=True)
