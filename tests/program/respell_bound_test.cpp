@@ -61,7 +61,13 @@ struct TestRuntime final : Runtime {
     size_t spill_to_disk(bool, size_t) override { return 0; }
     bool park_idle_engine(std::string&) override { return false; }
     int64_t disk_min_tokens() const override { return 0; }
-    basalt::model::ModelSession& slot_session(int) override { return sess; }
+    int last_slot_session = -99;
+    int min_slot_session = 0;
+    basalt::model::ModelSession& slot_session(int b) override {
+        last_slot_session = b;
+        if (b < min_slot_session) min_slot_session = b;
+        return sess;
+    }
 };
 
 struct TestRequest final : Request {
@@ -745,6 +751,42 @@ int main() {
         CHECK(req0.restore() == Flow::next);
         CHECK(admit0 == 2 && req0.resume == 0 && !h.rt.live_ok && h.rt.checks.empty());
         CHECK(req0.leave_in_slot());
+        h.rt.release_unheld_slots();
+        CHECK(!h.rt.live_ok && h.rt.checks.empty() && h.rt.bs[1].cached && !h.rt.bs[1].checks.empty());
+    }
+    {   // Solo GEN on a batched server (admit_slot = -1, solo_slot = -1, slot_b = -1): when copy_from_slot fails
+        // and the retry admit_room() fails, kv_trim(0) must clamp slot_b to slot 0 instead of indexing sessions_[-1].
+        Harness h({1, 2, 3, 4}, 0, 1000);
+        h.opts.prompt_cache = 4;
+        h.rt.solo_slot = -1;
+        h.rt.solo0 = true;
+        h.rt.admit_slot = -1;
+        h.rt.bs.resize(2);
+        h.rt.bs[1].cached = true;
+        h.rt.bs[1].adapter = 0;
+        h.rt.bs[1].ids = {1, 2, 3, 9};
+        ConvCheckpoint ck;
+        ck.ids = {1, 2, 3};
+        ck.state_a.resize(64, 1);
+        h.rt.bs[1].checks = {ck};
+        h.rt.live = {8, 8};
+        h.rt.live_ok = true;
+        h.rt.checks.clear();
+        h.rt.on_copy = [&](int, const ConvCheckpoint*, std::string& e) { e = "injected copy fail"; return false; };
+        h.rt.last_slot_session = -99;
+        h.rt.min_slot_session = 0;
+        h.rt.sess.trim_zero_calls = 0;
+        int admit_solo = 0;
+        h.req.on_admit = [&] {
+            ++admit_solo;
+            h.rt.admit_backed = h.req.n + 4;
+            return admit_solo == 2 ? Flow::next : Flow::proceed;
+        };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(h.req.restore() == Flow::next);
+        CHECK(admit_solo == 2 && h.req.resume == 0 && !h.rt.live_ok && h.rt.checks.empty());
+        CHECK(h.rt.min_slot_session >= 0 && h.rt.last_slot_session == 0 && h.rt.sess.trim_zero_calls == 1);
+        CHECK(h.req.leave_in_slot());
         h.rt.release_unheld_slots();
         CHECK(!h.rt.live_ok && h.rt.checks.empty() && h.rt.bs[1].cached && !h.rt.bs[1].checks.empty());
     }

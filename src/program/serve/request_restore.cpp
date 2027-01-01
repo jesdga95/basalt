@@ -642,7 +642,7 @@ Flow Request::restore() {
         admit_reused_ = resume;
         if (const Flow flow = admit_room(); flow != Flow::proceed) {
             if (slot_source >= 0) {
-                runtime_.slot_session(slot_b).kv_trim(0);
+                runtime_.slot_session(std::max(slot_b, 0)).kv_trim(0);
                 runtime_.live.clear();
                 runtime_.live_imgs.clear();
                 runtime_.live_ok = false;
