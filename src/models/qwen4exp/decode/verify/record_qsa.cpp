@@ -68,8 +68,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // indexer appends of the group's rows in one launch, the same bits
     const bool fp16_batch = v_.batch_rec_ && !st.kv_int8 && !st.kv_k8v5 && st.kv_mode == 0;
     const bool k8v5_batch = v_.batch_rec_ && st.kv_k8v5;
-    const bool fused_pre = (((st.kv_int8 || fp16_batch) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4) || k8v5_batch) &&
-                           qsa_dec_fused_supported(s);
+    const bool unrotated = (st.kv_int8 || fp16_batch) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4;
+    const bool fused_pre = (unrotated || k8v5_batch || solo_fp16(st)) && qsa_dec_fused_supported(s);
     // NVFP4 in the same prelude: the rotation and pack live in that launch, so the layer stops paying
     // the per-token norm/rope, two FWHT launches, T appends and T indexer appends. The prelude's append writes the
     // streamed cache's host copy (kp.host) as the per-token append does.
@@ -388,7 +388,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // staged chunks and the gate in the merge, the same bits. An NVFP4 cache has rotated keys: the
     // merge turns each head's output back by the same Hadamard before gating, so it takes these pools too.
     gated_merge = !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
-    if (v_.fork_offsets(n) && !(gated_merge && st.kv_int8)) v_.fork_ready_[n] = false;
+    const bool fork_kv_ok = st.kv_int8 || (st.kv_q4 && st.kv_fp4 && st.kv_rot);
+    if (v_.fork_offsets(n) && !(gated_merge && fork_kv_ok)) v_.fork_ready_[n] = false;
     chunk_attn = gated_merge || (fused_q4 && qsa_dec_attn_supported(pools, s));
     attn_q8 = gated_merge;
     PdlScope pa(pdl);   // the chunks after the top-k, the merge after them

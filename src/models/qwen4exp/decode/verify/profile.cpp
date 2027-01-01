@@ -23,8 +23,8 @@ std::string Verifier::profile_report() {
     if (!prof_on_ || prof_windows_ == 0) return std::string();
     static const char* names[kProfPer] = {"-", "hc-read0", "q8+qkv/q-idx gemv", "conv", "ab", "z", "rec", "q8+kv-idx",
                                           "k/v+norm-rope", "kv+idx append", "q+q-idx", "scores+topk", "kv-resolve",
-                                          "attention", "gate", "", "out-proj", "hc-read1+router", "shared+quant",
-                                          "waitA", "VRAM hits", "waitB", "PCIe grp", "waitCPU", "copy+combine",
+                                          "attention", "gate", "out-proj", "hc-read1+router", "shared+quant",
+                                          "waitA", "VRAM hits", "waitB", "PCIe stage", "PCIe grp", "waitCPU", "copy+combine",
                                           "(gap)", "head", "  hc0 norm", "  hc0 down", "  hc0 up", "", "", ""};
     std::string out;
     char b[80];
@@ -57,15 +57,13 @@ std::string Verifier::profile_report() {
             if (!hn[i][0]) continue;
             std::snprintf(b, sizeof b, " %s %.3f", hn[i], dg.hms[i] / (double) prof_windows_);
             out += b;
-            dg.hms[i] = 0;
         }
         const double gs = prof_graph0_ / 1e6 / (double) prof_windows_;
         std::snprintf(b, sizeof b, " | graph start->layer0 %.3f ms", gs);
         out += b;
         prof_graph0_ = 0;
     }
-    dg.v2d = dg.d2v = dg.draft_gpu = 0;
-    dg.n_v2d = dg.n_d2v = 0;
+    dg = DecodeGaps{.host_on = dg.host_on};
     for (auto& r : prof_sum_) for (double& d : r) d = 0;
     prof_windows_ = 0;
     return out;

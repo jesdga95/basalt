@@ -50,6 +50,25 @@ inline bool prompt_first_windows_before_read(bool batch_running, int64_t remaini
     return remaining >= floor;
 }
 
+/// The most prompt rows read whole in a row before the replies they hold back start (prompt_burst_whole).
+constexpr int64_t kPromptBurstMax = 65536;
+
+/// True when a read of `rows` rows goes whole because every running slot was only just admitted: the prompts arrived together,
+/// and reading them beside the first replies ends the last one later. A slot that has run a window is never held for it. Slot 0's
+/// request may draw its first token before it joins the batch: that token alone does not end the burst.
+/// `held`: the rows read since the last window; `burst_rows`: the model's prefill_burst_rows, 0 for never.
+template <class Slots>
+bool prompt_burst_whole(const Slots& slots, int64_t rows, int64_t held, int64_t burst_rows) {
+    if (rows >= burst_rows || held + rows > kPromptBurstMax) return false;
+    bool fresh = false;
+    for (const auto& s : slots) {
+        if (!s.active || s.swapped) continue;   // a swapped-out slot runs no window the read could hold
+        if (s.produced > 1 || s.windows > 0) return false;   // a scoring slot counts its rows, not its windows
+        fresh = true;
+    }
+    return fresh;
+}
+
 /// True when a read that gave way resumes and the slots admitted meanwhile should take a bounded first turn before it. A model that
 /// yields inside a chunk always gives it. Any other model parks only at a chunk's end (BYIELD); its resumed read is then like a
 /// fresh one: the turn pays off on the same terms (prompt_first_windows_before_read), not beside a read or before a short rest.
@@ -65,14 +84,14 @@ inline bool prompt_first_turn_takes_lines(bool resumed, bool yieldable) { return
 
 /// Apply leading stops for active slots. Lines that change nothing a window runs are passed over and stay in the queue
 /// for dispatch: "TRACE" (its trace_reply is a no-op once a window's gaps_flush answered it), "BYIELD <slot>" (the read
-/// it names takes it at its chunk's end, dispatch drops it), and a stop for a slot that is not running (one that ended
-/// meanwhile, or the slot being admitted). These lines do not hold running slots behind a long read. Any other command
-/// keeps its place before the next window.
+/// it names takes it at its chunk's end, dispatch drops it), "EYIELD" (the encode under way takes it), and a stop for a
+/// slot that is not running (one that ended meanwhile, or the slot being admitted). These lines do not hold running slots
+/// behind a long read. Any other command keeps its place before the next window.
 template <class Slot>
 bool prompt_window_queue(std::deque<std::string>& lines, std::vector<Slot>& slots) {
     for (size_t i = 0; i < lines.size();) {
         const std::string& cmd = lines[i];
-        if (cmd == "TRACE" || cmd.rfind("BYIELD ", 0) == 0) { ++i; continue; }   // passed over, not popped
+        if (cmd == "TRACE" || cmd == "EYIELD" || cmd.rfind("BYIELD ", 0) == 0) { ++i; continue; }   // passed over, not popped
         if (cmd.rfind("BSTOP ", 0) != 0) return false;
         const int b = std::atoi(cmd.c_str() + 6);
         if (b < 0 || b >= (int) slots.size() || !slots[(size_t) b].active) { ++i; continue; }

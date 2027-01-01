@@ -182,6 +182,8 @@ public:
     /// at most this: the largest chunk `auto` reads when experts stream from RAM stays streamed.
     static constexpr int64_t kStreamAllMinCap = 16384;
     static void set_stream_all_min(int64_t tokens);
+    /// A chunk at least this long clears the expert streaming and fused NVFP4 thresholds.
+    static int64_t expert_chunk_floor();
     /// Some adapter changes routed experts: the layouts made from now on hold the buffers of their unfused path.
     static void set_adapted_experts(bool on);
 
@@ -270,6 +272,10 @@ public:
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its
     /// K/V from them.  The prefill stream is synchronized before the call.
     std::function<bool(const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_chunk;
+
+    /// True (default) when `on_chunk` reads `R_rows`. Set false when `on_chunk` only commits drafter taps or reports
+    /// progress so the model's final layer can skip dead post-KV work and `r_widen` (passing `nullptr` as `R_rows`).
+    bool on_chunk_needs_rows = true;
 
     /// Called on the host before each layer of a chunk with the layers done so far, the layer count, the chunk's
     /// length and first position.  No device work is added; the MoE layers' routing readback keeps the host in step

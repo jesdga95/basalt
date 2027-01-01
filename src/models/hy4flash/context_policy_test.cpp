@@ -86,5 +86,30 @@ int main() {
     check(stq_dequant_ring_bytes(1536, 1536) == (64ull << 20), "STQ dequant ring: 4 slots at 1536x1536 map 64 MiB");
     check(stq_dequant_ring_bytes(1536, 1536, 2) == (32ull << 20), "STQ dequant ring: 2 slots at 1536x1536 map 32 MiB");
     check(stq_split_room_bytes(1536, 1536) == (152ull << 20), "STQ split room: 64 MiB ring + 24 MiB gu + 64 MiB base");
+    // --kv-resident host: sparse latent rows move to host NUMA VMM while pooled indexer keys stay in VRAM.
+    {
+        const uint64_t vram_512k = cache_bytes(1 << 19, 12, KvRow::Fp16, true);
+        const uint64_t host_512k = host_cache_bytes(1 << 19, 12, KvRow::Fp16);
+        check(vram_512k + host_512k == cache_bytes(1 << 19, 12, KvRow::Fp16, false),
+              "kv_host_vmm: VRAM pooled keys + host latent == total cache");
+        check(vram_512k < 400ull << 20 && host_512k > 6ull << 30,
+              "kv_host_vmm: 512K fp16 keeps <400 MiB in VRAM and >6 GiB in RAM");
+        // On a tight 16 GB card (512 MiB free after dense weights), default fp16 refuses 512K while host VMM accepts it.
+        check(!plan_context(1 << 19, 1 << 20, gib / 2, 12, KvRow::Fp16, false).error.empty(),
+              "512K fp16 VRAM refused with 512 MiB free");
+        check(plan_context(1 << 19, 1 << 20, gib / 2, 12, KvRow::Fp16, true).context == (1 << 19),
+              "512K fp16 --kv-resident host accepted with 512 MiB free");
+    }
+    // Prompt sizing & reopen guard for image-led prompts (#5520)
+    check(prompt_total_rows(38148, 900) == 38148 && prompt_total_rows(0, 900) == 900,
+          "prompt_total_rows uses remaining length or floors at span");
+    check(prompt_kv_need(88719, 38148, 524288) == 126867 && prompt_kv_need(500000, 38148, 524288) == 524288,
+          "prompt_kv_need reserves full remaining tail clamped to context");
+    check(prompt_needs_reopen(900, 900, 12000, 32768),
+          "reopens when workspace was sized for a smaller span");
+    check(!prompt_needs_reopen(2048, 38148, 37248, 32768),
+          "does not reopen when VRAM capped a workspace already sized for the prompt");
+    check(!prompt_needs_reopen(32768, 32768, 65536, 32768) && !prompt_needs_reopen(0, 0, 12000, 32768),
+          "does not reopen at max chunk or when closed");
     return failures ? 1 : 0;
 }

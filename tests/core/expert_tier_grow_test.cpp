@@ -28,6 +28,9 @@
 
 using namespace basalt;
 
+// The events tier.open created, and the number of the one to refuse (counted where the linker wraps the call).
+static std::atomic_int events_made = 0, open_events = 0, fail_event = 0;
+
 #if defined(BASALT_TEST_BULK_SYNC_FAILURE)
 // Report a failed completion after the real sync drains the work, without poisoning the CUDA context for the retry.
 static std::atomic_bool fail_bulk_sync = false;
@@ -36,6 +39,28 @@ extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t stream) {
     const cudaError_t result = __real_cudaStreamSynchronize(stream);
     if (result == cudaSuccess && fail_bulk_sync.exchange(false)) return cudaErrorUnknown;
     return result;
+}
+extern "C" cudaError_t __real_cudaEventCreateWithFlags(cudaEvent_t* event, unsigned int flags);
+extern "C" cudaError_t __wrap_cudaEventCreateWithFlags(cudaEvent_t* event, unsigned int flags) {
+    return ++events_made == fail_event ? cudaErrorUnknown : __real_cudaEventCreateWithFlags(event, flags);
+}
+static std::atomic_int fail_event_sync = 0;   // the nth wait from now reports a failure
+extern "C" cudaError_t __real_cudaEventSynchronize(cudaEvent_t event);
+extern "C" cudaError_t __wrap_cudaEventSynchronize(cudaEvent_t event) {
+    const cudaError_t result = __real_cudaEventSynchronize(event);
+    if (result == cudaSuccess && fail_event_sync > 0 && --fail_event_sync == 0) return cudaErrorUnknown;
+    return result;
+}
+static std::atomic_int fail_h2d = 0;   // the nth host-to-device copy from now is refused at submission
+static std::atomic_int fail_peer = 0;  // the nth copy of fail_peer_kind from now with GPU 1 current is refused
+static cudaMemcpyKind fail_peer_kind = cudaMemcpyHostToDevice;
+extern "C" cudaError_t __real_cudaMemcpyAsync(void* dst, const void* src, size_t n, cudaMemcpyKind kind, cudaStream_t st);
+extern "C" cudaError_t __wrap_cudaMemcpyAsync(void* dst, const void* src, size_t n, cudaMemcpyKind kind, cudaStream_t st) {
+    if (kind == cudaMemcpyHostToDevice && fail_h2d > 0 && --fail_h2d == 0) return cudaErrorInvalidValue;
+    int dev = -1;
+    if (kind == fail_peer_kind && fail_peer > 0 && cudaGetDevice(&dev) == cudaSuccess && dev == 1 && --fail_peer == 0)
+        return cudaErrorInvalidValue;
+    return __real_cudaMemcpyAsync(dst, src, n, kind, st);
 }
 #endif
 
@@ -217,6 +242,10 @@ int main() {
         }
     }
 
+#if defined(BASALT_TEST_BULK_SYNC_FAILURE)
+#include "expert_tier_transfer_cases.inc"
+#endif
+
     // The tiny tiers below reserve all but their target base from device_memory(). On a shared
     // pool the default RAM floor would be charged on top, leaving no room even for one slot.
     platform::set_ram_reserve(0);
@@ -234,7 +263,10 @@ int main() {
         res.modules = 0;
         core::LoadPlan plan;
         std::string oerr;
-        if (!tier.open(res, h_rows, plan, oerr)) {
+        events_made = 0;
+        const bool opened = tier.open(res, h_rows, plan, oerr);
+        open_events = events_made.load();
+        if (!opened) {
             std::fprintf(stderr, "open dev %d failed: %s\n", dev, oerr.c_str());
             return false;
         }
@@ -330,6 +362,8 @@ int main() {
             CHECK(n_res == full_slots);
         }
     }
+
+#include "expert_tier_grow_test_file.inc"
 
     // 3. Copies-only tier: lend_all -> reclaim(restore=false) -> grow_start -> grow_finish syncs stream-0 base zeroing.
     {

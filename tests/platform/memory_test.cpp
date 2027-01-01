@@ -291,6 +291,15 @@ int guard_pause_cases() {
     const uint64_t after_wake = epoch.sample();
     epoch.set_paused(false);
     check("a duplicate unpause keeps a fresh sample eligible", epoch.accepts(after_wake));
+    epoch.invalidate();
+    check("a pre-refresh sample is rejected after synchronous refresh", !epoch.accepts(after_wake));
+    const uint64_t after_refresh = epoch.sample();
+    check("refresh preserves the running state", !RamGuardEpoch::paused(after_refresh));
+    check("the next polling sample after refresh is accepted", epoch.accepts(after_refresh));
+    epoch.set_paused(true);
+    epoch.invalidate();
+    check("refresh while paused preserves the pause bit", RamGuardEpoch::paused(epoch.sample()));
+    epoch.set_paused(false);
     start_ram_guard(0);
     ram_guard_pause(true);
     ram_guard_pause(false);

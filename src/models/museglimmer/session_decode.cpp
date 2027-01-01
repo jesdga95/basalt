@@ -12,6 +12,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     if (model::Result t; tree_window(r, t)) return t;
     std::string err;
+    cells_valid_ = std::min(cells_valid_, r.pos);
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     const int cap = m_.verify_rows();
     for (int t0 = 0; t0 < r.n_tokens; t0 += cap) {
@@ -23,6 +24,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         if (!forward(r.tokens + t0, n, r.pos + t0, head, err, nullptr, false, left > t0 ? left - t0 : 0))
             return {model::Status::Error, "museglimmer: " + err};
         draft_commit(x_->draft.dacc, n, r.pos + t0, stream_);
+        cells_valid_ = r.pos + t0 + n;
         for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
         head_rows_ = head;
         if (!want) continue;
@@ -80,6 +82,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         for (int u = t; u >= 0; u = par[u]) row[1 + dep[u]] = (int32_t) (r.pos + u);
     }
     std::string err;
+    cells_valid_ = std::min(cells_valid_, r.pos);
     if (!forward(tok, N, r.pos, N, err, pos, true)) {
         res = {model::Status::Error, "museglimmer: " + err};
         return true;
@@ -138,6 +141,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
             }
     }
     draft_commit(x_->draft.dacc, L, r.pos, stream_);
+    cells_valid_ = r.pos + L;
     std::copy(out, out + L, r.row_tokens);
     *r.tree_accepted = L - 1;
     if (r.next_token) *r.next_token = out[L - 1];
@@ -166,6 +170,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
         err = b.message;
         return false;
     }
+    cells_valid_ = std::min(cells_valid_, r.pos);
     return true;
 }
 
@@ -296,6 +301,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const int64_t V = g_.n_vocab;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
+    cells_valid_ = r.pos + r.n_tokens;
     if (ds_) {
         if (no_context(v)) draft_reset(r.pos + r.n_tokens);   // a rewind can put these missing rows inside the old ring
         else note_commit(*ds_, r.pos, r.n_tokens);   // batch_commit wrote them
