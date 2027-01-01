@@ -24,15 +24,6 @@ __global__ void k_add(const float* a, const float* b, float* out, int n) {
     if (i < n) out[i] = a[i] + b[i];
 }
 
-__global__ void k_late_inject(float* x, const float* d, float w0, float w1, float w2, float w3, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    x[i] += w0 * d[i];
-    x[n + i] += w1 * d[i];
-    x[2 * n + i] += w2 * d[i];
-    x[3 * n + i] += w3 * d[i];
-}
-
 __global__ void k_wsum(const float* rows, const float* w, int n_rows, int n, float* out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -328,24 +319,6 @@ void weighted_sum_late(const int32_t* ids, const kernels::ResidentTabs& held, co
                                                                                                                 out, add);
 }
 
-__global__ void k_add_late(LateRows r, int n_rows, int n, float* x) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const int t = blockIdx.y;
-    float v[8];
-#pragma unroll
-    for (int k = 0; k < 8; ++k) v[k] = k < n_rows && r.p[t * n_rows + k] != nullptr ? r.p[t * n_rows + k][i] : 0.f;
-    float s = 0.f;
-#pragma unroll
-    for (int k = 0; k < 8; ++k)
-        if (k < n_rows) s += r.w[t * n_rows + k] * v[k];
-    x[(size_t) t * n + i] += s;
-}
-
-void add_late_rows(const LateRows& rows, int n_tokens, int n_rows, int n, float* x, void* stream) {
-    k_add_late<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, n_rows, n, x);
-}
-
 __global__ void k_stage_routes(const int* ids, const float* w, int* to_ids, float* to_w, int n) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) to_w[i] = w[i];
     __threadfence_system();
@@ -466,10 +439,6 @@ void rms_norm(const float* x, const float* w, int n_tokens, int n, float eps, fl
 }
 
 void add_inplace(float* out, const float* a, int n, void* stream) { add(out, a, out, n, stream); }
-
-void late_inject(float* x, const float* d, const float* w, int n, void* stream) {
-    k_late_inject<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(x, d, w[0], w[1], w[2], w[3], n);
-}
 
 void add(const float* a, const float* b, float* out, int n, void* stream) {
     k_add<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(a, b, out, n);

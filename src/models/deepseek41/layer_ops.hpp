@@ -208,13 +208,11 @@ public:
         void* ctx = nullptr;
         float* x2 = nullptr;
         float* coef[2] = {nullptr, nullptr};
-        const float* coef_a = nullptr;   // the attention sublayer's mixes (LAB_LATE_HC)
         int n_x2 = 0, n_coef = 0;
     };
     virtual void set_ghost(const Ghost* g) { (void) g; }
-    /// lab: LAB_LATE_RAM=x: may this window's weak experts from RAM (all below the part x of their tokens' weight) join one layer late? Called
-    /// before each window; ends what a failed one left behind.
-    virtual void set_late(bool on) { (void) on; }
+    /// lab: called before each window; ends the last one's books and, when it failed, the experts it left to a later layer (LAB_PLAN_LATE).
+    virtual void end_late() {}
     /// lab: stage_ids, and the ids' weights beside them.
     virtual void stage_routes(int T, const int32_t* ids, const float* w, void* stream) { (void) w; stage_ids(T, ids, stream); }
     /// Whether another layer may be looked at before the reads land.

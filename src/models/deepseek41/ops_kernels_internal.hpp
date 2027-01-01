@@ -124,7 +124,7 @@ struct CardScratch {
     ExpertPlan* h_plan = nullptr;
     int32_t *h_ids = nullptr, *d_ids_host = nullptr;
     int32_t *h_wants = nullptr, *d_wants_host = nullptr;   // lab: route_wants
-    float *h_rw = nullptr, *d_rw_host = nullptr;           // lab: LAB_LATE_RAM: the routed weights beside the ids
+    float *h_rw = nullptr, *d_rw_host = nullptr;           // lab: LAB_PLAN_LATE: the routed weights beside the ids
     float *h_late[2] = {}, *d_late[2] = {};                // lab: the late experts' rows, of even and of odd layers
     float* d_pend[2] = {};                                 // lab: LAB_PLAN_LATE: their weights, on the card
     float *h_logits = nullptr, *d_logits_host = nullptr;   // lab: LAB_TRACE_L, the router's logits of a window
@@ -356,11 +356,7 @@ public:
     bool late_open_ = false;   // the last layer left its experts from RAM to the next one's sum: the pool may still be at them
     bool named_ = false;   // lab: LAB_WARM: this layer's head names the next layer's experts
     void set_ghost(const Ghost* g) override { ghost_ = g; }
-    static float late_ram() {
-        static const float x = [] { const char* v = std::getenv("LAB_LATE_RAM"); return v != nullptr ? (float) std::atof(v) : 0.f; }();
-        return x;
-    }
-    void set_late(bool on) override;
+    void end_late() override;
     void stage_routes(int T, const int32_t* ids, const float* w, void* stream) override {
         if (sc_->d_rw_host == nullptr) return stage_ids(T, ids, stream);
         deepseek41::stage_routes(ids, w, d_ids_host_, sc_->d_rw_host, T * g_.n_used, stream);
@@ -476,9 +472,6 @@ private:
     bool gap_marked_ = false;   // next_head put the copies' mark in front of the next layer already
     // lab: the look ahead
     const Ghost* ghost_ = nullptr;
-    LateRows late_ram_{};       // LAB_LATE_RAM: the last layer's late rows, still being computed
-    int late_ram_n_ = 0;        // how many experts (0: nothing is out)
-    bool late_ram_on_ = false;
     // lab: a layer's books (the experts that earned a place on the card, the copies there, the wishes of the background loader): done by the host once
     // the next layer is launched, not before (LAB_BOOKS=0: at once, as it was)
     struct Books {
@@ -490,13 +483,6 @@ private:
     void keep_books(int tl, int T, const core::ExpertTier::Lookup& lk, const int32_t* ids, int n, bool promote, int pieces, cudaStream_t st);
     void settle();
     float *gh_x2_ = nullptr, *gh_coef_ = nullptr, *gh_w_ = nullptr, *gh_sum_ = nullptr, *gh_zero_ = nullptr;
-    bool late_buffers(std::string& err);   // lab: LAB_LATE
-    float *late_acc_ = nullptr, *late_w_ = nullptr, *late_zero_ = nullptr;
-    std::vector<uint8_t> late_used_;       // [layer] late parts wait for its sum
-    struct LatePart { int from, to; float w[4]; };   // LAB_LATE_HC: the part of layer `from` and how much of it each stream holds by now
-    std::vector<LatePart> late_parts_;
-    float late_post_[4] = {};
-    bool late_carry(int il, void* stream, std::string& err);
     int32_t* gh_sel_ = nullptr;
     std::vector<float> gh_x_;
     std::chrono::steady_clock::time_point gh_t0_{};

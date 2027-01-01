@@ -15,8 +15,6 @@ void add_inplace(float* out, const float* a, int n, void* stream);
 
 /// out[i] = a[i] + b[i].
 void add(const float* a, const float* b, float* out, int n, void* stream);
-/// lab: x[s][i] += w[s] * d[i] for the 4 streams of one token.
-void late_inject(float* x, const float* d, const float* w, int n, void* stream);
 
 /// dst[0..n_words) = src[0..n_words) as a kernel, so mapped host memory reaches the device without a copy-engine job.
 void copy_words(const void* src, void* dst, int n_words, void* stream);
@@ -98,13 +96,7 @@ inline bool comes_late(const float* w, int r, int n_rows, float most) {
     return w[r] < most * sum;
 }
 
-/// lab: a window's late rows (LAB_LATE_RAM): x[t][i] += sum_k r.w[t * n_rows + k] * r.p[t * n_rows + k][i] over the entries with a pointer.
-constexpr int kLateRows = 96;
-struct LateRows {
-    const float* p[kLateRows];
-    float w[kLateRows];
-};
-void add_late_rows(const LateRows& rows, int n_tokens, int n_rows, int n, float* x, void* stream);
+constexpr int kLateRows = 96;   // the most entries of a window (rows times experts a token) that may come a layer later
 /// lab: the weights, then the ids of a window to mapped host memory: whoever sees an id sees its weight.
 void stage_routes(const int32_t* ids, const float* w, int32_t* to_ids, float* to_w, int n, void* stream);
 

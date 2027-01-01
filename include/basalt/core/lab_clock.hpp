@@ -34,7 +34,7 @@ struct Clock {
     long n_reads_ = 0, n_cpu_ = 0, planned = 0;
     long quick = 0;   // LAB_AUTO: windows under the quick rules
     double ms[kParts] = {}, layer_reads[4] = {};
-    long windows = 0, reads = 0, rows = 0, cpu_layers = 0, now_ = 0, late = 0;   // now_, late: the processor's experts in time and a layer late (LAB_LATE_RAM)
+    long windows = 0, reads = 0, rows = 0, cpu_layers = 0, now_ = 0;   // now_: the processor's experts
     C::time_point began = C::now(), first;           // first: when the window's first layer began
     double before = 0, after = 0;                    // ms from the window's start to there, and from its last layer to the picks (LAB_WLOG)
     static Clock& get() { thread_local Clock c; return c; }   // (LAB_PAIR: each half of a window has its own)
@@ -54,12 +54,12 @@ struct Clock {
             const double n = (double) windows, all = std::chrono::duration<double, std::milli>(now - began).count();
             double sum = 0;
             for (double x : ms) sum += x;
-            basalt::log::info("basalt", "lab clock: %.1f ms a window of %.2f rows: ids %.1f, launch %.1f, processor %.1f, drive %.1f, its experts %.1f, rest %.1f, outside %.1f | %.1f experts read in %.1f+%.1f+%.1f layers (1, 2, more), processor in %.1f, its experts %.1f and %.1f late",
+            basalt::log::info("basalt", "lab clock: %.1f ms a window of %.2f rows: ids %.1f, launch %.1f, processor %.1f, drive %.1f, its experts %.1f, rest %.1f, outside %.1f | %.1f experts read in %.1f+%.1f+%.1f layers (1, 2, more), processor in %.1f, its experts %.1f",
                          all / n, rows / n, ms[kIds] / n, ms[kLaunch] / n, ms[kCpu] / n, ms[kReadWait] / n, ms[kReadCpu] / n, ms[kRest] / n, (all - sum) / n,
-                         reads / n, layer_reads[1] / n, layer_reads[2] / n, layer_reads[3] / n, cpu_layers / n, now_ / n, late / n);
+                         reads / n, layer_reads[1] / n, layer_reads[2] / n, layer_reads[3] / n, cpu_layers / n, now_ / n);
             for (double& x : ms) x = 0;
             for (double& x : layer_reads) x = 0;
-            windows = reads = rows = cpu_layers = now_ = late = 0;
+            windows = reads = rows = cpu_layers = now_ = 0;
             began = now;
         }
         ++windows;

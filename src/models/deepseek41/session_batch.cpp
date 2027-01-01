@@ -276,7 +276,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     // lab: LAB_PLAN: as in a lone window (step_impl); never what the last window left behind
     const auto plan_window = [&] {
         if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router on this card's stream
-        ops_->set_late(false);
+        ops_->end_late();
         ops_->set_two_windows(!allow_cross_stage);
         const bool plan = core::ExpertTier::lab_plan() && R * g_.n_used <= CardPlan::kMax && lossy_ && lossy_->card_addrs(0) != nullptr && !lossy_->waits_for_reads();
         ops_->set_plan(plan ? ids_ : nullptr);

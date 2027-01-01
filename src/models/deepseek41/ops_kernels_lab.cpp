@@ -372,12 +372,10 @@ void KernelOps::settle() {
     if (tier_->learning()) learn_wants(books_.tl, books_.T, books_.ids, books_.n);
 }
 
-void KernelOps::set_late(bool on) {
+void KernelOps::end_late() {
     settle();
-    if ((late_ram_n_ > 0 || late_open_) && tier_) tier_->finish_cpu();   // a window that failed
+    if (late_open_ && tier_) tier_->finish_cpu();   // a window that failed
     late_open_ = false;
-    late_ram_n_ = 0;
-    late_ram_on_ = on && late_ram() > 0.f && sc_ && sc_->h_rw != nullptr && tier_ && !tier_->waits_for_reads();   // not in a reply's first tokens (LAB_WAIT_START)
 }
 
 // lab: the window's missing experts by the plain routing, the first choices of all rows before the second ones. They were
