@@ -438,25 +438,49 @@ bool ExpertTier::lend_unique(uint64_t miss) {
         return false;
     }
     count_live();
+    const bool complete = freed >= miss;
     basalt::log::info(s_.area.c_str(), "VRAM expert tier lends %.2f GiB of unique homes to RAM; %zu homes stay off-card%s",
                       (double) freed / 1073741824.0, unique_lent_.size(),
-                      freed >= miss ? "" : " (short of the prompt's ask; the chunk plans from what freed)");
-    return freed >= miss;
+                      complete ? "" : " (short of the prompt's ask; the chunk plans from what freed)");
+    return !unique_lent_.empty();
 }
 
 bool ExpertTier::restore_unique_lent(std::string& err) {
     if (unique_lent_.empty()) return true;
     if (cache_.mapped_bytes() < cache_.full_mapped_bytes()) {
+        uint64_t free_b = 0, total_b = 0;
         std::string why;
-        ++backing_epoch_;
-        if (!cache_.grow(cache_.full_mapped_bytes(), why)) {
-            err = s_.name + ": failed to remap lent unique homes: " + why;
-            tier_failed_ = true;
+        if (!core::device_memory(-1, free_b, total_b, why)) {
+            err = s_.name + ": cannot query the free device memory: " + why;
             return false;
         }
-        count_live();
+        const bool v8_tier = any_per_expert();
+        const uint64_t mod_room = (v8_tier && token_ > 0) ? std::min<uint64_t>(modules_, 128ull << 20) : modules_;
+        const uint64_t reclaim_room = homes_.main > 0 ? reserve_ : (mod_room > 0 ? std::min(reserve_, mod_room) : reserve_);
+        const uint64_t keep = (v8_tier && token_ > 0) ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_);
+        const int64_t mapped = cache_.mapped_bytes(), lent = cache_.full_mapped_bytes() - mapped;
+        const bool all = free_b >= keep + (uint64_t) lent;
+        const int64_t room = all ? lent : free_b > keep ? (int64_t) (free_b - keep) : 0;
+        if (room > 0) {
+            std::string e;
+            ++backing_epoch_;
+            const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);
+            count_live();
+            if (!ok) basalt::log::warn(s_.area.c_str(), "VRAM expert tier partially takes back unique homes: %s", e.c_str());
+        }
     }
+    const int64_t mapped_slots = cache_.slots_within(cache_.mapped_bytes());
+    std::vector<UniqueLent> restoring, pending;
+    restoring.reserve(unique_lent_.size());
     for (const UniqueLent& u : unique_lent_) {
+        if (phys_[(size_t) u.slot] < mapped_slots) restoring.push_back(u);
+        else pending.push_back(u);
+    }
+    if (restoring.empty()) {
+        unique_lent_ = std::move(pending);
+        return true;
+    }
+    for (const UniqueLent& u : restoring) {
         const uint64_t bytes = blob_bytes_at(u.layer, u.expert);
         if (const cudaError_t ce = cudaMemcpyAsync(const_cast<uint8_t*>(slot_ptr(u.slot)), place_ptr(u.layer, u.place),
                                                    (size_t) bytes, cudaMemcpyHostToDevice, copy_stream_); ce != cudaSuccess) {
@@ -470,14 +494,17 @@ bool ExpertTier::restore_unique_lent(std::string& err) {
         tier_failed_ = true;
         return false;
     }
-    for (const UniqueLent& u : unique_lent_) {
+    for (const UniqueLent& u : restoring) {
         const size_t idx = (size_t) u.layer * n_expert_ + (size_t) u.expert;
         owner_[(size_t) u.slot] = u.expert;
         res_[idx] = u.slot;
         ram_idx_[idx] = -1;
         unique_swap_places_[(size_t) u.layer].push_back(u.place);
     }
-    unique_lent_.clear();
+    unique_lent_ = std::move(pending);
+    if (!unique_lent_.empty())
+        basalt::log::info(s_.area.c_str(), "VRAM expert tier takes back %zu of its lent unique homes; %zu stay in RAM places",
+                          restoring.size(), unique_lent_.size());
     return true;
 }
 

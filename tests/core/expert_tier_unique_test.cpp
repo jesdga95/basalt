@@ -161,6 +161,31 @@ int main() {
         CHECK(tier.lend(need));
         CHECK(tier.slots() < before_slots);
         CHECK(on_card() < before_card);
+        const int64_t lent_slots = tier.slots();
+        const int lent_card = on_card();
+        check_bytes();
+        // Simulate the caches keeping the freed room: reclaim leaves lent homes in their RAM places without failing.
+        tier.set_free_floor((int64_t) (free_b >> 20) + 16);
+        CHECK(tier.reclaim(err));
+        CHECK(!tier.tier_failed());
+        CHECK(tier.slots() == lent_slots);
+        CHECK(on_card() == lent_card);
+        check_bytes();
+        // Once the room is free again, reclaim restores every home and slot.
+        tier.set_free_floor(-1);
+        CHECK(tier.reclaim(err));
+        CHECK(tier.slots() == before_slots);
+        CHECK(on_card() == before_card);
+        check_bytes();
+        // Asking for more than the arena can free still reports the homes that moved (true) and stays reclaimable.
+        size_t free_b2 = 0, total_b2 = 0;
+        CHECK(cudaMemGetInfo(&free_b2, &total_b2) == cudaSuccess);
+        const uint64_t need2 = free_b2 > tier.free_floor()
+                                   ? (uint64_t) free_b2 - tier.free_floor() + arena * 2
+                                   : arena * 2;
+        CHECK(tier.lend(need2));
+        CHECK(tier.slots() < before_slots);
+        CHECK(on_card() < before_card);
         check_bytes();
         CHECK(tier.reclaim(err));
         CHECK(tier.slots() == before_slots);
@@ -168,7 +193,7 @@ int main() {
         check_bytes();
         std::printf("expert_tier_unique_test: %s ok (main=%d, spill=%lld, lent_card=%d/%d)\n",
                     spec.name.c_str(), tier.main_card_homes(), (long long) tier.spill().experts,
-                    on_card(), before_card);
+                    lent_card, before_card);
     }
 
     cudaFreeHost(h_rows);
