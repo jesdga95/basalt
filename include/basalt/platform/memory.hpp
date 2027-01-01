@@ -628,14 +628,18 @@ void free_reclaimable(void* p, size_t bytes) noexcept;
 void release_free_heap();
 /// A mapped file view the guard gives back (drop_mapped_view) when a reading comes within 1 GiB of its floor, then
 /// reads again; see reclaim_due for when it gives back again.
-/// Windows keeps a view's pages in the process once read and does not count them as available, where Linux counts
+/// Windows keeps a view's pages in the process once read and does not count them as available, where native Linux counts
 /// them in MemAvailable; without this the guard would stop a request over pages the OS can reclaim.
+/// `path` and `file_off` identify the same file range for WSL2's page-cache release; they can be omitted elsewhere.
 /// A null `base` withdraws the view; once that returns, the guard no longer touches it, so it can be unmapped.
-void ram_guard_reclaim_view(const void* base, uint64_t bytes);
+void ram_guard_reclaim_view(const void* base, uint64_t bytes, const std::string& path = "", uint64_t file_off = 0);
 
 /// Gives that view back now, whatever the reading: for an admission that needs more free RAM than the guard's lead
 /// covers (a long conversation's image), so that it is not refused over pages the OS can reclaim.
 void ram_guard_reclaim_now();
+
+/// Gives the view back between requests on WSL2, whose host does not receive the guest's reclaimable view pages.
+void ram_guard_reclaim_between_requests();
 
 /// Whether the OS file cache could keep the `read_bytes` the expert file is read for, beside
 /// `arena_bytes` of RAM held by the engine's own copy of the experts and `margin` for everything else, with `avail`

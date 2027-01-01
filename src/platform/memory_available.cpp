@@ -3,6 +3,8 @@
 // RAM guard.
 #include "memory_internal.hpp"
 
+#include "basalt/platform/file.hpp"
+
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -644,11 +646,11 @@ struct RamGuardState {
     std::mutex judge_mu;               // one judgement at a time: the guard's thread, or an unpause
     RamLevel judged = RamLevel::Ok;    // the level the last judgement left (under judge_mu)
     BelowFloorClock below;             // how long the reading has been below the floor (under judge_mu)
-#if defined(_WIN32)
     std::mutex reclaim_mu;             // held per chunk, so a withdrawn view is not touched afterwards
     const void* reclaim_base = nullptr;
     uint64_t reclaim_bytes = 0;
-#endif
+    int reclaim_fd = -1;               // the same file, for WSL2's page-cache release after unmapping a chunk
+    uint64_t reclaim_file_off = 0;
 };
 
 RamGuardState& ram_guard() {
@@ -716,10 +718,12 @@ void guard_judge(const HostMemory& hm, bool have_hm, uint64_t fallback_avail = 0
 }
 #if defined(_WIN32)
 constexpr uint64_t kReclaimLead = 1ull << 30;       // how far above the floor the guard gives the view back
+#endif
 constexpr uint64_t kReclaimChunk = 256ull << 20;    // bytes given back per lock hold
 
 // Gives the registered view back in chunks, releasing the lock between them so a withdrawal waits for one chunk.
-void reclaim_view_now() {
+void reclaim_view_now(bool file_cache = false) {
+    (void) file_cache;
     RamGuardState& g = ram_guard();
     const void* base;
     uint64_t bytes;
@@ -731,26 +735,43 @@ void reclaim_view_now() {
     for (uint64_t off = 0; base != nullptr && off < bytes; off += kReclaimChunk) {
         std::lock_guard<std::mutex> lock(g.reclaim_mu);
         if (g.reclaim_base != base) return;
-        (void) drop_mapped_view(base, bytes, off, std::min(kReclaimChunk, bytes - off));
+        const uint64_t n = std::min(kReclaimChunk, bytes - off);
+        if (!drop_mapped_view(base, bytes, off, n)) continue;
+#if !defined(_WIN32)
+        if (file_cache && g.reclaim_fd >= 0) advise_dontneed(g.reclaim_fd, g.reclaim_file_off + off, n);
+#endif
     }
 }
-#endif
 }  // namespace
 
-void ram_guard_reclaim_view(const void* base, uint64_t bytes) {
-#if defined(_WIN32)
+void ram_guard_reclaim_view(const void* base, uint64_t bytes, const std::string& path, uint64_t file_off) {
+    const bool valid = base != nullptr && bytes > 0;
+#if !defined(_WIN32)
+    const int fd = valid && !path.empty() && host_os_name() == "WSL2" ? open_fd_utf8(path) : -1;
+#else
+    (void) path, (void) file_off;
+#endif
     RamGuardState& g = ram_guard();
     std::lock_guard<std::mutex> lock(g.reclaim_mu);
-    g.reclaim_base = bytes > 0 ? base : nullptr;
-    g.reclaim_bytes = g.reclaim_base != nullptr ? bytes : 0;
-#else
-    (void) base, (void) bytes;   // MemAvailable already counts a view's pages
+    g.reclaim_base = valid ? base : nullptr;
+    g.reclaim_bytes = valid ? bytes : 0;
+#if !defined(_WIN32)
+    if (g.reclaim_fd >= 0) close_fd(g.reclaim_fd);
+    g.reclaim_fd = valid ? fd : -1;
+    g.reclaim_file_off = valid ? file_off : 0;
 #endif
 }
 
 void ram_guard_reclaim_now() {
 #if defined(_WIN32)
     reclaim_view_now();
+#endif
+}
+
+void ram_guard_reclaim_between_requests() {
+#if !defined(_WIN32)
+    static const bool wsl = host_os_name() == "WSL2";
+    if (wsl) reclaim_view_now(true);
 #endif
 }
 

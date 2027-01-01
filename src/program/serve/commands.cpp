@@ -198,6 +198,7 @@ Flow Runtime::dispatch() {
             if (!batch_on()) {
                 stats_peer_slots();
                 slot_session(0).between_requests();
+                basalt::platform::ram_guard_reclaim_between_requests();
             }
             return Flow::next;
         }
@@ -396,7 +397,10 @@ Flow Runtime::dispatch() {
     const BusyScope busy_scope("request");
     const BusyClock busy(busy_s, busy_on, busy_from);
     const Flow flow = run_request();
-    if (flow == Flow::next && !batch_on()) slot_session(0).between_requests();
+    if (flow == Flow::next && !batch_on()) {
+        slot_session(0).between_requests();
+        basalt::platform::ram_guard_reclaim_between_requests();
+    }
     return flow;
 }
 
