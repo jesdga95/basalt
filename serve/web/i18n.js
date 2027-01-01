@@ -41,7 +41,8 @@
   var tags = { en: 'en-US', ar: 'ar-u-nu-latn', es: 'es-ES', fr: 'fr-FR', hu: 'hu-HU', it: 'it-IT', ko: 'ko-KR', ru: 'ru-RU', tr: 'tr-TR', zh: 'zh-CN' };
   // right-to-left languages: <html dir> follows the language, and the page's stylesheet mirrors its layout under [dir="rtl"]
   var rtl = { ar: true };
-  var stored = localStorage.getItem('basalt-lang');
+  var stored = null;
+  try { stored = localStorage.getItem('basalt-lang'); } catch (_) { /* private mode */ }
   var browser = (navigator.language || '').toLowerCase().split('-')[0];
   var lang = files[stored] ? stored : files[browser] ? browser : 'en';
   var listeners = [];
@@ -95,7 +96,7 @@
   // the switch itself, once the dictionary is loaded
   function switchTo(code) {
     if (code === lang) return;
-    localStorage.setItem('basalt-lang', code);
+    try { localStorage.setItem('basalt-lang', code); } catch (_) { /* private mode: for this page */ }
     lang = code;
     window.BTI18N.lang = code; window.BTI18N.tag = tags[code];
     document.documentElement.lang = code;

@@ -105,7 +105,7 @@ const serveDir = path.join(__dirname, "..");
 // A fake page runs the inline language list and then the loader. The dictionary of the language in use is
 // written in with document.write and runs at once; a pick appends its file, which runs when settle() releases it
 // (at once, unless hold is set). A file listed in `missing` fails to load.
-function loadLoader({ stored, language, hold = false, missing = [] } = {}) {
+function loadLoader({ stored, language, hold = false, missing = [], localStorage } = {}) {
   const textEl = {
     childNodes: [{ nodeType: 3 }], firstChild: { nodeType: 3 }, textContent: "old",
     getAttribute: () => "hero.decode", setAttribute() {},
@@ -118,7 +118,7 @@ function loadLoader({ stored, language, hold = false, missing = [] } = {}) {
   const ctx = { console, reloads: 0, saved: {}, written: [], appended: [], pending: [], hold };
   ctx.window = ctx;
   ctx.location = { reload() { ctx.reloads++; } };
-  ctx.localStorage = { getItem: k => (k === "basalt-lang" && stored) || null, setItem(k, v) { ctx.saved[k] = v; } };
+  ctx.localStorage = localStorage || { getItem: k => (k === "basalt-lang" && stored) || null, setItem(k, v) { ctx.saved[k] = v; } };
   ctx.navigator = { language };
   const run = src => {
     const file = path.join(serveDir, src);
@@ -533,6 +533,30 @@ for (const [opts, code] of [[{ language: "en-US" }, "en"], [{ stored: "ru", lang
   assert.equal(ctx.BTI18N.lang, "en");
   assert.equal(ctx.saved["basalt-lang"], undefined);
   assert.equal(ctx.BTI18N.names.it, "Italiano", "the menu still lists the language");
+}
+
+// Blocked localStorage (private or sandboxed contexts): load falls back to browser/English and setLang still switches.
+{
+  const deny = () => { const err = new Error("storage blocked"); err.name = "SecurityError"; throw err; };
+  const blocked = { getItem: deny, setItem: deny };
+  const fallback = loadLoader({ language: "de-DE", localStorage: blocked });
+  assert.equal(fallback.BTI18N.lang, "en");
+  assert.equal(fallback.BTI18N.tag, "en-US");
+  const ctx = loadLoader({ language: "es-MX", localStorage: blocked });
+  assert.equal(ctx.BTI18N.lang, "es");
+  assert.equal(ctx.BTI18N.tag, "es-ES");
+  assert.equal(ctx.document.documentElement.lang, "es");
+  const seen = [];
+  ctx.BTI18N.onChange(code => seen.push(code));
+  ctx.BTI18N.setLang("ar");
+  assert.equal(ctx.BTI18N.lang, "ar");
+  assert.equal(ctx.BTI18N.tag, "ar-u-nu-latn");
+  assert.equal(ctx.document.documentElement.lang, "ar");
+  assert.equal(ctx.document.documentElement.dir, "rtl");
+  assert.equal(ctx.titleEl.attrs.title, "الأسعار والإجماليات");
+  assert.deepEqual(seen, ["ar"]);
+  assert.equal(ctx.saved["basalt-lang"], undefined);
+  assert.equal(ctx.reloads, 0);
 }
 
 // No module reloads the page to change language, and every module that draws strings subscribes.
