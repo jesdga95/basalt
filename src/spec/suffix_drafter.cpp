@@ -33,7 +33,8 @@ void SuffixDrafter::reset() {
     dirty_.clear();
     used_[0] = used_[1] = 0;
     last_match_ = 0;
-    cursor_next_ = 0;
+    cursor_ = {};
+    renames_ = {};
 }
 
 void SuffixDrafter::grow() {
@@ -61,7 +62,9 @@ void SuffixDrafter::sync_prefix(const int32_t* tokens, size_t n, bool extend) {
     if (!extend) reset();
     last_match_ = 0;
     // A synchronized history is a fresh index: the cursor names a position in the history it was found in.
-    cursor_next_ = 0;
+    cursor_ = {};
+    renames_ = {};
+    renames_.prompt = n;
     const size_t h = hist_.size();
     if (n > h) append(tokens + h, n - h);
 }
@@ -83,7 +86,9 @@ bool SuffixDrafter::sync_and_append(const int32_t* tokens, size_t n, int32_t pic
         // The copy brings prepared's cursor along, and this drafter's own names the history it is leaving: admission
         // hands out a fresh index with no cursor, and the caller's next propose() searches one out - an append only
         // advances a cursor a search established, it never establishes one.
-        cursor_next_ = 0;
+        cursor_ = {};
+        renames_ = {};
+        renames_.prompt = n;
         return true;
     }
     sync_prefix(tokens, n, extend);
@@ -117,16 +122,83 @@ SuffixDrafter::Slot* SuffixDrafter::find_slot(std::vector<Slot>& table, uint64_t
     return nullptr;                                         // table full: the history outgrew its capacity
 }
 
+template <class At> int32_t SuffixDrafter::expect(Cursor& c, const At& at, size_t end) const {
+    for (int i = 0; c.rename < 0 && c.next < renames_.prompt && i < kRenames; ++i) {
+        const Rename& r = renames_.kept[i];
+        int k = 0;
+        while (k < r.n_from && c.next + (size_t) k < end && at(c.next + (size_t) k) == r.from[k]) ++k;
+        if (k > 0 && k == r.n_from) c.rename = i;
+    }
+    return c.rename < 0 ? at(c.next) : renames_.kept[c.rename].to[c.written];
+}
+
+template <class At> bool SuffixDrafter::follow(Cursor& c, int32_t token, const At& at, size_t end) const {
+    if (c.next >= end || expect(c, at, end) != token) return false;
+    ++c.match;
+    if (c.rename < 0) {
+        ++c.next;
+    } else if (const Rename& r = renames_.kept[c.rename]; ++c.written == r.n_to) {
+        c.next += (size_t) r.n_from;
+        c.rename = -1;
+        c.written = 0;
+    }
+    return true;
+}
+
+template <class At> int SuffixDrafter::read(Cursor c, const At& at, size_t end, int max_k, int32_t* out) const {
+    int k = 0;
+    while (k < max_k && c.next < end) {
+        out[k] = expect(c, at, end);
+        follow(c, out[k++], at, end);
+    }
+    return k;
+}
+
+void SuffixDrafter::learn_rename() {
+    // Three tokens of the source standing in the reply again end the break. What lies before them is the rename.
+    constexpr int kResync = 3;
+    const int n_to = (int) (hist_.size() - renames_.reply) - kResync;
+    if (n_to < 0) return;
+    const int32_t *from = hist_.data() + renames_.source, *to = hist_.data() + renames_.reply;
+    const int max_from = (int) std::min<int64_t>(kRenameLen, (to - from) - kResync);   // the source ends where the reply went on
+    int n_from = 0;
+    while (n_from <= max_from && !std::equal(to + n_to, to + n_to + kResync, from + n_from)) ++n_from;
+    if (n_from > max_from && n_to < kRenameLen) return;   // not yet
+    renames_.source = 0;
+    if (n_from == 0 || n_from > max_from || n_to == 0) return;
+    Rename* r = std::find_if(renames_.kept, renames_.kept + kRenames, [&](const Rename& x) {
+        return x.n_from == 0 || (x.n_from == n_from && std::equal(from, from + n_from, x.from));
+    });
+    if (r == renames_.kept + kRenames) {
+        r = &renames_.kept[renames_.evict];
+        renames_.evict = (renames_.evict + 1) % kRenames;
+    }
+    if (cursor_.rename == (int) (r - renames_.kept)) cursor_ = {};
+    std::copy_n(from, n_from, r->from);
+    std::copy_n(to, n_to, r->to);
+    r->n_from = n_from;
+    r->n_to = n_to;
+}
+
 void SuffixDrafter::append(const int32_t* tokens, size_t n) {
+    const auto at = [this](size_t q) { return hist_[q]; };
     for (size_t i = 0; i < n; ++i) {
         // The appended token is the source's next token while the generation follows it; one token off and the
         // cursor no longer names a source, so it goes. Compared before push_back: at a lag of one the cursor sits
         // on the token just pushed, not on the source position it left.
-        if (cursor_next_ != 0) {
-            if (cursor_next_ < hist_.size() && hist_[cursor_next_] == tokens[i]) ++cursor_next_;
-            else cursor_next_ = 0;
+        // A rename the reply does not follow is forgotten; where the reply keeps the old name, the copy goes on.
+        while (cursor_.next != 0 && !follow(cursor_, tokens[i], at, hist_.size())) {
+            if (cursor_.rename >= 0) renames_.kept[cursor_.rename].n_from = 0;
+            if (cursor_.rename >= 0 && cursor_.written == 0) {
+                cursor_.rename = -1;
+                continue;
+            }
+            renames_.source = cursor_.next < renames_.prompt ? cursor_.next : 0;
+            renames_.reply = hist_.size() - (size_t) cursor_.written;
+            cursor_ = {};
         }
         hist_.push_back(tokens[i]);
+        if (renames_.source != 0) learn_rename();
         const size_t end = hist_.size() - 1;
         if (end < 2) continue;
         if (std::max(used_[0], used_[1]) * 2 >= mask_ + 1) grow();   // up to max_cap_, the load factor stays <= 0.5
@@ -155,21 +227,13 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     if (n < 4 || max_k <= 0) return 0;
     const size_t cur = n - 1;
     // Read on from the position the last proposal used while the history still reproduces it: no search, and no
-    // chance of answering with another occurrence of the same suffix. The source has to still clear min_match_,
-    // the same bar the search has: below it the cursor is dropped and the search below decides. propose() does not
-    // move the cursor here - serve calls it twice in a round (a launch-skip check, then the draft itself) with no
-    // append() between, and a cursor that moved would hand the second call a proposal shifted by the first one's length.
-    if (cursor_next_ != 0 && cursor_next_ <= cur) {
-        int len = 0;
-        while (len < max_match_ && cursor_next_ > (size_t) len &&
-               hist_[cursor_next_ - 1 - (size_t) len] == hist_[cur - (size_t) len]) ++len;
-        if (len >= min_match_) {
-            last_match_ = len;
-            int k = 0;
-            for (size_t q = cursor_next_; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
-            return k;
-        }
-        cursor_next_ = 0;
+    // chance of answering with another occurrence of the same suffix. propose() does not move the cursor here - serve
+    // calls it twice in a round (a launch-skip check, then the draft itself) with no append() between, and a cursor
+    // that moved would hand the second call a proposal shifted by the first one's length.
+    const auto at = [this](size_t q) { return hist_[q]; };
+    if (cursor_.next != 0 && cursor_.next <= cur) {
+        last_match_ = std::min(cursor_.match, max_match_);
+        return read(cursor_, at, n, max_k, out);
     }
     // The trigram slot holds only the newest repeats of a common trigram; the long slot keeps the repeats of the last
     // LONG_ORDER tokens, so an older source of a quoted stretch survives there. Longest match wins, the long slot's first.
@@ -189,18 +253,15 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
             if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
         }
     }
-    if (best_len < min_match_) {
-        cursor_next_ = 0;
-        return 0;
-    }
+    cursor_ = {};
+    if (best_len < min_match_) return 0;
     last_match_ = best_len;
     // The next round reads on from where this proposal starts: append() hands back hist_[best_end + 1] first, so
     // the cursor advances one token per accepted one while the history reproduces the source.
-    cursor_next_ = best_end + 1;
-    int k = 0;
+    cursor_.next = best_end + 1;
+    cursor_.match = best_len;
     // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
-    for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
-    return k;
+    return read(cursor_, at, n, max_k, out);
 }
 
 const SuffixDrafter::Slot* SuffixDrafter::find_slot_ro(const std::vector<Slot>& table, uint64_t key) const {
@@ -222,26 +283,15 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
     };
     // A live cursor predicts the continuation of the source it locked onto. Run the same advance append() does -
     // the source may run on into the hypothetical tokens themselves, exactly as it may into the accepted ones -
-    // and report the match the next propose() re-verifies backwards at its tail, so a launch-skip check and the
-    // draft it stands for cannot report different matches. The bar is the search's own: below min_match_ the
-    // cursor is dropped and the search decides, exactly as it does after a real append.
-    if (cursor_next_ != 0) {
-        size_t pos = cursor_next_;
+    // and report the match the next propose() reports, so a launch-skip check and the draft it stands for cannot
+    // report different matches. Once the source breaks, the search decides.
+    if (cursor_.next != 0) {
+        Cursor c = cursor_;
         bool live = true;
-        for (size_t i = 0; i < extra_n; ++i) {
-            if (pos < base_n + i && at(pos) == extra[i]) ++pos;
-            else { live = false; break; }
-        }
-        if (live && pos <= cur) {
-            int len = 0;
-            while (len < max_match_ && pos > (size_t) len &&
-                   at(pos - 1 - (size_t) len) == at(cur - (size_t) len)) ++len;
-            if (len >= min_match_) {
-                if (match_out) *match_out = len;
-                int k = 0;
-                for (size_t q = pos; q <= cur && k < max_k; ++q) out[k++] = at(q);
-                return k;
-            }
+        for (size_t i = 0; i < extra_n && live; ++i) live = follow(c, extra[i], at, base_n + i);
+        if (live && c.next <= cur) {
+            if (match_out) *match_out = std::min(c.match, max_match_);
+            return read(c, at, tot, max_k, out);
         }
     }
     const uint64_t tri_key = [&] {
@@ -278,9 +328,9 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
     }
     if (best_len < min_match_) return 0;
     if (match_out) *match_out = best_len;
-    int k = 0;
-    for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = at(q);
-    return k;
+    Cursor c;
+    c.next = best_end + 1;
+    return read(c, at, tot, max_k, out);
 }
 
 // Look for a repeated layout in committed output. At least half the positions must be identical in
