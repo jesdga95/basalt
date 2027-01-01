@@ -33,6 +33,7 @@ constexpr int64_t kStageRows = 16384;              // (token, slot) rows one exp
 constexpr int kStageExperts = 32;                  // experts staged per launch, two launches in flight
 constexpr int kStqAhead = 128;                     // experts of the next layer an STQ read on one card copies ahead of it, at most
 constexpr int kStqAheadFrom = 1536;                // ... in chunks of at least this many tokens: shorter ones leave the link too little idle time
+constexpr double kStqAheadFit = 0.8;               // ... and the part of the time before a layer reads them that the copies may take
 constexpr int kRing = 5;                           // layers of file experts read ahead
 constexpr int kRingPieces = kRing * 48;            // most experts the pinned ring of those reads holds
 constexpr size_t kFileBatch = 8;                   // active STQ experts per read submission
@@ -264,12 +265,21 @@ inline uint64_t stq_ahead_bytes(const Dims& d, int chunk) {
     return d.native_experts || d.stq_dq_bytes == 0 || chunk < kStqAheadFrom ? 0 : (uint64_t) kStqAhead * d.expert_blob_bytes;
 }
 
-/// How many experts of a layer of `rows` tokens to copy ahead. The layer waits for all of them, so the count is what the
-/// time before it holds and what the pick is worth: kStqAhead where the prompt's last chunk ran the layer (`history`: the
-/// pick goes by its rows), half of that on a prompt's first chunk, where the pick is the tier's order of use alone and fewer
-/// of the copies are used; never more than an expert for every 32 rows, which a short chunk's time holds.
+/// The most experts of a layer of `rows` tokens to copy ahead; stq_ahead_fit says how many of them there is time for. The
+/// layer waits for all of them, so this is what the pick is worth: kStqAhead where the prompt's last chunk ran the layer
+/// (`history`: the pick goes by its rows), half of that on a prompt's first chunk, where the pick is the tier's order of use
+/// alone and fewer of the copies are used; never more than an expert for every 32 rows, which a short chunk's time holds.
 inline int stq_ahead_count(int rows, bool history) {
     return std::min(history ? kStqAhead : kStqAhead / 2, rows / 32);
+}
+
+/// How many of those the link brings before the next layer reads them: what fits kStqAheadFit of the time it had for the last
+/// ones, `window_row_ms` a row of the layer, at `copy_ms` an expert. Before both are measured (0) a small first guess; never
+/// none, as a layer without copies measures nothing.
+inline int stq_ahead_fit(int cap, int rows, double window_row_ms, double copy_ms) {
+    if (cap <= 0) return 0;
+    const double fit = copy_ms > 0 ? kStqAheadFit * window_row_ms * rows / copy_ms : rows / 256.0;
+    return fit < cap ? std::max(1, (int) fit) : cap;
 }
 
 /// The experts of a layer to copy ahead, at most `cap`, in the order they are copied: those the last chunk had rows for

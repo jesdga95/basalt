@@ -283,6 +283,14 @@ private:
     std::vector<std::vector<uint32_t>> rows_seen_;    // [tier layer][expert] rows it had in the last chunk that ran the layer
     cudaEvent_t nx_ready_ = nullptr, nx_free_ = nullptr;
     bool nx_tried_ = false;
+    // What the count follows. Two sets of events by layer parity: the copies start, they end, the layer they are for reads them.
+    struct AheadTimes {
+        cudaEvent_t start = nullptr, end = nullptr, need = nullptr;
+        int layer = -1, copies = 0, rows = 0;
+        bool needed = false;
+    } nx_times_[2];
+    double nx_copy_ms_ = 0, nx_window_row_ms_ = 0;    // an expert's copy; from the copies' start to the need, a row of the layer
+    void read_ahead_times(AheadTimes& t);
     void take_ahead();
     void stq_copy_ahead(int il, cudaStream_t st);
     prefillp::EarlyExperts early_;

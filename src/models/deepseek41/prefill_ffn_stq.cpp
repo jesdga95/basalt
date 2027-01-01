@@ -154,6 +154,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     }
     if (nx_buf_) {
         for (int e = 0; e < NE; ++e) rows_seen_[(size_t) tl][(size_t) e] = (uint32_t) by[(size_t) e].size();
+        if (AheadTimes& t = nx_times_[(il + 1) & 1]; nx_layer_ == il && t.layer == il)   // here the layer needs its copies ahead
+            t.needed = cudaEventRecord(t.need, st) == cudaSuccess;
         if (any_nx) {   // the copies ahead have landed before anything reads them
             cudaStreamWaitEvent(st, nx_ready_, 0);
             if (dq_st_) cudaStreamWaitEvent(dq_st_, nx_ready_, 0);
@@ -690,8 +692,11 @@ void PrefillFfnImpl::stq_copy_ahead(int il, cudaStream_t st) {
     const std::vector<uint32_t>& seen = rows_seen_[(size_t) tl];
     const bool history = std::any_of(seen.begin(), seen.end(), [](uint32_t r) { return r != 0; });
     const int rows = (size_t) tl < layer_tokens_.size() ? layer_tokens_[(size_t) tl] : 0;
+    AheadTimes& times = nx_times_[il & 1];
+    read_ahead_times(times);   // of two layers ago
+    const int most = prefillp::stq_ahead_count(rows, history);
     const std::vector<int> want = prefillp::stq_ahead_pick(
-        seen, prefillp::stq_ahead_count(rows, history),
+        seen, prefillp::stq_ahead_fit(most, rows, nx_window_row_ms_, nx_copy_ms_),
         [&](int e) {
             const core::ExpertTier::Source s = tier_->locate(tl, e);
             return !s.dev && !s.peer && s.pinned;
@@ -702,6 +707,8 @@ void PrefillFfnImpl::stq_copy_ahead(int il, cudaStream_t st) {
     // A call that fails leaves the layer without copies ahead: it stages its experts itself, as before.
     // this layer's products have read the buffer
     bool ok = cudaEventRecord(nx_free_, st) == cudaSuccess && cudaStreamWaitEvent(copy_, nx_free_, 0) == cudaSuccess;
+    // not where the next layer runs fewer rows than this one: the work between is then partly of the rows that end here
+    const bool timed = ok && rows == layer_tokens_[(size_t) tl - 1] && cudaEventRecord(times.start, copy_) == cudaSuccess;
     const ExpertLayer& next = m_.pack().experts[(size_t) il + 1];
     for (size_t i = 0; ok && i < want.size(); ++i) {
         const int e = want[i];
@@ -715,6 +722,31 @@ void PrefillFfnImpl::stq_copy_ahead(int il, cudaStream_t st) {
         return;
     }
     nx_layer_ = il + 1;
+    if (timed && cudaEventRecord(times.end, copy_) == cudaSuccess) {
+        times.layer = il + 1;
+        times.copies = (int) want.size();
+        times.rows = rows;
+    }
+}
+
+// Takes a set's times into the running means and frees the set. Times not in yet, or a failed call, leave the means.
+void PrefillFfnImpl::read_ahead_times(AheadTimes& t) {
+    float copies = 0, window = 0;
+    if (t.layer >= 0 && t.needed && t.rows > 0 && t.copies > 0) {
+        if (cudaEventQuery(t.end) == cudaSuccess && cudaEventQuery(t.need) == cudaSuccess &&
+            cudaEventElapsedTime(&copies, t.start, t.end) == cudaSuccess &&
+            cudaEventElapsedTime(&window, t.start, t.need) == cudaSuccess && copies > 0) {
+            const auto mean = [](double& m, double v) { m = m > 0 ? 0.5 * (m + v) : v; };
+            mean(nx_copy_ms_, copies / t.copies);
+            // a layer that waited for its Engram rows had more time than the next one will have
+            const double row_ms = std::max(0.0f, window) / t.rows;
+            mean(nx_window_row_ms_, nx_window_row_ms_ > 0 ? std::min(row_ms, 2 * nx_window_row_ms_) : row_ms);
+        } else {
+            cudaGetLastError();
+        }
+    }
+    t.layer = -1;
+    t.needed = false;
 }
 
 }  // namespace basalt::models::deepseek41

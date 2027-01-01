@@ -802,6 +802,11 @@ int main() {
         CHECK(stq_ahead_count(16384, true) == kStqAhead && stq_ahead_count(4096, true) == kStqAhead);
         CHECK(stq_ahead_count(2048, false) == 64 && stq_ahead_count(2048, true) == 64 && stq_ahead_count(3072, true) == 96);
         CHECK(stq_ahead_count(kStqAheadFrom, true) == kStqAheadFrom / 32);
+        // of those, what the link brings in the time measured: 0.8 of 0.004 ms a row at half a millisecond a copy
+        CHECK(stq_ahead_fit(64, 2048, 0.004, 0.5) == 13 && stq_ahead_fit(64, 8192, 0.004, 0.5) == 52);
+        CHECK(stq_ahead_fit(64, 16384, 0.004, 0.5) == 64);                                     // never over the cap
+        CHECK(stq_ahead_fit(64, 2048, 0, 0) == 8 && stq_ahead_fit(64, 2048, 0, 0.5) == 1);     // nothing measured; no time at all
+        CHECK(stq_ahead_fit(0, 2048, 0.004, 0.5) == 0);
         Dims sd;
         sd.native_experts = false;
         sd.stq_dq_bytes = 1;
