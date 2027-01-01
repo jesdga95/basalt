@@ -1,0 +1,246 @@
+name: Build, installation or conversion
+description: Report an engine installation, compilation, dependency or model conversion failure.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ![Basalt Build, installation & conversion](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/header-setup.png)
+
+        [![Documentation](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-docs.png)](https://github.com/jesdga95/basalt#readme) [![Search issues](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-issues.png)](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) [![Releases](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-releases.png)](https://github.com/jesdga95/basalt/releases) [![Discord](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-discord.png)](https://discord.gg/HMakYWw9G6)
+
+        Name the failing step and platform in the title. Search for duplicates first.
+
+        > [!WARNING]
+        > Remove secrets and private data. [Report vulnerabilities privately](https://github.com/jesdga95/basalt/security/advisories/new).
+
+        <details>
+        <summary>How to narrow down a setup failure</summary>
+
+        **Tip** — Identify the first failing step. For a build, include the compiler and toolkit versions. For conversion, include the source revision, format and target quantization.
+
+        [Build guide](https://github.com/jesdga95/basalt/blob/main/docs/building.md)
+
+        **Steps you can copy and adapt**
+
+        ```markdown
+        1. Identify the installation or build step.
+        2. Paste the exact command with private paths removed.
+        3. Include the first error.
+        ```
+
+        </details>
+  - type: markdown
+    attributes:
+      value: |
+        ![01. Problem description](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-01-problem-description.png)
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Failing step
+      description: >-
+        For the Desktop installer, use [Basalt Desktop
+        issues](https://github.com/jesdga95/basalt-desktop/issues/new/choose).
+      options:
+        - Installation or dependencies
+        - Configuration or compilation
+        - Model conversion
+        - Other setup
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+      description: >-
+        What did you expect? Include the first error, which step it blocks and any workaround.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Basalt version
+      description: Release tag or commit SHA. For a failed install, give the version you tried.
+    validations:
+      required: true
+  - type: dropdown
+    id: tested-versions
+    attributes:
+      label: Versions tested
+      description: Choose the closest match for this workload. No additional testing is required.
+      options:
+        - Latest release only
+        - Current main only
+        - Both latest release and current main
+        - Older release only
+        - Custom build or fork
+        - Unable to retest
+        - Other or unknown
+  - type: markdown
+    attributes:
+      value: |
+        ![02. Steps to reproduce](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-02-steps-to-reproduce.png)
+  - type: dropdown
+    id: regression
+    attributes:
+      label: Regression status
+      description: Has this worked with the same setup before?
+      options:
+        - Previously worked
+        - Never worked
+        - First attempt or unknown
+  - type: input
+    id: history
+    attributes:
+      label: Version comparison
+      description: >-
+        Give the last working and first failing versions if known. Mention any changes to the pack, driver
+        or flags.
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: >-
+        Give the shortest sequence of commands or UI actions. If known, say how often it failed
+        (e.g. 4 of 5) and whether it happens with default settings.
+      placeholder: |
+        1. Install or configure …
+        2. Run …
+        3. The first error is …
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        ![03. System environment](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-03-system-environment.png)
+
+        **[Hardware support](https://github.com/jesdga95/basalt/blob/main/CONTRIBUTING.md#scope)**
+        The main GPU must be NVIDIA Blackwell (`sm_120` or integrated Arm64 `sm_121`).
+        Older NVIDIA GPUs can only host peer experts or run the vision encoder in supported builds.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating system
+      description: Choose the environment running Basalt. Include host details below for containers or VMs.
+      options:
+        - Linux
+        - Windows
+        - WSL2
+        - Container
+        - Virtual machine
+        - Other or unknown
+    validations:
+      required: true
+  - type: dropdown
+    id: arch
+    attributes:
+      label: CPU architecture
+      description: Select the build target if cross-compiling.
+      options:
+        - x86_64
+        - Arm64
+        - Other or unknown
+  - type: dropdown
+    id: install
+    attributes:
+      label: Installation method
+      description: How did you get Basalt?
+      options:
+        - Release archive
+        - Source build
+        - Container image
+        - Desktop
+        - Other or unknown
+  - type: markdown
+    attributes:
+      value: |
+        <details>
+        <summary>Collect system details or copy a Markdown table</summary>
+
+        If available, run [`basalt doctor --json`](https://github.com/jesdga95/basalt/blob/main/docs/configuration/doctor-json.md).
+        Copy only the `gpus`, `ram` and `driver` sections. The full report can contain private paths.
+
+        For multiple GPUs, identify each device by index and role. For integrated GPUs, note shared memory.
+        Alternatively, fill in the rows you know.
+
+        ```markdown
+        | Component | Details |
+        | --- | --- |
+        | OS and version | |
+        | Primary GPU and VRAM | |
+        | Peer GPU(s) and VRAM per device | |
+        | Vision sidecar GPU and VRAM | |
+        | GPU mode and device order | |
+        | Shared memory (if applicable) | |
+        | RAM | |
+        | NVIDIA driver | |
+        | CUDA toolkit | |
+        ```
+
+        </details>
+  - type: textarea
+    id: environment
+    attributes:
+      label: Hardware and software details
+      description: >-
+        Paste only relevant lines or enter details manually. Include OS version, GPUs in device order, VRAM
+        per device, RAM, driver and toolkit if known.
+      placeholder: OS, GPU roles and memory per device, shared memory if applicable, RAM, driver, toolkit
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        ![04. Build and conversion](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-04-build-and-conversion.png)
+  - type: textarea
+    id: toolchain
+    attributes:
+      label: Build environment
+      description: >-
+        For builds, include compiler, CUDA toolkit and CMake versions, configure flags and the first
+        compiler error.
+  - type: textarea
+    id: source
+    attributes:
+      label: Conversion details
+      description: >-
+        For conversion, include source URL and revision, input format, converter version, full command and
+        target quantization.
+  - type: markdown
+    attributes:
+      value: |
+        ![05. Diagnostics and logs](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-05-diagnostics-and-logs.png)
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: >-
+        Paste a short redacted startup summary and the first error with surrounding lines. Attach longer
+        logs below.
+      render: text
+  - type: upload
+    id: attachments
+    attributes:
+      label: Diagnostic files
+      description: Check logs and screenshots for keys, user names, private paths and prompts before uploading.
+    validations:
+      required: false
+      accept: ".log,.txt,.png,.jpg,.zip"
+  - type: markdown
+    attributes:
+      value: |
+        ![06. Final checks](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-06-final-checks.png)
+  - type: textarea
+    id: related
+    attributes:
+      label: Related issues, pull requests or commits
+      description: Link related reports or possible fixes. Mention any differences or retest results.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched open and closed issues for duplicates.
+          required: true
+        - label: I removed credentials and private information from this report.
+          required: true

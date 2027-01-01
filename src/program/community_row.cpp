@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <sstream>
 #include <utility>
 
@@ -85,6 +86,19 @@ std::string cpu_label(const std::string& raw_name, int physical_cores) {
     return out;
 }
 
+void community_placement_fields(const std::map<std::string, std::string>& info, CommunityRow& row) {
+    const auto word = [&](const char* k) -> long long {
+        const auto it = info.find(k);
+        return it != info.end() ? std::atoll(it->second.c_str()) : -1;
+    };
+    const long long slots = word("expert_slots"), spill = word("spill_experts"), bytes = word("spill_bytes");
+    // the tier words place the experts even with nothing on the file; zeroed spill words without them place none
+    if (slots < 0 && spill <= 0) return;
+    row.ssd_reported = true;
+    row.ssd_experts = spill > 0 ? spill : 0;
+    if (row.ssd_experts > 0 && bytes > 0) row.ssd_experts_gib = (double) bytes / 1073741824.0;
+}
+
 std::string community_row_text(const CommunityRow& r) {
     std::string t = "{\n";
     t += "  \"submitter\": " + json_quote(r.submitter) + ",\n";
@@ -124,6 +138,14 @@ std::string community_row_text(const CommunityRow& r) {
         if (r.tests[k].draft_len > 0) t += std::string(",\n  \"accept_") + kCommunityTestNames[k] + "_pct\": " + num(r.tests[k].accept_pct, 1);
     for (int k = 0; k < 3; ++k)
         if (r.tests[k].draft_len > 0) t += std::string(",\n  \"draft_len_") + kCommunityTestNames[k] + "\": " + num(r.tests[k].draft_len, 1);
+    // where the routed experts live: how many pairs only the file holds, and their GiB when any do. A spill under
+    // 1 GiB carries three decimals: one decimal would round a small positive spill to 0.0, and the checker requires
+    // a positive figure — the row must state a real spill, never round it into silence
+    if (r.ssd_reported) {
+        t += ",\n  \"ssd_experts\": " + std::to_string(r.ssd_experts);
+        if (r.ssd_experts_gib > 0)
+            t += ",\n  \"ssd_experts_gib\": " + num(r.ssd_experts_gib, r.ssd_experts_gib < 1.0 ? 3 : 1);
+    }
     if (!r.engine_args.empty()) t += ",\n  \"engine_args\": " + json_quote(r.engine_args);
     if (!r.notes.empty()) t += ",\n  \"notes\": " + json_quote(r.notes);
     t += "\n}";
@@ -296,6 +318,9 @@ bool community_parse_row(const std::string& text, CommunityRow& row, std::string
             else if (key == "cpu") row.cpu = s;
             else if (key == "notes") row.notes = s;
             else if (key == "ram_gib") row.ram_gib = number;
+            // the placement fields: a count marks the text as carrying placement
+            else if (key == "ssd_experts") { row.ssd_experts = (long long) number; row.ssd_reported = true; }
+            else if (key == "ssd_experts_gib") row.ssd_experts_gib = number;
         }
     }
     return closed ? true : bad("the row is not closed");

@@ -40,10 +40,14 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     auto take_cards = [&](bool read_free) -> bool {
         bp::apply_gpus(visible, choice.cards);
         int seen = 0;
-        if (cudaGetDeviceCount(&seen) != cudaSuccess || seen < (int) choice.cards.size()) {
+        const cudaError_t count_status = cudaGetDeviceCount(&seen);
+        if (count_status != cudaSuccess || seen < (int) choice.cards.size()) {
             (void) cudaGetLastError();
             choice.error = "gpu " + (o.gpu.empty() ? std::string("0") : o.gpu) + ": CUDA sees " + std::to_string(seen) + " of the " +
                            std::to_string(choice.cards.size()) + " GPUs chosen";
+            if (count_status != cudaSuccess)
+                choice.error += std::string(" (cudaGetDeviceCount: ") + cudaGetErrorName(count_status) + ", " +
+                                cudaGetErrorString(count_status) + ")";
             return false;
         }
         basalt::model::GpuCards& gc = o.gpus;

@@ -31,18 +31,29 @@ struct Size {
     bool operator==(const Size& o) const { return w == o.w && h == o.h; }
 };
 
+/// How a stored picture is turned to be upright, to the nearest quarter turn, mirrored or not: its pixel at (x, y) upright is
+/// the stored one at (x, y), or at (y, x) with `transpose`, counted from the right edge with `flip_x` and from the bottom
+/// with `flip_y`.
+struct Turn {
+    bool transpose = false, flip_x = false, flip_y = false;
+};
+
+/// The stored picture `c`, turned to be upright.
+Image upright(Image c, const Turn& t);
+
 /// The most pixels one image may have.  A decode guard, not the model's input size: `fit_size` scales the picture
 /// into `max_tokens` merged tokens, so this only bounds the work one request can ask for.  64 MP accepts a phone
 /// camera's full-resolution photo.
 inline constexpr int64_t kMaxImagePixels = 64ll << 20;
 
-/// Validate an encoded image's header and report its source dimensions without allocating or decoding its pixels.
+/// Validate an encoded image's header and report its source dimensions, upright, without allocating or decoding its pixels.
 bool image_dimensions(const uint8_t* data, size_t len, Size& out, std::string& err,
                       int64_t max_pixels = kMaxImagePixels);
 
 /// JPEG, PNG, BMP or GIF (first frame) from memory, three channels; the alpha channel is dropped, or, with `alpha`, kept
 /// there (w * h values) when the file has one (cleared when it has none).  False on a bad image, or on one whose header
-/// claims more than `max_pixels` - checked before any pixel buffer is allocated.
+/// claims more than `max_pixels` - checked before any pixel buffer is allocated.  A photo stored turned comes out upright
+/// when an EXIF block with its Orientation alone is the JPEG's first segment, where the server puts it.
 bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
                   int64_t max_pixels = kMaxImagePixels, std::vector<uint8_t>* alpha = nullptr);
 
