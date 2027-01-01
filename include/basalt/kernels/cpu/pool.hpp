@@ -368,6 +368,7 @@ private:
     struct FusedBlocks;
     std::unique_ptr<FusedBlocks[]> fused_blocks_;
     bool fused_stq_ = false;
+    bool fused_fitq_ = false;
     static constexpr int kStqDownRows = 64;   ///< a fused_stq_ batch's down rows per part, before the short tail parts
     // split_by_groups: the groups, each worker's, each logical processor's (-1: none), and per group the head of its
     // task list (epoch << 32 | tasks << 16 | next index); the gate/up and down parts per expert in each list
@@ -410,6 +411,8 @@ private:
     std::vector<SplitBufMulti> split_multi_;
     struct Exl3PoolBuf;
     std::vector<std::unique_ptr<Exl3PoolBuf>> exl3_buf_;   ///< lazy once-per-expert prepped Exl3Act cache (empty for non-EXL3/STQ)
+    struct FitqPoolBuf;
+    std::vector<std::unique_ptr<FitqPoolBuf>> fitq_buf_;   ///< lazy once-per-expert prepped FitqAct cache (empty for non-FITQ)
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;
 };

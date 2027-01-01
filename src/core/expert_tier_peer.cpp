@@ -1,6 +1,7 @@
 // src/core/expert_tier_peer.cpp - peer placement at startup and exchanges during decode.
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
 #include <algorithm>
@@ -47,7 +48,10 @@ int ExpertTier::peer_compact_count(OpenProbe& p, const std::vector<int>& rank_of
 
 // Second card `card` (1 = the first): its plain slots, then its prompt share's buffers, before the slots are sized.
 bool ExpertTier::peer_card(size_t card, int device, std::string& err) {
-    auto is_exl3_or_stq = [](int t) { return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t); };
+    auto is_exl3_or_stq = [](int t) {
+        return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t) ||
+               kernels::cpu::fitq_supported(t);
+    };
     std::string pe;
     auto p = std::make_unique<core::PeerExperts>();
     p->set_lead_quantizer(s_.lead_quantizer);

@@ -1,6 +1,7 @@
 // src/kernels/cpu/pool_native.cpp - ExpertPool's native expert parts: the gate/up and down rows of one expert of a
 // batch and the quantization of its intermediate between them.  The batch and its tasks are in pool.cpp.
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/iq_planes.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
@@ -46,6 +47,51 @@ void ExpertPool::native_gu_range(int e, int r0, int r1, int which) {
         for (int t = 0; t < j.nt; ++t)
             for (int r = r0; r < r1; ++r)
                 sb.ff[t][r] = swiglu(glu, gbuf[t][r], ubuf[t][r]);
+        return;
+    }
+    if (fitq_supported(jf.gu_type)) {
+        const Exl3Isa isa = exl3_isa();
+        FitqPoolBuf& fb = *fitq_buf_[(size_t) e];
+        const FitqAct* xa[MAXT];
+        float* gp[MAXT];
+        float* up[MAXT];
+        for (int t = 0; t < j.nt; ++t) {
+            gp[t] = sb.ff[t];
+            up[t] = sb.exl3_u[t];
+            xa[t] = &fb.x_act[t];
+        }
+        const auto prep_one = [&](int exp_idx, int t) -> bool {
+            const ExpertJobMulti& jx = mjobs_[exp_idx];
+            if (t >= jx.nt) return false;
+            const NativeFmt& jfx = jx.fmt ? *jx.fmt : *nfmt_;
+            if (!fitq_supported(jfx.gu_type)) return false;
+            FitqPoolBuf& fbx = *fitq_buf_[(size_t) exp_idx];
+            if (fbx.x_state[t].load(std::memory_order_acquire) != 0) return false;
+            uint8_t expect = 0;
+            if (!fbx.x_state[t].compare_exchange_strong(expect, 1, std::memory_order_acq_rel)) return false;
+            const int nex = (int) jfx.n_embd, nfx = (int) jfx.n_ff;
+            const FitqExpertTail tl = fitq_expert_tail(jx.blob + jfx.bytes - jfx.tail, nex, nfx);
+            const auto* const* xpx = (const float* const*) jx.nact;
+            fitq_prep(isa, xpx[t], tl.gu_sign_in, nex, fbx.x_act[t]);
+            fbx.x_state[t].store(2, std::memory_order_release);
+            return true;
+        };
+        for (int t = 0; t < j.nt; ++t) (void) prep_one(e, t);
+        int help_e = e + 1;
+        for (int t = 0; t < j.nt; ++t) {
+            YieldSpin spin(kYieldEvery);
+            while (fb.x_state[t].load(std::memory_order_acquire) != 2) {
+                bool helped = false;
+                while (help_e < fused_n_ && !helped) {
+                    const int hnt = (std::min)(mjobs_[help_e].nt, MAXT);
+                    for (int ht = 0; ht < hnt && !helped; ++ht) helped = prep_one(help_e, ht);
+                    if (!helped) ++help_e;
+                }
+                if (!helped) spin();
+            }
+        }
+        if (which >= 0) fitq_gu_rows_prepped_one(isa, jf, j.blob, xa, j.nt, which ? up : gp, r0, r1, which == 1);
+        else fitq_gu_rows_prepped(isa, jf, j.blob, xa, j.nt, gp, up, r0, r1);
         return;
     }
     if (exl3_supported(jf.gu_type) || stq_pair_supported(jf.gu_type)) {
@@ -136,6 +182,19 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
         q2_rows_any(j.blob + jf.down_off, jf.d_row, (int) (jf.n_ff / 64), a2, j.nt, j.out, r0, r1);
         return;
     }
+    if (fitq_supported(jf.d_type)) {
+        const Exl3Isa isa = exl3_isa();
+        const FitqPoolBuf& fb = *fitq_buf_[(size_t) e];
+        const FitqAct* da[MAXT];
+        for (int t = 0; t < j.nt; ++t) da[t] = &fb.d_act[t];
+        if (fused_fitq_) {
+            fitq_down_rows_prepped_raw(isa, jf, j.blob, da, j.nt, j.out, r0, r1);
+            down_rows_done(e, r0, r1);
+        } else {
+            fitq_down_rows_prepped(isa, jf, j.blob, da, j.nt, j.out, r0, r1);
+        }
+        return;
+    }
     if (exl3_supported(jf.d_type) || stq_pair_supported(jf.d_type)) {
         const Exl3Isa isa = exl3_isa();
         const Exl3PoolBuf& eb = *exl3_buf_[(size_t) e];
@@ -169,7 +228,7 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
 }
 
 void ExpertPool::gu_rows_done(int e, int r0, int r1, int which) {
-    if (!fused_stq_) {
+    if (!fused_stq_ && !fused_fitq_) {
         FusedExpert& fe = fused_[(size_t) e];
         if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             native_quantize(e);
@@ -177,7 +236,7 @@ void ExpertPool::gu_rows_done(int e, int r0, int r1, int which) {
         }
         return;
     }
-    // the rows stq_gu_rows_prepped computed: both ends rounded up to 32, so the parts still cover each row once
+    // the rows stq_gu_rows_prepped / fitq_gu_rows_prepped computed: both ends rounded up to 32
     FusedBlocks& fb = fused_blocks_[(size_t) e];
     r0 = (r0 + 31) & ~31;
     r1 = (r1 + 31) & ~31;
@@ -187,31 +246,46 @@ void ExpertPool::gu_rows_done(int e, int r0, int r1, int which) {
         // acq_rel: the part that completes a block sees the rows the others wrote
         if (fb.rows_left[b].fetch_sub(rows, std::memory_order_acq_rel) != rows) continue;
         const ExpertJobMulti& j = mjobs_[e];
+        const NativeFmt& jf = j.fmt ? *j.fmt : *nfmt_;
         SplitBufMulti& sb = split_multi_[(size_t) e];
         float* gp[MAXT];
         float* up[MAXT];
-        Exl3Act* da[MAXT];
         for (int t = 0; t < j.nt; ++t) {
             gp[t] = sb.ff[t];
             up[t] = sb.exl3_u[t];
-            da[t] = &exl3_buf_[(size_t) e]->d_act[t];
         }
-        stq_gu_finish_prep_blocks(exl3_isa(), j.fmt ? *j.fmt : *nfmt_, j.blob, j.nt, gp, up, da, b, b + 1);
-        if (fb.blocks_left.fetch_sub(1, std::memory_order_acq_rel) == 1)
-            fused_[(size_t) e].ready.store(1, std::memory_order_release);
+        if (fused_fitq_) {
+            FitqAct* fda[MAXT];
+            for (int t = 0; t < j.nt; ++t) fda[t] = &fitq_buf_[(size_t) e]->d_act[t];
+            fitq_gu_finish_prep_blocks(exl3_isa(), jf, j.blob, j.nt, gp, up, fda, b, b + 1);
+            if (fb.blocks_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                for (int t = 0; t < j.nt; ++t) fitq_finalize_bias(*fda[t], (int) jf.n_ff);
+                fused_[(size_t) e].ready.store(1, std::memory_order_release);
+            }
+        } else {
+            Exl3Act* da[MAXT];
+            for (int t = 0; t < j.nt; ++t) da[t] = &exl3_buf_[(size_t) e]->d_act[t];
+            stq_gu_finish_prep_blocks(exl3_isa(), jf, j.blob, j.nt, gp, up, da, b, b + 1);
+            if (fb.blocks_left.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                fused_[(size_t) e].ready.store(1, std::memory_order_release);
+        }
     }
 }
 
 void ExpertPool::down_rows_done(int e, int r0, int r1) {
-    // the rows stq_down_rows_prepped_raw computed: both ends rounded up to 32
+    // the rows stq_down_rows_prepped_raw / fitq_down_rows_prepped_raw computed: both ends rounded up to 32
     FusedBlocks& fb = fused_blocks_[(size_t) e];
     const ExpertJobMulti& j = mjobs_[e];
     r0 = (r0 + 31) & ~31;
     r1 = (r1 + 31) & ~31;
     for (int b = r0 / kExl3Had; b * kExl3Had < r1; ++b) {
         const int rows = (std::min)(r1, (b + 1) * kExl3Had) - (std::max)(r0, b * kExl3Had);
-        if (fb.out_left[b].fetch_sub(rows, std::memory_order_acq_rel) == rows)
-            stq_down_finish_blocks(exl3_isa(), j.fmt ? *j.fmt : *nfmt_, j.blob, j.nt, j.out, b, b + 1);
+        if (fb.out_left[b].fetch_sub(rows, std::memory_order_acq_rel) == rows) {
+            if (fused_fitq_)
+                fitq_down_finish_blocks(exl3_isa(), j.fmt ? *j.fmt : *nfmt_, j.blob, j.nt, j.out, b, b + 1);
+            else
+                stq_down_finish_blocks(exl3_isa(), j.fmt ? *j.fmt : *nfmt_, j.blob, j.nt, j.out, b, b + 1);
+        }
     }
 }
 
@@ -219,6 +293,21 @@ void ExpertPool::native_quantize(int e) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
     if (jf.sparse_down) return;
+    if (fitq_supported(jf.gu_type)) {
+        const Exl3Isa isa = exl3_isa();
+        float* gp[MAXT];
+        float* up[MAXT];
+        for (int t = 0; t < mjobs_[e].nt; ++t) { gp[t] = sb.ff[t]; up[t] = sb.exl3_u[t]; }
+        fitq_gu_finish_swiglu(isa, jf, mjobs_[e].blob, mjobs_[e].nt, gp, up, gp);
+        if (fitq_supported(jf.d_type)) {
+            const int ne = (int) jf.n_embd, nf = (int) jf.n_ff;
+            const FitqExpertTail tl = fitq_expert_tail(mjobs_[e].blob + jf.bytes - jf.tail, ne, nf);
+            FitqPoolBuf& fb = *fitq_buf_[(size_t) e];
+            for (int t = 0; t < mjobs_[e].nt; ++t)
+                fitq_prep(isa, sb.ff[t], tl.dn_sign_in, nf, fb.d_act[t]);
+            return;
+        }
+    }
     if (exl3_supported(jf.gu_type) || stq_pair_supported(jf.gu_type)) {
         const Exl3Isa isa = exl3_isa();
         float* gp[MAXT];

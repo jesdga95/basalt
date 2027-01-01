@@ -11,6 +11,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/fitq_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -299,7 +300,8 @@ bool PeerExperts::enable_p2p_output(int dst_device, float* dst_rows, uint32_t* d
 
 bool PeerExperts::ensure_stq_scratch(std::string& err) {
     if (device_ < 0 || n_embd_ <= 0 || n_ff_ <= 0) return true;
-    const size_t need = basalt::kernels::exl3_expert_scratch_bytes((int) g_cap, n_embd_, n_ff_);
+    const size_t need = std::max(basalt::kernels::exl3_expert_scratch_bytes((int) g_cap, n_embd_, n_ff_),
+                                 basalt::kernels::fitq_expert_scratch_bytes((int) g_cap, n_embd_, n_ff_));
     if (d_scratch_ != nullptr && d_scratch_bytes_ >= need) return true;
     On on(device_);
     if (queued_ && !idle(err)) return false;

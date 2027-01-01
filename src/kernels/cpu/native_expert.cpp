@@ -4,6 +4,7 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "sectors/planes.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
@@ -251,6 +252,40 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         }
         return true;
     }
+    if (fitq_supported(gu_type) || fitq_supported(d_type)) {
+        if (!fitq_supported(gu_type) || !fitq_supported(d_type) || up_type != gu_type) {
+            err = "native experts: a FITQ 2.0 layer needs FITQ gate, up and down of one gate/up type";
+            return false;
+        }
+        if (n_embd <= 0 || n_ff <= 0 || n_embd % kFitqHad || n_ff % kFitqHad) {
+            err = "native experts: FITQ 2.0 expert geometry must be positive multiples of 128";
+            return false;
+        }
+        if (n_embd > kFitqMaxN || n_ff > kFitqMaxN) {
+            err = "native experts: FITQ 2.0 experts take at most " + std::to_string(kFitqMaxN) + " inputs per matrix";
+            return false;
+        }
+        f.gu_type = f.up_type = gu_type;
+        f.d_type = d_type;
+        f.gu_act = f.d_act = kNativeActF32;
+        f.n_embd = n_embd;
+        f.n_ff = f.n_ffk = n_ff;
+        f.swiglu_limit = swiglu_limit > 0.f ? swiglu_limit : 0.f;
+        f.gate_softcap = f.up_softcap = 0.f;
+        f.gu_row = f.up_row = fitq_row_bytes(gu_type, n_embd);
+        f.d_row = fitq_row_bytes(d_type, n_ff);
+        f.up_off = fitq_matrix_bytes(gu_type, n_embd, n_ff);
+        f.down_off = 2 * f.up_off;
+        f.tail = fitq_expert_tail_bytes(n_embd, n_ff);
+        f.bytes = f.down_off + fitq_matrix_bytes(d_type, n_ff, n_embd) + f.tail;
+        f.act_bytes = sizeof(float) * (size_t) n_embd;
+        f.h_bytes = sizeof(float) * (size_t) n_ff;
+        if (f.h_bytes > kNativeHBytes) {
+            err = "native experts: activation larger than the pool's buffers";
+            return false;
+        }
+        return true;
+    }
     const ggml_type_traits_cpu* tg = traits(gu_type);
     const ggml_type_traits_cpu* tu = traits(up_type);
     const ggml_type_traits_cpu* td = traits(d_type);
@@ -403,6 +438,10 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
                 const float v = x <= 0.f && std::isfinite(c) ? 0.f : c * std::tanh(x / c);
                 ff[t][r] = v * v;
             }
+        return;
+    }
+    if (fitq_supported(f.gu_type)) {
+        fitq_gu_rows(exl3_isa(), f, blob, (const float* const*) act, nt, ff, r0, r1);
         return;
     }
     if (exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type)) {
@@ -558,6 +597,10 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
                       int r0, int r1) {
     if (f.down_sectors) {
         for (int t = 0; t < nt; ++t) sector_fallback(f, blob + f.down_off, hq[t], out[t], r0, r1);
+        return;
+    }
+    if (fitq_supported(f.d_type)) {
+        fitq_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
         return;
     }
     if (exl3_supported(f.d_type) || stq_pair_supported(f.d_type)) {
