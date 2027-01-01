@@ -18,8 +18,9 @@ namespace basalt::models::museglimmer {
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
     const bool split = req.gpus.mode == program::GpuMode::Split && ask.cards.size() > 1;
-    if (ask.cards.size() != 1 && !split) {
-        p.reason = "museglimmer: the dry run covers one card or a split";
+    const bool tensor = req.gpus.mode == program::GpuMode::Tensor && ask.cards.size() == kTensorCards;
+    if (ask.cards.size() != 1 && !split && !tensor) {
+        p.reason = "museglimmer: the dry run covers one card, a split, or two-card tensor";
         return;
     }
     const PackRead& read = ask.reads->get<PackRead>([&](PackRead& r) { r.ok = open_pack(req.paths.front(), r.pack, r.err); });
@@ -44,6 +45,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.kv = ask.kv;
     p.context = want;
     p.longest = g.context_length;
+    if (tensor) {
+        plan_tensor_memory(ask, pack, want, kv, p);
+        return;
+    }
     if (split) {
         plan_split_memory(ask, pack, want, kv, p);
         return;

@@ -628,6 +628,14 @@ int main() {
         std::printf("   16-slot auto: kept=%d/%d, full_need=%llu <= room=%llu\n", kept, globals,
                     (unsigned long long) full_need, (unsigned long long) actual_room);
 
+        basalt::model::MemoryAsk task;
+        task.req.kv_host_vmm = true;
+        task.req.kv_host_vmm_auto = true;
+        basalt::model::MemoryPlan tp;
+        plan_tensor_memory(task, mp, ctx, kv, tp);
+        check(tp.why == "gpu-mode tensor: --kv-resident auto runs on one card",
+              "tensor memory plan refuses --kv-resident auto as single-card only");
+
         // auto keeps every global layer in VRAM exactly when the all-VRAM start fits: plan()'s sum and attach()'s pool budget.
         const uint64_t dev_c = s_dev.plan.conv(ctx);
         const uint64_t scratch = 1 * kGiB;

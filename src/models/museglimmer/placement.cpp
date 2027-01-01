@@ -9,6 +9,8 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 
+#include <cuda_runtime.h>
+
 namespace basalt::models::museglimmer {
 namespace {
 
@@ -318,11 +320,12 @@ int auto_chunk(const Pack& pack, const model::LoadRequest& req, int64_t want, Kv
 }
 
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows,
-                                  uint64_t gran, int l0, int l1, bool main, bool kv_host_vmm, int resident_globals) {
+                                  uint64_t gran, int l0, int l1, bool main, bool kv_host_vmm, int resident_globals,
+                                  int n_kv_override) {
     const Geometry& g = pack.geo;
     std::vector<uint64_t> full, ring;
     int64_t ring_cap = 0;
-    pool_cells(g, kv, full, ring, ring_cap, l0, l1);
+    pool_cells(g, kv, full, ring, ring_cap, l0, l1, n_kv_override);
     const auto stride = [](const std::vector<uint64_t>& v) {   // add_cells: each cache at a 16-byte offset
         uint64_t n = 0;
         for (const uint64_t c : v) n += (c + 15) & ~(uint64_t) 15;

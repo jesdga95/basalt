@@ -90,6 +90,16 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const int64_t a = std::max(s.pos, at), b = std::min(s.pos + s.n_rows, at + n);
             if (a < b) pics.push_back({(int) (a - at), (int) (b - a), s.rows + (size_t) (a - s.pos) * g_.n_embd});
         }
+        if ((at + n - 1) % grid >= kRows && m_.tensor()) {   // every prompt-path piece from here
+            try {
+                t0 += tensor_read(r, t0);
+            } catch (const std::exception& e) {
+                return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
+            }
+            if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
+            head_rows_ = 0;     // no logits for these rows
+            continue;
+        }
         if ((at + n - 1) % grid >= kRows || !pics.empty()) {   // the prompt path
             const int left = r.n_tokens - t0 - n;
             const bool drafted = ds_ && draft_reaches(*ds_, at, n, end);
@@ -551,7 +561,8 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         const int64_t at = pos + t0;
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / grid + 1) * grid - at);
         try {
-            if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at, true, false);
+            if (m_.tensor()) tensor_prompt(nullptr, rows + (size_t) t0 * E, n, at);
+            else if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at, true, false);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, adapter_);
             if (ds_) sh_->prompt.draft_commit(*ds_, n, at, stream_);
         } catch (const std::exception& e) {

@@ -1,8 +1,8 @@
 // src/kernels/cuda/tp_rows.cu - packing a prompt chunk's partial sums for the other card, and their sum (tp_rows.hpp).
 #include "basalt/kernels/tp_rows.hpp"
 
-#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/tp_rows.cuh"
 #include "basalt/log.hpp"
 
 #include <cuda_bf16.h>
@@ -20,19 +20,6 @@ __device__ __forceinline__ uint3 join8(const int c[8]) {
     const auto u = [&](int k) { return (uint32_t) c[k] & 0xfffu; };
     return make_uint3(u(0) | u(1) << 12 | u(2) << 24, u(2) >> 8 | u(3) << 4 | u(4) << 16 | u(5) << 28, u(5) >> 4 | u(6) << 8 | u(7) << 20);
 }
-
-__device__ __forceinline__ void values8(uint3 w, float scale, float v[8]) {
-    const auto at = [](uint32_t x, int up) { return (float) ((int) (x << up) >> 20); };   // the code to the top, then sign-extended
-    v[0] = at(w.x, 20) * scale;
-    v[1] = at(w.x, 8) * scale;
-    v[2] = at(__funnelshift_r(w.x, w.y, 24), 20) * scale;
-    v[3] = at(w.y, 16) * scale;
-    v[4] = at(w.y, 4) * scale;
-    v[5] = at(__funnelshift_r(w.y, w.z, 28), 20) * scale;
-    v[6] = at(w.z, 12) * scale;
-    v[7] = at(w.z, 0) * scale;
-}
-
 // A block a row. A thread holds eight values, four neighbouring threads a group of 32.
 __global__ void __launch_bounds__(kThreads) tp_pack_rows_kernel(const float* __restrict__ y, uint8_t* __restrict__ out, int width) {
     pdl_launch_dependents();
@@ -73,8 +60,8 @@ __global__ void __launch_bounds__(kThreads) tp_sum_rows_bf16_kernel(const uint8_
         const uint32_t* p0 = reinterpret_cast<const uint32_t*>(r0) + 3 * i;
         const uint32_t* p1 = reinterpret_cast<const uint32_t*>(r1) + 3 * i;
         float a[8], b[8];
-        values8(make_uint3(p0[0], p0[1], p0[2]), f32_from_bf16(reinterpret_cast<const uint16_t*>(r0 + width * 3 / 2)[i >> 2]), a);
-        values8(make_uint3(p1[0], p1[1], p1[2]), f32_from_bf16(reinterpret_cast<const uint16_t*>(r1 + width * 3 / 2)[i >> 2]), b);
+        tp_row_values8(make_uint3(p0[0], p0[1], p0[2]), tp_row_scale(r0, width, i), a);
+        tp_row_values8(make_uint3(p1[0], p1[1], p1[2]), tp_row_scale(r1, width, i), b);
         uint32_t w[4];
 #pragma unroll
         for (int h = 0; h < 4; ++h) {

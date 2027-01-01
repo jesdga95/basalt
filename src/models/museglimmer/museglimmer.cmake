@@ -15,6 +15,7 @@ target_link_libraries(model_museglimmer PUBLIC adapter_bank model tokenizer engi
   prefill_mxfp8 cublas_library core ${_gpu_runtime_target})
 include(src/models/museglimmer/vision/vision.cmake)
 include(src/models/museglimmer/split.cmake)
+include(src/models/museglimmer/tensor.cmake)
 
 if(BUILD_TESTING)
   add_executable(museglimmer_image_pair_plan_test src/models/museglimmer/image_pair_plan_test.cpp)
