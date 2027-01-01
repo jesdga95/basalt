@@ -86,7 +86,7 @@ def _image_size(data: bytes) -> tuple[int, int] | None:
         import io
         from PIL import Image
         with Image.open(io.BytesIO(data)) as im:
-            return im.size[::-1] if im.format == "JPEG" and im.getexif().get(274) in (5, 6, 7, 8) else im.size
+            return im.size[::-1] if im.format in ("JPEG", "MPO") and im.getexif().get(274) in (5, 6, 7, 8) else im.size
     except Exception:  # noqa: BLE001
         return None
 

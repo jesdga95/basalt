@@ -153,6 +153,10 @@ public:
     int head_card() const { return cut_ > 0 ? 1 : 0; }
     /// Sparse latent row format, shared by the target and drafter.
     KvRow cache_format() const { return kv_row_; }
+    /// --kv-resident host: back the sparse layers' latent KV rows with host NUMA VMM (pooled indexer keys and SWA rings stay in VRAM).
+    bool kv_host_vmm() const { return kv_host_vmm_; }
+    /// Host-VMM bytes of the sparse layers' latent KV rows at `ctx_` (card < 0: all cards; else layers on `card`).
+    uint64_t kv_host_bytes_for(int card = -1) const;
     /// --kv f32 (diagnostic): every latent row as fp32, the reference's own precision.
     bool cache_f32() const { return kv_row_ == KvRow::F32; }
     /// --diag-rows: the rows of one forward call of a prompt (0: the largest the session takes).
@@ -170,6 +174,10 @@ public:
     /// (the ring, the PeerShare) steps aside only when all of a card's layers are STQ -- a mixed pack still stages
     /// its plain layers through them.
     bool all_stq_layers() const;
+    /// True when at least one STQ expert uses PAIR1 on a 128-aligned (n_latent, n_ff_exp) geometry.
+    bool has_stq_pair1() const;
+    /// True when every STQ/EXL3 expert across the pack uses PAIR1 on a 128-aligned geometry (no FP16 dequant needed).
+    bool all_stq_pair1() const;
 
 private:
     // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
@@ -205,6 +213,7 @@ private:
     mutable model::SplitSpec split_spec_;     ///< the spec split_spec built, kept so a moved cut can re-count both cards' bytes
     const model::LoadRequest* req_ = nullptr; ///< what split_spec reads while plan runs
     KvRow kv_row_ = KvRow::Fp16;
+    bool kv_host_vmm_ = false;                ///< --kv-resident host: latent KV rows in host NUMA VMM
     bool stq_pack_ = false;                   ///< plan(): some layer's routed experts are EXL3 or STQ-PAIR1
     int diag_rows_ = 0;
     mutable ImageEncoder vis_;   // [vision]

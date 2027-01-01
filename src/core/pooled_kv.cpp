@@ -289,6 +289,13 @@ bool PooledKv::host_out_of_memory() const {
     return false;
 }
 
+bool PooledKv::host_vmm(size_t n) const {
+    if (n == 0 || n > arrays_.size()) return false;
+    for (size_t i = 0; i < n; ++i)
+        if (!arrays_[i]->host_vmm() || !arrays_[i]->usable()) return false;
+    return true;
+}
+
 uint64_t PooledKv::position_bytes() const {
     uint64_t n = 0;
     for (uint64_t c : cell_) n += c;

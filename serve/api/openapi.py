@@ -373,6 +373,13 @@ def _schemas() -> dict:
         "ControlRequest": {"type": "object", "properties": {
             "model": {"type": "string", "description": "the model the control names; one loaded: any name"}},
             "additionalProperties": True},
+        "SleepRequest": {"type": "object", "properties": {
+            "model": {"type": "string", "description": "sleep this model alone"},
+            "wait_s": {"type": "number", "minimum": 0, "maximum": 3600, "default": 0,
+                       "description": "seconds for running and queued requests to finish before sleeping all models"}},
+            "maxProperties": 1, "additionalProperties": False},
+        "WakeRequest": {"type": "object", "properties": {
+            "model": {"type": "string", "description": "wake this model alone"}}, "additionalProperties": False},
         "PauseRequest": {"type": "object", "properties": {
             "unload": {"type": "boolean",
                        "description": "unload loaded models too. Retry if busy while a request runs or waits"}},
@@ -492,8 +499,8 @@ def _paths() -> dict:
                                "responses": {"200": {"description": "the status"}, "401": _err()}}},
         "/v1/load": {"post": post("Control", "loadModel", "load a model ahead of a request", "ControlRequest")},
         "/v1/unload": {"post": post("Control", "unloadModel", "unload a model", "ControlRequest")},
-        "/sleep": {"post": post("Control", "sleep", "put the server or a model to sleep", "ControlRequest")},
-        "/wake": {"post": post("Control", "wake", "wake the server or a model", "ControlRequest")},
+        "/sleep": {"post": post("Control", "sleep", "put the server or a model to sleep", "SleepRequest")},
+        "/wake": {"post": post("Control", "wake", "wake the server or a model", "WakeRequest")},
         "/pause": {"post": post("Control", "pause", "pause the server: new requests are refused with 503 and "
                                                     "Retry-After until POST /wake", "PauseRequest",
                                 {"requestBody": {"required": False,
