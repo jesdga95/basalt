@@ -128,7 +128,8 @@ public:
     std::vector<CardFacts> card_facts() override;
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                  const std::vector<ConvCheckpoint>& cks, uint64_t adapter, std::string& e,
-                 basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false);
+                 basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false, int64_t branch = 0,
+                 bool exchanging = false);
     bool slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit = 0,
                         std::optional<size_t>* tier_charge = nullptr);
     bool write_from_session(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
@@ -148,8 +149,8 @@ public:
                         const char* what, std::string& e,
                         bool say = true, bool* failed = nullptr, bool* refused_before = nullptr,
                         basalt::core::Admission* admit_why = nullptr);
-    bool park_current(size_t held, int64_t kept) override;
-    bool park_untiered();
+    bool park_current(basalt::core::ConversationCharge held, int64_t kept) override;
+    bool park_untiered(int64_t kept, bool exchanging, bool handoff);
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;
     bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) override;
     bool slots_share_cells() const override { return false; }
@@ -169,7 +170,8 @@ public:
     }
     int64_t slot_context(int) const override { return o.max_context; }
     bool slot0_solo() const override { return o.batch > 0; }
-    bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt);
+    bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt,
+                       const basalt::core::RunningState* ready = nullptr);
     basalt::model::Result save_running_now(basalt::core::CheckpointBytes& to, int64_t pos);
     bool running_state_fits(int64_t pos, size_t saved);
     // session_pool.cpp
@@ -255,7 +257,6 @@ public:
     /// carry to replace a drafter's launch.
     int lookup_fill_cap() const { return sessions_[0]->lookup_fill_cap(); }
     std::optional<basalt::spec::SuffixDrafter> sfx;
-    FILE* draft_log();
 private:
     bool model_reply(long long reserve, int64_t slots, std::string* reply);
     bool memory_reply(long long reserve, int64_t slots, std::string* reply);
@@ -376,7 +377,10 @@ public:
                                           std::min<int64_t>(runtime_.o.max_context - pos, max_new - produced_n), sbuf_.data()))
                 return true;
         }
-        const int n = drafts_ahead(T - e0, max_window());   // forced prompt rows are not drafts the window used
+        // Forced prompt rows count toward neither the draft window nor its accepted proposals.
+        const int rows = T - e0;
+        const int usual = drafts_ahead(rows, max_window());
+        const int n = grammar_window || rt_.o.reproducible ? usual : rt_.session().next_drafts(usual, rows, a - e0);
         rt_.session().set_draft_launch_hook(&hook);
         const basalt::model::Result dr = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n);
         rt_.session().set_draft_launch_hook(nullptr);

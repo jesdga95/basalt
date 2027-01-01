@@ -48,7 +48,6 @@ struct FakeBackend {
     bool unpinned_draft = false;
 
     uint8_t dummy_ram[kLayers] = {};
-    std::vector<uint8_t> device_backing;
     uint64_t allocated_bytes = 0;
     uint8_t* allocated_ptr = nullptr;
     bool stream_created = false;
@@ -102,7 +101,6 @@ struct FakeBackend {
             return CopyAlloc::Oom;
         }
         // Synthetic non-null address space for offset checks without allocating multi-GiB host memory.
-        device_backing.resize(1);
         allocated_ptr = reinterpret_cast<uint8_t*>(uintptr_t{0x100000000ull});
         allocated_bytes = bytes;
         free_vram -= bytes;
@@ -357,7 +355,7 @@ void test_multislot_single_active_and_short_prompt_arrival() {
     TableHarness tab;
     tab.rebuild(bk, st);
     CHECK(tab.draft_ram_step0(), "before copies MTP is below 75% resident");
-    const uint64_t draft_key_ram = draft_graph_key(2048, 3, tab.draft_ram_step0(), !tab.residency.all_on_card);
+    const uint64_t draft_key_ram = draft_graph_key(2048, false, 0, 3, tab.draft_ram_step0(), !tab.residency.all_on_card);
 
     std::string err;
     // Multi-slot server with 1 active conversation: 5 draft windows run.
@@ -382,7 +380,7 @@ void test_multislot_single_active_and_short_prompt_arrival() {
     }
     CHECK(tab.full_rebuilds == rebuilds_before + 1, "publishing layer 28 triggers full table rebuild");
     CHECK(tab.mtp_on_card == kExperts && !tab.draft_ram_step0(), "MTP now 512/512 and draft_ram_step0 flips false");
-    const uint64_t draft_key_gpu = draft_graph_key(2048, 3, tab.draft_ram_step0(), !tab.residency.all_on_card);
+    const uint64_t draft_key_gpu = draft_graph_key(2048, false, 0, 3, tab.draft_ram_step0(), !tab.residency.all_on_card);
     CHECK(draft_key_gpu != draft_key_ram, "draft graph key switches cleanly when MTP completes");
 
     // All slots going idle calls between_requests() -> new_request(): active copies stay warm.

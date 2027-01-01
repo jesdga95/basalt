@@ -55,6 +55,8 @@ struct CheckpointPool {
     static constexpr size_t kAlign = 4096;                 // large blocks start on a page: a lock covers only them
     /// `bytes` >= kMinBytes: a pooled block, a piece of a reserved one, or fresh memory.
     static void* take(size_t bytes);
+    /// Borrow an entire free pinned reservation of exactly this size without allocating or splitting.
+    static void* try_take_locked(size_t bytes);
     static void give(void* ptr, size_t bytes) noexcept;
     /// Allocates `count` blocks of `bytes` now, their pages written, for checkpoints to take.  False when they cannot
     /// be allocated (none is kept then).  With `pin`, each block is page-locked before its pages are written; one the
@@ -88,6 +90,10 @@ struct PooledAlloc : CheckpointPool {
     PooledAlloc() = default;
     template <class U>
     PooledAlloc(const PooledAlloc<U>&) noexcept {}
+    static T* try_locked_block(size_t n) {
+        if (n > SIZE_MAX / sizeof(T)) return nullptr;
+        return static_cast<T*>(try_take_locked(n * sizeof(T)));
+    }
     T* allocate(size_t n) {
         const size_t bytes = n * sizeof(T);
         return static_cast<T*>(bytes >= kMinBytes ? take(bytes) : ::operator new(bytes));

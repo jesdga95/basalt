@@ -2,6 +2,8 @@
 // full -> partial lend -> incremental swaps -> full refill transitions, failed refreshes, and boundary cases.
 #include "models/mistral5/residency.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <stdexcept>
 #include <vector>
@@ -10,11 +12,11 @@ namespace {
 using basalt::models::mistral5::DecodePlan;
 using basalt::models::mistral5::ResidencyState;
 using basalt::models::mistral5::append_batch_graph_key;
+using basalt::models::mistral5::draft_graph_key;
+using basalt::models::mistral5::draft_graph_keys;
 using basalt::models::mistral5::automatic_vram_placement;
 using basalt::models::mistral5::single_window_graph_key;
 using basalt::models::mistral5::single_window_graph_keys;
-using basalt::models::mistral5::draft_graph_key;
-using basalt::models::mistral5::draft_graph_keys;
 
 int g_fail = 0;
 
@@ -167,21 +169,51 @@ void test_resident_routes() {
 
 int main() {
     test_resident_routes();
+    std::vector<uint64_t> seen;
     test_peer_window();
     test_decode_plan();
     for (int64_t bucket : {1024, 2048, 8192, 16384, 262144}) {
         for (int steps = 1; steps <= 3; ++steps) {
-            const auto gpu = draft_graph_key(bucket, steps, false, false);
-            const auto ram = draft_graph_key(bucket, steps, true, true);
-            const auto off = draft_graph_key(bucket, steps, false, true);
-            check(off != gpu && off != ram && draft_graph_keys(off) == bucket, "doorbell and RAM policies distinguish drafts");
-            check(gpu != ram, "different RAM policies need different graphs");
-            check(draft_graph_keys(gpu) == bucket, "retain current GPU draft bucket");
-            check(draft_graph_keys(ram) == bucket, "retain current RAM draft bucket");
-            check(draft_graph_keys(ram) != 2 * bucket, "evict old bucket when context doubles");
+            for (int first = 0; first < steps; ++first) {
+                for (bool collect : {false, true}) {
+                    for (bool ram : {false, true}) {
+                        for (bool off : {false, true}) {
+                            const auto key = draft_graph_key(bucket, collect, first, steps, ram, off);
+                            check(std::find(seen.begin(), seen.end(), key) == seen.end(),
+                                  "draft graphs distinguish step bounds, collection, RAM policy and host hand-off");
+                            check(draft_graph_keys(key) == bucket, "draft eviction recovers the original bucket");
+                            seen.push_back(key);
+                        }
+                    }
+                }
+            }
         }
     }
     constexpr size_t kTotal = 8;
+
+    // An unpublished bank still consumes memory. A returned bank has a stale table but no allocation.
+    {
+        using basalt::models::mistral5::copy_bank_bytes;
+        constexpr uint64_t stride = 256, pad = 16;
+        const uint8_t data[2] = {};
+        const std::vector<const uint8_t*> bank{data, nullptr, data + 1};
+        const uint64_t held = copy_bank_bytes(data, bank, stride, pad);
+        check(held == 2 * stride + pad && !copy_bank_bytes(nullptr, bank, stride, pad),
+              "each live bank charges its occupied entries and one pad");
+        ResidencyState active;
+        active.reset(4);
+        run_full(active, {1, 1, 1, 0});
+        const auto report = [&](uint64_t charge, bool visible, int64_t expected) {
+            int64_t slots = 2;
+            uint64_t bytes = 2 * stride;
+            active.report_copies(slots, bytes, charge, visible);
+            return slots == expected && bytes == 2 * stride + charge;
+        };
+        check(report(held, false, 2), "saved copies add bytes without publishing slots");
+        check(report(held, true, 3), "partial transfer adds only the published slot");
+        run_incremental(active, {1, 1, 1, 0}, {1, 1, 1, 1});
+        check(report(held, true, 4) && report(0, true, 2), "release removes copies before a table refresh");
+    }
 
     // Empty table: never reports all_on_card.
     {
@@ -284,20 +316,27 @@ int main() {
               "full retry after failed incremental refresh restores 8/8");
     }
 
-    // Single-window and batch key non-collision checks.
+    // A narrower min_p band still includes the last eligible row, including at the switch.
+    using basalt::models::mistral5::min_p_vhead;
+    using basalt::models::mistral5::vhead_depth;
+    check(vhead_depth(0) == 0 && vhead_depth(1) == 0, "full and narrow heads have no extra band");
+    for (float p : {0.001f, std::nextafter(0.005f, 0.0f), 0.005f, 0.01f, 1.0f}) {
+        const float depth = vhead_depth(min_p_vhead(p));
+        check(depth == (p < 0.005f ? 7.0f : 5.375f) && depth >= -std::log(p), "min_p band covers the cutoff");
+    }
+    // Every mode, residency and adapter combination needs a distinct captured graph.
     for (int64_t keys : {int64_t{1024}, int64_t{262144}}) {
-        for (int head : {0, 1, 16}) {
-            for (int rows : {1, 4, 16}) {
-                const uint64_t a = single_window_graph_key(keys, false, head, rows);
-                const uint64_t b = single_window_graph_key(keys, true, head, rows);
-                check(a != b && ((a >> 16) & 1u) == 0 && ((b >> 16) & 1u) == 1,
-                      "single-window bit 16 distinguishes residency without collision");
-                const uint64_t v = single_window_graph_key(keys, false, head, rows, 1), d = single_window_graph_key(keys, false, head, rows, 2);
-                check(v != a && v != b && d != a && d != b && d != v && v != single_window_graph_key(keys, true, head, rows, 1),
-                      "single-window bit 15 distinguishes the two-stage head without collision");
-                check(single_window_graph_keys(a) == keys && single_window_graph_keys(b) == keys &&
-                          single_window_graph_keys(v) == keys && single_window_graph_keys(d) == keys,
-                      "single_window_graph_keys extracts exact keys bucket regardless of residency bit");
+        for (int head : {0, 1, 16, 64}) {
+            for (int rows : {1, 4, 16, 64}) {
+                std::vector<uint64_t> seen;
+                for (bool resident : {false, true}) for (bool adapted : {false, true}) for (int mode = 0; mode < 4; ++mode) {
+                    const uint64_t k = single_window_graph_key(keys, resident, head, rows, mode, adapted);
+                    check(single_window_graph_keys(k) == keys && ((k >> 16) & 1u) == resident &&
+                              ((k >> 17) & 1u) == adapted && ((k >> 8) & 127u) == (unsigned) head && (k & 127u) == (unsigned) rows,
+                          "head mode leaves shape, residency, adapter and keys intact");
+                    check(std::find(seen.begin(), seen.end(), k) == seen.end(), "distinct single-window capture");
+                    seen.push_back(k);
+                }
             }
         }
     }

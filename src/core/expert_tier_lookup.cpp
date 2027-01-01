@@ -66,8 +66,7 @@ void ExpertTier::apply(const PeerMove& m) {
     }
 }
 
-// A layer's copies were claimed after its last lookup and before anything else reads its places: they land together,
-// in the order they were claimed, before its next lookup.
+// Land a layer's pending copies in claim order before its next lookup.
 void ExpertTier::land(int layer) {
     finish_bulk();
     if (tier_failed_) return;

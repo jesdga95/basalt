@@ -81,7 +81,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     // One text session budgets the full KV beside homes. The image encoder can borrow copies, never fixed homes.
     if (req.vision || z.slots > 1 || req.gpus.cards.size() > 1 ||
         core::policy::staging_possible(free_b, one_each, 2 * z.slot, g.n_expert))
-        z.prompt_room = PromptPath::reserve_bytes(g, context);
+        z.prompt_room = PromptPath::reserve_bytes(g, context, z.slots == 1 && req.gpus.cards.size() <= 1);
     z.fill_prompt_room = req.gpus.cards.size() <= 1;
     return z;
 }

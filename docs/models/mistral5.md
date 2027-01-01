@@ -55,7 +55,9 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   Other requests, batch windows, log probabilities and grammar redraws read the whole head. The start skips the copy where
   the experts, or a given `--expert-cache`, would not fit beside it.
 - **Drafter:** the release's MTP block: the anchor's embedding beside the model's last state, one attention and expert
-  layer of its own, the same head; it chains up to three drafts.
+  layer of its own and the same head. It chains up to three drafts. Solo timed decoding can shorten a
+  chain after a miss or a weak first pick. Eligible unseeded requests can sample a draft from up to
+  four rescored candidates. The target checks every proposal and corrects for the draft probabilities.
 - **Vision:** Pixtral: 30 layers of 2,048 wide on 14 x 14 patches with 2D rotary positions; each 2 x 2 block of patches
   merged to one row and projected to the model's width. A picture's rows stand in for its `[IMG]` tokens, one row of
   `[IMG_BREAK]` closing each line and `[IMG_END]` closing the picture. Pictures keep their aspect ratio, up to 1,540
@@ -99,6 +101,10 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   expert, the attention splits each row's chosen keys in chunks and merges them, so a row's result does not depend on the
   rows beside it: drafting gives plain decoding's tokens. Where the fused greedy pick cannot run (a device
   without thread-block clusters), the drafter takes the same pick unfused instead of failing the window.
+
+Short reads normally use decode windows through 320 rows. Longer reads share staged expert transfers
+across prompt chunks. The initial expert placement, tensor mode and available memory affect these choices.
+See [prompt processing and verification](mistral5/execution.md) for the thresholds, rounding and retry rules.
 
 ## Memory
 
@@ -147,6 +153,10 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   the planner skips the prompt reserve and can keep expert homes for decode. Prompts then use decode windows.
   The context budget and VRAM floor still apply. With `--vision dynamic`, the planner keeps the staging reserve
   because the image encoder can borrow VRAM from expert copies but cannot borrow it from fixed homes.
+
+See [expert placement and transfers](mistral5/execution.md#expert-placement-and-transfers) for the
+conditions that let decode copies, CPU workers and prompt staging share memory.
+
 - **Repeated documents** can use one extra checkpoint in a single text session with room for at least four checkpoints
   (`--prompt-cache` at least 4) and `--prompt-cache-root` from 1 to 256. On the first read of a single user turn, the
   server saves the prefix through the newline before a final line of 4 to 64 tokens that contains `?` or starts
@@ -309,7 +319,9 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   `--reproducible` is set, a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when
   the previous three identify a unique next numeric token, and three completed rows can identify a table's input
   columns in the last 4,096 prompt tokens (the mapping must be unique and agree with the start of any unfinished
-  row). The model verifies every token and keeps only the matching prefix. Sampling and grammars keep the ordinary window.
+  row). The model verifies every token and keeps only the matching prefix.
+  Multi-field lookup requires greedy decoding without a grammar. Eligible sampled requests can still
+  extend single-series matches.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).

@@ -77,6 +77,9 @@ private:
     /// A layer split's stage: each stage opens a tier of its own on the card that runs its layers.
     bool split_stage() const { return s_.profile_layers > 0 && peers_.empty(); }
     bool load_ram(core::LoadPlan& reads, std::string& err);
+    bool plan_mxfp4(int target_layers, std::string& err, core::LoadPlan* reads,
+                    std::function<void(int)>& on_layer);
+    bool read_layout_settled_ = false;
     bool land_ram(std::string& err);
     bool open_share(size_t card, std::string& err);
     void tune_share(size_t card);

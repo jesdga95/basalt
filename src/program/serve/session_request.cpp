@@ -6,6 +6,7 @@
 #include "park_mount.hpp"
 
 #include <future>
+#include <utility>
 
 namespace basalt::program::serve {
 
@@ -106,9 +107,12 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
 }
 
 void SessionRequest::fill_drafts(int T, bool from_sfx) {
-    for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf_[(size_t) i - 1] : drafts_[(size_t) i - 1];
     own_drafts_ = !from_sfx;
     grammar_mutated_ = false;
+    // Forced prompt and quality rows come from the input and can exceed the drafter's capacity.
+    if (first_window || (ppl != nullptr && req_ppl_force == 0)) return;
+    const auto& proposal = from_sfx ? sbuf_ : drafts_;
+    std::copy_n(proposal.begin(), T - 1, window.begin() + 1);
 }
 
 int SessionRequest::grammar_extend_limit(int n_in, bool from_sfx, int sfx_match) const {
@@ -465,6 +469,23 @@ void SessionRequest::retain_image() {
         if (rt_.o.conversation_cache_prefault_mib > 0) rt_.shed_park_pool();
         rt_.conversations->retain(std::move(incoming->kv), (int64_t) runtime_.live.size(), {}, &rt_.session());
     }
+}
+
+void SessionRequest::limit_parts() {
+    if (prefix_at > 0 && prefix_at == root_at) {
+        if (rt_.session().prefill_checkpoint(prefix_at, turn_at)) root_at = -1;
+        // Keep the existing split. A staged document can still save
+        // the earlier point before reading the question separately.
+        else prefix_at = prior_document_point(root_at, turn_at);
+    }
+
+    // A model that reads pictures inside the text's chunks and may save behind its read end has no cut at a media checkpoint
+    // near the prompt's end: the cut would leave a short part of its own, as at the turn's checkpoint.
+    const int64_t lag = rt_.session().checkpoint_lag_rows();
+    if (!rt_.session().prefill_pictures_as_text() || rt_.session().prompt_fold_window() > 1 || rt_.session().prefill_yieldable()) return;
+    int64_t* late = late_media_;
+    for (int64_t* cut : {&media_prefix_at, &media_at})
+        if (*cut != turn_at && lag_turn_checkpoint(*cut, *cut, n - 1, lag)) *late++ = std::exchange(*cut, -1);
 }
 
 void SessionRequest::prompt_sfx_begin() {

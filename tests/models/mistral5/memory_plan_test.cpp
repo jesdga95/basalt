@@ -54,7 +54,7 @@ int verify_window_rows(const model::LoadRequest& req, int) {
     return 1;
 }
 uint64_t tp_slot_bytes(const Geometry&, bool, int) { return 0; }
-uint64_t batch_bytes(const Geometry&, int, int, int64_t, bool, bool, bool) { return 0; }
+uint64_t batch_bytes(const Geometry&, int, int, int64_t, bool, bool) { return 0; }
 
 bool open_pack(const std::string& path, Pack& p, std::string&) {
     if (path == "vision") {

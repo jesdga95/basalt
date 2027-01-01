@@ -12,6 +12,13 @@
 
 namespace basalt::models::mistral5 {
 
+// A saved bank retains its allocation even while its expert pointers are unpublished.
+template<class Table>
+uint64_t copy_bank_bytes(const uint8_t* data, const Table& table, uint64_t stride, uint64_t pad) {
+    if (!data) return 0;
+    return pad + stride * std::count_if(table.begin(), table.end(), [](const auto* p) { return p != nullptr; });
+}
+
 // A posted job owns the peer's single mailbox even when all experts are resident.
 // Settle it before deciding whether this window needs the off-card choice log.
 template<class Window, class Stream>
@@ -145,17 +152,27 @@ struct ResidencyState {
     }
 };
 
-/// `vhead`: the head runs in its two stages (mx_vhead), 2 to the depth of a min_p list. `head` and `rows` are at most 64, so bits
-/// 15 and 7 are free for it.
+// For min_p alone the last eligible logit is at most -log(min_p) below the best.
+// Round -log(.005) up to the next eighth, the verify head's histogram step.
+// Keep a single wider graph for smaller floors down to exp(-7).
+constexpr float kVheadDepth = 7.0f;
+constexpr int min_p_vhead(float min_p) { return min_p >= 0.005f ? 3 : 2; }
+constexpr float vhead_depth(int mode) { return mode == 3 ? 5.375f : mode == 2 ? kVheadDepth : 0.0f; }
+
+/// The two stages capture the depth by value. Bits 15 and 7 hold the two mode bits
+/// without overlapping `head` or `rows`, both at most 64.
 inline uint64_t single_window_graph_key(int64_t keys, bool all_on_card, int head, int rows, int vhead = 0, bool adapted = false) {
-    return ((uint64_t) keys << 18) | ((uint64_t) adapted << 17) | ((uint64_t) all_on_card << 16) | ((uint64_t) (vhead > 0) << 15) | ((uint64_t) (vhead > 1) << 7) | ((uint64_t) head << 8) | (uint64_t) rows;
+    return ((uint64_t) keys << 18) | ((uint64_t) adapted << 17) | ((uint64_t) all_on_card << 16) |
+           ((uint64_t) (vhead & 1) << 15) | ((uint64_t) head << 8) | ((uint64_t) (vhead >> 1) << 7) | (uint64_t) rows;
 }
 
 inline int64_t single_window_graph_keys(uint64_t key) { return (int64_t) (key >> 18); }
 
-constexpr int kDraftGraphSuffixBits = 10;   // eight bits for step count, RAM policy and doorbell use
-inline uint64_t draft_graph_key(int64_t keys, int steps, bool ram, bool off_card) {
-    return ((uint64_t) keys << kDraftGraphSuffixBits) | ((uint64_t) steps << 2) | ((uint64_t) off_card << 1) | (uint64_t) ram;
+// Two four-bit step bounds plus collection, step-zero RAM and host hand-off bits.
+constexpr int kDraftGraphSuffixBits = 11;
+inline uint64_t draft_graph_key(int64_t keys, bool collect, int first, int n, bool ram, bool off_card) {
+    return ((uint64_t) keys << kDraftGraphSuffixBits) | ((uint64_t) off_card << 10) | ((uint64_t) ram << 9) |
+           ((uint64_t) collect << 8) | ((uint64_t) first << 4) | (uint64_t) n;
 }
 
 inline int64_t draft_graph_keys(uint64_t key) { return (int64_t) (key >> kDraftGraphSuffixBits); }

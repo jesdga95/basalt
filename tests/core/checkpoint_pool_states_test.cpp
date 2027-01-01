@@ -5,7 +5,25 @@
 #include <cstdint>
 #include <cstdio>
 #include <utility>
+#include <cstdlib>
+#include <new>
 #include <vector>
+
+// Count ordinary allocations on this thread. Returning a reserved block is noexcept
+// and must already have space in the pool's free list, including in release builds.
+namespace {
+thread_local std::size_t allocations = 0;
+void free_new(void* p) { std::free(p); }
+void (*volatile release)(void*) = free_new;
+}  // namespace
+
+void* operator new(std::size_t n) {
+    ++allocations;
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { release(p); }
+void operator delete(void* p, std::size_t) noexcept { release(p); }
 
 namespace {
 
@@ -47,7 +65,21 @@ void test_live_pool_whole_state_accounting() {
     CHECK(CheckpointPool::reserved_states(s) == 0);
 
     // 14 blocks of 1 MiB sum to 14 MiB (~6 * s), yet zero can hold an s-byte state.
-    CHECK(CheckpointBytes::allocator_type::reserve(MiB, 14));
+    // Keep each pinned block checked out across the next reservation. A borrow
+    // must count toward the capacity needed for all of their eventual returns.
+    static const basalt::core::HostPin pin{[](void*, size_t) { return true; }, [](void*) {}};
+    void* borrowed[14]{};
+    for (void*& p : borrowed) {
+        CHECK(CheckpointPool::reserve(MiB, 1, &pin));
+        p = CheckpointPool::try_take_locked(MiB);
+        CHECK(p != nullptr);
+    }
+    CHECK(CheckpointPool::reserved_states(MiB) == 0);
+    const size_t before = allocations;
+    for (void* p : borrowed)
+        if (p) CheckpointPool::give(p, MiB);
+    CHECK(allocations == before);
+    CHECK(CheckpointPool::reserved_states(MiB) == 14);
     CHECK(CheckpointPool::reserved_bytes() == 14 * MiB);
     CHECK(CheckpointPool::reserved_states(s) == 0);
 

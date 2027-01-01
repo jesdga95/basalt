@@ -90,6 +90,16 @@ Result ModelSession::save_park_cells(std::vector<core::ConversationKv>& kv, int6
     return save_cells(kv, positions);
 }
 
+Result ModelSession::save_branch_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                       core::ConversationSegmentPool* pool, int64_t, bool) {
+    return save_park_cells(kv, positions, pool);
+}
+
+std::shared_ptr<core::ConversationPrefix> ModelSession::park_prefix(int64_t, int64_t, size_t& unused) const {
+    unused = 0;
+    return {};
+}
+
 Result ModelSession::save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
                                        core::ConversationKvReuse&, size_t* reused_bytes) {
     if (reused_bytes) *reused_bytes = 0;

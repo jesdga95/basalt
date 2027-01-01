@@ -77,7 +77,7 @@ private:
 
 struct LoadItem {
     // Host file reads sharing a completion run it once on the worker landing their last piece.
-    // Distinct groups can finish concurrently. The callback must not throw.
+    // Distinct groups can finish concurrently. A thrown exception fails this run.
     using Completion = std::shared_ptr<const std::function<void()>>;
     static constexpr uint64_t kOut = ~0ull;   ///< `count`: what the item adds to the bar is its destination bytes
 
@@ -114,13 +114,13 @@ public:
     /// The index of the open descriptor `fd`, added when new.
     int file_fd(int fd, std::shared_ptr<const platform::OpenedFile> owner = {});
     /// Appends an item; a host item adjacent to the last in the file and in memory, with the same conversion and
-    /// part, extends it.
+    /// part and completion group, extends it.
     void add(LoadItem item);
     /// Appends every item of `other`, its files taken into this plan's.
     void append(const LoadPlan& other);
     /// Appends every item of `other` as append() does, except that one whose file range and conversion a device item of
     /// this plan already reads becomes a copy of that item's destination (made after the reads, counted once): the
-    /// file is read once for both.
+    /// file is read once for both. Host reads with a completion stay in the read round.
     void append_reusing(const LoadPlan& other);
     /// Every device item whose destination lies in [dev_base, dev_base + bytes) lands at the same offset of `host`
     /// instead: a host image of that device region, laid out as the region would be.

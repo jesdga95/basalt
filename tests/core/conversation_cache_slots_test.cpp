@@ -323,12 +323,19 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         check(CheckpointBytes::allocator_type::reserve(big, 4, &pin), "four pinned blocks reserved");
         check(pins == 4 && locked.size() == 2, "the driver took two of the four");
         check(CheckpointBytes::allocator_type::locked_bytes() == before + 2 * big, "the locked bytes are counted");
+        using Alloc = CheckpointBytes::allocator_type;
+        check(!Alloc::try_locked_block(big - 1), "borrowing never splits a larger locked block");
+        auto* scratch = Alloc::try_locked_block(big);
+        check(scratch && std::find(locked.begin(), locked.end(), scratch) != locked.end(),
+              "an exact borrow takes a whole pinned reservation");
+        if (scratch) Alloc().deallocate(scratch, big);
         CheckpointBytes a, b;
         a.resize(big);
         b.resize(big);
         check(std::find(locked.begin(), locked.end(), (void*) a.data()) != locked.end() &&
               std::find(locked.begin(), locked.end(), (void*) b.data()) != locked.end(), "locked blocks are handed out first");
         check((reinterpret_cast<uintptr_t>(a.data()) & 4095) == 0, "a large block starts on a page");
+        check(!Alloc::try_locked_block(big), "when both pins are busy a borrow refuses the unlocked blocks");
         CheckpointBytes none;
         none.resize(big);
         a.edit()[0] = 5;

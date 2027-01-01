@@ -44,7 +44,7 @@ model::Result Session::read_image_group(const model::PrefillImageSpan* images, i
     prompt_->expect(0);
     bool windows = false;
     const int64_t kv_end = std::min<int64_t>(m_.context(), images[0].pos + std::max<int64_t>(plan.rows_total, callbacks.total_tokens));
-    if (!prompt_->begin(stream_, plan.rows_each, windows, err, plan.streams, kv_end))
+    if (!prompt_->begin(stream_, plan.rows_each, windows, err, false, plan.streams, kv_end))
         return {model::Status::Error, "mistral5: " + err};
     if (windows || prompt_->routed() || prompt_->chunk_rows() < plan.rows_each || prompt_->pass_cap() < plan.streams) {
         if (text) {
@@ -76,7 +76,7 @@ model::Result Session::read_image_group(const model::PrefillImageSpan* images, i
     } stop_scope{stop_};
     stop_ = callbacks.stop ? &callbacks.stop : nullptr;
     int rows = plan.rows_total;
-    if (!prefill_step(nullptr, nullptr, rows, images[0].pos, windows, err, callbacks, 0, images, plan.images, text))
+    if (!prefill_step(nullptr, nullptr, rows, images[0].pos, windows, err, callbacks, 0, nullptr, images, plan.images, text))
         return {model::Status::Error, "mistral5: " + err};
     if (rows != plan.rows_total) {
         if (callbacks.stop && callbacks.stop()) return {};
@@ -90,7 +90,8 @@ model::Result Session::read_image_group(const model::PrefillImageSpan* images, i
     // The ordinary text read registers this span exactly once. Defer it until every shared layer has completed so a
     // declined, stopped or failed grouped read cannot publish future dynamic-vocabulary tokens.
     if (text) {
-        m_.draft_ctx(text->tokens, text->n_tokens, -1, stream_);
+        if (!m_.draft_ctx(text->tokens, text->n_tokens, -1, stream_))
+            return {model::Status::Error, "mistral5: the draft vocabulary update failed"};
         if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
             return {model::Status::Error, "mistral5: the text's draft context failed: " + core::cuda_error_text(e)};
     }

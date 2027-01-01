@@ -28,8 +28,8 @@ __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_segs_kernel
     }
     const auto& g = groups.group[lo];
     const unsigned first = lo ? groups.group[lo - 1].end_block : 0;
-    idx_scores_decode_stage(qf, qw, pos, g.end_row, top_k, g.idx, g.stride, scores, ld, g.row0,
-                            (int64_t) (blockIdx.x - first) * kDecScoreKeys);
+    idx_scores_decode_stage<false>(qf, qw, pos, g.end_row, top_k, g.idx, g.stride, scores, ld, g.row0,
+                                   (int64_t) (blockIdx.x - first) * kDecScoreKeys);
 }
 
 // One block per segment and key tile. Intersect the device range with this pass before reading its cache.
@@ -43,7 +43,7 @@ __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_batch_kerne
     const int first = max(0, sg.row0 - base), end = min(rows, sg.row0 + sg.rows - base);
     for (int r = first; r < end; r += kDecScoreRows) {
         if (r != first) __syncthreads();   // the preceding query tile has finished reading shared memory
-        idx_scores_decode_stage(qf, qw, pos, end, top_k, row_idx[sg.row0], stride, scores, ld, r,
+        idx_scores_decode_stage<false>(qf, qw, pos, end, top_k, row_idx[sg.row0], stride, scores, ld, r,
                                 (int64_t) blockIdx.x * kDecScoreKeys);
     }
 }

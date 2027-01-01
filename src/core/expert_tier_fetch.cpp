@@ -198,6 +198,7 @@ bool ExpertTier::fail_cuda(const char* op, cudaError_t ce) {
 }
 
 void ExpertTier::issue_range(int layer_lo, int layer_hi, int pieces) {
+    if (tier_failed_) return;
     if (gap_marked_) {
         if (fail_cuda("gap wait copy", cudaStreamWaitEvent(copy_stream_, gap_ev_, 0)) ||
             fail_cuda("gap wait out", cudaStreamWaitEvent(out_stream_, gap_ev_, 0))) {

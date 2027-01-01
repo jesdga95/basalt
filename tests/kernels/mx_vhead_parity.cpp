@@ -519,7 +519,7 @@ int main(int argc, char** argv) {
             // To a depth (a min_p list with no top_k): every row within it of the best is exact, by the exact logits and
             // by the copy's less the margin, and every other row is the full call's or its exact bits.
             long depth_bad = 0;
-            for (float depth : {7.0f, 12.0f}) {
+            for (float depth : {5.375f, 7.0f, 12.0f}) {
                 k::mx_vhead(proxy, w, xq, y1, n_in, rows, nc, scratch, s, nullptr, 0, depth);
                 ck(cudaStreamSynchronize(s), "depth");
                 std::vector<float> d(b.size());

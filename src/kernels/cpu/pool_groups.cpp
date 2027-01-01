@@ -32,6 +32,30 @@ bool ExpertPool::split_by_groups(const std::vector<std::vector<int>>& groups) {
     return true;
 }
 
+bool ExpertPool::split_for_driver(std::thread& driver) {
+    if (topo_.is_hybrid || n_groups_ != 0 || topo_.host_core < 0) return false;
+    const auto caches = platform::cpu_l3_groups(true);
+    if (caches.size() > kMaxGroups) return false;
+    const auto groups = plan_l3_driver_groups(n_, topo_.host_core, caches, topo_.worker_cores);
+    if (groups.empty()) return false;
+    if (split_by_groups(groups) && platform::pin_thread_to_cpus(driver, {topo_.host_core})) {
+        if (cpu_group_.size() <= (size_t) topo_.host_core) cpu_group_.resize((size_t) topo_.host_core + 1, -1);
+        cpu_group_[(size_t) topo_.host_core] = n_groups_ - 1;
+        return true;
+    }
+
+    // A failed pin can leave a prefix of the pool on its new masks.
+    n_groups_ = 0;
+    cpu_group_.clear();
+    worker_group_.clear();
+    auto allowed = topo_.worker_cores;
+    allowed.push_back(topo_.host_core);
+    const auto plan = plan_l3_worker_groups(n_, platform::current_cpu(), caches, allowed);
+    for (size_t i = 0; i < plan.size(); ++i)
+        (void) platform::pin_thread_to_cpus(threads_[i], plan[i]);
+    return false;
+}
+
 int ExpertPool::group_here() const {
     const int c = basalt::platform::current_cpu();
     return c >= 0 && c < (int) cpu_group_.size() && cpu_group_[(size_t) c] >= 0 ? cpu_group_[(size_t) c] : 0;

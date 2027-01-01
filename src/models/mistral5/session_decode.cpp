@@ -9,10 +9,13 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/prompt.hpp"
+#include "models/mistral5/residency.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -22,12 +25,25 @@ void Session::between_requests() {
 }
 
 void Session::end_prompt() {
+    ds_.cached_anchor.clear();
     if (m_.tp2() || !m_.experts()) return;
     if (m_.slots() == 1) m_.experts()->new_request();
     else m_.experts()->rearm_copies();
 }
 
-model::Result Session::decode_window(const model::DecodeRequest& r) {
+model::Result Session::decode_window(const model::DecodeRequest& original) {
+    auto r = original;
+    // A single attempt may use the previous chain, and only at the same
+    // settled state. An intervening settle, trim or restore invalidates it.
+    const bool cached = !m_.tp2() && ds_.cached_anchor.matches(r.pos, r.tokens, r.n_tokens) &&
+                        win_rows_ == 0 && win_pos_ == r.pos && mtp_next_ == r.pos - 1;
+    ds_.cached_anchor.clear();
+    ds_.probe = !m_.tp2() && r.probe_first_draft;   // every window, including reads, replaces a skipped launch's permission
+    const int offered = std::exchange(ds_.offered, 0);
+    ds_.collect = ds_.probe && r.sampling && proposal::eligible(*r.sampling) && !r.history && !r.history_len &&
+                  !draws_.bias_on() && m_.slots() == 1 && !m_.batch_rows() && m_.mtp() && m_.draft_map() &&
+                  !m_.experts()->peer() && g_.n_embd == 3072 && g_.n_vocab == 262144 && g_.n_latent == 768 &&
+                  g_.n_used == 10 && g_.n_expert == 512 && g_.n_moe == 28;
     if (r.n_tokens < 1) return {model::Status::Error, "mistral5: an empty window"};
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the window runs past the context"};
@@ -48,6 +64,35 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     keep_restored(r.pos);
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
+    // Only the just-completed solo draft may supply scores. Validate its entire requested prefix first.
+    // All lists are consumed on the host before reusing that pinned tail for the tiny proposal upload.
+    int32_t tokens[1 + proposal::kDepth];
+    bk::SamplerParams corrected;
+    if (cached && ds_.collect && r.proposal_rows && r.tree_accepted && r.drawn_drafts && r.row_tokens &&
+        !r.next_token && !r.logits && r.n_tokens > 1 && r.n_tokens <= w_.R && r.n_tokens - 1 <= offered &&
+        std::equal(r.tokens + 1, r.tokens + r.n_tokens, ds_.io_h + Drafts::kPicks)) {
+        const auto* lists = reinterpret_cast<const bk::MxScreenRows*>(ds_.io_h + Drafts::kLists);
+        proposal::Table q{};
+        const int depth = proposal::plan(lists, r.tokens + 1, r.n_tokens - 1, *r.sampling, q);
+        if (depth) {
+            auto* host = ds_.io_h + Drafts::kLists;
+            auto* device = reinterpret_cast<proposal::Table*>(ds_.io + Drafts::kLists);
+            std::memcpy(host, &q, sizeof(q));
+            if (cudaMemcpyAsync(device, host, sizeof(q), cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+                return {model::Status::Error, "mistral5: staging the proposal failed"};
+            corrected = *r.sampling;
+            corrected.drafts = device->draft;
+            corrected.q_ids = device->ids[0];
+            corrected.q_p = device->prob[0];
+            corrected.q_n = proposal::kChoices;
+            corrected.n_drawn = depth;
+            tokens[0] = r.tokens[0];
+            std::copy_n(q.draft, depth, tokens + 1);
+            r.sampling = &corrected;
+            r.tokens = tokens;
+            r.n_tokens = depth + 1;
+        }
+    }
     bool tp2_synced = false;
     for (int t0 = 0; t0 < r.n_tokens; t0 += w_.R) {
         const int n = std::min(w_.R, r.n_tokens - t0);
@@ -68,9 +113,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             (r.history == nullptr || r.history_len == 0) &&
             (r.sampling == nullptr ||
              ((r.sampling->greedy || r.sampling->temperature <= 0.0f) && r.sampling->think_temperature <= 0.0f));
-        // mx_vhead guarantees exact logits only on rows within Delta of the global top-64; require exact full-vocab
-        // MMVQ whenever logits are returned, modifiers/masks/penalties apply, or top_k is unbounded.
-        // (request_prefill sets draw_drafts on every unseeded request; greedy and top_k <= 64 remain exact.)
+        // Plain greedy and narrow top_k picks use the same two stages. A solo min_p list
+        // also needs an exact band below the best, selected after the tensor-pair path.
         const bool vhead_safe =
             want_greedy_only ||
             (want && !(last && r.logits) && no_modifiers && r.sampling != nullptr &&
@@ -175,7 +219,11 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                               (r.sampling->typical_p <= 0.0f || r.sampling->typical_p >= 1.0f) && r.sampling->top_a <= 0.0f &&
                               r.sampling->xtc_prob <= 0.0f && r.sampling->smooth_factor <= 0.0f &&
                               r.sampling->dyna_low == r.sampling->dyna_high;
-        const int vhead = !m_.vproxy() || !bk::mx_vhead_supported(g_.n_embd, g_.n_vocab, head) ? 0 : vhead_safe ? 1 : to_depth ? 2 : 0;
+        int vhead = 0;
+        if (m_.vproxy() && bk::mx_vhead_supported(g_.n_embd, g_.n_vocab, head)) {
+            if (vhead_safe) vhead = 1;
+            else if (to_depth) vhead = min_p_vhead(r.sampling->min_p);
+        }
         if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err, vhead)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
@@ -186,6 +234,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         if (!p) return {model::Status::Error, model::pick_failure_message("mistral5", nullptr, err)};
         if (const cudaError_t se = core::window_sync::host_sync(stream_); se != cudaSuccess)
             return {model::Status::Error, model::pick_failure_message("mistral5", "host sync", {}, cudaGetErrorString(se))};
+        // Retry overfull or invalid compact rows before any token reaches the caller.
         if (compact && std::any_of(p, p + head, [](int32_t id) { return id < 0; })) {
             err.clear();
             p = draw(r, t0, head, stream_, err, nullptr);
@@ -216,6 +265,15 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     } else if (m_.experts()->failed(err)) {   // the window ran on, past an expert it did not get
         return {model::Status::Error, err};
     }
+    if (r.sampling == &corrected) {
+        int accepted = 0;
+        while (accepted + 1 < r.n_tokens && r.row_tokens[accepted] == tokens[accepted + 1]) ++accepted;
+        *r.tree_accepted = accepted;
+        *r.proposal_rows = r.n_tokens;
+        sampling_ = *original.sampling;
+    }
+    // Settle will still commit the target state and write every other row.
+    if (cached) mtp_next_ = r.pos;
     stale_ = false;
     cells_valid_ = r.pos + r.n_tokens;
     return {};
@@ -280,14 +338,15 @@ Session::ExpertCounts Session::expert_counts() const {
     }
     const core::ExpertTier* t = m_.tier();
     if (!t) return {};
-    return {t->hits() + m_.experts()->copy_hits(), t->lookups(), t->offloaded(), t->file_lookups(), t->peer_lookups()};
+    return {t->hits() + m_.experts()->routed_hits(), t->lookups(), t->offloaded(), t->file_lookups(), t->peer_lookups()};
 }
 
 std::vector<Session::CardExperts> Session::experts_by_card() const {
     if (m_.tp2()) return m_.tp_experts()->experts_by_card();
     core::ExpertTier* const t = m_.tier();
     auto cards = core::tier_cards({&t, 1});
-    if (cards.size() == 1) m_.experts()->report_copies(cards[0].slots, cards[0].bytes);
+    if (cards.size() == 1)
+        m_.experts()->report_copies(cards[0].slots, cards[0].bytes, prompt_ ? prompt_->retained_layers() : nullptr);
     return cards;
 }
 

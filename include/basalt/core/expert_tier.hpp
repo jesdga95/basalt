@@ -173,6 +173,7 @@ public:
     int64_t mapped_base() const { return cache_.mapped_bytes() + (ext_partial_lend() ? ext_.mapped_bytes() : 0); }
     /// Queue up to n displaced copies for free slots after launch. They land at the next settle().
     void refill(int n);
+    bool refilling() const { return refill_; }
     int64_t mapped_ext() const { const int64_t m = ext_.mapped_bytes(); return m > (int64_t) ext_lent_bytes_ ? m - (int64_t) ext_lent_bytes_ : 0; }
     bool lend_bytes(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0);
     bool reclaim_to(int64_t boundary, std::string& err);
@@ -245,6 +246,10 @@ public:
     /// Issue queued copies after ev on any card. Callers with their own placement tables settle them later.
     void issue_after(int layer, cudaEvent_t ev);
     void issue_after_layers(int layer_lo, int layer_hi, cudaEvent_t ev);
+    /// Read immutable homes into their reserved RAM slots while the current window only reads them.
+    /// Return the first layer of a whole-layer suffix of at most tail writes. All device writes
+    /// still require issue_after with the layer's own or a later completion event.
+    bool stage_evictions(size_t tail, int& first, std::string& err);
     static constexpr int kAllPieces = 1 << 20;
     /// Fetch selected pinned misses into main or peer slots, mark them fetched and return the main-link count.
     /// await_fetch orders the main stream. For direct reads, await_reads and finish the CPU batch before
@@ -378,6 +383,8 @@ public:
     int64_t hits() const { return hits_; }
     int64_t lookups() const { return hits_ + cpu_; }
     int64_t offloaded() const { return fetched_ + peer_hits_; }
+    /// Count of accepted promotions, including those queued but not yet landed.
+    int64_t promotions() const { return promoted_; }
     /// Of `offloaded`, the lookups whose expert a second card held; the rest are bus copies.
     int64_t peer_lookups() const { return peer_hits_; }
     /// Of the CPU's, those read from the file.
@@ -393,6 +400,7 @@ public:
     void append_profile(std::vector<std::pair<int32_t, int32_t>>& pairs) const;
 
 #include "expert_tier_fields.inc"
+
 
 };
 

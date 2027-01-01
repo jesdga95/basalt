@@ -17,6 +17,7 @@ struct SlotWin {
     int T = 1;
     bool from_sfx = false;   // the drafts are a lookup proposal behind a match of `match` tokens
     bool from_grammar = false;   // the drafts were pruned or extended by the request's grammar
+    bool sampled_forecast = false;  // record prediction without a neural prefix
     int n_neural = 0;            // leading drafts in win[1..n_neural] that came from the neural drafter
     int match = 0;
     std::vector<int32_t> win, out, history;

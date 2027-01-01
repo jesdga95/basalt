@@ -26,6 +26,17 @@ int run_conversation_cache_test() {
         });
         uint8_t pair[2]{};
         check(cells.read(pair, block - 1, 2) && pair[0] == 1 && pair[1] == 2, "partial prefault keeps the cell range contiguous");
+
+        ConversationPrefault complete(std::vector<size_t>{block, tail});
+        while (complete.fill_one([](size_t) { return true; })) {}
+        complete.close(&pool);
+        check(pool.bytes() == block + tail, "sized prefault supplies both the block and the tail");
+        pool.discard_tails();
+        pool.trim(1, false);
+        check(pool.bytes() == block, "a branch credits the full segment even when the tail arrived first");
+        ConversationBuffer prefix;
+        prefix.resize_for_overwrite(block, &pool);
+        check(pool.bytes() == 0, "the branch consumes every byte it credited");
     }
     {
         constexpr size_t tail = 8192, cap = 4 * tail;

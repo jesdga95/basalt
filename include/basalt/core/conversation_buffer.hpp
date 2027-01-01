@@ -152,6 +152,8 @@ public:
     // unmatched allocations so obsolete tails cannot occupy the shared cap.
     std::vector<size_t> retain_for(const std::vector<size_t>& sizes);
     void clear(bool reclaim_heap = true);
+    // A branch reserve lends whole segments. A smaller ready tail cannot fund one.
+    void discard_tails();
     void trim(size_t segments, bool reclaim_heap = true);
 
     // Consumes a buffer that is no longer eligible for restore.

@@ -64,6 +64,22 @@ Pool& pool() {
 
 }  // namespace
 
+void* CheckpointPool::try_take_locked(size_t bytes) {
+    if (bytes < kMinBytes) return nullptr;
+    Pool& p = pool();
+    std::lock_guard<std::mutex> lk(p.mu);
+    for (size_t i = 0; i < p.blocks.size(); ++i) {
+        const Block b = p.blocks[i];
+        if (b.bytes != bytes) continue;
+        const auto it = p.locked.find(b.ptr);
+        if (it == p.locked.end() || it->second.second != b.bytes) continue;
+        if (in(p.reserved, b.ptr)) ++p.reserved_in_use;
+        p.blocks.erase(p.blocks.begin() + (std::ptrdiff_t) i);
+        return b.ptr;
+    }
+    return nullptr;
+}
+
 void* CheckpointPool::take(size_t bytes) {
     Pool& p = pool();
     std::lock_guard<std::mutex> lk(p.mu);

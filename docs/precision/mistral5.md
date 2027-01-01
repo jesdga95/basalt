@@ -35,37 +35,51 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   a proven bound: `mx_vhead_parity` finds no row of the true top 64 left out. With pinned experts, one card gave the whole
   head's tokens in eight requests of 250 (greedy, seeded with four `top_k` settings, a JSON schema). Log probabilities,
   grammar redraws, copied logits and one-card batch windows read the whole head, so the scores below do too.
-  On one card a `min_p` list with no `top_k` and no `top_p` reads the two stages as well: the rows within 7 logits of the best,
-  which hold every token a `min_p` of 0.001 keeps, are scored exactly with a margin of 12: on
-  synthetic rows the copy put one 9.3 further below the best than it is, its own error and the best row's together. Five seeded requests of 600
-  tokens gave the whole head's tokens.
-- **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
-  values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. The fused
-  squared-ReLU MXFP8 epilogue uses `tanh.approx.f32` (matching the SwiGLU softcap epilogue, within 1 E4M3 ulp of FP32
-  `tanhf` followed by `quantize_tokens`). In a routed
-  read ([the model page](../models/mistral5.md#prompt-and-decode)) the experts the CPU computes read q8_1 activations from the
-  FP32 latent rows as in decode, so their pairs round as decoded rows do. Which reads are routed ones depends on measured
-  times, as the split of the experts does. Short reads run as decode windows, how short depends on the placement
-  ([the model page](../models/mistral5.md#prompt-and-decode)). A prompt chunk's DeltaProduct scan sums a row's dot products of
-  the state in a different order from a window's scan (all of a row's dots together, the steps' coupling from the rows' inner
-  products), so a prompt's states and a window's differ in the last FP32 bits; both are within 1e-6 of an FP64 reference.
+  On one card, when `min_p` alone limits the list, a token must be within `-log(min_p)` of the best logit before temperature
+  scaling. For `min_p >= 0.005` the head rounds that limit up to a fixed band of 5.375 logits. Smaller floors down to
+  `exp(-7)` use a band of 7. Each band has its own captured graph. Both keep the top-64 rule and the extra margin of
+  12 logits for the proxy. On synthetic rows the largest observed combined error of a row and the best row was 9.3 logits.
+  The earlier 7-logit path matched the whole head on five seeded requests of 600 tokens.
+- **Prompt chunks** run the MXFP8 projections (W8A8) and grouped MXFP4 experts (W4A8) on the FP8 block-scaled tensor
+  cores. Both round activations to E4M3 per 32 values. The fused squared-ReLU MXFP8 epilogue uses
+  `tanh.approx.f32`, within one E4M3 ulp of FP32 `tanhf` followed by `quantize_tokens`.
+  [Placement](../models/mistral5/execution.md) can select decode windows through 1,024 rows with peers.
+  A one-card pass can include a tail as short as 81 rows. With replicated draft experts, a single-slot text
+  read ending within 1,024 positions can use q8_1 windows through 400 rows, or 768 with all four priority
+  layers replicated. Greedy output can differ. DeltaProduct scans sum dot products in different orders
+  in chunks and windows. Both match an FP64 reference within 1e-6.
+- **Routed reads** use measured link and pool times. The CPU pool uses q8_1 latent rows as in decode,
+  so its products can round differently from GPU prompt products. Reproducible mode disables the split.
+- **Small host intervals** use the GPU prompt product's E4M3 inputs and intermediate and E2M1 weights.
+  On SM 12.0 the CPU model aligns signed terms over 32 columns, truncates at 25 fractional bits and
+  normalizes to FP32 after each block. The GPU supplies the capped squared ReLU and quantization breakpoints.
+  The host declines nonzero groups outside its scale or finite range. This correspondence is empirical
+  for this device and build. Other architectures bypass the path.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
   itself reads the FP8 key and value rows. Above 262,144 visible keys, eligible groups of 128 prompt
   queries estimate a cutoff per row from a sample. Above 524,288 keys a single 32-query panel also qualifies.
   Each query scores every visible key and keeps a prefix of the score order, breaking ties by position.
   A short or overflowing list triggers full selection for that row. The chosen positions stay in ascending order.
-- **Nucleus sampling** can sort up to 1,024 candidates for a single session with top-k disabled,
-  `0 < top_p < 1` and `min_keep=1`. The cutoff uses the full vocabulary mass before min-p and temperature.
-  If the list overflows, misses required mass or lands too close to the cutoff, the full sampler retries
-  the whole window with the original logits and draw counters.
-- **Drafting:** the MTP drafter only proposes; verify keeps what plain decoding would have produced, and the kernels' sums are in
-  a fixed order per row, so a row's bits do not depend on the rows beside it. Greedy output is the same with drafting on or off
-  and at any window width when the experts sit in the same places. A start with `--spec 0` loads no drafter, so its expert cache
-  holds a different number of experts per layer than a drafting start, and the card and the CPU can round an expert differently.
+- **Nucleus sampling** can sort 1,024 candidates for one session with top-k off, `0 < top_p < 1` and `min_keep=1`.
+  The cutoff uses full vocabulary mass before min-p and temperature. Overflow, insufficient mass or a near tie
+  makes the full sampler retry the whole window with the original logits and draw counters.
+- **Drafting** keeps the matching prefix for greedy requests. For eligible unseeded sampling the drafter
+  rescales up to four tokens per step by inverse temperature, rounds probabilities to a 24-bit grid and stops
+  at the first change to its top pick. The target accounts for these probabilities and samples the residual
+  on rejection. This requires temperature 0.5–1, top-p 0.85–1, min-p 0–0.02, `min_keep=1` and top-k 8–64
+  or disabled with top-p or min-p active. Seeds, penalties, masks and logprobs bypass these draws.
+  Disabling the drafter can free expert slots and change rounding, as can moving prompt chunk boundaries.
 - **Vision:** the encoder runs its BF16 weights with BF16 activations and FP32 accumulation. Against a float32 reference of the
   same tower on the CPU, the rows' cosine averages 0.993 to 0.9999 over a picture (relative L2 error 0.01 to 0.13, growing with
   the number of patches); the same tower run in BF16 in torch lands about twice as far from the float32 rows as the engine does.
   Single rows of small norm sit lower than the mean. The answers to pictures are in [vision](../models/mistral5.md#vision).
+
+## Paired engine check
+
+The frozen Heretic check (4,292 slots, FP8 KV, four-position teacher forcing) matched all 7,783 FP32 log-probability vectors in 12 cases.
+A [paired replay](https://github.com/jesdga95/basalt/pull/3678) used stock Nano MXFP4, FP8 KV and automatic placement on all 417 conversations.
+From `9a33e81a0a` to `720e30634f`, mean KLD changed by -0.00000726 ± 0.00002685 and top-1 by -0.01324 ± 0.01798 percentage points.
+The PPL ratio changed by -0.00002496 ± 0.00011249. Errors are paired SEs from 2,000 conversation resamples. Neither check tests unseeded sampling.
 
 ## Quality against the reference
 
@@ -92,17 +106,8 @@ Over the whole suite: top-1 agreement **97.32%**, PPL ratio **1.0053**. The erro
 [suite](quality-suite.md#design). Most of the weights are the release's own bits, and what the pack rounds (MXFP8 under the release's block
 scales) is the format the model was trained in.
 
-`--kv int8` and a second card (`--gpu-mode peer`) are not in the table above; the peer's experts are the same bits and compute
-on the card in the same way as the main card's.
-
-The prompt row path's 1,024-row cutoff was scored paired on the full suite against the build with the 320-row cutoff, both on
-unfrozen high-residency peer placement (the eligible window path; promotions active) with `--kv fp8` and the same reference:
-mean KLD 0.005995 ± 0.000160 against 0.006046 ± 0.000157 (paired A-B
-+0.000051 ± 0.000019), top-1 agreement 97.3030 ± 0.0609% against 97.3034 ± 0.0601% (paired difference +0.0004 ± 0.0097
-percentage points), PPL ratio 1.00534 ± 0.000208 against 1.00543 ± 0.000202. KLD is lower and top-1 is the same within the
-paired error bar. This scoring covers the changed-output path on unfrozen high-residency peer placement; single card, tensor
-mode, `--diag-tier-frozen` and low-residency peer placements keep the 320-row cutoff and the existing row path, so their
-output does not change.
+`--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
+card in the same way as the main card's.
 
 ## Tensor mode
 

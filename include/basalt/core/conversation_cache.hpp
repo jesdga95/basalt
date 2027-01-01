@@ -36,8 +36,8 @@ struct ConversationImageKey {
 };
 
 struct ConversationCheckpoint {
-    /// What took the checkpoint: the end of a prompt, a fixed stride inside a long one, or the end of the system prompt.
-    enum Source : uint8_t { kTurnEnd = 0, kPeriodic = 1, kRoot = 2 };
+    /// Document snapshots use the ordinary cache budget. Fixed strides are evicted first.
+    enum Source : uint8_t { kTurnEnd = 0, kPeriodic = 1, kRoot = 2, kDocument = 3 };
     Source source = kTurnEnd;
     std::vector<int32_t> ids;
     std::vector<ConversationImageKey> imgs;
@@ -73,6 +73,17 @@ inline bool conversation_keeps_anchor(const std::vector<ConversationCheckpoint>&
 
 // Identity-layout K/V pages and completed indexer rows. For streamed layers the
 // source is the authoritative host pool, NOT the replaceable VRAM slots.
+// A sole resident session can lend the beginning of a parked branch.
+// Storage is an admitted, reusable host reservation. Bytes at and after
+// shared are materialized. A borrower must preserve bytes before writing.
+// Such an image uses a distinct model format and never goes to disk.
+struct ConversationPrefix {
+    ConversationBuffer storage;
+    size_t shared = 0;
+    bool valid = true;
+    bool host_copy = false;   // immutable full host segments, never lent to a device
+};
+
 struct ConversationKv {
     int format = 0;
     int64_t cells = 0, heads = 0, head_dim = 0, page_size = 0, pooled_rows = 0, idx_dim = 0;
@@ -80,6 +91,10 @@ struct ConversationKv {
     /// written (-1: not known; such an image proves no draft window)
     int64_t held_from = -1;
     ConversationBuffer k, v, k_scale, v_scale, pooled;
+    std::shared_ptr<ConversationPrefix> prefix;
+    // An immutable RAM image may use only the beginning of its owner.
+    // Zero uses the whole prefix. Charge the entire backing in either case.
+    size_t prefix_limit = 0;
     size_t bytes() const;
 };
 
@@ -111,6 +126,18 @@ ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Conversat
 /// whose ids differ from its checkpoint's.
 bool conversation_checkpoints_merge(ConversationCheckpointSplit&& split, std::vector<ConversationCheckpoint>& out);
 
+// Non-owning for the duration of a park. The caller keeps any named prefix alive.
+// Charge all per-image overhead, even when the same payload is already resident.
+struct ConversationCharge {
+    size_t bytes;
+    const ConversationPrefix* prefix;
+    ConversationCharge(size_t n = 0, const ConversationPrefix* p = nullptr)
+        : bytes(n), prefix(p && p->host_copy && p->storage.size() <= n ? p : nullptr) {}
+    size_t beside(const ConversationPrefix* other) const {
+        return prefix && prefix == other ? bytes - prefix->storage.size() : bytes;
+    }
+};
+
 struct SavedConversation {
     // Runtime compatibility only; NOT a model/weights identity or disk schema.
     std::array<int64_t, 18> geometry{};
@@ -124,12 +151,19 @@ struct SavedConversation {
     /// budget like every other park, but kept past the budgeted-park count limit while the budget has room
     bool from_slot = false;
     bool recycle_segments = false; // an untiered park with an interchangeable fresh-capture layout
+    uint8_t park_deferrals = 0; // replacements skipped for this untiered image
     // Value-eviction bookkeeping (the RAM tier only): how many requests took it since it first parked, and the
     // monotonic nanoseconds it parked and was last taken (0: never stamped)
     uint64_t hits = 0, parked_at = 0, last_hit = 0;
     uint64_t loan = 0;   ///< names the image to the sessions restored from it while it stays parked (0: never lent)
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
+
+    const ConversationPrefix* host_prefix() const {
+        return stage_images.empty() && kv.size() == 1 && kv[0].prefix && kv[0].prefix->host_copy
+            ? kv[0].prefix.get() : nullptr;
+    }
+    ConversationCharge charge() const { return {bytes(), from_slot ? nullptr : host_prefix()}; }
 
     size_t bytes() const;
 };
@@ -305,6 +339,16 @@ public:
     // Returning a loan does not resurrect a superseded turn or evict a displaced branch sharing a shallow root.
     bool put_back(SavedConversation&& image, size_t keep, size_t recycle_limit = 0);
 
+    // Charge a skipped replacement to this image only. Eviction for memory pressure is unconditional.
+    template <class Keep>
+    bool defer_untiered_park(uint8_t limit, Keep keep) {
+        if (enabled() || spill_ || entries_.size() != 1 || slot_count_ != 1) return false;
+        auto& image = entries_.front();
+        if (!image.from_slot || image.park_deferrals >= limit || !keep(std::as_const(image))) return false;
+        ++image.park_deferrals;
+        return true;
+    }
+
     // Release the old one-slot park before allocating its replacement.
     bool drop_untiered_park(size_t recycle_limit = 0);
 
@@ -326,7 +370,7 @@ public:
     // Reserve before allocating a snapshot. held (an image still alive after take()) counts against RAM too.
     // Every parked conversation counts toward the budget, idle slots' included: over it, the oldest leaves
     // first across both kinds (the budgeted ones before the slots'), to the tier below when spilling.
-    bool make_room(size_t incoming, size_t held = 0, size_t warm_credit = 0);
+    bool make_room(ConversationCharge incoming, ConversationCharge held = {}, size_t warm_credit = 0);
 
     /// One park's lock figures, independent of locked pages evicted from other images.
     struct LockFigures {
@@ -382,10 +426,12 @@ public:
     // spilling on, the conversations wait in take_spilled() for the tier below, as make_room's evictions do.
     size_t clear();
 
-    bool put(SavedConversation&& image, size_t held = 0);
+    bool put(SavedConversation&& image, ConversationCharge held = {});
 
 private:
-    bool insert_budgeted(SavedConversation&& image, size_t held);
+    bool insert_budgeted(SavedConversation&& image, ConversationCharge held);
+    size_t resident(const ConversationPrefix* p) const;
+    size_t departing(const SavedConversation& e) const;
     static bool covers(const SavedConversation& image, const std::vector<int32_t>& ids,
                        const std::vector<ConversationImageKey>& images,
                        const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter);
@@ -397,13 +443,28 @@ private:
     std::shared_ptr<std::atomic<size_t>> prefault_reserved_;
     /// Every K/V range of an image, segment by segment: the buffers a restore copies back into the device.
     template <class Fn>
-    static void each_kv_range(const SavedConversation& e, Fn fn) {
-        auto layers = [&fn](const std::vector<ConversationKv>& kv) {
+    void each_kv_range(const SavedConversation& e, bool on, Fn fn) {
+        auto layers = [&](const std::vector<ConversationKv>& kv) {
             auto one = [&fn](const ConversationBuffer& b) {
                 if (b.empty()) return;
                 b.visit(0, b.size(), [&](const uint8_t* p, size_t n, size_t) { fn(p, n); return true; });
             };
-            for (const auto& l : kv) { one(l.k); one(l.v); one(l.k_scale); one(l.v_scale); one(l.pooled); }
+            for (const auto& l : kv) {
+                // Lock shared storage once, including partial and refused locks.
+                if (l.prefix) {
+                    const auto* p = l.prefix.get();
+                    if (on) {
+                        if (++prefix_users_[p] == 1) one(p->storage);
+                    } else {
+                        auto it = prefix_users_.find(p);
+                        if (it != prefix_users_.end() && --it->second == 0) {
+                            one(p->storage);
+                            prefix_users_.erase(it);
+                        }
+                    }
+                }
+                one(l.k); one(l.v); one(l.k_scale); one(l.v_scale); one(l.pooled);
+            }
         };
         layers(e.kv);
         for (const auto& stage : e.stage_images) layers(stage.kv);
@@ -430,6 +491,7 @@ private:
     size_t locked_ = 0;
     size_t skipped_ = 0;
     std::map<const void*, size_t> locked_ranges_;   // what is locked now, by range start: what to hand back
+    std::map<const ConversationPrefix*, size_t> prefix_users_;
     bool value_eviction_ = false;
     std::function<void(const SavedConversation&, ConversationDrop)> drop_note_ = [](const auto&, auto) {};
     std::deque<SavedConversation> entries_; // oldest first; the value policy removes budgeted entries by score

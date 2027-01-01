@@ -3,7 +3,9 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "planes.hpp"
+#include <algorithm>
 #include <atomic>
+#include <functional>
 #include <vector>
 namespace basalt::kernels {
 bool resident_mxfp4(uint8_t* const*, int, bool, bool&);
@@ -12,6 +14,16 @@ struct Placement {
     std::vector<uint8_t*> host, device;
     std::atomic<bool> rejected{false};
     bool inverse = false;
+    static bool distinct(std::vector<uint8_t*>& planes) {
+        std::sort(planes.begin(), planes.end(), std::less<uint8_t*>{});
+        uintptr_t end = 0;
+        for (auto* p : planes) {
+            const uintptr_t address = reinterpret_cast<uintptr_t>(p);
+            if (address < end || address % 64 != 0) return false;
+            end = address + 2 * kPlane;
+        }
+        return true;
+    }
     static void run(void* context, int idx, int, const std::atomic<bool>&) {
         auto& work = *static_cast<Placement*>(context);
         auto* p = work.host[idx];

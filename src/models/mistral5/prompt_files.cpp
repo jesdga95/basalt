@@ -16,13 +16,13 @@
 
 namespace basalt::models::mistral5 {
 
-// A bank's copies to one half of the staging, on the copy stream with the others of the layer, and the bank's event behind them.
+// File reads and RAM copies use the same staging slots, even when the draft holds part of a bank.
 struct PromptPath::FileCopies final : PromptFileRing::Copies {
     PromptPath& path;
-    uint8_t* half;
+    int staging_bank;
 
     FileCopies(PromptPath& p, int layer)
-        : path(p), half(p.staging_ + (size_t) (layer % p.banks_) * (size_t) p.stage_n_ * p.m_.stage_slot()) {}
+        : path(p), staging_bank(layer % p.banks_) {}
 
     bool over(int bank) override {
         if (cudaEventQuery(path.file_done_[(size_t) bank]) == cudaSuccess) return true;
@@ -34,7 +34,7 @@ struct PromptPath::FileCopies final : PromptFileRing::Copies {
     }
     bool queue(int bank, const std::vector<PromptFileRing::Landed>& experts, std::string& err) override {
         for (const PromptFileRing::Landed& x : experts) {
-            path.batch_dst_.push_back(half + (size_t) x.k * path.m_.stage_slot());
+            path.batch_dst_.push_back(path.stage_ptr(staging_bank, x.k));
             path.batch_src_.push_back(x.from);
             path.batch_len_.push_back(x.bytes);
         }
@@ -119,14 +119,13 @@ void PromptPath::close_files() {
     file_pin_ = nullptr;
 }
 
-// The reads of layer `l` on their way, as far as banks are free. A pass begins with layer 0; a copy that begin() staged from a displaced one
-// serves the first pass, so that one does not read it.
+// Start reading layer `l` as far as banks are free. begin() already left retained device copies out of ram_.
 void PromptPath::read_files(int l) {
     if (l == 0) {
         file_ring_.begin_pass();
         for (size_t i = 0; i < ram_.size(); ++i)
             for (const Staged& x : ram_[i])
-                if (x.file && !x.ready) file_ring_.add((int) i, {x.at, x.bytes, x.k});
+                if (x.file) file_ring_.add((int) i, {x.at, x.bytes, x.k});
     }
     FileCopies copies(*this, l);
     file_ring_.read_ahead(copies);

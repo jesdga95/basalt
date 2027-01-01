@@ -248,7 +248,7 @@ Flow SessionRequest::prepare_image() {
         bad = rows_needed(held_tokens());   // asked for now: a refusal after the restore would cost the conversation
     }
     if (!bad.empty()) {
-        std::printf("ERR %s\n", bad.c_str());
+        emit_err("%s", bad.c_str());
         std::fflush(stdout);
         return Flow::next;
     }
