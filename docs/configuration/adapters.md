@@ -140,7 +140,8 @@ its weights. For Mistral 5 Nano, DeepSeek 4.1 and Hy4-flash / Hy4.1-flash, `pyth
 
 A file that changes anything else stops the start with a line that names it: the router, the routed experts' gate and up
 projections, the hyper-connection matrices, normalization layers, the vision encoder. So do DoRA, a trained bias, whole modules
-saved beside the factors, a rank above 256, pickled files (`.bin`, `.pt`) and an adapter made for another model. Nothing is skipped silently.
+saved beside the factors, a rank above 256, pickled files (`.bin`, `.pt`) and an adapter made for another model. A control vector
+says which model it is for in `controlvector.model_hint`; without that key only its width is checked. Nothing is skipped silently.
 
 `basalt config check FILE` finds a wrong entry without starting anything: an unknown `base`, a `base` that is an adapter entry, an
 engine setting in an adapter entry, a wrong value under `adapter`. The adapter files themselves are read at the start.
