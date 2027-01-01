@@ -382,7 +382,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     WindowRowPtrs rp{};
     for (int r = 0; r < T * K; ++r)
         rp.p[r] = (lk.dev[uidx[r]] ||
-                   (lk.peer[uidx[r]] && owner_of[uidx[r]] >= 0 && owner_of[uidx[r]] < (int) peers.size() &&
+                   (!ed_active && lk.peer[uidx[r]] && owner_of[uidx[r]] >= 0 && owner_of[uidx[r]] < (int) peers.size() &&
                     peers[owner_of[uidx[r]]].p->p2p_output()))
                       ? ex_rows_ + (size_t) r * n
                       : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
@@ -828,7 +828,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     RowPtrs rp{};
     for (int k = 0; k < K; ++k)
         rp.p[k] = (lk.dev[k] ||
-                   (lk.peer[k] && owner_of[k] >= 0 && owner_of[k] < (int) peers.size() &&
+                   (!ed_active && lk.peer[k] && owner_of[k] >= 0 && owner_of[k] < (int) peers.size() &&
                     peers[owner_of[k]].p->p2p_output()))
                       ? ex_rows_ + (size_t) k * g_.n_embd
                       : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
