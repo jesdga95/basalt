@@ -476,6 +476,11 @@ int main() {
         CHECK(!dual_pair_shape_ok(flash, 8192, 8192, 8192, 20000, yl));   // 8192*6 < kAheadPairs: no read-ahead budget
         CHECK(!dual_pair_shape_ok(flash, cap, cap, 4096, cap, -1));
         CHECK(!dual_pair_shape_ok(stq, cap, cap, 4096, cap, yl));
+        const uint64_t d16_after = chunk_bytes(flash, cap, 511000) - workspace_bytes(flash, cap) + kMargin;
+        CHECK(dual_enable_free_bytes(flash, cap, d16_after, kMargin) == d16 + ahead_bytes(flash) + kMargin);
+        CHECK(dual_enable_free_bytes(flash, cap, d16_after + (512ull << 20), kMargin) ==
+              d16 + d16_after + (512ull << 20));
+        CHECK(dual_enable_free_bytes(stq, cap, d16_after, kMargin) == 0);
         // Session's conservative cut_rel at rows_after = 0 uses first_pair_min_tokens
         CHECK(first_pair_min_tokens - cut_margin >= cap);
         CHECK(first_pair_min_tokens - 1 - cut_margin < cap);

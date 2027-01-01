@@ -38,9 +38,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         {
             if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
             const bool kept = open_prompt_path(plan_tokens);
-            if (!kept && plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens, r.rows_after));
-            // the caches take their memory before the prompt workspaces do
+            // the caches take their memory before lending the tier and allocating the prompt workspaces
             if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
+            if (!prefill_ && !kept && plan_tokens >= kLendTierTokens)
+                lend_tiers(prefill_lend_bytes(plan_tokens, r.rows_after));
             if (!prefill_ && !make_prefill_fit(plan_tokens, err, r.rows_after)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
@@ -374,6 +375,19 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int64_t rows_after,
         if (fits) {
             cudaGetLastError();   // a larger size that did not fit left its error behind
             if (!windows && dual_prompt_ok(tokens, cap, rows_after, text_prompt)) {
+                // If KV growth or allocator overhead left free VRAM just shy of the dual-chunk threshold,
+                // borrow the deficit from any remaining segmented tier slots before trying to enable dual.
+                const uint64_t want_free = prefillp::dual_enable_free_bytes(d, cap, after, margin);
+                uint64_t fc = 0;
+                std::string w;
+                if (!retained && want_free > 0 && core::device_memory(m_.card_device(0), fc, total_b, w) &&
+                    fc < want_free) {
+                    core::OnDevice here(cs_[0].dev);
+                    if (core::ExpertTier* t = op_[0]->expert_tier(te); t && t->partial_lend()) {
+                        const uint64_t above_floor = want_free > t->free_floor() ? want_free - t->free_floor() : 0;
+                        (void) t->lend(above_floor);
+                    }
+                }
                 if (!prefill_->try_enable_dual(after, margin)) {
                     // Failed setup freed its dual buffers; if a retained read-ahead pool pushed free memory below the
                     // single-chunk budget, rebuild a clean Prefill so non-dual runs keep baseline headroom.
