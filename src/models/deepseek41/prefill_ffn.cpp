@@ -674,6 +674,12 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
                 continue;
             } else if (src.dev) {
                 if (!stage_ok(cudaMemcpyAsync(dst, src.dev, L.bytes, cudaMemcpyDeviceToDevice, copy_), err)) return false;
+            } else if (src.peer) {
+                // A peer-resident expert reaches here only on the adapted path, which runs no peer
+                // share: stage its blob like a local expert's (the file sequence was planned without
+                // it, so it must not fall through to take_file). The main card holds every expert's
+                // routed factors, so the adapted lump runs here as for a local expert.
+                if (!stage_ok(cudaMemcpyAsync(dst, src.peer, L.bytes, cudaMemcpyDeviceToDevice, copy_), err)) return false;
             } else if (src.pinned) {
                 if (!slots || !slots[q].ready(group, e, src.pinned)) {
                     const size_t bytes = zero_copy ? L.down_off : L.bytes;
