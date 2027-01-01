@@ -60,15 +60,18 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down) or v8 per-expert STQ-PAIR1
         const auto& f = lay.fmt[(size_t) l];
         if (v8_layer_descs != nullptr) {
-            PdlScope ps(pdl);
-            exl3_expert_grouped_v8_dev(f.n_embd, f.n_ff, v8_layer_descs, v_.ids_, gp, gs, gn, p_dst, p_tok, cap, cap,
-                                       (const float*) v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy);
+            {
+                PdlScope ps(pdl);
+                exl3_expert_grouped_v8_dev(f.n_embd, f.n_ff, v8_layer_descs, v_.ids_, gp, gs, gn, p_dst, p_tok, cap, cap,
+                                           (const float*) v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy);
+            }
+            adapt_experts_v8_dev(l, f.n_embd, f.n_ff, v8_layer_descs, gp, gs, gn, p_dst, v_.hit_scratch_, dst_buf);
             return;
         }
         const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
         native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                               v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy);
-        adapt_experts(l, 0, L, gs, gn, p_dst, v_.hit_scratch_, dst_buf);
+        adapt_experts(l, 0, L, gs, gn, p_dst, v_.hit_scratch_, dst_buf, gp);
     };
     // the groups on tensor cores (kernels/moe_ffn.hpp; tile_type): every entry's bits are its own at any window size
     // or company (expert_tile.cuh), so the same entry gives the same row on every path below
@@ -81,7 +84,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         ex.hidden = (int) f.n_embd;
         ex.ff = (int) f.n_ff;
         ex.type = tty;
-        const basalt::kernels::moe::TilePlan tp{gp, gs, gn, gd, gt, n * (int) K, packed_xh};
+        const basalt::kernels::moe::TilePlan tp{gp, gs, gn, gd, gt, n * (int) K, packed_xh, n};
         uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
         basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
         basalt::kernels::moe::down_tile(ex, tp, h16, dst_buf, cs);
@@ -114,13 +117,17 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         } else {
             v_.landed_glue_ = false;
             if (v8_layer_descs != nullptr) {
-                PdlScope ps(pdl);
-                exl3_expert_grouped_v8_dev(f.n_embd, f.n_ff, v8_layer_descs, v_.ids_, P->ptr, P->start, P->counts,
-                                           P->dst, P->tok, cap, cap, (const float*) gx, v_.hit_scratch_, parts_out, cs);
+                {
+                    PdlScope ps(pdl);
+                    exl3_expert_grouped_v8_dev(f.n_embd, f.n_ff, v8_layer_descs, v_.ids_, P->ptr, P->start, P->counts,
+                                               P->dst, P->tok, cap, cap, (const float*) gx, v_.hit_scratch_, parts_out, cs);
+                }
+                adapt_experts_v8_dev(l, f.n_embd, f.n_ff, v8_layer_descs, P->ptr, P->start, P->counts, P->dst,
+                                     v_.hit_scratch_, parts_out);
             } else {
                 native_expert_grouped(L, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap,
                                       gx, v_.hit_scratch_, parts_out, cs);
-                adapt_experts(l, 0, L, P->start, P->counts, P->dst, v_.hit_scratch_, parts_out);
+                adapt_experts(l, 0, L, P->start, P->counts, P->dst, v_.hit_scratch_, parts_out, P->ptr);
             }
         }
         stamp(l, 19);

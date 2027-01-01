@@ -17,7 +17,6 @@
 #include "window_plan.hpp"
 #include "attn_mma.cuh"
 #include "prep.cuh"
-#include "slices.hpp"
 
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>

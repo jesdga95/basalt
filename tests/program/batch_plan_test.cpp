@@ -61,6 +61,10 @@ void prompt_windows() {
     check(prompt_window_queue(commands, slots) && slots[0].stop && commands == std::deque<std::string>{"TRACE"},
           "a stop queued behind a TRACE reaches the round and the TRACE stays in the queue");
     slots[0].stop = false;
+    commands = {"EYIELD", "BSTOP 0"};
+    check(prompt_window_queue(commands, slots) && slots[0].stop && commands == std::deque<std::string>{"EYIELD"},
+          "a stop queued behind an EYIELD reaches the round and the EYIELD stays for the encode");
+    slots[0].stop = false;
     commands = {"BYIELD 1", "BSTOP 0"};
     check(prompt_window_queue(commands, slots) && slots[0].stop && commands == std::deque<std::string>{"BYIELD 1"},
           "a stop queued behind a yield reaches the round and the yield stays for the read it names");

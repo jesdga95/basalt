@@ -146,10 +146,8 @@ __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_
     step<Width>(a, blockIdx.y, blockIdx.x);
 }
 
-// For a short 3072-wide residual write with one Q8_1 consumer. Logical
-// slices, within-slice sums and output order match step<3072>. Each group
-// of four lanes loads three immutable gate logits and a duplicate.
-
+// A short write with Q8_1 on the final read. Keep the slices and sum order of step<3072>,
+// but evaluate the gates across lanes and overlap cluster arrival with the local work.
 template <int Reads>
 __device__ __forceinline__ void step_narrow(const StepArgs& a, int r, int sl) {
     static_assert(Reads == 1 || Reads == 2);
@@ -163,7 +161,8 @@ __device__ __forceinline__ void step_narrow(const StepArgs& a, int r, int sl) {
 
     cg::cluster_group cl = cg::this_cluster();
     auto started = cl.barrier_arrive();
-    // Lanes 0..3 write, 4..7 retain, 8..11 and 12..15 read. Only the first three in each set feed shuffles.
+    // Lanes 0..3 write, 4..7 retain, 8..11 and 12..15 read. The fourth lane of each group
+    // repeats a valid load. Only the first three feed the shuffles.
     const int kset = (lane >> 2) & 3, member = lane & 3;
     const float* source = kset < 2 ? (kset == 0 ? a.write : a.retain)
                                    : (kset == 2 ? a.read[0].logit : a.read[Reads - 1].logit);
@@ -644,7 +643,6 @@ void stream_step(float* streams, const float* update, const float* update2, cons
             bk::launch_pdl(step_rows_kernel<false>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
         else {
             auto kernel = width == 3072 ? step_kernel<3072> : step_kernel<0>;
-            // Only the last read produces Q8_1. Other layouts keep the general cluster kernel.
             if (width == 3072 && rows <= 4 && write && retain) {
                 if (n_reads == 1 && reads[0].out && reads[0].out_q)
                     kernel = step_narrow_kernel<1>;

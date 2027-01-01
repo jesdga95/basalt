@@ -155,8 +155,10 @@ int SessionRuntime::init_after_input() {
     if (o.vision_in_engine && (sessions_[0]->reads_patches() || sessions_[0]->reads_video())) std::printf("%s\n", basalt::vision::video_line().c_str());
     const bool yield_media = prefill_yields_media(sessions_[0]->prefill_yieldable(), o.batch, o.prompt_cache,
                                                   sessions_[0]->prefill_window_rows(), sessions_[0]->prefill_alone_rows());
-    std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
-                yield_media ? " prefill_yield_media=1 media_cache=1 media_references=1" : " media_cache=1 media_references=1");
+    // a request that passes an encode has to be able to write before the rest of it
+    const bool encode_yields = sessions_[0]->encode_turns() != basalt::model::ModelSession::EncodeTurns::None;
+    std::printf("INFO %s media_cache=1 media_references=1%s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
+                encode_yields ? " encode_yields=1" : "", yield_media ? " prefill_yield_media=1" : "");
     kv_ceiling_note();
     std::printf("READY %lld stop\n", (long long) o.max_context);
     std::fflush(stdout);

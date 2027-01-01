@@ -198,7 +198,7 @@ float* MuseGlimmerModel::small_f32(const std::string& name, core::LoadPlan& read
 }
 
 // The loader writes the host address of a mapped table. The row kernel reads its device alias.
-const uint8_t* MuseGlimmerModel::matrix_data(const TensorRef& t, core::LoadPlan& reads, int file, bool host, std::string& err) {
+const uint8_t* MuseGlimmerModel::matrix_data(const TensorRef& t, core::LoadPlan& reads, int file, bool host, std::string& err, void* dst) {
     core::LoadItem it;
     it.file = file;
     it.off = t.offset;
@@ -219,7 +219,7 @@ const uint8_t* MuseGlimmerModel::matrix_data(const TensorRef& t, core::LoadPlan&
         it.host = static_cast<uint8_t*>(hp);
         host_embedding_bytes_ += t.bytes;
     } else {
-        dp = device_buf(t.bytes);
+        dp = dst ? dst : device_buf(t.bytes);
         if (!dp) {
             err = "out of device memory loading " + t.name;
             return nullptr;
@@ -251,14 +251,14 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
 
 // An 8-bit pack's matrix: its MXFP8 blocks as stored, one read; no tensor scale.
 bool MuseGlimmerModel::mx8_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
-                               std::string& err, bool host) {
+                               std::string& err, bool host, void* dst) {
     const TensorRef* t = pack_.find(name + ".weight");
     if (!t || t->type != kTypeMxfp8 || K % 128 || rows % 16 || t->bytes != mx8_bytes(rows, K) || t->shape.size() != 2 ||
         (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows) {
         err = name + ".weight" + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    m.w = matrix_data(*t, reads, file, host, err);
+    m.w = matrix_data(*t, reads, file, host, err, dst);
     if (!m.w) return false;
     m.scale = nullptr;
     m.rows = rows;
@@ -347,6 +347,7 @@ bool MuseGlimmerModel::proj_mat_into_dev(const std::string& name, int64_t rows, 
         return true;
     }
     if (!t || t->bytes > dst_cap) { err = name + ".weight: slab capacity mismatch"; return false; }
+    if (t->type == kTypeMxfp8 && pack_.mx8) return mx8_mat(name, rows, K, reads, file, nv, err, false, dev_dst);
     return mat_into_dev(name, rows, K, reads, file, dev_dst, nv, err);
 }
 
@@ -526,13 +527,12 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
             const uint64_t before = weight_bytes_;
             LayerSlab slab;
-            if (pack_.mx8) {
-                if (!mx8_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, layer_reads, layer_file, w.qgkv, err) ||
-                    !mx8_mat(b + "attn_output", E, qd, layer_reads, layer_file, w.o, err) ||
-                    !mx8_mat(b + "ffn_gate_up", 2 * (int64_t) g.n_ff, E, layer_reads, layer_file, w.gate_up, err) ||
-                    !mx8_mat(b + "ffn_down", E, g.n_ff, layer_reads, layer_file, w.down, err))
-                    return false;
-            } else if (make_layer_slab(pack_, l, slab)) {
+            const bool packed = make_layer_slab(pack_, l, slab);
+            if (pack_.mx8 && !packed) {
+                err = b + "invalid MXFP8 projection layout";
+                return false;
+            }
+            if (packed) {
                 uint8_t* dbase = static_cast<uint8_t*>(device_buf(slab.slab_bytes));
                 if (!dbase) {
                     err = "out of device memory loading layer " + std::to_string(l);
@@ -542,10 +542,15 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                     return proj_mat_into_dev(b + k, r, c, layer_reads, layer_file, dbase + off, end - off, m, s, err);
                 };
                 if (!into("attn_qgkv", 2 * qd + 2 * kd, E, slab.off_qgkv, slab.off_o, w.qgkv, w.stq_qgkv) ||
-                    !into("attn_output", E, qd, slab.off_o, slab.off_gate, w.o, w.stq_o) ||
-                    !into("ffn_gate", g.n_ff, E, slab.off_gate, slab.off_up, w.gate, w.stq_gate) ||
-                    !into("ffn_up", g.n_ff, E, slab.off_up, slab.off_down, w.up, w.stq_up) ||
-                    !into("ffn_down", E, g.n_ff, slab.off_down, slab.slab_bytes, w.down, w.stq_down))
+                    !into("attn_output", E, qd, slab.off_o, slab.off_gate, w.o, w.stq_o))
+                    return false;
+                if (pack_.mx8) {
+                    if (!into("ffn_gate_up", 2 * (int64_t) g.n_ff, E, slab.off_gate, slab.off_down, w.gate_up, w.stq_gate))
+                        return false;
+                } else if (!into("ffn_gate", g.n_ff, E, slab.off_gate, slab.off_up, w.gate, w.stq_gate) ||
+                           !into("ffn_up", g.n_ff, E, slab.off_up, slab.off_down, w.up, w.stq_up))
+                    return false;
+                if (!into("ffn_down", E, g.n_ff, slab.off_down, slab.slab_bytes, w.down, w.stq_down))
                     return false;
             } else if (!proj_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, layer_reads, layer_file, w.qgkv, w.stq_qgkv, err) ||
                 !proj_mat(b + "attn_output", E, qd, layer_reads, layer_file, w.o, w.stq_o, err) ||

@@ -22,6 +22,7 @@ NOT_THERE = {
     "src/models/mistral5/kernels/peer_read.cu": "PromptPath::begin_peer_read checks sm_120 on both devices",
     "src/models/qwen4exp/kernels/dec_moe_peer_tile.cu": "dec_moe_peer_tile_ok asks the card",
     "src/prefill/moe_mxfp8.cu": "Prefill::set_peer keeps MXFP8 prompts on the main card",
+    "src/prefill/moe_stq.cu": "StqPeerPrefill enables PAIR1 block-MMA on sm_120+ peers only",
     "src/prefill/q8_gemm.cu": "the main card's prompt products",
 }
 
