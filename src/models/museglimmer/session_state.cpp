@@ -25,8 +25,8 @@ bool Session::disk_identity_extra(std::string& out) const {
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
     if (save && stale_) return stale();
-    if (save && (int64_t) hist_.size() - pos > kChunk)
-        return {model::Status::Error, "museglimmer: the rings have moved on more than " + std::to_string(kChunk) + " positions past the checkpoint"};
+    if (save && (int64_t) hist_.size() - pos > g_.chunk)
+        return {model::Status::Error, "museglimmer: the rings have moved on more than " + std::to_string(g_.chunk) + " positions past the checkpoint"};
     if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "museglimmer: a checkpoint past the session's position"};
     st.peer_regions.clear();
     st.further.clear();
@@ -74,11 +74,89 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     keep_before(pos);
     mirrored_ = 0;
+    cells_valid_ = std::min(cells_valid_, std::max<int64_t>(pos, 0));
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
     const bool was_stale = stale_;
     stale_ = false;
     if (was_stale) draft_reset(pos);
     else if (ds_) note_rewind(*ds_, pos);   // restore_cells already reset a parked or swapped slot
+    return {};
+}
+
+bool Session::cells_plan(const Session& from, int64_t positions, core::CellCopyPlan& plan) const {
+    if (&from == this || &from.m_ != &m_ || from.stale_ || positions < 0 || positions > m_.context() ||
+        positions > from.cells_valid_ || caches_.size() != from.caches_.size() ||
+        pooled_.size() != from.pooled_.size() || pooled_.size() != (size_t) m_.cut().cards())
+        return false;
+    for (int c = 0; c < m_.cut().cards(); ++c) {
+        if (!pooled_[(size_t) c].usable() || !from.pooled_[(size_t) c].usable()) return false;
+        if (!from.pooled_[(size_t) c].empty() && positions > from.pooled_[(size_t) c].backed()) return false;
+    }
+    const auto card_stream = [](const Session& s, int c) -> cudaStream_t {
+        if (c == 0) return s.stream_;
+        return s.sh_ && s.sh_->split && (size_t) c < s.sh_->split->cards.size()
+            ? s.sh_->split->cards[(size_t) c].stream
+            : nullptr;
+    };
+    plan.add_stream(m_.device_of(0), stream_);
+    plan.add_stream(m_.device_of(0), from.stream_);
+    for (const Session* owner : {this, &from}) {
+        if (!owner->sh_) continue;
+        if (cudaStream_t bs = owner->sh_->prompt.beside_stream()) plan.add_stream(m_.device_of(0), bs);
+        if (!owner->sh_->split) continue;
+        const SplitShared& sp = *owner->sh_->split;
+        if (sp.stage0_stream) plan.add_stream(m_.device_of(0), sp.stage0_stream);
+        if (sp.head_stream) plan.add_stream(m_.device_of(0), sp.head_stream);
+        for (int c = 1; c < m_.cut().cards(); ++c)
+            if ((size_t) c < sp.cards.size() && sp.cards[(size_t) c].stream)
+                plan.add_stream(m_.device_of(c), sp.cards[(size_t) c].stream);
+    }
+    const size_t row = cell_bytes();
+    for (int l = 0; l < g_.n_layers; ++l) {
+        const SegKv& a = caches_[(size_t) l];
+        const SegKv& b = from.caches_[(size_t) l];
+        if (a.cap != b.cap || a.cs != b.cs || a.vcs != b.vcs) return false;
+        if (g_.swa[(size_t) l]) continue;   // window cells are restored from the checkpoint's rings
+        if (positions > a.cap) return false;
+        const int c = m_.card_of(l);
+        const int dev = m_.device_of(c);
+        const cudaStream_t to_s = card_stream(*this, c), from_s = card_stream(from, c);
+        if (!to_s || !from_s) return false;
+        plan.rows(a.k, b.k, row, positions, a.cs, b.cs, dev, to_s, from_s);
+        plan.rows(a.v, b.v, row, positions, a.vcs, b.vcs, dev, to_s, from_s);
+    }
+    std::string err;
+    return plan.valid(err);
+}
+
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    core::CellCopyPlan plan;
+    return src != nullptr && cells_plan(*src, positions, plan);
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    core::CellCopyPlan plan;
+    if (src == nullptr || !cells_plan(*src, positions, plan))
+        return {model::Status::Refused, "museglimmer: incompatible positional caches"};
+    std::string err;
+    if (!plan.drain(err)) {
+        cells_valid_ = 0;
+        stale_ = true;
+        return {model::Status::Error, "museglimmer: " + err};
+    }
+    if (model::Result b = kv_back(positions); !b.ok()) return b;
+    keep_before(0);
+    mirrored_ = 0;
+    cells_valid_ = 0;
+    draft_reset(positions);
+    if (!plan.copy(err)) {
+        stale_ = true;
+        return {model::Status::Error, "museglimmer: " + err};
+    }
+    stale_ = false;
+    cells_valid_ = positions;
     return {};
 }
 
@@ -183,6 +261,7 @@ model::Result Session::save_global(std::vector<core::ConversationKv>& kv, int64_
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     keep_before(0);
     mirrored_ = 0;
+    cells_valid_ = 0;
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
     if (model::Result b = kv_back(positions); !b.ok()) return b;
     if (cudaStreamSynchronize(stream_) != cudaSuccess)
@@ -209,6 +288,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             return {model::Status::Error, "museglimmer: writing a cache back failed"};
         ++i;
     }
+    cells_valid_ = positions;
     if (reuses_restored_cells()) {
         restored_image_ = reinterpret_cast<uintptr_t>(kv.data());
         restored_tokens_ = positions;
@@ -254,6 +334,7 @@ void Session::evict_graphs(uint64_t keep_bucket) {
 void Session::kv_trim(int64_t positions) {
     keep_before(positions);
     mirrored_ = std::clamp<int64_t>(positions, 0, mirrored_);
+    cells_valid_ = std::min(cells_valid_, std::max<int64_t>(positions, 0));
     nocapture_.clear();   // each request may find the memory for a graph that an earlier one did not
     if (positions <= 0) {
         cudaStreamSynchronize(stream_);

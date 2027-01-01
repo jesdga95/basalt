@@ -117,8 +117,11 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // scratch comes later, within the tier's reserve)
     c.workspace = m.session_bytes();
     if (req.draft && !m.pack_.dspark.empty()) {
-        uint64_t dsp = 0;
-        if (dspark_weight_bytes(m.pack_, req.draft_experts, req.profile_dir, dsp, err)) c.weights += dsp;
+        uint64_t dsp = 0, dsp_host = 0;
+        if (dspark_weight_bytes(m.pack_, req.draft_experts, req.profile_dir, dsp, err, &dsp_host)) {
+            c.weights += dsp;
+            p.host.pinned += dsp_host;
+        }
     }
     // ExpertTier::open on what is left, with the tier's spec and reserve
     const core::ExpertTierSpec spec = m.tier_spec(0);
@@ -150,8 +153,10 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.caches = r.caches;
     t.vram_floor = c.reserve;
     t.cap = req.expert_cache > 0 ? req.expert_cache / g.n_layers : -1;
+    const uint64_t phys = platform::total_physical_memory();
     platform::HostMemory hm;
     if (platform::host_available_memory(hm)) {
+        model::reclaim_host(hm, ask.host_reclaimed, phys);
         t.host_available = hm.shared_room(true);
         t.host_physical = hm.physical().shared_room(true);
         t.cgroup_available = hm.cgroup_available;
@@ -165,9 +170,8 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         t.host_physical -= std::min(t.host_physical, p.host.ple);
         if (t.cgroup_available != ~uint64_t{0}) t.cgroup_available -= std::min(t.cgroup_available, p.host.ple);
     }
-    const uint64_t phys = platform::total_physical_memory();
     t.host_total = hm.capacity(phys).shared_room(true);
-    t.host_buffers = p.host.ple;
+    t.host_buffers = p.host.ple + p.host.pinned;
     t.ram_reserve = platform::ram_reserve();
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first
     peers.cards = &req.gpus;

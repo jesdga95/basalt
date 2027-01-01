@@ -191,13 +191,53 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
 model::Result Session::kv_back(int64_t positions) {
     if (pooled_.empty()) return {};
     const int64_t want = std::min<int64_t>(positions, m_.context());
+    if (want <= pooled_.backed()) return {};
     core::ExpertTier* tier = m_.tier();
     bool lent = false;
     bool lent_all = false;
     for (int attempt = 0;; ++attempt) {
         bool refused = false;
+        bool query_failed = false;
         std::string err;
-        if (pooled_.back(want, m_.kv_pool(), m_.clear_stream(), refused, err, m_.pool_spare())) {
+        bool backed_ok = false;
+        {
+            const std::lock_guard<std::mutex> lk(m_.kv_back_mu());
+            bool room_ok = true;
+            if (m_.pool_spare() > 0) {
+                const uint64_t need = pooled_.growth(want);
+                const uint64_t unmapped = pooled_.backed() == 0 && want > 0 ? pooled_.unmapped() : 0;
+                const uint64_t page_need = need > unmapped ? need - unmapped : 0;
+                const uint64_t free_res = page_need > 0 ? m_.kv_pool().reservoir.free_bytes() : 0;
+                const uint64_t fresh = page_need > free_res ? page_need - free_res : 0;
+                if (fresh > 0) {
+                    const core::OnDevice on(m_.device());
+                    uint64_t room = 0;
+                    if (!on.ok()) {
+                        err = "cannot select device " + std::to_string(m_.device());
+                        (void) cudaGetLastError();
+                        room_ok = false;
+                        query_failed = true;
+                    } else if (!m_.pool_room(room, err)) {
+                        room_ok = false;
+                        query_failed = true;
+                    } else if (fresh > room) {
+                        room_ok = false;
+                        refused = true;
+                        err = "the VRAM reserve of " + std::to_string(m_.pool_spare() >> 20) + " MiB stays free";
+                    }
+                }
+            }
+            if (room_ok) backed_ok = pooled_.back(want, m_.kv_pool(), m_.clear_stream(), refused, err, 0);
+        }
+        if (query_failed) {
+            if (lent && tier) {
+                std::string r;
+                tier->reclaim(r);
+                tier->grow();
+            }
+            return {model::Status::Error, "gemma4: " + err};
+        }
+        if (backed_ok) {
             if (lent_all && tier) {
                 std::string r;
                 if (!tier->reclaim(r))
@@ -210,6 +250,7 @@ model::Result Session::kv_back(int64_t positions) {
             if (lent && tier) {
                 std::string r;
                 tier->reclaim(r);
+                tier->grow();
             }
             return {refused ? model::Status::Refused : model::Status::Error, "gemma4: " + err};
         }
@@ -217,6 +258,7 @@ model::Result Session::kv_back(int64_t positions) {
         tier->settle();
         if (attempt == 0) {
             tier->shrink();
+            lent = true;
         } else if (attempt == 1 && tier->partial_lend()) {
             const uint64_t need_b = pooled_.growth(want);
             if (tier->lend(need_b)) lent = true;

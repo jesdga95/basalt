@@ -337,6 +337,21 @@ void Runtime::shed_if_low() {
     }
     if (drop == shed_drop) return;
     shed_drop = drop;
+    // Reclaim clean file-mapped model pages before evicting parked conversations: returning those pages to the OS
+    // loses no cached state and can lift the guard back to Ok on its own.
+    {
+        const uint64_t pre_view = basalt::platform::available_memory();
+        basalt::platform::ram_guard_reclaim_now();
+        basalt::platform::ram_guard_refresh();
+        const uint64_t post_view = basalt::platform::available_memory();
+        if (post_view > pre_view && post_view - pre_view > (32ull << 20))
+            basalt::log::info("basalt serve", "RAM guard: reclaimed %llu MiB of mapped model view (%llu MiB free now)",
+                              (unsigned long long) ((post_view - pre_view) >> 20),
+                              (unsigned long long) (post_view >> 20));
+        if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok &&
+            !basalt::platform::ram_guard_commit_low())
+            return;
+    }
     if (conversations) {
         const size_t parked = conversations->size();
         const size_t freed = conversations->clear();
@@ -356,6 +371,7 @@ void Runtime::shed_if_low() {
                           pooled >> 20);
     const uint64_t before = basalt::platform::available_memory();
     basalt::platform::release_free_heap();
+    basalt::platform::ram_guard_refresh();
     const uint64_t after = basalt::platform::available_memory();
     basalt::log::info("basalt serve", "RAM guard: free heap returned to the OS, %lld MiB free now (%+lld MiB)",
                       (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
@@ -466,6 +482,12 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
     c.used = ++check_clock;
     const uint64_t saved_turn = c.source == ConvCheckpoint::kTurnEnd ? c.used : 0;
     checks.push_back(std::move(c));
+    // A batch admission's chain feeds a slot holding kSlotCheckpoints (root + two turn ends / user_at + turn_at);
+    // keep at least that many entries even when --prompt-cache is 2 so the rollback checkpoint survives into the slot.
+    const int64_t chain_cap =
+        o.prompt_cache >= 2 && admit_slot >= 0
+            ? std::max<int64_t>(o.prompt_cache, (int64_t) basalt::program::conv_cache::kSlotCheckpoints)
+            : o.prompt_cache;
     for (;;) {   // the strides have a count of their own: --prompt-cache counts the others
         size_t victim = chain_stride_victim(checks);
         if (victim == checks.size()) {
@@ -476,7 +498,7 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
                     stamps.push_back(checks[i].used);
                     at.push_back(i);
                 }
-            if ((int) at.size() <= o.prompt_cache) break;
+            if ((int) at.size() <= chain_cap) break;
             const auto pos_of = [&](size_t raw) {
                 const auto it = std::find(at.begin(), at.end(), raw);
                 return it == at.end() ? at.size() : (size_t) (it - at.begin());
@@ -484,7 +506,7 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
             const size_t root = pos_of(checkpoint_root(checks));
             const size_t anchor = pos_of(checkpoint_anchor(checks));
             victim = at[basalt::program::conv_cache::eviction_victim(
-                stamps.data(), stamps.size(), o.prompt_cache, root < at.size() ? root : 0, anchor)];
+                stamps.data(), stamps.size(), chain_cap, root < at.size() ? root : 0, anchor)];
         }
         if (ckd_inflight(checks[victim].state_a.data())) {
             ckd_finish();   // a failed save drops its own checkpoint: look again

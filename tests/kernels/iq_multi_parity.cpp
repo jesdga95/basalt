@@ -328,6 +328,15 @@ void bench(cudaStream_t s, std::mt19937& rng) {
         }
         std::printf("   GB/s (new):%s\n", gbs.c_str());
     }
+    std::printf("NVFP4 grouped, 16 groups of m entries, 2816 x 704:");
+    for (int m : {1, 2, 3, 4, 8}) {
+        Grouped G(40, 40, 2816, 704, std::vector<int>(16, m), 8, rng);
+        float us[2];
+        for (int old = 1; old >= 0; --old)
+            us[old] = 1e3f * time_ms(s, 50, [&] { G.run(old != 0, s); });
+        std::printf("  m=%d: %.1f/%.1f (%.0f GB/s)", m, us[1], us[0], 16.0 * (double) G.L.bytes / (us[0] * 1e3));
+    }
+    std::printf("\n");
     // the UD file's real expert pairs at its real shape 5120 x 2304 (GB/s as in the loop above)
     for (auto [gu, dt] : {std::pair<int, int>{16, 39}, {17, 39}, {22, 39}, {18, 21}}) {
         std::printf("%-8s/%-5s grouped, 16 groups of m entries, 5120 x 2304:", name_of(gu), name_of(dt));
@@ -634,6 +643,8 @@ int main(int argc, char** argv) {
     auto staged_rng = rng;
     check_grouped(16, 39, 5120, 2304, s, staged_rng);   // IQ2_XXS gate/up with 160 Q8_1 blocks per row
     check_grouped(39, 39, 768, 4096, s, staged_rng);   // staged MXFP4 rows, including the aligned last eight bytes
+    check_grouped(40, 40, 2816, 704, s, staged_rng);   // NVFP4 rows of 176 and 44 calls, neither a whole pass of the 32 lanes
+    check_grouped_ref(40, 40, 2816, 704, s, staged_rng);
     if (do_bench) bench(s, rng);
     std::printf("iq_multi_parity: %d failures\n", g_fail);
     cudaStreamDestroy(s);

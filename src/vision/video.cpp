@@ -162,7 +162,7 @@ bool parse_encv(const std::string& line, std::string& video, std::string& output
         return next == std::char_traits<char>::eof() || std::isspace(static_cast<unsigned char>(next));
     };
     if (!(in >> word) || word != "ENCV" || !path(video) || !path(output)) {
-        err = "expected: ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]";
+        err = "expected: ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N] [from=N]";
         return false;
     }
     while (in >> word) {
@@ -174,6 +174,7 @@ bool parse_encv(const std::string& line, std::string& video, std::string& output
         if (k == "fps" && x <= 60) o.fps = x;
         else if (k == "max_frames" && x == std::floor(x) && x >= o.min_frames && x <= 768) o.max_frames = (int) x;
         else if (k == "max_tokens" && x == std::floor(x) && x >= 16 && x <= 1 << 20) o.max_tokens = (int) x;
+        else if (k == "from" && x == std::floor(x) && x < 1 << 20) o.from = (int) x;
         else { err = "ENCV: " + word + " is not a known option in range"; return false; }
     }
     return true;
@@ -235,7 +236,7 @@ struct Reader {
     ff::AVStream* st = nullptr;
     int index = -1;
     bool eof = false;
-    int64_t first_pts = ff::kNoPts, last_pts = ff::kNoPts;   // over the video packets read so far
+    int64_t first_pts = ff::kNoPts, last_pts = ff::kNoPts;   // over the frames read so far
     Turn turn;                                               // of the frame in `frm`
 
     explicit Reader(const Ffmpeg& f) : F(f) {}
@@ -307,9 +308,9 @@ struct Reader {
         return true;
     }
 
-    /// The seconds between the first and the last video packet read so far; 0 when they carry no times.
+    /// The seconds between the first and the last frame read so far; 0 when they carry no times.
     double span(ff::AVRational tb) const {
-        // Packet times may straddle zero. Their positive difference can exceed INT64_MAX.
+        // Frame times may straddle zero. Their positive difference can exceed INT64_MAX.
         if (last_pts <= first_pts) return 0.0;
         return (double) ((uint64_t) last_pts - (uint64_t) first_pts) * ff::q2d(tb);
     }
@@ -327,6 +328,11 @@ struct Reader {
                     std::memcpy(m, ff::field<const uint8_t*>(sd, ff::kSideDataData), sizeof m);
                     turn = turn_of(m);
                 }
+                const int64_t pts = ff::field<int64_t>(frm, ff::kFramePts);
+                if (pts != ff::kNoPts) {
+                    first_pts = first_pts == ff::kNoPts ? pts : std::min(first_pts, pts);
+                    last_pts = last_pts == ff::kNoPts ? pts : std::max(last_pts, pts);
+                }
                 return 1;
             }
             if (r == ff::kErrorEof) return 0;
@@ -339,33 +345,12 @@ struct Reader {
                 continue;
             }
             if (ff::field<int>(pkt, ff::kPacketStreamIndex) == index) {
-                const int64_t pts = ff::field<int64_t>(pkt, ff::kPacketPts);
-                if (pts != ff::kNoPts) {
-                    first_pts = first_pts == ff::kNoPts ? pts : std::min(first_pts, pts);
-                    last_pts = last_pts == ff::kNoPts ? pts : std::max(last_pts, pts);
-                }
                 F.avcodec_send_packet(ctx, pkt);   // a damaged packet is skipped
             }
             F.av_packet_unref(pkt);
         }
     }
 };
-
-// The stored frame `c`, turned to be upright.
-Image upright(Image c, const Turn& t) {
-    if (!t.transpose && !t.flip_x && !t.flip_y) return c;
-    Image u;
-    u.w = t.transpose ? c.h : c.w;
-    u.h = t.transpose ? c.w : c.h;
-    u.rgb.resize(c.rgb.size());
-    uint8_t* up = u.rgb.data();
-    for (int y = 0; y < u.h; ++y)
-        for (int x = 0; x < u.w; ++x, up += 3) {
-            const int cx = t.transpose ? y : x, cy = t.transpose ? x : y;
-            std::memcpy(up, &c.rgb[((size_t) (t.flip_y ? c.h - 1 - cy : cy) * c.w + (t.flip_x ? c.w - 1 - cx : cx)) * 3], 3);
-        }
-    return u;
-}
 
 // The sampled frames' conversion: worker threads, each with its own swscale context, take (frame, slot) jobs from a
 // short queue (a few frames in flight bound the memory), convert to RGB with the frame's colour matrix and range as
@@ -623,13 +608,13 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
             const int cw = ff::field<int>(count.frm, ff::kFrameWidth), ch = ff::field<int>(count.frm, ff::kFrameHeight);
             if (frame_over_limit(cw, ch)) return false;
             if (++total > o.max_source_frames) break;
-            if (!rated && seconds <= 0 && too_long(count.span(tb))) return false;
+            if (seconds <= 0 && too_long(count.span(tb))) return false;
         }
         if (r < 0) return false;
-        if (!rated && total > 1) {
-            const double span = count.span(tb);
+        const double span = count.span(tb);
+        // FFmpeg may also give the rate of a recording's first frames: a rate stays when all the frames keep it, to half a frame.
+        if (total > 1 && (!rated || (span > 0 && std::abs(span * fps - (double) (total - 1)) > 0.5)))
             fps = span > 0 ? (double) (total - 1) / span : seconds > 0 ? (double) total / seconds : fps;
-        }
     }
     if (total <= 0) { err = "the video has no frames"; return false; }
     if (total > o.max_source_frames) {
@@ -649,7 +634,6 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     // The next sample's slot takes frame `f`, turned by `turn`; false with `err` when it cannot.
     const auto place = [&](ff::AVFrame* f, Turn turn) {
         const int fw = ff::field<int>(f, ff::kFrameWidth), fh = ff::field<int>(f, ff::kFrameHeight);
-        if (k == 0 && pw > 0 && (fw != pw || fh != ph)) { err = F->version + ": layout check failed"; return false; }
         if (frame_over_limit(fw, fh)) return false;
         F->av_frame_apply_cropping(f, 0);
         int w = ff::field<int>(f, ff::kFrameWidth), h = ff::field<int>(f, ff::kFrameHeight);
@@ -703,7 +687,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     if (shown.f == nullptr) { err = "FFmpeg is out of memory"; return false; }
     const double tick = ff::q2d(tb), late = std::max(0.5 * tick, 0.5 / std::max(fps, rfr));
     const auto slot_time = [&](size_t s) { return (double) out.indices[s] / fps; };
-    bool on_screen = false;
+    bool on_screen = false, sized = pw <= 0;
     double last = 0;
     int64_t i = 0, first = ff::kNoPts;
     int r = 1;
@@ -711,6 +695,8 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
         core::progress_beat();   // decoding can take a full watchdog interval before the first group is encoded
         const int64_t pts = ff::field<int64_t>(rd.frm, ff::kFramePts);
         if (i == 0) first = pts;
+        // a browser's recording of a tab changes its size a moment after it starts, and the header can have either size
+        sized = sized || (ff::field<int>(rd.frm, ff::kFrameWidth) == pw && ff::field<int>(rd.frm, ff::kFrameHeight) == ph);
         const double t = first != ff::kNoPts && pts != ff::kNoPts ? ((double) pts - (double) first) * tick : (double) i / fps;
         ++i;
         while (on_screen && k < (size_t) n && slot_time(k) + late < t && place(shown.f, shown.turn)) {}
@@ -728,6 +714,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     if (err.empty()) err = cerr;
     if (!err.empty()) return false;
     if (k == 0) { err = "no frame of the video could be decoded"; return false; }
+    if (!sized) { err = F->version + ": layout check failed"; return false; }
     out.indices.resize(k);   // a container that claims more frames than it holds: the samples past its last are gone
     out.frames.resize(k * (size_t) out.canvas.w * out.canvas.h * 3);
     out.ms_total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();

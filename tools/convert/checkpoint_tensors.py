@@ -7,8 +7,8 @@ import numpy as np
 
 import model_sections as S
 import qwen4moe_spec as Q
-from checkpoint_file import (E2M1, E4M3, FP8_BLOCK, SKIP, TYPE_ID, VALUES_PER_JOB, Checkpoint, bounded_imap, f32,
-                             fp8_block_dequant)
+from checkpoint_file import (E2M1, E4M3, FP8_BLOCK, SKIP, TYPE_ID, VALUES_PER_JOB, Checkpoint, _round_bf16,
+                             bounded_imap, f32, fp8_block_dequant)
 from fp8_fp4_codecs import _E4M3_CHUNK, _FP8_ROW_CHUNK, _e4m3_f32_into
 
 
@@ -296,10 +296,15 @@ class CheckpointDense:
             except ValueError as e:
                 raise S.ConvertError(str(e)) from None
         else:
-            u = x.view(np.uint32)
-            if np.count_nonzero(u & 0xFFFF):
-                raise S.ConvertError(f"{name}: a value that is not BF16")
-            out = (u >> 16).astype("<u2")
+            if t.qsrc is not None:
+                out = _round_bf16(x)
+                if not np.isfinite(S._bf16_to_f32(out)).all():
+                    raise S.ConvertError(f"{name} overflows BF16")
+            else:
+                u = x.view(np.uint32)
+                if np.count_nonzero(u & 0xFFFF):
+                    raise S.ConvertError(f"{name}: a value that is not BF16")
+                out = (u >> 16).astype("<u2")
         return np.frombuffer(out.tobytes(), dtype=np.uint8)
 
     def jobs(self, name):

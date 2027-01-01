@@ -86,6 +86,16 @@ inline uint64_t file_stride(uint64_t largest, uint64_t align) {
     return ((largest + align - 1) / align + 1) * align;
 }
 
+// Both pinned buffers are allocated in unpadded slots. Each file read needs room for its aligned ends.
+struct FileStage {
+    size_t stride, places;
+};
+
+inline FileStage file_stage(size_t pieces, size_t slot, size_t align) {
+    const size_t stride = file_stride(slot, align);
+    return {stride, pieces * slot / stride};
+}
+
 // Host pieces use the unpadded stride. Leave enough whole pieces for every aligned read in each bank.
 inline int file_pieces(uint64_t slot, uint64_t align) {
     if (!slot || !align || slot < align || slot > UINT64_MAX / (4 * kFileBanks * kFileBatch)) return kRingPieces;
@@ -103,6 +113,23 @@ inline bool stq_file_reader_allowed(int cards, bool peer, bool all_stq) {
 // may dispatch uniform non-STQ layers to moe_iq when the kernel supports their format and geometry.
 inline bool iq_prefill_allowed(int cards, bool is_exl3, bool per_expert) {
     return cards == 1 && !is_exl3 && !per_expert;
+}
+
+// Allow one launch's worth of reads for a full chunk, scaled down with the attention work available to hide them.
+// The previous chunk's first launches are in expert ID order. Fill unused places from the startup ranking.
+template<class Rank, class Issue>
+void prime_iq_experts(int rows, size_t places, const std::vector<int>& recent, int experts, Rank rank, Issue issue) {
+    if (rows < kShortPrompt) return;
+    const size_t limit = std::min(places, (size_t) rows * kStageExperts / kHomeChunk);
+    size_t count = 0;
+    for (int e : recent) {
+        if (count == limit) return;
+        if (issue(e)) ++count;
+    }
+    for (int r = 0; r < experts && count < limit; ++r) {
+        const int e = rank(r);
+        if (!std::binary_search(recent.begin(), recent.end(), e) && issue(e)) ++count;
+    }
 }
 
 // Two launches share these slots. A short layer leaves less time to copy before its first product.
@@ -167,7 +194,14 @@ struct Dims {
     uint64_t attn_fixed_bytes = 0, attn_token_bytes = 0;   // the batched attention's workspaces
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
     bool native_experts = true;       // some layer's experts run the MMQ products; false: every layer's are STQ/EXL3
+    bool peer_group = false;
+    uint64_t attn_scratch = 0;
 };
+
+inline bool peer_windows(const Dims& d, int cap) {
+    return d.peer_group && cap == kMaxChunk &&
+           d.n_used == 6 && d.n_expert == 384 && d.n_embd == 5120 && d.n_ff_exp == 2304 && !d.stq_dq_bytes;
+}
 
 /// Device bytes that grow with the chunk: streams and scratch rows, router outputs, the expert inputs, the experts' rows
 /// with their row map, the chunk's q8 input buffer, and the attention's positions and selected rows.
@@ -219,6 +253,19 @@ struct Fit {
 inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
     const int64_t pairs = (int64_t) (chunk < tokens ? chunk : tokens) * d.n_used;
     return workspace_bytes(d, chunk) + (pairs >= kAheadPairs ? ahead_bytes(d) : 0);
+}
+
+// CPU and peer dispatch keep the original boundary even when prompt skip drops the first rows.
+inline int peer_split(int chunk, int rows) {
+    static_assert(kMaxChunk == 2 * kHomeChunk);
+    const int skipped = chunk - rows;
+    return chunk > kHomeChunk && skipped < kHomeChunk ? kHomeChunk - skipped : 0;
+}
+
+inline uint64_t runtime_chunk_bytes(const Dims& d, int cap, int tokens) {
+    if (!peer_windows(d, cap)) return chunk_bytes(d, cap, tokens);
+    // No read-ahead ring in this layout. Only scratch that dies before routing may be borrowed.
+    return workspace_bytes(d, cap) - d.attn_scratch;
 }
 
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.
@@ -472,6 +519,26 @@ inline uint64_t stq_peer_reserve_bytes(const StqPeerDims& d) {
 // Zero configured workers selects the startup default. Calibration also checks the live pool size.
 inline bool adaptive_cpu_allowed(int cards, bool peer, bool has_stq, bool reproducible, int workers) {
     return cards == 1 && !peer && !has_stq && !reproducible && workers != 1;
+}
+
+/// The experts the CPU takes from a chunk by the fixed rule: RAM experts (`ram(e)` is the blob, or null), the fewest rows
+/// first, up to `most` rows each and `row_cap` in all, with at least as many of the `pinned` RAM experts left for the bus as
+/// the CPU has rows. One whose copy to the card is under way in `early` (null: none are) stays with the card.
+template <class Ram>
+inline std::vector<int> cpu_small_experts(const std::vector<int>& used, const std::vector<std::vector<int32_t>>& by, int pinned,
+                                          int row_cap, int most, const EarlyExperts* early, Ram ram) {
+    std::vector<int> take;
+    int rows = 0;
+    for (int c = 1; c <= most; ++c)
+        for (int e : used) {
+            if ((int) by[(size_t) e].size() != c) continue;
+            const uint8_t* const src = ram(e);
+            if (!src || (early && early->staged(e, src))) continue;
+            if (rows + c > pinned - (int) take.size() - 1 || rows + c > row_cap) break;
+            take.push_back(e);
+            rows += c;
+        }
+    return take;
 }
 
 struct CpuExpertRows {

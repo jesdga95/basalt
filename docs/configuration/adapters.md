@@ -106,7 +106,8 @@ all replicas, not just requests for that adapter.
   card holds a copy, except that the factors for routed experts are only on the card that has their layers.
 - **A request with an adapter is slower than one without.** The adapter adds work to each layer it changes, more with a higher rank. A
   small one usually costs 5 to 15 percent. Rank 64 on every projection can halve both the reading and the writing speed. With `gpu-mode` `peer`, a
-  single request with an adapter also does not use the fastest path the plain model has when it runs alone.
+  single request with an adapter also does not use the fastest path the plain model has when it runs alone, if any loaded adapter
+  changes routed experts or a DeltaNet layer's projections. A control vector changes neither.
 - **Plain and adapted requests take turns.** They run at the same time, but not in one batch, so a mix of both is slower than the same
   number of either. Requests with different adapters do share a batch.
 - **With `gpu-mode` `peer`, an adapter that changes routed experts slows down every adapter on that model**, also those that leave the
@@ -114,7 +115,6 @@ all replicas, not just requests for that adapter.
   more, and not with a peer card of an older GPU generation.
 - **Long prompts with such an adapter** are read by one card alone, without the peer's or the CPU's help.
 - **Not with** `gpu-mode` `tensor`, `kv` `k8v4` or `kv` `fp16` together with `kv-resident`.
-- **Factors for routed experts** are refused for a model whose experts are in an EXL3 or STQ format.
 - **Speculative decoding stays on.** Drafts come from the plain model, so an adapter that changes the text a lot has fewer of them
   accepted. The output is the adapted model's either way.
 - **Muse Glimmer 1.5** takes adapters on one card with an NVFP4 or STQ pack. The gate, up and down projections

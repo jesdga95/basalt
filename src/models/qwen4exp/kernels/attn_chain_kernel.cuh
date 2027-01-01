@@ -208,11 +208,12 @@ __device__ __forceinline__ float conv_silu_x(const float (&hist)[3], const float
 }
 // Same contraction as conv_silu_x for a runtime token index t, scanning xv with compile-time indices to avoid local spills.
 template <int N>
-__device__ __forceinline__ float conv_silu_x_reg(const float (&hist)[3], const float (&w)[4], const float (&xv)[N], int t) {
+__device__ __forceinline__ float conv_silu_x_reg(const float (&hist)[3], const float (&w)[4], const float (&xv)[N],
+                                                 int t, int last_depth = N - 1) {
     float win[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const int src = t + j;
+        const int src = (j < 3 && t == N - 1 ? last_depth : t) + j;
 #pragma unroll
         for (int s = 0; s < 3; ++s) if (src == s) win[j] = hist[s];
 #pragma unroll

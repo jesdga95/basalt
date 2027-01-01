@@ -238,9 +238,24 @@ int main() {
     }
 
     // the adaptive controller rounds to the nearest miss above the even split, ramps fast for its first observations,
+    // keeps a lone pinned miss on the CPU until kBusShareSingle (agreeing across ramp-up and ramp-down float paths),
     // and keeps the floor at or below the even split
     CHECK(adaptive_bus_count(1, 0, 0.50f) == 0);
-    CHECK(adaptive_bus_count(1, 0, 0.60f) == 1);   // a single pinned miss goes over the bus once PCIe proved faster
+    CHECK(adaptive_bus_count(1, 0, 0.60f) == 0);
+    CHECK(adaptive_bus_count(1, 0, 0.75f) == 0);
+    CHECK(adaptive_bus_count(1, 0, kBusShareSingle) == 1);   // lone pinned miss moves to PCIe once bus dominates
+    {
+        float up = kBusShareInit;
+        for (uint32_t i = 0; i < 12; ++i) up = update_bus_share(up, false, i);
+        float down = kBusShareMax;
+        for (uint32_t i = 0; i < 30; ++i) down = update_bus_share(down, true, kBusShareFastObs + i);
+        CHECK(adaptive_bus_count(1, 0, up) == 1);
+        CHECK(adaptive_bus_count(1, 0, down) == 1);
+        CHECK(cold_bus_split(1, 0, up, false).copies == 1);
+        CHECK(cold_bus_split(1, 0, down, false).copies == 1);
+        CHECK(cold_bus_split(1, 0, 0.75f, false).copies == 0);
+        CHECK(!cold_bus_split(1, 0, up, true).observe);
+    }
     CHECK(adaptive_bus_count(6, 0, 0.95f) == 6);   // fast PCIe + slow CPU: every miss on the bus
     CHECK(adaptive_bus_count(4, 0, 0.95f) == 4);
     CHECK(adaptive_bus_count(6, 0, 0.60f) == 4);   // nearest, not floor (3.6 rounds to 4)
@@ -837,6 +852,100 @@ int main() {
         CHECK(b_pf == 1950 * MiB);
         // Extreme shortage yields 0.
         CHECK(peer_share_tune_budget(100 * MiB, 200 * MiB, 600 * MiB, acc_keep, 0) == 0);
+    }
+    // landed file reads: all to the card beside a running CPU batch, else about two thirds; a lone big one to the CPU
+    for (int nc = 0; nc <= 6; ++nc) {
+        const int idle[] = {0, 1, 1, 2, 3, 3, 4};
+        CHECK(ssd_gpu_want(nc, nc, false, false) == idle[nc]);
+        CHECK(ssd_gpu_want(nc, nc, true, false) == nc && ssd_gpu_want(nc, nc, true, true) == nc);
+        CHECK(ssd_gpu_want(nc, nc, false, true) == std::max(nc - 1, 0));
+        CHECK(ssd_gpu_want(nc, 0, false, false) == 0 && ssd_gpu_want(nc, 0, true, false) == 0);
+    }
+    CHECK(ssd_gpu_want(6, 2, false, false) == 2 && ssd_gpu_want(6, 3, true, false) == 3);   // never past the eligible
+    CHECK(ssd_gpu_want(4, 1, false, true) == 1);
+    // explicit --resident-budget-gib warning fires only when available RAM room cuts the budget and leaves experts file-backed
+    {
+        constexpr uint64_t GiB = 1ull << 30;
+        CHECK(!resident_budget_limited_by_ram(0, 8 * GiB, 10));                      // automatic sizing (no explicit budget)
+        CHECK(!resident_budget_limited_by_ram(13 * GiB, 8 * GiB, 0));                // all off-card experts fit in RAM
+        CHECK(!resident_budget_limited_by_ram(13 * GiB, 13 * GiB, 10));              // user budget itself was the limit
+        CHECK(!resident_budget_limited_by_ram(13 * GiB, 20 * GiB, 10));              // ample free RAM above budget
+        CHECK(!resident_budget_limited_by_ram(13 * GiB, 8 * GiB, 10, true));         // --diag-tier-ram overrides budget
+        CHECK(resident_budget_limited_by_ram(13 * GiB, 9 * GiB, 1));                 // explicit budget cut with file spill
+        CHECK(resident_budget_limited_by_ram(13 * GiB, 0, 64));                      // zero available RAM room with spill
+    }
+    // swap_sizes_of_ranks with include_peer=true covers sizes shared by (Main || Peer) and Ram,
+    // including peer-only sizes and copies-only tiers (h.main == 0, h.peer > 0).
+    {
+        const uint64_t sz[12] = {100, 100, 200, 200, 300, 300, 100, 200, 300, 400, 200, 300};
+        const auto at = [&](int r) { return sz[r]; };
+        // Main=[0..2) (100), Peer=[2..6) (200, 300), Ram=[6..12) (100, 200, 300, 400)
+        const Homes h_both{2, 4, 6, 0};
+        const auto main_only = swap_sizes_of_ranks(h_both, 12, at);
+        CHECK(main_only == std::vector<uint64_t>({100}));
+        const auto with_peer = swap_sizes_of_ranks(h_both, 12, at, 0, true);
+        CHECK(with_peer == std::vector<uint64_t>({100, 200, 300}));
+        // Copies-only main (h.main == 0, copies == 2): Ram=[0..2) + [6..12), Peer=[2..6) (200, 300)
+        const Homes h_copies{0, 4, 8, 0};
+        CHECK(swap_sizes_of_ranks(h_copies, 12, at, 2, false).empty());
+        CHECK(swap_sizes_of_ranks(h_copies, 12, at, 2, true) == std::vector<uint64_t>({200, 300}));
+    }
+    // PeerMoveGate: starvation-free round-robin gating when n_layers > cap (7 layers with cap = 6)
+    {
+        PeerMoveGate g;
+        // 6 layers with cap = 6 bypasses the gate completely.
+        CHECK(g.allow(5, 6, 6, 6, true));
+        CHECK(g.gate == -1 && g.cap_layer == -1);
+        // 7 layers with cap = 6: layers 0..5 fill the cap, layer 6 defers and records cap_layer = 6.
+        size_t in_flight = 0;
+        for (int l = 0; l < 6; ++l) {
+            CHECK(g.allow(l, 7, in_flight, 6, false));
+            ++in_flight;
+        }
+        CHECK(!g.allow(6, 7, in_flight, 6, false));
+        CHECK(g.cap_layer == 6 && g.gate == -1);
+        // Next window after backlog drains: early layers 0..5 yield until layer 6 gets its turn.
+        g.next_window();
+        CHECK(g.gate == 6 && g.cap_layer == -1);
+        in_flight = 0;
+        for (int l = 0; l < 6; ++l) CHECK(!g.allow(l, 7, in_flight, 6, false));
+        CHECK(g.gate == 6);
+        CHECK(g.allow(6, 7, in_flight, 6, false));
+        CHECK(g.gate == -1 && g.cap_layer == -1);
+        // A busy layer is skipped without tripping cap_layer; subsequent uncapped window lets layer 0 run.
+        CHECK(!g.allow(2, 7, 0, 6, true));
+        CHECK(g.cap_layer == -1);
+        g.next_window();
+        CHECK(g.gate == -1);
+        CHECK(g.allow(0, 7, 0, 6, false));
+        // reset() clears both gate and cap_layer.
+        CHECK(!g.allow(6, 7, 6, 6, false));
+        CHECK(g.cap_layer == 6);
+        g.next_window();
+        CHECK(g.gate == 6);
+        g.reset();
+        CHECK(g.gate == -1 && g.cap_layer == -1);
+    }
+
+    // Several layers miss the same window. Remember the first miss even if the backlog
+    // persists through a whole window, then resume after a skipped layer and wrap to zero.
+    {
+        PeerMoveGate g;
+        for (int l = 6; l < 15; ++l) CHECK(!g.allow(l, 15, 6, 6, false));
+        g.next_window();
+        for (int l = 0; l < 15; ++l) CHECK(!g.allow(l, 15, 6, 6, false));
+        g.next_window();
+        for (int l = 0; l < 6; ++l) CHECK(!g.allow(l, 15, 0, 6, false));
+        // Layer 6 has no work this time, so layer 7 must clear the gate.
+        for (int l = 7; l < 13; ++l) CHECK(g.allow(l, 15, l - 7, 6, false));
+        CHECK(!g.allow(13, 15, 6, 6, false));
+        CHECK(!g.allow(14, 15, 6, 6, false));
+        g.next_window();
+        for (int l = 0; l < 13; ++l) CHECK(!g.allow(l, 15, 0, 6, false));
+        CHECK(g.allow(13, 15, 0, 6, false));
+        CHECK(g.allow(14, 15, 1, 6, false));
+        g.next_window();
+        CHECK(g.allow(0, 15, 0, 6, false));
     }
 
     if (g_fail) return 1;

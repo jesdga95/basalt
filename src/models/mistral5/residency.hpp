@@ -84,6 +84,25 @@ struct DecodePlan {
     }
 };
 
+// Resident routes are cumulative device counters. A failed read may have overwritten part of the
+// scratch buffer, so only a complete read advances the baseline for the next map.
+struct ResidentRoutes {
+    std::vector<uint32_t> seen, delta;
+
+    void reset(size_t total) {
+        seen.assign(total, 0);
+        delta.assign(total, 0);
+    }
+
+    template<class Read>
+    bool sample(Read read) {
+        if (!read(delta.data(), delta.size())) return false;
+        for (size_t i = 0; i < seen.size(); ++i) seen[i] = delta[i] - seen[i];   // wraps as the counters do
+        seen.swap(delta);
+        return true;
+    }
+};
+
 struct ResidencyState {
     size_t on_card_count = 0;
     bool all_on_card = false;

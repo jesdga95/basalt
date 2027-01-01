@@ -560,7 +560,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
             const auto track_name = [&]() -> std::string {
                 return shared ? "shared" : ("CUDA" + std::to_string(cur_dev));
             };
-            if (track.pinned == 0) {
+            if (track.pinned == 0 && !track.budget_known) {   // once a tier: what a rollback leaves stands until it is freed
                 track.initial_host_cap = host_cap;
                 track.initial_why = why;
                 track.initial_vram_cap = ~uint64_t(0);
@@ -603,7 +603,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                     bool post_ok = true;
                     if constexpr (platform::kBoundHostRegistration) {
                         MappedVram after;
-                        post_ok = min_mapped_vram(after);
+                        post_ok = min_mapped_vram(after) && after.has_headroom();
                     }
                     if (!post_ok) {
                         vmm::free_host(data_, capacity_, at == nullptr);

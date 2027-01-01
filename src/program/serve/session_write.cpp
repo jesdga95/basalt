@@ -197,8 +197,9 @@ bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::st
 bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                     const std::vector<ConvCheckpoint>& cks, uint64_t adapter, basalt::core::ConversationFloor floor,
                     const char* what, std::string& e,
-                    bool say, bool* failed, bool* refused_before) {
+                    bool say, bool* failed, bool* refused_before, basalt::core::Admission* admit_why) {
     if (refused_before) *refused_before = false;
+    if (admit_why) *admit_why = {};
     if (park_mode_route() == ParkModeRoute::Image) {
         e = "image mode requires a queued snapshot";
         if (refused_before) *refused_before = true;
@@ -221,6 +222,7 @@ bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::
     const uint64_t need = basalt::core::ConversationStore::write_bytes(ids.size()) + session().running_bytes();
     basalt::core::Admission why;
     if (!admit_streamed(need, floor, &why)) {
+        if (admit_why) *admit_why = why;
         if (say) refuse_parking(why, what, ids.size(), need);
         if (refused_before) *refused_before = true;
         return false;
@@ -245,8 +247,10 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
                          can_handoff_checkpoints(checks, kept);
     if (!ram_on && !disk.enabled()) return park_untiered(handoff);
     const auto t0 = ram_on ? Clock::now() : Clock::time_point{};
+    bool reclaimed = false;
     if (ram_on) {
         const auto cover = conversations->covers_park(live, live_imgs, checks, adapter_cached);
+        if (!cover) reclaimed = conversations->reclaim_loan(&session(), live, live_imgs, checks, adapter_cached);
         const size_t dropped = cover
             ? conversations->refresh_park(*cover, live, live_imgs, checks, adapter_cached)
             : conversations->drop_superseded(live, live_imgs, checks, adapter_cached);
@@ -283,6 +287,14 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     const auto floor = basalt::core::ConversationFloor::combine(
         basalt::core::ConversationFloor::exact((uint64_t) o.conversation_cache_min_free_mib << 20),
         disk.enabled() ? disk_floor : basalt::core::ConversationFloor{});
+    // Dropping the superseded image gives its RAM to the new capture. If the capture needs that RAM, drop the retained buffers and copy everything.
+    if (reclaimed && !capture_admit(allocation, floor)) {
+        conversations->limit_reuse(0);
+        release_park_heap();
+        const size_t growth = cell_peak - std::min(cell_peak, session().cells_bytes(positions));
+        estimate -= growth;
+        allocation -= growth;
+    }
     // the strides go along only to the RAM tier, and only where it has room for them beside what it and the request hold:
     // not where --conversation-cache-park-mode stream writes the park from the session
     const auto more = park_checkpoint_bytes(aside.strides, handoff);
@@ -472,7 +484,7 @@ bool SessionRuntime::park_untiered(bool handoff) {
     }
     image.recycle_segments = full_segments != 0;
     const size_t bytes = image.bytes();
-    conversations->put_slot(std::move(image), bs.size());
+    conversations->put_slot(std::move(image), park_slots());
     basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
                       live.size(), (double) bytes / 1048576.0, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     if (reused) basalt::log::info("basalt serve", "park KV: reused %zu MiB", reused >> 20);

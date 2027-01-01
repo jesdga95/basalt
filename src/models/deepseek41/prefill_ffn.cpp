@@ -66,7 +66,7 @@ int PrefillFfnImpl::iq_vram_slice_tokens(int T) const {
 }
 
 bool PrefillFfnImpl::all_vram_iq(int il, int T) const {
-    if (!tier_ || has_share() || il < tier_lo_) return false;
+    if (peer_windows_ || !tier_ || has_share() || il < tier_lo_) return false;
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     if (!iq_layer(el) || iq_vram_slice_tokens(T) <= 0) return false;
     const int tl = il - tier_lo_;
@@ -97,12 +97,13 @@ basalt::prefill::iq::Geom PrefillFfnImpl::iq_geom(int il, const ExpertLayer& el,
     return g;
 }
 
-bool PrefillFfnImpl::init(std::string& err) {
+bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
     core::OnDevice here(device_);
     namespace mmq = basalt::prefill::mmq;
     namespace iq = basalt::prefill::iq;
     all_stq_ = !m_.pack().experts.empty();
-    for (const ExpertLayer& e : m_.pack().experts) {
+    for (size_t il = 0; il < m_.pack().experts.size(); ++il) {
+        const ExpertLayer& e = m_.pack().experts[il];
         if (layer_is_exl3(e)) {
             has_stq_ = true;
             continue;
@@ -111,10 +112,7 @@ bool PrefillFfnImpl::init(std::string& err) {
         if (prefillp::iq_prefill_allowed(m_.cards(), false, e.has_per_expert()) &&
             iq::supported(e.gu_type, e.d_type, g_.n_embd, g_.n_ff_exp, g_.n_expert))
             has_iq_ = true;
-        if (!mmq::fits(e.gu_type, 2 * g_.n_ff_exp) || !mmq::fits(e.d_type, g_.n_embd)) {
-            err = "deepseek41: the prompt MMQ path does not cover an expert format of this pack";
-            return false;
-        }
+        if (!validate_mmq_expert_layer(e, (int) il, g_.n_ff_exp, g_.n_embd, mmq::fits, err)) return false;
     }
     // the host buffers were allocated with the tier, before it took the free RAM
     tier_tried_ = true;
@@ -148,6 +146,12 @@ bool PrefillFfnImpl::init(std::string& err) {
     const size_t gu_bytes = R * 2 * ff * 4;
     gu_bytes_ = gu_bytes;
     ok = ok && dev(gu_, gu_bytes);
+    const auto dims = m_.prompt_dims();
+    peer_windows_ = peer_windows;
+    if (peer_windows_ && E * n * sizeof(float) < dims.attn_scratch) {
+        err = "deepseek41: expert workspace too small for attention";
+        return false;
+    }
     ok = ok && dev(ident_, E * 4) && dev(rows_, E * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
          dev(bnd_all_, bnd_cap * 4);
     if (has_iq_) {
@@ -280,6 +284,7 @@ bool PrefillFfnImpl::init(std::string& err) {
 void PrefillFfnImpl::detach() {
     core::OnDevice here(device_);
     stop_prefetch();
+    blob_reads_.finish();
     if (stq_reads_.busy()) {
         std::string ignored;
         stq_reads_.wait(ignored);
@@ -338,6 +343,7 @@ bool PrefillFfnImpl::rebind(LayerOps& ops, std::string& err) {
 
 void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     core::OnDevice here(device_);
+    blob_reads_.finish();
     if (ids_staged_layer_ >= 0) {
         cudaEventSynchronize(ids_ev_out_);
         ids_staged_layer_ = -1;
@@ -364,7 +370,7 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
         if (!stage_ok(stop_prefetch(), err)) return false;
         ahead_ = false;
         ahead_primed_ = true;
-        if (!has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs && !chunk_all_vram_iq(T)) {
+        if (!peer_windows_ && !has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs && !chunk_all_vram_iq(T)) {
             ahead_ = start_ahead();
             if (ahead_) {
                 const int lim =
@@ -443,7 +449,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (!layer_is_exl3(el) && il == tier_lo_ && !ahead_primed_) {
         if (!stage_ok(stop_prefetch(), err)) return false;
         ahead_ = false;
-        if (!has_stq_ && tier_ && (int64_t) T * K >= prefillp::kAheadPairs && !chunk_all_vram_iq(T))
+        if (!peer_windows_ && !has_stq_ && tier_ && (int64_t) T * K >= prefillp::kAheadPairs && !chunk_all_vram_iq(T))
             ahead_ = start_ahead();
     }
     if (!layer_is_exl3(el) && !ahead_ && all_vram_iq(il, T)) {
@@ -516,19 +522,51 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     for (int e = 0; e < g_.n_expert; ++e)
         if (!by[(size_t) e].empty()) used.push_back(e);
     const int tl = il - tier_lo_;
-    // The reads of all the layer's file experts start now, in launch order: the drive works while the launches run.
-    files_ = {};
-    std::copy_if(used.begin(), used.end(), std::back_inserter(files_.experts), [&](int e) { return in_file(tl, e); });
-    struct Drain {   // no read outlives the layer
-        core::FileReads& reads;
-        ~Drain() {
-            std::string ignored;
-            (void) reads.wait(ignored);
+    // Keep launch order for every miss the attention-time reads did not cover.
+    const bool primed = blob_reads_.finish(il);
+    LayerFiles files;
+    std::copy_if(used.begin(), used.end(), std::back_inserter(files.experts),
+                 [&](int e) { return !(primed && primed_[e]) && in_file(tl, e); });
+    if (!files.experts.empty() && !start_files(files, tl, err)) return false;
+    Share leading, share;
+    // The first layer sees the whole chunk. Later layers can route just its suffix.
+    const int split = peer_windows_ && tier_ ? prefillp::peer_split(layer_tokens_.front(), T) : 0;
+    if (split) {
+        // Reproduce the two smaller dispatches. Only local products span both windows.
+        std::vector<std::vector<int32_t>> local(g_.n_expert);
+        for (int off : {0, split}) {
+            const int n = off ? T - split : split;
+            Share& part = off ? share : leading;
+            part.prefix_rows = true;
+            std::vector<std::vector<int32_t>> routes(g_.n_expert);
+            for (int p = 0; p < n * K; ++p) routes[h_ids_[off * K + p]].push_back(p);
+            std::vector<int> ids;
+            for (int e : used)
+                if (!routes[e].empty()) ids.push_back(e);
+            if (!plan_share(il, n, x + (size_t) off * g_.n_embd, w ? w + off * K : nullptr, routes, ids, part,
+                            map_h + off * K, stream, err, input_ready)) return false;
+            for (int e : ids)
+                for (int p : routes[e]) local[e].push_back(p + off * K);
+            if (!off) {
+                if (!finish_share(leading, stream, err)) return false;
+                share.cpu_at = leading.cpu_at + leading.cpu.pair.size();
+            }
         }
-    } const drain{blob_reads_};
-    if (!files_.experts.empty() && !start_files(tl, err)) return false;
-    Share share;
-    if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err, input_ready)) return false;
+        by.swap(local);
+        used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return by[e].empty(); }), used.end());
+    } else if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err, input_ready)) return false;
+    const int remote = split ? (int) (share.cpu_at + share.cpu.pair.size()) : 0;
+    float* const down_rows = rows_ + (size_t) remote * g_.n_embd;
+    if (split) {
+        int at = remote;
+        for (int e : used)
+            for (int p : by[e]) map_h[p] = at++;
+        if (at > T * K) {
+            err = "deepseek41: routed output exceeded layer capacity";
+            return false;
+        }
+        if (!stage_ok(cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st), err)) return false;
+    }
 
     const bool use_iq = iq_layer(el);
     const bool zero_copy = use_iq || direct_weights(el, g_);
@@ -544,7 +582,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         else mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
     }
 
-    // the main card's rows first, in launch order; the second card's and the CPU's blocks after them
+    // pos counts only local routes, in launch order.
     int64_t pos = 0;
     size_t bnd_off = 0;
     for (size_t b0 = 0; b0 < used.size();) {
@@ -589,6 +627,8 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
                     if (!stage_ok(cudaMemcpyAsync(dst, src.pinned, bytes, cudaMemcpyHostToDevice, copy_), err)) return false;
                     if (zero_copy) down[nd++] = {dst + L.down_off, src.pinned + L.down_off};
                 }
+            } else if (primed && primed_[e]) {
+                if (!stage_ok(cudaMemcpyAsync(dst, primed_[e], L.bytes, cudaMemcpyHostToDevice, copy_), err)) return false;
             } else {
                 from_file.push_back(q);
             }
@@ -596,7 +636,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             B.h_w_dn[q] = dst + L.down_off;
         }
         for (int q : from_file) {
-            const uint8_t* const src = take_file(tl, used[b0 + (size_t) q], err);
+            const uint8_t* const src = take_file(files, tl, used[b0 + (size_t) q], err);
             if (!src || !stage_ok(cudaMemcpyAsync(destination(q), src, L.bytes, cudaMemcpyHostToDevice, copy_), err)) return false;
         }
         if (zero_copy) {
@@ -611,7 +651,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         bnd_h[0] = 0;
         for (int q = 0; q < nb; ++q) {
             for (int32_t p : by[(size_t) used[b0 + (size_t) q]]) {
-                map_h[(size_t) p] = (int32_t) (pos + tok_n);
+                if (!split) map_h[(size_t) p] = (int32_t) (pos + tok_n);
                 tok_h[tok_n++] = p / K;
             }
             bnd_h[q + 1] = tok_n;
@@ -633,7 +673,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             const iq::Geom geo = iq_geom(il, el, L);
             iq::gate_up(geo, nb, rows, B.w_gu, iq_scr_, xq_tok_, B.tok, gu_, st);
             if (nd && !stage_ok(cudaStreamWaitEvent(st, B.copied, 0), err)) return false;
-            iq::down(geo, nb, rows, B.w_gu, iq_scr_, gu_, rows_ + (size_t) pos * g_.n_embd, nullptr, st);
+            iq::down(geo, nb, rows, B.w_gu, iq_scr_, gu_, down_rows + (size_t) pos * g_.n_embd, nullptr, st);
         } else {
             mmq::Product p;
             p.w = zero_copy ? nullptr : B.blobs;
@@ -668,7 +708,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             d.ids = ident_ + pos;
             d.total_rows = rows;
             d.max_rows = max_rows;
-            d.dst = rows_;
+            d.dst = down_rows;
             d.ld_dst = g_.n_embd;
             ctx_.run(d, st);
         }
@@ -676,12 +716,19 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         b0 += (size_t) nb;
         pos += rows;
     }
-    if (!files_.experts.empty() && !stage_ok(cudaEventRecord(ring_free_, copy_), err)) return false;
+    if ((primed || files.reader) && !stage_ok(cudaEventRecord(ring_free_, copy_), err)) return false;
     // The other card reuses the pinned staging once these copies finish.
     if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1 && !stage_ok(cudaStreamSynchronize(copy_), err)) return false;
     if (!finish_share(share, stream, err)) return false;
     if (m_.cards() > 1 && (run_layers_ <= 0 || il == tier_lo_ + run_layers_ - 1) && !wait_cpu_rows(err))
         return false;
+    if (split) {
+        weighted_sum_tokens(rows_, map_, w, split, K, g_.n_embd, out, st, leading.peer_acc);
+        weighted_sum_tokens(rows_, map_ + split * K, w + split * K, T - split, K, g_.n_embd,
+                            out + (size_t) split * g_.n_embd, st, share.peer_acc);
+        if (!stage_ok(cudaEventRecord(h_done_[buf], st), err)) return false;
+        return stage_next(il, err);
+    }
     if (!stage_ok(cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st), err) ||
         !stage_ok(cudaEventRecord(h_done_[buf], st), err)) return false;
     weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st, share.peer_acc);
@@ -787,10 +834,10 @@ void PrefillFfnImpl::dense(const DevTensor* w, int rows, int cols, const void* x
 }
 
 std::unique_ptr<PrefillFfn> make_prefill_ffn(const DsModel& model, LayerOps& ops, int max_tokens, std::string& err,
-                                             int card) {
+                                             int card, bool peer_windows) {
     core::OnDevice here(model.card_device(card));   // the launch context binds to the card that runs the products
     auto p = std::make_unique<PrefillFfnImpl>(model, ops, max_tokens, card);
-    if (!p->init(err)) return nullptr;
+    if (!p->init(err, peer_windows)) return nullptr;
     return p;
 }
 

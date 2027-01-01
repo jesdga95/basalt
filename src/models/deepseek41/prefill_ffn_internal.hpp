@@ -31,6 +31,7 @@
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
+#include "models/deepseek41/prefill_reads.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
 #include "basalt/core/expert_tier.hpp"
 
@@ -41,9 +42,11 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -114,7 +117,10 @@ public:
         : m_(m), g_(m.geo()), ops_(&ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
     // prefill_ffn.cpp
     ~PrefillFfnImpl() override;
-    bool init(std::string& err);
+    void* attention_loan() const override {
+        return peer_windows_ ? rows_ : nullptr;
+    }
+    bool init(std::string& err, bool peer_windows);
     bool prime_files(int il, int rows, std::string& err) override;
     void chunk_layers(const std::vector<int>& tokens) override;
     bool prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) override;
@@ -135,6 +141,7 @@ private:
     struct Share {
         CpuRows cpu;
         bool cpu_err = false;
+        bool prefix_rows = false;
         int64_t cpu_at = 0;                      // the CPU rows' first row in the layer's rows
         bool peer = false;                       // the second card took a share
         const float* peer_acc = nullptr;         // non-null when PeerShare reduced into [T, n_embd] on main
@@ -282,6 +289,7 @@ private:
     int cap_;
     const int device_;    // the card this runs on (the main device with one card)
     const int tier_lo_;   // the global layer its tier's layer 0 covers: a tier call's index is il - tier_lo_
+    bool peer_windows_ = false;
     int64_t max_rows_ = 0;               // (token, slot) rows one launch handles
     size_t slot_ = 0;
     std::vector<void*> dev_, pinned_;
@@ -316,21 +324,33 @@ private:
     // from it, independently of the two device stages consumed by the kernels.
     core::FileReads stq_reads_;
     // The other packs' experts that neither a card nor the RAM tier holds.
-    core::FileReads blob_reads_;
+    prefillp::PromptFileReads<core::FileReads> blob_reads_;
     bool read_blobs(const std::vector<core::FileReads::Blob>& blobs, std::string& err);
-    // The file's experts one layer of a short chunk routes to, read into the pinned ring in the order its launches take them.
+    // Demand reads follow launch order. Drain them before the layer releases the ring, even on an early return.
     struct LayerFiles {
         std::vector<int> experts;
+        core::FileReads* reader = nullptr;    // borrowed from blob_reads_ for this layer's demand reads
+        uint8_t* data = nullptr;
+        size_t stride = 0;
         size_t first = 0, end = 0, next = 0;   // the ones being read, and the next one a launch takes
+
+        LayerFiles() = default;
+        LayerFiles(const LayerFiles&) = delete;
+        LayerFiles& operator=(const LayerFiles&) = delete;
+        ~LayerFiles() {
+            if (!reader) return;
+            std::string ignored;
+            (void) reader->wait(ignored);
+        }
     };
-    LayerFiles files_;
-    uint8_t* file_at_ = nullptr;                           // the first ring place
     std::vector<core::FileReads::ReadState> file_ready_;   // [ring place]
-    cudaEvent_t ring_free_ = nullptr;                      // the last copy out of the ring
+    cudaEvent_t ring_free_ = nullptr;                      // last copy out of the ring or the IQ read-ahead stage
     bool in_file(int tl, int e) const;
     prefillp::FileSpan file_place(int tl, int e) const;
-    bool start_files(int tl, std::string& err);
-    const uint8_t* take_file(int tl, int e, std::string& err);
+    bool prime_iq_files(int il, int rows, std::string& err);
+    bool wait_file_copies(std::string& err);
+    bool start_files(LayerFiles& files, int tl, std::string& err);
+    const uint8_t* take_file(LayerFiles& files, int tl, int e, std::string& err);
     size_t file_stride_ = 0;
     cudaEvent_t file_free_[prefillp::kFileBanks] = {};
     std::vector<const uint8_t*> primed_;

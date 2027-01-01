@@ -75,6 +75,11 @@ with the default first, `default` names the default and `experimental` lists the
 field. Each model declares its list once in the engine, and the `kv` row of [the settings table](index.md#context-and-kv-cache) matches
 it. A row of a model not checked yet carries the config's context alone.
 
+When a loaded engine reports less elastic KV capacity than one context, its model row also shows `elastic_kv_ceiling`
+in tokens. This is the pool shared by all sessions, not the space left for one request. For that model `/health`
+adds `context_limited: true` without changing readiness. Neither field appears for replica pools or an unknown ceiling.
+The ceiling can change while the engine runs. `context_length` and `max_context` keep their configured values.
+
 Clients wait through a swap; they do not get a 503 for it. A streamed response sends keep-alive comments every 10 s while it waits.
 
 - A request for the loaded model runs at once while nothing waits. Once a request for another model waits, later arrivals queue behind it.
@@ -108,7 +113,8 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
   go, its running requests finish first, and its new requests wait behind the one that needs it gone.
 - Two loaded models never share a card, as no engine setting caps how much of a card's VRAM an engine takes: a second engine would
   take the room the first needs for its requests. A model's cards are its `gpu` cards (every card of a `pool`) and a numbered
-  `vision` card. A setting above `1` with no two models on separate cards stops the start. `min-free-vram-mib` still applies to
+  `vision` card. A setting above `1` with no two models on separate cards stops the start; when a valid configuration still
+  has models that share a card, startup notes the pairs that cannot load together. `min-free-vram-mib` still applies to
   each load.
 - One model loads at a time; the others serve meanwhile. The console prints `[server] swap A -> C (1 waiting)` for a load that ends
   `A`, and `[server] loading C` for one that ends nothing.
