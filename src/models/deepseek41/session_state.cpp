@@ -170,8 +170,9 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 // The tokens below `positions` come back with them, so the n-gram history is the caller's `tokens`.
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (!ops_) return {model::Status::Error, "no state yet"};
+    if (positions > m_.context()) return {model::Status::Error, "deepseek41: positions past the context"};   // no room would help
+    if (model::Result b = kv_back(positions); !b.ok()) return b;
     std::string e;
-    if (!ensure_positions(positions, e)) return {model::Status::Error, e};
     kv_valid_ = 0;
     if (!op_[(size_t) 0]->restore_cache(stream_on(0), kv, e)) return {model::Status::Error, e};
     if (split_) {

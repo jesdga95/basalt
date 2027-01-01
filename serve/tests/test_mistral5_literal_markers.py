@@ -223,6 +223,7 @@ class RetryRejectedCall(Base):
         malformed, unoffered, repeated = (CALL + c for c in ("time[ARGS]bad", "ghost[ARGS]{}", 'time[ARGS]{"k":1,"k":2}'))
         for note, calls in (("Here ", self.bad), ("", self.bad * 2), ("Checking. ", self.bad * 2),
                             ("", self.bad + malformed), ("", malformed + self.bad), ("", self.bad + CALL + "time"),
+                            ("", CALL + "time" + self.bad),
                             ("", self.bad + unoffered), ("", unoffered + self.bad),
                             ("", self.bad + repeated), ("", repeated + self.bad)):
             for stream in (False, True):

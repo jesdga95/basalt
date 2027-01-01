@@ -2,7 +2,7 @@
 with a mini vision tower (two layers, a window one and a full one, MXFP8 attention and fc2, NVFP4 fc1, BF16 adapter),
 converted with convert.py --checkpoint and read back by verify_museglimmer.py: every vision tensor's bytes in the pack (the
 MXFP8 codes and scales in their blocks, the q, k, v stack and its biases, fc1's planes), the metadata, and the refusals (a
-changed vision byte, a NaN MXFP8 scale).
+changed vision byte, a NaN MXFP8 scale, a position table read in Muse Glimmer 1.0's order).
 """
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 
 import numpy as np
@@ -72,7 +73,8 @@ def vision_release(d: pathlib.Path, seed: int = 2, nan_scale: bool = False) -> d
                             "num_hidden_layers": VL, "num_attention_heads": VW // 96, "patch_size": 14, "merge_size": 2,
                             "patch_temporal": 2, "pos_emb_height": 32, "pos_emb_width": 32, "layer_norm_eps": 1e-5,
                             "hidden_act": "gelu", "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
-                            "layer_types": ["window_attention", "full_attention"], "video_compression_ratio": 4}
+                            "layer_types": ["window_attention", "full_attention"], "use_ij_pos_encoding": True,
+                            "video_compression_ratio": 4}
     cfg.update({"out_hidden_size": 4 * VW, "projector_hidden_size": PROJ, "projector_hidden_act": "gelu"})
     q = cfg["quantization_config"]["quantized_layers"]
     for l in range(VL):
@@ -176,6 +178,12 @@ class MuseGlimmerVisionConvertTest(unittest.TestCase):
             r = T.convert(d / "rel", d / "x.basalt")
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("NaN", r.stdout + r.stderr)
+
+    def test_a_tower_without_the_row_and_column_order_is_refused(self):
+        cfg = json.loads((self.d / "rel" / "config.json").read_text())
+        del cfg["vision_config"]["use_ij_pos_encoding"]
+        with self.assertRaisesRegex(MV.S.ConvertError, "use_ij_pos_encoding"):
+            MV.VisionGeometry(types.SimpleNamespace(config=cfg, text=cfg["text_config"]))
 
 
 if __name__ == "__main__":
