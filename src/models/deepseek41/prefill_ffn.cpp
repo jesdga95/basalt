@@ -436,7 +436,11 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
     if (StqPeerPrefill* sp = (x && has_stq_ && T >= 64 && layer_is_exl3(m_.pack().experts[(size_t) il]))
                                  ? stq_peer_for(il - tier_lo_)
                                  : nullptr) {
-        if (x_f16_ && (need_exl3_dq_ || sp->fp16_x_only()))
+        bool any_f16_peer = need_exl3_dq_ || sp->fp16_x_only();
+        if (!any_f16_peer && tier_ && tier_->peer_split().on())
+            for (const auto& spc : stq_peers_)
+                if (spc && spc->fp16_x_only()) any_f16_peer = true;
+        if (x_f16_ && any_f16_peer)
             cast_f32_to_f16(x, x_f16_, (int64_t) T * (int64_t) g_.n_embd, st);
         if (!stage_ok(cudaEventRecord(x_f16_ev_, st), err)) return false;
         ids_x_f16_ready_ = true;
