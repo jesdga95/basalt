@@ -636,12 +636,13 @@ class Vision:
 
     def _encode_pinned(self, images: list[bytes], pins: list[str], need: set = frozenset()) -> list[Media]:
         media: list[Media] = []
-        refusal = self._refusal()
+        refusal, rows = self._refusal(), {}
         try:
             for i, data in enumerate(images):
-                if refusal and (error := refusal({k: m.rows for k, m in enumerate(media)}, images)):
+                if refusal and (error := refusal(rows, images)):
                     raise error
                 media.append(self._encode_one(data, pins, i in need))
+                rows[i] = media[i].rows
             return media
         except ValueError:
             debug.note(None)
