@@ -140,31 +140,34 @@ class Turns(unittest.TestCase):
         e, order, threads = ProcessEngine("missing-executable", [], lazy=True), [], []
         e.alive = lambda: True
 
-        def take(name, size, left, gave=None):
-            after = e.ctl_epoch - 1 if gave is True else None
-            while size:
-                turn = e._take_control(left, size, after_epoch=after)
-                try:
-                    while True:
-                        next(turn)
-                except StopIteration as end:
-                    if not end.value:
-                        return
-                order.append(name)
-                after, size, gave = e.ctl_epoch, 0 if gave is True else gave, None
-                e._release_control()
+        def take(name, size, left, after, rest):
+            turn = e._take_control(left, size, after_epoch=after)
+            try:
+                while True:
+                    next(turn)
+            except StopIteration as end:
+                if not end.value:
+                    return
+            order.append(name)
+            if rest:                                        # it waits again before the lines are free
+                wait(name, rest, left, e.ctl_epoch)
+            e._release_control()
+
+        def wait(name, size, left, after=None, rest=0):
+            before = len(e.wait_lens)
+            threads.append(threading.Thread(target=take, args=(name, size, left, after, rest), daemon=True))
+            threads[-1].start()
+            while len(e.wait_lens) == before:
+                time.sleep(0.001)
         with e.ctl:
             for name, size, *gave in asked:
-                left, before = threading.Event(), len(e.wait_lens)
-                threads.append(threading.Thread(target=take, args=(name, size, left, *gave), daemon=True))
-                threads[-1].start()
-                while len(e.wait_lens) == before:
-                    time.sleep(0.001)
+                left = threading.Event()
+                wait(name, size, left, *((e.ctl_epoch - 1,) if gave == [True] else (None, *gave)))
                 if name == "gone":
                     left.set()
                     threads[-1].join(5)
         end = time.monotonic() + 10
-        for th in threads:
+        for th in threads:                                  # one that waits again adds its thread while it is joined
             th.join(max(0, end - time.monotonic()))
         self.assertEqual((e.waiting, e.wait_lens, e.ctl.locked()), (0, [], False))
         return " ".join(f"{len(list(g))} {name}" for name, g in itertools.groupby(n for n in order if n != "early"))
@@ -181,6 +184,11 @@ class Turns(unittest.TestCase):
         self.assertEqual(self.line(("text", 3000), ("read", 4096, True), *self.SHORT), "8 short 1 read 12 short 1 text 10 short")
         # the third read makes the text the next one and is not left half done for it; what goes on is not counted again
         self.assertEqual(self.line(("text", 12000), *[("read", 4000, 3000)] * 4), "6 read 1 text 2 read")
+
+    def test_what_waits_for_a_read_is_not_counted_for(self):
+        """The picture may not pass the read, and the read not the text: counted for the picture, none of them would go."""
+        self.assertEqual(self.line(("picture", 2048), ("text", 1500), ("read", 3000, True), *self.SHORT),
+                         "6 short 1 text 8 short 1 read 8 short 1 picture 8 short")
 
     def test_each_that_passes_counts_for_one(self):
         """Counted for all, eight short ones would put every picture that waits before the other short ones."""
