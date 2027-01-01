@@ -256,7 +256,28 @@ void guard_calls_cases() {
             const auto v = ids(cat({kSelf, kUser, {"plan"}, kNext, kUser, {"plan"}}));
             CHECK(g.scan(v.data(), (int) v.size(), 0) == (int) v.size() - 1);
         }
+        // A roleless header can open a thought. A different role quoting the same recipient cannot.
+        for (bool roleless : {false, true}) {
+            const Text header = cat({{"<|start|>"}, roleless ? Text{} : Text{"user"}, kSelf});
+            for (bool resume : {false, true}) {
+                const auto before = ids(cat({{"<|start|>", "assistant"}, resume ? header : Text{}}));
+                const std::vector<int64_t> prefix(before.begin(), before.end());
+                Guard g(pv);
+                CHECK(g.begin(R"({"kind":"json_object"})", prefix.data(), prefix.size(), err));
+                const auto v = ids(cat({resume ? Text{} : header, kUser, {"plan"}}));
+                CHECK(g.scan(v.data(), (int) v.size(), 0) == (roleless ? -1 : (int) v.size() - 1));
+            }
+        }
         set_reply_form(saved_reply);
+    }
+    // Resuming at an offered tool's header must still guard the opening tag.
+    for (const Text& separator : {Text{}, Text{"<|eom|>"}}) {
+        const auto before = ids(cat({{"<|start|>", "assistant"}, kSelf, separator, kFact}));
+        const std::vector<int64_t> prefix(before.begin(), before.end());
+        Guard g(pv);
+        CHECK(g.begin(req, prefix.data(), prefix.size(), err));
+        const auto v = ids({"<", "atempo"});
+        CHECK(g.scan(v.data(), (int) v.size(), 0) == 1);
     }
     {
         Guard g(pv);
