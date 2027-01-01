@@ -669,8 +669,13 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
     if (s_.copies_from_file && homes_.file > 0 && homes_.main > 0 && peers_.empty() && !p.unified && !direct_vram_ssd_ &&
         (cap_per_layer_ < 0 || homes_.main < cap_per_layer_)) {
         std::string why = "cannot pin the staging";
-        if (!open_direct_staging(p.max_blob) || !fill_reads_.open(s_.path, s_.fd, why)) {
+        const bool staged = open_direct_staging(p.max_blob);
+        if (!staged || !fill_reads_.open(s_.path, s_.fd, s_.spill_paths, s_.range.offset, s_.range.bytes, s_.experts_sha256.data(), why)) {
             close_direct_staging();
+            if (staged && !s_.spill_paths.empty()) {   // a sidecar that does not match stops the start, as below
+                err = why;
+                return false;
+            }
             basalt::log::warn(s_.area.c_str(), "the slots beside the homes are not filled from the file: %s", why.c_str());
         }
     }
@@ -684,7 +689,8 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         const uint64_t spilled = spill().bytes / (uint64_t) n_layers_ * (uint64_t) std::max(n_layers_, s_.profile_layers);
         const platform::FileCache cache =
             core::policy::refill_cache(ram_given, split_stage() || !peers_.empty(), spilled, cache_room);
-        if (!reads_.open(s_.path, s_.fd, err, cache)) return false;
+        if (!reads_.open(s_.path, s_.fd, s_.spill_paths, s_.range.offset, s_.range.bytes, s_.experts_sha256.data(), err, cache))
+            return false;
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
         // Where RAM keeps the whole file cached (land_ram), the pool computes a file expert straight from the mapping: a visit
         // would only read it again.
@@ -694,6 +700,9 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
             visited_.assign((size_t) n_layers_ * n_expert_, 0);
             from_file_.assign((size_t) n_layers_ * n_expert_, 0);
         }
+    } else if (!s_.spill_paths.empty()) {
+        basalt::log::info(s_.area.c_str(), "--expert-spill-path: decode does not use it, %s",
+                          homes_.file == 0 ? "every expert fits in VRAM/RAM" : "the CPU computes the file's experts from the pack's mapping");
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
     if (!s_.shared_pool) {

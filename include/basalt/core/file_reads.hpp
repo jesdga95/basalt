@@ -7,7 +7,7 @@
 // unbuffered reads is read through the file cache instead.
 #pragma once
 
-#include "basalt/platform/direct_file.hpp"
+#include "basalt/platform/multi_direct_file.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -41,10 +41,18 @@ public:
     /// to what the machine has left.
     bool open(const std::string& path, int fd, std::string& err,
               platform::FileCache cache = platform::FileCache::BypassOnLinux);
+    /// Opens `path` together with validated secondary expert-spill sidecars (`spill_paths`), dispatching unbuffered reads
+    /// across all covering drives via JSWQ. Fails fast when any configured sidecar is invalid or unreadable.
+    bool open(const std::string& path, int fd, const std::vector<std::string>& spill_paths, uint64_t section_offset,
+              uint64_t section_bytes, const uint8_t* section_sha256, std::string& err,
+              platform::FileCache cache = platform::FileCache::BypassOnLinux);
     bool is_open() const { return thread_.joinable(); }
     /// Whether the reads go around the file cache: as `open` asked (the reads are asynchronous either way);
     /// a file that refused the direct open reads through `fd`.
     bool unbuffered() const { return direct_.bypasses_cache(); }
+    size_t drive_count() const { return direct_.drive_count(); }
+    int in_flight_depth() const { return depth_; }
+    std::vector<platform::DriveStats> drive_stats() const { return direct_.drive_stats(); }
 
     /// Starts reading `blobs` (the previous batch was waited for). The destinations and states stay alive until `wait`.
     /// A caller may consume a destination earlier once its state is Ready (acquire).
@@ -75,9 +83,11 @@ private:
     bool read_buffered(const std::vector<Blob>& blobs);
     void complete(const Blob& blob, bool ok);
 
-    platform::DirectFile direct_;
+    platform::MultiDirectFile direct_;
     int fd_ = -1;
-    uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each; null if the file needs no alignment
+    int depth_ = 0;               ///< max pieces in flight, over all the drives
+    int stage_slots_ = 0;         ///< bounded staging buffers for misaligned pieces (0 if file needs no alignment)
+    uint8_t* stage_ = nullptr;    ///< stage_slots_ aligned buffers of one piece each; null if the file needs no alignment
     std::vector<Piece> pieces_;
     std::thread thread_;
     std::mutex mu_;

@@ -1,14 +1,17 @@
 // tests/core/file_reads_test.cpp - FileReads lands every blob byte for byte, whatever its alignment (no GPU).
 #include "basalt/core/file_reads.hpp"
 
+#include "basalt/core/sidecar.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <random>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -296,6 +299,144 @@ int main() {
             CHECK(areads.wait(err));
         }
     }
+
+    // multi-drive expert-spill sidecar (BASALTXS partial extents + raw full mirror): bit-exact parity across aligned
+    // and unaligned reads spanning covered and uncovered ranges
+    {
+        constexpr uint64_t kSecOff = 1u << 20;
+        constexpr uint64_t kSecBytes = 4u << 20;
+        constexpr uint64_t kChunk = 512u << 10;
+        const std::string sp_partial = std::string(BASALT_TEST_TMPDIR) + "/file_reads_test_spill.bsx";
+        const std::string sp_mirror = std::string(BASALT_TEST_TMPDIR) + "/file_reads_test_mirror.bin";
+
+        // Full raw mirror of apath
+        {
+            std::FILE* f = std::fopen(sp_mirror.c_str(), "wb");
+            CHECK(f && std::fwrite(adata.data(), 1, adata.size(), f) == adata.size());
+            if (f) std::fclose(f);
+        }
+        // Partial BASALTXS sidecar covering alternating 512 KiB extents of [kSecOff, kSecOff + kSecBytes)
+        {
+            basalt::core::ExpertSidecarHeader h{};
+            std::memcpy(h.magic, basalt::core::kExpertSidecarMagic, 8);
+            h.version = basalt::core::kSidecarVersion;
+            h.n_extents = 4;
+            h.source_bytes = kSecBytes;
+            h.data_offset = 4096;
+            std::vector<basalt::core::ExpertSidecarExtent> exts;
+            std::vector<uint8_t> payload;
+            for (uint64_t i = 0; i < 4; ++i) {
+                const uint64_t sec_off = i * (2 * kChunk);
+                const uint64_t loc_off = h.data_offset + payload.size();
+                exts.push_back({sec_off, kChunk, loc_off});
+                payload.insert(payload.end(), adata.begin() + (ptrdiff_t) (kSecOff + sec_off),
+                               adata.begin() + (ptrdiff_t) (kSecOff + sec_off + kChunk));
+            }
+            std::vector<uint8_t> hdr_page(4096, 0);
+            std::memcpy(hdr_page.data(), &h, sizeof h);
+            std::memcpy(hdr_page.data() + sizeof h, exts.data(), exts.size() * sizeof(exts[0]));
+            std::FILE* f = std::fopen(sp_partial.c_str(), "wb");
+            CHECK(f && std::fwrite(hdr_page.data(), 1, hdr_page.size(), f) == hdr_page.size());
+            CHECK(f && std::fwrite(payload.data(), 1, payload.size(), f) == payload.size());
+            if (f) std::fclose(f);
+        }
+
+        FileReads multi;
+        CHECK(multi.open(apath, afd, {sp_partial, sp_mirror}, kSecOff, kSecBytes, nullptr, err, FileCache::Bypass));
+        CHECK(multi.drive_count() == 3);
+        CHECK(multi.in_flight_depth() == 256);
+
+        // four drives: depth caps at 256 (96 per drive) while staging stays bounded at 96,
+        // exercising both aligned direct reads and >96 misaligned staged reads in one batch without deadlock.
+        {
+            const std::string sp_mirror2 = std::string(BASALT_TEST_TMPDIR) + "/file_reads_test_mirror2.bin";
+            {
+                std::FILE* f = std::fopen(sp_mirror2.c_str(), "wb");
+                CHECK(f && std::fwrite(adata.data(), 1, adata.size(), f) == adata.size());
+                if (f) std::fclose(f);
+            }
+            FileReads quad;
+            CHECK(quad.open(apath, afd, {sp_partial, sp_mirror, sp_mirror2}, kSecOff, kSecBytes, nullptr, err, FileCache::Bypass));
+            CHECK(quad.drive_count() == 4);
+            CHECK(quad.in_flight_depth() == 256);
+
+            constexpr size_t kMisaligned = 112;  // exceeds kMaxStageSlots (96)
+            constexpr size_t kDirect = 24;
+            std::vector<std::vector<uint8_t>> unaligned_dst(kMisaligned);
+            std::vector<uint8_t*> direct_dst(kDirect, nullptr);
+            std::vector<FileReads::Blob> qblobs;
+            qblobs.reserve(kMisaligned + kDirect);
+            for (size_t i = 0; i < kMisaligned; ++i) {
+                const uint64_t off = ((i * 32768u) % (kABytes - 65536u)) + 137u;
+                unaligned_dst[i].resize(12345u);
+                qblobs.push_back({off, unaligned_dst[i].size(), unaligned_dst[i].data()});
+            }
+            for (size_t i = 0; i < kDirect; ++i) {
+                const uint64_t off = ((i * 65536u) % (kABytes - 65536u)) / 4096u * 4096u;
+                direct_dst[i] = (uint8_t*) basalt::platform::alloc_aligned(32768u, 4096);
+                qblobs.push_back({off, 32768u, direct_dst[i]});
+            }
+            quad.start(qblobs);
+            CHECK(quad.wait(err));
+            for (size_t i = 0; i < kMisaligned; ++i) {
+                CHECK(std::memcmp(unaligned_dst[i].data(), adata.data() + qblobs[i].off, unaligned_dst[i].size()) == 0);
+            }
+            for (size_t i = 0; i < kDirect; ++i) {
+                CHECK(std::memcmp(direct_dst[i], adata.data() + qblobs[kMisaligned + i].off, 32768u) == 0);
+                basalt::platform::free_aligned(direct_dst[i]);
+            }
+            std::remove(sp_mirror2.c_str());
+        }
+
+        for (int round = 0; round < 3; ++round) {
+            std::vector<std::vector<uint8_t>> mdst;
+            std::vector<FileReads::Blob> mblobs;
+            const uint64_t moffs[] = {0, kSecOff, kSecOff + kChunk, kSecOff + 2 * kChunk + 137,
+                                      kSecOff + 5 * kChunk + 4096, kABytes - (1u << 20)};
+            const uint64_t mlens[] = {512u << 10, kChunk, kChunk, 700000, 400000, 1u << 20};
+            for (size_t i = 0; i < sizeof(moffs) / sizeof(moffs[0]); ++i) mdst.emplace_back(mlens[i], uint8_t{0});
+            for (size_t i = 0; i < mdst.size(); ++i) mblobs.push_back({moffs[i], mlens[i], mdst[i].data()});
+            multi.start(mblobs);
+            CHECK(multi.wait(err));
+            for (size_t i = 0; i < mdst.size(); ++i) {
+                CHECK(std::memcmp(mdst[i].data(), adata.data() + moffs[i], mlens[i]) == 0);
+            }
+        }
+        const auto stats = multi.drive_stats();
+        CHECK(stats.size() == 3);
+        for (const auto& st : stats) CHECK(st.reads > 0);
+
+        // A copy cut short while it is open: the pack serves what the copy no longer holds. Windows refuses the cut.
+        {
+            FileReads pair;
+            CHECK(pair.open(apath, afd, {sp_mirror}, kSecOff, kSecBytes, nullptr, err, FileCache::Bypass));
+            std::error_code refused;
+            std::filesystem::resize_file(sp_mirror, 4096, refused);
+            if (!refused) {
+                std::vector<uint8_t> whole(adata.size());
+                pair.start({{0, whole.size(), whole.data()}});
+                CHECK(pair.wait(err));
+                CHECK(whole == adata);
+                const auto st = pair.drive_stats();
+                CHECK(st.size() == 2 && st[1].reads > 0);
+            }
+        }
+
+        // Invalid sidecar fails fast instead of silently falling back
+        FileReads bad_multi;
+        CHECK(!bad_multi.open(apath, afd, {std::string(BASALT_TEST_TMPDIR) + "/missing_sidecar.bsx"}, kSecOff,
+                              kSecBytes, nullptr, err, FileCache::Bypass));
+        CHECK(!bad_multi.is_open());
+
+        // Duplicate primary path rejected cleanly
+        FileReads dup_multi;
+        CHECK(!dup_multi.open(apath, afd, {apath}, kSecOff, kSecBytes, nullptr, err, FileCache::Bypass));
+        CHECK(!dup_multi.is_open());
+
+        std::remove(sp_partial.c_str());
+        std::remove(sp_mirror.c_str());
+    }
+
     basalt::platform::close_fd(afd);
     std::remove(apath.c_str());
     basalt::platform::close_fd(fd);

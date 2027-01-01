@@ -462,6 +462,8 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     stage_slot_ = slot;
     stage_experts_ = g.n_expert;
 
+    if (!req.expert_spill_paths.empty())
+        basalt::log::info("basalt mistral5", "--expert-spill-path unused: tensor mode holds every expert in RAM");
     TpExpertStore::Config ecfg;
     ecfg.dev0 = device_;
     ecfg.dev1 = dev1_;

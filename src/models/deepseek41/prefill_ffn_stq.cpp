@@ -36,7 +36,10 @@ bool PrefillFfnImpl::prime_files(int il, int rows, std::string& err) {
         primed_[e] = file_request(il, e, reads.size(), reads);
     }
     if (reads.empty()) return true;
-    if (!stq_reads_.is_open() && !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err)) return false;
+    if (!stq_reads_.is_open() &&
+        !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), m_.expert_spill_paths(),
+                         m_.pack().experts_range.offset, m_.pack().experts_range.bytes, m_.experts_sha256(), err))
+        return false;
     stq_reads_.start(reads);
     return true;
 }
@@ -295,7 +298,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             other.swap(ordered);
         }
         for (auto& a : other) if (!a.src.dev && !a.src.pinned && !a.early) disk.push_back(&a);
-        if (!disk.empty() && !stq_reads_.is_open() && !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err))
+        if (!disk.empty() && !stq_reads_.is_open() &&
+            !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), m_.expert_spill_paths(),
+                             m_.pack().experts_range.offset, m_.pack().experts_range.bytes, m_.experts_sha256(), err))
             return false;
     }
     struct PromptFill {
