@@ -4,12 +4,12 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/queued_copy.hpp"
 #include "models/mistral5/session_internal.hpp"
 
-#include <chrono>
 #include <vector>
 
 namespace basalt::models::mistral5 {
