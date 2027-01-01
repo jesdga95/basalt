@@ -9,17 +9,18 @@ target_include_directories(mistral5_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/i
 target_link_libraries(mistral5_kernels PUBLIC kernels ${_gpu_runtime_target})
 set_target_properties(mistral5_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # the indexer's block-scaled mma
 add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mistral5/places.cpp src/models/mistral5/pack.cpp src/models/mistral5/model.cpp
+  src/models/mistral5/model_tier.cpp
   src/models/mistral5/model_tp2.cpp
   src/models/mistral5/model_tp2_weights.cpp src/models/mistral5/prompt.cpp src/models/mistral5/prompt_issue.cpp src/models/mistral5/prompt_file_ring.cpp
   src/models/mistral5/prompt_files.cpp src/models/mistral5/prompt_gdp_tc.cpp
   src/models/mistral5/prompt_products.cpp src/models/mistral5/prompt_routed.cpp src/models/mistral5/prompt_scan_fork.cpp src/models/mistral5/prompt_tp2.cpp
   src/models/mistral5/prompt_tp2_lease.cpp
   src/models/mistral5/experts.cpp src/models/mistral5/tp_experts.cpp src/models/mistral5/peer_direct.cpp src/models/mistral5/session.cpp src/models/mistral5/session_decode.cpp
-  src/models/mistral5/session_tp2.cpp
+  src/models/mistral5/session_tp2.cpp src/models/mistral5/session_tp2_forward.cpp
   src/models/mistral5/session_tp2_settle.cpp src/models/mistral5/session_tp2_draft.cpp
-  src/models/mistral5/session_forward.cpp src/models/mistral5/session_mtp.cpp src/models/mistral5/session_batch.cpp src/models/mistral5/session_state.cpp
+  src/models/mistral5/session_forward.cpp src/models/mistral5/session_split_forward.cpp src/models/mistral5/session_mtp.cpp src/models/mistral5/session_batch.cpp src/models/mistral5/session_state.cpp
   src/models/mistral5/session_prompt.cpp src/models/mistral5/session_image_group.cpp src/models/mistral5/memory_plan.cpp
-  src/models/mistral5/vision.cpp)
+  src/models/mistral5/split_plan.cpp src/models/mistral5/split_run.cpp src/models/mistral5/vision.cpp)
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_mistral5 PUBLIC adapter_bank model tokenizer spec engine_session mistral5_kernels expert_tier tiers session_core kernels
@@ -52,7 +53,7 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME mistral5_peer_exchange_parity COMMAND mistral5_peer_exchange_parity)
   set_tests_properties(mistral5_peer_exchange_parity PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(mistral5_memory_plan_test tests/models/mistral5/memory_plan_test.cpp
-    src/models/mistral5/memory_plan.cpp src/models/mistral5/places.cpp)
+    src/models/mistral5/memory_plan.cpp src/models/mistral5/places.cpp src/models/mistral5/split_plan.cpp)
   target_include_directories(mistral5_memory_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(mistral5_memory_plan_test PRIVATE model adapter_files)
   basalt_cpu_test(NAME mistral5_memory_plan_test COMMAND mistral5_memory_plan_test)
@@ -107,6 +108,12 @@ if(BUILD_TESTING)
   target_link_libraries(mistral5_vision_tp2_test PRIVATE warnings)
   basalt_embed_manifest(mistral5_vision_tp2_test)
   basalt_cpu_test(NAME mistral5_vision_tp2_test COMMAND mistral5_vision_tp2_test)
+  add_executable(mistral5_session_helpers_test src/models/mistral5/session_helpers_test.cpp)
+  target_include_directories(mistral5_session_helpers_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(mistral5_session_helpers_test PRIVATE warnings)
+  basalt_embed_manifest(mistral5_session_helpers_test)
+  basalt_cpu_test(NAME mistral5_session_helpers_test COMMAND mistral5_session_helpers_test)
   add_executable(mistral5_idle_kv_recycle_test src/models/mistral5/idle_kv_recycle_test.cpp)
   target_include_directories(mistral5_idle_kv_recycle_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(mistral5_idle_kv_recycle_test PRIVATE warnings)
@@ -114,6 +121,7 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME mistral5_idle_kv_recycle_test COMMAND mistral5_idle_kv_recycle_test)
   add_executable(mistral5_residency_test src/models/mistral5/residency_test.cpp)
   target_include_directories(mistral5_residency_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(mistral5_residency_test PRIVATE warnings)
   basalt_cpu_test(NAME mistral5_residency_test COMMAND mistral5_residency_test)
   add_executable(mistral5_decode_copies_test src/models/mistral5/decode_copies_test.cpp)
   target_include_directories(mistral5_decode_copies_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -152,6 +160,39 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME mistral5_scan_fork_plan_test COMMAND mistral5_scan_fork_plan_test)
   add_executable(mistral5_vision_parity src/models/mistral5/vision_parity.cpp)
   target_link_libraries(mistral5_vision_parity PRIVATE model_mistral5)
+  add_executable(mistral5_split_test src/models/mistral5/split_test.cpp)
+  target_link_libraries(mistral5_split_test PRIVATE model_mistral5)
+  basalt_cpu_test(NAME mistral5_split_test COMMAND mistral5_split_test)
+  add_executable(mistral5_split_test_dry_run src/models/mistral5/split_test_dry_run.cpp)
+  target_link_libraries(mistral5_split_test_dry_run PRIVATE model_mistral5)
+  basalt_cpu_test(NAME mistral5_split_test_dry_run COMMAND mistral5_split_test_dry_run)
+  add_executable(mistral5_split_test_optional src/models/mistral5/split_test_optional.cpp)
+  target_link_libraries(mistral5_split_test_optional PRIVATE model_mistral5)
+  basalt_cpu_test(NAME mistral5_split_test_optional COMMAND mistral5_split_test_optional)
+  if(NOT WIN32)  # GNU ld --wrap fault injection, as conversation_transfer_test
+    add_executable(mistral5_session_cell_copy_test src/models/mistral5/session_cell_copy_test.cpp)
+    target_include_directories(mistral5_session_cell_copy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_options(mistral5_session_cell_copy_test PRIVATE
+      -Wl,--wrap=cudaMemcpy2DAsync -Wl,--wrap=cudaStreamSynchronize -Wl,--wrap=cudaGetDeviceCount
+      -Wl,--wrap=cudaGetLastError)
+    target_link_libraries(mistral5_session_cell_copy_test PRIVATE core_host ${_gpu_runtime_target})
+    basalt_cpu_test(NAME mistral5_session_cell_copy_test COMMAND mistral5_session_cell_copy_test)
+    set_tests_properties(mistral5_session_cell_copy_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+  endif()
+  add_executable(mistral5_split_gpu_test tests/models/mistral5/split_gpu_test.cpp)
+  target_include_directories(mistral5_split_gpu_test PRIVATE ${_gpu_include_directories})
+  target_link_libraries(mistral5_split_gpu_test PRIVATE model_mistral5 ${_gpu_runtime_target})
+  target_compile_definitions(mistral5_split_gpu_test PRIVATE MISTRAL5_SRC_DIR="${CMAKE_SOURCE_DIR}")
+  basalt_gpu_test(NAME mistral5_split_same_device COMMAND mistral5_split_gpu_test --same-device)
+  set_tests_properties(mistral5_split_same_device PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  basalt_gpu_test(NAME mistral5_split_gpu_test COMMAND mistral5_split_gpu_test)
+  set_tests_properties(mistral5_split_gpu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  add_executable(mistral5_split_gpu_test_extra tests/models/mistral5/split_gpu_test_extra.cpp)
+  target_include_directories(mistral5_split_gpu_test_extra PRIVATE ${_gpu_include_directories})
+  target_link_libraries(mistral5_split_gpu_test_extra PRIVATE model_mistral5 ${_gpu_runtime_target})
+  target_compile_definitions(mistral5_split_gpu_test_extra PRIVATE MISTRAL5_SRC_DIR="${CMAKE_SOURCE_DIR}")
+  basalt_gpu_test(NAME mistral5_split_gpu_test_extra COMMAND mistral5_split_gpu_test_extra)
+  set_tests_properties(mistral5_split_gpu_test_extra PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   add_executable(mistral5_vision_full_card src/models/mistral5/vision_full_card.cpp)
   target_include_directories(mistral5_vision_full_card PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_vision_full_card PRIVATE model_mistral5 ${_gpu_runtime_target})

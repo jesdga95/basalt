@@ -318,8 +318,18 @@ int main(int argc, char** argv) {
     }
     if (const model::ModelAdapter* mt = model::find_adapter("mistral5")) {
         const program::GpuModes gm = mt->gpu_modes();
-        check(gm.peer == 6 && gm.split == 0 && gm.tensor == 2,
-              "mistral5 peer takes the main card and five peers, tensor takes two cards, no split");
+        check(gm.peer == 6 && gm.split == 6 && gm.tensor == 2,
+              "mistral5 peer takes the main card and five peers, split six cards, tensor two cards");
+        // --kv-resident host (kv_host_vmm) with --gpu-mode split is refused at finish_flags, as the CLI sets it.
+        const auto host_split = mt->make_options();
+        host_split->gpu_mode = "split";
+        host_split->kv_host_vmm = true;
+        check(host_split->kv_host_vmm && host_split->gpu_mode == "split" && mt->finish_flags(*host_split).value_or(0) == 2,
+              "mistral5 finish_flags rejects --kv-resident host with --gpu-mode split");
+        const auto host_one = mt->make_options();
+        host_one->gpu_mode = "one";
+        host_one->kv_host_vmm = true;
+        check(!mt->finish_flags(*host_one), "mistral5 finish_flags allows --kv-resident host on one card");
     }
     if (const model::ModelAdapter* k = model::find_adapter("inkling2")) {
         namespace gr = program::grammar;

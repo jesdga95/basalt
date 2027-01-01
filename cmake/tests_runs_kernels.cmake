@@ -570,7 +570,7 @@ target_include_directories(dequant_forms PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
 target_link_libraries(dequant_forms PUBLIC kernels)
 add_executable(elementwise_parity tests/kernels/elementwise_parity.cpp)
 target_include_directories(elementwise_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(elementwise_parity PRIVATE dequant_forms ${_gpu_runtime_target})
+target_link_libraries(elementwise_parity PRIVATE core dequant_forms kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME elementwise_parity COMMAND elementwise_parity --selftest)
 
 # the device layernorm of a row, and the fused rms_norm_rows + q8_1, against the host loop and the two calls they

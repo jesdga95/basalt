@@ -73,7 +73,10 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   A final tail of up to that many rows stays on the decode windows. `--reproducible` keeps the 320 rows on fully resident TP2
   and, with `--diag-tier-frozen`, beside a peer too.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
-  chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
+  chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own. A split prompt pass reads one chunk per pass and
+  drops the 4,096-row rider: a final tail at or below `chunk_from()` rows is peeled to decode windows, while a
+  321..4,096-row final piece can still read as its own prompt pass/chunk. Split refuses `--kv-resident host`; the dense
+  weight arena is used only for non-split, non-TP2 loading.
   With every off-card expert in RAM on one card, a read of at most one chunk (also a tail that joins no pass) can be a
   routed read. Each layer's choices come back to the host first. The experts with the most rows are copied in and the CPU
   pool computes the others from RAM, as it does for a decode window, split by the measured link and pool times so that
@@ -104,7 +107,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 The projections, the head and the caches sit on the main card. The embedding stays in RAM. With ample RAM, the card
 can cache copies of experts held in RAM (about 270 of 512 a layer on a 32 GB card). With less RAM, the shared expert
-tier can give some experts a permanent home on the card.
+tier can give some experts a permanent home on the card. With a layer split, each card keeps its own KV pool
+(the cells and slot state of its layers) and its own expert tier.
 
 If the startup log shows expert homes on the main card and long prompts fall back to decode windows, a smaller
 `--expert-cache` can leave room for prompt staging. This can move more experts to the file tier and slow decode.
@@ -296,6 +300,8 @@ cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-
 With ample RAM the main card holds copies only, made from RAM. Beside a peer, RAM also holds the hottest experts the peer homes, as many a
 layer as the main card has copy slots and the free RAM at the start has room for, so every copy slot fills and the main card serves more
 lookups itself. That takes more RAM (the start line "RAM expert tier" gives it); a start with less free RAM holds fewer, and says so.
+Two-card and multi-card running — peer cards, a layer split over two to six cards, and tensor mode — is described in
+[Mistral 5 Nano on multiple cards](mistral5-multi-gpu.md).
 
 ## Flags
 

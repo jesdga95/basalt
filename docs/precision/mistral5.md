@@ -92,8 +92,10 @@ Over the whole suite: top-1 agreement **97.32%**, PPL ratio **1.0053**. The erro
 [suite](quality-suite.md#design). Most of the weights are the release's own bits, and what the pack rounds (MXFP8 under the release's block
 scales) is the format the model was trained in.
 
-`--kv int8` and a second card (`--gpu-mode peer`) are not in the table above; the peer's experts are the same bits and compute
-on the card in the same way as the main card's.
+`--kv int8`, a second card in `--gpu-mode peer` and a layer split (`--gpu-mode split`, up to six cards) are not scored here
+or in the table above; the peer's and split cards' experts use the same weight bits and per-card kernels, and split passes
+FP32 residuals between cards, though end-to-end rounding can still differ when expert placement, prompt chunk sizes or the
+prompt-vs-window cutoff differ.
 
 The prompt row path's 1,024-row cutoff was scored paired on the full suite against the build with the 320-row cutoff, both on
 unfrozen high-residency peer placement (the eligible window path; promotions active) with `--kv fp8` and the same reference:

@@ -243,6 +243,12 @@ __global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile
     }
 }
 
+__global__ void copy_peer_kernel(float4* __restrict__ dst, const float4* __restrict__ src, int64_t n4) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
 // the CPU rows of a verify window, skipping the rows the GPU plan computes itself (the
 // pool writes +0.0 into those, so this writes +0.0 too): block = row, the plan's hit rows `dst[0, *count)`.
 // E = the widest element the row size divides into (16, 4 or 1 bytes)
@@ -349,6 +355,18 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
     const int blocks = (int) ((n4 + 255) / 256 < 16 ? (n4 + 255) / 256 : 16);
     copy_from_mapped_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src, n4);
     check_launch("copy_from_mapped");
+}
+void copy_peer(float* dst, const float* src, int64_t n, void* stream) {
+    if (n <= 0) return;
+    if ((n & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
+        basalt::log::error("basalt", "copy_peer: n must be a multiple of 4 and both pointers 16-byte aligned");
+        std::exit(1);
+    }
+    const int64_t n4 = n / 4;
+    const int64_t grid = (n4 + 255) / 256;
+    const int blocks = (int) (grid < 128 ? grid : 128);
+    copy_peer_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((float4*) dst, (const float4*) src, n4);
+    check_launch("copy_peer");
 }
 
 __device__ __forceinline__ void accum_weighted_row_stage(float4* __restrict__ acc, const float4* __restrict__ rows,

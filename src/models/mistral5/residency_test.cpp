@@ -5,7 +5,6 @@
 #include <cstdio>
 #include <stdexcept>
 #include <vector>
-
 namespace {
 using basalt::models::mistral5::DecodePlan;
 using basalt::models::mistral5::ResidencyState;
@@ -15,7 +14,6 @@ using basalt::models::mistral5::single_window_graph_key;
 using basalt::models::mistral5::single_window_graph_keys;
 using basalt::models::mistral5::draft_graph_key;
 using basalt::models::mistral5::draft_graph_keys;
-
 int g_fail = 0;
 
 void check(bool ok, const char* msg) {

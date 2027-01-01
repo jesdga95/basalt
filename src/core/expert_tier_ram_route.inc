@@ -136,7 +136,11 @@ void ExpertTier::append_profile(std::vector<std::pair<int32_t, int32_t>>& pairs)
     for (int l = 0; l < n_layers_; ++l) {
         for (int r = 0; r < n_expert_; ++r) order[(size_t) r] = ranked(l, r);
         rank_by_lookups(order, profile_looks_.data() + (size_t) l * n_expert_, [this, l](int e) { return blob_bytes_at(l, e); });
-        for (int e : order) pairs.emplace_back(s_.profile_layer_lo + l, e);
+        const int32_t layer_id =
+            !s_.profile_layer_ids.empty() && (size_t) l < s_.profile_layer_ids.size()
+                ? (int32_t) s_.profile_layer_ids[(size_t) l]
+                : (int32_t) (s_.profile_layer_lo + l);
+        for (int e : order) pairs.emplace_back(layer_id, e);
     }
 }
 
@@ -153,6 +157,14 @@ bool ExpertTier::load_rank(std::string& err) {
     std::vector<std::pair<int32_t, int32_t>> pairs;
     int64_t slots = 0;
     if (!core::read_expert_profile(core::FileRange{path, 0, bytes}, total_layers, n_expert_, pairs, slots, err)) return false;
+    if (!s_.profile_layer_ids.empty()) {
+        if ((int) s_.profile_layer_ids.size() != n_layers_) {
+            err = "expert profile: " + std::to_string(s_.profile_layer_ids.size()) + " layer ids for a tier of " +
+                  std::to_string(n_layers_) + " layers";
+            return false;
+        }
+        return core::build_expert_rank(pairs, total_layers, s_.profile_layer_ids, n_expert_, rank_, err);
+    }
     return core::build_expert_rank(pairs, total_layers, s_.profile_layer_lo, n_layers_, n_expert_, rank_, err);
 }
 

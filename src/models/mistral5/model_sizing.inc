@@ -1,37 +1,6 @@
 // src/models/mistral5/model_sizing.inc - placement and sizing helpers extracted from model.cpp.
 #pragma once
 
-namespace {
-
-// What the start takes after the plan beside the KV pool and the shared scratch (the experts' hand-off, the kernel modules
-// a first window loads): the pool's first pages map after it, above the VRAM reserve.
-constexpr uint64_t kModuleRoom = 256ull << 20;
-// The tier's admission constants and kLayerSlotWeights live in pack.hpp so ExpertTier and TpExpertStore share them.
-
-bool automatic_placement(const model::LoadRequest& req) {
-    return automatic_vram_placement(req.expert_cache, req.diag_tier_frozen, req.diag_tier_vram, req.diag_tier_ram);
-}
-
-bool automatic_copies(const model::LoadRequest& req) {
-    return req.gpus.mode == program::GpuMode::One && automatic_placement(req);
-}
-
-// The lendable tail is only usable when the KV array can back lazily (VMM); an eagerly backed
-// array would have to fit the whole context beside the copies at startup. Any failure (no cards,
-// no device, unsupported VMM, device restore) means no grant: the full reserve is the safe sizing.
-bool vmm_lazy_ok(const model::LoadRequest& req) {
-    if (req.gpus.cards.empty()) return false;
-    int cur = 0;
-    if (cudaGetDevice(&cur) != cudaSuccess) return false;
-    const int dev = req.gpus.cards[0].device;
-    if (dev == cur) return core::vmm::supported();
-    if (cudaSetDevice(dev) != cudaSuccess) return false;
-    const bool ok = core::vmm::supported();
-    return cudaSetDevice(cur) == cudaSuccess && ok;
-}
-
-}  // namespace
-
 int verify_window_rows(const model::LoadRequest& req, int drafts) {
     // A single slot drafting kMaxDrafts verifies kSoloRows rows on one card, on a tensor pair and beside a peer alike.
     if (req.sessions <= 1 && drafts == kMaxDrafts &&
@@ -41,49 +10,10 @@ int verify_window_rows(const model::LoadRequest& req, int drafts) {
     return kRows;
 }
 
-Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req,
-                  const std::vector<ExpertLayer>& layers, uint64_t free_b) {
-    Sizing z;
-    z.slots = std::max(1, req.sessions);
-    z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
-    z.verify_rows = verify_window_rows(req, drafts);
-    const bool kv_host_vmm = req.kv_host_vmm && core::vmm::host_granularity() > 0;
-    const uint64_t full_row = cell_bytes(g, kv, mtp);
-    const uint64_t idx_row = (uint64_t) (g.sdsa_layers() + (mtp ? 1 : 0)) * ((kIdxRowBytes + 15ull) & ~15ull);
-    const uint64_t vram_row = kv_host_vmm ? idx_row : full_row;
-    z.kv_per_token = vram_row;
-    z.kv_host_bytes = kv_host_vmm && full_row > idx_row ? (full_row - idx_row) * (uint64_t) context : 0;
-    z.cells = vram_row * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
-    // Admission and the pool still count the whole context. Automatic copies can use the unbacked
-    // tail past the default context; Session::ensure returns segments as the cells map. A peer
-    // primary with roomy RAM homes is copies-only (0 main-card homes; plan_homes homes places on
-    // the main card only when RAM falls short, and those placements keep the tier's lend guards),
-    // so the same lendable tail applies there; the temporary decode copies gated by
-    // automatic_copies stay single-card only. The VMM probe runs last, inside the slot/context
-    // guards, so ineligible starts never touch the device.
-    // Each slot keeps its own default context.
-    const bool peer_auto = req.gpus.mode == program::GpuMode::Peer && automatic_placement(req);
-    const int64_t kept = kDefaultContext * z.slots;
-    if (context > kept && ((z.slots == 1 && automatic_copies(req)) || (peer_auto && vmm_lazy_ok(req))))
-        z.lendable = vram_row * (uint64_t) (context - kept);
-    const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
-    const uint64_t state_slack = kv_host_vmm ? (uint64_t) z.slots * (4ull << 20) : 0;
-    const uint64_t all_states = (uint64_t) z.slots * state + state_slack;
-    z.pool = z.cells + all_states;
-    const uint64_t need_states = kv_host_vmm ? all_states : core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen);
-    z.need = z.cells + need_states + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
-    uint64_t one_each = 0;
-    for (const ExpertLayer& el : layers) {
-        const uint64_t aligned = (el.blob_bytes + 255) / 256 * 256;
-        z.slot = std::max(z.slot, aligned);
-        one_each += aligned;
-    }
-    // One text session budgets the full KV beside homes. The image encoder can borrow copies, never fixed homes.
-    if (req.vision || z.slots > 1 || req.gpus.cards.size() > 1 ||
-        core::policy::staging_possible(free_b, one_each, 2 * z.slot, g.n_expert))
-        z.prompt_room = PromptPath::reserve_bytes(g, context);
-    z.fill_prompt_room = req.gpus.cards.size() <= 1;
-    return z;
+uint64_t expert_slot(const std::vector<ExpertLayer>& layers) {
+    uint64_t slot = 0;
+    for (const ExpertLayer& el : layers) slot = std::max(slot, (el.blob_bytes + 255) / 256 * 256);
+    return slot;
 }
 
 core::ExpertTier::Reserve tier_reserve(const Sizing& sizing) {
@@ -120,54 +50,79 @@ Mistral5Model::Mistral5Model() = default;
 Mistral5Model::~Mistral5Model() {
     if (tp2_) {   // the second card's work on its own thread, then the first card's, then the pair's sync objects
         tp_abort_all();
-        if (stream_[0]) cudaStreamSynchronize(stream_[0]);
-        if (tp_worker_ && tp_worker_->active()) {
-            tp_worker_->run([this] {
-                if (stream_[1]) cudaStreamSynchronize(stream_[1]);
-                batch_[1].reset();
-                for (cudaEvent_t e : {fork_ev_[1], join_ev_[1]})
-                    if (e) cudaEventDestroy(e);
-                if (side_[1]) cudaStreamDestroy(side_[1]);
-                if (stream_[1]) cudaStreamDestroy(stream_[1]);
-            });
+        if (stream_) {
+            const core::OnDevice on(device_);
+            cudaStreamSynchronize(stream_);
         }
-        batch_[0].reset();
         tp_prompt_.reset();
-        for (cudaEvent_t e : {fork_ev_[0], join_ev_[0]})
-            if (e) cudaEventDestroy(e);
-        if (side_[0]) cudaStreamDestroy(side_[0]);
-        if (stream_[0]) cudaStreamDestroy(stream_[0]);
-        tp_experts_.reset();
-        for (basalt::kernels::TpSync* p : {tp_pf_, tp_mtp_, tp_lat_, tp_dec_}) basalt::kernels::tp_sync_free(p);
+
         if (tp_worker_ && tp_worker_->active()) {
             tp_worker_->run([this] {
-                for (void* p : dev_[1]) cudaFree(p);
-                dev_[1].clear();
+                if (tp_r1_.stream) cudaStreamSynchronize(tp_r1_.stream);
+                tp_r1_.batch.reset();
+                for (cudaEvent_t e : {tp_r1_.fork_ev, tp_r1_.join_ev})
+                    if (e) cudaEventDestroy(e);
+                if (tp_r1_.side) cudaStreamDestroy(tp_r1_.side);
+                if (tp_r1_.stream) cudaStreamDestroy(tp_r1_.stream);
             });
-            tp_worker_->stop();
         }
-        for (void* p : dev_[0]) cudaFree(p);
+        batch_.reset();
+        for (cudaEvent_t e : {fork_ev_, join_ev_})
+            if (e) cudaEventDestroy(e);
+        if (side_) cudaStreamDestroy(side_);
+        if (stream_) cudaStreamDestroy(stream_);
+        tp_experts_.reset();
+        for (basalt::kernels::TpSync* p : {tp_dec_, tp_lat_, tp_mtp_, tp_pf_}) basalt::kernels::tp_sync_free(p);
+        for (const DevBuf& d : dev_) {
+            if (tp_worker_ && tp_worker_->active() && d.device == dev1_) {
+                tp_worker_->run([&d] { cudaFree(d.ptr); });
+            } else {
+                const core::OnDevice on(d.device);
+                cudaFree(d.ptr);
+            }
+        }
+        dev_.clear();
+        if (tp_worker_ && tp_worker_->active()) tp_worker_->stop();
         if (dctx_row_host_) cudaFreeHost(dctx_row_host_);
         if (dctx_host_) cudaFreeHost(dctx_host_);
         if (embd_host_) cudaFreeHost(embd_host_);
         if (fd_ >= 0) platform::close_fd(fd_);
         return;
     }
-    if (stream_[0]) cudaStreamSynchronize(stream_[0]);
-    batch_[0].reset();
-    prompt_.reset();
-    for (cudaEvent_t e : {fork_ev_[0], join_ev_[0]})
-        if (e) cudaEventDestroy(e);
-    if (side_[0]) cudaStreamDestroy(side_[0]);
-    if (stream_[0]) cudaStreamDestroy(stream_[0]);
-    experts_.reset();   // its thread first, then the tier it reads
-    tier_.reset();
-    if (tier_rows_) cudaFreeHost(tier_rows_);
+    if (stream_) {
+        const core::OnDevice on(card_device(0));
+        cudaStreamSynchronize(stream_);
+    }
+    split_shared_.reset();
+    for (int c = (int) prompts_.size() - 1; c >= 0; --c) {
+        const core::OnDevice on(card_device(c));
+        prompts_[(size_t) c].reset();
+    }
+    prompts_.clear();
+    {
+        const core::OnDevice on(card_device(0));
+        batch_.reset();
+        for (cudaEvent_t e : {fork_ev_, join_ev_})
+            if (e) cudaEventDestroy(e);
+        if (side_) cudaStreamDestroy(side_);
+        if (stream_) cudaStreamDestroy(stream_);
+    }
+    for (int c = (int) std::max(experts_.size(), tiers_.size()) - 1; c >= 0; --c) {
+        const core::OnDevice on(card_device(c));
+        if (c < (int) experts_.size()) experts_[(size_t) c].reset();   // its thread first, then the tier it reads
+        if (c < (int) tiers_.size()) tiers_[(size_t) c].reset();
+        if (c < (int) tier_rows_.size() && tier_rows_[(size_t) c]) {
+            cudaFreeHost(tier_rows_[(size_t) c]);
+            tier_rows_[(size_t) c] = nullptr;
+        }
+    }
     if (dctx_host_) cudaFreeHost(dctx_host_);
-    for (void* p : dev_[0]) cudaFree(p);
+    for (const DevBuf& d : dev_) {
+        const core::OnDevice on(d.device);
+        cudaFree(d.ptr);
+    }
     if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
-model::PeerHooks* Mistral5Model::peer() const { return tp2_ ? nullptr : tier_.get(); }
-
+model::PeerHooks* Mistral5Model::peer() const { return tp2_ ? nullptr : (split() ? nullptr : tier(0)); }

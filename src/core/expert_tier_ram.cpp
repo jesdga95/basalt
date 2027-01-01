@@ -1,5 +1,4 @@
-// src/core/expert_tier_ram.cpp - the routed-expert tiers' RAM copies and route tables, the slot classes of a layer and
-// the seeding of the base slots.
+// src/core/expert_tier_ram.cpp - the routed-expert tiers' RAM copies and route tables, slot classes and base seeding.
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/ram_classes.hpp"
 #include "basalt/core/profile_learning.hpp"
@@ -589,8 +588,8 @@ void ExpertTier::plan_layer_classes(int layer, int64_t N, std::vector<SlotClass>
     const int64_t K2 = std::min<int64_t>(n_expert_, std::max<int64_t>(N, 100));
     std::vector<int64_t> cnt(M, 0);
     int64_t cum_used = 0;
-    // Walk largest-to-smallest capacity classes using cumulative upper tails (> szs[i - 1]) so Hall's condition holds
-    // for the top-N profile prefix and top-100 density (+1 slack, floor 2 on the largest class when N < n_expert_).
+    // Walk largest-to-smallest capacity classes using cumulative upper tails (> szs[i - 1]) so Hall's condition
+    // holds for the top-N profile prefix and top-100 density (+1 slack, floor 2 on the largest when N < n_expert_).
     for (size_t i = M - 1; i >= 1; --i) {
         const uint64_t prev_cap = szs[i - 1];
         int64_t c_raw = 0, c_dom_cnt = 0;
@@ -720,14 +719,14 @@ uint64_t ExpertTier::tiered_base_bytes(int64_t per_layer, bool allow_weighted) c
     return total;
 }
 
-// The base arena's layout: per_layer slots in every layer, or, for copies with layer weights, the same total spread by them.
+// The base arena's layout: per_layer slots in every layer, or for weighted copies the same total spread by them.
 void ExpertTier::set_base(int64_t per_layer) {
     const std::vector<int64_t> n = base_counts_for(per_layer, homes_.main == 0);
     base_lo_.assign((size_t) n_layers_ + 1, 0);
     for (int l = 0; l < n_layers_; ++l) base_lo_[(size_t) l + 1] = base_lo_[(size_t) l] + n[(size_t) l];
 }
 
-// Copies the most routed RAM tier experts the main card does not hold yet into `n` slots of each layer.
+// Copies the most routed RAM-tier experts the main card lacks into `n` slots of each layer.
 void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
     if (!base_ready()) return;
     const bool sized = !base_cap_.empty() || !ext_cap_.empty();

@@ -65,9 +65,10 @@ static int run() {
     };
 
     Mistral5Model m;
+    m.kv_pools_.push_back(std::make_unique<basalt::core::SharedKvPool>());
     m.ctx_ = kMaxPos;
     m.kv_host_vmm_ = true;
-    if (cudaStreamCreateWithFlags(&m.stream_[0], cudaStreamNonBlocking) != cudaSuccess) {
+    if (cudaStreamCreateWithFlags(&m.stream_, cudaStreamNonBlocking) != cudaSuccess) {
         std::printf("FAIL  stream create\n");
         return 1;
     }
@@ -75,11 +76,12 @@ static int run() {
 
     {
         Session s(m);
-        s.stream_ = m.stream_[0];
+        s.cards_.resize(1);
+        s.stream_ = m.stream_;
     std::string err;
     for (int i = 0; i < kLayers; ++i) {
-        auto* p = static_cast<uint8_t*>(s.pk_.add(kRowBytes, kMaxPos, err, /*host_vmm=*/true));
-        if (!p || !s.pk_.arrays_.back()->host_vmm()) {
+        auto* p = static_cast<uint8_t*>(s.card_state(0).pk_.add(kRowBytes, kMaxPos, err, /*host_vmm=*/true));
+        if (!p || !s.card_state(0).pk_.arrays_.back()->host_vmm()) {
             std::printf("SKIP  host VMM allocation unavailable: %s\n", err.c_str());
             return 77;
         }
@@ -87,10 +89,11 @@ static int run() {
         s.kv_layer_cs_.push_back(kRowBytes);
     }
     s.cs_ = kRowBytes;
-    s.cells_ = s.kv_layers_[0];
+    s.card_state(0).cs_card_ = s.cs_;
+        s.card_state(0).cells_ = s.kv_layers_[0];
 
     std::vector<void*> idx;
-    s.idx_cs_ = s.pk_.add_cells({kIdxBytes, kIdxBytes}, kMaxPos, idx, err, /*host_vmm=*/false);
+    s.idx_cs_ = s.card_state(0).pk_.add_cells({kIdxBytes, kIdxBytes}, kMaxPos, idx, err, /*host_vmm=*/false);
     if (s.idx_cs_ == 0 || idx.empty() || !idx[0]) {
         std::printf("FAIL  indexer allocation failed: %s\n", err.c_str());
         return 1;
@@ -98,15 +101,15 @@ static int run() {
     s.idx_cells_ = static_cast<uint8_t*>(idx[0]);
 
     bool refused = false;
-    if (!check(s.pk_.back(kMaxPos, m.kv_pool(), s.stream_, refused, err), "back 40000 positions")) {
+    if (!check(s.card_state(0).pk_.back(kMaxPos, m.kv_pool(), s.stream_, refused, err), "back 40000 positions")) {
         std::printf("%s\n", err.c_str());
         return 1;
     }
     s.backed_ = s.cells_valid_ = kMaxPos;
 
-    check(!s.pk_.host_vmm(0), "host_vmm(0) is false");
-    check(s.pk_.host_vmm(kLayers), "host_vmm(2) is true for KV layers");
-    check(!s.pk_.host_vmm(kLayers + 1), "host_vmm(3) is false when indexer layer is VRAM");
+    check(!s.card_state(0).pk_.host_vmm(0), "host_vmm(0) is false");
+    check(s.card_state(0).pk_.host_vmm(kLayers), "host_vmm(2) is true for KV layers");
+    check(!s.card_state(0).pk_.host_vmm(kLayers + 1), "host_vmm(3) is false when indexer layer is VRAM");
 
     // Fill all layers with deterministic patterns.
     std::vector<std::vector<uint8_t>> expect_kv(kLayers);
@@ -164,13 +167,13 @@ static int run() {
     }
 
     // Verify unusable host-VMM arrays do not authorize CPU memcpy.
-    s.pk_.arrays_[0]->unusable_ = true;
-    check(!s.pk_.host_vmm(kLayers), "host_vmm(2) is false when an array is unusable");
-    s.pk_.arrays_[0]->unusable_ = false;
+    s.card_state(0).pk_.arrays_[0]->unusable_ = true;
+    check(!s.card_state(0).pk_.host_vmm(kLayers), "host_vmm(2) is false when an array is unusable");
+    s.card_state(0).pk_.arrays_[0]->unusable_ = false;
     }
 
-    cudaStreamDestroy(m.stream_[0]);
-    m.stream_[0] = nullptr;
+    cudaStreamDestroy(m.stream_);
+    m.stream_ = nullptr;
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

@@ -3,10 +3,11 @@
 // over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
 // tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, the routed experts' MXFP4
 // codes widened to E4M3 against MXFP8 rows on the same tensor cores (W4A8), grouped by expert and read in place: the
-// card's from the tier, the others copied from the RAM tier, or read ahead from the pack file, into one or two staging
-// buffers. The squared ReLU of the MLPs and the routed experts runs in the up product's epilogue, which writes the down
-// product's MXFP8 rows. The path's buffers and the staging are borrowed from the tier's copies while prompts are read
-// (ExpertTier::lend) and given back when the conversation decodes again (end).
+// card's from the tier, the others copied from the RAM tier, or a second card's homes (through pinned bounce memory or
+// card to card), or read ahead from the pack file, into one or two staging buffers. The squared ReLU of the MLPs and the
+// routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. The path's buffers and
+// the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back when the
+// conversation decodes again (end).
 #pragma once
 
 #include "models/mistral5/model.hpp"
@@ -32,6 +33,11 @@ struct RouterArgs;
 }
 
 namespace basalt::models::mistral5 {
+
+/// The layer whose staging copy follows layer `l` in the pipeline (`l + 1`), or -1 past the last MoE layer or while a
+/// pass holds the staging. The slot parity follows the layer index, so a skipped advance leaves a staged layer behind it
+/// uncopied.
+inline int staging_next_layer(int l, int n_moe, bool hold) { return !hold && l + 1 < n_moe ? l + 1 : -1; }
 
 class Session;
 struct Work;
@@ -73,7 +79,7 @@ public:
     static constexpr uint64_t kStageRoom = 32ull << 20;   // beside the staging's own bytes: its zeroed page and the allocation's granule
     static constexpr uint64_t kMargin = 256ull << 20;     // beside the path's own bytes: the products' launch scratch
 
-    explicit PromptPath(Mistral5Model& m);
+    explicit PromptPath(Mistral5Model& m, int card = 0);
     ~PromptPath();
     bool init(std::string& err);
     /// The device bytes the placement holds for it (the rest is borrowed while prompts are read; the routed reads'
@@ -84,6 +90,22 @@ public:
     /// The free device bytes held for at least kHomeChunk rows' buffers and margin (wider chunks use extra room).
     static uint64_t reserve_bytes(const Geometry& g, int64_t context);
 
+    /// Bytes of one additional chunk's streams and row tables in a pass.
+    static uint64_t pass_row_bytes(const Geometry& g) {
+        return (uint64_t) kStreams * (uint64_t) g.n_embd * sizeof(float) + 2 * sizeof(int32_t);
+    }
+    /// The real prompt reservation for actual rows and pass count, preserving the existing home-chunk margin.
+    static uint64_t reserve_bytes_for_rows(const Geometry& g, int64_t context, int rows, int pass_count) {
+        if (rows <= 0) return 0;
+        const int passes = std::max(1, pass_count);
+        const uint64_t existing = reserve_bytes(g, context);
+        const uint64_t home_buffer = buffer_bytes(g, context, kHomeChunk);
+        const uint64_t margin = existing > home_buffer ? existing - home_buffer : 0;
+        const uint64_t one = rows == kHomeChunk ? existing : buffer_bytes(g, context, rows) + margin;
+        return one + (uint64_t) (passes - 1) * (uint64_t) rows * pass_row_bytes(g);
+    }
+
+
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Already begun with buffers that wide, it only picks between a routed read
     /// and a pass; after decode windows (windows_ran()) it opens again. A group of pictures asks for pass_chunks streams of that width.
@@ -92,17 +114,21 @@ public:
     bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0, int64_t kv_end = 0);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
+    /// Rows represented by the current prompt reservation (the home reservation before the first read).
+    int planned_chunk_rows() const { return rows_ > 0 ? rows_ : kHomeChunk; }
+
     /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by
     /// block, so every chunk of the pass reads each layer's staged experts and those off the card are copied in once a
     /// pass rather than once a chunk. 1 when no expert is off the card or there is no room beside the buffers.
     int pass_cap() const { return (int) pass_streams_.size(); }
     /// The most chunks of a read handed to the path at once, so at most that many rows (times kMaxChunk) to begin().
-    int pass_limit() const { return kPassChunks; }
+    /// A gpu-mode split reads one chunk a pass, since its card hand-off carries one chunk's streams.
+    int pass_limit() const { return m_.split() ? 1 : kPassChunks; }
     /// A short last piece of a read, of at most kTailRides rows, rides in the read's last pass as one more chunk with a stream
     /// of its own, sized to it (a chunk of the pass limit would be a whole sweep of the staging for a few rows). `rows` is that
     /// piece (0: none); set before begin() so that it lends the room, and before the read's passes are planned.
     static constexpr int kTailRides = 4096;
-    void ride(int rows) { ride_ = std::min(rows, kTailRides); }
+    void ride(int rows) { ride_ = m_.split() ? 0 : std::min(rows, kTailRides); }
     int tail_ride() const { return ride_; }
     /// The rows a read still brings, this call's and later ones': begin() opens buffers and a pass for those too, so that a first
     /// call of few chunks does not leave the read with a pass of as few. 0: only the rows begin() is given.
@@ -216,7 +242,10 @@ private:
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     bool issue(int l, int rows, cudaStream_t st, std::string& err);
+    void advance_staging(int l, int rows, cudaStream_t st);
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
+    int n_layers() const { return m_.split() ? m_.tier_block_layers(card_) : m_.geo().n_moe; }
+    int pack_layer(int l) const { return m_.tier_expert_layer(card_, l); }
     cudaError_t alloc_all();
     bool alloc_scan_fork(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
     void free_all();
@@ -224,6 +253,7 @@ private:
     uint64_t layout_savings(int rows) const;
 
     Mistral5Model& m_;
+    int card_ = 0;
     std::unique_ptr<Work> w_;
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;

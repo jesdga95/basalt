@@ -3,6 +3,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/capture_or_direct.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -66,11 +67,11 @@ bool Session::history_flush(std::string& err) {
     BatchScratch::History& q = b.hist;
     if (q.items.empty()) return true;
     const MtpWeights& mt = *m_.mtp();
-    Work& w = b.w;
+    Work& w = b.card(0).w;
     const int E = g_.n_embd, rows = q.rows;
-    const int slot = (int) (b.stage_n++ % kStage);
-    core::window_sync::host_sync(b.stage_ev[slot]);
-    int32_t* io = b.io_h + batch_io_slot_offset(slot, w.R);
+    const int slot = (int) (b.card(0).stage_n++ % kStage);
+    core::window_sync::host_sync(b.card(0).stage_ev[slot]);
+    int32_t* io = b.card(0).io_h + batch_io_slot_offset(slot, w.R);
     std::fill(io, io + (size_t) kHistoryIoPlanes * w.R, 0);
     std::copy(q.tok.begin(), q.tok.end(), io);
     std::copy(q.pos.begin(), q.pos.end(), io + w.R);
@@ -78,7 +79,7 @@ bool Session::history_flush(std::string& err) {
     segs_.clear();
     for (const BatchScratch::History::Item& it : q.items) segs_.push_back({it.s, it.row0, it.rows, (int64_t) q.pos[(size_t) it.row0], 1});
     stage_row_kv(slot, true);   // the MTP block's row table for these rows: each row's own session's cache
-    cudaEventRecord(b.stage_ev[slot], stream_);
+    cudaEventRecord(b.card(0).stage_ev[slot], stream_);
     try {
         embed_rows(m_.embedding(), w.io, rows, E, w.xr, stream_);
         mtp_concat(w.xr, b.dr.cat, mt.enorm, mt.hnorm, g_.rms_eps, rows, E, w.proj, stream_);
@@ -101,7 +102,7 @@ bool Session::history_flush(std::string& err) {
 void Session::draft_rows(int rows, int n, int64_t keys) {
     const MtpWeights& mt = *m_.mtp();
     BatchScratch& b = m_.batch();
-    Work& w = b.w;
+    Work& w = b.card(0).w;
     const int E = g_.n_embd, S = m_.batch_rows();
     const float eps = g_.rms_eps;
     bk::SamplerParams greedy;
@@ -126,7 +127,7 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
             std::swap(stream_, side_);
             {
                 const bk::PdlScope pdl(true, true);
-                decode_own(w, mt.moe, rows, ids);
+                decode_own(w, mt.moe, rows, 0, ids);
             }
             std::swap(stream_, side_);
             cudaEventRecord(join_ev_, side_);
@@ -162,6 +163,7 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
 model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                                    int count) {
     if (count <= 1 || !m_.mtp() || m_.batch_rows() < count) return model::ModelSession::draft_batch(peers, anchors, pos, n, count);
+    const core::OnDevice on_dev(m_.card_device(0));
     BatchScratch& b = m_.batch();
     const int S = m_.batch_rows();
     std::vector<Session*> on;
@@ -181,7 +183,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
                 q.items.clear(), q.tok.clear(), q.pos.clear();
                 q.rows = 0;
             }
-        } collect(b.hist, std::min(kHistoryRows, b.w.R));
+        } collect(b.hist, std::min(kHistoryRows, b.card(0).w.R));
         const model::Result r = collect_draft_batch<model::Result>(
             count,
             [&](int i) -> model::Result {
@@ -237,11 +239,12 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
         return model::Result{model::Status::Error, "mistral5: the drafter: " + e};
     };
     cudaMemcpyAsync(b.dr.io, b.dr.io_h, (size_t) (kMaxDrafts + 1) * S * 4, cudaMemcpyHostToDevice, stream_);
-    const int slot = (int) (b.stage_n++ % kStage);   // the MTP caches' row table, staged as a window's
-    core::window_sync::host_sync(b.stage_ev[slot]);
-    stage_row_kv(slot, true);
-    cudaEventRecord(b.stage_ev[slot], stream_);
-    if (!m_.experts()->begin_window(stream_, err, true)) return fail(err);
+    BatchCard& bc = b.card(0);
+    const int slot = (int) (bc.stage_n++ % kStage);   // the MTP caches' row table, staged as a window's
+    core::window_sync::host_sync(bc.stage_ev[slot]);
+    stage_row_kv(slot, true, 0);
+    cudaEventRecord(bc.stage_ev[slot], stream_);
+    if (!m_.experts(0)->begin_window(stream_, err, true)) return fail(err);
     try {
         const bk::PdlScope pdl(true, true);
         m_.bump_batch_round_gen();
@@ -284,7 +287,7 @@ void Session::draft_chain(int n, int64_t keys) {
         std::swap(stream_, side_);
         {
             const bk::PdlScope pdl(true, true);
-            if (ring) decode_own(w, mt.moe, 1, ids);
+            if (ring) decode_own(w, mt.moe, 1, 0, ids);
             else moe_start(w, mt.moe, w.xr, 1, false);
         }
         std::swap(stream_, side_);
@@ -323,36 +326,41 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     if (m_.tp2()) return draft_begin_tp2(anchor, pos, n);
     if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) return r;
+    const core::OnDevice on(m_.card_device(0));
     std::string err;
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - 1 + j);
     ds_.io_h[kMaxDrafts] = anchor;
     m_.draft_ctx(nullptr, 0, anchor, stream_);
     cudaMemcpyAsync(ds_.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
-    if (!m_.experts()->begin_window(stream_, err, true)) return {model::Status::Error, "mistral5: the drafter: " + err};
+    if (!m_.experts(0)->begin_window(stream_, err, true)) return {model::Status::Error, "mistral5: the drafter: " + err};
     const int64_t keys = keys_of(pos + n - 2);
     const uint64_t key = draft_graph_key(keys, n, m_.experts()->draft_ram_step0(), m_.experts()->off_card());
     try {
         const bk::PdlScope pdl(true, true);
-        auto it = ds_.graphs.find(key);
-        if (it != ds_.graphs.end()) {
-            if (!it->second.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-        } else if (ds_.direct.insert(key).second || ds_nocapture_.count(key) != 0) {
+        if (m_.split()) {
             draft_chain(n, keys);
         } else {
-            bool stale_bucket = false;
-            for (const auto& kv : ds_.graphs)
-                if (draft_graph_keys(kv.first) != keys) { stale_bucket = true; break; }
-            if (stale_bucket) {
-                if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
-                evict_graphs(keys);
+            auto it = ds_.graphs.find(key);
+            if (it != ds_.graphs.end()) {
+                if (!it->second.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+            } else if (ds_.direct.insert(key).second || ds_nocapture_.count(key) != 0) {
+                draft_chain(n, keys);
+            } else {
+                bool stale_bucket = false;
+                for (const auto& kv : ds_.graphs)
+                    if (draft_graph_keys(kv.first) != keys) { stale_bucket = true; break; }
+                if (stale_bucket) {
+                    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
+                    evict_graphs(keys);
+                }
+                core::CapturedGraph gr;
+                const core::CaptureRun ran = core::capture_or_direct(gr, stream_, [&] { draft_chain(n, keys); },
+                                                                     [&](std::string& e) { return core::capture_dropped(stream_, e); }, err);
+                if (ran == core::CaptureRun::Failed) return {model::Status::Error, "mistral5: the drafter: " + err};
+                if (ran == core::CaptureRun::Captured) ds_.graphs.emplace(key, std::move(gr));
+                else ds_nocapture_.insert(key);
             }
-            core::CapturedGraph gr;
-            const core::CaptureRun ran = core::capture_or_direct(gr, stream_, [&] { draft_chain(n, keys); },
-                                                                 [&](std::string& e) { return core::capture_dropped(stream_, e); }, err);
-            if (ran == core::CaptureRun::Failed) return {model::Status::Error, "mistral5: the drafter: " + err};
-            if (ran == core::CaptureRun::Captured) ds_.graphs.emplace(key, std::move(gr));
-            else ds_nocapture_.insert(key);
         }
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("mistral5: the drafter: ") + e.what()};
@@ -368,9 +376,10 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     n = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     if (ds_.pending == 0) return {};
+    const core::OnDevice on(m_.card_device(0));
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
     std::string err;
-    if (m_.experts()->failed(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+    if (m_.experts(0)->failed(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
     n = std::min(ds_.pending, max_n);
     for (int i = 0; i < n; ++i) {
         ids[i] = ds_.io_h[kMaxDrafts + 1 + i];

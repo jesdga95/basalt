@@ -29,6 +29,7 @@ bool Session::check(std::string& err) {
 // (device rows) stand in for the tokens' embeddings, launched direct.
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead) {
     batch_logits_ = nullptr;
+    if (m_.split()) return split_forward(tokens, rows, pos0, head, embeds, err, vhead);
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
     stage(w_, tokens, rows, pos0);
@@ -151,14 +152,16 @@ void Session::bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K
 // The DeltaProduct of the rows' mixer inputs (w.xa) into w.upd. A window leaves the kept state as it is and records its
 // rows; a prompt slice's rows are kept as they go. A batch window's products run over every row, the recurrence over each
 // segment's rows on its session's state and records.
-void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq) {
+void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, int card) {
     const GdpShape& s = g_.gdp;
     const int E = g_.n_embd;
     const int64_t cc = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), P = b.gdp.in.rows;
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
+    CardSession& cs = cards_[(size_t) card];
+    const int local = gdp_state_index(card, b.state);
     const bool batch = !segs_.empty();
     const int stride = rows > kRows ? kSoloRows : kRows;
-    float* ab = window && !batch ? rec_ab_ + (size_t) b.state * stride * abw : w.ab;
+    float* ab = window && !batch ? cs.rec_ab_ + (size_t) local * stride * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
     if (w.prompt_rows(rows)) {
         prompt_->gdp_input(b.gdp, reinterpret_cast<const uint16_t*>(w.xa), rows, w.proj, ab, lab, stream_);
@@ -168,22 +171,23 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     }
     adapt(w, {{At::Q, w.proj}, {At::K, w.proj + s.q_cols()}, {At::V, w.proj + s.q_cols() + s.k_cols()}, {At::Gate, w.proj + cc}}, P, w.xa, rows,
           w.ad_z, w.prompt_rows(rows) ? adapter::Num::BF16 : adapter::Num::F32);
-    float* st = gs_ + (size_t) b.state * sf;
-    float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
+    float* st = cs.gs_ + (size_t) local * sf;
+    float* cst = cs.gconv_ + (size_t) local * (s.conv - 1) * cc;
     if (window) {
         if (batch) {   // every segment in one launch each, on its own session's history, records and states
-            const GdpOff off{(int64_t) b.state * (s.conv - 1) * cc, (int64_t) b.state * kRows * cc, (int64_t) b.state * kRows * abw,
-                             (int64_t) b.state * (int64_t) sf};
+            const GdpOff off{(int64_t) local * (s.conv - 1) * cc, (int64_t) local * kRows * cc, (int64_t) local * kRows * abw,
+                             (int64_t) local * (int64_t) sf};
             const int nseg = (int) segs_.size();
-            gdp_conv_prep_segs(w.proj, P, b.gdp.conv, rows, s, w.ab, abw, b.gdp.a_log, b.gdp.dt_bias, m_.batch().gseg, nseg, off,
-                               stream_, m_.batch().seg_of);
-            gdp_scan_segs(abw, s, w.go, m_.batch().gseg, nseg, off, stream_);
+            GdpSeg* segs = batch_piece(card).gseg;
+            gdp_conv_prep_segs(w.proj, P, b.gdp.conv, rows, s, w.ab, abw, b.gdp.a_log, b.gdp.dt_bias, segs, nseg, off,
+                               stream_, batch_piece(card).seg_of);
+            gdp_scan_segs(abw, s, w.go, segs, nseg, off, stream_);
         } else {
-            float* in = rec_in_ + (size_t) b.state * stride * cc;
-            float* conv = rec_conv_ + (size_t) b.state * stride * cc;
+            float* in = cs.rec_in_ + (size_t) local * stride * cc;
+            float* conv = cs.rec_conv_ + (size_t) local * stride * cc;
             // the records keep the inputs and the prepared rows
             gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
-            gdp_scan(conv, ab, abw, st, rows == 1 ? st : gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);   // one row: in place
+            gdp_scan(conv, ab, abw, st, rows == 1 ? st : cs.gs_win_ + (size_t) local * sf, rows, s, w.go, stream_);   // one row: in place
         }
     } else {
         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
@@ -207,9 +211,5 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     mx8(w, b.gdp.out, nullptr, rows, w.upd);
     adapt(w, {{At::Out, w.upd}}, E, w.go, rows, w.ad_z);
     adapt(w, {{At::OutAfter, w.upd}}, E, w.upd, rows, w.ad_z);
-}
-
-const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
-    return state == kMtpState ? sg.s->mtp_cache_ : sg.s->caches_[(size_t) state];
 }
 

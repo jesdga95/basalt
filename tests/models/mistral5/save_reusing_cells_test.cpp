@@ -261,32 +261,35 @@ static int run() {
         constexpr int kLayers = 3;
 
         Mistral5Model m;
+        m.kv_pools_.push_back(std::make_unique<basalt::core::SharedKvPool>());
         m.ctx_ = kMaxPos;
         m.kv_host_vmm_ = true;
-        if (!check(cudaStreamCreateWithFlags(&m.stream_[0], cudaStreamNonBlocking) == cudaSuccess, "host stream create"))
+        if (!check(cudaStreamCreateWithFlags(&m.stream_, cudaStreamNonBlocking) == cudaSuccess, "host stream create"))
             return 1;
-        StreamGuard sg{m.stream_[0]};
+        StreamGuard sg{m.stream_};
         m.kv_pool().pool.set_budget(256ull << 20);
 
         Session s(m);
-        s.stream_ = m.stream_[0];
+        s.cards_.resize(1);
+        s.stream_ = m.stream_;
         std::string err;
         for (int i = 0; i < kLayers; ++i) {
-            auto* p = static_cast<uint8_t*>(s.pk_.add(kLayerStrides[i], kMaxPos, err, /*host_vmm=*/true));
+            auto* p = static_cast<uint8_t*>(s.card_state(0).pk_.add(kLayerStrides[i], kMaxPos, err, /*host_vmm=*/true));
             if (!check(p != nullptr, "host VMM layer alloc")) return 1;
             s.kv_layers_.push_back(p);
             s.kv_layer_cs_.push_back(kLayerStrides[i]);
         }
-        if (!check(s.pk_.host_vmm(kLayers), "host VMM active")) return 1;
+        if (!check(s.card_state(0).pk_.host_vmm(kLayers), "host VMM active")) return 1;
         s.cs_ = kLayerStrides[0];
-        s.cells_ = s.kv_layers_[0];
+        s.card_state(0).cs_card_ = s.cs_;
+        s.card_state(0).cells_ = s.kv_layers_[0];
         std::vector<void*> idx;
-        s.idx_cs_ = s.pk_.add_cells({kIdxBytes, kIdxBytes, kIdxBytes}, kMaxPos, idx, err, /*host_vmm=*/false);
+        s.idx_cs_ = s.card_state(0).pk_.add_cells({kIdxBytes, kIdxBytes, kIdxBytes}, kMaxPos, idx, err, /*host_vmm=*/false);
         if (!check(s.idx_cs_ > 0 && !idx.empty() && idx[0] != nullptr, "host indexer alloc")) return 1;
         s.idx_cells_ = static_cast<uint8_t*>(idx[0]);
 
         bool refused = false;
-        if (!check(s.pk_.back(kMaxPos, m.kv_pool(), s.stream_, refused, err), "host back 36000")) return 1;
+        if (!check(s.card_state(0).pk_.back(kMaxPos, m.kv_pool(), s.stream_, refused, err), "host back 36000")) return 1;
         s.backed_ = s.cells_valid_ = kMaxPos;
 
         std::vector<std::vector<uint8_t>> host_kv(kLayers);
@@ -413,36 +416,40 @@ static int run() {
         constexpr int64_t kStride = 1024;
 
         Mistral5Model m;
+        m.kv_pools_.push_back(std::make_unique<basalt::core::SharedKvPool>());
         m.ctx_ = kMaxPos;
         m.kv_host_vmm_ = false;
-        if (!check(cudaStreamCreateWithFlags(&m.stream_[0], cudaStreamNonBlocking) == cudaSuccess, "vram stream 0"))
+        if (!check(cudaStreamCreateWithFlags(&m.stream_, cudaStreamNonBlocking) == cudaSuccess, "vram stream 0"))
             return 1;
-        StreamGuard sg0{m.stream_[0]};
-        if (!check(cudaStreamCreateWithFlags(&m.stream_[1], cudaStreamNonBlocking) == cudaSuccess, "vram stream 1"))
+        StreamGuard sg0{m.stream_};
+        cudaStream_t second_stream = nullptr;
+        if (!check(cudaStreamCreateWithFlags(&second_stream, cudaStreamNonBlocking) == cudaSuccess, "vram stream 1"))
             return 1;
-        StreamGuard sg1{m.stream_[1]};
+        StreamGuard sg1{second_stream};
         m.kv_pool().pool.set_budget(64ull << 20);
 
         auto make_vram_session = [&](Session& s, cudaStream_t st) {
+            s.cards_.resize(1);
             s.stream_ = st;
             std::string err;
             std::vector<void*> at_ptrs;
-            s.cs_ = s.pk_.add_cells({kStride}, kMaxPos, at_ptrs, err, /*host_vmm=*/false);
+            s.cs_ = s.card_state(0).pk_.add_cells({kStride}, kMaxPos, at_ptrs, err, /*host_vmm=*/false);
             if (!check(s.cs_ > 0 && !at_ptrs.empty() && at_ptrs[0] != nullptr, "vram cell alloc")) return false;
-            s.cells_ = static_cast<uint8_t*>(at_ptrs[0]);
+            s.card_state(0).cs_card_ = s.cs_;
+        s.card_state(0).cells_ = static_cast<uint8_t*>(at_ptrs[0]);
             bool refused = false;
-            if (!check(s.pk_.back(kMaxPos, m.kv_pool(), s.stream_, refused, err), "vram back 2048")) return false;
+            if (!check(s.card_state(0).pk_.back(kMaxPos, m.kv_pool(), s.stream_, refused, err), "vram back 2048")) return false;
             s.backed_ = s.cells_valid_ = kMaxPos;
             return true;
         };
 
         Session s(m), src(m);
-        if (!make_vram_session(s, m.stream_[0]) || !make_vram_session(src, m.stream_[1])) return 1;
+        if (!make_vram_session(s, m.stream_) || !make_vram_session(src, second_stream)) return 1;
 
         std::vector<uint8_t> host_cells(static_cast<size_t>(kMaxPos * s.cs_));
         const auto upload = [&](Session& target, int64_t from, int64_t to, uint8_t tag) {
             fill_rows(host_cells, target.cs_, from, to, tag);
-            check(cudaMemcpy(target.cells_ + static_cast<size_t>(from * target.cs_),
+            check(cudaMemcpy(target.card_state(0).cells_ + static_cast<size_t>(from * target.cs_),
                              host_cells.data() + static_cast<size_t>(from * target.cs_),
                              static_cast<size_t>((to - from) * target.cs_), cudaMemcpyHostToDevice) == cudaSuccess,
                   "upload vram cells");

@@ -33,9 +33,11 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
         win_rows_ = 0; mtp_next_ = 0; div_win_ = div_ready_ = false, mtp_exact_ = -1;
         rec_valid_ = false;   // new conversation: a stale chain record can never authenticate
         const size_t conv_b = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
+        const size_t gs_b = card_state(0).gs_floats_ * 4;
+        CardSession& c0 = card_state(0);
         m_.tp_worker().run_pair(
-            [&] { cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_); cudaMemsetAsync(gconv_, 0, conv_b, stream_); },
-            [&] { cudaMemsetAsync(r1_.gs, 0, gs_floats_ * 4, r1_.stream); cudaMemsetAsync(r1_.gconv, 0, conv_b, r1_.stream); });
+            [&] { cudaMemsetAsync(c0.gs_, 0, gs_b, stream_); cudaMemsetAsync(c0.gconv_, 0, conv_b, stream_); },
+            [&] { cudaMemsetAsync(r1_.gs, 0, gs_b, r1_.stream); cudaMemsetAsync(r1_.gconv, 0, conv_b, r1_.stream); });
         return true;
     }
     if (win_rows_ == 0) {
@@ -95,17 +97,18 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
 
     auto emit_body = [&](int rank, std::string& er) -> bool {
         const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
-        float* rgs = rank == 0 ? gs_ : r1_.gs;
-        float* rgs_win = rank == 0 ? gs_win_ : r1_.gs_win;
-        float* rgconv = rank == 0 ? gconv_ : r1_.gconv;
-        float* rrec_in = rank == 0 ? rec_in_ : r1_.rec_in;
-        float* rrec_conv = rank == 0 ? rec_conv_ : r1_.rec_conv;
-        float* rrec_ab = rank == 0 ? rec_ab_ : r1_.rec_ab;
+        const CardSession& c0 = card_state(0);
+        float* rgs = rank == 0 ? c0.gs_ : r1_.gs;
+        float* rgs_win = rank == 0 ? c0.gs_win_ : r1_.gs_win;
+        float* rgconv = rank == 0 ? c0.gconv_ : r1_.gconv;
+        float* rrec_in = rank == 0 ? c0.rec_in_ : r1_.rec_in;
+        float* rrec_conv = rank == 0 ? c0.rec_conv_ : r1_.rec_conv;
+        float* rrec_ab = rank == 0 ? c0.rec_ab_ : r1_.rec_ab;
         float* rtap = rank == 0 ? tap_ : r1_.tap;
         float* rh_last = rank == 0 ? h_last_ : r1_.h_last;
         Work& rw = rank == 0 ? w_ : r1_.w;
         if (full_win) {
-            cudaMemcpyAsync(rgs, rgs_win, gs_floats_ * 4, cudaMemcpyDeviceToDevice, st);
+            cudaMemcpyAsync(rgs, rgs_win, c0.gs_floats_ * 4, cudaMemcpyDeviceToDevice, st);
         } else {
             gdp_scan_layers(rrec_conv, (int64_t) rw.R * cc, rrec_ab, (int64_t) rw.R * abw, abw, rgs, (int64_t) sf,
                             g_.gdp_layers(), n, gs, st);

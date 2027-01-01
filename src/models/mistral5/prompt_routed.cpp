@@ -143,6 +143,7 @@ int PromptPath::stage_of(int off) const { return routed_ ? std::min(off, kRouted
 // rounds, so a start whose text has to repeat reads in passes.
 const char* PromptPath::routed_unfit() const {
     const core::ExpertTier* tier = m_.tier();
+    if (m_.split()) return "gpu-mode split keeps experts on every card";
     if (core::current_device_unified_memory()) return "the card shares the host's memory";
     if (!tier || !tier->pool()) return "no CPU pool";
     if (!tier->peers().empty()) return "a second card holds experts";

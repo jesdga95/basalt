@@ -18,8 +18,14 @@ namespace basalt::models::mistral5 {
 namespace mx = basalt::prefill::mxfp8;
 
 bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundary, bool defer_peer) {
-    if (!m_.experts()->release_copies(st, err)) return false;
-    core::ExpertTier* tier = m_.tier();
+    const core::OnDevice on(m_.card_device(card_));
+    core::ExpertTier* tier = m_.tier(card_);
+    TierExperts* ex = m_.experts(card_);
+    if (!tier || !ex) {
+        err = "the prompt path has no expert tier on card " + std::to_string(card_);
+        return false;
+    }
+    if (!ex->release_copies(st, err)) return false;
     if (boundary >= 0) {
         if (!tier->reclaim_to(boundary, err)) return false;
         defer_peer = false;
@@ -31,18 +37,19 @@ bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundar
             basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", err.c_str());
             err.clear();
         }
-        if (!m_.vram_loan() && !tier->grow(/*live_fit=*/true)) {
+        if (!m_.vram_loan(card_) && !tier->grow(/*live_fit=*/true)) {
             err = "cannot restore the expert tier copies after the prompt";
             return false;
         }
     }
-    if (!m_.experts()->prompt_begin(st, err, /*drain_restore=*/!defer_peer)) return false;
+    if (!ex->prompt_begin(st, err, /*drain_restore=*/!defer_peer)) return false;
     if (cudaStreamSynchronize(st) == cudaSuccess) return true;
     err = "cannot restore the expert tables after the prompt";
     return false;
 }
 
 void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
+    const core::OnDevice on(m_.card_device(card_));
     cudaEventSynchronize(staged_);
     for (int i = 0; i < rows; ++i) {
         io_h_[i] = tokens ? tokens[i] : 0;
@@ -67,7 +74,7 @@ bool PromptPath::issue(int l, int rows, cudaStream_t st, std::string& err) {
     cudaStreamWaitEvent(copy_, done_[b], 0);
     // a layer's second-card homes are on one card, or on each of them with split homes; where a card reaches the main card its homes
     // go card to card (below)
-    const size_t n_cards = m_.tier()->peers().size();
+    const size_t n_cards = m_.tier(card_)->peers().size();
     std::vector<char> on_card(n_cards, 0);
     for (const Staged& x : ram_[(size_t) l])
         if (!x.host) on_card[(size_t) x.card] = 1;
@@ -75,7 +82,7 @@ bool PromptPath::issue(int l, int rows, cudaStream_t st, std::string& err) {
     // otherwise a second card's homes go out to the bounce first, on its own link, once the copies in of this half before have landed
     for (size_t card = 0; card < n_cards; ++card) {
         if (!on_card[card] || direct_of(card)) continue;
-        const core::OnDevice there(m_.tier()->peers()[card]->device());   // back on the main card also when a copy is refused
+        const core::OnDevice there(m_.tier(card_)->peers()[card]->device());   // back on the main card also when a copy is refused
         cudaStreamWaitEvent(bounce_.st[card], copied_[b], 0);
         for (const Staged& x : ram_[(size_t) l]) {
             if (x.host || x.card != (int) card) continue;
@@ -112,11 +119,11 @@ bool PromptPath::issue(int l, int rows, cudaStream_t st, std::string& err) {
                     (void) cudaGetLastError();
                     return cudaDeviceSynchronize() == cudaSuccess;
                 };
-                const core::OnDevice on_main(m_.device());
+                const core::OnDevice on_main(m_.card_device(card_));
                 bool drained = on_main.ok() && join(copy_);
                 for (size_t card = 0; drained && card < n_cards; ++card) {
                     if (!on_card[card] || direct_of(card)) continue;
-                    const core::OnDevice there(m_.tier()->peers()[card]->device());
+                    const core::OnDevice there(m_.tier(card_)->peers()[card]->device());
                     drained = there.ok() && join(bounce_.st[card]);
                 }
                 if (!drained) {
@@ -136,7 +143,7 @@ bool PromptPath::issue(int l, int rows, cudaStream_t st, std::string& err) {
     }
     // Both halves are free at the start of a pass. On wide chunks the dense blocks can
     // cover a full layer of transfers. Fill a short first batch from the second layer.
-    if (banks_ == 2 && l == 0 && rows >= kHomeChunk && ram_.size() > 1 && m_.tier()->peers().empty()) {
+    if (banks_ == 2 && l == 0 && rows >= kHomeChunk && ram_.size() > 1 && m_.tier(card_)->peers().empty()) {
         cudaStreamWaitEvent(copy_, done_[1], 0);
         for (Staged& x : ram_[1]) {
             if (batch_dst_.size() >= (size_t) stage_n_) break;
@@ -178,6 +185,7 @@ bool PromptPath::issue(int l, int rows, cudaStream_t st, std::string& err) {
 }
 
 void PromptPath::start(cudaStream_t st) {
+    const core::OnDevice on(m_.card_device(card_));
     first_pending_ = staging_ && m_.geo().n_moe > 0 && !routed_;
     pass_rows_ = 0;
     if (!first_pending_) return;
