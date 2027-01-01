@@ -58,17 +58,20 @@ bin/basalt --serve --model MODEL.basalt {--spec 0 | --spec 7} --expert-cache N -
 
 After `READY`, `GEN 256 temperature=0 ID,ID,...` on stdin returns `T ID` lines and ends with `DONE`; `QUIT` ends the session. `LH` hash lines on stderr. Compare per position, matching rows by position.
 
-Batch slots against solo requests, one build: each fixture prompt solo, alone in every slot, and all prompts together
-with the prompt-to-slot order rotated, token by token against the solo run (drafting off):
+To compare batch slots with solo requests, run each fixture alone, in every slot and in rotated groups.
+The default is four slots with drafting off. With two slots the three fixtures yield six individual slot
+checks and twelve paired checks, covering every pair in both slot assignments. A group counts only if
+every slot emits batch tokens while all its requests are live. Insufficient overlap returns exit code 2.
 
 ```sh
-python3 tools/greedy_identity.py --slots bin/basalt --model PACK.basalt -- --expert-cache N --kv int8
+python3 tools/greedy_identity.py --slots bin/basalt --model PACK.basalt -- --max-running 2 --expert-cache N --kv int8
 ```
 
-A row's bits do not depend on its slot, its place in the window or the window's width, solo or batched. What can differ
-is the prompt read: a solo request reads a part of up to `--short-read` tokens through decode windows, a slot reads it
-batched, and the two are different computations ([prefill](qwen38-flash-next.md#prefill)). The check therefore runs
-with `--short-read 0`.
+Repeat with the serving draft setting, holding the context, KV format and expert placement fixed. Check
+automatic placement separately. First compare repeated solo runs with the same settings. If expert placement
+changes, a token difference alone cannot isolate a scheduling error. The check uses `--short-read 0` on
+models that support it so solo and batch prompts follow comparable paths ([prefill](qwen38-flash-next.md#prefill)).
+For a separate check of verifier rows with fixed inputs, use [the batch check](../architecture/batching.md#tests-and-bench).
 
 `--prompt-cache-every` adds stops inside a long message, and where a read is cut decides how it rounds. A read resumed at a stop
 gives the same rows as a fresh read with the same stops, not always the rows of one read whole; which stops a read gets depends on

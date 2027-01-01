@@ -29,9 +29,10 @@ struct BatchCheck {
 /// rows: its last token and drafts that are mostly rejected, fixed by the session's own window index) run alone from a fresh
 /// start (the prompt read again from position 0), twice (the two runs must agree, else the session is not repeatable and
 /// `unstable` counts it), and then all sessions start fresh and the same windows run in company, in several compositions
-/// (all sessions in order, in reverse order: another leader and every segment elsewhere in the call, and each pair). Every
-/// row's pick and each window's logits must be bitwise the alone run's: a row's bits do not depend on the other rows of its
-/// call nor on its place among them. Then two more passes, each from a fresh start over the same calls in company: the
+/// (all sessions in order, in reverse order: another leader and every segment elsewhere in the call, and each pair). When
+/// both sessions can draft and verify four-row windows and eight rows fit, each pair also runs two such windows together
+/// in both orders. Every row's pick and each window's logits must match the alone run bitwise, regardless of the other
+/// rows in the call or their order. Then two more passes, each from a fresh start over the same calls in company: the
 /// control (the company pass again: must be bitwise the first) and, when the sessions split their pipeline, the staged pass
 /// (each call as stage 0 then stage 1: must be bitwise the company pass). When the sessions allow it (split_pipeline_overlap_check), a last pass runs two disjoint groups of sessions in turn, each call's stage 0 beside the stage 1 of the call before it on a second thread: each window must be bitwise the alone run's. Each session keeps its first pick after a window.
 /// Error: a session failed.

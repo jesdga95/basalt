@@ -100,6 +100,22 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
             }
             plan.push_back(std::move(c));
         }
+    if (plan.empty()) return {Status::Error, "the batch check could not schedule a shared window"};
+    // Keep the original histories. Exercise a full four-row window on each side of the segment boundary,
+    // with each session leading once. The sessions must support the width both alone and together.
+    const std::vector<int> regular = count;
+    if (cap >= 8) {
+        const auto four = [&](int i) { return ss[i]->max_window() >= 4 && ss[i]->max_verify_window() >= 4; };
+        for (int i = 0; i + 1 < n; ++i) {
+            if (!four(i) || !four(i + 1)) continue;
+            for (int lead : {i, i + 1}) {
+                const int other = lead == i ? i + 1 : i;
+                Call c{steps + (lead - i), {}};
+                for (int b : {lead, other}) c.parts.push_back({b, count[(size_t) b]++});
+                plan.push_back(std::move(c));
+            }
+        }
+    }
     const auto read_prompt = [&](int i, std::vector<int32_t>& seq) -> Result {
         seq.assign(prompt.begin() + (ptrdiff_t) i * skip, prompt.end());
         PrefillRequest p;
@@ -120,7 +136,8 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
             for (int k = 0; k < count[(size_t) i]; ++k) {
                 WinRec w;
                 w.tokens.push_back(seq.back());
-                for (int j = 1; j < rows_of(i, k); ++j) w.tokens.push_back(prompt[(size_t) (k * 5 + j * 3 + i) % prompt.size()]);
+                const int rows = k < regular[(size_t) i] ? rows_of(i, k) : 4;
+                for (int j = 1; j < rows; ++j) w.tokens.push_back(prompt[(size_t) (k * 5 + j * 3 + i) % prompt.size()]);
                 w.picks.assign(w.tokens.size(), -1);
                 w.pos = (int64_t) seq.size() - 1;
                 std::vector<float> logits(w.tokens.size() * (size_t) n_vocab, 0.f);   // room for every row: a model may write them all
@@ -273,7 +290,7 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
             for (int i : g) j->parts.push_back({i, used[(size_t) i]++});
             jobs.push_back(std::move(j));
         };
-        if (n >= 4 && cap >= 6) {   // (a window holds at most 3 rows)
+        if (n >= 4 && cap >= 6) {   // four-row windows enter the plan only with room for two
             const std::vector<int> a{0, 1}, b{2, 3};
             const int half = std::min(std::min(count[0], count[1]), std::min(count[2], count[3])) / 2;
             for (int k = 0; k < half && room(a) && room(b); ++k) {
