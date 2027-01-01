@@ -318,7 +318,7 @@ Diagnostic flags: [diagnostics](diagnostics.md).
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `adapter` | entry only | a file, `{"file": FILE, "scale": S, "layers": [A, B], "mode": "add", "decode-only": true}` or a list | off | Flash-Next, Qwen4-35B-A3B, Muse Glimmer 1.5, Mistral 5 Nano and DeepSeek 4.1. A LoRA adapter or a control vector beside the model; with `base` in place of `model`, a model name of its own ([adapters](adapters.md)). |
+| `adapter` | entry only | a file, `{"file": FILE, "scale": S, "layers": [A, B], "mode": "add", "decode-only": true}` or a list | off | Flash-Next, Qwen4-35B-A3B, Muse Glimmer 1.5, Mistral 5 Nano, DeepSeek 4.1 and Hy4-flash / Hy4.1-flash. A LoRA adapter or a control vector beside the model; with `base` in place of `model`, a model name of its own ([adapters](adapters.md)). |
 
 ## Thinking in Responses output
 
