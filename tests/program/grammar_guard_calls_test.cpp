@@ -224,8 +224,15 @@ void guard_calls_cases() {
     CHECK(goes_on(kSelf) == 0 && goes_on(cat({kSelf, kNext})) == 0 && goes_on(cat({kUser, {"plan"}, kEnd, {"<|start|>", "assistant"}})) == 0);
     CHECK(goes_on(cat({kSelf, kNext, {" to=", "user"}})) == 0);
     CHECK(goes_on(cat({kUser, {"plan"}})) == -1 && goes_on(cat({kUser, {"plan"}, kNext, kSelf})) == -1);
-    // a header with no control token before it counts there as it does while the reply is written
-    for (const Text& bare : {cat({kSelf, {"<|eom|>"}, kUser}), cat({kSelf, kUser})}) {
+    // A recap is still thinking, both live and when the prompt resumes the reply.
+    for (const Text& recap : {cat({kSelf, kUser}), cat({kSelf, {"\n", "assistant"}, kUser, {"plan"}, kUser}),
+                              cat({kSelf, {"<|start|>", "assistant"}, kUser})}) {
+        CHECK(goes_on(recap) == 0 && refused(cat({recap, kEnd})) == (int) recap.size());
+        CHECK(refused(cat({recap, kNext, kUser, kEnd})) == -1);
+        CHECK(refused(cat({recap, kFact, call, kEnd})) == -1);
+    }
+    {
+        const Text bare = cat({kSelf, {"<|eom|>"}, kUser});
         CHECK(goes_on(cat({bare, {"plan"}})) == -1 && refused(cat({bare, {"plan"}, kEnd})) == -1);
         CHECK(goes_on(cat({bare, {"plan"}, kNext, kSelf})) == -1);
     }

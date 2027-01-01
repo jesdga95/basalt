@@ -77,7 +77,7 @@ _SUPPORTED_EMPTY_SCHEMA_URIS = frozenset({
 })
 _EXPLICIT_TO_HEADER = re.compile(rf"(?:{ROLE}\s+)?to=({_IDENT}(?:\.{_IDENT})*)(?:{_CONSTRAIN}{_IDENT})?")
 # A header without `<|eom|><|start|>assistant` before it (Meta's framing makes `<|start|>assistant` optional).
-_BARE_HEADER = re.compile(rf"\s?(?<![A-Za-z0-9_])to={_RECIPIENT}(?:{_CONSTRAIN}{_IDENT})?{M_MESSAGE}")
+_BARE_HEADER = re.compile(rf"\s?(?<![A-Za-z0-9_])to=({_RECIPIENT})(?:{_CONSTRAIN}{_IDENT})?{M_MESSAGE}")
 _BARE_START = re.compile(r"\s\Z|\s?(?<![A-Za-z0-9_])t")
 _BARE_RECIP = re.compile(rf"\s?to={_RECIPIENT}")
 _BARE_IDENT = re.compile(_IDENT)
@@ -87,11 +87,15 @@ def _is_word(ch: str) -> bool:
     return ch.isascii() and (ch.isalnum() or ch == "_")
 
 
-def _find_bare_header(buf: str, after: int) -> int:
+def _find_bare_header(buf: str, after: int, tools_only: dict | None) -> int:
     """Start index of the earliest bare header at/after `after` whose `to=...<|message|>` core is at most
     `_BARE_HEADER_MAX` characters (matching `_bare_tail`'s incremental lookback contract), or -1."""
     pos = after
     while h := _BARE_HEADER.search(buf, pos):
+        # A thought may recap turns in the template's own syntax. Only a known tool can interrupt it.
+        if tools_only is not None and (h[1] not in tools_only or h[1] in ("user", "commentary", "self")):
+            pos = h.end()
+            continue
         # Count the spelled-out marker even though the detokenizer sends it as one character.
         core_len = h.end() - h.start() + len(MESSAGE) - 1 - (1 if buf[h.start()].isspace() else 0)
         if core_len <= _BARE_HEADER_MAX:
@@ -377,14 +381,16 @@ class GlimmerParser:
 
     def _end(self) -> tuple[int, int]:
         """Where the current message ends: (index, marker length), or (-1, 0) while it goes on."""
-        ends = [(i, len(m)) for m in (M_EOM, M_EOT, M_START) if (i := self.buf.find(m)) >= 0]
+        markers = (M_EOM, M_EOT) if self.recipient == "self" else (M_EOM, M_EOT, M_START)
+        ends = [(i, len(m)) for m in markers if (i := self.buf.find(m)) >= 0]
         if self.state == "call":
             # A bare header follows the block's end; once that end is consumed (after_calls), the next
             # CALLS_END in buf belongs to a later block, so the search must start at 0.
             after = 0 if self.after_calls else self.buf.find(CALLS_END)
         else:
             after = 1 if (self._prev_word and self.buf and not self.buf[0].isspace()) else 0
-        if after >= 0 and (h := _find_bare_header(self.buf, after)) >= 0:
+        tools_only = self.tools if self.recipient == "self" else None
+        if after >= 0 and (h := _find_bare_header(self.buf, after, tools_only)) >= 0:
             ends.append((h, -1))       # a bare header: the message ends here, the header stays for _header
         if not ends:
             return -1, 0
@@ -396,14 +402,14 @@ class GlimmerParser:
         kind = self.state
         if i >= 0:
             if i:
-                out.append(Event(kind, self.buf[:i].replace(M_MESSAGE, MESSAGE)))
+                out.append(Event(kind, _unmark(self.buf[:i])))
             self.buf, self.state, self._prev_word = self.buf[i + n:], "header", False
             self.header_prefix = START + ROLE
             return True
         keep = _bare_tail(self.buf, self._prev_word)
         if len(self.buf) > keep:
             chunk = self.buf[:len(self.buf) - keep]
-            out.append(Event(kind, chunk.replace(M_MESSAGE, MESSAGE)))
+            out.append(Event(kind, _unmark(chunk)))
             self._prev_word = _is_word(chunk[-1])
             self.buf = self.buf[len(self.buf) - keep:]
         return False
