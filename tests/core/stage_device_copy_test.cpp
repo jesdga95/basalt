@@ -37,7 +37,7 @@ int main() {
     // A failed device switch must surface as an error, not a silent skip.
     int switches = 0;
     const cudaError_t e = basalt::core::stage_device_copy(
-        src, dst, kLen, 0, 0, [&switches](int) { ++switches; return cudaErrorInvalidDevice; });
+        src, dst, kLen, 0, [&switches](int) { ++switches; return cudaErrorInvalidDevice; });
     CHECK(e == cudaErrorInvalidDevice);
     CHECK(switches == 1);
     CHECK(cudaGetLastError() == cudaSuccess);   // staging freed, no sticky error left
@@ -45,7 +45,7 @@ int main() {
     // Happy path: same-device staging copies the bytes.
     std::memset(host.data(), 0, kLen);
     const cudaError_t ok = basalt::core::stage_device_copy(
-        src, dst, kLen, 0, 0, [](int d) { return cudaSetDevice(d); });
+        src, dst, kLen, 0, [](int d) { return cudaSetDevice(d); });
     CHECK(ok == cudaSuccess);
     CHECK(cudaMemcpy(host.data(), dst, kLen, cudaMemcpyDeviceToHost) == cudaSuccess);
     std::vector<uint8_t> expect(kLen);

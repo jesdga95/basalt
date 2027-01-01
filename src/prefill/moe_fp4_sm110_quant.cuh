@@ -10,13 +10,13 @@ __device__ __forceinline__ float ue4m3_to_float(unsigned b) {
     b &= 0x7Fu;
     const int e = (int)(b >> 3) & 15, m = (int)(b & 7u);
     if (e == 15 && m == 7) return 0.0f;
-    return e == 0 ? std::ldexp(m / 8.0f, -6) : std::ldexp(1.0f + m / 8.0f, e - 7);
+    return e == 0 ? ldexpf(m / 8.0f, -6) : ldexpf(1.0f + m / 8.0f, e - 7);
 }
 // Round to nearest even onto the E2M1 grid, saturating at 6; a negative zero keeps its sign.
 __device__ __forceinline__ unsigned e2m1_round_code(float v) {
-    if (std::isnan(v)) return 0x7u;
-    const bool neg = std::signbit(v);
-    const float a = std::fabs(v);
+    if (isnan(v)) return 0x7u;
+    const bool neg = signbit(v);
+    const float a = fabsf(v);
     unsigned code;
     // ties go to the even code: 0.25->0, 0.75->2, 1.25->2, 1.75->4, 2.5->4, 3.5->6, 5.0->6
     if (a > 5.0f) code = 7u;

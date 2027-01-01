@@ -616,7 +616,7 @@ bool read_direct(const FileHandle& f, uint8_t* dst, uint64_t pos, uint64_t n, st
 // No hardware P2P between the devices: stage `len` bytes from `src` (on `from_device`) to `dst`
 // (on `to_device`) through pinned host memory. Every step's error propagates: a failed device
 // switch must not leave the destination silently unfilled. `set_device` is injectable for tests.
-cudaError_t stage_device_copy(const uint8_t* src, uint8_t* dst, size_t len, int from_device, int to_device,
+cudaError_t stage_device_copy(const uint8_t* src, uint8_t* dst, size_t len, int to_device,
                               const std::function<cudaError_t(int)>& set_device) {
     void* h = nullptr;
     if (cudaHostAlloc(&h, len, cudaHostAllocPortable) != cudaSuccess) return cudaErrorMemoryAllocation;
@@ -866,8 +866,8 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                     int can = 0;
                     if (cudaDeviceCanAccessPeer(&can, it.from_device, it.device) != cudaSuccess || !can) {
                         // No hardware P2P between these devices: stage through pinned host memory.
-                        cudaError_t se = stage_device_copy(src, (uint8_t*) it.dev + t.off, (size_t) t.len, it.from_device,
-                                                           it.device, [](int d) { return cudaSetDevice(d); });
+                        cudaError_t se = stage_device_copy(src, (uint8_t*) it.dev + t.off, (size_t) t.len, it.device,
+                                                           [](int d) { return cudaSetDevice(d); });
                         if (se != cudaSuccess) {
                             fail(std::string("copy from device ") + std::to_string(it.from_device) + ": " +
                                  cudaGetErrorString(se));

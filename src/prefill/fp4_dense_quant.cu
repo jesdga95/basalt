@@ -30,9 +30,9 @@ void ck(cudaError_t e, const char* what) {
 // CC < 12 has no cvt.e2m1x2: software round-to-nearest-even onto the E2M1 grid (see fp4_dense.cu).
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1200
 __device__ __forceinline__ unsigned e2m1_round_code_q(float v) {
-    if (std::isnan(v)) return 0x7u;
-    const bool neg = std::signbit(v);
-    const float a = std::fabs(v);
+    if (isnan(v)) return 0x7u;
+    const bool neg = signbit(v);
+    const float a = fabsf(v);
     unsigned code;
     if (a > 5.0f) code = 7u;
     else if (a >= 3.5f) code = 6u;
