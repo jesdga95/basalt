@@ -287,6 +287,8 @@ public:
     /// The spacing of the checkpoints inside a long prompt part, at multiples of it; the read is cut there, so a model that
     /// streams its weights per chunk returns 0: none.
     virtual int64_t prompt_checkpoint_rows() const { return 0; }
+    /// Latest safe stop at or before a text turn when its checkpoint cannot be saved behind the read.
+    virtual int64_t text_turn_cut(int64_t pos) const { return pos; }
     /// An optional checkpoint before changed media that does not alter this model's native prompt partition. `from` is
     /// the exact read-span start after existing server stops; `before` is the first media row. None by default.
     virtual std::optional<int64_t> fixed_prompt_prefix_cut(int64_t from, int64_t before) const {
