@@ -694,6 +694,9 @@ class ApiKey(unittest.TestCase):
         self.assertTrue(exposed_without_key("0.0.0.0", ""))
         self.assertFalse(exposed_without_key("0.0.0.0", "k"))
         self.assertFalse(exposed_without_key("127.0.0.1", ""))
+        self.assertFalse(exposed_without_key("[::1]", ""))
+        self.assertFalse(exposed_without_key("LOCALHOST", ""))
+        self.assertFalse(exposed_without_key("localhost.", ""))
 
 
 class Startup(unittest.TestCase):

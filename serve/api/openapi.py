@@ -340,6 +340,8 @@ def _schemas() -> dict:
             "basalt": {"type": "object", "properties": {
                 "gpus": {"type": "integer"}, "gpu_ids": {"type": "array", "items": {"type": "integer"}},
                 "kv": {"type": "string"}, "slots": {"type": "integer"}, "video": {"type": "boolean"}}},
+            "elastic_kv_ceiling": {"type": "integer", "minimum": 0,
+                                   "description": "live shared KV capacity in tokens when below one context, outside replica pools"},
             "context_length": {"type": "integer", "description": "omitted when the context is not yet known"},
             "meta": {"type": "object", "required": ["n_ctx"], "properties": {
                 "n_ctx": {"type": "integer", "description": "context length, or 0 if unknown"}}},
@@ -377,6 +379,7 @@ def _schemas() -> dict:
             "additionalProperties": False},
         "Health": {"type": "object", "properties": {
             "status": {"type": "string"}, "model": {"type": "string"}, "max_context": {"type": "integer"},
+            "context_limited": {"type": "boolean", "description": "present and true when the shown model reports a reduced KV ceiling"},
             "images": {"type": "boolean"}, "api_key": {"type": "boolean"}, "loaded": {"type": "boolean"},
             "loading": {"type": "boolean"}, "percent": {"type": ["number", "null"]},
             "progress": {"type": ["number", "null"]}, "message": {"type": ["string", "null"]}}},

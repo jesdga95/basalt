@@ -95,7 +95,7 @@ public:
         if (h_c_) cudaFreeHost(h_c_);
     }
 
-    bool init(std::string& err) {
+    bool init(std::string& err, bool peer_windows = false) {
         const size_t n = (size_t) g_.n_embd, C = (size_t) cap_;
         const size_t cols = (size_t) m_.pack().engram.hash.n_cols() * 256;
         dump_dir_ = m_.diag_dump();
@@ -114,10 +114,10 @@ public:
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(dev_[c]);
             Card& cd = cd_[c];
-            cd.ffn = make_prefill_ffn(m_, *op_[c], cap_, err, nc_ > 1 ? c : 0);
+            cd.ffn = make_prefill_ffn(m_, *op_[c], cap_, err, nc_ > 1 ? c : 0, peer_windows);
             if (!cd.ffn) return false;
             if (!op_[c]->expert_tier(err)) return false;   // the FFN has it open by now
-            cd.batch_open = op_[c]->open_batch(cap_, err);
+            cd.batch_open = op_[c]->open_batch(cap_, err, cd.ffn->attention_loan());
             if (!cd.batch_open) return false;
             auto buf = [&](auto*& p, size_t count) {
                 void* v = nullptr;
@@ -260,7 +260,7 @@ public:
                 detach();
                 return false;
             }
-            cd_[c].batch_open = op_[c]->open_batch(cap_, err);
+            cd_[c].batch_open = op_[c]->open_batch(cap_, err, cd_[c].ffn->attention_loan());
             if (!cd_[c].batch_open) {
                 detach();
                 return false;
@@ -377,7 +377,8 @@ private:
     }
 
     // Fills `card`'s rows_all with one Engram layer's rows ahead of that layer, on the card's staging stream, so the
-    // H2D and the dequant land under the layers that run before it. A raw format the card expands (`iq_dequant_f32`)
+    // H2D and the dequant land under the layers that run before it. A raw format the card expands (`iq_dequant_f32` or
+    // `engram_dequant_mxfp8_f32` for MXFP8)
     // crosses as its own bytes and is dequantized there; any other expands on the CPU into two pinned pieces, a piece's
     // slot refilled only once its own copy is done. The layer's stream waits on stage_ready where it reads the rows;
     // the work waits on stage_free, the previous user of rows_all.
@@ -393,12 +394,19 @@ private:
         t.io += ms_since(io0, std::chrono::steady_clock::now());
         const size_t raw_bytes = nr * en.row_bytes;
         DS_CUDA(cudaStreamWaitEvent(cd.stage_st, cd.stage_free, 0));
-        if (nr > 0 && en.row_values == 256 && en.row_bytes == kernels::iq_row_bytes(en.type, 256) &&
-            kernels::embed_type_supported(en.type) && raw_bytes <= cd.stage_raw_bytes) {
-            DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
-            kernels::iq_dequant_f32(en.type, cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
-            DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
-            return true;
+        if (nr > 0 && en.row_values == 256 && raw_bytes <= cd.stage_raw_bytes) {
+            if (en.type == kEngramMxfp8 && en.row_bytes == engram_row_bytes(kEngramMxfp8, 256)) {
+                DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+                engram_dequant_mxfp8_f32(cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
+                DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
+                return true;
+            }
+            if (en.row_bytes == kernels::iq_row_bytes(en.type, 256) && kernels::embed_type_supported(en.type)) {
+                DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+                kernels::iq_dequant_f32(en.type, cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
+                DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
+                return true;
+            }
         }
         for (size_t p0 = 0, q = 0; p0 < nr; p0 += piece, ++q) {
             const size_t np = std::min(piece, nr - p0);
@@ -808,11 +816,12 @@ private:
 
 }  // namespace
 
-std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk, std::string& err) {
+std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk,
+                                      std::string& err, bool peer_windows) {
     LayerOps* op[2] = { &ops, &ops };
     void* st[2] = { stream, stream };
     auto p = std::make_unique<PrefillImpl>(model, op, st, max_chunk);
-    if (!p->init(err)) return nullptr;
+    if (!p->init(err, peer_windows)) return nullptr;
     return p;
 }
 

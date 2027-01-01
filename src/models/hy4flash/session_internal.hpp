@@ -96,8 +96,10 @@ public:
     static bool vram_fits(uint64_t need, bool last_resort = false);
     void use(const Bufs& b);
     // session_prompt.cpp
+    bool begin_prompt(int64_t pos, int total, std::string& err);
     bool open_prompt(int total, std::string& err, int forced_rows = 0, int max_rows = 0);
     bool open_prompt_both(int total, std::string& err);
+    int prompt_opened_for_ = 0;   // the remaining-row hint big_ was opened for (0 when closed)
     void release_prompt();
     void release_prompt_card();
     void end_prompt() override;
@@ -210,6 +212,7 @@ public:
     size_t ring_bytes() const { return (size_t) m_.ring_bytes(); }
     size_t raw_bytes() const { return (size_t) m_.raw_bytes(); }
     size_t running_bytes() const override;
+    int64_t checkpoint_lag_rows() const override { return kSwaStep; }
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t*) override;
     size_t cells_bytes(int64_t positions) const override;

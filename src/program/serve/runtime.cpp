@@ -482,6 +482,12 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
     c.used = ++check_clock;
     const uint64_t saved_turn = c.source == ConvCheckpoint::kTurnEnd ? c.used : 0;
     checks.push_back(std::move(c));
+    // A batch admission's chain feeds a slot holding kSlotCheckpoints (root + two turn ends / user_at + turn_at);
+    // keep at least that many entries even when --prompt-cache is 2 so the rollback checkpoint survives into the slot.
+    const int64_t chain_cap =
+        o.prompt_cache >= 2 && admit_slot >= 0
+            ? std::max<int64_t>(o.prompt_cache, (int64_t) basalt::program::conv_cache::kSlotCheckpoints)
+            : o.prompt_cache;
     for (;;) {   // the strides have a count of their own: --prompt-cache counts the others
         size_t victim = chain_stride_victim(checks);
         if (victim == checks.size()) {
@@ -492,7 +498,7 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
                     stamps.push_back(checks[i].used);
                     at.push_back(i);
                 }
-            if ((int) at.size() <= o.prompt_cache) break;
+            if ((int) at.size() <= chain_cap) break;
             const auto pos_of = [&](size_t raw) {
                 const auto it = std::find(at.begin(), at.end(), raw);
                 return it == at.end() ? at.size() : (size_t) (it - at.begin());
@@ -500,7 +506,7 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
             const size_t root = pos_of(checkpoint_root(checks));
             const size_t anchor = pos_of(checkpoint_anchor(checks));
             victim = at[basalt::program::conv_cache::eviction_victim(
-                stamps.data(), stamps.size(), o.prompt_cache, root < at.size() ? root : 0, anchor)];
+                stamps.data(), stamps.size(), chain_cap, root < at.size() ? root : 0, anchor)];
         }
         if (ckd_inflight(checks[victim].state_a.data())) {
             ckd_finish();   // a failed save drops its own checkpoint: look again
