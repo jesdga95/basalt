@@ -395,7 +395,7 @@ struct Slot {
     long seq = 0;   // the request it reads or decodes for (Input's number: BSTOP and BYIELD for it)
     int max_new = 0, produced = 0, x = -1;
     int rounds = 0;   // batched windows it was in (after its first token's)
-    unsigned long long base[2] = {0, 0};   // FNX_CONSOLE: card 0's cache-plan counters [lookups, hits] at admission
+    unsigned long long base[3] = {0, 0, 0};   // FNX_CONSOLE: card 0's cache-plan counters [lookups, hits, misses] at admission
     fnx::Sampling s;
     std::mt19937_64 rng;
     std::vector<int> recent;   // the tokens before the next pick (the penalty window's)
@@ -642,9 +642,18 @@ struct Server {
     void finish_slot(int i, fnx::Finish f) {
         Slot& sl = slots[(size_t) i];
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sl.t0).count();
-        char buf[128];
-        std::snprintf(buf, sizeof buf, "BDONE %d %d %s %.1f %ld %ld %d", i, sl.produced, fnx::finish_name(f), ms, dec ? sl.bl.accepted : 0L,
-                      dec ? sl.bl.offered : 0L, sl.rounds);
+        // the request's own expert figures (BDONE's trailing counters): since its admission's baseline, so the
+        // serving side's hit rate needs no console delta of its own. Without FNX_CONSOLE the old short line stays.
+        unsigned long long fc[3] = {0, 0, 0};
+        const bool counted = console_on && e.ec_stats(fc);
+        char buf[160];
+        if (counted)
+            std::snprintf(buf, sizeof buf, "BDONE %d %d %s %.1f %ld %ld %d %llu %llu %llu 0", i, sl.produced, fnx::finish_name(f), ms,
+                          dec ? sl.bl.accepted : 0L, dec ? sl.bl.offered : 0L, sl.rounds,
+                          fc[1] - sl.base[1], fc[0] - sl.base[0], fc[2] - sl.base[2]);
+        else
+            std::snprintf(buf, sizeof buf, "BDONE %d %d %s %.1f %ld %ld %d", i, sl.produced, fnx::finish_name(f), ms,
+                          dec ? sl.bl.accepted : 0L, dec ? sl.bl.offered : 0L, sl.rounds);
         emit_xslots(true, i);   // the request's final XSLOT line, its counts complete
         say(buf);
         sl.decoding = false;
@@ -1141,6 +1150,7 @@ struct Server {
             e.ec_stats(cnt);
             sl.base[0] = cnt[0];
             sl.base[1] = cnt[1];
+            sl.base[2] = cnt[2];
         }
         sl.x = tok;
         sl.recent.push_back(tok);
@@ -1175,6 +1185,8 @@ struct Server {
                 // arm the console figures (XSLOT lines from card 0's cache-plan counters); without FNX_CONSOLE stay quiet
                 unsigned long long cnt[3] = {0, 0, 0};
                 console_on = e.ec_stats(cnt);
+                std::fprintf(stderr, "sfnx: XSLOT console %s (counters since start: %llu/%llu/%llu)\n", console_on ? "armed" : "off",
+                             cnt[0], cnt[1], cnt[2]);
                 continue;
             }
             if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
