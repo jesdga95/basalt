@@ -9,7 +9,7 @@ import functools
 # takes the codes of an unknown map for UTF-16, and other characters come out. A pypdf that has these names needs no list.
 _CODECS = {"KSC-EUC": "cp949", "KSCms-UHC": "cp949", "KSCms-UHC-HW": "cp949", "90msp-RKSJ": "cp932", "EUC": "euc_jp",
            "GBKp-EUC": "gb18030", "B5pc": "cp950", "HKscs-B5": "big5hkscs"}
-MAX_KEPT = 1 << 18              # characters in the tables kept of one file, which usually take up to about 43 MB
+MAX_KEPT = 1 << 18              # characters in the tables kept of one file: three as large as Tesseract's, about 32 MB
 
 
 def _table_by_character(known, font) -> tuple:
