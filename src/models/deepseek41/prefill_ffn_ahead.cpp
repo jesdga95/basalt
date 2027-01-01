@@ -162,8 +162,13 @@ int PrefillFfnImpl::peer_count(int layer, const std::vector<int64_t>& ram_rows, 
     const double pre_cycles = use_lead ? ((qb && qb->type == GGML_TYPE_MXFP8) ? prefillp::kPreRouteCyclesMxfp8
                                                                                : prefillp::kPreRouteCycles)
                                        : 0.0;
-    if (tier_ && tier_->share_for(layer))
-        return tier_->peer_take(layer, ram_rows, main_rows, main_bytes, peer_rows, tokens, pre_cycles);
+    if (tier_ && tier_->share_for(layer)) {
+        const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + layer)];
+        return tier_->peer_take(layer, ram_rows, main_rows, main_bytes, peer_rows, tokens, pre_cycles,
+                                iq_layer(el) ? prefill::iq::macs_per_sm_cycle(el.gu_type, el.d_type)
+                                             : prefill::kMmqMacsPerSmCycle,
+                                /*add_return=*/true);
+    }
     if (!split_share_) return 0;
     const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + layer)];
     const double lead = split_rates_.sm_hz0 > 0 ? (double) tokens * pre_cycles / split_rates_.sm_hz0 : 0.0;
