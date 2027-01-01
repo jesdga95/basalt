@@ -55,7 +55,12 @@ std::optional<int> load_tokens_file(const char* path, std::vector<int64_t>& toke
     std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
     if (input.bad()) { basalt::log::error("basalt", "cannot read token file"); return 2; }
     std::string error;
-    if (text.find('\0') != std::string::npos || !parse_i64_list(text.c_str(), tokens, error)) {
+    if (text.find('\0') != std::string::npos) {
+        tokens.clear();
+        basalt::log::error("basalt", "malformed token file: contains a NUL byte");
+        return 2;
+    }
+    if (!parse_i64_list(text.c_str(), tokens, error)) {
         basalt::log::error("basalt", "malformed token file: %s", error.c_str()); return 2;
     }
     return std::nullopt;
@@ -66,7 +71,8 @@ std::optional<int> load_spec_oracle(const std::string& path, std::vector<int64_t
         std::ifstream in(path);
         std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         std::string e;
-        if (!in || !parse_i64_list(text.c_str(), oracle, e)) {
+        if (!in || text.find('\0') != std::string::npos || !parse_i64_list(text.c_str(), oracle, e)) {
+            oracle.clear();
             basalt::log::error("basalt generate", "cannot read --spec-oracle %s", path.c_str());
             return 2;
         }

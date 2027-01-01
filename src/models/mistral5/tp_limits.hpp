@@ -57,4 +57,14 @@ inline bool tp_ram_fits(uint64_t bytes, uint64_t budget, uint64_t available, uin
     return true;
 }
 
+// True when every routed expert of the `n_moe` main layers resides on one of the two tensor cards (owner < 2).
+inline bool tp_all_main_on_card(const std::vector<uint8_t>& owner, int n_moe, int n_expert) {
+    if (n_moe <= 0 || n_expert <= 0) return false;
+    const size_t total = (size_t) n_moe * (size_t) n_expert;
+    if (owner.size() < total) return false;
+    for (size_t i = 0; i < total; ++i)
+        if (owner[i] >= 2) return false;
+    return true;
+}
+
 }  // namespace basalt::models::mistral5

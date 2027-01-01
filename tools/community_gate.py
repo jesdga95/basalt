@@ -112,6 +112,11 @@ def plausible(row, earlier, label, gate):
     a, b = row.get("prefill_16k_tps"), row.get("prefill_64k_tps")
     if cb.is_pos(a) and cb.is_pos(b) and not RATIO_LOW <= b / a <= RATIO_HIGH:
         gate.fail(f"{label}: prefill_64k_tps / prefill_16k_tps is {b / a:.2f}, outside {RATIO_LOW} to {RATIO_HIGH}")
+    if cb.is_ssd(row):
+        note = f"{label}: the row records an SSD spill ({row['ssd_experts']} routed experts on disk"
+        if cb.is_pos(row.get("ssd_experts_gib")):
+            note += f", {row['ssd_experts_gib']} GiB read from the file"
+        gate.notes.append(note + ")")
 
     def key_of(r):
         cards = r.get("gpus")
@@ -124,6 +129,7 @@ def plausible(row, earlier, label, gate):
         return
     model, names = mine
     hardware = f"{len(names)}x {names[0]}" if len(set(names)) == 1 else " + ".join(names)
+    # Placement is engine output. Pool earlier runs on the same ordered cards whether or not they spilled to SSD.
     peers = [r for r in earlier if key_of(r) == mine]
     if not peers:
         human(gate, f"{label}: no earlier row of {model} on {hardware}; only a person can judge these numbers")
@@ -140,7 +146,7 @@ def plausible(row, earlier, label, gate):
                     human(gate, f"{msg}; only one multi-GPU reference, please check the setup")
                 else:
                     gate.fail(msg)
-    gate.notes.append(f"{label}: compared with {len(peers)} earlier row(s) of the same model on {hardware}")
+    gate.notes.append(f"{label}: compared with {len(peers)} earlier row(s) of the same model and card layout ({hardware})")
 
 
 def parse_run(text):
