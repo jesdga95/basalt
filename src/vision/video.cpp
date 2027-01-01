@@ -162,7 +162,7 @@ bool parse_encv(const std::string& line, std::string& video, std::string& output
         return next == std::char_traits<char>::eof() || std::isspace(static_cast<unsigned char>(next));
     };
     if (!(in >> word) || word != "ENCV" || !path(video) || !path(output)) {
-        err = "expected: ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]";
+        err = "expected: ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N] [from=N]";
         return false;
     }
     while (in >> word) {
@@ -174,6 +174,7 @@ bool parse_encv(const std::string& line, std::string& video, std::string& output
         if (k == "fps" && x <= 60) o.fps = x;
         else if (k == "max_frames" && x == std::floor(x) && x >= o.min_frames && x <= 768) o.max_frames = (int) x;
         else if (k == "max_tokens" && x == std::floor(x) && x >= 16 && x <= 1 << 20) o.max_tokens = (int) x;
+        else if (k == "from" && x == std::floor(x) && x < 1 << 20) o.from = (int) x;
         else { err = "ENCV: " + word + " is not a known option in range"; return false; }
     }
     return true;
@@ -350,22 +351,6 @@ struct Reader {
         }
     }
 };
-
-// The stored frame `c`, turned to be upright.
-Image upright(Image c, const Turn& t) {
-    if (!t.transpose && !t.flip_x && !t.flip_y) return c;
-    Image u;
-    u.w = t.transpose ? c.h : c.w;
-    u.h = t.transpose ? c.w : c.h;
-    u.rgb.resize(c.rgb.size());
-    uint8_t* up = u.rgb.data();
-    for (int y = 0; y < u.h; ++y)
-        for (int x = 0; x < u.w; ++x, up += 3) {
-            const int cx = t.transpose ? y : x, cy = t.transpose ? x : y;
-            std::memcpy(up, &c.rgb[((size_t) (t.flip_y ? c.h - 1 - cy : cy) * c.w + (t.flip_x ? c.w - 1 - cx : cx)) * 3], 3);
-        }
-    return u;
-}
 
 // The sampled frames' conversion: worker threads, each with its own swscale context, take (frame, slot) jobs from a
 // short queue (a few frames in flight bound the memory), convert to RGB with the frame's colour matrix and range as

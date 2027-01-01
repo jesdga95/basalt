@@ -277,7 +277,14 @@ void SessionRequest::limit_parts() {
 // pictures as rows, then the checkpoint of a turn or root part.
 Flow SessionRequest::read_to(int64_t to) {
     const bool as_text = rt_.session().prefill_pictures_as_text();
-    if (at == read_from) rt_.prefault_during_prefill(n, rt_.active_slot());
+    if (at == read_from) {
+        // Snapshot the live reply before the first read advances the session, not inside a prefill.
+        if (user_at == at && !rt_.checkpoint_at(at, ConvCheckpoint::kTurnEnd, ids)) {
+            emit_engine_exit("saving a conversation checkpoint failed: " + runtime_.err);
+            return Flow::error;
+        }
+        rt_.prefault_during_prefill(n, rt_.active_slot());
+    }
     // The checkpoint this part ends with. A turn checkpoint the model may save behind its read end is read past to the
     // last prompt token: the cut would leave a short part of its own (with the model's own chunking, same rows, same bits).
     int64_t ck_to = part_checkpoint(to) ? to : -1;
@@ -605,6 +612,12 @@ Flow SessionRequest::read_to(int64_t to) {
             }
             if (failed) return Flow::error;
             if (pass && r.ok() && !runtime_.halted()) runtime_.keep_check(std::move(*pass));
+            if (r.ok() && give_way.tokens == 0 && !runtime_.halted() && user_at > at && user_at <= end &&
+                user_at != ck_to && end - user_at <= rt_.session().checkpoint_lag_rows() &&
+                !rt_.checkpoint_at(user_at, ConvCheckpoint::kTurnEnd, ids)) {
+                emit_engine_exit("saving a conversation checkpoint failed: " + runtime_.err);
+                return Flow::error;
+            }
             if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
                 at = base + give_way.tokens;
                 return park_prompt(give_way.chunk_rows);
@@ -698,10 +711,10 @@ Flow SessionRequest::read_to(int64_t to) {
             return Flow::error;
         }
     }
-    if (ck_to >= 0 &&
-        !rt_.checkpoint_at(ck_to, ck_to == root_at ? ConvCheckpoint::kRoot
-                                  : (ck_to == turn_at || ck_to == document_at || ck_to == media_at || ck_to == media_prefix_at)
-                                        ? ConvCheckpoint::kTurnEnd : ConvCheckpoint::kPeriodic, ids)) {
+    if (ck_to >= 0 && !rt_.checkpoint_at(ck_to,
+                                         checkpoint_source(ck_to, root_at, turn_at, user_at, document_at, media_at,
+                                                           media_prefix_at),
+                                         ids)) {
         emit_engine_exit("saving a conversation checkpoint failed: " + runtime_.err);
         return Flow::error;
     }

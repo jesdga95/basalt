@@ -97,10 +97,11 @@ void rules() {
 
 // The request line of an encoder process: a path with a space comes quoted, one without as it is.
 void request_line() {
-    struct Line { const char *line, *video, *output; double fps; int max_frames; };
+    struct Line { const char *line, *video, *output; double fps; int max_frames, from = 0; };
     const Line good[] = {
         {"ENCV a.vid a.part", "a.vid", "a.part", 2.0, 768},
         {"ENCV a.vid a.part fps=4 max_frames=16", "a.vid", "a.part", 4.0, 16},
+        {"ENCV a.vid a.part fps=4 max_frames=16 from=5", "a.vid", "a.part", 4.0, 16, 5},
         {"ENCV C:\\tmp\\a.vid C:\\tmp\\a.part", "C:\\tmp\\a.vid", "C:\\tmp\\a.part", 2.0, 768},
         {"ENCV \"/tmp/a b/c.vid\" \"/tmp/a b/c.part\" fps=4", "/tmp/a b/c.vid", "/tmp/a b/c.part", 4.0, 768},
         {"ENCV \"C:\\\\a b\\\\c.vid\" a.part", "C:\\a b\\c.vid", "a.part", 2.0, 768},
@@ -110,7 +111,7 @@ void request_line() {
         std::string video, output, err;
         VideoOptions o;
         const bool ok = parse_encv(g.line, video, output, o, err);
-        check(ok && video == g.video && output == g.output && o.fps == g.fps && o.max_frames == g.max_frames,
+        check(ok && video == g.video && output == g.output && o.fps == g.fps && o.max_frames == g.max_frames && o.from == g.from,
               std::string("reads ") + g.line + (err.empty() ? "" : ": " + err));
     }
     for (const char* line : {"ENCV", "ENCV a.vid", "ENCV \"a b.vid\"", "ENCV \"a b.vid a.part", "ENCV \"a.vid\"b a.part",

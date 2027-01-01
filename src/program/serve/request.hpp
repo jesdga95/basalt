@@ -170,13 +170,14 @@ protected:
     /// not continue the conversation it found token for token (it resumed from a checkpoint, or read from the start).
     bool turn_anchor{};
     int64_t root_at{};
+    int64_t user_at{};
     int64_t document_at{-1};
     int64_t media_at{};
     int64_t media_prefix_at{};
     std::vector<int64_t> shared_at;
     /// Whether the read stops at `to` to save a conversation checkpoint.
     bool part_checkpoint(int64_t to) const {
-        return to == turn_at || to == root_at || to == document_at || to == media_at || to == media_prefix_at ||
+        return to == turn_at || to == root_at || to == user_at || to == document_at || to == media_at || to == media_prefix_at ||
                stride_checkpoint(to) || std::binary_search(shared_at.begin(), shared_at.end(), to);
     }
     /// The read's stops inside its long text parts (stride_stops), ascending.
