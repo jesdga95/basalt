@@ -40,6 +40,7 @@ void launch_pair_rate(int n, int window, dim3 grid, cudaStream_t s, const RowsAr
     const int nb = a.n_in / kHad;
     if (nb % 4 == 0) launch_rate<4>(n, window, grid, s, a);
     else if (nb % 5 == 0) launch_rate<5>(n, window, grid, s, a);
+    else if (nb % 6 == 0) launch_rate<6>(n, window, grid, s, a);
     else launch_rate<8>(n, window, grid, s, a);
 }
 

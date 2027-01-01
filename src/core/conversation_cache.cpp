@@ -1,6 +1,8 @@
 // src/core/conversation_cache.cpp - the conversation cache's bookkeeping (conversation_cache.hpp).
 #include "basalt/core/conversation_cache.hpp"
 
+#include <unordered_map>
+
 namespace basalt::core {
 
 size_t ConversationCheckpoint::bytes() const {
@@ -8,6 +10,12 @@ size_t ConversationCheckpoint::bytes() const {
            state_a.capacity() + state_b.capacity() + state_c.capacity() + state_d.capacity() + state_e.capacity() +
            stage_parts.capacity() * sizeof(ConversationCheckpoint);
     for (const auto& part : stage_parts) n += part.bytes();
+    return n;
+}
+
+size_t ConversationCheckpoint::state_bytes() const {
+    size_t n = state_a.size() + state_b.size() + state_c.size() + state_d.size() + state_e.size();
+    for (const auto& part : stage_parts) n += part.state_bytes();
     return n;
 }
 
@@ -107,12 +115,49 @@ std::shared_ptr<std::atomic<size_t>> ConversationCache::prefault_counter() {
     return prefault_reserved_;
 }
 
+namespace {
+template <class F>
+void each_state(const ConversationCheckpoint& c, F&& visit) {
+    for (const CheckpointBytes* s : {&c.state_a, &c.state_b, &c.state_c, &c.state_d, &c.state_e})
+        if (s->block() != nullptr) visit(*s);
+    for (const auto& part : c.stage_parts) each_state(part, visit);
+}
+template <class F>
+void each_state(const SavedConversation& e, F&& visit) {
+    each_state(e.live, visit);
+    for (const auto& c : e.checkpoints) each_state(c, visit);
+    for (const auto& s : e.stage_images) each_state(s, visit);
+}
+}  // namespace
+
+size_t ConversationCache::reclaimable_bytes() const {
+    std::unordered_map<const void*, long> parked;   // a state's block -> its holders among the parks
+    size_t n = evictable_bytes();
+    for (const auto& e : entries_) {
+        if (parked_since(e)) continue;
+        each_state(e, [&](const CheckpointBytes& s) {
+            const long here = ++parked[s.block()];
+            if (here > 1) n -= s.capacity();
+        });
+    }
+    for (const auto& e : entries_) {
+        if (parked_since(e)) continue;
+        each_state(e, [&](const CheckpointBytes& s) {
+            const auto it = parked.find(s.block());
+            if (it == parked.end()) return;
+            if (s.holders() > it->second || CheckpointPool::is_reserved(s.data())) n -= s.capacity();
+            parked.erase(it);
+        });
+    }
+    return n;
+}
+
 size_t ConversationCache::prefault_bytes() const {
     return prefault_reserved_ ? prefault_reserved_->load() + segment_pool_.bytes() : 0;
 }
 
 size_t ConversationCache::prefault_room() const {
-    const size_t held = bytes() + prefault_bytes();
+    const size_t held = bytes() + prefault_bytes() + returning_;
     return held < budget_ ? budget_ - held : 0;
 }
 
@@ -172,10 +217,40 @@ void ConversationCache::retain(std::vector<ConversationKv>&& kv, int64_t tokens,
     else freed_ += candidate.bytes();
 }
 
-void ConversationCache::limit_reuse(int64_t first_dirty) {
+void ConversationCache::limit_reuse(int64_t first_dirty, const void* owner) {
+    if (const auto loan = loans_.find(owner); loan != loans_.end()) {
+        loan->second.unchanged_tokens = std::min(loan->second.unchanged_tokens, first_dirty);
+        if (loan->second.unchanged_tokens <= 0) loans_.erase(loan);
+    }
     reuse_.unchanged_tokens = std::min(reuse_.unchanged_tokens, first_dirty);
     for (auto& s : reuse_.stages) s.unchanged_tokens = std::min(s.unchanged_tokens, first_dirty);
     if (reuse_.unchanged_tokens <= 0) drop_reuse();
+}
+
+void ConversationCache::lend(SavedConversation& image, const void* owner) {
+    if (image.kv.empty() || !image.stage_images.empty()) return;
+    if (image.loan == 0) image.loan = ++last_loan_;
+    loans_[owner] = {image.loan, (int64_t) image.live.ids.size()};
+}
+
+bool ConversationCache::reclaim_loan(const void* owner, const std::vector<int32_t>& ids,
+                                     const std::vector<ConversationImageKey>& images,
+                                     const std::vector<ConversationCheckpoint>& checkpoints, uint64_t adapter) {
+    const auto found = loans_.find(owner);
+    if (found == loans_.end()) return false;
+    const Loan loan = found->second;
+    loans_.erase(found);
+    const auto at = std::find_if(entries_.begin(), entries_.end(), [&](const auto& e) { return e.loan == loan.image; });
+    // Admission can still refuse the outgoing park. Take only an image drop_superseded would discard anyway.
+    if (at == entries_.end() || !supersedes(*at, ids, images, checkpoints, adapter)) return false;
+    SavedConversation image = take((size_t) (at - entries_.begin()));
+    auto kv = std::move(image.kv);
+    image.kv.clear();
+    freed_ += image.bytes();   // all but the K/V, which retain() keeps or counts
+    retain(std::move(kv), (int64_t) image.live.ids.size(), {}, owner);
+    limit_reuse(loan.unchanged_tokens);
+    ++superseded_;
+    return true;
 }
 
 void ConversationCache::drop_reuse_unless(const void* owner) {
@@ -257,6 +332,12 @@ bool ConversationCache::holds(size_t incoming, size_t held, size_t warm_credit) 
     return budget_holds(enabled(), budget_, prefault_bytes(), incoming, held, warm_credit);
 }
 
+bool ConversationCache::keeps_reuse(size_t incoming, size_t held, size_t warm_credit) const {
+    held = budget_room_held(held, warm_credit, prefault_bytes());
+    return enabled() && held <= budget_ && incoming <= budget_ - held &&
+           accounted_bytes() <= budget_ - held - incoming;
+}
+
 bool ConversationCache::make_room(size_t incoming, size_t held, size_t warm_credit) {
     held = budget_room_held(held, warm_credit, prefault_bytes());   // saturates; the budget test below refuses the overflow
     if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
@@ -265,14 +346,28 @@ bool ConversationCache::make_room(size_t incoming, size_t held, size_t warm_cred
     while (entries_.size() - slot_count_ >= slots_ || accounted_bytes() > budget_ - held - incoming) {
         const auto cause = accounted_bytes() > budget_ - held - incoming ? ConversationDrop::Budget : ConversationDrop::Count;
         if (evict_oldest(false, cause)) continue;
-        if (evict_oldest(true, cause)) continue;
-        break;
+        if (cause == ConversationDrop::Budget && evict_oldest(true, cause)) continue;
+        if (!returning_since_) break;
+        returning_since_ = 0;   // only what reserve_return keeps is left: the budget comes first
     }
     return true;
 }
 
 bool ConversationCache::can_fit_slot(size_t incoming, size_t warm_credit) const {
-    return !enabled() || holds(incoming, 0, warm_credit);
+    return !enabled() || holds(incoming, returning_ + kept_bytes(), warm_credit);
+}
+
+void ConversationCache::reserve_return(uint64_t since, size_t bytes, bool place) {
+    returning_since_ = since;
+    returning_ = bytes;
+    returning_place_ = place;
+}
+
+size_t ConversationCache::kept_bytes() const {
+    size_t n = 0;
+    if (returning_since_)
+        for (const auto& e : entries_) n += parked_since(e) ? e.bytes() : 0;
+    return n;
 }
 
 ConversationCache::LockFigures ConversationCache::put_slot(SavedConversation&& image, size_t keep, size_t recycle_limit) {
@@ -300,8 +395,8 @@ ConversationCache::LockFigures ConversationCache::insert_slot(SavedConversation&
         return {};
     }
     // Count limit evicts idle slots; global budget drops retained K/V first, then budgeted before slots.
-    while (slot_count_ >= limit && evict_oldest(true, ConversationDrop::Count, recycle_limit)) {}
-    const size_t room = enabled() ? budget_ - n - prefault_bytes() : 0;
+    while (slot_count_ + returning_place_ >= limit && evict_oldest(true, ConversationDrop::Count, recycle_limit)) {}
+    const size_t room = enabled() ? budget_ - n - prefault_bytes() - returning_ : 0;
     if (enabled() && accounted_bytes() > room) drop_reuse();
     while (enabled() && accounted_bytes() > room) {
         if (evict_oldest(false, ConversationDrop::Budget, recycle_limit)) continue;
@@ -348,6 +443,7 @@ size_t ConversationCache::clear() {
     slot_count_ = 0;
     drop_reuse();
     reuse_owner_ = nullptr;
+    loans_.clear();
     return freed;
 }
 
@@ -450,13 +546,13 @@ bool ConversationCache::evict_oldest(bool from_slot, ConversationDrop cause, siz
     double best = 0;
     if (value_eviction_) {
         for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].from_slot != from_slot) continue;
+            if (entries_[i].from_slot != from_slot || parked_since(entries_[i])) continue;
             const double score = eviction_score(entries_[i]);
             if (pick == entries_.size() || score < best) { pick = i; best = score; }
         }
     } else {
         for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].from_slot != from_slot) continue;
+            if (entries_[i].from_slot != from_slot || parked_since(entries_[i])) continue;
             pick = i;
             break;
         }
@@ -473,9 +569,7 @@ bool ConversationCache::evict_oldest(bool from_slot, ConversationDrop cause, siz
 
 double ConversationCache::eviction_score(const SavedConversation& e) {
     const double hours = (double) (conversation_monotonic_ns() - e.last_hit) / 3600e9;
-    const double weight = (double) (1 + e.hits) / (1.0 + hours);
-    const double mib = (double) e.bytes() / (1024.0 * 1024.0);
-    return mib > 0 ? weight * (double) e.live.ids.size() / mib : 0;
+    return conversation_eviction_score(e.live.ids.size(), e.bytes(), e.hits, hours);
 }
 
 }  // namespace basalt::core

@@ -7,7 +7,7 @@ or modifies, the PR author and the list of changed files, so the same code runs 
 data: nothing in them is executed.
 
 Status: "pass" (every check holds and the row has comparable rows to be judged against), "fail" (a check failed, the
-reasons say which), "human" (every check holds but nothing comparable exists, e.g. a card with no earlier row, so only
+reasons say which), "human" (too little comparable data, e.g. a card with no earlier row, so only
 a person can judge the numbers).
 """
 import json
@@ -155,8 +155,14 @@ def plausible(row, earlier, label, gate):
     a, b = row.get("prefill_16k_tps"), row.get("prefill_64k_tps")
     if cb.is_pos(a) and cb.is_pos(b) and not RATIO_LOW <= b / a <= RATIO_HIGH:
         gate.fail(f"{label}: prefill_64k_tps / prefill_16k_tps is {b / a:.2f}, outside {RATIO_LOW} to {RATIO_HIGH}")
+    if cb.is_ssd(row):
+        note = f"{label}: the row records an SSD spill ({row['ssd_experts']} routed experts on disk"
+        if cb.is_pos(row.get("ssd_experts_gib")):
+            note += f", {row['ssd_experts_gib']} GiB read from the file"
+        gate.notes.append(note + ")")
+
     gpus = row.get("gpus")
-    if not isinstance(gpus, list) or not gpus or not isinstance(gpus[0], dict):
+    if not isinstance(gpus, list) or not gpus or not all(isinstance(c, dict) and cb.is_text(c.get("name")) for c in gpus):
         return
     cards = tuple(gpu["name"] for gpu in gpus)
     layout = cb.gpu_layout(row)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import copy
 import json
 import time
 import uuid
@@ -30,6 +29,29 @@ def _search_arguments(raw) -> dict:
             return {"query": raw}
         return value if isinstance(value, dict) else {"query": raw}
     return {"query": str(raw)} if raw is not None else {}
+
+
+CALL_ITEMS = ("function_call", "custom_tool_call", "tool_search_call")
+
+
+def _copy_part(part: dict) -> dict:
+    out = part.copy()
+    if "annotations" in out:
+        out["annotations"] = out["annotations"].copy()
+    if "logprobs" in out:
+        out["logprobs"] = out["logprobs"].copy()
+    return out
+
+
+def _copy_item(item: dict) -> dict:
+    out = item.copy()
+    if "content" in out:
+        out["content"] = [_copy_part(p) for p in out["content"]]
+    if "summary" in out:
+        out["summary"] = [_copy_part(p) for p in out["summary"]]
+    if "logprobs" in out:
+        out["logprobs"] = out["logprobs"].copy()
+    return out
 
 
 class Assembler:
@@ -97,7 +119,9 @@ class Assembler:
 
     def snapshot(self) -> dict:
         self._flush_text()
-        return copy.deepcopy(self.response)
+        out = self.response.copy()
+        out["output"] = [_copy_item(item) for item in self.response["output"]]
+        return out
 
     def start(self) -> list[dict]:
         return [self.event("response.created", response=self.snapshot()),
@@ -112,26 +136,28 @@ class Assembler:
         self.item = item
         self._chunks.clear()
         self._call_idx = None
-        if self.want_lp and item["type"] in ("reasoning", "function_call", "custom_tool_call", "tool_search_call"):
+        if self.want_lp and item["type"] in ("reasoning", *CALL_ITEMS):
             item["logprobs"] = []
             if item["type"] != "reasoning":
                 self._call_idx = len(self.calls)
                 self.calls.append(item)
-        out = [self.event("response.output_item.added", output_index=self.index, item=copy.deepcopy(item))]
+        out = [self.event("response.output_item.added", output_index=self.index, item=_copy_item(item))]
         if item["type"] == "message":
             part = {"type": "output_text", "text": "", "annotations": [], "logprobs": []}
             item["content"].append(part)
             out.append(self.event("response.content_part.added", item_id=item["id"], output_index=self.index,
-                                  content_index=0, part=copy.deepcopy(part)))
+                                  content_index=0, part=_copy_part(part)))
         return out
 
     @property
     def index(self) -> int:
         return len(self.response["output"]) - 1
 
-    def close(self, status="completed") -> list[dict]:
+    def close(self, status=None) -> list[dict]:
         if self.item is None:
             return []
+        if status is None:      # a call replaced before its "tool_call" event was cut off
+            status = "incomplete" if self.item["type"] in CALL_ITEMS else "completed"
         self._flush_text()
         item, call_idx = self.item, self._call_idx
         self.item, self._call_idx = None, None
@@ -147,9 +173,9 @@ class Assembler:
                                       content_index=0, delta="", logprobs=self.lps))
                 self.lps = []
             out += [self.event("response.output_text.done", item_id=item["id"], output_index=at, content_index=0,
-                               text=part["text"], logprobs=copy.deepcopy(part["logprobs"])),
+                               text=part["text"], logprobs=part["logprobs"].copy()),
                     self.event("response.content_part.done", item_id=item["id"], output_index=at, content_index=0,
-                               part=copy.deepcopy(part))]
+                               part=_copy_part(part))]
         elif item["type"] == "reasoning":
             if self.want_lp and self.lps_reasoning:
                 item["logprobs"] += self.lps_reasoning
@@ -160,7 +186,7 @@ class Assembler:
                 out += [self.event("response.reasoning_summary_text.done", item_id=item["id"], output_index=at,
                                    summary_index=0, text=text),
                         self.event("response.reasoning_summary_part.done", item_id=item["id"], output_index=at,
-                                   summary_index=0, part=copy.deepcopy(item["summary"][0]))]
+                                   summary_index=0, part=_copy_part(item["summary"][0]))]
             else:
                 out.append(self.event("response.reasoning_text.done", item_id=item["id"], output_index=at,
                                       content_index=0, text=text))
@@ -173,7 +199,7 @@ class Assembler:
         elif item["type"] == "custom_tool_call":
             out.append(self.event("response.custom_tool_call_input.done", item_id=item["id"], output_index=at,
                                   input=item["input"]))
-        out.append(self.event("response.output_item.done", output_index=at, item=copy.deepcopy(item)))
+        out.append(self.event("response.output_item.done", output_index=at, item=_copy_item(item)))
         return out
 
     def logprob(self, channel: str, entry: dict, index: int | None = None) -> None:
@@ -203,7 +229,7 @@ class Assembler:
                 if self.summary_channel:
                     out.append(self.event("response.reasoning_summary_part.added", item_id=self.item["id"],
                                           output_index=self.index, summary_index=0,
-                                          part=copy.deepcopy(self.item["summary"][0])))
+                                          part=_copy_part(self.item["summary"][0])))
             self._chunks.append(ev.text)
             extra = {}
             if self.want_lp:
@@ -261,7 +287,7 @@ class Assembler:
                 item["input"] = value if isinstance(value, str) else json.dumps(ev.call.arguments, ensure_ascii=False)
                 out.append(self.event("response.custom_tool_call_input.delta", item_id=item["id"],
                                       output_index=self.index, delta=item["input"]))
-            out += self.close()
+            out += self.close("completed")
         return out
 
     def _call_item(self, ev: Event) -> dict:
@@ -284,8 +310,7 @@ class Assembler:
         """Close open items, then complete the response or mark a cut-off reply incomplete."""
         length = done.get("finish") == "length"
         # an open call was cut off: incomplete whatever the finish
-        unfinished = self.item is not None and self.item["type"] in ("function_call", "custom_tool_call",
-                                                                     "tool_search_call")
+        unfinished = self.item is not None and self.item["type"] in CALL_ITEMS
         out = self.close("incomplete" if length or unfinished else "completed")
         if self.lps:                                         # held-back answer tokens after the message item closed
             msg = next((o for o in reversed(self.response["output"]) if o["type"] == "message"), None)
