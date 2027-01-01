@@ -480,6 +480,8 @@ int main() {
         const std::vector<LentEntry> want{{1, 5}};
         CHECK(lent == want && chunk == 4096);
         retain_lent_slots_below(lent, chunk, 6);
+        CHECK(lent == want && chunk == 4096);
+        retain_lent_slots_below(lent, chunk, 5);
         CHECK(lent.empty() && chunk == 0);
         lent = {{1, 0}};
         chunk = 2048;
@@ -504,7 +506,7 @@ int main() {
             bytes[s] = kBuffers;
             residency[i] = -1;
         }
-        residency.back() = 0;
+        residency.back() = count + 5;
         LoanReturnState state;
         state.begin(lent, residency.size());
         for (const auto& [expert, slot] : lent) CHECK(state.reserves((size_t) expert));
@@ -539,7 +541,7 @@ int main() {
             CHECK(residency[keep[k].first] == -1);
             CHECK(bytes[keep[k].second] == kBuffers);
         }
-        CHECK(residency.back() == 0);
+        CHECK(residency.back() == count + 5);
 
         // A second stop on a fresh loan whose unlanded slots straddle a KV shrink's new live boundary: slots at or
         // past `live2` are dropped from `lent` and their experts stay non-resident, so a refusal's refill touches
