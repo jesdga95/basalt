@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import copy
 import json
 import time
 import uuid
@@ -33,6 +32,26 @@ def _search_arguments(raw) -> dict:
 
 
 CALL_ITEMS = ("function_call", "custom_tool_call", "tool_search_call")
+
+
+def _copy_part(part: dict) -> dict:
+    out = part.copy()
+    if "annotations" in out:
+        out["annotations"] = out["annotations"].copy()
+    if "logprobs" in out:
+        out["logprobs"] = out["logprobs"].copy()
+    return out
+
+
+def _copy_item(item: dict) -> dict:
+    out = item.copy()
+    if "content" in out:
+        out["content"] = [_copy_part(p) for p in out["content"]]
+    if "summary" in out:
+        out["summary"] = [_copy_part(p) for p in out["summary"]]
+    if "logprobs" in out:
+        out["logprobs"] = out["logprobs"].copy()
+    return out
 
 
 class Assembler:
@@ -100,7 +119,9 @@ class Assembler:
 
     def snapshot(self) -> dict:
         self._flush_text()
-        return copy.deepcopy(self.response)
+        out = self.response.copy()
+        out["output"] = [_copy_item(item) for item in self.response["output"]]
+        return out
 
     def start(self) -> list[dict]:
         return [self.event("response.created", response=self.snapshot()),
@@ -120,12 +141,12 @@ class Assembler:
             if item["type"] != "reasoning":
                 self._call_idx = len(self.calls)
                 self.calls.append(item)
-        out = [self.event("response.output_item.added", output_index=self.index, item=copy.deepcopy(item))]
+        out = [self.event("response.output_item.added", output_index=self.index, item=_copy_item(item))]
         if item["type"] == "message":
             part = {"type": "output_text", "text": "", "annotations": [], "logprobs": []}
             item["content"].append(part)
             out.append(self.event("response.content_part.added", item_id=item["id"], output_index=self.index,
-                                  content_index=0, part=copy.deepcopy(part)))
+                                  content_index=0, part=_copy_part(part)))
         return out
 
     @property
@@ -152,9 +173,9 @@ class Assembler:
                                       content_index=0, delta="", logprobs=self.lps))
                 self.lps = []
             out += [self.event("response.output_text.done", item_id=item["id"], output_index=at, content_index=0,
-                               text=part["text"], logprobs=copy.deepcopy(part["logprobs"])),
+                               text=part["text"], logprobs=part["logprobs"].copy()),
                     self.event("response.content_part.done", item_id=item["id"], output_index=at, content_index=0,
-                               part=copy.deepcopy(part))]
+                               part=_copy_part(part))]
         elif item["type"] == "reasoning":
             if self.want_lp and self.lps_reasoning:
                 item["logprobs"] += self.lps_reasoning
@@ -165,7 +186,7 @@ class Assembler:
                 out += [self.event("response.reasoning_summary_text.done", item_id=item["id"], output_index=at,
                                    summary_index=0, text=text),
                         self.event("response.reasoning_summary_part.done", item_id=item["id"], output_index=at,
-                                   summary_index=0, part=copy.deepcopy(item["summary"][0]))]
+                                   summary_index=0, part=_copy_part(item["summary"][0]))]
             else:
                 out.append(self.event("response.reasoning_text.done", item_id=item["id"], output_index=at,
                                       content_index=0, text=text))
@@ -178,7 +199,7 @@ class Assembler:
         elif item["type"] == "custom_tool_call":
             out.append(self.event("response.custom_tool_call_input.done", item_id=item["id"], output_index=at,
                                   input=item["input"]))
-        out.append(self.event("response.output_item.done", output_index=at, item=copy.deepcopy(item)))
+        out.append(self.event("response.output_item.done", output_index=at, item=_copy_item(item)))
         return out
 
     def logprob(self, channel: str, entry: dict, index: int | None = None) -> None:
@@ -208,7 +229,7 @@ class Assembler:
                 if self.summary_channel:
                     out.append(self.event("response.reasoning_summary_part.added", item_id=self.item["id"],
                                           output_index=self.index, summary_index=0,
-                                          part=copy.deepcopy(self.item["summary"][0])))
+                                          part=_copy_part(self.item["summary"][0])))
             self._chunks.append(ev.text)
             extra = {}
             if self.want_lp:

@@ -397,7 +397,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     core::PeerExperts* pc = peer_for(layer);   // this layer's second card: it computes the experts it fetches
     const double link0 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link0 : 1.0;
     const double link1 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link1 : 1.0;
-    int far = pc ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
+    int far = (pc && pc->armed()) ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
     const auto earns_slot = [&](int i) -> bool {
         if (s_.admit_uses > 0 && !lk.again[i]) return false;
         if (s_.admit_margin > 0 && vram_by_use()) {

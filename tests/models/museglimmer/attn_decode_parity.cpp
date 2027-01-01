@@ -258,6 +258,7 @@ void run_case(const CaseSpec& cs, uint32_t seed) {
     a.sh.n_head = H, a.sh.n_kv = KV, a.sh.hd = HD, a.sh.rot = 0, a.sh.window = cs.window;
     a.kv_type = cs.kv_type;
     a.max_keys = max_keys;
+    a.max_chunks = mg::attn_max_chunks(a.sh, 84);   // 63 for a full layer, on any card
     a.scratch = dscr;
     a.act = dact;
     a.tree = d_tree;
@@ -402,6 +403,10 @@ void bench_decode(const char* label, mg::KvType kt, int window, int64_t ctx, int
     a.sh.n_head = H, a.sh.n_kv = KV, a.sh.hd = HD, a.sh.rot = window > 0 ? 64 : 0, a.sh.window = window;
     a.kv_type = kt;
     a.max_keys = window > 0 ? window : ctx;
+    int dev = 0, sms = 0;
+    ck(cudaGetDevice(&dev));
+    ck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    a.max_chunks = mg::attn_max_chunks(a.sh, sms);
     a.scratch = dscr, a.act = dact;
     a.kv.c[0] = {dk, dv, cap, cb, cb};
     for (int i = 0; i < 10; ++i) mg::attn_decode(a, rows, nullptr);
@@ -478,6 +483,13 @@ int main(int argc, char** argv) {
             c.name = nm.c_str();
             for (int r = 0; r < 16; ++r) c.pos.push_back(4980 + r);
             run_case(c, seed++);
+        }
+        {   // rows on both sides of 63 x 96 keys, where 63 chunks lengthen and 64 do not yet
+            CaseSpec c{"", kt, 0, 6100, 0, {16}, {}, false, 0, {}, true};
+            std::string nm = std::string("chain GLB 16r (63 x 96 keys, RG=8) ") + kn;
+            c.name = nm.c_str();
+            for (int r = 0; r < 16; ++r) c.pos.push_back(6040 + r);
+            run_case(c, 9000u);
         }
         {
             CaseSpec c{"", kt, 0, 600, 0, {3}, {}, false, 0, {}, true};

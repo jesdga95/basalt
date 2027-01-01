@@ -561,7 +561,7 @@ class VisionCache(BothPaths):
                         v._forget(key("norm:pic"))
                     yield
 
-                svc = SimpleNamespace(vision=v, fifo=turn(), images_lock=threading.Lock(), images_waiting=0,
+                svc = SimpleNamespace(vision=v, engine=None, fifo=turn(), images_lock=threading.Lock(), images_waiting=0,
                                       embeddings=SimpleNamespace(), _vision_down=lambda: False, ensure_loaded=lambda: None)
                 with mock.patch.object(vision, "load_image", return_value=b"pic"):
                     v.encode(v.read(["first"]))
