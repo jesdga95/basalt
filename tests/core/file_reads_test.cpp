@@ -8,8 +8,10 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <random>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -402,9 +404,23 @@ int main() {
         }
         const auto stats = multi.drive_stats();
         CHECK(stats.size() == 3);
-        uint64_t sum_reads = 0;
-        for (const auto& st : stats) sum_reads += st.reads;
-        CHECK(sum_reads > 0);
+        for (const auto& st : stats) CHECK(st.reads > 0);
+
+        // A copy cut short while it is open: the pack serves what the copy no longer holds. Windows refuses the cut.
+        {
+            FileReads pair;
+            CHECK(pair.open(apath, afd, {sp_mirror}, kSecOff, kSecBytes, nullptr, err, FileCache::Bypass));
+            std::error_code refused;
+            std::filesystem::resize_file(sp_mirror, 4096, refused);
+            if (!refused) {
+                std::vector<uint8_t> whole(adata.size());
+                pair.start({{0, whole.size(), whole.data()}});
+                CHECK(pair.wait(err));
+                CHECK(whole == adata);
+                const auto st = pair.drive_stats();
+                CHECK(st.size() == 2 && st[1].reads > 0);
+            }
+        }
 
         // Invalid sidecar fails fast instead of silently falling back
         FileReads bad_multi;

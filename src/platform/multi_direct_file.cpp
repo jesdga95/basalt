@@ -185,6 +185,7 @@ struct MultiDirectFile::Impl {
     std::unordered_map<uint64_t, InflightMeta> inflight;
     std::deque<Completion> ready;
     std::atomic<bool> stop{false};
+    bool failed = false;   // a drive's wait failed: wait() says so once `ready` is empty (under mu)
 
     // Single owner thread per DirectFile: submits queued ReadRequests and reaps completions on the same thread so
     // non-synchronized backends (such as Linux io_uring) never face concurrent submit() and wait() calls.
@@ -231,8 +232,13 @@ struct MultiDirectFile::Impl {
             if (more_pending) continue;
             const int n = drv.file.wait(buf, 64, -1);
             if (n <= 0) {
-                if (stop.load(std::memory_order_acquire) || !drv.file.is_open()) break;
-                continue;
+                if (stop.load(std::memory_order_acquire)) break;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    failed = true;
+                }
+                cv.notify_all();
+                break;
             }
             const double now = now_us();
             bool pushed = false;
@@ -362,6 +368,7 @@ void MultiDirectFile::close() {
         impl_->inflight.clear();
         impl_->ready.clear();
         impl_->sched.reset(0);
+        impl_->failed = false;
     }
     impl_->direct_passthrough = false;
     impl_->open_state = false;
@@ -371,11 +378,7 @@ bool MultiDirectFile::is_open() const { return impl_->open_state; }
 size_t MultiDirectFile::drive_count() const { return impl_->drives.size(); }
 
 bool MultiDirectFile::bypasses_cache() const {
-    if (!impl_->open_state || impl_->drives.empty()) return false;
-    for (const auto& d : impl_->drives) {
-        if (d->file.bypasses_cache()) return true;
-    }
-    return false;
+    return impl_->open_state && !impl_->drives.empty() && impl_->drives[0]->file.bypasses_cache();
 }
 
 bool MultiDirectFile::needs_alignment() const {
@@ -524,7 +527,7 @@ int MultiDirectFile::wait(Completion* out, int max, int timeout_ms) {
         return impl_->drives[0]->file.wait(out, max, timeout_ms);
     }
     std::unique_lock<std::mutex> lk(impl_->mu);
-    auto has_work = [&] { return !impl_->ready.empty() || impl_->stop.load(std::memory_order_acquire); };
+    auto has_work = [&] { return !impl_->ready.empty() || impl_->failed || impl_->stop.load(std::memory_order_acquire); };
     if (!has_work()) {
         if (timeout_ms == 0) return 0;
         if (timeout_ms < 0) {

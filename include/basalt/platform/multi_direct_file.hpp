@@ -114,7 +114,7 @@ public:
     void close();
     bool is_open() const;
     size_t drive_count() const;
-    /// True when the primary drive (or any active drive) bypasses the OS page cache.
+    /// Whether the reads of the primary file bypass the OS page cache.
     bool bypasses_cache() const;
     /// True when async reads must satisfy sector alignment. False only on single-drive Windows cached passthrough.
     bool needs_alignment() const;
