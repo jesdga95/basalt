@@ -93,9 +93,17 @@ public:
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Hy4Model>(); }
 
+    std::string profile_key_override(const core::Json& meta, const std::string& base_key) const override {
+        if (base_key != "hy4flash-42x512") return base_key;
+        const core::Json* hc = meta.get("hf_config");
+        const core::Json* rank = hc ? hc->get("dfly_logit_correction_rank") : nullptr;
+        if (rank && rank->is_number() && rank->i64() == 128) return "hy41flash-42x512";
+        return base_key;
+    }
+
     // the routing order of the experts: decode routing over prose, code, conversation, structured output and agent turns
     std::vector<std::string> shipped_profiles(const std::string& key) const override {
-        if (key != "hy4flash-42x512") return {};
+        if (key != "hy4flash-42x512" && key != "hy41flash-42x512") return {};
         return {key + ".prof"};
     }
 
@@ -119,6 +127,7 @@ public:
     int max_slots() const override { return kBatchRows; }   // one row each of a batch window
     // the latent caches and the slots' state back from each card's KV pool (--kv-pool full|N holds a floor of it)
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
+    bool kv_resident_host() const override { return true; }
     // a prompt reads alone: its chunks lend the expert tier and the CPU pool that the windows use
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer: experts by layer block; split: the layer split; peer_ada: ops.cu builds for sm_89
@@ -130,6 +139,10 @@ public:
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt hy4flash")) return code;
+        if (o.kv_resident > 0) {
+            basalt::log::error("basalt hy4flash", "--kv-resident %lld: hy4flash supports 0 or host", (long long) o.kv_resident);
+            return 2;
+        }
         if (o.ple_io != "direct" && o.ple_io != "ram") {
             basalt::log::error("basalt hy4flash", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
             return 2;

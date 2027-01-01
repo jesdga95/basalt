@@ -7,6 +7,12 @@
     "  -p LIST            prefill depths in tokens (16384,32768,65536,131072; 32k style also accepted)\n" \
     "  -r N               repetitions of the whole set (default 1); with N > 1 the table shows mean +- stddev\n" \
     "                     and the first repetition is the cold one\n" \
+    "  --concurrency N    run N copies of each selected decode fixture or prefill depth concurrently (default 1);\n" \
+    "                     for example: basalt-bench --model FILE -t conv -p 16k -r 3 --concurrency 4.\n" \
+    "                     Each repetition runs the selected cases; quality and KLD, when selected with -t or -p,\n" \
+    "                     run separately. N > 1 needs a performance run and cannot be used with --community.\n" \
+    "                     Sets --max-running N unless supplied explicitly; it must be at least N and the engine\n" \
+    "                     must actually provide N slots.\n" \
     "  --quality FILE     the quality suite against a stored BF16 .safetensors reference: KLD / top-1 / PPL\n" \
     "                     with conversation-level bootstrap error bars. Alone it runs only the quality suite;\n" \
     "                     with -p / -t it runs after them\n" \

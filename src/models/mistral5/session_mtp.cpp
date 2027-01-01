@@ -2,6 +2,7 @@
 // reads the next token's embedding and the model's final state there) and its chain of drafts after an anchor.
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/capture_or_direct.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -243,6 +244,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     if (!m_.experts()->begin_window(stream_, err, true)) return fail(err);
     try {
         const bk::PdlScope pdl(true, true);
+        m_.bump_batch_round_gen();
         draft_rows(rows, most, most_keys);
     } catch (const std::exception& e) {
         return fail(e.what());
@@ -274,13 +276,17 @@ void Session::draft_chain(int n, int64_t keys) {
         mtp_concat(w.xa, j == 0 ? ds_.hin : w.hn, mt.enorm, mt.hnorm, eps, 1, E, ds_.cat, stream_);
         mx8(w, mt.eh, ds_.cat, 1, ds_.x);
         bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
-        // the routed experts read the block's input before its mixer: they run on the side stream beside the attention and
-        // the shared expert (as a window's blocks)
+        // When step 0 rings RAM experts, route on the main stream first so attention does not delay the doorbell.
         const bool ring = j == 0 && m_.experts()->draft_ram_step0();
+        const int32_t* ids = ring ? moe_route(w, mt.moe, w.xr, 1, true) : nullptr;
         cudaEventRecord(fork_ev_, stream_);
         cudaStreamWaitEvent(side_, fork_ev_, 0);
         std::swap(stream_, side_);
-        moe_start(w, mt.moe, w.xr, 1, ring);   // wait for RAM experts only on the first draft step
+        {
+            const bk::PdlScope pdl(true, true);
+            if (ring) decode_own(w, mt.moe, 1, ids);
+            else moe_start(w, mt.moe, w.xr, 1, false);
+        }
         std::swap(stream_, side_);
         cudaEventRecord(join_ev_, side_);
         bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
@@ -309,7 +315,7 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
         return {};
     }
     std::string err;
-    if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
+    if (!prompt_end(err, /*defer_peer=*/true)) return {model::Status::Error, "mistral5: " + err};
     if (stale_ || !settle(pos, err) || mtp_next_ != pos - 1) n = 0;   // the next window reports what is wrong; no state for
     return {};                                                        // the row before the anchor
 }
@@ -331,18 +337,22 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         auto it = ds_.graphs.find(key);
         if (it != ds_.graphs.end()) {
             if (!it->second.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-        } else if (ds_.direct.insert(key).second) {
+        } else if (ds_.direct.insert(key).second || ds_nocapture_.count(key) != 0) {
             draft_chain(n, keys);
         } else {
             bool stale_bucket = false;
             for (const auto& kv : ds_.graphs)
                 if (draft_graph_keys(kv.first) != keys) { stale_bucket = true; break; }
-            if (stale_bucket && cudaStreamSynchronize(stream_) == cudaSuccess) evict_graphs(keys);
+            if (stale_bucket) {
+                if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
+                evict_graphs(keys);
+            }
             core::CapturedGraph gr;
-            if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            draft_chain(n, keys);
-            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            ds_.graphs.emplace(key, std::move(gr));
+            const core::CaptureRun ran = core::capture_or_direct(gr, stream_, [&] { draft_chain(n, keys); },
+                                                                 [&](std::string& e) { return core::capture_dropped(stream_, e); }, err);
+            if (ran == core::CaptureRun::Failed) return {model::Status::Error, "mistral5: the drafter: " + err};
+            if (ran == core::CaptureRun::Captured) ds_.graphs.emplace(key, std::move(gr));
+            else ds_nocapture_.insert(key);
         }
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("mistral5: the drafter: ") + e.what()};

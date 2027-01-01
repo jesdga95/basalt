@@ -5,7 +5,9 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
 
+#include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <utility>
@@ -13,6 +15,10 @@
 #if defined(_WIN32)
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/platform/win.hpp"
+#endif
+#if defined(__GLIBC__) && !defined(__ANDROID__)
+#include <link.h>
+#include <pthread.h>
 #endif
 
 namespace {
@@ -88,6 +94,37 @@ void leave_background_priority_case() {
                         back.MemoryPriority == MEMORY_PRIORITY_NORMAL;
     check(raised, "leave_background_priority raises a low memory priority to normal");
 
+    // a low I/O priority (what Task Scheduler gives a task) is raised to normal, while an idle class leaves it low
+    using NtQueryInfoFn = LONG(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    using NtSetInfoFn = LONG(WINAPI*)(HANDLE, ULONG, PVOID, ULONG);
+    constexpr ULONG kProcessIoPriority = 33;
+    constexpr ULONG kIoPriorityLow = 1;
+    constexpr ULONG kIoPriorityNormal = 2;
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    auto query = ntdll ? reinterpret_cast<NtQueryInfoFn>(GetProcAddress(ntdll, "NtQueryInformationProcess")) : nullptr;
+    auto set = ntdll ? reinterpret_cast<NtSetInfoFn>(GetProcAddress(ntdll, "NtSetInformationProcess")) : nullptr;
+    ULONG orig_io = kIoPriorityNormal;
+    const bool io_read = query && set && query(self, kProcessIoPriority, &orig_io, sizeof orig_io, nullptr) == 0;
+    if (io_read) {
+        ULONG io_low = kIoPriorityLow, io_back = 0;
+        const bool io_raised = set(self, kProcessIoPriority, &io_low, sizeof io_low) == 0 &&
+                               SetPriorityClass(self, NORMAL_PRIORITY_CLASS) &&
+                               leave_background_priority() &&
+                               query(self, kProcessIoPriority, &io_back, sizeof io_back, nullptr) == 0 &&
+                               io_back == kIoPriorityNormal;
+        check(io_raised, "leave_background_priority raises a low I/O priority to normal");
+
+        io_low = kIoPriorityLow;
+        io_back = 0;
+        const bool io_kept = set(self, kProcessIoPriority, &io_low, sizeof io_low) == 0 &&
+                             SetPriorityClass(self, IDLE_PRIORITY_CLASS) &&
+                             !leave_background_priority() &&
+                             query(self, kProcessIoPriority, &io_back, sizeof io_back, nullptr) == 0 &&
+                             io_back == kIoPriorityLow;
+        check(io_kept, "leave_background_priority leaves a low I/O priority under an idle class");
+        set(self, kProcessIoPriority, &orig_io, sizeof orig_io);
+    }
+
     // the process is left where it started: the raise is the engine's to make, the test undoes its own
     SetPriorityClass(self, orig_class);
     if (memory_read) SetProcessInformation(self, ProcessMemoryPriority, &orig_memory, sizeof orig_memory);
@@ -150,6 +187,33 @@ int main() {
 
     check(keep_full_speed(), "keep_full_speed is accepted");
     check(keep_full_speed(), "and accepted again");
+#if defined(__GLIBC__) && !defined(__ANDROID__)
+    {
+        using namespace basalt::platform;
+        const auto default_stack = [] {
+            pthread_attr_t a;
+            size_t size = 0;
+            if (pthread_getattr_default_np(&a) == 0) { (void) pthread_attr_getstacksize(&a, &size); pthread_attr_destroy(&a); }
+            return size;
+        };
+        const auto usable = [](size_t stack) {
+            size_t tls = 0;
+            dl_iterate_phdr([](dl_phdr_info* info, size_t, void* data) -> int {
+                for (int i = 0; i < info->dlpi_phnum; ++i)
+                    if (info->dlpi_phdr[i].p_type == PT_TLS) { *static_cast<size_t*>(data) = info->dlpi_phdr[i].p_memsz; return 1; }
+                return 0;
+            }, &tls);
+            return stack - std::min(stack, tls);
+        };
+        const size_t before = default_stack();
+        ensure_thread_stack_covers_tls();
+        const size_t after = default_stack();
+        check(usable(after) >= (2u << 20), "ensure_thread_stack_covers_tls leaves a default thread 2 MiB above the static TLS");
+        check(after >= before && before > 0, "and never lowers the default stack size");
+        ensure_thread_stack_covers_tls();
+        check(default_stack() == after, "and a second call changes nothing");
+    }
+#endif
 #if defined(_WIN32)
     // older Windows builds accept the state but cannot report it back
     PROCESS_POWER_THROTTLING_STATE pt{};
@@ -163,6 +227,17 @@ int main() {
 
     const std::string os = host_os_name();
     check(gpu_memory_pages() == (os == "Windows" || os == "WSL2"), "gpu_memory_pages: only the Windows driver pages");
+
+    {
+        namespace fs = std::filesystem;
+        const fs::path groups = fs::temp_directory_path() / ("basalt_iommu_groups_" + std::to_string(process_id()));
+        check(!iommu_in_use(groups.string()), "iommu_in_use: no groups directory means no IOMMU");
+        fs::create_directories(groups);
+        check(!iommu_in_use(groups.string()), "an empty one, as in a guest, means none either");
+        fs::create_directories(groups / "0");
+        check(iommu_in_use(groups.string()) == (os != "Windows"), "and one group means an IOMMU, on Linux only");
+        fs::remove_all(groups);
+    }
 
     {
         StayAwake empty;

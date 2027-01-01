@@ -1,5 +1,6 @@
 // src/models/deepseek41/ops_kernels.cpp - KernelOps setup, cache save and restore, batch opening and position staging.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/adapter/apply.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/vmm.hpp"
@@ -7,8 +8,8 @@
 namespace basalt::models::deepseek41 {
 
 KernelOps::~KernelOps() {
+    close_batch();
     core::OnDevice here(dev_);
-    batch_.reset();
     for (cudaEvent_t e : br_ev_)
         if (e) cudaEventDestroy(e);
     for (cudaStream_t s : br_)
@@ -139,6 +140,8 @@ bool KernelOps::shared_scratch() {
 
 void KernelOps::stage_adapters(std::span<const int32_t> rows, void* stream) {
     adapted_ = std::any_of(rows.begin(), rows.end(), [](int32_t a) { return a >= 0; });
+    const size_t n = std::min<size_t>(rows.size(), (size_t) kMaxRows);
+    for (size_t i = 0; i < n; ++i) h_ad_rows_[i] = rows[i];
     if (adapted_) put_words(rows.data(), sc_->ad_rows, (int) rows.size(), stream);
 }
 
@@ -161,6 +164,59 @@ void KernelOps::adapt_chunk(int il, At at, const float* x, float* y, int64_t row
         adapter::chunk(*m_.adapters(), dev_, adapter_, {&s, 1}, x + t * p.in, adapter::Num::F32, adapter::Num::F32, std::min(most, rows - t),
                        batch_ ? batch_->adapter_scratch() : sc_->ad_z[2], stream);
     }
+}
+
+void KernelOps::adapt_chunk_experts(int il, const int32_t* experts, int n, int64_t rows, const int32_t* bounds,
+                                    const void* h, adapter::Num h_num, float* down, const float* const* down_scale,
+                                    void* stream) {
+    if (!adapts_chunk(il, At::ExpertDown) || n <= 0 || rows <= 0) return;
+    namespace ka = kernels::adapter;
+    const int place = place_of(il, At::ExpertDown);
+    const ka::Factors f = m_.adapters()->on_card(place, adapter_, dev_);
+    if (f.rank == 0) return;
+    for (int i0 = 0; i0 < n; i0 += ka::ChunkExperts::kMax) {
+        ka::ChunkExperts p;
+        p.n = std::min(n - i0, ka::ChunkExperts::kMax);
+        p.rows = std::max<int64_t>(1, rows * p.n / n);
+        p.bounds = bounds != nullptr ? bounds + i0 : nullptr;
+        for (int i = 0; i < p.n; ++i) {
+            p.expert[i] = experts[i0 + i];
+            p.down_scale[i] = down_scale != nullptr ? down_scale[i0 + i] : nullptr;
+        }
+        ka::chunk_experts(f, p, h, h_num, g_.n_ff_exp, down, adapter::Num::F32, g_.n_embd, stream);
+    }
+}
+
+void KernelOps::adapt_routed_gpu(int il, int T, const kernels::NativeExpertLayout& L, bool exl3_v8,
+                                 const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                 const int32_t* n_groups, const int32_t* ent_dst, const uint32_t* grp_vec_off,
+                                 int cap_entries, void* stream) {
+    if (cap_entries <= 0 || !touched(il, At::ExpertDown)) return;
+    kernels::PdlScope plain(false);
+    const float limit = g_.clamp_exp[(size_t) il];
+    const float* h = nullptr;
+    if (exl3_v8) {
+        h = kernels::exl3_expert_hidden_v8(g_.n_embd, g_.n_ff_exp, grp_ptr, grp_start, n_groups, grp_vec_off,
+                                           cap_entries, ex_scr_, stream, limit);
+    } else if (kernels::cpu::exl3_supported(L.gu_type) || kernels::cpu::stq_pair_supported(L.gu_type)) {
+        h = kernels::exl3_expert_hidden(L, grp_ptr, grp_start, n_groups, cap_entries, ex_scr_, stream, limit);
+    } else {
+        kernels::NativeExpertLayout lim = L;
+        lim.swiglu_limit = limit;
+        h = kernels::native_expert_hidden(lim, ex_scr_, cap_entries, stream);
+    }
+    if (!h) return;
+    const int place = place_of(il, At::ExpertDown);
+    kernels::adapter::WindowExperts p;
+    p.start = grp_start;
+    p.groups = n_groups;
+    p.dst = ent_dst;
+    p.ids = staged_ids_;
+    p.pairs = T * g_.n_used;
+    p.used = g_.n_used;
+    p.experts = g_.n_expert;
+    kernels::adapter::window_experts(m_.adapters()->slots(place, dev_), {sc_->ad_rows, 1, m_.adapters()->stride()}, p,
+                                     h, kernels::adapter::Num::F32, false, g_.n_ff_exp, ex_rows_, g_.n_embd, stream);
 }
 
 size_t KernelOps::cache_bytes(int64_t positions) const {
@@ -311,10 +367,11 @@ bool KernelOps::attention_batch(int il, int64_t pos0, int n_tokens, const int32_
     return batch_->run(il, pos0, n_tokens, x, out, stream, err);
 }
 
-bool KernelOps::open_batch(int max_tokens, std::string& err) {
+bool KernelOps::open_batch(int max_tokens, std::string& err, void* loan) {
+    close_batch();
     core::OnDevice here(dev_);   // the batch attention's workspaces live on this card
-    batch_.reset();
     AttnCaches c;
+    c.loan = loan;
     c.ring = &ring_;
     c.comp_kv = &comp_kv_;
     c.comp_ik = &comp_ik_;
@@ -325,13 +382,50 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
     c.freq[1] = freq_[1];
     c.rope = rope_;
     c.adapter = &adapter_;
-    batch_ = make_attn_batch(m_, c, max_tokens, ctx_, err);
-    return batch_ != nullptr;
+    auto& shared = m_.shared_attn_batch(card_);
+    int& shared_cap = m_.shared_attn_batch_cap(card_);
+    const bool cacheable = !loan && prefillp::attn_batch_cacheable(max_tokens);
+    const bool shared_idle = !shared || shared.use_count() == 1;
+    if (cacheable && shared && shared_idle && shared_cap >= max_tokens) {
+        shared->rebind(c);
+        batch_ = shared;
+        return true;
+    }
+    if (shared && shared_idle) {
+        shared.reset();
+        shared_cap = 0;
+    }
+    std::shared_ptr<AttnBatch> fresh = make_attn_batch(m_, c, max_tokens, ctx_, err);
+    if (!fresh) return false;
+    if (cacheable && !shared) {
+        shared = fresh;
+        shared_cap = max_tokens;
+    }
+    batch_ = std::move(fresh);
+    return true;
+}
+
+bool KernelOps::enable_batch_dual(std::string& err) {
+    return batch_ && batch_->enable_dual(err);
+}
+
+void KernelOps::disable_batch_dual() {
+    if (batch_) batch_->disable_dual();
+}
+
+void KernelOps::set_batch_slot(int slot) {
+    if (batch_) batch_->set_slot(slot);
 }
 
 void KernelOps::close_batch() {
     core::OnDevice here(dev_);
+    const bool owned_shared = batch_ && batch_ == m_.shared_attn_batch(card_);
+    if (batch_) batch_->detach();
     batch_.reset();
+    if (owned_shared && !m_.shared_prefill()) {
+        m_.shared_attn_batch(card_).reset();
+        m_.shared_attn_batch_cap(card_) = 0;
+    }
 }
 
 bool KernelOps::batch_open(std::string& err) const {
@@ -586,7 +680,11 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     // caches are small) the largest chunk the context allows
     const uint64_t prompt_room = std::max(caches + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
                                           prefillp::workspace_bytes(d, (int) std::min<int64_t>(prefillp::kMaxChunk, context())));
-    r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room + (card == 0 && pack_.vision.bytes ? kVisionRoom : 0);
+    // the projector's room rides on vision being on as well as the pack carrying one: with vision off the
+    // encoder holds no memory of its own at rest -- its image buffers open with the flag alone -- so the homes take
+    // the room back and a text-only start plans what it always planned minus the room.
+    const uint64_t vision_term = vision_room(card, pack_.vision.bytes, tiers_.vision);
+    r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room + vision_term;
     r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;
     r.modules = mod_room;
     return r;

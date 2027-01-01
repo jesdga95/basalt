@@ -17,8 +17,13 @@ Session::~Session() {
     for (auto& reads : eread_)   // reads still out land in eraw_ before it goes
         for (ngram::PleReader::Ticket& t : reads) finish_read(t);
     vis_.reset();
+    const bool was_holder = m_.short_prompt_holder() == this || (prefill_ && prefill_ == m_.shared_prefill());
     if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
-    prefill_.reset();
+    if (prefill_) {
+        prefill_->detach();
+        prefill_.reset();
+    }
+    if (was_holder) m_.clear_shared_prefill();
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         op_[(size_t) c].reset();

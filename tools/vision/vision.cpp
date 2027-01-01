@@ -19,7 +19,6 @@
 // its reply gives each group's time in seconds.
 #include <algorithm>
 #include <cerrno>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -35,6 +34,7 @@
 #include "basalt/vision/encoder_cuda.hpp"
 #endif
 #include "basalt/core/model_file.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/vision/encoder_cpu.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
 #include "basalt/vision/mmproj.hpp"

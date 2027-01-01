@@ -132,6 +132,7 @@ inline ToolForm atem_form() {
     f.call_join_end = "<|message|>";
     f.call_start = "<atem";
     f.call_note = " constrain=";
+    f.think_to = "self";
     return f;
 }
 
@@ -139,4 +140,5 @@ void guard_forms_cases(const std::string& jo, std::string& err);
 void guard_drafts_cases(const PackVocab& pv, const std::string& jo, std::string& err);
 void guard_calls_cases();
 void guard_replies_cases();
+void guard_keys_cases(std::string& err);
 }  // namespace grammar_guard_test

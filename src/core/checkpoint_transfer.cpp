@@ -1,9 +1,11 @@
 // src/core/checkpoint_transfer.cpp - a conversation checkpoint's running state between the device and the host.
 #include "basalt/core/checkpoint_transfer.hpp"
 
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/region_copy.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cstring>
 #include <limits>
@@ -12,6 +14,9 @@ namespace basalt::core {
 namespace {
 
 bool lock_block(void* p, size_t bytes) {
+    // Hosts with bounded host-memory registration reserve their pin budget for expert tiers and stream checkpoint
+    // copies through CheckpointDeferral's single pinned bounce buffer instead of locking every pooled block.
+    if constexpr (platform::kBoundHostRegistration) return false;
     uint64_t allowance = 0;
     std::string why;
     if (host_pin_budget(allowance, why) && allowance < bytes) return false;
@@ -62,10 +67,21 @@ bool host_range_pinned(const void* p) {
     return a.type == cudaMemoryTypeHost;
 }
 
+void map_copy_target(void* host, size_t bytes) {
+    if (host == nullptr || bytes == 0 || !any_integrated_device()) return;
+    cudaPointerAttributes a{};
+    if (cudaPointerGetAttributes(&a, host) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (a.type == cudaMemoryTypeUnregistered) platform::map_fresh(host, bytes);
+}
+
 bool checkpoint_copy_out(const std::vector<SaveSegment>& segments, cudaStream_t stream, std::string& error) {
     if (!validate_segments(segments, error)) return false;
     bool queued = false;
     for (const SaveSegment& s : segments) {
+        map_copy_target(s.host, s.bytes());
         size_t at = 0;
         for (const DeviceRegion& r : s.regions) {
             if (r.bytes == 0) continue;
@@ -154,12 +170,13 @@ void CheckpointDeferral::release() {
     stream_ = nullptr;
     snapshot_ = landed_ = nullptr;
     cap_ = 0;
+    bounce_cap_ = 0;
     device_ = -1;
     dst_ = nullptr;
     tail_.clear();
 }
 
-bool CheckpointDeferral::reserve(size_t bytes, std::string& error) {
+bool CheckpointDeferral::reserve(size_t bytes, std::string& error, size_t max_bounce) {
     if (bytes <= cap_ || !bytes) return true;
     if (dst_ && !finish(error)) return false;
     release();
@@ -179,7 +196,26 @@ bool CheckpointDeferral::reserve(size_t bytes, std::string& error) {
         return false;
     }
     e = cudaMalloc((void**) &spare_, bytes);
-    if (e == cudaSuccess) e = cudaHostAlloc((void**) &bounce_, kBounceBytes, cudaHostAllocPortable);
+    if (e == cudaSuccess) {
+        const size_t pool_reserved = CheckpointBytes::allocator_type::reserved_bytes();
+        const size_t pool_locked_bytes = CheckpointBytes::allocator_type::locked_bytes();
+        const bool pool_has_pageable =
+            platform::kBoundHostRegistration || (pool_reserved > 0 && pool_locked_bytes < pool_reserved);
+        const size_t raw_bounce = bounce_bytes_for(bytes, !pool_has_pageable);
+        const size_t cap_bounce = max_bounce > kBounceBytes ? max_bounce : kBounceBytes;
+        const size_t want_bounce = raw_bounce < cap_bounce ? raw_bounce : cap_bounce;
+        if (cudaHostAlloc((void**) &bounce_, want_bounce, cudaHostAllocPortable) == cudaSuccess) {
+            bounce_cap_ = want_bounce;
+        } else if (want_bounce > kBounceBytes) {
+            (void) cudaGetLastError();
+            bounce_ = nullptr;
+            e = cudaHostAlloc((void**) &bounce_, kBounceBytes, cudaHostAllocPortable);
+            if (e == cudaSuccess) bounce_cap_ = kBounceBytes;
+        } else {
+            e = cudaGetLastError();
+            if (e == cudaSuccess) e = cudaErrorMemoryAllocation;
+        }
+    }
     if (e != cudaSuccess) {
         release();
         (void) cudaGetLastError();   // the caller only warns: this failure must not stay the thread's last error for the next launch check
@@ -206,7 +242,7 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
     }
     // host bytes the driver would stage itself make the copy wait for the host: more than the bounce buffer holds, and
     // the save is made at once instead
-    if (overflow || !spare_ || total > cap_ || !total || loose > kBounceBytes) return checkpoint_copy_out(segments, stream, error);
+    if (overflow || !spare_ || total > cap_ || !total || loose > bounce_cap_) return checkpoint_copy_out(segments, stream, error);
     const OnDevice on(device_);
     // snapshot: every region into the spare, in the stream's order, so work queued after this call cannot change it (a
     // launch per segment, not a copy per region)
@@ -259,7 +295,7 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
 bool CheckpointDeferral::restore(const std::vector<RestoreSegment>& segments, cudaStream_t stream, std::string& error) {
     if (!finish(error)) return false;
     if (!validate_segments(segments, error)) return false;
-    size_t total = 0;
+    size_t total = 0, loose = 0;
     bool overflow = false;
     for (const RestoreSegment& s : segments) {
         const size_t n = s.bytes();
@@ -268,16 +304,25 @@ bool CheckpointDeferral::restore(const std::vector<RestoreSegment>& segments, cu
             break;
         }
         total += n;
+        if (n && !host_range_pinned(s.host)) loose += n;
     }
     if (overflow || !spare_ || total > cap_) return checkpoint_copy_in(segments, stream, error);
     const OnDevice on(device_);
-    // one host copy a segment into the spare, then one launch spreads it over the regions
-    size_t at = 0;
+    // one host copy a segment into the spare, then one launch spreads it over the regions; ordinary host bytes that fit
+    // the pinned bounce buffer stage through it to avoid driver-side pageable staging
+    const bool bounce_in = bounce_ && loose > 0 && loose <= bounce_cap_;
+    size_t at = 0, bounced = 0;
     bool queued = false;
     for (const RestoreSegment& s : segments) {
         const size_t n = s.bytes();
         if (n == 0) continue;
-        if (const cudaError_t e = cudaMemcpyAsync(spare_ + at, s.host, n, cudaMemcpyHostToDevice, stream); e != cudaSuccess) {
+        const uint8_t* from = s.host;
+        if (bounce_in && !host_range_pinned(s.host)) {
+            std::memcpy(bounce_ + bounced, s.host, n);
+            from = bounce_ + bounced;
+            bounced += n;
+        }
+        if (const cudaError_t e = cudaMemcpyAsync(spare_ + at, from, n, cudaMemcpyHostToDevice, stream); e != cudaSuccess) {
             if (queued) (void) cudaStreamSynchronize(stream);
             return fail(error, "copy in", e);
         }

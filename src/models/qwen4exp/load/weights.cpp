@@ -5,6 +5,7 @@
 #include "context.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include <cuda_runtime.h>
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
@@ -45,6 +46,8 @@ int weights(Context& context) {
     }
     // CUDA0's int8 projections: those of its layers (a layer split: those before the first stage's) and any outside a layer
     const DenseI8& dense_i8 = *context.dense_i8;
+    // CUDA0's dense STQ-Trellis projections (meta.dense_stq): the same layers' and outside-a-layer rule
+    const DenseStq& dense_stq = *context.dense_stq;
     const bool tp_on = context.tp != nullptr && context.tp->active;
     const int64_t i8_hi = multi_gpu ? (*context.split_at)[0] : g.n_layers;
     uint64_t dense_bytes = 0, mtp_bytes = 0;
@@ -90,6 +93,7 @@ int weights(Context& context) {
         cuda0_fixed_bytes = pool_bytes + dense_bytes + head_bytes + (draft_head ? head_bytes : 0) + mtp_bytes + df_bytes +
                             dm_bytes +
                             (tp_on ? dense_i8.bytes_tp2(g) : dense_i8.bytes(0, i8_hi, true)) +
+                            (tp_on ? 0 : dense_stq.bytes(0, i8_hi, true)) +
                             basalt::core::Verifier::hc8_plan_bytes(
                                 [&](const std::string& n) {
                                     return basalt::core::hc_fp8_loaded() ? n.rfind("blk.", 0) != 0 || std::atoll(n.c_str() + 4) < i8_hi
@@ -189,6 +193,40 @@ int weights(Context& context) {
             return 1;
         }
         basalt::log::info("basalt generate", "dense_i8: %.0f MiB of int8 projections", (double) bytes / 1048576.0);
+    }
+
+    // the dense STQ-Trellis projections (meta.dense_stq): the same scheme as the int8 copies - one block of VRAM for
+    // CUDA0's layers - plus the single-token decode scratch they share on that card's ordered stream
+    void* stq_block = nullptr;
+    void* stq_scratch_base = nullptr;
+    basalt::kernels::StqDecodeScratch stq_sc;
+    if (!dense_stq.empty() && !tp_on) {
+        const uint64_t bytes = dense_stq.bytes(0, i8_hi, true);
+        int64_t stq_in = 0, stq_out = 0;
+        dense_stq.max_dims(0, i8_hi, true, stq_in, stq_out);
+        // one row per call: a dual gate+up call writes two input planes (twice the widest input, the model's n_embd),
+        // a single-matrix call one (the widest STQ input, the FFN's down its n_ff); inner_u holds any call's output
+        // rows - the SwiGLU pair, the down's n_embd - and the F-wide gate+up pair
+        const int64_t max_k = std::max<int64_t>({2 * std::max<int64_t>(stq_in, g.n_embd), g.n_ff, g.shared_ff});
+        const int64_t max_out = std::max<int64_t>({stq_out, g.n_embd, g.n_ff, g.shared_ff});
+        const size_t sc_bytes = basalt::kernels::stq_decode_scratch_bytes(1, max_k, max_out);
+        if ((bytes > 0 && cudaMalloc(&stq_block, bytes) != cudaSuccess) ||
+            cudaMalloc(&stq_scratch_base, sc_bytes) != cudaSuccess) {
+            cudaGetLastError();
+            basalt::log::error("basalt generate", "dense_stq: no room for %.0f MiB of STQ-Trellis projections",
+                               (double) bytes / 1048576.0);
+            return 1;
+        }
+        basalt::kernels::stq_decode_scratch_init(stq_sc, stq_scratch_base, 1, max_k, max_out);
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (!dense_stq.place(*context.model_file, wt, (uint8_t*) stq_block, 0, i8_hi, true, dev, &stq_sc, *context.reads,
+                             err)) {
+            basalt::log::error("basalt generate", "%s", err.c_str());
+            return 1;
+        }
+        basalt::log::info("basalt generate", "dense_stq: %.1f MiB of STQ-Trellis projections (%zu tensors)",
+                          (double) bytes / 1048576.0, dense_stq.tensors().size());
     }
 
     // ---- 2-GPU Tensor Parallelism (gpu-mode tensor): pick the link (P2P or host memory), load Rank 1 weights, shard dense_i8 and

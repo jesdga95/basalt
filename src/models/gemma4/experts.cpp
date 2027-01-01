@@ -6,6 +6,7 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/memory.hpp"
@@ -13,7 +14,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -24,7 +24,7 @@ namespace cpu = kernels::cpu;
 
 struct TierExperts::Impl {
     core::ExpertTier* tier = nullptr;
-    int n_layers = 0, n_expert = 0, k = 0, width = 0;
+    int n_layers = 0, n_expert = 0, k = 0, width = 0, max_rows = kRows, max_pairs = kMoePairs;
     bool off = false;
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
     unsigned long long* d_tab = nullptr;
@@ -37,7 +37,7 @@ struct TierExperts::Impl {
     int32_t* h_log = nullptr;
     int log_rows = 0;
     std::vector<cudaEvent_t> done_ev;    // [layer] behind the layer's merge
-    // mapped: the bell, the experts' inputs [kRows][width], the choices [kMoePairs], the host's rows [kMoePairs][width]
+    // mapped: the bell, the experts' inputs [kBatchRows][width], the choices [kMoePairs], the host's rows [kMoePairs][width]
     MoeBell* bell = nullptr;
     MoeBell* bell_dev = nullptr;
     uint32_t* seq = nullptr;
@@ -47,7 +47,7 @@ struct TierExperts::Impl {
     int32_t* ids_dev = nullptr;
     float* out_m = nullptr;
     float* out_dev = nullptr;
-    uint8_t* acts = nullptr;             // [kRows][kNativeActBytes]
+    uint8_t* acts = nullptr;             // [kBatchRows][kNativeActBytes]
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<int> job_of;
     std::thread server;
@@ -86,7 +86,7 @@ struct TierExperts::Impl {
         const int n = rows * k;
         const size_t base = (size_t) layer * n_expert;
         std::fill(job_of.begin(), job_of.end(), -1);
-        bool quant[kRows] = {};
+        bool quant[kBatchRows] = {};
         int nj = 0;
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p], r = p / k;
@@ -131,9 +131,15 @@ struct TierExperts::Impl {
         }
     }
 
-    // The tier's placement into the tables; false when an expert has no place at all.
+    // The tier's placement into the tables; false when the tier failed or an expert has no place at all.
     bool place(cudaStream_t stream, std::string& err) {
+        if (tier->tier_failed()) {
+            tables = false;
+            err = "gemma4: expert tier failed before placement";
+            return false;
+        }
         bool changed = !tables;
+        tables = false;
         for (int l = 0; l < n_layers; ++l) {
             const size_t base = (size_t) l * n_expert;
             for (int e = 0; e < n_expert; ++e) {
@@ -151,14 +157,15 @@ struct TierExperts::Impl {
                 blob[base + e] = hb;
             }
         }
-        tables = true;
-        if (!changed) return true;
-        if (const cudaError_t ce = cudaMemcpyAsync(d_tab, h_tab, (size_t) n_layers * n_expert * sizeof(unsigned long long),
-                                                   cudaMemcpyHostToDevice, stream);
-            ce != cudaSuccess) {
-            err = std::string("gemma4: expert tables: ") + cudaGetErrorString(ce);
-            return false;
+        if (changed) {
+            if (const cudaError_t ce = cudaMemcpyAsync(d_tab, h_tab, (size_t) n_layers * n_expert * sizeof(unsigned long long),
+                                                       cudaMemcpyHostToDevice, stream);
+                ce != cudaSuccess) {
+                err = std::string("gemma4: expert tables: ") + cudaGetErrorString(ce);
+                return false;
+            }
         }
+        tables = true;
         return true;
     }
 
@@ -194,7 +201,7 @@ struct TierExperts::Impl {
         tier->begin_token(log_rows);
         int32_t uniq[kMoePairs];
         for (int l = 0; l < n_layers; ++l) {
-            const int32_t* ids = h_log + (size_t) l * kMoePairs;
+            const int32_t* ids = h_log + (size_t) l * max_pairs;
             int nu = 0;
             for (int i = 0; i < n; ++i) {
                 const int32_t e = ids[i];
@@ -205,20 +212,28 @@ struct TierExperts::Impl {
             }
             if (nu == 0) continue;
             core::ExpertTier::Lookup lk;
-            if (!tier->lookup(l, uniq, nu, lk, err)) return false;
+            if (!tier->lookup(l, uniq, nu, lk, err)) {
+                fail(err);
+                return false;
+            }
             tier->promote(l, lk);
         }
         log_rows = 0;
-        return !refill || (tier->await_reads(err) && place_host(err));
+        if (refill && (!tier->await_reads(err) || !place_host(err))) {
+            fail(err);
+            return false;
+        }
+        return true;
     }
 };
 
 TierExperts::TierExperts() : impl_(std::make_unique<Impl>()) {}
 TierExperts::~TierExperts() = default;
 
-std::unique_ptr<TierExperts> TierExperts::make(const Geometry& g, bool staged, core::ExpertTier& tier, float* rows,
+std::unique_ptr<TierExperts> TierExperts::make(const Geometry& g, bool staged, core::ExpertTier& tier, float* rows, int max_rows,
                                                std::string& err) {
-    if (g.n_used * kRows > kMoePairs || g.n_layers > 0xff + 1) {
+    const int max_pairs = max_rows * g.n_used;
+    if (max_rows <= 0 || max_rows > kBatchRows || max_pairs > kMoePairs || g.n_layers > 0xff + 1) {
         err = "gemma4: the experts off the card do not fit this geometry";
         return nullptr;
     }
@@ -229,22 +244,24 @@ std::unique_ptr<TierExperts> TierExperts::make(const Geometry& g, bool staged, c
     p.n_expert = g.n_expert;
     p.k = g.n_used;
     p.width = g.n_embd;
+    p.max_rows = max_rows;
+    p.max_pairs = max_pairs;
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
     p.on_card.assign(tab_n, 0);
     p.blob.assign(tab_n, nullptr);
-    p.jobs.resize((size_t) kMoePairs);
+    p.jobs.resize((size_t) p.max_pairs);
     p.job_of.assign((size_t) g.n_expert, -1);
-    p.acts = (uint8_t*) platform::alloc_aligned((size_t) kRows * cpu::kNativeActBytes, 64);
+    p.acts = (uint8_t*) platform::alloc_aligned((size_t) p.max_rows * cpu::kNativeActBytes, 64);
     const unsigned mapped = cudaHostAllocMapped | cudaHostAllocPortable;
     if (!p.acts || cudaMalloc(&p.d_tab, tab_n * sizeof(unsigned long long)) != cudaSuccess ||
         cudaHostAlloc((void**) &p.h_tab, tab_n * sizeof(unsigned long long), cudaHostAllocDefault) != cudaSuccess ||
-        cudaMalloc(&p.d_log, (size_t) p.n_layers * kMoePairs * sizeof(int32_t)) != cudaSuccess ||
-        cudaHostAlloc((void**) &p.h_log, (size_t) p.n_layers * kMoePairs * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+        cudaMalloc(&p.d_log, (size_t) p.n_layers * p.max_pairs * sizeof(int32_t)) != cudaSuccess ||
+        cudaHostAlloc((void**) &p.h_log, (size_t) p.n_layers * p.max_pairs * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &p.bell, sizeof(MoeBell), cudaHostAllocMapped) != cudaSuccess ||
         cudaHostGetDevicePointer((void**) &p.bell_dev, p.bell, 0) != cudaSuccess ||
-        cudaHostAlloc((void**) &p.x_m, (size_t) kRows * p.width * sizeof(float), mapped) != cudaSuccess ||
+        cudaHostAlloc((void**) &p.x_m, (size_t) p.max_rows * p.width * sizeof(float), mapped) != cudaSuccess ||
         cudaHostGetDevicePointer((void**) &p.x_dev, p.x_m, 0) != cudaSuccess ||
-        cudaHostAlloc((void**) &p.ids_m, (size_t) kMoePairs * sizeof(int32_t), mapped) != cudaSuccess ||
+        cudaHostAlloc((void**) &p.ids_m, (size_t) p.max_pairs * sizeof(int32_t), mapped) != cudaSuccess ||
         cudaHostGetDevicePointer((void**) &p.ids_dev, p.ids_m, 0) != cudaSuccess || !(p.out_m = rows) ||
         cudaHostGetDevicePointer((void**) &p.out_dev, p.out_m, 0) != cudaSuccess ||
         cudaMalloc(&p.seq, sizeof(uint32_t)) != cudaSuccess || cudaMemset(p.seq, 0, sizeof(uint32_t)) != cudaSuccess) {
@@ -286,13 +303,18 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
     return p.learn(stream, err);
 }
 
-void TierExperts::ring(int l, int rows, const float* xr, const float* w, const int32_t* ids, cudaStream_t stream) {
+void TierExperts::log_choices_for_test(int l, int rows, const int32_t* ids, cudaStream_t stream) {
     Impl& p = *impl_;
-    moe_ring(ids, rows, p.k, tab(l), xr, w, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream);
-    if (const cudaError_t ce = cudaMemcpyAsync(p.d_log + (size_t) l * kMoePairs, ids, (size_t) rows * p.k * sizeof(int32_t),
+    if (const cudaError_t ce = cudaMemcpyAsync(p.d_log + (size_t) l * p.max_pairs, ids, (size_t) rows * p.k * sizeof(int32_t),
                                                cudaMemcpyDeviceToDevice, stream);
         ce != cudaSuccess)
         p.fail(std::string("choice log copy: ") + cudaGetErrorString(ce));
+}
+
+void TierExperts::ring(int l, int rows, const float* xr, const float* w, const int32_t* ids, cudaStream_t stream) {
+    Impl& p = *impl_;
+    moe_ring(ids, rows, p.k, tab(l), xr, w, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream);
+    log_choices_for_test(l, rows, ids, stream);
 }
 
 void TierExperts::merge(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream) {
@@ -316,7 +338,7 @@ void TierExperts::end_window(int rows, cudaStream_t stream) {
     Impl& p = *impl_;
     if (!p.off) return;
     p.log_rows = rows;
-    if (const cudaError_t ce = cudaMemcpyAsync(p.h_log, p.d_log, (size_t) p.n_layers * kMoePairs * sizeof(int32_t),
+    if (const cudaError_t ce = cudaMemcpyAsync(p.h_log, p.d_log, (size_t) p.n_layers * p.max_pairs * sizeof(int32_t),
                                                cudaMemcpyDeviceToHost, stream);
         ce != cudaSuccess)
         p.fail(std::string("choice log read-back: ") + cudaGetErrorString(ce));

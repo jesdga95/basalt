@@ -23,12 +23,11 @@
 // SOFTWARE.
 
 #include "basalt/models/qwen4exp/kernels/native_gr_postops.hpp"
+#include "basalt/throw.hpp"
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::kernels {
 namespace {
@@ -74,17 +73,17 @@ __global__ void post(const float* residual, const float* __restrict__ block_out,
 }
 void check_pointer(const void* p) {
     if (!p || reinterpret_cast<std::uintptr_t>(p) % alignof(float))
-        throw std::invalid_argument("native GR postops require non-null four-byte aligned pointers");
+        basalt::throw_invalid("native GR postops require non-null four-byte aligned pointers");
 }
 void check_shape(int n, int hc) {
     if (n <= 0 || hc <= 0 || std::uint64_t(n) * hc > std::uint64_t(std::numeric_limits<int>::max()))
-        throw std::invalid_argument("native GR postops require positive bounded dimensions");
+        basalt::throw_invalid("native GR postops require positive bounded dimensions");
 }
 unsigned blocks(std::size_t n) { return unsigned((n + THREADS - 1) / THREADS); }
 void check_launch() {
     const auto error = cudaGetLastError();
     if (error != cudaSuccess)
-        throw std::runtime_error(std::string("native GR postops launch: ") + cudaGetErrorString(error));
+        basalt::throw_runtime("native GR postops launch: %s", cudaGetErrorString(error));
 }
 } // namespace
 

@@ -8,6 +8,8 @@
 #include "basalt/model/flags.hpp"
 #include "basalt/model/pack_json.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 
 namespace basalt::models::hy4flash {
@@ -164,6 +166,16 @@ bool dfly_check_shapes(const std::map<std::string, DflyTensor>& tensors, DflyDim
         }
     }
     return true;
+}
+
+float dfly_sampled_chance(float confidence, float top_prob) {
+    // The heads are correlated. Temper their combined odds and discount for the target's sampling.
+    // Keep finite odds even if the sigmoid or softmax rounded to an endpoint.
+    const float q = std::clamp(top_prob, 1e-6f, 1.0f - 1e-6f);
+    const float c = std::clamp(confidence, 1e-6f, 1.0f - 1e-6f);
+    const float yes = std::cbrt(c * q);
+    const float no = std::cbrt((1.0f - c) * (1.0f - q));
+    return yes / (yes + 4.f * no);
 }
 
 bool dfly_draft_loop(int n, int32_t anchor, const std::function<bool(int, int32_t, int32_t&, float&, bool&)>& step, int32_t* ids,

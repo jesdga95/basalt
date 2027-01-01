@@ -3,8 +3,9 @@
 // its thread. land() lets the serving thread wait until no stage 1 is open before the caches or the slots move.
 #pragma once
 
+#include "basalt/platform/clock.hpp"
+
 #include <algorithm>
-#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>

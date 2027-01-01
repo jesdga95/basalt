@@ -2,13 +2,13 @@
 // platform_memory_test (CPU only, no GPU, no model).
 #include "memory_test_fixture.hpp"
 
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/working_set.hpp"
 
 #include "basalt/platform/file.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

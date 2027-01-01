@@ -121,15 +121,17 @@ inline float qsa_rms_eps() { return 1e-6f; }
 /// constant is what that config's `freq_base` defaults to and what CLI `--rope-freq-base` overrides.
 inline double qsa_freq_base() { return 1e7; }
 
-/// The selection width: `min(n_kv, idx_top_k + idx_block - 1)`.
-///
-/// The `r - 1 = 3` is not slack, it is the incomplete tail: the budget is whole blocks PLUS whatever cells do
-/// not fill one.  So "selection skipped when context <= 2,048" would be conservative by two - the source's
-/// own bound is 2,051.  Below the bound the selection is
-/// the IDENTITY, which `topk_512` is required to reproduce exactly rather than approximately.
+/// Maximum row stride, including space for the longest unfinished block.
+inline int64_t qsa_selection_capacity(const QsaShapes& s) {
+    return (s.idx_top_k / s.idx_block) * s.idx_block + s.idx_block - 1;
+}
+
+/// The completed blocks consume the budget. The visible unfinished block is always included.
 inline int64_t qsa_selection_width(int64_t n_kv, const QsaShapes& s) {
-    const int64_t w = s.idx_top_k + s.idx_block - 1;
-    return n_kv < w ? n_kv : w;
+    const int64_t tail = n_kv % s.idx_block;
+    const int64_t budget = qsa_selection_capacity(s) - (s.idx_block - 1);
+    const int64_t complete = n_kv - tail;
+    return (complete < budget ? complete : budget) + tail;
 }
 
 /// THE PER-TOKEN VALUES EVERY QSA KERNEL NEEDS, IN DEVICE MEMORY.
@@ -328,7 +330,7 @@ void qsa_gate_apply(const float* attn, const float* q_full, const QsaShapes& s, 
 void qsa_index_step(const float* pooled, const float* q_idx, const float* bias, const QsaShapes& s,
                     const int32_t* step, int64_t max_blocks, float* cell_scores, void* stream);
 
-/// `cap` must be `qsa_selection_width(kTopkMaxCells, s)` - the largest width the kernel can ever write.
+/// `cap` must be `qsa_selection_capacity(s)` - the largest width the kernel can ever write.
 void topk_512_step(const float* cell_scores, const QsaShapes& s, int64_t cap, const int32_t* step,
                    int32_t* ids, void* stream);
 

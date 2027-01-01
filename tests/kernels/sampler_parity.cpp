@@ -10,6 +10,8 @@
 // against either order.
 #include "sampler_parity.hpp"
 
+#include <random>
+
 using namespace sampler_parity_test;
 
 // Fused vs unfused greedy top-prob: sample_greedy_top_prob against sample_tokens + row_top_prob + map_ids, the

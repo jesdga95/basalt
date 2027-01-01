@@ -9,10 +9,10 @@ import time
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlsplit
-from serve.adapted import base_of, on_replica
+from serve.adapted import AdaptedService, base_of, on_replica, route_chat
 from serve.api.logs import stream_logs
 from serve.api.responses import error_body as responses_error_body
-from serve import ROOT
+from serve import web_files
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, QueueFull, QueueTimeout, ServerPaused, ServerStarting)
@@ -20,134 +20,28 @@ from serve.security import (frame_ancestors, host_allowed, key_matches, may_edit
                             peer_of, remote_reason)
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
-from serve.prompt import ContextOverflow
+from serve.prompt import ContextOverflow, replace_surrogates
 from serve.router import POOL_PREFIX_CHARS, Router
 from serve.session_dates import session_date_kw
 from serve.startup import RETRY_AFTER_S
 from serve.service_core import QUEUE_BEAT_S
 from serve.service import Service
+from serve.util.console import tagged
 from serve.util.ui_state import stream_state
-from serve.handler_body import BadBody, _json_object, body_reading
-from serve.handler_chat import ChatRoutes
+from serve.handler_body import HTTP_HEAD_S, BadBody, _json_object, body_reading
+from serve.handler_chat import ChatRoutes, json_bytes
 from serve.handler_pages import CONFIG_ROUTES, CONTROL_BODY_MAX, page_routes
 from serve.handler_raw import RawRoutes, stream_request
 from serve.handler_server import Server, _server, listen_socket, serve_http
 from serve.api.openapi import docs_page, spec as openapi_spec
+from serve.image_ids import owner as image_owner
 
 
-# Routes that answer only a POST. A GET on one is a client that probed the address (a connectivity check from an
-# editor or an HTTP tool) rather than a path that does not exist, so it is told the method, not "not found" (#1220).
-POST_ONLY_PATHS = frozenset({
-    "/v1/chat/completions", "/v1/completions", "/v1/completions/stream", "/v1/messages", "/v1/messages/count_tokens",
-    "/v1/responses", "/tokenize", "/detokenize", "/api/v1/generate", "/api/extra/generate/stream",
-    "/api/extra/tokencount",
-})
-# OpenAI families this server has no route of at all: any path in one - the family or anything under it - is refused
-# as not implemented (501), the same way, rather than as an unknown URL. A family it partly serves is not here
-# (/v1/chat/completions, /v1/completions, /v1/responses, /v1/messages, /v1/models); their unserved subpaths, like
-# stored chat completions, stay unknown URLs.
-NOT_IMPLEMENTED_FAMILIES = (
-    "/v1/assistants", "/v1/audio", "/v1/batches", "/v1/chatkit", "/v1/containers", "/v1/conversations",
-    "/v1/embeddings", "/v1/evals", "/v1/files", "/v1/fine-tunes", "/v1/fine_tuning", "/v1/images",
-    "/v1/moderations", "/v1/organization", "/v1/realtime", "/v1/skills", "/v1/threads", "/v1/uploads",
-    "/v1/vector_stores", "/v1/videos", "/v1/webhooks",
+from serve.handler_routes import (
+    BOTH_PATHS, DRAIN_BODY_S, HTTP_BODY_S, KEEP_ALIVE_S, MODEL_PATHS, NOT_IMPLEMENTED_FAMILIES, OWN_PAGE_ROUTES,
+    POST_ONLY_PATHS, TURN_POLL_S, V1_V1_ALIASES, WEB_PATHS, WEB_PREFIXES, _CORS_HEADER_RE, _serves,
+    api_origin_script, request_path, starting_guard, unimplemented_family,
 )
-
-
-def unimplemented_family(path: str) -> str | None:
-    """The OpenAI family `path` belongs to that this server does not implement, or None.  Segment-wise: `/v1/files`
-    answers for `/v1/files/file-1/content` and not for `/v1/filestore`."""
-    return next((f for f in NOT_IMPLEMENTED_FAMILIES if path == f or path.startswith(f + "/")), None)
-# The model's routes outside /v1/: like /v1/*, a foreign page's POST to one is refused when the server has no API key
-MODEL_PATHS = frozenset({
-    "/tokenize", "/detokenize", "/apply-template", "/api/v1/generate", "/api/extra/generate/stream",
-    "/api/extra/tokencount",
-})
-# Routes that mutate server/model state: require JSON + same-origin (or trusted origin) before reading any body
-OWN_PAGE_ROUTES = {
-    "/api/monitor/clear": "the request monitor can be cleared",
-    "/sleep": "the model can be put to sleep or woken",
-    "/wake": "the model can be put to sleep or woken",
-    "/pause": "the server can be paused and resumed",
-    "/unload": "the model can be loaded or unloaded",
-    "/load": "the model can be loaded or unloaded",
-    "/v1/load": "the model can be loaded or unloaded",
-    "/v1/unload": "the model can be loaded or unloaded",
-    "/models/load": "the model can be loaded or unloaded",
-    "/models/unload": "the model can be loaded or unloaded",
-    "/api/pricing": "pricing can be changed",
-    "/api/totals-reset": "totals can be reset",
-    "/v1/vram": "the VRAM reserve can be changed",
-    "/v1/trace": "a trace dump can be written",
-    "/v1/cache/clear": "the conversation cache can be emptied",
-    "/api/salty/propose": "a config change can be proposed",
-    "/api/salty/save": "the config can be changed",
-    **CONFIG_ROUTES,
-}
-_CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
-TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
-# The longest a connection may stay silent before its handler thread gives it up. Without one, a client whose
-# connection died without a close (a laptop sleeping, a link dropping mid-body) left the thread blocked in
-# rfile.read() for the life of the server: the request never reached the engine and the thread was lost. It is a
-# per-read deadline, not a total one - a slow client that keeps sending bytes is never cut off. A header read that
-# expires is ended by handle_one_request itself; a body that stops arriving is the 408 in _body. The request line and
-# headers, which come before any authentication, also have a total deadline (handler_body.HTTP_HEAD_S).
-HTTP_BODY_S = 60.0
-# A refusal's drain holds the connection this long for a body that stops arriving, as _control_body does.
-DRAIN_BODY_S = 2.0
-# Anthropic clients add /v1/messages to their base URL themselves, so a base URL that already ends in /v1 makes them
-# post /v1/v1/messages. These two paths mean the same as the real ones; nothing else is aliased.
-V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens"}
-# The page and its own data: with --web-port split from --port, these routes live on the web listener and the API
-# listener answers 404 for them (a client with the key through a tunnel must not open the monitor), while the web
-# listener answers 404 for the client APIs. The model controls (/load, /v1/load, /sleep, /wake, ...) belong to the
-# page: they stay on the web listener, and the page reaches the client APIs on the API origin it is given. The health
-# checks answer on both: a proxy in front of the API reads them as much as a watcher of the page does.
-WEB_PATHS = frozenset({
-    "", "/api-monitor", "/status",
-    "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
-    "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
-    "/api/salty/propose", "/api/salty/save", *CONFIG_ROUTES,
-    "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
-    "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
-})
-WEB_PREFIXES = ("/web/", "/fonts/")
-BOTH_PATHS = frozenset({"/health", "/api/health", "/openapi.json", "/docs", "/redoc"})
-
-
-def _serves(path: str, surface) -> bool:
-    """Whether this listener answers `path`: one socket (surface None) answers everything; split, the page's own
-    routes answer on the web listener and the client APIs on the API listener, each 404ing the other's."""
-    if (path == "/api/config" or path.startswith("/api/config/")) and path not in CONFIG_ROUTES:
-        return False
-    if surface is None or path in BOTH_PATHS:
-        return True
-    web = path in WEB_PATHS or path.startswith(WEB_PREFIXES)
-    return web if surface == "web" else not web
-
-
-def request_path(target: str) -> str:
-    """The route of a request target: no query, no trailing slash, and a doubled /v1 of the two Anthropic paths undone."""
-    path = target.split("?")[0].rstrip("/")
-    return V1_V1_ALIASES.get(path, path)
-
-
-def starting_guard(method):
-    """A route that needs a model the server has not registered yet answers 503 with Retry-After."""
-    def guarded(self):
-        try:
-            return method(self)
-        except ServerStarting as e:
-            self._starting(e)
-    return guarded
-
-
-def api_origin_script(api_host: str | None, api_port: int) -> bytes:
-    """The script that tells a page on the web listener where the client APIs are: the host the browser used for the
-    page (a LAN address, a host name, localhost), or `api_host` when the API listens on an address of its own."""
-    host = json.dumps(api_host).replace("<", "\\u003c")
-    return (f'<script>window.BT_API_ORIGIN = location.protocol + "//" + ({host} || location.hostname) + ":{api_port}/";'
-            f'</script>\n').encode()
 
 
 def make_handler(target: Service | Router, surface=None, web_port=None, api_script=b""):
@@ -174,6 +68,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
         # not here: x-client-request-id, which identifies one request and would give every turn a session of its own.
         SESSION_HEADERS = ("x-opencode-session-id", "x-opencode-session", "x-llm-flow-id", "x-claude-code-session-id",
                            "x-session-id", "x-session-affinity", "x-grok-conv-id", "x-grok-session-id")
+        # Codex names its conversations with these; they are generic names, so anything above wins.  The thread is
+        # one agent of a session, so it comes first
+        CODEX_SESSION_HEADERS = ("thread-id", "session-id")
 
         def _session_id(self, req) -> str | None:
             """The conversation this request belongs to, or None when it names no session (admission is prompt-only)."""
@@ -184,7 +81,13 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if v:
                     return v
             v = req.get("session_id") if isinstance(req, dict) else None
-            return v if isinstance(v, str) and v else None
+            if isinstance(v, str) and v:
+                return v
+            for h in self.CODEX_SESSION_HEADERS:
+                v = (self.headers.get(h) or "").strip()
+                if v:
+                    return v
+            return None
 
         def _pin_session(self) -> bool:
             """Per-request opt-in (`x-session-conversations: 1`): keep this session pinned to a single slot."""
@@ -201,6 +104,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             """A chat response names its request id."""
             if self.live is not None:
                 self.send_header("X-Request-Id", self.live.id)
+                if isinstance(self.svc, AdaptedService) and self.svc.adapter:
+                    self.send_header("X-Basalt-Adapter", self.svc.adapter)
+            if getattr(self, "_image_session", None):
+                self.send_header("X-Basalt-Image-Session", self._image_session)
             super().end_headers()
 
         def _open_live(self, rid: str, req: dict, session=None) -> None:
@@ -209,6 +116,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
 
         def parse_request(self):
             """Without an API key, check the Host header (DNS-rebinding protection); a key makes the check moot."""
+            self._new_request()
             if not super().parse_request():
                 return False
             host = self.headers.get("Host")
@@ -222,6 +130,55 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                              f"name on purpose? Start the server with --allowed-host NAME, "
                              f"or with --api-key KEY, which turns this check off"}})
             return False
+
+        def _new_request(self) -> None:
+            """A connection's next request starts as a first one: HTTP/1.0 that closes, unless a static answer keeps
+            it open; the handler's own timeout per read (the class attribute, 60 s by default); no image session
+            of the last request. Its request line is read before this runs, under the deadline that _static set
+            (or setup's, for a first request)."""
+            self.protocol_version = "HTTP/1.0"
+            self.close_connection = True
+            self.connection.settimeout(self.timeout)
+            self._image_session = None
+
+        def _static(self, asset, ctype: str, cache: str, headers=None) -> None:
+            """A file or page of the console: 304 when the client has this version, else the body, gzip when the
+            client takes it. Its connection stays open for the next request when the request was HTTP/1.1 with
+            no body and no Connection: close; its next request line gets KEEP_ALIVE_S of idle time, and HTTP_HEAD_S
+            in all."""
+            gz = asset.gz is not None and web_files.accepts_gzip(self.headers.get("Accept-Encoding", ""))
+            etag = f'"{asset.hash}-gz"' if gz else f'"{asset.hash}"'
+            wants = [t.strip().lower() for t in (self.headers.get("Connection") or "").split(",")]
+            # header text the parser left over (a stray CR, a colon-less line) may hold a length it did not read
+            keep = (self.request_version == "HTTP/1.1" and "close" not in wants and not self.headers.defects
+                    and not self.headers.get_payload()
+                    and self.headers.get("Content-Length") is None and self.headers.get("Transfer-Encoding") is None)
+            if keep:
+                self.protocol_version = "HTTP/1.1"
+            body = asset.gz if gz else asset.body
+            not_mod = web_files.not_modified(self.headers.get("If-None-Match"), etag)
+            self.send_response(304 if not_mod else 200)
+            if not not_mod:                             # a 304 has no body, and no length or type of its own (RFC 9110)
+                self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", cache)
+            self.send_header("ETag", etag)
+            self.send_header("Vary", "Accept-Encoding")
+            if gz and not not_mod:
+                self.send_header("Content-Encoding", "gzip")
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            if not not_mod:
+                self.send_header("Content-Length", str(len(body)))
+            if keep:
+                self.send_header("Connection", "keep-alive")
+                self.send_header("Keep-Alive", f"timeout={KEEP_ALIVE_S - 1:g}")  # a second under the real idle wait
+            self.end_headers()
+            if not not_mod:
+                self.wfile.write(body)
+            self.close_connection = not keep
+            if keep:
+                self.connection.settimeout(KEEP_ALIVE_S)
+                self.rfile.raw.deadline = time.monotonic() + HTTP_HEAD_S
 
         def _foreign_page(self) -> bool:
             """Without an API key, refuse a /v1 or MODEL_PATHS POST from another site's page: its Origin must be
@@ -242,15 +199,45 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 return True
             return False
 
+        def _foreign_stream(self) -> bool:
+            """Refuse cross-site SSE reads before opening the stream."""
+            get_all = getattr(self.headers, "get_all", None)
+            raw_sfs = get_all("Sec-Fetch-Site") if get_all is not None else [self.headers.get("Sec-Fetch-Site")]
+            for value in raw_sfs or ():
+                if value and any(part.strip().lower() == "cross-site" for part in value.split(",")):
+                    self._json(403, {"error": {"type": "forbidden", "message": "cross-site stream refused"}})
+                    return True
+            raw_origins = get_all("Origin") if get_all is not None else [self.headers.get("Origin")]
+            for value in raw_origins or ():
+                origin = (value or "").strip()
+                if not origin:
+                    continue
+                if not origin_allowed(origin, self.headers.get("Host"), shared.host_names,
+                                      shared.trusted_origins) and not self._split_page(origin):
+                    self._json(403, {"error": {"type": "forbidden",
+                                               "message": f"cross-origin stream refused for {origin}"}})
+                    return True
+            return False
+
         def _image_access(self):
             """What this request may name as an image, from its own connection."""
             why = "remote-only" if shared.image_sources.remote_only else remote_reason(self.client_address, self.headers)
             return replace(shared.image_sources, local=not why, why=why, peer=peer_of(self.client_address))
 
+        def _route_chat(self, messages):
+            if self.headers.get("X-Basalt-Auto-Adapter", "").lower() != "off":
+                selected = route_chat(self.svc, messages)
+                if selected is not self.svc:
+                    if self.live is not None:
+                        print(tagged("adapter", f"auto {selected.adapter or '[BASE]'}"), flush=True)
+                    self.svc = selected
+
         def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "", forced: bool = False) -> None:
             """Wait for this request's model to be loaded and its turn to come, which may take a swap. A stream gets
             its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone)."""
             live = self.live
+            if messages:
+                self._route_chat(messages)
             prefix = ""
             if live is not None and not live.session and base_of(self.svc) in router.pools:
                 if messages is None:
@@ -307,7 +294,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 asked = "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta"
             self.send_header("Access-Control-Allow-Headers", asked)
             self.send_header("Access-Control-Max-Age", "600")
-            self.send_header("Access-Control-Expose-Headers", "X-Request-Id")    # readable by a page's script
+            self.send_header("Access-Control-Expose-Headers", "X-Request-Id, X-Basalt-Image-Session")
 
         def do_OPTIONS(self):
             # preflights carry no credentials, so no API key check
@@ -323,12 +310,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             path = request_path(self.path)
             err = obj.get("error") if isinstance(obj.get("error"), dict) else {"message": str(obj)}
             if path == "/v1/messages":
-                data = b"event: error\ndata: " + json.dumps({"type": "error", "error": err}, ensure_ascii=False).encode() + b"\n\n"
+                data = b"event: error\ndata: " + json_bytes({"type": "error", "error": err}) + b"\n\n"
             elif path == "/v1/responses":
-                data = b"event: error\ndata: " + json.dumps({"type": "error", "code": err.get("code"), "message": err.get("message")},
-                                                            ensure_ascii=False).encode() + b"\n\n"
+                event = {"type": "error", "code": err.get("code"), "message": err.get("message")}
+                data = b"event: error\ndata: " + json_bytes(event) + b"\n\n"
             else:
-                data = b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n"
+                data = b"data: " + json_bytes({"error": err}) + b"\n\ndata: [DONE]\n\n"
             self.wfile.write(data)
             self.wfile.flush()
 
@@ -349,11 +336,19 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             self._json(503, {"error": {"type": "server_error", "message": str(e)}}, {"Retry-After": str(RETRY_AFTER_S)})
 
         def _json(self, code, obj, headers=None):
+            raw = body = None
+            if not self.sse_open:
+                try:
+                    raw = json.dumps(obj, ensure_ascii=False, allow_nan=False)
+                except (TypeError, ValueError):
+                    if getattr(self, "svc", None) is not None:
+                        self.svc.monitor.json(code, obj)
+                    raise
+                body = raw.encode("utf-8", errors="backslashreplace")
             if getattr(self, "svc", None) is not None:
-                self.svc.monitor.json(code, obj)
+                self.svc.monitor.json(code, obj, encoded=raw)
             if self.sse_open:
                 return self._stream_error(obj)
-            body = json.dumps(obj, ensure_ascii=False).encode()
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self._cors()
@@ -373,7 +368,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             owed to it; a body above the cap is left unread rather than held. A body already read is not read
             again, and a body that stops arriving, or drips, holds the refusal for the control-body deadline in all,
             not the socket's."""
-            if getattr(self, "_body_read", False):
+            if getattr(self, "_body_read", False) or self._awaits_continue():     # the refusal tells it to keep its body
                 return
             timeout = self.connection.gettimeout()
             self.connection.settimeout(DRAIN_BODY_S)
@@ -414,45 +409,34 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 return self._json(404, {"error": {"message": "not found"}})
             if path.startswith("/fonts/"):
                 name = path[len("/fonts/"):]
-                f = ROOT / "serve" / "web" / "fonts" / name
-                if "/" in name or "\\" in name or not name.endswith(".woff2") or not f.is_file():
+                asset = web_files.load(web_files.WEB / "fonts" / name) if "/" not in name and "\\" not in name and name.endswith(".woff2") else None
+                if asset is None:
                     self._json(404, {"error": {"message": "not found"}})
                     return
-                body = f.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "font/woff2")
-                self.send_header("Cache-Control", "max-age=86400")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
+                return self._static(asset, "font/woff2", "max-age=86400")
             if path.startswith("/web/"):
                 name = path[len("/web/"):]
                 types = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                          ".svg": "image/svg+xml", ".png": "image/png", ".webp": "image/webp"}
-                f = ROOT / "serve" / "web" / name
                 ext = os.path.splitext(name)[1]
-                if "/" in name or "\\" in name or ext not in types or not f.is_file():
+                asset = web_files.load(web_files.WEB / name) if "/" not in name and "\\" not in name and ext in types else None
+                if asset is None:
                     self._json(404, {"error": {"message": "not found"}})
                     return
-                body = f.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", types[ext])
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
+                v = parse_qs(urlsplit(self.path).query).get("v", [""])[0]
+                cache = "max-age=31536000, immutable" if v and v == asset.hash else "no-cache"
+                return self._static(asset, types[ext], cache)
             if path == "/openapi.json":                          # the API's own document; inert without a client, like the page
                 build = router.build()
                 return self._json(200, openapi_spec(build["version"] if build else None))
             if path in ("/docs", "/redoc"):
                 return self._html(docs_page(path).encode())
             if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
-                body = (ROOT / "serve" / "web" / "index.html").read_bytes()
-                if api_script:                              # split ports: before any script, where the client APIs are
-                    body = body.replace(b"<script", api_script + b"<script", 1)
-                return self._html(body)
+                asset = web_files.page(api_script)          # api_script: split ports, before any script, where the client APIs are
+                if asset is None:
+                    return self._json(404, {"error": {"message": "not found"}})
+                return self._static(asset, "text/html; charset=utf-8", "no-cache",
+                                    {"Content-Security-Policy": frame_ancestors(shared.trusted_origins)})
             if path == "/api/monitor":
                 if not self._authorized():
                     return
@@ -497,10 +481,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if self._authorized():
                     self._logs()
             elif path == "/api/logs/stream":
-                if self._authorized():
+                if self._authorized() and not self._foreign_stream():
                     stream_logs(self, shared.logs)
             elif path == "/api/state/stream":
-                if self._authorized():
+                if self._authorized() and not self._foreign_stream():
                     stream_state(self, self.server.ui_state,
                                  may_edit(self.client_address, self.headers, shared.api_key, shared.host_names))
             elif path in ("/health", "/api/health"):
@@ -593,17 +577,23 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if path in CONFIG_ROUTES:
                     return self._config_text(path.rpartition("/")[2], req)
                 if path in ("/sleep", "/wake"):
-                    if req and set(req) != {"model"}:
-                        raise ValueError('send an empty JSON object, or {"model": NAME}')
-                    if req:                                     # one model, as idle-sleep: its next request wakes it
+                    if set(req) == {"model"}:                   # one model, as idle-sleep: its next request wakes it
                         router.await_model(req["model"])
                         target = router.service_for(req["model"])
                         if target is None:
                             self._json(404, {"error": {"message": "model not found"}})
                             return
                         result = router.sleep_model(target, wake=path == "/wake")
-                    else:                                       # every loaded model, held until POST /wake
+                    elif path == "/sleep" and set(req) == {"wait_s"}:
+                        seconds = req["wait_s"]
+                        if type(seconds) not in (int, float) or not 0 <= seconds <= 3600:
+                            raise ValueError("wait_s must be a number of seconds from 0 to 3600")
+                        result = router.sleep_control(wait_s=seconds)
+                    elif not req:                               # every loaded model, held until POST /wake
                         result = router.sleep_control(wake=path == "/wake")
+                    else:
+                        extra = ', {"wait_s": SECONDS}' if path == "/sleep" else ""
+                        raise ValueError('send an empty JSON object' + extra + ', or {"model": NAME}')
                     code = (200 if result in ("asleep", "awake") else 409 if result == "busy"
                             else 501 if result == "unsupported" else 503)
                     body = {"status": str(result)}
@@ -657,8 +647,20 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     build = router.build()
                     self._json(200, {"status": result, **target.v1_status(), "engine": build["version"] if build else None})
                     return
+                if path in ("/api/pricing", "/api/totals-reset"):
+                    # A model change since the dialog opened must not redirect an edit to another account.
+                    if "model" in req:
+                        name = req["model"]
+                        if not isinstance(name, str) or not name.strip():
+                            raise ValueError("model: a non-empty model name")
+                        router.await_model(name)
+                        shown = next((s for s in list(router.services) if s.model == name), None)
+                        if shown is None:
+                            self._json(404, {"error": {"message": "model not found"}})
+                            return
+                    else:
+                        shown = router.shown()
                 if path == "/api/pricing":
-                    shown = router.shown()
                     updates: dict[str, float | None] = {}
                     for field in ("cost_input_per_million", "cost_output_per_million",
                                   "cost_cache_write_per_million", "cost_cache_hit_per_million"):
@@ -684,7 +686,6 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self._json(200, {"status": "ok", "changed": list(updates), "totals": totals})
                     return
                 if path == "/api/totals-reset":
-                    shown = router.shown()
                     if not shown.totals_path:
                         self._json(400, {"error": {"message": "no totals file configured"}})
                         return
@@ -757,6 +758,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
                 self.svc.request_ctx.arrived = time.time()   # arrival timestamp for end-to-end / TTFT histograms
                 with document_sources(self._image_access()):   # a document by URL or path follows the image rules
+                    responses = path == "/v1/responses"
+                    if responses or path in ("/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"):
+                        cache = self.svc.image_ids
+                        if cache.requested(req, responses=responses):
+                            scope, self._image_session = image_owner(self.headers, shared.api_key)
+                            req = cache.request(req, scope, self.svc.vision, self._image_access(), responses=responses)
                     if path == "/v1/responses":
                         self._responses(req)
                     elif path == "/v1/chat/completions":
@@ -771,7 +778,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         text = req.get("prompt")
                         if not isinstance(text, str):
                             raise ValueError("prompt: a string")
-                        self._json(200, {"results": [{"value": len(self.svc.tok.encode(text, parse_special=True))}]})
+                        ids = self.svc.tok.encode(replace_surrogates(text), parse_special=True)
+                        self._json(200, {"results": [{"value": len(ids)}]})
                     elif path == "/v1/messages":
                         self._anthropic(req)
                     elif path == "/v1/messages/count_tokens":

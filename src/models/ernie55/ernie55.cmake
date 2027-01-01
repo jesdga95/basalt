@@ -9,7 +9,7 @@ add_library(ernie55_kernels STATIC
     src/models/ernie55/kernels/q8x.cu
 )
 target_include_directories(ernie55_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(ernie55_kernels PUBLIC ${_gpu_runtime_target})
+target_link_libraries(ernie55_kernels PUBLIC $<LINK_ONLY:kernels> ${_gpu_runtime_target})
 
 add_library(model_ernie55 STATIC
     src/models/ernie55/adapter.cpp
@@ -23,9 +23,11 @@ add_library(model_ernie55 STATIC
     src/models/ernie55/session_forward.cpp
     src/models/ernie55/session_moe.cpp
     src/models/ernie55/session_moe_prompt.cpp
+    src/models/ernie55/session_moe_prompt_stq.cpp
     src/models/ernie55/session_prompt.cpp
     src/models/ernie55/session_ring.cpp
     src/models/ernie55/session_state.cpp
+    src/models/ernie55/stq_peer_prefill.cpp
     src/models/ernie55/tokenizer/pretok_ernie55.cpp
 )
 target_include_directories(model_ernie55
@@ -42,6 +44,7 @@ target_link_libraries(model_ernie55 PUBLIC
     kernels
     kernels_cpu
     mmq
+    prefill_stq
     core
     cublas_library
     ${_gpu_runtime_target}
@@ -65,7 +68,7 @@ if(BUILD_TESTING)
     target_include_directories(ernie55_pack_test
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
-    target_link_libraries(ernie55_pack_test PRIVATE model_file platform)
+    target_link_libraries(ernie55_pack_test PRIVATE model_file kernels_cpu platform)
     basalt_cpu_test(NAME ernie55_pack_test COMMAND ernie55_pack_test)
 
     add_executable(ernie55_context_policy_test

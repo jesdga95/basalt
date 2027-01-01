@@ -575,8 +575,11 @@ uint64_t ElasticArray::shared_bytes() const {
 uint64_t ElasticArray::unique_bytes(std::unordered_set<unsigned long long>& seen) const {
     if (plain_) return backed_;
     uint64_t b = 0;
-    for (const Extent& e : extents_)
-        if (e.page && seen.insert(e.page->handle).second) b += e.bytes;
+    for (const Extent& e : extents_) {
+        if (!e.page) continue;
+        // A page with use_count() == 1 belongs solely to this extent and cannot appear in any other ElasticArray.
+        if (e.page.use_count() == 1 || seen.insert(e.page->handle).second) b += e.bytes;
+    }
     return b;
 }
 

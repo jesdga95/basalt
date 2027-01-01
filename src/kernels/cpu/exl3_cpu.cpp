@@ -181,7 +181,11 @@ void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3A
             return;
         }
     }
-    if (isa == Exl3Isa::avx2 || isa == Exl3Isa::avx512) {
+    if (isa == Exl3Isa::avx512) {
+        exl3_detail::prep_avx512(x, suh_f16, n, a);
+        return;
+    }
+    if (isa == Exl3Isa::avx2) {
         exl3_detail::prep_avx2(x, suh_f16, n, a);
         return;
     }
@@ -207,7 +211,6 @@ void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3A
             }
             int16_t* qp = a.qp[8 * b + kt];
             for (int s = 0; s < 32; ++s) qp[s] = q[kExl3Slot[s]];
-            std::memcpy(a.qi + 16 * (8 * b + kt), q, 32);
         }
         a.qs[b] = qs;
         sum = std::fma((float) qs, a.d[b], sum);
@@ -253,7 +256,11 @@ void exl3_finish(Exl3Isa isa, float* v, const uint8_t* svh_f16, int r0, int r1) 
             return;
         }
     }
-    if (isa == Exl3Isa::avx2 || isa == Exl3Isa::avx512) {
+    if (isa == Exl3Isa::avx512) {
+        exl3_detail::finish_avx512(v, svh_f16, r0, r1);
+        return;
+    }
+    if (isa == Exl3Isa::avx2) {
         exl3_detail::finish_avx2(v, svh_f16, r0, r1);
         return;
     }

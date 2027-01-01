@@ -50,6 +50,8 @@ What it changes depends on the model:
   dispatch.
 - Batch rounds (`src/program/serve/batch_round.cpp`): the fixed rules replace measured rounds, for the models that measure
   rounds: DeepSeek V4.1 and Mistral 5.
+- Mistral 5: a prompt's chunks copy in every expert the card lacks. Otherwise a short read lets the CPU pool compute some of them,
+  chosen by measured times, and the pool rounds differently. `--diag-tier-frozen` does the same.
 - Flash-Next and Qwen4-35B-A3B only: adaptive swaps take their next phase at each round, the expert split plans with the link
   rate the driver reports instead of a probe, the prompt split's stage cut is not retuned, and the elastic KV plans from the
   free VRAM at startup.

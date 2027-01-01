@@ -11,6 +11,7 @@
 #include "basalt/core/ram_table.hpp"
 #include "basalt/core/shared_ram.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/platform/file.hpp"
@@ -21,12 +22,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <random>
 #include <thread>
@@ -108,6 +109,45 @@ void coalescing(const TestFile& f) {
     check(completed == 1, "a coalesced group completes once");
     check(loader.run(plan, err) && completed == 2, "each run counts its own pieces");
     check(std::memcmp(dst.data(), f.bytes.data() + 4096, 8000) == 0, "coalesced bytes");
+}
+
+// Reads whose memory another thread is still backing: they wait for it, follow a span that landed elsewhere than planned,
+// and fail the run when nothing could back it.
+void host_spans(const TestFile& f) {
+    constexpr uint64_t kBytes = (18ull << 20) + 77;
+    std::vector<uint8_t> planned(2 * kBytes, (uint8_t) 0xEE), other(kBytes + 1, (uint8_t) 0xEE);
+    for (uint8_t* second : {planned.data() + kBytes, other.data(), (uint8_t*) nullptr}) {
+        std::shared_ptr<HostSpan> spans[2];
+        LoadPlan plan;
+        for (size_t i = 0; i < 2; ++i) {
+            spans[i] = std::make_shared<HostSpan>(planned.data() + i * kBytes);
+            LoadItem it;
+            it.file = plan.file(f.path);
+            it.off = 5 + i * kBytes;
+            it.bytes = kBytes;
+            it.host = planned.data() + i * kBytes;
+            it.span = spans[i];
+            plan.add(it);
+        }
+        check(plan.items().size() == 2, "host spans: ranges of two spans stay two");
+        std::thread backing([&] {
+            for (size_t i = 0; i < 2; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                spans[i]->backed(i == 0 ? planned.data() : second);
+            }
+        });
+        Loader loader(4);
+        std::string err;
+        const bool ok = loader.run(plan, err);
+        backing.join();
+        check(ok == (second != nullptr), "host spans: a run ends as its spans were backed");
+        check(ok || err.find("host memory") != std::string::npos, "host spans: a span nothing backs is named");
+        if (!ok) continue;
+        check(std::memcmp(planned.data(), f.bytes.data() + 5, kBytes) == 0, "host spans: a span where it was planned");
+        check(std::memcmp(second, f.bytes.data() + 5 + kBytes, kBytes) == 0, "host spans: a span's bytes where it landed");
+        check(other[kBytes] == 0xEE, "host spans: a read stays in its span");
+        std::fill(planned.begin(), planned.end(), (uint8_t) 0xEE);
+    }
 }
 
 // The bar's share per destination comes from the plan: what each item counts, summed where it lands, the main card
@@ -663,15 +703,24 @@ void shared_ram_region() {
     const std::string fail_key = SharedRamRegion::make_key(group, "tst", 0xfedcba9876543210ull);
     SharedRamRegion abort_owner;
     check(abort_owner.open(fail_key, kCap, "abort region") && abort_owner.is_owner(), "SharedRamRegion abort owner open");
-    std::atomic<bool> abort_att_res{true};
+    // A late thread can create a new region if the owner closes first. Admission runs with the mapping held.
+    std::promise<bool> mapped;
+    auto attached = mapped.get_future();
+    bool abort_att_res = true;
     std::thread abort_att([&] {
         SharedRamRegion att;
-        abort_att_res.store(att.open(fail_key, kCap, "abort region"));
+        bool admitted = false;
+        abort_att_res = att.open(fail_key, kCap, "abort region", /*defer_attach=*/false, [&](bool creating, uint64_t) {
+            admitted = true;
+            mapped.set_value(!creating);
+            return true;
+        });
+        if (!admitted) mapped.set_value(false);   // open failed before admission
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const bool was_attacher = attached.get();
     abort_owner.close();
     abort_att.join();
-    check(!abort_att_res.load(), "SharedRamRegion attacher fails cleanly when owner closes before mark_ready");
+    check(was_attacher && !abort_att_res, "SharedRamRegion attacher fails cleanly when owner closes before mark_ready");
 }
 
 void descriptor(const TestFile& f) {
@@ -692,6 +741,35 @@ void descriptor(const TestFile& f) {
     basalt::platform::close_fd(fd);
 }
 
+void retained_descriptor(const TestFile& f) {
+    using basalt::platform::OpenedFile;
+    std::weak_ptr<const OpenedFile> hold;
+    std::vector<uint8_t> dst(100000);
+    {
+        Loader loader;
+        {
+            const auto file = OpenedFile::open(f.path);
+            check(file != nullptr, "open the owned descriptor");
+            if (!file) return;
+            hold = file;
+            LoadPlan source;
+            LoadItem it;
+            it.file = source.file(f.path, file);
+            it.off = 5000;
+            it.bytes = dst.size();
+            it.host = dst.data();
+            source.add(it);
+            LoadPlan plan;
+            plan.append(source);
+            std::string err;
+            check(loader.run(plan, err) && std::memcmp(dst.data(), f.bytes.data() + 5000, dst.size()) == 0,
+                  "an appended plan reads the owned descriptor");
+        }
+        check(!hold.expired(), "the loader cache retains the descriptor after the plan releases it");
+    }
+    check(hold.expired(), "destroying the loader releases the cached descriptor");
+}
+
 void page_cache_policy() {
     constexpr uint64_t GiB = 1ull << 30;
     constexpr uint64_t kUnlimited = ~uint64_t{0};
@@ -708,6 +786,12 @@ void page_cache_policy() {
           "page cache policy rejects insufficient headroom with host allocations");
     check(!page_cache_fits(UINT64_MAX - 10, 20, UINT64_MAX, UINT64_MAX), "page cache policy guards sum overflow");
     check(!page_cache_fits(UINT64_MAX - GiB, 0, UINT64_MAX, UINT64_MAX), "page cache policy guards margin overflow");
+    const uint64_t prev_reserve = basalt::platform::ram_reserve();
+    basalt::platform::set_ram_reserve(~uint64_t{0} >> 1);
+    uint64_t avail_out = 1;
+    check(!should_keep_page_cache(2 * GiB, 0, &avail_out) && avail_out == 0,
+          "should_keep_page_cache honors ram_reserve headroom");
+    basalt::platform::set_ram_reserve(prev_reserve);
 }
 
 }  // namespace loader_test
@@ -720,6 +804,7 @@ int main() {
     host_ranges(f, 1);
     host_ranges(f, 8);
     coalescing(f);
+    host_spans(f);
     shares_by_target();
     ram_table(f);
     ram_table_shared(f);
@@ -733,6 +818,7 @@ int main() {
     memory_sources(f);
     steps(f);
     descriptor(f);
+    retained_descriptor(f);
     page_cache_policy();
     device(f);
     pinned_fallback(f);

@@ -1,0 +1,48 @@
+{
+  "submitter": "qni-live",
+  "date": "2026-12-24",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX PRO 4500 Blackwell",
+      "vram_gib": 32,
+      "power_w": 200,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 55.8,
+      "sm_mhz": 2820,
+      "mem_mhz": 14000
+    },
+    {
+      "name": "RTX PRO 4500 Blackwell",
+      "vram_gib": 32,
+      "power_w": 200,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.0,
+      "sm_mhz": 2797,
+      "mem_mhz": 14000
+    }
+  ],
+  "ram_gib": 61,
+  "cpu": "AMD Ryzen Threadripper 7960X, 24 cores",
+  "ram_gbps": 135.8,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 14889.3,
+  "prefill_64k_tps": 25582.6,
+  "decode_tps": 666.4,
+  "decode_conv_tps": 352.9,
+  "decode_struct_tps": 871.7,
+  "decode_prose_tps": 314.3,
+  "accept_conv_pct": 57.7,
+  "accept_struct_pct": 94.1,
+  "accept_prose_pct": 50.0,
+  "draft_len_conv": 2.5,
+  "draft_len_struct": 7.0,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0,1 --gpu-mode split --max-context 66661 --kv int8",
+  "notes": "Swift-Qwen4-35B-A3B-NVFP4 Multilingual-Fix pack (CreeJee), not stock Qwen4"
+}

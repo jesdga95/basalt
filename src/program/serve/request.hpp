@@ -1,7 +1,10 @@
 // src/program/serve/request_base.hpp - one request's state and the phases every model shares.
 #pragma once
 
+#include "prefix_anchor.hpp"
 #include "state.hpp"
+
+#include <span>
 
 namespace basalt::program::serve {
 
@@ -78,7 +81,8 @@ protected:
     basalt::program::ScriptGuard script_guard{};
     bool grammar_dead{};   // the grammar allowed no token: the reply ends as an error
     int64_t grammar_resamples{};
-    basalt::program::PplGate* ppl{};
+    basalt::program::PplGate::Session* ppl{};
+    std::unique_ptr<basalt::program::PplGate::Session> ppl_own{};
     bool bad{};
     std::vector<int32_t> ids32{};
     Clock::time_point r0{};
@@ -108,7 +112,9 @@ protected:
     basalt::core::ConversationCache::Match parked{};
     std::optional<basalt::core::SavedConversation> incoming{};
     bool incoming_lent{};   ///< the incoming RAM image remains available to other requests
+    uint64_t incoming_since{};   ///< when the incoming image left its tier: what is parked after it stays while room is made for it
     void return_incoming();
+    void put_incoming_back();
     /// The incoming image's K/V while a disk read has left it in its files (see disk_kv_in_files).
     std::unique_ptr<basalt::core::ConversationKvRead> incoming_kv{};
     /// The incoming image goes, with what holds its K/V.
@@ -121,6 +127,7 @@ protected:
     basalt::core::ConversationStore::Match on_disk{};
     bool from_disk{};
     bool room_admitted_{true};
+    int64_t admit_reused_{-1};   ///< prefix tokens already known reused when admit_room() runs (-1: query held_tokens)
     Clock::time_point restore_t0{};
     int64_t read_from{};
 
@@ -163,13 +170,15 @@ protected:
     /// not continue the conversation it found token for token (it resumed from a checkpoint, or read from the start).
     bool turn_anchor{};
     int64_t root_at{};
+    int64_t user_at{};
     int64_t document_at{-1};
     int64_t media_at{};
     int64_t media_prefix_at{};
+    int64_t picture_gone{-1};   ///< find_picture_gone(), before the restore
     std::vector<int64_t> shared_at;
     /// Whether the read stops at `to` to save a conversation checkpoint.
     bool part_checkpoint(int64_t to) const {
-        return to == turn_at || to == root_at || to == document_at || to == media_at || to == media_prefix_at ||
+        return to == turn_at || to == root_at || to == user_at || to == document_at || to == media_at || to == media_prefix_at ||
                stride_checkpoint(to) || std::binary_search(shared_at.begin(), shared_at.end(), to);
     }
     /// The read's stops inside its long text parts (stride_stops), ascending.
@@ -190,11 +199,15 @@ protected:
     Clock::time_point read_t0{};   ///< the RESUME that starts the read: the net read's clock starts here
     /// The net prompt read: from that RESUME to the read's end, without the restore's time.
     double read_ms{};
-    bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
+    bool starts_with(std::span<const int32_t> pre, const std::vector<ImgKey>& pre_imgs);
+    /// How a held conversation and its pictures meet this prompt; `shared`: the ids the two share from the start.
+    HeldMeet meets(std::span<const int32_t> held, const std::vector<ImgKey>& held_imgs, int64_t& shared) const;
     /// The prompt, with the ids a held conversation wrote standing for the tokens that spell the same bytes.
     void respell_prompt();
-    /// Shifts model-specific media placement entries after respell_prompt() resizes the text before the first image.
-    virtual void shift_media(int64_t) {}
+    /// Where this prompt parts from a conversation held here at a picture its client took out (picture_left_out), -1: none.
+    int64_t find_picture_gone() const;
+    /// respell_prompt() has moved the pictures (`req_imgs`): a request's own list of them follows.
+    virtual void place_media() {}
     Flow restore();
     Flow parse();
     Flow prepare_prompt();
@@ -229,6 +242,8 @@ protected:
     virtual Flow set_sampling() = 0;
     virtual void limit_parts() {}
     virtual void prompt_parts_begin() {}
+    virtual void prompt_sfx_begin() {}
+    virtual void prompt_sfx_end() {}
     virtual Flow read_to(int64_t to) = 0;
     virtual Flow prompt_end() { return Flow::proceed; }
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.
@@ -258,8 +273,14 @@ protected:
     /// Whether a conversation on disk is read with its K/V left in its files, for restore_image to copy into the
     /// session from there (incoming_kv); asked with whether RAM admits its whole image.
     virtual bool disk_kv_in_files(bool) const { return false; }
+    /// Reads the conversation of `m` from the disk tier into `out` (incoming_kv when `in_files`); `ok` as
+    /// ConversationStore::load returns. `bytes`: the RAM the admission allowed the read.
+    virtual Flow load_disk(const basalt::core::ConversationStore::Match& m, uint64_t bytes, bool in_files,
+                           basalt::core::SavedConversation& out, std::string& error, bool& ok);
     virtual void adopt_checkpoints() {}
     virtual void retain_image() {}
+    /// `incoming` was restored and goes back to the cache: the park of this conversation may take its K/V over.
+    virtual void lend_image() {}
     virtual bool session_reset() { return true; }
     virtual void draft_begin() {}
     virtual void prompt_parts_reset() {}

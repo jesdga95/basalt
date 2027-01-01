@@ -87,6 +87,15 @@ compile takes up to about 1 GB); give the number, as in `cmake --build build -j 
 
 The generator is fixed when a build folder is first configured: to change it, configure into a new folder or delete the old one.
 
+## Building often
+
+[ccache](https://ccache.dev) keeps compiled objects across build folders and worktrees; name it for all three languages:
+`-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache`. Without a
+launcher, GCC builds load the standard library from one precompiled header (`cmake/precompiled_header.cmake`); ccache cannot
+see through it, so a launcher turns it off. Without one, files that belong together are also compiled as one
+(`cmake/batches.cmake`), so a name that a file keeps to itself must not appear in its neighbours; `tools/check_batches.py
+build` says which ones do.
+
 ## Optional host optimizations
 
 These three settings are disabled by default and work independently on Linux with GCC for C, C++ and the nvcc host passes.
@@ -126,7 +135,7 @@ run the BOLT steps starting with the `bolt-instrument` build, replacing `build-b
 ## Building only some models
 
 `-DBASALT_MODELS=<ids>` takes a semicolon list of architecture ids or `all` (the default). `all` includes new models
-automatically and skips deprecated architectures. Only selected adapters are registered. They can share libraries.
+automatically and skips deprecated architectures. Use the IDs below. Selecting one ID includes all models in its row.
 
 Qwen3.6-35B-A3B is deprecated. Use [Qwen4-35B-A3B](models/qwen4-35b-a3b.md) or explicitly include `qwen35moe` to run
 an existing pack. Both Qwen3.6-27B and Qwen3.8-27B still use `qwen35` in the default build.
@@ -135,20 +144,22 @@ an existing pack. Both Qwen3.6-27B and Qwen3.8-27B still use `qwen35` in the def
 | --- | --- |
 | Qwen3.8-Flash-Next, Qwen4-35B-A3B | `qwen4exp` |
 | DeepSeek-V4.1-Flash | `deepseek41` |
-| Qwen3.8-27B | `qwen35` |
-| Qwen3.6-35B-A3B (deprecated) | `qwen35moe` |
-| Hy4-flash | `hy4flash` |
+| Qwen3.6-27B, Qwen3.8-27B | `qwen35` |
+| Qwen3.6-35B-A3B (deprecated, opt-in) | `qwen35moe` |
+| Hy4-flash, Hy4.1-flash | `hy4flash` |
 | Inkling 2 Mini | `inkling2` |
 | ERNIE-5.5-Flash | `ernie55` |
 | Gemma 4 | `gemma4` |
 | GLM-5.3-Flash | `glm5next` |
+| Mistral 5 Nano | `mistral5` |
+| Muse Glimmer 1.5 | `museglimmer` |
 
 ```sh
 cmake -S . -B build -DBASALT_MODELS=qwen4exp                  # Flash-Next and Qwen4-35B-A3B only
 cmake -S . -B build -DBASALT_MODELS=deepseek41                # DeepSeek only
 cmake -S . -B build -DBASALT_MODELS=qwen35                    # dense 27B models
 cmake -S . -B build -DBASALT_MODELS=qwen35moe                 # Qwen3.6-35B-A3B only
-cmake -S . -B build -DBASALT_MODELS=hy4flash                  # Hy4-flash only
+cmake -S . -B build -DBASALT_MODELS=hy4flash                  # Hy4-flash and Hy4.1-flash
 cmake -S . -B build -DBASALT_MODELS=inkling2                  # Inkling 2 Mini only
 cmake -S . -B build -DBASALT_MODELS=ernie55                   # ERNIE-5.5-Flash only
 cmake -S . -B build "-DBASALT_MODELS=qwen4exp;deepseek41"     # a list; quote the semicolon

@@ -1,5 +1,6 @@
 // src/models/ernie55/session_decode.cpp - ERNIE-5.5-Flash session: decode windows, the drafter's calls, prefill chunks and resampling.
 #include "models/ernie55/session_internal.hpp"
+#include "basalt/core/head_draws.hpp"
 
 namespace basalt::models::ernie55 {
 
@@ -201,9 +202,10 @@ model::Result ErnieSession::prefill_chunk(const model::PrefillRequest& r) {
     }
 
     const int total = r.total_tokens > 0 ? r.total_tokens : r.n_tokens;
-    const bool want_mmq = total > kMaxDecodeWindow && prefill::mmq::built() &&
-                          prefill::mmq::fits(kTypeMXFP4, 2 * g_.n_ff_exp) &&
-                          prefill::mmq::fits(kTypeMXFP4, g_.n_latent);
+    const bool want_mmq = total > kMaxDecodeWindow &&
+                          (m_.has_stq_layers() ||
+                           (prefill::mmq::built() && prefill::mmq::fits(kTypeMXFP4, 2 * g_.n_ff_exp) &&
+                            prefill::mmq::fits(kTypeMXFP4, g_.n_latent)));
     if (want_mmq && prompt_rows_ == 0) {
         if (!open_prompt(total, err)) {
             basalt::log::warn("basalt ernie55", "prompt MMQ staging unavailable (%s); falling back to decode path",
@@ -263,7 +265,7 @@ model::Result ErnieSession::resample_row(int row, const uint32_t* allow_mask, co
     kernels::SamplerParams sp = sampling_;
     sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
     sp.allow_mask = allow_mask ? d_mask_ : nullptr;
-    sp.counter += (uint64_t) row;
+    sp.counter = core::redraw_counter(sp.counter + (uint64_t) row, allow_mask != nullptr, bias != nullptr);
     const int32_t* hrow = history_len_ > 0 ? d_hist_ + (size_t) row * (size_t) history_len_ : nullptr;
     kernels::sample_tokens(d_logits_ + (size_t) row * g_.n_vocab, 1, g_.n_vocab, hrow, history_len_, sp, d_picks_,
                            stream_);

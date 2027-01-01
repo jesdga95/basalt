@@ -117,6 +117,7 @@ __device__ __forceinline__ int tail_list_filters(float* x, int* ids, int k, int 
                 if ((float) scr[i] < thresh) { n_keep = i; break; }
         }
         n_keep = __shfl_sync(kFullMask, n_keep, 0);
+        __syncwarp();
     }
     if (p.tfs_z > 0.0f && p.tfs_z < 1.0f && n_keep > 2) {
         softmax_into(n_keep);
@@ -133,6 +134,7 @@ __device__ __forceinline__ int tail_list_filters(float* x, int* ids, int k, int 
             }
         }
         n_keep = __shfl_sync(kFullMask, n_keep, 0);
+        __syncwarp();
     }
     if (p.typical_p > 0.0f && p.typical_p < 1.0f && n_keep > 1) {
         softmax_into(n_keep);
@@ -167,6 +169,7 @@ __device__ __forceinline__ int tail_list_filters(float* x, int* ids, int k, int 
             n_keep = j;
         }
         n_keep = __shfl_sync(kFullMask, n_keep, 0);
+        __syncwarp();
     }
     return n_keep;
 }
@@ -230,19 +233,25 @@ __device__ __forceinline__ void tail_temp_stage(float* x, int n_keep, const Samp
                 entropy -= q * ::log(q);
             }
         entropy = __shfl_sync(kFullMask, entropy, 0);
+        __syncwarp();
         const float normalized = (float) entropy / logf((float) n_keep);   // max_entropy = -log(1/n_keep)
         const float dyn = p.dyna_low + (p.dyna_high - p.dyna_low) * powf(normalized, p.dyna_exp);
         scale = 1.0f / fmaxf(dyn, 1e-6f);
     }
-    if (scale != 1.0f)
-        for (int i = 0; i < n_keep; ++i) x[i] *= scale;
+    if (scale != 1.0f) {
+        __syncwarp();
+        for (int i = lane; i < n_keep; i += 32) x[i] *= scale;
+        __syncwarp();
+    }
     if (p.smooth_factor > 0.0f) {
         const float h = x[0];
         const float kq = (3.0f - p.smooth_curve) * 0.5f, sq = (p.smooth_curve - 1.0f) * 0.5f;
-        for (int i = 0; i < n_keep; ++i) {
+        __syncwarp();
+        for (int i = lane; i < n_keep; i += 32) {
             const float d = x[i] - h;
             x[i] = -(kq * p.smooth_factor * d * d) + (sq * p.smooth_factor * d * d * d) + h;
         }
+        __syncwarp();
     }
 }
 
@@ -264,7 +273,7 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
     if (p.top_p < 1.0f) {
         float mx = sel_logit[0];
         for (int i = 1; i < n_keep; ++i) mx = fmaxf(mx, sel_logit[i]);
-        for (int i = lane; i < n_keep; ++i) ex[i] = exp((double) sel_logit[i] - (double) mx);
+        for (int i = lane; i < n_keep; i += 32) ex[i] = exp((double) sel_logit[i] - (double) mx);
         __syncwarp();
         double sum = 0.0;
         if (lane == 0)

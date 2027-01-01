@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 
+from serve.adapted import base_of
 from serve.service_core import REQUESTS_SHOWN
 from serve.service_status import pool_kv
 
@@ -30,6 +31,7 @@ class RouterStatus:
         return [{**row, "id": offset + row["id"]} for row in rows]
 
     def slot_rows(self, svc):
+        svc = base_of(svc)
         if svc not in self.pools:
             return svc.slot_table()[0] if svc.loaded() else []
         return [row for replica, offset in self._slot_offsets(svc).items() if replica.loaded()
@@ -40,6 +42,7 @@ class RouterStatus:
         (the console, /metrics without a model): with several models loaded, the generation rate is all of theirs, and
         `live.models` and `loaded_requests` give each loaded model's own run and recent requests."""
         m = svc.metrics(include_slots=True) if include_slots else svc.metrics()
+        svc = base_of(svc)     # keep the requested name in engine.model, but use its base's pool and queue
         if svc in self.pools:
             replicas = [m, *(r.metrics(include_slots=True) if include_slots else r.metrics() for r in self.pools[svc][1:])]
             live = [r["live"] for r in replicas]
@@ -64,6 +67,16 @@ class RouterStatus:
             rates = [r["tok_s"] for r in live if r["tok_s"] is not None]
             m["live"]["tok_s"] = round(sum(rates), 1) if rates else None
             if model_queue:
+                # Prometheus counts all reporting engines. The console keeps the primary's own gap history and clock.
+                gaps = [(offsets[r], s["gaps"]) for r, s in zip(self.pools[svc], replicas) if s["gaps"] is not None]
+                if gaps:
+                    m["gaps"] = {
+                        "counts": {cause: sum(g["counts"][cause] for _, g in gaps) for cause in gaps[0][1]["counts"]},
+                        "slots": {str(offset + int(slot)): ms for offset, g in gaps for slot, ms in g["slots"].items()},
+                        "gap_max_ms": max(g["gap_max_ms"] for _, g in gaps),
+                        "decode_busy_s": sum(g["decode_busy_s"] for _, g in gaps),
+                        "decode_tokens": sum(g["decode_tokens"] for _, g in gaps),
+                    }
                 m["engine"] = dict(m["engine"])
                 for key in ("ram_experts_mib", "resident_budget_requested_bytes"):
                     values = [replica["engine"].get(key) for replica in replicas]
@@ -117,6 +130,7 @@ class RouterStatus:
 
     def prom_snapshot(self, svc) -> dict:
         """Prometheus snapshot for `svc`, summing engine-scoped counters across pooled replicas."""
+        svc = base_of(svc)
         snap = svc.prom_snapshot()
         if svc not in self.pools:
             return snap

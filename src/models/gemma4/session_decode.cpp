@@ -2,6 +2,9 @@
 // on a window's rows, and the assistant drafter's drafts.
 #include "models/gemma4/session_internal.hpp"
 
+#include "basalt/core/capture_or_direct.hpp"
+#include "basalt/core/load_progress.hpp"
+
 namespace basalt::models::gemma4 {
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
@@ -29,8 +32,11 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 return {model::Status::Error, "gemma4: the window failed"};
             continue;
         }
+        err.clear();
         const int32_t* p = draw(r, t0, head, err, stream_);
-        if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the pick failed"};
+        if (!p) return {model::Status::Error, model::pick_failure_message("gemma4", nullptr, err)};
+        if (const cudaError_t se = core::window_sync::host_sync(stream_); se != cudaSuccess)
+            return {model::Status::Error, model::pick_failure_message("gemma4", "host sync", {}, cudaGetErrorString(se))};
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
         if (last && r.logits &&
@@ -138,13 +144,16 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 
 // the KV format and the experts' placement (a community row reads both); a dense model has no expert to spill
 std::string Session::info_words() const {
-    const std::string kv = m_.kv_type() == KvType::F8 ? "kv=fp8" : "kv=fp16";
+    const std::string kv = m_.kv_type() == KvType::F4 ? "kv=nvfp4" : m_.kv_type() == KvType::F8 ? "kv=fp8" : "kv=fp16";
+    const std::string room = m_.elastic_room_bytes() > 0
+        ? " " + core::kv_room_word(core::LoadProgress::cuda(m_.device()), m_.elastic_room_bytes(), m_.elastic_room_tokens()) : std::string();
     core::ExpertTier* t = m_.tier();
-    return t ? "expert_slots=" + std::to_string(t->gpu_slots()) + " expert_slots_primary=" + std::to_string(t->slots()) +
-                   " ram_experts_mib=" + std::to_string(t->ram_bytes() >> 20) + " " + kv + " " + program::spill_words(t->spill())
-             : kv + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes() + (m_.embedding_in_ram() ? 0 : m_.embedding_bytes())) +
-                   " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.embedding_in_ram() ? m_.embedding_bytes() : 0) + " " +
-                   program::spill_words({});   // dense: the weights on the card and the embedding in RAM, as the dense stack reports
+    return (t ? "expert_slots=" + std::to_string(t->gpu_slots()) + " expert_slots_primary=" + std::to_string(t->slots()) +
+                    " ram_experts_mib=" + std::to_string(t->ram_bytes() >> 20) + " " + kv + " " + program::spill_words(t->spill())
+              : kv + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes() + (m_.embedding_in_ram() ? 0 : m_.embedding_bytes())) +
+                    " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.embedding_in_ram() ? m_.embedding_bytes() : 0) + " " +
+                    program::spill_words({})) +
+           room;   // dense: the weights on the card and the embedding in RAM, as the dense stack reports
 }
 
 // A dense pack's weights as the server's map: each layer's projection bytes, all on the one card (a pack with routed
@@ -158,12 +167,34 @@ bool Session::weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vecto
     return true;
 }
 
-// SLEEP / WAKE: every weight stays on the card, so the session has nothing to lend: ok, no slots, SLEEP goes on to the
-// driver, and the off-card doorbell thread parks while asleep.
-model::Result Session::set_low_memory(bool low, int64_t&) {
-    if (TierExperts* ex = m_.experts(); ex && !low) ex->set_parked(false);
+// SLEEP / WAKE: a dense pack has no expert tier to lend; a pack with routed experts lends its VRAM expert copies on
+// SLEEP (keeping any card or file homes intact) and restores them on WAKE, while parking the off-card doorbell thread.
+model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
+    core::ExpertTier* t = m_.tier();
+    TierExperts* ex = m_.experts();
+    if (ex && !low) ex->set_parked(false);
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the session stream failed"};
-    if (TierExperts* ex = m_.experts(); ex && low) ex->set_parked(true);
+    if (!t) return {};
+    std::string err;
+    const auto sync_experts = [&]() {
+        if (ex && !ex->prompt_begin(stream_, err)) return false;
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            err = "gemma4: the session stream failed";
+            return false;
+        }
+        return true;
+    };
+    if (!sync_experts()) return {model::Status::Error, err};
+    if (low) {
+        t->lend_all();
+    } else {
+        if (!t->reclaim(err, /*restore=*/true)) return {model::Status::Error, err};
+        if (!t->grow(/*live_fit=*/true))
+            return {model::Status::Error, "gemma4: failed to restore the VRAM expert tier copies"};
+    }
+    if (!sync_experts()) return {model::Status::Error, err};
+    if (ex && low) ex->set_parked(true);
+    expert_slots = t->gpu_slots();
     return {};
 }
 
@@ -198,14 +229,15 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         auto it = ds_.graphs.find(n);
         if (it != ds_.graphs.end()) {
             if (!it->second.launch(stream_, err)) return {model::Status::Error, "gemma4: the drafter: " + err};
-        } else if (ds_.direct.insert(n).second) {
+        } else if (ds_.direct.insert(n).second || ds_.nocapture.count(n) != 0) {
             draft_chain(n);
         } else {
             core::CapturedGraph gr;
-            if (!gr.begin(stream_, err)) return {model::Status::Error, "gemma4: the drafter: " + err};
-            draft_chain(n);
-            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return {model::Status::Error, "gemma4: the drafter: " + err};
-            ds_.graphs.emplace(n, std::move(gr));
+            const core::CaptureRun ran = core::capture_or_direct(gr, stream_, [&] { draft_chain(n); },
+                                                                 [&](std::string& e) { return core::capture_dropped(stream_, e); }, err);
+            if (ran == core::CaptureRun::Failed) return {model::Status::Error, "gemma4: the drafter: " + err};
+            if (ran == core::CaptureRun::Captured) ds_.graphs.emplace(n, std::move(gr));
+            else ds_.nocapture.insert(n), note_no_graph();
         }
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("gemma4: the drafter: ") + e.what()};

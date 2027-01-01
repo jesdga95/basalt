@@ -1,21 +1,22 @@
 // src/program/serve/request_parse.cpp - request parse operations.
+#include "err_line.hpp"
 #include "request.hpp"
 #include "basalt/core/progress.hpp"
 #include "../cli/tokens.hpp"
 #include "logprobs.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 namespace basalt::program::serve {
 
 Flow Request::parse() {
-    runtime_.stop_req.store(false);   // a STOP that arrived between requests is stale
     {
         std::lock_guard<std::mutex> lock(runtime_.ram_stop_mu);
         runtime_.ram_stop_reason.clear();
     }
     runtime_.err.clear();
-    if (!parse_begin()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }   // (batch windows swap the draft K/V)
+    if (!parse_begin()) { emit_err("%s", runtime_.err.c_str()); return Flow::error; }   // (batch windows swap the draft K/V)
     geni = runtime_.line.rfind("GENI ", 0) == 0;
     if (!geni && runtime_.line.rfind("GEN ", 0) != 0) {
         std::printf("ERR expected: GEN <max_new> <id,id,...>, GENI <max_new> <file> <id,id,...> or GENT <max_new> <nbytes> + text\n");
@@ -77,11 +78,12 @@ Flow Request::parse() {
         for (;;) {
             while (*endp == ' ') ++endp;
             const char* start = endp;
+            // The first word without '=' may be the whole comma-separated prompt.
+            const size_t eq = std::strcspn(start, " =");
+            if (start[eq] != '=') break;
+            endp += eq + 1;
             while (*endp != '\0' && *endp != ' ') ++endp;
-            if (endp == start) break;
             const std::string tok(start, (size_t) (endp - start));
-            const size_t eq = tok.find('=');
-            if (eq == std::string::npos) { endp = const_cast<char*>(start); break; }
             const std::string key = tok.substr(0, eq);
             const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
             if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
@@ -280,7 +282,7 @@ Flow Request::parse() {
         basalt::log::warn("basalt grammar", "the request has a grammar but this engine runs with --grammar off; ignored");
     }
     size_t sg_start = ids.size() > 512 ? ids.size() - 512 : 0;
-    uint16_t sys_scripts = 0;
+    uint16_t extra_scripts = 0;
     if (runtime_.o.turn_token >= 0) {
         for (size_t i = ids.size(); i-- > 0;) {
             if (ids[i] != runtime_.o.turn_token) continue;
@@ -289,6 +291,10 @@ Flow Request::parse() {
                 (runtime_.o.system_role_token >= 0 && next == runtime_.o.system_role_token))
                 continue;
             sg_start = i;
+            if (req_script_filter == CommonOptions::ScriptFilter::auto_mode && runtime_.script_vocab) {
+                extra_scripts = translation_script(ids.data() + i + 1, ids.size() - i - 1, runtime_.o.reply_role_token >= 0,
+                                                   [&](int32_t id) { return runtime_.token_bytes(id); });
+            }
             break;
         }
         if (runtime_.o.system_role_token >= 0 && runtime_.script_vocab) {
@@ -298,12 +304,12 @@ Flow Request::parse() {
                 for (size_t j = i + 2; j < ids.size(); ++j) {
                     if (ids[j] == runtime_.o.turn_token) { sys_end = j; break; }
                 }
-                sys_scripts |= runtime_.script_vocab->prompt_scripts(ids.data() + i, sys_end - i);
+                extra_scripts |= runtime_.script_vocab->prompt_scripts(ids.data() + i, sys_end - i);
             }
         }
     }
     script_guard.begin(req_script_filter, runtime_.script_vocab.get(), ids.data() + sg_start, ids.size() - sg_start,
-                       sys_scripts);
+                       extra_scripts);
 
     grammar_resamples = 0;
     grammar_dead = false;
