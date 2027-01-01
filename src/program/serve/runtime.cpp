@@ -337,6 +337,21 @@ void Runtime::shed_if_low() {
     }
     if (drop == shed_drop) return;
     shed_drop = drop;
+    // Reclaim clean file-mapped model pages before evicting parked conversations: returning those pages to the OS
+    // loses no cached state and can lift the guard back to Ok on its own.
+    {
+        const uint64_t pre_view = basalt::platform::available_memory();
+        basalt::platform::ram_guard_reclaim_now();
+        basalt::platform::ram_guard_refresh();
+        const uint64_t post_view = basalt::platform::available_memory();
+        if (post_view > pre_view && post_view - pre_view > (32ull << 20))
+            basalt::log::info("basalt serve", "RAM guard: reclaimed %llu MiB of mapped model view (%llu MiB free now)",
+                              (unsigned long long) ((post_view - pre_view) >> 20),
+                              (unsigned long long) (post_view >> 20));
+        if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok &&
+            !basalt::platform::ram_guard_commit_low())
+            return;
+    }
     if (conversations) {
         const size_t parked = conversations->size();
         const size_t freed = conversations->clear();
@@ -356,6 +371,7 @@ void Runtime::shed_if_low() {
                           pooled >> 20);
     const uint64_t before = basalt::platform::available_memory();
     basalt::platform::release_free_heap();
+    basalt::platform::ram_guard_refresh();
     const uint64_t after = basalt::platform::available_memory();
     basalt::log::info("basalt serve", "RAM guard: free heap returned to the OS, %lld MiB free now (%+lld MiB)",
                       (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
@@ -466,6 +482,12 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
     c.used = ++check_clock;
     const uint64_t saved_turn = c.source == ConvCheckpoint::kTurnEnd ? c.used : 0;
     checks.push_back(std::move(c));
+    // A batch admission's chain feeds a slot holding kSlotCheckpoints (root + two turn ends / user_at + turn_at);
+    // keep at least that many entries even when --prompt-cache is 2 so the rollback checkpoint survives into the slot.
+    const int64_t chain_cap =
+        o.prompt_cache >= 2 && admit_slot >= 0
+            ? std::max<int64_t>(o.prompt_cache, (int64_t) basalt::program::conv_cache::kSlotCheckpoints)
+            : o.prompt_cache;
     for (;;) {   // the strides have a count of their own: --prompt-cache counts the others
         size_t victim = chain_stride_victim(checks);
         if (victim == checks.size()) {
@@ -476,7 +498,7 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
                     stamps.push_back(checks[i].used);
                     at.push_back(i);
                 }
-            if ((int) at.size() <= o.prompt_cache) break;
+            if ((int) at.size() <= chain_cap) break;
             const auto pos_of = [&](size_t raw) {
                 const auto it = std::find(at.begin(), at.end(), raw);
                 return it == at.end() ? at.size() : (size_t) (it - at.begin());
@@ -484,7 +506,7 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
             const size_t root = pos_of(checkpoint_root(checks));
             const size_t anchor = pos_of(checkpoint_anchor(checks));
             victim = at[basalt::program::conv_cache::eviction_victim(
-                stamps.data(), stamps.size(), o.prompt_cache, root < at.size() ? root : 0, anchor)];
+                stamps.data(), stamps.size(), chain_cap, root < at.size() ? root : 0, anchor)];
         }
         if (ckd_inflight(checks[victim].state_a.data())) {
             ckd_finish();   // a failed save drops its own checkpoint: look again
@@ -508,9 +530,10 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
         return false;
     }
     c.state_a.resize(rs.bytes());
-    std::memcpy(c.state_a.data(), rs.head.data(), rs.head.size());
+    uint8_t* const to_host = c.state_a.edit();
+    std::memcpy(to_host, rs.head.data(), rs.head.size());
     // each card's part on its own device
-    const std::vector<basalt::core::SaveSegment> seg{{c.state_a.data() + rs.head.size(), rs.regions}};
+    const std::vector<basalt::core::SaveSegment> seg{{to_host + rs.head.size(), rs.regions}};
     // every caller drains the pending save first (ckd_finish), so nothing but this checkpoint's own part is in flight here
     if (!rs.regions.empty() && !ckd.save(seg, (cudaStream_t) rs.stream, c.state_a.data(), err)) return false;
     // a later card's part can fail while an earlier one is still on its way into these bytes, and the caller destroys
@@ -530,7 +553,7 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
     if (!rs.peer_regions.empty()) {
         const basalt::core::OnDevice on(rs.peer_device);
         ckd_peer_dev = rs.peer_device;
-        const std::vector<basalt::core::SaveSegment> ps{{c.state_a.data() + rs.head.size() + rs.regions_bytes(), rs.peer_regions}};
+        const std::vector<basalt::core::SaveSegment> ps{{to_host + rs.head.size() + rs.regions_bytes(), rs.peer_regions}};
         if (!ckd_peer.save(ps, (cudaStream_t) rs.peer_stream, c.state_a.data(), err)) {
             std::string fe;
             settle(fe);
@@ -550,7 +573,7 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
         }
         const basalt::core::OnDevice on(later.device);
         ckd_further_dev[fi] = later.device;
-        const std::vector<basalt::core::SaveSegment> later_seg{{c.state_a.data() + skip, later.regions}};
+        const std::vector<basalt::core::SaveSegment> later_seg{{to_host + skip, later.regions}};
         if (!ckd_further[fi].save(later_seg, (cudaStream_t) later.stream, c.state_a.data(), err)) {
             std::string fe;
             settle(fe);
@@ -618,15 +641,6 @@ bool Runtime::slot_turn_checkpoint(int b) {
     return true;
 }
 
-namespace {
-// A checkpoint's running-state bytes, every card's part.
-uint64_t state_bytes(const ConvCheckpoint& c) {
-    uint64_t n = c.state_a.size() + c.state_b.size() + c.state_c.size() + c.state_d.size() + c.state_e.size();
-    for (const ConvCheckpoint& p : c.stage_parts) n += state_bytes(p);
-    return n;
-}
-}  // namespace
-
 void Runtime::trim_check_pool(bool strides_only, uint64_t saved_turn) {
     if (checks_read) return;
     for (;;) {   // the pool every chain shares: the solo session's, the one a request in another slot set aside, every slot's
@@ -641,7 +655,7 @@ void Runtime::trim_check_pool(bool strides_only, uint64_t saved_turn) {
             roots.push_back(checkpoint_root(*chains[i]));
             for (const ConvCheckpoint& k : *chains[i]) {
                 stamps[i].push_back(k.used);
-                held_bytes += state_bytes(k);
+                held_bytes += k.state_bytes();
             }
             held += chains[i]->size();
         }

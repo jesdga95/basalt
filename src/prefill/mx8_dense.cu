@@ -83,7 +83,7 @@ struct Args {
     TmaDesc tm[1 + kDenseMaxOut];   // the activation codes, then each segment's weight codes (or paired code/scale maps)
     Seg seg[kDenseMaxOut];
     const uint8_t* a_scale;         // [tokens][cols / 32] UE8M0
-    uint8_t* relu2_scales;          // [tokens][rows / 32] UE8M0 (when RELU2)
+    uint8_t* relu2_scales;          // [tokens][rows / 32] UE8M0 (when RELU2, or the fused SwiGLU)
     float relu2_cap;                // soft clamp for squared ReLU (when RELU2)
     int nseg, ntok, tok_tiles, row_tiles, group, k_tiles, tiles, bf16;   // k_tiles: blocks (128 K) a row
 };
@@ -91,6 +91,15 @@ struct Args {
 __device__ __forceinline__ float fast_tanh(float x) {
     float r;
     asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+// moe_mxfp8's fast_sigmoid (its SwiGLU's sigmoid), so the fused SwiGLU's bits are that product's
+__device__ __forceinline__ float fast_sigmoid(float x) {
+    float t, e, d, r;
+    asm("mul.rn.ftz.f32 %0, %1, 0fBFB8AA3B;" : "=f"(t) : "f"(x));
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(t));
+    asm("add.rn.ftz.f32 %0, %1, 0f3F800000;" : "=f"(d) : "f"(e));
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(d));
     return r;
 }
 
@@ -132,12 +141,15 @@ __device__ __forceinline__ void tma_load_3d(void* destination, const CUtensorMap
 
 // The whole product for the tiles of CTA `cta` of `ctas` (tiles cta, cta + ctas, ...): the producer warp's copies, the
 // consumers' mma chains and stores. `raw`: the dynamic shared memory, 1024-byte aligned (the 128-byte swizzle's atoms).
-template <class C, bool RELU2 = false, bool PAIRS = false>
+template <class C, bool RELU2 = false, bool PAIRS = false, bool SWIGLU = false>
 __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, unsigned char* raw) {
     static_assert(!(RELU2 && PAIRS), "paired layout is used only on plain dense outputs");
     static_assert(!PAIRS || BR * BW >= 16384 + 512, "paired 8-tile codes (16384 B) + scales (512 B) fit one stage");
     constexpr int BT = C::BT, WT = C::WT, WR = C::WR, NT = C::NT, WTOK = C::WTOK, WROW = C::WROW, MT = C::MT, MR = C::MR;
     constexpr int ACT = C::ACT;
+    static_assert(!(SWIGLU && (RELU2 || PAIRS)), "the fused SwiGLU is its own epilogue");
+    static_assert(!SWIGLU || (WR == 2 && WROW == 64 && MR == 8),
+                  "the SwiGLU epilogue: a warp pairs 64 weight rows (gate, then up) into 32 outputs");
     unsigned char* act = raw;
     unsigned char* wt = raw + ACT;
     std::uint64_t* full = reinterpret_cast<std::uint64_t*>(raw + ACT + WGT);
@@ -152,7 +164,7 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
         si = 0;
         for (int i = 1; i < p.nseg; ++i)
             if (rt >= p.seg[i].tile0) si = i;
-        row0 = (rt - p.seg[si].tile0) * BR;
+        row0 = (rt - p.seg[si].tile0) * (SWIGLU ? BR / 2 : BR);   // SwiGLU: 64 outputs a tile, 128 weight rows
         tok0 = tt * BT;
     };
     if (threadIdx.x == 0) {
@@ -189,6 +201,10 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
                                     full + st);
                     ft::tma_load_2d(wt + st * BR * BW, reinterpret_cast<const CUtensorMap*>(&p.tm[1 + si]),
                                     (kt * BLK) & ~15, row0, full + st);
+                    // the up rows of the same outputs into the stage's upper half: the box is 64 rows, the total as before
+                    if constexpr (SWIGLU)
+                        ft::tma_load_2d(wt + st * BR * BW + (BR / 2) * BW, reinterpret_cast<const CUtensorMap*>(&p.tm[1 + si]),
+                                        (kt * BLK) & ~15, p.seg[si].rows + row0, full + st);
                 }
             }
         }
@@ -223,6 +239,7 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
             const unsigned char* as = act + st * BT * BK;
             unsigned sfb[MR];
             const unsigned char* ws = nullptr;
+            const unsigned char* wrow[MR];   // a tile row's first weight row of the stage (the unpaired layout)
             if constexpr (PAIRS) {
                 const unsigned char* ws_sc = wt + st * BR * BW + 16384;
 #pragma unroll
@@ -237,10 +254,12 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
                 }
             } else {
                 // this warp's 64 weight rows of the stage, row g of each 8-row tile: the scale word at 4 kt mod 16
-                ws = wt + st * BR * BW + (wrw * WROW + g) * BW + ((kt * BLK) & 15);
+                ws = wt + st * BR * BW + (wrw * (SWIGLU ? WROW / 2 : WROW) + g) * BW + ((kt * BLK) & 15);
 #pragma unroll
                 for (int mr = 0; mr < MR; ++mr) {
-                    const unsigned v = *reinterpret_cast<const uint32_t*>(ws + mr * 8 * BW);
+                    // SwiGLU: tile rows 0 .. 3 the gate (this warp's 32 rows), 4 .. 7 the up of the same outputs
+                    wrow[mr] = (SWIGLU && mr >= MR / 2) ? ws + (BR / 2) * BW + (mr - MR / 2) * 8 * BW : ws + mr * 8 * BW;
+                    const unsigned v = *reinterpret_cast<const uint32_t*>(wrow[mr]);
                     sfb[mr] = v & ~__vcmpeq4(v, 0xffffffffu);   // a NaN scale byte (0xFF) as 0x00, as moe_mxfp8 takes it
                 }
             }
@@ -265,7 +284,7 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
                 } else {
 #pragma unroll
                     for (int mr = 0; mr < MR; ++mr) {
-                        const unsigned char* r = ws + mr * 8 * BW + 4 + ks * 32 + 4 * q;
+                        const unsigned char* r = wrow[mr] + 4 + ks * 32 + 4 * q;
                         bb[mr][0] = *reinterpret_cast<const uint32_t*>(r);
                         bb[mr][1] = *reinterpret_cast<const uint32_t*>(r + 16);
                     }
@@ -289,8 +308,51 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
             if (lane == 0) ft::cta_mbarrier_arrive(empty + st);
         }
         const Seg& sg = p.seg[si];
-        const int rw = row0 + wrw * WROW;
-        if constexpr (RELU2) {
+        const int rw = row0 + wrw * (SWIGLU ? WROW / 2 : WROW);
+        if constexpr (SWIGLU) {
+            // acc[mt][0 .. 3] a token's 32 gate values, acc[mt][4 .. 7] the up values of the same outputs: the SwiGLU as
+            // moe_mxfp8::run writes it (g sigmoid(g) u, once rounded to FP16), quantized as quantize_f16 does
+            const int64_t F = sg.rows;
+            uint8_t* out_codes = static_cast<uint8_t*>(sg.dst);
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int tk = tok0 + wtk * WTOK + mt * 16 + g + h * 8;
+                    const bool live = tk < p.ntok;
+                    float v[8];
+                    float amax = 0.0f;
+#pragma unroll
+                    for (int r = 0; r < 4; ++r)
+#pragma unroll
+                        for (int e = 0; e < 2; ++e) {
+                            const float gv = acc[mt][r][2 * h + e];
+                            const float raw = __fmul_rn(__fmul_rn(gv, fast_sigmoid(gv)), acc[mt][4 + r][2 * h + e]);
+                            v[2 * r + e] = __half2float(__float2half_rn(raw));
+                            amax = fmaxf(amax, fabsf(v[2 * r + e]));   // signed, as quantize_mxfp8_kernel takes it
+                        }
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                    float inv;
+                    const uint8_t sb = block_scale(amax, inv);
+                    unsigned pp[4];
+#pragma unroll
+                    for (int r = 0; r < 4; ++r)
+                        pp[r] = (unsigned) (uint16_t) __nv_cvt_float2_to_fp8x2(
+                            make_float2(v[2 * r] * inv, v[2 * r + 1] * inv), __NV_SATFINITE, __NV_E4M3);
+                    // the quad's 4 x 4 pairs transposed: one 8-byte store a lane, as the squared-ReLU epilogue
+                    const unsigned odd_q = (unsigned) (q & 1);
+                    const unsigned y01 = __shfl_xor_sync(0xffffffffu, odd_q ? pp[0] : pp[1], 1);
+                    const unsigned r01 = odd_q ? (y01 | (pp[1] << 16)) : (pp[0] | (y01 << 16));
+                    const unsigned y23 = __shfl_xor_sync(0xffffffffu, odd_q ? pp[2] : pp[3], 1);
+                    const unsigned r23 = odd_q ? (y23 | (pp[3] << 16)) : (pp[2] | (y23 << 16));
+                    const bool hi_q = (q & 2) != 0;
+                    const unsigned got = __shfl_xor_sync(0xffffffffu, hi_q ? r01 : r23, 2);
+                    const uint2 packed = hi_q ? make_uint2(got, r23) : make_uint2(r01, got);
+                    if (live) *reinterpret_cast<uint2*>(out_codes + (int64_t) tk * F + rw + q * 8) = packed;
+                    if (live && q == 0) p.relu2_scales[(int64_t) tk * (F >> 5) + (rw >> 5)] = sb;
+                }
+        } else if constexpr (RELU2) {
             static_assert(WROW == 64 && MR == 8, "relu2 epilogue expects 64 rows (2 MXFP8 blocks) per warp");
             const float cap = p.relu2_cap;
             const bool cap16 = (cap == 16.0f);
@@ -407,10 +469,10 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
     }
 }
 
-template <class C, bool RELU2 = false, bool PAIRS = false>
+template <class C, bool RELU2 = false, bool PAIRS = false, bool SWIGLU = false>
 __global__ void __launch_bounds__(C::NT, 1) dense_kernel(const __grid_constant__ Args p) {
     extern __shared__ __align__(1024) unsigned char raw[];
-    dense_tiles<C, RELU2, PAIRS>(p, (int) blockIdx.x, (int) gridDim.x, raw);
+    dense_tiles<C, RELU2, PAIRS, SWIGLU>(p, (int) blockIdx.x, (int) gridDim.x, raw);
 }
 
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
@@ -522,7 +584,7 @@ bool dense_relu2_fits(int64_t cols, const void* w, int64_t rows, const void* out
 }
 
 namespace {
-template <class C, bool RELU2 = false, bool PAIRS = false>
+template <class C, bool RELU2 = false, bool PAIRS = false, bool SWIGLU = false>
 void launch(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t tokens, bool bf16, float relu2_cap,
             uint8_t* relu2_scales, void* stream) {
     static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
@@ -533,7 +595,7 @@ void launch(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t 
         std::exit(1);
     }
     if (!raised[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(dense_kernel<C, RELU2, PAIRS>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM) !=
+        if (cudaFuncSetAttribute(dense_kernel<C, RELU2, PAIRS, SWIGLU>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM) !=
             cudaSuccess) {
             basalt::log::error("basalt", "prefill mxfp8 dense: shared-memory opt-in failed");
             std::exit(1);
@@ -541,7 +603,7 @@ void launch(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t 
         // the swizzled reads need the dynamic shared memory on a 1024-byte boundary; static shared memory in the kernel
         // that is not whole 1024-byte units could move it, so the kernel is checked once here, not on every load
         cudaFuncAttributes fa{};
-        if (cudaFuncGetAttributes(&fa, dense_kernel<C, RELU2, PAIRS>) != cudaSuccess || fa.sharedSizeBytes % 1024 != 0) {
+        if (cudaFuncGetAttributes(&fa, dense_kernel<C, RELU2, PAIRS, SWIGLU>) != cudaSuccess || fa.sharedSizeBytes % 1024 != 0) {
             basalt::log::error("basalt",
                                "prefill mxfp8 dense: %zu bytes of static shared memory break the 1024-byte base",
                                fa.sharedSizeBytes);
@@ -571,14 +633,16 @@ void launch(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t 
     } else {
         for (int i = 0; i < n; ++i) {
             const DenseOut& o = outs[i];
-            tmap(&p.tm[1 + i], o.w, o.rows, row_bytes, row_bytes, BW, BR, CU_TENSOR_MAP_SWIZZLE_NONE);
+            // SwiGLU: the weight is [2 rows][cols] (gate, then up), its boxes 64 rows
+            tmap(&p.tm[1 + i], o.w, SWIGLU ? 2 * o.rows : o.rows, row_bytes, row_bytes, BW, SWIGLU ? BR / 2 : BR,
+                 CU_TENSOR_MAP_SWIZZLE_NONE);
             Seg& sg = p.seg[i];
             sg.dst = o.dst;
             sg.ld = o.ld_dst;
             sg.rows = (int) o.rows;
             sg.tile0 = tiles;
             sg.wide = ((uintptr_t) o.dst & 15) == 0 && (o.ld_dst * (bf16 ? 2 : 4)) % 16 == 0;   // 16-byte runs
-            tiles += (int) ((o.rows + BR - 1) / BR);
+            tiles += (int) ((o.rows + (SWIGLU ? BR / 2 : BR) - 1) / (SWIGLU ? BR / 2 : BR));
         }
     }
     p.a_scale = static_cast<const uint8_t*>(act) + scale_off(tokens, cols);
@@ -594,8 +658,8 @@ void launch(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t 
     // the group's activation codes a quarter of the L2, every token tile when they all fit
     p.group = (int) std::max<int64_t>(1, std::min<int64_t>(p.tok_tiles, (int64_t) l2_bytes() / 4 / ((int64_t) BT * cols)));
     const int grid = std::min(p.tiles, sm_count());
-    dense_kernel<C, RELU2, PAIRS><<<(unsigned) grid, C::NT, C::SMEM, (cudaStream_t) stream>>>(p);
-    ck(RELU2 ? "gemm_relu2_mxfp8" : (PAIRS ? "gemm_paired" : "gemm"));
+    dense_kernel<C, RELU2, PAIRS, SWIGLU><<<(unsigned) grid, C::NT, C::SMEM, (cudaStream_t) stream>>>(p);
+    ck(SWIGLU ? "gemm_swiglu_mxfp8" : RELU2 ? "gemm_relu2_mxfp8" : (PAIRS ? "gemm_paired" : "gemm"));
 }
 }  // namespace
 
@@ -632,6 +696,25 @@ void dense_relu2_mxfp8(const void* w, int64_t rows, int64_t cols, const void* ac
     const DenseOut out = {w, rows, out_mxfp8, rows};
     uint8_t* scales = static_cast<uint8_t*>(out_mxfp8) + scale_off(tokens, rows);
     launch<Tile, true, false>(&out, 1, cols, act, tokens, false, cap, scales, stream);
+}
+
+bool dense_swiglu_fits(int64_t cols, const void* w_gate_up, int64_t n_ff, const void* out_mxfp8) {
+    return cols > 0 && cols % 512 == 0 && n_ff > 0 && n_ff % 128 == 0 && ((uintptr_t) w_gate_up & 15) == 0 &&
+           ((uintptr_t) out_mxfp8 & 15) == 0;
+}
+
+void dense_swiglu_mxfp8(const void* w_gate_up, int64_t n_ff, int64_t cols, const void* act, int64_t tokens,
+                        void* out_mxfp8, void* stream) {
+    if (tokens <= 0) return;
+    if (!dense_swiglu_fits(cols, w_gate_up, n_ff, out_mxfp8) || tokens >= (int64_t) 1 << 24 ||
+        ((uintptr_t) act & 15) != 0) {
+        basalt::log::error("basalt", "prefill mxfp8 dense_swiglu_mxfp8: [%lld x %lld], %lld tokens", (long long) n_ff,
+                           (long long) cols, (long long) tokens);
+        std::exit(1);
+    }
+    const DenseOut out = {w_gate_up, n_ff, out_mxfp8, n_ff};
+    uint8_t* scales = static_cast<uint8_t*>(out_mxfp8) + scale_off(tokens, n_ff);
+    launch<Tile, false, false, true>(&out, 1, cols, act, tokens, false, 0.0f, scales, stream);
 }
 
 }  // namespace basalt::prefill::mxfp8

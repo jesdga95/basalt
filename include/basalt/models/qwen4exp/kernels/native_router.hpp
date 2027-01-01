@@ -5,6 +5,8 @@
 
 namespace basalt::kernels {
 
+struct DmPlan;
+
 // Pinned CUDA topk-moe contract for ONE token, n_expert experts, top k, softmax,
 // no selection bias, lower normalization clamp 2^-14, and scale 1.
 // Reads n_expert finite F32 logits; writes k I32 IDs and k F32 weights. Equal
@@ -30,6 +32,9 @@ struct ResidentPlanArgs {
     long long capx = 0;
     uint32_t* plan_err = nullptr;
     uint32_t* tally = nullptr;   ///< the layer's routed-expert counts [n_expert] (device, added to; null: none kept)
+    uint16_t* xh = nullptr;   ///< optional 2048-wide input in expert f16 pair order, written by the paired router
+    DmPlan* dm_plan = nullptr;   ///< single-GPU device-planned MoE plan (replaces `plan` when non-null)
+    bool sh_sigmoid = false;   ///< apply sigmoid to sh_g before storing (matches dec_moe_combine)
 };
 /// native_router_multi followed by resident_plan over its n_tok * k entries, in one launch with the same outputs
 /// (n_tok * k at most kRoutePlanMax).

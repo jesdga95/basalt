@@ -511,6 +511,7 @@ __device__ __forceinline__ void attend_mma(int t, int h0, int tid, unsigned char
     // address is resolved once per lane, then reused for every part of the row.
     constexpr int kLanes = 8 * G, kParts = 64 / kLanes;
     constexpr bool kFp8Wide = G == 2 && std::is_same_v<C, uint8_t>;
+    constexpr bool kInt8Wide = G == 2 && std::is_same_v<C, RowPacked<KvRow::Int8>>;
     const int c_load = tid / kLanes, part = tid % kLanes;
     uint4 pre[kParts], pre_r;
     float4 pre_s;
@@ -523,6 +524,13 @@ __device__ __forceinline__ void attend_mma(int t, int h0, int tid, unsigned char
             pre[1] = vc ? reinterpret_cast<const uint4*>(row)[16 + part] : make_uint4(0, 0, 0, 0);
             pre_r = (vc && part < 8) ? reinterpret_cast<const uint4*>(row + kFp8RopeOff)[part] : make_uint4(0, 0, 0, 0);
             pre_s = (vc && part == 0) ? *reinterpret_cast<const float4*>(row + kFp8ScaleOff) : make_float4(0.f, 0.f, 0.f, 0.f);
+        } else if constexpr (kInt8Wide) {
+            using K = KvLatent<KvRow::Int8>;
+            const uint8_t* row = cache[cell].bytes;
+            pre[0] = vc ? reinterpret_cast<const uint4*>(row)[part] : make_uint4(0, 0, 0, 0);
+            pre[1] = vc ? reinterpret_cast<const uint4*>(row)[16 + part] : make_uint4(0, 0, 0, 0);
+            pre_r = (vc && part < 8) ? reinterpret_cast<const uint4*>(row + K::rope)[part] : make_uint4(0, 0, 0, 0);
+            pre_s.x = vc ? reinterpret_cast<const float*>(row + K::scales)[part] : 0.f;
         } else {
 #pragma unroll
             for (int i = 0; i < kParts; ++i)
@@ -548,6 +556,23 @@ __device__ __forceinline__ void attend_mma(int t, int h0, int tid, unsigned char
                 *reinterpret_cast<uint4*>(dst + ch * 8) = half8(cache, lo, ch);
                 *reinterpret_cast<uint4*>(dst + ch * 8 + 8) = half8(cache, hi, ch + 1);
             }
+        } else if constexpr (kInt8Wide) {
+            const int hw_root = lane & 16;
+            const float sc0 = __shfl_sync(0xffffffffu, pre_s.x, hw_root + (part >> 1));
+            const float sc1 = __shfl_sync(0xffffffffu, pre_s.x, hw_root + 8 + (part >> 1));
+            const auto cvt4 = [](uint32_t w, float s) -> uint2 {
+                const __half2 h01 = __floats2half2_rn(static_cast<int8_t>(w) * s, static_cast<int8_t>(w >> 8) * s);
+                const __half2 h23 = __floats2half2_rn(static_cast<int8_t>(w >> 16) * s, static_cast<int8_t>(w >> 24) * s);
+                return make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
+            };
+            const auto store16 = [&](uint16_t* out, const uint4& v, float s) {
+                const uint2 a = cvt4(v.x, s), b = cvt4(v.y, s);
+                const uint2 c = cvt4(v.z, s), d = cvt4(v.w, s);
+                *reinterpret_cast<uint4*>(out) = make_uint4(a.x, a.y, b.x, b.y);
+                *reinterpret_cast<uint4*>(out + 8) = make_uint4(c.x, c.y, d.x, d.y);
+            };
+            store16(dst + 16 * part, pre[0], sc0);
+            store16(dst + 256 + 16 * part, pre[1], sc1);
         } else {
 #pragma unroll
             for (int i = 0; i < kParts; ++i) {

@@ -347,7 +347,7 @@ class GpuChoice(unittest.TestCase):
         sent = []
 
         class Eng:
-            def encode_images(self, jobs):
+            def encode_images(self, jobs, **_):
                 sent.append([(i.name, o.name) for i, o in jobs])
                 for _, out in jobs:
                     out.write_bytes(b"sve")

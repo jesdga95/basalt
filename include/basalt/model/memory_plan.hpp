@@ -22,6 +22,9 @@
 namespace basalt::core {
 class ModelFile;
 }
+namespace basalt::platform {
+struct HostMemory;
+}
 
 namespace basalt::model {
 
@@ -65,8 +68,9 @@ struct MemoryAsk {
     LoadRequest req;
     const core::ModelFile* file = nullptr;
     std::vector<CardRoom> cards;
-    uint64_t host_available = 0;            ///< RAM available now (platform::available_memory)
+    uint64_t host_available = 0;            ///< RAM available now (platform::available_memory), with `host_reclaimed`
     std::optional<uint64_t> host_pinnable;  ///< page-locked RAM available now (platform::known_pinnable_memory); nullopt: unknown
+    uint64_t host_reclaimed = 0;            ///< of `host_available`: host RAM the start replaces (--plan-reclaim-mib host:MIB)
     std::string kv;
     int64_t context = 0;
     /// The planner's reads of the pack, shared by this ask's copies (the driver's alternatives).
@@ -104,9 +108,22 @@ struct HostMemory {
     uint64_t ple = 0;              ///< the table in RAM mode, or direct mode's planned row-cache metadata
     uint64_t pinned = 0;           ///< other page-locked buffers: the token embedding, codebooks, checkpoints
     uint64_t pageable = 0;         ///< ordinary (non page-locked) host RAM the start takes, counted apart from `pinned`
-    uint64_t available = 0;        ///< RAM available before the start
+    uint64_t available = 0;        ///< RAM available before the start, with `reclaimed`
+    uint64_t reclaimed = 0;        ///< of `available`: MemoryAsk::host_reclaimed
     uint64_t total() const { return expert_bytes + ple + pinned + pageable; }
 };
+
+/// `bytes` more of host RAM counted free on `ask`, capped at `total` physical RAM when non-zero (0: uncapped).
+void reclaim_host(MemoryAsk& ask, uint64_t bytes, uint64_t total = 0);
+
+/// Populates `ask.host_available`, `ask.host_pinnable`, and `ask.host_reclaimed` from a `HostMemory` snapshot with
+/// `bytes` reclaimed, capped at `total` physical RAM (when non-zero) and every active cgroup/ancestor limit so
+/// `memory.host.available`/`reclaimed` match the effective budget computed by `reclaim_host(HostMemory&, ...)`.
+void reclaim_host(MemoryAsk& ask, const platform::HostMemory& hm, uint64_t bytes, uint64_t total = 0);
+
+/// Applies `bytes` of reclaimed host RAM (--plan-reclaim-mib host:MIB) to a fresh HostMemory reading, capped at
+/// `total` physical RAM (when non-zero) and each active cgroup limit.
+void reclaim_host(platform::HostMemory& hm, uint64_t bytes, uint64_t total = 0);
 
 /// The dry run's answer. An empty `reason` holds a plan; otherwise `reason` says why the model has none.
 struct MemoryPlan {

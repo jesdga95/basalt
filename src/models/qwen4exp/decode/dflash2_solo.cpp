@@ -22,7 +22,7 @@ namespace basalt::core {
 
 // The whole draft with its tokens, positions and draw read from mapped memory as it runs: the anchor and the mask rows, every
 // layer, the head's candidates and the path through them, then the drafts, their chances and the number the host waits for.
-void Dflash2Drafter::emit_solo(int sess, cudaStream_t s) {
+cudaError_t Dflash2Drafter::emit_solo(int sess, cudaStream_t s) {
     const int B = c_.block;
     const int32_t* pos3 = tok_ + B;
     const kernels::PdlScope pdl(true, true);
@@ -32,7 +32,11 @@ void Dflash2Drafter::emit_solo(int sess, cudaStream_t s) {
         kernels::copy_i32_segs_from_mapped(sg, s);
     }
     kernels::copy_bytes_from_mapped(d_solo_draw_, &m_solo_->draw, sizeof(kernels::CandidateDraw), s);
-    native_embed()->gather_dev(tok_, B, x_, s);
+    native_embed()->gather_dev(tok_, 1, x_, s);
+    // The first ungraphed draft already gathered the mask rows. Only the anchor changes.
+    const auto copy = cudaMemcpyAsync(x_ + n_embd_, mask_x_, (size_t) (B - 1) * n_embd_ * sizeof(float),
+                                      cudaMemcpyDeviceToDevice, s);
+    if (copy != cudaSuccess) return copy;
     kernels::RopeSpec rope;
     rope.rot = c_.head_dim;
     rope.theta = c_.theta;
@@ -59,6 +63,7 @@ void Dflash2Drafter::emit_solo(int sess, cudaStream_t s) {
     }
     head_pick(s, nullptr, d_solo_draw_);
     kernels::draft_finish_signal(solo_ids_, conf_, m_solo_->ids, m_solo_->conf, B - 1, &m_solo_->done, &m_solo_->seq, s);
+    return cudaSuccess;
 }
 
 // Session `sess`'s graph, captured on its first use after a draft has run the kernels once; the least recently used session's
@@ -95,11 +100,12 @@ bool Dflash2Drafter::solo_graph(int sess, cudaStream_t s, cudaGraphExec_t& exec,
     cudaError_t e = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
     if (e == cudaSuccess) {
         kernels::pdl_count() = 0;
-        emit_solo(sess, s);
+        const cudaError_t emitted = emit_solo(sess, s);
         const long pdl_n = kernels::pdl_count();
         cudaGraph_t graph = nullptr;
         size_t nodes = 0;
         e = cudaStreamEndCapture(s, &graph);
+        if (e == cudaSuccess) e = emitted;
         if (e == cudaSuccess) (void) cudaGraphGetNodes(graph, nullptr, &nodes);
         if (e == cudaSuccess) e = cudaGraphInstantiateWithFlags(&exec, graph, 0);
         if (e == cudaSuccess) e = cudaGraphUpload(exec, s);
@@ -128,12 +134,12 @@ bool Dflash2Drafter::solo_graph(int sess, cudaStream_t s, cudaGraphExec_t& exec,
 bool Dflash2Drafter::draft_graph(int sess, int32_t anchor, int64_t pos, cudaStream_t s, const kernels::CandidateDraw* draw_in,
                                  bool& launched, std::string& err) {
     const int B = c_.block;
-    if (!graphs_ || !solo_warmed_ || topk_scr_ == nullptr || !graph_position_ok(sess, pos, B)) return true;
+    if (!graphs_ || !solo_warmed_ || !mask_x_set_ || topk_scr_ == nullptr || !graph_position_ok(sess, pos, B)) return true;
     cudaGraphExec_t exec = nullptr;
     if (!solo_graph(sess, s, exec, err)) return false;
     if (exec == nullptr) return true;
     // a window keeps drafts (scored tokens), then the anchor: the one kept token the rows may lack
-    if (vocab_map_.on() && !vocab_map_.send(&anchor, 1, s, "dflash2", err)) return false;
+    if (vocab_map_.on() && !send_vocab(&anchor, 1, s, err)) return false;
     for (int t = 0; t < B; ++t) {
         h_solo_->meta[t] = t == 0 ? anchor : c_.mask_id;
         int32_t* p3 = h_solo_->meta + B + 3 * t;
@@ -144,6 +150,8 @@ bool Dflash2Drafter::draft_graph(int sess, int32_t anchor, int64_t pos, cudaStre
         draw = *draw_in;
         bind_draw_bank(draw, nullptr, 0, B - 1, c_.top_k, q_ids_, q_p_);
     }
+    if (B == 8 && c_.top_k == 16 && pair_weight_ && pairs_ && !draw.q_ids)
+        draw.alternate = m_solo_->alt;
     h_solo_->draw = draw;
     if (++h_solo_->seq == 0u) ++h_solo_->seq;
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -190,7 +198,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     if (!draft_ok(cudaMemcpyAsync(tok_, h_meta_, (size_t) (1 + 3 * B) * 4, cudaMemcpyHostToDevice, s), err)) return false;
     const int32_t* pos3 = tok_ + 1;
     // a window keeps drafts (scored tokens), then the anchor: the one kept token the rows may lack
-    if (vocab_map_.on() && !vocab_map_.send(&anchor, 1, s, "dflash2", err)) return false;
+    if (vocab_map_.on() && !send_vocab(&anchor, 1, s, err)) return false;
     if (!draft_ok(cudaMemcpyAsync(x_ + N, mask_x_, (size_t) D1 * N * 4, cudaMemcpyDeviceToDevice, s), err)) return false;
     kernels::RopeSpec rope;
     rope.rot = c_.head_dim;
@@ -246,6 +254,7 @@ bool Dflash2Drafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n, 
         return false;
     }
     const int n = std::min(drafts(), max_n);
+    alt_ready_ = signalled && h_solo_->draw.alternate;
     std::copy_n(signalled ? h_solo_->ids : h_ids_, n, ids);
     std::copy_n(signalled ? h_solo_->conf : h_conf_, n, conf);
     out_n = n;

@@ -14,6 +14,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -59,7 +60,7 @@ void launch_rows(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
 
 int pair_v8_warps(int n_in) {
     const int nb = n_in / kHad;
-    return nb % 4 == 0 ? 4 : nb % 5 == 0 ? 5 : 8;
+    return nb % 4 == 0 ? 4 : nb % 5 == 0 ? 5 : nb % 6 == 0 ? 6 : 8;
 }
 // launch_pair with the warps the input width takes
 template<class... Rest>
@@ -67,20 +68,45 @@ void launch_pair_warps(const PairV8Args& a, Rest... rest) {
     switch (pair_v8_warps(a.n_in)) {
         case 4: launch_pair<4>(a, rest...); break;
         case 5: launch_pair<5>(a, rest...); break;
+        case 6: launch_pair<6>(a, rest...); break;
         default: launch_pair<8>(a, rest...); break;
     }
 }
 
 // every entry point starts with this (exl3_pair.cuh's files are modules of their own)
-void load_modules() { cuda_launch::load_together<load_pair<4>, load_pair<5>, load_pair<8>, load_pair_rates>(); }
+void load_modules() { cuda_launch::load_together<load_pair<4>, load_pair<5>, load_pair<6>, load_pair<8>, load_pair_rates>(); }
+
+// Minimum band-pair grid size for full-GPU occupancy: 512 blocks on high-SM cards, scaled to 8 blocks/SM
+// (floor 192) on smaller peer GPUs so 2-3 expert batches still take the cp.async band-pair path.
+inline long long pair_v8_bp_min_blocks() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 512;
+    static std::atomic<int> sm_cache[64] = {};
+    int sm = sm_cache[dev].load(std::memory_order_relaxed);
+    if (sm == 0) {
+        if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sm <= 0) return 512;
+        sm_cache[dev].store(sm, std::memory_order_relaxed);
+    }
+    const long long scaled = (long long) sm * 8;
+    return scaled < 512 ? (scaled < 192 ? 192 : scaled) : 512;
+}
 
 void dispatch_pair_v8(const PairV8Args& a, bool low_rate, int wspec, bool force_band_pair, cudaStream_t s) {
-    // Use the band-pair cp.async kernel whenever the band-pair grid stays populated (>= 512 blocks), or when the
+    // Use the band-pair cp.async kernel whenever the band-pair grid stays populated (>= bp_min blocks), or when the
     // caller's combined mixed-window batch already fills that grid (a small per-window subset must not silently drop
     // to the rows kernel). The rows kernel remains the fallback for genuinely small batches / non-32-multiple shapes.
     const int gy = a.total_groups > 65535 ? 65535 : a.total_groups;
+    const long long bp_min = pair_v8_bp_min_blocks();
     const bool use_band_pair =
-        (a.n_out % 32 == 0) && gy > 0 && (force_band_pair || ((long long) a.n_mat * (a.n_out / 32) * gy >= 512));
+        (a.n_out % 32 == 0) && gy > 0 && (force_band_pair || ((long long) a.n_mat * (a.n_out / 32) * gy >= bp_min));
+    if (use_band_pair && !low_rate && wspec == 0) {
+        for (int i = 0; i < a.n_buckets; ++i) {
+            if (a.buckets[i].window == cpu::kStqPairW18Window) {
+                basalt::log::error("basalt", "dispatch_pair_v8: W18 bucket reached WSPEC=0 band-pair kernel");
+                std::exit(1);
+            }
+        }
+    }
     const dim3 grid((unsigned) (a.n_mat * (a.n_out / (use_band_pair ? 32 : 16))), (unsigned) gy);
     launch_pair_warps(a, grid, use_band_pair, low_rate, wspec, s);
 }
@@ -135,7 +161,8 @@ bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_st
 
     const int gy_tot = total > 65535 ? 65535 : total;
     const bool bp_geom = n_out % 32 == 0;
-    const bool bp_total = bp_geom && ((long long) n_mat * (n_out / 32) * gy_tot >= 512);
+    const long long bp_min = pair_v8_bp_min_blocks();
+    const bool bp_total = bp_geom && ((long long) n_mat * (n_out / 32) * gy_tot >= bp_min);
     if (!bp_total) {
         // One v8 rows kernel over all buckets (it handles W16/W18 buckets together); no band-pair grid to populate.
         PairV8Args a = init_args();
@@ -147,9 +174,9 @@ bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_st
         return true;
     }
 
-    // At eight warps, carrying both extractors spills registers on CUDA 13.0.
+    // Carrying both W16 and W18 extractors in WSPEC=0 spills 88 bytes/thread on SM120 / CUDA 13.5 even at 4 warps.
     // Keep W16 and W18 in separate launches without changing the occupancy target.
-    const bool split_windows = h18_c && (low_c || h16_c) && pair_v8_warps(n_in) == 8;
+    const bool split_windows = h18_c && (low_c || h16_c);
     auto launch_subset = [&](int which, bool low_rate, int wspec) {
         PairV8Args a = init_args();
         int pos = 0, nb = 0;
@@ -190,17 +217,8 @@ bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_st
         } else {
             launch_subset(2, false, 16);
         }
-    } else if (low_c == 0 && h16_c == 0) {
-        launch_subset(4, false, 18);  // pure W18: single-window specialized kernel
     } else {
-        // Mixed W16/W18 windows: keep them together in the mixed kernel (full occupancy, one launch), except a
-        // large low-rate subset which takes the LOW_RATE kernel ahead of the mixed high-rate kernel.
-        if (split_low) {
-            launch_subset(1, true, 16);
-            launch_subset(2 | 4, false, 0);
-        } else {
-            launch_subset(1 | 2 | 4, false, 0);
-        }
+        launch_subset(4, false, 18);  // pure W18: single-window specialized kernel (mixed W18 is handled by split_windows)
     }
     return true;
 }

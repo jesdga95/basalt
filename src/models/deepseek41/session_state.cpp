@@ -144,7 +144,8 @@ std::string Session::info_words() const {
     // the caches grow with the conversation: a whole context's bytes beyond what the load reported
     const std::string room = m_.context_room() > 0
         ? " " + core::kv_room_word(core::LoadProgress::cuda(0), m_.context_room(), m_.context()) : std::string();
-    return (words.empty() ? kv : words) + room;
+    const std::string ple = m_.ple_io()[0] ? std::string(" ple_io=") + m_.ple_io() : std::string();
+    return (words.empty() ? kv : words) + ple + room;
 }
 
 size_t Session::cells_bytes(int64_t positions) const {
@@ -169,8 +170,9 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 // The tokens below `positions` come back with them, so the n-gram history is the caller's `tokens`.
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (!ops_) return {model::Status::Error, "no state yet"};
+    if (positions > m_.context()) return {model::Status::Error, "deepseek41: positions past the context"};   // no room would help
+    if (model::Result b = kv_back(positions); !b.ok()) return b;
     std::string e;
-    if (!ensure_positions(positions, e)) return {model::Status::Error, e};
     kv_valid_ = 0;
     if (!op_[(size_t) 0]->restore_cache(stream_on(0), kv, e)) return {model::Status::Error, e};
     if (split_) {

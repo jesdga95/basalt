@@ -2,6 +2,7 @@
 // batch and the quantization of its intermediate between them.  The batch and its tasks are in pool.cpp.
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/iq_planes.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -112,7 +113,8 @@ void ExpertPool::native_gu_range(int e, int r0, int r1, int which) {
     }
     float* ff[MAXT];
     for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
-    native_gu_rows(jf, j.blob, j.nact, j.nt, ff, r0, r1);
+    if (j.planes) iq_planes_gu_rows(jf, j.blob, j.planes, j.planes_fill, j.nact, j.nt, ff, r0, r1);
+    else native_gu_rows(jf, j.blob, j.nact, j.nt, ff, r0, r1);
 }
 
 void ExpertPool::native_down_range(int e, int r0, int r1) {
@@ -149,6 +151,10 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
     }
     const void* hq[MAXT];
     for (int t = 0; t < j.nt; ++t) hq[t] = sb.hq[t];
+    if (j.planes) {
+        iq_planes_down_rows(jf, j.blob, j.planes, j.planes_fill, hq, j.nt, j.out, r0, r1);
+        return;
+    }
     if constexpr (platform::kX86) {
         if (jf.down_sectors && nfmt_->down_sectors && sector_plans_) {
             for (int t = 0; t < j.nt; ++t) {

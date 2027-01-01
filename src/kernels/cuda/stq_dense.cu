@@ -53,6 +53,7 @@ void carve_prompt(Carve& c, StqPromptScratch& s, int rows, int64_t max_e, int64_
     s.max_rows = rows;
     s.max_e = max_e;
     s.max_f = max_f;
+    s.async_dequant = false;
     const auto al256 = [](size_t n) { return (n + 255u) & ~(size_t) 255u; };
     const size_t hi_in_bytes = 2u * (size_t) rows * (size_t) max_e * sizeof(uint16_t);
     const size_t hi_down_off = al256(hi_in_bytes);
@@ -145,12 +146,13 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
     const int b0 = warp * nb / kDecodeWarps, b1 = (warp + 1) * nb / kDecodeWarps;
     const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) kt_n * (size_t) n;
 
+    const uint64_t pol = ptx::evict_first_policy();
     auto issue_half = [&](int stage, int hidx) {
         const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
         uint4* dst4 = (uint4*) wsmem[warp][stage];
-        if (lane < n) cp_async_cg_16(dst4 + lane, src4 + lane);
+        if (lane < n) cp_async_cg_16(dst4 + lane, src4 + lane, pol);
         if constexpr (!Policy::kStatic || Policy::kN > 32) {
-            if (lane + 32 < n) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
+            if (lane + 32 < n) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32, pol);
         }
         cp_async_commit();
     };
@@ -190,12 +192,10 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
                     const uint32_t* t0 = cur + i * n;
                     const uint32_t* t1 = t0 + W;
                     uint32_t w0[LW::NW], af[4];
-#pragma unroll
-                    for (int j = 0; j < LW::NW; ++j) w0[j] = t0[lw.idx[j]];
+                    lw.load(t0, w0);
                     Policy::frag(lw, w0, pp, af);
                     mma16816_f16(dh0, af, hv.x, hv.y);
-#pragma unroll
-                    for (int j = 0; j < LW::NW; ++j) w0[j] = t1[lw.idx[j]];
+                    lw.load(t1, w0);
                     Policy::frag(lw, w0, pp, af);
                     mma16816_f16(dh1, af, hv.x, hv.y);
                 };
@@ -317,6 +317,8 @@ void launch_rows(const DenseRowsArgs& a, cudaStream_t st) {
         // Static rates: the hot 40..64 (the -v2 packs' 46..62 among them); every other rate runs dynamic.
         switch (a.n) {
             case 40: launch_t8_grid(stq_dense_t8_kernel<StaticDecodePolicy<40>>, grd, blk, st, a); break;
+            case 42: launch_t8_grid(stq_dense_t8_kernel<StaticDecodePolicy<42>>, grd, blk, st, a); break;
+            case 44: launch_t8_grid(stq_dense_t8_kernel<StaticDecodePolicy<44>>, grd, blk, st, a); break;
             case 46: launch_t8_grid(stq_dense_t8_kernel<StaticDecodePolicy<46>>, grd, blk, st, a); break;
             case 48: launch_t8_grid(stq_dense_t8_kernel<StaticDecodePolicy<48>>, grd, blk, st, a); break;
             case 50: launch_t8_grid(stq_dense_t8_kernel<StaticDecodePolicy<50>>, grd, blk, st, a); break;

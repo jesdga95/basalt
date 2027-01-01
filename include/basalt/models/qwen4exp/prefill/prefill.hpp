@@ -75,6 +75,10 @@ struct PeerOptions {
 
 class Prefill {
 public:
+    /// The device state (src/models/qwen4exp/prefill/state.hpp).  Publicly named: the prompt path's internal headers
+    /// (common.hpp's dense_proj) take a `const Prefill::Impl*` for the dense STQ-Trellis rows.
+    struct Impl;
+
     /// The draft layer's K/V for prompt cells [cell0, cell0 + n) from their final residual rows `R_rows`
     /// (device) and `next_tokens` (host: the token at cell+1), in batches through this path's GEMMs and its idle
     /// scratch - call it from on_chunk.  false with `err` empty: not applicable here (a hybrid K/V, another
@@ -178,6 +182,8 @@ public:
     /// at most this: the largest chunk `auto` reads when experts stream from RAM stays streamed.
     static constexpr int64_t kStreamAllMinCap = 16384;
     static void set_stream_all_min(int64_t tokens);
+    /// A chunk at least this long clears the expert streaming and fused NVFP4 thresholds.
+    static int64_t expert_chunk_floor();
     /// Some adapter changes routed experts: the layouts made from now on hold the buffers of their unfused path.
     static void set_adapted_experts(bool on);
 
@@ -190,15 +196,19 @@ public:
 
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).
     /// `tp`: use the TP=2 shared scratch layout and omit the staging ring for resident experts.
+    /// `wt` (when non-null): scan this card's dense STQ projections in layers `[lb, le)` (`le < 0`: all layers)
+    /// instead of falling back to the pack-wide bounds in `g`.
     static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                 bool tp = false);
+                                 bool tp = false, const core::WeightTable* wt = nullptr,
+                                 int64_t lb = 0, int64_t le = -1);
 
     /// Lays every buffer of a chunk of `chunk` tokens out over a region of exactly `bytes_needed` bytes without
     /// touching device memory (the pointers are never dereferenced) and reports the bytes the layout took; false when
     /// a buffer, or one of the sets that share the scratch region, does not fit.  `with_source`: the layout streams
     /// experts.  For tests of the sizing.
     static bool layout_fits(const core::ModelGeometry& g, core::SessionState& ss, int64_t chunk, bool with_source,
-                            uint64_t* used, uint64_t* capacity, bool tp = false);
+                            uint64_t* used, uint64_t* capacity, bool tp = false,
+                            const core::WeightTable* wt = nullptr, int64_t lb = 0, int64_t le = -1);
 
     /// The streamed ring's slot count for a chunk of `chunk` tokens.
     static int64_t ring_slots_for(int64_t chunk);
@@ -262,6 +272,10 @@ public:
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its
     /// K/V from them.  The prefill stream is synchronized before the call.
     std::function<bool(const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_chunk;
+
+    /// True (default) when `on_chunk` reads `R_rows`. Set false when `on_chunk` only commits drafter taps or reports
+    /// progress so the model's final layer can skip dead post-KV work and `r_widen` (passing `nullptr` as `R_rows`).
+    bool on_chunk_needs_rows = true;
 
     /// Called on the host before each layer of a chunk with the layers done so far, the layer count, the chunk's
     /// length and first position.  No device work is added; the MoE layers' routing readback keeps the host in step
@@ -343,7 +357,6 @@ private:
 
     bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (src/models/qwen4exp/prefill/layout.hpp's Alloc)
     void release();                          // the destructor's cleanup (also `reset`'s)
-    struct Impl;
     std::unique_ptr<Impl> impl_;
     PrefillStats stats_;
 };
