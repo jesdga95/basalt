@@ -282,15 +282,16 @@ private:
     std::chrono::steady_clock::time_point profile_saved_at_ = std::chrono::steady_clock::now();
     int64_t saved_lookups_ = 0;
     // session_prompt.cpp
-    bool make_prefill_fit(int tokens, std::string& err);
-    uint64_t prefill_lend_bytes(int tokens) const;
+    bool make_prefill_fit(int tokens, std::string& err, int64_t rows_after = 0, bool text_prompt = true);
+    uint64_t prefill_lend_bytes(int tokens, int64_t rows_after = 0, bool text_prompt = true) const;
+    bool dual_prompt_ok(int tokens, int cap, int64_t rows_after, bool text_prompt) const;
     void lend_tiers(uint64_t need_bytes = 0);
     bool ensure_positions(int64_t positions, std::string& err);
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error);
     // The caches' positions or the prompt workspaces found no room: refused, as kv_back refuses a short pool.
     model::Result prompt_no_room(const std::string& err) { return prompt_failed(err, model::Status::Refused); }
     model::Result positions_failed(const std::string& err);
-    bool open_prompt_path(int n_tokens);
+    bool open_prompt_path(int n_tokens, bool text_prompt = true);
     void settle_tier();
     void forget_tier_use();
     void detach_short_prompt();

@@ -73,17 +73,17 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
     for (const PE& pe : pes) tok_all.insert(tok_all.end(), pe.tok.begin(), pe.tok.end());
     Dev<int32_t> dtok_all(tok_all), dident(ident);
 
-    // the single-card reference over the same blobs: the fused grouped kernel for small experts, FP16 dequant +
-    // clamped-SwiGLU GEMMs for large ones - the exact sequences StqPeerPrefill runs on the peer card
+    // the single-card reference over the same blobs: fused STQ-PAIR1 block-MMA for all PAIR1 experts (matching the
+    // single-card prompt path), plus a legacy FP16-dequant + cuBLAS cross-check on the large experts
     cublasHandle_t blas2 = nullptr;
     v.expect(cublasCreate(&blas2) == CUBLAS_STATUS_SUCCESS, "cublasCreate in the peer parity test");
     v.expect(cublasSetStream(blas2, st2) == CUBLAS_STATUS_SUCCESS, "cublasSetStream in the peer parity test");
     const int64_t max_large = 128;
     Dev<uint16_t> dq_gu2((size_t) 2 * FF * H), dq_dn2((size_t) H * FF), xq1_2((size_t) max_large * H),
         xq2_2((size_t) max_large * FF);
-    Dev<float> gu2((size_t) max_large * 2 * FF);
-    void* fused_scr2 = nullptr;
-    check(cudaMalloc(&fused_scr2, kg::exl3_expert_scratch_bytes(24, H, FF)), "peer test fused scratch");
+    Dev<float> gu2((size_t) max_large * 2 * FF), legacy_out((size_t) total_rows * H);
+    void* stq_scr2 = nullptr;
+    check(cudaMalloc(&stq_scr2, basalt::prefill::stq::scratch_bytes(max_large, 1, H, FF)), "peer test stq scratch");
     const float one = 1.0f, zero = 0.0f;
     for (int i = 0; i < 6; ++i) {
         const PE& pe = pes[(size_t) i];
@@ -91,24 +91,23 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
         uint8_t* blob0 = nullptr;
         check(cudaMalloc(&blob0, pe.L.bytes), "reference blob alloc");
         check(cudaMemcpy(blob0, pe.blob.data(), pe.L.bytes, cudaMemcpyHostToDevice), "reference blob upload");
-        if (rows <= 24) {
-            struct alignas(32) FusedPlan {
-                unsigned long long ptr;
-                int32_t start[2];
-                int32_t ng;
-            };
-            FusedPlan hp;
-            hp.ptr = (unsigned long long) blob0;
-            hp.start[0] = 0;
-            hp.start[1] = rows;
-            hp.ng = 1;
-            Dev<FusedPlan> dplan(1);
-            dplan.up({hp});
-            kg::exl3_expert_grouped(pe.L, &dplan.p->ptr, dplan.p->start, &dplan.p->ng, dident.p,
-                                    dtok_all.p + pe.row_off, 1, rows, dx2.p, fused_scr2,
-                                    ref_out.p + (size_t) pe.row_off * H, st2, 1, kLimit2);
-            check(cudaStreamSynchronize(st2), "reference fused sync");
-        } else {
+        basalt::prefill::stq::Batch sb;
+        sb.n = 1;
+        sb.ex[0] = basalt::prefill::stq::make_expert(pe.L.gu_type, pe.L.gu_type, pe.L.d_type, H, FF, blob0);
+        sb.row0[0] = (int32_t) pe.row_off;
+        sb.n_rows[0] = rows;
+        basalt::prefill::stq::RunArgs sa;
+        sa.n_embd = H;
+        sa.n_ff = FF;
+        sa.cap_rows = max_large;
+        sa.max_group = 1;
+        sa.x = dx2.p;
+        sa.src_ids = dtok_all.p;
+        sa.dm = ref_out.p;
+        sa.scratch = stq_scr2;
+        sa.swiglu_limit = kLimit2;
+        basalt::prefill::stq::run(sb, sa, st2);
+        if (rows > 24) {
             kg::exl3_dequant_gu_f16(pe.L, blob0, dq_gu2.p, st2);
             kg::exl3_dequant_down_f16(pe.L, blob0, dq_dn2.p, st2);
             gather_f32_to_f16(dx2.p, dtok_all.p + pe.row_off, xq1_2.p, rows, H, st2);
@@ -118,14 +117,30 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
                      "reference gate/up GEMM");
             swiglu_interleaved_clamped_f16(gu2.p, xq2_2.p, rows, FF, kLimit2, st2);
             v.expect(cublasGemmEx(blas2, CUBLAS_OP_T, CUBLAS_OP_N, H, rows, FF, &one, dq_dn2.p, CUDA_R_16F, FF,
-                                  xq2_2.p, CUDA_R_16F, FF, &zero, ref_out.p + (size_t) pe.row_off * H, CUDA_R_32F, H,
+                                  xq2_2.p, CUDA_R_16F, FF, &zero, legacy_out.p + (size_t) pe.row_off * H, CUDA_R_32F, H,
                                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS,
                      "reference down GEMM");
-            check(cudaStreamSynchronize(st2), "reference large sync");
         }
+        check(cudaStreamSynchronize(st2), "reference expert sync");
         check(cudaFree(blob0), "reference blob free");
     }
     check(cudaStreamSynchronize(st2), "peer reference sync");
+    {
+        const std::vector<float> ref_v = ref_out.down(), leg_v = legacy_out.down();
+        double se = 0.0, sr = 0.0, max_abs = 0.0;
+        for (int i = 0; i < 6; ++i)
+            if (pex[i].rows > 24)
+                for (size_t j = (size_t) pes[(size_t) i].row_off * H;
+                     j < (size_t) (pes[(size_t) i].row_off + pex[i].rows) * H; ++j) {
+                    const double d = dstest::abs_diff(ref_v[j], leg_v[j]);
+                    max_abs = std::max(max_abs, d);
+                    se += d * d;
+                    sr += (double) leg_v[j] * (double) leg_v[j];
+                }
+        const double rms_rel = std::sqrt(se / std::fmax(sr, 1e-300));
+        std::printf("stq pair1 vs legacy fp16+cuBLAS (large): max abs %.2e rms rel %.2e\n", max_abs, rms_rel);
+        v.expect(rms_rel < 5e-3, "fused PAIR1 matches legacy FP16+cuBLAS reference");
+    }
 
     // the second card over the same experts: run() + join() into the main card's row block
     StqPeerPrefill sp;
@@ -352,10 +367,10 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
                     v.expect(false, "fp16_x_only run");
                 } else {
                     check(cudaStreamSynchronize(st2), "peer fp16_x_only sync");
-                    const std::vector<float> got_f = f16_out.down(), ref_f = ref_out.down();
+                    const std::vector<float> got_f = f16_out.down(), ref_f = legacy_out.down();
                     const double large_max = rows_diff(got_f, ref_f, true);
                     std::printf("stq peer prefill fp16_x_only (tight VRAM): large max abs %.2e\n", large_max);
-                    v.expect(large_max < dstest::peer_tol(ref_f), "fp16_x_only large experts match single-card reference");
+                    v.expect(large_max < dstest::peer_tol(ref_f), "fp16_x_only large experts match single-card legacy reference");
                     v.expect(std::all_of(got_f.begin(), got_f.end(), [](float f) { return std::isfinite(f); }),
                              "fp16_x_only outputs finite");
                 }
@@ -372,7 +387,7 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
         if (pe.pin_blob) cudaFreeHost((void*) pe.pin_blob);
     }
     check(cudaSetDevice(0), "set device 0");
-    cudaFree(fused_scr2);
+    cudaFree(stq_scr2);
     v.expect(cublasDestroy(blas2) == CUBLAS_STATUS_SUCCESS, "cublasDestroy");
     check(cudaStreamDestroy(st2), "peer test stream destroy");
 }

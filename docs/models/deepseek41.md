@@ -112,6 +112,11 @@ slots beside them adapt. The engine logs which at the start; no flag.
 - **Context:** `--max-context` from 1,024 up to the pack's 1,048,576, default 8,192. Caches grow with position (a short chat maps
   a few MiB, a 1M context about 0.97 GiB) into the memory the tier leaves free. A value past the maximum, or whose caches need more
   than half the free memory, is refused; a quarter or more gives a warning.
+- **CPU copies:** on one card with every expert in RAM, a CPU with AVX-512 VNNI and without VBMI keeps a second, lossless copy of
+  the experts it computes most as bit planes, which it reads faster than IQ1_S, IQ2_XXS, IQ2_XS or IQ2_S blocks. The copies take
+  three quarters of the RAM left above `--ram-reserve-mib` once the tier is planned, at most a quarter of each layer's experts (`ready
+  experts: ... a layer as bit planes` at the start), and are written while the CPU computes the expert. The output is the same, bit
+  for bit. The final TIER report gives the share of CPU experts computed from them.
 - **VRAM:** the tier is sized once, at the start, and its size does not change while serving: a prompt borrows slots inside that
   total and gives the same number back. `--expert-cache` is a count per all layers (divided by the layer count): honoured exactly,
   or the start is refused with one line (what fits, the free VRAM, the reserve); `auto` takes what fits. `--vram-reserve-mib` or
@@ -184,6 +189,11 @@ modes it runs.
 - `--no-prompt-skip` runs every row through every layer, the last one up to its attention (nothing reads its experts' output in a prompt). Without it, rows further than 2,668 positions from the read's end stop
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
   `--prompt-replay` shortens that to 128 positions and changes output ([precision](../precision/deepseek41.md#prompt-replay)).
+- On one card with prompt-skip on and native non-STQ experts, two consecutive prompt chunks whose leading chunk stops whole at the prompt-skip layer
+  (each at least 128 tokens, at the read-ahead threshold, with headroom for `dual_extra_bytes` and the read-ahead pool) run layers below that skip layer
+  two chunks at a time: attention and routing run per layer in causal order, then one read-ahead pass stages each expert group for both chunks. The
+  tier lends the extra second-chunk workspace for the prompt and gets it back at prompt end; without headroom, on image reads, or on a read that
+  `--prompt-replay` cut at its replay start, chunks stay single.
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. After a long read gives way and its
   request goes away, a shorter prompt may need to read part or all of the held tokens again. `pp=N/Mc` in
   the `done` line shows how many tokens were kept.
