@@ -155,7 +155,7 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
                 ? core::policy::v8_cap_places(t->n_expert_, p.main_homes, p.peer_slots, slice_room, p.compact_ram_total,
                                               p.one_each_ram, t->main_homes_bytes(p, eff_main))
                 : (p.one_each_ram > 0 ? slice_room / p.one_each_ram : 0);
-        ram_cap[c] = t->s_.keep_homes ? 0
+        ram_cap[c] = (t->s_.keep_homes || t->uses_unique_homes()) ? 0
                      : t->s_.diag_tier_ram >= 0 ? -1
                      : p.unified ? 0
                      : ram_given ? -1
@@ -270,6 +270,19 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
             ram_slots[c] = slots_for_budget(c, budgets[c]);
             homes[c] = core::policy::plan_homes(t->n_expert_, p.main_homes, p.peer_slots, ram_slots[c], ram_cap[c]);
         }
+        for (size_t c = 0; c < ns; ++c) {
+            ExpertTier* t = stages[c].tier.get();
+            auto& h = homes[c];
+            if (!t->uses_unique_homes()) continue;
+            if (h.ram <= 1) {
+                t->unique_swap_ = 0;
+                continue;
+            }
+            t->unique_swap_ = std::min(20, std::max(0, h.ram - 1));
+            const int drop = std::min(h.ram, t->unique_swap_ + 1);
+            h.ram -= drop;
+            h.file += drop;
+        }
     };
 
     plan_ram();
@@ -342,6 +355,7 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
                      : h.file > 0 && !t->ram_class_caps_.empty()
                            ? t->tiered_ram_bytes_for(h, t->base_counts_for(h.main > 0 ? h.main : p.copies, h.main == 0))
                            : ((uint64_t) h.ram + ram_extra) * p.one_each_ram;
+        est_ram[c] += t->unique_swap_bytes(h);
         total_est_ram += est_ram[c];
     }
     const uint64_t eff_ram_reserve = platform::effective_ram_reserve(hm, ram_reserve, true);

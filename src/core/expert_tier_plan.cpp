@@ -503,6 +503,7 @@ bool ExpertTier::plan_ext(std::string& err) {
 bool ExpertTier::replan(int64_t mib, std::string& err) {
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     if (ext_lent_bytes_ > 0) { err = s_.name + ": cannot replan while an ext_ scratch loan is active"; return false; }
+    if (!unique_lent_.empty()) { err = s_.name + ": cannot replan while unique homes are lent"; return false; }
     set_free_floor(mib);
     lend_all();
     uint64_t free_b = 0, total_b = 0;
