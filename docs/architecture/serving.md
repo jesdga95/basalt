@@ -100,8 +100,8 @@ A client that keeps only its last pictures, such as an agent that sends its last
 history with every new one. Its prompt then changes at that picture's message, in front of both media boundaries, and only
 the system prompt is left to resume from. Where a prompt parts in this way from a conversation held here, the read also
 stops where the message with the next picture begins, at least `--prompt-cache-root` tokens on, so the next step resumes
-there. This state is kept as a stride and takes no place of a turn's checkpoint. A chat that keeps its pictures has no such
-stop.
+there. This state is kept as a stride and takes no place of a turn's checkpoint. A chat that only appends messages has no
+such stop.
 
 `ModelSession::prefill_yieldable()` opts an adapter into cooperative prompt reads. `PrefillRequest::yield`
 asks for a return before another chunk is queued. The adapter fills its committed token count only after all queued
