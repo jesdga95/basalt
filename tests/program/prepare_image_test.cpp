@@ -866,6 +866,8 @@ int main() {
             CHECK(h.sess->embeds[0].pos == 3 && h.sess->embeds[0].n_rows == 2 && h.sess->embeds[0].first == 7.0f);
     }
 
+#include "prepare_image_agent.inc"
+
     // Embedded handles keep an image's canonical hash beside a multi-group video.
     {
         const auto mixed = dir / "handle_video.sve";

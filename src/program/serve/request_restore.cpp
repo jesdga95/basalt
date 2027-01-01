@@ -148,6 +148,20 @@ void Request::respell_prompt() {
     n = grown;
 }
 
+int64_t Request::find_picture_gone() const {
+    int64_t at = -1;
+    if (runtime_.req_imgs.empty()) return at;
+    const auto look = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs) {
+        at = std::max(at, picture_left_out(ids32, runtime_.req_imgs, held, imgs, runtime_.o.turn_token));
+    };
+    look(runtime_.live, runtime_.live_imgs);
+    look(solo_book.live, solo_book.live_imgs);
+    for (const BSlot& slot : runtime_.bs)
+        if (slot.cached || slot.active) look(slot.ids, slot.imgs);
+    runtime_.conversations->each_live(want_adapter, look);
+    return at;
+}
+
 Flow Request::load_disk(const basalt::core::ConversationStore::Match& m, uint64_t, bool in_files,
                         basalt::core::SavedConversation& out, std::string& error, bool& ok) {
     ok = runtime_.disk.load(m, out, error, in_files ? &incoming_kv : nullptr);
@@ -246,7 +260,10 @@ Flow Request::restore() {
     own_slot = in_slot ? slot_b : runtime_.slot0_solo() ? 0 : -1;
     // every source checks its own adapter: a parked conversation may hold the wanted one when the live
     // conversation does not
-    if (runtime_.o.prompt_cache > 0) respell_prompt();
+    if (runtime_.o.prompt_cache > 0) {
+        respell_prompt();
+        picture_gone = find_picture_gone();
+    }
     // Compare against the post-respell prompt and media positions so a yielded read before the first image resumes.
     if (!partial_prompt.empty()) own_partial = partial_prompt == ids32 && partial_imgs == runtime_.req_imgs;
     resumed_partial = false;
