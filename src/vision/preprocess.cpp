@@ -10,6 +10,7 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
@@ -44,12 +45,39 @@ bool image_header(const uint8_t* data, size_t len, int64_t max_pixels, int& w, i
     return true;
 }
 
+// The turn of a JPEG that begins with an EXIF block of one tag, its Orientation, as serve/engine/vision.py writes it.
+Turn orientation(const uint8_t* data, size_t len) {
+    static constexpr uint8_t kBlock[] = {0xff, 0xd8, 0xff, 0xe1, 0, 34, 'E', 'x', 'i', 'f', 0, 0, 'M', 'M', 0, 42, 0, 0, 0, 8,
+                                         0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0};
+    const int o = len > sizeof kBlock && std::memcmp(data, kBlock, sizeof kBlock) == 0 ? data[sizeof kBlock] : 1;
+    return {o >= 5 && o <= 8, o == 2 || o == 3 || o == 7 || o == 8, o == 3 || o == 4 || o == 6 || o == 7};
+}
+
 }  // namespace
+
+Image upright(Image c, const Turn& t) {
+    if (!t.transpose && !t.flip_x && !t.flip_y) return c;
+    Image u;
+    u.w = t.transpose ? c.h : c.w;
+    u.h = t.transpose ? c.w : c.h;
+    u.rgb.resize(c.rgb.size());
+    const ptrdiff_t across = t.flip_x ? -3 : 3, along = (ptrdiff_t) c.w * (t.flip_y ? -3 : 3);
+    const uint8_t* first = &c.rgb[((size_t) (t.flip_y ? c.h - 1 : 0) * c.w + (t.flip_x ? c.w - 1 : 0)) * 3];
+    const ptrdiff_t right = t.transpose ? along : across, down = t.transpose ? across : along;
+    // A row of a picture that lies on its side is a column of the stored one, each pixel in another cache line: in small squares.
+    const int side = t.transpose ? 64 : std::max(u.w, u.h);
+    for (int y0 = 0; y0 < u.h; y0 += side)
+        for (int x0 = 0; x0 < u.w; x0 += side)
+            for (int y = y0; y < std::min(y0 + side, u.h); ++y)
+                for (int x = x0; x < std::min(x0 + side, u.w); ++x)
+                    std::memcpy(&u.rgb[((size_t) y * u.w + x) * 3], first + y * down + x * right, 3);
+    return u;
+}
 
 bool image_dimensions(const uint8_t* data, size_t len, Size& out, std::string& err, int64_t max_pixels) {
     int w = 0, h = 0, c = 0;
     if (!image_header(data, len, max_pixels, w, h, c, err)) return false;
-    out = {w, h};
+    out = orientation(data, len).transpose ? Size{h, w} : Size{w, h};
     return true;
 }
 
@@ -82,6 +110,8 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
         }
     } else {
         out.rgb.assign(px.get(), px.get() + (size_t) w * h * 3);
+        px.reset();
+        out = upright(std::move(out), orientation(data, len));
     }
     return true;
 }

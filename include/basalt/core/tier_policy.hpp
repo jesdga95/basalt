@@ -480,6 +480,21 @@ inline BusSplit cold_bus_split(int copyable, int cpu_only, float share, bool pro
     return {copies, observe};
 }
 
+/// Threshold above which a lone single-row landed file read stays on the idle CPU pool rather than taking a scratch
+/// upload on the PCIe bus.
+constexpr uint64_t kSsdLoneBigBytes = 10ull << 20;
+
+/// How many of `n_elig` GPU-eligible landed file reads in a batch of `nc` landed reads to stage onto the GPU through
+/// non-evicting fetch scratch. While the CPU pool is already running a batch (`cpu_busy`), every eligible read goes to
+/// the GPU. When the CPU pool is idle: a lone single-row read larger than `kSsdLoneBigBytes` (`lone_big`) stays on the
+/// CPU; a multi-read batch splits roughly two-thirds to the GPU and one-third to the CPU so both run concurrently.
+inline int ssd_gpu_want(int nc, int n_elig, bool cpu_busy, bool lone_big) {
+    if (n_elig <= 0 || nc <= 0) return 0;
+    if (cpu_busy) return n_elig;
+    if (lone_big) return std::min(n_elig, nc - 1);
+    return nc >= 2 ? std::min(n_elig, (nc * 2 + 1) / 3) : n_elig;
+}
+
 /// One fetch observation (the CPU share joined, the bus not awaited): the share shrinks when the bus was still busy,
 /// grows when it was idle, and always stays in [kBusShareMin, kBusShareMax]. The first kBusShareFastObs observations of
 /// a regime ramp by kBusShareFastStep so a short cold probe reaches the measured split quickly.

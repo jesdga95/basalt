@@ -295,6 +295,15 @@ class GiveWayCancel(unittest.TestCase):
                 command, = [x for x in self.sent if x.startswith("BGEN ")]
                 self.assertEqual(" more=1" in command, bool(waiting or (incoming and not busy)))
 
+    def test_a_read_that_gave_way_does_not_hold_the_next_first_token(self):
+        for waiters, more in [([(8000, 1)], False), ([(8000, 1), (300, 0)], True), ([(300, 0)], True)]:
+            with self.subTest(waiters=waiters):
+                e = self.engine([True, False], 1, None)
+                e.waiting, e.wait_lens = len(waiters), waiters
+                list(e._generate_batched([1, 2], {"handle": 1, "gen": 1}, 2, 4, {}, threading.Event(), None, None, None))
+                command, = [x for x in self.sent if x.startswith("BGEN ")]
+                self.assertEqual(" more=1" in command, more)
+
     def test_a_given_way_read_that_is_cancelled_clears_its_yield(self):
         """The read gave way, the client left: `_yielded` is cleared, so the next admission is its own."""
         e = self.engine([True, False], 1, (1, 40))
