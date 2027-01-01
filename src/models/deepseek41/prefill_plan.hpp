@@ -49,6 +49,11 @@ inline int max_chunk() {
     static const int n = [] { const char* v = std::getenv("LAB_MAX_CHUNK"); return v != nullptr ? std::clamp(std::atoi(v) / 256 * 256, kHomeChunk, 65536) : kMaxChunk; }();
     return n;
 }
+// lab: LAB_SHARE=0: the cards of a split do not help each other in a prompt. The processor's part (LAB_CPU_MANY) does as much for the slow link, and asking the driver for the cards' rates took 25 ms a prompt
+inline bool shares() {
+    static const bool on = [] { const char* v = std::getenv("LAB_SHARE"); return v == nullptr || v[0] != '0'; }();
+    return on;
+}
 inline int ahead_slots() {
     static const int n = lab_int("LAB_AHEAD", 1, kAheadSlots);
     return n;

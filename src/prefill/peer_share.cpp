@@ -208,7 +208,7 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
             }
             m->ctx = std::make_unique<mmq::Context>();
             mmq::iota(m->ident, d.launch_rows, m->s_prod);
-            ok = (!d.scratch_now || m->ctx->reserve()) && cudaStreamSynchronize(m->s_prod) == cudaSuccess;
+            ok = cudaStreamSynchronize(m->s_prod) == cudaSuccess;
         }
     }
     {

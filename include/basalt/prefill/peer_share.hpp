@@ -39,7 +39,6 @@ public:
         bool reduce_primary = false;   ///< pre-allocate only `out[0]` on peer (allocate `out[1..]` lazily only when `!use_reduce`)
         int reduce_tokens = 0;         ///< pre-allocate [reduce_tokens, n_embd] FP32 reduction buffer in `open` (fixed; off with `reduce_primary`)
         size_t peer_reserve_bytes = 0; ///< peer VRAM kept free during dynamic staging and optional fallback growth
-        bool scratch_now = false;      ///< lab: the products' scratch on the peer is taken at opening, so that a card without room for it refuses here (else with the first launch)
     };
     /// Device bytes on each card, and pinned host bytes, `open` takes.
     static uint64_t main_bytes(const Dims& d);

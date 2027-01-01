@@ -161,7 +161,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             laps.lap("workspace");
             laps.text += " at hand " + hand();
             laps.room(m_, nc_);
-            if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
+            if (split_ && prefillp::shares()) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
             tap_features();
             kv_valid_ = std::min(kv_valid_, r.pos);
             take_soon(false);
@@ -284,7 +284,7 @@ model::Result Session::prefill_group(model::ModelSession* const* ss, const model
     }
     laps.lap("workspace");
     laps.room(m_, nc_);
-    if (split_) prefill_->open_split_shares(total, /*allow_skip=*/false);
+    if (split_ && prefillp::shares()) prefill_->open_split_shares(total, /*allow_skip=*/false);
     std::vector<PrefillPart> parts((size_t) n);
     for (int i = 0; i < n; ++i) {
         PrefillPart& p = parts[(size_t) i];
@@ -488,7 +488,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
             if (!make_prefill_fit(n_rows, err, /*lent=*/true)) return prompt_no_room(err);
         }
     }
-    if (split_) prefill_->open_split_shares(n_rows, /*allow_skip=*/false);
+    if (split_ && prefillp::shares()) prefill_->open_split_shares(n_rows, /*allow_skip=*/false);
     tap_features();
     kv_valid_ = std::min(kv_valid_, pos);
     if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err, callbacks)) return prompt_failed(err);

@@ -254,7 +254,10 @@ public:
         ahead_ = EngramReads{};
     }
 
-#include "models/deepseek41/prefill_shares.inc"
+#include "models/deepseek41/prefill_parts.inc"
+
+    void open_split_shares(int total_tokens, bool allow_skip = true) override;
+    void close_split_shares() override;
 
     int capacity() const override { return cap_; }
 
@@ -911,6 +914,8 @@ private:
     std::string err_;
     std::string dump_dir_;
 };
+
+#include "prefill_split_shares.hpp"
 
 }  // namespace
 
