@@ -5,7 +5,10 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/adapter.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/clock.hpp"
 
@@ -147,6 +150,148 @@ void run(int device) {
     std::printf("CUDA%d: %d adapted rows of a peer's share, worst rms diff / rms of what they gain %.1e\n", device, adapted_rows, worst);
     check(worst < 1e-3, "a peer's row gained something else than its adapter's step");
 }
+
+void run_stq(int device) {
+    std::mt19937 rng(19);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::uniform_real_distribution<float> su(0.004f, 0.02f), sv(0.6f, 1.6f);
+    std::string err;
+    // Mixed per-expert STQ PAIR1 rates (v8) across experts 0..kExperts-1.
+    std::vector<int> gu_types(kExperts), d_types(kExperts);
+    std::vector<k::cpu::NativeFmt> fmts(kExperts);
+    std::vector<int64_t> slot_sizes(kExperts);
+    uint64_t max_bytes = 0;
+    for (int e = 0; e < kExperts; ++e) {
+        gu_types[(size_t) e] = k::cpu::stq_pair_type_from_n((e & 1) ? 48 : 40);
+        d_types[(size_t) e] = k::cpu::stq_pair_type_from_n((e & 1) ? 40 : 48);
+        check(k::cpu::native_fmt(gu_types[(size_t) e], d_types[(size_t) e], kDim, kFF, fmts[(size_t) e], err), err);
+        slot_sizes[(size_t) e] = (int64_t) fmts[(size_t) e].bytes;
+        max_bytes = std::max<uint64_t>(max_bytes, fmts[(size_t) e].bytes);
+    }
+    std::string layout_txt = "# experts v8\n0 " + std::to_string(gu_types[0]) + " " + std::to_string(d_types[0]) +
+                             " 0 " + std::to_string(max_bytes) + " " + std::to_string(gu_types[0]) + "\n";
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("basalt-peer-adapters-stq-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct Remove { std::filesystem::path p; ~Remove() { std::error_code e; std::filesystem::remove(p, e); } } remove{path};
+    {
+        std::ofstream out(path, std::ios::binary);
+        for (int e = 0; e < kExperts; ++e) {
+            std::vector<uint8_t> blob(fmts[(size_t) e].bytes);
+            const size_t tr = fmts[(size_t) e].bytes - fmts[(size_t) e].tail;
+            for (size_t i = 0; i < tr; ++i) blob[i] = (uint8_t) (rng() & 255);
+            uint8_t* vp = blob.data() + tr;
+            const int vn[6] = {kDim, kFF, kDim, kFF, kFF, kDim};
+            for (int m = 0; m < 6; ++m)
+                for (int i = 0; i < vn[m]; ++i, vp += 2) {
+                    const uint16_t h = k::f16_from_f32(((rng() & 1) ? -1.f : 1.f) * (m % 2 ? sv(rng) : su(rng)));
+                    std::memcpy(vp, &h, 2);
+                }
+            out.write((const char*) blob.data(), (std::streamsize) blob.size());
+            layout_txt += "e 0 " + std::to_string(e) + " " + std::to_string(gu_types[(size_t) e]) + " " +
+                          std::to_string(d_types[(size_t) e]) + " " + std::to_string(gu_types[(size_t) e]) + " " +
+                          std::to_string(fmts[(size_t) e].bytes) + "\n";
+        }
+        check((bool) out, "write the STQ fixture");
+    }
+    check(k::cpu::expert_layout_load_text(layout_txt, 1, kExperts, err, kDim, kFF), err);
+    FileExpertSource src;
+    check(src.open(FileRange(path.string()), 1, kExperts, err), err);
+    PeerExperts peer;
+    check(peer.prepare(device, src, 1, kExperts, kDim, kFF, err), err);
+    check(peer.set_stq_layer(0, gu_types, d_types, err), err);
+    check(peer.open_slots(slot_sizes, err), err);
+    for (int e = 0; e < kExperts; ++e) {
+        peer.admit(0, e, e);
+        peer.slot_in(e, src.blob(0, e), 0, fmts[(size_t) e].bytes);
+    }
+    check(peer.read_wait(err) && peer.open_adapters(err), err);
+
+    std::vector<float> x((size_t) kTokens * kDim);
+    for (float& v : x) v = nd(rng);
+    std::vector<int32_t> ids, kind, tokens{0, -1, 1, 1, -1, 0, 1};
+    for (int i = 0; i < kTokens * kUsed; ++i) {
+        ids.push_back((int32_t) ((i / kUsed * 2 + i % kUsed) % kExperts));
+        kind.push_back(rng() % 4 == 0 ? 0 : 2);
+    }
+    check(cudaSetDevice(device) == cudaSuccess, "device");
+    std::vector<ka::Factors> table;
+    std::vector<std::vector<float>> A, B;
+    for (int a = 0; a < 2; ++a) {
+        std::vector<float> fa((size_t) kExperts * kRank * kFF), fb((size_t) kExperts * kDim * kRank);
+        for (float& v : fa) v = 0.1f * nd(rng);
+        for (float& v : fb) v = 0.1f * nd(rng);
+        ka::Factors f;
+        f.a = up(fa);
+        f.b = up(fb);
+        f.scale = 0.5f + (float) a;
+        f.rank = kRank;
+        table.push_back(f);
+        A.push_back(fa);
+        B.push_back(fb);
+    }
+    const ka::Factors* slots = up(table);
+    const auto rows = [&](bool adapted, bool direct) {
+        std::vector<float> out((size_t) kTokens * kUsed * kDim, 0.0f);
+        float* pinned = nullptr;
+        if (direct) {
+            check(cudaHostAlloc((void**) &pinned, out.size() * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess, "pinned out");
+            std::memset(pinned, 0, out.size() * sizeof(float));
+        }
+        peer.adapt(adapted ? PeerExperts::RowAdapters{slots, 1, tokens.data()} : PeerExperts::RowAdapters{});
+        check(peer.launch(0, x.data(), ids.data(), kTokens, kUsed, kind.data(), err, pinned) &&
+              peer.finish(direct ? pinned : out.data(), err), err);
+        if (direct) {
+            std::memcpy(out.data(), pinned, out.size() * sizeof(float));
+            cudaFreeHost(pinned);
+        }
+        return out;
+    };
+    const auto base = rows(false, false), got = rows(true, false), got_direct = rows(true, true);
+    check(std::memcmp(got.data(), got_direct.data(), got.size() * 4) == 0, "STQ direct scatter differed from D2H copy");
+
+    float *dx = up(x), *y = up(std::vector<float>((size_t) kDim));
+    void* scratch = up(std::vector<uint8_t>(k::exl3_expert_scratch_bytes(1, kDim, kFF)));
+    int32_t *start = up(std::vector<int32_t>{0, 1}), *one = up(std::vector<int32_t>{1}), *zero = up(std::vector<int32_t>{0});
+    double worst = 0;
+    int adapted_rows = 0;
+    for (int i = 0; i < kTokens * kUsed; ++i) {
+        const float* g = &got[(size_t) i * kDim];
+        const int ad = tokens[(size_t) (i / kUsed)], e = ids[(size_t) i];
+        if (kind[(size_t) i] != 2 || ad < 0) {
+            check(std::memcmp(g, &base[(size_t) i * kDim], kDim * 4) == 0, "an STQ row without an adapter changed");
+            continue;
+        }
+        ++adapted_rows;
+        const auto L = k::exl3_expert_layout(gu_types[(size_t) e], d_types[(size_t) e], kDim, kFF);
+        std::vector<uint8_t> blob(fmts[(size_t) e].bytes);
+        std::memcpy(blob.data(), src.blob(0, e), blob.size());
+        uint8_t* w = up(blob);
+        unsigned long long* ptr = up(std::vector<unsigned long long>{(unsigned long long) w});
+        k::exl3_expert_grouped(L, ptr, start, one, zero, zero, 1, 1, dx + (size_t) (i / kUsed) * kDim, scratch, y, nullptr, 1);
+        const float* h = k::exl3_expert_hidden(L, ptr, start, one, 1, scratch, nullptr);
+        check(h != nullptr, "no STQ hidden rows");
+        std::vector<float> hv((size_t) kFF);
+        check(cudaMemcpy(hv.data(), h, kFF * 4, cudaMemcpyDeviceToHost) == cudaSuccess, "STQ hidden");
+        std::vector<double> z((size_t) kRank, 0.0);
+        for (int r = 0; r < kRank; ++r)
+            for (int c = 0; c < kFF; ++c) z[(size_t) r] += (double) A[(size_t) ad][((size_t) e * kRank + r) * kFF + c] * hv[(size_t) c];
+        double d2 = 0, r2 = 0;
+        for (int o = 0; o < kDim; ++o) {
+            double add = 0;
+            for (int r = 0; r < kRank; ++r) add += (double) B[(size_t) ad][((size_t) e * kRank + r) * kDim + o] * z[(size_t) r];
+            add *= table[(size_t) ad].scale;
+            const double have = (double) g[o] - base[(size_t) i * kDim + o];
+            d2 += (have - add) * (have - add);
+            r2 += add * add;
+        }
+        worst = std::max(worst, std::sqrt(d2 / r2));
+        cudaFree(w);
+        cudaFree(ptr);
+    }
+    check(adapted_rows > 3, "the STQ plan has too few adapted rows");
+    std::printf("CUDA%d: %d adapted STQ v8 rows of a peer's share, worst rms diff / rms of what they gain %.1e\n", device, adapted_rows, worst);
+    check(worst < 1e-3, "an STQ peer row gained something else than its adapter's step");
+}
 }  // namespace
 
 int main() {
@@ -158,6 +303,7 @@ int main() {
         return 77;
     try {
         run(n - 1);
+        run_stq(n - 1);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "peer_adapters_test: %s\n", e.what());
         return 1;

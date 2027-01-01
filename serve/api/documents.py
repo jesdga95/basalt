@@ -25,6 +25,7 @@ from datetime import date, timedelta
 from xml.etree import ElementTree
 
 from serve.api.pdf_fonts import add_character_maps
+from serve.api.pdf_png import stored_png
 from serve.engine.image_source import _WS, IMAGE_MAX_BYTES, ImageRefused, ImageSources, load_image
 from serve.engine.vision import IMAGE_MAX_PIXELS
 
@@ -510,13 +511,19 @@ def _plain_jpeg(stored: dict) -> bool:
     return (kind[-1] if isinstance(kind, list) and kind else kind) == "/DCTDecode" and "/SMask" not in stored
 
 
-def _largest(page, images: dict) -> tuple:
-    """The largest of these images as pypdf decodes it, its pixels, and the plain JPEGs that are over pypdf's size limit."""
+def _largest(page, images: dict, colour_pixels: int = 75_000_000 // 4) -> tuple:
+    """The largest of these images, as a file and as a Pillow image, its pixels, and those left out for their size: plain JPEGs
+    over pypdf's limit and PNGs with more than `colour_pixels` in colour."""
     best, size, over = None, 0, {}
     for key, stored in images.items():
+        png = stored if isinstance(stored, bytes) else stored_png(stored, IMAGE_MAX_PIXELS)
         try:
-            img = page.images[key]
-            pil = img.image
+            if png:
+                from PIL import Image
+                data, pil = png, Image.open(io.BytesIO(png))
+            else:
+                img = page.images[key]
+                data, pil = img.data, img.image
         except Exception as e:  # noqa: BLE001  over the limit, or an image filter pypdf cannot decode
             if type(e).__name__ == "LimitReachedError" and _plain_jpeg(stored):
                 over[key] = stored
@@ -524,8 +531,10 @@ def _largest(page, images: dict) -> tuple:
         if pil is None:
             continue
         pixels = pil.width * pil.height
-        if pixels > size:
-            best, size = (img, pil), pixels
+        if png and pixels > colour_pixels and png[25] != 0:        # 0: a PNG in grey
+            over[key] = png
+        elif pixels > size:
+            best, size = (data, pil), pixels
     return best, size, over
 
 
@@ -536,9 +545,9 @@ def _png(pil) -> bytes:
 
 
 def _scan_of(page, min_pixels: int) -> str | None:
-    """The largest image a page draws as a data: URL, or None when it has fewer than `min_pixels`. A plain JPEG over pypdf's
-    limit, as a colour photo of 24 megapixels is, counts only where no image within it has MIN_PICTURE_PIXELS: beside one it
-    may be no more than the background. An image the encoder would refuse for its size is halved until it fits."""
+    """The largest image a page draws as a data: URL, or None when it has fewer than `min_pixels`. A plain JPEG or PNG over
+    pypdf's limit, as a colour photo of 24 megapixels is, counts only where no image within it has MIN_PICTURE_PIXELS: beside
+    one it may be no more than the background. An image the encoder would refuse for its size is halved until it fits."""
     try:
         images = _drawn_images(page)
     except Exception:  # noqa: BLE001  content or resources pypdf cannot read
@@ -548,15 +557,19 @@ def _scan_of(page, min_pixels: int) -> str | None:
         with contextlib.suppress(ImportError):         # the pypdf of an externally managed Python may lack the setting
             from pypdf import apply_configuration
             with apply_configuration(image_maximum_buffer_size=4 * IMAGE_MAX_PIXELS):    # 4 bytes for a colour pixel
-                large, pixels, _ = _largest(page, over)
+                large, pixels, _ = _largest(page, over, IMAGE_MAX_PIXELS)
             if pixels > size:
                 best, size = large, pixels
     if best is None or size < min_pixels:
         return None
-    img, pil = best
-    if (pil.format or "").upper() == "JPEG" and img.data[:2] == b"\xff\xd8":
-        raw, media = img.data, "image/jpeg"           # the scan's own bytes, not a second encoding
+    data, pil = best
+    if (pil.format or "").upper() == "JPEG" and data[:2] == b"\xff\xd8":
+        raw, media = data, "image/jpeg"               # the scan's own bytes, not a second encoding
+    elif data[:4] == b"\x89PNG" and size <= IMAGE_MAX_PIXELS and len(data) <= IMAGE_MAX_BYTES:
+        raw, media = data, "image/png"                # written by stored_png or by pypdf already
     else:
+        if pil.mode == "I;16":
+            pil = pil.point(lambda v: v / 256).convert("L")            # convert() alone makes white of all over 255
         if pil.mode not in ("RGB", "L", "RGBA", "LA"):
             pil = pil.convert("RGB")
         raw, media = _png(pil) if size <= IMAGE_MAX_PIXELS else b"", "image/png"
