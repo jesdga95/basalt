@@ -479,6 +479,10 @@ int main() {
                   "split streamed fp16 at 65536 selects solo elastic floor (32768) in both runtime and planner");
             check(generate::elastic_kv_floor_cells(o, 32768, false, true) == core::kElasticKvBaseBatch,
                   "single-GPU streamed fp16 keeps batch elastic floor (4096)");
+            Options pooled = o;
+            pooled.kv_ram_pool_mib = 4096;
+            check(generate::elastic_kv_floor_cells(pooled, 65536, false, true) == 0,
+                  "RAM pool admission needs fully backed GPU slot state");
             Options split_int8 = o;
             split_int8.kv = "int8";
             check(generate::elastic_kv_floor_cells(split_int8, 32768, true, true) ==

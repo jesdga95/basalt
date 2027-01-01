@@ -320,6 +320,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester, b
     }
     if (failed) *failed = beside_failed;
     const bool on_disk = stored || written || to_disk;
+    const char* home = sessions_[0]->cells_in_ram() ? "the pool's RAM" : "VRAM";
     if (yield && keep && !to_ram && !on_disk && !idle_expired(b)) {
         set_active(active);
         const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
@@ -334,8 +335,8 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester, b
             } else if (capture_failed) reason = "RAM capture failed";
             else if (!tier_charge) reason = "checkpoint metadata allocation failed";
             else reason = "RAM tier budget refused " + std::to_string(*tier_charge) + " bytes including checkpoints";
-            basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens stays in VRAM: %s; "
-                              "not saved to disk; %s", who.c_str(), (long long) tokens, reason.c_str(),
+            basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens stays in %s: %s; "
+                              "not saved to disk; %s", who.c_str(), (long long) tokens, home, reason.c_str(),
                               sessions_[0]->kv_pool_line().c_str());
         }
         return false;
@@ -366,8 +367,8 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester, b
             ++sl.decode_timing->kv_parks;
         }
     }
-    basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens left VRAM %s in %.0f ms; %s", who.c_str(),
-                      (long long) tokens, where, ms,
+    basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens left %s %s in %.0f ms; %s", who.c_str(),
+                      (long long) tokens, home, where, ms,
                       sessions_[0]->kv_pool_line().c_str());
     if (to_ram || written || to_disk) report_conversations();
     return true;

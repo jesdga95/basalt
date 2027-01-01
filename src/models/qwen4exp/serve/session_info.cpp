@@ -35,6 +35,9 @@ std::vector<basalt::model::ModelSession::CardKv> Engine::slot_kv_by_card(int b) 
 }
 
 std::string Engine::kv_line(int b) {
+    if (o.kv_ram_pool_mib > 0)
+        return "slot " + std::to_string(b) + " holds " + std::to_string(basalt::core::session_kv_host_cells(slot_state(b))) +
+               " cells; KV pool in RAM: " + std::to_string(kv_ram_mapped() >> 20) + " of " + std::to_string(o.kv_ram_pool_mib) + " MiB";
     if (kv_floor <= 0) return "KV: whole";
     // the cells the slot backs on every side: the least over the sides
     int64_t cells = -1;

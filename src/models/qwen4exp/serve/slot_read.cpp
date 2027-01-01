@@ -22,6 +22,11 @@ int Engine::mtp_store_for_slot(int b) const {
 bool Engine::read_back(int b, int64_t positions, std::string& e) {
     kv_short = false;
     if (!slot_kv_usable_all(b, e)) return false;
+    if (o.kv_ram_pool_mib > 0) {   // the pool's cells are RAM: a loan of cache slots does not hold them in place
+        const basalt::model::Result r = slot_ram_back(b, positions);
+        if (!r.ok()) e = r.message;
+        return r.ok();
+    }
     if (kv_floor <= 0) return true;
     bool lent = false;
     for (const PfPart& p : pf_parts) lent = lent || !p.lent.empty();

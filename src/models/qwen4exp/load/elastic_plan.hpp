@@ -20,6 +20,8 @@ namespace basalt::models::qwen4exp::generate {
 /// A split that cannot batch uses the solo floor even before the loader turns off its slots.
 inline int64_t elastic_kv_floor_cells(const Options& o, int64_t max_context, bool split,
                                       bool vmm = core::vmm::supported() && core::vmm::granularity() > 0) {
+    // Host pool admission maps only RAM. Keep the resident window and slot state backed on the GPU.
+    if (o.kv_ram_pool_mib > 0) return 0;
     if (!o.serve || o.gpus.mode == program::GpuMode::Tensor || o.vram_elastic || !vmm) return 0;
     const bool batch = !cli::batch_slots_off_reason(o.serve, o.batch, false, split, o.kv, (int) o.kv_resident);
     const int64_t base = batch ? core::kElasticKvBaseBatch : core::kElasticKvBase;
