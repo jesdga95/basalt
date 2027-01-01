@@ -6,6 +6,7 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "models/qwen4exp/serve/runtime_figures.hpp"
 
@@ -18,10 +19,26 @@ namespace {
 constexpr int64_t kGraphBytesPerCount = 22ll << 20;
 }  // namespace
 
+bool dflash_series(const Options& o, const core::ModelGeometry& g, int spec) {
+    return solo_verify(o) && o.expert_cache <= 0 && !o.spec_given && spec == kernels::kGlueMaxT &&
+           o.suffix_draft > 0 && !o.reproducible && core::Verifier::device_window(g, g.n_expert_used, kDflashSeriesRows);
+}
+
 uint64_t window_bytes(const LateAsk& a, int rows) {
     if (!a.serve) return 0;
     return basalt::core::Verifier::arena_bytes(*a.g, a.head, a.n_vocab, a.k, a.max_cells, rows, a.solo) +
            basalt::core::Verifier::slots_arena_bytes(*a.g, a.k, a.window_slots, rows, a.gdn_fold);
+}
+
+uint64_t series_bytes(const LateAsk& a, const core::Dflash2Config& draft) {
+    if (!a.slot0_is_solo || a.window_slots != 1 || draft.block != kernels::kGlueMaxT) return 0;
+    // Only the decode lane varies with the width. The loader already paid for its taps
+    // before sizing the cache, so include them in the room taken from the home graphs.
+    const auto bytes = [&](int rows) {
+        return window_bytes(a, rows) + core::Dflash2Drafter::plan_bytes(draft, *a.g, 1, rows, 0, a.n_vocab * a.g->n_embd);
+    };
+    const uint64_t extra = bytes(kDflashSeriesRows) - bytes(draft.block);
+    return extra <= serve::kSoloGraphBytes - core::Verifier::kBatchGraphBytes ? extra : 0;
 }
 
 uint64_t batch_graph_budget(int rows, int64_t left, bool batch_windows) {
@@ -41,6 +58,7 @@ LateBytes late_bytes(const LateAsk& a, int rows, uint64_t graph_budget, bool tak
     if (a.one_card) {
         b.hist = serve::kHistSlots * sizeof(int32_t);
         b.solo_graphs = serve::kSoloGraphBytes * (a.slot0_is_solo ? 2 : 1);
+        if (rows == kDflashSeriesRows) b.solo_graphs -= a.series_bytes;
         b.first += basalt::kernels::sampler_wide_bytes((int) a.n_vocab);
     }
     if (a.mtp) b.draft_graphs = serve::kDraftGraphBytes;
