@@ -69,7 +69,8 @@ moves the conversation it displaces to RAM, one at a time, if free RAM stays abo
 (default 2560) and `--ram-reserve-mib`. The conversation's
 next turn resumes from it.
 
-A park the RAM tier has no room for sheds parked conversations first, the ones the eviction policy picks, until its own physical-RAM
+A park short of physical RAM first gives back the pages of the mapped experts view, which Windows does not count as free.
+A park the RAM tier still has no room for sheds parked conversations, the ones the eviction policy picks, until its own physical-RAM
 check passes; it is refused only when even an empty tier leaves too little free. The same shed serves an idle slot's conversation
 leaving VRAM. A conversation written to the disk tier is preferred over shedding a park in RAM.
 
@@ -93,12 +94,13 @@ With several slots, a request that names its session goes to the slot that sessi
 the K/V already there. A text turn that omits the previous reply's thinking still prefers its session's slot when it
 keeps the latest turn checkpoint. Sharing only the system prompt does not suffice.
 The session is the first of these headers that is set, then the request body's `session_id`: `x-llm-flow-id`,
-`x-claude-code-session-id`, `x-session-id`, `x-session-affinity`, `x-grok-conv-id`, `x-grok-session-id`. A request with none picks a
+`x-claude-code-session-id`, `x-session-id`, `x-session-affinity`, `x-grok-conv-id`, `x-grok-session-id`. After those come the Codex
+headers `thread-id`, then `session-id`. A request with none picks a
 slot by the longest shared prefix, then the least recently used; a conversation more than twice as long as that prefix keeps its slot while another one the request may take, the session's own included, is empty, or holds next to nothing beyond the prefix and taking it costs far less. A session may hold several slots: a client may send one session id for a
 session and its parallel subagents (Claude Code's `x-claude-code-session-id`, OpenCode's `X-Session-Id` and `x-session-affinity`, which
 name the parent session), and each conversation keeps the slot its K/V is in. A request that continues none of the session's own slots
 takes an unowned one first (but see the rule for a much longer conversation above), then an empty idle slot before displacing one of its own conversations.
-A request without a session that takes an owned slot clears its previous session binding.
+A request without a session that takes an owned slot clears its previous session binding. Rather than replace a much longer unowned conversation, a sessionless request can reclaim a slot holding fewer than 1,024 tokens from an older session that is entirely idle.
 If a parallel agent shares only a short prefix with a long conversation, it can take a shorter slot from an older session that is entirely idle and has another slot left.
 When all slots are idle and owned, a new session may take an older session's slot if its shared start covers less than half of both its prompt and the matching conversation. The older slot may hold up to the length of the shared start more tokens than the matching conversation.
 With `--max-running` above 1, agents cycling through more conversations than slots may have to read most of a displaced conversation again.
@@ -279,13 +281,14 @@ on, the one kept is logged when a newer one replaces it. Its next turn may read 
 
 Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder when they leave
 RAM, a session, or at exit. All checkpoints in each saved conversation stay on disk until eviction. Files are bound to the model and settings
-they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
-write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
+they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first by default,
+or by reuse value under `--conversation-cache-eviction value`), and a write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 A model that goes to sleep writes its conversations first.
 
 The disk budget and the write queue have separate limits. `--conversation-cache-disk-queue-mib` (default 4096)
 caps the RAM held by all queued snapshots, including the one being written. A whole snapshot must fit in the
-queue and in free RAM above the guard. The writer releases that RAM after the write. For example, a million
+queue. The part it does not share with the session must also fit in free RAM above the guard. The writer releases that
+RAM after the write. For example, a million
 Qwen4-35B-A3B tokens with int8 KV take about 12 GiB. A queue of 16384 MiB can hold one such snapshot if enough
 RAM and disk space are available. The limit reserves no memory.
 
@@ -314,6 +317,14 @@ After the given seconds without requests, the engine frees its VRAM (the driver 
 RAM copy of the experts stay (a dense model has no cache to give back first: the driver moves all its GPU state, both cards' on two cards). The next request wakes it in seconds. Linux only. The server stays awake when the GPU state would not fit in
 free RAM with 8 GiB to spare. `--idle-unload` ends the process instead. With several models loaded at once, each sleeps or
 unloads after its own idle time.
+
+If a wake reports `CUresult 100`, the driver could not see a device during restore. Basalt ends
+that engine and starts a fresh process. If the new starts still see zero GPUs, requests to that engine
+fail promptly for 15 seconds. The next request after that interval can trigger another start.
+Compare GPU access inside the container with the host. If only the container has lost access,
+[NVIDIA's troubleshooting guide](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/troubleshooting.html)
+describes why recreating it may be necessary. To avoid checkpoint restore while still releasing
+VRAM, set `--idle-sleep 0` and use `--idle-unload`. The next request pays the cold load time.
 
 For a desktop that must release VRAM even when RAM is full, set both timers.
 For example, `--idle-sleep 300 --idle-unload 600` tries to sleep at five minutes
@@ -467,6 +478,11 @@ The Qwen models read a picture's transparent pixels over white.
 
 `--vision-exe PATH` (config: `"vision-exe"` in a model entry) names the sidecar executable of a GPU-number or `cpu` mode; the
 default is `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary.
+
+Encoded pictures and videos are files in a `basalt-vision-*` folder in the temp directory. Between requests they take up to
+`vision-cache-mib` (1 GiB). A server removes its folder when it ends. If it is killed, or its window is closed, the folder
+stays, and the next start with vision removes it. A folder without a `.lock` file beside it, as older versions made them, is
+never removed: delete it while no server runs.
 
 `dynamic` borrows the cache's last slots per image and refills them afterwards, so the cache is identical after. On a
 layer split (`gpu-mode split`) it lends the main card's slots and the later cards keep their own caches; the picture's rows

@@ -54,6 +54,19 @@ Eight prompts: the first 101 tokens through the prompt path, then the next 601 r
 
 Rounding the attention's projections too moves the rows after the prompt three to four times as far.
 
+The prompt attention multiplies in fp16. A window layer accumulates in fp32 throughout. A global layer accumulates 32
+channels of a score, and one tile of values, in fp16 and adds these partial sums in fp32. Against an fp64 reference
+(`museglimmer_attn_parity`, rows 2,048 to 2,347 over every key) that moves the relative rms error of a global layer's
+output from 8.2e-05 to 1.0e-03. Its measured cost, on a community STQ pack of about 2.8 bpw (fp16 KV, the full [quality
+suite](quality-suite.md), 417 conversations, 322,164 assistant rows, paired with the fp32 accumulation at the same
+positions, conversation bootstrap):
+
+| accumulation in global layers | mean KLD | top-1 |
+| --- | ---: | ---: |
+| fp32 | 0.170307 | 87.111% |
+| fp16 partial sums | 0.170220 | 87.099% |
+| paired difference | -0.000087 +- 0.000051 | -0.012 +- 0.012 pp |
+
 ## KV cache
 
 `--kv fp16` (the default) keeps the keys and values in fp16; `int8` keeps signed 8-bit codes with an fp16 scale per 64
@@ -66,6 +79,15 @@ Eight prompts as above, against A16:
 | fp16 | 0.0083 | 94.3% |
 | int8 | 0.0098 | 94.5% |
 | fp8 | 0.0168 | 93.3% |
+
+## Decode attention chunks
+
+Decode splits a global layer's keys into at most 56 to 64 chunks and merges their fp32 sums. The count follows the
+multiprocessors of the card, of the main one in a split, so two models of card can round differently. Against a fixed 64, on a
+card that takes 63: the attention's error against an fp64 reference is the same at 131,072 and 180,000 int8 keys (relative rms
+0.0016 to 0.0017). Over the 322,164 rows of the quality suite, with an STQ pack at about 3 bpw and fp16 KV, mean KLD changes by
+-0.000008 +- 0.000005 and top-1 by -0.0040 +- 0.0036 points. The split differs for 1.5% of those rows, and about a third of all
+rows follow one of them.
 
 ## Quality suite
 
@@ -100,7 +122,9 @@ unchanged:
   overflow-safe FP16 block-MMA accumulation with FP32 outer folding. Outputs preserve exact 32-bit row identity across
   batch and window widths (`T = 1..64`), CUDA graph capture/replay, `--spec 16` verification, and `--gpu-mode split`.
 - **Prompt (`M = 1..kChunk`):** attention and MLP projections default to block-scaled MXFP8 (`mxf8f6f4`, FP32
-  accumulation) with row-invariant chunk splits (independent of chunk boundaries or split card cuts).
+  accumulation) with row-invariant chunk splits (independent of chunk boundaries or split card cuts). A read of up to
+  768 tokens multiplies straight from the packed weights. A longer read unpacks its weights in strips to scratch memory;
+  on a two-card split, the unpack runs on a side stream overlapping the product. Both give the same bits.
 
 Measured over the full [quality suite v2](quality-suite.md) (`417` conversations, `322,164` assistant rows, same BF16
 reference in [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main),
@@ -137,6 +161,28 @@ Reproduce any row against `ref_glimmer15_bf16_assistant.safetensors` with:
 ```sh
 basalt-bench --model Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt --kv fp16 --spec 0 --quality ref_glimmer15_bf16_assistant.safetensors --quality-max-context 36864 --quality-boot 2000
 ```
+
+### STQ DFlash 2 drafter
+
+Packs may also store any or all of the DFlash 2 drafter's 51 dense projections (`dflash.fc.0..4`, per-layer attention
+and MLP weights, `attn_conv.weight`/`ffn_conv.weight`, and `dflash.selector.hidden.weight`) in `STQ_PAIR1` format
+quantized directly from `meta-models/Muse-Glimmer-1.5-30B-assistant` BF16, while leaving `dflash.selector.pred`,
+`dflash.selector.succ`, drafter norms, and `*_conv.base` kernels in their original formats. This is
+trunk-format-independent (works with NVFP4, MXFP8, and STQ trunks) and leaves the target trunk and speculative
+verification path unchanged:
+
+- **Target quality:** `--spec 16` greedy output matched `--spec 0` bit-for-bit (SHA-256) over 128 generated tokens across
+  all three tested configurations (single-card `STQ-3.50bpw-Attn4.00` with `0.87 GiB` and `0.95 GiB` STQ drafters, and
+  2-GPU split `NVFP4` with the `0.87 GiB` STQ drafter); no separate target-distribution KLD suite was run.
+- **Footprint:** a mixed-bitrate allocation (2.00 bpw FFN, 2.75 bpw attention/FC/conv, 3.00 bpw `selector.hidden`) cuts
+  drafter weights from `1.74 GiB` to `0.87 GiB` (`−50%`), and packing STQ drafter weights into one 4 KiB-aligned slab plus
+  skipping cuBLAS prompt workspace reduces total card footprint by `~1.02–1.27 GiB` (bringing `STQ-3.50bpw-Attn4.00` +
+  32K INT8 KV + DFlash 2 within 16 GB at the default 1024 MiB VRAM reserve).
+- **Acceptance & latency:** because DFlash 2 decode blocks (`T = 16`) are bandwidth-bound, reading half as many weight bytes
+  reduces draft pass latency (`3.13 ms` vs `3.50 ms` per window) while keeping acceptance within ~0.3–0.6 pp of the stock NVFP4
+  drafter across `conv`, `struct`, and `prose`. In those comparisons, only the 51 dense projections were quantized from the
+  BF16 release; the remaining 34 drafter tensors (`dflash.selector.pred`, `dflash.selector.succ`, norms, and `*_conv.base`)
+  were kept byte-identical from the published NVFP4 release pack.
 
 ## 8-bit packs
 

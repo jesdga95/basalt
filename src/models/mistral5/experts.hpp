@@ -52,6 +52,12 @@ public:
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
 
+    /// Layer l's running count of each expert's pairs on the card, for its plan to add to; null for a drafter's layer and
+    /// while an expert is off the card (the host's lookups count those windows).
+    uint32_t* tally(int l) const;
+    /// Between windows: the pairs the card counted since the last call go to the tier's expert map.
+    void note_routes();
+
     /// The off-card tier's choice log doubles as the window router's output, rows * k IDs per layer.
     int32_t* choices(int l, int rows) const;
 
@@ -78,6 +84,11 @@ public:
     /// it waits on the host, `warm_bytes` at `warm` (the next weights the window reads) come into L2.
     void merge(int l, int rows, float* out, cudaStream_t stream, const void* warm = nullptr,
                size_t warm_bytes = 0);
+    /// Single-card fused merge and latent_combine (k = 10, width = 768) with L2 warming of critical-path ranges.
+    void merge_combine(int l, int rows, const float* weights, const float* card_rows, const float* norm, float eps,
+                       float* out, cudaStream_t stream, const WarmRanges& warm);
+    /// L2 prefetch budget for merge-time warming (7/12 of device L2).
+    size_t l2_warm_bytes() const;
     /// Once the window is launched: the window before's choices through the tier's lookups and promotions, then each
     /// layer's queued copies go out behind its group's event or a later merge.
     void issue_copies();

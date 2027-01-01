@@ -174,7 +174,12 @@ public:
     /// and with `floor` left free after it (the disk tier's floor sits above the guard's). `verdict` gets the check
     /// that decided and the host RAM available at that instant.
     bool capture_admit(uint64_t need, basalt::core::ConversationFloor floor, basalt::core::Admission* verdict = nullptr);
-    /// capture_admit, and when RAM is short (not when it cannot be told) the cached conversations are shed, each pass
+    /// capture_admit, and when RAM is short (not when it cannot be told) once more with the mapped experts view and the
+    /// heap's free pages given back, which loses no conversation. `what` names the step in the log line that says it
+    /// was enough ("parking", "a disk read").
+    bool capture_admit_reclaiming(uint64_t need, basalt::core::ConversationFloor floor, const char* what,
+                                  basalt::core::Admission* verdict = nullptr);
+    /// capture_admit_reclaiming, and when RAM is still short the cached conversations are shed, each pass
     /// rechecking physical RAM and handing the evicted parks of a spilling cache to the disk tier, until it fits.
     /// `verdict` gets the check that decided, as capture_admit's.
     bool capture_admit_shedding(uint64_t need, basalt::core::ConversationFloor floor, basalt::core::Admission* verdict = nullptr);
@@ -238,7 +243,7 @@ public:
     /// Whether some other slot can take slot `b`'s cells below `positions`.
     virtual bool checkpoint_copies(int, int64_t) const { return bs.size() > 1 && slots_copy_checkpoints(); }
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
-    virtual void enc_command(const std::string& cmd) = 0;
+    virtual bool enc_command(const std::string& cmd) = 0;   // false: a running slot's window failed
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;
     /// Seconds until the next conversation becomes parkable - one still inside the `kParkAfterBusy` grace - or <0
@@ -365,6 +370,8 @@ public:
     void trim_check_pool(bool strides_only = false, uint64_t saved_turn = 0);
     /// Windows run while a conversation's checkpoints are read where they lie (write_beside): no chain is trimmed.
     bool checks_read = false;
+    /// RAM a disk-tier read on a worker is filling: capture_admit counts it as taken.
+    uint64_t restore_reserved = 0;
     /// The checkpoints of the largest running state every chain holds together: the pool --checkpoint-pool-mib fits
     /// (conv_cache::pool_checkpoints), set by the runtime once it knows that state's bytes (check_bytes).  Shorter
     /// conversations' checkpoints take their own bytes: the chains hold up to check_pool x check_bytes, and at most
@@ -531,6 +538,7 @@ public:
         std::vector<int32_t> ids;
         bool cached = false;           ///< idle, and its sessions still hold `ids`
         double idle_busy = 0;          ///< the busy clock (busy_now) when it last became idle holding `ids`
+        double idle_decode_busy = 0;   ///< decode_busy_s when it last became idle holding `ids`
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
         ParkRefusal park_refusal = ParkRefusal::None;
         Clock::time_point park_refused_wall{};
@@ -606,6 +614,8 @@ public:
         std::vector<uint8_t> swap_state;
     };
     std::vector<BSlot> bs{};
+    /// The idle conversations the RAM tier keeps at least: an engine without batch slots parks its solo session's.
+    size_t park_slots() const { return std::max<size_t>(bs.size(), 1); }
     int last_round_rows = 0;   ///< the rows the last batch round ran (a prompt read beside takes the step budget's rest)
     bool lone_round = false;   ///< the round runs one slot: its window and drafts as the solo loop takes them
     // ---- the slots: the slots' rounds (batch_round.cpp), the same for every model
@@ -690,6 +700,7 @@ public:
     uint64_t solo_adapter() const { return solo_out != nullptr ? solo_out->adapter : adapter_cached; }
     bool solo_busy{};                    ///< a request reads or decodes in the solo session
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
+    double solo_idle_decode_busy{};      ///< decode_busy_s when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted
     ParkRefusal solo_park_refusal = ParkRefusal::None;
     Clock::time_point solo_park_refused_wall{};
@@ -727,6 +738,7 @@ public:
     // (up to kAdmitHoldMs) instead of running between the two admissions
     bool admit_hold{};
     static constexpr int kAdmitHoldMs = 20;
+    int64_t burst_held = 0;   ///< prompt rows read since the last batch window (prompt_burst_whole)
     // a slot's conversation held in RAM (`hold_slot`) while its KV cells back the request that continues it, when the
     // two do not fit side by side; copy_from_slot restores from it
     struct SlotHeld {

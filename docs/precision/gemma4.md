@@ -47,7 +47,7 @@ Where Gemma 4 rounds and how its output compares. Method: the [quality suite](qu
 | Attention | fp16 or E4M3 caches | fp16 tensor cores with fp32 scores, softmax and sums; decode: the query as two fp16 terms (fp32-precise scores), probabilities fp16; prompt chunks: queries and probabilities fp16; a full layer's keys rotated from its stored values in fp32, then rounded to fp16 |
 | Norms, residual, softcap | F32 | fp32 |
 
-Prompt chunks round differently from decoded rows; a read of up to 16 tokens runs as decode windows and rounds as decoded rows.
+Prompt chunks round differently from decoded rows; a read that ends within a chunk's first 16 rows runs as decode windows and rounds as decoded rows.
 
 ## Attention caches
 

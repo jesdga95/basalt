@@ -41,6 +41,8 @@ def page_routes(router, shared):
                     "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
                     "percent": load.get("percent") if load else None, "swap": router.swap_status(),
                     **router.extra_fields()}
+            if router.limited_context(shown) is not None:
+                body["context_limited"] = True
             if shown.loading and getattr(shared, "health_loading_503", False):
                 # --health-loading 503: a proxy in front takes any 200 as ready; this is the load, in the shape it reads
                 pct = body["percent"]
@@ -141,6 +143,7 @@ def page_routes(router, shared):
                     self._read_chunked(CONTROL_BODY_MAX, keep=False)
                     complete = True
                 else:
+                    self._send_continue()
                     complete = len(self.rfile.read(length)) == length
             except BadBody as e:
                 self.close_connection = True

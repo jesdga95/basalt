@@ -138,12 +138,13 @@ int main(int argc, char** argv) {
         {"segments, mixed", {4, 1, 3, 2, 4, 4, 1, 2, 3, 4}, 2040, true},
         {"segments, sparse", {2, 4, 1, 3, 4, 2}, 5000, true},
         {"32 slots x 2", std::vector<int>(32, 2), 1900, true},
+        {"4 slots x 8 sparse", std::vector<int>(4, 8), 5000, true},
+        {"16 slots x 8 sparse", std::vector<int>(16, 8), 5000, true},
+        {"32 slots x 8 sparse", std::vector<int>(32, 8), 5000, true},
     };
-    if (!fp4) {
-        wins.push_back({"solo, split across pages", {8}, 1919, false, 1});
-        wins.push_back({"solo, split at tail", {6}, 125, false, 4});
-        wins.push_back({"solo, split at width", {3}, 2041, false, 1});
-    }
+    wins.push_back({"solo, split across pages", {8}, 1919, false, 1});
+    wins.push_back({"solo, split at tail", {6}, 125, false, 4});
+    wins.push_back({"solo, split at width", {3}, 2041, false, 1});
     for (const Win& w : wins) {
         const int nseg = (int) w.len.size();
         std::vector<k::QsaSeg> rows(MAXR), segs(MAXR, k::QsaSeg{-1, 0, 0, 0});

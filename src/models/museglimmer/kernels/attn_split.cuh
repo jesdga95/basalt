@@ -1,7 +1,8 @@
 // src/models/museglimmer/kernels/attn_split.cuh - how the decode attention splits a row's keys (attn.cu, attn_mma.cu): in
-// chunks by the row's own key count, so a row's bits do not depend on the other rows of its call; each chunk's
-// unnormalized output per query head goes to the scratch [row][head][chunk][hd], its (max, sum) after those of every row of
-// the call ([row][head][chunk][2] at part_ml), merged by attn.cu. A warp's stores fill whole 32-byte sectors.
+// chunks by the row's own key count and the layer's most chunks (Attn::max_chunks), so a row's bits do not depend on the
+// other rows of its call; each chunk's unnormalized output per query head goes to the scratch [row][head][chunk][hd], its
+// (max, sum) after those of every row of the call ([row][head][chunk][2] at part_ml), merged by attn.cu. A warp's stores
+// fill whole 32-byte sectors.
 #pragma once
 
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -12,7 +13,7 @@
 
 namespace basalt::models::museglimmer {
 
-constexpr int kMaxChunks = 64;     // chunks a row's keys split into at most
+constexpr int kMaxChunks = kDecChunks;   // chunks a row's keys split into at most, in any layer (the scratch's layout)
 constexpr int kMinChunk = 16;      // keys a chunk holds at least
 
 // Where a call of `rows` rows keeps its chunks' (max, sum) pairs in the scratch, in floats.
@@ -24,20 +25,20 @@ struct Split {
     int64_t len;
     int chunks;
 };
-__host__ __device__ __forceinline__ int64_t chunk_len(int64_t n) {
-    const int64_t len = (n + kMaxChunks - 1) / kMaxChunks;
+__host__ __device__ __forceinline__ int64_t chunk_len(int64_t n, int max_chunks) {
+    const int64_t len = (n + max_chunks - 1) / max_chunks;
     return len < kMinChunk ? kMinChunk : (len + 31) / 32 * 32;
 }
 // The most chunks any row of at most n keys splits into (a launch's grid; chunk_len is not monotonic in n).
-inline int64_t chunk_bound(int64_t n) {
+inline int64_t chunk_bound(int64_t n, int max_chunks) {
     const int64_t b = (n + kMinChunk - 1) / kMinChunk;
-    return b < kMaxChunks ? b : kMaxChunks;
+    return b < max_chunks ? b : max_chunks;
 }
-__device__ __forceinline__ Split split_of(int pos, int window) {
+__device__ __forceinline__ Split split_of(int pos, int window, int max_chunks) {
     Split s;
     s.lo = window > 0 && pos - window + 1 > 0 ? pos - window + 1 : 0;
     s.n = pos - s.lo + 1;
-    s.len = chunk_len(s.n);
+    s.len = chunk_len(s.n, max_chunks);
     s.chunks = (int) ((s.n + s.len - 1) / s.len);
     return s;
 }

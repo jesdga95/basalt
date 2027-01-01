@@ -140,16 +140,16 @@ def _schemas() -> dict:
                        "description": "the raw prompt the model continues: a string, or a list of exactly one"},
             "suffix": {"type": "string", "description": "the text the model reads after the prompt"},
             "echo": {"type": "boolean"},
-            "stream": {"type": "boolean"},
-            "stream_options": {"type": "object"},
+            "stream": {"type": "boolean", "description": "The last chunk carries `usage` and the finish reason before `[DONE]`."},
             "max_tokens": {"type": "integer"}, "max_completion_tokens": {"type": "integer"},
             "stop": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
             "temperature": {"type": "number"}, "top_p": {"type": "number"}, "top_k": {"type": "integer"},
             "min_p": {"type": "number"}, "seed": {"type": "integer"},
             "presence_penalty": {"type": "number"}, "frequency_penalty": {"type": "number"},
             "repetition_penalty": {"type": "number"}, "penalty_last_n": {"type": "integer"},
-            "logprobs": {"type": "boolean"}, "top_logprobs": {"type": "integer", "maximum": 20},
             "grammar": {"type": "string"}, "grammar_schema": {"type": "object"}},
+            "description": "Raw completions ignore `logprobs`, `top_logprobs` and `stream_options`. "
+                           "Use `/v1/chat/completions` for these options.",
             "required": ["prompt"], "additionalProperties": True},
         # /v1/completions/stream's first body line: what /v1/completions takes, less the prompt - the input
         # arrives as the lines after it. The raw samplers /v1/completions takes are taken as well.
@@ -340,6 +340,8 @@ def _schemas() -> dict:
             "basalt": {"type": "object", "properties": {
                 "gpus": {"type": "integer"}, "gpu_ids": {"type": "array", "items": {"type": "integer"}},
                 "kv": {"type": "string"}, "slots": {"type": "integer"}, "video": {"type": "boolean"}}},
+            "elastic_kv_ceiling": {"type": "integer", "minimum": 0,
+                                   "description": "live shared KV capacity in tokens when below one context, outside replica pools"},
             "context_length": {"type": "integer", "description": "omitted when the context is not yet known"},
             "meta": {"type": "object", "required": ["n_ctx"], "properties": {
                 "n_ctx": {"type": "integer", "description": "context length, or 0 if unknown"}}},
@@ -377,6 +379,7 @@ def _schemas() -> dict:
             "additionalProperties": False},
         "Health": {"type": "object", "properties": {
             "status": {"type": "string"}, "model": {"type": "string"}, "max_context": {"type": "integer"},
+            "context_limited": {"type": "boolean", "description": "present and true when the shown model reports a reduced KV ceiling"},
             "images": {"type": "boolean"}, "api_key": {"type": "boolean"}, "loaded": {"type": "boolean"},
             "loading": {"type": "boolean"}, "percent": {"type": ["number", "null"]},
             "progress": {"type": ["number", "null"]}, "message": {"type": ["string", "null"]}}},
