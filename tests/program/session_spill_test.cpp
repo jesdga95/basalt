@@ -413,7 +413,7 @@ bool configure_park_current_overflow(EngineInstance& e) {
     e.rt->conversations->set_spill(true);
     e.rt->bs.resize(1);
     const size_t positions = e.rt->live.size();
-    const auto chain = park_checkpoint_bytes(e.rt->checks, false);
+    const auto chain = park_checkpoint_bytes(e.rt->checks);
     const size_t estimate = e.sess->running_bytes() + e.sess->cells_bytes((int64_t) positions) +
                             positions * sizeof(int32_t) + e.rt->live_imgs.size() * sizeof(ImgKey) + chain.image;
     constexpr uint64_t cap = 1ull << 20;

@@ -293,9 +293,9 @@ void run(const std::string& pack, const char* kv, std::string& identity, bool ho
         bc::RunningState rs;
         check(s.running_state(n, true, rs).ok(), "running state for the store write" + at_kv);
         head.live.state_a.resize(rs.bytes());
-        std::memcpy(head.live.state_a.data(), rs.head.data(), rs.head.size());
+        std::memcpy(head.live.state_a.edit(), rs.head.data(), rs.head.size());
         std::string rse;
-        check(bc::running_copy_out(rs, head.live.state_a.data(), rse), "running state lands on the host" + at_kv);
+        check(bc::running_copy_out(rs, head.live.state_a.edit(), rse), "running state lands on the host" + at_kv);
         bc::ConversationSource src = bc::conversation_image_source(head);
         src.ids = &ids;
         src.imgs = &imgs;
