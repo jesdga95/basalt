@@ -103,6 +103,12 @@ class WordNumbers(unittest.TestCase):
                 got = self.read(word(body, numbering(lvl(0, "%1."), nums=over.format(more))))
                 self.assertEqual(got.replace(" x", "").replace("\n", " "), want)
 
+        own = f'<w:num w:numId="2"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="1">{lvl(1, "%1.%2")}</w:lvlOverride></w:num>'
+        levels = numbering(lvl(0, "%1."), nums=own)
+        self.assertEqual(self.read(word(p("a", 2) + p("b", 2, 1) + p("c", 1, 1), levels)), "1. a\n1.1 b\nc")      # a level of its own
+        nobody = levels.replace(' w:abstractNumId="1"', "").replace(' w:numId="1"', "")
+        self.assertEqual(self.read(word(p("a", 0) + p("b", 1) + p("c"), nobody, style("Normal"))), "a\nb\nc")
+
     def test_number_formats(self):
         for form, want in (
                 ("upperLetter", {1: "A", 26: "Z", 27: "AA", 28: "BB", 781: "A"}), ("lowerRoman", {4: "iv", 1994: "mcmxciv"}),
@@ -142,9 +148,10 @@ class WordNumbers(unittest.TestCase):
                 self.assertEqual(self.read(word(p("x", 1), numbering(levels))), want)
 
     def test_lists_that_come_from_styles(self):
-        styles = (style("Normal", more=' w:default="1"') + style("H1", listed(1, 0)) + style("H2", listed(1, 1))
+        styles = (style("Normal", more=' w:default="1"') + style("H1", listed(1, 0))
+                  + style("Sub", '<w:numPr><w:ilvl w:val="1"/></w:numPr>', "H1") + style("H2", listed(1, 1))
                   + style("Based", base="H1") + style("Plain", listed(0, None), "H1") + style("Other", listed(1, 0))
-                  + style("Bare", listed(1, None)))
+                  + style("Bare", listed(1, None)) + style("Late", listed(1, 1)))
         unlinked = lvl(0, "%1") + lvl(1, "%1.%2")
         linked = lvl(0, "%1", more='<w:pStyle w:val="H1"/>') + lvl(1, "%1.%2", more='<w:pStyle w:val="H2"/>')
         a, c, d = p("A", style="H1"), p("C", style="H1"), p("D", style="H2")
@@ -158,6 +165,7 @@ class WordNumbers(unittest.TestCase):
                 ("the paragraph's own list goes first", p("A", 1, 1, style="Other"), linked, "1.1 A"),
                 ("which keeps the style's level", d + p("A", 1, None, style="H2"), linked, "1.1 D|1.2 A"),
                 ("a style without a level", a + p("B", style="Bare") + c, linked, "1 A|B|2 C"),
+                ("a style with the list of its base", a + p("B", style="Sub") + p("C", style="Late"), unlinked, "1 A|1.1 B|C"),
                 ("no style of that name", p("A", style="Gone"), linked, "A")):
             with self.subTest(name):
                 self.assertEqual(self.read(word(body, numbering(levels), styles)), want.replace("|", "\n"))
@@ -194,10 +202,19 @@ class WordNumbers(unittest.TestCase):
                 ("taken away and put in by a change", p("a", 1) + gone + new, "1. a\n\n2. c"),
                 ("two that a change joined", p("a", 1) + p("b ", 1, mark="<w:del/>") + gone + p("c", 1) + p("d", 1),
                  "1. a\n2. b\n\nc\n3. d"),
+                ("none across a table", p("a", mark="<w:del/>") + table(((p("b"), ""),)) + p("c", 1), "a\nb\n1. c"),
                 ("not what a change replaced", p("a", more=before), "a"),
                 ("after a page break", p("z") + p('<w:r><w:br w:type="page"/><w:t>a</w:t></w:r>', 1), "z\n\n1. a")):
             with self.subTest(name):
                 self.assertEqual(self.read(word(body, numbering(lvl(0, "%1.")))), want)
+
+    def test_a_tick_alone_in_a_cell(self):
+        def sign(at, letter):
+            return lvl(at, letter, "bullet").replace("</w:lvl>", '<w:rPr><w:rFonts w:ascii="Wingdings"/></w:rPr></w:lvl>')
+        rows = "".join(f"<w:tr><w:tc>{p(name)}</w:tc><w:tc>{p('', 1, level)}</w:tc></w:tr>"
+                       for name, level in (("Phone", 0), ("Mail", 1), ("Visits", 2)))
+        lists = numbering(sign(0, "\uf0fc") + sign(1, "\uf0fb") + sign(2, "\uf0a7"))
+        self.assertEqual(self.read(word(f"<w:tbl>{rows}</w:tbl>", lists)), "Phone | ✓\nMail | ✗\nVisits |")
 
     def test_lists_that_are_too_large_cost_no_note(self):
         notes = f"<w:footnotes {W}><w:footnote w:id='2'>{p('Except May.')}</w:footnote></w:footnotes>"
