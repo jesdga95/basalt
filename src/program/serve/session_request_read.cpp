@@ -13,6 +13,7 @@
 
 namespace basalt::program::serve {
 
+// next_block_ past the pictures read before `at`: with `rows`, those whose last row is; else those that start before it.
 void SessionRequest::pass_blocks(bool rows) {
     while (next_block_ < blocks_.size() && blocks_[next_block_].at + (rows ? blocks_[next_block_].n_rows : 1) <= at) ++next_block_;
 }
