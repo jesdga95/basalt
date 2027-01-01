@@ -180,7 +180,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 for (int64_t i = i0; i < n; ++i) cnt += first_of[i] == i0;
                 mq[nm] = q;
                 mrows[nm] = cnt;
-                mcopy[nm] = d.src->pinned(d.layers, e) && d.src->blob(d.layers, e) != nullptr;
+                mcopy[nm] = d.src->pinned(d.layers, e) && d.src->device_alias(d.layers, e) != nullptr;
                 ++nm;
             }
             const double bus_us = (double) expert_layout().blob_bytes(d.layers) / ((d.bus_gbps > 0 ? d.bus_gbps : 25.0) * 1e3);
