@@ -128,5 +128,78 @@ class DenseTest(unittest.TestCase):
         self.assertIn("qwen4exp.expert_count", s.meta())
 
 
+class AgnesAliasTest(unittest.TestCase):
+    """Agnes-3.1-Flash: the Qwen4-Exp architecture saved under its own model_type strings, its layer types renamed
+    (linear_attention -> agnes_delta_attention, full_attention -> agnes_global_attention). The spec is the same one."""
+
+    NAMES = {"linear_attention": "agnes_delta_attention", "indexed_attention": "agnes_global_attention",
+             "full_attention": "agnes_global_attention"}
+
+    def agnes(self, cfg, top="agnes_moe"):
+        out = copy.deepcopy(cfg)
+        out["model_type"] = top
+        out["layer_types"] = [self.NAMES[k] for k in cfg["layer_types"]]
+        if "mtp" in out:
+            out["mtp"] = dict(out["mtp"], layer_types=[self.NAMES[k] for k in out["mtp"]["layer_types"]])
+        return out
+
+    def test_the_spec_is_the_qwen4_one(self):
+        for variant, f in FIXTURE.items():
+            if f["config"].get("model_type") != "qwen4_moe_text":
+                continue
+            with self.subTest(variant):
+                want = Q.Spec.from_text_config(f["config"])
+                a = Q.Spec.from_text_config(self.agnes(f["config"], "agnes_moe_text"))
+                self.assertEqual((a.layers, a.kinds, a.arch), (want.layers, want.kinds, want.arch))
+                self.assertEqual(a.tensors(), want.tensors())
+                self.assertEqual(a.meta(), want.meta())
+
+    def test_layer_type_aliases(self):
+        self.assertEqual(Q.canonical_kind("agnes_delta_attention"), Q.LINEAR)
+        self.assertEqual(Q.canonical_kind("agnes_global_attention"), Q.QSA)
+        for k in ("linear_attention", "full_attention", "indexed_attention"):
+            self.assertEqual(Q.canonical_kind(k), Q.canonical_kind(Q.canonical_kind(k)))
+        self.assertEqual(Q.canonical_kind("agnes_other_attention"), "agnes_other_attention")
+
+    def test_top_level_model_type_is_accepted(self):
+        for top in ("agnes_moe", "agnes_moe_text"):
+            s = Q.Spec.from_text_config(self.agnes(FIXTURE["base"]["config"], top))
+            self.assertEqual(s.arch, "qwen4exp")
+
+    def test_an_unknown_agnes_layer_type_is_still_refused(self):
+        cfg = self.agnes(FIXTURE["base"]["config"])
+        cfg["layer_types"][0] = "agnes_delta_attention_v2"
+        with self.assertRaisesRegex(Q.SpecError, "neither"):
+            Q.Spec.from_text_config(cfg)
+
+    def test_48_layers_three_to_one(self):
+        # Agnes-3.1-Flash's own pattern: 48 layers, three delta layers then one global attention layer
+        cfg = copy.deepcopy(FIXTURE["base"]["config"])
+        cfg.update(num_hidden_layers=48,
+                   layer_types=(["agnes_delta_attention"] * 3 + ["agnes_global_attention"]) * 12)
+        s = Q.Spec.from_text_config(cfg)
+        self.assertEqual((s.layers, s.kinds.count(Q.LINEAR), s.kinds.count(Q.QSA)), (48, 36, 12))
+        m = s.meta()
+        self.assertEqual(m["qwen4exp.block_count"], 48)
+        self.assertEqual(sum(m["qwen4exp.attention.recurrent_layers"]), 36)
+        self.assertEqual(m["qwen4exp.attention.compress_ratios"][:4], [0, 0, 0, 4])
+        self.assertEqual(m["qwen4exp.attention.compress_ratios"][-1], 4)
+        base = Q.Spec.from_text_config(FIXTURE["base"]["config"])
+
+        def blocks(t, first):     # the local names and shapes of the 4 layers starting at `first`
+            out = []
+            for i in range(4):
+                p = f"model.language_model.layers.{first + i}."
+                out += [(k[len(p):], v) for k, v in t.items() if k.startswith(p)]
+            return out
+
+        want = blocks(base.tensors(), 0)
+        self.assertEqual(len(want), len(base.tensors()) - 5)   # every tensor but embed, head and the mixer's three
+        self.assertEqual(blocks(s.tensors(), 0), want)
+        no_ple = [(k, v) for k, v in want if not k.startswith("ple.")]   # the fixture puts one table on layer 1 alone
+        for b in range(1, 12):
+            self.assertEqual(blocks(s.tensors(), 4 * b), no_ple, f"layers {4 * b}-{4 * b + 3}")
+
+
 if __name__ == "__main__":
     unittest.main()

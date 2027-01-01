@@ -144,9 +144,13 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
     template = tpl.read_text(encoding="utf-8") if tpl.is_file() else tcfg.get("chat_template")
     if template:
         kv["tokenizer.chat_template"] = template
-    # Qwen4 writes its chat with its own Python encoder (the Jinja template is for compatibility only); serve renders it
+    # Qwen writes its chat with its own Python encoder (the Jinja template is for compatibility only); serve renders it.
+    # Agnes-3.1-Flash ships the same protocol under its own encoder (encoding_agnes_moe.py), which adds the identity
+    # system turn, defaults to xhigh and has a medium tier: its pack names the agnes protocol
     if (d / "encoding_qwen4.py").is_file():
         kv["tokenizer.chat_protocol"] = "qwen4"
+    elif (d / "encoding_agnes_moe.py").is_file():
+        kv["tokenizer.chat_protocol"] = "agnes"
     return kv
 
 

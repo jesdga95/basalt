@@ -240,5 +240,112 @@ class StandalonePackTest(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
 
 
+@needs_regex
+class AgnesPackTest(unittest.TestCase):
+    """Agnes-3.1-Flash's checkpoint (its model_type strings, its agnes_*_attention layer types, its tokenizer with the 12
+    <|agnes_*|> specials, its encoding_agnes_moe.py, its native mtp.* tensors) converts to the same qwen4exp pack."""
+
+    NAMES = {"linear_attention": "agnes_delta_attention", "indexed_attention": "agnes_global_attention"}
+    AGNES_TOKENS = ("<|agnes_bos|>", "<|agnes_eos|>", "<|agnes_system|>", "<|agnes_user|>", "<|agnes_assistant|>",
+                    "<|agnes_tool|>", "<|agnes_think_start|>", "<|agnes_think_end|>", "<|agnes_reserved_0|>",
+                    "<|agnes_reserved_1|>", "<|agnes_reserved_2|>", "<|agnes_reserved_3|>")
+    MTP = ("mtp.norm.weight", "mtp.layers.0.mlp.experts.gate_up_proj", "mtp.layers.0.mlp.experts.down_proj")
+
+    def agnes_config(self, d: Path):
+        cfg = json.loads((d / "config.json").read_text())
+        cfg["model_type"] = "agnes_moe"
+        cfg["text_config"] = dict(cfg["text_config"], model_type="agnes_moe_text",
+                                  layer_types=[self.NAMES[k] for k in cfg["text_config"]["layer_types"]])
+        (d / "config.json").write_text(json.dumps(cfg))
+        (d / "encoding_agnes_moe.py").write_text("# Agnes-3.1-Flash's chat encoder\n")
+
+    def agnes_tokenizer(self, d: Path, vocab: int):
+        """The compat tokenizer.json with the 12 <|agnes_*|> specials added above the shared ones."""
+        tokenizer_files(d, vocab)
+        tj = json.loads((d / "tokenizer.json").read_text())
+        base = vocab - 3 - len(self.AGNES_TOKENS)
+        tj["added_tokens"] += [{"id": base + i, "content": t, "special": True} for i, t in enumerate(self.AGNES_TOKENS)]
+        (d / "tokenizer.json").write_text(json.dumps(tj))
+        tcfg = json.loads((d / "tokenizer_config.json").read_text())
+        tcfg["added_tokens_decoder"] = {str(base + i): {"content": t, "special": True} for i, t in enumerate(self.AGNES_TOKENS)}
+        (d / "tokenizer_config.json").write_text(json.dumps(tcfg))
+        return base
+
+    def mtp_tensors(self, spec):
+        h, ff, ne = spec.hidden, spec.moe_ff, spec.experts
+        return {name: ("BF16", shape, bf16(np.ones(shape, np.float32)).tobytes()) for name, shape in (
+            ("mtp.norm.weight", (h,)), ("mtp.layers.0.mlp.experts.gate_up_proj", (ne, 2 * ff, h)),
+            ("mtp.layers.0.mlp.experts.down_proj", (ne, h, ff)))}
+
+    def check(self, tmp: Path, name: str, mtp: bool):
+        t = tmp / name
+        t.mkdir()
+        spec, _ = build(t, seed=7, extra=self.mtp_tensors(Q.Spec.from_text_config(FIXTURE["base"]["config"])) if mtp else ())
+        self.agnes_config(t)
+        first = self.agnes_tokenizer(t, spec.vocab)
+        out = tmp / (name + ".basalt")
+        run = subprocess.run([sys.executable, str(Path(__file__).with_name("convert.py")), "--checkpoint", str(t),
+                              "--out", str(out), "--workers", "2", "--name", "Agnes-3.1-Flash"],
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        mf = ModelFile(str(out))
+        meta = json.loads(mf.read("meta"))
+        kv = meta["gguf_kv"]
+        self.assertEqual((kv["general.architecture"], kv["general.name"]), ("qwen4exp", "Agnes-3.1-Flash"))
+        self.assertEqual(kv["qwen4exp.block_count"], spec.layers)
+        self.assertEqual(kv["qwen4exp.attention.recurrent_layers"], [k == "linear_attention" for k in spec.kinds])
+        self.assertEqual(kv["qwen4exp.full_attention_interval"], 4)
+        # the tokenizer keeps the 12 Agnes specials as control tokens, and the pack names Agnes's chat protocol
+        tokens, types = kv["tokenizer.ggml.tokens"], kv["tokenizer.ggml.token_type"]
+        for i, name in enumerate(self.AGNES_TOKENS):
+            self.assertEqual((tokens[first + i], types[first + i]), (name, 3))
+        self.assertEqual(kv["tokenizer.chat_protocol"], "agnes")
+        # Agnes' native MTP tensors become the pack's drafter
+        if mtp:
+            self.assertTrue({"mtp/dense", "mtp/dense.index", "mtp/experts"} <= set(mf.names()))
+            self.assertEqual(meta["mtp"]["from"], "checkpoint mtp.*")
+        else:
+            self.assertFalse([n for n in mf.names() if n.startswith("mtp/")])
+            self.assertIsNone(meta["mtp"])
+        return mf, meta
+
+    def test_the_pack(self):
+        for mtp in (True, False):
+            with self.subTest(mtp=mtp):
+                with tempfile.TemporaryDirectory() as tmp:
+                    self.check(Path(tmp), "agnes", mtp)
+
+    def test_the_same_weights_convert_to_the_same_sections_as_qwen4(self):
+        """Agnes' aliases change no weight: a Qwen4 twin of the same tensors converts to identical sections."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            q, a = t / "qwen4", t / "agnes"
+            for d in (q, a):
+                d.mkdir()
+                build(d, seed=11)
+            # the twins hold the same tensors and tokenizer; the Agnes one adds only its names and its encoder file
+            tokenizer_files(q, 512)
+            (q / "encoding_qwen4.py").write_text("# Qwen4's chat encoder\n")
+            self.agnes_config(a)
+            self.agnes_tokenizer(a, 512)
+            outs = []
+            for d, name in ((q, "q"), (a, "a")):
+                out = t / f"{name}.basalt"
+                run = subprocess.run([sys.executable, str(Path(__file__).with_name("convert.py")), "--checkpoint", str(d),
+                                      "--out", str(out), "--workers", "2", "--name", "tiny"],
+                                     capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+                outs.append(ModelFile(str(out)))
+            mq, ma = outs
+            self.assertEqual(set(mq.names()), set(ma.names()))
+            for name in ("dense", "dense.index", "experts", "experts.layout", "hc8"):
+                self.assertEqual(mq.read(name), ma.read(name), name)
+            kq, ka = (json.loads(m.read("meta"))["gguf_kv"] for m in outs)
+            token_keys = {"tokenizer.ggml.tokens", "tokenizer.ggml.token_type", "tokenizer.chat_protocol"}
+            self.assertEqual({k: v for k, v in kq.items() if k not in token_keys},
+                             {k: v for k, v in ka.items() if k not in token_keys})
+            self.assertEqual((kq["tokenizer.chat_protocol"], ka["tokenizer.chat_protocol"]), ("qwen4", "agnes"))
+
+
 if __name__ == "__main__":
     unittest.main()

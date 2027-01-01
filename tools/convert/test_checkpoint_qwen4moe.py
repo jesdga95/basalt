@@ -179,6 +179,66 @@ class Qwen4TokenizerTest(unittest.TestCase):
     def test_without_ignore_merges_it_stays_qwen35(self):
         self.assertEqual(self.kv(False, False)["tokenizer.ggml.pre"], "qwen35")
 
+    def test_each_encoder_names_its_protocol(self):
+        """Qwen4 ships encoding_qwen4.py, Agnes-3.1-Flash encoding_agnes_moe.py: the pack names the protocol serve renders."""
+        for encoder, want in (("encoding_qwen4.py", "qwen4"), ("encoding_agnes_moe.py", "agnes"), (None, None)):
+            with self.subTest(encoder=encoder):
+                with tempfile.TemporaryDirectory() as tmp:
+                    d = Path(tmp)
+                    spec, _ = build(d)
+                    tokenizer_files(d, spec.vocab)
+                    if encoder:
+                        (d / encoder).write_text("")
+                    self.assertEqual(C.tokenizer_kv(C.Checkpoint(d), n_vocab=spec.vocab).get("tokenizer.chat_protocol"), want)
+
+
+class AgnesCheckpointTest(unittest.TestCase):
+    """Agnes-3.1-Flash's checkpoint: the Qwen4-MoE tensors under its own model_type and layer type names."""
+
+    NAMES = {"linear_attention": "agnes_delta_attention", "indexed_attention": "agnes_global_attention"}
+
+    def agnes_dir(self, variant: str = "base"):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        spec, v = build(d, variant)
+        cfg = json.loads((d / "config.json").read_text())
+        cfg["model_type"] = "agnes_moe"
+        cfg["text_config"] = dict(cfg["text_config"], model_type="agnes_moe_text",
+                                  layer_types=[self.NAMES[k] for k in cfg["text_config"]["layer_types"]])
+        (d / "config.json").write_text(json.dumps(cfg))
+        return d, spec, v
+
+    def test_dense_tensors_are_read_and_complete(self):
+        d, spec, _ = self.agnes_dir()
+        dn = C.CheckpointDense(C.Checkpoint(d))
+        self.assertEqual(dn.tensors["blk.3.attn_q.weight"].ne, [spec.hidden, spec.q_rows])
+        self.assertEqual(dn.tensors["blk.0.attn_qkv.weight"].ne, [spec.hidden, spec.gdn_conv_channels])
+        self.assertNotIn("blk.0.attn_q.weight", dn.tensors)
+
+    def test_a_missing_tensor_is_still_refused_with_agnes_layer_types(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        build(d, drop=(PREFIX + "layers.3.self_attn.indexer.index_qk_proj.weight",))
+        cfg = json.loads((d / "config.json").read_text())
+        cfg["model_type"] = "agnes_moe"
+        cfg["text_config"] = dict(cfg["text_config"], model_type="agnes_moe_text",
+                                  layer_types=[self.NAMES[k] for k in cfg["text_config"]["layer_types"]])
+        (d / "config.json").write_text(json.dumps(cfg))
+        with self.assertRaisesRegex(S.ConvertError, "indexer.k_proj"):
+            C.CheckpointDense(C.Checkpoint(d))
+
+    def test_metadata_is_the_qwen4_one(self):
+        d, spec, _ = self.agnes_dir("sigmoid")
+        tokenizer_files(d, spec.vocab)
+        kv = C.model_kv(C.Checkpoint(d), 18, "tiny")
+        self.assertEqual(kv["general.architecture"], "qwen4exp")
+        self.assertEqual(kv["qwen4exp.block_count"], spec.layers)
+        self.assertEqual(kv["qwen4exp.ssm.output_gate_activation"], "sigmoid")
+        self.assertEqual(kv["qwen4exp.expert_weights_norm"], False)
+        self.assertEqual(kv["qwen4exp.attention.recurrent_layers"], [k == "linear_attention" for k in spec.kinds])
+
 
 @needs_regex
 class NoPleTest(unittest.TestCase):

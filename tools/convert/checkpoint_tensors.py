@@ -223,7 +223,7 @@ class CheckpointDense:
     def _check_complete(self, tc):
         """Refuses a checkpoint that lacks a tensor the engine reads (each layer's by its type) or has a layer the
         config does not."""
-        n_layers, kinds = int(tc["num_hidden_layers"]), tc["layer_types"]
+        n_layers, kinds = int(tc["num_hidden_layers"]), [Q.canonical_kind(k) for k in tc["layer_types"]]
         for name in self.tensors:
             m = re.match(r"blk\.(\d+)\.", name)
             if m and int(m.group(1)) >= n_layers:

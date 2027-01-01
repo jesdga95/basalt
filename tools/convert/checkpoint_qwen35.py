@@ -557,7 +557,7 @@ VISION_GLOBAL = {
 # the vision configs whose tower is the Qwen3-VL ViT without deepstack layers (Qwen3.5's, and Qwen4's, which llama.cpp converts
 # with its Qwen3-VL vision model unchanged)
 VISION_TYPES = ("qwen3_5_vision", "qwen3_5_moe_vision", "qwen3_5_moe", "qwen3_5", "qwen4_vision", "qwen4_moe_vision",
-                "qwen4_exp_vision")
+                "qwen4_exp_vision", "agnes_moe_vision")
 
 
 def image_processor(ck: C.Checkpoint) -> dict:

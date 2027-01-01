@@ -28,12 +28,14 @@ _MARK_ESCAPED = tuple((escaped, tag) for _, escaped, tag in _MARK_PAIRS)
 class Qwen4Template:
     """Renders messages with Qwen4's encoder, taking the keyword arguments of its Jinja template: `enable_thinking`,
     `reasoning_effort` (xhigh, high, low, off), `preserve_thinking` and `terse` (the Qwen Sharp terse block). A request
-    the encoder refuses is a 400."""
+    the encoder refuses is a 400. `encoder` and `terse` let a dialect reuse it with another model's encoder and without
+    the terse block."""
 
     source = "qwen4 encoder (serve/models/qwen4_encoding.py)"
 
-    def __init__(self):
-        self.encoder = Qwen4ChatEncoder()
+    def __init__(self, encoder=None, terse: bool = True):
+        self.encoder = Qwen4ChatEncoder() if encoder is None else encoder
+        self.terse = terse
 
     def render(self, messages, tools=None, **kwargs):
         return self.render_spans(messages, tools, **kwargs)[0]
@@ -43,13 +45,17 @@ class Qwen4Template:
         """(prompt, plain, cuts): the encoder's segments joined, the character spans of its data segments (control-token
         text there is text) and the offsets between segments. The model's tokenizer reads each segment on its own, so
         tokenizing starts afresh at every cut."""
+        if terse and not self.terse:
+            raise frontend.TemplateRequestError("terse: this model's encoder has no terse block")
         # text the client sent in parts is read part by part, as the encoder takes a list of text parts
         messages = [dict(m, content=[{"type": "text", "text": p} for p in m["content"].parts])
                     if isinstance(m.get("content"), frontend.TextParts) else m for m in messages]
+        opts = dict(add_generation_prompt=add_generation_prompt, enable_thinking=enable_thinking,
+                    reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking)
+        if self.terse:
+            opts["terse"] = terse
         try:
-            segments = self.encoder.encode(messages, tools, add_generation_prompt=add_generation_prompt,
-                                           enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
-                                           preserve_thinking=preserve_thinking, terse=terse)
+            segments = self.encoder.encode(messages, tools, **opts)
         except (ValueError, TypeError, KeyError, AttributeError) as e:
             raise frontend.TemplateRequestError(str(e)) from None
         texts, plain, cuts, at = [], [], [], 0

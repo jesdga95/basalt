@@ -158,7 +158,10 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
         return Inkling2()
     if arch in ("qwen4exp", "qwen35", "qwen35moe", None):
         from serve.models.qwen import Qwen
+        from serve.models.agnes import AGNES_PROTOCOL, Agnes
         from serve.models.qwen4 import QWEN4_PROTOCOL, Qwen4, is_qwen4_template
+        if protocol == AGNES_PROTOCOL:
+            return Agnes()
         if protocol == QWEN4_PROTOCOL or (template is not None and is_qwen4_template(template)):
             return Qwen4()
         return Qwen()

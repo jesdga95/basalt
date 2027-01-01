@@ -12,6 +12,7 @@ from serve.models.hy4flash import OFFICIAL_SUFFIX, Hy4Flash, Tags
 from serve.models.inkling2 import END, HEADER, TOOL_JSON, Inkling2
 from serve.models.mistral5 import Mistral5
 from serve.models.museglimmer import MuseGlimmer
+from serve.models.agnes import Agnes
 from serve.models.qwen import Qwen
 from serve.models.qwen4 import Qwen4
 from serve.tests.test_reasoning_effort import concrete_dialects
@@ -50,6 +51,7 @@ def whole_calls():
         (Mistral5(), "[TOOL_CALLS]write[ARGS]" + json.dumps(ARGS)),
         (Qwen(), qwen),
         (Qwen4(), qwen),
+        (Agnes(), qwen),        # Qwen4's reply parser
     ):
         for tag in dialect.marked_controls:         # the control tokens its parser reads by id
             reply = reply.replace(tag, dialect.control_mark(tag))

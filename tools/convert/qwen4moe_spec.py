@@ -11,11 +11,22 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-TEXT_TYPES = ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text")
+TEXT_TYPES = ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text",
+              # Agnes-3.1-Flash: the same architecture saved under its own model_type strings
+              "agnes_moe", "agnes_moe_text")
 DENSE_TYPES = ("qwen4", "qwen4_text")   # the dense architecture: Qwen4-Exp's layers with a gated MLP in place of the routed experts and PLE
 LINEAR, QSA = "linear_attention", "indexed_attention"
 # the layer type of the QSA layers in a released config ("full_attention") and in transformers' ("indexed_attention")
 QSA_NAMES = ("full_attention", "indexed_attention")
+# the two kinds under another checkpoint's names: Agnes-3.1-Flash's configuration_agnes_moe.py renames linear_attention to
+# agnes_delta_attention and full_attention to agnes_global_attention, so its layer_types hold these
+LAYER_ALIASES = {"agnes_delta_attention": LINEAR, "agnes_global_attention": QSA_NAMES[0]}
+
+
+def canonical_kind(kind: str) -> str:
+    """A config's layer type under the engine's names (LINEAR or QSA); an unknown one comes back as it is, for check()."""
+    k = LAYER_ALIASES.get(kind, kind)
+    return QSA if k in QSA_NAMES else k
 
 # transformers' defaults for the fields a config may leave out (Qwen4MoeTextConfig)
 DEFAULTS = {
@@ -179,7 +190,7 @@ class Spec:
         if kinds is None:
             step = int(c.get("full_attention_interval", 4))
             kinds = [LINEAR if (i + 1) % step else QSA for i in range(n)]
-        kinds = tuple(QSA if k in QSA_NAMES else k for k in kinds)
+        kinds = tuple(canonical_kind(k) for k in kinds)
         eos = c.get("eos_token_id")
         eos = eos[0] if isinstance(eos, list) and eos else eos
         ple_ids = sorted(set(int(i) for i in (c.get("ple_layer_ids") or ())))
