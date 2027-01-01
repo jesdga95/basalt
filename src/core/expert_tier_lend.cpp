@@ -429,6 +429,7 @@ bool ExpertTier::lend_unique(uint64_t miss) {
         owner_[(size_t) u.slot] = -1;
         res_[idx] = -1;
         ram_idx_[idx] = u.place;
+        unique_leased_[idx] = 1;
     }
     std::string err;
     ++backing_epoch_;
@@ -499,6 +500,7 @@ bool ExpertTier::restore_unique_lent(std::string& err) {
         owner_[(size_t) u.slot] = u.expert;
         res_[idx] = u.slot;
         ram_idx_[idx] = -1;
+        unique_leased_[idx] = 0;
         unique_swap_places_[(size_t) u.layer].push_back(u.place);
     }
     unique_lent_ = std::move(pending);

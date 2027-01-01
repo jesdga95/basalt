@@ -484,6 +484,7 @@ private:
         int layer = 0, expert = 0, slot = 0, place = 0;
     };
     std::vector<UniqueLent> unique_lent_;
+    std::vector<uint8_t> unique_leased_;    ///< [layer * n_expert + expert] lent to a runway place and still there
     bool load_rank(std::string& err);
     void reorder_unique_ranks(const core::policy::Homes& homes);
     bool lend_unique(uint64_t miss);

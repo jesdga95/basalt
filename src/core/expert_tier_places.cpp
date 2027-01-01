@@ -136,7 +136,9 @@ bool ExpertTier::ram_in_flight(int layer, int e) const {
 
 bool ExpertTier::ram_evictable(int layer, int v) const {
     const size_t idx = (size_t) layer * n_expert_ + (size_t) v;
-    return ram_idx_[idx] >= 0 && stamp_[idx] != tick_ && !(visit_reads_ && visited_[idx] == visits_) && !ram_in_flight(layer, v);
+    return ram_idx_[idx] >= 0 && stamp_[idx] != tick_ && !(visit_reads_ && visited_[idx] == visits_) &&
+           !ram_in_flight(layer, v) &&
+           (unique_leased_.empty() || !unique_leased_[idx]);
 }
 
 uint64_t ExpertTier::max_home_place_cap(int layer) const {

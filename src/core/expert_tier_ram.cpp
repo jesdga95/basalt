@@ -39,6 +39,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     cover_ = homes_.ram;
     ram_.assign((size_t) n_layers_, nullptr);
     ram_idx_.assign((size_t) n_layers_ * n_expert_, -1);
+    unique_leased_.assign((size_t) n_layers_ * n_expert_, 0);
     place_off_.assign((size_t) n_layers_, {});
     free_places_.assign((size_t) n_layers_, {});
     unique_swap_places_.assign((size_t) n_layers_, {});
