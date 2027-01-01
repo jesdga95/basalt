@@ -136,7 +136,7 @@ class Turns(unittest.TestCase):
     def line(self, *asked):
         """The names in the order in which they take the control lines, when `asked` came one after another while the lines were
         taken: (name, tokens), with a third for a read that gave way before (True) or does so once, with this much left. The
-        client of "gone" leaves before the next one comes."""
+        client of "gone" leaves before the next one comes. "early" is left out: equals take the lines in any order."""
         e, order, threads = ProcessEngine("missing-executable", [], lazy=True), [], []
         e.alive = lambda: True
 
@@ -167,12 +167,12 @@ class Turns(unittest.TestCase):
         for th in threads:
             th.join(max(0, end - time.monotonic()))
         self.assertEqual((e.waiting, e.wait_lens, e.ctl.locked()), (0, [], False))
-        return " ".join(f"{len(list(g))} {name}" for name, g in itertools.groupby(order))
+        return " ".join(f"{len(list(g))} {name}" for name, g in itertools.groupby(n for n in order if n != "early"))
 
     def test_short_ones_pass_until_they_add_up_to_its_length(self):
         picture = ("picture", 2048)
         self.assertEqual(self.line(picture, *self.SHORT), "8 short 1 picture 22 short", "256 tokens each")
-        self.assertEqual(self.line(*self.SHORT[:3], picture, *self.SHORT), "11 short 1 picture 22 short", "three came before it")
+        self.assertEqual(self.line(*[("early", 100)] * 3, picture, *self.SHORT), "8 short 1 picture 22 short")
         self.assertEqual(self.line(("text", 5000), *[("middle", 1000)] * 9), "5 middle 1 text 4 middle")
         self.assertEqual(self.line(picture, ("gone", 2048), *self.SHORT), "8 short 1 picture 22 short")
 

@@ -79,7 +79,8 @@ newest-first preemption with preempted requests resuming before new ones) with t
   read that gave way to finish, leaving free slots available to shorter requests.
   Short requests that keep coming do not hold up a longer one for ever: those that came after it pass it until their
   tokens, at least 256 each, add up to its own length, or to 2048 when its read gave way; then it is next. Each counts
-  for one of those it passes, a read that gave way before the others.
+  for only one of those it passes: of the shortest, up to twice the length of the shortest one, a read that gave way, or
+  else the oldest.
   When the pool cannot hold the shorter request beside it, the read keeps the cells of the part it read and backs the rest
   again when it goes on; with no slot running that part too can leave VRAM, as an idle conversation does.
   When its request ends before the read goes on (the client left), the part read stays in the slot as an idle

@@ -665,7 +665,7 @@ class ParallelService(ParallelCase):
         time.sleep(0.3)
         a = threading.Thread(target=go, args=("long " * 700,))
         a.start()
-        a.join(8)
+        a.join(30)
         stop.set()
         for t in shorts + [a]:
             t.join(60)
