@@ -25,6 +25,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace mg = basalt::models::museglimmer;
@@ -419,6 +420,51 @@ void test_mixed_rate_mlp(const sk::StqDecodeScratch& sc, cudaStream_t st) {
     }
 }
 
+// Gate+up over a grid wide enough for ws32's band pairs: every rate those launches take, one rate for both matrices and
+// mixed ones, against the FP64 reference and bitwise against the T = 1..8 kernel's rows.
+void test_wide_dual_rows(const sk::StqDecodeScratch& sc, cudaStream_t st) {
+    constexpr int E = 1024, F = 19968, T0 = 4;
+    std::vector<std::pair<int, int>> rates = {{36, 42}, {42, 36}, {54, 60}, {60, 54}, {44, 64}};
+    for (int n = 38; n <= 64; n += 2) rates.push_back({n, n});
+    const std::vector<float> x = make_inputs(32, E, 4300);
+    std::vector<float> x_bf;
+    const std::vector<uint16_t> x_u16 = to_bf16(x, x_bf);
+    uint16_t* d_x16 = nullptr;
+    float* d_h = nullptr;
+    need_cuda(cudaMalloc(&d_x16, x_u16.size() * 2), "malloc wide x16");
+    need_cuda(cudaMalloc(&d_h, (size_t) 32 * F * 4), "malloc wide h");
+    need_cuda(cudaMemcpy(d_x16, x_u16.data(), x_u16.size() * 2, cudaMemcpyHostToDevice), "copy wide x16");
+    double worst = 0.0;
+    bool t_eq = true;
+    for (const auto& [ng, nu] : rates) {
+        HostStqMat gate, up;
+        gate.fill_random(F, E, ng, (uint32_t) (4400 + ng));
+        up.fill_random(F, E, nu, (uint32_t) (4500 + nu));
+        gate.upload();
+        up.upload();
+        std::vector<float> g_ref((size_t) T0 * F), u_ref((size_t) T0 * F), h_ref((size_t) T0 * F), prev;
+        cpu::stq_dense_ref_f64(cpu::kStqPairTypeBase + (ng - 24) / 2, gate.trellis.data(), gate.suh.data(),
+                               gate.svh.data(), E, F, x_bf.data(), E, T0, g_ref.data(), F);
+        cpu::stq_dense_ref_f64(cpu::kStqPairTypeBase + (nu - 24) / 2, up.trellis.data(), up.suh.data(), up.svh.data(),
+                               E, F, x_bf.data(), E, T0, u_ref.data(), F);
+        for (size_t i = 0; i < h_ref.size(); ++i)
+            h_ref[i] = (float) (((double) g_ref[i] / (1.0 + std::exp(-(double) g_ref[i]))) * (double) u_ref[i]);
+        for (int T : {T0, 17, 25, 32}) {
+            sk::stq_dense_swiglu(gate.dev(), up.dev(), d_x16, true, nullptr, d_h, T, sc, st);
+            need_cuda(cudaStreamSynchronize(st), "sync wide");
+            std::vector<float> h((size_t) T * F);
+            need_cuda(cudaMemcpy(h.data(), d_h, h.size() * 4, cudaMemcpyDeviceToHost), "copy wide");
+            if (T > T0 && std::memcmp(prev.data(), h.data(), prev.size() * 4) != 0) t_eq = false;
+            worst = std::max(worst, (double) compare_vecs(h.data(), h_ref.data(), h_ref.size()).agg_rel);
+            prev.swap(h);
+        }
+    }
+    check(worst < 1.0e-3, "wide gate+up at every ws32 rate vs f64 (worst agg_rel=" + std::to_string(worst) + ")");
+    check(t_eq, "wide gate+up bitwise row identity across T=4, 17, 25, 32");
+    cudaFree(d_x16);
+    cudaFree(d_h);
+}
+
 // W18 (18-bit codeword window, rates 44..64, type ids 217..227): decode parity against the f64 reference, bitwise
 // row identity across T, and a same-rate W16/W18 dual gate+up fused MLP (the dual's two matrices differ only in
 // window, so cw_mask and cw_mask1 differ).
@@ -694,11 +740,12 @@ void run_bench(const sk::StqDecodeScratch& sc, cudaStream_t st) {
         }
     }
 
-    // Fused MLP (dual gate+up, SwiGLU, down), the per-layer path used by Muse Glimmer decode.
-    {
+    // Fused MLP (dual gate+up, SwiGLU, down), the per-layer path used by Muse Glimmer decode: one rate for all three,
+    // and gate and up at their own rates.
+    for (const auto& [ng, nu] : {std::pair<int, int>{56, 56}, {54, 60}}) {
         HostStqMat gate, up, down;
-        gate.fill_random(19968, 6656, 56, 9101);
-        up.fill_random(19968, 6656, 56, 9102);
+        gate.fill_random(19968, 6656, ng, 9101);
+        up.fill_random(19968, 6656, nu, 9102);
         down.fill_random(6656, 19968, 56, 9103);
         gate.upload();
         up.upload();
@@ -706,7 +753,7 @@ void run_bench(const sk::StqDecodeScratch& sc, cudaStream_t st) {
         const double bytes = (double) (gate.trellis.size() + up.trellis.size() + down.trellis.size() +
                                        (gate.suh.size() + up.suh.size() + down.suh.size() +
                                         gate.svh.size() + up.svh.size() + down.svh.size()) * 2);
-        std::printf("\nFused MLP gate+up+swiglu+down (rate 56, %.1f MiB):\n", bytes / (1024.0 * 1024.0));
+        std::printf("\nFused MLP gate+up+swiglu+down (rates %d/%d/56, %.1f MiB):\n", ng, nu, bytes / (1024.0 * 1024.0));
         for (int T : Ts) {
             for (int w = 0; w < 5; ++w)
                 sk::stq_dense_mlp(gate.dev(), up.dev(), down.dev(), d_x16, true, d_y, 6656, T, sc, st);
@@ -720,7 +767,7 @@ void run_bench(const sk::StqDecodeScratch& sc, cudaStream_t st) {
             float ms = 0.f;
             need_cuda(cudaEventElapsedTime(&ms, e0, e1), "mlp elapsed");
             const double us = (double) ms * 1e3 / kIter;
-            std::printf("  MLP56  T=%2d: %7.1f us  (%5.1f GB/s)\n", T, us, bytes / (us * 1e3));
+            std::printf("  MLP%d/%d  T=%2d: %7.1f us  (%5.1f GB/s)\n", ng, nu, T, us, bytes / (us * 1e3));
         }
     }
 
@@ -760,6 +807,7 @@ int main(int argc, char** argv) {
     test_geometries_and_t_identity(sc, st);
     test_swiglu_mlp_and_graph(sc, st);
     test_mixed_rate_mlp(sc, st);
+    test_wide_dual_rows(sc, st);
     test_w18(sc, st);
     test_attn_merge_stq_fusion(sc, st);
     if (bench) run_bench(sc, st);

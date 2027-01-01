@@ -862,9 +862,34 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cu
         cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice,
                         st);
     }
+    // Drawn MTP drafts (TP=2): authenticate this window against the chain record by token prefix. Every row
+    // whose draft matches the window token is verified by rejection sampling against its published proposal;
+    // a mismatch (lookup substitution, clipped/replaced window, other request) stops the prefix there.
+    bool wired = false;
+    if (drawn_active_ && rec_valid_ && rec_drawn_ && t0 == 0 && rows >= 2 && r.tokens && rec_pos_ == r.pos &&
+        rec_anchor_ == r.tokens[0] && ds_.q_ids && ds_.q_p && !sp.logit_bias && !sp.allow_mask) {
+        int ok = 0;
+        while (ok < rec_drafts_ && ok < rows - 1 && r.tokens[1 + ok] == ds_.io_h[kMaxDrafts + 1 + ok]) ++ok;
+        if (ok > 0) {
+            sp.drafts = ds_.io + kMaxDrafts + 1;
+            sp.q_ids = ds_.q_ids;
+            sp.q_p = ds_.q_p;
+            sp.q_n = 4;
+            sp.n_drawn = ok;
+            wired = true;
+        }
+    }
+    rec_valid_ = false;   // single-use record: consumed by this draw() whether wired or not
     sampling_ = sp;
+    if (wired) {   // proposal pointers never persist in sampling_ (a masked redraw reuses it by value)
+        sampling_.drafts = nullptr;
+        sampling_.q_ids = nullptr;
+        sampling_.q_p = nullptr;
+        sampling_.q_n = 0;
+        sampling_.n_drawn = 0;
+    }
     if (compact) {
-        *compact = m_.slots() == 1 && m_.batch_rows() == 0 && !history_len_ &&
+        *compact = !wired && m_.slots() == 1 && m_.batch_rows() == 0 && !history_len_ &&
                    bk::try_sample_compact(logits_, rows, g_.n_vocab, sp, pick_, w_.xa,
                                           (size_t) w_.R * g_.n_embd * sizeof(float), st);
     }
