@@ -52,6 +52,20 @@ check that both pages still render.
 - A session identifier also pins Muse Glimmer's `Current date:` line: the date of the session's first render is
   kept for the session, so the prompt prefix survives midnight. An explicit `chat_template_kwargs.current_date`
   wins and becomes the pin; a request with no session identity uses the current date each render.
+- `GET /v1/status` has `placement`: where the loaded model lives, `null` with none loaded or asleep. `gpus` has one
+  entry a card (`ordinal` as nvidia-smi numbers it), then `memory` (host RAM) and `disk` (the model file), each with
+  `experts` (routed layer-expert pairs whose fastest home is there), `copies` (pairs held there that a faster tier
+  holds too), `bytes` (the experts' bytes there, copies included) and `weights_bytes` (every other weight there, no KV
+  cache). A dense model has only `weights_bytes`. A figure the engine's words do not settle is `null`, not 0.
+  A card's `experts` are its open expert slots. Slots that are an expert's home are always full; a slot for a copy of a
+  RAM expert can be empty for a moment after a long prompt borrowed it, so `experts` can briefly be more than the card
+  holds (and `memory.experts` as many fewer). With more such slots than RAM has experts, some stay empty or hold an
+  expert RAM has since given up for one read from the file: `memory.experts` and `memory.copies` are then `null`.
+  `memory.weights_bytes` is a figure when RAM has no expert or, without a second card, every expert, and `null` when
+  the experts are spread over the tiers: the load counts RAM's experts and other weights together.
+  In `--gpu-mode pool` the replicas are added up: every loaded one's cards, and the sums of `memory` and `disk`, so
+  what replicas share (the file, a shared RAM tier) counts once a replica.
+  Weights the engine reads from the file as it runs (an n-gram table's rows) are not counted.
 - Streaming is described per route: `stream: true` answers `text/event-stream`, each API in its own event shape.
 - `POST /v1/completions/stream` is a streaming-input session: its NDJSON body's first line is the request
   object, and every line after is one input chunk (`{"prompt": text}` or `{"prompt_tokens": [ids]}`, optionally

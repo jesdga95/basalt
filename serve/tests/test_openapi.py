@@ -244,6 +244,18 @@ class ModelDiscovery(Up):
         error = self.response("/v1/models/missing", 404)["error"]
         self.assertEqual(error["code"], "model_not_found")
         self.assertIsNone(error["param"])
+    def test_the_status_names_the_placement_the_server_builds(self):
+        from serve.engine.placement import placement
+        schemas = openapi.spec()["components"]["schemas"]
+        status = openapi.spec()["paths"]["/v1/status"]["get"]["responses"]["200"]["content"]["application/json"]
+        self.assertEqual(status["schema"]["$ref"].rsplit("/", 1)[1], "Status")
+        self.assertIn("placement", schemas["Status"]["properties"])
+        got = placement({"gpus": "0000:01:00.0", "cards": "0000:01:00.0/8/-/1/-", "spill_total": 16})
+        self.assertEqual(set(got), set(schemas["Placement"]["required"]))
+        tier = set(schemas["PlacementTier"]["required"])
+        self.assertEqual(set(got["memory"]), tier)
+        self.assertEqual(set(got["disk"]), tier)
+        self.assertEqual(set(got["gpus"][0]), tier | {"ordinal"})
 
 
 class OverHttp(unittest.TestCase):

@@ -80,7 +80,10 @@ def page_routes(router, shared):
             self._json(200, s)
 
         def _v1_status(self):
-            status = router.shown().v1_status() if router.services else {"service": "basalt"}
+            status = {"service": "basalt"}
+            if router.services:
+                svc = router.shown()
+                status = {**svc.v1_status(), "placement": router.placement(svc)}
             startup = {"startup": router.registry.status()} if router.registry is not None else {}
             build = router.build()
             self._json(200, {**status, "engine": build["version"] if build else None, "models": router.models(), "swap": router.swap_status(), **startup,
