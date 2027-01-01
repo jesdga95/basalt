@@ -59,6 +59,8 @@ struct DBuf {
         CK(cudaSetDevice(d));
         CK(cudaMalloc(&p, count * sizeof(T) + 256));
         CK(cudaMemset(p, 0, count * sizeof(T)));
+        // Nonblocking test streams can use the buffer as soon as alloc returns.
+        CK(cudaStreamSynchronize(0));
     }
     void up(const std::vector<T>& v) {
         CK(cudaSetDevice(dev));
