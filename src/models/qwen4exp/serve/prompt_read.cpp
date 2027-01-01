@@ -939,8 +939,7 @@ bool PromptRead::finish(const std::vector<uint32_t>& hist, std::string& e, bool 
 std::optional<bool> Engine::try_reloan_loan_return(std::string& e) {
     LoanReturn& job = loan_return_;
     if (o.batch > 1 || !job.state.active() || job.residency_pending || pf_parts.size() != 1 ||
-        job.part == nullptr || job.part != &pf_parts[0] || job.lent_chunk <= 0 || !job.failed.empty() ||
-        !job.copy_error.empty())
+        job.part == nullptr || job.part != &pf_parts[0] || job.lent_chunk <= 0 || !job.failed.empty())
         return std::nullopt;
     const int64_t chunk = job.lent_chunk;
     const size_t total = job.state.entries.size();
