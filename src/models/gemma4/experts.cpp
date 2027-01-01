@@ -131,9 +131,15 @@ struct TierExperts::Impl {
         }
     }
 
-    // The tier's placement into the tables; false when an expert has no place at all.
+    // The tier's placement into the tables; false when the tier failed or an expert has no place at all.
     bool place(cudaStream_t stream, std::string& err) {
+        if (tier->tier_failed()) {
+            tables = false;
+            err = "gemma4: expert tier failed before placement";
+            return false;
+        }
         bool changed = !tables;
+        tables = false;
         for (int l = 0; l < n_layers; ++l) {
             const size_t base = (size_t) l * n_expert;
             for (int e = 0; e < n_expert; ++e) {
@@ -151,14 +157,15 @@ struct TierExperts::Impl {
                 blob[base + e] = hb;
             }
         }
-        tables = true;
-        if (!changed) return true;
-        if (const cudaError_t ce = cudaMemcpyAsync(d_tab, h_tab, (size_t) n_layers * n_expert * sizeof(unsigned long long),
-                                                   cudaMemcpyHostToDevice, stream);
-            ce != cudaSuccess) {
-            err = std::string("gemma4: expert tables: ") + cudaGetErrorString(ce);
-            return false;
+        if (changed) {
+            if (const cudaError_t ce = cudaMemcpyAsync(d_tab, h_tab, (size_t) n_layers * n_expert * sizeof(unsigned long long),
+                                                       cudaMemcpyHostToDevice, stream);
+                ce != cudaSuccess) {
+                err = std::string("gemma4: expert tables: ") + cudaGetErrorString(ce);
+                return false;
+            }
         }
+        tables = true;
         return true;
     }
 
@@ -205,11 +212,18 @@ struct TierExperts::Impl {
             }
             if (nu == 0) continue;
             core::ExpertTier::Lookup lk;
-            if (!tier->lookup(l, uniq, nu, lk, err)) return false;
+            if (!tier->lookup(l, uniq, nu, lk, err)) {
+                fail(err);
+                return false;
+            }
             tier->promote(l, lk);
         }
         log_rows = 0;
-        return !refill || (tier->await_reads(err) && place_host(err));
+        if (refill && (!tier->await_reads(err) || !place_host(err))) {
+            fail(err);
+            return false;
+        }
+        return true;
     }
 };
 
@@ -289,13 +303,18 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
     return p.learn(stream, err);
 }
 
-void TierExperts::ring(int l, int rows, const float* xr, const float* w, const int32_t* ids, cudaStream_t stream) {
+void TierExperts::log_choices_for_test(int l, int rows, const int32_t* ids, cudaStream_t stream) {
     Impl& p = *impl_;
-    moe_ring(ids, rows, p.k, tab(l), xr, w, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream);
     if (const cudaError_t ce = cudaMemcpyAsync(p.d_log + (size_t) l * p.max_pairs, ids, (size_t) rows * p.k * sizeof(int32_t),
                                                cudaMemcpyDeviceToDevice, stream);
         ce != cudaSuccess)
         p.fail(std::string("choice log copy: ") + cudaGetErrorString(ce));
+}
+
+void TierExperts::ring(int l, int rows, const float* xr, const float* w, const int32_t* ids, cudaStream_t stream) {
+    Impl& p = *impl_;
+    moe_ring(ids, rows, p.k, tab(l), xr, w, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream);
+    log_choices_for_test(l, rows, ids, stream);
 }
 
 void TierExperts::merge(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream) {

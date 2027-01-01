@@ -291,7 +291,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         s.profile_layer_lo = lo;
     }
     // For compact IQ and STQ/EXL3 experts the GPU stages ready RAM misses over PCIe through non-evicting scratch under
-    // the adaptive PCIe/CPU split while the CPU handles its share and any file reads.
+    // the adaptive PCIe/CPU split while the CPU handles its share; the two divide the file reads as they land.
     const auto compact_iq = [](int type) {
         return type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M || type == GGML_TYPE_IQ2_XXS ||
                type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S;

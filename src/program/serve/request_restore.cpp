@@ -311,6 +311,7 @@ Flow Request::restore() {
         select_sources();
     }
     incoming_lent = false;
+    incoming_since = basalt::core::conversation_monotonic_ns();
     if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) {
         incoming_lent = runtime_.conversations->keep_after_restore(parked, runtime_.bs.size());
         runtime_.conversations->note_hit(parked.index);
@@ -525,13 +526,16 @@ Flow Request::restore() {
                 runtime_.bs[(size_t) slot_source].end_partial();
             }
             // the slot's root comes along (slot_root_checkpoint), ahead of the point the resume starts at; a read
-            // that gave way, above, brought the slot's whole chain already
+            // that gave way, above, brought the slot's whole chain already.  When resuming the slot's full live
+            // conversation (`slot_ck == nullptr`), also bring its retained turn checkpoints so the previous turn end
+            // is not wiped by `sl = BSlot{}` before `select_slot_checkpoints` runs at admission finish.
             if (runtime_.checks.empty()) {
                 const BSlot& src = runtime_.bs[(size_t) slot_source];
                 const std::vector<ConvCheckpoint>& chain = slot_chain != nullptr ? *slot_chain : src.checks;
+                const auto& ref_ids = slot_ck != nullptr ? slot_ck->ids : src.ids;
+                const auto& ref_imgs = slot_ck != nullptr ? slot_ck->imgs : src.imgs;
                 const size_t root = slot_root_checkpoint(
-                    chain, slot_ck, slot_ck != nullptr ? slot_ck->ids : src.ids,
-                    slot_ck != nullptr ? slot_ck->imgs : src.imgs,
+                    chain, slot_ck, ref_ids, ref_imgs,
                     [this](const std::vector<ImgKey>& m, int64_t l) { return runtime_.imgs_below(m, l); },
                     [](const int32_t* a, size_t n_ids, const int32_t* b) {
                         return basalt::core::conversation_ids_equal(a, n_ids, b);
@@ -539,6 +543,23 @@ Flow Request::restore() {
                 if (root < chain.size()) {
                     runtime_.checks.push_back(chain[root]);
                     runtime_.checks.back().used = ++runtime_.check_clock;
+                }
+                if (slot_ck == nullptr) {
+                    std::vector<size_t> extra;
+                    for (size_t i = 0; i < chain.size(); ++i) {
+                        if (i == root) continue;
+                        const ConvCheckpoint& c = chain[i];
+                        if (c.ids.empty() || c.ids.size() >= ref_ids.size()) continue;
+                        if (!basalt::core::conversation_ids_equal(c.ids.data(), c.ids.size(), ref_ids.data())) continue;
+                        if (c.imgs != runtime_.imgs_below(ref_imgs, (int64_t) c.ids.size())) continue;
+                        extra.push_back(i);
+                    }
+                    std::stable_sort(extra.begin(), extra.end(),
+                                     [&](size_t a, size_t b) { return chain[a].ids.size() < chain[b].ids.size(); });
+                    for (const size_t i : extra) {
+                        runtime_.checks.push_back(chain[i]);
+                        runtime_.checks.back().used = ++runtime_.check_clock;
+                    }
                 }
             }
             if (slot_ck != nullptr) {

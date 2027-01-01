@@ -129,6 +129,50 @@ int run_prompt_parts_test() {
         check(!lag_turn_checkpoint(100, 100, 101, 0), "a model without a checkpoint lag reads the tail as its own part");
     }
     {
+        using basalt::program::serve::user_turn_boundary;
+        std::vector<int64_t> ids;
+        turn(ids, kSystem, 10);                  // 0..11
+        const int64_t root = (int64_t) ids.size();  // 12
+        turn(ids, kUser, 5);                     // 12..18
+        turn(ids, kReply, 4);                    // 19..24
+        const int64_t u2 = (int64_t) ids.size();    // 25
+        turn(ids, kUser, 6);                     // 25..32
+        const int64_t t_at = (int64_t) ids.size();  // 33
+        turn(ids, kReply, 2);                    // 33..36
+        check(user_turn_boundary(ids, t_at, root, kTurn, kReply) == u2,
+              "user_turn_boundary lands at the last non-reply turn before turn_at");
+        check(user_turn_boundary(ids, t_at, u2, kTurn, kReply) == -1,
+              "user_turn_boundary skips a turn that does not pass floor");
+        check(user_turn_boundary(ids, t_at, root, kTurn, -1) == -1,
+              "user_turn_boundary requires a reply_role token");
+        std::vector<int64_t> first_user{1};
+        turn(first_user, kUser, 5);
+        const int64_t reply = (int64_t) first_user.size();
+        turn(first_user, kReply, 2);
+        check(user_turn_boundary(first_user, reply, 0, kTurn, kReply) == -1,
+              "the opening turn after BOS does not create a one-token checkpoint");
+        std::vector<int64_t> one;
+        turn(one, kSystem, 10);
+        const int64_t r1 = (int64_t) one.size();
+        turn(one, kUser, 5);
+        const int64_t t1 = (int64_t) one.size();
+        turn(one, kReply, 2);
+        check(user_turn_boundary(one, t1, r1, kTurn, kReply) == -1,
+              "user_turn_boundary returns -1 when the only user turn starts at root");
+        using basalt::program::serve::checkpoint_source;
+        using Source = basalt::core::ConversationCheckpoint::Source;
+        constexpr Source kT = basalt::core::ConversationCheckpoint::kTurnEnd;
+        constexpr Source kP = basalt::core::ConversationCheckpoint::kPeriodic;
+        constexpr Source kR = basalt::core::ConversationCheckpoint::kRoot;
+        check(checkpoint_source(root, root, t_at, u2, 40, 41, 42) == kR, "a declared root is tagged kRoot");
+        check(checkpoint_source(u2, root, t_at, u2, 40, 41, 42) == kT && checkpoint_source(t_at, root, t_at, u2, 40, 41, 42) == kT,
+              "the prompt's turn end and the non-reply turn before it are turn checkpoints");
+        check(checkpoint_source(40, root, t_at, u2, 40, 41, 42) == kT && checkpoint_source(41, root, t_at, u2, 40, 41, 42) == kT &&
+                  checkpoint_source(42, root, t_at, u2, 40, 41, 42) == kT,
+              "document and media boundaries are turn checkpoints");
+        check(checkpoint_source(50, root, t_at, u2, 40, 41, 42) == kP, "a stride or shared-prompt cut is periodic");
+    }
+    {
         using Groups = std::vector<std::vector<size_t>>;
         struct Slot { int64_t p, pend_check; std::vector<int> pend; };
         std::vector<Slot> slots(8, Slot{8, 24, std::vector<int>(20)});
