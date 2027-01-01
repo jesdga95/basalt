@@ -16,6 +16,7 @@
 // copy streams are made before the start sizes anything (prepare).
 #pragma once
 
+#include <cuda_runtime.h>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -148,6 +149,12 @@ private:
     std::vector<LoadItem> items_;
     std::vector<std::function<bool(std::string&)>> steps_;
 };
+
+// No hardware P2P between the devices: stage `len` bytes from `src` (on `from_device`) to `dst`
+// (on `to_device`) through pinned host memory. Every step's error propagates: a failed device
+// switch must not leave the destination silently unfilled. `set_device` is injectable for tests.
+cudaError_t stage_device_copy(const uint8_t* src, uint8_t* dst, size_t len, int from_device, int to_device,
+                              const std::function<cudaError_t(int)>& set_device);
 
 class Loader {
 public:

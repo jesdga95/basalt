@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -612,6 +613,22 @@ bool read_direct(const FileHandle& f, uint8_t* dst, uint64_t pos, uint64_t n, st
 
 }  // namespace
 
+// No hardware P2P between the devices: stage `len` bytes from `src` (on `from_device`) to `dst`
+// (on `to_device`) through pinned host memory. Every step's error propagates: a failed device
+// switch must not leave the destination silently unfilled. `set_device` is injectable for tests.
+cudaError_t stage_device_copy(const uint8_t* src, uint8_t* dst, size_t len, int from_device, int to_device,
+                              const std::function<cudaError_t(int)>& set_device) {
+    void* h = nullptr;
+    if (cudaHostAlloc(&h, len, cudaHostAllocPortable) != cudaSuccess) return cudaErrorMemoryAllocation;
+    cudaError_t e = cudaMemcpy(h, src, len, cudaMemcpyDeviceToHost);
+    if (e == cudaSuccess) {
+        e = set_device(to_device);
+        if (e == cudaSuccess) e = cudaMemcpy(dst, h, len, cudaMemcpyHostToDevice);
+    }
+    cudaFreeHost(h);
+    return e;
+}
+
 bool Loader::run(const LoadPlan& plan, std::string& err) {
     Impl& m = *impl_;
     if (plan.empty()) return true;
@@ -849,15 +866,13 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                     int can = 0;
                     if (cudaDeviceCanAccessPeer(&can, it.from_device, it.device) != cudaSuccess || !can) {
                         // No hardware P2P between these devices: stage through pinned host memory.
-                        void* h = nullptr;
-                        if (cudaHostAlloc(&h, (size_t) t.len, cudaHostAllocPortable) != cudaSuccess) {
-                            fail("copy from device " + std::to_string(it.from_device) + ": staging alloc failed"); break;
+                        cudaError_t se = stage_device_copy(src, (uint8_t*) it.dev + t.off, (size_t) t.len, it.from_device,
+                                                           it.device, [](int d) { return cudaSetDevice(d); });
+                        if (se != cudaSuccess) {
+                            fail(std::string("copy from device ") + std::to_string(it.from_device) + ": " +
+                                 cudaGetErrorString(se));
+                            break;
                         }
-                        e = cudaMemcpy(h, src, (size_t) t.len, cudaMemcpyDeviceToHost);
-                        if (e == cudaSuccess && cudaSetDevice(it.device) == cudaSuccess)
-                            e = cudaMemcpy((uint8_t*) it.dev + t.off, h, (size_t) t.len, cudaMemcpyHostToDevice);
-                        cudaFreeHost(h);
-                        if (e != cudaSuccess) { fail(std::string("copy from device ") + std::to_string(it.from_device) + ": " + cudaGetErrorString(e)); break; }
                         continue;
                     }
                 }
