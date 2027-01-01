@@ -535,6 +535,7 @@ __device__ __forceinline__ void release_sys(uint32_t* done, uint32_t seq) {
 }
 __global__ void copy_bytes_from_mapped_kernel(unsigned char* dst, const unsigned char* src, size_t n) {
     pdl_wait();
+    pdl_launch_dependents();
     for (size_t i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
 }
 

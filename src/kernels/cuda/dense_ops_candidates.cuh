@@ -178,6 +178,7 @@ __global__ void candidate_pairs_kernel(const float* __restrict__ lp_rows, int st
                                        const int32_t* __restrict__ anchor, float* __restrict__ pairs, SelectorRows sel,
                                        const float* __restrict__ u_scale, const float* __restrict__ c_scale) {
     pdl_wait();
+    pdl_launch_dependents();
     const int kp = blockIdx.x, p = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
     if (p == 0 && kp > 0) return;
     const int32_t prev = p == 0 ? *anchor : __float_as_int(lp_rows[(size_t) (p - 1) * stride + 2 + 2 * kp]);
@@ -294,6 +295,7 @@ __global__ void __launch_bounds__(kWalkThreads) candidate_walk_kernel(const floa
                                                                       const float* __restrict__ u_scale,
                                                                       const float* __restrict__ c_scale) {
     pdl_wait();
+    pdl_launch_dependents();
     candidate_walk(lp_rows, stride, top, anchor, n, pairs, ids, conf, draw, u_scale, c_scale);
 }
 
@@ -305,6 +307,7 @@ __global__ void __launch_bounds__(kWalkThreads, 1) candidate_walk_dev_kernel(con
                                                                           const float* __restrict__ u_scale,
                                                                           const float* __restrict__ c_scale) {
     pdl_wait();
+    pdl_launch_dependents();
     const CandidateDraw d = *draw;
     candidate_walk(lp_rows, stride, top, anchor, n, pairs, ids, conf, d, u_scale, c_scale);
 }

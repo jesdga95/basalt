@@ -180,6 +180,8 @@ __global__ void __launch_bounds__(128) head_topk_screen_score_kernel(const uint4
                 wn[j] = __ldcs(wq + base + (size_t) j * 32);
                 sn[j] = __ldcs(sc + base + (size_t) j * 32);
             }
+        } else {
+            pdl_launch_dependents();
         }
         float acc[kGroups][2][2][2];
 #pragma unroll
@@ -324,6 +326,7 @@ __global__ void __launch_bounds__(512) head_topk_screen_exact_kernel(const __nv_
     float* out = out_all + (int64_t) map.row(col) * stride;
     const float ninf = __int_as_float(0xff800000);
     pdl_wait();
+    pdl_launch_dependents();
     if (tid == 0) f.cnt = 0;
     {
         const uint2 raw = *reinterpret_cast<const uint2*>(x + (int64_t) map.row(col) * kHidden + tid * 4);

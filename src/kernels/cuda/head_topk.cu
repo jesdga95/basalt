@@ -311,6 +311,7 @@ __global__ __launch_bounds__(kMergeThreads, 2) void reduce_kernel(const uint64_t
     __shared__ typename MergeSort::TempStorage sort_storage;
     uint64_t keys[kMergeItems];
     pdl_wait();
+    pdl_launch_dependents();
 #pragma unroll
     for (int item = 0; item < kMergeItems; ++item) {
         const int p = tid * kMergeItems + item;
@@ -333,6 +334,7 @@ __global__ __launch_bounds__(kMergeThreads, 2) void final_merge_kernel(const uin
     const int column = (int) blockIdx.x;
     uint64_t keys[kMergeItems];
     pdl_wait();
+    pdl_launch_dependents();
 #pragma unroll
     for (int item = 0; item < kMergeItems; ++item) {
         const int rank = (int) threadIdx.x * kMergeItems + item;
@@ -436,6 +438,7 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 3) void topk_sliced_kernel(const
             }
         };
         float accumulators[kM][kTokenMmas][4] = {};
+        if (row_tile + 1 == kRowTiles) pdl_launch_dependents();
         if (row_tile > 0) stage_codes(row_begin, 0);
         stage_activation(0);
         cp_commit();
