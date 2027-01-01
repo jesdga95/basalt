@@ -108,8 +108,9 @@ The 31B's weights do not fit a 16 GB card.
 +two tokens or more loads the assistant's weights, so shortening the window from 32 to 2 does not free them. `--spec 0`
 +leaves them out and turns off drafting. Shortening `--max-context` does not unload the assistant.
 
-With `--vision dynamic` the image encoder keeps no card memory beside the caches: its kernels' few MiB come out of the
-card's spare, and vision on or off give the same context.
+With `--vision dynamic` the image encoder's kernels' few MiB come out of the card's spare. Pictures borrow the prompt path's
+buffers. Where those are smaller than a picture's region (as on the 26B A4B with `--kv fp8`), the start keeps the difference free,
+under 0.1 GiB.
 
 ## Chat
 

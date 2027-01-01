@@ -1,8 +1,11 @@
 """Errors raised for a request by the engine process and the server."""
 from __future__ import annotations
 
+import re
+
 # The ERR codes the engine gives a machine-readable form: `ERR <code> key=N ...: <message>`
 ERR_CODES = ("context_overflow", "context_no_room", "context_kv_room")
+_INT_FIELD = re.compile(r"-?[0-9]+")
 
 # The engine's exit code for a start it refused for its settings (what was asked does not fit): the same flags are refused
 # again, so the start is not retried (include/basalt/core/start_refusal.hpp kExitSettingsRefused)
@@ -17,8 +20,8 @@ def split_err(text: str) -> tuple[str | None, dict[str, int], str]:
     if sep and len(words) > 1 and words[0] in ERR_CODES:
         fields = {}
         for w in words[1:]:
-            k, _, v = w.partition("=")
-            if not v.lstrip("-").isdigit():
+            k, sep_eq, v = w.partition("=")
+            if not sep_eq or not k or not _INT_FIELD.fullmatch(v):
                 return None, {}, text
             fields[k] = int(v)
         return words[0], fields, message

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -95,7 +96,10 @@ std::vector<T> host(const T* p, size_t n) {
 // The largest |got - ref| / (|ref| + floor) over the values.
 inline double rel_err(const std::vector<float>& got, const std::vector<double>& ref, double floor) {
     double m = 0;
-    for (size_t i = 0; i < ref.size(); ++i) m = std::max(m, std::fabs(got[i] - ref[i]) / (std::fabs(ref[i]) + floor));
+    for (size_t i = 0; i < ref.size(); ++i) {
+        if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) return std::numeric_limits<double>::infinity();   // std::max drops a NaN
+        m = std::max(m, std::fabs(got[i] - ref[i]) / (std::fabs(ref[i]) + floor));
+    }
     return m;
 }
 

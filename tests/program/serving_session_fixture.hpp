@@ -21,7 +21,7 @@ inline void check(bool value, const char* message) {
 
 struct Counts {
     int full_reads = 0, copies = 0, restored = 0, captured = 0, host_restores = 0;
-    int64_t read_tokens = 0;
+    int64_t read_tokens = 0, reused_cells = 0;
 };
 
 struct Session final : basalt::model::ModelSession {
@@ -31,7 +31,13 @@ struct Session final : basalt::model::ModelSession {
     bool copying, eligible = true, sharing_prefixes = true;
     Status copy_status = Status::Ok, restore_status = Status::Ok;
     int refuse_backs = 0;
+    bool refuse_host_pressure = false;
+    size_t reuse_peak_extra = 0;
+    int reuse_saves = 0;
+    std::function<bool()> host_pressure_pred;
     int window_rows_ = 0;
+    int64_t fold_turn_limit = 0;
+    int64_t prompt_fold_turn_limit() const override { return fold_turn_limit; }
     int64_t between_min_rows_ = 0, burst_rows_ = 0;
     int max_win = 1, max_lookup = 1, max_greedy_lookup = 1;
     bool copy_drafts_on = false;
@@ -131,6 +137,11 @@ struct Session final : basalt::model::ModelSession {
         basalt::core::ConversationBuffer bytes;
         return sizeof(basalt::core::ConversationKv) + bytes.allocation_peak((size_t) positions * sizeof(int32_t));
     }
+    size_t cells_capture_bytes(int64_t positions, const basalt::core::ConversationKvReuse* reuse) const override {
+        const size_t base = cells_bytes(positions);
+        if (!reuse || !reuse_cells) return base;
+        return base + reuse_peak_extra;
+    }
     Result save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override {
         if (on_save) on_save();
         if (positions < 0 || (size_t) positions > cells.size()) return {Status::Error, "missing source cells"};
@@ -158,6 +169,22 @@ struct Session final : basalt::model::ModelSession {
         if (!kv[0].k.read(cells.data(), 0, cells.size() * sizeof(int32_t))) return {Status::Error, "truncated host image"};
         ++counts.host_restores;
         return {};
+    }
+    bool reuse_cells = false;   // as Qwen4: a park takes over the K/V the session was restored from
+    bool reuses_restored_cells() const override { return reuse_cells; }
+    Result save_reusing_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
+                              basalt::core::ConversationKvReuse& reuse, size_t* reused_bytes) override {
+        if (!reuse.kv.empty() && reuse.unchanged_tokens > positions)
+            return {Status::Error, "retained unchanged_tokens exceeds saved positions"};
+        const int64_t kept = reuse.kv.empty() ? 0 : std::min(reuse.unchanged_tokens, positions);
+        std::vector<int32_t> old((size_t) kept);
+        if (kept && !reuse.kv[0].k.read(old.data(), 0, old.size() * sizeof(int32_t)))
+            return {Status::Error, "the retained cells are short"};
+        if (!std::equal(old.begin(), old.end(), cells.begin())) return {Status::Error, "the retained cells are stale"};
+        counts.reused_cells = kept;
+        if (kept > 0) ++reuse_saves;
+        if (reused_bytes) *reused_bytes = old.size() * sizeof(int32_t);
+        return save_cells(kv, positions);
     }
     bool copies_cells() const override { return copying; }
     bool shares_prompt_prefixes() const override { return sharing_prefixes; }
@@ -203,7 +230,12 @@ struct Session final : basalt::model::ModelSession {
         return {};
     }
     Result kv_back(int64_t) override {
-        if (refuse_backs > 0) { --refuse_backs; return {Status::Refused, "injected pool pressure"}; }
+        if (host_pressure_pred && host_pressure_pred())
+            return {Status::Refused, "injected host RAM pressure", /*host_pressure=*/true};
+        if (refuse_backs > 0) {
+            --refuse_backs;
+            return {Status::Refused, "injected pool pressure", refuse_host_pressure};
+        }
         return {};
     }
 };
@@ -268,7 +300,7 @@ struct Fixture {
         basalt::core::SavedConversation saved;
         saved.live.ids = ids;
         saved.live.state_a.resize(sizeof(Session::Head));
-        std::memcpy(saved.live.state_a.data(), &source.state, sizeof source.state);
+        std::memcpy(saved.live.state_a.edit(), &source.state, sizeof source.state);
         saved.checkpoints.push_back(saved.live);
         check(source.save_cells(saved.kv, (int64_t) ids.size()).ok(), "the fixture image has all positional cells");
         return saved;

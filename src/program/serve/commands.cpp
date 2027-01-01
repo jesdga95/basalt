@@ -265,11 +265,10 @@ Flow Runtime::dispatch() {
         if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
         return Flow::next;
     }
-    if (line.rfind("BYIELD", 0) == 0) return Flow::next;   // for a prompt read that has ended meanwhile
+    if (line.rfind("BYIELD", 0) == 0 || line == "EYIELD") return Flow::next;   // for a prompt read or an encode that has ended meanwhile
     if (line.rfind("ENC ", 0) == 0 || line.rfind("ENCM ", 0) == 0 || line.rfind("ENCV ", 0) == 0) {   // the in-engine encoder, between requests and windows
         const BusyScope busy_scope("encode");
-        enc_command(line);
-        return Flow::next;
+        return enc_command(line) ? Flow::next : Flow::error;
     }
     if (line.rfind("VRAM", 0) == 0) {   // between requests, not a request
         std::string verr;

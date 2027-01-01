@@ -64,7 +64,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         const bool last = t0 + n == r.n_tokens;
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
-        graphs_ = use_graphs_ && m_.diag_dump().empty() && !rope_on_ && n <= kMaxWindow && n <= arows_;
+        const bool ad = m_.adapters() != nullptr && adapter_ >= 0;
+        graphs_ = !ad && use_graphs_ && m_.diag_dump().empty() && !rope_on_ && n <= kMaxWindow && n <= arows_;
         const bool ran = run_rows(r.tokens + t0, n, r.pos + t0, head, err);
         graphs_ = false;
         if (!ran) return {model::Status::Error, "hy4flash: " + err};   // run_rows leaves the session on the head card

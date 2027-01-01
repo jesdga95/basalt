@@ -96,7 +96,7 @@ def parse_xgap(line: str) -> dict | None:
         last = [] if w["last"] == "-" else [
             {"slot": int(p[0]), "t_ms": int(p[1]), "gap_ms": float(p[2]), "cause": p[3], "site": p[4]}
             for p in (e.split(":", 4) for e in w["last"].split(";"))]
-        slots = {} if w["slots"] == "-" else {p[0]: float(p[1]) for p in (e.split(":") for e in w["slots"].split(","))}
+        slots = {} if w["slots"] == "-" else {str(int(p[0])): float(p[1]) for p in (e.split(":") for e in w["slots"].split(","))}
         return {"v": int(w["v"]), "enabled": w["enabled"] == "1", "bar_ms": float(w["bar_ms"]),
                 "now_ms": int(w["now_ms"]), "start_ms": int(w["start_ms"]),
                 "counts": cp, "gap_max_ms": float(w["gap_max_ms"]),
