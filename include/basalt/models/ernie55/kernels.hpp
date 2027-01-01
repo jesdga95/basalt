@@ -189,6 +189,9 @@ void gather_f32_to_f16(const float* x, const int32_t* tok, uint16_t* dst, int64_
 /// dst[i] = fp16(x[i]), i < total: casts latent rows once per layer so main and peer can gather directly in FP16.
 void cast_f32_to_f16(const float* x, uint16_t* dst, int64_t total, void* stream);
 
+/// dst[i] = fp32(x[i]), i < total: widens FP16 latent rows on the peer card into FP32 for fused PAIR1 kernels.
+void cast_f16_to_f32(const uint16_t* x, float* dst, int64_t total, void* stream);
+
 /// dst[r][c] = x_f16[tok[r] * n + c], r < rows: gathers pre-converted FP16 latent rows (half the bandwidth of FP32).
 void gather_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream);
 

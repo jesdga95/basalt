@@ -293,7 +293,7 @@ Flow SessionRequest::read_to(int64_t to) {
         ck_to = turn_at;
         to = n - 1;
     }
-    rt_.session().prefill_from(at, !blocks_.empty());
+    rt_.session().prefill_from(at, to, !blocks_.empty());
     // A shorter admitted request can still owe its first windows. Give it a bounded turn before a parked read resumes,
     // or before a fresh multi-chunk between-rounds read would hold newly admitted slots behind chunk 1. A read also parks
     // at a chunk's end on a model that cannot yield inside one (yield_admission); it resumes on the terms of a fresh read.

@@ -196,11 +196,14 @@ tp_allreduce_f32_multi_kernel(const float* in_local, float* out,
 
 struct TpDmaBarrier {
     // Separate cache lines per rank avoid false sharing between the two host threads across the three rendezvous
-    // (`sent`, `posted`, `summed`) of each sliced prompt all-reduce epoch.
+    // (`sent`, `posted`, `summed`) of each sliced prompt all-reduce epoch and the one before a prompt exchange (`met`,
+    // then rank 0's `led`).
     struct alignas(64) Rank {
         std::atomic<uint64_t> sent{0};
         std::atomic<uint64_t> posted{0};
         std::atomic<uint64_t> summed{0};   // each rank queued this epoch's pushes (recorded sl_push_ev)
+        std::atomic<uint64_t> met{0};      // each rank's host stands before this exchange (tp_allreduce_f32_met)
+        std::atomic<uint64_t> led{0};      // rank 0 queued this exchange's kernel; rank 1 queues its own after it
     } r[2];
 };
 
@@ -679,6 +682,8 @@ bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err) {
             bar->r[r].sent = 0;
             bar->r[r].posted = 0;
             bar->r[r].summed = 0;
+            bar->r[r].met = 0;
+            bar->r[r].led = 0;
         }
     }
     if (!ok) {
@@ -716,6 +721,28 @@ void tp_allreduce_f32(const float* in_local, float* out, int n_elems, const TpSy
                    sync.my_epoch, sync.my_sig, sync.peer_sig,
                    sync.arrive_cnt, sync.local_ready, sync.d_abort, sync.d_timeout);
     }
+}
+
+void tp_allreduce_f32_met(const float* in_local, float* out, int n_elems, const TpSync& sync, void* stream) {
+    if (n_elems <= 0) return;
+    auto* bar = static_cast<TpDmaBarrier*>(sync.dma_bar);
+    if (bar == nullptr) {
+        tp_allreduce_f32(in_local, out, n_elems, sync, stream);
+        return;
+    }
+    // an aborted pair launches all the same: the kernel's wait ends on the abort word and the read fails on it
+    const uint64_t ep = bar->r[sync.rank].met.load(std::memory_order_relaxed) + 1;
+    (void) rendezvous(*bar, &TpDmaBarrier::Rank::met, sync.rank, ep, sync.h_abort);
+    // rank 0's launch first, then rank 1's: the two launches never enter the driver at once, and rank 0's is queued
+    // before any kernel of this exchange runs
+    if (sync.rank == 1) {
+        while (bar->r[0].led.load(std::memory_order_acquire) < ep) {
+            if (sync.h_abort && std::atomic_ref<const uint32_t>(*sync.h_abort).load(std::memory_order_acquire)) break;
+            std::this_thread::yield();
+        }
+    }
+    tp_allreduce_f32(in_local, out, n_elems, sync, stream);
+    if (sync.rank == 0) bar->r[0].led.store(ep, std::memory_order_release);
 }
 
 void tp_allmax_f32(float* buf, int n_elems, const TpSync& sync, void* stream) {
