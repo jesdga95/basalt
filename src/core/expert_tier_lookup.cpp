@@ -181,7 +181,9 @@ void ExpertTier::begin_token(int n_tokens) {
     if (!uses_.empty() && core::policy::use_half_life(token_, (uint64_t) n_tokens))
         for (uint16_t& u : uses_) u >>= 1;
     const int half_life = core::policy::look_half_life(s_.victim_half_life, homes_, frozen());
-    if (!looks_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) half_life))
+    if (!heat_.empty())
+        core::policy::decay_heat(heat_.data(), heat_.size(), n_tokens, half_life);
+    else if (!looks_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) half_life))
         for (uint16_t& u : looks_) u >>= 1;
     token_ += (uint64_t) n_tokens;
     claims_ = 0;
@@ -198,6 +200,7 @@ void ExpertTier::forget_use() {
     std::fill(ema_peer_.begin(), ema_peer_.end(), 0.0f);
     std::fill(ema_obs_.begin(), ema_obs_.end(), 0u);
     peer_gate_.reset();
+    std::fill(heat_.begin(), heat_.end(), 0.0f);
 }
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
@@ -231,7 +234,8 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         stamp_[idx] = now;
         map_.note(layer, e);
         if (!profile_looks_.empty()) ++profile_looks_[idx];
-        if (!looks_.empty()) core::policy::count_look(looks_[idx]);
+        if (!heat_.empty()) heat_[idx] += 1.0f;
+        else if (!looks_.empty()) core::policy::count_look(looks_[idx]);
         const int32_t s = res_[idx];
         lk.peer[i] = nullptr;
         if (s >= 0) {
@@ -247,8 +251,12 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         } else {
             lk.dev[i] = nullptr;
             lk.host[i] = blob_of(layer, e);
-            lk.again[i] = s_.admit_uses > 0 ? core::policy::count_use(uses_[idx], s_.admit_uses)
-                                            : core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
+            if (s_.admit_uses > 0) {
+                if (uses_[idx] < (uint16_t) s_.admit_uses) ++uses_[idx];
+                lk.again[i] = uses_[idx] >= (uint16_t) s_.admit_uses;
+            } else {
+                lk.again[i] = core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
+            }
             const bool file = visit_reads_ ? std::exchange(from_file_[idx], (uint8_t) 0) != 0
                                            : core::policy::file_lookup(pinned(layer, e), lk.reading[i]);
             ++(file ? file_hits_ : ram_hits_);

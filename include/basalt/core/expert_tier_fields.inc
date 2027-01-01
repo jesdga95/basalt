@@ -179,7 +179,7 @@ private:
     /// Claim a slot or return -1. Replacing a home needs a RAM place. Copy whole or in pieces, queued if later.
     int32_t claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too = false, bool whole = false,
                   bool later = false, uint64_t recent_span = 0);
-    bool vram_by_use() const { return s_.victim_half_life > 0; }
+    bool vram_by_use() const { return !looks_.empty(); }
     /// Pick a fitting VRAM victim by recency or use, returning its stamp in best. Exact swaps must preserve size.
     /// A nonzero recent_span boosts recent hits. A stamp of tick_ protects the current lookup.
     int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0, uint64_t recent_span = 0,
@@ -287,6 +287,7 @@ private:
     std::vector<int32_t> res_;              ///< [layer * n_expert + e] VRAM slot or -1
     std::vector<uint64_t> stamp_;           ///< [layer * n_expert + e] last use
     std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] decayed lookup counts shared by RAM and VRAM
+    std::vector<float> heat_;               ///< [layer * n_expert + e] continuous exponential-decay lookup heat (opt-in via admit_ratio/floor)
     std::vector<uint64_t> profile_looks_;   ///< cumulative since startup, only when saving profiles
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
@@ -398,7 +399,7 @@ private:
     uint64_t visits_ = 0;                   ///< the visits so far, visited_'s clock (stamp_ follows a window later)
     std::vector<uint64_t> visited_;         ///< [layer * n_expert + e] its last visit; one on the card gets none, so its RAM copy goes first
     std::vector<uint8_t> from_file_;        ///< [layer * n_expert + e] a visit took it from the file, no lookup has counted it yet
-    std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
+    std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU misses toward a promotion (reads_ open or admit_uses > 0)
     int64_t read_ = 0;                      ///< experts read into the RAM tier or direct staging ring
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
     std::vector<std::unique_ptr<core::PeerExperts>> peers_;   ///< [card] the second cards, each holding blocks_'s layers

@@ -92,10 +92,13 @@ struct ExpertTierSpec {
     /// Copies (bus fetches and promotions) a window may claim per row; 0: 128 a window whatever its rows, the way the first
     /// model ran them. A window's rows route to mostly different experts, so a per-row budget keeps their admissions.
     int claims_per_row = 0;
-    /// With victim_half_life: an admitted expert is promoted only when its lookup count is at least this much above its
-    /// victim's (a promotion moves two experts' bytes through RAM, the victim out and the expert in, so swapping two
-    /// experts about as hot costs more reads than it saves); 0: every admitted expert, the way the first model ran them.
+    /// With victim_half_life (integer looks_ mode): an admitted expert is promoted only when its lookup count is at least
+    /// this much above its victim's. Ignored when `admit_ratio` or `admit_floor` selects continuous heat mode.
     int admit_margin = 0;
+    /// With victim_half_life: when either is > 0, opts into continuous exponential-decay heat with relative+additive
+    /// hysteresis (`cand >= victim * admit_ratio + admit_floor`) on warm victims and hot-first promotion order.
+    float admit_ratio = 0.0f;
+    float admit_floor = 0.0f;
     /// Tokens after which the lookup counts that pick the main card's victims halve; 0: the slot used longest ago gives way,
     /// the way the first model ran them. With N, the slot whose expert was looked up least lately gives way (every lookup
     /// counts, hits too, and the counts halve every N tokens), the one used longest ago among equals: an expert that recurs

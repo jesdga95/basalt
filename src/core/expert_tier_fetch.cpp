@@ -13,77 +13,6 @@
 
 namespace basalt::core {
 
-int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes, uint64_t recent_span,
-                               const int32_t* logical, const uint8_t* prompt_hits) const {
-    int32_t slot = -1;
-    best = ~0ull;
-    uint16_t best_looks = 0;
-    uint64_t best_cap = ~0ull;
-    bool best_empty = false;
-    const int64_t nb = base_slots();
-    const bool disposable_ties = s_.prefer_copy_on_cold_tie && homes_too && homes_.main > 0 && ext_live_n(layer) > 0 &&
-                                 homes_.file == 0 && peers_.empty() && !direct_vram_ssd_ &&
-                                 !s_.diag_tier_frozen && s_.diag_tier_ram < 0 && s_.diag_tier_vram < 0 &&
-                                 free_place(layer, need_bytes) >= 0;
-    const size_t base = (size_t) layer * n_expert_;
-    // beside size-classed RAM places a home of any size gives way that RAM can take
-    const bool ram_cls = homes_too && homes_.main > 0 && tiered_ram(layer);
-    const uint64_t max_out_cap = ram_cls ? max_home_place_cap(layer) : 0;
-    auto scan = [&](int64_t lo, int64_t n, bool same_size) {
-        for (int64_t s = lo; s < lo + n; ++s) {
-            if (busy_[(size_t) s]) continue;
-            const uint64_t cap = slot_cap(layer, (int32_t) s);
-            if (need_bytes > 0 && cap < need_bytes) continue;
-            const int32_t o = logical ? logical[s] : owner_[(size_t) s];
-            if (same_size && (o < 0 || blob_bytes_at(layer, o) != need_bytes)) continue;
-            if (ram_cls && s < nb && o >= 0 && blob_bytes_at(layer, o) > max_out_cap) continue;
-            const bool empty = o < 0;
-            const uint64_t st = empty ? 0 : stamp_[base + o];
-            if (vram_by_use()) {   // by use: an empty slot first (tightest fit), and an expert this very lookup uses stays
-                if (!empty && st == tick_) continue;
-                const uint16_t lk = empty ? 0 : core::policy::look_score(looks_[base + o], st, tick_, recent_span);
-                bool take = false;
-                if (slot < 0) take = true;
-                else if (empty != best_empty) take = empty;
-                else if (empty) take = cap < best_cap;
-                else if (lk != best_looks) take = lk < best_looks;
-                else if (lk == 0 && prompt_hits && prompt_hits[o] != prompt_hits[owner_[(size_t) slot]])
-                    take = !prompt_hits[o];
-                else if (lk == 0 && cap != best_cap) take = cap < best_cap;
-                else if (lk == 0 && disposable_ties && ((s >= nb) != (slot >= nb))) take = (s >= nb);
-                else if (st != best) take = st < best;
-                else take = cap < best_cap;
-                if (take) {
-                    best = st;
-                    best_looks = lk;
-                    best_cap = cap;
-                    best_empty = empty;
-                    slot = (int32_t) s;
-                }
-                continue;
-            }
-            bool take = false;
-            if (slot < 0) take = true;
-            else if (empty != best_empty) take = empty;
-            else if (empty) take = cap < best_cap;
-            else if (st != best) take = st < best;
-            else take = cap < best_cap;
-            if (take) {
-                best = st;
-                best_cap = cap;
-                best_empty = empty;
-                slot = (int32_t) s;
-            }
-        }
-    };
-    if (homes_.main == 0 ||
-        (homes_too && (direct_vram_ssd_ || (tiered_ram(layer) ? max_out_cap > 0 : free_place(layer, need_bytes) >= 0))))
-        scan(base_lo_[(size_t) layer], live_n(layer), /*same_size=*/homes_.main > 0 && exact_places(layer));
-    if (ext_per_layer_) scan(base_slots() + ext_lo(layer), ext_live_n(layer), /*same_size=*/false);
-    if (slot < 0 && vram_by_use()) best = tick_;
-    return slot;
-}
-
 int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too, bool whole,
                           bool later, uint64_t recent_span) {
     if (tier_failed_ || ram_in_flight(layer, e)) return -1;
@@ -110,6 +39,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     owner_[(size_t) slot] = e;
     busy_[(size_t) slot] = 1;
     stamp_[(size_t) layer * n_expert_ + e] = tick_;
+    if (!uses_.empty()) uses_[(size_t) layer * n_expert_ + e] = 0;
     uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
     uint8_t* const home_to = home ? place_ptr(layer, place) : nullptr;
     cudaError_t ce = cudaSuccess;
@@ -400,15 +330,22 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     int far = (pc && pc->armed()) ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
     const auto earns_slot = [&](int i) -> bool {
         if (s_.admit_uses > 0 && !lk.again[i]) return false;
-        if (s_.admit_margin > 0 && vram_by_use()) {
+        if (!heat_.empty() || (s_.admit_margin > 0 && vram_by_use())) {
             uint64_t best = 0;
             const uint64_t need = blob_bytes_at(layer, lk.experts[i]);
             const int32_t vs = oldest_slot(layer, /*homes_too=*/false, best, need);
             if (vs < 0 || best == tick_) return false;
             const int32_t vo = owner_[(size_t) vs];
-            const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
-            // Only protect warm slots (lv > 0): untouched slots after prompt/clear_looks() must warm immediately.
-            if (lv > 0 && (int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) return false;
+            // Only protect warm slots (lv > 0): untouched slots after prompt/forget_use() must warm immediately.
+            if (!heat_.empty()) {
+                const float lv = vo >= 0 ? heat_[(size_t) layer * n_expert_ + vo] : 0.0f;
+                if (lv > 0.0f && !core::policy::heat_admits(heat_[(size_t) layer * n_expert_ + lk.experts[i]], lv,
+                                                            s_.admit_ratio, s_.admit_floor))
+                    return false;
+            } else {
+                const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
+                if (lv > 0 && (int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) return false;
+            }
         }
         return true;
     };
