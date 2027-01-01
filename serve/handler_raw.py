@@ -15,7 +15,7 @@ from serve.frontend import anthropic_to_messages, media_of
 from serve.api.openai import checked_n, finish_reason
 from serve.api.structured import anthropic_format, check_format
 from serve.prompt import CTX_SLACK, PromptText, primed, replace_surrogates
-from serve.protocol import StreamingInput
+from serve.protocol import StreamingInput, validate_multi_modal_data
 from serve.util.text import stop_strings
 from serve.handler_body import (BodyInputStream, JSON_MAX_DEPTH, _checked_max_tokens, _finite_float,
                                 _json_depth, _reject_constant)
@@ -46,8 +46,9 @@ def stream_request(handler):
 def _chunks_of(lines):
     """The body's lines after the request's as StreamingInputs: blank lines skipped, each one a {"prompt":
     text} or {"prompt_tokens": [ids]} object, with its optional "sampling" overrides and "max_tokens" cap
-    (0 or -1: the rest of the context). ValueError for a line that is not one; the pump carries it to the
-    session, which ends with it."""
+    (0 or -1: the rest of the context). An ids chunk may also carry "multi_modal_data": {"image": "data:..."} -
+    one data-URI image, the caller's ids holding the vision wrapper with one pad and any dialect-required
+    closing marker. ValueError for a line that is not one; the pump carries it to the session, which ends with it."""
     for line in lines:
         line = line.strip()
         if not line:
@@ -71,6 +72,11 @@ def _chunks_of(lines):
                 raise ValueError("prompt: a string")
         elif not isinstance(prompt, list) or not all(isinstance(t, int) and not isinstance(t, bool) for t in prompt):
             raise ValueError("prompt_tokens: a list of token ids")
+        mm = obj.get("multi_modal_data")
+        if mm is not None:
+            if has_text:
+                raise ValueError("multi_modal_data: an image rides a token-id chunk; text and images meet on the chat route")
+            validate_multi_modal_data(mm)
         sampling = obj.get("sampling")
         if sampling is not None and not isinstance(sampling, dict):
             raise ValueError("sampling: a JSON object")
@@ -82,7 +88,7 @@ def _chunks_of(lines):
                 _checked_max_tokens(own, "max_new")
             except ValueError:
                 raise ValueError("sampling.max_new: expected an integer >= -1") from None
-        yield StreamingInput(prompt, own)
+        yield StreamingInput(prompt, own, mm)
 
 
 class RawRoutes:
@@ -295,6 +301,7 @@ class RawRoutes:
                 raise ValueError(f"{where}: invalid or disabled sampler in input chunk") from None
 
         inp = BodyInputStream(lambda line: next(_chunks_of((line,))))
+        gen = None
         try:
             self._start_body_feed(inp, (line for line in lines if line and not line.isspace()))
             gen = self.svc.run_stream(inp, max_new, sampling, cancel, session=self._session_id(req),
@@ -306,9 +313,14 @@ class RawRoutes:
                 self._json(200, self._session_answer(gen))
         finally:
             try:
-                self._stop_body_feed()
+                close = getattr(gen, "close", None)       # also release session-owned media on disconnect
+                if close is not None:
+                    close()
             finally:
-                inp.cancel()                              # discard and close the pending input spool
+                try:
+                    self._stop_body_feed()
+                finally:
+                    inp.cancel()                          # discard and close the pending input spool
 
     def _stream_session(self, gen, cancel):
         """The session as SSE: {"chunk": i, "text": ...} per piece, {"chunk": i, "done": ...} at each chunk's
