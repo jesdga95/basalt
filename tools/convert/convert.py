@@ -681,6 +681,16 @@ def main():
             ap.error("--requant-dense-q6k takes only --checkpoint, --out, --workers and --force")
         requant_dense(a)
         return
+    if a.fitq:
+        if a.checkpoint or a.exl3 or a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab \
+                or a.compat_bf16 or a.drafter or a.head or a.dry_run or a.dflash2 or a.nvfp4 or a.hf_dir \
+                or a.dense_q8_0 or a.sections_from or a.dspark:
+            ap.error("--fitq takes only --out, --name, --stream-shards, --max-part-gb, --no-vision, --workers and --force")
+        if not Path(a.fitq).is_dir():
+            ap.error(f"missing input: {a.fitq}")
+        import fitq_deepseek41 as FD
+        FD.convert_fitq_deepseek41(a, Job, source_record)
+        return
     if a.exl3:
         if not a.sections_from or a.checkpoint or a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab \
                 or a.compat_bf16 or a.no_vision or a.stream_shards or a.drafter or a.head or a.dry_run or a.dflash2 \

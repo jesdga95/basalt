@@ -22,7 +22,9 @@ from gguf_reader import GGUF_MAGIC, GGUFFile  # noqa: E402
 # writable ggml_type ids, matching GGML_TYPES in gguf_reader.py
 TYPE_IDS = {"F32": 0, "F16": 1, "Q5_K": 13, "Q6_K": 14, "Q8_0": 8, "Q2_0": 42, "NVFP4": 40, "IQ2_XXS": 16, "IQ1_S": 19, "IQ4_NL": 20,
             "MXFP4": 39, "BF16": 30, "Q4_K": 12, "F8_E4M3_RAW": 43, "MXFP8": 46,
-            "IQ2_XS": 17, "IQ3_XXS": 18, "IQ3_S": 21, "IQ2_S": 22, "IQ4_XS": 23, "IQ1_M": 29}
+            "IQ2_XS": 17, "IQ3_XXS": 18, "IQ3_S": 21, "IQ2_S": 22, "IQ4_XS": 23, "IQ1_M": 29,
+            "FQ0P5": 240, "FQ0P75": 241, "FQ1": 242, "FQ1P25": 243, "FQ1P5": 244, "FQ1P75": 245, "FQ2": 246, "FQ2P5": 247,
+            "FQ3": 248, "FQ3P5": 249, "FQ4": 250, "FQ4P5": 251, "FQ5": 252, "FQ5P5": 253, "FQ6": 254, "FITQ_PLAIN8": 255}
 DEFAULT_ALIGNMENT = 32
 
 _META_IDS = {"u8": 0, "i8": 1, "u16": 2, "i16": 3, "u32": 4, "i32": 5, "f32": 6,

@@ -633,17 +633,33 @@ def add_dspark(a) -> None:
         print(f"done: {pack} is back to {pack.stat().st_size} bytes")
         return
     dspark = Path(a.dspark)
-    check_dspark(dspark)
     m = ModelFile(str(pack))
     meta = json.loads(m.read("meta"))
     if meta.get("arch") != "deepseek41":
         die(f"{pack} is no deepseek41 pack")
-    meta["dspark"] = dspark_record(dspark.stat().st_size)
-    meta["sources"].append(source_record(dspark))
-    try:
-        append_section(str(pack), "dspark/gguf", str(dspark), json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
-    except (ValueError, FileExistsError) as e:
-        die(str(e))
+    if dspark.is_dir() and (dspark / "fitq_manifest.json").is_file():
+        import fitq_deepseek41 as FD
+        with tempfile.TemporaryDirectory(dir=pack.parent) as tmp:
+            tmp_gguf = Path(tmp) / "dspark.gguf"
+            if not FD.build_fitq_dspark_gguf(dspark, tmp_gguf):
+                die(f"{dspark}: no mtp.* DSpark tensors in fitq_manifest.json")
+            check_dspark(tmp_gguf)
+            meta["dspark"] = dspark_record(tmp_gguf.stat().st_size)
+            meta["sources"].append(source_record(dspark / "fitq_manifest.json"))
+            try:
+                append_section(str(pack), "dspark/gguf", str(tmp_gguf),
+                               json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
+            except (ValueError, FileExistsError) as e:
+                die(str(e))
+    else:
+        check_dspark(dspark)
+        meta["dspark"] = dspark_record(dspark.stat().st_size)
+        meta["sources"].append(source_record(dspark))
+        try:
+            append_section(str(pack), "dspark/gguf", str(dspark),
+                           json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
+        except (ValueError, FileExistsError) as e:
+            die(str(e))
     m = ModelFile(str(pack))
     if not m.verify("dspark/gguf") or not m.verify("meta"):
         die(f"{pack}: the new sections do not read back as written; --roll-back puts the file back")
