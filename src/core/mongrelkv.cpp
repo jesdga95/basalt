@@ -84,7 +84,20 @@ mk_status_t mk_mkkv_parse_compat(const uint8_t* data, size_t len, int strict_bol
         data[6u] != kMkScopeGenericGlobal) {
         return mk_mkkv_parse(data, len, strict_bolt_geometry, out);
     }
-    if (len > MK_MAX_PAGE_BYTES) return MK_ERR_SIZE_LIMIT;
+    size_t max_blob_bytes = static_cast<size_t>(1024ull * 1024ull * 1024ull);
+    uint64_t max_decoded_bytes = 4ull * 1024ull * 1024ull * 1024ull;
+#ifdef MK_MAX_DECODED_BYTES
+    {
+        size_t mb = 0u, md = 0u;
+        mk_status_t lst = mk_resolve_max_page_bytes(&mb);
+        if (lst != MK_OK) return lst;
+        lst = mk_resolve_max_decoded_bytes(&md);
+        if (lst != MK_OK) return lst;
+        max_blob_bytes = mb;
+        max_decoded_bytes = static_cast<uint64_t>(md);
+    }
+#endif
+    if (len > max_blob_bytes) return MK_ERR_SIZE_LIMIT;
     if (strict_bolt_geometry != 0) return MK_ERR_BAD_HEADER;
 
     const auto rd16 = [](const uint8_t* p) noexcept -> uint16_t {
@@ -168,9 +181,9 @@ mk_status_t mk_mkkv_parse_compat(const uint8_t* data, size_t len, int strict_bol
         }
 
         const uint64_t n_el64 = static_cast<uint64_t>(n_tokens) * n_kv_heads * head_dim;
-        if (n_el64 == 0u || n_el64 > MK_MAX_PAGE_BYTES / 8u) { std::free(layers); return MK_ERR_SIZE_LIMIT; }
+        if (n_el64 == 0u || n_el64 > max_decoded_bytes / 8u) { std::free(layers); return MK_ERR_SIZE_LIMIT; }
         const uint64_t layer_fp32 = n_el64 * 8u;
-        if (layer_fp32 > MK_MAX_PAGE_BYTES - expanded_fp32_bytes) { std::free(layers); return MK_ERR_SIZE_LIMIT; }
+        if (layer_fp32 > max_decoded_bytes - expanded_fp32_bytes) { std::free(layers); return MK_ERR_SIZE_LIMIT; }
         expanded_fp32_bytes += layer_fp32;
         const size_t n_el = static_cast<size_t>(n_el64);
         size_t exp_dlen = 0u, exp_slen = 0u;
@@ -266,6 +279,19 @@ mk_status_t mk_mkkv_encode_generic_global_compat(bool version2_mixed, mk_mkkv_qu
     wr16(buf, static_cast<uint16_t>(n_layers));
     wr16(buf, 0u);
 
+    size_t max_blob_bytes = static_cast<size_t>(1024ull * 1024ull * 1024ull);
+    uint64_t max_decoded_bytes = 4ull * 1024ull * 1024ull * 1024ull;
+#ifdef MK_MAX_DECODED_BYTES
+    {
+        size_t mb = 0u, md = 0u;
+        mk_status_t lst = mk_resolve_max_page_bytes(&mb);
+        if (lst != MK_OK) return lst;
+        lst = mk_resolve_max_decoded_bytes(&md);
+        if (lst != MK_OK) return lst;
+        max_blob_bytes = mb;
+        max_decoded_bytes = static_cast<uint64_t>(md);
+    }
+#endif
     uint64_t expanded_fp32 = 0u;
     for (size_t i = 0u; i < n_layers; ++i) {
         const mk_mkkv_layer_input_t& li = layers[i];
@@ -273,9 +299,9 @@ mk_status_t mk_mkkv_encode_generic_global_compat(bool version2_mixed, mk_mkkv_qu
         if (!li.is_global || li.head_dim == 0u || !li.k_f32 || !li.v_f32) return MK_ERR_BAD_HEADER;
         const mk_mkkv_quant_t lq = version2_mixed ? li.quant : v1_quant;
         const uint64_t n_el64 = static_cast<uint64_t>(n_tokens) * n_kv_heads * li.head_dim;
-        if (n_el64 == 0u || n_el64 > MK_MAX_PAGE_BYTES / 8u) return MK_ERR_SIZE_LIMIT;
+        if (n_el64 == 0u || n_el64 > max_decoded_bytes / 8u) return MK_ERR_SIZE_LIMIT;
         const uint64_t layer_fp32 = n_el64 * 8u;
-        if (layer_fp32 > MK_MAX_PAGE_BYTES - expanded_fp32) return MK_ERR_SIZE_LIMIT;
+        if (layer_fp32 > max_decoded_bytes - expanded_fp32) return MK_ERR_SIZE_LIMIT;
         expanded_fp32 += layer_fp32;
         const size_t n_el = static_cast<size_t>(n_el64);
         if (lq != MK_MKKV_QUANT_BF16 && (li.head_dim % 32u) != 0u) return MK_ERR_BAD_HEADER;
@@ -309,7 +335,7 @@ mk_status_t mk_mkkv_encode_generic_global_compat(bool version2_mixed, mk_mkkv_qu
         if (ks_len) buf.insert(buf.end(), ks, ks + ks_len);
         if (vs_len) buf.insert(buf.end(), vs, vs + vs_len);
         mk_free(kd); mk_free(ks); mk_free(vd); mk_free(vs);
-        if (buf.size() > MK_MAX_PAGE_BYTES) return MK_ERR_SIZE_LIMIT;
+        if (buf.size() > max_blob_bytes) return MK_ERR_SIZE_LIMIT;
     }
 
     auto* out = static_cast<uint8_t*>(std::malloc(buf.size()));

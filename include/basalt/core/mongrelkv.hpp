@@ -14,7 +14,7 @@
 
 namespace basalt::core {
 
-inline constexpr size_t kMongrelKvMaxPageBytes = MK_MAX_PAGE_BYTES;           // 256 MiB
+inline constexpr size_t kMongrelKvMaxPageBytes = MK_MAX_PAGE_BYTES;           // 1 GiB default (canonical mongrelkv.h)
 inline constexpr size_t kMongrelKvMaxManifestBytes = 4u * 1024u * 1024u;      // 4 MiB
 inline constexpr size_t kMongrelKvDefaultMaxInlineBytes = 32u * 1024u * 1024u;
 
