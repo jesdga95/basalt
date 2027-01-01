@@ -131,6 +131,35 @@ async function checkExport() {
   listeners.keydown({ key: "Escape", stopPropagation() {} });
   assert.equal(focus, 2);
   assert.deepEqual(Object.keys(listeners), []);
+
+  // A rejected font load still waits for the other fonts and renders the fallback card.
+  let releaseFont, fontCalls = 0, rejected = null;
+  const slowFont = new Promise(r => { releaseFont = r; });
+  const prevLoad = page.document.fonts.load;
+  page.document.fonts.load = () => (++fontCalls === 1 ? Promise.reject(new Error("font failed")) : slowFont);
+  try {
+    const opening = BTShare.open({ model: "Fallback / M", dec: 42, pre: 900, gpu: "GPU", cpu: "CPU" });
+    opening.catch(err => { rejected = err; });
+    await new Promise(r => setImmediate(r));
+    assert.equal(rejected, null, "font rejection must not reject open()");
+    const fallbackCard = nodes["#sh-card"];
+    assert.deepEqual(fallbackCard.labels, [], "waits for remaining font loads before drawing");
+    releaseFont();
+    await opening;
+    assert.equal(fontCalls, 7);
+    assert.deepEqual([fallbackCard.width, fallbackCard.height], [1200, 630]);
+    for (const s of ["Fallback / M", "42", "900", "GPU", "CPU"]) assert.ok(fallbackCard.labels.includes(s), s);
+    assert.equal(typeof nodes["#sh-style"].onclick, "function");
+    png[2]("fallback");
+    assert.deepEqual(made, ["new", "fallback"]);
+    assert.deepEqual([nodes["#sh-dl"].download, nodes["#sh-dl"].href], ["basalt-fallback-m.png", "blob:fallback"]);
+    assert.equal(nodes["#sh-dl"]["aria-disabled"], "");
+    BTShare.close();
+    assert.equal(focus, 3);
+    assert.deepEqual(Object.keys(listeners), []);
+  } finally {
+    page.document.fonts.load = prevLoad;
+  }
 }
 
 // Control decode, PNG publication and timers independently of drawing.

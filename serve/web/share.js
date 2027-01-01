@@ -271,7 +271,7 @@ const BTShare = (function () {
     document.addEventListener("keydown", onKey, true);
     const dlg = host.querySelector(".shr"); dlg.tabIndex = -1; dlg.focus();
     const mine = host;
-    await Promise.all(['800 20px Geist', '700 20px Geist', '600 20px Geist', '500 20px Geist', '700 20px "Geist Mono"', '500 20px "Geist Mono"', '400 20px "Geist Mono"'].map(f => document.fonts.load(f)));
+    await Promise.allSettled(['800 20px Geist', '700 20px Geist', '600 20px Geist', '500 20px Geist', '700 20px "Geist Mono"', '500 20px "Geist Mono"', '400 20px "Geist Mono"'].map(f => document.fonts.load(f)));
     const markImg = await markImage().catch(() => null);
     if (host !== mine) return;
     const canvas = host.querySelector("#sh-card");
