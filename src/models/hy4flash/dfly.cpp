@@ -281,13 +281,13 @@ bool dfly_weight_bytes(const Pack& pack, uint64_t& bytes, std::string& err) {
     bool present = false;
     if (!read_dfly_dims(pack, d, present, err)) return false;
     if (!present) return true;   // no drafter
-    bytes = d.lc_rank ? 0 : bk::q80_screen_bytes(d.E, d.vocab);
+    bytes = d.lc_rank ? 0 : core::cuda_malloc_bytes(bk::q80_screen_bytes(d.E, d.vocab));
     for (const DflySpec& s : dfly_specs(d)) {
         if ((s.q8 || s.q4) && (s.shape.size() != 2 || s.shape[1] % 32 != 0)) {
             err = "the drafter's " + s.name + " rows are not whole blocks of 32";
             return false;
         }
-        bytes += s.bytes();
+        bytes += core::cuda_malloc_bytes(s.bytes());
     }
     return true;
 }

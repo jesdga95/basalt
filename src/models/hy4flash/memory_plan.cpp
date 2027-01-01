@@ -92,7 +92,7 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                 return;
             }
             const uint64_t sessions = (uint64_t) std::max(req.sessions, 1);
-            drafter_weights = dfly + dfly_head_q8_bytes(m.pack_);
+            drafter_weights = dfly + core::cuda_malloc_bytes(dfly_head_q8_bytes(m.pack_));
             drafter_workspace = sizes.device * sessions;
             drafter_pinned = sizes.pinned * sessions;
             c.workspace += sizes.head * sessions;   // the target cache gather scratch each slot holds on the head card
@@ -252,7 +252,7 @@ bool Hy4Model::prepare_drafter_offload(const model::LoadRequest& req, const Geom
         err = "hy4flash: " + err;
         return false;
     }
-    weights += head_bytes;
+    weights += basalt::core::cuda_malloc_bytes(head_bytes);
     const uint64_t n_sessions = (uint64_t) std::max(req.sessions, 1);
     const uint64_t need = weights + sizes.device * n_sessions;
     size_t free_b = 0, total_b = 0;
