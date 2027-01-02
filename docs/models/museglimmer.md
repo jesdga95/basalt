@@ -42,6 +42,11 @@ bin/basalt serve Muse-Glimmer-1.5-30B-STQ-2.50bpw-Attn3.00.basalt --gpu 0 --kv i
 bin/basalt serve Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt --gpu 0 --kv int8 --max-context 131072 --spec 16 --vision dynamic --vram-reserve-mib 300
 ```
 
+### Dense EXL3 packs
+
+[Dense EXL3 packs](../precision/museglimmer.md#dense-exl3-packs): `mul1` packs are served with the same command and the same options; the engine takes the
+format from the pack's tensor types.
+
 ### 8-bit packs
 
 `tools/convert/convert.py --checkpoint BF16_DIR --drafter DIR --vision-from NVFP4_DIR` builds an MXFP8 pack (type 46) from
@@ -100,6 +105,8 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   accumulation) with row-invariant chunk splits and alias STQ activation scratch onto dead attention buffers. On a two-card
   split, INT8 prompt reads stage the cache to fp16 as the NVFP4 pack does, and a longer read unpacks weight strips on a
   side stream into two scratch banks, overlapping the next strip's unpack with the current MXFP8 product.
+- **Dense EXL3 packs (`mul1`):** decode and prompt arithmetic are on the
+  [precision](../precision/museglimmer.md#dense-exl3-packs) page.
 
 ## Memory
 
