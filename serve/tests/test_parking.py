@@ -391,6 +391,16 @@ class PooledParkingIdleUnload(Base):
         self.printing.stop()
         super().tearDown()
 
+    def test_idle_tick_prunes_a_parked_replica_that_exited(self):
+        self.assertEqual(self.chat("A")[0], 200)
+        self.assertEqual(self.chat("B")[0], 200)
+        primary, second = self.router.pools[self.svcs["A"]]
+        second.engine.up = False
+        self.assertEqual(self.router.unload(second, idle_for=60), "not loaded")
+        self.assertEqual(self.router.cache.keys(), [primary])
+        self.assertNotIn(("evict", "A2"), self.events)
+        self.assertIs(self.router.current, self.svcs["B"])
+
     def test_idle_unload_evicts_parked_pool_replicas_without_waking(self):
         self.assertEqual(self.chat("A")[0], 200)
         self.assertEqual(self.chat("B")[0], 200)
