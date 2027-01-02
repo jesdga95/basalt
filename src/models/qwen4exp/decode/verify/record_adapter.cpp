@@ -3,7 +3,10 @@
 #include "record.hpp"
 #include "basalt/adapter/apply.hpp"
 #include "basalt/kernels/adapter.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 
 namespace basalt::core {
@@ -51,15 +54,38 @@ void Verifier::WindowRecorder::adapt(int64_t l, std::initializer_list<AdStep> pl
 }
 
 void Verifier::WindowRecorder::adapt_experts(int64_t l, int tile, const kernels::NativeExpertLayout& L, const int32_t* start,
-                                             const int32_t* groups, const int32_t* dst, void* scratch, float* down) {
+                                             const int32_t* groups, const int32_t* dst, void* scratch, float* down,
+                                             const unsigned long long* grp_ptr) {
     if (!touched(l, Proj::ExpertDown)) return;
     using basalt::adapter::Num;
     kernels::adapter::WindowExperts p;
     p.start = start; p.groups = groups; p.dst = dst; p.ids = v_.ids_;
     p.pairs = T * (int) K; p.used = (int) K; p.experts = (int) NE;
-    const void* h = tile != 0 ? scratch : kernels::native_expert_hidden(L, scratch, (int64_t) T * K, cs);
+    const bool exl3 = tile == 0 && (kernels::cpu::exl3_supported(L.gu_type) || kernels::cpu::stq_pair_supported(L.gu_type));
+    const void* h = tile != 0 ? scratch
+                              : exl3 ? kernels::exl3_expert_hidden(L, grp_ptr, start, groups, (int64_t) T * K, scratch, cs,
+                                                                   L.swiglu_limit, L.gate_softcap, L.up_softcap)
+                                     : kernels::native_expert_hidden(L, scratch, (int64_t) T * K, cs);
     kernels::adapter::window_experts(g.adapters->slots(adapter_place(l, Proj::ExpertDown), v_.device_), {v_.ad_, 1, g.adapters->stride()}, p,
                                      h, tile == 0 ? Num::F32 : tile == 46 ? Num::BF16 : Num::F16, tile != 0, (int) L.n_ff, down, (int) N, cs);
+}
+
+void Verifier::WindowRecorder::adapt_experts_v8_dev(int64_t l, int64_t n_embd, int64_t n_ff,
+                                                    const kernels::Exl3ExpertDesc* descs,
+                                                    const unsigned long long* grp_ptr, const int32_t* start,
+                                                    const int32_t* groups, const int32_t* dst, void* scratch,
+                                                    float* down) {
+    if (!touched(l, Proj::ExpertDown)) return;
+    using basalt::adapter::Num;
+    kernels::PdlScope plain(false);
+    const float* h = kernels::exl3_expert_hidden_v8_dev(n_embd, n_ff, descs, v_.ids_, grp_ptr, start, groups, dst,
+                                                        (int64_t) T * K, scratch, cs);
+    kernels::adapter::WindowExperts p;
+    p.start = start; p.groups = groups; p.dst = dst; p.ids = v_.ids_;
+    p.pairs = T * (int) K; p.used = (int) K; p.experts = (int) NE;
+    kernels::adapter::window_experts(g.adapters->slots(adapter_place(l, Proj::ExpertDown), v_.device_),
+                                     {v_.ad_, 1, g.adapters->stride()}, p, h, Num::F32, false, (int) n_ff, down,
+                                     (int) N, cs);
 }
 
 void Verifier::WindowRecorder::adapt_shared(AdShared& step, kernels::NativeSharedWeights& nw) {

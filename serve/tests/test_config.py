@@ -281,6 +281,21 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(flag_value(second["args"], "--max-running"), "8")
         self.assertEqual(cfg["args"], ["--kv", "int8", "--max-running", "16"])   # the shared words are left as they were
 
+    def test_negative_output_limit_is_refused(self):
+        with self.assertRaises(SystemExit):
+            parse(["--max-output-tokens", "-1"])
+
+    def test_model_output_limit_inherits_and_can_be_disabled(self):
+        path = conf({"version": 2, "engine": {"max-output-tokens": 512},
+                     "models": [{"model": "a.basalt"}, {"model": "b.basalt", "max-output-tokens": 0},
+                                {"model": "c.basalt", "max-output-tokens": 64}]})
+        settings = model_settings(build_parser(), ["--config", path])
+        self.assertEqual([a.max_output_tokens for a, _, _, _ in settings], [512, 0, 64])
+        forced = model_settings(build_parser(), ["--config", path, "--max-output-tokens", "8"])
+        self.assertEqual([a.max_output_tokens for a, _, _, _ in forced], [8, 8, 8])
+        for _, _, args, _ in settings:
+            self.assertNotIn("--max-output-tokens", args)
+
     def test_model_entry_boolean_false_overrides_engine_true(self):
         p = conf({
             "version": 2,
@@ -446,7 +461,7 @@ class ConfigFile(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "command line: --kvv is not an engine flag"):
             check_engine_flags(["--kv", "int8", "--kvv", "1"], known, "command line")
         # a flag of a model the binary was built without (BASALT_MODELS) is named as such, not as unknown
-        with self.assertRaisesRegex(ValueError, "x: --kv-resident is for qwen4exp, qwen35, qwen35moe, mistral5, museglimmer, which this engine "
+        with self.assertRaisesRegex(ValueError, "x: --kv-resident is for qwen4exp, qwen35, qwen35moe, hy4flash, mistral5, museglimmer, which this engine "
                                                 "build left out"):
             check_engine_flags(["--kv-resident", "40960"], known, "x")
 
@@ -679,6 +694,9 @@ class ApiKey(unittest.TestCase):
         self.assertTrue(exposed_without_key("0.0.0.0", ""))
         self.assertFalse(exposed_without_key("0.0.0.0", "k"))
         self.assertFalse(exposed_without_key("127.0.0.1", ""))
+        self.assertFalse(exposed_without_key("[::1]", ""))
+        self.assertFalse(exposed_without_key("LOCALHOST", ""))
+        self.assertFalse(exposed_without_key("localhost.", ""))
 
 
 class Startup(unittest.TestCase):

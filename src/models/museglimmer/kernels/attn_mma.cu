@@ -34,6 +34,7 @@ struct MmaArgs {
     LayerShape sh;
     KvSegs kv;
     KvType kv_type = KvType::F16;
+    int max_chunks = kMaxChunks;
     float* out = nullptr;
     const int32_t* tree = nullptr;   // decode: the rows' key tables (kernels.hpp kTreeSlots), or null
     const AttnGroupDev* dev_grp = nullptr;
@@ -171,7 +172,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     const SegKv cache = (a.kv.dev_c ? a.kv.dev_c : a.kv.c)[seg];
     int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1, w0_min = INT_MAX;
     for (int j = 0; j < rn; ++j) {
-        const Split sp = split_of(a.pos[r0 + j], W);
+        const Split sp = split_of(a.pos[r0 + j], W, a.max_chunks);
         const int64_t start = ch * sp.len;
         if (start >= sp.n) continue;
         const int lo = (int) (sp.lo + start), hi = (int) (sp.lo + min(start + sp.len, sp.n) - 1);
@@ -642,13 +643,14 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     if (rows > kBatchRows) basalt::throw_invalid("museglimmer attention: rows exceed kBatchRows");
     MmaArgs a;
     a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree;
+    a.max_chunks = d.max_chunks;
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
     if (d.dev_grp) {
         a.dev_grp = d.dev_grp;
         const int rg = d.dev_rg > 0 ? d.dev_rg : 1;
         const int gx = d.dev_ngrp > 0 && d.dev_ngrp < rows ? d.dev_ngrp : rows;
-        const dim3 grid((unsigned) gx, (unsigned) chunk_bound(keys), d.first_group ? 1u : (unsigned) d.sh.n_kv);
+        const dim3 grid((unsigned) gx, (unsigned) chunk_bound(keys, d.max_chunks), d.first_group ? 1u : (unsigned) d.sh.n_kv);
         if (rg == kDecRows8) launch<kDecRows8>(a, rows, grid, st);
         else if (rg == kDecRows4) launch<kDecRows4>(a, rows, grid, st);
         else launch<1>(a, rows, grid, st);
@@ -662,7 +664,10 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
         const int e = d.kv.at.n > 0 ? d.kv.at.row0[s + 1] : rows;
         if (e - b > max_seg) max_seg = e - b;
     }
-    const int rg = max_seg > kDecRows4 && keys > 4096 ? kDecRows8 : max_seg > 1 ? kDecRows4 : 1;
+    // A lone query has few blocks. Let the spare warps stage its FP16 tiles.
+    // Quantized single rows use the warp-local fragment path.
+    const bool solo = rows == 1 && d.kv_type == KvType::F16 && !d.tree;
+    const int rg = (max_seg > kDecRows4 || solo) && keys > 4096 ? kDecRows8 : max_seg > 1 ? kDecRows4 : 1;
     int ngrp = 0;
     for (int s = 0; s < nseg; ++s) {
         const int b = d.kv.at.n > 0 ? d.kv.at.row0[s] : 0;
@@ -674,7 +679,7 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
             ++ngrp;
         }
     }
-    const dim3 grid((unsigned) ngrp, (unsigned) chunk_bound(keys), d.first_group ? 1u : (unsigned) d.sh.n_kv);
+    const dim3 grid((unsigned) ngrp, (unsigned) chunk_bound(keys, d.max_chunks), d.first_group ? 1u : (unsigned) d.sh.n_kv);
     if (rg == kDecRows8) launch<kDecRows8>(a, rows, grid, st);
     else if (rg == kDecRows4) launch<kDecRows4>(a, rows, grid, st);
     else launch<1>(a, rows, grid, st);

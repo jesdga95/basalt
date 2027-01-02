@@ -581,6 +581,14 @@ class ParallelSlots(test_parallel.ParallelCase):
         self.assertIn("custom-9", owners)
         self.assertIn("custom-10", owners)
 
+    def test_codex_headers_name_a_session_after_every_other_name(self):
+        self.start(4)
+        self.together([lambda: self.chat_session("alpha " * 10, {"session-id": "shared", "thread-id": "thread-1"}),
+                       lambda: self.chat_session("beta " * 10, {"session-id": "only-session"}),
+                       lambda: self.chat_session("gamma " * 10, {"thread-id": "lost", "x-session-id": "explicit"})])
+        owners = set(self.engine.slot_owner.values())
+        self.assertEqual(owners, {"thread-1", "only-session", "explicit"})
+
     def test_raw_completions_honor_opencode_session_pinning(self):
         self.start(3)
 

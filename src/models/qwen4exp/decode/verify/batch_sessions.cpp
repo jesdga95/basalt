@@ -245,6 +245,15 @@ bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {
     if (!bind_session(s, err, fresh)) return false;
     bool ok = refresh_ar(err) && capture_commit(solo_max_t(*s), err);   // every bucket up to the widest
     for (int T = 1; ok && T <= solo_max_t(*s); ++T) ok = capture(T, err);
+    // The DFlash slot budgets one additional full series graph at startup. If it
+    // cannot be captured, ordinary windows are already ready and remain usable.
+    if (ok && df_taps_ && series_rows_) {
+        std::string why;
+        if (!capture_commit(series_rows_, why) || !capture(series_rows_, why)) {
+            basalt::log::warn("basalt verify", "series disabled: %s", why.c_str());
+            series_rows_ = 0;
+        }
+    }
     std::string e2;
     if (!bind_session(home, e2) && ok) { err = e2; return false; }
     return ok;

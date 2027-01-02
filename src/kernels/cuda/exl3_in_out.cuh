@@ -124,6 +124,70 @@ __global__ void __launch_bounds__(kHad) exl3_mid_v8_dev_kernel(const unsigned lo
                    0, nullptr, n_embd, n_ff, cap, swiglu_limit, 0.f, 0.f, descs, ent_expert_ids, ent_dst);
 }
 
+// Original-basis SwiGLU hidden rows h[e] = act(H(gate_inner)*svh_g, H(up_inner)*svh_u), written in place into gu[e]
+// for adapter steps that run after exl3_expert_grouped*. Plain kernel (not on the hot unadapted path).
+__device__ __forceinline__ void exl3_hidden_stage(unsigned bx, unsigned by, unsigned tx, float* sm,
+                                                  const unsigned long long* __restrict__ grp_ptr,
+                                                  const int32_t* __restrict__ grp_start,
+                                                  const int32_t* __restrict__ n_groups, float* __restrict__ gu,
+                                                  size_t vec_off, const uint32_t* __restrict__ grp_vec_off,
+                                                  int n_embd, int n_ff, long long cap, float swiglu_limit,
+                                                  float gate_softcap = 0.f, float up_softcap = 0.f,
+                                                  const Exl3ExpertDesc* __restrict__ descs = nullptr,
+                                                  const int32_t* __restrict__ ent_expert_ids = nullptr,
+                                                  const int32_t* __restrict__ ent_dst = nullptr) {
+    const int e = (int) by, g = group_of(grp_start, *n_groups, e);
+    if (g < 0) return;
+    size_t vo = grp_vec_off ? (size_t) grp_vec_off[g] : vec_off;
+    if (descs) {
+        const int ex = ent_expert_ids[ent_dst[e]];
+        if (ex < 0) return;
+        vo = (size_t) descs[ex].vec_off;
+    }
+    const int t128 = (int) tx;
+    const int i = (int) bx * kHad + t128;
+    const __half* vec = (const __half*) (grp_ptr[g] + vo);
+    float gv = fwht128(gu[(size_t) e * n_ff + i], sm, t128) * __half2float(vec[n_embd + i]);
+    float uv = fwht128(gu[((size_t) cap + e) * n_ff + i], sm, t128) * __half2float(vec[2 * n_embd + n_ff + i]);
+    if (gate_softcap <= 0.f && swiglu_limit > 0.f) {
+        gv = fminf(gv, swiglu_limit);
+        uv = fmaxf(fminf(uv, swiglu_limit), -swiglu_limit);
+    }
+    float h;
+    if (gate_softcap > 0.f) {
+        const float sg = __fmul_rn(gate_softcap * tanhf(gv / gate_softcap), 1.f / (1.f + expf(-gv)));
+        const float su = up_softcap > 0.f ? up_softcap * tanhf(uv / up_softcap) : uv;
+        h = __fmul_rn(sg, su);
+    } else {
+        h = (gv / (1.f + expf(-gv))) * uv;
+    }
+    gu[(size_t) e * n_ff + i] = h;
+}
+
+__global__ void __launch_bounds__(kHad) exl3_hidden_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                           const int32_t* __restrict__ grp_start,
+                                                           const int32_t* __restrict__ n_groups, float* __restrict__ gu,
+                                                           size_t vec_off, const uint32_t* __restrict__ grp_vec_off,
+                                                           int n_embd, int n_ff, long long cap, float swiglu_limit,
+                                                           float gate_softcap, float up_softcap) {
+    __shared__ float sm[kHad];
+    exl3_hidden_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, grp_ptr, grp_start, n_groups, gu,
+                      vec_off, grp_vec_off, n_embd, n_ff, cap, swiglu_limit, gate_softcap, up_softcap);
+}
+
+__global__ void __launch_bounds__(kHad) exl3_hidden_v8_dev_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                  const int32_t* __restrict__ grp_start,
+                                                                  const int32_t* __restrict__ n_groups,
+                                                                  const int32_t* __restrict__ ent_dst,
+                                                                  const int32_t* __restrict__ ent_expert_ids,
+                                                                  const Exl3ExpertDesc* __restrict__ descs,
+                                                                  float* __restrict__ gu, int n_embd, int n_ff,
+                                                                  long long cap, float swiglu_limit) {
+    __shared__ float sm[kHad];
+    exl3_hidden_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, grp_ptr, grp_start, n_groups, gu,
+                      0, nullptr, n_embd, n_ff, cap, swiglu_limit, 0.f, 0.f, descs, ent_expert_ids, ent_dst);
+}
+
 // out[dst[e]] = H (down inner) * svh_d.  Grid (n_embd / 128, cap).
 __device__ __forceinline__ void exl3_out_stage(unsigned bx, unsigned by, unsigned tx, float* sm,
                                                const unsigned long long* __restrict__ grp_ptr,

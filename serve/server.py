@@ -61,7 +61,7 @@ from serve.service import Service  # noqa: E402
 from serve.engine.progress import load_progress                             # noqa: E402
 from serve.util.logbuf import ColorStream, LogBuffer, TeeStream, tail_file  # noqa: E402
 from serve.util.loglevel import ERR, WARN, LevelReader                     # noqa: E402
-from serve.util.console import LEGEND, tagged  # noqa: E402
+from serve.util.console import LEGEND, tagged, turn_on_ansi  # noqa: E402
 from serve.util.lazy import Lazy  # noqa: E402
 from serve.util.parallel import parallel_map  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
@@ -338,6 +338,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.min_free_vram_mib = a.min_free_vram_mib or 0
     svc.reasoning_budget_tokens = a.reasoning_budget_tokens or 0
     svc.reasoning_wrap_up_mode = a.reasoning_wrap_up
+    svc.max_output_tokens = a.max_output_tokens
     svc.answer_room = a.answer_room
     svc.reasoning_effort = a.reasoning_effort
     svc.terse = a.terse
@@ -407,6 +408,8 @@ def configured_max_context(cli: list[str], file: list[str]) -> int:
 
 def main() -> int:
     _use_utf8_streams()
+    for stream in (sys.stdout, sys.stderr):
+        turn_on_ansi(stream)
     ap = build_parser()
     engine_bin = ap.parse_known_args(sys.argv[1:])[0].engine_bin
     try:                                                # the engine's say on each flag comes with the registration below

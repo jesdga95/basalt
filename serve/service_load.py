@@ -11,14 +11,69 @@ from serve.util import vram
 from serve.api.grammar import grammar_spec, unenforced
 from serve.config import more_samplers_on
 from serve.service_core import Outcome, RamShort
+from serve.service_sleep import available_ram_mib
 from serve.util.lazy import Lazy
 
 
 class ServiceLoad:
     """Service's model lifecycle: load, unload, the VRAM reserve, park, sleep, wake and the idle timers."""
 
+    RAM_RECLAIM_POLL_S = 0.25
+    RAM_RECLAIM_MAX_S = 10.0
+    RAM_RECLAIM_STEP_MIB = 128
+    RAM_RECLAIM_STABLE_READS = 2
+
     def _vision_down(self) -> bool:
         return self.vision is not None and hasattr(self.vision, "alive") and not self.vision.alive()
+
+    def free_ram_mib(self) -> int | None:
+        """Available host RAM in MiB; None when unreadable."""
+        return available_ram_mib()
+
+    def _sleep_until_stop(self, seconds: float) -> bool:
+        """Sleep up to `seconds`, waking immediately if `self.stopping` supports `.wait()`."""
+        wait = getattr(self.stopping, "wait", None)
+        if callable(wait):
+            return bool(wait(seconds))
+        time.sleep(seconds)
+        return bool(self.stopping.is_set())
+
+    def _wait_for_ram_reclaim(self) -> None:
+        """Wait briefly when host RAM is actively climbing after a prior engine exited so the new engine does not
+        size its RAM/VRAM expert tier against a transient low-RAM reading."""
+        poll_s = getattr(self, "RAM_RECLAIM_POLL_S", 0.25)
+        max_s = getattr(self, "RAM_RECLAIM_MAX_S", 10.0)
+        step_mib = getattr(self, "RAM_RECLAIM_STEP_MIB", 128)
+        stable_target = getattr(self, "RAM_RECLAIM_STABLE_READS", 2)
+        if poll_s <= 0 or max_s <= 0:
+            return
+        start_mib = self.free_ram_mib()
+        if start_mib is None:
+            return
+        if self._sleep_until_stop(min(poll_s, max_s)):
+            return
+        cur = self.free_ram_mib()
+        if cur is None or cur - start_mib < step_mib:
+            return
+        print(f"[server] waiting for OS RAM reclaim ({start_mib} -> {cur} MiB free)", flush=True)
+        deadline = time.monotonic() + max(0.0, max_s - poll_s)
+        prev, stable = cur, 0
+        while not self.stopping.is_set() and time.monotonic() < deadline:
+            wait_s = min(poll_s, max(0.0, deadline - time.monotonic()))
+            if wait_s <= 0 or self._sleep_until_stop(wait_s):
+                break
+            cur = self.free_ram_mib()
+            if cur is None:
+                break
+            if cur - prev >= step_mib:
+                stable = 0
+            else:
+                stable += 1
+                if stable >= stable_target:
+                    break
+            prev = cur
+        if not self.stopping.is_set() and cur is not None:
+            print(f"[server] OS RAM reclaim settled ({cur - start_mib:+d} MiB -> {cur} MiB free)", flush=True)
 
     def free_vram_mib(self) -> int | None:
         """Free VRAM on the first GPU from NVML; None when unreadable (nothing is then refused)."""
@@ -36,7 +91,10 @@ class ServiceLoad:
 
     def stop(self):
         """Shutdown has begun: a request still in flight no longer restarts the engine."""
-        self.stopping.set()
+        with self.vram_cv:
+            self.stopping.set()
+            self.vram_queued = None
+            self.vram_cv.notify_all()
 
     def load_progress(self) -> dict | None:
         """The running load: {"kind": "weights" | "wake", and for weights "percent", "gib"} from the engine's log, else None."""
@@ -124,10 +182,13 @@ class ServiceLoad:
                 raise GpuBusy(f"the GPU is in use by another program: {free} MiB of VRAM free, the model needs "
                               f"{self.min_free_vram_mib} (min_free_vram_mib)" + (f"; held by {held}" if held else "") +
                               " - it stays unloaded until that is free")
+        self._wait_for_ram_reclaim()
+        if self.stopping.is_set():                      # shutdown began during the hook, VRAM wait or RAM reclaim wait
+            raise EngineDied("the server is stopping")
         if self._vision_down():                         # first: a GPU encoder takes its VRAM before the engine sizes its cache
             print("[server] restarting the vision encoder", flush=True)
             self.vision.restart()
-        if self.stopping.is_set():                      # shutdown began while the hook or the VRAM wait ran
+        if self.stopping.is_set():                      # shutdown began while the vision encoder restarted
             raise EngineDied("the server is stopping")
         again = bool(getattr(self.engine, "known_ctx", 0))   # a first load says nothing: the load bars do
         if not again or not woke:                            # (nor the load after a failed wake: _wake said it)
@@ -167,26 +228,27 @@ class ServiceLoad:
             raise ValueError("this engine cannot resize its VRAM use")
         mine = {"reserve_mib": reserve_mib}
         with self.vram_cv:
+            if self.stopping.is_set():
+                raise EngineDied("the server is stopping")
             replaced = self.vram_queued is not None
             self.vram_queued = mine
-        out = self._apply_vram(0)
+        out = self._apply_vram(0, mine)
         if out is not None:
             return out
         with self.vram_cv:
-            if self.vram_queued is None:                # the worker got there first
-                if "error" in mine:
-                    raise mine["error"]
-                if "result" in mine:
-                    return mine["result"]
-                if self.stopping.is_set():
-                    raise EngineDied("the server is stopping")
-                return {"status": "ok", **(self.vram_applied or {})}
-            if self.vram_worker is None:
+            if "error" in mine:
+                raise mine["error"]
+            if "result" in mine:
+                return mine["result"]
+            if self.stopping.is_set():
+                raise EngineDied("the server is stopping")
+            # A later POST may already have replaced this one. Acknowledge only our own submission.
+            if self.vram_queued is mine and self.vram_worker is None:
                 self.vram_worker = threading.Thread(target=self._vram_worker, daemon=True)
                 self.vram_worker.start()
-            return {"status": "pending", "reserve_mib": self.vram_queued["reserve_mib"], "replaced": replaced}
+            return {"status": "pending", "reserve_mib": reserve_mib, "replaced": replaced}
 
-    def _apply_vram(self, wait: float) -> dict | None:
+    def _apply_vram(self, wait: float, expected: dict | None = None) -> dict | None:
         """Apply the queued resize if the turn and the control lines come free within `wait` seconds and no request
         runs; None otherwise. ValueError carries the engine's refusal."""
         def take(lock):
@@ -206,6 +268,8 @@ class ServiceLoad:
                 if self.live_reqs or self.status.get("busy"):
                     return None
             with self.vram_cv:
+                if expected is not None and self.vram_queued is not expected:
+                    return None
                 job = self.vram_queued
             if job is None:
                 return None
@@ -224,17 +288,12 @@ class ServiceLoad:
                 print(f"[server] vram: {got.get('vram_free_mib')} MiB free, {cache}({got.get('expert_slots')} experts)",
                       flush=True)
                 out = {"status": "ok", **got}
-            with self.vram_cv:
-                self.vram_applied = {"reserve_mib": reserve_mib, "at": int(time.time())}
-                self.vram_error = None
             return out
         except Exception as exc:
             err = exc
             raise
         finally:
-            if ctl is not None:
-                ctl.release()
-            self.fifo.release()
+            # Retire the job before another caller can acquire the FIFO and apply it again.
             if job is not None:
                 with self.vram_cv:
                     if err is not None:
@@ -242,9 +301,14 @@ class ServiceLoad:
                         self.vram_error = str(err)
                     elif out is not None:
                         job["result"] = out
+                        self.vram_applied = {"reserve_mib": reserve_mib, "at": int(time.time())}
+                        self.vram_error = None
                     if self.vram_queued is job:         # a newer one stays queued
                         self.vram_queued = None
                     self.vram_cv.notify_all()
+            if ctl is not None:
+                ctl.release()
+            self.fifo.release()
 
     def _vram_worker(self) -> None:
         """Apply queued resizes at the first gap: the running requests finish, new ones wait (see `_vram_gate`)."""
@@ -257,13 +321,12 @@ class ServiceLoad:
                 try:
                     if self._apply_vram(0.2) is None:
                         time.sleep(0.05)
-                except (ValueError, EngineDied) as e:
-                    with self.vram_cv:
-                        self.vram_error = str(e)
+                except Exception as e:  # _apply_vram retired the failed job, but a replacement may be waiting
                     print(f"[server] warning: queued VRAM reserve not applied ({e})", flush=True)
         finally:
             with self.vram_cv:
-                self.vram_worker = None
+                if self.vram_worker is threading.current_thread():
+                    self.vram_worker = None
                 if self.stopping.is_set():
                     self.vram_queued = None
                 self.vram_cv.notify_all()
