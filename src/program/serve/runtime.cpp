@@ -402,7 +402,7 @@ bool Runtime::admit_streamed(uint64_t need, basalt::core::ConversationFloor floo
     const auto t0 = Clock::now();
     const auto beat = [] { basalt::core::progress_beat(); };
     // what holds RAM beside the parked conversations: the K/V kept for the next park, the images on their way to disk
-    (void) conversations->take_reuse();
+    conversations->drop_retained();
     for (auto& sc : conversations->take_spilled())
         if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
     disk.flush(beat);

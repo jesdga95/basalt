@@ -416,5 +416,51 @@ class PoolRouting(Base):
         self.assertFalse(any(self.engines[name].alive() for name in ("A", "A replica")))
 
 
+class CoResidentPoolIdleUnload(Base):
+    NAMES = ("A", "B", "C")
+
+    def make_router(self):
+        primary = self.svcs["A"]
+        second = SwapEngine(primary.tok, "A replica", self.events, reply="Think.</think>GPU three.")
+        self.engines["A replica"] = second
+        replica = Service(second, primary.tok, primary.template, model_name="A")
+        primary.gpu_index, primary.gpu_indices = 0, [0]
+        replica.gpu_index, replica.gpu_indices = 3, [3]
+        self.svcs["B"].gpu_index, self.svcs["B"].gpu_indices = 1, [1]
+        self.svcs["C"].gpu_index, self.svcs["C"].gpu_indices = 2, [2]
+        replica.share_model_state(primary)
+        return Router(list(self.svcs.values()), max_loaded=2, pools={primary: [primary, replica]})
+
+    def test_idle_tick_clears_a_pool_whose_last_replica_already_exited(self):
+        self.assertEqual(self.chat("B")[0], 200)
+        self.assertEqual(self.chat("A")[0], 200)
+        self.wait_until(lambda: self.router.running == 0)
+        first, last = self.router.pools[self.svcs["A"]]
+        first.last_request_at = time.time() - 120
+        self.assertEqual(self.router.unload(first, idle_for=60), "unloaded")
+        last.engine.up = False  # the last process exited before its idle check
+        self.assertEqual(self.router.unload(last, idle_for=60), "not loaded")
+        self.assertEqual([s.model for s in self.router.loaded_models()], ["B"])
+        self.assertEqual(self.chat("C")[0], 200)
+        self.assertNotIn(("end", "B"), self.events)
+
+    def test_idle_unloading_all_replicas_drops_pool_from_active_set(self):
+        self.assertEqual(self.chat("B")[0], 200)
+        self.assertEqual(self.chat("A")[0], 200)
+        self.wait_until(lambda: self.router.running == 0)
+        primary, second = self.router.pools[self.svcs["A"]]
+        primary.last_request_at = time.time() - 120
+        self.assertEqual(self.router.unload(primary, idle_for=60), "unloaded")
+        self.assertEqual([s.model for s in self.router.loaded_models()], ["B", "A"])
+
+        second.last_request_at = time.time() - 120
+        self.assertEqual(self.router.unload(second, idle_for=60), "unloaded")
+        self.assertEqual([s.model for s in self.router.loaded_models()], ["B"])
+
+        self.assertEqual(self.chat("C")[0], 200)
+        self.assertNotIn(("end", "B"), self.events)
+        self.assertEqual([s.model for s in self.router.loaded_models()], ["B", "C"])
+
+
 if __name__ == "__main__":
     unittest.main()

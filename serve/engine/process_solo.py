@@ -10,6 +10,7 @@ import time
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine.errors import EngineDied, EngineError
+from serve.engine.id_text import write_ids
 from serve.engine.media_file import MEDIA_NEEDED, MediaFile
 from serve.prompt import PromptText
 from serve.engine.process_control import DeadlinePassed, ProgressDeadline, ProgressPump, _NO_LINE, _WAKE, _attach_wake
@@ -122,7 +123,7 @@ class EngineSolo:
             head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
                 f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
             cached = getattr(ids, "geni_str", None)
-            id_text = cached if isinstance(cached, str) else ",".join(str(int(t)) for t in ids)
+            id_text = cached if isinstance(cached, str) else write_ids(ids)
             payload = f"{head} {id_text}\n"
         # A generator can be resumed or closed after restart. Keep both directions on its original child.
         proc, wlock, lines = run.proc, run.wlock, run.lines

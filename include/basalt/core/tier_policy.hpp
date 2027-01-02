@@ -25,6 +25,14 @@ inline bool count_use(uint16_t& uses, int threshold = kPromoteUses) {
     return true;
 }
 
+/// Whether a spilling tier with `admit_uses == 0` uses the legacy `kPromoteUses` CPU-use gate: kept for
+/// single-card/peer spilling tiers and plain-LRU tiers; layer-split stages with use-based eviction and an admission
+/// margin (`split_stage && victim_half_life > 0 && admit_margin > 0`) promote on repeat misses gated by `admit_margin`.
+inline bool spill_uses_promote_gate(bool spilling, int admit_uses, int victim_half_life, int admit_margin,
+                                    bool split_stage) {
+    return spilling && admit_uses == 0 && !(split_stage && victim_half_life > 0 && admit_margin > 0);
+}
+
 /// Whether the tokens from `token` to `token + n` cross a multiple of `period` (0: never).
 inline bool crosses(uint64_t token, uint64_t n, uint64_t period) {
     return period > 0 && token / period != (token + n) / period;

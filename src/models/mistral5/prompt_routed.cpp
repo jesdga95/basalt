@@ -457,6 +457,7 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
     else if (cudaEventRecord(behind_ev_, link) == cudaSuccess) behind_layer_ = l, behind_rows_ = rows;
     else throw std::runtime_error("mistral5 prompt: a layer's experts cannot be waited for");
     ++r_layers_, r_copies_ += (uint64_t) copies, r_cpu_ += (uint64_t) cpu_n_ + late_.size(), r_off_ += (uint64_t) off;
+    (void) cudaStreamQuery(link);   // submit what is queued: the copies ahead must not hold back the event before them
     copy_ahead(l + 1);
 }
 
@@ -468,6 +469,7 @@ void PromptPath::routed_products(int l, int rows, float* out, cudaStream_t st) {
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + at), reinterpret_cast<const unsigned long long*>(dn_ptrs_ + at),
                     route_act_, rows, ids_d_, rows, (int64_t) rows * g.n_used, out, st, f.sparse_down, f.down_sectors);
     if (cudaEventRecord(products_ev_, st) == cudaSuccess) products_layer_ = l, products_rows_ = rows;
+    (void) cudaStreamQuery(st);   // submit the products: the host waits for the pool next
 }
 
 void PromptPath::pool_turn() {
