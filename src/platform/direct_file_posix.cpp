@@ -24,6 +24,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #if defined(__linux__) && defined(__has_include)
+#include <cstdio>
+#include <dirent.h>
 #include <sys/sysmacros.h>
 #if __has_include(<linux/io_uring.h>)
 #include <linux/io_uring.h>
@@ -60,19 +62,62 @@ struct DirectFile::Impl {
     std::vector<std::thread> pool;
 
 #if defined(BASALT_HAS_IO_URING)
-    // True when `dev` resolves in sysfs to a direct physical block device (not dm-crypt/LUKS/LVM, md, or virtual).
-    // Direct physical NVMe drives keep small 4 KiB bursts up to kPhysicalOwnDepth on the caller's own ring, avoiding
-    // shard-thread wakeup latency; device-mapper/encrypted or unknown mounts keep the lower kOwnDepth shard gate.
-    static bool is_direct_physical_block(dev_t dev) {
+    // True when `dev` resolves in sysfs to a direct physical block device, or an unencrypted md raid0/raid1/linear
+    // array (or partition thereof) whose slaves are all direct physical block devices (not dm-crypt/LUKS/LVM, parity
+    // RAID, or virtual). Keeps small 4 KiB bursts up to kPhysicalOwnDepth on the caller's own ring, avoiding
+    // shard-thread wakeup latency; encrypted, parity, or unknown mounts keep the lower kOwnDepth shard gate.
+    static bool is_direct_physical_block(dev_t dev, int depth = 0) {
+        if (depth > 4) return false;
         char base[96];
         std::snprintf(base, sizeof base, "/sys/dev/block/%u:%u", major(dev), minor(dev));
         struct stat st{};
         if (::stat(base, &st) != 0) return false;
-        char sub[112];
+        char sub[128];
         std::snprintf(sub, sizeof sub, "%s/dm", base);
         if (::stat(sub, &st) == 0) return false;
         std::snprintf(sub, sizeof sub, "%s/md", base);
-        if (::stat(sub, &st) == 0) return false;
+        if (::stat(sub, &st) == 0) {
+            char lvl_path[128], lvl[32] = {};
+            std::snprintf(lvl_path, sizeof lvl_path, "%s/md/level", base);
+            FILE* f = std::fopen(lvl_path, "r");
+            const bool got = f && std::fgets(lvl, sizeof lvl, f) != nullptr;
+            if (f) std::fclose(f);
+            if (!got) return false;
+            size_t len = std::strlen(lvl);
+            while (len > 0 && (lvl[len - 1] == '\n' || lvl[len - 1] == '\r' || lvl[len - 1] == ' ')) lvl[--len] = '\0';
+            if (std::strcmp(lvl, "raid0") != 0 && std::strcmp(lvl, "raid1") != 0 && std::strcmp(lvl, "linear") != 0)
+                return false;
+            std::snprintf(sub, sizeof sub, "%s/slaves", base);
+            DIR* dir = ::opendir(sub);
+            if (!dir) return false;
+            int n_slaves = 0;
+            bool ok = true;
+            while (struct dirent* e = ::readdir(dir)) {
+                if (e->d_name[0] == '.') continue;
+                char dp[512];
+                std::snprintf(dp, sizeof dp, "%s/%s/dev", sub, e->d_name);
+                FILE* df = std::fopen(dp, "r");
+                unsigned maj = 0, mn = 0;
+                const bool parsed = df && std::fscanf(df, "%u:%u", &maj, &mn) == 2;
+                if (df) std::fclose(df);
+                if (!parsed || !is_direct_physical_block(makedev(maj, mn), depth + 1)) { ok = false; break; }
+                ++n_slaves;
+            }
+            ::closedir(dir);
+            return n_slaves > 0 && ok;
+        }
+        std::snprintf(sub, sizeof sub, "%s/partition", base);
+        if (::stat(sub, &st) == 0) {
+            char dp[128];
+            std::snprintf(dp, sizeof dp, "%s/../dev", base);
+            FILE* df = std::fopen(dp, "r");
+            unsigned maj = 0, mn = 0;
+            const bool parsed = df && std::fscanf(df, "%u:%u", &maj, &mn) == 2;
+            if (df) std::fclose(df);
+            if (!parsed) return false;
+            const dev_t parent = makedev(maj, mn);
+            return parent != dev && is_direct_physical_block(parent, depth + 1);
+        }
         char link[256];
         const ssize_t n = ::readlink(base, link, sizeof link - 1);
         if (n <= 0) return false;
