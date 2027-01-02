@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace basalt::kernels::cpu {
 
@@ -99,5 +100,17 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 /// out[t][r] = down_r . hq[t] for rows r in [r0, r1) (NVFP4: times s_down).
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1);
+
+/// --diag-cpu-dispatch: the native rows of one operation, pair of formats and token count since the last report.
+/// The time is summed over the threads that ran the calls; `ggml_ns` and `ggml_bytes` are the part the ggml dots ran.
+struct NativeRowsCount {
+    int op;                 ///< 0: gate/up rows, 1: down rows
+    int gu_type, up_type;   ///< the gate and up formats (down rows: d_type in both)
+    int nt;                 ///< 1: one token, 2: two or more
+    uint64_t calls, rows, bytes, ns;
+    uint64_t ggml_ns, ggml_bytes;
+};
+/// The counts since the last call, cleared for the next report. Empty while --diag-cpu-dispatch is off.
+std::vector<NativeRowsCount> native_rows_counts();
 
 }  // namespace basalt::kernels::cpu

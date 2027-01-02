@@ -1,7 +1,7 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
 // table preamble 3557 sha256 ae4442590b8ed6369c176ddb799da725c1dfa5fc0ecec55536da84e8ec6db305
 //
-// table engine 73293 sha256 f3278639009625f37469398c4df0d36b9ee10a1b09b307a3dd7681bfae62e92b
+// table engine 73816 sha256 9c08b142f614d474d50b550f1d3ad523258f801d1ffa15aa1122ddcd7946a07f
 //
 // table server 34014 sha256 5f1ef1f14ef091a406cf79e91ed2d8974cd94646845de98856ae61e6e081d7b6
 //
@@ -38,6 +38,7 @@ BASALT_FLAG(conversation_cache_slots, "--conversation-cache-slots", CountI32, tr
 BASALT_FLAG(conversation_idle_seconds, "--conversation-idle-seconds", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(decode_timing, "--decode-timing", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_batch_check, "--diag-batch-check", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(diag_cpu_dispatch, "--diag-cpu-dispatch", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_drafter_gpu, "--diag-drafter-gpu", Int, false, false, 0x2, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_dump, "--diag-dump", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_fixed_experts, "--diag-fixed-experts", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")

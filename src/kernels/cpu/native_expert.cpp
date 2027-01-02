@@ -17,10 +17,13 @@
 #include "basalt/kernels/cpu/mxfp4_neon.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 
 #include "basalt/ggml/ggml.h"
 
+#include <atomic>
 #include <cmath>
 #include <algorithm>
 #include <cstring>
@@ -33,9 +36,67 @@ const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((
 
 SwiGlu glu_of(const NativeFmt& f) { return {f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu}; }
 
+// --diag-cpu-dispatch: where the native rows' time goes, by operation, pair of formats and token count (1, or 2 and
+// more). A slot's time is summed over the pool's workers that ran the calls, so its rate is one thread's. The ggml
+// fields are the part of a slot's calls that gu_rows_ggml and the down tail ran.
+constexpr int kProbeTypes = 48;   // the ggml types the native rows read are below 48 (MXFP8 is 46)
+struct RowsProbeSlot {
+    std::atomic<uint64_t> calls{0}, rows{0}, bytes{0}, ns{0}, ggml_ns{0}, ggml_bytes{0};
+};
+RowsProbeSlot g_rows_probe[2][kProbeTypes][kProbeTypes][2];
+thread_local RowsProbeSlot* g_rows_probe_call = nullptr;   // the slot of the call this thread is timing
+
+int probe_type(int t) { return t >= 0 && t < kProbeTypes ? t : kProbeTypes - 1; }
+
+// One call of native_gu_rows or native_down_rows, or (ggml_part) the ggml dots inside one. A call made inside another
+// (the resident MXFP4 down plane's sector fallback) is part of the call around it and is not counted again.
+struct RowsProbe {
+    RowsProbeSlot* slot = nullptr;
+    RowsProbeSlot* outer = nullptr;
+    bool ggml_part;
+    uint64_t bytes;
+    std::chrono::steady_clock::time_point t0;
+    RowsProbe(int op, int gu, int up, int nt, int rows, uint64_t bytes_, bool ggml_part_ = false)
+        : ggml_part(ggml_part_), bytes(bytes_) {
+        if (!basalt::core::diagnostics().cpu_dispatch) return;
+        if (ggml_part) {
+            slot = g_rows_probe_call;   // the ggml dots of the call around it
+            if (slot == nullptr) return;
+        } else {
+            if (g_rows_probe_call != nullptr) return;
+            slot = &g_rows_probe[op][probe_type(gu)][probe_type(up)][nt > 1 ? 1 : 0];
+            outer = g_rows_probe_call;
+            g_rows_probe_call = slot;
+            slot->calls.fetch_add(1, std::memory_order_relaxed);
+            slot->rows.fetch_add((uint64_t) rows, std::memory_order_relaxed);
+            slot->bytes.fetch_add(bytes, std::memory_order_relaxed);
+        }
+        t0 = std::chrono::steady_clock::now();
+    }
+    ~RowsProbe() {
+        if (slot == nullptr) return;
+        const uint64_t ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        if (ggml_part) {
+            slot->ggml_ns.fetch_add(ns, std::memory_order_relaxed);
+            slot->ggml_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        } else {
+            slot->ns.fetch_add(ns, std::memory_order_relaxed);
+            g_rows_probe_call = outer;
+        }
+    }
+    RowsProbe(const RowsProbe&) = delete;
+    RowsProbe& operator=(const RowsProbe&) = delete;
+};
+
+uint64_t gu_bytes(const NativeFmt& f, int r0, int r1) {
+    return (uint64_t) (r1 > r0 ? r1 - r0 : 0) * (f.gu_row + f.up_row);
+}
+
 // The gate/up rows through ggml's single-token dot, then the layer's SwiGLU.
 void gu_rows_ggml(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
                   int r1, float sg, float su) {
+    RowsProbe probe(0, f.gu_type, f.up_type, nt, r1 - r0, gu_bytes(f, r0, r1), true);
     const SwiGlu glu = glu_of(f);
     const ggml_vec_dot_t dot = traits(f.gu_type)->vec_dot, dot_u = traits(f.up_type)->vec_dot;
     const int n = (int) f.n_embd;
@@ -383,6 +444,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    RowsProbe probe(0, f.gu_type, f.up_type, nt, r1 - r0, gu_bytes(f, r0, r1));
     if (f.relu2_cap > 0.f) {   // gateless: the up rows as a down product over n_embd, then the squared ReLU in place
         NativeFmt u = f;
         u.relu2_cap = 0.f;
@@ -556,6 +618,7 @@ BASALT_NOINLINE static void sector_fallback(const NativeFmt& f, const uint8_t* p
 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
+    RowsProbe probe(1, f.d_type, f.d_type, nt, r1 - r0, (uint64_t) (r1 > r0 ? r1 - r0 : 0) * f.d_row);
     if (f.down_sectors) {
         for (int t = 0; t < nt; ++t) sector_fallback(f, blob + f.down_off, hq[t], out[t], r0, r1);
         return;
@@ -636,6 +699,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         iq_exact_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
+    RowsProbe ggml_tail(1, f.d_type, f.d_type, nt, r1 - r0, (uint64_t) (r1 > r0 ? r1 - r0 : 0) * f.d_row, true);
     for (int r = r0; r < r1; ++r) {
         const uint8_t* dr = blob + f.down_off + (size_t) r * f.d_row;
         for (int t = 0; t < nt; ++t) {
@@ -644,6 +708,31 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
             out[t][r] = f.tail ? s * sd : s;
         }
     }
+}
+
+std::vector<NativeRowsCount> native_rows_counts() {
+    std::vector<NativeRowsCount> out;
+    for (int op = 0; op < 2; ++op)
+        for (int gu = 0; gu < kProbeTypes; ++gu)
+            for (int up = 0; up < kProbeTypes; ++up)
+                for (int nb = 0; nb < 2; ++nb) {
+                    RowsProbeSlot& s = g_rows_probe[op][gu][up][nb];
+                    const uint64_t calls = s.calls.exchange(0, std::memory_order_relaxed);
+                    if (calls == 0) continue;
+                    NativeRowsCount c;
+                    c.op = op;
+                    c.gu_type = gu;
+                    c.up_type = up;
+                    c.nt = nb + 1;
+                    c.calls = calls;
+                    c.rows = s.rows.exchange(0, std::memory_order_relaxed);
+                    c.bytes = s.bytes.exchange(0, std::memory_order_relaxed);
+                    c.ns = s.ns.exchange(0, std::memory_order_relaxed);
+                    c.ggml_ns = s.ggml_ns.exchange(0, std::memory_order_relaxed);
+                    c.ggml_bytes = s.ggml_bytes.exchange(0, std::memory_order_relaxed);
+                    out.push_back(c);
+                }
+    return out;
 }
 
 }  // namespace basalt::kernels::cpu
