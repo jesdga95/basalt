@@ -7,10 +7,12 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <sstream>
 #include <utility>
 #include <vector>
 
@@ -229,6 +231,61 @@ void SessionRuntime::sleep_command(bool down, std::string& e, std::string& reply
         return;
     }
     model_reply(-1, slots, &reply);
+}
+
+bool SessionRuntime::experts_command(const std::string& cmd, std::string& e, std::string* reply) {
+    std::istringstream in(cmd.substr(std::strlen("EXPERTS")));
+    std::string op;
+    if (!(in >> op) || (op != "RELEASE" && op != "RELOAD" && op != "STATUS")) {
+        e = "EXPERTS: expected RELEASE, RELOAD or STATUS";
+        return false;
+    }
+    if (op == "STATUS") {
+        std::string body = "EXPERTS ok action=status cards=";
+        const auto cards = session().experts_by_card();
+        bool first = true;
+        for (const auto& c : cards) {
+            if (!c.capacity_bytes && !c.released_bytes && c.slots <= 0) continue;
+            if (!first) body += ";";
+            first = false;
+            char item[160];
+            std::snprintf(item, sizeof item, "%d:%lld:%llu:%llu:%llu:%lld:%lld", c.device, (long long) c.slots,
+                          (unsigned long long) c.bytes, (unsigned long long) c.capacity_bytes,
+                          (unsigned long long) c.released_bytes, (long long) c.resident_experts,
+                          (long long) c.released_experts);
+            body += item;
+        }
+        if (first) body += "none";
+        body += "\n";
+        if (reply != nullptr) *reply = body;
+        else { std::fputs(body.c_str(), stdout); std::fflush(stdout); }
+        return true;
+    }
+    int gpu = -1;
+    if (in >> gpu) {
+        if (gpu < -1) { e = "EXPERTS: gpu must be -1 (all) or a CUDA device id"; return false; }
+    }
+    int64_t mib = -1;   // release MiB; -1 releases the whole tier
+    if (op == "RELEASE" && in >> mib) {
+        if (mib < -1) { e = "EXPERTS: release_mib must be -1 (all) or non-negative"; return false; }
+    }
+    int64_t warm_mib = -1;   // warm host-RAM budget in MiB; -1 warms every released expert
+    if (op == "RELEASE" && in >> warm_mib) {
+        if (warm_mib < -1) { e = "EXPERTS: warm_mib must be -1 (all) or non-negative"; return false; }
+    }
+    std::string extra;
+    if (in >> extra) { e = "EXPERTS: too many arguments"; return false; }
+    basalt::model::ExpertMoveResult out;
+    const basalt::model::Result r = op == "RELEASE"
+        ? session().release_experts(gpu, mib < 0 ? -1 : (mib << 20), warm_mib < 0 ? -1 : (warm_mib << 20), out)
+        : session().reload_experts(gpu, out);
+    if (!r.ok()) { e = r.message; return false; }
+    char line[192];
+    std::snprintf(line, sizeof line, "EXPERTS ok action=%s gpu=%d bytes=%lld experts=%lld\n",
+                  op == "RELEASE" ? "release" : "reload", gpu, (long long) out.bytes, (long long) out.experts);
+    if (reply != nullptr) *reply = line;
+    else { std::fputs(line, stdout); std::fflush(stdout); }
+    return true;
 }
 
 int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,

@@ -548,7 +548,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         }
         lk.fetched[i] = true;
         --cpu_;
-        ++fetched_;
+        if (lk.peer[i]) ++peer_hits_;
+        else ++fetched_;
     }
     fetch_scratch_used_ = scratch_off > 0;
     if (started) {

@@ -121,6 +121,70 @@ model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
     return {};
 }
 
+model::Result Session::release_experts(int gpu, int64_t bytes, int64_t warm_bytes, model::ExpertMoveResult& out) {
+    out = {};
+    if (!ops_) return {model::Status::Error, "deepseek41: no state yet"};
+    std::string e;
+    std::vector<core::ExpertTier*> tiers;
+    for (int c = 0; c < nc_; ++c) {
+        core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+        if (t == nullptr) return {model::Status::Error, e.empty() ? std::string("deepseek41: this session has no expert tier") : e};
+        if (!t->peers().empty()) tiers.push_back(t);
+    }
+    if (tiers.empty()) return {model::Status::NotImplemented, "deepseek41: no peer expert tier to release"};
+    for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
+    for (core::ExpertTier* t : tiers) t->settle();
+    release_short_prompt();
+    std::vector<core::ExpertTier*> done;
+    for (core::ExpertTier* t : tiers) {
+        int64_t b = 0, n = 0;
+        if (!t->release_peer_experts(gpu, bytes, warm_bytes, b, n, e)) {
+            for (core::ExpertTier* d : done) {
+                int64_t rb = 0, rn = 0;
+                std::string re;
+                if (!d->reload_peer_experts(gpu, rb, rn, re)) e += "; release rollback failed: " + re;
+            }
+            basalt::log::warn("basalt deepseek41", "expert release failed: gpu=%d requested_bytes=%lld warm_budget=%lld: %s",
+                              gpu, (long long) bytes, (long long) warm_bytes, e.c_str());
+            return {model::Status::Error, e};
+        }
+        out.bytes += b;
+        out.experts += n;
+        done.push_back(t);
+    }
+    basalt::log::info("basalt deepseek41", "expert release: gpu=%d requested_bytes=%lld warm_budget=%lld released_bytes=%lld experts=%lld",
+                      gpu, (long long) bytes, (long long) warm_bytes, (long long) out.bytes, (long long) out.experts);
+    return {};
+}
+
+model::Result Session::reload_experts(int gpu, model::ExpertMoveResult& out) {
+    out = {};
+    if (!ops_) return {model::Status::Error, "deepseek41: no state yet"};
+    std::string e;
+    std::vector<core::ExpertTier*> tiers;
+    for (int c = 0; c < nc_; ++c) {
+        core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+        if (t == nullptr) return {model::Status::Error, e.empty() ? std::string("deepseek41: this session has no expert tier") : e};
+        if (!t->peers().empty()) tiers.push_back(t);
+    }
+    if (tiers.empty()) return {model::Status::NotImplemented, "deepseek41: no peer expert tier to reload"};
+    for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
+    for (core::ExpertTier* t : tiers) t->settle();
+    release_short_prompt();
+    for (core::ExpertTier* t : tiers) {
+        int64_t b = 0, n = 0;
+        if (!t->reload_peer_experts(gpu, b, n, e)) {
+            basalt::log::warn("basalt deepseek41", "expert reload failed: gpu=%d: %s", gpu, e.c_str());
+            return {model::Status::Error, e};
+        }
+        out.bytes += b;
+        out.experts += n;
+    }
+    basalt::log::info("basalt deepseek41", "expert reload: gpu=%d loaded_bytes=%lld experts=%lld",
+                      gpu, (long long) out.bytes, (long long) out.experts);
+    return {};
+}
+
 Session::ExpertCounts Session::expert_counts() const { return core::tier_counts(tiers()); }
 
 std::vector<Session::CardExperts> Session::experts_by_card() const { return core::tier_cards(tiers()); }

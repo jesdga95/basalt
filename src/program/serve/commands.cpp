@@ -280,6 +280,19 @@ Flow Runtime::dispatch() {
         stats_tick(true);   // the cards' expert slots moved
         return Flow::next;
     }
+    if (line.rfind("EXPERTS", 0) == 0) {   // between requests, not a request: Expert Release / Reload
+        std::string xerr, xreply;
+        if (batch_on()) xerr = "EXPERTS: not while batch slots are decoding";
+        else {
+            const BusyScope busy_scope("experts");
+            experts_command(line, xerr, &xreply);
+        }
+        if (!xerr.empty()) std::printf("ERR %s\n", xerr.c_str());
+        else if (!xreply.empty()) { std::fputs(xreply.c_str(), stdout); std::fflush(stdout); }
+        std::fflush(stdout);
+        stats_tick(true);
+        return Flow::next;
+    }
     if (line == "CACHE CLEAR") {   // between requests and windows: nothing in flight holds a parked conversation
         clear_conversation_cache();
         return Flow::next;

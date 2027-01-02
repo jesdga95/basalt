@@ -87,6 +87,7 @@ const BTBar = (function () {
     check: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>`,
     sleep: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8.5h4.5L2 14h4.5M8.5 5H12L8.5 9H12M13 2h2l-2 2.6h2"/></svg>`,
     power: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v5.5"/><path d="M4.6 4.2a5 5 0 1 0 6.8 0"/></svg>`,
+    experts: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="3" width="11" height="10" rx="1.5"/><path d="M6 6.2h4M6 9.2h4"/></svg>`,
     eye: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="1.5"/><circle cx="8.5" cy="10" r="1.5"/><path d="m4 17 5-4 4 3 3-2.5 4 3.5"/></svg>`,   // the landing page's Images icon
     film: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="1.5"/><path d="m16 10.5 5-3v9l-5-3z"/></svg>`,   // and its Video icon
     globe: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M2 8h12"/><path d="M8 2c1.9 1.8 2.6 3.8 2.6 6S9.9 12.2 8 14c-1.9-1.8-2.6-3.8-2.6-6S6.1 3.8 8 2z"/></svg>`,
@@ -106,14 +107,147 @@ const BTBar = (function () {
   // or loaded, or no longer loaded); a failed post restores the controls and the bar says so
   let pending = null, failed = null;
   const ACT = () => ({ "v1/load": [t("ui.loadingEllipsis"), t("ui.loadFailed")], "v1/unload": [t("ui.unloading"), t("ui.unloadFailed")],
-                       "sleep": [t("ui.goingToSleep"), t("ui.sleepFailed")], "wake": [t("ui.wakingUp"), t("ui.wakeFailed")] });
+                       "sleep": [t("ui.goingToSleep"), t("ui.sleepFailed")], "wake": [t("ui.wakingUp"), t("ui.wakeFailed")],
+                       "v1/experts/release": [t("ui.expertsReleasing"), t("ui.expertsReleaseFailed")],
+                       "v1/experts/reload": [t("ui.expertsReloading"), t("ui.expertsReloadFailed")] });
 
-  function control(path, id) {
+  // Expert Release: one row per peer card, each with release + warm RAM sliders and 3-char boxes.
+  async function openExpertRelease(id) {
+    let d = document.getElementById("expert-release-dlg");
+    if (!d) {
+      d = document.createElement("dialog");
+      d.id = "expert-release-dlg";
+      d.className = "price expert";
+      d.innerHTML = `<form method="dialog" id="er-form">
+        <div class="price-head"><h3 data-i18n="topbar.expertRelease"></h3><p data-i18n="topbar.expertReleaseDesc"></p></div>
+        <div id="er-rows" class="er-rows"></div>
+        <div class="price-foot"><span class="price-msg" id="er-msg"></span><span class="grow"></span><button type="button" class="price-ghost" id="er-cancel" data-i18n="topbar.cancel"></button><button type="submit" class="price-save" id="er-go" data-i18n="topbar.expertRelease"></button></div>
+      </form>`;
+      BTI18N.apply(d);
+      document.body.append(d);
+      d.onclick = e => { if (e.target === d) d.close(); };
+      d.querySelector("#er-cancel").onclick = () => d.close();
+      d.querySelector("#er-form").onsubmit = e => {
+        e.preventDefault();
+        const msg = d.querySelector("#er-msg"); msg.textContent = ""; msg.className = "price-msg";
+        const cards = [];
+        for (const row of d.querySelectorAll("[data-er-card]")) {
+          const gpu = Number(row.dataset.erCard), sw = Number(row.querySelector(".er-rel-slider").max);
+          let rv = row.querySelector(".er-rel-box").value.trim().toLowerCase();
+          const relAll = !rv || rv === "all" || Number(rv) >= sw;
+          const item = { gpu };
+          if (relAll) item.all = true;
+          else {
+            const n = Number(rv);
+            if (!Number.isFinite(n) || n < 1) { msg.textContent = t("ui.expertsBadRelease"); msg.className = "price-msg err"; return; }
+            item.release_gib = n;
+          }
+          const wmax = Number(row.querySelector(".er-warm-slider").max);
+          const wv = Number(row.querySelector(".er-warm-box").value);
+          if (Number.isFinite(wv) && wv < wmax) item.keep_warm_gib = Math.max(0, wv);
+          cards.push(item);
+        }
+        if (!cards.length) { msg.textContent = t("ui.expertsReleaseFailed"); msg.className = "price-msg err"; return; }
+        const model = d.dataset.model; d.close(); control("v1/experts/release", model, { cards });
+      };
+    }
+    d.dataset.model = id;
+    const rows = d.querySelector("#er-rows");
+    rows.innerHTML = `<div class="er-loading">Loading peer cards…</div>`;
+    d.querySelector("#er-msg").textContent = "";
+    d.showModal();
+    try {
+      const r = await fetch("v1/experts", { cache: "no-store", headers: key() ? { Authorization: `Bearer ${key()}` } : {} });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const st = await r.json();
+      const cards = (st.cards || []).filter(c => c.capacity_bytes > 0);
+      if (!cards.length) { rows.innerHTML = `<div class="er-loading">No releasable peer expert tiers.</div>`; return; }
+      rows.innerHTML = cards.map(c => {
+        const cap = Math.max(1, Math.round(c.capacity_bytes / 1073741824));
+        const rel = Math.round(c.released_bytes / 1073741824);
+        const res = Math.round((c.bytes || 0) / 1073741824);
+        const nm = `GPU ${c.gpu} — ${res} GiB on card / ${cap} GiB expert tier` + (rel > 0 ? ` / ${rel} GiB released` : "");
+        return `<div class="er-row" data-er-card="${c.gpu}">
+          <div class="er-row-head"><b>${esc(nm)}</b><span class="er-meta">${c.resident_experts} resident · ${c.released_experts} released</span></div>
+          <label class="er-line"><span>Release</span><input class="er-range er-rel-slider" type="range" min="1" max="${cap}" value="${cap}"><input class="er-box er-rel-box" type="text" maxlength="3" value="All" inputmode="numeric"></label>
+          <label class="er-line"><span>Warm RAM</span><input class="er-range er-warm-slider" type="range" min="0" max="${cap}" value="${cap}"><input class="er-box er-warm-box" type="text" maxlength="3" value="${cap}" inputmode="numeric"></label>
+          <div class="er-meta">Warm stays in host RAM; the rest stays available on SSD/pack only.</div>
+        </div>`;
+      }).join("");
+      const syncWarm = row => {
+        const rs = row.querySelector(".er-rel-slider"), rb = row.querySelector(".er-rel-box");
+        const ws = row.querySelector(".er-warm-slider"), wb = row.querySelector(".er-warm-box");
+        const rv = Number(rs.value); ws.max = String(rv);
+        if (Number(ws.value) > rv) ws.value = String(rv);
+        const relAll = rv >= Number(rs.max); rb.value = relAll ? "All" : String(rv);
+        wb.value = String(Number(ws.value));
+      };
+      rows.querySelectorAll(".er-row").forEach(row => {
+        const rs = row.querySelector(".er-rel-slider"), rb = row.querySelector(".er-rel-box");
+        const ws = row.querySelector(".er-warm-slider"), wb = row.querySelector(".er-warm-box");
+        rs.oninput = () => syncWarm(row);
+        ws.oninput = () => { wb.value = ws.value; };
+        rb.oninput = () => { const v = rb.value.trim(); if (/^\d+$/.test(v)) { rs.value = String(Math.min(Number(rs.max), Math.max(1, Number(v)))); syncWarm(row); } };
+        wb.oninput = () => { const v = wb.value.trim(); if (/^\d+$/.test(v)) { ws.value = String(Math.min(Number(ws.max), Math.max(0, Number(v)))); wb.value = ws.value; } };
+        syncWarm(row);
+      });
+    } catch (e) {
+      rows.innerHTML = `<div class="er-loading">Could not load peer cards: ${esc(e.message || e)}</div>`;
+    }
+  }
+
+  // Reload asks first: choose all released cards or just the ones checked.
+  async function openExpertReload(id) {
+    let d = document.getElementById("expert-reload-dlg");
+    if (!d) {
+      d = document.createElement("dialog");
+      d.id = "expert-reload-dlg";
+      d.className = "price expert";
+      d.innerHTML = `<form method="dialog" id="erl-form">
+        <div class="price-head"><h3 data-i18n="topbar.expertReloadConfirmTitle"></h3><p data-i18n="topbar.expertReloadConfirmDesc"></p></div>
+        <div class="er-rows" id="erl-list"></div>
+        <div class="price-foot"><span class="price-msg" id="erl-msg"></span><span class="grow"></span><button type="button" class="price-ghost" id="erl-cancel" data-i18n="topbar.cancel"></button><button type="submit" class="price-save" id="erl-yes" data-i18n="topbar.expertReloadConfirmYes"></button></div>
+      </form>`;
+      BTI18N.apply(d);
+      document.body.append(d);
+      d.onclick = e => { if (e.target === d) d.close(); };
+      d.querySelector("#erl-cancel").onclick = () => d.close();
+      d.querySelector("#erl-form").onsubmit = e => {
+        e.preventDefault();
+        const picked = [...d.querySelectorAll(".erl-check:checked")].map(c => Number(c.value));
+        if (!picked.length) { d.querySelector("#erl-msg").textContent = "Select at least one card"; return; }
+        const all = d.querySelectorAll(".erl-check").length === picked.length;
+        const model = d.dataset.model; d.close();
+        control("v1/experts/reload", model, all ? { gpu: -1 } : { cards: picked.map(gpu => ({ gpu })) });
+      };
+    }
+    d.dataset.model = id;
+    const list = d.querySelector("#erl-list");
+    list.innerHTML = `<div class="er-loading">Checking released peer cards…</div>`;
+    d.querySelector("#erl-msg").textContent = "";
+    d.showModal();
+    try {
+      const r = await fetch("v1/experts", { cache: "no-store", headers: key() ? { Authorization: `Bearer ${key()}` } : {} });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const st = await r.json();
+      const rel = (st.cards || []).filter(c => c.released_bytes > 0 || c.released_experts > 0);
+      if (!rel.length) { list.innerHTML = `<div class="er-loading">No released peer experts.</div>`; return; }
+      list.innerHTML = rel.map(c => {
+        const gib = Math.round(c.released_bytes / 1073741824);
+        return `<label class="er-row er-pick"><input class="erl-check" type="checkbox" value="${c.gpu}" checked>` +
+          `<span><b>GPU ${c.gpu}</b></span><span class="er-meta">${gib} GiB released · ${c.released_experts} experts</span></label>`;
+      }).join("");
+    } catch (e) {
+      list.innerHTML = `<div class="er-loading">Could not check released cards: ${esc(e.message || e)}</div>`;
+    }
+  }
+
+  function control(path, id, body) {
     if (pending) return;
     const p = pending = { path, id, ok: false };
     render();
     fetch(path, { method: "POST", headers: { "Content-Type": "application/json", ...(key() ? { Authorization: `Bearer ${key()}` } : {}) },
-                  body: JSON.stringify({ model: id }) })   // every control names its model
+                  body: JSON.stringify(body || { model: id }) })   // every control names its model
       .then(async r => {
         if (!r.ok) throw new Error(await r.json().then(j => (j.error || {}).message, () => null) || `HTTP ${r.status}`);
         p.ok = true;           // the next reading of the models list settles it
@@ -125,7 +259,10 @@ const BTBar = (function () {
     if (!pending) return;
     const m = models.find(x => x.id === pending.id), v = m ? m.status.value : null;
     const took = pending.path === "v1/unload" ? v !== "loaded" : pending.path === "sleep" ? v === "loaded" && !!m.asleep
-      : pending.path === "wake" ? v === "loaded" && !m.asleep : v === "loading" || (v === "loaded" && !m.asleep);
+      : pending.path === "wake" ? v === "loaded" && !m.asleep
+      : pending.path === "v1/experts/release" ? v === "loaded" && !!(m.experts && m.experts.released)
+      : pending.path === "v1/experts/reload" ? v === "loaded" && !(m.experts && m.experts.released)
+      : v === "loading" || (v === "loaded" && !m.asleep);
     if (took || pending.ok) pending = null;
   }
 
@@ -173,7 +310,12 @@ const BTBar = (function () {
     const sleep = adapter ? null
       : asleep ? { act: "rwake", on: true, off: held || busy, title: why || (pend === "v1/load" || pend === "wake" ? ACT().wake[0] : t("topbar.wakeModel")) }
       : { act: "rsleep", on: false, off: held || !loaded || busy, title: loaded ? why || word("sleep", t("topbar.sleepModel")) : t("topbar.sleepModel") };
-    return { power, sleep };
+    const expertsReleased = loaded && !!(m.experts && m.experts.released);
+    const experts = adapter || !loaded ? null
+      : expertsReleased
+        ? { act: "rreload", on: true, off: held || busy, title: why || word("v1/experts/reload", t("topbar.expertReload")) }
+        : { act: "rrelease", on: false, off: held || busy, title: why || word("v1/experts/release", t("topbar.expertRelease")) };
+    return { power, sleep, experts };
   }
 
   /* what the control shows: the model's name and a status word in the same line, in every state */
@@ -248,7 +390,7 @@ const BTBar = (function () {
       const done = cp ? `<span class="fx cp">${esc(t("topbar.copied"))}</span>` : "";
       const line = facts ? `<span class="fxw"><span class="fx${cp ? " gone" : ""}">${facts}</span>${done}</span>` : done;
       const rowName = m.parent ? `${m.id} (adapter)` : m.id;
-      const tail = m.parent ? `<span class="ad${m.status.value === "loaded" ? " on" : ""}">adapter</span>` : `${r.power ? ib(m.id, r.power, ICO.power) : ""}${r.sleep ? ib(m.id, r.sleep, ICO.sleep) : ""}`;
+      const tail = m.parent ? `<span class="ad${m.status.value === "loaded" ? " on" : ""}">adapter</span>` : `${r.power ? ib(m.id, r.power, ICO.power) : ""}${r.sleep ? ib(m.id, r.sleep, ICO.sleep) : ""}${r.experts ? ib(m.id, r.experts, ICO.experts) : ""}`;
       const copyLabel = esc(`${m.id}, ${t("topbar.copyModelTitle")}`);
       return `<div class="mi md${m.parent ? " sub" : ""}" role="group" title="${esc([rowName, tip, more].filter(Boolean).join("\n"))}" aria-label="${esc(`${rowName}, ${tip}`)}">`
         + `<button type="button" class="tx${cp ? " ok" : ""}" data-k="rcopy:${esc(m.id)}" data-act="rcopy" data-id="${esc(m.id)}" title="${copyLabel}" aria-label="${copyLabel}">`
@@ -325,10 +467,21 @@ const BTBar = (function () {
     if (el.dataset.lang) { open = null; BTI18N.setLang(el.dataset.lang); render(); return; }
     const a = el.dataset.act, id = el.dataset.id;
     // a row's icon: the menu closes and the post goes (an unload is undone by loading again, so it does not ask)
-    if (a === "unrow" || a === "rload" || a === "rsleep" || a === "rwake") {
+    if (a === "unrow" || a === "rload" || a === "rsleep" || a === "rwake" || a === "rrelease" || a === "rreload") {
       const m = M && (M.models || []).find(x => x.id === id);
       open = null; render();
-      if (m) control(a === "unrow" ? "v1/unload" : a === "rload" || m.parked_mib != null ? "v1/load" : a === "rsleep" ? "sleep" : "wake", id);
+      if (!m) return;
+      if (a === "rrelease") {
+        openExpertRelease(id);
+        return;
+      }
+      if (a === "rreload") {
+        openExpertReload(id);
+        return;
+      }
+      control(a === "unrow" ? "v1/unload" : a === "rload" || m.parked_mib != null ? "v1/load" : a === "rsleep" ? "sleep"
+                    : a === "rwake" ? "wake" : "v1/experts/reload", id,
+                    a === "rreload" ? { gpu: -1 } : undefined);
     }
     else if (a === "copy") {
       copyText(location.host).then(ok => { if (!ok) return; copied = true; render(); clearTimeout(copyTimer); copyTimer = setTimeout(() => { copied = false; render(); }, 1500); });

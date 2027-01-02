@@ -27,7 +27,8 @@ std::vector<model::ModelSession::CardExperts> tier_cards(Tiers tiers) {
     std::vector<model::ModelSession::CardExperts> out;
     for (const ExpertTier* t : tiers) {
         if (!t) continue;
-        for (const ExpertTier::CardSlots& s : t->slots_by_card()) out.push_back({s.device, s.slots, s.bytes});
+        for (const ExpertTier::CardSlots& s : t->slots_by_card())
+            out.push_back({s.device, s.slots, s.bytes, s.capacity_bytes, s.released_bytes, s.resident_experts, s.released_experts});
     }
     return out;
 }

@@ -311,6 +311,77 @@ class EngineControl:
         """The ids the engine ends a reply on (INFO eos_ids=a,b)."""
         return {int(i) for i in str(self.info.get("eos_ids") or "").split(",") if i}
 
+    def _experts_command(self, command: str, timeout: float = 120.0) -> dict:
+        """Send EXPERTS RELEASE/RELOAD and read its EXPERTS line."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        what = command.split()[0]
+        try:
+            self._send(command)
+        except EngineDied:
+            self._retire(f"the {what} command failed")
+            raise
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.monotonic()))
+            except queue.Empty:
+                self._retire(f"the {what} command timed out")
+                raise EngineDied(f"the engine did not answer the {what} command") from None
+            if line is _WAKE:
+                continue
+            if line is None:
+                raise EngineDied("the engine ended")
+            line = line.strip()
+            if line.startswith("ERR"):
+                raise ValueError(line[4:].strip() or f"the engine refused the {what} command")
+            if line.startswith("EXPERTS "):
+                out = {}
+                for kv in line.split()[1:]:
+                    k, _, v = kv.partition("=")
+                    if k:
+                        out[k] = int(v) if v.lstrip("-").isdigit() else v
+                out["released"] = out.get("action") == "release"
+                self.info["experts"] = out
+                return out
+            if time.monotonic() > deadline:
+                self._retire(f"the {what} command timed out")
+                raise EngineDied(f"the engine did not answer the {what} command")
+
+    def experts_status(self, timeout: float = 30.0) -> dict:
+        """EXPERTS STATUS: cards and resident/released expert bytes without changing residency."""
+        out = self._experts_command("EXPERTS STATUS", timeout)
+        raw = out.get("cards")
+        cards = []
+        if isinstance(raw, str) and raw != "none":
+            for item in raw.split(";"):
+                parts = item.split(":")
+                if len(parts) == 7:
+                    cards.append({
+                        "gpu": int(parts[0]), "slots": int(parts[1]), "bytes": int(parts[2]),
+                        "capacity_bytes": int(parts[3]), "released_bytes": int(parts[4]),
+                        "resident_experts": int(parts[5]), "released_experts": int(parts[6]),
+                    })
+        out["cards"] = cards
+        return out
+
+    def experts(self, action: str, gpu: int = -1, release_mib: int | None = None, warm_mib: int | None = None,
+                timeout: float = 120.0) -> dict:
+        """EXPERTS RELEASE|RELOAD: move expert residency out of VRAM and back without ending the engine. Caller holds
+        the service FIFO and control lines. ValueError carries an engine refusal."""
+        act = str(action).upper()
+        if act not in ("RELEASE", "RELOAD"):
+            raise ValueError(f"EXPERTS action must be RELEASE or RELOAD, not {action!r}")
+        cmd = f"EXPERTS {act} {int(gpu)}"
+        if act == "RELEASE":
+            if release_mib is not None:
+                cmd += f" {int(release_mib)}"
+            if warm_mib is not None:
+                if release_mib is None:
+                    cmd += " -1"
+                cmd += f" {int(warm_mib)}"
+        return self._experts_command(cmd, timeout)
+
     def _vram_command(self, command: str, timeout: float) -> dict:
         """Send a VRAM, SLEEP or WAKE command and read its VRAM line."""
         if not self.alive():

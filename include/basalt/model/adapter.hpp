@@ -95,6 +95,13 @@ struct Result {
     bool ok() const { return status == Status::Ok; }
 };
 
+/// Outcome of one Expert Release/Reload operation. `bytes`/`experts` are the moved set (freed on release, loaded on
+/// reload); `gpu` is the CUDA device id (-1: every eligible expert tier).
+struct ExpertMoveResult {
+    int64_t bytes = 0;
+    int64_t experts = 0;
+};
+
 /// Formats a decode pick failure without dropping draw()'s error or CUDA's copy/sync error detail.
 inline std::string pick_failure_message(const char* model, const char* context,
                                         const std::string& draw_err, const char* detail = nullptr) {
@@ -516,6 +523,18 @@ public:
     /// left at -1 by a session with no cache to lend (it answers ok and SLEEP goes on to the driver). Without this the
     /// model cannot sleep.
     virtual Result set_low_memory(bool low, int64_t& expert_slots);
+    /// Expert Release/Reload: move expert residency out of VRAM into its host/file source and back, without ending
+    /// the engine or losing conversations. `gpu` is a CUDA device id (-1: every eligible expert tier); `bytes` < 0
+    /// means all experts on the tier, otherwise that byte budget. Models that do not implement expert tiers answer
+    /// NotImplemented.
+    virtual Result release_experts(int gpu, int64_t bytes, int64_t warm_bytes, ExpertMoveResult& out) {
+        (void) gpu; (void) bytes; (void) warm_bytes; (void) out;
+        return {Status::NotImplemented, "this model has no releasable expert tier"};
+    }
+    virtual Result reload_experts(int gpu, ExpertMoveResult& out) {
+        (void) gpu; (void) out;
+        return {Status::NotImplemented, "this model has no releasable expert tier"};
+    }
     /// What the session leaves free on the main card from now on (`mib` < 0: the start's reserve), through prompts and
     /// images too; its VRAM use is resized to that now. The slots it holds now.
     virtual Result set_vram_reserve(int64_t mib, int64_t& expert_slots);
@@ -582,7 +601,9 @@ public:
     struct ExpertCounts { int64_t hits = 0, lookups = 0, offloaded = 0, files = 0, peer = 0; };
     virtual ExpertCounts expert_counts() const;
     /// The experts each GPU holds now (CUDA ordinal, slots, their VRAM bytes); empty without routed experts.
-    struct CardExperts { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
+    struct CardExperts { int device = 0; int64_t slots = 0; uint64_t bytes = 0;
+                         uint64_t capacity_bytes = 0, released_bytes = 0;
+                         int64_t resident_experts = 0, released_experts = 0; };
     virtual std::vector<CardExperts> experts_by_card() const;
     /// Share of routed experts currently off all GPUs (0 when every expert is on a card).
     virtual double off_card_expert_share() const { return 0.0; }

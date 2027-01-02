@@ -498,3 +498,15 @@ private:
 
     core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_pairs()
     int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, promoted_home_ = 0, promoted_peer_ = 0, upgraded_peer_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
+    bool peer_file_view_ = false;                             ///< file_ was mapped only for a released peer's CPU fallback
+    std::vector<int32_t> rel_idx_;                            ///< [layer * n_expert] -> warm released blob index or -1
+    std::vector<std::vector<uint8_t>> rel_blobs_;             ///< warm copies of released peer experts
+    std::vector<uint64_t> rel_bytes_;                         ///< bytes of each warm released expert
+    bool ensure_peer_file_view(std::string& err);
+    void drop_peer_file_view();
+    bool peer_asleep(size_t card) const { return card < peers_.size() && peers_[card] && peers_[card]->asleep(); }
+    bool any_peer_asleep() const {
+        for (size_t c = 0; c < peers_.size(); ++c)
+            if (peer_asleep(c)) return true;
+        return false;
+    }

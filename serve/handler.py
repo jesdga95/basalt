@@ -512,6 +512,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             elif path == "/v1/status":
                 if self._authorized():
                     self._v1_status()
+            elif path == "/v1/experts":
+                if self._authorized():
+                    self._json(200, router.experts_status())
             elif path in POST_ONLY_PATHS:
                 self._json(405, {"error": {"type": "invalid_request_error",
                                            "message": f"{path} answers a POST, not a GET"}}, headers={"Allow": "POST"})
@@ -707,6 +710,149 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     except AnswerNowRefused as e:
                         self._json(e.status, e.body())
                     return
+                if path in ("/v1/experts/release", "/v1/experts/reload"):
+                    action = "release" if path.endswith("/release") else "reload"
+                    gpu = req.get("gpu", -1)
+                    if isinstance(gpu, bool) or not isinstance(gpu, int) or gpu < -1:
+                        raise ValueError("gpu: a CUDA device id (0 or more), or -1 for every eligible card")
+                    release_mib = None
+                    warm_mib = None
+                    if action == "reload":
+                        if "cards" in req:
+                            if not isinstance(req["cards"], list) or not req["cards"]:
+                                raise ValueError("cards must be a non-empty list of GPU ids")
+                            gpus = []
+                            for c in req["cards"]:
+                                g = c.get("gpu") if isinstance(c, dict) else c
+                                if isinstance(g, bool) or not isinstance(g, int) or g < 0:
+                                    raise ValueError("cards: each entry must be a GPU id (0 or more) or {gpu: id}")
+                                if g in gpus:
+                                    raise ValueError("cards: duplicate GPU id")
+                                gpus.append(g)
+                            bytes_total = 0
+                            experts_total = 0
+                            results = []
+                            for g in gpus:
+                                got = router.experts("reload", g)
+                                bytes_total += got.get("bytes", 0)
+                                experts_total += got.get("experts", 0)
+                                results.append(got)
+                            st = router.experts_status()
+                            self._json(200, {"status": "ok", "action": "reload", "cards_reloaded": len(results),
+                                             "bytes": bytes_total, "experts": experts_total,
+                                             "released": bool(st.get("released", False)), "results": results})
+                            return
+                        if "gpu" in req and req["gpu"] == -1 and "all" in req and req["all"] is not True:
+                            raise ValueError("all must be true")
+                    if action == "release":
+                        def parse_card(card, allow_gpu=True):
+                            if not isinstance(card, dict):
+                                raise ValueError("each card entry must be an object")
+                            g = card.get("gpu", -1) if allow_gpu else -1
+                            if isinstance(g, bool) or not isinstance(g, int) or g < 0:
+                                raise ValueError("card gpu: a CUDA device id (0 or more)")
+                            all_flag = card.get("all", False)
+                            if all_flag is not False and all_flag is not True:
+                                raise ValueError("card all must be true or false")
+                            if all_flag and any(k in card for k in ("release_gib", "bytes_gib", "release_mib", "bytes_mib")):
+                                raise ValueError("card all cannot be combined with a release amount")
+                            rel = None
+                            if "release_gib" in card or "bytes_gib" in card:
+                                if "release_gib" in card and "bytes_gib" in card:
+                                    raise ValueError("card: send release_gib or bytes_gib, not both")
+                                v = card.get("release_gib", card.get("bytes_gib"))
+                                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+                                    raise ValueError("card release_gib: a non-negative number")
+                                rel = int(round(float(v) * 1024))
+                            elif "release_mib" in card or "bytes_mib" in card:
+                                v = card.get("release_mib", card.get("bytes_mib"))
+                                if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                                    raise ValueError("card release_mib: a non-negative whole number")
+                                rel = v
+                            elif not all_flag:
+                                raise ValueError("card: send all:true, release_gib or release_mib")
+                            else:
+                                rel = -1
+                            warm = None
+                            if "keep_warm_gib" in card:
+                                v = card["keep_warm_gib"]
+                                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+                                    raise ValueError("card keep_warm_gib: a non-negative number")
+                                warm = int(round(float(v) * 1024))
+                            elif "warm_mib" in card:
+                                v = card["warm_mib"]
+                                if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                                    raise ValueError("card warm_mib: a non-negative whole number")
+                                warm = v
+                            return g, rel, warm
+                        if "cards" in req:
+                            if not isinstance(req["cards"], list) or not req["cards"]:
+                                raise ValueError("cards must be a non-empty list")
+                            if any(k in req for k in ("all", "release_gib", "bytes_gib", "release_mib", "bytes_mib", "keep_warm_gib", "warm_mib")):
+                                raise ValueError("send cards or top-level release/warm fields, not both")
+                            plans = [parse_card(c) for c in req["cards"]]
+                            done = []
+                            bytes_total = 0
+                            experts_total = 0
+                            try:
+                                for g, rm, wm in plans:
+                                    got = router.experts("release", g, rm, wm)
+                                    done.append((g, got))
+                                    bytes_total += got.get("bytes", 0)
+                                    experts_total += got.get("experts", 0)
+                            except Exception as e:
+                                for g, _ in done:
+                                    try:
+                                        router.experts("reload", g)
+                                    except Exception as re:
+                                        raise ValueError(f"{e}; rollback reload GPU {g} failed: {re}")
+                                raise
+                            self._json(200, {"status": "ok", "action": "release", "cards_released": len(done),
+                                             "bytes": bytes_total, "experts": experts_total, "released": True,
+                                             "results": [r for _, r in done]})
+                            return
+                        if "all" in req and req["all"] is not True:
+                            raise ValueError("all must be true; otherwise send release_gib or release_mib")
+                        if req.get("all") is True and any(k in req for k in ("release_gib", "bytes_gib", "release_mib", "bytes_mib")):
+                            raise ValueError("all cannot be combined with release_gib/release_mib; send one or the other")
+                        if "release_gib" in req and "bytes_gib" in req:
+                            raise ValueError("send release_gib or bytes_gib, not both")
+                        if "release_gib" in req or "bytes_gib" in req:
+                            gib = req.get("release_gib", req.get("bytes_gib"))
+                            if isinstance(gib, bool) or not isinstance(gib, (int, float)) or not math.isfinite(gib) or gib < 0:
+                                raise ValueError("release_gib: a non-negative number")
+                            release_mib = int(round(float(gib) * 1024))
+                        elif "release_mib" in req:
+                            mib = req["release_mib"]
+                            if isinstance(mib, bool) or not isinstance(mib, int) or mib < 0:
+                                raise ValueError("release_mib: a non-negative whole number")
+                            release_mib = mib
+                        elif "bytes_mib" in req:
+                            mib = req["bytes_mib"]
+                            if isinstance(mib, bool) or not isinstance(mib, int) or mib < 0:
+                                raise ValueError("bytes_mib: a non-negative whole number")
+                            release_mib = mib
+                        elif req.get("all") is not True:
+                            # omitted release fields on a release request mean the whole tier
+                            release_mib = -1
+                        if "keep_warm_gib" in req:
+                            wg = req["keep_warm_gib"]
+                            if isinstance(wg, bool) or not isinstance(wg, (int, float)) or not math.isfinite(wg) or wg < 0:
+                                raise ValueError("keep_warm_gib: a non-negative number")
+                            warm_mib = int(round(float(wg) * 1024))
+                        elif "warm_mib" in req:
+                            wm = req["warm_mib"]
+                            if isinstance(wm, bool) or not isinstance(wm, int) or wm < 0:
+                                raise ValueError("warm_mib: a non-negative whole number")
+                            warm_mib = wm
+                    try:
+                        got = router.experts(action, gpu, release_mib, warm_mib)
+                        self._json(200, {"status": "ok", **got})
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    except ValueError as e:
+                        self._json(409, {"error": {"type": "server_error", "message": str(e)}})
+                    return
                 if path == "/v1/vram":                       # resize the VRAM reserve
                     r = req.get("reserve_mib")
                     if r is not None and (isinstance(r, bool) or not isinstance(r, int) or r < 0):
@@ -847,9 +993,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.watch_done.set()
             if self.live is not None:
                 router.live.close(self.live)
-
     return Handler
-
 
 def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None, sock=None):
     return serve_http(target, make_handler=make_handler, api_origin_script=api_origin_script,

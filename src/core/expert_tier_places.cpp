@@ -25,6 +25,7 @@ uint64_t ExpertTier::place_cap(int layer, int place) const {
 }
 
 const uint8_t* ExpertTier::host_blob(int layer, int e) const {
+    if (const uint8_t* rb = released_blob(layer, e)) return rb;
     if (pinned(layer, e) || homes_.file > 0) return blob_of(layer, e);
     return nullptr;
 }

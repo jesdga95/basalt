@@ -421,6 +421,54 @@ class ServiceLoad:
             raise ValueError("this engine has no conversation cache")
         return self.engine.clear_cache()
 
+    def experts(self, action: str, gpu: int = -1, release_mib: int | None = None, warm_mib: int | None = None) -> dict:
+        """POST /v1/experts/*: Expert Release/Reload without ending the model. ValueError when not loaded/asleep or
+        the engine refuses the operation."""
+        if not self.loaded():
+            raise ValueError("the model is not loaded: Expert Release/Reload needs a running engine")
+        if getattr(self.engine, "asleep", False) is True:
+            raise ValueError("the model is asleep: wake it first")
+        if not hasattr(self.engine, "experts"):
+            raise ValueError("this engine has no Expert Release/Reload support")
+        request = f"gpu={gpu} release_mib={release_mib} warm_mib={warm_mib}"
+        print(f"[server] expert {action} begin: {request}", flush=True)
+        try:
+            got = self.engine.experts(action, gpu, release_mib, warm_mib)
+        except Exception as e:
+            print(f"[server] expert {action} failed: {request}: {e}", flush=True)
+            raise
+        console = getattr(self.engine, "console", None)
+        if console is not None and hasattr(console, "clear_hits"):
+            try:
+                st = self.experts_status()
+                peer_active = any((c.get("resident_experts", 0) or 0) > 0 for c in st.get("cards", []))
+            except Exception:
+                peer_active = None
+            if action == "release":
+                console.clear_hits(peer_active)
+            elif peer_active is not None and hasattr(console, "set_peer_active"):
+                console.set_peer_active(peer_active)
+        print(f"[server] expert {action} done: bytes={got.get('bytes')} experts={got.get('experts')} released={got.get('released')}", flush=True)
+        return got
+
+    def experts_status(self) -> dict:
+        """GET /v1/experts: this model's Expert Release state and per-card capacities."""
+        info = (getattr(self.engine, "info", None) or {}).get("experts") or {}
+        if self.loaded() and getattr(self.engine, "alive", lambda: False)() and hasattr(self.engine, "experts_status"):
+            try:
+                live = self.engine.experts_status()
+                if live.get("cards") is not None:
+                    live["released"] = any((c.get("released_bytes", 0) > 0 or c.get("released_experts", 0) > 0)
+                                           for c in live["cards"])
+                    info = live
+                    self.engine.info["experts"] = live
+            except Exception:
+                pass
+        out = {"model": self.model, "released": bool(info.get("released", False)), **dict(info)}
+        if isinstance(out.get("cards"), str):
+            out["cards"] = []
+        return out
+
     def _say_died(self, e: Exception) -> None:
         """Print the server-window line for an engine that ended mid-request."""
         note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""

@@ -2,6 +2,9 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/platform/mapped_file.hpp"
+#include "basalt/platform/memory.hpp"
+#include "basalt/core/ram_load.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -171,6 +174,263 @@ void ExpertTier::peer_bandwidths(int layer, double& main_gbps, double& peer_gbps
     peer_gbps = card_gbps(p->device());
 }
 
+// Expert Release/Reload over peer specialist tiers. The release path drops each peer's expert cache segments and
+// leaves the experts in their source (RAM copy or mapped pack); reload maps the cache and keeps pulling them back
+// from that same source. Both are generic over the peer list, so a future main-card tier can use the same protocol.
+namespace {
+int64_t peer_experts_resident(const core::PeerExperts& p) {
+    int64_t n = 0;
+    for (int32_t slot : p.residency())
+        if (slot >= 0) ++n;
+    return n;
+}
+
+// ExpertTier's open_plain peer has no ExpertSource pointer of its own: its experts were placed by the tier from
+// the pack file / RAM. Give wake() a small source over the tier's own file offsets and RAM copies.
+class TierReloadSource final : public core::ExpertSource {
+public:
+    std::function<const uint8_t*(int64_t, int64_t)> blob_fn;
+    std::function<uint64_t(int64_t, int64_t)> bytes_fn;
+    std::function<bool(int64_t, int64_t, int&, uint64_t&)> extent_fn;
+    const uint8_t* blob(int64_t l, int64_t e) override { return blob_fn ? blob_fn(l, e) : nullptr; }
+    uint64_t blob_bytes(int64_t l, int64_t e) const override { return bytes_fn ? bytes_fn(l, e) : 0; }
+    bool file_extent(int64_t l, int64_t e, int& fd, uint64_t& off) const override {
+        return extent_fn ? extent_fn(l, e, fd, off) : false;
+    }
+};
+}  // namespace
+
+bool ExpertTier::ensure_peer_file_view(std::string& err) {
+    if (file_.data() != nullptr) return true;
+    platform::MappedFile mf;
+    if (s_.fd >= 0) {
+        auto mapped = platform::MappedFile::open_ro_fd(s_.fd, s_.path, &err);
+        if (!mapped) return false;
+        mf = std::move(*mapped);
+    } else {
+        auto mapped = platform::MappedFile::open_ro(s_.path, &err);
+        if (!mapped) return false;
+        mf = std::move(*mapped);
+    }
+    file_ = std::move(mf);
+    platform::ram_guard_reclaim_view(file_.data(), file_.size());
+    peer_file_view_ = true;
+    return true;
+}
+
+void ExpertTier::drop_peer_file_view() {
+    if (!peer_file_view_) return;
+    file_.reset();
+    peer_file_view_ = false;
+}
+
+bool ExpertTier::peer_experts_released() const {
+    if (peers_.empty()) return false;
+    for (const auto& p : peers_)
+        if (!p || !p->asleep()) return false;
+    return true;
+}
+
+const uint8_t* ExpertTier::released_blob(int layer, int e) const {
+    if (rel_idx_.empty() || layer < 0 || layer >= n_layers_ || e < 0 || e >= n_expert_) return nullptr;
+    const int32_t i = rel_idx_[(size_t) layer * (size_t) n_expert_ + (size_t) e];
+    if (i < 0 || (size_t) i >= rel_blobs_.size() || rel_blobs_[(size_t) i].empty()) return nullptr;
+    return rel_blobs_[(size_t) i].data();
+}
+
+bool ExpertTier::release_peer_experts(int gpu, int64_t release_bytes, int64_t warm_bytes, int64_t& bytes,
+                                      int64_t& experts, std::string& err) {
+    bytes = 0;
+    experts = 0;
+    if (peers_.empty()) {
+        err = s_.name + ": no peer expert tier to release";
+        return false;
+    }
+    // If every matching peer already has released slots this is an idempotent release.
+    bool matched = false, any_awake = false;
+    for (size_t c = 0; c < peers_.size(); ++c) {
+        core::PeerExperts& p = *peers_[c];
+        if (gpu >= 0 && p.device() != gpu) continue;
+        matched = true;
+        any_awake = any_awake || (!p.asleep() && !p.has_released());
+    }
+    if (!matched) {
+        err = s_.name + ": no peer expert tier on GPU " + std::to_string(gpu);
+        return false;
+    }
+    if (!any_awake) return true;
+    // A pack whose experts were all RAM/GPU-backed has no mapped file view (homes_.file == 0). Released peer experts
+    // become CPU file reads, so open the view now; without it blob_of() returns nullptr + offset.
+    if (!ensure_peer_file_view(err)) return false;
+
+    // Plan each peer's resident prefix that stays in VRAM. Only slots at/after keep_slots are released and eligible
+    // for the optional warm host copy.
+    struct Cand {
+        int64_t flat = 0;
+        size_t peer = 0;
+        int32_t slot = -1;
+        uint64_t bytes = 0;
+        uint64_t stamp = 0;
+    };
+    std::vector<Cand> candidates;
+    std::vector<int64_t> keep_slots(peers_.size(), 0);
+    std::vector<int64_t> release_bytes_peer(peers_.size(), 0);
+    for (size_t c = 0; c < peers_.size(); ++c) {
+        core::PeerExperts& p = *peers_[c];
+        if (gpu >= 0 && p.device() != gpu) continue;
+        if (p.asleep() || p.has_released()) continue;
+        p.apply_pending(true);
+        const int64_t rb = release_bytes < 0 ? p.cache().mapped_bytes() : release_bytes;
+        int64_t ks = 0, kb = 0;
+        if (!p.partial_release_plan(rb, ks, kb, err)) return false;
+        keep_slots[c] = ks;
+        release_bytes_peer[c] = rb;
+        const auto& res = p.residency();
+        for (size_t i = 0; i < res.size(); ++i) {
+            if (res[i] < 0 || (int64_t) (int32_t) i < ks) continue;
+            const int l = (int) (i / (size_t) n_expert_), e = (int) (i % (size_t) n_expert_);
+            candidates.push_back({(int64_t) i, c, res[i], blob_bytes_at(l, e), stamp_.empty() ? 0 : stamp_[i]});
+        }
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const Cand& a, const Cand& b) {
+        if (a.stamp != b.stamp) return a.stamp > b.stamp;
+        return a.flat < b.flat;
+    });
+    rel_idx_.assign((size_t) n_layers_ * (size_t) n_expert_, -1);
+    rel_blobs_.clear();
+    rel_bytes_.clear();
+    std::vector<size_t> released_peers;
+    const uint64_t reserve = platform::ram_reserve();
+    uint64_t warm_cap = UINT64_MAX;
+    if (platform::HostMemory hm; platform::host_available_memory(hm)) {
+        const uint64_t room = platform::ram_usable(hm, core::plan_reserve(reserve), false);
+        warm_cap = room > (512ull << 20) ? room - (512ull << 20) : 0;
+    }
+    const int64_t cap_i = (int64_t) std::min<uint64_t>(warm_cap, (uint64_t) std::numeric_limits<int64_t>::max());
+    int64_t budget = warm_bytes < 0 ? cap_i : std::min<int64_t>(warm_bytes, cap_i);
+    for (const Cand& c : candidates) {
+        if ((int64_t) c.bytes > budget) continue;
+        std::vector<uint8_t> buf;
+        try {
+            buf.resize((size_t) c.bytes);
+        } catch (const std::bad_alloc&) {
+            err = s_.name + ": not enough host memory to keep released peer experts warm";
+            break;
+        }
+        if (!peers_[c.peer]->copy_slot_to_host(c.slot, buf.data(), c.bytes, err)) {
+            err = s_.name + ": " + err;
+            rel_idx_.clear();
+            rel_blobs_.clear();
+            rel_bytes_.clear();
+            return false;
+        }
+        rel_idx_[(size_t) c.flat] = (int32_t) rel_blobs_.size();
+        rel_blobs_.push_back(std::move(buf));
+        rel_bytes_.push_back(c.bytes);
+        budget -= (int64_t) c.bytes;
+    }
+
+    auto make_source = [&](TierReloadSource& source) {
+        source.blob_fn = [this](int64_t l, int64_t e) -> const uint8_t* {
+            if (const uint8_t* r = released_blob((int) l, (int) e)) return r;
+            if (const uint8_t* r = ram_blob((int) l, (int) e)) return r;
+            if (file_.data() != nullptr) return blob_of((int) l, (int) e);
+            return host_blob((int) l, (int) e);
+        };
+        source.bytes_fn = [this](int64_t l, int64_t e) -> uint64_t { return blob_bytes_at((int) l, (int) e); };
+        source.extent_fn = [this](int64_t l, int64_t e, int& fd, uint64_t& off) -> bool {
+            if (released_blob((int) l, (int) e) || s_.fd < 0) return false;
+            fd = s_.fd;
+            off = blob_off_at((int) l, (int) e);
+            return true;
+        };
+    };
+
+    auto rollback = [&]() {
+        std::string re;
+        for (size_t c : released_peers) {
+            if (!peers_[c]) continue;
+            TierReloadSource source;
+            make_source(source);
+            if (!peers_[c]->wake(re, nullptr, &source) || !peers_[c]->wake_wait(re))
+                err += "; reload rollback failed: " + re;
+        }
+        rel_idx_.clear();
+        rel_blobs_.clear();
+        rel_bytes_.clear();
+    };
+    for (size_t c = 0; c < peers_.size(); ++c) {
+        core::PeerExperts& p = *peers_[c];
+        if (gpu >= 0 && p.device() != gpu) continue;
+        if (p.asleep() || p.has_released()) continue;
+        const int64_t ks = keep_slots[c];
+        const auto& res = p.residency();
+        int64_t n = 0;
+        for (size_t i = 0; i < res.size(); ++i)
+            if (res[i] >= 0 && (int64_t) (int32_t) i >= ks) ++n;
+        TierReloadSource release_source;
+        make_source(release_source);
+        int64_t rel = 0;
+        if (!p.release_partial(release_bytes_peer[c], &release_source, rel, err)) {
+            rollback();
+            return false;
+        }
+        bytes += rel;
+        experts += n;
+        released_peers.push_back(c);
+    }
+    peer_hits_ = 0;   // released peer slots no longer serve lookups; drop the historical peer share
+    return true;
+}
+
+bool ExpertTier::reload_peer_experts(int gpu, int64_t& bytes, int64_t& experts, std::string& err) {
+    bytes = 0;
+    experts = 0;
+    if (peers_.empty()) {
+        err = s_.name + ": no peer expert tier to reload";
+        return false;
+    }
+    bool matched = false;
+    for (size_t c = 0; c < peers_.size(); ++c) {
+        core::PeerExperts& p = *peers_[c];
+        if (gpu >= 0 && p.device() != gpu) continue;
+        matched = true;
+        if (!p.has_released()) continue;
+        TierReloadSource source;
+        source.blob_fn = [this](int64_t l, int64_t e) -> const uint8_t* {
+            if (const uint8_t* r = released_blob((int) l, (int) e)) return r;
+            if (const uint8_t* r = ram_blob((int) l, (int) e)) return r;
+            if (file_.data() != nullptr) return blob_of((int) l, (int) e);
+            return host_blob((int) l, (int) e);
+        };
+        source.bytes_fn = [this](int64_t l, int64_t e) -> uint64_t {
+            return blob_bytes_at((int) l, (int) e);
+        };
+        source.extent_fn = [this](int64_t l, int64_t e, int& fd, uint64_t& off) -> bool {
+            if (released_blob((int) l, (int) e) || s_.fd < 0) return false;
+            fd = s_.fd;
+            off = blob_off_at((int) l, (int) e);
+            return true;
+        };
+        if (!p.wake(err, nullptr, &source) || !p.wake_wait(err)) {
+            err = s_.name + ": Expert Reload could not restore the peer tier (VRAM may be in use by another program); "
+                  "the experts remain released and serving continues from host RAM or the pack. Free VRAM and retry. Detail: " + err;
+            return false;
+        }
+        bytes += p.cache().mapped_bytes();
+        experts += peer_experts_resident(p);
+    }
+    if (!matched) {
+        err = s_.name + ": no peer expert tier on GPU " + std::to_string(gpu);
+        return false;
+    }
+    rel_idx_.clear();
+    rel_blobs_.clear();
+    rel_bytes_.clear();
+    drop_peer_file_view();
+    return true;
+}
+
 bool ExpertTier::peer_slot_busy(int layer, int card, int32_t local_slot) const {
     for (const PeerMove& m : peer_moves_)
         if (m.layer == layer && m.card == card && m.slot == local_slot) return true;
@@ -193,10 +453,12 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
     for (int64_t s = lo; s < lo + homes_.peer; ++s) {
         const int32_t po = peer_owner_[(size_t) s];
         if (po < 0) continue;
+        const int rank = (int) (s - lo);
+        const int card = peer_card_of(layer, rank);
+        if (card < 0 || (size_t) card >= peers_.size() || !peers_[(size_t) card]->has(layer, po)) continue;
         const uint64_t st = stamp_[base + po];
         if (st == tick_) continue;
-        const int rank = (int) (s - lo);
-        if (peer_slot_busy(layer, peer_card_of(layer, rank), peer_local_of(layer, rank))) continue;
+        if (peer_slot_busy(layer, card, peer_local_of(layer, rank))) continue;
         if (exact_size) {
             if ((size_t) s >= peer_slot_bytes_.size() || peer_slot_bytes_[(size_t) s] != need_bytes ||
                 blob_bytes_at(layer, po) != need_bytes)
@@ -218,6 +480,7 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
 }
 
 bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
+    if (any_peer_asleep()) return false;
     const bool exact_peer = exact_places(layer) || (peer_compact_ && has_per_expert(layer));
     if (homes_.peer == 0 || lead_on_ || (exact_peer && !home_swaps_) || ram_in_flight(layer, e))
         return false;
@@ -281,6 +544,7 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
 }
 
 void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
+    if (any_peer_asleep()) return;
     if (s_.diag_tier_frozen || peers_.empty() || homes_.peer == 0 || homes_.main != 0 || homes_.file != 0) return;
     if (lead_on_ || has_per_expert(layer) || !cuda_pinned(layer) || free_places_[(size_t) layer].empty()) return;
     const uint32_t obs = ema_obs_[(size_t) layer];
@@ -320,6 +584,7 @@ void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
 }
 
 void ExpertTier::upgrade_peer_to_main(int layer, const int32_t*, int) {
+    if (any_peer_asleep()) return;
     if (s_.diag_tier_frozen || peers_.empty() || homes_.peer == 0 || homes_.main == 0 || homes_.file != 0 ||
         lead_on_ || !cuda_pinned(layer) || !vram_by_use())
         return;

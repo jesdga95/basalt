@@ -222,6 +222,9 @@ class ServiceCore:
                "reasoning": self.reasoning_entry()}
         if self.kv_formats:
             row["kv"] = dict(self.kv_formats)
+        experts = (getattr(self.engine, "info", None) or {}).get("experts")
+        if isinstance(experts, dict):
+            row["experts"] = dict(experts)
         if self.card:
             row["basalt"] = dict(self.card)
         if n_ctx:

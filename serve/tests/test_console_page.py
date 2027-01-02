@@ -560,8 +560,8 @@ ctx.done.then(() => process.stdout.write(JSON.stringify(ctx.out)), e => { consol
         self.assertEqual(r.returncode, 0, r.stderr)
         o = json.loads(r.stdout)
         self.assertEqual(o["rows"], [
-            {"label": "A, Asleep", "icons": ["rcopy go", "unrow on go", "rwake on go"]},
-            {"label": "B, Loaded", "icons": ["rcopy go", "unrow on go", "rsleep go"]},
+            {"label": "A, Asleep", "icons": ["rcopy go", "unrow on go", "rwake on go", "rrelease go"]},
+            {"label": "B, Loaded", "icons": ["rcopy go", "unrow on go", "rsleep go", "rrelease go"]},
         ])
         self.assertEqual(o["parkedBar"], "B")
         self.assertEqual(o["copied"], ["B"])
@@ -575,23 +575,23 @@ ctx.done.then(() => process.stdout.write(JSON.stringify(ctx.out)), e => { consol
         self.assertTrue(o["clearedOnWake"])
         self.assertEqual(o["unloadPosts"], [{"path": "v1/unload", "body": {"model": "B"}}])
         self.assertEqual(o["busyRows"], [
-            {"label": "A, Loaded", "icons": ["rcopy go", "unrow on off", "rsleep off"]},
-            {"label": "B, Loaded", "icons": ["rcopy go", "unrow on go", "rsleep go"]},
+            {"label": "A, Loaded", "icons": ["rcopy go", "unrow on off", "rsleep off", "rrelease off"]},
+            {"label": "B, Loaded", "icons": ["rcopy go", "unrow on go", "rsleep go", "rrelease go"]},
             {"label": "C, Load", "icons": ["rcopy go", "rload go", "rsleep off"]},
         ])
-        self.assertEqual(o["busyTitles"], 2)
+        self.assertEqual(o["busyTitles"], 3)
         self.assertEqual(o["twoBar"], "2 models loaded")
         self.assertTrue(o["onlyParkedHeroEmpty"])
         self.assertIn("Select a model", o["onlyParkedState"])
         self.assertEqual(o["idleAsleepRows"], [
-            {"label": "A, Asleep", "icons": ["rcopy go", "unrow on go", "rwake on go"]},
+            {"label": "A, Asleep", "icons": ["rcopy go", "unrow on go", "rwake on go", "rrelease go"]},
             {"label": "B, Load", "icons": ["rcopy go", "rload go", "rsleep off"]},
         ])
         self.assertEqual(o["posts"], [{"path": "v1/load", "body": {"model": "A"}}, {"path": "v1/load", "body": {"model": "A"}},
                                       {"path": "sleep", "body": {"model": "B"}},
                                       {"path": "v1/unload", "body": {"model": "B"}}, {"path": "wake", "body": {"model": "A"}}])
         self.assertEqual(o["adapterRows"], [
-            {"label": "A, Loaded", "icons": ["rcopy go", "unrow on go", "rsleep go"]},
+            {"label": "A, Loaded", "icons": ["rcopy go", "unrow on go", "rsleep go", "rrelease go"]},
             {"label": "A pi (adapter), Loaded", "icons": ["rcopy go"]},
             {"label": "B pi (adapter), Load", "icons": ["rcopy go"]},
         ])

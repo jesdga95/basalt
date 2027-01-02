@@ -96,6 +96,7 @@ public:
     }
     basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override;
+    bool experts_command(const std::string& cmd, std::string& e, std::string* reply) override;
     void sleep_command(bool down, std::string& e, std::string& reply) override;
     Flow run_request() override;
     bool enc_command(const std::string& cmd) override;

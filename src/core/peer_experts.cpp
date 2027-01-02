@@ -124,6 +124,11 @@ void PeerExperts::close() {
     pending_.clear();
     loaned_ = 0;
     refill_skips_ = {};
+    asleep_.clear();
+    asleep_flag_ = false;
+    slot_sizes_.clear();
+    full_slot_sizes_.clear();
+    full_cache_bytes_ = 0;
     device_ = -1;
 }
 
@@ -334,8 +339,21 @@ uint64_t PeerExperts::room() const {
 
 bool PeerExperts::open_slots(const std::vector<int64_t>& slot_bytes, std::string& err) {
     On on(device_);
+    // Normal peer cache is one unsegmented allocation (the original fast path). Partial release resizes it by
+    // reallocating a smaller single block and reloading reallocates the full block.
+    cache_.set_segment_bytes(0);
     if (!cache_.open_sized(slot_bytes, n_layers_, n_expert_, err)) return false;
+    slot_sizes_ = slot_bytes;
+    full_slot_sizes_ = slot_bytes;
+    full_cache_bytes_ = cache_.mapped_bytes();
     return ck(cudaDeviceSynchronize(), "slots", err);
+}
+
+bool PeerExperts::copy_slot_to_host(int32_t slot, uint8_t* dst, uint64_t bytes, std::string& err) {
+    const uint8_t* src = cache_.device_slot(slot);
+    if (src == nullptr) { err = "peer experts: copy_slot_to_host: no such slot"; return false; }
+    On on(device_);
+    return ck(cudaMemcpy(dst, src, (size_t) bytes, cudaMemcpyDeviceToHost), "copy slot to host", err);
 }
 
 cudaError_t PeerExperts::exchange_slot(int32_t slot, uint8_t* out, const uint8_t* in, uint64_t bytes) {
@@ -487,6 +505,7 @@ bool PeerExperts::finish(float* out, std::string& err) {
 }
 
 bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err) {
+    if (asleep()) return true;
     if (!evicting_.empty() || max_swaps <= 0) return true;
     // experts whose refill is still landing are not resident yet: they must not be picked again as candidates
     // (their slots belong to no resident expert, so no victim can collide with them)
@@ -637,8 +656,13 @@ bool PeerExperts::lend(int32_t first, std::vector<std::pair<int32_t, int32_t>>& 
     return true;
 }
 
-bool PeerExperts::give_back(const std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err) {
+bool PeerExperts::give_back(const std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err, ExpertSource* source) {
     if (lent.empty()) return true;
+    ExpertSource* s = source ? source : src_;
+    if (s == nullptr) {
+        err = "peer experts: no source to reload the lent experts from";
+        return false;
+    }
     const auto& lay = basalt::kernels::cpu::expert_layout();
     On on(device_);
     LoadPlan reads;
@@ -646,22 +670,28 @@ bool PeerExperts::give_back(const std::vector<std::pair<int32_t, int32_t>>& lent
         const int64_t l = i / n_expert_, e = i % n_expert_;
         int fd = -1;
         uint64_t off = 0;
-        if (src_->file_extent(l, e, fd, off)) {   // no RAM copy: a copy from the mapping would fault its pages in one by one
+        if (s->file_extent(l, e, fd, off)) {   // no RAM copy: a copy from the mapping would fault its pages in one by one
+            const uint64_t known = s->blob_bytes(l, e);
+            const uint64_t nbytes = known ? known : lay.blob_size(l, e);
             LoadItem it;
             it.file = reads.file_fd(fd);
             it.off = off;
-            it.bytes = lay.blob_size(l, e);
+            it.bytes = nbytes;
             it.dev = cache_.device_slot(slot);
             it.device = device_;
             it.count = 0;   // not part of a start's progress
             reads.add(it);
             continue;
         }
-        const uint8_t* b = src_->blob(l, e);
+        const uint8_t* b = s->blob(l, e);
         if (b == nullptr) { err = "peer experts: a lent expert has no host copy"; return false; }
-        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_size(l, e), cudaMemcpyHostToDevice, refill_),
-                "give back", err))
-            return false;
+        const uint64_t known = s->blob_bytes(l, e);
+        const uint64_t nbytes = known ? known : lay.blob_size(l, e);
+        uint8_t* dst = cache_.device_slot(slot);
+        const cudaError_t ce = source
+            ? cudaMemcpy(dst, b, (size_t) nbytes, cudaMemcpyHostToDevice)
+            : cudaMemcpyAsync(dst, b, (size_t) nbytes, cudaMemcpyHostToDevice, refill_);
+        if (!ck(ce, "give back", err)) return false;
     }
     if (!ck(cudaEventRecord(refill_ev_, refill_), "give back event", err)) return false;
     if (reads.empty()) return true;
@@ -686,7 +716,7 @@ bool PeerExperts::give_back_wait(std::vector<std::pair<int32_t, int32_t>>& lent,
 bool PeerExperts::place(const std::vector<std::pair<int32_t, int32_t>>& want, int64_t& moved, std::string& err) {
     moved = 0;
     if (fsrc_ != nullptr) { err = "peer experts: an exclusive tier has no RAM copy to place from"; return false; }
-    if (!asleep_.empty()) { err = "peer experts: the tier is asleep"; return false; }
+    if (asleep()) { err = "peer experts: the tier is asleep"; return false; }
     apply_pending(true);
     std::vector<int32_t> holder((size_t) cache_.slots(), -1);   // slot -> residency index
     for (size_t i = 0; i < res_.size(); ++i)
@@ -719,25 +749,123 @@ bool PeerExperts::place(const std::vector<std::pair<int32_t, int32_t>>& want, in
 }
 
 bool PeerExperts::sleep(std::string& err) {
-    if (!asleep_.empty()) return true;
+    if (asleep_flag_) return true;
     if (fsrc_ != nullptr) { err = "peer experts: an exclusive tier has no RAM copy to come back from"; return false; }
     if (!cache_.segmented()) { err = "peer experts: the tier is one allocation"; return false; }
     apply_pending(true);
     if (!lend(0, asleep_, err)) return false;
     On on(device_);
-    if (cache_.shrink(0, err)) return true;
+    if (cache_.shrink(0, err)) { asleep_flag_ = true; return true; }
     std::string e2;   // the slots kept their bytes: they are the tier again
     give_back_wait(asleep_, e2);
     return false;
 }
 
-bool PeerExperts::wake(std::string& err, std::function<bool(const void*, uint64_t)> ready) {
+bool PeerExperts::partial_release_plan(int64_t release_bytes, int64_t& keep_slots, int64_t& keep_boundary,
+                                       std::string& err) const {
+    keep_slots = cache_.slots();
+    keep_boundary = cache_.mapped_bytes();
+    if (release_bytes <= 0) return true;
+    const int64_t mapped = cache_.mapped_bytes();
+    if (mapped <= 0) { keep_slots = 0; keep_boundary = 0; return true; }
+    const int64_t target = mapped > release_bytes ? mapped - release_bytes : 0;
+    if (!cache_.segmented()) {
+        if (slot_sizes_.empty()) { err = "peer experts: no slot sizes for dynamic release"; return false; }
+        int64_t keep = 0, bytes = 0;
+        for (int64_t sz : slot_sizes_) {
+            const int64_t aligned = (sz + 255) / 256 * 256;
+            if (bytes + aligned > target) break;
+            bytes += aligned;
+            ++keep;
+        }
+        keep_slots = keep;
+        keep_boundary = bytes;
+        return true;
+    }
+    const int64_t boundary = cache_.seg_start_below(target);
+    keep_boundary = boundary > 0 ? boundary : 0;
+    keep_slots = cache_.slots_after_shrink(keep_boundary);
+    if (keep_slots < 0) keep_slots = 0;
+    if (keep_slots > cache_.slots()) keep_slots = cache_.slots();
+    return true;
+}
+
+bool PeerExperts::release_partial(int64_t release_bytes, ExpertSource* source, int64_t& released_bytes,
+                                  std::string& err) {
+    (void) source;   // retained in the signature for the generic release call
+    released_bytes = 0;
+    if (has_released()) {
+        err = "peer experts: the tier already has released slots; reload it first";
+        return false;
+    }
+    if (asleep_flag_) return true;
+    if (fsrc_ != nullptr) { err = "peer experts: an exclusive tier has no RAM copy to come back from"; return false; }
+    apply_pending(true);
+    int64_t keep_slots = 0, keep_boundary = 0;
+    if (!partial_release_plan(release_bytes, keep_slots, keep_boundary, err)) return false;
+    if (keep_slots >= cache_.slots()) return true;
+    const int64_t before = cache_.mapped_bytes();
+    std::vector<std::pair<int32_t, int32_t>> lent;
+    if (!lend((int32_t) keep_slots, lent, err)) return false;
+    if (!cache_.segmented()) return dynamic_release(keep_slots, std::move(lent), before, released_bytes, err);
+    if (!cache_.shrink(keep_boundary, err)) {
+        // The shrink failed: put the still-mapped slots back so the tier is usable again.
+        for (const auto& [i, slot] : lent) res_[(size_t) i] = slot;
+        loaned_ -= lent.size();
+        return false;
+    }
+    asleep_ = std::move(lent);
+    const int64_t after = cache_.mapped_bytes();
+    released_bytes = before > after ? before - after : 0;
+    asleep_flag_ = after == 0;
+    return true;
+}
+
+bool PeerExperts::wake(std::string& err, std::function<bool(const void*, uint64_t)> ready, ExpertSource* source) {
     {
         On on(device_);
-        if (!cache_.grow(std::numeric_limits<int64_t>::max(), err)) return false;   // every segment, the last one too
+        const int64_t mapped_before = cache_.mapped_bytes();
+        const bool dynamic = !full_slot_sizes_.empty() && slot_sizes_.size() != full_slot_sizes_.size();
+        const int64_t need = dynamic
+            ? (full_cache_bytes_ > mapped_before ? full_cache_bytes_ - mapped_before : 0)
+            : (cache_.full_mapped_bytes() > mapped_before ? cache_.full_mapped_bytes() - mapped_before : 0);
+        if (need > 0) {
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && (int64_t) free_b < need) {
+                char buf[320];
+                std::snprintf(buf, sizeof buf,
+                              "Expert Reload needs %.2f GiB of VRAM but only %.2f GiB is free on GPU %d; "
+                              "nothing was mapped and the experts remain released. Free VRAM and retry.",
+                              (double) need / 1073741824.0, (double) free_b / 1073741824.0, device_);
+                err = buf;
+                basalt::log::warn("basalt", "peer experts: reload preflight refused: %s", buf);
+                return false;
+            }
+        }
+        if (dynamic) return dynamic_reload(source, err);
+        // The peer streams/events are bound to the device context; recreate the refill pair before reusing it.
+        if (refill_ev_) { (void) cudaEventDestroy(refill_ev_); refill_ev_ = nullptr; }
+        if (refill_) { (void) cudaStreamDestroy(refill_); refill_ = nullptr; }
+        if (!ck(cudaStreamCreateWithFlags(&refill_, cudaStreamNonBlocking), "wake refill stream", err) ||
+            !ck(cudaEventCreateWithFlags(&refill_ev_, cudaEventDisableTiming), "wake refill event", err))
+            return false;
+        if (!cache_.grow(std::numeric_limits<int64_t>::max(), err)) {   // every segment, the last one too
+            // A failed grow can have mapped some segments before the driver refused the next one. Undo those
+            // mappings so a failed reload leaves the tier at its pre-reload resident size and doesn't hold VRAM.
+            const std::string detail = err;
+            std::string shrink_err;
+            if (!cache_.shrink(mapped_before, shrink_err)) {
+                err = detail + "; could not release partially mapped reload segments: " + shrink_err;
+            } else {
+                basalt::log::warn("basalt", "peer experts: reload could not map all segments (%s); restored mapped size to %.2f GiB",
+                                  detail.c_str(), (double) mapped_before / 1073741824.0);
+                err = detail;
+            }
+            return false;
+        }
     }
-    if (asleep_.empty()) return true;   // a sleep that lent nothing left the cache shrunk; the grow above put its size back
-    if (!ready) return give_back(asleep_, err);
+    if (asleep_.empty()) { asleep_flag_ = false; return true; }   // a sleep that lent nothing left the cache shrunk; the grow above put its size back
+    if (!ready) return give_back(asleep_, err, source);
     // every source and destination looked up here: the thread only copies
     struct Copy { const uint8_t* src; uint8_t* dst; uint64_t bytes; };
     std::vector<Copy> copies;
@@ -776,7 +904,9 @@ bool PeerExperts::wake_wait(std::string& err) {
             return false;
         }
     }
-    return give_back_wait(asleep_, err);
+    if (!give_back_wait(asleep_, err)) return false;
+    asleep_flag_ = false;
+    return true;
 }
 
 bool PeerExperts::issue_pending(bool wait) {
