@@ -137,11 +137,11 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   ones a conversation uses. On an RTX 5060 Ti alone (`"gpu": "1"`) drafting, images, video, tools and parallel slots all
   run. The shipped profile (`data/profiles/qwen4exp-40x256.prof`) was learned on that card.
 - **Context:** `--max-context`, default 8,192, up to 1,048,576. `--kv` default `fp16`; `int8` (recommended) or `nvfp4`. At 1,048,576 cells every expert stays in VRAM with `--kv nvfp4` (RTX 5090, NVFP4 pack).
-  `--kv-resident N` keeps N cells in VRAM and the rest in pinned RAM ([KV cache formats](#kv-cache-formats)).
+  `--kv-resident N` keeps N shared cells in VRAM across active slots and the rest in pinned RAM ([KV cache formats](#kv-cache-formats)).
   With `--kv int8`, `--kv nvfp4` or unquantized `--kv fp16`, `--kv-disk DIR` streams the remaining K/V blocks from disk
   instead (INT8 and NVFP4 use one 4096 B sector; FP16 blocks are 8192 B, twice the INT8 block). Set `--kv-resident N` explicitly
-  (see the [resident minimum](../configuration/index.md#context-and-kv-cache)) and run one active conversation with
-  conversation parking disabled. Split mode is unsupported. With multiple cards in peer mode, use `--no-prompt-split`.
+  (see the [resident minimum](../configuration/index.md#context-and-kv-cache)) and run one or more active conversations
+  with conversation parking disabled. Split mode is unsupported. With multiple cards in peer mode, use `--no-prompt-split`.
 - **Slots:** one request runs at a time unless `--max-running N` asks for up to 64, each slot's cells and recurrent state
   from the KV pool ([running](../running.md#concurrent-requests)). Requests beyond the slots queue
   and are admitted as the pool has room. `--kv-pool N` or `full` holds that much of the pool's KV from the end of the start.
@@ -295,7 +295,7 @@ Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-cont
 
 The cells a little below int8 (prose, C=64 steady, 500K) differ in acceptance, not speed: the time per window is equal or lower.
 
-`--kv-resident N` streams the cache from pinned RAM. With `nvfp4` the streamed cache takes the fused decode prelude and its slots share batch windows (the resolve runs on parallel blocks, PDL-linked), and its output is bitwise the resident cache's. Streamed `nvfp4` on the same card at 32K: structured output 1,152 tok/s against 1,178 resident, and 16 concurrent requests 4,359 against 4,488. At 128K and 500K it is 7 to 9% below resident (the PCIe page copies) and frees 2.7 GiB at 500K. Streamed `fp16` and `k8v4` still take turns.
+`--kv-resident N` streams the cache from pinned RAM (or one shared `--kv-disk DIR` backing file for `int8`, `nvfp4` and `fp16`). With `--max-running > 1`, all slots on a card share one VRAM page pool of N cells per QSA layer with cross-slot CLOCK eviction rather than duplicating a fixed pool per slot, and `--kv-resident N` must cover the batch verify window's resident minimum. With `nvfp4`, `int8`, `k8v5` and `fp16` the streamed cache takes the fused decode prelude and its slots share batch windows (the resolve runs on parallel blocks, PDL-linked), and its output is bitwise the resident cache's. Streamed `nvfp4` on the same card at 32K: structured output 1,152 tok/s against 1,178 resident, and 16 concurrent requests 4,359 against 4,488. At 128K and 500K it is 7 to 9% below resident (the PCIe page copies) and frees 2.7 GiB at 500K. `k8v4` still takes turns.
 
 To check long-context extraction on a running server, run
 `python3 tools/long_extraction.py --base http://127.0.0.1:PORT --tokens 4096 32768`.

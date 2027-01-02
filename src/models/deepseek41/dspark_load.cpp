@@ -182,51 +182,6 @@ uint64_t dspark_feature_bytes(const Pack& pack) {
     }
 }
 
-namespace {
-
-// Place one stage's selected expert rows and its router in the same order.
-bool dspark_place_routed(Stage& s, const std::string& b, const std::vector<int>& k, const auto& find,
-                         const auto& alloc, const auto& queue, std::string& err) {
-    const TensorInfo* gate = find(b + "ffn_gate_exps.weight");
-    const TensorInfo* up = find(b + "ffn_up_exps.weight");
-    const TensorInfo* down = find(b + "ffn_down_exps.weight");
-    if (!gate || !up || !down) return false;
-    if (k.empty() || k.front() < 0 || k.back() >= kExperts || !std::is_sorted(k.begin(), k.end()) ||
-        std::adjacent_find(k.begin(), k.end()) != k.end()) {
-        err = "dspark: invalid kept experts for " + b + "ffn";
-        return false;
-    }
-    if (!dspark_routed_shape(*gate, false) || up->shape != gate->shape || !dspark_routed_shape(*down, true)) {
-        err = "dspark: unexpected routed expert shape in " + b + "ffn";
-        return false;
-    }
-    if (gate->type != GGML_TYPE_MXFP4 || up->type != gate->type || down->type != gate->type) {
-        err = "dspark: " + b + "ffn gate/up/down must be all MXFP4";
-        return false;
-    }
-    const TensorInfo* router = find(b + "ffn_gate_inp.weight");
-    if (!dspark_fp32_matrix(router, kN, kExperts, err)) return false;
-    const TensorInfo* bias = find(b + "exp_probs_b.bias");
-    if (!bias) return false;
-    if (bias->type != 0 || bias->elements() != kExperts) {
-        err = "dspark: " + bias->name + " is not the expected fp32 tensor";
-        return false;
-    }
-    const auto place = [&](const TensorInfo& t, void** dst, size_t row, size_t pad = 0) {
-        if (!alloc(dst, k.size() * row + pad)) return false;
-        for (size_t i = 0; i < k.size(); ++i)
-            queue(t.offset + (uint64_t) k[i] * row, row, (uint8_t*) *dst + i * row);
-        return true;
-    };
-    const size_t one = tensor_payload_bytes(*gate) / kExperts;
-    s.n_exp = (int) k.size();
-    return place(*gate, &s.gate_exps.p, one, kMxfp4Pad) && place(*up, &s.up_exps.p, one, kMxfp4Pad) &&
-           place(*down, &s.down_exps.p, one, kMxfp4Pad) && place(*router, (void**) &s.router, kN * sizeof(float)) &&
-           place(*bias, (void**) &s.router_bias, sizeof(float));
-}
-
-}  // namespace
-
 DsparkDrafter::Impl::~Impl() {
     core::OnDevice g(device);
     if (stage_st) cudaStreamSynchronize(stage_st);
@@ -358,7 +313,8 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, std::string& err)
         reads->add(it);
     };
     const auto upload_t = [&](const TensorInfo& t, size_t bytes, void** dst) {
-        if (bytes == 0 || !alloc(dst, bytes)) return false;
+        const size_t pad = t.type == GGML_TYPE_MXFP4 ? kMxfp4Pad : 0;
+        if (bytes == 0 || !alloc(dst, bytes + pad)) return false;
         queue(t.offset, bytes, *dst);
         return true;
     };
@@ -527,10 +483,14 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, std::string& err)
     const size_t xq_bytes = std::max<size_t>({kernels::native_q8_1_bytes((int) ff, kInjectRows),
                                                kernels::native_q8_1_bytes(kN, std::max(cap_rows, 8)),
                                                attn_out_scratch_bytes(cap_rows), 1 << 16});
+    const int pairs = cap_rows * kUsed;
+    size_t moe_bytes = kernels::native_q8_1_bytes(pairs * kFF, 1);
+    for (const Stage& s : stage)
+        if (s.native_experts) moe_bytes = std::max(moe_bytes, kernels::native_expert_scratch_bytes(s.layout, pairs));
     ok = ok && alloc(&xq, xq_bytes) && alloc(&xq2, std::max<size_t>(q_path_scratch_bytes(cap_rows), 1 << 16)) &&
          alloc(&sh_q1, kernels::native_q8_1_bytes(kN, cap_rows)) &&
          alloc(&sh_q2, kernels::native_q8_1_bytes(kFF, cap_rows)) &&
-         alloc(&moe_hq, kernels::native_q8_1_bytes(cap_rows * kUsed * kFF, 1)) &&
+         alloc(&moe_scratch, moe_bytes) &&
          alloc(&moe_gws, dspark_moe_group_workspace_bytes()) &&
          alloc(&markov_ws, dspark_markov_workspace_bytes()) &&
          alloc(&sample_ws, (size_t) batch_cap * dspark_sample_workspace_bytes()) &&
@@ -659,5 +619,73 @@ void DsparkDrafter::Impl::after(cudaStream_t from, cudaStream_t to, cudaEvent_t 
     cudaEventRecord(ev, from);
     cudaStreamWaitEvent(to, ev, 0);
 }
+
+namespace dspark_detail {
+
+bool dspark_place_routed(RoutedWeights& s, const std::string& b, const std::vector<int>& k,
+                         const std::function<const TensorInfo*(const std::string&)>& find,
+                         const std::function<bool(void**, size_t)>& alloc,
+                         const std::function<void(uint64_t, size_t, void*)>& queue, std::string& err) {
+    const TensorInfo* gate = find(b + "ffn_gate_exps.weight");
+    const TensorInfo* up = find(b + "ffn_up_exps.weight");
+    const TensorInfo* down = find(b + "ffn_down_exps.weight");
+    if (!gate || !up || !down) return false;
+    if (k.empty() || k.front() < 0 || k.back() >= kExperts || !std::is_sorted(k.begin(), k.end()) ||
+        std::adjacent_find(k.begin(), k.end()) != k.end()) {
+        err = "dspark: invalid kept experts for " + b + "ffn";
+        return false;
+    }
+    if (!dspark_routed_shape(*gate, false) || up->shape != gate->shape || !dspark_routed_shape(*down, true)) {
+        err = "dspark: unexpected routed expert shape in " + b + "ffn";
+        return false;
+    }
+    const int type = (int) gate->type;
+    if (gate->type != up->type || gate->type != down->type ||
+        (type != GGML_TYPE_MXFP4 && type != GGML_TYPE_IQ2_XXS)) {
+        err = "dspark: " + b + "ffn gate/up/down must be all MXFP4 or all IQ2_XXS";
+        return false;
+    }
+    const TensorInfo* router = find(b + "ffn_gate_inp.weight");
+    if (!dspark_fp32_matrix(router, kN, kExperts, err)) return false;
+    const TensorInfo* bias = find(b + "exp_probs_b.bias");
+    if (!bias) return false;
+    if (bias->type != 0 || bias->elements() != kExperts) {
+        err = "dspark: " + bias->name + " is not the expected fp32 tensor";
+        return false;
+    }
+    // All three matrices have the same number of elements. Queue directly into the execution layout.
+    const size_t one = tensor_payload_bytes(*gate) / kExperts;
+    const auto place = [&](const TensorInfo& t, void* dst, size_t row, size_t stride, size_t offset) {
+        for (size_t i = 0; i < k.size(); ++i)
+            queue(t.offset + (uint64_t) k[i] * row, row, (uint8_t*) dst + i * stride + offset);
+    };
+    if (type == GGML_TYPE_MXFP4) {
+        const size_t bytes = one * k.size() + kMxfp4Pad;
+        if (!alloc(&s.mx_gate, bytes) || !alloc(&s.mx_up, bytes) || !alloc(&s.mx_down, bytes)) return false;
+        place(*gate, s.mx_gate, one, one, 0);
+        place(*up, s.mx_up, one, one, 0);
+        place(*down, s.mx_down, one, one, 0);
+    } else {
+        s.layout = kernels::native_expert_layout(type, type, kN, kFF, kExpertClamp);
+        if (s.layout.up_off != one || s.layout.down_off != 2 * one || s.layout.bytes != 3 * one) {
+            err = "dspark: " + b + "ffn expert layout does not match the GGUF rows";
+            return false;
+        }
+        if (!alloc(&s.native_experts, k.size() * s.layout.bytes)) return false;
+        place(*gate, s.native_experts, one, s.layout.bytes, 0);
+        place(*up, s.native_experts, one, s.layout.bytes, s.layout.up_off);
+        place(*down, s.native_experts, one, s.layout.bytes, s.layout.down_off);
+    }
+    const auto place_rows = [&](const TensorInfo& t, float*& p, size_t row_floats) {
+        const size_t row = row_floats * sizeof(float);
+        if (!alloc((void**) &p, row * k.size())) return false;
+        place(t, p, row, row, 0);
+        return true;
+    };
+    s.n_exp = (int) k.size();
+    return place_rows(*router, s.router, kN) && place_rows(*bias, s.router_bias, 1);
+}
+
+}  // namespace dspark_detail
 
 }  // namespace basalt::models::deepseek41

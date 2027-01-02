@@ -77,10 +77,10 @@ inline bool may_resume(int64_t pos, int64_t held, int64_t stop, int64_t whole, i
 
 /// The tokens of a part of a slot's read while no other slot decodes, behind its first one (kHomeChunk). The workspaces are planned
 /// for the whole prompt (plan_chunk), so a part is the chunk they hold: every chunk streams the experts again. `open`: that chunk,
-/// 0 before the read's first part. `reproducible`: kHomeChunk, so that the chunks, and with them the rounding, do not follow the
-/// free memory.
+/// 0 before the first part or after a yield closes the workspace. Until it reopens, a wide part could span two chunks
+/// and prevent rollback on the next yield. Reproducible runs keep the home grid independent of free memory.
 inline int alone_rows(int open, bool reproducible) {
-    return reproducible ? kHomeChunk : open > 0 ? std::max(open, kHomeChunk) : kMaxChunk;
+    return reproducible ? kHomeChunk : std::max(open, kHomeChunk);
 }
 
 // A direct read can land in a pinned slot if both ends round out inside the expert

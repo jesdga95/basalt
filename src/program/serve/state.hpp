@@ -238,7 +238,8 @@ public:
     virtual bool slots_share_cells() const { return true; }   // one slot's positional state can be copied to another
     /// Another slot's checkpoint (a decoding slot's too) can be copied into the request's slot: copy_from_slot with `at`.
     virtual bool slots_copy_checkpoints() const { return slots_share_cells(); }
-    virtual int64_t idle_copy_limit() const { return 0; }
+    /// The session's idle_copy_limit for a suffix of `rows` rows from `at`; 0 where its read runs none of them as windows.
+    virtual int64_t idle_copy_limit(int64_t at, int64_t rows) const { (void) at; (void) rows; return 0; }
     virtual bool slot_copy_possible(int, int64_t) { return true; }
     /// Whether some other slot can take slot `b`'s cells below `positions`.
     virtual bool checkpoint_copies(int, int64_t) const { return bs.size() > 1 && slots_copy_checkpoints(); }

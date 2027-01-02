@@ -411,7 +411,9 @@ int main() {
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2 + 1).chunk == kMaxChunk);
     // a part of a slot's read alone is the chunk it holds: the largest one until the workspaces are open, never less than kHomeChunk,
     // always a multiple of it; with --reproducible kHomeChunk whatever the workspaces hold
-    CHECK(alone_rows(0, false) == kMaxChunk && alone_rows(kMaxChunk, false) == kMaxChunk);
+    // A boundary yield closes the workspace. Resume on the home grid until the new capacity is known.
+    CHECK(alone_rows(0, false) == kHomeChunk);
+    CHECK(alone_rows(kMaxChunk, false) == kMaxChunk);
     CHECK(alone_rows(kHomeChunk, false) == kHomeChunk && alone_rows(kMinChunk, false) == kHomeChunk);
     CHECK(alone_rows(0, true) == kHomeChunk);
     for (int c = kMinChunk; c <= kMaxChunk; c *= 2)

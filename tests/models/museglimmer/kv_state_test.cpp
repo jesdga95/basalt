@@ -380,6 +380,91 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split, bool
           "a short-context graph gives the same logits after the ring wraps as a fresh window" + at_kv);
 }
 
+// Two slots: one takes the other's conversation, at the source's end and at a checkpoint the source has moved past.
+void run_copy(const std::string& pack, const char* kv, bool drafter, bool split, bool kv_host_vmm = false) {
+    const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
+    constexpr int kContext = 8192;
+    model::LoadRequest req;
+    req.paths = {pack};
+    req.max_context = kContext;
+    req.sessions = 2;
+    req.kv = kv;
+    req.kv_host_vmm = kv_host_vmm;
+    req.draft = drafter;
+    req.spec = drafter ? 16 : 0;
+    if (split) {
+        req.gpus.mode = program::GpuMode::Split;
+        req.gpus.given = {0.5, 0.5};
+        for (int i = 0; i < 2; ++i) {
+            model::GpuCards::Card c;
+            c.device = c.index = i;
+            c.label = "GPU " + std::to_string(i);
+            size_t free = 0, total = 0;
+            if (cudaSetDevice(i) != cudaSuccess || cudaMemGetInfo(&free, &total) != cudaSuccess) std::exit(1);
+            c.free = free;
+            req.gpus.cards.push_back(c);
+        }
+        if (cudaSetDevice(0) != cudaSuccess) std::exit(1);
+    }
+    model::Started started;
+    need(a->start(req, started), "start copy");
+    if (started.sessions.size() < 2) {
+        check(false, std::string("expected 2 sessions for copy test (--kv ") + kv + ")");
+        return;
+    }
+    model::ModelSession& s0 = *started.sessions[0];
+    model::ModelSession& s1 = *started.sessions[1];
+    need(s0.prepare(), "prepare s0");
+    need(s1.prepare(), "prepare s1");
+    const std::string at_kv = std::string(" (--kv ") + kv + (kv_host_vmm ? ", --kv-resident host" : "") + (split ? ", split)" : ")");
+    check(s1.copies_cells() && s1.idle_copy_limit() > 0, "copies_cells and idle_copy_limit active" + at_kv);
+    for (int kPrompt : {512, 6600}) {   // below and above the sliding-window ring wrap
+        need(s0.kv_back(kPrompt + 64), "kv_back s0");
+        std::vector<int32_t> prompt((size_t) kPrompt);
+        for (int i = 0; i < kPrompt; ++i) prompt[(size_t) i] = token_at(i + kPrompt);
+        model::PrefillRequest p;
+        p.tokens = prompt.data();
+        p.n_tokens = kPrompt - 1;
+        p.total_tokens = kPrompt - 1;
+        need(s0.prefill_chunk(p), "prefill s0");
+        const int64_t at = kPrompt - 1;
+        const std::vector<uint8_t> state = save(s0, at);   // what a checkpoint at `at` holds of the rings
+        check(s1.can_copy_cells_from(s0, at), "can_copy_cells_from at " + std::to_string(at) + at_kv);
+        need(s1.copy_idle_end(s0, at), ("copy_idle_end at " + std::to_string(at) + at_kv).c_str());
+        const std::vector<int32_t> ref = greedy(s0, prompt.back(), at, 16);
+        const std::vector<int32_t> got = greedy(s1, prompt.back(), at, 16);
+        check(got == ref, "copy_idle_end matches fresh source greedy tokens at " + std::to_string(at) + at_kv);
+        // The copy goes on as its source does: both read the same further prompt, then decode. The shorter prompt's
+        // continuation crosses a chunk boundary of the read grid, the longer one's runs on the wrapped rings.
+        const int kMore = kPrompt < models::museglimmer::kChunk ? models::museglimmer::kChunk : 1500;
+        const int64_t from = at + 16, end = from + kMore;
+        std::vector<int32_t> more((size_t) kMore);
+        for (int i = 0; i < kMore; ++i) more[(size_t) i] = token_at(from + i + 31);
+        const auto read_more = [&](model::ModelSession& s) {
+            need(s.kv_back(end + 16), "kv_back past the copy");
+            model::PrefillRequest q;
+            q.tokens = more.data();
+            q.n_tokens = kMore;
+            q.pos = from;
+            q.total_tokens = kMore;
+            need(s.prefill_chunk(q), "prefill past the copy");
+            return greedy(s, more[0], end, 16);
+        };
+        const std::vector<int32_t> ref_more = read_more(s0);
+        const std::string past = " after " + std::to_string(kMore) + " more prompt tokens past " + std::to_string(at) + at_kv;
+        check(read_more(s1) == ref_more, "copy_idle_end matches the source's greedy tokens" + past);
+        // A request at another slot's checkpoint: the global cells from the slot, which has since moved on, and the
+        // rings from the checkpoint's saved state.
+        check(s1.can_copy_cells_from(s0, at), "can_copy_cells_from a source that moved on, at " + std::to_string(at) + at_kv);
+        need(s1.copy_cells_from(s0, at), ("copy_cells_from at " + std::to_string(at) + at_kv).c_str());
+        check(restore(s1, state, at), "a checkpoint's rings go into the copy at " + std::to_string(at) + at_kv);
+        need(s1.set_history(prompt.data(), at), "set_history");
+        check(greedy(s1, prompt.back(), at, 16) == ref,
+              "copy_cells_from and the checkpoint's rings match the source's greedy tokens at " + std::to_string(at) + at_kv);
+        check(read_more(s1) == ref_more, "copy_cells_from and the checkpoint's rings match the source's greedy tokens" + past);
+    }
+}
+
 void run_session_copy(const std::string& pack, const char* kv, bool drafter, bool split, bool kv_host_vmm = false,
                       bool kv_auto = false) {
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
@@ -453,6 +538,8 @@ int main(int argc, char** argv) {
     run_session_copy(pack, "int8", drafter, split);
     if (split) run(pack, "fp8", drafter, true, false, wide);
     if (split && drafter) run(pack, "int8", false, true);
+    for (const char* kv : {"int8", "nvfp4"}) run_copy(pack, kv, drafter, split);
+    if (core::vmm::host_granularity() > 0) run_copy(pack, "int8", drafter, split, true);
     if (wide && core::vmm::host_granularity() > 0) run(pack, "int8", drafter, true, true, true);
     if (!split && core::vmm::host_granularity() > 0) {
         for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter, false, true);

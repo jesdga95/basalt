@@ -560,6 +560,30 @@ int main() {
         CHECK(h.rt.live == std::vector<int32_t>({10, 1, 2}));
         CHECK(h.req.restored_first == 10);
     }
+    {   // A deferred slot must release its retained prefix before the retry can refuse admission.
+        Harness h({1, 2, 3, 4}, 0, 1000);
+        h.opts.prompt_cache = 4;
+        h.rt.solo0 = true;
+        h.rt.solo_slot = -1;
+        h.rt.bs.resize(2);
+        h.rt.bs[0].cached = true;
+        h.rt.bs[0].ids = {1, 2, 3, 9};
+        ConvCheckpoint ck;
+        ck.ids = {1, 2, 3};
+        ck.state_a.resize(64, 1);
+        h.rt.bs[0].checks = {ck};
+        h.rt.admit_slot = 1;
+        h.rt.admit_max_new = 4;
+        h.req.on_admit = [&] { return Flow::next; };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        std::vector<basalt::core::ConversationKv> retained(1);
+        retained[0].k.resize(64, 1);
+        h.rt.conversations->retain(std::move(retained), 3, {}, &h.rt.sess);
+        CHECK(h.rt.conversations->peek_reuse(&h.rt.sess));
+        CHECK(h.req.restore() == Flow::next);
+        CHECK(h.rt.sess.trim_zero_calls == 1);
+        CHECK(!h.rt.conversations->peek_reuse(&h.rt.sess));
+    }
     {   // Already-admitted non-empty slot whose copy_from_slot fails and falls back to resume=0 must re-run
         // admit_room() (and fail closed if the slot's backing is unusable).
         Harness h({1, 2, 3, 4}, 0, 1000);
