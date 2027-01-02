@@ -89,4 +89,6 @@ void iq4nl256_down_rows_vnni(const uint8_t* w, size_t row_bytes, int n, const vo
 void iq4nl256_down_rows_vnni_int8(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
                                   float* const* out, int r0, int r1);
 
+decltype(iq4nl256_down_rows) iq4nl256_down_rows_signed;
+
 }  // namespace basalt::kernels::cpu

@@ -19,35 +19,6 @@ namespace {
 
 #include "iq_avx2_helpers.inc"
 
-// Rows [r0, r1) in passes of R; n / 32 <= iq4nl_max_blocks (iq4nl256_fits).
-template <int R, int NT>
-void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const* y, float* const* out,
-                int r0, int r1) {
-    const int nb = n / QK4_NL;
-    alignas(32) float dy[NT * iq4nl_max_blocks];
-#if BASALT_IQ_VNNI
-    __m256i seed[NT * iq4nl_max_blocks];
-    const __m256i bias = _mm256_set1_epi8((char) 0x80);
-#else
-    const __m256i* seed = nullptr;
-#endif
-    for (int t = 0; t < NT; ++t)
-        for (int ib = 0; ib < nb; ++ib) {
-            dy[t * iq4nl_max_blocks + ib] = h2f(y[t][ib].d);
-#if BASALT_IQ_VNNI
-            const __m256i q8 = _mm256_loadu_si256((const __m256i*) y[t][ib].qs);
-            seed[t * iq4nl_max_blocks + ib] =
-                _mm256_sub_epi32(_mm256_setzero_si256(), _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), bias, q8));
-#endif
-        }
-    const uint8_t* pf = (const uint8_t*) ((uintptr_t) (w + (size_t) r0 * row_bytes + prefetch_ahead) & ~(uintptr_t) 63);
-    int r = r0;
-    for (; r + R <= r1; r += R) iq4nl_pass<R, NT>(w + (size_t) r * row_bytes, row_bytes, nb, y, dy, seed, out, r, pf);
-    if constexpr (R > 1) {
-        for (; r < r1; ++r) iq4nl_pass<1, NT>(w + (size_t) r * row_bytes, row_bytes, nb, y, dy, seed, out, r, pf);
-    }
-}
-
 }  // namespace
 
 void BASALT_IQ_EXPORT(iq256_gu_rows)(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
@@ -111,32 +82,7 @@ void BASALT_IQ_EXPORT(iq_exact_256_rows)(int type, const uint8_t* w, size_t row_
     }
 }
 
-void BASALT_IQ_EXPORT(iq4nl256_down_rows)(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out,
-                        int r0, int r1) {
-    if (nt <= 0) return;
-    // the tokens' block scales are held on the stack: rows of at most iq4nl_max_blocks blocks (iq4nl256_fits)
-    if (n < 0 || n % QK4_NL != 0 || n / QK4_NL > iq4nl_max_blocks) {
-        basalt::log::error("basalt", "iq4nl256_down_rows: rows of %d values; at most %d, in blocks of %d", n,
-                           iq4nl_max_blocks * QK4_NL, QK4_NL);
-        std::exit(1);
-    }
-    for (int t0 = 0; t0 < nt; t0 += 8) {
-        const int k = nt - t0 < 8 ? nt - t0 : 8;
-        const block_q8_0* y[8];
-        // k is at most 8; the second bound lets an LTO build see that y holds the copy
-        for (int t = 0; t < k && t < 8; ++t) y[t] = (const block_q8_0*) hq[t0 + t];
-        switch (k) {
-            case 1: iq4nl_rows<4, 1>(w, row_bytes, n, y, out + t0, r0, r1); break;
-            case 2: iq4nl_rows<2, 2>(w, row_bytes, n, y, out + t0, r0, r1); break;
-            case 3: iq4nl_rows<2, 3>(w, row_bytes, n, y, out + t0, r0, r1); break;
-            case 4: iq4nl_rows<1, 4>(w, row_bytes, n, y, out + t0, r0, r1); break;
-            case 5: iq4nl_rows<1, 5>(w, row_bytes, n, y, out + t0, r0, r1); break;
-            case 6: iq4nl_rows<1, 6>(w, row_bytes, n, y, out + t0, r0, r1); break;
-            case 7: iq4nl_rows<1, 7>(w, row_bytes, n, y, out + t0, r0, r1); break;
-            case 8: iq4nl_rows<1, 8>(w, row_bytes, n, y, out + t0, r0, r1); break;
-            default: break;
-        }
-    }
-}
-
 }  // namespace basalt::kernels::cpu
+
+#define BASALT_IQ_SIGNED 0
+#include "iq4nl_avx2_rows.inc"

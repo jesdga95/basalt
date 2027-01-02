@@ -183,6 +183,30 @@ set_source_files_properties(src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_
 set_source_files_properties(src/kernels/cpu/mxfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
                             "${_isa_avx512_novbmi_flags}")
 set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+if(NOT BASALT_ARM64)
+  set(_iq4nl_flags ${_isa_avxvnniint8_flags})
+  if(NOT MSVC)
+    list(APPEND _iq4nl_flags -mgfni -mavxneconvert)
+  endif()
+  include(CheckCXXSourceCompiles)
+  include(CMakePushCheckState)
+  cmake_push_check_state(RESET)
+  string(JOIN " " CMAKE_REQUIRED_FLAGS ${_iq4nl_flags})
+  check_cxx_source_compiles("
+    #include <immintrin.h>
+    int main() {
+      unsigned short h = 0;
+      auto x = _mm256_castps_si256(_mm256_bcstnesh_ps(&h));
+      auto y = _mm256_gf2p8affine_epi64_epi8(x, x, 0);
+      return _mm256_extract_epi32(_mm256_dpbssd_epi32(x, y, x), 0);
+    }" BASALT_HAVE_IQ4NL_SIGNED)
+  cmake_pop_check_state()
+  if(BASALT_HAVE_IQ4NL_SIGNED)
+    target_sources(kernels_cpu PRIVATE src/kernels/cpu/iq4nl_avx2_vnni_int8.cpp)
+    set_source_files_properties(src/kernels/cpu/iq4nl_avx2_vnni_int8.cpp PROPERTIES COMPILE_OPTIONS "${_iq4nl_flags}")
+    set_property(SOURCE src/kernels/cpu/iq_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS BASALT_IQ4NL_SIGNED=1)
+  endif()
+endif()
 set_source_files_properties(src/kernels/cpu/iq1_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 # the same rows with BMI2 grid indices, called only behind cpu_bmi2_fast_ok()
 set_source_files_properties(src/kernels/cpu/iq_avx2_bmi2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_bmi2_flags}")

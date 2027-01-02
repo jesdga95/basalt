@@ -162,6 +162,10 @@ bool cpu_bmi2_fast_ok() {
     return ok;
 }
 
+bool cpu_iq4nl_signed_ok() {
+    return cpu_avxvnni_int8_ok() && cpu_gfni_ok() && cpu_avxneconvert_ok();
+}
+
 bool cpu_avxvnni_int8_ok() {
     static const bool ok = [] {
         if (!cpu_avx2_ok()) return false;

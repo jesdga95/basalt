@@ -269,6 +269,32 @@ int main(int argc, char** argv) {
         if (st_base.max_rel > 1e-3) { std::printf("REFERENCE ERROR too large for type %d\n", type); ++bad; }
     }
 
+    // Inkling 2 Mini. Raw generator bytes keep this fixture independent of the standard library.
+    if (vnni) {
+        constexpr int rows = 2304, cols = 1152, stride = cols / 32 * 18;
+        std::vector<uint8_t> w(rows * stride), a(MAXT * (cols / 32 * 34));
+        fill(w, 20, 217, 0);
+        fill(a, GGML_TYPE_Q8_0, 218, 0);
+        const void* hp[MAXT];
+        float* op[MAXT];
+        std::vector<float> out(MAXT * rows), ref(rows);
+        uint64_t hash = 14695981039346656037ull;
+        for (int nt = 1; nt <= MAXT; ++nt) {
+            for (int t = 0; t < nt; ++t) {
+                hp[t] = a.data() + ((t + nt) % MAXT) * (cols / 32 * 34);
+                op[t] = out.data() + t * rows;
+            }
+            cpu::iq4nl256_down_rows(w.data(), stride, cols, hp, nt, op, 0, rows);
+            for (int t = 0; t < nt; ++t) {
+                float* one = ref.data();
+                cpu::iq4nl256_down_rows_vnni(w.data(), stride, cols, hp + t, 1, &one, 0, rows);
+                if (std::memcmp(one, op[t], rows * sizeof(float))) ++bad;
+                fnv(hash, op[t], rows);
+            }
+        }
+        std::printf("  IQ4_NL dispatched hash %016llx\n", (unsigned long long) hash);
+        if (!print && hash != 0x65d3bab96fc3228aull) ++bad;
+    }
     // ---- IQ4_NL down rows (Q8_0 activations)
     {
         cpu::NativeFmt f;
@@ -307,15 +333,18 @@ int main(int argc, char** argv) {
                 }
                 // width invariance: each token alone gives the bits it gets in the group; row ranges of any length
                 // and start give the bits of the full range
-                for (int v = 0; v < (vnni ? 2 : 1); ++v) {
-                    auto fn = v ? cpu::iq4nl256_down_rows_vnni : cpu::iq4nl256_down_rows_base;
-                    float* const* full = v ? pv : pb;
+                for (int v = 0; v < (vnni ? 3 : 2); ++v) {
+                    const bool dispatch = v == (vnni ? 2 : 1);
+                    auto fn = dispatch ? cpu::iq4nl256_down_rows :
+                              v ? cpu::iq4nl256_down_rows_vnni : cpu::iq4nl256_down_rows_base;
+                    const char* tag = dispatch ? "dispatch" : v ? "vnni" : "base";
+                    float* const* full = vnni && v ? pv : pb;
                     std::vector<float> one(H, 0.f);
                     for (int t = 0; t < nt; ++t) {
                         float* op[1] = {one.data()};
                         fn(blob.data(), f.d_row, FF, hp + t, 1, op, 0, H);
                         ++compared;
-                        if (std::memcmp(op[0], full[t], H * 4)) { std::printf("MISMATCH IQ4_NL down %s token %d alone vs nt %d\n", v ? "vnni" : "base", t, nt); ++bad; }
+                        if (std::memcmp(op[0], full[t], H * 4)) { std::printf("MISMATCH IQ4_NL down %s token %d alone vs nt %d\n", tag, t, nt); ++bad; }
                     }
                     std::vector<std::vector<float>> part(nt, std::vector<float>(H, 0.f));
                     float* pp[MAXT];
@@ -327,7 +356,7 @@ int main(int argc, char** argv) {
                     }
                     for (int t = 0; t < nt; ++t) {
                         ++compared;
-                        if (std::memcmp(pp[t], full[t], H * 4)) { std::printf("MISMATCH IQ4_NL down %s row ranges nt %d token %d\n", v ? "vnni" : "base", nt, t); ++bad; }
+                        if (std::memcmp(pp[t], full[t], H * 4)) { std::printf("MISMATCH IQ4_NL down %s row ranges nt %d token %d\n", tag, nt, t); ++bad; }
                     }
                 }
                 std::vector<float> wrow(FF);
@@ -393,13 +422,19 @@ int main(int argc, char** argv) {
                         for (int t = 0; t < nt; ++t) { pb[t] = ob[(size_t) t].data(); pv[t] = ov[(size_t) t].data(); }
                         cpu::iq4nl256_down_rows_base(blob.data(), f.d_row, FF, hp, nt, pb, range.first, range.second);
                         cpu::iq4nl256_down_rows_vnni(blob.data(), f.d_row, FF, hp, nt, pv, range.first, range.second);
-                        if (amode < 4) {
-                            for (int t = 0; t < nt; ++t) {
-                                ++grid_n;
-                                if (std::memcmp(pb[t], pv[t], H * 4)) { ++grid_bad; std::printf("MISMATCH IQ4_NL extreme grid w %d a %d nt %d\n", wmode, amode, nt); }
+                        if (amode < 4)
+                            for (int t = 0; t < nt; ++t)
+                                if (std::memcmp(pb[t], pv[t], H * sizeof(float))) ++grid_bad;
+                        for (int t = 0; t < nt; ++t) std::fill_n(pb[t], H, 0.f);
+                        cpu::iq4nl256_down_rows(blob.data(), f.d_row, FF, hp, nt, pb, range.first, range.second);
+                        for (int t = 0; t < nt; ++t) {
+                            ++grid_n;
+                            if (std::memcmp(pb[t], pv[t], H * sizeof(float))) {
+                                ++grid_bad;
+                                std::printf("MISMATCH IQ4_NL extreme grid w %d a %d nt %d\n", wmode, amode, nt);
                             }
-                            continue;
                         }
+                        if (amode < 4) continue;
                         // -128: the VNNI rows against the double reference, relative to the sum of the terms' magnitudes
                         std::vector<float> wrow(FF), hf(FF);
                         for (int r : {range.first, (range.first + range.second) / 2, range.second - 1}) {
@@ -534,14 +569,20 @@ int main(int argc, char** argv) {
             std::vector<std::vector<float>> o(nt, std::vector<float>(H));
             float* op[MAXT];
             for (int t = 0; t < nt; ++t) op[t] = o[(size_t) t].data();
-            for (int v = 0; v < (vnni ? 2 : 1); ++v) {
-                auto fi = v ? cpu::iq4nl256_down_rows_vnni : cpu::iq4nl256_down_rows_base;
+            for (int v = 0; v < (vnni ? 3 : 2); ++v) {
+                const bool dispatch = v == (vnni ? 2 : 1);
+                auto fi = dispatch ? cpu::iq4nl256_down_rows :
+                          v ? cpu::iq4nl256_down_rows_vnni : cpu::iq4nl256_down_rows_base;
                 auto fq = v ? cpu::q2_0_gguf_rows_multi_avx2_vnni : cpu::q2_0_gguf_rows_multi_avx2_base;
                 const int reps = 200;
                 for (int r = 0; r < 5; ++r) fi(blob.data(), f.d_row, FF, hp, nt, op, 0, H);
                 double t0 = now_ms();
                 for (int r = 0; r < reps; ++r) fi(blob.data(), f.d_row, FF, hp, nt, op, 0, H);
                 const double ui = (now_ms() - t0) * 1e3 / reps;
+                if (dispatch) {
+                    std::printf("  down nt %d dispatch: IQ4_NL %.1f us (%.2f GB/s)\n", nt, ui, (double) blob.size() / ui / 1e3);
+                    continue;
+                }
                 for (int r = 0; r < 5; ++r) fq(q2blob.data(), (size_t) FF / 64 * 18, FF / 64, ap, nt, op, 0, H);
                 t0 = now_ms();
                 for (int r = 0; r < reps; ++r) fq(q2blob.data(), (size_t) FF / 64 * 18, FF / 64, ap, nt, op, 0, H);

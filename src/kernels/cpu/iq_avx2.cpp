@@ -201,9 +201,13 @@ bool iq4nl256_fits(int n) noexcept { return n > 0 && n % QK4_NL == 0 && n / QK4_
 
 void iq4nl256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out,
                         int r0, int r1) {
-    static const bool vnni = cpu_avxvnni_ok();
-    if (vnni) iq4nl256_down_rows_vnni(w, row_bytes, n, hq, nt, out, r0, r1);
-    else iq4nl256_down_rows_base(w, row_bytes, n, hq, nt, out, r0, r1);
+#if defined(BASALT_IQ4NL_SIGNED)
+    static const auto rows = cpu_iq4nl_signed_ok() ? iq4nl256_down_rows_signed :
+                             cpu_avxvnni_ok() ? iq4nl256_down_rows_vnni : iq4nl256_down_rows_base;
+#else
+    static const auto rows = cpu_avxvnni_ok() ? iq4nl256_down_rows_vnni : iq4nl256_down_rows_base;
+#endif
+    rows(w, row_bytes, n, hq, nt, out, r0, r1);
 }
 
 }  // namespace basalt::kernels::cpu
